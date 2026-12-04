@@ -3366,3 +3366,157 @@ fn unsupported_host_and_bounded_service_probe_never_publish_wiring() {
     assert!(!paths.host_config.exists());
     assert!(!paths.unit.exists());
 }
+
+#[tokio::test]
+async fn multi_host_codex_and_pi_install_uninstall_coexistence_and_pi_canary() {
+    use evertrace_engine::{
+        HostCanaryRequest, HostCanaryService, HostCanaryStatus, McpBindingAuthority,
+    };
+
+    let (root, codex_paths, config) = fixture();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    service(&codex_paths, "exit 0");
+    let config_bytes = fs::read(&codex_paths.config).unwrap();
+
+    // 1. Install Codex offline.
+    let codex_installed = install_offline(&codex_paths, false).unwrap();
+    assert!(codex_installed.service_available);
+    assert!(codex_paths.host_config.exists());
+    assert!(codex_paths.unit.exists());
+
+    // 2. Install Pi offline alongside Codex using a managed symlink launcher (like ~/.local/bin/pi).
+    let pi_agent_dir = root.path().join("pi-agent");
+    let pi_target_dir = pi_agent_dir.join("bin");
+    let pi_link_dir = root.path().join("bin");
+    for dir in [&pi_agent_dir, &pi_target_dir, &pi_link_dir] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let pi_target = pi_target_dir.join("pi");
+    fs::write(
+        &pi_target,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '0.42.0'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&pi_target, fs::Permissions::from_mode(0o700)).unwrap();
+    let pi_executable = pi_link_dir.join("pi");
+    std::os::unix::fs::symlink(&pi_target, &pi_executable).unwrap();
+    let pi_paths = ManagedInstallPaths {
+        data_root: codex_paths.data_root.clone(),
+        host_config: pi_agent_dir.join("mcp.json"),
+        unit: codex_paths.unit.clone(),
+        config: codex_paths.config.clone(),
+        cli: codex_paths.cli.clone(),
+        mcp: codex_paths.mcp.clone(),
+        hook: codex_paths.hook.clone(),
+        daemon: codex_paths.daemon.clone(),
+        systemctl: codex_paths.systemctl.clone(),
+        host_executable: pi_executable.clone(),
+    };
+    let pi_installed =
+        evertrace_pi::install::install_offline(&pi_paths, &config_bytes, || Ok(())).unwrap();
+    assert!(pi_installed.service_available);
+    let pi_ext = evertrace_pi::install::managed_extension_path(&pi_paths.host_config).unwrap();
+    assert!(pi_paths.host_config.exists());
+    assert!(pi_ext.exists());
+    assert!(codex_paths.host_config.exists());
+    let mcp_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&pi_paths.host_config).unwrap()).unwrap();
+    let entry = &mcp_json["mcpServers"]["evertrace"];
+    assert_eq!(entry["exposure"].as_str(), Some("deferred"));
+    assert!(entry["description"].as_str().unwrap().chars().count() < 250);
+
+    // 3. Multi-host HostCanaryService runs Codex and Pi independently without clobbering.
+    let writer = JournalWriter::open(&codex_paths.data_root).await.unwrap();
+    let (handle, actor) = spawn_writer(writer, 16).unwrap();
+    let bindings =
+        McpBindingAuthority::from_device_key_dir(&codex_paths.data_root.join("keys")).unwrap();
+    let canary = HostCanaryService::new(
+        handle.clone(),
+        codex_paths.data_root.clone(),
+        codex_paths.config.clone(),
+        config.hash(),
+        bindings,
+    );
+    let hosts = canary.registered_hosts();
+    assert!(hosts.iter().any(|h| h.host_id == "codex_installed"));
+    assert!(hosts.iter().any(|h| h.host_id == "pi_installed"));
+    assert!(canary.run_registered("unknown_host").await.is_err());
+
+    let codex_diag = canary
+        .run(HostCanaryRequest {
+            host_executable: codex_paths.host_executable.to_string_lossy().into_owned(),
+            host_config: codex_paths.host_config.to_string_lossy().into_owned(),
+        })
+        .await;
+    assert_eq!(codex_diag.status, HostCanaryStatus::Observed);
+    assert!(codex_diag.native_delivery_observed && codex_diag.mcp_claim_consumed);
+
+    let pi_diag = canary
+        .run(HostCanaryRequest {
+            host_executable: pi_paths.host_executable.to_string_lossy().into_owned(),
+            host_config: pi_paths.host_config.to_string_lossy().into_owned(),
+        })
+        .await;
+    assert_eq!(pi_diag.status, HostCanaryStatus::Observed);
+    assert!(pi_diag.installed_path_observed());
+    assert!(
+        pi_diag.native_delivery_observed
+            && pi_diag.mcp_claim_consumed
+            && pi_diag.capture_receipt_observed
+    );
+    // Per-host state isolation: Codex status remains Observed after Pi ran.
+    assert_eq!(
+        canary.current_for_host("codex_installed"),
+        Some(codex_diag.clone())
+    );
+    assert_eq!(canary.current_for_host("pi_installed"), Some(pi_diag));
+
+    // Mutating Pi's managed extension invalidates ONLY pi_installed, not codex_installed.
+    let original_ext = fs::read(&pi_ext).unwrap();
+    let mut tampered_ext = original_ext.clone();
+    tampered_ext.extend_from_slice(b"\n// tampered\n");
+    fs::write(&pi_ext, &tampered_ext).unwrap();
+    assert_eq!(
+        canary.current_for_host("pi_installed").unwrap().status,
+        HostCanaryStatus::IdentityChanged
+    );
+    assert_eq!(
+        canary.current_for_host("codex_installed").unwrap().status,
+        HostCanaryStatus::Observed
+    );
+    fs::write(&pi_ext, &original_ext).unwrap();
+
+    // No leaked smoke workspaces in data_root/runtime.
+    assert!(
+        fs::read_dir(codex_paths.data_root.join("runtime"))
+            .unwrap()
+            .all(|entry| {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                !name.starts_with("smoke-")
+            })
+    );
+
+    // 4. Uninstall Pi only -> Codex wiring and shared evertraced.service stay intact.
+    evertrace_pi::install::uninstall_offline(&pi_paths, &config_bytes, false).unwrap();
+    assert!(!pi_ext.exists());
+    assert!(codex_paths.host_config.exists());
+    assert!(codex_paths.unit.exists());
+    assert!(
+        evertrace_codex::install::validate_installed_wiring(
+            &codex_paths.data_root,
+            &codex_paths.config,
+            &codex_paths.host_config,
+        )
+        .is_ok()
+    );
+
+    // 5. Uninstall last remaining host (Codex) -> removes Codex wiring and shared service unit.
+    evertrace_codex::install::managed_uninstall_with_service(&codex_paths, &config_bytes, true)
+        .unwrap();
+    assert!(!codex_paths.unit.exists());
+
+    drop(canary);
+    drop(handle);
+    actor.await.unwrap().unwrap();
+}

@@ -13,17 +13,21 @@ use evertrace_capture::{
 use evertrace_codex::binding::CODEX_EVERTRACE_TOOL_NAME;
 use evertrace_domain::{
     evidence::{EvidenceSourceKind, ObservationRole, SourceLocalEvidence},
-    ids::{ExecutionLaneId, PresentationAttemptId},
+    ids::{ExecutionLaneId, PresentationAttemptId, RecoveryBundleId},
     recall::RecallCueSnapshot,
+    repository::RecoveryRequestStatus,
+    revision::RevisionId,
 };
 use evertrace_protocol::{
     command::Command as ProtocolCommand,
     dto::{ClientKind, MAX_FRAME_SIZE, PROTOCOL_VERSION},
     envelope::{ClientEnvelope, ServerEnvelope},
+    error::{ErrorCode, WireError},
     frame::{read_frame_sync, write_frame_sync},
     handshake::HandshakeAck,
     response::{
-        McpBindingIssuedResponse, Response, ResponseEnvelope, SessionSourceObservedResponse,
+        McpBindingIssuedResponse, RecoveryTerminalResponse, Response, ResponseEnvelope,
+        SessionSourceObservedResponse,
     },
 };
 
@@ -428,5 +432,173 @@ fn pi_hooks_bind_nested_codemode_skip_recall_cue_and_capture_pi_hook() {
         }
     }
     assert!(saw_post_tool);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex_shell() {
+    let raw_root = unique_root();
+    fs::create_dir(&raw_root).unwrap();
+    fs::set_permissions(&raw_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let root = fs::canonicalize(&raw_root).unwrap();
+    let data = root.join("data");
+    let runtime = data.join("runtime");
+    let worktree = root.join("repo");
+    let sub = worktree.join("sub");
+    for dir in [&data, &runtime, &worktree, &sub] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let socket = runtime.join("evertraced-v1.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let snapshot = RuntimeSnapshot {
+        snapshot_version: RUNTIME_SNAPSHOT_VERSION,
+        generation: 1,
+        device_key_dir: data.join("keys"),
+        cas_dir: data.join("cas"),
+        spool_dir: data.join("spool"),
+        main_high_watermark_bytes: 256 * 1024,
+        main_low_watermark_bytes: 64 * 1024,
+        max_main_files: 8,
+        emergency_slots: 2,
+        effective_config_hash: [2; 32],
+        recovery_gate: RecoveryGateMode::Active,
+        recovery_adapter_manifest_id: Some("native-hook-v1-generation-1".into()),
+        recovery_classifier_revision: 1,
+        recovery_socket_path: socket,
+        recovery_preflight_timeout_ms: 1_000,
+        recovery_max_bundle_bytes: 4 << 20,
+        recovery_max_untracked_file_bytes: 1 << 20,
+        recovery_max_untracked_total_bytes: 2 << 20,
+        recall_cue_gate: RecallCueGateMode::Disabled,
+        recall_cue_adapter_manifest_id: None,
+        recall_cues: Vec::new(),
+    };
+    DeviceKeyStore::new(&snapshot.device_key_dir)
+        .load_or_create()
+        .unwrap();
+    drop(CaptureRuntime::open(snapshot.clone()).unwrap());
+    let snapshot_path = RuntimeSnapshot::snapshot_path(&data);
+    snapshot.publish(&snapshot_path).unwrap();
+
+    let server = thread::spawn(move || {
+        for step in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let ClientEnvelope::Handshake(handshake) =
+                read_frame_sync(&mut stream, MAX_FRAME_SIZE).unwrap()
+            else {
+                panic!("expected handshake")
+            };
+            assert_eq!(handshake.client_kind, ClientKind::Hook);
+            write_frame_sync(
+                &mut stream,
+                &ServerEnvelope::HandshakeAck(HandshakeAck {
+                    protocol_version: PROTOCOL_VERSION,
+                    build_id: "pi-recovery-hook-test".into(),
+                    max_frame: MAX_FRAME_SIZE as u32,
+                }),
+                MAX_FRAME_SIZE,
+            )
+            .unwrap();
+            let ClientEnvelope::Command(command) =
+                read_frame_sync(&mut stream, MAX_FRAME_SIZE).unwrap()
+            else {
+                panic!("expected command")
+            };
+            let ProtocolCommand::RecoveryBarrier(locator) = command.command else {
+                panic!("expected RecoveryBarrier at step {step}")
+            };
+            let reply = if step == 2 {
+                ServerEnvelope::Error(WireError {
+                    code: ErrorCode::Untrusted,
+                    request_id: Some(command.request_id),
+                })
+            } else {
+                let (status, bundle) = if step == 0 {
+                    (
+                        RecoveryRequestStatus::Complete,
+                        Some(RecoveryBundleId::new_v7()),
+                    )
+                } else {
+                    (RecoveryRequestStatus::Failed, None)
+                };
+                ServerEnvelope::Response(ResponseEnvelope {
+                    request_id: command.request_id,
+                    response: Response::RecoveryTerminal(RecoveryTerminalResponse {
+                        recovery_capture_request_id: locator.recovery_capture_request_id,
+                        pending_revision_id: locator.pending_revision_id,
+                        terminal_revision_id: RevisionId::new_v7(),
+                        status,
+                        recovery_bundle_id: bundle,
+                        durable_terminal_proven: true,
+                    }),
+                })
+            };
+            write_frame_sync(&mut stream, &reply, MAX_FRAME_SIZE).unwrap();
+        }
+    });
+
+    let invoke_bash = |tool_use_id: &str, cmd: &str| {
+        let payload = format!(
+            concat!(
+                "{{\"host_kind\":\"pi\",\"cwd\":\"{}\",\"hook_event_name\":\"PreToolUse\",",
+                "\"model\":\"claude-sonnet-4-5\",\"permission_mode\":\"default\",",
+                "\"session_id\":\"pi-recovery-sess\",\"tool_input\":{{\"command\":\"{}\"}},",
+                "\"tool_name\":\"bash\",\"tool_use_id\":\"{}\",",
+                "\"transcript_path\":null,\"turn_id\":\"turn-1\"}}"
+            ),
+            worktree.display(),
+            cmd,
+            tool_use_id
+        );
+        let mut child = Command::new(env!("CARGO_BIN_EXE_evertrace-hook"))
+            .args(["--runtime-snapshot", snapshot_path.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    // Step 0: matched destructive command with Complete snapshot -> allowed (empty stdout).
+    assert!(invoke_bash("call_1", "git reset --hard").is_empty());
+
+    // Step 1: matched chained destructive command with Failed snapshot -> fail-closed deny output.
+    let failed_out = invoke_bash("call_2", "cd sub && git reset --hard");
+    assert!(
+        failed_out.contains("\"permissionDecision\":\"deny\""),
+        "expected deny decision, got: {failed_out}"
+    );
+    assert!(failed_out.contains("Blocked by EverTrace recovery barrier"));
+
+    // Step 2: benign rm of untracked file -> daemon returns NotAdmitted -> allowed (no false block).
+    assert!(invoke_bash("call_2b", "rm untracked.txt").is_empty());
+
+    // Wait for mock daemon to exit so socket is now unreachable.
+    server.join().unwrap();
+
+    // Complex shell ($var, pipe) stays Unknown -> no barrier RPC, no false block.
+    assert!(invoke_bash("call_3", "git reset --hard && echo $VAR").is_empty());
+    assert!(invoke_bash("call_4", "cat a | rm tracked.txt").is_empty());
+
+    // Matched destructive command when daemon is unreachable -> fail-closed deny output.
+    let offline_out = invoke_bash("call_5", "rm tracked.txt && cargo test");
+    assert!(
+        offline_out.contains("\"permissionDecision\":\"deny\""),
+        "expected fail-closed deny when daemon unreachable, got: {offline_out}"
+    );
+
     fs::remove_dir_all(root).unwrap();
 }

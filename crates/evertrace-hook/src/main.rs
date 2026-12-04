@@ -28,11 +28,12 @@ use evertrace_domain::evidence::{
 };
 use evertrace_domain::{
     ids::{CommandId, RecoveryCaptureRequestId},
-    repository::DestructiveDetectionStatus,
+    repository::{DestructiveDetectionStatus, RecoveryRequestStatus},
     revision::RevisionId,
 };
 use evertrace_protocol::{
     command::{McpBindingIssueCommand, RecoveryBarrierLocator},
+    error::SyncProtocolError,
     mcp::McpToolInput,
     request_mcp_binding_sync, request_recall_cue_sync, request_recovery_barrier_sync,
     request_session_source_observation_sync,
@@ -70,7 +71,7 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
     let session_start = NativeSessionStart::from_json(bytes).ok();
     let stop = NativeStop::from_json(bytes).ok();
     match (capture_input, native_input, submission, session_start, stop) {
-        (Some(input), None, None, None, None) => capture(snapshot, input, started),
+        (Some(input), None, None, None, None) => capture(snapshot, input, None, started),
         (None, Some(native), None, None, None)
             if native.hook_event_name == NativeToolUseEvent::PreToolUse
                 && native.targets_evertrace() =>
@@ -78,29 +79,30 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
             binding_rewrite(&snapshot, bytes)
         }
         (None, Some(native), None, None, None) => {
+            let native_cwd = std::path::PathBuf::from(&native.cwd);
             let mut normalized =
                 CaptureHookInput::from_native(native, snapshot.generation).map_err(|_| ())?;
             normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
-            capture(snapshot, normalized, started)
+            capture(snapshot, normalized, Some(native_cwd), started)
         }
         (None, None, Some(submission), None, None) => {
             let mut normalized = CaptureHookInput::from_submission(submission, snapshot.generation)
                 .map_err(|_| ())?;
             normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
-            capture(snapshot, normalized, started)
+            capture(snapshot, normalized, None, started)
         }
         (None, None, None, Some(session_start), None) => {
             let mut normalized =
                 CaptureHookInput::from_session_start(session_start, snapshot.generation)
                     .map_err(|_| ())?;
             normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
-            capture(snapshot, normalized, started)
+            capture(snapshot, normalized, None, started)
         }
         (None, None, None, None, Some(stop)) => {
             let mut normalized =
                 CaptureHookInput::from_stop(stop, snapshot.generation).map_err(|_| ())?;
             normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
-            capture(snapshot, normalized, started)
+            capture(snapshot, normalized, None, started)
         }
         _ => Err(()),
     }
@@ -184,7 +186,12 @@ fn freeze_native_namespace(
     }
 }
 
-fn capture(snapshot: RuntimeSnapshot, input: CaptureHookInput, started: Instant) -> Result<(), ()> {
+fn capture(
+    snapshot: RuntimeSnapshot,
+    input: CaptureHookInput,
+    native_cwd: Option<std::path::PathBuf>,
+    started: Instant,
+) -> Result<(), ()> {
     let source_observation = source_observation_request(&input);
     // External metadata is frozen before opening/locking the capture spool.
     let source_local_evidence = input.native_source_call().map(|mut call| {
@@ -204,7 +211,7 @@ fn capture(snapshot: RuntimeSnapshot, input: CaptureHookInput, started: Instant)
         .as_ref()
         .map(|lifecycle| lifecycle.host_lane_key.clone());
     let cue_boundary = input.event_kind == HookEventKind::PreToolUse;
-    let preflight = recovery_preflight(&snapshot, &input);
+    let preflight = recovery_preflight(&snapshot, &input, native_cwd.as_deref());
     let gate = snapshot.recovery_gate;
     let socket = snapshot.recovery_socket_path.clone();
     let configured_timeout =
@@ -266,11 +273,24 @@ fn capture(snapshot: RuntimeSnapshot, input: CaptureHookInput, started: Instant)
         raw_payload: input.payload.into_bytes(),
     };
     let recovery_gap_record = (gate == RecoveryGateMode::Active).then(|| record.clone());
+    let preflight_requested = preflight.is_some();
     let outcome = match preflight {
         Some(intent) => runtime.capture_with_recovery_preflight(record, intent),
         None => runtime.capture(record),
-    }
-    .map_err(|_| ())?;
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            if preflight_requested && cue_host_kind == NativeHostKind::Pi {
+                let _ = emit_pi_recovery_block(
+                    io::stdout().lock(),
+                    "Blocked by EverTrace recovery barrier: preflight capture unavailable",
+                );
+                return Ok(());
+            }
+            return Err(());
+        }
+    };
     drop(runtime);
     let durable = matches!(&outcome, CaptureOutcome::Durable { .. });
     if let Some(recovery_gap_record) = recovery_gap_record
@@ -285,7 +305,7 @@ fn capture(snapshot: RuntimeSnapshot, input: CaptureHookInput, started: Instant)
             started.elapsed(),
             RECOVERY_CLEANUP_RESERVE,
         );
-        let barrier_failed = remaining.is_none_or(|timeout| {
+        let barrier_result = remaining.map(|timeout| {
             request_recovery_barrier_sync(
                 &socket,
                 env!("CARGO_PKG_VERSION"),
@@ -296,12 +316,41 @@ fn capture(snapshot: RuntimeSnapshot, input: CaptureHookInput, started: Instant)
                 },
                 timeout,
             )
-            .is_err()
         });
+        let barrier_failed = !matches!(
+            (&barrier_result, cue_host_kind),
+            (Some(Ok(_)), _)
+                | (
+                    Some(Err(SyncProtocolError::NotAdmitted)),
+                    NativeHostKind::Pi
+                )
+        );
         if barrier_failed && let Ok(runtime) = CaptureRuntime::open_for_admission(snapshot.clone())
         {
             let _ = runtime.record_recovery_unavailable(&recovery_gap_record);
         }
+        if cue_host_kind == NativeHostKind::Pi {
+            let block_reason = match barrier_result {
+                Some(Ok(ref ack)) if ack.status == RecoveryRequestStatus::Complete => None,
+                Some(Err(SyncProtocolError::NotAdmitted)) => None,
+                Some(Ok(_)) => Some(
+                    "Blocked by EverTrace recovery barrier: recovery snapshot did not complete",
+                ),
+                Some(Err(_)) | None => {
+                    Some("Blocked by EverTrace recovery barrier: recovery snapshot unavailable")
+                }
+            };
+            if let Some(reason) = block_reason {
+                let _ = emit_pi_recovery_block(io::stdout().lock(), reason);
+                return Ok(());
+            }
+        }
+    } else if preflight_requested && cue_host_kind == NativeHostKind::Pi {
+        let _ = emit_pi_recovery_block(
+            io::stdout().lock(),
+            "Blocked by EverTrace recovery barrier: preflight record was not durable",
+        );
+        return Ok(());
     }
     if durable && let Some(request) = source_observation {
         let timeout = CHILD_TIMEOUT.saturating_sub(started.elapsed());
@@ -433,11 +482,12 @@ fn emit_recall_context(
 fn recovery_preflight(
     snapshot: &RuntimeSnapshot,
     input: &CaptureHookInput,
+    native_cwd: Option<&Path>,
 ) -> Option<RecoveryPreflightCandidate> {
-    if !recovery_candidate_matches(snapshot, input) {
+    let cwd = recovery_observed_cwd(input, native_cwd)?;
+    if !recovery_candidate_matches_at(snapshot, input, &cwd) {
         return None;
     }
-    let cwd = env::current_dir().ok()?;
     Some(RecoveryPreflightCandidate {
         pending_command_id: CommandId::new_v7(),
         recovery_capture_request_id: RecoveryCaptureRequestId::new_v7(),
@@ -446,6 +496,30 @@ fn recovery_preflight(
         classifier_revision: snapshot.recovery_classifier_revision,
         adapter_manifest_id: input.adapter_manifest_ref.clone(),
     })
+}
+
+fn recovery_observed_cwd(
+    input: &CaptureHookInput,
+    native_cwd: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    if input.source_kind == EvidenceSourceKind::PiHook
+        && let Some(path) = native_cwd
+    {
+        return path.is_absolute().then(|| path.to_path_buf());
+    }
+    env::current_dir().ok()
+}
+
+fn emit_pi_recovery_block(mut output: impl Write, reason: &'static str) -> io::Result<()> {
+    let payload = format!(
+        concat!(
+            "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",",
+            "\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"{}\"}}}}"
+        ),
+        reason
+    );
+    output.write_all(payload.as_bytes())?;
+    output.flush()
 }
 
 fn binding_rewrite(snapshot: &RuntimeSnapshot, bytes: &[u8]) -> Result<(), ()> {
@@ -490,22 +564,33 @@ fn binding_rewrite(snapshot: &RuntimeSnapshot, bytes: &[u8]) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
-fn recovery_candidate_matches(snapshot: &RuntimeSnapshot, input: &CaptureHookInput) -> bool {
-    if input.source_kind != EvidenceSourceKind::CodexHook
-        || snapshot.recovery_gate != RecoveryGateMode::Active
+fn recovery_candidate_matches_at(
+    snapshot: &RuntimeSnapshot,
+    input: &CaptureHookInput,
+    cwd: &Path,
+) -> bool {
+    if snapshot.recovery_gate != RecoveryGateMode::Active
         || input.event_kind != HookEventKind::PreToolUse
         || snapshot.recovery_adapter_manifest_id.as_deref()
             != Some(input.adapter_manifest_ref.as_str())
-        || input.repository_instance_id.is_none()
-        || input.worktree_instance_id.is_none()
     {
         return false;
     }
-    let Ok(cwd) = env::current_dir() else {
-        return false;
-    };
-    classify_codex_pretool_candidate(&input.payload, &cwd).detection_status
-        == DestructiveDetectionStatus::Matched
+    match input.source_kind {
+        EvidenceSourceKind::CodexHook => {
+            if input.repository_instance_id.is_none() || input.worktree_instance_id.is_none() {
+                return false;
+            }
+            classify_codex_pretool_candidate(&input.payload, cwd).detection_status
+                == DestructiveDetectionStatus::Matched
+        }
+        EvidenceSourceKind::PiHook => {
+            evertrace_pi::recovery::classify_pi_bash_pretool_candidate(&input.payload, cwd)
+                .detection_status
+                == DestructiveDetectionStatus::Matched
+        }
+        _ => false,
+    }
 }
 
 fn recovery_barrier_budget(

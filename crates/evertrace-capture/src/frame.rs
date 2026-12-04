@@ -277,17 +277,23 @@ impl CaptureRecordBody {
             }
             previous_end = span.end;
         }
-        if let Some(intent) = &self.recovery_preflight
-            && (intent.pending_command_id == self.command_id
-                || self.repository_instance_id.is_none()
-                || self.worktree_instance_id.is_none()
+        if let Some(intent) = &self.recovery_preflight {
+            let scope_valid =
+                if self.source_kind == evertrace_domain::evidence::EvidenceSourceKind::PiHook {
+                    self.repository_instance_id.is_some() == self.worktree_instance_id.is_some()
+                } else {
+                    self.repository_instance_id.is_some() && self.worktree_instance_id.is_some()
+                };
+            if intent.pending_command_id == self.command_id
+                || !scope_valid
                 || intent.adapter_manifest_id != self.adapter_manifest_ref
                 || intent.classifier_revision == 0
                 || !intent.observed_cwd.starts_with('/')
                 || intent.observed_cwd.len() > 4096
-                || intent.observed_cwd.chars().any(char::is_control))
-        {
-            return Err(SpoolFrameError::Invalid);
+                || intent.observed_cwd.chars().any(char::is_control)
+            {
+                return Err(SpoolFrameError::Invalid);
+            }
         }
         Ok(())
     }
