@@ -36,17 +36,26 @@ impl StoreState {
         let exact = query.source_instance_id.as_deref();
         let session = query.session_id.as_deref().filter(|_| exact.is_none());
         let prefix = session.map(|id| format!("session-rollout:{id}:"));
+        let pi_entry =
+            session.and_then(|id| self.source_catalog_entry(&format!("session-pi:{id}")));
         let legacy = session.and_then(|id| {
             self.session_imports
                 .get_key_value(id)
                 .filter(|(_, current)| current.source_instance_id.is_none())
         });
-        let (left, right) = if legacy.is_some_and(|(key, _)| Some(key.as_str()) < prefix.as_deref())
-        {
-            (legacy, None)
-        } else {
-            (None, legacy)
-        };
+        let mut before_rollouts = Vec::new();
+        let mut after_rollouts = None;
+        if let Some(entry) = pi_entry {
+            before_rollouts.push(entry);
+        }
+        if let Some(entry) = legacy {
+            if Some(entry.0.as_str()) < prefix.as_deref() {
+                before_rollouts.push(entry);
+            } else {
+                after_rollouts = Some(entry);
+            }
+        }
+        before_rollouts.sort_by_key(|(key, _)| key.as_str());
         let rollouts = self
             .session_imports
             .range(prefix.clone().unwrap_or_default()..)
@@ -56,9 +65,9 @@ impl StoreState {
         exact
             .and_then(|id| self.source_catalog_entry(id))
             .into_iter()
-            .chain(left)
+            .chain(before_rollouts)
             .chain(rollouts)
-            .chain(right)
+            .chain(after_rollouts)
     }
 
     pub(super) fn source_catalog_visible(

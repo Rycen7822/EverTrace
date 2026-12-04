@@ -1,0 +1,19 @@
+[package]
+name = "evertrace-pi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+evertrace-codex = { path = "../evertrace-codex" }
+evertrace-domain = { path = "../evertrace-domain" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

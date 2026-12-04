@@ -280,7 +280,19 @@ pub enum EvidenceSourceKind {
     CodexHook,
     CodexExecJsonl,
     CodexSessionJsonl,
+    PiHook,
+    PiSessionJsonl,
     Other,
+}
+
+impl EvidenceSourceKind {
+    pub const fn is_session_transcript(self) -> bool {
+        matches!(self, Self::CodexSessionJsonl | Self::PiSessionJsonl)
+    }
+
+    pub const fn is_host_hook(self) -> bool {
+        matches!(self, Self::CodexHook | Self::PiHook)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1693,4 +1705,33 @@ pub enum EvidenceError {
     InvalidScopeEffect,
     #[error("evidence canonical encoding failed")]
     Canonical,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EvidenceSourceKind;
+
+    #[test]
+    fn evidence_source_kind_pi_variants_and_helpers() {
+        assert_eq!(
+            serde_json::to_string(&EvidenceSourceKind::PiHook).unwrap(),
+            "\"pi_hook\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EvidenceSourceKind::PiSessionJsonl).unwrap(),
+            "\"pi_session_jsonl\""
+        );
+        assert!(EvidenceSourceKind::CodexSessionJsonl.is_session_transcript());
+        assert!(EvidenceSourceKind::PiSessionJsonl.is_session_transcript());
+        assert!(!EvidenceSourceKind::CodexHook.is_session_transcript());
+        assert!(!EvidenceSourceKind::PiHook.is_session_transcript());
+        assert!(!EvidenceSourceKind::CodexExecJsonl.is_session_transcript());
+        assert!(!EvidenceSourceKind::Other.is_session_transcript());
+
+        assert!(EvidenceSourceKind::CodexHook.is_host_hook());
+        assert!(EvidenceSourceKind::PiHook.is_host_hook());
+        assert!(!EvidenceSourceKind::CodexSessionJsonl.is_host_hook());
+        assert!(!EvidenceSourceKind::PiSessionJsonl.is_host_hook());
+        assert!(!EvidenceSourceKind::Other.is_host_hook());
+    }
 }

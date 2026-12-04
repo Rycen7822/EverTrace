@@ -699,8 +699,7 @@ fn validate_input(input: &CaptureRecordInput) -> Result<(), CaptureError> {
         if !matches!(
             provenance,
             evertrace_domain::evidence::EventTimeProvenance::SourceTimestamp { .. }
-        ) || input.source_kind
-            != evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl
+        ) || !input.source_kind.is_session_transcript()
         {
             return Err(CaptureError::InvalidInput);
         }

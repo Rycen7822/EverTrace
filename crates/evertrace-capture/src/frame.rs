@@ -162,9 +162,16 @@ impl CaptureRecordBody {
             evidence
                 .validate(self.observation_role)
                 .map_err(|_| SpoolFrameError::Invalid)?;
-            if self.source_kind != evertrace_domain::evidence::EvidenceSourceKind::CodexHook
-                || self.identity_domain != "native-hook-delivery-v1"
-            {
+            if !matches!(
+                (self.source_kind, self.identity_domain.as_str()),
+                (
+                    evertrace_domain::evidence::EvidenceSourceKind::CodexHook,
+                    "native-hook-delivery-v1"
+                ) | (
+                    evertrace_domain::evidence::EvidenceSourceKind::PiHook,
+                    "pi-hook-delivery-v1"
+                )
+            ) {
                 return Err(SpoolFrameError::Invalid);
             }
         }

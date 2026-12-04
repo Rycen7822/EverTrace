@@ -245,7 +245,20 @@ dependencies = [
  "evertrace-capture",
  "evertrace-codex",
  "evertrace-domain",
+ "evertrace-pi",
  "evertrace-protocol",
+]
+
+[[package]]
+name = "evertrace-pi"
+version = "0.0.0"
+dependencies = [
+ "evertrace-codex",
+ "evertrace-domain",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

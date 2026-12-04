@@ -1,0 +1,25 @@
+#![forbid(unsafe_code)]
+#![deny(warnings)]
+
+//! Pi local adapter capabilities, managed wiring, extension assets, and session format boundaries.
+
+pub mod capabilities;
+pub mod extension_assets;
+pub mod install;
+pub mod session_import;
+
+pub const PI_LOCAL_MANIFEST_ID: &str = "pi_local_v1";
+pub const PI_ELIGIBLE_EVENT_MANIFEST: &str = "pi_host_events_v1";
+pub const PI_SESSION_LAYOUT_REVISION: &str = "pi_session_jsonl_v1";
+pub const PI_SOURCE_FORMAT: &str = "pi_session_jsonl_v1";
+pub const PI_IDENTITY_DOMAIN: &str = "pi-session-jsonl-v1";
+pub const PI_HOOK_IDENTITY_DOMAIN: &str = "pi-hook-delivery-v1";
+pub const PI_DEFAULT_MCP_EXPOSURE: &str = "deferred";
+pub const PI_MCP_SERVER_DESCRIPTION: &str = concat!(
+    "Local cross-session coding memory & @due reminders: ",
+    "search past decisions, bug fixes, work episodes, read details, and save durable notes."
+);
+
+pub use capabilities::{
+    PiHostProbe, default_pi_agent_dir, inventory_profile_version, probe_pi_host, valid_pi_version,
+};

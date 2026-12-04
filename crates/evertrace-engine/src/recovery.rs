@@ -498,6 +498,7 @@ impl HostCanaryService {
             return Err(HostCanaryStatus::Unavailable);
         }
         let Ok(payload) = serde_json::to_vec(&evertrace_codex::binding::NativeToolUse {
+            host_kind: evertrace_codex::binding::NativeHostKind::Codex,
             cwd: directory.to_string_lossy().into_owned(),
             hook_event_name: evertrace_codex::binding::NativeToolUseEvent::PostToolUse,
             model: "smoke".into(),

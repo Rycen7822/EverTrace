@@ -13,6 +13,7 @@ pub mod recovery;
 pub mod session_import;
 pub mod source_time;
 
+pub use binding::NativeHostKind;
 pub use capabilities::{
     AdmissionFailureObservability, CODEX_ELIGIBLE_EVENT_MANIFEST, CODEX_LOCAL_MANIFEST_ID,
     CODEX_SESSION_LAYOUT_REVISION, CapabilityError, CaptureGuarantee, CodexCapabilities,

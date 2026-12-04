@@ -14,17 +14,17 @@ use evertrace_capture::{
 };
 use evertrace_codex::{
     binding::{
-        BINDING_PROTOCOL_REVISION, CanonicalBindingCall, NativeHookSpecificOutput,
+        BINDING_PROTOCOL_REVISION, CanonicalBindingCall, NativeHookSpecificOutput, NativeHostKind,
         NativeInputSubmission, NativePermissionDecision, NativePreToolUseOutput,
-        NativeSessionStart, NativeToolUse, NativeToolUseEvent, PublicWorkspace,
+        NativeSessionStart, NativeStop, NativeToolUse, NativeToolUseEvent, PublicWorkspace,
         validated_bound_workspace,
     },
     hook_input::{CaptureHookInput, HookEventKind, MAX_CAPTURE_HOOK_INPUT},
     recovery::classify_codex_pretool_candidate,
 };
 use evertrace_domain::evidence::{
-    CaptureCompleteness, ContentTrust, IdentityStrength, ObservationRole, SourceRole,
-    UnsupportedRecordClassification,
+    CaptureCompleteness, ContentTrust, EvidenceSourceKind, IdentityStrength, ObservationRole,
+    SourceRole, UnsupportedRecordClassification,
 };
 use evertrace_domain::{
     ids::{CommandId, RecoveryCaptureRequestId},
@@ -68,30 +68,37 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
     let native_input = NativeToolUse::from_json(bytes).ok();
     let submission = NativeInputSubmission::from_json(bytes).ok();
     let session_start = NativeSessionStart::from_json(bytes).ok();
-    match (capture_input, native_input, submission, session_start) {
-        (Some(input), None, None, None) => capture(snapshot, input, started),
-        (None, Some(native), None, None)
+    let stop = NativeStop::from_json(bytes).ok();
+    match (capture_input, native_input, submission, session_start, stop) {
+        (Some(input), None, None, None, None) => capture(snapshot, input, started),
+        (None, Some(native), None, None, None)
             if native.hook_event_name == NativeToolUseEvent::PreToolUse
                 && native.targets_evertrace() =>
         {
             binding_rewrite(&snapshot, bytes)
         }
-        (None, Some(native), None, None) => {
+        (None, Some(native), None, None, None) => {
             let mut normalized =
                 CaptureHookInput::from_native(native, snapshot.generation).map_err(|_| ())?;
             normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
             capture(snapshot, normalized, started)
         }
-        (None, None, Some(submission), None) => {
+        (None, None, Some(submission), None, None) => {
             let mut normalized = CaptureHookInput::from_submission(submission, snapshot.generation)
                 .map_err(|_| ())?;
             normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
             capture(snapshot, normalized, started)
         }
-        (None, None, None, Some(session_start)) => {
+        (None, None, None, Some(session_start), None) => {
             let mut normalized =
                 CaptureHookInput::from_session_start(session_start, snapshot.generation)
                     .map_err(|_| ())?;
+            normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
+            capture(snapshot, normalized, started)
+        }
+        (None, None, None, None, Some(stop)) => {
+            let mut normalized =
+                CaptureHookInput::from_stop(stop, snapshot.generation).map_err(|_| ())?;
             normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
             capture(snapshot, normalized, started)
         }
@@ -116,14 +123,22 @@ fn read_input() -> Result<Vec<u8>, ()> {
 }
 
 fn freeze_native_namespace(
+    source_kind: EvidenceSourceKind,
     call: &evertrace_domain::evidence::SourceLocalNativeCall,
     deadline: Instant,
 ) -> Option<evertrace_domain::evidence::SourceLocalNamespaceWitness> {
     use evertrace_capture::{ConfinedReadError, ConfinedReadLimits, ConfinedRoot};
-    use evertrace_codex::session_import::{
-        MAX_RECORD_BYTES, namespace_from_header, native_session_path,
+    use evertrace_codex::session_import::MAX_RECORD_BYTES;
+    let transcript = call.transcript_path.as_deref()?;
+    let (root, relative) = match source_kind {
+        EvidenceSourceKind::CodexHook => {
+            evertrace_codex::session_import::native_session_path(transcript).ok()?
+        }
+        EvidenceSourceKind::PiHook => {
+            evertrace_pi::session_import::pi_session_path(transcript).ok()?
+        }
+        _ => return None,
     };
-    let (root, relative) = native_session_path(call.transcript_path.as_deref()?).ok()?;
     let root = ConfinedRoot::open_external_source(&root).ok()?;
     let identity = match root.read(
         &relative,
@@ -148,18 +163,40 @@ fn freeze_native_namespace(
             deadline,
         )
         .ok()?;
-    namespace_from_header(call, &bytes, identity.device, identity.inode, identity.size).ok()
+    match source_kind {
+        EvidenceSourceKind::CodexHook => evertrace_codex::session_import::namespace_from_header(
+            call,
+            &bytes,
+            identity.device,
+            identity.inode,
+            identity.size,
+        )
+        .ok(),
+        EvidenceSourceKind::PiHook => evertrace_pi::session_import::namespace_from_header(
+            call,
+            &bytes,
+            identity.device,
+            identity.inode,
+            identity.size,
+        )
+        .ok(),
+        _ => None,
+    }
 }
 
 fn capture(snapshot: RuntimeSnapshot, input: CaptureHookInput, started: Instant) -> Result<(), ()> {
     let source_observation = source_observation_request(&input);
     // External metadata is frozen before opening/locking the capture spool.
     let source_local_evidence = input.native_source_call().map(|mut call| {
-        call.namespace_witness =
-            freeze_native_namespace(&call, started + Duration::from_millis(50));
+        call.namespace_witness = freeze_native_namespace(
+            input.source_kind,
+            &call,
+            started + Duration::from_millis(50),
+        );
         evertrace_domain::evidence::SourceLocalEvidence::NativeCall(call)
     });
     let mut runtime = CaptureRuntime::open_for_admission(snapshot.clone()).map_err(|_| ())?;
+    let cue_host_kind = host_kind_for_source(input.source_kind);
     let cue_session_id = input.session_id.clone();
     let cue_adapter_manifest_ref = input.adapter_manifest_ref.clone();
     let cue_host_lane_key = input
@@ -279,6 +316,7 @@ fn capture(snapshot: RuntimeSnapshot, input: CaptureHookInput, started: Instant)
     }
     if let Some(cue) = select_recall_cue(
         &snapshot,
+        cue_host_kind,
         &cue_session_id,
         cue_host_lane_key.as_deref(),
         &cue_adapter_manifest_ref,
@@ -298,14 +336,23 @@ fn capture(snapshot: RuntimeSnapshot, input: CaptureHookInput, started: Instant)
     Ok(())
 }
 
+const fn host_kind_for_source(source_kind: EvidenceSourceKind) -> NativeHostKind {
+    match source_kind {
+        EvidenceSourceKind::PiHook | EvidenceSourceKind::PiSessionJsonl => NativeHostKind::Pi,
+        _ => NativeHostKind::Codex,
+    }
+}
+
 fn select_recall_cue(
     snapshot: &RuntimeSnapshot,
+    host_kind: NativeHostKind,
     session_id: &str,
     host_lane_key: Option<&str>,
     adapter_manifest_id: &str,
     cue_boundary: bool,
 ) -> Option<evertrace_domain::recall::RecallCueSnapshot> {
-    if snapshot.recall_cue_gate != RecallCueGateMode::Active
+    if host_kind == NativeHostKind::Pi
+        || snapshot.recall_cue_gate != RecallCueGateMode::Active
         || !cue_boundary
         || snapshot.recall_cue_adapter_manifest_id.as_deref() != Some(adapter_manifest_id)
     {
@@ -338,6 +385,10 @@ fn source_observation_request(
         HookEventKind::InputSubmitted => {
             let native = NativeInputSubmission::from_json(input.payload.as_bytes()).ok()?;
             (native.session_id, native.transcript_path?, native.agent_id)
+        }
+        HookEventKind::ParentSessionEnd => {
+            let native = NativeStop::from_json(input.payload.as_bytes()).ok()?;
+            (native.session_id, native.transcript_path?, None)
         }
         _ => return None,
     };
@@ -440,7 +491,8 @@ fn binding_rewrite(snapshot: &RuntimeSnapshot, bytes: &[u8]) -> Result<(), ()> {
 }
 
 fn recovery_candidate_matches(snapshot: &RuntimeSnapshot, input: &CaptureHookInput) -> bool {
-    if snapshot.recovery_gate != RecoveryGateMode::Active
+    if input.source_kind != EvidenceSourceKind::CodexHook
+        || snapshot.recovery_gate != RecoveryGateMode::Active
         || input.event_kind != HookEventKind::PreToolUse
         || snapshot.recovery_adapter_manifest_id.as_deref()
             != Some(input.adapter_manifest_ref.as_str())
@@ -541,6 +593,7 @@ mod budget_proof {
     fn native_session_start_is_a_source_only_state_probe() {
         let input = CaptureHookInput::from_session_start(
             NativeSessionStart {
+                host_kind: NativeHostKind::Codex,
                 cwd: "/workspace/project".into(),
                 hook_event_name: "SessionStart".into(),
                 model: "gpt-5".into(),
@@ -569,6 +622,57 @@ mod budget_proof {
         assert_eq!(request.agent_id, None);
         assert!(!input.payload.contains("\"turn_id\""));
         assert!(!input.payload.contains("\"tool_use_id\""));
+    }
+
+    #[test]
+    fn pi_session_start_and_stop_emit_pi_hook_observations() {
+        let transcript = concat!(
+            "/home/test/.pi/agent/sessions/--workspace-project--/",
+            "2026-12-04T08-00-00-000Z_019d0000-0000-7000-8000-000000000001.jsonl"
+        );
+        let start = CaptureHookInput::from_session_start(
+            NativeSessionStart {
+                host_kind: NativeHostKind::Pi,
+                cwd: "/workspace/project".into(),
+                hook_event_name: "SessionStart".into(),
+                model: "claude-sonnet-4-5".into(),
+                permission_mode: evertrace_codex::binding::NativePermissionMode::Default,
+                session_id: "019d0000-0000-7000-8000-000000000001".into(),
+                source: "resume".into(),
+                transcript_path: Some(transcript.into()),
+            },
+            7,
+        )
+        .unwrap();
+        assert_eq!(start.source_kind, EvidenceSourceKind::PiHook);
+        assert_eq!(start.identity_domain, "pi-hook-delivery-v1");
+        assert_eq!(start.eligible_event_manifest_ref, "pi_host_events_v1");
+        assert_eq!(
+            source_observation_request(&start).unwrap().transcript_path,
+            transcript
+        );
+
+        let stop = CaptureHookInput::from_stop(
+            NativeStop {
+                host_kind: NativeHostKind::Pi,
+                cwd: "/workspace/project".into(),
+                hook_event_name: "Stop".into(),
+                model: "claude-sonnet-4-5".into(),
+                permission_mode: evertrace_codex::binding::NativePermissionMode::Default,
+                session_id: "019d0000-0000-7000-8000-000000000001".into(),
+                turn_id: Some("turn-1".into()),
+                transcript_path: Some(transcript.into()),
+                reason: Some("agent_end".into()),
+            },
+            7,
+        )
+        .unwrap();
+        assert_eq!(stop.source_kind, EvidenceSourceKind::PiHook);
+        assert_eq!(stop.event_kind, HookEventKind::ParentSessionEnd);
+        assert_eq!(
+            source_observation_request(&stop).unwrap().transcript_path,
+            transcript
+        );
     }
 
     #[test]
@@ -659,13 +763,48 @@ mod budget_proof {
             .unwrap(),
         );
         assert!(
-            select_recall_cue(&snapshot, "session:a", Some("lane:a"), "manifest:a", true).is_some()
+            select_recall_cue(
+                &snapshot,
+                NativeHostKind::Codex,
+                "session:a",
+                Some("lane:a"),
+                "manifest:a",
+                true
+            )
+            .is_some()
         );
         assert!(
-            select_recall_cue(&snapshot, "session:b", Some("lane:a"), "manifest:a", true).is_none()
+            select_recall_cue(
+                &snapshot,
+                NativeHostKind::Pi,
+                "session:a",
+                Some("lane:a"),
+                "manifest:a",
+                true
+            )
+            .is_none()
         );
         assert!(
-            select_recall_cue(&snapshot, "session:a", Some("lane:b"), "manifest:a", true).is_none()
+            select_recall_cue(
+                &snapshot,
+                NativeHostKind::Codex,
+                "session:b",
+                Some("lane:a"),
+                "manifest:a",
+                true
+            )
+            .is_none()
+        );
+        assert!(
+            select_recall_cue(
+                &snapshot,
+                NativeHostKind::Codex,
+                "session:a",
+                Some("lane:b"),
+                "manifest:a",
+                true
+            )
+            .is_none()
         );
         assert_eq!(
             emit_recall_context(ProbeWriter {

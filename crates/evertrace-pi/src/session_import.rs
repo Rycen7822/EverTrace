@@ -1,0 +1,361 @@
+use std::path::{Path, PathBuf};
+
+use evertrace_codex::binding::valid_lexical_absolute_path;
+pub use evertrace_codex::session_import::{MAX_RECORD_BYTES, SessionMetadataError};
+use serde::Deserialize;
+
+const MAX_SESSION_ID_BYTES: usize = 128;
+const MAX_ENCODED_CWD_BYTES: usize = 512;
+const MAX_TIMESTAMP_BYTES: usize = 64;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct PiSessionHeader {
+    #[serde(rename = "type")]
+    pub record_type: String,
+    #[serde(default)]
+    pub version: Option<u32>,
+    pub id: String,
+    pub timestamp: String,
+    pub cwd: String,
+    #[serde(default, rename = "parentSession")]
+    pub parent_session: Option<String>,
+}
+
+impl PiSessionHeader {
+    pub const fn effective_version(&self) -> u32 {
+        match self.version {
+            Some(version) => version,
+            None => 1,
+        }
+    }
+}
+
+pub fn valid_session_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_SESSION_ID_BYTES
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+pub fn valid_encoded_cwd_dir(name: &str) -> bool {
+    name.strip_prefix("--")
+        .and_then(|rest| rest.strip_suffix("--"))
+        .is_some_and(|inner| {
+            !inner.is_empty()
+                && inner.len() <= MAX_ENCODED_CWD_BYTES
+                && !inner.chars().any(char::is_control)
+                && !inner.contains('/')
+        })
+}
+
+pub fn session_id_from_name(name: &str) -> Result<String, SessionMetadataError> {
+    let core = name.strip_suffix(".jsonl").ok_or(SessionMetadataError)?;
+    let timestamp = core.get(..24).ok_or(SessionMetadataError)?;
+    if !valid_filename_timestamp(timestamp) || core.get(24..25) != Some("_") {
+        return Err(SessionMetadataError);
+    }
+    let session_id = core.get(25..).ok_or(SessionMetadataError)?;
+    if !valid_session_id(session_id) {
+        return Err(SessionMetadataError);
+    }
+    Ok(session_id.to_owned())
+}
+
+pub fn pi_session_path(transcript: &str) -> Result<(PathBuf, PathBuf), SessionMetadataError> {
+    if !strict_lexical_absolute_path(transcript) {
+        return Err(SessionMetadataError);
+    }
+    let path = Path::new(transcript);
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or(SessionMetadataError)?;
+    session_id_from_name(file_name)?;
+    let encoded_cwd = path.parent().ok_or(SessionMetadataError)?;
+    let encoded_name = encoded_cwd
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or(SessionMetadataError)?;
+    if !valid_encoded_cwd_dir(encoded_name) {
+        return Err(SessionMetadataError);
+    }
+    let root = encoded_cwd.parent().ok_or(SessionMetadataError)?;
+    if root.file_name().and_then(|value| value.to_str()) != Some("sessions") {
+        return Err(SessionMetadataError);
+    }
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| SessionMetadataError)?
+        .to_path_buf();
+    Ok((root.to_path_buf(), relative))
+}
+
+pub fn parse_session_header(
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<PiSessionHeader, SessionMetadataError> {
+    if bytes.is_empty() || bytes.len() > MAX_RECORD_BYTES {
+        return Err(SessionMetadataError);
+    }
+    let expected_id = session_id_from_name(file_name)?;
+    let header: PiSessionHeader =
+        serde_json::from_slice(bytes).map_err(|_| SessionMetadataError)?;
+    if header.record_type != "session"
+        || !matches!(header.version, None | Some(1..=3))
+        || header.id != expected_id
+        || header.timestamp.is_empty()
+        || header.timestamp.len() > MAX_TIMESTAMP_BYTES
+        || header.timestamp.chars().any(char::is_control)
+        || !strict_lexical_absolute_path(&header.cwd)
+        || header
+            .parent_session
+            .as_deref()
+            .is_some_and(|parent| !strict_lexical_absolute_path(parent))
+    {
+        return Err(SessionMetadataError);
+    }
+    Ok(header)
+}
+
+pub fn namespace_from_header(
+    call: &evertrace_domain::evidence::SourceLocalNativeCall,
+    bytes: &[u8],
+    device: u64,
+    inode: u64,
+    file_length: u64,
+) -> Result<evertrace_domain::evidence::SourceLocalNamespaceWitness, SessionMetadataError> {
+    use evertrace_domain::evidence::{
+        SourceLocalNamespace, SourceLocalNamespaceWitness, SourceLocalProfile,
+    };
+    let path = call
+        .transcript_path
+        .as_deref()
+        .ok_or(SessionMetadataError)?;
+    let (_, relative) = pi_session_path(path)?;
+    let name = relative
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or(SessionMetadataError)?;
+    let header = parse_session_header(name, bytes)?;
+    if header.id != call.session_id
+        || call
+            .agent_id
+            .as_ref()
+            .is_some_and(|agent| *agent != header.id)
+    {
+        return Err(SessionMetadataError);
+    }
+    let witness = SourceLocalNamespaceWitness {
+        namespace: SourceLocalNamespace {
+            profile: SourceLocalProfile::NativeHookV1,
+            root_session: call.session_id.clone(),
+            thread: header.id.clone(),
+            rollout: header.id,
+        },
+        transcript_path: path.into(),
+        filesystem_device: device,
+        filesystem_inode: inode,
+        observed_file_length: file_length,
+        metadata_length: u32::try_from(bytes.len()).map_err(|_| SessionMetadataError)?,
+    };
+    witness.validate().map_err(|_| SessionMetadataError)?;
+    Ok(witness)
+}
+
+#[derive(Deserialize)]
+struct EntryIdRecord {
+    #[serde(rename = "type")]
+    record_type: String,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// Extracts the non-header entry `id` from a Pi JSONL record for `/fork` prefix deduplication.
+pub fn extract_entry_id(line: &[u8]) -> Option<String> {
+    if line.is_empty() {
+        return None;
+    }
+    let record: EntryIdRecord = serde_json::from_slice(line).ok()?;
+    if record.record_type == "session" {
+        return None;
+    }
+    let id = record.id?;
+    if id.is_empty() || id.len() > MAX_SESSION_ID_BYTES || id.chars().any(char::is_control) {
+        return None;
+    }
+    Some(id)
+}
+
+fn strict_lexical_absolute_path(value: &str) -> bool {
+    valid_lexical_absolute_path(value)
+        && !value
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".."))
+}
+
+fn valid_filename_timestamp(value: &str) -> bool {
+    if value.len() != 24
+        || !value.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 | 13 | 16 | 19 => byte == b'-',
+            10 => byte == b'T',
+            23 => byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        })
+    {
+        return false;
+    }
+    let number = |range: std::ops::Range<usize>| value[range].parse::<u32>().unwrap_or(u32::MAX);
+    let year = number(0..4);
+    let month = number(5..7);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&number(8..10))
+        && number(11..13) < 24
+        && number(14..16) < 60
+        && number(17..19) < 60
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evertrace_domain::evidence::SourceLocalNativeCall;
+
+    #[test]
+    fn pi_session_path_validates_layout_charset_and_rejects_traversal() {
+        let id = "019d0000-0000-7000-8000-0000000000a1";
+        let path = format!(
+            "/home/u/.pi/agent/sessions/--home-u-proj--/2026-10-18T12-34-56-789Z_{id}.jsonl"
+        );
+        let (root, rel) = pi_session_path(&path).unwrap();
+        assert_eq!(root, Path::new("/home/u/.pi/agent/sessions"));
+        assert_eq!(
+            rel,
+            Path::new(&format!(
+                "--home-u-proj--/2026-10-18T12-34-56-789Z_{id}.jsonl"
+            ))
+        );
+
+        let custom =
+            "/home/u/.pi/agent/sessions/--proj--/2026-02-28T00-00-00-000Z_custom_id.v1-2.jsonl";
+        assert!(pi_session_path(custom).is_ok());
+
+        for bad in [
+            "relative/sessions/--proj--/2026-10-18T12-34-56-789Z_a1.jsonl",
+            "/home/u/.pi/agent/sessions/--proj--/../2026-10-18T12-34-56-789Z_a1.jsonl",
+            "/home/u/.pi/agent/sessions/./--proj--/2026-10-18T12-34-56-789Z_a1.jsonl",
+            "/home/u/.pi/agent/sessions/----/2026-10-18T12-34-56-789Z_a1.jsonl",
+            "/home/u/.pi/agent/sessions/proj/2026-10-18T12-34-56-789Z_a1.jsonl",
+            "/home/u/.pi/agent/other/--proj--/2026-10-18T12-34-56-789Z_a1.jsonl",
+            "/home/u/.pi/agent/sessions/--proj--/2026-02-29T00-00-00-000Z_a1.jsonl",
+            "/home/u/.pi/agent/sessions/--proj--/2026-10-18T12-34-56-789Z_-bad.jsonl",
+            "/home/u/.pi/agent/sessions/--proj--/2026-10-18T12-34-56-789Z_bad..jsonl",
+            "/home/u/.pi/agent/sessions/--proj--/2026-10-18T12-34-56-789Z_bad$id.jsonl",
+            &format!(
+                "/home/u/.pi/agent/sessions/--proj--/2026-10-18T12-34-56-789Z_{}.jsonl",
+                "a".repeat(129)
+            ),
+        ] {
+            assert!(
+                pi_session_path(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_session_header_accepts_v1_to_v3_and_rejects_mismatches() {
+        let id = "019d0000-0000-7000-8000-0000000000b2";
+        let name = format!("2026-10-18T12-34-56-789Z_{id}.jsonl");
+
+        let v1 = serde_json::json!({
+            "type": "session",
+            "id": id,
+            "timestamp": "2026-10-18T12:34:56.789Z",
+            "cwd": "/workspace/project"
+        });
+        let parsed = parse_session_header(&name, &serde_json::to_vec(&v1).unwrap()).unwrap();
+        assert_eq!(parsed.effective_version(), 1);
+        assert_eq!(parsed.parent_session, None);
+
+        let v3 = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": id,
+            "timestamp": "2026-10-18T12:34:56.789Z",
+            "cwd": "/workspace/project",
+            "parentSession": "/home/u/.pi/agent/sessions/--proj--/parent.jsonl",
+            "futureField": true
+        });
+        let parsed = parse_session_header(&name, &serde_json::to_vec(&v3).unwrap()).unwrap();
+        assert_eq!(parsed.effective_version(), 3);
+        assert_eq!(
+            parsed.parent_session.as_deref(),
+            Some("/home/u/.pi/agent/sessions/--proj--/parent.jsonl")
+        );
+
+        let mut bad_version = v3.clone();
+        bad_version["version"] = serde_json::json!(4);
+        assert!(parse_session_header(&name, &serde_json::to_vec(&bad_version).unwrap()).is_err());
+
+        let mut bad_id = v3.clone();
+        bad_id["id"] = serde_json::json!("019d0000-0000-7000-8000-0000000000c3");
+        assert!(parse_session_header(&name, &serde_json::to_vec(&bad_id).unwrap()).is_err());
+
+        let mut bad_cwd = v3.clone();
+        bad_cwd["cwd"] = serde_json::json!("relative/path");
+        assert!(parse_session_header(&name, &serde_json::to_vec(&bad_cwd).unwrap()).is_err());
+
+        let mut bad_parent = v3;
+        bad_parent["parentSession"] = serde_json::json!("/home/u/../escape.jsonl");
+        assert!(parse_session_header(&name, &serde_json::to_vec(&bad_parent).unwrap()).is_err());
+    }
+
+    #[test]
+    fn namespace_from_header_and_extract_entry_id_behave_as_specified() {
+        let id = "019d0000-0000-7000-8000-0000000000d4";
+        let path =
+            format!("/home/u/.pi/agent/sessions/--proj--/2026-10-18T12-34-56-789Z_{id}.jsonl");
+        let header = serde_json::to_vec(&serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": id,
+            "timestamp": "2026-10-18T12:34:56.789Z",
+            "cwd": "/workspace/project"
+        }))
+        .unwrap();
+        let call = SourceLocalNativeCall {
+            session_id: id.into(),
+            agent_id: None,
+            transcript_path: Some(path.clone()),
+            request_id: "call_1/0".into(),
+            turn_id: "turn-0".into(),
+            tool_name: "mcp__evertrace__evertrace".into(),
+            namespace_witness: None,
+        };
+        let witness =
+            namespace_from_header(&call, &header, 7, 99, header.len() as u64 + 64).unwrap();
+        assert_eq!(witness.namespace.root_session, id);
+        assert_eq!(witness.namespace.thread, id);
+        assert_eq!(witness.namespace.rollout, id);
+        assert_eq!(witness.transcript_path, path);
+
+        assert_eq!(extract_entry_id(&header), None);
+        assert_eq!(
+            extract_entry_id(br#"{"type":"message","id":"a1b2c3d4","parentId":null}"#),
+            Some("a1b2c3d4".into())
+        );
+        assert_eq!(extract_entry_id(br#"{"type":"message","id":""}"#), None);
+        assert_eq!(extract_entry_id(b"not-json"), None);
+    }
+}

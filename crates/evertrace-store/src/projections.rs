@@ -1101,6 +1101,22 @@ fn source_receipt_dependency(
     })
 }
 
+fn is_native_hook_delivery(
+    source_kind: evertrace_domain::evidence::EvidenceSourceKind,
+    identity_domain: &str,
+) -> bool {
+    matches!(
+        (source_kind, identity_domain),
+        (
+            evertrace_domain::evidence::EvidenceSourceKind::CodexHook,
+            "native-hook-delivery-v1"
+        ) | (
+            evertrace_domain::evidence::EvidenceSourceKind::PiHook,
+            "pi-hook-delivery-v1"
+        )
+    )
+}
+
 fn validate_source_local_relations(
     observations: &SourceObservationFacts,
     receipts: &SourceReceiptFacts,
@@ -1108,7 +1124,7 @@ fn validate_source_local_relations(
     operations: &BTreeMap<OperationId, (Operation, u64)>,
 ) -> Result<(), StoreError> {
     use evertrace_domain::evidence::{
-        EvidenceSourceKind, ObservationRole, SourceLocalEvidence, SourceLocalPairingState,
+        ObservationRole, SourceLocalEvidence, SourceLocalPairingState,
     };
     let error = StoreError::StoreCorrupt;
     for (observation, _) in observations
@@ -1119,9 +1135,7 @@ fn validate_source_local_relations(
             .get(&observation.source_receipt_ref)
             .ok_or(error)?
             .0;
-        if receipt.source_kind != EvidenceSourceKind::CodexHook
-            || receipt.identity_domain != "native-hook-delivery-v1"
-        {
+        if !is_native_hook_delivery(receipt.source_kind, &receipt.identity_domain) {
             return Err(error);
         }
         match observation.source_local_evidence.as_ref().ok_or(error)? {
@@ -1137,10 +1151,14 @@ fn validate_source_local_relations(
             } => {
                 for id in supported_observation_refs {
                     let original = &observations.get(id).ok_or(error)?.0;
-                    let receipt = &receipts.get(&original.source_receipt_ref).ok_or(error)?.0;
-                    if receipt.source_kind != EvidenceSourceKind::CodexHook
-                        || receipt.identity_domain != "native-hook-delivery-v1"
-                        || receipt.source_session_ref != supported_call.session_id
+                    let original_receipt =
+                        &receipts.get(&original.source_receipt_ref).ok_or(error)?.0;
+                    if !is_native_hook_delivery(
+                        original_receipt.source_kind,
+                        &original_receipt.identity_domain,
+                    ) || original_receipt.source_kind != receipt.source_kind
+                        || original_receipt.identity_domain != receipt.identity_domain
+                        || original_receipt.source_session_ref != supported_call.session_id
                         || original.correlation.native_request_id.as_deref()
                             != Some(supported_call.request_id.as_str())
                         || !matches!(
@@ -4925,10 +4943,8 @@ impl StoreState {
                 let mut recent = BTreeMap::new();
                 for (id, (receipt, seq)) in self.source_receipts.iter() {
                     if receipt.source_session_ref != *session
-                        || !(receipt.source_kind
-                            == evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl
-                            || (receipt.source_kind
-                                == evertrace_domain::evidence::EvidenceSourceKind::CodexHook
+                        || !(receipt.source_kind.is_session_transcript()
+                            || (receipt.source_kind.is_host_hook()
                                 && receipt.observation_role
                                     == evertrace_domain::evidence::ObservationRole::Message))
                         || self
