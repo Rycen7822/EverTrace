@@ -2723,6 +2723,7 @@ impl BackgroundScheduler {
         let forced_fallback =
             seg::buffer_forces_deterministic_fallback(&buffer, &self.segmentation);
         let mut use_llm = job.model_id.is_some()
+            && !buffer.boundary_messages.is_empty()
             && self.synthesis.llm.enabled
             && self.synthesis.provider.is_some();
         if use_llm {
@@ -6194,6 +6195,9 @@ impl SynthesisIdle {
     ) -> Result<Vec<ScheduledJob>, BackgroundSchedulerError> {
         let mut selectable = Vec::new();
         for job in &view.jobs {
+            if job.state != JobStatus::Queued {
+                continue;
+            }
             if ordinary_pending
                 && job_lane(job) != BackgroundLane::Critical
                 && !matches!(
@@ -6205,17 +6209,22 @@ impl SynthesisIdle {
             {
                 continue;
             }
+            let ready = !matches!(
+                job.kind.as_str(),
+                "semantic_synthesis_v1"
+                    | crate::jobs::procedure::KIND
+                    | crate::segmentation::refinement::KIND
+                    | crate::segmentation::session_episode::KIND
+            ) || self.job_ready(snapshot, job, config, now);
+            if ready {
+                selectable.push(job);
+                continue;
+            }
+            if !config.idle_enabled || job.kind == crate::segmentation::session_episode::KIND {
+                continue;
+            }
             let target_present = if job.kind == crate::jobs::procedure::KIND {
                 self.procedure_scopes.contains_key(&job.target_revision)
-            } else if job.kind == crate::segmentation::session_episode::KIND {
-                crate::segmentation::session_episode::job_target_is_current(
-                    snapshot,
-                    cas,
-                    job,
-                    segmentation,
-                    job.config_hash,
-                )
-                .map_err(|_| BackgroundSchedulerError::Store)?
             } else {
                 self.episodes.values().any(|episode| {
                     episode.revision_id.to_string() == job.target_revision
@@ -6223,24 +6232,9 @@ impl SynthesisIdle {
                         && episode.source_watermark == job.target_watermark
                 })
             };
-            if !matches!(
-                job.kind.as_str(),
-                "semantic_synthesis_v1"
-                    | crate::jobs::procedure::KIND
-                    | crate::segmentation::refinement::KIND
-                    | crate::segmentation::session_episode::KIND
-            ) || self.job_ready(snapshot, job, config, now)
-                || (config.idle_enabled
-                    && !target_present
-                    && !job_target_is_current(
-                        snapshot,
-                        view,
-                        job,
-                        job.config_hash,
-                        cas,
-                        segmentation,
-                    )
-                    .map_err(|_| BackgroundSchedulerError::Store)?)
+            if !target_present
+                && !job_target_is_current(snapshot, view, job, job.config_hash, cas, segmentation)
+                    .map_err(|_| BackgroundSchedulerError::Store)?
             {
                 selectable.push(job);
             }

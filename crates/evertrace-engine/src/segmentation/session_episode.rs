@@ -436,21 +436,32 @@ pub(crate) fn job_target_is_current(
     Ok(has_expected_first && max_seq >= job.target_watermark)
 }
 
+type CoveredSessionJobs = (BTreeSet<String>, BTreeSet<String>, BTreeSet<(String, u64)>);
+
 fn covered_session_jobs(
     view: &RuntimeSchedulerView,
     effective_config_hash: [u8; 32],
-) -> (BTreeSet<String>, BTreeSet<(String, u64)>) {
+    now_us: i64,
+) -> CoveredSessionJobs {
     let mut active_sessions = BTreeSet::new();
+    let mut deferred_llm_sessions = BTreeSet::new();
     let mut covered = BTreeSet::new();
     for job in view.jobs.iter().filter(|job| job.kind == KIND) {
-        if matches!(job.state, JobStatus::Queued | JobStatus::Leased) {
+        let is_deferred_llm = job.state == JobStatus::Queued
+            && job.model_id.is_some()
+            && job
+                .backoff_until_us
+                .is_some_and(|deadline| deadline > now_us);
+        if is_deferred_llm {
+            deferred_llm_sessions.insert(job.target_revision.clone());
+        } else if matches!(job.state, JobStatus::Queued | JobStatus::Leased) {
             active_sessions.insert(job.target_revision.clone());
         }
         if job.config_hash == effective_config_hash {
             covered.insert((job.idempotency_key.clone(), job.target_generation));
         }
     }
-    (active_sessions, covered)
+    (active_sessions, deferred_llm_sessions, covered)
 }
 
 pub(crate) fn next_quiet_wake_delay(
@@ -465,10 +476,14 @@ pub(crate) fn next_quiet_wake_delay(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let (active_sessions, covered) = covered_session_jobs(view, effective_config_hash);
+    let (active_sessions, deferred_llm_sessions, covered) =
+        covered_session_jobs(view, effective_config_hash, now_us);
     let mut min_delay: Option<Duration> = None;
     for buffer in &candidates {
-        if active_sessions.contains(&buffer.session_id) || buffer.is_final {
+        if active_sessions.contains(&buffer.session_id)
+            || deferred_llm_sessions.contains(&buffer.session_id)
+            || buffer.is_final
+        {
             continue;
         }
         let Some(first_obs) = buffer.items.first().map(|item| item.obs_id) else {
@@ -600,11 +615,16 @@ pub(crate) async fn plan_jobs(
         None
     };
 
-    let (mut active_sessions, mut covered) = covered_session_jobs(view, effective_config_hash);
+    let (mut active_sessions, deferred_llm_sessions, mut covered) =
+        covered_session_jobs(view, effective_config_hash, now_us);
 
     let mut planned = Vec::new();
     for buffer in candidates {
         if active_sessions.contains(&buffer.session_id) {
+            continue;
+        }
+        let forced_fallback = buffer_forces_deterministic_fallback(&buffer, config);
+        if deferred_llm_sessions.contains(&buffer.session_id) && !forced_fallback {
             continue;
         }
         let Some(first_obs) = buffer.items.first().map(|item| item.obs_id) else {
@@ -617,8 +637,7 @@ pub(crate) async fn plan_jobs(
         };
         let idempotency_key = job_idempotency_key(&buffer.session_id, first_obs, trigger);
 
-        let mut use_llm = llm_available;
-        let forced_fallback = buffer_forces_deterministic_fallback(&buffer, config);
+        let mut use_llm = llm_available && !buffer.boundary_messages.is_empty();
         if use_llm {
             let probe_budget = session_segmentation_budget(&synthesis.llm, max_wall_time, true)?;
             let probe = build_segmentation_job(
@@ -914,7 +933,7 @@ fn build_session_buffer(
         let (Some(repo_id), Some(wt_id)) =
             (receipt.repository_instance_id, receipt.worktree_instance_id)
         else {
-            return Ok(None);
+            continue;
         };
         if let Some(existing_repo) = repository_id {
             if existing_repo != repo_id {
@@ -963,7 +982,7 @@ fn build_session_buffer(
     });
 
     let all_messages = collect_boundary_messages(&items);
-    if all_messages.is_empty() {
+    if all_messages.is_empty() && !is_final {
         return Ok(None);
     }
 
@@ -1021,11 +1040,14 @@ pub(crate) fn session_trigger_kind(
     config: &SessionSegmentationConfig,
     now_us: i64,
 ) -> Option<SessionTriggerKind> {
-    if buffer.boundary_messages.is_empty() {
+    if buffer.items.is_empty() {
         return None;
     }
     if buffer.is_final {
         return Some(SessionTriggerKind::FinalFlush);
+    }
+    if buffer.boundary_messages.is_empty() {
+        return None;
     }
     if buffer.total_uncut_messages >= usize::from(config.batch_messages) {
         return Some(SessionTriggerKind::BatchThreshold);
@@ -1162,10 +1184,56 @@ pub(crate) fn deterministic_boundary_decision(
     }
 }
 
+fn chunk_items_into_slices(
+    items: &[SessionBufferItem],
+    fallback_worktree: WorktreeId,
+    phase_kind: PhaseKind,
+    phase_label: &str,
+    local_goal: &str,
+) -> Result<Vec<CutEpisodeSlice>, SessionEpisodeError> {
+    let mut slices = Vec::new();
+    for chunk in items.chunks(MAX_EPISODE_OBSERVATIONS) {
+        let mut refs = chunk.iter().map(|item| item.obs_id).collect::<Vec<_>>();
+        refs.sort();
+        refs.dedup();
+        let source_watermark = chunk
+            .iter()
+            .map(|item| item.journal_seq)
+            .max()
+            .filter(|&seq| seq > 0)
+            .ok_or(SessionEpisodeError::InvalidInput)?;
+        let worktree_id = chunk
+            .last()
+            .map(|item| item.worktree_id)
+            .unwrap_or(fallback_worktree);
+        slices.push(CutEpisodeSlice {
+            phase_kind,
+            phase_label: phase_label.to_owned(),
+            local_goal: local_goal.to_owned(),
+            source_observation_refs: refs,
+            source_watermark,
+            worktree_id,
+        });
+    }
+    Ok(slices)
+}
+
 pub(crate) fn apply_cuts(
     buffer: &SessionUncutBuffer,
     decision: &SessionBoundaryDecision,
 ) -> Result<Vec<CutEpisodeSlice>, SessionEpisodeError> {
+    if buffer.boundary_messages.is_empty() {
+        if !buffer.is_final || buffer.items.is_empty() || !decision.segments.is_empty() {
+            return Err(SessionEpisodeError::InvalidInput);
+        }
+        return chunk_items_into_slices(
+            &buffer.items,
+            buffer.worktree_id,
+            PhaseKind::Unknown,
+            "session-tool-remainder",
+            "Session tool outputs before close",
+        );
+    }
     let msg_count = u32::try_from(buffer.boundary_messages.len())
         .map_err(|_| SessionEpisodeError::InvalidInput)?;
     let effective_final = buffer.is_final || buffer.window_truncated_by_cap;
@@ -1193,29 +1261,13 @@ pub(crate) fn apply_cuts(
         if phase_label.trim().is_empty() || local_goal.trim().is_empty() {
             return Err(SessionEpisodeError::InvalidInput);
         }
-        for chunk in buffer.items[start_pos..end_pos].chunks(MAX_EPISODE_OBSERVATIONS) {
-            let mut refs = chunk.iter().map(|item| item.obs_id).collect::<Vec<_>>();
-            refs.sort();
-            refs.dedup();
-            let source_watermark = chunk
-                .iter()
-                .map(|item| item.journal_seq)
-                .max()
-                .filter(|&seq| seq > 0)
-                .ok_or(SessionEpisodeError::InvalidInput)?;
-            let worktree_id = chunk
-                .last()
-                .map(|item| item.worktree_id)
-                .unwrap_or(buffer.worktree_id);
-            slices.push(CutEpisodeSlice {
-                phase_kind: segment.phase_kind,
-                phase_label: phase_label.clone(),
-                local_goal: local_goal.clone(),
-                source_observation_refs: refs,
-                source_watermark,
-                worktree_id,
-            });
-        }
+        slices.extend(chunk_items_into_slices(
+            &buffer.items[start_pos..end_pos],
+            buffer.worktree_id,
+            segment.phase_kind,
+            &phase_label,
+            &local_goal,
+        )?);
         start_pos = end_pos;
     }
     Ok(slices)
@@ -2921,7 +2973,7 @@ mod tests {
             dirty: Vec::new(),
             outbox: Vec::new(),
         };
-        let (_, covered_after_batch) = covered_session_jobs(&view_after_batch, config_hash);
+        let (_, _, covered_after_batch) = covered_session_jobs(&view_after_batch, config_hash, 0);
 
         // Before quiet_window elapses: BatchThreshold is covered, QuietWindow not yet due -> must schedule wake timer!
         let before_quiet = 4_000 + 60_000_000;
@@ -2973,7 +3025,7 @@ mod tests {
             dirty: Vec::new(),
             outbox: Vec::new(),
         };
-        let (_, covered_after_quiet) = covered_session_jobs(&view_after_quiet, config_hash);
+        let (_, _, covered_after_quiet) = covered_session_jobs(&view_after_quiet, config_hash, 0);
         assert_eq!(
             select_trigger_for_buffer(buffer, &cfg, after_quiet, &covered_after_quiet),
             None
@@ -2990,5 +3042,216 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn unassigned_prefix_does_not_block_scoped_suffix_and_cross_repo_still_fails_closed() {
+        let repo_a = RepositoryId::new_v7();
+        let wt_a = WorktreeId::new_v7();
+        let repo_b = RepositoryId::new_v7();
+        let wt_b = WorktreeId::new_v7();
+        let sid = "sess-unassigned-prefix";
+        let src = "session-rollout:sess-unassigned-prefix:sess-unassigned-prefix";
+        let cfg = SessionSegmentationConfig::default();
+
+        let mut rows = Vec::new();
+        // Historical unassigned prefix (repository_id = None, worktree_id = None).
+        rows.extend(receipt_and_surface(
+            sid,
+            src,
+            1,
+            1,
+            None,
+            None,
+            ObservationRole::Message,
+            None,
+            "unassigned historical prefix message",
+            true,
+            None,
+        ));
+        // Repository-scoped suffix.
+        rows.extend(receipt_and_surface(
+            sid,
+            src,
+            2,
+            2,
+            Some(repo_a),
+            Some(wt_a),
+            ObservationRole::Message,
+            None,
+            "scoped work message in repo A",
+            true,
+            Some(2),
+        ));
+        let current = CurrentFacts::try_from(ProjectionSnapshot { frontier: 2, rows }).unwrap();
+        let buffer = derive_session_buffer(&current, None, sid, &cfg)
+            .unwrap()
+            .expect("scoped suffix must still produce a buffer");
+        assert_eq!(buffer.repository_id, repo_a);
+        assert_eq!(buffer.worktree_id, wt_a);
+        assert_eq!(buffer.items.len(), 1);
+        assert_eq!(buffer.items[0].source_sequence, 2);
+        assert!(buffer.is_final);
+
+        // Two distinct assigned repositories in one session still fail closed.
+        let mut mixed_rows = Vec::new();
+        mixed_rows.extend(receipt_and_surface(
+            sid,
+            src,
+            1,
+            1,
+            Some(repo_a),
+            Some(wt_a),
+            ObservationRole::Message,
+            None,
+            "message in repo A",
+            true,
+            None,
+        ));
+        mixed_rows.extend(receipt_and_surface(
+            sid,
+            src,
+            2,
+            2,
+            Some(repo_b),
+            Some(wt_b),
+            ObservationRole::Message,
+            None,
+            "message in repo B",
+            true,
+            Some(2),
+        ));
+        let mixed = CurrentFacts::try_from(ProjectionSnapshot {
+            frontier: 2,
+            rows: mixed_rows,
+        })
+        .unwrap();
+        assert!(
+            derive_session_buffer(&mixed, None, sid, &cfg)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tool_only_final_remainder_flushes_deterministically_on_session_close() {
+        let repo = RepositoryId::new_v7();
+        let wt = WorktreeId::new_v7();
+        let sid = "sess-tool-remainder";
+        let src = "session-rollout:sess-tool-remainder:sess-tool-remainder";
+        let cfg = SessionSegmentationConfig::default();
+
+        // Ongoing session with only a tool result waits (returns None).
+        let open_rows = receipt_and_surface(
+            sid,
+            src,
+            5,
+            5,
+            Some(repo),
+            Some(wt),
+            ObservationRole::Result,
+            None,
+            "cargo test ok: 12 passed",
+            true,
+            None,
+        );
+        let open_current = CurrentFacts::try_from(ProjectionSnapshot {
+            frontier: 5,
+            rows: open_rows,
+        })
+        .unwrap();
+        assert!(
+            derive_session_buffer(&open_current, None, sid, &cfg)
+                .unwrap()
+                .is_none()
+        );
+
+        // Once the session closes, the tool-only remainder flushes deterministically.
+        let closed_rows = receipt_and_surface(
+            sid,
+            src,
+            5,
+            5,
+            Some(repo),
+            Some(wt),
+            ObservationRole::Result,
+            None,
+            "cargo test ok: 12 passed",
+            true,
+            Some(5),
+        );
+        let closed_current = CurrentFacts::try_from(ProjectionSnapshot {
+            frontier: 5,
+            rows: closed_rows,
+        })
+        .unwrap();
+        let buffer = derive_session_buffer(&closed_current, None, sid, &cfg)
+            .unwrap()
+            .expect("closed tool-only remainder must produce a final buffer");
+        assert!(buffer.is_final);
+        assert!(buffer.boundary_messages.is_empty());
+        assert_eq!(buffer.items.len(), 1);
+        assert_eq!(
+            session_trigger_kind(&buffer, &cfg, 10_000),
+            Some(SessionTriggerKind::FinalFlush)
+        );
+        assert!(buffer_forces_deterministic_fallback(&buffer, &cfg));
+        let decision = deterministic_boundary_decision(&buffer, &cfg);
+        assert!(decision.segments.is_empty());
+        let slices = apply_cuts(&buffer, &decision).unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].phase_label, "session-tool-remainder");
+        assert_eq!(
+            slices[0].source_observation_refs,
+            vec![buffer.items[0].obs_id]
+        );
+    }
+
+    #[test]
+    fn deferred_llm_job_blocks_open_session_but_allows_forced_final_or_capped_bypass() {
+        let sid = "sess-deferred-bypass";
+        let config_hash = [9_u8; 32];
+        let now_us = 10_000_000;
+        let deferred_job = DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: format!(
+                "{KIND}:{sid}:{}:batch",
+                SourceObservationId::from_digest([1_u8; 32])
+            ),
+            target_revision: sid.to_owned(),
+            target_watermark: 12,
+            target_generation: 12,
+            kind: KIND.to_owned(),
+            algorithm_revision: KIND.to_owned(),
+            model_id: Some("test-model".to_owned()),
+            priority: 8,
+            state: JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: Some(now_us + 86_400_000_000),
+            config_hash,
+            budget: session_segmentation_budget(
+                &LlmConfig::default(),
+                Duration::from_secs(60),
+                true,
+            )
+            .unwrap(),
+            terminal: None,
+            lease_until_us: None,
+        };
+        let view = RuntimeSchedulerView {
+            frontier: 12,
+            jobs: vec![deferred_job],
+            dirty: Vec::new(),
+            outbox: Vec::new(),
+        };
+        let (active, deferred, _) = covered_session_jobs(&view, config_hash, now_us);
+        assert!(!active.contains(sid));
+        assert!(deferred.contains(sid));
+
+        // Once the backoff expires, the queued job counts as active again.
+        let (active_after, deferred_after, _) =
+            covered_session_jobs(&view, config_hash, now_us + 86_400_000_000);
+        assert!(active_after.contains(sid));
+        assert!(!deferred_after.contains(sid));
     }
 }
