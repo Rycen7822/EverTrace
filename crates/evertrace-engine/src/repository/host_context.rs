@@ -707,41 +707,19 @@ fn is_js_runtime_executable(path: &Path) -> bool {
         && path
             .file_name()
             .and_then(OsStr::to_str)
-            .is_some_and(|name| matches!(name, "node" | "nodejs" | "bun"))
-}
-
-fn shebang_tokens(head: &[u8]) -> Option<Vec<&str>> {
-    let first_line = head.split(|byte| *byte == b'\n').next()?;
-    let text = std::str::from_utf8(first_line).ok()?.trim_end_matches('\r');
-    let rest = text.strip_prefix("#!")?.trim();
-    let tokens: Vec<&str> = rest.split_ascii_whitespace().collect();
-    (!tokens.is_empty()).then_some(tokens)
-}
-
-fn shebang_target_basename(head: &[u8]) -> Option<&str> {
-    let tokens = shebang_tokens(head)?;
-    let first = Path::new(tokens[0]).file_name().and_then(OsStr::to_str)?;
-    if first != "env" {
-        return Some(first);
-    }
-    let mut index = 1;
-    while let Some(&token) = tokens.get(index) {
-        if token == "-S" {
-            index += 1;
-            continue;
-        }
-        return Path::new(token).file_name().and_then(OsStr::to_str);
-    }
-    None
+            .and_then(evertrace_pi::capabilities::js_runtime_name)
+            .is_some()
 }
 
 fn shebang_references_js_runtime(head: &[u8]) -> bool {
-    shebang_target_basename(head).is_some_and(|name| matches!(name, "node" | "nodejs" | "bun"))
+    evertrace_pi::capabilities::parse_shebang_target(head)
+        .and_then(|(_, name)| evertrace_pi::capabilities::js_runtime_name(name))
+        .is_some()
 }
 
 fn shebang_references_shell(head: &[u8]) -> bool {
-    shebang_target_basename(head)
-        .is_some_and(|name| matches!(name, "sh" | "dash" | "bash" | "zsh" | "ash" | "ksh"))
+    evertrace_pi::capabilities::parse_shebang_target(head)
+        .is_some_and(|(_, name)| matches!(name, "sh" | "dash" | "bash" | "zsh" | "ash" | "ksh"))
 }
 
 fn script_in_managed_releases(

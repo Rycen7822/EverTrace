@@ -277,13 +277,15 @@ pub fn check_pi_bash_command_budget(payload: &str) -> PiBashInputCheck {
     }
 }
 
-fn parse_pi_bash_payload(payload: &str) -> Option<(String, Option<String>)> {
+/// Extracts `(command, optional_cwd)` from either a Pi `NativeToolUse` envelope
+/// (`tool_name == "bash"` with `tool_input.command`) or a raw `{ "command": "..." }` payload.
+pub fn parse_pi_bash_payload(payload: &str) -> Option<(String, Option<String>)> {
     let parsed: Value = serde_json::from_str(payload).ok()?;
     let object = parsed.as_object()?;
-    if let Some(cmd) = object.get("command").and_then(Value::as_str) {
-        return Some((cmd.to_owned(), None));
-    }
-    if object.get("tool_name").and_then(Value::as_str) == Some("bash") {
+    if let Some(tool_name) = object.get("tool_name") {
+        if tool_name.as_str() != Some("bash") {
+            return None;
+        }
         let cmd = object
             .get("tool_input")
             .and_then(Value::as_object)
@@ -295,7 +297,8 @@ fn parse_pi_bash_payload(payload: &str) -> Option<(String, Option<String>)> {
             .map(ToOwned::to_owned);
         return Some((cmd.to_owned(), cwd));
     }
-    None
+    let cmd = object.get("command").and_then(Value::as_str)?;
+    Some((cmd.to_owned(), None))
 }
 
 fn classify_segment(

@@ -357,7 +357,15 @@ impl SessionImportWorker {
         let mut pending_start = offset;
         let mut pending = Vec::new();
         let mut consumed = 0_usize;
-        let mut records = Vec::new();
+        let mut batch = ImportRecordBuilder {
+            runtime: &self.runtime,
+            cas: &cas,
+            key: &key,
+            context: &context,
+            previous_revision: previous_revision.as_ref(),
+            max_records: budget.max_records,
+            records: Vec::new(),
+        };
         let mut eof = false;
         let mut incomplete_oversized = false;
         let deadline = Instant::now() + budget.max_work_time;
@@ -373,7 +381,7 @@ impl SessionImportWorker {
         let mut skipped_span: Option<(u64, u64, usize)> = None;
         self.consume_body_turn(&context, import_range.kind, &pending_ranges)
             .await;
-        while records.len() < budget.max_records
+        while !batch.is_full()
             && ((consumed < budget.max_bytes && cursor < import_range.end)
                 || pending.contains(&b'\n'))
         {
@@ -405,7 +413,7 @@ impl SessionImportWorker {
                 }
             }
             let mut used = 0_usize;
-            while records.len() < budget.max_records {
+            while !batch.is_full() {
                 if Instant::now() >= deadline {
                     break;
                 }
@@ -429,32 +437,15 @@ impl SessionImportWorker {
                     if let Some(prefix) = fork_prefix.as_mut() {
                         prefix.in_prefix = false;
                     }
-                    if let Some((skip_start, skip_end, skip_count)) = skipped_span.take() {
-                        records.push(prepare_fork_skip_record(
-                            &self.runtime,
-                            &cas,
-                            &key,
-                            &context,
-                            previous_revision.as_ref(),
-                            records.is_empty(),
-                            skip_start,
-                            skip_end,
-                            skip_count,
-                        )?);
-                        if records.len() == budget.max_records {
-                            break;
-                        }
+                    if batch.flush_fork_skip(&mut skipped_span)? {
+                        break;
                     }
-                    records.push(prepare_oversized_pi_record(
-                        &self.runtime,
-                        &cas,
-                        &key,
-                        &context,
-                        previous_revision.as_ref(),
-                        records.is_empty(),
+                    batch.push_pi_gap(
                         line_start,
                         line_end,
-                    )?);
+                        "oversized_record",
+                        UnsupportedRecordClassification::Binary,
+                    )?;
                     used = end + 1;
                     continue;
                 }
@@ -479,55 +470,24 @@ impl SessionImportWorker {
                         continue;
                     }
                     prefix.in_prefix = false;
-                    if let Some((skip_start, skip_end, skip_count)) = skipped_span.take() {
-                        let record = prepare_fork_skip_record(
-                            &self.runtime,
-                            &cas,
-                            &key,
-                            &context,
-                            previous_revision.as_ref(),
-                            records.is_empty(),
-                            skip_start,
-                            skip_end,
-                            skip_count,
-                        )?;
-                        records.push(record);
-                        if records.len() == budget.max_records {
-                            break;
-                        }
+                    if batch.flush_fork_skip(&mut skipped_span)? {
+                        break;
                     }
                 }
-                let record = match classify_record_for_format(&current.metadata.source_format, line)
-                {
-                    Ok(visibility) => prepare_import_record(
-                        &self.runtime,
-                        &cas,
-                        &key,
-                        &context,
-                        previous_revision.as_ref(),
-                        records.is_empty(),
-                        line,
-                        line_start,
-                        line_end,
-                        visibility,
-                    )?,
+                match classify_record_for_format(&current.metadata.source_format, line) {
+                    Ok(visibility) => {
+                        batch.push_record(line, line_start, line_end, visibility)?;
+                    }
                     Err(SessionImportError::Unsupported) if is_pi && line_start > 0 => {
-                        prepare_pi_gap_record(
-                            &self.runtime,
-                            &cas,
-                            &key,
-                            &context,
-                            previous_revision.as_ref(),
-                            records.is_empty(),
+                        batch.push_pi_gap(
                             line_start,
                             line_end,
                             "corrupt_record",
                             UnsupportedRecordClassification::UnknownRecordType,
-                        )?
+                        )?;
                     }
                     Err(error) => return Err(error),
-                };
-                records.push(record);
+                }
                 used = end + 1;
             }
             pending.drain(..used);
@@ -535,7 +495,7 @@ impl SessionImportWorker {
                 .checked_add(u64::try_from(used).map_err(|_| SessionImportError::Budget)?)
                 .ok_or(SessionImportError::Budget)?;
             if is_pi
-                && records.is_empty()
+                && batch.is_empty()
                 && pending.len() == MAX_RECORD_BYTES
                 && consumed >= budget.max_bytes
                 && cursor < import_range.end
@@ -560,20 +520,7 @@ impl SessionImportWorker {
                 if let Some(prefix) = fork_prefix.as_mut() {
                     prefix.in_prefix = false;
                 }
-                if let Some((skip_start, skip_end, skip_count)) = skipped_span.take() {
-                    records.push(prepare_fork_skip_record(
-                        &self.runtime,
-                        &cas,
-                        &key,
-                        &context,
-                        previous_revision.as_ref(),
-                        records.is_empty(),
-                        skip_start,
-                        skip_end,
-                        skip_count,
-                    )?);
-                }
-                if records.len() >= budget.max_records {
+                if batch.flush_fork_skip(&mut skipped_span)? {
                     break;
                 }
                 let line_start = pending_start;
@@ -595,16 +542,12 @@ impl SessionImportWorker {
                         leftover,
                         next_cursor,
                     } => {
-                        records.push(prepare_oversized_pi_record(
-                            &self.runtime,
-                            &cas,
-                            &key,
-                            &context,
-                            previous_revision.as_ref(),
-                            records.is_empty(),
+                        batch.push_pi_gap(
                             line_start,
                             line_end,
-                        )?);
+                            "oversized_record",
+                            UnsupportedRecordClassification::Binary,
+                        )?;
                         pending = leftover;
                         pending_start = line_end;
                         cursor = next_cursor;
@@ -616,24 +559,12 @@ impl SessionImportWorker {
                 }
             }
             eof = cursor == import_range.end && !pending.contains(&b'\n');
-            if eof || records.len() == budget.max_records {
+            if eof || batch.is_full() {
                 break;
             }
         }
-        if let Some((skip_start, skip_end, skip_count)) = skipped_span.take() {
-            let record = prepare_fork_skip_record(
-                &self.runtime,
-                &cas,
-                &key,
-                &context,
-                previous_revision.as_ref(),
-                records.is_empty(),
-                skip_start,
-                skip_end,
-                skip_count,
-            )?;
-            records.push(record);
-        }
+        let _ = batch.flush_fork_skip(&mut skipped_span)?;
+        let records = batch.records;
         if records.is_empty() {
             drop(maintenance);
             if eof && pending.is_empty() && !incomplete_oversized {
@@ -1969,75 +1900,6 @@ fn scan_oversized_pi_line_end(
     Ok(OversizedLineScan::IncompleteAtEof)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_oversized_pi_record(
-    runtime: &RuntimeSnapshot,
-    cas: &CasStore,
-    key: &DeviceKey,
-    context: &SessionImportContext,
-    previous_revision: Option<&SourceRevision>,
-    records_empty: bool,
-    start: u64,
-    end: u64,
-) -> Result<SpoolRecord, SessionImportError> {
-    prepare_pi_gap_record(
-        runtime,
-        cas,
-        key,
-        context,
-        previous_revision,
-        records_empty,
-        start,
-        end,
-        "oversized_record",
-        UnsupportedRecordClassification::Binary,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prepare_pi_gap_record(
-    runtime: &RuntimeSnapshot,
-    cas: &CasStore,
-    key: &DeviceKey,
-    context: &SessionImportContext,
-    previous_revision: Option<&SourceRevision>,
-    records_empty: bool,
-    start: u64,
-    end: u64,
-    gap_kind: &str,
-    classification: UnsupportedRecordClassification,
-) -> Result<SpoolRecord, SessionImportError> {
-    let byte_length = end.saturating_sub(start);
-    let payload = format!(
-        concat!(
-            "{{\"type\":\"{gap_kind}\",\"source_format\":\"{fmt}\",",
-            "\"byte_length\":{byte_length},\"start_byte\":{start},\"end_byte\":{end}}}"
-        ),
-        gap_kind = gap_kind,
-        fmt = PI_SOURCE_FORMAT,
-        byte_length = byte_length,
-        start = start,
-        end = end,
-    );
-    prepare_import_record(
-        runtime,
-        cas,
-        key,
-        context,
-        previous_revision,
-        records_empty,
-        payload.as_bytes(),
-        start,
-        end,
-        RecordVisibility {
-            source_time: None,
-            role: ObservationRole::Other,
-            unsupported: Some(classification),
-            surface_eligible: false,
-        },
-    )
-}
-
 fn parent_durably_imported_ranges(
     parent_ctx: &SessionImportContext,
     file_size: u64,
@@ -2220,77 +2082,118 @@ fn pi_prefix_matches_parent(
     .unwrap_or(false)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_fork_skip_record(
-    runtime: &RuntimeSnapshot,
-    cas: &CasStore,
-    key: &DeviceKey,
-    context: &SessionImportContext,
-    previous_revision: Option<&SourceRevision>,
-    records_empty: bool,
-    start: u64,
-    end: u64,
-    skipped_entries: usize,
-) -> Result<SpoolRecord, SessionImportError> {
-    let payload = format!(
-        "{{\"type\":\"fork_prefix_dedup\",\"skipped_entries\":{skipped_entries},\"start_byte\":{start},\"end_byte\":{end}}}"
-    );
-    prepare_import_record(
-        runtime,
-        cas,
-        key,
-        context,
-        previous_revision,
-        records_empty,
-        payload.as_bytes(),
-        start,
-        end,
-        RecordVisibility {
-            source_time: None,
-            role: ObservationRole::StateProbe,
-            unsupported: None,
-            surface_eligible: false,
-        },
-    )
+struct ImportRecordBuilder<'a> {
+    runtime: &'a RuntimeSnapshot,
+    cas: &'a CasStore,
+    key: &'a DeviceKey,
+    context: &'a SessionImportContext,
+    previous_revision: Option<&'a SourceRevision>,
+    max_records: usize,
+    records: Vec<SpoolRecord>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_import_record(
-    runtime: &RuntimeSnapshot,
-    cas: &CasStore,
-    key: &DeviceKey,
-    context: &SessionImportContext,
-    previous_revision: Option<&SourceRevision>,
-    records_empty: bool,
-    line: &[u8],
-    line_start: u64,
-    line_end: u64,
-    visibility: RecordVisibility,
-) -> Result<SpoolRecord, SessionImportError> {
-    let mode = if context.watermark.is_none() && records_empty && previous_revision.is_some() {
-        SourceRevisionMode::Replacement
-    } else {
-        SourceRevisionMode::Append
-    };
-    let byte_range = EvidenceByteRange {
-        start: line_start,
-        end: line_end,
-    };
-    let (repository_instance_id, worktree_instance_id) =
-        import_scope_for_range(context, &byte_range)?;
-    let mut input = capture_input(
-        &context.current,
-        line,
-        line_start,
-        line_end,
-        mode,
-        previous_revision,
-        visibility,
-    );
-    input.repository_instance_id = repository_instance_id;
-    input.worktree_instance_id = worktree_instance_id;
-    prepare_direct_record(runtime, cas, key, input, CommandId::new_v7())
-        .map_err(|_| SessionImportError::Persistence)
+impl ImportRecordBuilder<'_> {
+    fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    fn is_full(&self) -> bool {
+        self.records.len() >= self.max_records
+    }
+
+    fn push_record(
+        &mut self,
+        line: &[u8],
+        line_start: u64,
+        line_end: u64,
+        visibility: RecordVisibility,
+    ) -> Result<(), SessionImportError> {
+        let mode = if self.context.watermark.is_none()
+            && self.records.is_empty()
+            && self.previous_revision.is_some()
+        {
+            SourceRevisionMode::Replacement
+        } else {
+            SourceRevisionMode::Append
+        };
+        let byte_range = EvidenceByteRange {
+            start: line_start,
+            end: line_end,
+        };
+        let (repository_instance_id, worktree_instance_id) =
+            import_scope_for_range(self.context, &byte_range)?;
+        let mut input = capture_input(
+            &self.context.current,
+            line,
+            line_start,
+            line_end,
+            mode,
+            self.previous_revision,
+            visibility,
+        );
+        input.repository_instance_id = repository_instance_id;
+        input.worktree_instance_id = worktree_instance_id;
+        let record =
+            prepare_direct_record(self.runtime, self.cas, self.key, input, CommandId::new_v7())
+                .map_err(|_| SessionImportError::Persistence)?;
+        self.records.push(record);
+        Ok(())
+    }
+
+    fn push_pi_gap(
+        &mut self,
+        start: u64,
+        end: u64,
+        gap_kind: &str,
+        classification: UnsupportedRecordClassification,
+    ) -> Result<(), SessionImportError> {
+        let byte_length = end.saturating_sub(start);
+        let payload = format!(
+            concat!(
+                "{{\"type\":\"{gap_kind}\",\"source_format\":\"{fmt}\",",
+                "\"byte_length\":{byte_length},\"start_byte\":{start},\"end_byte\":{end}}}"
+            ),
+            gap_kind = gap_kind,
+            fmt = PI_SOURCE_FORMAT,
+            byte_length = byte_length,
+            start = start,
+            end = end,
+        );
+        self.push_record(
+            payload.as_bytes(),
+            start,
+            end,
+            RecordVisibility {
+                source_time: None,
+                role: ObservationRole::Other,
+                unsupported: Some(classification),
+                surface_eligible: false,
+            },
+        )
+    }
+
+    fn flush_fork_skip(
+        &mut self,
+        skipped_span: &mut Option<(u64, u64, usize)>,
+    ) -> Result<bool, SessionImportError> {
+        if let Some((start, end, skipped_entries)) = skipped_span.take() {
+            let payload = format!(
+                "{{\"type\":\"fork_prefix_dedup\",\"skipped_entries\":{skipped_entries},\"start_byte\":{start},\"end_byte\":{end}}}"
+            );
+            self.push_record(
+                payload.as_bytes(),
+                start,
+                end,
+                RecordVisibility {
+                    source_time: None,
+                    role: ObservationRole::StateProbe,
+                    unsupported: None,
+                    surface_eligible: false,
+                },
+            )?;
+        }
+        Ok(self.is_full())
+    }
 }
 
 fn classify_record_for_format(

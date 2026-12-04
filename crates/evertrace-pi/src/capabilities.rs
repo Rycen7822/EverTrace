@@ -162,17 +162,24 @@ fn resolve_verified_shebang_runtime(executable: &Path, canonical: &Path) -> Opti
     None
 }
 
-fn env_js_runtime_from_script(path: &Path) -> Option<&'static str> {
-    let file = File::open(path).ok()?;
-    let mut head = Vec::new();
-    file.take(256).read_to_end(&mut head).ok()?;
+pub fn js_runtime_name(name: &str) -> Option<&'static str> {
+    match name {
+        "node" => Some("node"),
+        "nodejs" => Some("nodejs"),
+        "bun" => Some("bun"),
+        _ => None,
+    }
+}
+
+/// Parses a `#!` shebang line and returns `(via_env, target_basename)`.
+pub fn parse_shebang_target(head: &[u8]) -> Option<(bool, &str)> {
     let first_line = head.split(|byte| *byte == b'\n').next()?;
     let text = std::str::from_utf8(first_line).ok()?.trim_end_matches('\r');
     let rest = text.strip_prefix("#!")?.trim();
     let tokens: Vec<&str> = rest.split_ascii_whitespace().collect();
     let interp = Path::new(*tokens.first()?).file_name()?.to_str()?;
     if interp != "env" {
-        return None;
+        return Some((false, interp));
     }
     let mut idx = 1;
     while let Some(&token) = tokens.get(idx) {
@@ -180,14 +187,17 @@ fn env_js_runtime_from_script(path: &Path) -> Option<&'static str> {
             idx += 1;
             continue;
         }
-        return match Path::new(token).file_name()?.to_str()? {
-            "node" => Some("node"),
-            "nodejs" => Some("nodejs"),
-            "bun" => Some("bun"),
-            _ => None,
-        };
+        return Some((true, Path::new(token).file_name()?.to_str()?));
     }
     None
+}
+
+fn env_js_runtime_from_script(path: &Path) -> Option<&'static str> {
+    let file = File::open(path).ok()?;
+    let mut head = Vec::new();
+    file.take(256).read_to_end(&mut head).ok()?;
+    let (via_env, target) = parse_shebang_target(&head)?;
+    via_env.then(|| js_runtime_name(target)).flatten()
 }
 
 pub(crate) fn validate_host_executable(path: &Path) -> Result<PathBuf, InstallError> {

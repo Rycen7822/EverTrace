@@ -2117,7 +2117,7 @@ impl InventoryScan {
     ) -> Result<(), InventoryScanError> {
         let selection = self.selection.codex()?;
         if let Some((signature, payload)) =
-            inventory_asset(&path, scope, asset_kind, &bytes, key, selection)?
+            inventory_asset(&path, scope, asset_kind, &bytes, key, Some(selection))?
         {
             self.protected
                 .insert(signature.content_cas_ref.clone(), payload);
@@ -2144,7 +2144,7 @@ impl InventoryScan {
             return Ok(());
         }
         if let Some((signature, payload)) =
-            inventory_pi_asset(&path, scope, asset_kind, &bytes, key)?
+            inventory_asset(&path, scope, asset_kind, &bytes, key, None)?
         {
             let duplicate = self.snapshot.signatures.iter().any(|existing| {
                 existing.scope == signature.scope && existing.source_path == signature.source_path
@@ -2272,16 +2272,20 @@ fn inventory_asset(
     asset_kind: InventoryAssetKind,
     bytes: &[u8],
     key: &DeviceKey,
-    selection: &FiniteSourceSelection,
+    selection: Option<&FiniteSourceSelection>,
 ) -> Result<Option<(CapabilitySignature, ProtectedPayload)>, InventoryScanError> {
-    let fallback = path
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .ok_or(InventoryScanError::Unavailable)?;
+    let use_parent =
+        selection.is_some() || path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md");
+    let fallback = if use_parent {
+        path.parent().and_then(Path::file_name)
+    } else {
+        path.file_stem()
+    }
+    .and_then(|name| name.to_str())
+    .ok_or(InventoryScanError::Unavailable)?;
     if asset_kind == InventoryAssetKind::Skill {
         match evertrace_codex::inventory::authored_skill_fields(bytes, fallback) {
-            Ok((name, _)) if selection.skill_enabled(path, &name) => {}
+            Ok((name, _)) if selection.is_none_or(|sel| sel.skill_enabled(path, &name)) => {}
             Ok(_) | Err(evertrace_codex::inventory::InventoryAssetError::Invalid) => {
                 return Ok(None);
             }
@@ -2290,46 +2294,6 @@ fn inventory_asset(
             }
         }
     }
-    protect_and_sign_asset(path, scope, asset_kind, bytes, key, fallback).map(Some)
-}
-
-fn inventory_pi_asset(
-    path: &Path,
-    scope: InventorySourceScope,
-    asset_kind: InventoryAssetKind,
-    bytes: &[u8],
-    key: &DeviceKey,
-) -> Result<Option<(CapabilitySignature, ProtectedPayload)>, InventoryScanError> {
-    let fallback = if path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md") {
-        path.parent()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-            .ok_or(InventoryScanError::Unavailable)?
-    } else {
-        path.file_stem()
-            .and_then(|name| name.to_str())
-            .ok_or(InventoryScanError::Unavailable)?
-    };
-    if asset_kind == InventoryAssetKind::Skill {
-        match evertrace_codex::inventory::authored_skill_fields(bytes, fallback) {
-            Ok(_) => {}
-            Err(evertrace_codex::inventory::InventoryAssetError::Invalid) => return Ok(None),
-            Err(evertrace_codex::inventory::InventoryAssetError::Unsupported) => {
-                return Err(InventoryScanError::Unavailable);
-            }
-        }
-    }
-    protect_and_sign_asset(path, scope, asset_kind, bytes, key, fallback).map(Some)
-}
-
-fn protect_and_sign_asset(
-    path: &Path,
-    scope: InventorySourceScope,
-    asset_kind: InventoryAssetKind,
-    bytes: &[u8],
-    key: &DeviceKey,
-    fallback: &str,
-) -> Result<(CapabilitySignature, ProtectedPayload), InventoryScanError> {
     let payload = protect(bytes, key).map_err(|_| InventoryScanError::Protection)?;
     let content_cas_ref =
         evertrace_capture::CasDigest::for_protected_bytes(payload.protected_bytes()).to_string();
@@ -2345,7 +2309,7 @@ fn protect_and_sign_asset(
     } else {
         (None, None)
     };
-    Ok((
+    Ok(Some((
         CapabilitySignature {
             asset_kind,
             source_path: path.to_string_lossy().into_owned(),
@@ -2361,7 +2325,7 @@ fn protect_and_sign_asset(
             failure_boundaries: None,
         },
         payload,
-    ))
+    )))
 }
 
 pub(crate) fn inventory_snapshot_current(
@@ -2615,7 +2579,7 @@ mod tests {
                 InventoryAssetKind::Skill,
                 bytes,
                 &key,
-                &selection,
+                Some(&selection),
             )
         };
         assert!(
@@ -2675,7 +2639,7 @@ mod tests {
                 kind,
                 &file.bytes,
                 key,
-                &source_selection(b"", None).unwrap(),
+                Some(&source_selection(b"", None).unwrap()),
             )
             .unwrap()
             .unwrap();

@@ -1208,28 +1208,11 @@ impl SessionCatalogService {
                 item.metadata.repository_read_restrictions =
                     old.metadata.repository_read_restrictions.clone();
                 item.metadata.prospective_origin = old.metadata.prospective_origin.clone();
-                if let Some(origin) = item.metadata.prospective_origin.as_mut()
-                    && !origin.closed
-                    && origin.record_start.is_none()
+                if fill_prospective_record_start(&page.root, &mut item.metadata, preflight_deadline)
+                    .is_err()
                 {
-                    let Ok(Some(identity)) = page.root.probe_regular_file(
-                        Path::new(&item.metadata.source_path),
-                        preflight_deadline,
-                    ) else {
-                        any_unavailable = true;
-                        continue;
-                    };
-                    let Ok(record_start) = prospective_record_start(
-                        &page.root,
-                        &item.metadata.source_path,
-                        identity,
-                        origin.observed_end,
-                        preflight_deadline,
-                    ) else {
-                        any_unavailable = true;
-                        continue;
-                    };
-                    origin.record_start = record_start;
+                    any_unavailable = true;
+                    continue;
                 }
             }
             let location = workspace_location(&item.metadata, preflight_deadline)
@@ -1256,43 +1239,14 @@ impl SessionCatalogService {
                 location.as_ref(),
             )?;
             let complete_live_append = old.is_some_and(|old| {
-                let Some(origin) = old.metadata.prospective_origin.as_ref() else {
-                    return false;
-                };
                 let initial_ready = is_initial_prospective_ready(old, &item.metadata);
-                if origin.closed
-                    || item.metadata.source_revision != old.metadata.source_revision
-                    || (!initial_ready && item.metadata.file_size <= old.metadata.file_size)
-                {
-                    return false;
-                }
-                let Some(start) = item
-                    .metadata
-                    .prospective_origin
-                    .as_ref()
-                    .and_then(|origin| origin.record_start)
-                else {
-                    return false;
-                };
-                let Ok(Some(identity)) = page
-                    .root
-                    .probe_regular_file(Path::new(&item.metadata.source_path), preflight_deadline)
-                else {
-                    return false;
-                };
-                let after = if initial_ready {
-                    0
-                } else {
-                    start.max(old.metadata.file_size)
-                };
-                item.metadata.file_size == identity.size
-                    && has_complete_record_after(
-                        &page.root,
-                        &item.metadata.source_path,
-                        identity,
-                        after,
-                        preflight_deadline,
-                    )
+                has_complete_live_append(
+                    &page.root,
+                    old,
+                    &item.metadata,
+                    initial_ready,
+                    preflight_deadline,
+                )
             });
             let active_job = if let Some(old) = old {
                 self.writer
@@ -1334,64 +1288,15 @@ impl SessionCatalogService {
                 Ok(usize::from(any_has_more))
             };
         }
-        let terminal_sessions = payloads
-            .iter()
-            .filter_map(|payload| match payload {
-                JournalPayload::SessionImportEventRecorded(event)
-                    if matches!(
-                        event.event,
-                        SessionImportEventKind::BodyStateAdvanced { .. }
-                    ) =>
-                {
-                    match &event.event {
-                        SessionImportEventKind::BodyStateAdvanced {
-                            body_state: SessionBodyState::SourceReplaced,
-                            ..
-                        } => Some((event.source_key(), JobTerminalReason::SourceReplaced)),
-                        SessionImportEventKind::BodyStateAdvanced {
-                            body_state: SessionBodyState::BlockedScopeUnresolved,
-                            ..
-                        } => Some((event.source_key(), JobTerminalReason::SourceUnavailable)),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        for (session_id, reason) in terminal_sessions {
-            let current = self
-                .writer
-                .session_import_context(&session_id)
-                .await
-                .map_err(map_writer)?;
-            if let Some(mut job) = current
-                .filter(|current| !current.repository_purged)
-                .and_then(|current| current.job)
-            {
-                job.state = JobStatus::Failed;
-                job.lease_until_us = None;
-                job.terminal = Some(Box::new(JobTerminalAudit {
-                    outcome: JobTerminalOutcome::Failed,
-                    reason,
-                    result_ref: Some(format!("session_import:{session_id}")),
-                }));
-                payloads.push(JournalPayload::JobState(job));
-            }
-        }
+        self.fail_terminal_session_jobs(&mut payloads, true, false)
+            .await?;
         append_queued_import_jobs(
             &mut payloads,
             &current,
             frontier,
             self.effective_config_hash,
         )?;
-        let count = payloads
-            .iter()
-            .filter_map(|payload| match payload {
-                JournalPayload::SessionImportEventRecorded(event) => Some(event.source_key()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>()
-            .len();
+        let count = distinct_updated_sessions(&payloads);
         let request_id = RequestId::new_v7();
         let command = command(
             request_id,
@@ -1565,25 +1470,9 @@ impl SessionCatalogService {
                 item.metadata.repository_read_restrictions =
                     old.metadata.repository_read_restrictions.clone();
                 item.metadata.prospective_origin = old.metadata.prospective_origin.clone();
-                if let Some(origin) = item.metadata.prospective_origin.as_mut()
-                    && origin.record_start.is_none()
+                if fill_prospective_record_start(&page.root, &mut item.metadata, deadline).is_err()
                 {
-                    let Ok(Some(identity)) = page
-                        .root
-                        .probe_regular_file(Path::new(&item.metadata.source_path), deadline)
-                    else {
-                        continue;
-                    };
-                    let Ok(record_start) = prospective_record_start(
-                        &page.root,
-                        &item.metadata.source_path,
-                        identity,
-                        origin.observed_end,
-                        deadline,
-                    ) else {
-                        continue;
-                    };
-                    origin.record_start = record_start;
+                    continue;
                 }
             } else {
                 let location = workspace_location(&item.metadata, deadline).ok().flatten();
@@ -1594,40 +1483,16 @@ impl SessionCatalogService {
                     location.as_ref(),
                 )?;
             }
-            let origin = old.metadata.prospective_origin.as_ref();
             let initial_ready =
                 context.watermark.is_none() && is_initial_prospective_ready(&old, &item.metadata);
             let has_complete_append = same_revision
-                && origin.is_some_and(|origin| !origin.closed)
-                && item
-                    .metadata
-                    .prospective_origin
-                    .as_ref()
-                    .and_then(|origin| origin.record_start)
-                    .is_some_and(|start| {
-                        let identity = page
-                            .root
-                            .probe_regular_file(Path::new(&item.metadata.source_path), deadline)
-                            .ok()
-                            .flatten();
-                        identity.is_some_and(|identity| {
-                            let after = if initial_ready {
-                                0
-                            } else {
-                                start.max(old.metadata.file_size)
-                            };
-                            identity.size == item.metadata.file_size
-                                && (initial_ready
-                                    || item.metadata.file_size > old.metadata.file_size)
-                                && has_complete_record_after(
-                                    &page.root,
-                                    &item.metadata.source_path,
-                                    identity,
-                                    after,
-                                    deadline,
-                                )
-                        })
-                    });
+                && has_complete_live_append(
+                    &page.root,
+                    &old,
+                    &item.metadata,
+                    initial_ready,
+                    deadline,
+                );
             let has_active_job = context
                 .job
                 .as_ref()
@@ -1666,53 +1531,9 @@ impl SessionCatalogService {
             frontier,
             self.effective_config_hash,
         )?;
-        let terminal_sessions = payloads
-            .iter()
-            .filter_map(|payload| match payload {
-                JournalPayload::SessionImportEventRecorded(event)
-                    if matches!(
-                        event.event,
-                        SessionImportEventKind::BodyStateAdvanced { .. }
-                    ) =>
-                {
-                    match &event.event {
-                        SessionImportEventKind::BodyStateAdvanced {
-                            body_state: SessionBodyState::SourceReplaced,
-                            ..
-                        } => Some((event.source_key(), JobTerminalReason::SourceReplaced)),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        for (session_id, reason) in terminal_sessions {
-            if let Some(mut job) = self
-                .writer
-                .session_import_context(&session_id)
-                .await
-                .map_err(map_writer)?
-                .and_then(|current| current.job)
-                .filter(|job| matches!(job.state, JobStatus::Queued | JobStatus::Leased))
-            {
-                job.state = JobStatus::Failed;
-                job.lease_until_us = None;
-                job.terminal = Some(Box::new(JobTerminalAudit {
-                    outcome: JobTerminalOutcome::Failed,
-                    reason,
-                    result_ref: Some(format!("session_import:{session_id}")),
-                }));
-                payloads.push(JournalPayload::JobState(job));
-            }
-        }
-        let count = payloads
-            .iter()
-            .filter_map(|payload| match payload {
-                JournalPayload::SessionImportEventRecorded(event) => Some(event.source_key()),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>()
-            .len();
+        self.fail_terminal_session_jobs(&mut payloads, false, true)
+            .await?;
+        let count = distinct_updated_sessions(&payloads);
         let command = command(
             RequestId::new_v7(),
             "session_catalog_live_refresh",
@@ -1726,6 +1547,60 @@ impl SessionCatalogService {
             .await
             .map_err(map_writer)?;
         Ok(count)
+    }
+
+    async fn fail_terminal_session_jobs(
+        &self,
+        payloads: &mut Vec<JournalPayload>,
+        include_blocked_scope: bool,
+        only_active_jobs: bool,
+    ) -> Result<(), SessionImportServiceError> {
+        let terminal_sessions = payloads
+            .iter()
+            .filter_map(|payload| match payload {
+                JournalPayload::SessionImportEventRecorded(event) => match &event.event {
+                    SessionImportEventKind::BodyStateAdvanced {
+                        body_state: SessionBodyState::SourceReplaced,
+                        ..
+                    } => Some((event.source_key(), JobTerminalReason::SourceReplaced)),
+                    SessionImportEventKind::BodyStateAdvanced {
+                        body_state: SessionBodyState::BlockedScopeUnresolved,
+                        ..
+                    } if include_blocked_scope => {
+                        Some((event.source_key(), JobTerminalReason::SourceUnavailable))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        for (session_id, reason) in terminal_sessions {
+            let current = self
+                .writer
+                .session_import_context(&session_id)
+                .await
+                .map_err(map_writer)?;
+            let job = if only_active_jobs {
+                current
+                    .and_then(|ctx| ctx.job)
+                    .filter(|job| matches!(job.state, JobStatus::Queued | JobStatus::Leased))
+            } else {
+                current
+                    .filter(|ctx| !ctx.repository_purged)
+                    .and_then(|ctx| ctx.job)
+            };
+            if let Some(mut job) = job {
+                job.state = JobStatus::Failed;
+                job.lease_until_us = None;
+                job.terminal = Some(Box::new(JobTerminalAudit {
+                    outcome: JobTerminalOutcome::Failed,
+                    reason,
+                    result_ref: Some(format!("session_import:{session_id}")),
+                }));
+                payloads.push(JournalPayload::JobState(job));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2544,23 +2419,12 @@ impl CatalogReader<'_> {
                         if file.entry_type != ConfinedEntryType::File {
                             return Err(SessionCatalogError::Unsupported);
                         }
-                        let relative = day_path.join(&file.name);
-                        let key = relative.to_string_lossy().into_owned();
-                        if self.after.is_some_and(|after| key.as_str() <= after) {
-                            continue;
-                        }
-                        self.last_scanned = Some(key);
-                        match self.read_header(relative, file.identity) {
-                            Ok(item) => self.sessions.push(item),
-                            Err(SessionCatalogError::Unsupported) => self.unavailable = true,
-                            Err(error) => return Err(error),
-                        }
-                        if self.sessions.len() == self.max_sessions {
-                            self.has_more = true;
-                            if files.peek().is_none() {
-                                self.last_scanned =
-                                    Some(format!("{}/", day_path.to_string_lossy()));
-                            }
+                        let done_dir = files.peek().is_none().then_some(day_path.as_path());
+                        if self.visit_session_file(
+                            day_path.join(&file.name),
+                            file.identity,
+                            done_dir,
+                        )? {
                             return Ok(());
                         }
                     }
@@ -2596,39 +2460,17 @@ impl CatalogReader<'_> {
                     if child.entry_type != ConfinedEntryType::File {
                         return Err(SessionCatalogError::Unsupported);
                     }
-                    let relative = workspace_path.join(&child.name);
-                    let key = relative.to_string_lossy().into_owned();
-                    if self.after.is_some_and(|after| key.as_str() <= after) {
-                        continue;
-                    }
-                    self.last_scanned = Some(key);
-                    match self.read_header(relative, child.identity) {
-                        Ok(item) => self.sessions.push(item),
-                        Err(SessionCatalogError::Unsupported) => self.unavailable = true,
-                        Err(error) => return Err(error),
-                    }
-                    if self.sessions.len() == self.max_sessions {
-                        self.has_more = true;
-                        if entries.peek().is_none() {
-                            self.last_scanned =
-                                Some(format!("{}/", workspace_path.to_string_lossy()));
-                        }
+                    let done_dir = entries.peek().is_none().then_some(workspace_path.as_path());
+                    if self.visit_session_file(
+                        workspace_path.join(&child.name),
+                        child.identity,
+                        done_dir,
+                    )? {
                         return Ok(());
                     }
                 }
             } else if entry.entry_type == ConfinedEntryType::File {
-                let key = entry.name.clone();
-                if self.after.is_some_and(|after| key.as_str() <= after) {
-                    continue;
-                }
-                self.last_scanned = Some(key);
-                match self.read_header(PathBuf::from(&entry.name), entry.identity) {
-                    Ok(item) => self.sessions.push(item),
-                    Err(SessionCatalogError::Unsupported) => self.unavailable = true,
-                    Err(error) => return Err(error),
-                }
-                if self.sessions.len() == self.max_sessions {
-                    self.has_more = true;
+                if self.visit_session_file(PathBuf::from(&entry.name), entry.identity, None)? {
                     return Ok(());
                 }
             } else {
@@ -2636,6 +2478,32 @@ impl CatalogReader<'_> {
             }
         }
         Ok(())
+    }
+
+    fn visit_session_file(
+        &mut self,
+        relative: PathBuf,
+        identity: ConfinedFileIdentity,
+        completed_dir_if_done: Option<&Path>,
+    ) -> Result<bool, SessionCatalogError> {
+        let key = relative.to_string_lossy().into_owned();
+        if self.after.is_some_and(|after| key.as_str() <= after) {
+            return Ok(false);
+        }
+        self.last_scanned = Some(key);
+        match self.read_header(relative, identity) {
+            Ok(item) => self.sessions.push(item),
+            Err(SessionCatalogError::Unsupported) => self.unavailable = true,
+            Err(error) => return Err(error),
+        }
+        if self.sessions.len() == self.max_sessions {
+            self.has_more = true;
+            if let Some(dir) = completed_dir_if_done {
+                self.last_scanned = Some(format!("{}/", dir.to_string_lossy()));
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn completed_directory(&self, path: &str) -> bool {
@@ -4554,6 +4422,80 @@ fn command(
         events,
     )
     .map_err(|_| SessionImportServiceError::Corrupt)
+}
+
+fn fill_prospective_record_start(
+    root: &ConfinedRoot,
+    metadata: &mut SessionMetadata,
+    deadline: Instant,
+) -> Result<(), ()> {
+    let Some(origin) = metadata.prospective_origin.as_mut() else {
+        return Ok(());
+    };
+    if origin.closed || origin.record_start.is_some() {
+        return Ok(());
+    }
+    let identity = root
+        .probe_regular_file(Path::new(&metadata.source_path), deadline)
+        .ok()
+        .flatten()
+        .ok_or(())?;
+    origin.record_start = prospective_record_start(
+        root,
+        &metadata.source_path,
+        identity,
+        origin.observed_end,
+        deadline,
+    )
+    .map_err(|_| ())?;
+    Ok(())
+}
+
+fn has_complete_live_append(
+    root: &ConfinedRoot,
+    old: &SessionImportCurrent,
+    metadata: &SessionMetadata,
+    initial_ready: bool,
+    deadline: Instant,
+) -> bool {
+    let Some(origin) = old.metadata.prospective_origin.as_ref() else {
+        return false;
+    };
+    if origin.closed
+        || metadata.source_revision != old.metadata.source_revision
+        || (!initial_ready && metadata.file_size <= old.metadata.file_size)
+    {
+        return false;
+    }
+    let Some(start) = metadata
+        .prospective_origin
+        .as_ref()
+        .and_then(|origin| origin.record_start)
+    else {
+        return false;
+    };
+    let Ok(Some(identity)) = root.probe_regular_file(Path::new(&metadata.source_path), deadline)
+    else {
+        return false;
+    };
+    let after = if initial_ready {
+        0
+    } else {
+        start.max(old.metadata.file_size)
+    };
+    metadata.file_size == identity.size
+        && has_complete_record_after(root, &metadata.source_path, identity, after, deadline)
+}
+
+fn distinct_updated_sessions(payloads: &[JournalPayload]) -> usize {
+    payloads
+        .iter()
+        .filter_map(|payload| match payload {
+            JournalPayload::SessionImportEventRecorded(event) => Some(event.source_key()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 fn is_initial_prospective_ready(old: &SessionImportCurrent, metadata: &SessionMetadata) -> bool {

@@ -83,30 +83,10 @@ impl ParsedRecoveryCommand {
 }
 
 fn parse_pi_bash_barrier_payload(raw: &str, observed_cwd: &str) -> Option<ParsedRecoveryCommand> {
-    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let object = parsed.as_object()?;
-    if let Some(tool_name) = object.get("tool_name").and_then(serde_json::Value::as_str) {
-        if tool_name != "bash" {
-            return None;
-        }
-        let command = object
-            .get("tool_input")
-            .and_then(serde_json::Value::as_object)
-            .and_then(|input| input.get("command"))
-            .and_then(serde_json::Value::as_str)?;
-        let cwd = object
-            .get("cwd")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(observed_cwd);
-        return Some(ParsedRecoveryCommand::PiBash {
-            command: command.to_owned(),
-            cwd: cwd.to_owned(),
-        });
-    }
-    let command = object.get("command").and_then(serde_json::Value::as_str)?;
+    let (command, cwd) = evertrace_pi::recovery::parse_pi_bash_payload(raw)?;
     Some(ParsedRecoveryCommand::PiBash {
-        command: command.to_owned(),
-        cwd: observed_cwd.to_owned(),
+        command,
+        cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
     })
 }
 
