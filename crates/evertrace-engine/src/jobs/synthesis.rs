@@ -226,6 +226,17 @@ impl SynthesisPlanner {
         }
     }
 
+    pub(crate) fn share_concurrency(
+        &mut self,
+        concurrency: std::sync::Arc<crate::provider::ProviderConcurrency>,
+    ) {
+        concurrency.set_limit(self.llm.max_concurrency);
+        self.concurrency = concurrency;
+        self.provider =
+            SemanticProvider::with_concurrency(&self.llm, std::sync::Arc::clone(&self.concurrency))
+                .ok();
+    }
+
     pub fn with_inventory(mut self, inventory: Option<super::InventoryWorker>) -> Self {
         self.inventory = inventory;
         self

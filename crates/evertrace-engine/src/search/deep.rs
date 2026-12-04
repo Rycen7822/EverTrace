@@ -9,7 +9,6 @@ use evertrace_domain::{
     query::{SearchCandidate, SearchContext},
     semantic::DerivationQuotaUsage,
 };
-use evertrace_store::DurableJob;
 
 use crate::{
     WriterHandle,
@@ -36,7 +35,7 @@ fn current_utc_us() -> Option<i64> {
 pub(crate) async fn rewrite_deep_queries(
     llm_cfg: &LlmConfig,
     search_cfg: &SearchConfig,
-    budget: Option<(&WriterHandle, u64, &[DurableJob])>,
+    writer: Option<&WriterHandle>,
     protected_query: &str,
     authorized_r1: &[SearchCandidate],
     deadline: Instant,
@@ -52,7 +51,14 @@ pub(crate) async fn rewrite_deep_queries(
     if llm_wall.is_zero() {
         return Vec::new();
     }
-    let Ok(provider) = SemanticProvider::new(llm_cfg) else {
+    let provider_result = match writer {
+        Some(handle) => SemanticProvider::with_concurrency(
+            llm_cfg,
+            handle.llm_concurrency(llm_cfg.max_concurrency),
+        ),
+        None => SemanticProvider::new(llm_cfg),
+    };
+    let Ok(provider) = provider_result else {
         return Vec::new();
     };
     let max_snippets = usize::from(search_cfg.deep_candidate_limit.clamp(1, 16));
@@ -77,7 +83,7 @@ pub(crate) async fn rewrite_deep_queries(
     let max_output_tokens = llm_cfg
         .daily_output_token_budget
         .clamp(1, DEEP_SEARCH_MAX_OUTPUT_TOKENS);
-    let reservation = if let Some((writer, frontier, jobs)) = budget {
+    let reservation = if let Some(writer) = writer {
         let Some(now_us) = current_utc_us() else {
             return Vec::new();
         };
@@ -98,7 +104,7 @@ pub(crate) async fn rewrite_deep_queries(
             .unwrap_or(u64::MAX),
         };
         match writer
-            .try_reserve_deep_search_llm(now_us, frontier, jobs, llm_cfg, reserve)
+            .try_reserve_deep_search_llm(now_us, llm_cfg, reserve)
             .await
         {
             Ok(Some(reservation)) => Some(reservation),
@@ -107,11 +113,22 @@ pub(crate) async fn rewrite_deep_queries(
     } else {
         None
     };
-    let Ok(outcome) = provider
+    let outcome = match provider
         .evaluate_deep_search(&input, max_output_tokens, llm_wall)
         .await
-    else {
-        return Vec::new();
+    {
+        Ok(outcome) => outcome,
+        Err(
+            crate::provider::ProviderError::MissingSecret
+            | crate::provider::ProviderError::RequestOversize
+            | crate::provider::ProviderError::Disabled,
+        ) => {
+            if let Some(reservation) = reservation {
+                reservation.cancel();
+            }
+            return Vec::new();
+        }
+        Err(_) => return Vec::new(),
     };
     if let Some(reservation) = reservation {
         reservation.finish(
@@ -591,12 +608,34 @@ mod tests {
         let search_cfg = SearchConfig::default();
         let r1 = vec![make_candidate("c1", "partial snippet", &["fts"])];
         let frontier = writer.sync_frontier().await.unwrap();
+        let now_us = current_utc_us().unwrap();
+
+        // 0. Pre-send failure (MissingSecret) must NOT consume daily quota.
+        let missing_key_cfg = LlmConfig {
+            api_key_env: "EVERTRACE_UNSET_DEEP_SEARCH_KEY_FOR_TEST".into(),
+            ..llm_cfg.clone()
+        };
+        let pre_send = rewrite_deep_queries(
+            &missing_key_cfg,
+            &search_cfg,
+            Some(&writer),
+            "显存爆了",
+            &r1,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert!(pre_send.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let after_pre_send = writer.llm_daily_usage(now_us, frontier, &[]).await.unwrap();
+        assert_eq!(after_pre_send.calls, 0);
+        assert_eq!(after_pre_send.input_tokens, 0);
+        assert_eq!(after_pre_send.output_tokens, 0);
 
         // 1. Invalid schema response still settles provider-reported tokens and uses strict 512 cap.
         let bad = rewrite_deep_queries(
             &llm_cfg,
             &search_cfg,
-            Some((&writer, frontier, &[])),
+            Some(&writer),
             "显存爆了",
             &r1,
             Instant::now() + Duration::from_secs(5),
@@ -605,7 +644,6 @@ mod tests {
         assert!(bad.is_empty());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        let now_us = current_utc_us().unwrap();
         let after_bad = writer.llm_daily_usage(now_us, frontier, &[]).await.unwrap();
         assert_eq!(after_bad.calls, 1);
         assert_eq!(after_bad.input_tokens, 25);
@@ -615,7 +653,7 @@ mod tests {
         let second = rewrite_deep_queries(
             &llm_cfg,
             &search_cfg,
-            Some((&writer, frontier, &[])),
+            Some(&writer),
             "显存爆了",
             &r1,
             Instant::now() + Duration::from_secs(5),
@@ -634,7 +672,7 @@ mod tests {
         let third = rewrite_deep_queries(
             &llm_cfg,
             &search_cfg,
-            Some((&writer, frontier, &[])),
+            Some(&writer),
             "显存爆了",
             &r1,
             Instant::now() + Duration::from_secs(5),
@@ -659,7 +697,7 @@ mod tests {
         let after_restart = rewrite_deep_queries(
             &llm_cfg,
             &search_cfg,
-            Some((&reopened_writer, reopened_frontier, &[])),
+            Some(&reopened_writer),
             "显存爆了",
             &r1,
             Instant::now() + Duration::from_secs(5),

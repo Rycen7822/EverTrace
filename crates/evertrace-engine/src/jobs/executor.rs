@@ -225,6 +225,20 @@ impl DeepSearchLlmReservation {
         self.finished = true;
     }
 
+    /// Release a reservation for a request that definitely failed before leaving the process
+    /// (for example `MissingSecret` or `RequestOversize`) without charging daily quota.
+    pub(crate) fn cancel(mut self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.utc_day == self.utc_day {
+            guard.reserved = sub_quota_usage(guard.reserved, self.reserved);
+            guard.persist();
+        }
+        self.finished = true;
+    }
+
     fn settle(&self, actual: evertrace_domain::semantic::DerivationQuotaUsage) {
         let mut guard = self
             .state
@@ -262,6 +276,8 @@ pub struct WriterHandle {
     recall_frontier: watch::Sender<u64>,
     background_frontier: watch::Sender<u64>,
     interactive_llm: Arc<std::sync::Mutex<InteractiveLlmDailyState>>,
+    llm_concurrency: Arc<crate::provider::ProviderConcurrency>,
+    llm_admission: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl WriterHandle {
@@ -319,15 +335,29 @@ impl WriterHandle {
         Ok(add_quota_usage(persisted, interactive))
     }
 
+    pub(crate) fn llm_concurrency(&self, limit: u8) -> Arc<crate::provider::ProviderConcurrency> {
+        self.llm_concurrency.set_limit(limit);
+        Arc::clone(&self.llm_concurrency)
+    }
+
+    pub(crate) async fn lock_llm_admission(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.llm_admission).lock_owned().await
+    }
+
     pub(crate) async fn try_reserve_deep_search_llm(
         &self,
         at: i64,
-        frontier: u64,
-        jobs: &[DurableJob],
         llm: &evertrace_domain::config::LlmConfig,
         reserve: evertrace_domain::semantic::DerivationQuotaUsage,
     ) -> Result<Option<DeepSearchLlmReservation>, WriterActorError> {
-        let persisted = self.persisted_llm_daily_usage(at, frontier, jobs).await?;
+        let _gate = self.lock_llm_admission().await;
+        let current_snap = self.project().await?;
+        let scheduler_view =
+            RuntimeSchedulerView::from_rows(current_snap.frontier, &current_snap.rows)
+                .map_err(map_store_error)?;
+        let persisted = self
+            .persisted_llm_daily_usage(at, current_snap.frontier, &scheduler_view.jobs)
+            .await?;
         let utc_day = at.div_euclid(86_400_000_000);
         let max_wall_us = llm
             .daily_wall_time_budget
@@ -1275,6 +1305,10 @@ pub fn spawn_writer(
             interactive_llm: Arc::new(std::sync::Mutex::new(InteractiveLlmDailyState::load(
                 readers.data_dir(),
             ))),
+            llm_concurrency: crate::provider::ProviderConcurrency::new(
+                evertrace_domain::config::LlmConfig::default().max_concurrency,
+            ),
+            llm_admission: Arc::new(tokio::sync::Mutex::new(())),
             sender,
             readers,
             startup_ready,
