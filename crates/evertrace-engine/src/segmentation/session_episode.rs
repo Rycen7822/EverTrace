@@ -874,6 +874,78 @@ fn derive_session_buffer_with_cache(
     )
 }
 
+pub(crate) struct SourceOrderKey<'a> {
+    pub(crate) source_instance_id: &'a SourceInstanceId,
+    pub(crate) source_revision: &'a SourceRevision,
+    pub(crate) source_sequence: u64,
+    pub(crate) event_time_us: i64,
+    pub(crate) journal_seq: u64,
+    pub(crate) obs_id: SourceObservationId,
+}
+
+/// Orders observations chronologically across distinct rollout sources while strictly
+/// preserving each source's internal `source_sequence` order via a total-order key.
+pub(crate) fn sort_source_chronological<T>(
+    items: &mut Vec<T>,
+    key_fn: impl Fn(&T) -> SourceOrderKey<'_>,
+) {
+    if items.len() <= 1 {
+        return;
+    }
+    let mut by_source: BTreeMap<(SourceInstanceId, SourceRevision), Vec<usize>> = BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        let key = key_fn(item);
+        by_source
+            .entry((key.source_instance_id.clone(), key.source_revision.clone()))
+            .or_default()
+            .push(idx);
+    }
+    let mut sort_keys = vec![None; items.len()];
+    for (stream_id, mut indices) in by_source {
+        indices.sort_by(|&a, &b| {
+            let ka = key_fn(&items[a]);
+            let kb = key_fn(&items[b]);
+            ka.source_sequence
+                .cmp(&kb.source_sequence)
+                .then_with(|| ka.journal_seq.cmp(&kb.journal_seq))
+                .then_with(|| ka.obs_id.cmp(&kb.obs_id))
+        });
+        let stream_min_time = indices
+            .iter()
+            .map(|&idx| key_fn(&items[idx]).event_time_us)
+            .min()
+            .unwrap_or(0);
+        let stream_min_journal = indices
+            .iter()
+            .map(|&idx| key_fn(&items[idx]).journal_seq)
+            .min()
+            .unwrap_or(0);
+        let mut running_time = i64::MIN;
+        for idx in indices {
+            let key = key_fn(&items[idx]);
+            running_time = running_time.max(key.event_time_us);
+            sort_keys[idx] = Some((
+                running_time,
+                stream_min_time,
+                stream_min_journal,
+                stream_id.0.clone(),
+                stream_id.1.clone(),
+                key.source_sequence,
+                key.journal_seq,
+                key.obs_id,
+            ));
+        }
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| sort_keys[a].cmp(&sort_keys[b]));
+    let mut slots: Vec<Option<T>> = items.drain(..).map(Some).collect();
+    for idx in order {
+        if let Some(item) = slots[idx].take() {
+            items.push(item);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_session_buffer(
     current: &CurrentFacts,
@@ -974,11 +1046,13 @@ fn build_session_buffer(
         return Ok(None);
     }
 
-    items.sort_by(|left, right| {
-        left.source_sequence
-            .cmp(&right.source_sequence)
-            .then_with(|| left.journal_seq.cmp(&right.journal_seq))
-            .then_with(|| left.obs_id.cmp(&right.obs_id))
+    sort_source_chronological(&mut items, |item| SourceOrderKey {
+        source_instance_id: &item.source_instance_id,
+        source_revision: &item.source_revision,
+        source_sequence: item.source_sequence,
+        event_time_us: item.event_time_us,
+        journal_seq: item.journal_seq,
+        obs_id: item.obs_id,
     });
 
     let all_messages = collect_boundary_messages(&items);
@@ -1567,12 +1641,9 @@ fn session_import_gate_from_views(
     jobs: &RuntimeSchedulerView,
     session_id: &str,
 ) -> SessionImportGate {
-    let active_import = jobs.jobs.iter().any(|job| {
-        job.kind == "session_import_v1"
-            && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
-            && job.idempotency_key.strip_prefix("session_import:") == Some(session_id)
-    });
     let mut imported = false;
+    let mut active_rollout_body = false;
+    let mut source_keys = BTreeSet::new();
     for entry in view
         .sessions
         .values()
@@ -1583,6 +1654,13 @@ fn session_import_gate_from_views(
                 rejected: true,
                 imported_and_idle: false,
             };
+        }
+        source_keys.insert(entry.source_key());
+        if matches!(
+            entry.body_state,
+            SessionBodyState::Queued | SessionBodyState::Importing
+        ) {
+            active_rollout_body = true;
         }
         let final_body = match entry.body_state {
             SessionBodyState::Imported => entry
@@ -1601,6 +1679,20 @@ fn session_import_gate_from_views(
             imported = true;
         }
     }
+    let rollout_prefix = format!("session-rollout:{session_id}:");
+    let active_import = active_rollout_body
+        || jobs.jobs.iter().any(|job| {
+            job.kind == "session_import_v1"
+                && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+                && job
+                    .idempotency_key
+                    .strip_prefix("session_import:")
+                    .is_some_and(|key| {
+                        key == session_id
+                            || source_keys.contains(key)
+                            || key.starts_with(&rollout_prefix)
+                    })
+        });
     SessionImportGate {
         rejected: false,
         imported_and_idle: imported && !active_import,
@@ -3253,5 +3345,181 @@ mod tests {
             covered_session_jobs(&view, config_hash, now_us + 86_400_000_000);
         assert!(active_after.contains(sid));
         assert!(!deferred_after.contains(sid));
+    }
+
+    #[test]
+    fn source_keyed_import_job_blocks_imported_and_idle() {
+        let sid = "sess-multi-rollout-import";
+        let rollout1 = format!("session-rollout:{sid}:rollout-1");
+        let rollout2 = format!("session-rollout:{sid}:rollout-2");
+        let mut sessions = BTreeMap::new();
+        sessions.insert(
+            rollout1.clone(),
+            evertrace_store::SessionImportCurrent {
+                session_id: sid.to_owned(),
+                source_instance_id: Some(rollout1.clone()),
+                revision: 1,
+                source_event_seq: 1,
+                body_state: SessionBodyState::Imported,
+                access_decision: Some(SessionAccessDecision::Approved),
+                metadata: evertrace_store::SessionMetadata {
+                    source_path: "/tmp/rollout-1.jsonl".into(),
+                    source_format: "codex_session_jsonl".into(),
+                    started_at_us: Some(1_000),
+                    ended_at_us: Some(2_000),
+                    host: None,
+                    model_profile: None,
+                    workspace_hint: Some("/tmp/repo".into()),
+                    repository_hint: None,
+                    worktree_hint: None,
+                    workspace_resolution_kind: evertrace_store::WorkspaceResolutionKind::Repository,
+                    resolved_repository_instance_id: None,
+                    resolved_worktree_instance_id: None,
+                    repository_read_restrictions: None,
+                    prospective_origin: None,
+                    file_size: 100,
+                    file_mtime_us: 2_000,
+                    source_fingerprint: "b".repeat(64),
+                    source_revision: SourceRevision::parse("rev-1").unwrap(),
+                    parser_version: 2,
+                    metadata_state: evertrace_store::MetadataState::Discovered,
+                },
+            },
+        );
+        let view = SessionImportCurrentView {
+            frontier: 10,
+            sessions,
+        };
+        let active_job = DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: format!("session_import:{rollout2}"),
+            target_revision: rollout2.clone(),
+            target_watermark: 1,
+            target_generation: 1,
+            kind: "session_import_v1".into(),
+            algorithm_revision: "session_import_v1".into(),
+            model_id: None,
+            priority: 1,
+            state: JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [1; 32],
+            budget: JobBudget {
+                max_items: 1,
+                max_bytes: None,
+                max_input_tokens: None,
+                max_output_tokens: None,
+                max_calls: None,
+                max_wall_time_ms: 5_000,
+            },
+            terminal: None,
+            lease_until_us: None,
+        };
+        let jobs_active = RuntimeSchedulerView {
+            frontier: 10,
+            jobs: vec![active_job],
+            dirty: Vec::new(),
+            outbox: Vec::new(),
+        };
+        let gate_active = session_import_gate_from_views(&view, &jobs_active, sid);
+        assert!(!gate_active.rejected);
+        assert!(
+            !gate_active.imported_and_idle,
+            "active source-keyed rollout import must prevent premature FinalFlush"
+        );
+
+        let jobs_idle = RuntimeSchedulerView {
+            frontier: 10,
+            jobs: Vec::new(),
+            dirty: Vec::new(),
+            outbox: Vec::new(),
+        };
+        let gate_idle = session_import_gate_from_views(&view, &jobs_idle, sid);
+        assert!(!gate_idle.rejected);
+        assert!(gate_idle.imported_and_idle);
+    }
+
+    #[test]
+    fn multi_rollout_buffer_orders_chronologically_without_comparing_source_local_offsets() {
+        let repo = RepositoryId::new_v7();
+        let wt = WorktreeId::new_v7();
+        let sid = "sess-multi-rollout-order";
+        let src1 = format!("session-rollout:{sid}:rollout-early");
+        let src2 = format!("session-rollout:{sid}:rollout-late");
+        let cfg = SessionSegmentationConfig::default();
+
+        // Rollout 1 happened earlier (seq=1,2 -> event_time=1000,2000) with LARGE byte offsets (5000, 9000).
+        // Rollout 2 happened later (seq=3,4 -> event_time=3000,4000) with TINY byte offsets (50, 120).
+        let mut rows = Vec::new();
+        rows.extend(receipt_and_surface(
+            sid,
+            &src1,
+            5_000,
+            1,
+            Some(repo),
+            Some(wt),
+            ObservationRole::Message,
+            None,
+            "early rollout message 1",
+            true,
+            None,
+        ));
+        rows.extend(receipt_and_surface(
+            sid,
+            &src1,
+            9_000,
+            2,
+            Some(repo),
+            Some(wt),
+            ObservationRole::Message,
+            None,
+            "early rollout message 2",
+            true,
+            None,
+        ));
+        rows.extend(receipt_and_surface(
+            sid,
+            &src2,
+            50,
+            3,
+            Some(repo),
+            Some(wt),
+            ObservationRole::Message,
+            None,
+            "late rollout message 3",
+            true,
+            None,
+        ));
+        rows.extend(receipt_and_surface(
+            sid,
+            &src2,
+            120,
+            4,
+            Some(repo),
+            Some(wt),
+            ObservationRole::Message,
+            None,
+            "late rollout message 4",
+            true,
+            Some(120),
+        ));
+        let current = CurrentFacts::try_from(ProjectionSnapshot { frontier: 4, rows }).unwrap();
+        let buffer = derive_session_buffer(&current, None, sid, &cfg)
+            .unwrap()
+            .expect("multi-rollout session must produce a buffer");
+        let texts = buffer
+            .boundary_messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            vec![
+                "early rollout message 1",
+                "early rollout message 2",
+                "late rollout message 3",
+                "late rollout message 4",
+            ]
+        );
     }
 }

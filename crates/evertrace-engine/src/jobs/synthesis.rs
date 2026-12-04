@@ -1585,7 +1585,10 @@ fn direct_session_episode_input(
         }
     }
     struct DirectEntry {
+        source_instance_id: evertrace_domain::evidence::SourceInstanceId,
+        source_revision: evertrace_domain::evidence::SourceRevision,
         source_sequence: u64,
+        event_time_us: i64,
         journal_seq: u64,
         obs_id: evertrace_domain::ids::SourceObservationId,
         reference: String,
@@ -1614,7 +1617,10 @@ fn direct_session_episode_input(
             continue;
         };
         raw_entries.push(DirectEntry {
+            source_instance_id: receipt.source_instance_id.clone(),
+            source_revision: receipt.source_revision.clone(),
             source_sequence: receipt.source_sequence,
+            event_time_us: receipt.event_time_us,
             journal_seq,
             obs_id: receipt.source_observation_id,
             reference,
@@ -1624,11 +1630,15 @@ fn direct_session_episode_input(
             text,
         });
     }
-    raw_entries.sort_by(|left, right| {
-        left.source_sequence
-            .cmp(&right.source_sequence)
-            .then_with(|| left.journal_seq.cmp(&right.journal_seq))
-            .then_with(|| left.obs_id.cmp(&right.obs_id))
+    crate::segmentation::session_episode::sort_source_chronological(&mut raw_entries, |entry| {
+        crate::segmentation::session_episode::SourceOrderKey {
+            source_instance_id: &entry.source_instance_id,
+            source_revision: &entry.source_revision,
+            source_sequence: entry.source_sequence,
+            event_time_us: entry.event_time_us,
+            journal_seq: entry.journal_seq,
+            obs_id: entry.obs_id,
+        }
     });
 
     // Deduplicate adjacent response_item + event_msg mirror copies while preferring
@@ -1693,14 +1703,45 @@ fn direct_session_episode_input(
         deduped
     };
 
+    const DIRECT_SESSION_INPUT_MAX_BYTES: usize = 72 * 1024;
+    let per_item_limit = if selected.is_empty() {
+        4096
+    } else {
+        let total_raw = selected
+            .iter()
+            .map(|entry| entry.text.len().min(4096).saturating_add(160))
+            .sum::<usize>();
+        if total_raw > DIRECT_SESSION_INPUT_MAX_BYTES {
+            (DIRECT_SESSION_INPUT_MAX_BYTES / selected.len())
+                .saturating_sub(160)
+                .clamp(256, 4096)
+        } else {
+            4096
+        }
+    };
+
     let mut refs = Vec::with_capacity(selected.len());
     let mut delta = Vec::with_capacity(selected.len());
     let mut truncated_refs = Vec::new();
+    let mut used_bytes = 0_usize;
+    let mut dropped_by_bytes = false;
     for entry in selected {
-        let (value, was_truncated) = bounded_protected_text(&entry.text);
+        let (value, was_truncated) = bounded_protected_text_with_limit(&entry.text, per_item_limit);
         if value.trim().is_empty() {
             continue;
         }
+        let item_bytes = serde_json::to_vec(&value)
+            .map(|bytes| bytes.len())
+            .unwrap_or(value.len())
+            .saturating_add(entry.reference.len())
+            .saturating_add(128);
+        if !delta.is_empty()
+            && used_bytes.saturating_add(item_bytes) > DIRECT_SESSION_INPUT_MAX_BYTES
+        {
+            dropped_by_bytes = true;
+            continue;
+        }
+        used_bytes = used_bytes.saturating_add(item_bytes);
         if was_truncated {
             truncated_refs.push(entry.reference.clone());
         }
@@ -1713,20 +1754,26 @@ fn direct_session_episode_input(
     }
     refs.sort();
     truncated_refs.sort();
-    let input_omission = if !truncated_refs.is_empty() || dropped_by_cap {
+    let dropped_any = dropped_by_cap || dropped_by_bytes;
+    let input_omission = if !truncated_refs.is_empty() || dropped_any {
         Some(evertrace_domain::semantic::SemanticOmission {
             category: "episode_input_budget".into(),
-            reason: match (!truncated_refs.is_empty(), dropped_by_cap) {
-                (true, true) => {
-                    "Long protected inputs were head+tail clipped to 4096 bytes and excess episode observations beyond 64 items were omitted.".into()
-                }
-                (true, false) => {
-                    "Long protected inputs were head+tail clipped to 4096 bytes; omitted middle segments were not summarized.".into()
-                }
-                (false, true) => {
-                    "Excess episode observations beyond 64 items were omitted after prioritizing conversation messages and head+tail tool rows."
-                        .into()
-                }
+            reason: match (!truncated_refs.is_empty(), dropped_any) {
+                (true, true) => concat!(
+                    "Long protected inputs were head+tail clipped and excess episode ",
+                    "observations were omitted to stay within the provider request budget."
+                )
+                .into(),
+                (true, false) => concat!(
+                    "Long protected inputs were head+tail clipped within the provider ",
+                    "request budget; omitted middle segments were not summarized."
+                )
+                .into(),
+                (false, true) => concat!(
+                    "Excess episode observations were omitted within the provider request ",
+                    "budget after prioritizing conversation messages and head+tail tool rows."
+                )
+                .into(),
                 (false, false) => unreachable!(),
             },
             direct_refs: truncated_refs,
@@ -3470,5 +3517,320 @@ mod daily_usage_tests {
         };
         assert_eq!(prepared.input.direct_delta.len(), 64);
         assert_eq!(prepared.input.source_refs.len(), 64);
+    }
+
+    #[test]
+    fn direct_session_episode_synthesis_bounds_aggregate_input_below_provider_request_limit() {
+        use evertrace_domain::{
+            evidence::{
+                CaptureCompleteness, ContentTrust, EvidenceByteRange, EvidenceSourceKind,
+                ObservationRole, ProtectedPresentation, SourceArchiveMode, SourceInstanceId,
+                SourceObservation, SourceReceipt, SourceRecordIdentity, SourceRevision,
+                SourceRevisionMode, SourceRole, source_observation_id, source_receipt_id,
+            },
+            ids::{
+                RepositoryId, SourceObservationId, TaskId, WorkEpisodeId, WorkstreamId, WorktreeId,
+            },
+            work::{
+                BoundaryStatus, CaptureSummary, EpisodeLifecycle, PendingDeltaStats,
+                PendingSemanticInterval, PhaseContract, PhaseKind,
+            },
+        };
+        use evertrace_store::{ObjectFamily, ObjectRow, ObjectRowClass, ProjectionSnapshot};
+
+        let task_id = TaskId::new_v7();
+        let workstream_id = WorkstreamId::new_v7();
+        let episode_id = WorkEpisodeId::new_v7();
+        let episode_revision_id = RevisionId::new_v7();
+        let repo_id = RepositoryId::new_v7();
+        let wt_id = WorktreeId::new_v7();
+        let source =
+            SourceInstanceId::parse("session-rollout:s-big:019d0000-0000-7000-8000-000000000101")
+                .unwrap();
+        let revision = SourceRevision::parse("rev-1").unwrap();
+
+        let mut rows = Vec::new();
+        let mut obs_refs: Vec<SourceObservationId> = Vec::new();
+        let long_payload = "x".repeat(5_000);
+        for idx in 1_u64..=40 {
+            let record = SourceRecordIdentity::parse(format!("big-{idx:03}")).unwrap();
+            let obs_id = source_observation_id(&source, &revision, &record).unwrap();
+            let receipt_id = source_receipt_id(&source, &revision, &record).unwrap();
+            obs_refs.push(obs_id);
+            let text = format!(
+                r#"{{"type":"event_msg","payload":{{"type":"agent_message","message":"msg-{idx:03}-{long_payload}"}}}}"#
+            );
+            let receipt = SourceReceipt {
+                source_receipt_id: receipt_id,
+                source_observation_id: obs_id,
+                source_instance_id: source.clone(),
+                source_kind: EvidenceSourceKind::CodexSessionJsonl,
+                identity_domain: "codex-session-jsonl-v1".into(),
+                source_ref: "session:s-big".into(),
+                source_session_ref: "s-big".into(),
+                source_revision: revision.clone(),
+                source_record_identity: record.clone(),
+                identity_strength:
+                    evertrace_domain::evidence::IdentityStrength::StableSourceSequence,
+                source_sequence: idx,
+                source_sequence_origin: Some(0),
+                task_id: None,
+                repository_instance_id: Some(repo_id),
+                worktree_instance_id: Some(wt_id),
+                source_byte_range: Some(EvidenceByteRange {
+                    start: idx,
+                    end: idx + 1,
+                }),
+                spool_byte_range: EvidenceByteRange {
+                    start: idx,
+                    end: idx + 1,
+                },
+                source_revision_mode: SourceRevisionMode::Append,
+                previous_source_revision: None,
+                close_watermark: (idx == 40).then_some(40),
+                observation_role: ObservationRole::Message,
+                unsupported_record_classification: None,
+                capture_completeness: CaptureCompleteness::Complete,
+                archive_mode: SourceArchiveMode::Exact,
+                cas_ref: "a".repeat(64),
+                protected_length: text.len() as u64,
+                original_length: text.len() as u64,
+                protected_secret_digest: None,
+                protected_presentation: Some(ProtectedPresentation::Inline { text }),
+                redaction_spans: Vec::new(),
+                adapter_revision: 1,
+                adapter_manifest_ref: "codex-session-import-v1".into(),
+                eligible_event_manifest_ref: "codex-session-import-events-v1".into(),
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                protection_key_generation: 1,
+                event_time_us: (idx as i64) * 1_000,
+                recorded_at_us: (idx as i64) * 1_000,
+                event_time_provenance: None,
+                lifecycle: None,
+            };
+            receipt.validate().unwrap();
+            let obs = SourceObservation {
+                source_observation_id: obs_id,
+                source_instance_id: source.clone(),
+                source_revision: revision.clone(),
+                source_record_identity: record,
+                observation_role: ObservationRole::Message,
+                identity_strength:
+                    evertrace_domain::evidence::IdentityStrength::StableSourceSequence,
+                payload_fingerprint: "b".repeat(64),
+                source_receipt_ref: receipt_id,
+                source_role: SourceRole::Imported,
+                content_trust: ContentTrust::ImportedClaim,
+                capture_completeness: CaptureCompleteness::Complete,
+                adapter_revision: 1,
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                correlation: evertrace_domain::evidence::HostCorrelationEvidence {
+                    occurrence_schema_version: 1,
+                    host_instance_id: None,
+                    host_trace_lineage_id: None,
+                    host_lane_key: None,
+                    canonical_event_family: None,
+                    native_request_id: None,
+                    physical_execution_ordinal: None,
+                    pairing_role: ObservationRole::Message,
+                    field_provenance: Vec::new(),
+                    adapter_manifest_ref: "codex-session-import-v1".into(),
+                    adapter_revision: 1,
+                    strong_gate_receipt_ref: None,
+                    admission: evertrace_domain::evidence::CorrelationAdmission::Unavailable,
+                    partial_correlation_ref: None,
+                    possible_duplicate_group_id: None,
+                },
+                scope_effect_claims: Vec::new(),
+                source_local_evidence: None,
+            };
+            obs.validate().unwrap();
+            rows.push(ObjectRow {
+                row_id: format!("object:evidence:source_receipt:{receipt_id}"),
+                row_class: Some(ObjectRowClass::Object),
+                object_family: Some(ObjectFamily::Evidence),
+                object_kind: Some("source_receipt".into()),
+                object_id: Some(receipt_id.to_string()),
+                current_revision_id: Some(receipt_id.to_string()),
+                lifecycle: Some("immutable".into()),
+                epistemic: Some("observed".into()),
+                authority: Some("none".into()),
+                publication_state: None,
+                support_state: None,
+                project_id: None,
+                repository_id: Some(repo_id.to_string()),
+                worktree_id: Some(wt_id.to_string()),
+                task_id: None,
+                workstream_id: None,
+                session_id: None,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::SourceReceiptRecorded(Box::new(
+                        receipt,
+                    )))
+                    .unwrap()
+                    .into(),
+                ),
+                source_event_seq: idx,
+                projection_generation: 1,
+            });
+            rows.push(ObjectRow {
+                row_id: format!("object:evidence:source_observation:{obs_id}"),
+                row_class: Some(ObjectRowClass::Object),
+                object_family: Some(ObjectFamily::Evidence),
+                object_kind: Some("source_observation".into()),
+                object_id: Some(obs_id.to_string()),
+                current_revision_id: Some(obs_id.to_string()),
+                lifecycle: Some("immutable".into()),
+                epistemic: Some("observed".into()),
+                authority: Some("none".into()),
+                publication_state: None,
+                support_state: None,
+                project_id: None,
+                repository_id: None,
+                worktree_id: None,
+                task_id: None,
+                workstream_id: None,
+                session_id: None,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::SourceObservationRecorded(Box::new(
+                        obs,
+                    )))
+                    .unwrap()
+                    .into(),
+                ),
+                source_event_seq: idx,
+                projection_generation: 1,
+            });
+        }
+        obs_refs.sort();
+        let episode = WorkEpisode {
+            episode_id,
+            revision_id: episode_revision_id,
+            predecessor_revision_id: None,
+            revision_generation: 1,
+            task_id,
+            workstream_id,
+            repository_instance_id: Some(repo_id),
+            worktree_instance_id: Some(wt_id),
+            phase_contract: PhaseContract {
+                local_goal: "Long outputs episode".into(),
+                phase_kind: PhaseKind::Execute,
+                phase_label: "exec".into(),
+                primary_targets: vec![],
+                entry_conditions: vec![],
+                acceptance_boundary: "done".into(),
+                expected_state_transition: "done".into(),
+            },
+            lifecycle_status: EpisodeLifecycle::Closed,
+            boundary_status: BoundaryStatus::Confirmed,
+            source_watermark: 40,
+            semantic_watermark: 0,
+            confirmation_watermark: 40,
+            capture_watermark: 0,
+            entry_worktree_snapshot_id: None,
+            exit_worktree_snapshot_id: None,
+            session_ids: vec!["s-big".into()],
+            execution_lane_ids: vec![],
+            attempt_ids: vec![],
+            competing_attempt_group_ids: vec![],
+            operation_burst_refs: vec![],
+            worktree_transition_refs: vec![],
+            failed_attempt_ids: vec![],
+            interrupted_attempt_ids: vec![],
+            returned_but_unselected_attempt_ids: vec![],
+            selected_attempt_ids: vec![],
+            failure_refs: vec![],
+            interruption_refs: vec![],
+            completed_outcome_refs: vec![],
+            selected_outcome_refs: vec![],
+            verification_refs: vec![],
+            open_loops: vec![],
+            checkpoint_refs: vec![],
+            capture_receipt_revision_ids: vec![],
+            capture_gap_refs: vec![],
+            capture_outage_refs: vec![],
+            pending_delta_stats: PendingDeltaStats::default(),
+            pending_semantic_delta: Some(PendingSemanticInterval {
+                after_watermark: 0,
+                through_watermark: 40,
+            }),
+            boundary_candidate: None,
+            capture_summary: CaptureSummary::default(),
+            segmentation_correction_refs: vec![],
+            work_artifact_refs: vec![],
+            semantic_digest_refs: vec![],
+            source_observation_refs: obs_refs,
+        };
+        rows.push(ObjectRow {
+            row_id: format!("object:work:work_episode:{episode_revision_id}"),
+            row_class: Some(ObjectRowClass::Object),
+            object_family: Some(ObjectFamily::Work),
+            object_kind: Some("work_episode".into()),
+            object_id: Some(episode_id.to_string()),
+            current_revision_id: Some(episode_revision_id.to_string()),
+            lifecycle: Some("closed".into()),
+            epistemic: Some("current".into()),
+            authority: Some("none".into()),
+            publication_state: None,
+            support_state: None,
+            project_id: None,
+            repository_id: Some(repo_id.to_string()),
+            worktree_id: Some(wt_id.to_string()),
+            task_id: Some(task_id.to_string()),
+            workstream_id: Some(workstream_id.to_string()),
+            session_id: None,
+            payload_json: Some(
+                serde_json::to_string(&JournalPayload::WorkEpisodeRecorded(Box::new(episode)))
+                    .unwrap()
+                    .into(),
+            ),
+            source_event_seq: 41,
+            projection_generation: 1,
+        });
+        let current = CurrentFacts::try_from(ProjectionSnapshot { frontier: 41, rows }).unwrap();
+        let llm = LlmConfig {
+            enabled: true,
+            ..LlmConfig::default()
+        };
+        let planner = SynthesisPlanner::new(llm.clone());
+        let config_hash = [8; 32];
+        let max_wall = std::time::Duration::from_secs(60);
+        let job = DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: format!("semantic_synthesis:{episode_revision_id}:0:40"),
+            target_revision: episode_revision_id.to_string(),
+            target_watermark: 40,
+            target_generation: 1,
+            kind: "semantic_synthesis_v1".into(),
+            algorithm_revision: "semantic_synthesis_v1".into(),
+            model_id: Some(llm.model),
+            priority: 0,
+            state: JobStatus::Leased,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash,
+            budget: planner.durable_budget(max_wall).unwrap(),
+            terminal: None,
+            lease_until_us: Some(1_000),
+        };
+        let input = scheduled_input(&current, &job).unwrap();
+        assert!(input.input_omission.is_some());
+        let Ok((Ok(prepared), _)) = planner
+            .prepare_episode_job(&current, &job, config_hash, 100, max_wall, input)
+            .unwrap()
+        else {
+            panic!("prepared synthesis expected");
+        };
+        let serialized_len = serde_json::to_vec(&prepared.input).unwrap().len();
+        assert!(
+            serialized_len < crate::provider::PROVIDER_REQUEST_MAX_BYTES - 16 * 1024,
+            "aggregate synthesis payload ({serialized_len} bytes) must fit cleanly under PROVIDER_REQUEST_MAX_BYTES"
+        );
     }
 }
