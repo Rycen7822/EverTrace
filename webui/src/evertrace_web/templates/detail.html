@@ -13,7 +13,8 @@
     {% for label, field in [
       ('真值', 'epistemic'), ('来源', 'authority'), ('状态', 'lifecycle'),
       ('发布', 'publication_state'), ('支持', 'support_state')
-    ] if item.get(field) %}<span class="badge">{{ label }}：{{ item[field]|zh_enum }}</span>{% endfor %}
+    ] if item.get(field) and not (field == 'authority' and item[field] in ('none', 'not_applicable'))
+      and not (field == 'epistemic' and item[field] == 'not_applicable') %}<span class="badge">{{ label }}：{{ item[field]|zh_enum }}</span>{% endfor %}
   </div>
   <p class="muted" title="{{ item.revision_ref or item.object_ref }}">
     {{ item.object_kind|zh_enum }} · {{ (item.revision_ref or item.object_ref)|short_ref }}

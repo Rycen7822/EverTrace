@@ -25,7 +25,7 @@ use crate::search::{
 
 use super::{HumanGovernanceError, HumanGovernanceService};
 
-const SEARCH_DEADLINE: Duration = Duration::from_secs(5);
+const SEARCH_DEADLINE: Duration = Duration::from_secs(15);
 const SEARCH_TOKEN_BUDGET: u32 = 8_192;
 const CURSOR_DOMAIN: &str = "evertrace_web_search_cursor_v1";
 

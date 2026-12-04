@@ -1290,7 +1290,7 @@ async function readObservations(controller, health) {
   $("next-page").disabled = !page.next_cursor;
   notice(
     page.degraded
-      ? "原生读取有降级；不代表所有任务或审核已正常。"
+      ? "后台存在失败任务记录（可在「系统」页查看）；当前审核队列读取正常。"
       : system
         ? "只观察原任务和结果；离开页面不取消任务，也不自动重试。可用 CLI 返回的 Job ID 精确回查。"
         : automatic
@@ -2181,6 +2181,10 @@ $("first-page").onclick = () => {
   }
   cancel();
   clear();
+  if (state.route === "sources") {
+    archive = null;
+    sourceQuery = { ...sourceQuery, source_instance_id: null };
+  }
   state.after = null;
   state.frontier = null;
   state.selected = null;
@@ -2202,6 +2206,12 @@ $("next-page").onclick = () => {
     state.revisions = null;
     refresh();
   }
+};
+$("detail-body").onchange = (event) => {
+  const toggle = event.target.closest("[data-archive-hide-meta]");
+  if (!toggle) return;
+  const container = toggle.closest(".source-archive");
+  if (container) container.dataset.hideMeta = toggle.checked ? "1" : "0";
 };
 $("detail-body").onsubmit = (event) => {
   if (event.target.id !== "archive-range" || !archive) return;

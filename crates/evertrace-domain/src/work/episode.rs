@@ -633,6 +633,7 @@ impl WorkEpisode {
         frozen.semantic_watermark = self.semantic_watermark;
         frozen.pending_semantic_delta = self.pending_semantic_delta;
         frozen.semantic_digest_refs = self.semantic_digest_refs.clone();
+        frozen.open_loops = self.open_loops.clone();
         let appended = self
             .semantic_digest_refs
             .iter()

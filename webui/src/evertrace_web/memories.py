@@ -27,7 +27,16 @@ def _unavailable(state):
     return {"state": state, "title": None, "excerpt": None, "origin": None, "truncated": False}
 
 
-def _body(kind, fields, truncated):
+def _readable_label(label):
+    if not isinstance(label, str):
+        return None
+    stripped = label.strip()
+    if stripped and "_" in stripped and all(c.isascii() and (c.isalnum() or c in "_-") for c in stripped):
+        return stripped.replace("_", " ")
+    return stripped or None
+
+
+def _body(kind, fields, truncated, episode_fields=None):
     if kind == "atom_revision":
         value = fields.get("value", {})
         return _preview(value.get("subject"), value.get("text"), truncated=truncated), fields.get("scope")
@@ -37,16 +46,42 @@ def _body(kind, fields, truncated):
     if kind == "work_episode":
         phase = fields.get("phase_contract", {})
         loops = fields.get("open_loops", [])
-        return _preview(phase.get("local_goal"), "\n".join(loops), truncated=truncated), None
+        title = phase.get("phase_label") or phase.get("local_goal")
+        excerpt_parts = []
+        if phase.get("local_goal") and phase.get("local_goal") != title:
+            excerpt_parts.append(phase["local_goal"])
+        if loops:
+            excerpt_parts.append("\n".join(loops))
+        return _preview(title, "\n".join(excerpt_parts) or None, truncated=truncated), None
     if kind == "semantic_digest":
         application = fields.get("application", {})
-        delta = next((entry for key in ("progress_delta", "decision_delta", "outcome_delta")
-                      for entry in application.get(key, []) if entry.get("value", "").strip()), None)
+        delta = next(
+            (
+                entry
+                for key in (
+                    "decision_delta",
+                    "outcome_delta",
+                    "failed_routes",
+                    "open_loops",
+                    "progress_delta",
+                    "resolved_items",
+                )
+                for entry in application.get(key, [])
+                if entry.get("value", "").strip()
+            ),
+            None,
+        )
         origins = {"deterministic_only": "digest_deterministic", "llm_enriched": "digest_llm_enriched",
                    "rejected_invalid": "digest_rejected_generation"}
         origin = origins.get(fields.get("status"), "type_fallback")
-        return _preview(delta.get("label") if delta else "摘要", delta.get("value") if delta else None,
-                        origin, truncated), None
+        phase = (episode_fields or {}).get("phase_contract", {}) if isinstance(episode_fields, dict) else {}
+        title = (
+            phase.get("phase_label")
+            or (_readable_label(delta.get("label")) if delta else None)
+            or "摘要"
+        )
+        excerpt = (delta.get("value") if delta else None) or phase.get("local_goal")
+        return _preview(title, excerpt, origin, truncated), None
     if kind == "revision_proposal_revision":
         payload = fields.get("payload", {})
         value = payload.get("value", {})
@@ -118,6 +153,15 @@ async def _card(backend, row, boundary):
         if atom["selection"]["object_kind"] != "atom_revision":
             raise BackendError("invalid_read_response")
         preview, scope = _body("atom_revision", atom["fields"], truncated or not atom["fields_complete"])
+    elif kind == "semantic_digest" and fields.get("episode_revision_id"):
+        ep_fields = None
+        try:
+            ep_page = await _fields(backend, fields["episode_revision_id"], boundary)
+            if ep_page and ep_page.get("content_state") == "ready":
+                ep_fields = ep_page.get("fields")
+        except BackendError:
+            ep_fields = None
+        preview, scope = _body(kind, fields, truncated, episode_fields=ep_fields)
     else:
         preview, scope = _body(kind, fields, truncated)
     item["reading_preview"], item["scope_ref"] = preview, _scope(row, scope)

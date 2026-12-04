@@ -1,5 +1,6 @@
 {% set names = {
   'session_import_v1': '导入会话',
+  'session_episode_segmentation_v1': '会话片段切分',
   'semantic_synthesis_v1': 'AI 整理摘要',
   'procedure_review_v1': 'AI 方法提案复核',
   'physical_normalization': '消息物理归一化',
@@ -22,7 +23,7 @@
   </div>
   <h3 title="{{ job.target_revision }}">{{ job.target_revision|short_ref }}</h3>
   <p class="muted" title="{{ job.job_id }}">
-    任务 {{ job.job_id|short_ref }} · 尝试 {{ job.attempt }}
+    任务 {{ job.job_id|short_ref }} · {{ '已处理批次' if job.kind == 'session_import_v1' else '尝试' }} {{ job.attempt }}
     {% if job.get("terminal") %} · {{ job.terminal.reason|zh_enum }}
     {% elif job.get("backoff_until_us") is not none %} · 重试于 {{ job.backoff_until_us|local_time }}{% endif %}
   </p>

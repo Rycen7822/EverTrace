@@ -31,7 +31,7 @@ from .sources import (
     read_source_catalog, read_source_detail, read_source_links,
 )
 from .scopes import read_scopes
-from .memories import _body as _memory_preview_body, read_memories, read_overview
+from .memories import _body as _memory_preview_body, _readable_label, read_memories, read_overview
 from .search import CONTEXT_FIELDS, CURSOR_BYTES, DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS, read_search
 from .system import read_system_overview, submit_host_check, submit_repository_access, submit_session_import_admin
 from .configuration import precheck_toml_draft, submit_config_reload, submit_config_write
@@ -102,6 +102,8 @@ class App:
         self.templates.filters["local_time"] = _format_local_time
         self.templates.filters["short_ref"] = _shorten_ref
         self.templates.filters["human_jsonl"] = _human_jsonl
+        self.templates.filters["human_delta_label"] = lambda value: _readable_label(value) or ""
+        self.templates.filters["human_validity"] = _format_validity_interval
         self.templates.filters["zh_enum"] = _translate_enum
         self.templates.filters["human_prose"] = _format_human_prose
         self.templates.filters["clean_search_hit"] = _clean_search_hit
@@ -918,6 +920,10 @@ class App:
                                 and page["selection"]["revision_ref"] == item["revision_ref"]
                                 and page["state"]["frontier"] == body_frontier):
                                 result["correction_frontier"] = body_frontier
+                    elif payload["object_kind"] == "work_episode" and result.get("items"):
+                        await _enrich_work_episode_detail(self.backend, result, frontier)
+                    elif payload["object_kind"] == "semantic_digest" and result.get("items"):
+                        await _enrich_digest_episode_header(self.backend, result)
                 else:
                     raise BackendError("invalid_input")
                 if (surface == "explorer" and kind == "procedure_revision" and result.get("items")
@@ -1124,6 +1130,9 @@ def present_detail(templates, result, surface):
             correction_frontier=correction_frontier, correction_request_id=_request_id() if correction_frontier else None,
             suspend_frontier=suspend_frontier, suspend_request_id=_request_id() if suspend_frontier else None,
             negative_requests=negative_requests,
+            episode_digests=result.get("episode_digests"),
+            episode_turns=result.get("episode_turns"),
+            digest_episode=result.get("digest_episode"),
         ),
         "source_preview": preview,
         "semantic_text": semantic_text,
@@ -1174,6 +1183,7 @@ _ENUM_LABELS = {
     "inventory_missing": "缺少库存快照", "historical_capture_unobserved": "历史未观测",
     "natural_execution_unobserved": "自然执行未观测",
     "revision_proposal_revision": "待审提案修订", "semantic_digest": "会话摘要",
+    "work_episode": "工作片段", "diagnostic": "诊断", "current": "当前",
     "procedure_revision": "正式方法", "atom_revision": "记忆条目",
     "source_observation": "来源观察", "source_receipt": "来源回执",
     "proposal": "方法提案", "none": "无", "available": "可执行",
@@ -1181,6 +1191,8 @@ _ENUM_LABELS = {
     "session_import_v1": "导入会话", "message_normalize_v1": "消息归一化",
     "semantic_synthesis_v1": "语义摘要生成", "procedure_review_v1": "方法提案生成",
     "session_episode_segmentation_v1": "会话片段切分",
+    "episode_finalization": "片段闭合整理", "budget_backstop": "窗口上限整理",
+    "manual": "手动整理", "source_archive": "归档整理",
     "orient": "定位", "inspect": "检查", "reproduce": "复现", "diagnose": "诊断",
     "design": "设计", "implement": "实现", "verify": "验证", "execute": "执行",
     "analyze": "分析", "recover": "恢复", "deliver": "交付",
@@ -1250,45 +1262,262 @@ def _shorten_ref(value):
     return value
 
 
+def _format_validity_interval(interval):
+    if not isinstance(interval, dict):
+        return str(interval) if interval is not None else "未记录"
+    start = _format_local_time(interval.get("valid_from_us"), seconds=True) if interval.get("valid_from_us") is not None else "起始未限"
+    end = _format_local_time(interval.get("valid_until_us"), seconds=True) if interval.get("valid_until_us") is not None else "长期有效"
+    return f"{start} — {end}"
+
+
+def _jsonl_turn(role, label, text, ts=None, *, is_raw=False, is_meta=False):
+    return {"role": role, "label": label, "text": text, "timestamp": ts, "is_raw": is_raw, "is_meta": is_meta}
+
+
+def _compact_tool_args(args, limit=260):
+    if args is None:
+        return ""
+    text = args.strip() if isinstance(args, str) else ""
+    if not isinstance(args, str):
+        try:
+            text = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            text = str(args)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _extract_pi_blocks(content):
+    if isinstance(content, str):
+        stripped = content.strip()
+        return ([stripped] if stripped else []), []
+    if not isinstance(content, list):
+        return [], []
+    texts, tool_calls = [], []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+            texts.append(block["text"].strip())
+        elif btype == "toolCall":
+            name = block.get("name") or "tool"
+            tool_calls.append(f"[调用工具 {name}] {_compact_tool_args(block.get('arguments'))}".strip())
+    return texts, tool_calls
+
+
+_META_TYPE_LABELS = {
+    "session": "会话开始",
+    "model_change": "切换模型",
+    "thinking_level_change": "思考深度变更",
+    "custom_message": "上下文注入",
+    "compaction": "上下文压缩",
+    "branch_summary": "分支摘要",
+}
+_RE_JSON_STR_FIELD = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"((?:\\.|[^"\\])*)"')
+_RE_JSON_TRUNC_FIELD = re.compile(r'"(text|message|output|summary|command)"\s*:\s*"((?:\\.|[^"\\])*)')
+
+
+def _unescape_json_fragment(raw):
+    if not raw:
+        return ""
+    if raw.endswith("\\") and not raw.endswith("\\\\"):
+        raw = raw[:-1]
+    try:
+        return json.loads(f'"{raw}"')
+    except ValueError:
+        return raw.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _first_trunc_field(stripped, name):
+    for m in _RE_JSON_TRUNC_FIELD.finditer(stripped):
+        if m.group(1) == name:
+            val = _unescape_json_fragment(m.group(2)).strip()
+            if val:
+                return val
+    return ""
+
+
+def _parse_truncated_jsonl(stripped):
+    """Best-effort parser for byte-truncated JSONL previews (e.g. 512B/2048B windows)."""
+    fields = {}
+    for m in _RE_JSON_STR_FIELD.finditer(stripped):
+        fields.setdefault(m.group(1), _unescape_json_fragment(m.group(2)))
+    top_type, ts = fields.get("type") or "", fields.get("timestamp")
+    if top_type == "custom" or top_type in _META_TYPE_LABELS:
+        ctype = fields.get("customType") or "custom"
+        label = f"扩展状态 · {ctype}" if top_type == "custom" else _META_TYPE_LABELS[top_type]
+        summary = fields.get("summary") or fields.get("cwd") or _first_trunc_field(stripped, "text") or ctype
+        return _jsonl_turn("system", label, summary, ts, is_meta=True)
+    role = fields.get("role")
+    if top_type != "message" or role not in ("user", "assistant", "toolResult", "bashExecution"):
+        return None
+    text_val = _first_trunc_field(stripped, "text")
+    if role == "user":
+        return _jsonl_turn("user", "用户", text_val or "（长消息预览截断，点击查看完整原文）", ts)
+    if role == "toolResult":
+        tool_name = fields.get("toolName") or "工具"
+        suffix = " · 失败" if '"isError":true' in stripped or '"isError": true' in stripped else ""
+        return _jsonl_turn("tool", f"工具返回 · {tool_name}{suffix}", text_val or "（长工具输出预览截断，点击查看完整原文）", ts)
+    if role == "bashExecution":
+        cmd, out = fields.get("command") or "", _first_trunc_field(stripped, "output")
+        body = f"$ {cmd}\n{out}".strip() if cmd else out
+        return _jsonl_turn("tool", "命令执行", body or "（命令输出较长，点击查看完整原文）", ts)
+    if not text_val and '"type":"toolCall"' in stripped:
+        name = fields.get("name") or "tool"
+        return _jsonl_turn("tool", f"工具调用 · {name}", f"[调用工具 {name}]（参数较长，点击查看完整原文）", ts)
+    if not text_val and '"type":"thinking"' in stripped:
+        return _jsonl_turn("assistant", "助手", "（包含较长思考过程，点击查看完整回复）", ts)
+    return _jsonl_turn("assistant", "助手", text_val or "（助手回复较长，点击查看完整原文）", ts)
+
+
 def _human_jsonl(text):
     if not isinstance(text, str) or not text.strip():
-        return {"role": "raw", "label": "原文", "text": "", "timestamp": None, "is_raw": True}
+        return _jsonl_turn("raw", "原文", "", is_raw=True)
     stripped = text.strip()
     if not stripped.startswith("{"):
-        return {"role": "raw", "label": "文本", "text": stripped, "timestamp": None, "is_raw": False}
+        return _jsonl_turn("raw", "文本", stripped)
     try:
         obj = json.loads(stripped)
     except ValueError:
-        return {"role": "raw", "label": "原始片段", "text": stripped, "timestamp": None, "is_raw": True}
+        return _parse_truncated_jsonl(stripped) or _jsonl_turn("raw", "原始片段", stripped, is_raw=True)
     if not isinstance(obj, dict):
-        return {"role": "raw", "label": "原文", "text": stripped, "timestamp": None, "is_raw": True}
-    ts = obj.get("timestamp")
+        return _jsonl_turn("raw", "原文", stripped, is_raw=True)
+    ts, top_type = obj.get("timestamp"), obj.get("type") or ""
+    # Pi session JSONL format
+    if top_type == "message" and isinstance(obj.get("message"), dict):
+        msg = obj["message"]
+        role = msg.get("role") or "assistant"
+        if role == "user":
+            texts, _ = _extract_pi_blocks(msg.get("content"))
+            return _jsonl_turn("user", "用户", "\n".join(texts) or stripped, ts, is_raw=not texts)
+        if role == "assistant":
+            texts, tool_calls = _extract_pi_blocks(msg.get("content"))
+            parts = texts + tool_calls
+            if not parts:
+                return _jsonl_turn("system", "助手思考（已过滤）", "仅包含内部思考块，无对外回复或工具调用。", ts, is_meta=True)
+            is_tool_only = not texts and bool(tool_calls)
+            return _jsonl_turn("tool" if is_tool_only else "assistant", "工具调用" if is_tool_only else "助手", "\n".join(parts), ts)
+        if role == "toolResult":
+            texts, _ = _extract_pi_blocks(msg.get("content"))
+            suffix = " · 失败" if msg.get("isError") else ""
+            return _jsonl_turn("tool", f"工具返回 · {msg.get('toolName') or '工具'}{suffix}", "\n".join(texts) or "（无文本输出）", ts)
+        if role == "bashExecution":
+            cmd, out, code = str(msg.get("command") or ""), str(msg.get("output") or ""), msg.get("exitCode")
+            body = f"$ {cmd}\n{out}".strip() if cmd else out
+            return _jsonl_turn("tool", f"命令执行（exit {code}）" if code is not None else "命令执行", body or stripped, ts, is_raw=not body)
+    if top_type == "custom":
+        ctype = obj.get("customType") or "custom"
+        return _jsonl_turn("system", f"扩展状态 · {ctype}", _compact_tool_args(obj.get("data"), limit=220) or ctype, ts, is_meta=True)
+    if top_type in _META_TYPE_LABELS:
+        if top_type == "session":
+            cwd, sid = obj.get("cwd") or "", obj.get("id") or ""
+            info = f"工作目录：{cwd}" + (f" · 会话 {sid[:12]}" if sid else "")
+        elif top_type == "model_change":
+            info = f"模型：{obj.get('provider') or ''}/{obj.get('modelId') or ''}".strip("/")
+        elif top_type == "thinking_level_change":
+            info = f"思考深度：{obj.get('thinkingLevel') or 'unknown'}"
+        elif top_type == "custom_message":
+            info = "\n".join(_extract_pi_blocks(obj.get("content"))[0])
+        else:
+            info = str(obj.get("summary") or ("上下文已压缩" if top_type == "compaction" else ""))
+        return _jsonl_turn("system", _META_TYPE_LABELS[top_type], info or stripped, ts, is_raw=not info, is_meta=True)
+    # Codex rollout JSONL format
     payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-    ptype = payload.get("type") or obj.get("type") or ""
+    ptype = payload.get("type") or top_type
     if ptype == "user_message":
-        return {"role": "user", "label": "用户", "text": str(payload.get("message") or ""), "timestamp": ts, "is_raw": False}
+        return _jsonl_turn("user", "用户", str(payload.get("message") or ""), ts)
     if ptype == "agent_message":
-        return {"role": "assistant", "label": "助手", "text": str(payload.get("message") or ""), "timestamp": ts, "is_raw": False}
+        return _jsonl_turn("assistant", "助手", str(payload.get("message") or ""), ts)
     if ptype == "message":
         r = payload.get("role") or "assistant"
-        parts = []
-        for block in payload.get("content") or []:
-            if isinstance(block, dict) and block.get("text"):
-                parts.append(str(block["text"]))
-        return {
-            "role": r, "label": _translate_enum(r),
-            "text": "\n".join(parts) or stripped, "timestamp": ts, "is_raw": not parts,
-        }
+        parts = [str(b["text"]) for b in (payload.get("content") or []) if isinstance(b, dict) and b.get("text")]
+        return _jsonl_turn(r, _translate_enum(r), "\n".join(parts) or stripped, ts, is_raw=not parts, is_meta=r in ("system", "developer"))
     if ptype == "function_call":
-        name = payload.get("name") or "tool"
-        args = str(payload.get("arguments") or "")
-        return {"role": "tool", "label": f"工具调用 · {name}", "text": args, "timestamp": ts, "is_raw": False}
+        return _jsonl_turn("tool", f"工具调用 · {payload.get('name') or 'tool'}", str(payload.get("arguments") or ""), ts)
     if ptype == "function_call_output":
-        return {"role": "tool", "label": "工具返回", "text": str(payload.get("output") or ""), "timestamp": ts, "is_raw": False}
+        return _jsonl_turn("tool", "工具返回", str(payload.get("output") or ""), ts)
     if ptype == "session_meta":
         cwd = payload.get("cwd") or ""
-        return {"role": "system", "label": "会话元数据", "text": f"工作目录：{cwd}" if cwd else stripped, "timestamp": ts, "is_raw": not cwd}
-    return {"role": "raw", "label": _translate_enum(ptype) or "原文", "text": stripped, "timestamp": ts, "is_raw": True}
+        return _jsonl_turn("system", "会话元数据", f"工作目录：{cwd}" if cwd else stripped, ts, is_raw=not cwd, is_meta=True)
+    return _jsonl_turn("raw", _translate_enum(ptype) or "原文", stripped, ts, is_raw=True)
+
+
+async def _enrich_digest_episode_header(backend, result):
+    item = result["items"][0]
+    detail = item.get("semantic_detail") or {}
+    content = detail.get("content")
+    if detail.get("state") != "ready" or not content or content.get("kind") != "digest":
+        return
+    ep_rev = (content.get("value") or {}).get("episode_revision_id")
+    if not ep_rev:
+        return
+    try:
+        reply = await backend.read_exact(ep_rev)
+        page = reply.get("page") or {}
+        if page.get("content_state") == "ready":
+            phase = (page.get("fields") or {}).get("phase_contract") or {}
+            result["digest_episode"] = {
+                "phase_label": phase.get("phase_label"),
+                "phase_kind": phase.get("phase_kind"),
+                "local_goal": phase.get("local_goal"),
+            }
+    except BackendError:
+        return
+
+
+async def _enrich_work_episode_detail(backend, result, frontier):
+    item = result["items"][0]
+    detail = item.get("semantic_detail") or {}
+    content = detail.get("content")
+    if detail.get("state") != "ready" or not content or content.get("kind") != "work_episode":
+        return
+    episode = content["value"]
+    _, identity = result["read_boundary"]
+    digests = []
+    for digest_ref in (episode.get("semantic_digest_refs") or [])[:4]:
+        try:
+            d_res = await read_record_detail(
+                backend, digest_ref, frontier, digest_ref, "semantic_digest", data_identity=identity,
+            )
+            if d_res.get("kind") == "detail" and d_res.get("items"):
+                d_detail = d_res["items"][0].get("semantic_detail") or {}
+                if d_detail.get("state") == "ready" and d_detail.get("content"):
+                    digests.append(d_detail["content"]["value"])
+        except BackendError:
+            continue
+    if digests:
+        result["episode_digests"] = digests
+
+    obs_refs = (episode.get("source_observation_refs") or [])[:24]
+    turns = []
+
+    async def _read_turn(obs_ref):
+        try:
+            reply = await backend.read_source_window(
+                obs_ref, obs_ref, {"offset": 0, "length": 2048}, identity, field="presentation",
+            )
+            if reply.get("kind") != "source_window":
+                return None
+            page = reply["page"]
+            if page.get("content_state") != "ready" or not page.get("window"):
+                return None
+            window = page["window"]
+            parsed = _human_jsonl(window["text"])
+            if parsed.get("is_meta") and parsed.get("role") == "system":
+                return None
+            return {
+                "obs_ref": obs_ref,
+                "parsed": parsed,
+                "truncated": window["end"] < window["total_bytes"],
+            }
+        except BackendError:
+            return None
+
+    for start in range(0, len(obs_refs), 8):
+        batch = await asyncio.gather(*(_read_turn(ref) for ref in obs_refs[start:start + 8]))
+        turns.extend(turn for turn in batch if turn is not None)
+    if turns:
+        result["episode_turns"] = turns
 
 
 def valid_ref(value, optional=False):

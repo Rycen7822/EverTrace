@@ -24,7 +24,7 @@
     <h4 class="episode-delta-kind">{{ title }}</h4>
     {% for delta in digest[field] %}
     <div class="semantic-delta episode-delta-item">
-      <h5>{{ delta.label }}</h5>
+      <h5>{{ delta.label|human_delta_label }}</h5>
       <div class="memory-prose">{{ delta.value }}</div>
       {% if delta.direct_refs %}
       <div class="citation-row">

@@ -213,6 +213,8 @@ fn bounded_stored_fields(
     Ok((serde_json::Value::Object(window), truncated))
 }
 
+const OBJECT_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn fields_metadata(
     context: &evertrace_store::projections::StoredFieldsContext,
 ) -> Result<evertrace_domain::query::ExactStoredFields, ErrorCode> {
@@ -763,7 +765,7 @@ impl EngineService {
         if !query.validate() {
             return Err(ErrorCode::InvalidInput);
         }
-        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + OBJECT_READ_DEADLINE;
         let (cancelled, _cancel_on_drop) = evertrace_store::StoreReadHandle::cancellation_scope();
         let request = Box::new(ExactReadQuery::SourceText((*query).clone()));
         let Outcome::Page(before) = writer
@@ -949,7 +951,7 @@ impl EngineService {
         if !query.validate() {
             return Err(ErrorCode::InvalidInput);
         }
-        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + OBJECT_READ_DEADLINE;
         let (cancelled, _cancel_on_drop) = evertrace_store::StoreReadHandle::cancellation_scope();
         let request = Box::new(ExactReadQuery::Record((*query).clone()));
         let before = match writer
@@ -1163,7 +1165,7 @@ impl EngineService {
             ExactReadQuery, HumanContentState as State, MetadataReadOutcome,
         };
         let query = Box::new(ExactReadQuery::Fields(*query));
-        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + OBJECT_READ_DEADLINE;
         let (cancelled, _cancel_on_drop) = evertrace_store::StoreReadHandle::cancellation_scope();
         let context = writer
             .read_stored_fields_context(
@@ -1207,7 +1209,11 @@ impl EngineService {
                 serde_json::json!({"atom_revision_id": value.atom_revision_id, "active": value.active})
             }
             P::SemanticDigestRecorded(value) => {
-                serde_json::json!({"application": value.application, "status": value.status})
+                serde_json::json!({
+                    "application": value.application,
+                    "status": value.status,
+                    "episode_revision_id": value.episode_revision_id,
+                })
             }
             P::WorkEpisodeRecorded(value) => {
                 serde_json::json!({"phase_contract": value.phase_contract, "open_loops": value.open_loops})
@@ -1268,7 +1274,7 @@ impl EngineService {
                 return Err(ErrorCode::InvalidInput);
             }
         }
-        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + OBJECT_READ_DEADLINE;
         let (cancelled, _cancel_on_drop) = evertrace_store::StoreReadHandle::cancellation_scope();
         let before = writer
             .read_stored_pair_context(
@@ -2052,7 +2058,7 @@ impl EngineService {
         if !query.validate() {
             return Err(crate::WriterActorError::InvalidInput);
         }
-        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + OBJECT_READ_DEADLINE;
         let (cancelled, _cancel_on_drop) = evertrace_store::StoreReadHandle::cancellation_scope();
         let read = async {
             if !query.items.iter().any(|item| {
@@ -2748,7 +2754,7 @@ impl EngineService {
             return Err(ErrorCode::InvalidInput);
         }
         let reader = writer.read_handle();
-        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + OBJECT_READ_DEADLINE;
         let read = async {
             let state = Self::read_state(reader.clone(), config_hash)
                 .await
@@ -3056,7 +3062,7 @@ impl CompiledProjectionReader {
         from_start: bool,
     ) -> Result<Result<CompiledProjectionPage, u64>, ErrorCode> {
         use HumanContentState as S;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + OBJECT_READ_DEADLINE;
         let mut entries = Vec::new();
         let mut complete = context.complete;
         for source in context.sources {

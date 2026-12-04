@@ -1,9 +1,12 @@
 {% from 'source_time.html' import source_time %}
-<div class="source-archive">
+<div class="source-archive" data-hide-meta="1">
 <div class="archive-topbar">
   <div class="detail-actions">
     <button class="button button-sm" type="button" data-archive-up>← 返回上一页</button>
     <button class="button button-sm" type="button" data-archive-first>本组首页</button>
+    {% if page.state == 'ready' %}
+    <button class="button button-sm" type="button" data-archive-next {% if page.next_cursor is none %}disabled{% endif %}>下一页</button>
+    {% endif %}
   </div>
   {% if page.matching_count is not none %}
   <span class="badge">共 {{ page.matching_count }} 条已保留{{ '归档修订' if page.query.kind == 'revisions' else '归档记录' }}</span>
@@ -43,11 +46,21 @@
   </form>
 </details>
 {% if page.state == 'ready' %}
-<div class="chat-feed">
+{% set ns = namespace(meta_count=0, rows=[]) %}
 {% for record in page.entries.records %}
-{% set parsed = record.preview|human_jsonl if record.preview is not none else none %}
+  {% set parsed = record.preview|human_jsonl if record.preview is not none else none %}
+  {% if parsed and parsed.is_meta %}{% set ns.meta_count = ns.meta_count + 1 %}{% endif %}
+  {% set _ = ns.rows.append((record, parsed)) %}
+{% endfor %}
+{% if ns.meta_count > 0 %}
+<label class="archive-meta-toggle">
+  <input type="checkbox" data-archive-hide-meta checked> 隐藏系统元数据（本页 {{ ns.meta_count }} 条）
+</label>
+{% endif %}
+<div class="chat-feed">
+{% for record, parsed in ns.rows %}
 <button class="linked-record chat-turn chat-role-{{ parsed.role if parsed else 'raw' }}" type="button"
-  data-archive-record data-link-key="{{ record.stable_key }}"
+  data-archive-record{% if parsed and parsed.is_meta %} data-archive-meta="1"{% endif %} data-link-key="{{ record.stable_key }}"
   data-revision="{{ record.observation_id }}" data-object="{{ record.observation_id }}" data-kind="source_observation">
   <div class="chat-turn-head">
     <span class="type-pill">{{ parsed.label if parsed else record.source_role|zh_enum }}</span>

@@ -616,6 +616,10 @@ select {
 .chat-turn.chat-role-user, .chat-bubble.chat-role-user { border-left: 3px solid #2563eb; background: #f8fafc; }
 .chat-turn.chat-role-assistant, .chat-bubble.chat-role-assistant { border-left: 3px solid #16a34a; }
 .chat-turn.chat-role-tool, .chat-bubble.chat-role-tool { border-left: 3px solid #64748b; background: #f8fafc; }
+.chat-turn.chat-role-system, .chat-bubble.chat-role-system { border-left: 3px solid #94a3b8; background: #fafafa; color: var(--muted); }
+.archive-meta-toggle { display: inline-flex; align-items: center; gap: 6px; margin: 8px 0 4px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.source-archive[data-hide-meta="1"] .chat-turn[data-archive-meta="1"] { display: none; }
+.detail-episode-jump { margin: 10px 0 14px; }
 .chat-bubble.chat-role-tool { font-family: var(--font-mono); font-size: 13px; }
 .chat-turn-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
 .chat-turn-body { font-size: 13px; line-height: 1.55; max-height: 220px; overflow: hidden; }

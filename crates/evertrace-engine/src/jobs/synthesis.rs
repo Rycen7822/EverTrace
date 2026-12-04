@@ -1170,6 +1170,20 @@ impl SynthesisPlanner {
             successor.pending_semantic_delta = None;
             successor.semantic_digest_refs.push(digest_id.to_string());
             successor.semantic_digest_refs.sort();
+            for item in &digest.application.open_loops {
+                let text = if item.label.trim().is_empty() {
+                    item.value.trim().to_owned()
+                } else {
+                    format!("{}: {}", item.label.trim(), item.value.trim())
+                };
+                let (bounded, _) = bounded_protected_text_with_limit(&text, 4096);
+                if !bounded.trim().is_empty() {
+                    successor.open_loops.push(bounded);
+                }
+            }
+            successor.open_loops.sort();
+            successor.open_loops.dedup();
+            successor.open_loops.truncate(64);
             episode
                 .validate_successor(&successor)
                 .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;

@@ -2591,7 +2591,7 @@ impl BackgroundScheduler {
                     if let Ok(now) = now_us() {
                         self.writer.record_extra_llm_usage(now, excess);
                     }
-                    detected.decision
+                    seg::ensure_capped_progress(&buffer, detected.decision, &self.segmentation)
                 }
                 Ok(Err(crate::provider::ProviderError::Disabled)) => {
                     for _ in 0..16 {

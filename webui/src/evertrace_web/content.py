@@ -140,10 +140,11 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
             "procedure_revision": 128 * 1024,
             "revision_proposal_revision": 128 * 1024,
             "semantic_digest": 128 * 1024,
+            "work_episode": 128 * 1024,
         }.get(object_kind, _LIMIT)
         encoded = bytearray()
         try:
-            async with asyncio.timeout(2) as budget:
+            async with asyncio.timeout(10) as budget:
                 while True:
                     reply = await backend.read_record_window(reference, revision, {"kind": "json"},
                         {"offset": len(encoded), "length": _LIMIT}, identity, selection)

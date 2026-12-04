@@ -565,6 +565,129 @@ class SessionEpisodesUiTests(unittest.TestCase):
         )
         self.assertEqual(status_bad, 400)
 
+    def test_pi_human_jsonl_and_rich_episode_detail_and_digest_title(self):
+        from evertrace_web.memories import _body
+        from evertrace_web.server import _human_jsonl
+
+        user_row = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "message",
+                    "timestamp": "2026-03-30T10:00:00Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "排查显存 OOM"}]},
+                },
+                ensure_ascii=False,
+            )
+        )
+        self.assertEqual(user_row["role"], "user")
+        self.assertEqual(user_row["label"], "用户")
+        self.assertEqual(user_row["text"], "排查显存 OOM")
+        self.assertFalse(user_row["is_meta"])
+
+        tool_res = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "toolResult",
+                        "toolName": "bash",
+                        "isError": True,
+                        "content": [{"type": "text", "text": "CUDA out of memory"}],
+                    },
+                }
+            )
+        )
+        self.assertEqual(tool_res["role"], "tool")
+        self.assertIn("bash", tool_res["label"])
+        self.assertIn("失败", tool_res["label"])
+        self.assertEqual(tool_res["text"], "CUDA out of memory")
+
+        meta_row = _human_jsonl(
+            json.dumps({"type": "model_change", "provider": "opencode-go", "modelId": "deepseek-v4.1-flash"})
+        )
+        self.assertEqual(meta_row["role"], "system")
+        self.assertTrue(meta_row["is_meta"])
+        self.assertIn("deepseek-v4.1-flash", meta_row["text"])
+
+        # Truncated 512B/2048B Pi JSONL previews must still render readable labels/text instead of raw JSONL.
+        trunc_assistant = _human_jsonl(
+            '{"type":"message","id":"m9","timestamp":"2026-03-30T10:01:00Z",'
+            '"message":{"role":"assistant","content":[{"type":"text","text":"已完成双教师评分\\n下一步执行导出'
+        )
+        self.assertEqual(trunc_assistant["role"], "assistant")
+        self.assertEqual(trunc_assistant["label"], "助手")
+        self.assertFalse(trunc_assistant["is_raw"])
+        self.assertIn("已完成双教师评分\n下一步执行导出", trunc_assistant["text"])
+
+        trunc_tool = _human_jsonl(
+            '{"type":"message","id":"m10","message":{"role":"toolResult","toolName":"bash","isError":true,'
+            '"content":[{"type":"text","text":"Traceback: OOM'
+        )
+        self.assertEqual(trunc_tool["role"], "tool")
+        self.assertEqual(trunc_tool["label"], "工具返回 · bash · 失败")
+        self.assertEqual(trunc_tool["text"], "Traceback: OOM")
+
+        trunc_custom = _human_jsonl(
+            '{"type":"custom","id":"c1","customType":"context-prune-index","data":{"items":[1,2,3'
+        )
+        self.assertEqual(trunc_custom["role"], "system")
+        self.assertTrue(trunc_custom["is_meta"])
+        self.assertIn("context-prune-index", trunc_custom["label"])
+
+        # Semantic digest card prefers parent WorkEpisode phase_label over raw snake_case delta keys.
+        digest_fields = {
+            "status": "llm_enriched",
+            "application": {
+                "progress_delta": [{"label": "workspace_preflight", "value": "检查环境", "direct_refs": []}],
+                "decision_delta": [{"label": "lr_choice", "value": "采用 lr=3e-4", "direct_refs": []}],
+            },
+        }
+        ep_fields = {"phase_contract": {"phase_label": "学习率调优与显存恢复", "local_goal": "消除 OOM 并稳定收敛"}}
+        preview, _ = _body("semantic_digest", digest_fields, False, episode_fields=ep_fields)
+        self.assertEqual(preview["title"], "学习率调优与显存恢复")
+        self.assertEqual(preview["excerpt"], "采用 lr=3e-4")
+
+        # Rich WorkEpisode detail renders heading, inline digest, and readable dialogue turns.
+        app = App(FakeBackend(lambda *_args: {"kind": "conflict"}), "127.0.0.1:8765")
+        obs_ref = "obs:" + "d" * 64
+        ep_val = {
+            "phase_contract": {
+                "phase_kind": "diagnose",
+                "phase_label": "学习率调优与显存恢复",
+                "local_goal": "定位并修复 60M 模型训练显存 OOM",
+                "primary_targets": ["train.py"],
+            },
+            "lifecycle_status": "closed",
+            "boundary_status": "confirmed",
+            "open_loops": ["验证断点续训"],
+            "semantic_digest_refs": ["sdig:019d0000-0000-7000-8000-000000000001"],
+            "source_observation_refs": [obs_ref],
+        }
+        ep_html = app.templates.get_template("semantic_content.html").render(
+            content={"kind": "work_episode", "value": ep_val},
+            episode_digests=[
+                {
+                    "semantic_digest_id": "sdig:019d0000-0000-7000-8000-000000000001",
+                    "status": "llm_enriched",
+                    "created_at_us": 1_700_000_000_000_000,
+                    "application": {
+                        "completeness": "complete",
+                        "decision_delta": [{"label": "降低学习率", "value": "改为 3e-4", "direct_refs": [obs_ref]}],
+                        "failed_routes": [],
+                        "outcome_delta": [],
+                        "open_loops": [],
+                        "resolved_items": [],
+                        "progress_delta": [],
+                    },
+                }
+            ],
+            episode_turns=[{"obs_ref": obs_ref, "parsed": user_row, "truncated": False}],
+        )
+        self.assertIn("学习率调优与显存恢复", ep_html)
+        self.assertIn("片段摘要", ep_html)
+        self.assertIn("片段对话与操作明细", ep_html)
+        self.assertIn("排查显存 OOM", ep_html)
+
 
 if __name__ == "__main__":
     unittest.main()

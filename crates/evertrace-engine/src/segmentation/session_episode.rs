@@ -48,8 +48,9 @@ use crate::{
 
 pub(crate) const KIND: &str = evertrace_store::SESSION_SEGMENTATION_JOB_KIND;
 pub(crate) const MAX_BOUNDARY_MESSAGE_BYTES: usize = 1024;
-pub(crate) const BOUNDARY_MAX_INPUT_TOKENS: u64 = 16_384;
-pub(crate) const BOUNDARY_MAX_OUTPUT_TOKENS: u64 = 1_024;
+pub(crate) const BOUNDARY_MAX_INPUT_TOKENS: u64 = 32_768;
+pub(crate) const BOUNDARY_MAX_OUTPUT_TOKENS: u64 = 2_048;
+const BOUNDARY_WINDOW_MAX_JSON_BYTES: usize = 96 * 1024;
 const MAX_EPISODE_OBSERVATIONS: usize = 256;
 const ADMISSION_CHUNK_SIZE: usize = 64;
 const DETERMINISTIC_WALL_TIME_MS: u64 = 5_000;
@@ -1051,8 +1052,19 @@ fn build_session_buffer(
 
     let total_uncut_messages = all_messages.len();
     let max_messages = usize::from(config.max_buffer_messages);
-    let window_truncated_by_cap = total_uncut_messages > max_messages;
-    let kept_messages = total_uncut_messages.min(max_messages);
+    let mut kept_messages = 0_usize;
+    let mut approx_json_bytes = 0_usize;
+    for (_, msg) in all_messages.iter().take(max_messages) {
+        let entry_bytes = msg.text.len().saturating_add(96);
+        if kept_messages > 0
+            && approx_json_bytes.saturating_add(entry_bytes) > BOUNDARY_WINDOW_MAX_JSON_BYTES
+        {
+            break;
+        }
+        approx_json_bytes = approx_json_bytes.saturating_add(entry_bytes);
+        kept_messages += 1;
+    }
+    let window_truncated_by_cap = kept_messages < total_uncut_messages;
     let item_limit = if window_truncated_by_cap {
         all_messages[kept_messages].0
     } else {
@@ -1205,9 +1217,49 @@ pub(crate) async fn session_slice_allowed(
 pub(crate) fn boundary_input_for_buffer(buffer: &SessionUncutBuffer) -> SessionBoundaryInput {
     SessionBoundaryInput {
         session_id: buffer.session_id.clone(),
-        is_final: buffer.is_final || buffer.window_truncated_by_cap,
+        is_final: buffer.is_final && !buffer.window_truncated_by_cap,
         messages: buffer.boundary_messages.clone(),
     }
+}
+
+fn fallback_cut_decision(buffer: &SessionUncutBuffer, end_msg_idx: u32) -> SessionBoundaryDecision {
+    let goal = buffer
+        .boundary_messages
+        .first()
+        .map(|msg| bounded_protected_text_with_limit(&msg.text, 160).0)
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| "Session work segment".to_owned());
+    SessionBoundaryDecision {
+        segments: vec![SessionBoundarySegment {
+            end_msg_idx,
+            phase_kind: PhaseKind::Unknown,
+            phase_label: "session-segment".to_owned(),
+            local_goal: goal,
+        }],
+        tail_start_msg_idx: end_msg_idx,
+    }
+}
+
+pub(crate) fn ensure_capped_progress(
+    buffer: &SessionUncutBuffer,
+    decision: SessionBoundaryDecision,
+    config: &SessionSegmentationConfig,
+) -> SessionBoundaryDecision {
+    let at_cap = buffer.window_truncated_by_cap
+        || buffer.total_uncut_messages >= usize::from(config.max_buffer_messages);
+    if !decision.segments.is_empty() || !at_cap || buffer.boundary_messages.is_empty() {
+        return decision;
+    }
+    if let Some(last_user_idx) = buffer
+        .boundary_messages
+        .iter()
+        .rposition(|msg| msg.role == "user")
+        && last_user_idx > 0
+        && let Ok(cut_idx) = u32::try_from(last_user_idx)
+    {
+        return fallback_cut_decision(buffer, cut_idx);
+    }
+    deterministic_boundary_decision(buffer, config)
 }
 
 pub(crate) fn deterministic_boundary_decision(
@@ -1215,31 +1267,12 @@ pub(crate) fn deterministic_boundary_decision(
     config: &SessionSegmentationConfig,
 ) -> SessionBoundaryDecision {
     let msg_count = buffer.boundary_messages.len() as u32;
-    if msg_count == 0 {
-        return SessionBoundaryDecision {
-            segments: Vec::new(),
-            tail_start_msg_idx: 0,
-        };
-    }
-    if buffer.is_final
-        || buffer.window_truncated_by_cap
-        || buffer.total_uncut_messages >= usize::from(config.max_buffer_messages)
+    if msg_count > 0
+        && (buffer.is_final
+            || buffer.window_truncated_by_cap
+            || buffer.total_uncut_messages >= usize::from(config.max_buffer_messages))
     {
-        let goal = buffer
-            .boundary_messages
-            .first()
-            .map(|msg| bounded_protected_text_with_limit(&msg.text, 160).0)
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or_else(|| "Session work segment".to_owned());
-        return SessionBoundaryDecision {
-            segments: vec![SessionBoundarySegment {
-                end_msg_idx: msg_count,
-                phase_kind: PhaseKind::Unknown,
-                phase_label: "session-segment".to_owned(),
-                local_goal: goal,
-            }],
-            tail_start_msg_idx: msg_count,
-        };
+        return fallback_cut_decision(buffer, msg_count);
     }
     SessionBoundaryDecision {
         segments: Vec::new(),
@@ -1299,7 +1332,7 @@ pub(crate) fn apply_cuts(
     }
     let msg_count = u32::try_from(buffer.boundary_messages.len())
         .map_err(|_| SessionEpisodeError::InvalidInput)?;
-    let effective_final = buffer.is_final || buffer.window_truncated_by_cap;
+    let effective_final = buffer.is_final && !buffer.window_truncated_by_cap;
     decision
         .validate(msg_count, effective_final)
         .map_err(|_| SessionEpisodeError::InvalidInput)?;
@@ -3860,5 +3893,129 @@ mod tests {
         let (is_msg, custom_synth) = extract_synthesis_text(&current, None, &custom_msg).unwrap();
         assert!(!is_msg);
         assert_eq!(custom_synth, "[context] Injected note");
+    }
+
+    #[test]
+    fn capped_final_window_preserves_rolling_tail_and_prevents_deadlock() {
+        let sid = "sess-capped-tail";
+        let repo = RepositoryId::new_v7();
+        let wt = WorktreeId::new_v7();
+        let src = "session-rollout:capped-tail:1";
+        let cfg = SessionSegmentationConfig {
+            batch_messages: 4,
+            max_buffer_messages: 8,
+            ..SessionSegmentationConfig::default()
+        };
+        let mut rows = Vec::new();
+        for seq in 1..=10_u64 {
+            let ptype = if seq % 2 == 1 {
+                "user_message"
+            } else {
+                "agent_message"
+            };
+            let text = format!(
+                r#"{{"type":"event_msg","payload":{{"type":"{ptype}","message":"turn {seq} work context"}}}}"#
+            );
+            let close = (seq == 10).then_some(seq);
+            rows.extend(receipt_and_surface(
+                sid,
+                src,
+                seq,
+                seq,
+                Some(repo),
+                Some(wt),
+                ObservationRole::Message,
+                None,
+                &text,
+                true,
+                close,
+            ));
+        }
+        let current = CurrentFacts::try_from(ProjectionSnapshot { frontier: 10, rows }).unwrap();
+        let buffer = derive_session_buffer(&current, None, sid, &cfg)
+            .unwrap()
+            .expect("capped buffer");
+        assert!(buffer.is_final);
+        assert!(buffer.window_truncated_by_cap);
+        assert_eq!(buffer.boundary_messages.len(), 8);
+
+        // Non-last window must pass is_final=false so unfinished trailing turns roll over.
+        let llm_input = boundary_input_for_buffer(&buffer);
+        assert!(!llm_input.is_final);
+
+        let partial_decision = SessionBoundaryDecision {
+            segments: vec![SessionBoundarySegment {
+                end_msg_idx: 6,
+                phase_kind: PhaseKind::Implement,
+                phase_label: "First cohesive task".into(),
+                local_goal: "Complete first task and leave trailing turns in tail".into(),
+            }],
+            tail_start_msg_idx: 6,
+        };
+        let slices = apply_cuts(&buffer, &partial_decision).unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].source_observation_refs.len(), 6);
+
+        // If the model returns segments=[] on a capped window, progress guard must advance.
+        let empty_decision = SessionBoundaryDecision {
+            segments: Vec::new(),
+            tail_start_msg_idx: 0,
+        };
+        let guarded = ensure_capped_progress(&buffer, empty_decision, &cfg);
+        assert_eq!(guarded.segments.len(), 1);
+        assert_eq!(guarded.segments[0].end_msg_idx, 6);
+        assert_eq!(guarded.tail_start_msg_idx, 6);
+        let guarded_slices = apply_cuts(&buffer, &guarded).unwrap();
+        assert_eq!(guarded_slices[0].source_observation_refs.len(), 6);
+    }
+
+    #[test]
+    fn boundary_window_byte_cap_truncates_dense_messages_and_preserves_rolling_tail() {
+        let sid = "sess-dense-bytes";
+        let repo = RepositoryId::new_v7();
+        let wt = WorktreeId::new_v7();
+        let src = "session-rollout:dense-bytes:1";
+        let cfg = SessionSegmentationConfig {
+            batch_messages: 64,
+            max_buffer_messages: 128,
+            ..SessionSegmentationConfig::default()
+        };
+        let long_body = "x".repeat(1200);
+        let mut rows = Vec::new();
+        for seq in 1..=120_u64 {
+            let text = format!(
+                r#"{{"type":"event_msg","payload":{{"type":"user_message","message":"m{seq} {long_body}"}}}}"#
+            );
+            let close = (seq == 120).then_some(seq);
+            rows.extend(receipt_and_surface(
+                sid,
+                src,
+                seq,
+                seq,
+                Some(repo),
+                Some(wt),
+                ObservationRole::Message,
+                None,
+                &text,
+                true,
+                close,
+            ));
+        }
+        let current = CurrentFacts::try_from(ProjectionSnapshot {
+            frontier: 120,
+            rows,
+        })
+        .unwrap();
+        let buffer = derive_session_buffer(&current, None, sid, &cfg)
+            .unwrap()
+            .expect("dense buffer");
+        assert!(buffer.is_final);
+        assert!(buffer.window_truncated_by_cap);
+        assert!(buffer.boundary_messages.len() < 120);
+        assert!(buffer.boundary_messages.len() >= 80);
+        let llm_input = boundary_input_for_buffer(&buffer);
+        assert!(!llm_input.is_final);
+        let encoded = serde_json::to_string(&llm_input).unwrap();
+        assert!(encoded.len() < crate::provider::PROVIDER_REQUEST_MAX_BYTES - 16 * 1024);
     }
 }
