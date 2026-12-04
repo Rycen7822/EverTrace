@@ -486,11 +486,31 @@ async fn pi_native_host_context_and_trusted_finite_asset_inventory_end_to_end() 
         }"#,
         0o600,
     );
-    // Project settings (active because project is trusted).
+    // Project settings live strictly under `<cwd>/.pi/settings.json`; ancestor `<repo>/.pi` is ignored.
+    write_file(
+        &sub.join(".pi/settings.json"),
+        &h.root,
+        br#"{ "extensions": ["-extensions/disabled.ts"] }"#,
+        0o600,
+    );
     write_file(
         &h.repo.join(".pi/settings.json"),
         &h.root,
-        br#"{ "extensions": ["-extensions/disabled.ts"] }"#,
+        br#"{ "skills": ["!**"] }"#,
+        0o600,
+    );
+    let ancestor_dot_pi_append = h.repo.join(".pi/APPEND_SYSTEM.md");
+    let ancestor_dot_pi_skill = h.repo.join(".pi/skills/root-only/SKILL.md");
+    write_file(
+        &ancestor_dot_pi_append,
+        &h.root,
+        b"ancestor dot-pi append must not load from subdir cwd\n",
+        0o600,
+    );
+    write_file(
+        &ancestor_dot_pi_skill,
+        &h.root,
+        b"---\nname: root-only\ndescription: ancestor dot-pi skill must not load\n---\n",
         0o600,
     );
 
@@ -532,15 +552,15 @@ async fn pi_native_host_context_and_trusted_finite_asset_inventory_end_to_end() 
         0o600,
     );
 
-    // Repo-scope Pi assets (AGENTS.md at repo root, CLAUDE.md fallback in sub, plus .pi/*).
+    // Repo-scope Pi assets: AGENTS/CLAUDE and .agents/skills walk ancestors; .pi/* loads only from cwd (`sub`).
     let repo_agents = h.repo.join("AGENTS.md");
     let sub_claude = sub.join("CLAUDE.md");
-    let repo_append = h.repo.join(".pi/APPEND_SYSTEM.md");
-    let repo_skill = h.repo.join(".pi/skills/repo-skill/SKILL.md");
+    let repo_append = sub.join(".pi/APPEND_SYSTEM.md");
+    let repo_skill = sub.join(".pi/skills/repo-skill/SKILL.md");
     let repo_agents_skill = h.repo.join(".agents/skills/repo-agents-skill/SKILL.md");
-    let repo_prompt = h.repo.join(".pi/prompts/repo-prompt.md");
-    let repo_ext_active = h.repo.join(".pi/extensions/active.ts");
-    let repo_ext_disabled = h.repo.join(".pi/extensions/disabled.ts");
+    let repo_prompt = sub.join(".pi/prompts/repo-prompt.md");
+    let repo_ext_active = sub.join(".pi/extensions/active.ts");
+    let repo_ext_disabled = sub.join(".pi/extensions/disabled.ts");
     write_file(&repo_agents, &h.root, b"repo agents instructions\n", 0o600);
     write_file(&sub_claude, &h.root, b"sub claude fallback\n", 0o600);
     write_file(&repo_append, &h.root, b"repo append system\n", 0o600);
@@ -668,7 +688,14 @@ async fn pi_native_host_context_and_trusted_finite_asset_inventory_end_to_end() 
         managed_ext.is_file(),
         "managed evertrace extension must exist"
     );
-    for excluded in [&managed_ext, &skill_drop, &prompt_draft, &repo_ext_disabled] {
+    for excluded in [
+        &managed_ext,
+        &skill_drop,
+        &prompt_draft,
+        &repo_ext_disabled,
+        &ancestor_dot_pi_append,
+        &ancestor_dot_pi_skill,
+    ] {
         let excluded_str = excluded.to_string_lossy().into_owned();
         assert!(
             !snapshot

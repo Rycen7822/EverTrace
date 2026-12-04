@@ -233,13 +233,29 @@ pub fn classify_pi_bash_pretool_candidate(
 
     let input = PiBashCommandInput {
         command,
-        cwd: norm_cwd.clone(),
-        worktree_root: norm_cwd,
+        cwd: norm_cwd,
+        // Hook-side pre-screening does not know the authoritative git worktree root;
+        // leave worktree boundary enforcement to the daemon's RecoveryBarrierService.
+        worktree_root: PathBuf::from("/"),
         known_worktree_roots,
         protected_paths,
     };
     let chain_fp = chain_fingerprint(&input.command, &input.cwd);
     classify_segments(chain_fp, segments, &input)
+}
+
+/// Returns `true` when `payload` is a Pi `PreToolUse` envelope for the `bash` tool.
+pub fn is_pi_bash_pretool_payload(payload: &str) -> bool {
+    serde_json::from_str::<Value>(payload)
+        .ok()
+        .and_then(|value| {
+            value
+                .as_object()
+                .and_then(|obj| obj.get("tool_name"))
+                .and_then(Value::as_str)
+                .map(|name| name == "bash")
+        })
+        .unwrap_or(false)
 }
 
 fn parse_pi_bash_payload(payload: &str) -> Option<(String, Option<String>)> {
@@ -1043,5 +1059,31 @@ mod tests {
             DestructiveDetectionStatus::Unknown
         );
         assert_eq!(mismatch.reason_code, "host_cwd_mismatch");
+
+        // Pi started in `/repo/sub` running `cd /repo && git reset --hard` or `cd .. && git reset --hard`
+        // must still match hook-side pre-screening so the daemon evaluates the true `/repo` worktree root.
+        for cmd in [
+            "cd /repo && git reset --hard",
+            "cd .. && git reset --hard",
+            "rm /repo/tracked.txt",
+            "cd /repo && rm -rf src",
+        ] {
+            let res = classify_pi_bash_pretool_candidate(
+                &serde_json::json!({
+                    "host_kind": "pi",
+                    "cwd": "/repo/sub",
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "bash",
+                    "tool_input": { "command": cmd },
+                })
+                .to_string(),
+                Path::new("/repo/sub"),
+            );
+            assert_eq!(
+                res.detection_status,
+                DestructiveDetectionStatus::Matched,
+                "expected Matched for `{cmd}` from /repo/sub, got {res:?}"
+            );
+        }
     }
 }

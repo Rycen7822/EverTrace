@@ -540,7 +540,7 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
         }
     });
 
-    let invoke_bash = |tool_use_id: &str, cmd: &str| {
+    let invoke_bash_at = |cwd: &std::path::Path, tool_use_id: &str, cmd: &str| {
         let payload = format!(
             concat!(
                 "{{\"host_kind\":\"pi\",\"cwd\":\"{}\",\"hook_event_name\":\"PreToolUse\",",
@@ -549,7 +549,7 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
                 "\"tool_name\":\"bash\",\"tool_use_id\":\"{}\",",
                 "\"transcript_path\":null,\"turn_id\":\"turn-1\"}}"
             ),
-            worktree.display(),
+            cwd.display(),
             cmd,
             tool_use_id
         );
@@ -571,9 +571,14 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
         assert!(output.stderr.is_empty(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
+    let invoke_bash = |tool_use_id: &str, cmd: &str| invoke_bash_at(&worktree, tool_use_id, cmd);
 
-    // Step 0: matched destructive command with Complete snapshot -> allowed (empty stdout).
-    assert!(invoke_bash("call_1", "git reset --hard").is_empty());
+    // Step 0: matched destructive command with Complete snapshot -> explicit allow JSON.
+    let allow_1 = invoke_bash("call_1", "git reset --hard");
+    assert!(
+        allow_1.contains("\"permissionDecision\":\"allow\""),
+        "expected explicit allow decision, got: {allow_1}"
+    );
 
     // Step 1: matched chained destructive command with Failed snapshot -> fail-closed deny output.
     let failed_out = invoke_bash("call_2", "cd sub && git reset --hard");
@@ -583,28 +588,59 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
     );
     assert!(failed_out.contains("Blocked by EverTrace recovery barrier"));
 
-    // Step 2: benign rm of untracked file -> daemon returns NotAdmitted -> allowed (no false block).
-    assert!(invoke_bash("call_2b", "rm untracked.txt").is_empty());
+    // Step 2: benign rm of untracked file -> daemon returns NotAdmitted -> explicit allow JSON.
+    let allow_2b = invoke_bash("call_2b", "rm untracked.txt");
+    assert!(
+        allow_2b.contains("\"permissionDecision\":\"allow\""),
+        "expected explicit allow after NotAdmitted, got: {allow_2b}"
+    );
 
     // Wait for mock daemon to exit so socket is now unreachable.
     server.join().unwrap();
 
-    // Complex shell ($var, leading complex segment, pipe) stays Unknown -> no barrier RPC, no false block.
-    assert!(invoke_bash("call_3", "rm -rf $VAR").is_empty());
-    assert!(invoke_bash("call_3b", "echo $VAR && git reset --hard").is_empty());
-    assert!(invoke_bash("call_4", "cat a | rm tracked.txt").is_empty());
-
-    // Matched destructive command (incl. trailing pipe/var after matched segment) when daemon is unreachable -> fail-closed deny.
+    // Complex shell ($var, leading complex segment, pipe) stays Unknown -> explicit allow without barrier RPC.
     for (id, cmd) in [
-        ("call_5", "rm tracked.txt && cargo test"),
-        ("call_6", "git reset --hard && cargo test 2>&1 | tail -n 20"),
+        ("call_3", "rm -rf $VAR"),
+        ("call_3b", "echo $VAR && git reset --hard"),
+        ("call_4", "cat a | rm tracked.txt"),
     ] {
-        let offline_out = invoke_bash(id, cmd);
+        let out = invoke_bash(id, cmd);
+        assert!(
+            out.contains("\"permissionDecision\":\"allow\""),
+            "expected explicit allow for `{cmd}`, got: {out}"
+        );
+    }
+
+    // Matched destructive commands (incl. trailing pipe/var and parent-dir cd from subdir) deny when daemon unreachable.
+    for (cwd, id, cmd) in [
+        (&worktree, "call_5", "rm tracked.txt && cargo test"),
+        (
+            &worktree,
+            "call_6",
+            "git reset --hard && cargo test 2>&1 | tail -n 20",
+        ),
+        (
+            &sub,
+            "call_7",
+            &format!("cd {} && git reset --hard", worktree.display()),
+        ),
+    ] {
+        let offline_out = invoke_bash_at(cwd, id, cmd);
         assert!(
             offline_out.contains("\"permissionDecision\":\"deny\""),
             "expected fail-closed deny for `{cmd}` when daemon unreachable, got: {offline_out}"
         );
     }
+
+    // Active mode + unreadable capture spool -> explicit fail-closed deny (never silent exit 0).
+    let spool_dir = data.join("spool");
+    fs::set_permissions(&spool_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let storage_err_out = invoke_bash("call_8", "git reset --hard");
+    fs::set_permissions(&spool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        storage_err_out.contains("\"permissionDecision\":\"deny\""),
+        "expected fail-closed deny on capture storage failure, got: {storage_err_out}"
+    );
 
     fs::remove_dir_all(root).unwrap();
 }
@@ -665,7 +701,13 @@ fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_erro
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
         p
     };
-    let ok_hook = write_stub("hook-ok.sh", b"#!/bin/sh\nexit 0\n");
+    let allow_json = concat!(
+        "#!/bin/sh\n",
+        "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\"}}'\n",
+        "exit 0\n"
+    );
+    let ok_hook = write_stub("hook-ok.sh", allow_json.as_bytes());
+    let silent_exit0_hook = write_stub("hook-silent-zero.sh", b"#!/bin/sh\nexit 0\n");
     let fail_hook = write_stub("hook-fail.sh", b"#!/bin/sh\nexit 1\n");
     let slow_hook = write_stub("hook-slow.sh", b"#!/bin/sh\nsleep 4\nexit 0\n");
     let missing_hook = root.join("hook-missing.sh");
@@ -704,11 +746,11 @@ fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_erro
         String::from_utf8(output.stdout).unwrap()
     };
 
-    // Active recovery + healthy hook exiting 0 with empty stdout -> allowed (null/undefined).
+    // Active recovery + healthy hook emitting explicit allow JSON -> allowed (null/undefined).
     assert_eq!(run_ext(&ok_hook), "null");
 
-    // Active recovery + non-zero exit / missing executable / timeout -> fail-closed block!
-    for hook in [&fail_hook, &missing_hook, &slow_hook] {
+    // Active recovery + silent exit-0 / non-zero exit / missing executable / timeout -> fail-closed block!
+    for hook in [&silent_exit0_hook, &fail_hook, &missing_hook, &slow_hook] {
         let out = run_ext(hook);
         assert!(
             out.contains("\"block\":true"),
@@ -717,16 +759,18 @@ fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_erro
         );
     }
 
-    // Active recovery with 25s timeout (> 15s) allows a 1s slow hook without premature kill.
+    // Active recovery with 25s timeout (> 15s) allows a 1s slow hook emitting explicit allow JSON.
     let long_snap = make_snapshot(RecoveryGateMode::Active, 25_000);
     long_snap.publish(&snap_path).unwrap();
-    let slow_ok_hook = write_stub("hook-slow-ok.sh", b"#!/bin/sh\nsleep 1\nexit 0\n");
+    let slow_allow = format!("#!/bin/sh\nsleep 1\n{}", &allow_json["#!/bin/sh\n".len()..]);
+    let slow_ok_hook = write_stub("hook-slow-ok.sh", slow_allow.as_bytes());
     assert_eq!(run_ext(&slow_ok_hook), "null");
 
-    // Disabled recovery + failing hook -> does NOT block user bash commands.
+    // Disabled recovery + silent/failing hook -> does NOT block user bash commands.
     let disabled_snap = make_snapshot(RecoveryGateMode::Disabled, 500);
     disabled_snap.publish(&snap_path).unwrap();
     assert_eq!(run_ext(&fail_hook), "null");
+    assert_eq!(run_ext(&silent_exit0_hook), "null");
 
     fs::remove_dir_all(root).unwrap();
 }

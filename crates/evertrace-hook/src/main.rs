@@ -202,8 +202,25 @@ fn capture(
         );
         evertrace_domain::evidence::SourceLocalEvidence::NativeCall(call)
     });
-    let mut runtime = CaptureRuntime::open_for_admission(snapshot.clone()).map_err(|_| ())?;
     let cue_host_kind = host_kind_for_source(input.source_kind);
+    let is_pi_bash = cue_host_kind == NativeHostKind::Pi
+        && input.event_kind == HookEventKind::PreToolUse
+        && evertrace_pi::recovery::is_pi_bash_pretool_payload(&input.payload);
+    let preflight = recovery_preflight(&snapshot, &input, native_cwd.as_deref());
+    let gate = snapshot.recovery_gate;
+    let mut runtime = match CaptureRuntime::open_for_admission(snapshot.clone()) {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            if is_pi_bash && gate == RecoveryGateMode::Active {
+                let _ = emit_pi_recovery_block(
+                    io::stdout().lock(),
+                    "Blocked by EverTrace recovery barrier: capture storage unavailable",
+                );
+                return Ok(());
+            }
+            return Err(());
+        }
+    };
     let cue_session_id = input.session_id.clone();
     let cue_adapter_manifest_ref = input.adapter_manifest_ref.clone();
     let cue_host_lane_key = input
@@ -211,8 +228,6 @@ fn capture(
         .as_ref()
         .map(|lifecycle| lifecycle.host_lane_key.clone());
     let cue_boundary = input.event_kind == HookEventKind::PreToolUse;
-    let preflight = recovery_preflight(&snapshot, &input, native_cwd.as_deref());
-    let gate = snapshot.recovery_gate;
     let socket = snapshot.recovery_socket_path.clone();
     let configured_timeout =
         Duration::from_millis(u64::from(snapshot.recovery_preflight_timeout_ms));
@@ -281,7 +296,9 @@ fn capture(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(_) => {
-            if preflight_requested && cue_host_kind == NativeHostKind::Pi {
+            if (preflight_requested || (is_pi_bash && gate == RecoveryGateMode::Active))
+                && cue_host_kind == NativeHostKind::Pi
+            {
                 let _ = emit_pi_recovery_block(
                     io::stdout().lock(),
                     "Blocked by EverTrace recovery barrier: preflight capture unavailable",
@@ -363,6 +380,9 @@ fn capture(
             );
         }
     }
+    if is_pi_bash && gate == RecoveryGateMode::Active {
+        let _ = emit_pi_recovery_allow(io::stdout().lock());
+    }
     if let Some(cue) = select_recall_cue(
         &snapshot,
         cue_host_kind,
@@ -426,18 +446,26 @@ fn select_recall_cue(
 fn source_observation_request(
     input: &CaptureHookInput,
 ) -> Option<evertrace_protocol::command::ObserveSessionSourceCommand> {
-    let (session_id, transcript_path, agent_id) = match input.event_kind {
+    let (session_id, transcript_path, agent_id, fresh_session_cwd) = match input.event_kind {
         HookEventKind::SessionStarted => {
             let native = NativeSessionStart::from_json(input.payload.as_bytes()).ok()?;
-            (native.session_id, native.transcript_path?, None)
+            let fresh_cwd = (input.source_kind == EvidenceSourceKind::PiHook
+                && matches!(native.source.as_str(), "startup" | "new"))
+            .then_some(native.cwd);
+            (native.session_id, native.transcript_path?, None, fresh_cwd)
         }
         HookEventKind::InputSubmitted => {
             let native = NativeInputSubmission::from_json(input.payload.as_bytes()).ok()?;
-            (native.session_id, native.transcript_path?, native.agent_id)
+            (
+                native.session_id,
+                native.transcript_path?,
+                native.agent_id,
+                None,
+            )
         }
         HookEventKind::ParentSessionEnd => {
             let native = NativeStop::from_json(input.payload.as_bytes()).ok()?;
-            (native.session_id, native.transcript_path?, None)
+            (native.session_id, native.transcript_path?, None, None)
         }
         _ => return None,
     };
@@ -445,6 +473,7 @@ fn source_observation_request(
         session_id,
         transcript_path,
         agent_id,
+        fresh_session_cwd,
     };
     request.validate().then_some(request)
 }
@@ -508,6 +537,13 @@ fn recovery_observed_cwd(
         return path.is_absolute().then(|| path.to_path_buf());
     }
     env::current_dir().ok()
+}
+
+fn emit_pi_recovery_allow(mut output: impl Write) -> io::Result<()> {
+    output.write_all(
+        b"{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\"}}",
+    )?;
+    output.flush()
 }
 
 fn emit_pi_recovery_block(mut output: impl Write, reason: &'static str) -> io::Result<()> {

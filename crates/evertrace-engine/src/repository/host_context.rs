@@ -558,6 +558,42 @@ impl PartialEq for NativeHostContext {
 
 impl Eq for NativeHostContext {}
 
+/// Resolves and verifies the running Pi `agent_dir` for a hook peer connecting over UDS.
+///
+/// Only accepts a peer owned by the daemon's user in the same namespaces whose executable matches
+/// the `evertrace-hook` binary recorded in `<agent_dir>/mcp.json` + SHA-256 verified managed
+/// extension for this exact `(data_root, config_path)`.
+pub fn observe_verified_pi_hook_config_root(
+    peer: NativeHostPeer,
+    data_root: &Path,
+    config_path: &Path,
+    deadline: Instant,
+) -> Option<PathBuf> {
+    let mut budget = ReadBudget {
+        deadline: deadline.min(Instant::now() + OBSERVATION_BUDGET),
+        remaining: OBSERVATION_BYTES,
+    };
+    let daemon = NativeProcess::open(std::process::id(), &mut budget)?;
+    let hook = NativeProcess::open(peer.pid, &mut budget)?;
+    if hook.owner != (peer.uid, peer.gid)
+        || hook.owner.0 != daemon.owner.0
+        || hook.namespaces != daemon.namespaces
+    {
+        return None;
+    }
+    let environment = budget.read(&hook.path("environ"))?;
+    let home = environment_path(&environment, b"HOME=")?;
+    let agent_dir = resolve_pi_agent_dir_env(&environment, &home)?;
+    let mcp_json = agent_dir.join("mcp.json");
+    let targets =
+        evertrace_pi::install::installed_wiring_targets(data_root, config_path, &mcp_json).ok()?;
+    if file_identity(&targets.hook)? != hook.executable {
+        return None;
+    }
+    hook.revalidate(&mut budget)?;
+    Some(agent_dir)
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum PiHostShape {
     StandaloneBinary {

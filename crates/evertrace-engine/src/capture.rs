@@ -45,47 +45,60 @@ pub(crate) struct VerifiedCapture {
     pub native_call: Option<evertrace_domain::evidence::SourceLocalNativeCall>,
 }
 
-fn sanitize_pi_payload_for_surface(protected: &[u8]) -> Option<Vec<u8>> {
-    let mut value: serde_json::Value = serde_json::from_slice(protected).ok()?;
+fn sanitize_pi_content_blocks(blocks: &mut Vec<serde_json::Value>) -> bool {
     let mut changed = false;
-    if let Some(message) = value
-        .as_object_mut()
-        .and_then(|obj| obj.get_mut("message"))
-        .and_then(serde_json::Value::as_object_mut)
-    {
+    let before = blocks.len();
+    blocks.retain(|block| {
+        !matches!(
+            block.get("type").and_then(serde_json::Value::as_str),
+            Some("thinking" | "redacted_thinking")
+        )
+    });
+    if blocks.len() != before {
+        changed = true;
+    }
+    for block in blocks.iter_mut() {
+        let Some(obj) = block.as_object_mut() else {
+            continue;
+        };
         for key in ["thinking", "thinkingSignature", "signature"] {
-            if message.remove(key).is_some() {
+            if obj.remove(key).is_some() {
                 changed = true;
             }
         }
-        if let Some(blocks) = message
+        if obj.get("type").and_then(serde_json::Value::as_str) == Some("image")
+            && obj.remove("data").is_some()
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn sanitize_pi_payload_for_surface(protected: &[u8]) -> Option<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(protected).ok()?;
+    let mut changed = false;
+    if let Some(root) = value.as_object_mut() {
+        if let Some(blocks) = root
             .get_mut("content")
             .and_then(serde_json::Value::as_array_mut)
         {
-            let before = blocks.len();
-            blocks.retain(|block| {
-                !matches!(
-                    block.get("type").and_then(serde_json::Value::as_str),
-                    Some("thinking" | "redacted_thinking")
-                )
-            });
-            if blocks.len() != before {
-                changed = true;
-            }
-            for block in blocks.iter_mut() {
-                let Some(obj) = block.as_object_mut() else {
-                    continue;
-                };
-                for key in ["thinking", "thinkingSignature", "signature"] {
-                    if obj.remove(key).is_some() {
-                        changed = true;
-                    }
-                }
-                if obj.get("type").and_then(serde_json::Value::as_str) == Some("image")
-                    && obj.remove("data").is_some()
-                {
+            changed |= sanitize_pi_content_blocks(blocks);
+        }
+        if let Some(message) = root
+            .get_mut("message")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for key in ["thinking", "thinkingSignature", "signature"] {
+                if message.remove(key).is_some() {
                     changed = true;
                 }
+            }
+            if let Some(blocks) = message
+                .get_mut("content")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                changed |= sanitize_pi_content_blocks(blocks);
             }
         }
     }

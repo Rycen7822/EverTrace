@@ -670,7 +670,14 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
             "parentId": "bs1",
             "timestamp": "2026-10-18T12:35:07.000Z",
             "customType": "third_party",
-            "content": "CUSTOM_MESSAGE_PRESERVED"
+            "content": [
+                {"type": "text", "text": "CUSTOM_MESSAGE_PRESERVED"},
+                {
+                    "type": "image",
+                    "mimeType": "image/png",
+                    "data": "CUSTOM_IMAGE_BASE64_STRIPPED"
+                }
+            ]
         })
         .to_string(),
     ];
@@ -778,6 +785,7 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
     for forbidden in [
         "MIXED_THINKING_STRIPPED",
         "MIXED_THINKING_SIG_STRIPPED",
+        "CUSTOM_IMAGE_BASE64_STRIPPED",
         "DOUBLE_BANG_EXCLUDED_OUTPUT",
         "THINKING_ONLY_EXCLUDED",
         "CUSTOM_STATE_EXCLUDED",
@@ -794,12 +802,24 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
         assert!(!text.contains("MIXED_THINKING_SIG_STRIPPED"));
         assert!(text.contains("Checking files now"));
     }
+    let custom_receipt = receipts.last().expect("custom_message receipt");
+    if let Some(ProtectedPresentation::Inline { text } | ProtectedPresentation::Preview { text }) =
+        &custom_receipt.protected_presentation
+    {
+        assert!(!text.contains("CUSTOM_IMAGE_BASE64_STRIPPED"));
+        assert!(text.contains("CUSTOM_MESSAGE_PRESERVED"));
+    }
     // Raw CAS L0 still preserves the exact original protected record bytes.
     let cas = CasStore::open_existing(temp.path().join("cas")).unwrap();
     let raw_mixed = cas.read(&mixed_receipt.cas_ref.parse().unwrap()).unwrap();
     assert!(
         String::from_utf8_lossy(&raw_mixed).contains("MIXED_THINKING_STRIPPED"),
         "raw L0 CAS must retain original protected record"
+    );
+    let raw_custom = cas.read(&custom_receipt.cas_ref.parse().unwrap()).unwrap();
+    assert!(
+        String::from_utf8_lossy(&raw_custom).contains("CUSTOM_IMAGE_BASE64_STRIPPED"),
+        "raw L0 CAS must retain original custom_message image bytes"
     );
 
     // Run BackgroundScheduler to verify automatic deterministic WorkEpisode segmentation on Pi.
@@ -1546,6 +1566,275 @@ async fn two_pi_agent_dirs_coexist_and_both_import_concurrently() {
         surface_texts_for_source(&snapshot, &key_b)
             .iter()
             .any(|t| t.contains("PI_ROOT_B_TURN"))
+    );
+
+    drop(worker);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_historical_boundary() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let (agent_dir, project_dir) = setup_pi_agent_dir(temp.path(), &repo);
+
+    let data = temp.path().join("data");
+    let writer = open_writer(&data).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    let mut base_report = evertrace_engine::CodexCapabilities::unobserved("pi-fresh-test");
+    base_report
+        .merge_verified_pi_config_root(&agent_dir)
+        .unwrap();
+
+    // 1. Brand-new Pi session: SessionStart fires BEFORE `.jsonl` exists on disk.
+    let fresh_id = "019d0000-0000-7000-8000-00000000f101";
+    let fresh_path = project_dir.join(format!("2026-10-18T12-34-56-789Z_{fresh_id}.jsonl"));
+    assert!(!fresh_path.exists());
+    assert!(
+        catalog
+            .register_pending_fresh_pi_session(
+                &base_report,
+                fresh_id,
+                fresh_path.to_str().unwrap(),
+                repo.to_str().unwrap(),
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+
+    // Pi flushes header + Turn 1 only once conversation begins, then Stop triggers observation.
+    let written = write_pi_session(
+        &project_dir,
+        "2026-10-18T12-34-56-789Z",
+        fresh_id,
+        &[
+            pi_header_line(fresh_id, &repo, None),
+            pi_user_line(
+                "u1",
+                None,
+                "2026-10-18T12:35:00.000Z",
+                "FRESH_TURN_1_PROMPT",
+            ),
+            pi_assistant_text_line(
+                "a1",
+                Some("u1"),
+                "2026-10-18T12:35:01.000Z",
+                "FRESH_TURN_1_REPLY",
+            ),
+        ],
+    );
+    assert_eq!(written, fresh_path);
+    let mut fresh_report =
+        observe_session_catalog_report(fresh_path.to_str(), fresh_id, "pi-fresh-stop", None)
+            .unwrap();
+    fresh_report
+        .merge_verified_pi_config_root(&agent_dir)
+        .unwrap();
+
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &fresh_report,
+                fresh_id,
+                fresh_path.to_str().unwrap(),
+                "pi-fresh-stop-obs",
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+
+    // Wakeup calls refresh_active (no further file writes or QueueImport needed!): Turn 1 queues immediately!
+    let fresh_key = format!("session-pi:{fresh_id}");
+    let fresh_ctx = handle
+        .session_import_context(&fresh_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let origin = fresh_ctx
+        .current
+        .metadata
+        .prospective_origin
+        .expect("fresh prospective origin");
+    assert_eq!(origin.observed_end, 0);
+    assert_eq!(origin.record_start, Some(0));
+    assert_eq!(catalog.refresh_active(&fresh_report).await.unwrap(), 1);
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let report = Arc::new(RwLock::new(Some(fresh_report.clone())));
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    run_import_to_completion(&worker, &fresh_key, 16).await;
+
+    let snapshot = handle.project().await.unwrap();
+    let surfaces = surface_texts_for_source(&snapshot, &fresh_key);
+    assert!(surfaces.iter().any(|t| t.contains("FRESH_TURN_1_PROMPT")));
+    assert!(surfaces.iter().any(|t| t.contains("FRESH_TURN_1_REPLY")));
+
+    // 2. Mid-Turn-1 CatalogScan race: catalog refresh sees the brand-new file BEFORE Stop fires.
+    let race_id = "019d0000-0000-7000-8000-00000000f102";
+    let race_path = project_dir.join(format!("2026-10-18T12-36-00-000Z_{race_id}.jsonl"));
+    assert!(
+        catalog
+            .register_pending_fresh_pi_session(
+                &base_report,
+                race_id,
+                race_path.to_str().unwrap(),
+                repo.to_str().unwrap(),
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+    write_pi_session(
+        &project_dir,
+        "2026-10-18T12-36-00-000Z",
+        race_id,
+        &[
+            pi_header_line(race_id, &repo, None),
+            pi_user_line(
+                "ru1",
+                None,
+                "2026-10-18T12:36:01.000Z",
+                "RACED_TURN_1_PROMPT",
+            ),
+        ],
+    );
+    assert_eq!(catalog.refresh(&fresh_report).await.unwrap(), 1);
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &fresh_report,
+                race_id,
+                race_path.to_str().unwrap(),
+                "pi-race-stop-obs",
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+    let race_key = format!("session-pi:{race_id}");
+    assert_eq!(catalog.refresh_active(&fresh_report).await.unwrap(), 1);
+    run_import_to_completion(&worker, &race_key, 16).await;
+    let race_snap = handle.project().await.unwrap();
+    assert!(
+        surface_texts_for_source(&race_snap, &race_key)
+            .iter()
+            .any(|t| t.contains("RACED_TURN_1_PROMPT"))
+    );
+
+    // 3. Resumed session (file already exists) & forked session (parentSession set) keep observed_end == EOF.
+    let resume_id = "019d0000-0000-7000-8000-00000000f103";
+    let resume_path = write_pi_session(
+        &project_dir,
+        "2026-10-18T12-37-00-000Z",
+        resume_id,
+        &[
+            pi_header_line(resume_id, &repo, None),
+            pi_user_line("pu1", None, "2026-10-18T12:37:01.000Z", "HISTORICAL_PREFIX"),
+        ],
+    );
+    assert!(
+        !catalog
+            .register_pending_fresh_pi_session(
+                &base_report,
+                resume_id,
+                resume_path.to_str().unwrap(),
+                repo.to_str().unwrap(),
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &fresh_report,
+                resume_id,
+                resume_path.to_str().unwrap(),
+                "pi-resume-obs",
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+    let resume_ctx = handle
+        .session_import_context(&format!("session-pi:{resume_id}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        resume_ctx
+            .current
+            .metadata
+            .prospective_origin
+            .unwrap()
+            .observed_end
+            > 0
+    );
+
+    let fork_id = "019d0000-0000-7000-8000-00000000f104";
+    let fork_path = project_dir.join(format!("2026-10-18T12-38-00-000Z_{fork_id}.jsonl"));
+    assert!(
+        catalog
+            .register_pending_fresh_pi_session(
+                &base_report,
+                fork_id,
+                fork_path.to_str().unwrap(),
+                repo.to_str().unwrap(),
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+    write_pi_session(
+        &project_dir,
+        "2026-10-18T12-38-00-000Z",
+        fork_id,
+        &[
+            pi_header_line(fork_id, &repo, Some(&fresh_path)),
+            pi_user_line("fu1", None, "2026-10-18T12:38:01.000Z", "FORK_INHERITED"),
+        ],
+    );
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &fresh_report,
+                fork_id,
+                fork_path.to_str().unwrap(),
+                "pi-fork-obs",
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+    let fork_ctx = handle
+        .session_import_context(&format!("session-pi:{fork_id}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        fork_ctx
+            .current
+            .metadata
+            .prospective_origin
+            .unwrap()
+            .observed_end
+            > 0
     );
 
     drop(worker);

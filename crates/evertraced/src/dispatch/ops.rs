@@ -1,6 +1,9 @@
 use evertrace_engine::{
-    HealthDispatchError, RecoveryActionOutcome, RecoveryBarrierLocator as EngineRecoveryLocator,
-    RecoveryError, RecoveryRequest, repository::observe_session_source_report,
+    CodexCapabilities, HealthDispatchError, RecoveryActionOutcome,
+    RecoveryBarrierLocator as EngineRecoveryLocator, RecoveryError, RecoveryRequest,
+    repository::{
+        NativeHostPeer, observe_session_source_report, observe_verified_pi_hook_config_root,
+    },
     session_import::SessionImportAdminOutcome,
 };
 use evertrace_protocol::{
@@ -140,39 +143,92 @@ pub(super) async fn handle_observe_session_source(
                 .unwrap_or(&observation.session_id)
                 .to_owned();
             let current_report = req.services.session_catalog_report.read().await.clone();
+            let has_current = current_report.is_some();
+            let mut base_report = current_report
+                .unwrap_or_else(|| CodexCapabilities::unobserved("pi-hook-session-source-v1"));
+            let mut learned_pi_root = false;
+            if let Some(peer) = req.context.peer_credentials
+                && let Some(agent_dir) = observe_verified_pi_hook_config_root(
+                    NativeHostPeer {
+                        pid: peer.pid,
+                        uid: peer.uid,
+                        gid: peer.gid,
+                    },
+                    &req.services.data_dir,
+                    &req.services.config_path,
+                    deadline,
+                )
+            {
+                learned_pi_root = base_report
+                    .merge_verified_pi_config_root(&agent_dir)
+                    .is_ok();
+            }
+            let check_report =
+                (!base_report.session_catalog_roots().is_empty()).then_some(&base_report);
             if req
                 .session_catalog
                 .native_session_source_observed(
                     &thread_locator,
                     &observation.transcript_path,
-                    current_report.as_ref(),
+                    check_report,
                     deadline,
                 )
                 .await
                 .map_err(|_| ErrorCode::Untrusted)?
             {
+                let persist = (has_current && learned_pi_root).then_some(base_report);
                 return Ok((
                     Response::SessionSourceObserved(SessionSourceObservedResponse {
                         changed: false,
                     }),
-                    None,
+                    persist,
                 ));
             }
             let source_reference = format!("native_session_source_observation:{}", req.request_id);
-            let report = observe_session_source_report(
+            let observed = match observe_session_source_report(
                 &observation.transcript_path,
                 &observation.session_id,
                 observation.agent_id.as_deref(),
                 &source_reference,
                 deadline,
-            )
-            .map_err(|_| ErrorCode::Untrusted)?;
+            ) {
+                Ok(report) => report,
+                Err(_)
+                    if observation.fresh_session_cwd.is_some()
+                        && std::fs::symlink_metadata(&observation.transcript_path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    let fresh_cwd = observation.fresh_session_cwd.as_deref().unwrap_or("");
+                    let mut permit = req.observation_permit.take().ok_or(ErrorCode::Internal)?;
+                    req.session_catalog
+                        .register_pending_fresh_pi_session_with_permit(
+                            &base_report,
+                            &thread_locator,
+                            &observation.transcript_path,
+                            fresh_cwd,
+                            &mut permit,
+                        )
+                        .map_err(|_| ErrorCode::Untrusted)?;
+                    let persist = (has_current && learned_pi_root).then_some(base_report);
+                    return Ok((
+                        Response::SessionSourceObserved(SessionSourceObservedResponse {
+                            changed: false,
+                        }),
+                        persist,
+                    ));
+                }
+                Err(_) => return Err(ErrorCode::Untrusted),
+            };
+            let mut effective_report = base_report;
+            for root in observed.session_catalog_roots {
+                effective_report.merge_session_root(root);
+            }
             let permit = req.observation_permit.take().ok_or(ErrorCode::Internal)?;
             let changed = req
                 .session_catalog
                 .observe_native_session_source_with_permit(
                     req.request_id,
-                    &report,
+                    &effective_report,
                     &thread_locator,
                     &observation.transcript_path,
                     &source_reference,
@@ -189,7 +245,7 @@ pub(super) async fn handle_observe_session_source(
                 })?;
             Ok((
                 Response::SessionSourceObserved(SessionSourceObservedResponse { changed }),
-                Some(report),
+                Some(effective_report),
             ))
         })
         .await

@@ -372,12 +372,10 @@ pub fn pi_finite_asset_plan(
     for filename in PI_SYSTEM_PROMPT_FILENAMES {
         instruction_files.push((InventorySourceScope::User, agent_dir.join(filename)));
         if trusted {
-            let cwd_prompt = cwd.join(".pi").join(filename);
-            instruction_files.push((InventorySourceScope::Repository, cwd_prompt.clone()));
-            let wt_prompt = worktree_root.join(".pi").join(filename);
-            if wt_prompt != cwd_prompt {
-                instruction_files.push((InventorySourceScope::Repository, wt_prompt));
-            }
+            instruction_files.push((
+                InventorySourceScope::Repository,
+                cwd.join(".pi").join(filename),
+            ));
         }
     }
 
@@ -432,36 +430,30 @@ pub fn pi_finite_asset_plan(
         trust_gated_excluded: false,
     });
 
-    // Project-scope `.pi/` roots (strictly trust-gated via trust.json)
-    let project_pi_dirs = if cwd == worktree_root {
-        vec![worktree_root.join(".pi")]
-    } else {
-        vec![worktree_root.join(".pi"), cwd.join(".pi")]
-    };
-    for pi_dir in project_pi_dirs {
-        for (subdir, asset_kind, resource_kind) in [
-            ("skills", InventoryAssetKind::Skill, PiResourceKind::Skills),
-            (
-                "prompts",
-                InventoryAssetKind::Documentation,
-                PiResourceKind::Prompts,
-            ),
-            (
-                "extensions",
-                InventoryAssetKind::Documentation,
-                PiResourceKind::Extensions,
-            ),
-        ] {
-            push_root(PiAssetRootDescriptor {
-                scope: InventorySourceScope::Repository,
-                asset_kind,
-                resource_kind: Some(resource_kind),
-                root: pi_dir.join(subdir),
-                selector_base_dir: pi_dir.clone(),
-                scan_allowed: trusted && selection.kind_enabled(resource_kind),
-                trust_gated_excluded: !trusted,
-            });
-        }
+    // Project-scope `.pi/` roots live only at `cwd/.pi` in Pi 1.8 (strictly trust-gated via trust.json).
+    let pi_dir = cwd.join(".pi");
+    for (subdir, asset_kind, resource_kind) in [
+        ("skills", InventoryAssetKind::Skill, PiResourceKind::Skills),
+        (
+            "prompts",
+            InventoryAssetKind::Documentation,
+            PiResourceKind::Prompts,
+        ),
+        (
+            "extensions",
+            InventoryAssetKind::Documentation,
+            PiResourceKind::Extensions,
+        ),
+    ] {
+        push_root(PiAssetRootDescriptor {
+            scope: InventorySourceScope::Repository,
+            asset_kind,
+            resource_kind: Some(resource_kind),
+            root: pi_dir.join(subdir),
+            selector_base_dir: pi_dir.clone(),
+            scan_allowed: trusted && selection.kind_enabled(resource_kind),
+            trust_gated_excluded: !trusted,
+        });
     }
 
     // Project-scope ancestor `.agents/skills` roots from worktree_root..=cwd (trust-gated)
@@ -850,6 +842,20 @@ mod tests {
                 .roots
                 .iter()
                 .any(|r| r.root == cwd.join(".pi/custom-skills"))
+        );
+        // Launching Pi from `cwd = /work/repo/sub` must NOT scan `/work/repo/.pi/*`,
+        // while still walking ancestors for `.agents/skills`.
+        assert!(
+            !trusted_plan
+                .roots
+                .iter()
+                .any(|r| r.root.starts_with(repo.join(".pi")))
+        );
+        assert!(
+            !trusted_plan
+                .instruction_files
+                .iter()
+                .any(|(_, p)| p.starts_with(repo.join(".pi")))
         );
         assert!(trusted_plan.roots.iter().any(|r| {
             r.root == repo.join(".agents/skills")

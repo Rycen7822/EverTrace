@@ -185,8 +185,9 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
       const res = invokeHook({ ...envelope, tool_input: boundJsonValue(event.input, MAX_PAYLOAD_BYTES) }, timeoutMs);
       const decision = extractBlockDecision(res.out);
       if (decision) return decision;
-      if (policy.active && !res.ok) {
-        return { block: true, reason: "Blocked by EverTrace recovery barrier: hook execution failed or timed out" };
+      const specific = res.out?.hookSpecificOutput as Record<string, unknown> | undefined;
+      if (policy.active && (!res.ok || specific?.permissionDecision !== "allow")) {
+        return { block: true, reason: "Blocked by EverTrace recovery barrier: hook preflight did not confirm allow" };
       }
       return undefined;
     }

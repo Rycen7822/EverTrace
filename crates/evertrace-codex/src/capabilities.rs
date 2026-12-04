@@ -161,6 +161,8 @@ pub struct CodexCapabilities {
     pub project_policy: Option<crate::policy::ProjectPolicyEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory_host: Option<crate::inventory::InventoryHostObservation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_pi_config_roots: Vec<String>,
 }
 
 impl CodexCapabilities {
@@ -182,6 +184,7 @@ impl CodexCapabilities {
             session_catalog_roots: Vec::new(),
             project_policy: None,
             inventory_host: None,
+            verified_pi_config_roots: Vec::new(),
         }
     }
 
@@ -231,6 +234,13 @@ impl CodexCapabilities {
                 return Err(CapabilityError::Invalid);
             }
         }
+        if self
+            .verified_pi_config_roots
+            .iter()
+            .any(|path| !lexical_absolute(Path::new(path)))
+        {
+            return Err(CapabilityError::Invalid);
+        }
         Ok(())
     }
 
@@ -254,6 +264,28 @@ impl CodexCapabilities {
 
     pub fn session_catalog_roots(&self) -> &[SessionCatalogRootResult] {
         &self.session_catalog_roots
+    }
+
+    pub fn verified_pi_config_roots(&self) -> &[String] {
+        &self.verified_pi_config_roots
+    }
+
+    pub fn merge_verified_pi_config_root(&mut self, path: &Path) -> Result<(), CapabilityError> {
+        let Some(text) = path.to_str() else {
+            return Err(CapabilityError::Invalid);
+        };
+        if !lexical_absolute(path) {
+            return Err(CapabilityError::Invalid);
+        }
+        if !self
+            .verified_pi_config_roots
+            .iter()
+            .any(|existing| existing == text)
+        {
+            self.verified_pi_config_roots.push(text.to_owned());
+            self.verified_pi_config_roots.sort();
+        }
+        Ok(())
     }
 
     pub fn merge_session_root(&mut self, root: SessionCatalogRootResult) {

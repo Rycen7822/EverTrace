@@ -21,8 +21,8 @@ use evertrace_domain::inventory::{
 };
 use evertrace_pi::{
     inventory::{
-        PI_CONTEXT_FILENAMES, PiResourceKind, PiResourceSelectorSet, PiSettingsLayer,
-        PiSourceSelection, is_managed_evertrace_extension, pi_finite_asset_plan,
+        PI_CONTEXT_FILENAMES, PiResourceKind, PiSettingsLayer, PiSourceSelection,
+        is_managed_evertrace_extension, pi_finite_asset_plan,
     },
     trust::PiTrustStore,
 };
@@ -1503,24 +1503,15 @@ impl InventoryScan {
             };
 
         let project_settings = if trust_evidence.decision.is_trusted() {
-            let mut merged: Option<PiSettingsLayer> = None;
-            let mut dirs = vec![worktree_root.to_path_buf()];
-            if host.cwd != worktree_root {
-                dirs.push(host.cwd.clone());
+            scan.consume_item()?;
+            let pi_dir = host.cwd.join(".pi");
+            match scan.read_optional(&pi_dir.join("settings.json"), deadline)? {
+                Some(bytes) => Some(
+                    PiSettingsLayer::parse(&bytes, &pi_dir, &host.home)
+                        .map_err(|_| InventoryScanError::Unavailable)?,
+                ),
+                None => None,
             }
-            for dir in dirs {
-                scan.consume_item()?;
-                let pi_dir = dir.join(".pi");
-                if let Some(bytes) = scan.read_optional(&pi_dir.join("settings.json"), deadline)? {
-                    let layer = PiSettingsLayer::parse(&bytes, &pi_dir, &host.home)
-                        .map_err(|_| InventoryScanError::Unavailable)?;
-                    merged = Some(match merged {
-                        Some(existing) => merge_pi_settings_layers(existing, layer),
-                        None => layer,
-                    });
-                }
-            }
-            merged
         } else {
             None
         };
@@ -2371,31 +2362,6 @@ fn protect_and_sign_asset(
         },
         payload,
     ))
-}
-
-fn merge_pi_selector_sets(
-    mut base: PiResourceSelectorSet,
-    overlay: PiResourceSelectorSet,
-) -> PiResourceSelectorSet {
-    for path in overlay.extra_paths {
-        if !base.extra_paths.contains(&path) {
-            base.extra_paths.push(path);
-        }
-    }
-    base.excludes.extend(overlay.excludes);
-    base.force_includes.extend(overlay.force_includes);
-    base.force_excludes.extend(overlay.force_excludes);
-    base
-}
-
-fn merge_pi_settings_layers(base: PiSettingsLayer, overlay: PiSettingsLayer) -> PiSettingsLayer {
-    PiSettingsLayer {
-        skills: merge_pi_selector_sets(base.skills, overlay.skills),
-        prompts: merge_pi_selector_sets(base.prompts, overlay.prompts),
-        extensions: merge_pi_selector_sets(base.extensions, overlay.extensions),
-        has_packages: base.has_packages || overlay.has_packages,
-        observed: base.observed && overlay.observed,
-    }
 }
 
 pub(crate) fn inventory_snapshot_current(

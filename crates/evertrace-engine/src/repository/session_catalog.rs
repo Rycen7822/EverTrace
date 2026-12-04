@@ -367,6 +367,14 @@ fn qualified_adapter_roots(
             adapter_roots.push(parent);
         }
     }
+    if root_kind == SessionCatalogRootKind::PiSessions {
+        for verified in report.verified_pi_config_roots() {
+            let path = PathBuf::from(verified);
+            if !adapter_roots.contains(&path) {
+                adapter_roots.push(path);
+            }
+        }
+    }
     adapter_roots
 }
 

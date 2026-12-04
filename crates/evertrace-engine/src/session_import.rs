@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use evertrace_capture::{
@@ -46,6 +47,7 @@ pub(crate) struct NormalizedSessionHeader {
     pub originator: Option<String>,
     pub model_provider: Option<String>,
     pub git: SessionGit,
+    pub has_parent_session: bool,
 }
 
 pub(crate) fn session_root_kind_for_format(format: &str) -> Option<SessionCatalogRootKind> {
@@ -113,6 +115,7 @@ pub struct CatalogedSession {
     pub session_id: String,
     pub source_instance_id: String,
     pub metadata: SessionMetadata,
+    pub has_parent_session: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -184,10 +187,69 @@ impl ObservationCommitSeam {
     }
 }
 
+const MAX_PENDING_FRESH_PI_SESSIONS: usize = 64;
+const PENDING_FRESH_PI_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Debug)]
+struct PendingFreshPiSession {
+    cwd: String,
+    registered_at: Instant,
+}
+
 #[derive(Clone, Default)]
 struct CatalogCursor {
     roots: BTreeMap<(SessionCatalogRootKind, PathBuf), RootCatalogCursor>,
     live_after: Option<String>,
+    pending_fresh_pi: BTreeMap<(String, String), PendingFreshPiSession>,
+}
+
+impl CatalogCursor {
+    fn register_fresh_pi(&mut self, session_id: &str, transcript_path: &str, cwd: &str) {
+        let now = Instant::now();
+        self.pending_fresh_pi.retain(|_, entry| {
+            now.saturating_duration_since(entry.registered_at) < PENDING_FRESH_PI_TTL
+        });
+        let key = (session_id.to_owned(), transcript_path.to_owned());
+        if !self.pending_fresh_pi.contains_key(&key)
+            && self.pending_fresh_pi.len() >= MAX_PENDING_FRESH_PI_SESSIONS
+            && let Some(oldest_key) = self
+                .pending_fresh_pi
+                .iter()
+                .min_by_key(|(_, entry)| entry.registered_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.pending_fresh_pi.remove(&oldest_key);
+        }
+        self.pending_fresh_pi.insert(
+            key,
+            PendingFreshPiSession {
+                cwd: cwd.to_owned(),
+                registered_at: now,
+            },
+        );
+    }
+
+    fn has_matching_fresh_pi(
+        &mut self,
+        session_id: &str,
+        transcript_path: &str,
+        cwd: &str,
+        has_parent_session: bool,
+    ) -> bool {
+        let now = Instant::now();
+        self.pending_fresh_pi.retain(|_, entry| {
+            now.saturating_duration_since(entry.registered_at) < PENDING_FRESH_PI_TTL
+        });
+        let key = (session_id.to_owned(), transcript_path.to_owned());
+        self.pending_fresh_pi
+            .get(&key)
+            .is_some_and(|entry| !has_parent_session && entry.cwd == cwd)
+    }
+
+    fn remove_fresh_pi(&mut self, session_id: &str, transcript_path: &str) {
+        self.pending_fresh_pi
+            .remove(&(session_id.to_owned(), transcript_path.to_owned()));
+    }
 }
 
 #[derive(Clone, Default)]
@@ -352,6 +414,76 @@ impl SessionCatalogService {
         .await
     }
 
+    pub async fn register_pending_fresh_pi_session(
+        &self,
+        report: &CodexCapabilities,
+        session_id: &str,
+        transcript_path: &str,
+        cwd: &str,
+        deadline: Instant,
+    ) -> Result<bool, SessionImportServiceError> {
+        let mut permit = self.acquire_source_observation_permit(deadline).await?;
+        self.register_pending_fresh_pi_session_with_permit(
+            report,
+            session_id,
+            transcript_path,
+            cwd,
+            &mut permit,
+        )
+    }
+
+    pub fn register_pending_fresh_pi_session_with_permit(
+        &self,
+        report: &CodexCapabilities,
+        session_id: &str,
+        transcript_path: &str,
+        cwd: &str,
+        permit: &mut SourceObservationPermit,
+    ) -> Result<bool, SessionImportServiceError> {
+        let deadline = permit.deadline;
+        if Instant::now() >= deadline {
+            return Err(SessionImportServiceError::Unavailable);
+        }
+        let (_, relative) = evertrace_pi::session_import::pi_session_path(transcript_path)
+            .map_err(|_| SessionImportServiceError::Unavailable)?;
+        let file_name = relative
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or(SessionImportServiceError::Unavailable)?;
+        let parsed_id = evertrace_pi::session_import::session_id_from_name(file_name)
+            .map_err(|_| SessionImportServiceError::Unavailable)?;
+        if parsed_id != session_id {
+            return Err(SessionImportServiceError::Unavailable);
+        }
+        // Only pre-register when the transcript file genuinely does not exist yet on disk.
+        match std::fs::symlink_metadata(transcript_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Ok(false),
+        }
+        if !safe_pending_pi_ancestor(Path::new(transcript_path)) {
+            return Err(SessionImportServiceError::Unavailable);
+        }
+        let Some(location) = crate::repository::workspace_git_location(Path::new(cwd), deadline)
+            .map_err(|_| SessionImportServiceError::Unavailable)?
+        else {
+            return Ok(false);
+        };
+        let trusted = crate::repository::read_report_path_trust_before(
+            report,
+            location.worktree_path.to_str(),
+            deadline,
+        )
+        .state
+            == RepositoryTrustState::Trusted;
+        if !trusted {
+            return Ok(false);
+        }
+        permit
+            ._cursor
+            .register_fresh_pi(session_id, transcript_path, cwd);
+        Ok(true)
+    }
+
     pub async fn observe_native_session_source_with_permit(
         &self,
         request_id: RequestId,
@@ -359,7 +491,7 @@ impl SessionCatalogService {
         session_id: &str,
         transcript_path: &str,
         source_reference: &str,
-        permit: SourceObservationPermit,
+        mut permit: SourceObservationPermit,
     ) -> Result<bool, SessionImportServiceError> {
         let deadline = permit.deadline;
         if Instant::now() >= deadline {
@@ -688,11 +820,29 @@ impl SessionCatalogService {
             &repositories,
             Some(&location),
         )?;
-        let record_start =
-            prospective_record_start(&page.root, &relative, identity, identity.size, deadline)?;
+        let fresh_origin = old.as_ref().is_none_or(|current| {
+            current.body_state == SessionBodyState::NotImported
+                && current.metadata.prospective_origin.is_none()
+        }) && root_kind == SessionCatalogRootKind::PiSessions
+            && item.metadata.workspace_hint.as_deref().is_some_and(|cwd| {
+                permit._cursor.has_matching_fresh_pi(
+                    session_id,
+                    transcript_path,
+                    cwd,
+                    item.has_parent_session,
+                )
+            });
+        let (observed_end, record_start) = if fresh_origin {
+            (0_u64, Some(0_u64))
+        } else {
+            (
+                identity.size,
+                prospective_record_start(&page.root, &relative, identity, identity.size, deadline)?,
+            )
+        };
         metadata.prospective_origin = Some(ProspectiveSourceOrigin {
             snapshot_ref: snapshot.worktree_snapshot_id,
-            observed_end: identity.size,
+            observed_end,
             record_start,
             closed: false,
         });
@@ -794,6 +944,7 @@ impl SessionCatalogService {
         .await
         .map_err(|_| SessionImportServiceError::Unavailable)?
         .map_err(map_writer)?;
+        permit._cursor.remove_fresh_pi(session_id, transcript_path);
         Ok(true)
     }
 
@@ -1096,16 +1247,14 @@ impl SessionCatalogService {
                 &repositories,
                 location.as_ref(),
             )?;
-            if old.is_some_and(|old| old.metadata == item.metadata) {
-                continue;
-            }
             let complete_live_append = old.is_some_and(|old| {
                 let Some(origin) = old.metadata.prospective_origin.as_ref() else {
                     return false;
                 };
+                let initial_ready = is_initial_prospective_ready(old, &item.metadata);
                 if origin.closed
                     || item.metadata.source_revision != old.metadata.source_revision
-                    || item.metadata.file_size <= old.metadata.file_size
+                    || (!initial_ready && item.metadata.file_size <= old.metadata.file_size)
                 {
                     return false;
                 }
@@ -1123,12 +1272,17 @@ impl SessionCatalogService {
                 else {
                     return false;
                 };
+                let after = if initial_ready {
+                    0
+                } else {
+                    start.max(old.metadata.file_size)
+                };
                 item.metadata.file_size == identity.size
                     && has_complete_record_after(
                         &page.root,
                         &item.metadata.source_path,
                         identity,
-                        start.max(old.metadata.file_size),
+                        after,
                         preflight_deadline,
                     )
             });
@@ -1137,11 +1291,20 @@ impl SessionCatalogService {
                     .session_import_context(&old.source_key())
                     .await
                     .map_err(map_writer)?
-                    .and_then(|current| current.job)
-                    .is_some_and(|job| matches!(job.state, JobStatus::Queued | JobStatus::Leased))
+                    .is_some_and(|current| {
+                        current.watermark.is_some()
+                            && is_initial_prospective_ready(old, &item.metadata)
+                            || current.job.is_some_and(|job| {
+                                matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+                            })
+                    })
             } else {
                 false
             };
+            let queue_live = complete_live_append && !active_job;
+            if old.is_some_and(|old| old.metadata == item.metadata) && !queue_live {
+                continue;
+            }
             metadata_events_internal(
                 old,
                 item.session_id,
@@ -1151,7 +1314,7 @@ impl SessionCatalogService {
                 ),
                 item.metadata,
                 occurred_at_us,
-                complete_live_append && !active_job,
+                queue_live,
                 &mut payloads,
             )?;
         }
@@ -1207,14 +1370,20 @@ impl SessionCatalogService {
                 payloads.push(JournalPayload::JobState(job));
             }
         }
-        append_queued_import_jobs(&mut payloads, frontier, self.effective_config_hash)?;
+        append_queued_import_jobs(
+            &mut payloads,
+            &current,
+            frontier,
+            self.effective_config_hash,
+        )?;
         let count = payloads
             .iter()
-            .filter(|payload| {
-                matches!(payload, JournalPayload::SessionImportEventRecorded(event)
-                if matches!(event.event, SessionImportEventKind::MetadataObserved { .. }))
+            .filter_map(|payload| match payload {
+                JournalPayload::SessionImportEventRecorded(event) => Some(event.source_key()),
+                _ => None,
             })
-            .count();
+            .collect::<BTreeSet<_>>()
+            .len();
         let request_id = RequestId::new_v7();
         let command = command(
             request_id,
@@ -1411,6 +1580,8 @@ impl SessionCatalogService {
                 )?;
             }
             let origin = old.metadata.prospective_origin.as_ref();
+            let initial_ready =
+                context.watermark.is_none() && is_initial_prospective_ready(&old, &item.metadata);
             let has_complete_append = same_revision
                 && origin.is_some_and(|origin| !origin.closed)
                 && item
@@ -1425,9 +1596,14 @@ impl SessionCatalogService {
                             .ok()
                             .flatten();
                         identity.is_some_and(|identity| {
-                            let after = start.max(old.metadata.file_size);
+                            let after = if initial_ready {
+                                0
+                            } else {
+                                start.max(old.metadata.file_size)
+                            };
                             identity.size == item.metadata.file_size
-                                && item.metadata.file_size > old.metadata.file_size
+                                && (initial_ready
+                                    || item.metadata.file_size > old.metadata.file_size)
                                 && has_complete_record_after(
                                     &page.root,
                                     &item.metadata.source_path,
@@ -1437,20 +1613,21 @@ impl SessionCatalogService {
                                 )
                         })
                     });
-            if old.metadata == item.metadata && !has_complete_append {
-                continue;
-            }
             let has_active_job = context
                 .job
                 .as_ref()
                 .is_some_and(|job| matches!(job.state, JobStatus::Queued | JobStatus::Leased));
+            let queue_live = !has_active_job && has_complete_append;
+            if old.metadata == item.metadata && !queue_live {
+                continue;
+            }
             metadata_events_internal(
                 Some(&old),
                 item.session_id,
                 old.source_instance_id.clone(),
                 item.metadata,
                 occurred_at_us,
-                !has_active_job && has_complete_append,
+                queue_live,
                 &mut payloads,
             )?;
         }
@@ -1462,7 +1639,12 @@ impl SessionCatalogService {
         if payloads.is_empty() {
             return Ok(0);
         }
-        append_queued_import_jobs(&mut payloads, frontier, self.effective_config_hash)?;
+        append_queued_import_jobs(
+            &mut payloads,
+            &catalog.sessions,
+            frontier,
+            self.effective_config_hash,
+        )?;
         let terminal_sessions = payloads
             .iter()
             .filter_map(|payload| match payload {
@@ -1504,11 +1686,12 @@ impl SessionCatalogService {
         }
         let count = payloads
             .iter()
-            .filter(|payload| {
-                matches!(payload, JournalPayload::SessionImportEventRecorded(event)
-                    if matches!(event.event, SessionImportEventKind::MetadataObserved { .. }))
+            .filter_map(|payload| match payload {
+                JournalPayload::SessionImportEventRecorded(event) => Some(event.source_key()),
+                _ => None,
             })
-            .count();
+            .collect::<BTreeSet<_>>()
+            .len();
         let command = command(
             RequestId::new_v7(),
             "session_catalog_live_refresh",
@@ -2508,6 +2691,7 @@ impl CatalogReader<'_> {
         Ok(CatalogedSession {
             source_instance_id,
             session_id,
+            has_parent_session: header.has_parent_session,
             metadata: SessionMetadata {
                 source_path: relative.to_string_lossy().into_owned(),
                 source_format: source_format.into(),
@@ -4039,6 +4223,7 @@ pub(crate) fn read_normalized_session_header(
                 originator: header.payload.originator,
                 model_provider: header.payload.model_provider,
                 git: header.payload.git,
+                has_parent_session: false,
             })
         }
         SessionCatalogRootKind::PiSessions => {
@@ -4052,9 +4237,34 @@ pub(crate) fn read_normalized_session_header(
                 originator: Some("pi".to_owned()),
                 model_provider: None,
                 git: SessionGit::Missing,
+                has_parent_session: header.parent_session.is_some(),
             })
         }
     }
+}
+
+fn safe_pending_pi_ancestor(transcript: &Path) -> bool {
+    let Ok(uid) = evertrace_codex::install::current_uid() else {
+        return false;
+    };
+    let mut found_existing = false;
+    for ancestor in transcript.ancestors().skip(1) {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if !meta.is_dir()
+                    || meta.file_type().is_symlink()
+                    || ![0, uid].contains(&meta.uid())
+                    || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+                {
+                    return false;
+                }
+                found_existing = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    found_existing
 }
 
 fn require_directory_component(
@@ -4325,6 +4535,19 @@ fn command(
     .map_err(|_| SessionImportServiceError::Corrupt)
 }
 
+fn is_initial_prospective_ready(old: &SessionImportCurrent, metadata: &SessionMetadata) -> bool {
+    old.body_state == SessionBodyState::NotImported
+        && old.metadata.source_revision == metadata.source_revision
+        && old
+            .metadata
+            .prospective_origin
+            .as_ref()
+            .is_some_and(|origin| {
+                !origin.closed && origin.observed_end == 0 && origin.record_start == Some(0)
+            })
+        && metadata.file_size > 0
+}
+
 fn metadata_events(
     old: Option<&SessionImportCurrent>,
     session_id: String,
@@ -4434,7 +4657,8 @@ fn metadata_events_internal(
     }
     let append_arrived = old.is_some_and(|old| {
         old.metadata.source_revision == metadata.source_revision
-            && metadata.file_size > old.metadata.file_size
+            && (metadata.file_size > old.metadata.file_size
+                || is_initial_prospective_ready(old, &metadata))
             && match old.metadata.prospective_origin.as_ref() {
                 Some(origin) if origin.closed => false,
                 Some(_) => {
@@ -4451,19 +4675,21 @@ fn metadata_events_internal(
                 None => old.body_state == SessionBodyState::Imported,
             }
     });
-    revision += 1;
-    payloads.push(JournalPayload::SessionImportEventRecorded(Box::new(
-        SessionImportEvent {
-            source_instance_id: source_instance_id.clone(),
-            session_id: session_id.clone(),
-            revision,
-            predecessor_revision: revision.checked_sub(1).filter(|value| *value != 0),
-            occurred_at_us,
-            event: SessionImportEventKind::MetadataObserved {
-                metadata: Box::new(metadata),
+    if old.is_none_or(|old| old.metadata != metadata) {
+        revision += 1;
+        payloads.push(JournalPayload::SessionImportEventRecorded(Box::new(
+            SessionImportEvent {
+                source_instance_id: source_instance_id.clone(),
+                session_id: session_id.clone(),
+                revision,
+                predecessor_revision: revision.checked_sub(1).filter(|value| *value != 0),
+                occurred_at_us,
+                event: SessionImportEventKind::MetadataObserved {
+                    metadata: Box::new(metadata),
+                },
             },
-        },
-    )));
+        )));
+    }
     if append_arrived {
         revision += 1;
         payloads.push(JournalPayload::SessionImportEventRecorded(Box::new(
@@ -4485,6 +4711,7 @@ fn metadata_events_internal(
 
 fn append_queued_import_jobs(
     payloads: &mut Vec<JournalPayload>,
+    current_sessions: &SessionImportCurrentView,
     frontier: u64,
     config_hash: [u8; 32],
 ) -> Result<(), SessionImportServiceError> {
@@ -4519,6 +4746,12 @@ fn append_queued_import_jobs(
                     }
                 }
                 _ => None,
+            })
+            .or_else(|| {
+                current_sessions
+                    .sessions
+                    .get(&source_key)
+                    .map(|existing| existing.metadata.clone())
             })
             .ok_or(SessionImportServiceError::Corrupt)?;
         let event_offset = u64::try_from(queued_index)
@@ -5580,7 +5813,16 @@ mod tests {
                     ..
                 })
         )));
-        append_queued_import_jobs(&mut payloads, 0, [0; 32]).unwrap();
+        append_queued_import_jobs(
+            &mut payloads,
+            &SessionImportCurrentView {
+                frontier: 0,
+                sessions: BTreeMap::new(),
+            },
+            0,
+            [0; 32],
+        )
+        .unwrap();
         assert!(
             !payloads
                 .iter()
