@@ -1214,41 +1214,6 @@ impl JournalWriter {
         Ok(entries.len())
     }
 
-    pub fn delete_vectors(&mut self, row_ids: &[String], optimize: bool) -> Result<(), StoreError> {
-        self._lock.validate_held()?;
-        if row_ids.is_empty() && !optimize {
-            return Ok(());
-        }
-        let zvec_path = self.zvec_path();
-        let mut slot = self
-            .vector_index
-            .write()
-            .map_err(|_| StoreError::StoreCorrupt)?;
-        if slot.is_none() {
-            match fs::symlink_metadata(&zvec_path) {
-                Ok(_) => {
-                    evertrace_capture::ConfinedRoot::open_owned_private(&zvec_path)
-                        .map_err(|_| StoreError::StoreCorrupt)?;
-                    *slot = Some(
-                        crate::vector_index::ZvecVectorIndex::open_writable_existing(&zvec_path)?,
-                    );
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(_) => return Err(StoreError::Io),
-            }
-        }
-        let index = slot.as_ref().ok_or(StoreError::SearchEngine)?;
-        if !row_ids.is_empty() {
-            let refs = row_ids.iter().map(String::as_str).collect::<Vec<_>>();
-            index.delete(&refs)?;
-        }
-        if optimize {
-            index.optimize()
-        } else {
-            index.flush()
-        }
-    }
-
     fn zvec_path(&self) -> PathBuf {
         crate::connection::native_root(self._lock.data_dir())
             .join(crate::vector_index::VECTOR_INDEX_DIR)
@@ -1286,33 +1251,26 @@ impl JournalWriter {
         to_delete.extend(deleted_search_rows.iter().map(String::as_str));
         to_delete.extend(purged_target_rows.iter().map(String::as_str));
         let delete_refs = to_delete.into_iter().collect::<Vec<_>>();
+        let live_refs = live_search_rows
+            .iter()
+            .map(|row| row.row_id.as_str())
+            .collect::<Vec<_>>();
         let index = slot.as_ref().ok_or(StoreError::SearchEngine)?;
-        if !delete_refs.is_empty() {
-            index.delete(&delete_refs)?;
-        }
-        if hard_purge {
-            index.optimize()?;
-            if !delete_refs.is_empty() && !index.existing_hashes(&delete_refs)?.is_empty() {
-                return Err(StoreError::StoreCorrupt);
+        match index.apply_cleanup(&delete_refs, &live_refs, hard_purge, false)? {
+            crate::vector_index::VectorCleanupOutcome::Kept => {
+                crate::vector_index::clear_pending_cleanup(&zvec_path)?;
+                Ok(())
             }
-            let live_refs = live_search_rows
-                .iter()
-                .map(|row| row.row_id.as_str())
-                .collect::<Vec<_>>();
-            let live_in_zvec = index.existing_hashes(&live_refs)?.len() as u64;
-            if index.stats()?.doc_count > live_in_zvec {
-                // Wipe derived vector index if any orphaned residual outside live search_rows remains.
+            crate::vector_index::VectorCleanupOutcome::ResidualDeletedIds => {
+                Err(StoreError::StoreCorrupt)
+            }
+            crate::vector_index::VectorCleanupOutcome::OrphanRows => {
                 if let Some(stale) = slot.take() {
                     stale.try_close()?;
                 }
-                fs::remove_dir_all(&zvec_path).map_err(|_| StoreError::Io)?;
-                return Ok(());
+                fs::remove_dir_all(&zvec_path).map_err(|_| StoreError::Io)
             }
-        } else if !delete_refs.is_empty() {
-            index.flush()?;
         }
-        crate::vector_index::clear_pending_cleanup(&zvec_path)?;
-        Ok(())
     }
 
     pub fn lock_path(&self) -> &Path {
@@ -1395,18 +1353,12 @@ impl JournalWriter {
                         frontier: last_seq,
                     },
                     |deleted_search_rows| {
-                        if hard_purge
-                            || !purged_targets.is_empty()
-                            || !deleted_search_rows.is_empty()
-                        {
-                            crate::vector_index::mark_pending_cleanup(
-                                &zvec_path,
-                                deleted_search_rows,
-                                &purged_targets,
-                                hard_purge,
-                            )?;
-                        }
-                        Ok(())
+                        crate::vector_index::mark_pending_cleanup_if_needed(
+                            &zvec_path,
+                            deleted_search_rows,
+                            &purged_targets,
+                            hard_purge,
+                        )
                     },
                 )?;
                 (sqlite.commit_epoch(), deleted)
@@ -1579,15 +1531,12 @@ impl JournalWriter {
                     frontier: last_seq,
                 },
                 |deleted_search_rows| {
-                    if hard_purge || !purged_targets.is_empty() || !deleted_search_rows.is_empty() {
-                        crate::vector_index::mark_pending_cleanup(
-                            &zvec_path,
-                            deleted_search_rows,
-                            &purged_targets,
-                            hard_purge,
-                        )?;
-                    }
-                    Ok(())
+                    crate::vector_index::mark_pending_cleanup_if_needed(
+                        &zvec_path,
+                        deleted_search_rows,
+                        &purged_targets,
+                        hard_purge,
+                    )
                 },
             )?;
             (sqlite.commit_epoch(), deleted)

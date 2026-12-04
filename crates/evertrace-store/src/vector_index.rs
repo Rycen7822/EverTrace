@@ -101,6 +101,13 @@ pub struct VectorIndexStats {
     pub dimension: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VectorCleanupOutcome {
+    Kept,
+    ResidualDeletedIds,
+    OrphanRows,
+}
+
 pub struct ZvecVectorIndex {
     collection: Collection,
     model: Option<String>,
@@ -431,6 +438,33 @@ impl ZvecVectorIndex {
             .try_close()
             .map_err(|_| StoreError::SearchEngine)
     }
+
+    pub(crate) fn apply_cleanup(
+        &self,
+        delete_refs: &[&str],
+        live_row_ids: &[&str],
+        hard_purge: bool,
+        check_orphans: bool,
+    ) -> Result<VectorCleanupOutcome, StoreError> {
+        if !delete_refs.is_empty() {
+            self.delete(delete_refs)?;
+        }
+        if hard_purge {
+            self.optimize()?;
+            if !delete_refs.is_empty() && !self.existing_hashes(delete_refs)?.is_empty() {
+                return Ok(VectorCleanupOutcome::ResidualDeletedIds);
+            }
+        } else if !delete_refs.is_empty() {
+            self.flush()?;
+        }
+        if hard_purge || check_orphans {
+            let live_in_zvec = self.existing_hashes(live_row_ids)?.len() as u64;
+            if self.stats()?.doc_count > live_in_zvec {
+                return Ok(VectorCleanupOutcome::OrphanRows);
+            }
+        }
+        Ok(VectorCleanupOutcome::Kept)
+    }
 }
 
 fn collection_options(read_only: bool) -> Result<CollectionOptions, StoreError> {
@@ -474,17 +508,35 @@ pub(crate) fn has_pending_cleanup(dir: &Path) -> bool {
     read_meta(dir).is_none_or(|meta| meta.pending_cleanup)
 }
 
+fn existing_private_dir(dir: &Path) -> Result<bool, StoreError> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(StoreError::StoreCorrupt),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(StoreError::Io),
+    }
+}
+
+pub(crate) fn mark_pending_cleanup_if_needed(
+    dir: &Path,
+    deleted_search_rows: &[String],
+    purged_targets: &[String],
+    hard_purge: bool,
+) -> Result<(), StoreError> {
+    if !hard_purge && deleted_search_rows.is_empty() && purged_targets.is_empty() {
+        return Ok(());
+    }
+    mark_pending_cleanup(dir, deleted_search_rows, purged_targets, hard_purge)
+}
+
 pub(crate) fn mark_pending_cleanup(
     dir: &Path,
     deleted_search_rows: &[String],
     purged_targets: &[String],
     hard_purge: bool,
 ) -> Result<(), StoreError> {
-    match fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => return Err(StoreError::StoreCorrupt),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(StoreError::Io),
+    if !existing_private_dir(dir)? {
+        return Ok(());
     }
     let Some(mut meta) = read_meta(dir) else {
         return Ok(());
@@ -509,11 +561,8 @@ pub(crate) fn mark_pending_cleanup(
 }
 
 pub(crate) fn clear_pending_cleanup(dir: &Path) -> Result<(), StoreError> {
-    match fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => return Err(StoreError::StoreCorrupt),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(StoreError::Io),
+    if !existing_private_dir(dir)? {
+        return Ok(());
     }
     let Some(mut meta) = read_meta(dir) else {
         return Ok(());
@@ -551,24 +600,10 @@ pub(crate) fn reconcile_pending_cleanup(
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    if !delete_refs.is_empty() {
-        index.delete(&delete_refs)?;
-    }
     let hard = meta.pending_hard_purge || force_hard_purge;
-    if hard {
-        index.optimize()?;
-        if !delete_refs.is_empty() && !index.existing_hashes(&delete_refs)?.is_empty() {
-            let _ = index.try_close();
-            fs::remove_dir_all(dir).map_err(|_| StoreError::Io)?;
-            return Ok(());
-        }
-    } else if !delete_refs.is_empty() {
-        index.flush()?;
-    }
-    let live_in_zvec = index.existing_hashes(live_row_ids)?.len() as u64;
-    let doc_count = index.stats()?.doc_count;
+    let outcome = index.apply_cleanup(&delete_refs, live_row_ids, hard, true)?;
     index.try_close()?;
-    if doc_count > live_in_zvec {
+    if outcome != VectorCleanupOutcome::Kept {
         fs::remove_dir_all(dir).map_err(|_| StoreError::Io)?;
         return Ok(());
     }
