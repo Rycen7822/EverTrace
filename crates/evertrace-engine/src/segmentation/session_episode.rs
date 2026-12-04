@@ -332,18 +332,7 @@ pub(crate) fn daily_budget_allows(
     job: &DurableJob,
     llm: &LlmConfig,
 ) -> bool {
-    let reserved = claim_reservation(job);
-    usage.calls.saturating_add(reserved.calls) <= llm.daily_call_budget
-        && usage.wall_time_us.saturating_add(reserved.wall_time_us)
-            <= llm
-                .daily_wall_time_budget
-                .seconds()
-                .saturating_mul(1_000_000)
-        && (llm.unlimited_token_budget
-            || usage.input_tokens.saturating_add(reserved.input_tokens)
-                <= llm.daily_input_token_budget
-                && usage.output_tokens.saturating_add(reserved.output_tokens)
-                    <= llm.daily_output_token_budget)
+    crate::jobs::llm_budget::quota_allows_additional(llm, *usage, claim_reservation(job))
 }
 
 fn trigger_tag(kind: SessionTriggerKind) -> &'static str {

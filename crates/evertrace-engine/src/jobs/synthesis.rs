@@ -855,17 +855,11 @@ impl SynthesisPlanner {
                         >= usize::from(self.llm.max_episode_enrichments.saturating_sub(1))
                 || episode.lifecycle_status != EpisodeLifecycle::Open
                     && episode_successes >= usize::from(self.llm.max_episode_enrichments)
-        }) || daily.calls >= self.llm.daily_call_budget
-            || daily.wall_time_us
-                >= self
-                    .llm
-                    .daily_wall_time_budget
-                    .seconds()
-                    .saturating_mul(1_000_000)
-            || !self.llm.unlimited_token_budget
-                && (daily.input_tokens.saturating_add(estimated_input)
-                    > self.llm.daily_input_token_budget
-                    || daily.output_tokens >= self.llm.daily_output_token_budget);
+        }) || !super::llm_budget::quota_has_pre_call_capacity(
+            &self.llm,
+            daily,
+            estimated_input,
+        );
         if quota_blocked {
             return audit_resolution(
                 self,
@@ -1002,30 +996,20 @@ impl SynthesisPlanner {
                 );
             }
         };
-        if !self.llm.unlimited_token_budget
-            && (daily.input_tokens.saturating_add(derived.input_tokens)
-                > self.llm.daily_input_token_budget
-                || daily.output_tokens.saturating_add(derived.output_tokens)
-                    > self.llm.daily_output_token_budget)
-            || daily.wall_time_us.saturating_add(derived.wall_time_us)
-                > self
-                    .llm
-                    .daily_wall_time_budget
-                    .seconds()
-                    .saturating_mul(1_000_000)
-        {
+        let post_usage = DerivationQuotaUsage {
+            input_tokens: derived.input_tokens,
+            output_tokens: derived.output_tokens,
+            calls: 1,
+            wall_time_us: derived.wall_time_us,
+        };
+        if !super::llm_budget::quota_allows_additional(&self.llm, daily, post_usage) {
             return audit_resolution(
                 self,
                 &request,
                 episode.as_ref(),
                 fingerprint,
                 DerivationRunStatus::BudgetExhausted,
-                DerivationQuotaUsage {
-                    input_tokens: derived.input_tokens,
-                    output_tokens: derived.output_tokens,
-                    calls: 1,
-                    wall_time_us: derived.wall_time_us,
-                },
+                post_usage,
             );
         }
         let application = if physical_only {

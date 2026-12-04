@@ -1,7 +1,9 @@
 mod deterministic;
+pub(crate) mod embedding_backfill;
 mod executor;
 mod import;
 mod inventory;
+pub(crate) mod llm_budget;
 pub(crate) mod procedure;
 pub(crate) mod synthesis;
 
