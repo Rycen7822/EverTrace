@@ -7,22 +7,36 @@ use evertrace_capture::DeviceKey;
 use evertrace_domain::{
     config::{LlmConfig, SearchConfig},
     query::{SearchCandidate, SearchContext},
+    semantic::DerivationQuotaUsage,
 };
+use evertrace_store::DurableJob;
 
-use crate::provider::{
-    DEEP_SEARCH_MAX_REWRITES, DEEP_SEARCH_SNIPPET_MAX_BYTES, DeepSearchRewriteInput,
-    DeepSearchSnippet, SemanticProvider,
+use crate::{
+    WriterHandle,
+    provider::{
+        DEEP_SEARCH_MAX_OUTPUT_TOKENS, DEEP_SEARCH_MAX_REWRITES, DEEP_SEARCH_SNIPPET_MAX_BYTES,
+        DeepSearchRewriteInput, DeepSearchSnippet, SemanticProvider,
+    },
 };
 
 const DEEP_REWRITE_SAFETY_MARGIN: Duration = Duration::from_millis(500);
 const DEEP_RRF_K: f32 = 60.0;
 
+fn current_utc_us() -> Option<i64> {
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    i64::try_from(duration.as_micros()).ok()
+}
+
 /// Evaluates whether authorized Round-1 snippets already answer `protected_query` and, when
-/// insufficient within the remaining deadline, returns up to 3 rewritten search queries.
-/// Any configuration disablement, budget shortage, provider error, or timeout falls back silently.
+/// insufficient within the remaining deadline and shared daily LLM budget, returns up to 3
+/// rewritten search queries. Any disablement, budget shortage, provider error, or timeout
+/// falls back silently.
 pub(crate) async fn rewrite_deep_queries(
     llm_cfg: &LlmConfig,
     search_cfg: &SearchConfig,
+    budget: Option<(&WriterHandle, u64, &[DurableJob])>,
     protected_query: &str,
     authorized_r1: &[SearchCandidate],
     deadline: Instant,
@@ -60,9 +74,53 @@ pub(crate) async fn rewrite_deep_queries(
         query: query.to_owned(),
         round1_snippets,
     };
-    let Ok(decision) = provider.evaluate_deep_search(&input, llm_wall).await else {
+    let max_output_tokens = llm_cfg
+        .daily_output_token_budget
+        .clamp(1, DEEP_SEARCH_MAX_OUTPUT_TOKENS);
+    let reservation = if let Some((writer, frontier, jobs)) = budget {
+        let Some(now_us) = current_utc_us() else {
+            return Vec::new();
+        };
+        let input_bytes = serde_json::to_vec(&input)
+            .map(|bytes| bytes.len())
+            .unwrap_or(query.len());
+        let reserve = DerivationQuotaUsage {
+            input_tokens: u64::try_from(input_bytes.div_ceil(4))
+                .unwrap_or(u64::MAX)
+                .max(1),
+            output_tokens: max_output_tokens,
+            calls: 1,
+            wall_time_us: u64::try_from(
+                llm_wall
+                    .min(Duration::from_secs(llm_cfg.timeout.seconds()))
+                    .as_micros(),
+            )
+            .unwrap_or(u64::MAX),
+        };
+        match writer
+            .try_reserve_deep_search_llm(now_us, frontier, jobs, llm_cfg, reserve)
+            .await
+        {
+            Ok(Some(reservation)) => Some(reservation),
+            Ok(None) | Err(_) => return Vec::new(),
+        }
+    } else {
+        None
+    };
+    let Ok(outcome) = provider
+        .evaluate_deep_search(&input, max_output_tokens, llm_wall)
+        .await
+    else {
         return Vec::new();
     };
+    if let Some(reservation) = reservation {
+        reservation.finish(
+            outcome.input_tokens,
+            outcome.output_tokens,
+            outcome.wall_time_us,
+        );
+    }
+    let decision = outcome.decision;
     if decision.sufficient {
         return Vec::new();
     }
@@ -311,6 +369,7 @@ mod tests {
         let rewritten = rewrite_deep_queries(
             &llm_cfg,
             &search_cfg,
+            None,
             "显存爆了",
             &r1,
             Instant::now() + Duration::from_secs(5),
@@ -322,6 +381,7 @@ mod tests {
         let suff = rewrite_deep_queries(
             &llm_cfg,
             &search_cfg,
+            None,
             "显存爆了",
             &r1,
             Instant::now() + Duration::from_secs(5),
@@ -333,6 +393,7 @@ mod tests {
         let err = rewrite_deep_queries(
             &llm_cfg,
             &search_cfg,
+            None,
             "显存爆了",
             &r1,
             Instant::now() + Duration::from_secs(5),
@@ -344,6 +405,7 @@ mod tests {
         let tight = rewrite_deep_queries(
             &llm_cfg,
             &search_cfg,
+            None,
             "显存爆了",
             &r1,
             Instant::now() + Duration::from_millis(200),
@@ -420,5 +482,99 @@ mod tests {
         assert!(r2.protected_query.contains("deadlock"));
         assert!(r2.query_facets.exact_identifiers.is_empty());
         assert_eq!(r2.budget.latency_us_remaining, 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn rewrite_deep_queries_enforces_and_charges_shared_daily_llm_budget() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-deep-budget-test-{}",
+            evertrace_domain::ids::CommandId::new_v7()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let raw_writer = evertrace_store::JournalWriter::open(&root).await.unwrap();
+        let (writer, writer_task) = crate::spawn_writer(raw_writer, 16).unwrap();
+        writer.sync_frontier().await.unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{"sufficient":false,"rewritten_queries":["CUDA out of memory"]}"#
+                    }
+                }],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 10}
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+
+        let llm_cfg = LlmConfig {
+            enabled: true,
+            base_url: ValidatedBaseUrl::parse(&format!("http://localhost:{port}/v1")).unwrap(),
+            api_key_env: "PATH".into(),
+            timeout: DurationValue::from_seconds(2).unwrap(),
+            daily_call_budget: 1,
+            ..Default::default()
+        };
+        let search_cfg = SearchConfig::default();
+        let r1 = vec![make_candidate("c1", "partial snippet", &["fts"])];
+        let frontier = writer.sync_frontier().await.unwrap();
+
+        // First call spends the single daily call allowance and updates shared daily LLM usage.
+        let first = rewrite_deep_queries(
+            &llm_cfg,
+            &search_cfg,
+            Some((&writer, frontier, &[])),
+            "显存爆了",
+            &r1,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(first, vec!["CUDA out of memory"]);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let now_us = current_utc_us().unwrap();
+        let usage = writer.llm_daily_usage(now_us, frontier, &[]).await.unwrap();
+        assert_eq!(usage.calls, 1);
+        assert_eq!(usage.input_tokens, 30);
+        assert_eq!(usage.output_tokens, 10);
+
+        // Second call hits daily_call_budget and silently falls back with 0 HTTP calls.
+        let second = rewrite_deep_queries(
+            &llm_cfg,
+            &search_cfg,
+            Some((&writer, frontier, &[])),
+            "显存爆了",
+            &r1,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert!(second.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.await.unwrap();
+        writer.shutdown().await.unwrap();
+        writer_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

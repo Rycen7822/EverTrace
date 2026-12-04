@@ -99,6 +99,7 @@ impl McpActionService {
         search_cfg: &evertrace_domain::config::SearchConfig,
         embedding_cfg: &evertrace_domain::config::EmbeddingConfig,
         repository_report: Option<&evertrace_codex::CodexCapabilities>,
+        frontier: u64,
         rows: &[ObjectRow],
         repository_context: Option<RepositoryId>,
         deadline: std::time::Instant,
@@ -107,9 +108,14 @@ impl McpActionService {
         classification_omitted: &mut BTreeSet<String>,
         blocked_candidates: &mut BTreeSet<String>,
     ) -> Vec<SearchCandidate> {
+        let Ok(scheduler_view) = evertrace_store::RuntimeSchedulerView::from_rows(frontier, rows)
+        else {
+            return authorized_candidates;
+        };
         let rewritten_queries = crate::search::deep::rewrite_deep_queries(
             llm_cfg,
             search_cfg,
+            Some((&self.writer, frontier, &scheduler_view.jobs)),
             &context.protected_query,
             &authorized_candidates,
             deadline,
@@ -728,6 +734,7 @@ impl McpActionService {
                         &search_cfg,
                         &embedding_cfg,
                         repository_report,
+                        frontier,
                         rows,
                         scope.anchor.repository_id,
                         scope.deadline,

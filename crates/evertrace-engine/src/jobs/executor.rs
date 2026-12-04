@@ -13,6 +13,7 @@ use std::{
     collections::BTreeSet,
     future::Future,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -75,6 +76,93 @@ enum WriterCommitCondition {
     SourceObservation(Box<SourceObservationGuard>),
 }
 
+#[derive(Default)]
+struct InteractiveLlmDailyState {
+    utc_day: i64,
+    committed: evertrace_domain::semantic::DerivationQuotaUsage,
+    reserved: evertrace_domain::semantic::DerivationQuotaUsage,
+}
+
+impl InteractiveLlmDailyState {
+    fn sync_day(&mut self, utc_day: i64) {
+        if self.utc_day != utc_day {
+            self.utc_day = utc_day;
+            self.committed = evertrace_domain::semantic::DerivationQuotaUsage::default();
+            self.reserved = evertrace_domain::semantic::DerivationQuotaUsage::default();
+        }
+    }
+}
+
+fn add_quota_usage(
+    left: evertrace_domain::semantic::DerivationQuotaUsage,
+    right: evertrace_domain::semantic::DerivationQuotaUsage,
+) -> evertrace_domain::semantic::DerivationQuotaUsage {
+    evertrace_domain::semantic::DerivationQuotaUsage {
+        input_tokens: left.input_tokens.saturating_add(right.input_tokens),
+        output_tokens: left.output_tokens.saturating_add(right.output_tokens),
+        calls: left.calls.saturating_add(right.calls),
+        wall_time_us: left.wall_time_us.saturating_add(right.wall_time_us),
+    }
+}
+
+fn sub_quota_usage(
+    left: evertrace_domain::semantic::DerivationQuotaUsage,
+    right: evertrace_domain::semantic::DerivationQuotaUsage,
+) -> evertrace_domain::semantic::DerivationQuotaUsage {
+    evertrace_domain::semantic::DerivationQuotaUsage {
+        input_tokens: left.input_tokens.saturating_sub(right.input_tokens),
+        output_tokens: left.output_tokens.saturating_sub(right.output_tokens),
+        calls: left.calls.saturating_sub(right.calls),
+        wall_time_us: left.wall_time_us.saturating_sub(right.wall_time_us),
+    }
+}
+
+pub(crate) struct DeepSearchLlmReservation {
+    state: Arc<std::sync::Mutex<InteractiveLlmDailyState>>,
+    utc_day: i64,
+    reserved: evertrace_domain::semantic::DerivationQuotaUsage,
+    started: std::time::Instant,
+    finished: bool,
+}
+
+impl DeepSearchLlmReservation {
+    pub(crate) fn finish(mut self, input_tokens: u64, output_tokens: u64, wall_time_us: u64) {
+        self.settle(evertrace_domain::semantic::DerivationQuotaUsage {
+            input_tokens,
+            output_tokens,
+            calls: 1,
+            wall_time_us,
+        });
+        self.finished = true;
+    }
+
+    fn settle(&self, actual: evertrace_domain::semantic::DerivationQuotaUsage) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.utc_day == self.utc_day {
+            guard.reserved = sub_quota_usage(guard.reserved, self.reserved);
+            guard.committed = add_quota_usage(guard.committed, actual);
+        }
+    }
+}
+
+impl Drop for DeepSearchLlmReservation {
+    fn drop(&mut self) {
+        if !self.finished {
+            let elapsed = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            self.settle(evertrace_domain::semantic::DerivationQuotaUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                calls: 1,
+                wall_time_us: elapsed,
+            });
+            self.finished = true;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WriterHandle {
     sender: mpsc::Sender<WriterRequest>,
@@ -82,6 +170,7 @@ pub struct WriterHandle {
     startup_ready: watch::Receiver<bool>,
     recall_frontier: watch::Sender<u64>,
     background_frontier: watch::Sender<u64>,
+    interactive_llm: Arc<std::sync::Mutex<InteractiveLlmDailyState>>,
 }
 
 impl WriterHandle {
@@ -95,7 +184,7 @@ impl WriterHandle {
         Ok(&self.readers)
     }
 
-    pub(crate) async fn llm_daily_usage(
+    async fn persisted_llm_daily_usage(
         &self,
         at: i64,
         frontier: u64,
@@ -118,6 +207,64 @@ impl WriterHandle {
             usage.extend(&rows).map_err(map_store_error)?;
         }
         Ok(usage.finish())
+    }
+
+    pub(crate) async fn llm_daily_usage(
+        &self,
+        at: i64,
+        frontier: u64,
+        jobs: &[DurableJob],
+    ) -> Result<evertrace_domain::semantic::DerivationQuotaUsage, WriterActorError> {
+        let persisted = self.persisted_llm_daily_usage(at, frontier, jobs).await?;
+        let utc_day = at.div_euclid(86_400_000_000);
+        let interactive = {
+            let mut guard = self
+                .interactive_llm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.sync_day(utc_day);
+            add_quota_usage(guard.committed, guard.reserved)
+        };
+        Ok(add_quota_usage(persisted, interactive))
+    }
+
+    pub(crate) async fn try_reserve_deep_search_llm(
+        &self,
+        at: i64,
+        frontier: u64,
+        jobs: &[DurableJob],
+        llm: &evertrace_domain::config::LlmConfig,
+        reserve: evertrace_domain::semantic::DerivationQuotaUsage,
+    ) -> Result<Option<DeepSearchLlmReservation>, WriterActorError> {
+        let persisted = self.persisted_llm_daily_usage(at, frontier, jobs).await?;
+        let utc_day = at.div_euclid(86_400_000_000);
+        let max_wall_us = llm
+            .daily_wall_time_budget
+            .seconds()
+            .saturating_mul(1_000_000);
+        let mut guard = self
+            .interactive_llm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.sync_day(utc_day);
+        let current = add_quota_usage(persisted, add_quota_usage(guard.committed, guard.reserved));
+        let projected = add_quota_usage(current, reserve);
+        let allowed = projected.calls <= llm.daily_call_budget
+            && projected.wall_time_us <= max_wall_us
+            && (llm.unlimited_token_budget
+                || (projected.input_tokens <= llm.daily_input_token_budget
+                    && projected.output_tokens <= llm.daily_output_token_budget));
+        if !allowed {
+            return Ok(None);
+        }
+        guard.reserved = add_quota_usage(guard.reserved, reserve);
+        Ok(Some(DeepSearchLlmReservation {
+            state: Arc::clone(&self.interactive_llm),
+            utc_day,
+            reserved: reserve,
+            started: std::time::Instant::now(),
+            finished: false,
+        }))
     }
     pub async fn read_diagnostics(
         &self,
@@ -1038,6 +1185,7 @@ pub fn spawn_writer(
             startup_ready,
             recall_frontier,
             background_frontier,
+            interactive_llm: Arc::new(std::sync::Mutex::new(InteractiveLlmDailyState::default())),
         },
         WriterTask {
             stop: Some(stop),

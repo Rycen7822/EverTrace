@@ -21,6 +21,15 @@ pub(crate) const EMBEDDING_REQUEST_MAX_BYTES: usize = 512 * 1024;
 pub(crate) const DEEP_SEARCH_MAX_REWRITES: usize = 3;
 pub(crate) const DEEP_SEARCH_REWRITE_MAX_BYTES: usize = 256;
 pub(crate) const DEEP_SEARCH_SNIPPET_MAX_BYTES: usize = 512;
+pub(crate) const DEEP_SEARCH_MAX_OUTPUT_TOKENS: u64 = 512;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DeepSearchRewriteOutcome {
+    pub(crate) decision: DeepSearchRewriteDecision,
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) wall_time_us: u64,
+}
 const EMBEDDING_RESPONSE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const RERANK_REQUEST_MAX_BYTES: usize = 256 * 1024;
 const RERANK_RESPONSE_MAX_BYTES: usize = 256 * 1024;
@@ -957,11 +966,13 @@ relative to strategy_base_revision when present, otherwise the full declared str
     pub(crate) async fn evaluate_deep_search(
         &self,
         input: &DeepSearchRewriteInput,
+        max_output_tokens: u64,
         max_wall: Duration,
-    ) -> Result<DeepSearchRewriteDecision, ProviderError> {
-        if input.query.trim().is_empty() || max_wall.is_zero() {
+    ) -> Result<DeepSearchRewriteOutcome, ProviderError> {
+        if input.query.trim().is_empty() || max_wall.is_zero() || max_output_tokens == 0 {
             return Err(ProviderError::Schema);
         }
+        let started = std::time::Instant::now();
         let input_json = serde_json::to_string(input).map_err(|_| ProviderError::Schema)?;
         let noop_admission = || async { Ok(()) };
         let envelope = tokio::time::timeout(
@@ -969,17 +980,22 @@ relative to strategy_base_revision when present, otherwise the full declared str
             self.complete_json(
                 DEEP_SEARCH_SYSTEM_PROMPT,
                 input_json,
-                Some(512),
+                Some(max_output_tokens.min(DEEP_SEARCH_MAX_OUTPUT_TOKENS)),
                 &noop_admission,
             ),
         )
         .await
         .map_err(|_| ProviderError::Timeout)??;
-        let (content, _, _) = response_content(self.protocol, &envelope)?;
+        let (content, input_tokens, output_tokens) = response_content(self.protocol, &envelope)?;
         let decision: DeepSearchRewriteDecision =
             serde_json::from_str(&content).map_err(|_| ProviderError::Schema)?;
         decision.validate()?;
-        Ok(decision)
+        Ok(DeepSearchRewriteOutcome {
+            decision,
+            input_tokens,
+            output_tokens,
+            wall_time_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        })
     }
 
     async fn complete_json<F, Fut>(
