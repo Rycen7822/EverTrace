@@ -36,6 +36,7 @@ const FIELD_WORKTREE_ID: &str = "worktree_id";
 const FIELD_TASK_ID: &str = "task_id";
 const FIELD_EMBEDDING: &str = "embedding";
 const FETCH_CHUNK_SIZE: usize = 256;
+const MAX_PENDING_DELETE_IDS: usize = 1024;
 /// Zvec enforces memory_limit > 104,857,600 bytes (100 MiB).
 const ZVEC_MEMORY_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
 const ZVEC_WRITE_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
@@ -47,6 +48,12 @@ struct VectorIndexMeta {
     schema_version: u32,
     model: String,
     dimension: u32,
+    #[serde(default)]
+    pending_cleanup: bool,
+    #[serde(default)]
+    pending_hard_purge: bool,
+    #[serde(default)]
+    pending_delete_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +125,7 @@ impl ZvecVectorIndex {
                     meta.schema_version == VECTOR_SCHEMA_VERSION
                         && meta.model == model
                         && meta.dimension == dimension
+                        && !meta.pending_cleanup
                 });
                 let reusable = if meta_matches {
                     match Collection::open(path_str, Some(&opts)) {
@@ -453,10 +461,118 @@ fn create_private_collection(
             schema_version: VECTOR_SCHEMA_VERSION,
             model: model.to_owned(),
             dimension,
+            pending_cleanup: false,
+            pending_hard_purge: false,
+            pending_delete_ids: Vec::new(),
         },
     )?;
     validate_current_schema(&collection)?;
     Ok(collection)
+}
+
+pub(crate) fn has_pending_cleanup(dir: &Path) -> bool {
+    read_meta(dir).is_none_or(|meta| meta.pending_cleanup)
+}
+
+pub(crate) fn mark_pending_cleanup(
+    dir: &Path,
+    deleted_search_rows: &[String],
+    purged_targets: &[String],
+    hard_purge: bool,
+) -> Result<(), StoreError> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(StoreError::StoreCorrupt),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(StoreError::Io),
+    }
+    let Some(mut meta) = read_meta(dir) else {
+        return Ok(());
+    };
+    let overflowed =
+        meta.pending_cleanup && meta.pending_hard_purge && meta.pending_delete_ids.is_empty();
+    meta.pending_cleanup = true;
+    meta.pending_hard_purge |= hard_purge;
+    if !overflowed {
+        let mut ids = std::collections::BTreeSet::new();
+        ids.extend(meta.pending_delete_ids.iter().cloned());
+        ids.extend(deleted_search_rows.iter().cloned());
+        ids.extend(purged_targets.iter().cloned());
+        if ids.len() > MAX_PENDING_DELETE_IDS {
+            meta.pending_delete_ids.clear();
+            meta.pending_hard_purge = true;
+        } else {
+            meta.pending_delete_ids = ids.into_iter().collect();
+        }
+    }
+    write_meta(dir, &meta)
+}
+
+pub(crate) fn clear_pending_cleanup(dir: &Path) -> Result<(), StoreError> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(StoreError::StoreCorrupt),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(StoreError::Io),
+    }
+    let Some(mut meta) = read_meta(dir) else {
+        return Ok(());
+    };
+    if !meta.pending_cleanup && !meta.pending_hard_purge && meta.pending_delete_ids.is_empty() {
+        return Ok(());
+    }
+    meta.pending_cleanup = false;
+    meta.pending_hard_purge = false;
+    meta.pending_delete_ids.clear();
+    write_meta(dir, &meta)
+}
+
+pub(crate) fn reconcile_pending_cleanup(
+    dir: &Path,
+    live_row_ids: &[&str],
+    force_hard_purge: bool,
+) -> Result<(), StoreError> {
+    let Some(meta) = read_meta(dir) else {
+        fs::remove_dir_all(dir).map_err(|_| StoreError::Io)?;
+        return Ok(());
+    };
+    if !force_hard_purge && !meta.pending_cleanup {
+        return Ok(());
+    }
+    let index = match ZvecVectorIndex::open_writable_existing(dir) {
+        Ok(index) => index,
+        Err(_) => {
+            fs::remove_dir_all(dir).map_err(|_| StoreError::Io)?;
+            return Ok(());
+        }
+    };
+    let delete_refs = meta
+        .pending_delete_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if !delete_refs.is_empty() {
+        index.delete(&delete_refs)?;
+    }
+    let hard = meta.pending_hard_purge || force_hard_purge;
+    if hard {
+        index.optimize()?;
+        if !delete_refs.is_empty() && !index.existing_hashes(&delete_refs)?.is_empty() {
+            let _ = index.try_close();
+            fs::remove_dir_all(dir).map_err(|_| StoreError::Io)?;
+            return Ok(());
+        }
+    } else if !delete_refs.is_empty() {
+        index.flush()?;
+    }
+    let live_in_zvec = index.existing_hashes(live_row_ids)?.len() as u64;
+    let doc_count = index.stats()?.doc_count;
+    index.try_close()?;
+    if doc_count > live_in_zvec {
+        fs::remove_dir_all(dir).map_err(|_| StoreError::Io)?;
+        return Ok(());
+    }
+    clear_pending_cleanup(dir)
 }
 
 fn read_meta(dir: &Path) -> Option<VectorIndexMeta> {
@@ -472,16 +588,34 @@ fn read_meta(dir: &Path) -> Option<VectorIndexMeta> {
 fn write_meta(dir: &Path, meta: &VectorIndexMeta) -> Result<(), StoreError> {
     let bytes = serde_json::to_vec(meta).map_err(|_| StoreError::StoreCorrupt)?;
     let path = dir.join(META_FILE_NAME);
-    let mut file = fs::OpenOptions::new()
+    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let tmp_path = dir.join(format!(".{META_FILE_NAME}.tmp"));
+    let write_res = fs::OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .mode(0o600)
-        .open(&path)
-        .map_err(|_| StoreError::Io)?;
-    file.write_all(&bytes).map_err(|_| StoreError::Io)?;
-    file.sync_all().map_err(|_| StoreError::Io)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|_| StoreError::Io)
+        .open(&tmp_path)
+        .and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        });
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StoreError::Io);
+    }
+    if fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).is_err()
+        || fs::rename(&tmp_path, &path).is_err()
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StoreError::Io);
+    }
+    if let Ok(dir_file) = fs::File::open(dir) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
 }
 
 fn matches_dimension(collection: &Collection, dimension: u32) -> bool {

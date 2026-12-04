@@ -672,6 +672,18 @@ impl SqliteState {
         journal_rows: &[JournalRow],
         delta: &AtomicProjectionDelta<'_>,
     ) -> Result<Vec<String>, StoreError> {
+        self.commit_atomic_delta_with_before_commit(journal_rows, delta, |_| Ok(()))
+    }
+
+    pub(crate) fn commit_atomic_delta_with_before_commit<F>(
+        &mut self,
+        journal_rows: &[JournalRow],
+        delta: &AtomicProjectionDelta<'_>,
+        before_commit: F,
+    ) -> Result<Vec<String>, StoreError>
+    where
+        F: FnOnce(&[String]) -> Result<(), StoreError>,
+    {
         self.ensure_usable()?;
         self.revalidate()?;
         self.observe()?;
@@ -787,6 +799,7 @@ impl SqliteState {
             if updated != 1 {
                 return Err(StoreError::StoreCorrupt);
             }
+            before_commit(&deleted_search_rows)?;
             Ok(deleted_search_rows)
         })();
         let deleted_search_rows = match outcome {

@@ -265,6 +265,9 @@ impl ReadHandleInner {
             }
             evertrace_capture::ConfinedRoot::open_owned_private(&zvec_path)
                 .map_err(|_| crate::StoreError::StoreCorrupt)?;
+            if crate::vector_index::has_pending_cleanup(&zvec_path) {
+                return Ok(empty);
+            }
             let mut guard = self
                 .standalone_vector_index
                 .write()

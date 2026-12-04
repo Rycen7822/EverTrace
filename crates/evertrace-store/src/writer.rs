@@ -918,7 +918,7 @@ impl JournalWriter {
         }
         let needs_rebuild = startup.meta_frontier < journal_frontier
             || (journal_frontier > 0 && startup.object_rows_count == 0);
-        if needs_rebuild {
+        let live_search_rows = if needs_rebuild {
             let (objects, l0002) = state.materialize_commit_projections(journal_frontier)?;
             sqlite_state.commit_atomic_delta(
                 &[],
@@ -929,24 +929,36 @@ impl JournalWriter {
                     frontier: journal_frontier,
                 },
             )?;
+            l0002.search
         } else {
             if !sqlite_state.search_fts_matches_rows()? {
                 return Err(StoreError::StoreCorrupt);
             }
-            let _ = sqlite_state.search_rows()?;
-        }
+            sqlite_state.search_rows()?
+        };
         let next_seq = journal_frontier
             .checked_add(1)
             .ok_or(StoreError::StoreCorrupt)?;
         let sqlite = sqlite_state.handle();
         let native_dir = crate::connection::native_root(data_dir);
         let zvec_path = native_dir.join(crate::vector_index::VECTOR_INDEX_DIR);
-        // Validate existing Zvec directory confinement fail-closed, but keep the
-        // handle lazy (`None`) so startup incurs zero Zvec init/PSS when unused.
+        // Validate existing Zvec directory confinement fail-closed, reconcile any crash-interrupted
+        // vector deletions/purges against live SQLite search_rows, and keep the handle lazy (`None`).
         match fs::symlink_metadata(&zvec_path) {
             Ok(_) => {
                 evertrace_capture::ConfinedRoot::open_owned_private(&zvec_path)
                     .map_err(|_| StoreError::StoreCorrupt)?;
+                if needs_rebuild || crate::vector_index::has_pending_cleanup(&zvec_path) {
+                    let live_refs = live_search_rows
+                        .iter()
+                        .map(|row| row.row_id.as_str())
+                        .collect::<Vec<_>>();
+                    crate::vector_index::reconcile_pending_cleanup(
+                        &zvec_path,
+                        &live_refs,
+                        needs_rebuild,
+                    )?;
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return Err(StoreError::Io),
@@ -1294,10 +1306,12 @@ impl JournalWriter {
                     stale.try_close()?;
                 }
                 fs::remove_dir_all(&zvec_path).map_err(|_| StoreError::Io)?;
+                return Ok(());
             }
         } else if !delete_refs.is_empty() {
             index.flush()?;
         }
+        crate::vector_index::clear_pending_cleanup(&zvec_path)?;
         Ok(())
     }
 
@@ -1317,15 +1331,24 @@ impl JournalWriter {
         self.validate_restore_lock()?;
         let expected = self.full_projection().await?;
         let l0002 = crate::query::derive_l0002_projections(&expected)?;
+        let zvec_path = self.zvec_path();
         let (commit_epoch, deleted_search_rows) = {
             let mut sqlite = self.lock_sqlite()?;
-            let deleted = sqlite.commit_atomic_delta(
+            let deleted = sqlite.commit_atomic_delta_with_before_commit(
                 &[],
                 &AtomicProjectionDelta {
                     objects: &expected.rows,
                     relations: &l0002.relations,
                     search: &l0002.search,
                     frontier: expected.frontier,
+                },
+                |deleted_search_rows| {
+                    crate::vector_index::mark_pending_cleanup(
+                        &zvec_path,
+                        deleted_search_rows,
+                        &[],
+                        true,
+                    )
                 },
             )?;
             (sqlite.commit_epoch(), deleted)
@@ -1358,10 +1381,12 @@ impl JournalWriter {
             let (objects, l0002) = next_state.materialize_commit_projections(last_seq)?;
             self.validate_restore_lock()?;
             reserve_range(&mut self.next_seq, prepared.event_count)?;
+            let zvec_path = self.zvec_path();
+            let (hard_purge, purged_targets) = command_purge_vector_targets(&command);
             let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
             let (commit_epoch, deleted_search_rows) = {
                 let mut sqlite = self.lock_sqlite()?;
-                let deleted = sqlite.commit_atomic_delta(
+                let deleted = sqlite.commit_atomic_delta_with_before_commit(
                     &rows,
                     &AtomicProjectionDelta {
                         objects: &objects,
@@ -1369,13 +1394,26 @@ impl JournalWriter {
                         search: &l0002.search,
                         frontier: last_seq,
                     },
+                    |deleted_search_rows| {
+                        if hard_purge
+                            || !purged_targets.is_empty()
+                            || !deleted_search_rows.is_empty()
+                        {
+                            crate::vector_index::mark_pending_cleanup(
+                                &zvec_path,
+                                deleted_search_rows,
+                                &purged_targets,
+                                hard_purge,
+                            )?;
+                        }
+                        Ok(())
+                    },
                 )?;
                 (sqlite.commit_epoch(), deleted)
             };
             self._lock.validate_held()?;
             *state_guard = next_state;
             drop(state_guard);
-            let (hard_purge, purged_targets) = command_purge_vector_targets(&command);
             self.sync_vector_deletions_after_commit(
                 &deleted_search_rows,
                 &purged_targets,
@@ -1527,10 +1565,12 @@ impl JournalWriter {
             .prepare_command(command, &retirements, &rows)?;
         let (objects, l0002) = next_state.materialize_commit_projections(last_seq)?;
         let first_seq = reserve_range(&mut self.next_seq, prepared.event_count)?;
+        let zvec_path = self.zvec_path();
+        let (hard_purge, purged_targets) = command_purge_vector_targets(command);
         let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
         let (commit_epoch, deleted_search_rows) = {
             let mut sqlite = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            let deleted = sqlite.commit_atomic_delta(
+            let deleted = sqlite.commit_atomic_delta_with_before_commit(
                 &rows,
                 &AtomicProjectionDelta {
                     objects: &objects,
@@ -1538,13 +1578,23 @@ impl JournalWriter {
                     search: &l0002.search,
                     frontier: last_seq,
                 },
+                |deleted_search_rows| {
+                    if hard_purge || !purged_targets.is_empty() || !deleted_search_rows.is_empty() {
+                        crate::vector_index::mark_pending_cleanup(
+                            &zvec_path,
+                            deleted_search_rows,
+                            &purged_targets,
+                            hard_purge,
+                        )?;
+                    }
+                    Ok(())
+                },
             )?;
             (sqlite.commit_epoch(), deleted)
         };
         self._lock.validate_held()?;
         *state_guard = next_state;
         drop(state_guard);
-        let (hard_purge, purged_targets) = command_purge_vector_targets(command);
         self.sync_vector_deletions_after_commit(
             &deleted_search_rows,
             &purged_targets,
@@ -4670,5 +4720,116 @@ mod tests {
                 .is_empty()
         );
         writer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vector_deletion_crash_recovery_reconciles_pending_cleanup_on_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = private_store_root(&temp);
+        chmod_private(temp.path());
+        let mut writer = JournalWriter::open(&root).await.unwrap();
+        let zvec_path =
+            crate::connection::native_root(&root).join(crate::vector_index::VECTOR_INDEX_DIR);
+
+        // Commit a real searchable Task so SQLite search_rows contains a live row_id.
+        let task_id = evertrace_domain::ids::TaskId::new_v7();
+        let rev_id = evertrace_domain::revision::RevisionId::new_v7();
+        let command = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                1_000,
+                [1u8; 32],
+                "zvec-crash-recovery-test",
+                JournalPayload::TaskRecorded(Box::new(evertrace_domain::work::Task {
+                    task_id,
+                    revision_id: rev_id,
+                    predecessor_revision_id: None,
+                    request_root_refs: vec!["req:zvec-recovery".into()],
+                    canonical_goal: "Live task survives vector cleanup crash recovery".into(),
+                    scope_memberships: Vec::new(),
+                    identity_confidence: evertrace_domain::work::TaskIdentityConfidence::Explicit,
+                    lifecycle: evertrace_domain::work::TaskLifecycle::Active,
+                    continuation_of_task_id: None,
+                    split_from_task_id: None,
+                    split_into_task_ids: Vec::new(),
+                    merged_from_task_ids: Vec::new(),
+                    merged_into_task_id: None,
+                    created_at_us: 1_000,
+                    closed_at_us: None,
+                    source_watermark: 1,
+                })),
+            )],
+        )
+        .unwrap();
+        writer.commit(&command, 1_000).await.unwrap();
+        let frontier = writer.frontier();
+        let live_row_id = writer
+            .search_rows()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("committed task should materialize at least one live search_row")
+            .row_id;
+        let mk = |row_id: &str, hash: &str, vec: Vec<f32>| crate::vector_index::VectorUpsertEntry {
+            row_id: row_id.into(),
+            content_hash: hash.into(),
+            object_kind: "task".into(),
+            repository_id: String::new(),
+            worktree_id: String::new(),
+            task_id: task_id.to_string(),
+            vector: vec,
+        };
+        assert_eq!(
+            writer
+                .upsert_vectors(
+                    frontier,
+                    "embed-a",
+                    4,
+                    &[
+                        mk(&live_row_id, "h-live", vec![1.0, 0.0, 0.0, 0.0]),
+                        mk(
+                            "row:deleted-before-crash",
+                            "h-del",
+                            vec![0.0, 1.0, 0.0, 0.0]
+                        ),
+                    ],
+                )
+                .unwrap(),
+            2
+        );
+        // Simulate a crash after pre-commit pending_cleanup marker + SQLite commit, before Zvec delete ran.
+        crate::vector_index::mark_pending_cleanup(
+            &zvec_path,
+            &["row:deleted-before-crash".into()],
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(crate::vector_index::has_pending_cleanup(&zvec_path));
+        writer.shutdown().await.unwrap();
+
+        // Standalone read-only handle skips dirty Zvec until writer recovery completes.
+        let standalone = crate::StoreReadHandle::open_read_only(&root).await.unwrap();
+        assert!(
+            standalone
+                .search_vectors("embed-a".into(), vec![0.0, 1.0, 0.0, 0.0], None, 4)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Reopen reconciles pending_cleanup, keeps startup lazy, removes deleted vector, and preserves live vector.
+        let reopened = JournalWriter::open(&root).await.unwrap();
+        assert!(reopened.vector_index.read().unwrap().is_none());
+        assert!(!crate::vector_index::has_pending_cleanup(&zvec_path));
+        let readers = reopened.read_handle();
+        let hashes = readers
+            .existing_vector_hashes(vec![live_row_id.clone(), "row:deleted-before-crash".into()])
+            .await
+            .unwrap();
+        assert_eq!(hashes.get(&live_row_id).map(String::as_str), Some("h-live"));
+        assert!(!hashes.contains_key("row:deleted-before-crash"));
+        reopened.shutdown().await.unwrap();
     }
 }
