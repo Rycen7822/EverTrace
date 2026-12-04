@@ -120,7 +120,9 @@ pub(crate) async fn rewrite_deep_queries(
             outcome.wall_time_us,
         );
     }
-    let decision = outcome.decision;
+    let Ok(decision) = outcome.decision else {
+        return Vec::new();
+    };
     if decision.sufficient {
         return Vec::new();
     }
@@ -504,28 +506,78 @@ mod tests {
 
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
+        let captured_max_tokens = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let captured_clone = Arc::clone(&captured_max_tokens);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            hits_clone.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 4096];
-            let _ = socket.read(&mut buf).await;
-            let body = serde_json::json!({
-                "choices": [{
-                    "message": {
-                        "content": r#"{"sufficient":false,"rewritten_queries":["CUDA out of memory"]}"#
+            let responses = [
+                serde_json::json!({
+                    "choices": [{
+                        "message": {"content": "not-valid-json"}
+                    }],
+                    "usage": {"prompt_tokens": 25, "completion_tokens": 15}
+                })
+                .to_string(),
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": r#"{"sufficient":false,"rewritten_queries":["CUDA out of memory"]}"#
+                        }
+                    }],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 10}
+                })
+                .to_string(),
+            ];
+            for body in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body_start = loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break None;
                     }
-                }],
-                "usage": {"prompt_tokens": 30, "completion_tokens": 10}
-            })
-            .to_string();
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(reply.as_bytes()).await.unwrap();
-            let _ = socket.shutdown().await;
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                };
+                if let Some(start) = body_start {
+                    let headers = String::from_utf8_lossy(&buf[..start]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < start + content_len {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[start..])
+                        && let Some(mt) = val
+                            .get("max_output_tokens")
+                            .or_else(|| val.get("max_tokens"))
+                            .and_then(|v| v.as_u64())
+                    {
+                        captured_clone.lock().unwrap().push(mt);
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
         });
 
         let llm_cfg = LlmConfig {
@@ -533,15 +585,15 @@ mod tests {
             base_url: ValidatedBaseUrl::parse(&format!("http://localhost:{port}/v1")).unwrap(),
             api_key_env: "PATH".into(),
             timeout: DurationValue::from_seconds(2).unwrap(),
-            daily_call_budget: 1,
+            daily_call_budget: 2,
             ..Default::default()
         };
         let search_cfg = SearchConfig::default();
         let r1 = vec![make_candidate("c1", "partial snippet", &["fts"])];
         let frontier = writer.sync_frontier().await.unwrap();
 
-        // First call spends the single daily call allowance and updates shared daily LLM usage.
-        let first = rewrite_deep_queries(
+        // 1. Invalid schema response still settles provider-reported tokens and uses strict 512 cap.
+        let bad = rewrite_deep_queries(
             &llm_cfg,
             &search_cfg,
             Some((&writer, frontier, &[])),
@@ -550,16 +602,16 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         )
         .await;
-        assert_eq!(first, vec!["CUDA out of memory"]);
+        assert!(bad.is_empty());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         let now_us = current_utc_us().unwrap();
-        let usage = writer.llm_daily_usage(now_us, frontier, &[]).await.unwrap();
-        assert_eq!(usage.calls, 1);
-        assert_eq!(usage.input_tokens, 30);
-        assert_eq!(usage.output_tokens, 10);
+        let after_bad = writer.llm_daily_usage(now_us, frontier, &[]).await.unwrap();
+        assert_eq!(after_bad.calls, 1);
+        assert_eq!(after_bad.input_tokens, 25);
+        assert_eq!(after_bad.output_tokens, 15);
 
-        // Second call hits daily_call_budget and silently falls back with 0 HTTP calls.
+        // 2. Second call succeeds and exhausts daily_call_budget = 2.
         let second = rewrite_deep_queries(
             &llm_cfg,
             &search_cfg,
@@ -569,12 +621,56 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         )
         .await;
-        assert!(second.is_empty());
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second, vec!["CUDA out of memory"]);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(*captured_max_tokens.lock().unwrap(), vec![512, 512]);
 
-        server.await.unwrap();
+        let usage = writer.llm_daily_usage(now_us, frontier, &[]).await.unwrap();
+        assert_eq!(usage.calls, 2);
+        assert_eq!(usage.input_tokens, 55);
+        assert_eq!(usage.output_tokens, 25);
+
+        // 3. Third call is denied with 0 HTTP calls.
+        let third = rewrite_deep_queries(
+            &llm_cfg,
+            &search_cfg,
+            Some((&writer, frontier, &[])),
+            "显存爆了",
+            &r1,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert!(third.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // 4. Restart writer on the same data_dir and UTC day: persisted quota still blocks Deep search.
         writer.shutdown().await.unwrap();
         writer_task.await.unwrap().unwrap();
+        let reopened_raw = evertrace_store::JournalWriter::open(&root).await.unwrap();
+        let (reopened_writer, reopened_task) = crate::spawn_writer(reopened_raw, 16).unwrap();
+        let reopened_frontier = reopened_writer.sync_frontier().await.unwrap();
+        let persisted_usage = reopened_writer
+            .llm_daily_usage(now_us, reopened_frontier, &[])
+            .await
+            .unwrap();
+        assert_eq!(persisted_usage.calls, 2);
+        assert_eq!(persisted_usage.input_tokens, 55);
+        assert_eq!(persisted_usage.output_tokens, 25);
+        let after_restart = rewrite_deep_queries(
+            &llm_cfg,
+            &search_cfg,
+            Some((&reopened_writer, reopened_frontier, &[])),
+            "显存爆了",
+            &r1,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert!(after_restart.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.await.unwrap();
+        reopened_writer.shutdown().await.unwrap();
+        reopened_task.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

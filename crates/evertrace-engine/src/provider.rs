@@ -25,7 +25,7 @@ pub(crate) const DEEP_SEARCH_MAX_OUTPUT_TOKENS: u64 = 512;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DeepSearchRewriteOutcome {
-    pub(crate) decision: DeepSearchRewriteDecision,
+    pub(crate) decision: Result<DeepSearchRewriteDecision, ProviderError>,
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
     pub(crate) wall_time_us: u64,
@@ -975,26 +975,28 @@ relative to strategy_base_revision when present, otherwise the full declared str
         let started = std::time::Instant::now();
         let input_json = serde_json::to_string(input).map_err(|_| ProviderError::Schema)?;
         let noop_admission = || async { Ok(()) };
+        let capped_output = max_output_tokens.min(DEEP_SEARCH_MAX_OUTPUT_TOKENS);
         let envelope = tokio::time::timeout(
             max_wall.min(self.timeout),
-            self.complete_json(
+            self.complete_json_capped(
                 DEEP_SEARCH_SYSTEM_PROMPT,
                 input_json,
-                Some(max_output_tokens.min(DEEP_SEARCH_MAX_OUTPUT_TOKENS)),
+                capped_output,
                 &noop_admission,
             ),
         )
         .await
         .map_err(|_| ProviderError::Timeout)??;
         let (content, input_tokens, output_tokens) = response_content(self.protocol, &envelope)?;
-        let decision: DeepSearchRewriteDecision =
-            serde_json::from_str(&content).map_err(|_| ProviderError::Schema)?;
-        decision.validate()?;
+        let wall_time_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let decision = serde_json::from_str::<DeepSearchRewriteDecision>(&content)
+            .map_err(|_| ProviderError::Schema)
+            .and_then(|parsed| parsed.validate().map(|()| parsed));
         Ok(DeepSearchRewriteOutcome {
             decision,
             input_tokens,
             output_tokens,
-            wall_time_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            wall_time_us,
         })
     }
 
@@ -1009,15 +1011,30 @@ relative to strategy_base_revision when present, otherwise the full declared str
         F: Fn() -> Fut + Sync,
         Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
     {
-        let secret = std::env::var(&self.api_key_env)
-            .ok()
-            .filter(|value| !value.is_empty())
-            .ok_or(ProviderError::MissingSecret)?;
         // Give reasoning models room for internal thinking tokens; visible output
         // is still strictly verified against the job's max_output_tokens afterwards.
         let limit = max_output_tokens
             .map(|value| value.max(self.max_output_tokens))
             .unwrap_or(self.max_output_tokens);
+        self.complete_json_capped(prompt, input_json, limit, admission)
+            .await
+    }
+
+    async fn complete_json_capped<F, Fut>(
+        &self,
+        prompt: &str,
+        input_json: String,
+        limit: u64,
+        admission: &F,
+    ) -> Result<serde_json::Value, ProviderError>
+    where
+        F: Fn() -> Fut + Sync,
+        Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
+    {
+        let secret = std::env::var(&self.api_key_env)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or(ProviderError::MissingSecret)?;
         let request = match self.protocol {
             WireProtocol::ChatCompletions => serde_json::json!({
                 "model": self.model,

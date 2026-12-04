@@ -76,19 +76,108 @@ enum WriterCommitCondition {
     SourceObservation(Box<SourceObservationGuard>),
 }
 
-#[derive(Default)]
+const INTERACTIVE_LLM_QUOTA_FILE: &str = "interactive_llm_daily_usage.json";
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedInteractiveLlmUsage {
+    utc_day: i64,
+    input_tokens: u64,
+    output_tokens: u64,
+    calls: u32,
+    wall_time_us: u64,
+}
+
 struct InteractiveLlmDailyState {
+    quota_path: PathBuf,
     utc_day: i64,
     committed: evertrace_domain::semantic::DerivationQuotaUsage,
     reserved: evertrace_domain::semantic::DerivationQuotaUsage,
 }
 
 impl InteractiveLlmDailyState {
+    fn load(data_dir: &Path) -> Self {
+        let quota_path = data_dir.join("runtime").join(INTERACTIVE_LLM_QUOTA_FILE);
+        let mut state = Self {
+            quota_path,
+            utc_day: 0,
+            committed: evertrace_domain::semantic::DerivationQuotaUsage::default(),
+            reserved: evertrace_domain::semantic::DerivationQuotaUsage::default(),
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&state.quota_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && let Ok(bytes) = std::fs::read(&state.quota_path)
+            && let Ok(persisted) = serde_json::from_slice::<PersistedInteractiveLlmUsage>(&bytes)
+        {
+            state.utc_day = persisted.utc_day;
+            state.committed = evertrace_domain::semantic::DerivationQuotaUsage {
+                input_tokens: persisted.input_tokens,
+                output_tokens: persisted.output_tokens,
+                calls: persisted.calls,
+                wall_time_us: persisted.wall_time_us,
+            };
+        }
+        state
+    }
+
     fn sync_day(&mut self, utc_day: i64) {
         if self.utc_day != utc_day {
             self.utc_day = utc_day;
             self.committed = evertrace_domain::semantic::DerivationQuotaUsage::default();
             self.reserved = evertrace_domain::semantic::DerivationQuotaUsage::default();
+        }
+    }
+
+    fn persist(&self) {
+        use std::{
+            io::Write as _,
+            os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+        };
+        let Some(parent) = self.quota_path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        if std::fs::symlink_metadata(&self.quota_path)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return;
+        }
+        let total = add_quota_usage(self.committed, self.reserved);
+        let payload = PersistedInteractiveLlmUsage {
+            utc_day: self.utc_day,
+            input_tokens: total.input_tokens,
+            output_tokens: total.output_tokens,
+            calls: total.calls,
+            wall_time_us: total.wall_time_us,
+        };
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        let tmp_path = parent.join(format!(
+            ".{INTERACTIVE_LLM_QUOTA_FILE}.{}.tmp",
+            evertrace_domain::ids::CommandId::new_v7()
+        ));
+        let write_ok = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                file.sync_all()
+            })
+            .is_ok();
+        if write_ok {
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+            if std::fs::rename(&tmp_path, &self.quota_path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
         }
     }
 }
@@ -144,6 +233,7 @@ impl DeepSearchLlmReservation {
         if guard.utc_day == self.utc_day {
             guard.reserved = sub_quota_usage(guard.reserved, self.reserved);
             guard.committed = add_quota_usage(guard.committed, actual);
+            guard.persist();
         }
     }
 }
@@ -152,9 +242,10 @@ impl Drop for DeepSearchLlmReservation {
     fn drop(&mut self) {
         if !self.finished {
             let elapsed = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            // Conservatively retain token reservations when actual provider usage is unavailable.
             self.settle(evertrace_domain::semantic::DerivationQuotaUsage {
-                input_tokens: 0,
-                output_tokens: 0,
+                input_tokens: self.reserved.input_tokens,
+                output_tokens: self.reserved.output_tokens,
                 calls: 1,
                 wall_time_us: elapsed,
             });
@@ -258,6 +349,7 @@ impl WriterHandle {
             return Ok(None);
         }
         guard.reserved = add_quota_usage(guard.reserved, reserve);
+        guard.persist();
         Ok(Some(DeepSearchLlmReservation {
             state: Arc::clone(&self.interactive_llm),
             utc_day,
@@ -1180,12 +1272,14 @@ pub fn spawn_writer(
         .map_err(|_| WriterActorError::Store)?;
     Ok((
         WriterHandle {
+            interactive_llm: Arc::new(std::sync::Mutex::new(InteractiveLlmDailyState::load(
+                readers.data_dir(),
+            ))),
             sender,
             readers,
             startup_ready,
             recall_frontier,
             background_frontier,
-            interactive_llm: Arc::new(std::sync::Mutex::new(InteractiveLlmDailyState::default())),
         },
         WriterTask {
             stop: Some(stop),
