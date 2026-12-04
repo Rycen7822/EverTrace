@@ -2348,7 +2348,7 @@ async fn background_embedding_backfill_is_lazy_idempotent_gated_and_zero_residua
     query_vec[0] = 1.0;
     let hits = handle
         .read_handle()
-        .search_vectors(query_vec, 2)
+        .search_vectors("mock-embed-v1".into(), query_vec, None, 2)
         .await
         .unwrap();
     assert_eq!(hits[0].row_id, keep_row_id);

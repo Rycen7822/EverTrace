@@ -64,7 +64,7 @@ async fn fresh_store_uses_one_sqlite_database_and_optional_lazy_zvec() {
     drop(reopened);
 
     let vector_dir = vector_index_path(&native);
-    let index = ZvecVectorIndex::create_or_open(&vector_dir, 4).unwrap();
+    let index = ZvecVectorIndex::create_or_open(&vector_dir, "test-embed", 4).unwrap();
     index.try_close().unwrap();
     std::fs::remove_file(native.join("evertrace.sqlite")).unwrap();
     assert!(matches!(
