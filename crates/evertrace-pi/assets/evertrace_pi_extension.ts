@@ -2,6 +2,7 @@
 // DO NOT EDIT: managed by EverTrace; verified by SHA-256.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const EVERTRACE_HOOK_EXECUTABLE: string = "__EVERTRACE_HOOK_EXECUTABLE__";
 const EVERTRACE_RUNTIME_SNAPSHOT: string = "__EVERTRACE_RUNTIME_SNAPSHOT__";
@@ -15,15 +16,9 @@ interface PiContext {
   model?: { provider?: string; id?: string };
   sessionManager?: { getSessionId?: () => string; getSessionFile?: () => string | undefined };
 }
-interface PiExtensionApi {
-  on(event: string, handler: (event: Record<string, unknown>, ctx: PiContext) => unknown): void;
-}
-interface SessionInfo {
-  cwd: string;
-  model: string;
-  sessionId: string;
-  sessionFile: string | null;
-}
+interface PiExtensionApi { on(event: string, handler: (event: Record<string, unknown>, ctx: PiContext) => unknown): void; }
+interface SessionInfo { cwd: string; model: string; sessionId: string; sessionFile: string | null; }
+interface HookResult { ok: boolean; out: Record<string, unknown> | null; }
 
 function truncateUtf8(text: string, maxBytes: number): string {
   if (maxBytes <= 0 || !text) return "";
@@ -40,9 +35,7 @@ function boundJsonValue(value: unknown, maxBytes: number): unknown {
     const serialized = JSON.stringify(safe);
     if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") <= maxBytes) return safe;
     return { _truncated: true, preview: truncateUtf8(serialized ?? "", Math.max(0, maxBytes - 128)) };
-  } catch {
-    return { _truncated: true };
-  }
+  } catch { return { _truncated: true }; }
 }
 
 function buildToolResponse(event: Record<string, unknown>): Record<string, unknown> {
@@ -56,10 +49,7 @@ function buildToolResponse(event: Record<string, unknown>): Record<string, unkno
     }
   }
   if (event.structuredContent !== undefined) {
-    try {
-      const structured = JSON.stringify(event.structuredContent);
-      if (structured) parts.push(structured);
-    } catch {}
+    try { const s = JSON.stringify(event.structuredContent); if (s) parts.push(s); } catch {}
   }
   const isError = Boolean(event.isError);
   let limit = MAX_PAYLOAD_BYTES - 256;
@@ -73,24 +63,40 @@ function buildToolResponse(event: Record<string, unknown>): Record<string, unkno
   return { isError, text: "" };
 }
 
-function invokeHook(payload: unknown, timeoutMs: number): Record<string, unknown> | null {
+function readRecoveryPolicy(): { active: boolean; timeoutMs: number } {
+  const fallback = { active: false, timeoutMs: 2_000 };
+  try {
+    const buf = readFileSync(EVERTRACE_RUNTIME_SNAPSHOT);
+    if (buf.length < 72 || buf.subarray(0, 8).toString("ascii") !== "ETRUN001" || buf.readUInt16BE(8) !== 4) return fallback;
+    let off = 18;
+    for (let i = 0; i < 3; i += 1) { if (off + 2 > buf.length) return fallback; off += 2 + buf.readUInt16BE(off); }
+    off += 54;
+    if (off + 3 > buf.length) return fallback;
+    const gate = buf[off++];
+    const manifestLen = buf.readUInt16BE(off);
+    off += 2 + manifestLen;
+    if (off + 6 > buf.length) return fallback;
+    off += 4;
+    off += 2 + buf.readUInt16BE(off);
+    if (off + 4 > buf.length) return fallback;
+    const ms = buf.readUInt32BE(off);
+    return { active: gate === 2 && manifestLen > 0, timeoutMs: ms > 0 && ms <= 120_000 ? ms : 15_000 };
+  } catch { return fallback; }
+}
+
+function invokeHook(payload: unknown, timeoutMs: number): HookResult {
   try {
     const res = spawnSync(EVERTRACE_HOOK_EXECUTABLE, ["--runtime-snapshot", EVERTRACE_RUNTIME_SNAPSHOT], {
-      input: JSON.stringify(payload),
-      encoding: "utf8",
-      timeout: timeoutMs,
-      maxBuffer: MAX_PAYLOAD_BYTES,
-      stdio: ["pipe", "pipe", "ignore"],
-      windowsHide: true,
+      input: JSON.stringify(payload), encoding: "utf8", timeout: timeoutMs,
+      maxBuffer: MAX_PAYLOAD_BYTES, stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
     });
-    if (res.error || res.status !== 0 || !res.stdout) return null;
-    const text = res.stdout.trim();
-    if (!text) return null;
+    const ok = !res.error && res.status === 0;
+    const text = (res.stdout ?? "").trim();
+    if (!text) return { ok, out: null };
     const parsed: unknown = JSON.parse(text);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? { ok, out: parsed as Record<string, unknown> } : { ok: false, out: null };
+  } catch { return { ok: false, out: null }; }
 }
 
 function extractBlockDecision(out: Record<string, unknown> | null): { block: true; reason: string } | null {
@@ -119,13 +125,8 @@ function readContext(ctx: PiContext): SessionInfo | null {
 
 function baseEvent(info: SessionInfo, hookEventName: string): Record<string, unknown> {
   return {
-    host_kind: "pi",
-    cwd: info.cwd,
-    hook_event_name: hookEventName,
-    model: info.model,
-    permission_mode: "default",
-    session_id: info.sessionId,
-    transcript_path: info.sessionFile,
+    host_kind: "pi", cwd: info.cwd, hook_event_name: hookEventName, model: info.model,
+    permission_mode: "default", session_id: info.sessionId, transcript_path: info.sessionFile,
   };
 }
 
@@ -158,10 +159,7 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
 
   pi.on("turn_start", (event) => {
     const idx = typeof event.turnIndex === "number" && Number.isFinite(event.turnIndex) ? event.turnIndex : 0;
-    if (idx === 0 && turnIdFromPrompt) {
-      turnIdFromPrompt = false;
-      return;
-    }
+    if (idx === 0 && turnIdFromPrompt) { turnIdFromPrompt = false; return; }
     turnId = nextTurnId(idx);
     turnIdFromPrompt = false;
   });
@@ -173,7 +171,7 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
     if (!info || !toolName || !toolCallId) return undefined;
     const envelope = { ...baseEvent(info, "PreToolUse"), turn_id: ensureTurnId(), tool_name: toolName, tool_use_id: toolCallId };
     if (toolName === EVERTRACE_TOOL) {
-      const out = invokeHook({ ...envelope, tool_input: event.input ?? {} }, 2000);
+      const { out } = invokeHook({ ...envelope, tool_input: event.input ?? {} }, 2000);
       const specific = out?.hookSpecificOutput as Record<string, unknown> | undefined;
       const bound = (specific?.updatedInput as Record<string, unknown> | undefined)?.workspace;
       if (typeof bound === "string" && bound.startsWith("@bound:v1:") && event.input && typeof event.input === "object") {
@@ -182,9 +180,15 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
       return undefined;
     }
     if (toolName === "bash") {
-      // Allow evertrace-hook's own recovery_preflight_timeout_ms to finish or emit explicit deny.
-      const out = invokeHook({ ...envelope, tool_input: boundJsonValue(event.input, MAX_PAYLOAD_BYTES) }, 15000);
-      return extractBlockDecision(out) ?? undefined;
+      const policy = readRecoveryPolicy();
+      const timeoutMs = policy.active ? Math.min(125_000, Math.max(2_000, policy.timeoutMs + 2_000)) : 5_000;
+      const res = invokeHook({ ...envelope, tool_input: boundJsonValue(event.input, MAX_PAYLOAD_BYTES) }, timeoutMs);
+      const decision = extractBlockDecision(res.out);
+      if (decision) return decision;
+      if (policy.active && !res.ok) {
+        return { block: true, reason: "Blocked by EverTrace recovery barrier: hook execution failed or timed out" };
+      }
+      return undefined;
     }
     invokeHook({ ...envelope, tool_input: boundJsonValue(event.input, MAX_TOOL_INPUT_BYTES) }, 500);
     return undefined;
@@ -197,12 +201,8 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
     const info = readContext(ctx);
     if (!info) return undefined;
     invokeHook({
-      ...baseEvent(info, "PostToolUse"),
-      turn_id: ensureTurnId(),
-      tool_name: toolName,
-      tool_use_id: toolCallId,
-      tool_input: boundJsonValue(event.input, MAX_TOOL_INPUT_BYTES),
-      tool_response: buildToolResponse(event),
+      ...baseEvent(info, "PostToolUse"), turn_id: ensureTurnId(), tool_name: toolName, tool_use_id: toolCallId,
+      tool_input: boundJsonValue(event.input, MAX_TOOL_INPUT_BYTES), tool_response: buildToolResponse(event),
     }, 500);
     return undefined;
   });

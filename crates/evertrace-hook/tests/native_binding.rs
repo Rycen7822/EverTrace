@@ -608,3 +608,125 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_error() {
+    use evertrace_capture::{
+        CaptureRuntime, DeviceKeyStore, RUNTIME_SNAPSHOT_VERSION, RecallCueGateMode,
+        RecoveryGateMode, RuntimeSnapshot,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "evertrace-pi-ext-fail-closed-{}",
+        evertrace_domain::ids::CommandId::new_v7()
+    ));
+    let data = root.join("data");
+    let runtime = data.join("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    for dir in [&root, &data, &runtime] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    DeviceKeyStore::new(data.join("keys"))
+        .load_or_create()
+        .unwrap();
+
+    let make_snapshot = |gate: RecoveryGateMode, timeout_ms: u32| RuntimeSnapshot {
+        snapshot_version: RUNTIME_SNAPSHOT_VERSION,
+        generation: 1,
+        device_key_dir: data.join("keys"),
+        cas_dir: data.join("cas"),
+        spool_dir: data.join("spool"),
+        main_high_watermark_bytes: 256 * 1024,
+        main_low_watermark_bytes: 64 * 1024,
+        max_main_files: 8,
+        emergency_slots: 2,
+        effective_config_hash: [3; 32],
+        recovery_gate: gate,
+        recovery_adapter_manifest_id: (gate == RecoveryGateMode::Active)
+            .then(|| "native-hook-v1-generation-1".into()),
+        recovery_classifier_revision: 1,
+        recovery_socket_path: runtime.join("evertraced-v1.sock"),
+        recovery_preflight_timeout_ms: timeout_ms,
+        recovery_max_bundle_bytes: 4 << 20,
+        recovery_max_untracked_file_bytes: 1 << 20,
+        recovery_max_untracked_total_bytes: 2 << 20,
+        recall_cue_gate: RecallCueGateMode::Disabled,
+        recall_cue_adapter_manifest_id: None,
+        recall_cues: Vec::new(),
+    };
+    let active_snap = make_snapshot(RecoveryGateMode::Active, 500);
+    drop(CaptureRuntime::open(active_snap.clone()).unwrap());
+    let snap_path = RuntimeSnapshot::snapshot_path(&data);
+    active_snap.publish(&snap_path).unwrap();
+
+    let write_stub = |name: &str, body: &[u8]| {
+        let p = root.join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    };
+    let ok_hook = write_stub("hook-ok.sh", b"#!/bin/sh\nexit 0\n");
+    let fail_hook = write_stub("hook-fail.sh", b"#!/bin/sh\nexit 1\n");
+    let slow_hook = write_stub("hook-slow.sh", b"#!/bin/sh\nsleep 4\nexit 0\n");
+    let missing_hook = root.join("hook-missing.sh");
+
+    let run_ext = |hook_path: &std::path::Path| -> String {
+        let rendered =
+            evertrace_pi::extension_assets::render_managed_extension(hook_path, &snap_path)
+                .unwrap();
+        let ext_file = root.join("ext.ts");
+        fs::write(&ext_file, &rendered).unwrap();
+        let driver = format!(
+            concat!(
+                "import ext from \"{ext}\";\n",
+                "let handler;\n",
+                "ext({{ on(ev, fn) {{ if (ev === 'tool_call') handler = fn; }} }});\n",
+                "const res = handler(",
+                "{{ toolName: 'bash', toolCallId: 'tc1', input: {{ command: 'git reset --hard' }} }},",
+                "{{ cwd: \"{cwd}\", sessionManager: {{ getSessionId: () => 'sid-1', getSessionFile: () => undefined }} }}",
+                ");\n",
+                "process.stdout.write(JSON.stringify(res ?? null));\n",
+            ),
+            ext = ext_file.display(),
+            cwd = root.display(),
+        );
+        let driver_file = root.join("driver.mts");
+        fs::write(&driver_file, driver).unwrap();
+        let output = Command::new("node")
+            .arg(&driver_file)
+            .output()
+            .expect("node must run rendered Pi extension");
+        assert!(
+            output.status.success(),
+            "node driver failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    // Active recovery + healthy hook exiting 0 with empty stdout -> allowed (null/undefined).
+    assert_eq!(run_ext(&ok_hook), "null");
+
+    // Active recovery + non-zero exit / missing executable / timeout -> fail-closed block!
+    for hook in [&fail_hook, &missing_hook, &slow_hook] {
+        let out = run_ext(hook);
+        assert!(
+            out.contains("\"block\":true"),
+            "expected fail-closed block for {}, got {out}",
+            hook.display()
+        );
+    }
+
+    // Active recovery with 25s timeout (> 15s) allows a 1s slow hook without premature kill.
+    let long_snap = make_snapshot(RecoveryGateMode::Active, 25_000);
+    long_snap.publish(&snap_path).unwrap();
+    let slow_ok_hook = write_stub("hook-slow-ok.sh", b"#!/bin/sh\nsleep 1\nexit 0\n");
+    assert_eq!(run_ext(&slow_ok_hook), "null");
+
+    // Disabled recovery + failing hook -> does NOT block user bash commands.
+    let disabled_snap = make_snapshot(RecoveryGateMode::Disabled, 500);
+    disabled_snap.publish(&snap_path).unwrap();
+    assert_eq!(run_ext(&fail_hook), "null");
+
+    fs::remove_dir_all(root).unwrap();
+}

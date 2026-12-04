@@ -24,7 +24,8 @@ pub const PI_MCP_SERVER_DESCRIPTION: &str = concat!(
 );
 
 pub use capabilities::{
-    PiHostProbe, default_pi_agent_dir, inventory_profile_version, probe_pi_host, valid_pi_version,
+    PiHostProbe, default_pi_agent_dir, inventory_profile_version,
+    inventory_profile_version_with_runtime, probe_pi_host, valid_pi_version,
 };
 
 pub(crate) fn normalize_absolute_path(path: &std::path::Path) -> Option<std::path::PathBuf> {

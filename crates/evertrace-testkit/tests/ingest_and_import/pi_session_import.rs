@@ -8,13 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use evertrace_capture::{DeviceKeyStore, RuntimeSnapshot};
+use evertrace_capture::{CasStore, DeviceKeyStore, RuntimeSnapshot};
 use evertrace_codex::{CodexCapabilities, SessionCatalogRootKind};
 use evertrace_domain::{
     config::{DreamingConfig, LlmConfig, SessionSegmentationConfig},
     evidence::{
-        EventTimeProvenance, EvidenceSourceKind, ObservationRole, SourceReceipt,
-        UnsupportedRecordClassification,
+        CaptureCompleteness, EventTimeProvenance, EvidenceSourceKind, ObservationRole,
+        ProtectedPresentation, SourceReceipt, UnsupportedRecordClassification,
     },
     ids::RequestId,
 };
@@ -602,7 +602,11 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
                 "role": "assistant",
                 "timestamp": unix_ms,
                 "content": [
-                    {"type": "thinking", "thinking": "MIXED_THINKING_STRIPPED"},
+                    {
+                        "type": "thinking",
+                        "thinking": "MIXED_THINKING_STRIPPED",
+                        "thinkingSignature": "MIXED_THINKING_SIG_STRIPPED"
+                    },
                     {"type": "text", "text": "Checking files now"},
                     {"type": "toolCall", "id": "tc1", "name": "read", "arguments": {"path": "lib.rs"}}
                 ]
@@ -760,8 +764,10 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
             .is_none()
     );
 
-    // Check overall surface membership for D5 inclusions and exclusions.
+    // Check overall surface membership for D5 inclusions and exclusions, including mixed thinking stripping.
     let surfaces = surface_texts_for_source(&snapshot, &source_key);
+    assert!(surfaces.iter().any(|t| t.contains("Checking files now")));
+    assert!(surfaces.iter().any(|t| t.contains("lib.rs")));
     assert!(surfaces.iter().any(|t| t.contains("BANG_INCLUDED_OUTPUT")));
     assert!(surfaces.iter().any(|t| t.contains("BRANCH_ABANDONED_NOTE")));
     assert!(
@@ -769,20 +775,31 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
             .iter()
             .any(|t| t.contains("CUSTOM_MESSAGE_PRESERVED"))
     );
+    for forbidden in [
+        "MIXED_THINKING_STRIPPED",
+        "MIXED_THINKING_SIG_STRIPPED",
+        "DOUBLE_BANG_EXCLUDED_OUTPUT",
+        "THINKING_ONLY_EXCLUDED",
+        "CUSTOM_STATE_EXCLUDED",
+    ] {
+        assert!(
+            surfaces.iter().all(|t| !t.contains(forbidden)),
+            "forbidden token `{forbidden}` leaked into EvidenceSurface"
+        );
+    }
+    if let Some(ProtectedPresentation::Inline { text } | ProtectedPresentation::Preview { text }) =
+        &mixed_receipt.protected_presentation
+    {
+        assert!(!text.contains("MIXED_THINKING_STRIPPED"));
+        assert!(!text.contains("MIXED_THINKING_SIG_STRIPPED"));
+        assert!(text.contains("Checking files now"));
+    }
+    // Raw CAS L0 still preserves the exact original protected record bytes.
+    let cas = CasStore::open_existing(temp.path().join("cas")).unwrap();
+    let raw_mixed = cas.read(&mixed_receipt.cas_ref.parse().unwrap()).unwrap();
     assert!(
-        surfaces
-            .iter()
-            .all(|t| !t.contains("DOUBLE_BANG_EXCLUDED_OUTPUT"))
-    );
-    assert!(
-        surfaces
-            .iter()
-            .all(|t| !t.contains("THINKING_ONLY_EXCLUDED"))
-    );
-    assert!(
-        surfaces
-            .iter()
-            .all(|t| !t.contains("CUSTOM_STATE_EXCLUDED"))
+        String::from_utf8_lossy(&raw_mixed).contains("MIXED_THINKING_STRIPPED"),
+        "raw L0 CAS must retain original protected record"
     );
 
     // Run BackgroundScheduler to verify automatic deterministic WorkEpisode segmentation on Pi.
@@ -1022,6 +1039,515 @@ async fn codex_and_pi_concurrent_multi_root_coexistence_and_episodes() {
     assert!(goals.contains(&"pi concurrent turn"));
 
     drop(scheduler);
+    drop(worker);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_fork_retains_inherited_history_when_parent_not_imported() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let (_agent, project_dir) = setup_pi_agent_dir(temp.path(), &repo);
+
+    let parent_id = "019d0000-0000-7000-8000-000000000501";
+    let child_id = "019d0000-0000-7000-8000-000000000502";
+    let inherited_u = pi_user_line(
+        "p_u1",
+        None,
+        "2026-10-18T12:35:00.000Z",
+        "UNIMPORTED_PARENT_PROMPT",
+    );
+    let inherited_a = pi_assistant_text_line(
+        "p_a1",
+        Some("p_u1"),
+        "2026-10-18T12:35:01.000Z",
+        "UNIMPORTED_PARENT_REPLY",
+    );
+    let parent_path = write_pi_session(
+        &project_dir,
+        "2026-10-18T12-34-56-789Z",
+        parent_id,
+        &[
+            pi_header_line(parent_id, &repo, None),
+            inherited_u.clone(),
+            inherited_a.clone(),
+        ],
+    );
+    let child_path = write_pi_session(
+        &project_dir,
+        "2026-10-18T12-40-00-000Z",
+        child_id,
+        &[
+            pi_header_line(child_id, &repo, Some(&parent_path)),
+            inherited_u,
+            inherited_a,
+            pi_user_line(
+                "c_u1",
+                Some("p_a1"),
+                "2026-10-18T12:41:00.000Z",
+                "FORK_NEW_TURN",
+            ),
+        ],
+    );
+
+    let observed = observe_session_catalog_report(
+        child_path.to_str(),
+        child_id,
+        "pi-fork-unimported-parent",
+        None,
+    )
+    .unwrap();
+    let report = Arc::new(RwLock::new(Some(observed.clone())));
+
+    let writer = open_writer(&temp.path().join("data")).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    assert_eq!(catalog.refresh(&observed).await.unwrap(), 2);
+
+    // Admit ONLY the forked child — parent remains NotImported (metadata only).
+    let admin = SessionImportAdminService::new(handle.clone(), Arc::clone(&report), CONFIG);
+    let child_key = format!("session-pi:{child_id}");
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                child_id,
+                SessionImportAdminAction::QueueImport,
+                10,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    run_import_to_completion(&worker, &child_key, 16).await;
+
+    let snapshot = handle.project().await.unwrap();
+    let surfaces = surface_texts_for_source(&snapshot, &child_key);
+    assert!(
+        surfaces
+            .iter()
+            .any(|t| t.contains("UNIMPORTED_PARENT_PROMPT")),
+        "fork must retain inherited user history when parent was never imported"
+    );
+    assert!(
+        surfaces
+            .iter()
+            .any(|t| t.contains("UNIMPORTED_PARENT_REPLY")),
+        "fork must retain inherited assistant history when parent was never imported"
+    );
+    assert!(surfaces.iter().any(|t| t.contains("FORK_NEW_TURN")));
+
+    drop(worker);
+    drop(admin);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_oversized_base64_image_record_is_skipped_and_later_turns_remain_searchable() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let (_agent, project_dir) = setup_pi_agent_dir(temp.path(), &repo);
+
+    let sid = "019d0000-0000-7000-8000-000000000503";
+    let base64_png = "A".repeat(82 * 1024);
+    let screenshot_line = serde_json::json!({
+        "type": "message",
+        "id": "img1",
+        "parentId": "u1",
+        "timestamp": "2026-10-18T12:35:01.000Z",
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "screenshot attached"},
+                {"type": "image", "mimeType": "image/png", "data": base64_png}
+            ]
+        }
+    })
+    .to_string();
+    assert!(screenshot_line.len() > 80 * 1024);
+
+    let transcript = write_pi_session(
+        &project_dir,
+        "2026-10-18T12-34-56-789Z",
+        sid,
+        &[pi_header_line(sid, &repo, None)],
+    );
+
+    let observed =
+        observe_session_catalog_report(transcript.to_str(), sid, "pi-oversized-img", None).unwrap();
+    let report = Arc::new(RwLock::new(Some(observed.clone())));
+
+    let writer = open_writer(&temp.path().join("data")).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &observed,
+                sid,
+                transcript.to_str().unwrap(),
+                "pi-oversized-live",
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+    );
+    append_lines(
+        &transcript,
+        &[
+            pi_user_line(
+                "u1",
+                None,
+                "2026-10-18T12:35:00.000Z",
+                "BEFORE_SCREENSHOT_TOKEN",
+            ),
+            screenshot_line,
+            pi_user_line(
+                "u2",
+                Some("img1"),
+                "2026-10-18T12:35:02.000Z",
+                "AFTER_SCREENSHOT_TOKEN",
+            ),
+            pi_assistant_text_line(
+                "a2",
+                Some("u2"),
+                "2026-10-18T12:35:03.000Z",
+                "AFTER_SCREENSHOT_REPLY",
+            ),
+        ],
+    );
+    assert_eq!(catalog.refresh_active(&observed).await.unwrap(), 1);
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    let source_key = format!("session-pi:{sid}");
+    // Exercise even the tight 64 KiB budget (= MAX_RECORD_BYTES) across an >80 KiB screenshot line.
+    for _ in 0..16 {
+        let progress = worker
+            .process_checkpoint(
+                &source_key,
+                SessionImportBudget {
+                    max_bytes: 64 * 1024,
+                    max_records: 16,
+                    max_work_time: Duration::from_millis(500),
+                },
+            )
+            .await
+            .unwrap();
+        if progress.completed {
+            break;
+        }
+    }
+
+    let snapshot = handle.project().await.unwrap();
+    let view = SessionImportCurrentView::from_snapshot(&snapshot).unwrap();
+    assert!(
+        matches!(
+            view.sessions[&source_key].body_state,
+            SessionBodyState::Partial | SessionBodyState::Imported
+        ),
+        "oversized image must not fail session import: {:?}",
+        view.sessions[&source_key].body_state
+    );
+
+    let receipts = receipts_for_source(&snapshot, &source_key);
+    assert!(receipts.iter().any(|r| {
+        r.unsupported_record_classification == Some(UnsupportedRecordClassification::Binary)
+            && r.capture_completeness == CaptureCompleteness::Partial
+            && r.source_byte_range
+                .as_ref()
+                .is_some_and(|range| range.end - range.start > 80 * 1024)
+    }));
+
+    let surfaces = surface_texts_for_source(&snapshot, &source_key);
+    assert!(
+        surfaces
+            .iter()
+            .any(|t| t.contains("BEFORE_SCREENSHOT_TOKEN"))
+    );
+    assert!(
+        surfaces
+            .iter()
+            .any(|t| t.contains("AFTER_SCREENSHOT_TOKEN"))
+    );
+    assert!(
+        surfaces
+            .iter()
+            .any(|t| t.contains("AFTER_SCREENSHOT_REPLY"))
+    );
+
+    let scheduler = BackgroundScheduler::new(
+        handle.clone(),
+        catalog.clone(),
+        worker.clone(),
+        Arc::clone(&report),
+        runtime(temp.path()),
+        SynthesisPlanner::new(LlmConfig {
+            enabled: false,
+            ..Default::default()
+        }),
+        DreamingConfig::default(),
+    )
+    .with_segmentation(SessionSegmentationConfig {
+        batch_messages: 2,
+        max_buffer_messages: 2,
+        ..Default::default()
+    });
+    run_scheduler_to_idle(&scheduler).await;
+    let after_seg = handle.project().await.unwrap();
+    let episodes = EpisodeCurrentView::from_snapshot(&after_seg).unwrap();
+    assert!(!episodes.episodes.is_empty());
+
+    drop(scheduler);
+    drop(worker);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_custom_flat_session_dir_imports_and_segments_work_episodes() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    // Standard Pi agent dir trusting repo + separate flat `--session-dir` (like Metis subagents).
+    let (_agent, std_project_dir) = setup_pi_agent_dir(temp.path(), &repo);
+    let std_sid = "019d0000-0000-7000-8000-000000000504";
+    let std_transcript = write_pi_session(
+        &std_project_dir,
+        "2026-10-18T12-34-56-789Z",
+        std_sid,
+        &[pi_header_line(std_sid, &repo, None)],
+    );
+
+    let flat_dir = temp.path().join("metis-subagent-sessions");
+    fs::create_dir_all(&flat_dir).unwrap();
+    fs::set_permissions(&flat_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let flat_sid = "019d0000-0000-7000-8000-000000000505";
+    let flat_transcript = write_pi_session(
+        &flat_dir,
+        "2026-10-18T12-35-00-000Z",
+        flat_sid,
+        &[pi_header_line(flat_sid, &repo, None)],
+    );
+
+    let mut combined =
+        observe_session_catalog_report(std_transcript.to_str(), std_sid, "pi-std", None).unwrap();
+    let flat_obs =
+        observe_session_catalog_report(flat_transcript.to_str(), flat_sid, "pi-flat", None)
+            .unwrap();
+    for root in flat_obs.session_catalog_roots().iter().cloned() {
+        combined.merge_session_root(root);
+    }
+    assert_eq!(combined.session_catalog_roots().len(), 2);
+
+    let report = Arc::new(RwLock::new(Some(combined.clone())));
+    let writer = open_writer(&temp.path().join("data")).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    assert_eq!(catalog.refresh(&combined).await.unwrap(), 2);
+
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &combined,
+                flat_sid,
+                flat_transcript.to_str().unwrap(),
+                "pi-flat-live",
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+    );
+    append_lines(
+        &flat_transcript,
+        &[
+            pi_user_line(
+                "u1",
+                None,
+                "2026-10-18T12:36:00.000Z",
+                "FLAT_SESSION_DIR_TASK",
+            ),
+            pi_assistant_text_line(
+                "a1",
+                Some("u1"),
+                "2026-10-18T12:36:01.000Z",
+                "FLAT_SESSION_DIR_DONE",
+            ),
+        ],
+    );
+    assert_eq!(catalog.refresh_active(&combined).await.unwrap(), 1);
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    let flat_key = format!("session-pi:{flat_sid}");
+    run_import_to_completion(&worker, &flat_key, 16).await;
+
+    let scheduler = BackgroundScheduler::new(
+        handle.clone(),
+        catalog.clone(),
+        worker.clone(),
+        Arc::clone(&report),
+        runtime(temp.path()),
+        SynthesisPlanner::new(LlmConfig {
+            enabled: false,
+            ..Default::default()
+        }),
+        DreamingConfig::default(),
+    )
+    .with_segmentation(SessionSegmentationConfig {
+        batch_messages: 2,
+        max_buffer_messages: 2,
+        ..Default::default()
+    });
+    run_scheduler_to_idle(&scheduler).await;
+
+    let snapshot = handle.project().await.unwrap();
+    let surfaces = surface_texts_for_source(&snapshot, &flat_key);
+    assert!(surfaces.iter().any(|t| t.contains("FLAT_SESSION_DIR_TASK")));
+    assert!(surfaces.iter().any(|t| t.contains("FLAT_SESSION_DIR_DONE")));
+    let episodes = EpisodeCurrentView::from_snapshot(&snapshot).unwrap();
+    assert!(episodes.episodes.values().any(|ep| {
+        ep.phase_contract
+            .local_goal
+            .contains("FLAT_SESSION_DIR_TASK")
+    }));
+
+    drop(scheduler);
+    drop(worker);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_pi_agent_dirs_coexist_and_both_import_concurrently() {
+    let temp = new_private_tempdir();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+
+    let dir_a = temp.path().join("profile-a");
+    let dir_b = temp.path().join("profile-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_agent_a, proj_a) = setup_pi_agent_dir(&dir_a, &repo_a);
+    let (_agent_b, proj_b) = setup_pi_agent_dir(&dir_b, &repo_b);
+
+    let sid_a = "019d0000-0000-7000-8000-000000000506";
+    let sid_b = "019d0000-0000-7000-8000-000000000507";
+    let path_a = write_pi_session(
+        &proj_a,
+        "2026-10-18T12-34-56-789Z",
+        sid_a,
+        &[pi_header_line(sid_a, &repo_a, None)],
+    );
+    let path_b = write_pi_session(
+        &proj_b,
+        "2026-10-18T12-34-56-789Z",
+        sid_b,
+        &[pi_header_line(sid_b, &repo_b, None)],
+    );
+
+    let mut combined =
+        observe_session_catalog_report(path_a.to_str(), sid_a, "pi-root-a", None).unwrap();
+    let obs_b = observe_session_catalog_report(path_b.to_str(), sid_b, "pi-root-b", None).unwrap();
+    for root in obs_b.session_catalog_roots().iter().cloned() {
+        combined.merge_session_root(root);
+    }
+    assert_eq!(combined.session_catalog_roots().len(), 2);
+
+    let report = Arc::new(RwLock::new(Some(combined.clone())));
+    let writer = open_writer(&temp.path().join("data")).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    assert_eq!(catalog.refresh(&combined).await.unwrap(), 2);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for (sid, path, tag) in [(sid_a, &path_a, "live-a"), (sid_b, &path_b, "live-b")] {
+        assert!(
+            catalog
+                .observe_native_session_source(
+                    RequestId::new_v7(),
+                    &combined,
+                    sid,
+                    path.to_str().unwrap(),
+                    tag,
+                    deadline,
+                )
+                .await
+                .unwrap()
+        );
+    }
+    append_lines(
+        &path_a,
+        &[pi_user_line(
+            "ua1",
+            None,
+            "2026-10-18T12:35:00.000Z",
+            "PI_ROOT_A_TURN",
+        )],
+    );
+    append_lines(
+        &path_b,
+        &[pi_user_line(
+            "ub1",
+            None,
+            "2026-10-18T12:35:00.000Z",
+            "PI_ROOT_B_TURN",
+        )],
+    );
+    assert_eq!(catalog.refresh_active(&combined).await.unwrap(), 2);
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    let key_a = format!("session-pi:{sid_a}");
+    let key_b = format!("session-pi:{sid_b}");
+    run_import_to_completion(&worker, &key_a, 16).await;
+    run_import_to_completion(&worker, &key_b, 16).await;
+
+    let snapshot = handle.project().await.unwrap();
+    assert!(
+        surface_texts_for_source(&snapshot, &key_a)
+            .iter()
+            .any(|t| t.contains("PI_ROOT_A_TURN"))
+    );
+    assert!(
+        surface_texts_for_source(&snapshot, &key_b)
+            .iter()
+            .any(|t| t.contains("PI_ROOT_B_TURN"))
+    );
+
     drop(worker);
     drop(catalog);
     drop(handle);

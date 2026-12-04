@@ -310,8 +310,10 @@ pub(crate) fn read_report_path_trust_before(
             deadline,
         ))
     } else {
-        qualified_adapter_root(report, SessionCatalogRootKind::CodexSessions)
+        qualified_adapter_roots(report, SessionCatalogRootKind::CodexSessions)
+            .into_iter()
             .map(|adapter_root| read_repository_trust_at(&adapter_root, repository_path, deadline))
+            .reduce(combine_repository_trust)
     };
     let pi_trust =
         if let Some(host) = inventory_host.filter(|host| host.host_kind == NativeHostKind::Pi) {
@@ -321,9 +323,12 @@ pub(crate) fn read_report_path_trust_before(
                 deadline,
             ))
         } else {
-            qualified_adapter_root(report, SessionCatalogRootKind::PiSessions).map(|adapter_root| {
-                read_pi_repository_trust_at(&adapter_root, repository_path, deadline)
-            })
+            qualified_adapter_roots(report, SessionCatalogRootKind::PiSessions)
+                .into_iter()
+                .map(|adapter_root| {
+                    read_pi_repository_trust_at(&adapter_root, repository_path, deadline)
+                })
+                .reduce(combine_repository_trust)
         };
     match (codex_trust, pi_trust) {
         (None, None) => unknown(),
@@ -332,18 +337,37 @@ pub(crate) fn read_report_path_trust_before(
     }
 }
 
-fn qualified_adapter_root(
+fn qualified_adapter_roots(
     report: &CodexCapabilities,
     root_kind: SessionCatalogRootKind,
-) -> Option<PathBuf> {
-    let path = report
+) -> Vec<PathBuf> {
+    let mut adapter_roots = Vec::new();
+    for root in report
         .session_catalog_roots()
         .iter()
-        .find(|root| root.root_kind == root_kind)
-        .and_then(|root| root.canonical_absolute_path.as_deref())
-        .map(PathBuf::from)?;
-    let qualified = qualify_requested_session_root(report, root_kind, &path).ok()?;
-    qualified.path().parent().map(Path::to_path_buf)
+        .filter(|root| root.root_kind == root_kind)
+    {
+        let Some(path) = root.canonical_absolute_path.as_deref() else {
+            continue;
+        };
+        let Ok(qualified) = qualify_requested_session_root(report, root_kind, Path::new(path))
+        else {
+            continue;
+        };
+        // Only standard `<agent_dir>/sessions` roots map their parent to a Pi agent_dir;
+        // flat `--session-dir` roots do not imply a sibling `trust.json`.
+        if root_kind == SessionCatalogRootKind::PiSessions
+            && qualified.path().file_name().and_then(|v| v.to_str()) != Some("sessions")
+        {
+            continue;
+        }
+        if let Some(parent) = qualified.path().parent().map(Path::to_path_buf)
+            && !adapter_roots.contains(&parent)
+        {
+            adapter_roots.push(parent);
+        }
+    }
+    adapter_roots
 }
 
 fn combine_repository_trust(

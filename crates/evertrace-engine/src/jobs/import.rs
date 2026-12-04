@@ -9,7 +9,7 @@ use evertrace_capture::{
     CaptureRecordInput, CasStore, ConfinedEntryType, ConfinedFileIdentity, ConfinedRoot, DeviceKey,
     DeviceKeyStore, MaintenanceFence, RuntimeSnapshot, SpoolRecord, prepare_direct_record,
 };
-use evertrace_codex::{CodexCapabilities, SessionCatalogRootState, qualify_requested_session_root};
+use evertrace_codex::CodexCapabilities;
 use evertrace_domain::{
     evidence::{
         CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceByteRange,
@@ -21,8 +21,9 @@ use evertrace_domain::{
 use evertrace_store::{
     BodyStateReason, DurableJob, EventScope, JobLease, JobStatus, JobTerminalAudit,
     JobTerminalOutcome, JobTerminalReason, JournalCommand, JournalEventDraft, JournalPayload,
-    SessionBodyState, SessionImportContext, SessionImportCurrent, SessionImportEvent,
-    SessionImportEventKind, SourceIngestWatermark, SourceKind,
+    MetadataState, SessionAccessDecision, SessionBodyState, SessionImportContext,
+    SessionImportCurrent, SessionImportEvent, SessionImportEventKind, SourceIngestWatermark,
+    SourceKind, WorkspaceResolutionKind,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -32,7 +33,7 @@ use crate::{
     EvidenceIngestor, WriterHandle,
     repository::SESSION_ROOT_PROBE_BUDGET,
     session_import::{
-        MAX_RECORD_BYTES, PI_SOURCE_FORMAT, session_root_kind_for_format,
+        MAX_RECORD_BYTES, PI_SOURCE_FORMAT, qualified_roots_for_kind, session_root_kind_for_format,
         session_source_fingerprint, source_ids_from_name,
     },
 };
@@ -41,6 +42,7 @@ const CHUNK_BYTES: usize = 16 * 1024;
 const MAX_RECORDS: usize = 16;
 const MAX_FORK_PARENT_SCAN_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FORK_PARENT_ENTRY_IDS: usize = 16_384;
+const MAX_OVERSIZED_PI_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionImportBudget {
@@ -357,41 +359,51 @@ impl SessionImportWorker {
         let mut consumed = 0_usize;
         let mut records = Vec::new();
         let mut eof = false;
+        let mut incomplete_oversized = false;
         let deadline = Instant::now() + budget.max_work_time;
-        let mut fork_prefix = if current.metadata.source_format == PI_SOURCE_FORMAT {
-            load_pi_fork_prefix_state(&root, &relative, identity, offset, deadline)
+        let is_pi = current.metadata.source_format == PI_SOURCE_FORMAT;
+        let mut fork_prefix = if is_pi {
+            self.load_pi_fork_prefix_state(
+                &report, &context, &root, &relative, identity, offset, deadline,
+            )
+            .await
         } else {
             None
         };
         let mut skipped_span: Option<(u64, u64, usize)> = None;
         self.consume_body_turn(&context, import_range.kind, &pending_ranges)
             .await;
-        while consumed < budget.max_bytes
-            && records.len() < budget.max_records
-            && cursor < import_range.end
+        while records.len() < budget.max_records
+            && ((consumed < budget.max_bytes && cursor < import_range.end)
+                || pending.contains(&b'\n'))
         {
             if Instant::now() >= deadline {
                 break;
             }
-            let remaining = budget.max_bytes - consumed;
-            let chunk = root
-                .read_range(
-                    &relative,
-                    identity,
-                    cursor,
-                    CHUNK_BYTES.min(remaining).min(
-                        usize::try_from(import_range.end - cursor)
-                            .map_err(|_| SessionImportError::Budget)?,
-                    ),
-                    deadline,
-                )
-                .map_err(map_source_read)?;
-            if chunk.bytes.is_empty() && !chunk.eof {
-                return Err(SessionImportError::Changed);
+            if !pending.contains(&b'\n') {
+                let remaining = budget.max_bytes - consumed;
+                let chunk = root
+                    .read_range(
+                        &relative,
+                        identity,
+                        cursor,
+                        CHUNK_BYTES.min(remaining).min(
+                            usize::try_from(import_range.end - cursor)
+                                .map_err(|_| SessionImportError::Budget)?,
+                        ),
+                        deadline,
+                    )
+                    .map_err(map_source_read)?;
+                if chunk.bytes.is_empty() && !chunk.eof {
+                    return Err(SessionImportError::Changed);
+                }
+                consumed += chunk.bytes.len();
+                pending.extend_from_slice(&chunk.bytes);
+                cursor = chunk.next_offset;
+                if chunk.eof && cursor < import_range.end {
+                    return Err(SessionImportError::Changed);
+                }
             }
-            consumed += chunk.bytes.len();
-            pending.extend_from_slice(&chunk.bytes);
-            cursor = chunk.next_offset;
             let mut used = 0_usize;
             while records.len() < budget.max_records {
                 if Instant::now() >= deadline {
@@ -402,18 +414,51 @@ impl SessionImportWorker {
                     break;
                 };
                 let end = used + relative_end;
-                if end - used > MAX_RECORD_BYTES {
-                    return Err(SessionImportError::Unsupported);
-                }
-                let line = &pending[used..end];
                 let line_start = pending_start
                     .checked_add(u64::try_from(used).map_err(|_| SessionImportError::Budget)?)
                     .ok_or(SessionImportError::Budget)?;
                 let line_end = line_start
                     .checked_add(
-                        u64::try_from(line.len() + 1).map_err(|_| SessionImportError::Budget)?,
+                        u64::try_from(end - used + 1).map_err(|_| SessionImportError::Budget)?,
                     )
                     .ok_or(SessionImportError::Budget)?;
+                if end - used > MAX_RECORD_BYTES {
+                    if !is_pi {
+                        return Err(SessionImportError::Unsupported);
+                    }
+                    if let Some(prefix) = fork_prefix.as_mut() {
+                        prefix.in_prefix = false;
+                    }
+                    if let Some((skip_start, skip_end, skip_count)) = skipped_span.take() {
+                        records.push(prepare_fork_skip_record(
+                            &self.runtime,
+                            &cas,
+                            &key,
+                            &context,
+                            previous_revision.as_ref(),
+                            records.is_empty(),
+                            skip_start,
+                            skip_end,
+                            skip_count,
+                        )?);
+                        if records.len() == budget.max_records {
+                            break;
+                        }
+                    }
+                    records.push(prepare_oversized_pi_record(
+                        &self.runtime,
+                        &cas,
+                        &key,
+                        &context,
+                        previous_revision.as_ref(),
+                        records.is_empty(),
+                        line_start,
+                        line_end,
+                    )?);
+                    used = end + 1;
+                    continue;
+                }
+                let line = &pending[used..end];
                 if line_start > 0
                     && let Some(prefix) = fork_prefix.as_mut()
                     && prefix.in_prefix
@@ -469,16 +514,91 @@ impl SessionImportWorker {
                 used = end + 1;
             }
             pending.drain(..used);
-            if pending.len() > MAX_RECORD_BYTES {
-                return Err(SessionImportError::Unsupported);
-            }
             pending_start = pending_start
                 .checked_add(u64::try_from(used).map_err(|_| SessionImportError::Budget)?)
                 .ok_or(SessionImportError::Budget)?;
-            if chunk.eof && cursor < import_range.end {
-                return Err(SessionImportError::Changed);
+            if is_pi
+                && records.is_empty()
+                && pending.len() == MAX_RECORD_BYTES
+                && consumed >= budget.max_bytes
+                && cursor < import_range.end
+                && Instant::now() < deadline
+            {
+                let probe = root
+                    .read_range(&relative, identity, cursor, 1, deadline)
+                    .map_err(map_source_read)?;
+                if probe.bytes.is_empty() && !probe.eof {
+                    return Err(SessionImportError::Changed);
+                }
+                pending.extend_from_slice(&probe.bytes);
+                cursor = probe.next_offset;
+                if probe.bytes.as_slice() == b"\n" {
+                    continue;
+                }
             }
-            eof = cursor == import_range.end;
+            if pending.len() > MAX_RECORD_BYTES {
+                if !is_pi {
+                    return Err(SessionImportError::Unsupported);
+                }
+                if let Some(prefix) = fork_prefix.as_mut() {
+                    prefix.in_prefix = false;
+                }
+                if let Some((skip_start, skip_end, skip_count)) = skipped_span.take() {
+                    records.push(prepare_fork_skip_record(
+                        &self.runtime,
+                        &cas,
+                        &key,
+                        &context,
+                        previous_revision.as_ref(),
+                        records.is_empty(),
+                        skip_start,
+                        skip_end,
+                        skip_count,
+                    )?);
+                }
+                if records.len() >= budget.max_records {
+                    break;
+                }
+                let line_start = pending_start;
+                let buffered_len =
+                    u64::try_from(pending.len()).map_err(|_| SessionImportError::Budget)?;
+                pending.clear();
+                match scan_oversized_pi_line_end(
+                    &root,
+                    &relative,
+                    identity,
+                    line_start,
+                    buffered_len,
+                    cursor,
+                    import_range.end,
+                    deadline,
+                )? {
+                    OversizedLineScan::Found {
+                        line_end,
+                        leftover,
+                        next_cursor,
+                    } => {
+                        records.push(prepare_oversized_pi_record(
+                            &self.runtime,
+                            &cas,
+                            &key,
+                            &context,
+                            previous_revision.as_ref(),
+                            records.is_empty(),
+                            line_start,
+                            line_end,
+                        )?);
+                        pending = leftover;
+                        pending_start = line_end;
+                        cursor = next_cursor;
+                    }
+                    OversizedLineScan::IncompleteAtEof | OversizedLineScan::DeadlineExceeded => {
+                        incomplete_oversized = true;
+                        break;
+                    }
+                }
+            }
+            eof = cursor == import_range.end && !pending.contains(&b'\n');
             if eof || records.len() == budget.max_records {
                 break;
             }
@@ -499,7 +619,7 @@ impl SessionImportWorker {
         }
         if records.is_empty() {
             drop(maintenance);
-            if eof && pending.is_empty() {
+            if eof && pending.is_empty() && !incomplete_oversized {
                 let confirmed = self.context(session_id).await?;
                 let terminal = finished_import_state(&confirmed)?;
                 if let Some((body_state, reason)) = terminal {
@@ -1130,19 +1250,12 @@ impl SessionImportWorker {
         }
         let root_kind = session_root_kind_for_format(&current.metadata.source_format)
             .ok_or(SessionImportError::Unavailable)?;
-        let root_path = report
-            .session_catalog_roots()
-            .iter()
-            .find(|root| {
-                root.root_kind == root_kind && root.state == SessionCatalogRootState::Ready
-            })
-            .and_then(|root| root.canonical_absolute_path.as_deref())
-            .map(PathBuf::from)
-            .ok_or(SessionImportError::Unavailable)?;
-        let qualified = qualify_requested_session_root(report, root_kind, &root_path)
-            .map_err(|_| SessionImportError::Unavailable)?;
+        let qualified_roots = qualified_roots_for_kind(report, root_kind);
+        if qualified_roots.is_empty() {
+            return Err(SessionImportError::Unavailable);
+        }
         let relative = PathBuf::from(&current.metadata.source_path);
-        let parent = relative.parent().ok_or(SessionImportError::Unsupported)?;
+        let parent = relative.parent().filter(|dir| !dir.as_os_str().is_empty());
         let file_name = relative
             .file_name()
             .and_then(|value| value.to_str())
@@ -1157,34 +1270,167 @@ impl SessionImportWorker {
         {
             return Err(SessionImportError::Unavailable);
         }
-        let root = ConfinedRoot::open_external_source(qualified.path())
-            .map_err(|_| SessionImportError::Unavailable)?;
-        let entries = root
-            .list_directory(Some(parent), 4096, deadline)
-            .map_err(map_source_read)?;
-        let mut matches = entries
-            .iter()
-            .filter(|entry| entry.name == file_name && entry.entry_type == ConfinedEntryType::File);
-        let identity = matches
-            .next()
-            .map(|entry| entry.identity)
-            .ok_or(SessionImportError::Changed)?;
-        if matches.next().is_some() {
-            return Err(SessionImportError::Changed);
+        let mut exact_matches = Vec::new();
+        let mut saw_larger = false;
+        let mut saw_other_error: Option<SessionImportError> = None;
+        for qualified in qualified_roots {
+            let root = match ConfinedRoot::open_external_source(qualified.path()) {
+                Ok(root) => root,
+                Err(_) => {
+                    saw_other_error.get_or_insert(SessionImportError::Unavailable);
+                    continue;
+                }
+            };
+            match root.probe_regular_file(&relative, deadline) {
+                Ok(None) => continue,
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    saw_other_error.get_or_insert_with(|| map_source_read(error));
+                    continue;
+                }
+            }
+            let entries = match root.list_directory(parent, 4096, deadline) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    saw_other_error.get_or_insert_with(|| map_source_read(error));
+                    continue;
+                }
+            };
+            let mut matches = entries.iter().filter(|entry| {
+                entry.name == file_name && entry.entry_type == ConfinedEntryType::File
+            });
+            let Some(identity) = matches.next().map(|entry| entry.identity) else {
+                continue;
+            };
+            if matches.next().is_some() {
+                return Err(SessionImportError::Changed);
+            }
+            if identity.size == current.metadata.file_size
+                && session_source_fingerprint(identity).to_string()
+                    == current.metadata.source_fingerprint
+            {
+                exact_matches.push((root, identity));
+            } else if identity.size > current.metadata.file_size {
+                saw_larger = true;
+            }
         }
-        if identity.size > current.metadata.file_size {
-            return Err(SessionImportError::Unavailable);
-        }
-        if identity.size != current.metadata.file_size
-            || session_source_fingerprint(identity).to_string()
-                != current.metadata.source_fingerprint
-        {
-            return Err(SessionImportError::Changed);
-        }
+        let (root, identity) = match exact_matches.len() {
+            1 => exact_matches.pop().ok_or(SessionImportError::Changed)?,
+            0 if saw_larger => return Err(SessionImportError::Unavailable),
+            0 => return Err(saw_other_error.unwrap_or(SessionImportError::Changed)),
+            _ => return Err(SessionImportError::Changed),
+        };
         if !crate::session_import::source_ingest_read_allowed(report, context, deadline) {
             return Err(SessionImportError::Unavailable);
         }
         Ok((root, relative, identity))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn load_pi_fork_prefix_state(
+        &self,
+        report: &CodexCapabilities,
+        context: &SessionImportContext,
+        root: &ConfinedRoot,
+        relative: &Path,
+        identity: ConfinedFileIdentity,
+        offset: u64,
+        deadline: Instant,
+    ) -> Option<PiForkPrefixState> {
+        let file_name = relative.file_name()?.to_str()?;
+        let mut header_budget = MAX_RECORD_BYTES + 1;
+        let header_bytes = root
+            .read_first_record(
+                relative,
+                identity,
+                MAX_RECORD_BYTES,
+                &mut header_budget,
+                deadline,
+            )
+            .ok()?;
+        let header =
+            evertrace_pi::session_import::parse_session_header(file_name, &header_bytes).ok()?;
+        let parent_session = header.parent_session.as_deref()?;
+        let (parent_root_path, parent_rel) =
+            evertrace_pi::session_import::pi_session_path(parent_session).ok()?;
+        if parent_rel == relative {
+            return None;
+        }
+        let parent_confined = ConfinedRoot::open_external_source(&parent_root_path).ok()?;
+        if parent_confined.identity() != root.identity() {
+            return None;
+        }
+        let parent_identity = root.probe_regular_file(&parent_rel, deadline).ok()??;
+        if parent_identity.device == identity.device && parent_identity.inode == identity.inode {
+            return None;
+        }
+        let parent_name = parent_rel.file_name()?.to_str()?;
+        let mut parent_header_budget = MAX_RECORD_BYTES + 1;
+        let parent_header_bytes = root
+            .read_first_record(
+                &parent_rel,
+                parent_identity,
+                MAX_RECORD_BYTES,
+                &mut parent_header_budget,
+                deadline,
+            )
+            .ok()?;
+        let parent_header =
+            evertrace_pi::session_import::parse_session_header(parent_name, &parent_header_bytes)
+                .ok()?;
+        if parent_header.cwd != header.cwd || parent_header.id == header.id {
+            return None;
+        }
+        let parent_key = format!("session-pi:{}", parent_header.id);
+        let parent_ctx = self
+            .writer
+            .session_import_context(&parent_key)
+            .await
+            .ok()
+            .flatten()?;
+        let fork_current = &context.current;
+        let parent_current = &parent_ctx.current;
+        if parent_ctx.repository_purged
+            || parent_current.access_decision == Some(SessionAccessDecision::Revoked)
+            || parent_current.metadata.source_format != PI_SOURCE_FORMAT
+            || parent_current.metadata.metadata_state != MetadataState::Indexed
+            || Path::new(&parent_current.metadata.source_path) != parent_rel.as_path()
+            || parent_current.metadata.source_fingerprint
+                != session_source_fingerprint(parent_identity).to_string()
+            || parent_current.metadata.resolved_repository_instance_id
+                != fork_current.metadata.resolved_repository_instance_id
+            || parent_current.metadata.resolved_worktree_instance_id
+                != fork_current.metadata.resolved_worktree_instance_id
+            || (parent_current.metadata.workspace_resolution_kind
+                != WorkspaceResolutionKind::Repository
+                && parent_current.access_decision != Some(SessionAccessDecision::Approved))
+            || !crate::session_import::source_read_allowed(report, &parent_ctx, deadline)
+        {
+            return None;
+        }
+        let imported_ranges = parent_durably_imported_ranges(&parent_ctx, parent_identity.size);
+        if imported_ranges.is_empty() {
+            return None;
+        }
+        let parent_ids = scan_pi_parent_entry_ids(
+            root,
+            &parent_rel,
+            parent_identity,
+            &imported_ranges,
+            deadline,
+        )?;
+        if parent_ids.is_empty() {
+            return None;
+        }
+        if offset > 0
+            && !pi_prefix_matches_parent(root, relative, identity, offset, &parent_ids, deadline)
+        {
+            return None;
+        }
+        Some(PiForkPrefixState {
+            parent_ids,
+            in_prefix: true,
+        })
     }
 }
 
@@ -1641,70 +1887,157 @@ struct PiForkPrefixState {
     in_prefix: bool,
 }
 
-fn load_pi_fork_prefix_state(
+enum OversizedLineScan {
+    Found {
+        line_end: u64,
+        leftover: Vec<u8>,
+        next_cursor: u64,
+    },
+    IncompleteAtEof,
+    DeadlineExceeded,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_oversized_pi_line_end(
     root: &ConfinedRoot,
     relative: &Path,
     identity: ConfinedFileIdentity,
-    offset: u64,
+    line_start: u64,
+    buffered_len: u64,
+    mut cursor: u64,
+    range_end: u64,
     deadline: Instant,
-) -> Option<PiForkPrefixState> {
-    let file_name = relative.file_name()?.to_str()?;
-    let mut header_budget = MAX_RECORD_BYTES + 1;
-    let header_bytes = root
-        .read_first_record(
-            relative,
-            identity,
-            MAX_RECORD_BYTES,
-            &mut header_budget,
-            deadline,
-        )
-        .ok()?;
-    let header =
-        evertrace_pi::session_import::parse_session_header(file_name, &header_bytes).ok()?;
-    let parent_session = header.parent_session.as_deref()?;
-    let (parent_root_path, parent_rel) =
-        evertrace_pi::session_import::pi_session_path(parent_session).ok()?;
-    if parent_rel == relative {
-        return None;
+) -> Result<OversizedLineScan, SessionImportError> {
+    let mut total_len = buffered_len;
+    if total_len > MAX_OVERSIZED_PI_RECORD_BYTES {
+        return Err(SessionImportError::Unsupported);
     }
-    let parent_confined = ConfinedRoot::open_external_source(&parent_root_path).ok()?;
-    if parent_confined.identity() != root.identity() {
-        return None;
+    while cursor < range_end {
+        if Instant::now() >= deadline {
+            return Ok(OversizedLineScan::DeadlineExceeded);
+        }
+        let max_len = CHUNK_BYTES
+            .min(usize::try_from(range_end - cursor).map_err(|_| SessionImportError::Budget)?);
+        let chunk_start = cursor;
+        let chunk = root
+            .read_range(relative, identity, cursor, max_len, deadline)
+            .map_err(map_source_read)?;
+        if chunk.bytes.is_empty() && !chunk.eof {
+            return Err(SessionImportError::Changed);
+        }
+        if let Some(pos) = chunk.bytes.iter().position(|byte| *byte == b'\n') {
+            let line_end = chunk_start
+                .checked_add(u64::try_from(pos + 1).map_err(|_| SessionImportError::Budget)?)
+                .ok_or(SessionImportError::Budget)?;
+            if line_end.saturating_sub(line_start) > MAX_OVERSIZED_PI_RECORD_BYTES {
+                return Err(SessionImportError::Unsupported);
+            }
+            return Ok(OversizedLineScan::Found {
+                line_end,
+                leftover: chunk.bytes[pos + 1..].to_vec(),
+                next_cursor: chunk.next_offset,
+            });
+        }
+        total_len = total_len
+            .checked_add(u64::try_from(chunk.bytes.len()).map_err(|_| SessionImportError::Budget)?)
+            .ok_or(SessionImportError::Unsupported)?;
+        if total_len > MAX_OVERSIZED_PI_RECORD_BYTES {
+            return Err(SessionImportError::Unsupported);
+        }
+        cursor = chunk.next_offset;
+        if chunk.eof && cursor < range_end {
+            return Err(SessionImportError::Changed);
+        }
     }
-    let parent_identity = root.probe_regular_file(&parent_rel, deadline).ok()??;
-    if parent_identity.device == identity.device && parent_identity.inode == identity.inode {
-        return None;
+    Ok(OversizedLineScan::IncompleteAtEof)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_oversized_pi_record(
+    runtime: &RuntimeSnapshot,
+    cas: &CasStore,
+    key: &DeviceKey,
+    context: &SessionImportContext,
+    previous_revision: Option<&SourceRevision>,
+    records_empty: bool,
+    start: u64,
+    end: u64,
+) -> Result<SpoolRecord, SessionImportError> {
+    let byte_length = end.saturating_sub(start);
+    let payload = format!(
+        concat!(
+            "{{\"type\":\"oversized_record\",\"source_format\":\"{fmt}\",",
+            "\"byte_length\":{byte_length},\"start_byte\":{start},\"end_byte\":{end}}}"
+        ),
+        fmt = PI_SOURCE_FORMAT,
+        byte_length = byte_length,
+        start = start,
+        end = end,
+    );
+    prepare_import_record(
+        runtime,
+        cas,
+        key,
+        context,
+        previous_revision,
+        records_empty,
+        payload.as_bytes(),
+        start,
+        end,
+        RecordVisibility {
+            source_time: None,
+            role: ObservationRole::Other,
+            unsupported: Some(UnsupportedRecordClassification::Binary),
+            surface_eligible: false,
+        },
+    )
+}
+
+fn parent_durably_imported_ranges(
+    parent_ctx: &SessionImportContext,
+    file_size: u64,
+) -> Vec<(u64, u64)> {
+    let current = &parent_ctx.current;
+    if !matches!(
+        current.body_state,
+        SessionBodyState::Imported | SessionBodyState::Partial | SessionBodyState::Importing
+    ) {
+        return Vec::new();
     }
-    let parent_name = parent_rel.file_name()?.to_str()?;
-    let mut parent_header_budget = MAX_RECORD_BYTES + 1;
-    let parent_header_bytes = root
-        .read_first_record(
-            &parent_rel,
-            parent_identity,
-            MAX_RECORD_BYTES,
-            &mut parent_header_budget,
-            deadline,
-        )
-        .ok()?;
-    let parent_header =
-        evertrace_pi::session_import::parse_session_header(parent_name, &parent_header_bytes)
-            .ok()?;
-    if parent_header.cwd != header.cwd || parent_header.id == header.id {
-        return None;
+    let Some(wm) = parent_ctx.watermark.as_ref() else {
+        return Vec::new();
+    };
+    if wm.source_revision != current.metadata.source_revision {
+        return Vec::new();
     }
-    let parent_ids = scan_pi_parent_entry_ids(root, &parent_rel, parent_identity, deadline)?;
-    if parent_ids.is_empty() {
-        return None;
+    if let Some(origin) = current.metadata.prospective_origin.as_ref() {
+        let Some(fence) = origin.record_start else {
+            return Vec::new();
+        };
+        let Some(prefix) = wm.earlier_prefix.as_ref() else {
+            return Vec::new();
+        };
+        if prefix.fence_byte != fence {
+            return Vec::new();
+        }
+        let mut ranges = Vec::new();
+        let prefix_end = prefix.through_byte.min(fence).min(file_size);
+        if prefix_end > 0 {
+            ranges.push((0, prefix_end));
+        }
+        if wm.confirmed_prefix_digest.is_some() && wm.source_sequence > fence {
+            let suffix_end = wm.source_sequence.min(file_size);
+            if suffix_end > fence {
+                ranges.push((fence, suffix_end));
+            }
+        }
+        return ranges;
     }
-    if offset > 0
-        && !pi_prefix_matches_parent(root, relative, identity, offset, &parent_ids, deadline)
-    {
-        return None;
+    if wm.earlier_prefix.is_some() {
+        return Vec::new();
     }
-    Some(PiForkPrefixState {
-        parent_ids,
-        in_prefix: true,
-    })
+    let end = wm.source_sequence.min(file_size);
+    if end > 0 { vec![(0, end)] } else { Vec::new() }
 }
 
 fn scan_pi_body_lines(
@@ -1713,11 +2046,14 @@ fn scan_pi_body_lines(
     identity: ConfinedFileIdentity,
     limit_offset: u64,
     deadline: Instant,
-    mut on_body_line: impl FnMut(&[u8]) -> bool,
+    mut on_body_line: impl FnMut(u64, u64, &[u8]) -> bool,
 ) -> Option<bool> {
     let mut cursor = 0_u64;
+    let mut pending_start = 0_u64;
     let mut pending = Vec::new();
     let mut seen_header = false;
+    let mut skipping_oversized = false;
+    let mut oversized_start = 0_u64;
     let mut read_total = 0_usize;
     while cursor < limit_offset {
         if Instant::now() >= deadline || read_total >= MAX_FORK_PARENT_SCAN_BYTES {
@@ -1726,6 +2062,7 @@ fn scan_pi_body_lines(
         let max_len = CHUNK_BYTES
             .min(MAX_FORK_PARENT_SCAN_BYTES - read_total)
             .min(usize::try_from(limit_offset - cursor).ok()?);
+        let chunk_start = cursor;
         let chunk = root
             .read_range(rel, identity, cursor, max_len, deadline)
             .ok()?;
@@ -1733,44 +2070,84 @@ fn scan_pi_body_lines(
             return None;
         }
         read_total += chunk.bytes.len();
-        pending.extend_from_slice(&chunk.bytes);
         cursor = chunk.next_offset;
+        if skipping_oversized {
+            if let Some(pos) = chunk.bytes.iter().position(|byte| *byte == b'\n') {
+                let line_end = chunk_start.checked_add(u64::try_from(pos + 1).ok()?)?;
+                skipping_oversized = false;
+                if seen_header && !on_body_line(oversized_start, line_end, b"") {
+                    return None;
+                }
+                pending.extend_from_slice(&chunk.bytes[pos + 1..]);
+                pending_start = line_end;
+            } else {
+                continue;
+            }
+        } else {
+            pending.extend_from_slice(&chunk.bytes);
+        }
         let mut used = 0_usize;
         while let Some(pos) = pending[used..].iter().position(|byte| *byte == b'\n') {
             let end = used + pos;
-            if end - used > MAX_RECORD_BYTES {
-                return None;
-            }
+            let line_start = pending_start.checked_add(u64::try_from(used).ok()?)?;
+            let line_end = line_start.checked_add(u64::try_from(end - used + 1).ok()?)?;
             if !seen_header {
+                if end - used > MAX_RECORD_BYTES {
+                    return None;
+                }
                 seen_header = true;
-            } else if !on_body_line(&pending[used..end]) {
+            } else if end - used > MAX_RECORD_BYTES {
+                if !on_body_line(line_start, line_end, b"") {
+                    return None;
+                }
+            } else if !on_body_line(line_start, line_end, &pending[used..end]) {
                 return None;
             }
             used = end + 1;
         }
         pending.drain(..used);
+        pending_start = pending_start.checked_add(u64::try_from(used).ok()?)?;
         if pending.len() > MAX_RECORD_BYTES {
-            return None;
+            if !seen_header {
+                return None;
+            }
+            oversized_start = pending_start;
+            pending.clear();
+            skipping_oversized = true;
         }
     }
-    Some(seen_header && pending.is_empty())
+    Some(seen_header && pending.is_empty() && !skipping_oversized)
 }
 
 fn scan_pi_parent_entry_ids(
     root: &ConfinedRoot,
     parent_rel: &Path,
     parent_identity: ConfinedFileIdentity,
+    imported_ranges: &[(u64, u64)],
     deadline: Instant,
 ) -> Option<HashSet<String>> {
+    let limit_offset = imported_ranges
+        .iter()
+        .map(|&(_, end)| end)
+        .max()
+        .unwrap_or(0)
+        .min(parent_identity.size);
+    if limit_offset == 0 {
+        return None;
+    }
     let mut ids = HashSet::new();
     scan_pi_body_lines(
         root,
         parent_rel,
         parent_identity,
-        parent_identity.size,
+        limit_offset,
         deadline,
-        |line| {
-            if let Some(entry_id) = evertrace_pi::session_import::extract_entry_id(line) {
+        |line_start, line_end, line| {
+            if imported_ranges
+                .iter()
+                .any(|&(start, end)| line_start >= start && line_end <= end)
+                && let Some(entry_id) = evertrace_pi::session_import::extract_entry_id(line)
+            {
                 ids.insert(entry_id);
                 if ids.len() > MAX_FORK_PARENT_ENTRY_IDS {
                     return false;
@@ -1791,7 +2168,7 @@ fn pi_prefix_matches_parent(
     parent_ids: &HashSet<String>,
     deadline: Instant,
 ) -> bool {
-    scan_pi_body_lines(root, relative, identity, offset, deadline, |line| {
+    scan_pi_body_lines(root, relative, identity, offset, deadline, |_, _, line| {
         evertrace_pi::session_import::extract_entry_id(line)
             .is_some_and(|id| parent_ids.contains(&id))
     })

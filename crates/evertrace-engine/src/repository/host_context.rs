@@ -430,7 +430,11 @@ impl NativeHostContext {
                 script_path,
                 script_identity,
             } => {
-                if !evertrace_pi::inventory_profile_version(&launcher_canonical, budget.deadline) {
+                if !evertrace_pi::inventory_profile_version_with_runtime(
+                    &runtime_path,
+                    &script_path,
+                    budget.deadline,
+                ) {
                     return None;
                 }
                 (

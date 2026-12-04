@@ -75,23 +75,25 @@ pub fn pi_session_path(transcript: &str) -> Result<(PathBuf, PathBuf), SessionMe
         .and_then(|value| value.to_str())
         .ok_or(SessionMetadataError)?;
     session_id_from_name(file_name)?;
-    let encoded_cwd = path.parent().ok_or(SessionMetadataError)?;
-    let encoded_name = encoded_cwd
+    let parent = path.parent().ok_or(SessionMetadataError)?;
+    let parent_name = parent
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or(SessionMetadataError)?;
-    if !valid_encoded_cwd_dir(encoded_name) {
+    if let Some(root) = parent.parent()
+        && root.file_name().and_then(|value| value.to_str()) == Some("sessions")
+        && valid_encoded_cwd_dir(parent_name)
+    {
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| SessionMetadataError)?
+            .to_path_buf();
+        return Ok((root.to_path_buf(), relative));
+    }
+    if parent_name == "----" {
         return Err(SessionMetadataError);
     }
-    let root = encoded_cwd.parent().ok_or(SessionMetadataError)?;
-    if root.file_name().and_then(|value| value.to_str()) != Some("sessions") {
-        return Err(SessionMetadataError);
-    }
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| SessionMetadataError)?
-        .to_path_buf();
-    Ok((root.to_path_buf(), relative))
+    Ok((parent.to_path_buf(), PathBuf::from(file_name)))
 }
 
 pub fn parse_session_header(
@@ -246,17 +248,24 @@ mod tests {
             ))
         );
 
+        let flat = format!("/home/u/custom/pi-sessions/2026-10-18T12-34-56-789Z_{id}.jsonl");
+        let (flat_root, flat_rel) = pi_session_path(&flat).unwrap();
+        assert_eq!(flat_root, Path::new("/home/u/custom/pi-sessions"));
+        assert_eq!(
+            flat_rel,
+            Path::new(&format!("2026-10-18T12-34-56-789Z_{id}.jsonl"))
+        );
+
         let custom =
             "/home/u/.pi/agent/sessions/--proj--/2026-02-28T00-00-00-000Z_custom_id.v1-2.jsonl";
         assert!(pi_session_path(custom).is_ok());
 
         for bad in [
             "relative/sessions/--proj--/2026-10-18T12-34-56-789Z_a1.jsonl",
+            "/2026-10-18T12-34-56-789Z_a1.jsonl",
             "/home/u/.pi/agent/sessions/--proj--/../2026-10-18T12-34-56-789Z_a1.jsonl",
             "/home/u/.pi/agent/sessions/./--proj--/2026-10-18T12-34-56-789Z_a1.jsonl",
             "/home/u/.pi/agent/sessions/----/2026-10-18T12-34-56-789Z_a1.jsonl",
-            "/home/u/.pi/agent/sessions/proj/2026-10-18T12-34-56-789Z_a1.jsonl",
-            "/home/u/.pi/agent/other/--proj--/2026-10-18T12-34-56-789Z_a1.jsonl",
             "/home/u/.pi/agent/sessions/--proj--/2026-02-29T00-00-00-000Z_a1.jsonl",
             "/home/u/.pi/agent/sessions/--proj--/2026-10-18T12-34-56-789Z_-bad.jsonl",
             "/home/u/.pi/agent/sessions/--proj--/2026-10-18T12-34-56-789Z_bad..jsonl",

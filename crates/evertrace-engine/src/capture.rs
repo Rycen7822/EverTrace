@@ -45,6 +45,53 @@ pub(crate) struct VerifiedCapture {
     pub native_call: Option<evertrace_domain::evidence::SourceLocalNativeCall>,
 }
 
+fn sanitize_pi_payload_for_surface(protected: &[u8]) -> Option<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(protected).ok()?;
+    let mut changed = false;
+    if let Some(message) = value
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("message"))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for key in ["thinking", "thinkingSignature", "signature"] {
+            if message.remove(key).is_some() {
+                changed = true;
+            }
+        }
+        if let Some(blocks) = message
+            .get_mut("content")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            let before = blocks.len();
+            blocks.retain(|block| {
+                !matches!(
+                    block.get("type").and_then(serde_json::Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                )
+            });
+            if blocks.len() != before {
+                changed = true;
+            }
+            for block in blocks.iter_mut() {
+                let Some(obj) = block.as_object_mut() else {
+                    continue;
+                };
+                for key in ["thinking", "thinkingSignature", "signature"] {
+                    if obj.remove(key).is_some() {
+                        changed = true;
+                    }
+                }
+                if obj.get("type").and_then(serde_json::Value::as_str) == Some("image")
+                    && obj.remove("data").is_some()
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed.then(|| serde_json::to_vec(&value).ok()).flatten()
+}
+
 fn protected_presentation(
     bytes: &[u8],
     config: &evertrace_domain::config::CaptureConfig,
@@ -201,9 +248,16 @@ fn verify_capture_record_with_range(
         &body.source_record_identity,
     )
     .map_err(|_| IngestError::InvalidRecord)?;
+    let pi_filtered =
+        if body.source_kind == evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl {
+            sanitize_pi_payload_for_surface(&protected)
+        } else {
+            None
+        };
+    let display_bytes = pi_filtered.as_deref().unwrap_or(&protected);
     let receipt = SourceReceipt {
         protected_presentation: presentation
-            .map(|config| protected_presentation(&protected, config)),
+            .map(|config| protected_presentation(display_bytes, config)),
         source_receipt_id: receipt_id,
         source_observation_id: observation_id,
         source_instance_id: body.source_instance_id.clone(),
@@ -274,8 +328,9 @@ fn verify_capture_record_with_range(
     observation
         .validate()
         .map_err(|_| IngestError::InvalidRecord)?;
-    let surface = build_evidence_surface(&receipt, &observation, &protected, body.surface_eligible)
-        .map_err(|_| IngestError::InvalidRecord)?;
+    let surface =
+        build_evidence_surface(&receipt, &observation, display_bytes, body.surface_eligible)
+            .map_err(|_| IngestError::InvalidRecord)?;
     let native_call = if matches!(
         (body.source_kind, body.identity_domain.as_str()),
         (

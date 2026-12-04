@@ -1274,7 +1274,7 @@ enum ScanItem {
 
 enum HostSelection {
     Codex(FiniteSourceSelection),
-    Pi(PiSourceSelection),
+    Pi(Box<PiSourceSelection>),
 }
 
 impl HostSelection {
@@ -1458,7 +1458,7 @@ impl InventoryScan {
                 signatures: Vec::new(),
             },
             protected: BTreeMap::new(),
-            selection: HostSelection::Pi(placeholder),
+            selection: HostSelection::Pi(Box::new(placeholder)),
             work: VecDeque::new(),
             directories: Vec::new(),
             directory_proofs: Vec::new(),
@@ -1542,7 +1542,7 @@ impl InventoryScan {
             &selection,
         )
         .map_err(|_| InventoryScanError::Unavailable)?;
-        scan.selection = HostSelection::Pi(selection);
+        scan.selection = HostSelection::Pi(Box::new(selection));
 
         let mut seen_context_dirs: Vec<(InventorySourceScope, PathBuf)> = Vec::new();
         for (scope, path) in plan.instruction_files {
@@ -1568,19 +1568,12 @@ impl InventoryScan {
         for descriptor in plan.roots {
             if descriptor.scan_allowed {
                 scan.add_source(descriptor.root.clone(), descriptor.scope.clone());
-                let base_dir = pi_selector_base_dir(
-                    &descriptor.root,
-                    &descriptor.scope,
-                    &host.config_root,
-                    worktree_root,
-                    &host.cwd,
-                );
                 scan.work.push_back(ScanItem::PiAssetRoot {
                     path: descriptor.root,
                     scope: descriptor.scope,
                     asset_kind: descriptor.asset_kind,
                     resource_kind: descriptor.resource_kind,
-                    base_dir,
+                    base_dir: descriptor.selector_base_dir,
                     depth: 0,
                 });
             } else {
@@ -2155,7 +2148,7 @@ impl InventoryScan {
     ) -> Result<(), InventoryScanError> {
         let selection = self.selection.pi()?;
         if let Some(kind) = resource_kind
-            && !selection.asset_enabled(kind, &path, base_dir, &self.host.config_root)
+            && !selection.asset_enabled(&scope, kind, &path, base_dir, &self.host.config_root)
         {
             return Ok(());
         }
@@ -2402,28 +2395,6 @@ fn merge_pi_settings_layers(base: PiSettingsLayer, overlay: PiSettingsLayer) -> 
         extensions: merge_pi_selector_sets(base.extensions, overlay.extensions),
         has_packages: base.has_packages || overlay.has_packages,
         observed: base.observed && overlay.observed,
-    }
-}
-
-fn pi_selector_base_dir(
-    root: &Path,
-    scope: &InventorySourceScope,
-    agent_dir: &Path,
-    worktree_root: &Path,
-    cwd: &Path,
-) -> PathBuf {
-    let cwd_pi = cwd.join(".pi");
-    if root.starts_with(&cwd_pi) {
-        return cwd_pi;
-    }
-    let worktree_pi = worktree_root.join(".pi");
-    if root.starts_with(&worktree_pi) {
-        return worktree_pi;
-    }
-    if *scope == InventorySourceScope::Repository {
-        worktree_root.to_path_buf()
-    } else {
-        agent_dir.to_path_buf()
     }
 }
 

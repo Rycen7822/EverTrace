@@ -353,22 +353,22 @@ fn merge_mcp_json(
                 .ok_or(InstallError::InvalidType)?
         }
     };
-    let chosen_exposure = match servers.get("evertrace") {
+    let mut entry = match servers.get("evertrace") {
         Some(existing) => {
             let obj = existing.as_object().ok_or(InstallError::InvalidType)?;
             verify_owned_mcp_entry(obj, paths)?;
-            if obj.contains_key("exposure") {
-                let current = classify_entry_exposure(obj)?;
-                if current.is_active() {
-                    current.as_str()
-                } else {
-                    PI_DEFAULT_MCP_EXPOSURE
-                }
-            } else {
-                PI_DEFAULT_MCP_EXPOSURE
-            }
+            let _ = classify_entry_exposure(obj)?;
+            validate_optional_description(obj)?;
+            obj.clone()
         }
-        None => PI_DEFAULT_MCP_EXPOSURE,
+        None => {
+            let mut fresh = Map::new();
+            fresh.insert(
+                "exposure".into(),
+                Value::String(PI_DEFAULT_MCP_EXPOSURE.into()),
+            );
+            fresh
+        }
     };
 
     let mcp_str = path_str_abs(&paths.mcp)?;
@@ -376,7 +376,6 @@ fn merge_mcp_json(
     let host_exe_str = path_str_abs(&paths.host_executable)?;
     let host_cfg_str = path_str_abs(&paths.host_config)?;
 
-    let mut entry = Map::new();
     entry.insert("command".into(), Value::String(mcp_str.into()));
     entry.insert(
         "args".into(),
@@ -395,11 +394,9 @@ fn merge_mcp_json(
             .collect(),
         ),
     );
-    entry.insert("exposure".into(), Value::String(chosen_exposure.into()));
-    entry.insert(
-        "description".into(),
-        Value::String(PI_MCP_SERVER_DESCRIPTION.into()),
-    );
+    entry
+        .entry("description".to_owned())
+        .or_insert_with(|| Value::String(PI_MCP_SERVER_DESCRIPTION.into()));
     servers.insert("evertrace".into(), Value::Object(entry));
 
     let mut rendered = serde_json::to_string_pretty(&Value::Object(root))
@@ -727,7 +724,38 @@ mod tests {
             assert_eq!(after["mcpServers"]["evertrace"]["exposure"], mode);
         }
 
-        // Hidden or enabled=false is flagged and rejected by wiring validation.
+        // Pi `/mcp` deletes `exposure` when switching back to default codemode, and persists
+        // `enabled: false` / `toolExposure`. Reinstall must preserve all user-chosen visibility.
+        let mut codemode_default = parsed.clone();
+        codemode_default["mcpServers"]["evertrace"]
+            .as_object_mut()
+            .unwrap()
+            .remove("exposure");
+        codemode_default["mcpServers"]["evertrace"]["toolExposure"] =
+            serde_json::json!({ "evertrace": "direct" });
+        fs::write(
+            &paths.host_config,
+            serde_json::to_vec_pretty(&codemode_default).unwrap(),
+        )
+        .unwrap();
+        install_offline(&paths, b"config_version = 1\n", || Ok(())).unwrap();
+        let after_codemode: Value =
+            serde_json::from_slice(&fs::read(&paths.host_config).unwrap()).unwrap();
+        assert!(
+            after_codemode["mcpServers"]["evertrace"]
+                .get("exposure")
+                .is_none()
+        );
+        assert_eq!(
+            after_codemode["mcpServers"]["evertrace"]["toolExposure"]["evertrace"],
+            "direct"
+        );
+        assert_eq!(
+            inspect_mcp_exposure(&paths.host_config).unwrap(),
+            PiMcpExposure::Direct
+        );
+
+        // Hidden or enabled=false is flagged, rejected by wiring validation, and preserved across reinstall.
         for (field, value, expected) in [
             (
                 "exposure",
@@ -737,7 +765,7 @@ mod tests {
             ("enabled", Value::Bool(false), PiMcpExposure::Disabled),
         ] {
             let mut disabled = parsed.clone();
-            disabled["mcpServers"]["evertrace"][field] = value;
+            disabled["mcpServers"]["evertrace"][field] = value.clone();
             fs::write(
                 &paths.host_config,
                 serde_json::to_vec_pretty(&disabled).unwrap(),
@@ -748,6 +776,10 @@ mod tests {
                 installed_wiring_targets(&paths.data_root, &paths.config, &paths.host_config),
                 Err(InstallError::InvalidType)
             );
+            install_offline(&paths, b"config_version = 1\n", || Ok(())).unwrap();
+            let preserved: Value =
+                serde_json::from_slice(&fs::read(&paths.host_config).unwrap()).unwrap();
+            assert_eq!(preserved["mcpServers"]["evertrace"][field], value);
         }
 
         // Restore active exposure, then uninstall without touching shared systemd unit.

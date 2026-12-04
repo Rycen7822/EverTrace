@@ -383,12 +383,22 @@ pub fn qualify_requested_session_root(
     root_kind: SessionCatalogRootKind,
     requested_path: &Path,
 ) -> Result<QualifiedSessionCatalogRoot, SessionCatalogRootError> {
-    let mut roots = capabilities
+    let ready_roots: Vec<&SessionCatalogRootResult> = capabilities
         .session_catalog_roots()
         .iter()
-        .filter(|root| root.root_kind == root_kind && root.state == SessionCatalogRootState::Ready);
-    let root = roots.next().ok_or(SessionCatalogRootError::Unavailable)?;
-    if roots.next().is_some() {
+        .filter(|root| root.root_kind == root_kind && root.state == SessionCatalogRootState::Ready)
+        .collect();
+    if ready_roots.is_empty() {
+        return Err(SessionCatalogRootError::Unavailable);
+    }
+    let requested = requested_path
+        .to_str()
+        .ok_or(SessionCatalogRootError::Mismatch)?;
+    let mut matching = ready_roots
+        .into_iter()
+        .filter(|root| root.canonical_absolute_path.as_deref() == Some(requested));
+    let root = matching.next().ok_or(SessionCatalogRootError::Mismatch)?;
+    if matching.next().is_some() {
         return Err(SessionCatalogRootError::Unavailable);
     }
     let canonical = PathBuf::from(

@@ -88,16 +88,17 @@ pub(crate) fn source_ids_from_name(
     }
 }
 
-fn qualified_root_for_kind(
+pub(crate) fn qualified_roots_for_kind(
     report: &CodexCapabilities,
     root_kind: SessionCatalogRootKind,
-) -> Option<QualifiedSessionCatalogRoot> {
-    let path = report
+) -> Vec<QualifiedSessionCatalogRoot> {
+    report
         .session_catalog_roots()
         .iter()
-        .find(|root| root.root_kind == root_kind && root.state == SessionCatalogRootState::Ready)
-        .and_then(|root| root.canonical_absolute_path.as_deref())?;
-    qualify_requested_session_root(report, root_kind, Path::new(path)).ok()
+        .filter(|root| root.root_kind == root_kind && root.state == SessionCatalogRootState::Ready)
+        .filter_map(|root| root.canonical_absolute_path.as_deref())
+        .filter_map(|path| qualify_requested_session_root(report, root_kind, Path::new(path)).ok())
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,7 +186,7 @@ impl ObservationCommitSeam {
 
 #[derive(Clone, Default)]
 struct CatalogCursor {
-    roots: BTreeMap<SessionCatalogRootKind, RootCatalogCursor>,
+    roots: BTreeMap<(SessionCatalogRootKind, PathBuf), RootCatalogCursor>,
     live_after: Option<String>,
 }
 
@@ -198,12 +199,18 @@ struct RootCatalogCursor {
 }
 
 impl CatalogCursor {
-    fn root_mut(&mut self, root_kind: SessionCatalogRootKind) -> &mut RootCatalogCursor {
-        self.roots.entry(root_kind).or_default()
+    fn root_mut(
+        &mut self,
+        root_kind: SessionCatalogRootKind,
+        path: &Path,
+    ) -> &mut RootCatalogCursor {
+        self.roots
+            .entry((root_kind, path.to_path_buf()))
+            .or_default()
     }
 
-    fn invalidate_root(&mut self, root_kind: SessionCatalogRootKind) {
-        if let Some(cursor) = self.roots.get_mut(&root_kind) {
+    fn invalidate_root(&mut self, root_kind: SessionCatalogRootKind, path: &Path) {
+        if let Some(cursor) = self.roots.get_mut(&(root_kind, path.to_path_buf())) {
             cursor.invalidate();
         }
     }
@@ -972,12 +979,15 @@ impl SessionCatalogService {
             return Err(SessionImportServiceError::Unavailable);
         }
         let mut next_cursor = cursor.clone();
-        let mut pages: BTreeMap<SessionCatalogRootKind, CatalogPage> = BTreeMap::new();
-        let mut updates: Vec<(SessionCatalogRootKind, String, CatalogedSession)> = Vec::new();
+        let mut pages: BTreeMap<(SessionCatalogRootKind, PathBuf), CatalogPage> = BTreeMap::new();
+        let mut updates: Vec<((SessionCatalogRootKind, PathBuf), String, CatalogedSession)> =
+            Vec::new();
+        let mut seen_keys: BTreeMap<String, usize> = BTreeMap::new();
         let mut any_has_more = false;
         let mut any_unavailable = false;
         for (root_kind, path) in roots {
-            let root_cursor = next_cursor.root_mut(root_kind);
+            let root_key = (root_kind, path.clone());
+            let root_cursor = next_cursor.root_mut(root_kind, &path);
             let mut page = catalog_sessions_after(
                 report,
                 root_kind,
@@ -992,29 +1002,37 @@ impl SessionCatalogService {
                 64,
             )
             .map_err(|_| {
-                cursor.invalidate_root(root_kind);
+                cursor.invalidate_root(root_kind, &path);
                 SessionImportServiceError::Unavailable
             })?;
             let root_updates =
                 reconcile_catalog_page(&mut page, &repositories, &current, root_cursor).map_err(
                     |_| {
-                        cursor.invalidate_root(root_kind);
+                        cursor.invalidate_root(root_kind, &path);
                         SessionImportServiceError::Unavailable
                     },
                 )?;
             any_has_more |= page.has_more;
             any_unavailable |= page.unavailable;
             for (source_key, item) in root_updates {
-                updates.push((root_kind, source_key, item));
+                if let Some(&existing_idx) = seen_keys.get(&source_key) {
+                    let old = current.sessions.get(&source_key);
+                    let existing = &mut updates[existing_idx].2;
+                    existing.metadata =
+                        unavailable_metadata(old.map_or(&existing.metadata, |old| &old.metadata));
+                    continue;
+                }
+                seen_keys.insert(source_key.clone(), updates.len());
+                updates.push((root_key.clone(), source_key, item));
             }
-            pages.insert(root_kind, page);
+            pages.insert(root_key, page);
         }
         let occurred_at_us = now_us().map_err(|_| SessionImportServiceError::Corrupt)?;
         let mut payloads = Vec::new();
         let preflight_deadline = Instant::now() + std::time::Duration::from_millis(250);
-        for (root_kind, source_key, mut item) in updates {
+        for (root_key, source_key, mut item) in updates {
             let page = pages
-                .get(&root_kind)
+                .get(&root_key)
                 .ok_or(SessionImportServiceError::Unavailable)?;
             let old = current.sessions.get(&source_key);
             if let Some(old) = old
@@ -1236,10 +1254,11 @@ impl SessionCatalogService {
             .map_err(map_writer)?;
         let frontier = catalog.frontier;
         let deadline = Instant::now() + std::time::Duration::from_millis(250);
-        let mut pages: BTreeMap<
+        let mut pages: Vec<(
             SessionCatalogRootKind,
-            (QualifiedSessionCatalogRoot, CatalogPage),
-        > = BTreeMap::new();
+            QualifiedSessionCatalogRoot,
+            CatalogPage,
+        )> = Vec::new();
         for root in report
             .session_catalog_roots()
             .iter()
@@ -1265,14 +1284,14 @@ impl SessionCatalogService {
                     deadline,
                 },
             };
-            pages.insert(root.root_kind, (qualified, page));
+            pages.push((root.root_kind, qualified, page));
         }
         if pages.is_empty() {
             return Err(SessionImportServiceError::Unavailable);
         }
         let eligible = catalog.sessions.sessions.iter().filter(|(_, current)| {
             session_root_kind_for_format(&current.metadata.source_format)
-                .is_some_and(|kind| pages.contains_key(&kind))
+                .is_some_and(|kind| pages.iter().any(|(page_kind, _, _)| *page_kind == kind))
                 && current.metadata.workspace_resolution_kind
                     != WorkspaceResolutionKind::Unavailable
                 && current
@@ -1328,18 +1347,32 @@ impl SessionCatalogService {
             let Some(root_kind) = session_root_kind_for_format(&old.metadata.source_format) else {
                 continue;
             };
-            let Some((_, page)) = pages.get_mut(&root_kind) else {
-                continue;
-            };
-            let Some(mut item) = page
-                .probe(&old.metadata.source_path, &catalog.repositories)
-                .map_err(|_| SessionImportServiceError::Unavailable)?
-            else {
-                continue;
-            };
-            if item.source_instance_id != old.source_instance() {
-                continue;
+            let mut matched: Vec<(usize, CatalogedSession)> = Vec::new();
+            for (idx, (page_kind, _, page)) in pages.iter_mut().enumerate() {
+                if *page_kind != root_kind {
+                    continue;
+                }
+                if let Some(candidate) = page
+                    .probe(&old.metadata.source_path, &catalog.repositories)
+                    .map_err(|_| SessionImportServiceError::Unavailable)?
+                    && candidate.source_instance_id == old.source_instance()
+                {
+                    matched.push((idx, candidate));
+                }
             }
+            let selected_match = if matched.len() == 1 {
+                matched.pop()
+            } else {
+                let mut exact = matched.into_iter().filter(|(_, c)| {
+                    c.metadata.source_fingerprint == old.metadata.source_fingerprint
+                });
+                let first = exact.next();
+                if exact.next().is_none() { first } else { None }
+            };
+            let Some((page_idx, mut item)) = selected_match else {
+                continue;
+            };
+            let page = &mut pages[page_idx].2;
             reconcile_source_revision(&old.metadata, &mut item.metadata)
                 .map_err(|_| SessionImportServiceError::Unavailable)?;
             let same_revision = old.metadata.source_revision == item.metadata.source_revision;
@@ -1421,7 +1454,7 @@ impl SessionCatalogService {
                 &mut payloads,
             )?;
         }
-        for (qualified, _) in pages.values() {
+        for (_, qualified, _) in &pages {
             qualified
                 .revalidate()
                 .map_err(|_| SessionImportServiceError::Unavailable)?;
@@ -2093,7 +2126,7 @@ fn prospective_record_start(
     let mut offset = observed_end;
     let mut remaining = usize::try_from(identity.size.saturating_sub(observed_end))
         .unwrap_or(usize::MAX)
-        .min(MAX_RECORD_BYTES + 1);
+        .min(16 * 1024 * 1024 + 1);
     while remaining > 0 && Instant::now() < deadline {
         let count = remaining.min(16 * 1024);
         let chunk = root
@@ -2128,7 +2161,7 @@ fn has_complete_record_after(
     let mut offset = start;
     let mut remaining = usize::try_from(identity.size.saturating_sub(start))
         .unwrap_or(usize::MAX)
-        .min(MAX_RECORD_BYTES + 1);
+        .min(16 * 1024 * 1024 + 1);
     while remaining > 0 && Instant::now() < deadline {
         let count = remaining.min(16 * 1024);
         let Ok(chunk) = root.read_range(Path::new(relative), identity, offset, count, deadline)
@@ -2334,47 +2367,68 @@ impl CatalogReader<'_> {
     }
 
     fn walk_pi(&mut self) -> Result<(), SessionCatalogError> {
-        for workspace in self.directory(None)? {
-            if workspace.entry_type != ConfinedEntryType::Directory
-                || !evertrace_pi::session_import::valid_encoded_cwd_dir(&workspace.name)
-            {
-                return Err(SessionCatalogError::Unsupported);
-            }
-            if self.completed_directory(&workspace.name) {
-                continue;
-            }
-            let workspace_path = PathBuf::from(&workspace.name);
-            let mut entries = self
-                .directory(Some(&workspace_path))?
-                .into_iter()
-                .peekable();
-            while let Some(entry) = entries.next() {
-                if entry.entry_type == ConfinedEntryType::Directory
-                    && entry.name.ends_with("-blobs")
-                {
+        for entry in self.directory(None)? {
+            if entry.entry_type == ConfinedEntryType::Directory {
+                if entry.name.ends_with("-blobs") {
                     continue;
                 }
-                if entry.entry_type != ConfinedEntryType::File {
+                if !evertrace_pi::session_import::valid_encoded_cwd_dir(&entry.name) {
                     return Err(SessionCatalogError::Unsupported);
                 }
-                let relative = workspace_path.join(&entry.name);
-                let key = relative.to_string_lossy().into_owned();
+                if self.completed_directory(&entry.name) {
+                    continue;
+                }
+                let workspace_path = PathBuf::from(&entry.name);
+                let mut entries = self
+                    .directory(Some(&workspace_path))?
+                    .into_iter()
+                    .peekable();
+                while let Some(child) = entries.next() {
+                    if child.entry_type == ConfinedEntryType::Directory
+                        && child.name.ends_with("-blobs")
+                    {
+                        continue;
+                    }
+                    if child.entry_type != ConfinedEntryType::File {
+                        return Err(SessionCatalogError::Unsupported);
+                    }
+                    let relative = workspace_path.join(&child.name);
+                    let key = relative.to_string_lossy().into_owned();
+                    if self.after.is_some_and(|after| key.as_str() <= after) {
+                        continue;
+                    }
+                    self.last_scanned = Some(key);
+                    match self.read_header(relative, child.identity) {
+                        Ok(item) => self.sessions.push(item),
+                        Err(SessionCatalogError::Unsupported) => self.unavailable = true,
+                        Err(error) => return Err(error),
+                    }
+                    if self.sessions.len() == self.max_sessions {
+                        self.has_more = true;
+                        if entries.peek().is_none() {
+                            self.last_scanned =
+                                Some(format!("{}/", workspace_path.to_string_lossy()));
+                        }
+                        return Ok(());
+                    }
+                }
+            } else if entry.entry_type == ConfinedEntryType::File {
+                let key = entry.name.clone();
                 if self.after.is_some_and(|after| key.as_str() <= after) {
                     continue;
                 }
                 self.last_scanned = Some(key);
-                match self.read_header(relative, entry.identity) {
+                match self.read_header(PathBuf::from(&entry.name), entry.identity) {
                     Ok(item) => self.sessions.push(item),
                     Err(SessionCatalogError::Unsupported) => self.unavailable = true,
                     Err(error) => return Err(error),
                 }
                 if self.sessions.len() == self.max_sessions {
                     self.has_more = true;
-                    if entries.peek().is_none() {
-                        self.last_scanned = Some(format!("{}/", workspace_path.to_string_lossy()));
-                    }
                     return Ok(());
                 }
+            } else {
+                return Err(SessionCatalogError::Unsupported);
             }
         }
         Ok(())
@@ -2959,38 +3013,52 @@ pub(crate) fn source_ingest_read_allowed(
     })
 }
 
+fn open_matching_session_source(
+    report: &CodexCapabilities,
+    current: &SessionImportCurrent,
+    deadline: Instant,
+) -> Option<(ConfinedRoot, ConfinedFileIdentity, NormalizedSessionHeader)> {
+    let root_kind = session_root_kind_for_format(&current.metadata.source_format)?;
+    let relative = Path::new(&current.metadata.source_path);
+    let mut matched = None;
+    for qualified in qualified_roots_for_kind(report, root_kind) {
+        let Ok(root) = ConfinedRoot::open_external_source(qualified.path()) else {
+            continue;
+        };
+        let Ok(Some(identity)) = root.probe_regular_file(relative, deadline) else {
+            continue;
+        };
+        if session_source_fingerprint(identity).to_string() != current.metadata.source_fingerprint {
+            continue;
+        }
+        let mut remaining = MAX_RECORD_BYTES;
+        let Ok(header) = read_normalized_session_header(
+            root_kind,
+            &root,
+            relative,
+            identity,
+            &mut remaining,
+            deadline,
+        ) else {
+            continue;
+        };
+        if header.id != current.session_id || Instant::now() >= deadline {
+            continue;
+        }
+        if matched.is_some() {
+            return None;
+        }
+        matched = Some((root, identity, header));
+    }
+    matched
+}
+
 fn source_header_current(
     report: &CodexCapabilities,
     current: &SessionImportCurrent,
     deadline: Instant,
 ) -> Option<NormalizedSessionHeader> {
-    let root_kind = session_root_kind_for_format(&current.metadata.source_format)?;
-    let qualified = qualified_root_for_kind(report, root_kind)?;
-    let Ok(root) = ConfinedRoot::open_external_source(qualified.path()) else {
-        return None;
-    };
-    let relative = Path::new(&current.metadata.source_path);
-    let Ok(Some(identity)) = root.probe_regular_file(relative, deadline) else {
-        return None;
-    };
-    if session_source_fingerprint(identity).to_string() != current.metadata.source_fingerprint {
-        return None;
-    }
-    let mut remaining = MAX_RECORD_BYTES;
-    let Ok(header) = read_normalized_session_header(
-        root_kind,
-        &root,
-        relative,
-        identity,
-        &mut remaining,
-        deadline,
-    ) else {
-        return None;
-    };
-    if header.id != current.session_id || Instant::now() >= deadline {
-        return None;
-    }
-    Some(header)
+    open_matching_session_source(report, current, deadline).map(|(_, _, header)| header)
 }
 
 pub(crate) async fn preflight_import_context(
@@ -3109,25 +3177,10 @@ pub(crate) async fn preflight_import_context(
     {
         return Ok(false);
     }
-    let header = source_header_current(report, current, deadline)
+    let (source_root, identity, header) = open_matching_session_source(report, current, deadline)
         .ok_or(SessionImportServiceError::Unavailable)?;
     if resolve_closed_fence {
-        let root_kind = session_root_kind_for_format(&current.metadata.source_format)
-            .ok_or(SessionImportServiceError::Unavailable)?;
-        let qualified = qualified_root_for_kind(report, root_kind)
-            .ok_or(SessionImportServiceError::Unavailable)?;
-        let source_root = ConfinedRoot::open_external_source(qualified.path())
-            .map_err(|_| SessionImportServiceError::Unavailable)?;
         let relative = Path::new(&current.metadata.source_path);
-        let identity = source_root
-            .probe_regular_file(relative, deadline)
-            .map_err(|_| SessionImportServiceError::Unavailable)?
-            .ok_or(SessionImportServiceError::Unavailable)?;
-        if session_source_fingerprint(identity).to_string() != current.metadata.source_fingerprint
-            || header.id != current.session_id
-        {
-            return Err(SessionImportServiceError::Unavailable);
-        }
         let origin = metadata
             .prospective_origin
             .as_mut()

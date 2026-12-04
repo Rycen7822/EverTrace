@@ -1,6 +1,7 @@
 use std::{
     ffi::OsStr,
-    fs, io,
+    fs::{self, File},
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -98,18 +99,33 @@ pub fn inventory_profile_version(pinned_executable: &Path, deadline: Instant) ->
         .is_ok_and(|(status, value)| status == 0 && valid_pi_version(value.trim()))
 }
 
+pub fn inventory_profile_version_with_runtime(
+    runtime: &Path,
+    script: &Path,
+    deadline: Instant,
+) -> bool {
+    let Some(script_str) = script.to_str() else {
+        return false;
+    };
+    bounded_command_with_env(runtime, &[script_str, "--version"], None, deadline)
+        .is_ok_and(|(status, value)| status == 0 && valid_pi_version(value.trim()))
+}
+
 pub fn probe_pi_host(executable: &Path, agent_dir: &Path) -> Result<PiHostProbe, InstallError> {
     let canonical = validate_host_executable(executable)?;
     if !valid_pi_executable_name(executable, &canonical) {
         return Err(InstallError::InvalidType);
     }
     validate_agent_dir_boundary(agent_dir)?;
-    let (status, version) = bounded_command_with_env(
-        executable,
-        &["--version"],
-        Some(("PI_CODING_AGENT_DIR", agent_dir)),
-        Instant::now() + DEFAULT_PROBE_TIMEOUT,
-    )?;
+    let deadline = Instant::now() + DEFAULT_PROBE_TIMEOUT;
+    let env = Some(("PI_CODING_AGENT_DIR", agent_dir));
+    let (status, version) =
+        if let Some(runtime) = resolve_verified_shebang_runtime(executable, &canonical) {
+            let script = canonical.to_str().ok_or(InstallError::InvalidType)?;
+            bounded_command_with_env(&runtime, &[script, "--version"], env, deadline)?
+        } else {
+            bounded_command_with_env(executable, &["--version"], env, deadline)?
+        };
     let version = version.trim();
     if status != 0 || !valid_pi_version(version) {
         return Err(InstallError::InvalidType);
@@ -117,6 +133,61 @@ pub fn probe_pi_host(executable: &Path, agent_dir: &Path) -> Result<PiHostProbe,
     Ok(PiHostProbe {
         observed_version: version.to_owned(),
     })
+}
+
+fn resolve_verified_shebang_runtime(executable: &Path, canonical: &Path) -> Option<PathBuf> {
+    let runtime_name = env_js_runtime_from_script(canonical)?;
+    let mut candidates = Vec::new();
+    if let Some(dir) = executable.parent() {
+        candidates.push(dir.join(runtime_name));
+    }
+    if let Some(dir) = canonical.parent() {
+        candidates.push(dir.join(runtime_name));
+    }
+    for ancestor in canonical.ancestors() {
+        if ancestor.file_name() == Some(OsStr::new("node_modules"))
+            && let Some(parent) = ancestor.parent()
+        {
+            candidates.push(parent.join("bin").join(runtime_name));
+            if let Some(prefix) = parent.parent() {
+                candidates.push(prefix.join("bin").join(runtime_name));
+            }
+        }
+    }
+    for candidate in candidates {
+        if let Ok(resolved) = validate_host_executable(&candidate) {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn env_js_runtime_from_script(path: &Path) -> Option<&'static str> {
+    let file = File::open(path).ok()?;
+    let mut head = Vec::new();
+    file.take(256).read_to_end(&mut head).ok()?;
+    let first_line = head.split(|byte| *byte == b'\n').next()?;
+    let text = std::str::from_utf8(first_line).ok()?.trim_end_matches('\r');
+    let rest = text.strip_prefix("#!")?.trim();
+    let tokens: Vec<&str> = rest.split_ascii_whitespace().collect();
+    let interp = Path::new(*tokens.first()?).file_name()?.to_str()?;
+    if interp != "env" {
+        return None;
+    }
+    let mut idx = 1;
+    while let Some(&token) = tokens.get(idx) {
+        if token == "-S" {
+            idx += 1;
+            continue;
+        }
+        return match Path::new(token).file_name()?.to_str()? {
+            "node" => Some("node"),
+            "nodejs" => Some("nodejs"),
+            "bun" => Some("bun"),
+            _ => None,
+        };
+    }
+    None
 }
 
 pub(crate) fn validate_host_executable(path: &Path) -> Result<PathBuf, InstallError> {
@@ -333,5 +404,53 @@ mod tests {
         let npm = bin.join("npm");
         write_exec(&npm, b"#!/bin/sh\necho '10.8.2'\n");
         assert_eq!(probe_pi_host(&npm, &agent), Err(InstallError::InvalidType));
+    }
+
+    #[test]
+    fn probe_pi_host_resolves_verified_sibling_js_runtime_for_env_node_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let nvm_bin = dir.path().join("nvm/v22/bin");
+        let pkg_dist = dir.path().join("nvm/v22/lib/node_modules/@acme/pi/dist");
+        let agent = dir.path().join("agent");
+        for path in [
+            dir.path().join("nvm"),
+            dir.path().join("nvm/v22"),
+            nvm_bin.clone(),
+            dir.path().join("nvm/v22/lib"),
+            dir.path().join("nvm/v22/lib/node_modules"),
+            dir.path().join("nvm/v22/lib/node_modules/@acme"),
+            dir.path().join("nvm/v22/lib/node_modules/@acme/pi"),
+            pkg_dist.clone(),
+            agent.clone(),
+        ] {
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let fake_node = nvm_bin.join("node");
+        write_exec(
+            &fake_node,
+            b"#!/bin/sh\nif [ \"$2\" = \"--version\" ]; then echo '1.8.0'; exit 0; fi\nexit 1\n",
+        );
+        // If probe_pi_host fell back to PATH's `node`, this script would print invalid semver and fail.
+        let cli_js = pkg_dist.join("cli.js");
+        write_exec(
+            &cli_js,
+            b"#!/usr/bin/env node\nconsole.log('WRONG_PATH_NODE');\n",
+        );
+        let pi_link = nvm_bin.join("pi");
+        symlink(&cli_js, &pi_link).unwrap();
+
+        assert_eq!(
+            probe_pi_host(&pi_link, &agent).unwrap(),
+            PiHostProbe {
+                observed_version: "1.8.0".into(),
+            }
+        );
+        assert!(inventory_profile_version_with_runtime(
+            &fake_node,
+            &cli_js,
+            Instant::now() + Duration::from_secs(2)
+        ));
     }
 }

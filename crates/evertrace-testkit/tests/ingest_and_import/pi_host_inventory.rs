@@ -537,6 +537,7 @@ async fn pi_native_host_context_and_trusted_finite_asset_inventory_end_to_end() 
     let sub_claude = sub.join("CLAUDE.md");
     let repo_append = h.repo.join(".pi/APPEND_SYSTEM.md");
     let repo_skill = h.repo.join(".pi/skills/repo-skill/SKILL.md");
+    let repo_agents_skill = h.repo.join(".agents/skills/repo-agents-skill/SKILL.md");
     let repo_prompt = h.repo.join(".pi/prompts/repo-prompt.md");
     let repo_ext_active = h.repo.join(".pi/extensions/active.ts");
     let repo_ext_disabled = h.repo.join(".pi/extensions/disabled.ts");
@@ -547,6 +548,12 @@ async fn pi_native_host_context_and_trusted_finite_asset_inventory_end_to_end() 
         &repo_skill,
         &h.root,
         b"---\nname: repo-skill\ndescription: trusted repo skill\n---\n",
+        0o600,
+    );
+    write_file(
+        &repo_agents_skill,
+        &h.root,
+        b"---\nname: repo-agents-skill\ndescription: trusted .agents skill\n---\n",
         0o600,
     );
     write_file(&repo_prompt, &h.root, b"repo prompt body\n", 0o600);
@@ -634,6 +641,11 @@ async fn pi_native_host_context_and_trusted_finite_asset_inventory_end_to_end() 
         ),
         (
             InventorySourceScope::Repository,
+            InventoryAssetKind::Skill,
+            &repo_agents_skill,
+        ),
+        (
+            InventorySourceScope::Repository,
             InventoryAssetKind::Documentation,
             &repo_prompt,
         ),
@@ -716,6 +728,12 @@ async fn pi_inventory_trust_json_gates_project_dot_pi_assets_when_false_or_absen
         0o600,
     );
     write_file(
+        &untrusted_sub.join(".agents/skills/untrusted-agents/SKILL.md"),
+        &h.root,
+        b"---\nname: untrusted-agents\ndescription: must not scan\n---\n",
+        0o600,
+    );
+    write_file(
         &untrusted_sub.join(".pi/extensions/evil.ts"),
         &h.root,
         b"export default () => {};\n",
@@ -756,9 +774,10 @@ async fn pi_inventory_trust_json_gates_project_dot_pi_assets_when_false_or_absen
     }));
     assert!(
         !snapshot.signatures.iter().any(|sig| {
-            sig.scope == InventorySourceScope::Repository && sig.source_path.contains("/.pi/")
+            sig.scope == InventorySourceScope::Repository
+                && (sig.source_path.contains("/.pi/") || sig.source_path.contains("/.agents/"))
         }),
-        "untrusted project .pi/ assets must never be scanned: {:?}",
+        "untrusted project .pi/ and .agents/ assets must never be scanned: {:?}",
         snapshot.signatures
     );
     assert!(
@@ -908,5 +927,73 @@ async fn pi_native_host_context_rejects_agent_dir_mismatch_and_marks_dynamic_fla
     assert!(
         facts.is_empty(),
         "dynamic Pi CLI override must mark selections_observed = false and skip inventory"
+    );
+}
+
+#[tokio::test]
+async fn pi_inventory_scopes_global_and_project_overrides_separately() {
+    let h = PiInventoryHarness::new();
+    write_file(
+        &h.agent_dir.join("trust.json"),
+        &h.root,
+        serde_json::json!({ h.repo.to_string_lossy().to_string(): true })
+            .to_string()
+            .as_bytes(),
+        0o600,
+    );
+    // Global disables all user skills; project attempts to force-include a user skill path.
+    write_file(
+        &h.agent_dir.join("settings.json"),
+        &h.root,
+        br#"{"skills": ["!**"]}"#,
+        0o600,
+    );
+    write_file(
+        &h.repo.join(".pi/settings.json"),
+        &h.root,
+        br#"{"skills": ["+skills/hidden-user/SKILL.md"]}"#,
+        0o600,
+    );
+    let hidden_user = h.agent_dir.join("skills/hidden-user/SKILL.md");
+    let proj_pi_skill = h.repo.join(".pi/skills/proj-keep/SKILL.md");
+    let proj_agents_skill = h.repo.join(".agents/skills/agents-keep/SKILL.md");
+    for (path, name) in [
+        (&hidden_user, "hidden-user"),
+        (&proj_pi_skill, "proj-keep"),
+        (&proj_agents_skill, "agents-keep"),
+    ] {
+        write_file(
+            path,
+            &h.root,
+            format!("---\nname: {name}\ndescription: scoped test skill\n---\n").as_bytes(),
+            0o600,
+        );
+    }
+    let host_exe = setup_shebang_pi(&h.bin_dir, &h.root);
+    let (status, facts, _, runtime) = h
+        .run_inventory_round(&host_exe, &[], &h.agent_dir, &h.repo, "pi-scoped-overrides")
+        .await;
+    assert!(matches!(
+        status,
+        McpServiceStatus::Ok | McpServiceStatus::NoMatch
+    ));
+    assert_eq!(facts.len(), 1);
+    let snapshot = load_snapshot(&runtime, &facts[0]);
+    let paths: Vec<&str> = snapshot
+        .signatures
+        .iter()
+        .map(|s| s.source_path.as_str())
+        .collect();
+    assert!(
+        !paths.contains(&hidden_user.to_string_lossy().as_ref()),
+        "global exclusion must hide user skill even if project has +include: {paths:?}"
+    );
+    assert!(
+        paths.contains(&proj_pi_skill.to_string_lossy().as_ref()),
+        "global exclusion must NOT hide trusted project .pi skill: {paths:?}"
+    );
+    assert!(
+        paths.contains(&proj_agents_skill.to_string_lossy().as_ref()),
+        "global exclusion must NOT hide trusted project .agents skill: {paths:?}"
     );
 }

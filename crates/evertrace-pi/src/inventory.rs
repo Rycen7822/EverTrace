@@ -123,17 +123,6 @@ impl PiResourceSelectorSet {
         }
         enabled
     }
-
-    fn extend(&mut self, other: Self) {
-        for path in other.extra_paths {
-            if !self.extra_paths.contains(&path) {
-                self.extra_paths.push(path);
-            }
-        }
-        self.excludes.extend(other.excludes);
-        self.force_includes.extend(other.force_includes);
-        self.force_excludes.extend(other.force_excludes);
-    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -192,12 +181,36 @@ impl PiSettingsLayer {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PiSourceSelection {
-    pub flags: PiResourceFlags,
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PiScopedSelectors {
     pub skills: PiResourceSelectorSet,
     pub prompts: PiResourceSelectorSet,
     pub extensions: PiResourceSelectorSet,
+}
+
+impl PiScopedSelectors {
+    fn from_layer(layer: PiSettingsLayer) -> Self {
+        Self {
+            skills: layer.skills,
+            prompts: layer.prompts,
+            extensions: layer.extensions,
+        }
+    }
+
+    pub fn selector_for(&self, kind: PiResourceKind) -> &PiResourceSelectorSet {
+        match kind {
+            PiResourceKind::Skills => &self.skills,
+            PiResourceKind::Prompts => &self.prompts,
+            PiResourceKind::Extensions => &self.extensions,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PiSourceSelection {
+    pub flags: PiResourceFlags,
+    pub user: PiScopedSelectors,
+    pub project: PiScopedSelectors,
     pub project_trusted: bool,
     pub observed: bool,
 }
@@ -212,33 +225,31 @@ impl PiSourceSelection {
         let project_trusted = trust.decision.is_trusted();
         let mut selection = Self {
             flags,
-            skills: PiResourceSelectorSet::default(),
-            prompts: PiResourceSelectorSet::default(),
-            extensions: PiResourceSelectorSet::default(),
+            user: PiScopedSelectors::default(),
+            project: PiScopedSelectors::default(),
             project_trusted,
             observed: flags.selections_observed,
         };
         if let Some(layer) = global {
             selection.observed &= layer.observed;
-            selection.skills.extend(layer.skills);
-            selection.prompts.extend(layer.prompts);
-            selection.extensions.extend(layer.extensions);
+            selection.user = PiScopedSelectors::from_layer(layer);
         }
-        // Project settings are strictly gated on Pi trust.json explicit trust.
+        // Project settings are strictly gated on Pi trust.json explicit trust and stay scoped to project assets.
         if project_trusted && let Some(layer) = project {
             selection.observed &= layer.observed;
-            selection.skills.extend(layer.skills);
-            selection.prompts.extend(layer.prompts);
-            selection.extensions.extend(layer.extensions);
+            selection.project = PiScopedSelectors::from_layer(layer);
         }
         selection
     }
 
-    pub fn selector_for(&self, kind: PiResourceKind) -> &PiResourceSelectorSet {
-        match kind {
-            PiResourceKind::Skills => &self.skills,
-            PiResourceKind::Prompts => &self.prompts,
-            PiResourceKind::Extensions => &self.extensions,
+    pub fn selector_for(
+        &self,
+        scope: &InventorySourceScope,
+        kind: PiResourceKind,
+    ) -> &PiResourceSelectorSet {
+        match scope {
+            InventorySourceScope::Repository => self.project.selector_for(kind),
+            _ => self.user.selector_for(kind),
         }
     }
 
@@ -252,6 +263,7 @@ impl PiSourceSelection {
 
     pub fn asset_enabled(
         &self,
+        scope: &InventorySourceScope,
         kind: PiResourceKind,
         file_path: &Path,
         base_dir: &Path,
@@ -265,7 +277,8 @@ impl PiSourceSelection {
         {
             return false;
         }
-        self.selector_for(kind).path_enabled(file_path, base_dir)
+        self.selector_for(scope, kind)
+            .path_enabled(file_path, base_dir)
     }
 }
 
@@ -275,6 +288,8 @@ pub struct PiAssetRootDescriptor {
     pub asset_kind: InventoryAssetKind,
     pub resource_kind: Option<PiResourceKind>,
     pub root: PathBuf,
+    /// Base directory against which relative selector patterns for this root are resolved.
+    pub selector_base_dir: PathBuf,
     /// When `false`, the root is gated out (e.g. untrusted project `.pi/` or `--no-*` flag)
     /// and must be recorded as `observed: false` without scanning its contents.
     pub scan_allowed: bool,
@@ -325,22 +340,23 @@ pub fn pi_finite_asset_plan(
     let trusted = selection.project_trusted;
     let mut instruction_files = Vec::new();
 
+    let mut ancestor_dirs = Vec::new();
+    let mut cursor = Some(cwd);
+    while let Some(dir) = cursor {
+        ancestor_dirs.push(dir.to_path_buf());
+        if dir == worktree_root {
+            break;
+        }
+        cursor = dir.parent();
+    }
+    ancestor_dirs.reverse();
+
     if !selection.flags.no_context_files {
         for filename in PI_CONTEXT_FILENAMES {
             instruction_files.push((InventorySourceScope::User, agent_dir.join(filename)));
         }
         // Ancestor walk from worktree_root down to cwd (matching Pi's context file order).
-        let mut dirs = Vec::new();
-        let mut cursor = Some(cwd);
-        while let Some(dir) = cursor {
-            dirs.push(dir.to_path_buf());
-            if dir == worktree_root {
-                break;
-            }
-            cursor = dir.parent();
-        }
-        dirs.reverse();
-        for dir in dirs {
+        for dir in &ancestor_dirs {
             for filename in PI_CONTEXT_FILENAMES {
                 let candidate = dir.join(filename);
                 if !instruction_files
@@ -376,12 +392,15 @@ pub fn pi_finite_asset_plan(
         }
     };
 
+    let user_agents_dir = home.join(".agents");
+    let user_agents_skills = user_agents_dir.join("skills");
     // User-scope finite roots
     push_root(PiAssetRootDescriptor {
         scope: InventorySourceScope::User,
         asset_kind: InventoryAssetKind::Skill,
         resource_kind: Some(PiResourceKind::Skills),
         root: agent_dir.join("skills"),
+        selector_base_dir: agent_dir.to_path_buf(),
         scan_allowed: selection.kind_enabled(PiResourceKind::Skills),
         trust_gated_excluded: false,
     });
@@ -389,7 +408,8 @@ pub fn pi_finite_asset_plan(
         scope: InventorySourceScope::User,
         asset_kind: InventoryAssetKind::Skill,
         resource_kind: Some(PiResourceKind::Skills),
-        root: home.join(".agents").join("skills"),
+        root: user_agents_skills.clone(),
+        selector_base_dir: user_agents_dir,
         scan_allowed: selection.kind_enabled(PiResourceKind::Skills),
         trust_gated_excluded: false,
     });
@@ -398,6 +418,7 @@ pub fn pi_finite_asset_plan(
         asset_kind: InventoryAssetKind::Documentation,
         resource_kind: Some(PiResourceKind::Prompts),
         root: agent_dir.join("prompts"),
+        selector_base_dir: agent_dir.to_path_buf(),
         scan_allowed: selection.kind_enabled(PiResourceKind::Prompts),
         trust_gated_excluded: false,
     });
@@ -406,6 +427,7 @@ pub fn pi_finite_asset_plan(
         asset_kind: InventoryAssetKind::Documentation,
         resource_kind: Some(PiResourceKind::Extensions),
         root: agent_dir.join("extensions"),
+        selector_base_dir: agent_dir.to_path_buf(),
         scan_allowed: selection.kind_enabled(PiResourceKind::Extensions),
         trust_gated_excluded: false,
     });
@@ -435,36 +457,61 @@ pub fn pi_finite_asset_plan(
                 asset_kind,
                 resource_kind: Some(resource_kind),
                 root: pi_dir.join(subdir),
+                selector_base_dir: pi_dir.clone(),
                 scan_allowed: trusted && selection.kind_enabled(resource_kind),
                 trust_gated_excluded: !trusted,
             });
         }
     }
 
-    // Extra local paths declared in settings.json layers
-    for (resource_kind, asset_kind) in [
-        (PiResourceKind::Skills, InventoryAssetKind::Skill),
-        (PiResourceKind::Prompts, InventoryAssetKind::Documentation),
+    // Project-scope ancestor `.agents/skills` roots from worktree_root..=cwd (trust-gated)
+    for dir in &ancestor_dirs {
+        let agents_dir = dir.join(".agents");
+        let skills_root = agents_dir.join("skills");
+        if skills_root == user_agents_skills {
+            continue;
+        }
+        push_root(PiAssetRootDescriptor {
+            scope: InventorySourceScope::Repository,
+            asset_kind: InventoryAssetKind::Skill,
+            resource_kind: Some(PiResourceKind::Skills),
+            root: skills_root,
+            selector_base_dir: agents_dir,
+            scan_allowed: trusted && selection.kind_enabled(PiResourceKind::Skills),
+            trust_gated_excluded: !trusted,
+        });
+    }
+
+    // Extra local paths declared in global (User) and trusted project (Repository) settings.json
+    let project_extra_base = cwd.join(".pi");
+    for (scope, scoped, base_dir) in [
+        (InventorySourceScope::User, &selection.user, agent_dir),
         (
-            PiResourceKind::Extensions,
-            InventoryAssetKind::Documentation,
+            InventorySourceScope::Repository,
+            &selection.project,
+            project_extra_base.as_path(),
         ),
     ] {
-        for extra in &selection.selector_for(resource_kind).extra_paths {
-            let scope = if extra.starts_with(worktree_root) {
-                InventorySourceScope::Repository
-            } else {
-                InventorySourceScope::User
-            };
-            let trust_blocked = scope == InventorySourceScope::Repository && !trusted;
-            push_root(PiAssetRootDescriptor {
-                scope,
-                asset_kind,
-                resource_kind: Some(resource_kind),
-                root: extra.clone(),
-                scan_allowed: !trust_blocked && selection.kind_enabled(resource_kind),
-                trust_gated_excluded: trust_blocked,
-            });
+        for (resource_kind, asset_kind) in [
+            (PiResourceKind::Skills, InventoryAssetKind::Skill),
+            (PiResourceKind::Prompts, InventoryAssetKind::Documentation),
+            (
+                PiResourceKind::Extensions,
+                InventoryAssetKind::Documentation,
+            ),
+        ] {
+            for extra in &scoped.selector_for(resource_kind).extra_paths {
+                let trust_blocked = scope == InventorySourceScope::Repository && !trusted;
+                push_root(PiAssetRootDescriptor {
+                    scope: scope.clone(),
+                    asset_kind,
+                    resource_kind: Some(resource_kind),
+                    root: extra.clone(),
+                    selector_base_dir: base_dir.to_path_buf(),
+                    scan_allowed: !trust_blocked && selection.kind_enabled(resource_kind),
+                    trust_gated_excluded: trust_blocked,
+                });
+            }
         }
     }
 
@@ -726,20 +773,23 @@ mod tests {
                 ..PiResourceFlags::default()
             },
         );
-        assert!(untrusted_sel.skills.extra_paths.is_empty());
+        assert!(untrusted_sel.project.skills.extra_paths.is_empty());
         assert!(!untrusted_sel.asset_enabled(
+            &InventorySourceScope::User,
             PiResourceKind::Extensions,
             &agent.join("extensions/evertrace/index.ts"),
             agent,
             agent,
         ));
         assert!(untrusted_sel.asset_enabled(
+            &InventorySourceScope::User,
             PiResourceKind::Extensions,
             &agent.join("extensions/user-ext/index.ts"),
             agent,
             agent,
         ));
         assert!(untrusted_sel.asset_enabled(
+            &InventorySourceScope::User,
             PiResourceKind::Extensions,
             &agent.join("extensions/evertrace-custom/index.ts"),
             agent,
@@ -751,6 +801,14 @@ mod tests {
 
         let untrusted_plan = pi_finite_asset_plan(home, agent, repo, cwd, &untrusted_sel).unwrap();
         assert!(!untrusted_plan.project_trusted);
+        assert!(
+            untrusted_plan
+                .roots
+                .iter()
+                .any(|r| r.root == repo.join(".agents/skills")
+                    && !r.scan_allowed
+                    && r.trust_gated_excluded)
+        );
         assert!(
             untrusted_plan
                 .roots
@@ -793,12 +851,72 @@ mod tests {
                 .iter()
                 .any(|r| r.root == cwd.join(".pi/custom-skills"))
         );
+        assert!(trusted_plan.roots.iter().any(|r| {
+            r.root == repo.join(".agents/skills")
+                && r.selector_base_dir == repo.join(".agents")
+                && r.scan_allowed
+        }));
+        assert!(trusted_plan.roots.iter().any(|r| {
+            r.root == cwd.join(".agents/skills")
+                && r.selector_base_dir == cwd.join(".agents")
+                && r.scan_allowed
+        }));
         assert!(
             trusted_plan
                 .instruction_files
                 .iter()
                 .any(|(_, p)| p == &cwd.join(".pi/APPEND_SYSTEM.md"))
         );
+    }
+
+    #[test]
+    fn global_and_project_overrides_remain_scoped_separately() {
+        let home = Path::new("/home/u");
+        let agent = Path::new("/home/u/.pi/agent");
+        let repo = Path::new("/work/repo");
+        let global = PiSettingsLayer::parse(br#"{"skills": ["!**"]}"#, agent, home).unwrap();
+        let project = PiSettingsLayer::parse(
+            br#"{"skills": ["+skills/user-keep/SKILL.md"]}"#,
+            &repo.join(".pi"),
+            home,
+        )
+        .unwrap();
+        let trusted = PiProjectTrustEvidence {
+            decision: PiTrustDecision::ExplicitTrue,
+            matched_path: Some(repo.to_path_buf()),
+        };
+        let sel = PiSourceSelection::from_layers(
+            Some(global),
+            Some(project),
+            &trusted,
+            PiResourceFlags {
+                selections_observed: true,
+                ..PiResourceFlags::default()
+            },
+        );
+        // Global exclusion hides user skills, and project force-include does NOT revive them.
+        assert!(!sel.asset_enabled(
+            &InventorySourceScope::User,
+            PiResourceKind::Skills,
+            &agent.join("skills/user-keep/SKILL.md"),
+            agent,
+            agent,
+        ));
+        // Global exclusion does NOT hide trusted project skills (.pi/skills or .agents/skills).
+        assert!(sel.asset_enabled(
+            &InventorySourceScope::Repository,
+            PiResourceKind::Skills,
+            &repo.join(".pi/skills/proj/SKILL.md"),
+            &repo.join(".pi"),
+            agent,
+        ));
+        assert!(sel.asset_enabled(
+            &InventorySourceScope::Repository,
+            PiResourceKind::Skills,
+            &repo.join(".agents/skills/shared/SKILL.md"),
+            &repo.join(".agents"),
+            agent,
+        ));
     }
 
     #[test]
