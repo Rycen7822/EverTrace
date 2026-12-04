@@ -129,44 +129,11 @@ pub(crate) fn fuse_round_candidates(
 
     let mut entries = BTreeMap::<String, Entry>::new();
     let mut order_counter = 0usize;
-
-    for (rank, candidate) in round1.into_iter().enumerate() {
-        let exact = is_exact_candidate(&candidate);
-        let score = 1.0 / (DEEP_RRF_K + (rank as f32) + 1.0);
-        let id = candidate.candidate_id.clone();
-        entries
-            .entry(id)
-            .and_modify(|entry| {
-                if exact {
-                    entry.is_exact = true;
-                    entry.exact_rank = entry.exact_rank.min(rank);
-                }
-                entry.rrf_score += score;
-                entry
-                    .candidate
-                    .retrieval_origins
-                    .extend(candidate.retrieval_origins.iter().cloned());
-                entry.candidate.conflicted |= candidate.conflicted;
-                if entry.candidate.semantic_resolution.is_none() {
-                    entry.candidate.semantic_resolution = candidate.semantic_resolution;
-                }
-            })
-            .or_insert_with(|| {
-                let first_order = order_counter;
-                order_counter += 1;
-                Entry {
-                    candidate,
-                    is_exact: exact,
-                    exact_rank: if exact { rank } else { usize::MAX },
-                    rrf_score: score,
-                    first_order,
-                }
-            });
-    }
-
-    for batch in round2_batches {
+    let mut insert_batch = |batch: Vec<SearchCandidate>, mark_deep_rewrite: bool| {
         for (rank, mut candidate) in batch.into_iter().enumerate() {
-            candidate.retrieval_origins.insert("deep_rewrite".into());
+            if mark_deep_rewrite {
+                candidate.retrieval_origins.insert("deep_rewrite".into());
+            }
             let exact = is_exact_candidate(&candidate);
             let score = 1.0 / (DEEP_RRF_K + (rank as f32) + 1.0);
             let id = candidate.candidate_id.clone();
@@ -199,6 +166,11 @@ pub(crate) fn fuse_round_candidates(
                     }
                 });
         }
+    };
+
+    insert_batch(round1, false);
+    for batch in round2_batches {
+        insert_batch(batch, true);
     }
 
     let mut fused = entries.into_values().collect::<Vec<_>>();

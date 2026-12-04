@@ -3,7 +3,7 @@ import json
 from datetime import datetime
 from pathlib import PurePosixPath
 
-from .backend import BackendError, _decode, _read_boundary, normalize_source_query, normalize_archive_query
+from .backend import BackendError, _bounded_text, _decode, _read_boundary, normalize_source_query, normalize_archive_query
 from .memories import _metadata_card
 from .content import OPENABLE_DETAIL_KINDS, _decode_cursor
 
@@ -108,14 +108,11 @@ async def read_source_catalog(backend, query=None, after=None, frontier=None, li
 async def read_session_episodes(
     backend, session_id, source_instance_id=None, after=None, frontier=None, data_identity=None, limit=32
 ):
-    if type(limit) is not int or not 1 <= limit <= 32:
-        raise BackendError("invalid_input")
-    if (not isinstance(session_id, str) or not 0 < len(session_id.encode()) <= 512
-        or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in session_id)):
-        raise BackendError("invalid_input")
-    if source_instance_id is not None and (
-        not isinstance(source_instance_id, str) or not 0 < len(source_instance_id.encode()) <= 1024
-        or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in source_instance_id)
+    if (
+        type(limit) is not int
+        or not 1 <= limit <= 32
+        or not _bounded_text(session_id, 512)
+        or (source_instance_id is not None and not _bounded_text(source_instance_id, 1024))
     ):
         raise BackendError("invalid_input")
     expected, identity = _read_boundary(frontier, data_identity)

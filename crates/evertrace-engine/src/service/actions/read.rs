@@ -91,6 +91,126 @@ impl McpActionService {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn expand_deep_round2(
+        &self,
+        search: &ProductionSearch,
+        context: &SearchContext,
+        llm_cfg: &evertrace_domain::config::LlmConfig,
+        search_cfg: &evertrace_domain::config::SearchConfig,
+        embedding_cfg: &evertrace_domain::config::EmbeddingConfig,
+        repository_report: Option<&evertrace_codex::CodexCapabilities>,
+        rows: &[ObjectRow],
+        repository_context: Option<RepositoryId>,
+        deadline: std::time::Instant,
+        authorized_candidates: Vec<SearchCandidate>,
+        found_omitted_refs: &mut BTreeSet<String>,
+        classification_omitted: &mut BTreeSet<String>,
+        blocked_candidates: &mut BTreeSet<String>,
+    ) -> Vec<SearchCandidate> {
+        let rewritten_queries = crate::search::deep::rewrite_deep_queries(
+            llm_cfg,
+            search_cfg,
+            &context.protected_query,
+            &authorized_candidates,
+            deadline,
+        )
+        .await;
+        if rewritten_queries.is_empty() {
+            return authorized_candidates;
+        }
+        let Ok(device_key) =
+            evertrace_capture::DeviceKeyStore::new(self.runtime_snapshot.device_key_dir.clone())
+                .load()
+        else {
+            return authorized_candidates;
+        };
+        let r1_authorized_ids = authorized_candidates
+            .iter()
+            .map(|c| c.candidate_id.clone())
+            .collect::<BTreeSet<_>>();
+        let mut round2_batches = Vec::with_capacity(rewritten_queries.len());
+        for rewritten in &rewritten_queries {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining <= crate::search::query::LOCAL_FALLBACK_RESERVE {
+                break;
+            }
+            let remaining_us = u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX);
+            let Some(mut r2_ctx) = crate::search::deep::prepare_round2_context(
+                context,
+                rewritten,
+                &device_key,
+                remaining_us,
+            ) else {
+                continue;
+            };
+            let r2_embedding = crate::search::query::embed_search_query(
+                embedding_cfg,
+                &r2_ctx.protected_query,
+                deadline,
+            )
+            .await;
+            let r2_remaining_us = u64::try_from(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_micros(),
+            )
+            .unwrap_or(u64::MAX);
+            if r2_remaining_us == 0 {
+                break;
+            }
+            r2_ctx.budget.latency_us_remaining = r2_remaining_us;
+            let Ok(r2_found) = search
+                .search_with_embedding(r2_ctx, r2_embedding.as_deref())
+                .await
+            else {
+                continue;
+            };
+            if r2_found.completeness == evertrace_domain::query::RetrievalCompleteness::Unknown {
+                continue;
+            }
+            let mut r2_omitted = BTreeSet::new();
+            let mut r2_blocked = BTreeSet::new();
+            let Ok(r2_authorized) = self
+                .authorize_search_candidates(
+                    repository_report,
+                    rows,
+                    repository_context,
+                    deadline,
+                    r2_found.candidates,
+                    &mut r2_omitted,
+                    &mut r2_blocked,
+                )
+                .await
+            else {
+                continue;
+            };
+            if std::time::Instant::now() >= deadline {
+                // Never let an expired Round-2 timeout strip authorized Round-1 hits.
+                break;
+            }
+            for id in r2_omitted {
+                if !r1_authorized_ids.contains(&id) {
+                    classification_omitted.insert(id);
+                }
+            }
+            for id in r2_blocked {
+                if !r1_authorized_ids.contains(&id) {
+                    blocked_candidates.insert(id);
+                }
+            }
+            found_omitted_refs.extend(r2_found.omitted_refs);
+            if !r2_authorized.is_empty() {
+                round2_batches.push(r2_authorized);
+            }
+        }
+        if round2_batches.is_empty() {
+            authorized_candidates
+        } else {
+            crate::search::deep::fuse_round_candidates(authorized_candidates, round2_batches)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn authorize_search_candidates(
         &self,
         repository_report: Option<&evertrace_codex::CodexCapabilities>,
@@ -590,109 +710,23 @@ impl McpActionService {
                 .await?;
 
             if deep_allowed {
-                let rewritten_queries = crate::search::deep::rewrite_deep_queries(
-                    &llm_cfg,
-                    &search_cfg,
-                    &context.protected_query,
-                    &authorized_candidates,
-                    scope.deadline,
-                )
-                .await;
-                if !rewritten_queries.is_empty()
-                    && let Ok(device_key) = evertrace_capture::DeviceKeyStore::new(
-                        self.runtime_snapshot.device_key_dir.clone(),
+                authorized_candidates = self
+                    .expand_deep_round2(
+                        &search,
+                        &context,
+                        &llm_cfg,
+                        &search_cfg,
+                        &embedding_cfg,
+                        repository_report,
+                        rows,
+                        scope.anchor.repository_id,
+                        scope.deadline,
+                        authorized_candidates,
+                        &mut found.omitted_refs,
+                        &mut classification_omitted,
+                        &mut blocked_candidates,
                     )
-                    .load()
-                {
-                    let r1_authorized_ids = authorized_candidates
-                        .iter()
-                        .map(|c| c.candidate_id.clone())
-                        .collect::<BTreeSet<_>>();
-                    let mut round2_batches = Vec::with_capacity(rewritten_queries.len());
-                    for rewritten in &rewritten_queries {
-                        let remaining = scope
-                            .deadline
-                            .saturating_duration_since(std::time::Instant::now());
-                        if remaining <= crate::search::query::LOCAL_FALLBACK_RESERVE {
-                            break;
-                        }
-                        let remaining_us = u64::try_from(remaining.as_micros()).unwrap_or(u64::MAX);
-                        let Some(mut r2_ctx) = crate::search::deep::prepare_round2_context(
-                            &context,
-                            rewritten,
-                            &device_key,
-                            remaining_us,
-                        ) else {
-                            continue;
-                        };
-                        let r2_embedding = crate::search::query::embed_search_query(
-                            &embedding_cfg,
-                            &r2_ctx.protected_query,
-                            scope.deadline,
-                        )
-                        .await;
-                        let r2_remaining = scope
-                            .deadline
-                            .saturating_duration_since(std::time::Instant::now());
-                        let r2_remaining_us =
-                            u64::try_from(r2_remaining.as_micros()).unwrap_or(u64::MAX);
-                        if r2_remaining_us == 0 {
-                            break;
-                        }
-                        r2_ctx.budget.latency_us_remaining = r2_remaining_us;
-                        let Ok(r2_found) = search
-                            .search_with_embedding(r2_ctx, r2_embedding.as_deref())
-                            .await
-                        else {
-                            continue;
-                        };
-                        if r2_found.completeness
-                            == evertrace_domain::query::RetrievalCompleteness::Unknown
-                        {
-                            continue;
-                        }
-                        let mut r2_omitted = BTreeSet::new();
-                        let mut r2_blocked = BTreeSet::new();
-                        let Ok(r2_authorized) = self
-                            .authorize_search_candidates(
-                                repository_report,
-                                rows,
-                                scope.anchor.repository_id,
-                                scope.deadline,
-                                r2_found.candidates,
-                                &mut r2_omitted,
-                                &mut r2_blocked,
-                            )
-                            .await
-                        else {
-                            continue;
-                        };
-                        if std::time::Instant::now() >= scope.deadline {
-                            // Never let an expired Round-2 timeout strip authorized Round-1 hits.
-                            break;
-                        }
-                        for id in r2_omitted {
-                            if !r1_authorized_ids.contains(&id) {
-                                classification_omitted.insert(id);
-                            }
-                        }
-                        for id in r2_blocked {
-                            if !r1_authorized_ids.contains(&id) {
-                                blocked_candidates.insert(id);
-                            }
-                        }
-                        found.omitted_refs.extend(r2_found.omitted_refs);
-                        if !r2_authorized.is_empty() {
-                            round2_batches.push(r2_authorized);
-                        }
-                    }
-                    if !round2_batches.is_empty() {
-                        authorized_candidates = crate::search::deep::fuse_round_candidates(
-                            authorized_candidates,
-                            round2_batches,
-                        );
-                    }
-                }
+                    .await;
             }
 
             crate::search::query::rerank_authorized_candidates(

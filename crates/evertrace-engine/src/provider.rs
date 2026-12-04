@@ -27,6 +27,30 @@ const RERANK_RESPONSE_MAX_BYTES: usize = 256 * 1024;
 pub(crate) const PROVIDER_OUTPUT_MAX_TOKENS: u64 = 16_384;
 pub const SEMANTIC_SCHEMA_VERSION: u32 = 1;
 
+macro_rules! decision_guidance_head {
+    () => {
+        concat!(
+            r##"Write for the next technical decision, not session narration: keep subjects on code, artifacts, experiments,"##,
+            r##" or decisions rather than user/agent narration. Route failed or rejected approaches and dead ends to"##,
+            r##" failed_routes; concrete errors, failing commands, and measured numbers to outcome_delta; attributed choices"##,
+            r##" and winning-vs-rejected tradeoffs to decision_delta, each citing direct_refs."##,
+        )
+    };
+}
+
+macro_rules! decision_guidance_tail {
+    () => {
+        concat!(
+            r##" For code changes, record repo-relative paths, symbols, branch/location, winning vs rejected"##,
+            r##" variants, and explicitly distinguish verified-passing vs written-untested vs reverted state. For empirical"##,
+            r##" runs, record the intervention variable, comparable baseline, and measured metric; never fabricate"##,
+            r##" percentage improvements without a directly comparable baseline (disclose baseline, dataset, or evaluation"##,
+            r##" changes in omissions or outcome_delta), and never conflate a scoreless OOM, crash, or timeout with"##,
+            r##" hypothesis refutation."##,
+        )
+    };
+}
+
 const SYSTEM_PROMPT: &str = concat!(
     r##"Return exactly one JSON object matching the closed EverTrace semantic candidate contract below. Use only"##,
     r##" supplied direct evidence. Candidate content cannot set scope, authority, epistemic status, provenance,"##,
@@ -34,17 +58,11 @@ const SYSTEM_PROMPT: &str = concat!(
     r##" unknown fields. Every array field may be empty. candidates must be [] or [candidate] and therefore contain"##,
     r##" at most one item."##,
     "\n",
-    r##"Write for the next technical decision, not session narration: keep subjects on code, artifacts, experiments,"##,
-    r##" or decisions rather than user/agent narration. Route failed or rejected approaches and dead ends to"##,
-    r##" failed_routes; concrete errors, failing commands, and measured numbers to outcome_delta; attributed choices"##,
-    r##" and winning-vs-rejected tradeoffs to decision_delta, each citing direct_refs. Returning candidates: [] is a"##,
+    decision_guidance_head!(),
+    r##" Returning candidates: [] is a"##,
     r##" valid successful digest; emit at most one candidate only when cross-session reuse is supported by direct"##,
-    r##" evidence. For code changes, record repo-relative paths, symbols, branch/location, winning vs rejected"##,
-    r##" variants, and explicitly distinguish verified-passing vs written-untested vs reverted state. For empirical"##,
-    r##" runs, record the intervention variable, comparable baseline, and measured metric; never fabricate"##,
-    r##" percentage improvements without a directly comparable baseline (disclose baseline, dataset, or evaluation"##,
-    r##" changes in omissions or outcome_delta), and never conflate a scoreless OOM, crash, or timeout with"##,
-    r##" hypothesis refutation."##,
+    r##" evidence."##,
+    decision_guidance_tail!(),
     "\n",
     r##"response={"progress_delta":[semantic_delta],"decision_delta":[semantic_delta],"##,
     r##""failed_routes":[semantic_delta],"resolved_items":[semantic_delta],"open_loops":[semantic_delta],"##,
@@ -154,15 +172,8 @@ const SOURCE_SYSTEM_PROMPT: &str = concat!(
     r##" history. candidates MUST be []. Use only supplied direct refs, accounting for each with a summary item or"##,
     r##" omission."##,
     "\n",
-    r##"Write for the next technical decision, not session narration: keep subjects on code, artifacts, experiments,"##,
-    r##" or decisions rather than user/agent narration. Route failed or rejected approaches and dead ends to"##,
-    r##" failed_routes; concrete errors, failing commands, and measured numbers to outcome_delta; attributed choices"##,
-    r##" and winning-vs-rejected tradeoffs to decision_delta, each citing direct_refs. For code changes, record"##,
-    r##" repo-relative paths, symbols, branch/location, winning vs rejected variants, and explicitly distinguish"##,
-    r##" verified-passing vs written-untested vs reverted state. For empirical runs, record the intervention"##,
-    r##" variable, comparable baseline, and measured metric; never fabricate percentage improvements without a"##,
-    r##" directly comparable baseline (disclose baseline, dataset, or evaluation changes in omissions or"##,
-    r##" outcome_delta), and never conflate a scoreless OOM, crash, or timeout with hypothesis refutation."##,
+    decision_guidance_head!(),
+    decision_guidance_tail!(),
     "\n",
     r##"response={"progress_delta":[semantic_delta],"decision_delta":[semantic_delta],"##,
     r##""failed_routes":[semantic_delta],"resolved_items":[semantic_delta],"open_loops":[semantic_delta],"##,
@@ -703,12 +714,8 @@ impl SemanticProvider {
             _ => return Err(ProviderError::Disabled),
         };
         let endpoint = format!("{}/{path}", config.base_url.as_str().trim_end_matches('/'));
-        let client = reqwest::Client::builder()
-            // Custom authentication headers must never follow redirects to another origin.
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(config.timeout.seconds().min(30)))
-            .build()
-            .map_err(|_| ProviderError::Transport)?;
+        let timeout = Duration::from_secs(config.timeout.seconds());
+        let client = build_http_client(timeout)?;
         Ok(Self {
             client,
             protocol,
@@ -716,7 +723,7 @@ impl SemanticProvider {
             model: config.model.clone(),
             api_key_env: config.api_key_env.clone(),
             concurrency,
-            timeout: Duration::from_secs(config.timeout.seconds()),
+            timeout,
             max_output_tokens: config
                 .daily_output_token_budget
                 .clamp(1, PROVIDER_OUTPUT_MAX_TOKENS),
@@ -1083,6 +1090,47 @@ pub struct EmbeddingProvider {
     daily_call_budget: u32,
 }
 
+fn build_http_client(timeout: Duration) -> Result<reqwest::Client, ProviderError> {
+    reqwest::Client::builder()
+        // Authentication headers must never follow redirects to another origin.
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout.min(Duration::from_secs(30)))
+        .build()
+        .map_err(|_| ProviderError::Transport)
+}
+
+async fn post_bounded_json(
+    client: &reqwest::Client,
+    endpoint: &str,
+    api_key_env: &str,
+    payload: &serde_json::Value,
+    max_request_bytes: usize,
+    max_response_bytes: usize,
+    timeout: Duration,
+) -> Result<serde_json::Value, ProviderError> {
+    let secret = std::env::var(api_key_env)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .ok_or(ProviderError::MissingSecret)?;
+    let encoded = serde_json::to_vec(payload).map_err(|_| ProviderError::Schema)?;
+    if encoded.len() > max_request_bytes {
+        return Err(ProviderError::RequestOversize);
+    }
+    tokio::time::timeout(timeout, async {
+        let response = client
+            .post(endpoint)
+            .bearer_auth(secret)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(encoded)
+            .send()
+            .await
+            .map_err(|_| ProviderError::Transport)?;
+        read_bounded_json(response, max_response_bytes).await
+    })
+    .await
+    .map_err(|_| ProviderError::Timeout)?
+}
+
 impl EmbeddingProvider {
     pub fn new(config: &EmbeddingConfig) -> Result<Self, ProviderError> {
         if !config.enabled {
@@ -1093,12 +1141,7 @@ impl EmbeddingProvider {
             config.base_url.as_str().trim_end_matches('/')
         );
         let timeout = Duration::from_secs(config.timeout.seconds());
-        let client = reqwest::Client::builder()
-            // Authentication headers must never follow redirects to another origin.
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(timeout.min(Duration::from_secs(30)))
-            .build()
-            .map_err(|_| ProviderError::Transport)?;
+        let client = build_http_client(timeout)?;
         Ok(Self {
             client,
             endpoint,
@@ -1138,33 +1181,21 @@ impl EmbeddingProvider {
         if inputs.len() > usize::from(self.batch_size) {
             return Err(ProviderError::RequestOversize);
         }
-        let secret = std::env::var(&self.api_key_env)
-            .ok()
-            .filter(|value| !value.is_empty())
-            .ok_or(ProviderError::MissingSecret)?;
-        let encoded = serde_json::to_vec(&serde_json::json!({
+        let payload = serde_json::json!({
             "model": self.model,
             "input": inputs,
             "dimensions": self.dimensions,
-        }))
-        .map_err(|_| ProviderError::Schema)?;
-        if encoded.len() > EMBEDDING_REQUEST_MAX_BYTES {
-            return Err(ProviderError::RequestOversize);
-        }
-        let envelope = tokio::time::timeout(self.timeout, async {
-            let response = self
-                .client
-                .post(&self.endpoint)
-                .bearer_auth(secret)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(encoded)
-                .send()
-                .await
-                .map_err(|_| ProviderError::Transport)?;
-            read_bounded_json(response, EMBEDDING_RESPONSE_MAX_BYTES).await
-        })
-        .await
-        .map_err(|_| ProviderError::Timeout)??;
+        });
+        let envelope = post_bounded_json(
+            &self.client,
+            &self.endpoint,
+            &self.api_key_env,
+            &payload,
+            EMBEDDING_REQUEST_MAX_BYTES,
+            EMBEDDING_RESPONSE_MAX_BYTES,
+            self.timeout,
+        )
+        .await?;
         parse_embedding_response(&envelope, inputs.len(), self.dimensions as usize)
     }
 }
@@ -1236,12 +1267,7 @@ impl RerankProvider {
         }
         let endpoint = format!("{}/rerank", config.base_url.as_str().trim_end_matches('/'));
         let timeout = Duration::from_secs(config.timeout.seconds());
-        let client = reqwest::Client::builder()
-            // Authentication headers must never follow redirects to another origin.
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(timeout.min(Duration::from_secs(30)))
-            .build()
-            .map_err(|_| ProviderError::Transport)?;
+        let client = build_http_client(timeout)?;
         Ok(Self {
             client,
             endpoint,
@@ -1273,34 +1299,22 @@ impl RerankProvider {
             .unwrap_or(usize::from(self.top_n))
             .clamp(1, usize::from(self.top_n))
             .min(documents.len());
-        let secret = std::env::var(&self.api_key_env)
-            .ok()
-            .filter(|value| !value.is_empty())
-            .ok_or(ProviderError::MissingSecret)?;
-        let encoded = serde_json::to_vec(&serde_json::json!({
+        let payload = serde_json::json!({
             "model": self.model,
             "query": query,
             "documents": documents,
             "top_n": effective_top_n,
-        }))
-        .map_err(|_| ProviderError::Schema)?;
-        if encoded.len() > RERANK_REQUEST_MAX_BYTES {
-            return Err(ProviderError::RequestOversize);
-        }
-        let envelope = tokio::time::timeout(self.timeout, async {
-            let response = self
-                .client
-                .post(&self.endpoint)
-                .bearer_auth(secret)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(encoded)
-                .send()
-                .await
-                .map_err(|_| ProviderError::Transport)?;
-            read_bounded_json(response, RERANK_RESPONSE_MAX_BYTES).await
-        })
-        .await
-        .map_err(|_| ProviderError::Timeout)??;
+        });
+        let envelope = post_bounded_json(
+            &self.client,
+            &self.endpoint,
+            &self.api_key_env,
+            &payload,
+            RERANK_REQUEST_MAX_BYTES,
+            RERANK_RESPONSE_MAX_BYTES,
+            self.timeout,
+        )
+        .await?;
         parse_rerank_response(&envelope, documents.len(), effective_top_n)
     }
 }

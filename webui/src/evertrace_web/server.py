@@ -641,6 +641,7 @@ class App:
                         else None
                     )
                     timeline = None
+                    conflict = False
                     if selected is not None:
                         timeline_result = await read_session_episodes(
                             self.backend,
@@ -651,24 +652,11 @@ class App:
                             limit=32,
                         )
                         if timeline_result["kind"] == "conflict":
-                            data = {"conflict": True}
+                            conflict = True
                         else:
                             timeline = timeline_result["page"]
-                            data = {
-                                "html": self.templates.get_template("source_catalog.html").render(
-                                    groups=page["groups"], state=page["state"]
-                                ),
-                                "detail_html": self.templates.get_template(
-                                    "source_catalog_detail.html"
-                                ).render(item=selected, timeline=timeline),
-                                "query": page["query"],
-                                "frontier": str(page["frontier"]),
-                                "next_cursor": page["next_cursor"],
-                                "count": len(page["entries"]),
-                                "state": page["state"],
-                                "matching_count": str(page["matching_count"]) if page["matching_count"] is not None else None,
-                                "count_basis": page["count_basis"],
-                            }
+                    if conflict:
+                        data = {"conflict": True}
                     else:
                         data = {
                             "html": self.templates.get_template("source_catalog.html").render(
@@ -676,7 +664,7 @@ class App:
                             ),
                             "detail_html": self.templates.get_template(
                                 "source_catalog_detail.html"
-                            ).render(item=None, timeline=None),
+                            ).render(item=selected, timeline=timeline),
                             "query": page["query"],
                             "frontier": str(page["frontier"]),
                             "next_cursor": page["next_cursor"],

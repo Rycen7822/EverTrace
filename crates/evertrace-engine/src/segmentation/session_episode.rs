@@ -210,6 +210,15 @@ pub(crate) struct SessionEpisodeCoverageIndex {
     rejected_sessions: BTreeSet<String>,
 }
 
+fn is_session_entry_rejected(entry: &evertrace_store::SessionImportCurrent) -> bool {
+    matches!(
+        entry.body_state,
+        SessionBodyState::BlockedUntrusted
+            | SessionBodyState::BlockedUnapproved
+            | SessionBodyState::BlockedScopeUnresolved
+    ) || entry.access_decision == Some(SessionAccessDecision::Revoked)
+}
+
 impl SessionEpisodeCoverageIndex {
     pub(crate) fn from_current(current: &CurrentFacts) -> Result<Self, SessionEpisodeError> {
         let episodes = current_non_superseded_episodes(current)?;
@@ -235,18 +244,12 @@ impl SessionEpisodeCoverageIndex {
         }
         let view = SessionImportCurrentView::from_rows(current.frontier(), current.other_rows())
             .map_err(|_| SessionEpisodeError::Store)?;
-        let mut rejected_sessions = BTreeSet::new();
-        for entry in view.sessions.values() {
-            if matches!(
-                entry.body_state,
-                SessionBodyState::BlockedUntrusted
-                    | SessionBodyState::BlockedUnapproved
-                    | SessionBodyState::BlockedScopeUnresolved
-            ) || entry.access_decision == Some(SessionAccessDecision::Revoked)
-            {
-                rejected_sessions.insert(entry.session_id.clone());
-            }
-        }
+        let rejected_sessions = view
+            .sessions
+            .values()
+            .filter(|entry| is_session_entry_rejected(entry))
+            .map(|entry| entry.session_id.clone())
+            .collect();
         Ok(Self {
             max_covered_seq,
             rejected_sessions,
@@ -535,6 +538,36 @@ fn select_trigger_for_buffer(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_segmentation_job(
+    idempotency_key: String,
+    session_id: String,
+    max_journal_seq: u64,
+    generation: u64,
+    model_id: Option<String>,
+    effective_config_hash: [u8; 32],
+    budget: JobBudget,
+) -> DurableJob {
+    DurableJob {
+        job_id: JobId::new_v7(),
+        idempotency_key,
+        target_revision: session_id,
+        target_watermark: max_journal_seq,
+        target_generation: generation,
+        kind: KIND.to_owned(),
+        algorithm_revision: KIND.to_owned(),
+        model_id,
+        priority: 8,
+        state: JobStatus::Queued,
+        attempt: 1,
+        backoff_until_us: None,
+        config_hash: effective_config_hash,
+        budget,
+        terminal: None,
+        lease_until_us: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn plan_jobs(
     writer: &WriterHandle,
     current: &CurrentFacts,
@@ -582,29 +615,21 @@ pub(crate) async fn plan_jobs(
         let Some(trigger) = select_trigger_for_buffer(&buffer, config, now_us, &covered) else {
             continue;
         };
+        let idempotency_key = job_idempotency_key(&buffer.session_id, first_obs, trigger);
 
         let mut use_llm = llm_available;
         let forced_fallback = buffer_forces_deterministic_fallback(&buffer, config);
         if use_llm {
             let probe_budget = session_segmentation_budget(&synthesis.llm, max_wall_time, true)?;
-            let probe = DurableJob {
-                job_id: JobId::new_v7(),
-                idempotency_key: job_idempotency_key(&buffer.session_id, first_obs, trigger),
-                target_revision: buffer.session_id.clone(),
-                target_watermark: max_journal_seq,
-                target_generation: generation,
-                kind: KIND.to_owned(),
-                algorithm_revision: KIND.to_owned(),
-                model_id: Some(synthesis.llm.model.clone()),
-                priority: 8,
-                state: JobStatus::Queued,
-                attempt: 1,
-                backoff_until_us: None,
-                config_hash: effective_config_hash,
-                budget: probe_budget,
-                terminal: None,
-                lease_until_us: None,
-            };
+            let probe = build_segmentation_job(
+                idempotency_key.clone(),
+                buffer.session_id.clone(),
+                max_journal_seq,
+                generation,
+                Some(synthesis.llm.model.clone()),
+                effective_config_hash,
+                probe_budget,
+            );
             if let Some(usage) = &daily_usage
                 && !daily_budget_allows(usage, &probe, &synthesis.llm)
                 && forced_fallback
@@ -635,27 +660,17 @@ pub(crate) async fn plan_jobs(
         }
 
         let budget = session_segmentation_budget(&synthesis.llm, max_wall_time, use_llm)?;
-        let idempotency_key = job_idempotency_key(&buffer.session_id, first_obs, trigger);
         covered.insert((idempotency_key.clone(), generation));
         active_sessions.insert(buffer.session_id.clone());
-        planned.push(DurableJob {
-            job_id: JobId::new_v7(),
+        planned.push(build_segmentation_job(
             idempotency_key,
-            target_revision: buffer.session_id,
-            target_watermark: max_journal_seq,
-            target_generation: generation,
-            kind: KIND.to_owned(),
-            algorithm_revision: KIND.to_owned(),
-            model_id: use_llm.then(|| synthesis.llm.model.clone()),
-            priority: 8,
-            state: JobStatus::Queued,
-            attempt: 1,
-            backoff_until_us: None,
-            config_hash: effective_config_hash,
+            buffer.session_id,
+            max_journal_seq,
+            generation,
+            use_llm.then(|| synthesis.llm.model.clone()),
+            effective_config_hash,
             budget,
-            terminal: None,
-            lease_until_us: None,
-        });
+        ));
         if planned.len() >= limit {
             break;
         }
@@ -663,20 +678,89 @@ pub(crate) async fn plan_jobs(
     Ok(planned)
 }
 
+struct SessionScanCache<'a> {
+    import_view: SessionImportCurrentView,
+    scheduler_view: RuntimeSchedulerView,
+    episodes: BTreeMap<WorkEpisodeId, WorkEpisode>,
+    bindings: evertrace_store::WorkBindingCurrentView,
+    operations: BTreeMap<evertrace_domain::ids::OperationId, evertrace_domain::evidence::Operation>,
+    receipts_by_session: BTreeMap<String, Vec<(&'a SourceReceipt, u64)>>,
+}
+
+impl<'a> SessionScanCache<'a> {
+    fn from_current(current: &'a CurrentFacts) -> Result<Self, SessionEpisodeError> {
+        let import_view =
+            SessionImportCurrentView::from_rows(current.frontier(), current.other_rows())
+                .map_err(|_| SessionEpisodeError::Store)?;
+        let scheduler_view =
+            RuntimeSchedulerView::from_rows(current.frontier(), current.other_rows())
+                .map_err(|_| SessionEpisodeError::Store)?;
+        let episodes = current_non_superseded_episodes(current)?;
+        let bindings = evertrace_store::WorkBindingCurrentView::from_rows(
+            current.frontier(),
+            current.other_rows(),
+        )
+        .map_err(|_| SessionEpisodeError::Store)?;
+        let operations = if bindings.bindings.is_empty() {
+            BTreeMap::new()
+        } else {
+            current_operations(current)?
+        };
+        let mut receipts_by_session: BTreeMap<String, Vec<(&'a SourceReceipt, u64)>> =
+            BTreeMap::new();
+        for (receipt, seq) in current.source_receipts() {
+            if receipt.task_id.is_none() && !receipt.source_session_ref.trim().is_empty() {
+                receipts_by_session
+                    .entry(receipt.source_session_ref.clone())
+                    .or_default()
+                    .push((receipt.as_ref(), seq));
+            }
+        }
+        Ok(Self {
+            import_view,
+            scheduler_view,
+            episodes,
+            bindings,
+            operations,
+            receipts_by_session,
+        })
+    }
+
+    fn import_gate(&self, session_id: &str) -> SessionImportGate {
+        session_import_gate_from_views(&self.import_view, &self.scheduler_view, session_id)
+    }
+
+    fn hwms(
+        &self,
+        session_id: &str,
+        receipt_by_obs: &BTreeMap<SourceObservationId, &SourceReceipt>,
+    ) -> SessionHwm {
+        session_hwms_from_views(
+            &self.episodes,
+            &self.bindings,
+            &self.operations,
+            session_id,
+            receipt_by_obs,
+        )
+    }
+}
+
 pub(crate) fn session_candidates(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
     config: &SessionSegmentationConfig,
 ) -> Result<Vec<SessionUncutBuffer>, SessionEpisodeError> {
-    let mut session_ids = BTreeSet::new();
-    for (receipt, _) in current.source_receipts() {
-        if receipt.task_id.is_none() && !receipt.source_session_ref.trim().is_empty() {
-            session_ids.insert(receipt.source_session_ref.clone());
-        }
-    }
+    let cache = SessionScanCache::from_current(current)?;
     let mut out = Vec::new();
-    for session_id in session_ids {
-        if let Some(buffer) = derive_session_buffer(current, cas, &session_id, config)? {
+    for (session_id, session_receipts) in &cache.receipts_by_session {
+        if let Some(buffer) = derive_session_buffer_with_cache(
+            current,
+            cas,
+            session_id,
+            session_receipts,
+            &cache,
+            config,
+        )? {
             out.push(buffer);
         }
     }
@@ -712,14 +796,79 @@ pub(crate) fn derive_session_buffer(
     if import_state.rejected {
         return Ok(None);
     }
+    let session_receipts = current
+        .source_receipts()
+        .filter(|(receipt, _)| {
+            receipt.source_session_ref == session_id && receipt.task_id.is_none()
+        })
+        .map(|(receipt, seq)| (receipt.as_ref(), seq))
+        .collect::<Vec<_>>();
+    if session_receipts.is_empty() {
+        return Ok(None);
+    }
+    let receipt_by_obs = session_receipts
+        .iter()
+        .map(|&(receipt, _)| (receipt.source_observation_id, receipt))
+        .collect::<BTreeMap<_, _>>();
+    let (hwm_by_source, committed_obs) = session_hwms(current, session_id, &receipt_by_obs)?;
+    build_session_buffer(
+        current,
+        cas,
+        session_id,
+        &session_receipts,
+        import_state.imported_and_idle,
+        &hwm_by_source,
+        &committed_obs,
+        config,
+    )
+}
 
-    let mut session_receipts = Vec::new();
-    let mut receipt_by_obs = BTreeMap::new();
-    let mut is_final = import_state.imported_and_idle;
-    for (receipt, journal_seq) in current.source_receipts() {
-        if receipt.source_session_ref != session_id || receipt.task_id.is_some() {
-            continue;
-        }
+fn derive_session_buffer_with_cache(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    session_id: &str,
+    session_receipts: &[(&SourceReceipt, u64)],
+    cache: &SessionScanCache<'_>,
+    config: &SessionSegmentationConfig,
+) -> Result<Option<SessionUncutBuffer>, SessionEpisodeError> {
+    if session_id.trim().is_empty() || session_receipts.is_empty() {
+        return Ok(None);
+    }
+    let import_state = cache.import_gate(session_id);
+    if import_state.rejected {
+        return Ok(None);
+    }
+    let receipt_by_obs = session_receipts
+        .iter()
+        .map(|&(receipt, _)| (receipt.source_observation_id, receipt))
+        .collect::<BTreeMap<_, _>>();
+    let (hwm_by_source, committed_obs) = cache.hwms(session_id, &receipt_by_obs);
+    build_session_buffer(
+        current,
+        cas,
+        session_id,
+        session_receipts,
+        import_state.imported_and_idle,
+        &hwm_by_source,
+        &committed_obs,
+        config,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_session_buffer(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    session_id: &str,
+    session_receipts: &[(&SourceReceipt, u64)],
+    imported_and_idle: bool,
+    hwm_by_source: &BTreeMap<(SourceInstanceId, SourceRevision), u64>,
+    committed_obs: &BTreeSet<SourceObservationId>,
+    config: &SessionSegmentationConfig,
+) -> Result<Option<SessionUncutBuffer>, SessionEpisodeError> {
+    let mut is_final = imported_and_idle;
+    let mut candidate_receipts = Vec::new();
+    for &(receipt, journal_seq) in session_receipts {
         if receipt.close_watermark.is_some()
             || receipt.lifecycle.as_ref().is_some_and(|lifecycle| {
                 lifecycle.terminal_event_ref.is_some()
@@ -731,25 +880,12 @@ pub(crate) fn derive_session_buffer(
         {
             is_final = true;
         }
-        receipt_by_obs.insert(receipt.source_observation_id, receipt.as_ref());
-        session_receipts.push((receipt.as_ref(), journal_seq));
-    }
-    if session_receipts.is_empty() {
-        return Ok(None);
-    }
-
-    let (hwm_by_source, committed_obs) = session_hwms(current, session_id, &receipt_by_obs)?;
-    let mut candidate_receipts = Vec::new();
-    for (receipt, journal_seq) in session_receipts {
         if receipt.unsupported_record_classification.is_some()
             || matches!(
                 receipt.observation_role,
                 ObservationRole::StateProbe | ObservationRole::Lifecycle
             )
-        {
-            continue;
-        }
-        if committed_obs.contains(&receipt.source_observation_id)
+            || committed_obs.contains(&receipt.source_observation_id)
             || hwm_by_source
                 .get(&(
                     receipt.source_instance_id.clone(),
@@ -815,7 +951,7 @@ pub(crate) fn derive_session_buffer(
         return Ok(None);
     }
 
-    if !existing_container_compatible(current, session_id, repository_id)? {
+    if load_compatible_containers(current, session_id, repository_id)?.is_none() {
         return Ok(None);
     }
 
@@ -894,11 +1030,7 @@ pub(crate) fn session_trigger_kind(
     if buffer.total_uncut_messages >= usize::from(config.batch_messages) {
         return Some(SessionTriggerKind::BatchThreshold);
     }
-    let quiet_us = i64::try_from(config.quiet_window.seconds())
-        .ok()
-        .and_then(|secs| secs.checked_mul(1_000_000))
-        .unwrap_or(i64::MAX);
-    if now_us.saturating_sub(buffer.latest_recorded_at_us) >= quiet_us {
+    if quiet_remaining_us(buffer, config, now_us).is_some_and(|remaining| remaining <= 0) {
         return Some(SessionTriggerKind::QuietWindow);
     }
     None
@@ -1124,27 +1256,11 @@ pub(crate) fn build_session_episodes_events(
     if slices.is_empty() || occurred_at_us < 0 {
         return Err(SessionEpisodeError::InvalidInput);
     }
-    let task_id = deterministic_session_task_id(&buffer.session_id)?;
-    let workstream_id = deterministic_session_workstream_id(&buffer.session_id)?;
-    let existing_task = current_task(current, task_id)?;
-    let existing_workstream = current_workstream(current, workstream_id)?;
-
-    if let Some(task) = &existing_task
-        && (task.lifecycle.is_terminal()
-            || !task
-                .scope_memberships
-                .iter()
-                .any(|m| m.repository_instance_id == Some(buffer.repository_id)))
-    {
+    let Some((task_id, workstream_id, existing_task, existing_workstream)) =
+        load_compatible_containers(current, &buffer.session_id, buffer.repository_id)?
+    else {
         return Err(SessionEpisodeError::InvalidInput);
-    }
-    if let Some(stream) = &existing_workstream
-        && (stream.status.is_terminal()
-            || stream.task_id != task_id
-            || stream.repository_instance_id != Some(buffer.repository_id))
-    {
-        return Err(SessionEpisodeError::InvalidInput);
-    }
+    };
 
     let min_watermark = slices
         .iter()
@@ -1391,6 +1507,14 @@ fn session_import_gate(
         .map_err(|_| SessionEpisodeError::Store)?;
     let jobs = RuntimeSchedulerView::from_rows(current.frontier(), current.other_rows())
         .map_err(|_| SessionEpisodeError::Store)?;
+    Ok(session_import_gate_from_views(&view, &jobs, session_id))
+}
+
+fn session_import_gate_from_views(
+    view: &SessionImportCurrentView,
+    jobs: &RuntimeSchedulerView,
+    session_id: &str,
+) -> SessionImportGate {
     let active_import = jobs.jobs.iter().any(|job| {
         job.kind == "session_import_v1"
             && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
@@ -1402,17 +1526,11 @@ fn session_import_gate(
         .values()
         .filter(|s| s.session_id == session_id)
     {
-        if matches!(
-            entry.body_state,
-            SessionBodyState::BlockedUntrusted
-                | SessionBodyState::BlockedUnapproved
-                | SessionBodyState::BlockedScopeUnresolved
-        ) || entry.access_decision == Some(SessionAccessDecision::Revoked)
-        {
-            return Ok(SessionImportGate {
+        if is_session_entry_rejected(entry) {
+            return SessionImportGate {
                 rejected: true,
                 imported_and_idle: false,
-            });
+            };
         }
         let final_body = match entry.body_state {
             SessionBodyState::Imported => entry
@@ -1431,10 +1549,10 @@ fn session_import_gate(
             imported = true;
         }
     }
-    Ok(SessionImportGate {
+    SessionImportGate {
         rejected: false,
         imported_and_idle: imported && !active_import,
-    })
+    }
 }
 
 fn current_non_superseded_episodes(
@@ -1466,89 +1584,120 @@ fn current_non_superseded_episodes(
     Ok(episodes)
 }
 
+fn current_operations(
+    current: &CurrentFacts,
+) -> Result<
+    BTreeMap<evertrace_domain::ids::OperationId, evertrace_domain::evidence::Operation>,
+    SessionEpisodeError,
+> {
+    let mut operations =
+        BTreeMap::<evertrace_domain::ids::OperationId, evertrace_domain::evidence::Operation>::new(
+        );
+    for row in current
+        .other_rows()
+        .iter()
+        .filter(|row| row.object_kind.as_deref() == Some("operation"))
+    {
+        let payload: JournalPayload = serde_json::from_str(
+            row.payload_json
+                .as_deref()
+                .ok_or(SessionEpisodeError::Store)?,
+        )
+        .map_err(|_| SessionEpisodeError::Store)?;
+        let JournalPayload::OperationDerived(operation) = payload else {
+            return Err(SessionEpisodeError::Store);
+        };
+        match operations.get(&operation.operation_id) {
+            Some(existing) if existing.operation_revision >= operation.operation_revision => {}
+            _ => {
+                operations.insert(operation.operation_id, *operation);
+            }
+        }
+    }
+    Ok(operations)
+}
+
 fn session_hwms(
     current: &CurrentFacts,
     session_id: &str,
     receipt_by_obs: &BTreeMap<SourceObservationId, &SourceReceipt>,
 ) -> Result<SessionHwm, SessionEpisodeError> {
     let episodes = current_non_superseded_episodes(current)?;
-    let mut hwm = BTreeMap::<(SourceInstanceId, SourceRevision), u64>::new();
-    let mut committed = BTreeSet::new();
-    for episode in episodes.values() {
-        if !episode.session_ids.iter().any(|id| id == session_id) {
-            continue;
-        }
-        for obs_id in &episode.source_observation_refs {
-            committed.insert(*obs_id);
-            if let Some(receipt) = receipt_by_obs.get(obs_id) {
-                let key = (
-                    receipt.source_instance_id.clone(),
-                    receipt.source_revision.clone(),
-                );
-                let entry = hwm.entry(key).or_insert(0);
-                *entry = (*entry).max(receipt.source_sequence);
-            }
-        }
-    }
     let bindings = evertrace_store::WorkBindingCurrentView::from_rows(
         current.frontier(),
         current.other_rows(),
     )
     .map_err(|_| SessionEpisodeError::Store)?;
-    if !bindings.bindings.is_empty() {
-        let mut operations = BTreeMap::new();
-        for row in current
-            .other_rows()
-            .iter()
-            .filter(|row| row.object_kind.as_deref() == Some("operation"))
-        {
-            let payload: JournalPayload = serde_json::from_str(
-                row.payload_json
-                    .as_deref()
-                    .ok_or(SessionEpisodeError::Store)?,
-            )
-            .map_err(|_| SessionEpisodeError::Store)?;
-            let JournalPayload::OperationDerived(operation) = payload else {
-                return Err(SessionEpisodeError::Store);
-            };
-            let existing = operations
-                .entry(operation.operation_id)
-                .or_insert_with(|| *operation.clone());
-            if existing.operation_revision < operation.operation_revision {
-                *existing = *operation;
-            }
+    let operations = if bindings.bindings.is_empty() {
+        BTreeMap::new()
+    } else {
+        current_operations(current)?
+    };
+    Ok(session_hwms_from_views(
+        &episodes,
+        &bindings,
+        &operations,
+        session_id,
+        receipt_by_obs,
+    ))
+}
+
+fn session_hwms_from_views(
+    episodes: &BTreeMap<WorkEpisodeId, WorkEpisode>,
+    bindings: &evertrace_store::WorkBindingCurrentView,
+    operations: &BTreeMap<
+        evertrace_domain::ids::OperationId,
+        evertrace_domain::evidence::Operation,
+    >,
+    session_id: &str,
+    receipt_by_obs: &BTreeMap<SourceObservationId, &SourceReceipt>,
+) -> SessionHwm {
+    let mut hwm = BTreeMap::<(SourceInstanceId, SourceRevision), u64>::new();
+    let mut committed = BTreeSet::new();
+    let mut record_hwm = |obs_id: SourceObservationId| {
+        if let Some(receipt) = receipt_by_obs.get(&obs_id) {
+            let key = (
+                receipt.source_instance_id.clone(),
+                receipt.source_revision.clone(),
+            );
+            let entry = hwm.entry(key).or_insert(0);
+            *entry = (*entry).max(receipt.source_sequence);
         }
-        for (op_id, binding) in bindings.bindings {
-            if binding.assignment_status != evertrace_domain::work::AssignmentStatus::Resolved {
-                continue;
-            }
-            let Some(ep_id) = binding.primary_binding.episode_id else {
-                continue;
-            };
-            if !episodes.contains_key(&ep_id) {
-                continue;
-            }
-            let Some(operation) = operations.get(&op_id) else {
-                continue;
-            };
-            for obs_id in operation
-                .input_source_observation_refs
-                .iter()
-                .chain(&operation.result_source_observation_refs)
-            {
-                if let Some(receipt) = receipt_by_obs.get(obs_id) {
-                    committed.insert(*obs_id);
-                    let key = (
-                        receipt.source_instance_id.clone(),
-                        receipt.source_revision.clone(),
-                    );
-                    let entry = hwm.entry(key).or_insert(0);
-                    *entry = (*entry).max(receipt.source_sequence);
-                }
+    };
+    for episode in episodes.values() {
+        if !episode.session_ids.iter().any(|id| id == session_id) {
+            continue;
+        }
+        for &obs_id in &episode.source_observation_refs {
+            committed.insert(obs_id);
+            record_hwm(obs_id);
+        }
+    }
+    for (op_id, binding) in &bindings.bindings {
+        if binding.assignment_status != evertrace_domain::work::AssignmentStatus::Resolved {
+            continue;
+        }
+        let Some(ep_id) = binding.primary_binding.episode_id else {
+            continue;
+        };
+        if !episodes.contains_key(&ep_id) {
+            continue;
+        }
+        let Some(operation) = operations.get(op_id) else {
+            continue;
+        };
+        for &obs_id in operation
+            .input_source_observation_refs
+            .iter()
+            .chain(&operation.result_source_observation_refs)
+        {
+            if receipt_by_obs.contains_key(&obs_id) {
+                committed.insert(obs_id);
+                record_hwm(obs_id);
             }
         }
     }
-    Ok((hwm, committed))
+    (hwm, committed)
 }
 
 fn suppressed_observation_ids(
@@ -1578,30 +1727,39 @@ fn suppressed_observation_ids(
     Ok(suppressed)
 }
 
-fn existing_container_compatible(
+type CompatibleContainers = (TaskId, WorkstreamId, Option<Task>, Option<Workstream>);
+
+fn load_compatible_containers(
     current: &CurrentFacts,
     session_id: &str,
     repository_id: RepositoryId,
-) -> Result<bool, SessionEpisodeError> {
+) -> Result<Option<CompatibleContainers>, SessionEpisodeError> {
     let task_id = deterministic_session_task_id(session_id)?;
     let workstream_id = deterministic_session_workstream_id(session_id)?;
-    if let Some(task) = current_task(current, task_id)?
+    let existing_task = current_task(current, task_id)?;
+    if let Some(task) = &existing_task
         && (task.lifecycle.is_terminal()
             || !task
                 .scope_memberships
                 .iter()
                 .any(|m| m.repository_instance_id == Some(repository_id)))
     {
-        return Ok(false);
+        return Ok(None);
     }
-    if let Some(stream) = current_workstream(current, workstream_id)?
+    let existing_workstream = current_workstream(current, workstream_id)?;
+    if let Some(stream) = &existing_workstream
         && (stream.status.is_terminal()
             || stream.task_id != task_id
             || stream.repository_instance_id != Some(repository_id))
     {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    Ok(Some((
+        task_id,
+        workstream_id,
+        existing_task,
+        existing_workstream,
+    )))
 }
 
 fn current_task(
@@ -1687,81 +1845,104 @@ fn read_receipt_text(
     None
 }
 
-pub(crate) fn extract_synthesis_text(
+enum ParsedReceiptContent {
+    Message { role: &'static str, text: String },
+    Tool { text: Option<String> },
+}
+
+fn parse_receipt_content(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
     receipt: &SourceReceipt,
-) -> Option<(bool, String)> {
-    let raw = read_receipt_text(current, cas, receipt)?;
-    let surface_role = current
-        .evidence_surface(receipt.source_observation_id)
-        .map(|(surface, _)| surface.source_role);
+    need_tool_text: bool,
+) -> Option<ParsedReceiptContent> {
+    let surface = current.evidence_surface(receipt.source_observation_id);
+    let surface_role = surface.map(|(s, _)| s.source_role);
     match receipt.observation_role {
         ObservationRole::Message => {
+            let raw = read_receipt_text(current, cas, receipt)?;
             let (role, text) = extract_message_full(surface_role, &raw)?;
-            let formatted = if role == "message" {
-                text
-            } else {
-                format!("[{role}] {text}")
-            };
-            Some((true, formatted))
+            Some(ParsedReceiptContent::Message { role, text })
         }
         ObservationRole::Intent | ObservationRole::Result | ObservationRole::Artifact => {
+            if !need_tool_text {
+                return Some(ParsedReceiptContent::Tool { text: None });
+            }
+            let raw = read_receipt_text(current, cas, receipt)?;
             let trimmed = raw.trim();
-            (!trimmed.is_empty()).then(|| (false, trimmed.to_owned()))
+            (!trimmed.is_empty()).then(|| ParsedReceiptContent::Tool {
+                text: Some(trimmed.to_owned()),
+            })
         }
         ObservationRole::Other => {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
+            let raw = read_receipt_text(current, cas, receipt);
+            if let Some(raw_text) = raw.as_deref()
+                && let Ok(json) = serde_json::from_str::<serde_json::Value>(raw_text)
                 && json.get("type").and_then(serde_json::Value::as_str) == Some("response_item")
             {
                 let payload = json.get("payload")?;
                 return match payload.get("type").and_then(serde_json::Value::as_str) {
                     Some("reasoning") => None,
                     Some("function_call") => {
-                        let name = payload
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("tool");
-                        let args = payload
-                            .get("arguments")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        let formatted = if args.trim().is_empty() {
-                            format!("[tool_call:{name}]")
-                        } else {
-                            format!("[tool_call:{name}] {args}")
-                        };
-                        Some((false, formatted))
+                        let text = need_tool_text.then(|| {
+                            let name = payload
+                                .get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("tool");
+                            let args = payload
+                                .get("arguments")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            if args.trim().is_empty() {
+                                format!("[tool_call:{name}]")
+                            } else {
+                                format!("[tool_call:{name}] {args}")
+                            }
+                        });
+                        Some(ParsedReceiptContent::Tool { text })
                     }
                     Some("function_call_output") => {
+                        if !need_tool_text {
+                            return Some(ParsedReceiptContent::Tool { text: None });
+                        }
                         let output = payload
                             .get("output")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("");
-                        (!output.trim().is_empty())
-                            .then(|| (false, format!("[tool_output] {output}")))
+                        (!output.trim().is_empty()).then(|| ParsedReceiptContent::Tool {
+                            text: Some(format!("[tool_output] {output}")),
+                        })
                     }
                     Some("message") => {
                         let role = payload.get("role").and_then(serde_json::Value::as_str);
-                        let (mapped_role, text) = extract_message_full(surface_role, &raw)?;
                         if matches!(role, Some("developer" | "system")) {
-                            return Some((false, format!("[context] {text}")));
+                            let text = if need_tool_text {
+                                let (_, extracted) =
+                                    extract_message_from_json(surface_role, raw_text, Some(&json))?;
+                                Some(format!("[context] {extracted}"))
+                            } else {
+                                None
+                            };
+                            return Some(ParsedReceiptContent::Tool { text });
                         }
-                        let formatted = if mapped_role == "message" {
-                            text
-                        } else {
-                            format!("[{mapped_role}] {text}")
-                        };
-                        Some((true, formatted))
+                        let (mapped_role, text) =
+                            extract_message_from_json(surface_role, raw_text, Some(&json))?;
+                        Some(ParsedReceiptContent::Message {
+                            role: mapped_role,
+                            text,
+                        })
                     }
                     _ => None,
                 };
             }
-            let has_surface = current
-                .evidence_surface(receipt.source_observation_id)
-                .is_some();
-            if has_surface && !raw.trim().is_empty() {
-                Some((false, raw))
+            if surface.is_some() {
+                if !need_tool_text {
+                    return Some(ParsedReceiptContent::Tool { text: None });
+                }
+                let raw_text = raw?;
+                (!raw_text.trim().is_empty()).then_some(ParsedReceiptContent::Tool {
+                    text: Some(raw_text),
+                })
             } else {
                 None
             }
@@ -1770,16 +1951,43 @@ pub(crate) fn extract_synthesis_text(
     }
 }
 
+pub(crate) fn extract_synthesis_text(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    receipt: &SourceReceipt,
+) -> Option<(bool, String)> {
+    match parse_receipt_content(current, cas, receipt, true)? {
+        ParsedReceiptContent::Message { role, text } => {
+            let formatted = if role == "message" {
+                text
+            } else {
+                format!("[{role}] {text}")
+            };
+            Some((true, formatted))
+        }
+        ParsedReceiptContent::Tool { text } => text.map(|t| (false, t)),
+    }
+}
+
 fn extract_message_full(
     surface_role: Option<SourceRole>,
     raw: &str,
+) -> Option<(&'static str, String)> {
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok();
+    extract_message_from_json(surface_role, raw, parsed.as_ref())
+}
+
+fn extract_message_from_json(
+    surface_role: Option<SourceRole>,
+    raw: &str,
+    parsed: Option<&serde_json::Value>,
 ) -> Option<(&'static str, String)> {
     let default_role = match surface_role {
         Some(SourceRole::User) => "user",
         Some(SourceRole::Assistant) => "assistant",
         _ => "message",
     };
-    let (role, extracted) = if let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) {
+    let (role, extracted) = if let Some(json) = parsed {
         match json.get("type").and_then(serde_json::Value::as_str) {
             Some("event_msg") => {
                 let payload = json.get("payload");
@@ -1851,61 +2059,16 @@ fn classify_receipt_item(
     cas: Option<&CasStore>,
     receipt: &SourceReceipt,
 ) -> Option<SessionBufferItemKind> {
-    let surface_role = current
-        .evidence_surface(receipt.source_observation_id)
-        .map(|(surface, _)| surface.source_role);
-    match receipt.observation_role {
-        ObservationRole::Message => {
-            let raw = read_receipt_text(current, cas, receipt)?;
-            let (role, text) = extract_message_projection(surface_role, &raw)?;
-            Some(SessionBufferItemKind::Message { role, text })
+    match parse_receipt_content(current, cas, receipt, false)? {
+        ParsedReceiptContent::Message { role, text } => {
+            let (bounded, _) = bounded_protected_text_with_limit(&text, MAX_BOUNDARY_MESSAGE_BYTES);
+            (!bounded.trim().is_empty()).then_some(SessionBufferItemKind::Message {
+                role,
+                text: bounded,
+            })
         }
-        ObservationRole::Intent | ObservationRole::Result | ObservationRole::Artifact => {
-            Some(SessionBufferItemKind::Tool)
-        }
-        ObservationRole::Other => {
-            let has_surface = current
-                .evidence_surface(receipt.source_observation_id)
-                .is_some();
-            let raw = read_receipt_text(current, cas, receipt);
-            if let Some(raw_text) = raw.as_deref()
-                && let Ok(json) = serde_json::from_str::<serde_json::Value>(raw_text)
-                && json.get("type").and_then(serde_json::Value::as_str) == Some("response_item")
-            {
-                let payload = json.get("payload")?;
-                return match payload.get("type").and_then(serde_json::Value::as_str) {
-                    Some("reasoning") => None,
-                    Some("function_call" | "function_call_output") => {
-                        Some(SessionBufferItemKind::Tool)
-                    }
-                    Some("message") => {
-                        let role = payload.get("role").and_then(serde_json::Value::as_str);
-                        if matches!(role, Some("developer" | "system")) {
-                            return Some(SessionBufferItemKind::Tool);
-                        }
-                        let (mapped_role, text) =
-                            extract_message_projection(surface_role, raw_text)?;
-                        Some(SessionBufferItemKind::Message {
-                            role: mapped_role,
-                            text,
-                        })
-                    }
-                    _ => None,
-                };
-            }
-            has_surface.then_some(SessionBufferItemKind::Tool)
-        }
-        ObservationRole::StateProbe | ObservationRole::Lifecycle => None,
+        ParsedReceiptContent::Tool { .. } => Some(SessionBufferItemKind::Tool),
     }
-}
-
-fn extract_message_projection(
-    surface_role: Option<SourceRole>,
-    raw: &str,
-) -> Option<(&'static str, String)> {
-    let (role, extracted) = extract_message_full(surface_role, raw)?;
-    let (bounded, _) = bounded_protected_text_with_limit(&extracted, MAX_BOUNDARY_MESSAGE_BYTES);
-    (!bounded.trim().is_empty()).then_some((role, bounded))
 }
 
 fn extract_content_text(content: &serde_json::Value) -> Option<String> {

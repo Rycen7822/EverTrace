@@ -208,6 +208,14 @@ impl StoreState {
             visible_session_receipts.push(receipt.as_ref());
         }
 
+        let resolve_obs_receipt = |obs_id: SourceObservationId| -> Option<&SourceReceipt> {
+            let (obs, _) = self.source_observations.get(&obs_id)?;
+            self.source_receipts
+                .get(&obs.source_receipt_ref)
+                .filter(|(r, _)| r.source_observation_id == obs_id)
+                .map(|(r, _)| r.as_ref())
+        };
+
         let mut matching_episodes: Vec<&WorkEpisode> = Vec::new();
         let mut matched_episode_ids: BTreeSet<WorkEpisodeId> = BTreeSet::new();
         let mut episode_digest_links: BTreeMap<String, WorkEpisodeId> = BTreeMap::new();
@@ -246,15 +254,7 @@ impl StoreState {
             let mut ep_blocked_or_missing = false;
             for obs_id in &ep_obs_ids {
                 committed_obs.insert(*obs_id);
-                let Some((obs, _)) = self.source_observations.get(obs_id) else {
-                    ep_blocked_or_missing = true;
-                    continue;
-                };
-                let Some((receipt, _)) = self
-                    .source_receipts
-                    .get(&obs.source_receipt_ref)
-                    .filter(|(r, _)| r.source_observation_id == *obs_id)
-                else {
+                let Some(receipt) = resolve_obs_receipt(*obs_id) else {
                     ep_blocked_or_missing = true;
                     continue;
                 };
@@ -308,14 +308,7 @@ impl StoreState {
                 let mut sources = BTreeSet::new();
                 for reference in &digest.selected_direct_refs {
                     if let Ok(obs_id) = reference.parse::<SourceObservationId>() {
-                        let Some((obs, _)) = self.source_observations.get(&obs_id) else {
-                            return Ok(None);
-                        };
-                        let Some((receipt, _)) = self
-                            .source_receipts
-                            .get(&obs.source_receipt_ref)
-                            .filter(|(r, _)| r.source_observation_id == obs_id)
-                        else {
+                        let Some(receipt) = resolve_obs_receipt(obs_id) else {
                             return Ok(None);
                         };
                         if obs_suppressed(obs_id)? {
@@ -459,72 +452,53 @@ impl StoreState {
                 None => None,
             };
             context.page.matching_count = Some(matching_episodes.len() as u64);
-            let mut items = Vec::new();
-            let mut used_bytes = 0_usize;
-            let mut has_more = false;
-            for episode in matching_episodes {
-                check()?;
-                if std::time::Instant::now() >= deadline {
-                    return Ok(O::TooLarge);
-                }
-                if after_key
-                    .is_some_and(|key| (episode.source_watermark, episode.episode_id) <= key)
-                {
-                    continue;
-                }
-                if items.len() >= usize::from(limit) {
-                    has_more = true;
-                    break;
-                }
-                let mut ep_digests = digests_by_episode
-                    .get(&episode.episode_id)
-                    .map(|map| map.values().copied().collect::<Vec<_>>())
-                    .unwrap_or_default();
-                ep_digests.sort_by(|left, right| {
-                    left.from_watermark
-                        .cmp(&right.from_watermark)
-                        .then_with(|| left.to_watermark.cmp(&right.to_watermark))
-                        .then_with(|| left.semantic_digest_id.cmp(&right.semantic_digest_id))
-                });
-                let observation_count = if !episode.source_observation_refs.is_empty() {
-                    u32::try_from(episode.source_observation_refs.len()).unwrap_or(u32::MAX)
-                } else {
-                    let burst_obs = episode
-                        .operation_burst_refs
-                        .iter()
-                        .filter_map(|id| self.operation_bursts.get(id))
-                        .flat_map(|(burst, _)| &burst.members)
-                        .flat_map(|member| member.source_observation_refs.iter().copied())
-                        .collect::<BTreeSet<_>>();
-                    u32::try_from(burst_obs.len()).unwrap_or(u32::MAX)
-                };
-                let item = SessionEpisodeTimelineItem {
-                    episode_id: episode.episode_id,
-                    episode_revision_id: episode.revision_id,
-                    phase_kind: episode.phase_contract.phase_kind,
-                    phase_label: episode.phase_contract.phase_label.clone(),
-                    local_goal: episode.phase_contract.local_goal.clone(),
-                    lifecycle_status: episode.lifecycle_status,
-                    boundary_status: episode.boundary_status,
-                    source_watermark: episode.source_watermark,
-                    observation_count,
-                    digests: ep_digests.into_iter().map(session_digest_card).collect(),
-                };
-                let item_bytes = serde_json::to_vec(&item)
-                    .map_err(|_| StoreError::StoreCorrupt)?
-                    .len();
-                if items.is_empty() && item_bytes > METADATA_REPLY_BYTES {
-                    return Ok(O::TooLarge);
-                }
-                if !items.is_empty()
-                    && used_bytes.saturating_add(item_bytes) > SESSION_EPISODES_PAGE_BYTES
-                {
-                    has_more = true;
-                    break;
-                }
-                used_bytes = used_bytes.saturating_add(item_bytes);
-                items.push(item);
-            }
+            let Some((items, has_more)) = paginate_bounded_items(
+                matching_episodes,
+                after_key,
+                usize::from(limit),
+                cancelled,
+                deadline,
+                |episode| (episode.source_watermark, episode.episode_id),
+                |episode| {
+                    let mut ep_digests = digests_by_episode
+                        .get(&episode.episode_id)
+                        .map(|map| map.values().copied().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    ep_digests.sort_by(|left, right| {
+                        left.from_watermark
+                            .cmp(&right.from_watermark)
+                            .then_with(|| left.to_watermark.cmp(&right.to_watermark))
+                            .then_with(|| left.semantic_digest_id.cmp(&right.semantic_digest_id))
+                    });
+                    let observation_count = if !episode.source_observation_refs.is_empty() {
+                        u32::try_from(episode.source_observation_refs.len()).unwrap_or(u32::MAX)
+                    } else {
+                        let burst_obs = episode
+                            .operation_burst_refs
+                            .iter()
+                            .filter_map(|id| self.operation_bursts.get(id))
+                            .flat_map(|(burst, _)| &burst.members)
+                            .flat_map(|member| member.source_observation_refs.iter().copied())
+                            .collect::<BTreeSet<_>>();
+                        u32::try_from(burst_obs.len()).unwrap_or(u32::MAX)
+                    };
+                    SessionEpisodeTimelineItem {
+                        episode_id: episode.episode_id,
+                        episode_revision_id: episode.revision_id,
+                        phase_kind: episode.phase_contract.phase_kind,
+                        phase_label: episode.phase_contract.phase_label.clone(),
+                        local_goal: episode.phase_contract.local_goal.clone(),
+                        lifecycle_status: episode.lifecycle_status,
+                        boundary_status: episode.boundary_status,
+                        source_watermark: episode.source_watermark,
+                        observation_count,
+                        digests: ep_digests.into_iter().map(session_digest_card).collect(),
+                    }
+                },
+            )?
+            else {
+                return Ok(O::TooLarge);
+            };
             if has_more {
                 context.page.next = items.last().map(|last| {
                     SessionEpisodesCursor::Episode {
@@ -552,39 +526,18 @@ impl StoreState {
                     .then_with(|| left.semantic_digest_id.cmp(&right.semantic_digest_id))
             });
             context.page.matching_count = Some(legacy_digests.len() as u64);
-            let mut cards = Vec::new();
-            let mut used_bytes = 0_usize;
-            let mut has_more = false;
-            for digest in legacy_digests {
-                check()?;
-                if std::time::Instant::now() >= deadline {
-                    return Ok(O::TooLarge);
-                }
-                if after_key
-                    .is_some_and(|key| (digest.from_watermark, digest.semantic_digest_id) <= key)
-                {
-                    continue;
-                }
-                if cards.len() >= usize::from(limit) {
-                    has_more = true;
-                    break;
-                }
-                let card = session_digest_card(digest);
-                let card_bytes = serde_json::to_vec(&card)
-                    .map_err(|_| StoreError::StoreCorrupt)?
-                    .len();
-                if cards.is_empty() && card_bytes > METADATA_REPLY_BYTES {
-                    return Ok(O::TooLarge);
-                }
-                if !cards.is_empty()
-                    && used_bytes.saturating_add(card_bytes) > SESSION_EPISODES_PAGE_BYTES
-                {
-                    has_more = true;
-                    break;
-                }
-                used_bytes = used_bytes.saturating_add(card_bytes);
-                cards.push(card);
-            }
+            let Some((cards, has_more)) = paginate_bounded_items(
+                legacy_digests,
+                after_key,
+                usize::from(limit),
+                cancelled,
+                deadline,
+                |digest| (digest.from_watermark, digest.semantic_digest_id),
+                session_digest_card,
+            )?
+            else {
+                return Ok(O::TooLarge);
+            };
             if has_more {
                 context.page.next = cards.last().map(|last| {
                     SessionEpisodesCursor::LegacyDigest {
@@ -648,6 +601,50 @@ impl StoreState {
         context.page.state = HumanContentState::Ready;
         Ok(O::Page(Box::new(context)))
     }
+}
+
+fn paginate_bounded_items<T, K: Ord, Out: serde::Serialize>(
+    source: Vec<T>,
+    after_key: Option<K>,
+    limit: usize,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+    key_fn: impl Fn(&T) -> K,
+    build_fn: impl Fn(T) -> Out,
+) -> Result<Option<(Vec<Out>, bool)>, StoreError> {
+    let mut items = Vec::new();
+    let mut used_bytes = 0_usize;
+    let mut has_more = false;
+    for entry in source {
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError::Io);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        if after_key.as_ref().is_some_and(|key| key_fn(&entry) <= *key) {
+            continue;
+        }
+        if items.len() >= limit {
+            has_more = true;
+            break;
+        }
+        let item = build_fn(entry);
+        let item_bytes = serde_json::to_vec(&item)
+            .map_err(|_| StoreError::StoreCorrupt)?
+            .len();
+        if items.is_empty() && item_bytes > METADATA_REPLY_BYTES {
+            return Ok(None);
+        }
+        if !items.is_empty() && used_bytes.saturating_add(item_bytes) > SESSION_EPISODES_PAGE_BYTES
+        {
+            has_more = true;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(item_bytes);
+        items.push(item);
+    }
+    Ok(Some((items, has_more)))
 }
 
 fn session_digest_card(digest: &SemanticDigest) -> SessionDigestCard {
