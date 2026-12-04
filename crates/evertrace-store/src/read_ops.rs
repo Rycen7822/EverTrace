@@ -36,15 +36,16 @@ use crate::{
     projections::{
         CompetingSelectionCurrentView, CompiledDirectoryContext, CompiledEntriesContext,
         CurrentFacts, InboxCurrentContext, InventoryCurrentContext, MarkNewAttemptCurrentView,
-        NegativeReviewFacts, ObservationRepositoryScopes, ReadDependencyBudget,
-        ReferenceReadContext, ScopeDirectoryReadContext, SourceArchiveMetadataContext, StoreState,
-        StoredFieldsContext, SupportRead,
+        NegativeReviewFacts, ObservationRepositoryScopes, PhysicalNormalizationState,
+        ReadDependencyBudget, ReferenceReadContext, ScopeDirectoryReadContext,
+        SourceArchiveMetadataContext, StoreState, StoredFieldsContext, SupportRead,
     },
     sqlite_state::{
         JournalTimeReader, read_admission_command_end, read_checkpoint_tool_revisions,
-        read_committed_rows, read_compiled_object_page, read_historical_revision, read_object_row,
-        read_object_rows, read_persisted_frontier, read_rows_until, read_search_fts_matches_rows,
-        read_store_meta_frontier, read_with_memory_journal_times, search_fts_present_ro,
+        read_committed_rows, read_compiled_object_page, read_historical_revision,
+        read_non_source_object_rows, read_object_row, read_object_rows, read_persisted_frontier,
+        read_rows_until, read_search_fts_matches_rows, read_store_meta_frontier,
+        read_with_memory_journal_times, search_fts_present_ro,
     },
     writer::{
         decode_committed_command, normal_search_dedup_rows, normal_search_expand_dependencies,
@@ -307,7 +308,22 @@ impl StoreReadHandle {
     }
 
     pub async fn project_current(&self) -> Result<CurrentFacts, StoreError> {
-        CurrentFacts::from_full_snapshot(self.project().await?)
+        let fast = self
+            .read_live_wal(|state, connection, cancel, _| {
+                cancel.check()?;
+                if !state.has_no_deletions_or_purges() {
+                    return Ok(None);
+                }
+                let frontier = state.committed_frontier();
+                let other_rows = read_non_source_object_rows(connection)?;
+                let facts = CurrentFacts::from_state_and_other_rows(frontier, other_rows, state)?;
+                Ok(Some(facts))
+            })
+            .await?;
+        match fast {
+            Some(facts) => Ok(facts),
+            None => CurrentFacts::from_full_snapshot(self.project().await?),
+        }
     }
 
     pub async fn project_at_frontier(
@@ -478,6 +494,44 @@ impl StoreReadHandle {
     ) -> Result<bool, StoreError> {
         self.read_live_state(move |state, _| {
             Ok(state.source_observation_revision_has_facts(&source, &revision))
+        })
+        .await
+    }
+
+    pub async fn source_ingest_watermark(
+        &self,
+        source: SourceInstanceId,
+        revision: SourceRevision,
+    ) -> Result<Option<crate::SourceIngestWatermark>, StoreError> {
+        self.read_live_state(move |state, _| Ok(state.source_ingest_watermark(&source, &revision)))
+            .await
+    }
+
+    pub async fn reconciliation_frontier_for_observations(
+        &self,
+        observation_ids: Vec<SourceObservationId>,
+    ) -> Result<ReconciliationFrontier, StoreError> {
+        let direct_ids = observation_ids.clone();
+        if let Some(frontier) = self
+            .read_live_state(move |state, _| {
+                state.try_direct_reconciliation_frontier_for_observations(&direct_ids)
+            })
+            .await?
+        {
+            return Ok(frontier);
+        }
+        self.project_current()
+            .await?
+            .reconciliation_frontier_for_observations(&observation_ids)
+    }
+
+    pub async fn physical_normalization_state(
+        &self,
+        job_id: JobId,
+        observation_id: SourceObservationId,
+    ) -> Result<Option<PhysicalNormalizationState>, StoreError> {
+        self.read_live_state(move |state, _| {
+            state.try_physical_normalization_state(job_id, observation_id)
         })
         .await
     }

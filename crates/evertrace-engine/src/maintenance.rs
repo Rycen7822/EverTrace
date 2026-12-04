@@ -1953,6 +1953,15 @@ impl BackgroundScheduler {
             .iter()
             .filter(|selected| selected.lane == BackgroundLane::Deterministic)
         {
+            if selected_job.job.kind == "physical_normalization"
+                && let Some(progress) = self
+                    .try_run_physical_normalization_direct(&selected_job.job)
+                    .await?
+            {
+                completed += progress.completed;
+                retryable |= progress.retryable;
+                continue;
+            }
             if let Some(claimed) = self.claim_job(&selected_job.job).await? {
                 if claimed.job.kind == PROCEDURE_USAGE_JOB_KIND {
                     let progress = Box::pin(self.run_procedure_consumer(claimed)).await?;
@@ -2261,23 +2270,37 @@ impl BackgroundScheduler {
                 .unwrap_or(256 * 1024)
                 .min(256 * 1024);
             let wall_time_ms = import_job.job.budget.max_wall_time_ms.min(250);
-            match self
-                .import
-                .process_queued_once(
-                    max_items,
-                    SessionImportBudget {
-                        max_bytes,
-                        max_records: import_job.job.budget.max_items.min(16) as usize,
-                        max_work_time: Duration::from_millis(wall_time_ms),
-                    },
-                )
-                .await
-            {
-                Ok((processed, pending)) => {
-                    completed += processed;
-                    retryable |= pending;
+            let max_records = import_job.job.budget.max_items.min(16) as usize;
+            let import_deadline = Instant::now() + Duration::from_millis(8_000);
+            loop {
+                match self
+                    .import
+                    .process_queued_once(
+                        max_items,
+                        SessionImportBudget {
+                            max_bytes,
+                            max_records,
+                            max_work_time: Duration::from_millis(wall_time_ms),
+                        },
+                    )
+                    .await
+                {
+                    Ok((processed, pending)) => {
+                        completed += processed;
+                        retryable |= pending;
+                        if !pending
+                            || processed == 0
+                            || Instant::now() >= import_deadline
+                            || self.capture_admission() != (CaptureAdmissionState::Normal, false)
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        retryable = true;
+                        break;
+                    }
                 }
-                Err(_) => retryable = true,
             }
         }
         Ok(BackgroundProgress {
@@ -3865,6 +3888,179 @@ impl BackgroundScheduler {
             .await
     }
 
+    async fn try_run_physical_normalization_direct(
+        &self,
+        selected: &DurableJob,
+    ) -> Result<Option<BackgroundProgress>, BackgroundSchedulerError> {
+        let Ok(observation_id) = SourceObservationId::from_str(&selected.target_revision) else {
+            return Ok(None);
+        };
+        if let Some(config) = &self.config {
+            let claimed = config
+                .admit_job()
+                .await
+                .map_err(|_| BackgroundSchedulerError::Writer)?;
+            if claimed.effective.hash() != self.runtime.effective_config_hash {
+                return Ok(Some(BackgroundProgress::default()));
+            }
+        }
+        let report_guard = Arc::clone(&self.report).read_owned().await;
+        let Some(state) = self
+            .writer
+            .physical_normalization_state(selected.job_id, observation_id)
+            .await
+            .map_err(map_writer)?
+        else {
+            return Ok(None);
+        };
+        if state.reconciliation.items.is_empty() {
+            return Ok(None);
+        }
+        let Some(current) = state.job.as_ref() else {
+            return Ok(Some(BackgroundProgress::default()));
+        };
+        if current.state != JobStatus::Queued
+            || current.target_generation != selected.target_generation
+        {
+            return Ok(Some(BackgroundProgress::default()));
+        }
+        if !capture_job_is_current(current, self.runtime.effective_config_hash) {
+            return Ok(None);
+        }
+        let Some(item) = state.reconciliation.items.iter().find(|item| {
+            item.target_kind == DirtyTargetKind::PhysicalNormalization
+                && item.target_id == current.target_revision
+                && item.source_event_seq == current.target_watermark
+                && current.target_generation == item.source_event_seq.max(1)
+        }) else {
+            return Ok(None);
+        };
+        let is_weak = match (state.observation.as_deref(), state.receipt.as_deref()) {
+            (Some(observation), Some(receipt)) => {
+                is_verified_importer_weak_normalization_pair(observation, receipt)
+            }
+            _ => false,
+        };
+        let adapter_manifests = if is_weak {
+            Vec::new()
+        } else {
+            let Some(manifests) =
+                resolve_capture_manifests(item, report_guard.as_ref(), &self.runtime)
+            else {
+                return Ok(Some(BackgroundProgress::default()));
+            };
+            manifests
+        };
+        let occurred_at_us = now_us()?;
+        let next_attempt = current
+            .attempt
+            .checked_add(1)
+            .ok_or(BackgroundSchedulerError::Store)?;
+        let lease_until_us = occurred_at_us
+            .checked_add(
+                i64::try_from(current.budget.max_wall_time_ms.min(5_000))
+                    .map_err(|_| BackgroundSchedulerError::Store)?
+                    .saturating_mul(1_000),
+            )
+            .ok_or(BackgroundSchedulerError::Store)?;
+        let lease_command = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft {
+                occurred_at_us,
+                source_kind: SourceKind::System,
+                scope: EventScope::default(),
+                causation_id: None,
+                correlation_id: None,
+                effective_config_hash: current.config_hash,
+                algorithm_revision: current.algorithm_revision.clone(),
+                payload: JournalPayload::JobLease(JobLease {
+                    job_id: current.job_id,
+                    target_generation: current.target_generation,
+                    attempt: next_attempt,
+                    lease_until_us,
+                }),
+            }],
+        )
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+        match self
+            .writer
+            .commit_if_frontier(lease_command, occurred_at_us, state.frontier)
+            .await
+        {
+            Ok(_) => {}
+            Err(WriterActorError::StaleFrontier) => {
+                return Ok(Some(BackgroundProgress::default()));
+            }
+            Err(error) => return Err(map_writer(error)),
+        }
+        let reconciliation = reconcile_observations_once(
+            ReconcileInput {
+                runtime_snapshot: self.runtime.clone(),
+                adapter_manifests,
+                liveness: Vec::new(),
+                reconciled_gaps: Vec::new(),
+                reconciled_outages: Vec::new(),
+                independent_source_reconciliations: Vec::new(),
+                effective_config_hash: self.runtime.effective_config_hash,
+                algorithm_revision: CAPTURE_ALGORITHM_REVISION.into(),
+                occurred_at_us: now_us()?,
+                max_items: current.budget.max_items as usize,
+            },
+            &self.writer,
+            &[observation_id],
+        )
+        .await;
+        drop(report_guard);
+        let Some(post) = self
+            .writer
+            .physical_normalization_state(current.job_id, observation_id)
+            .await
+            .map_err(map_writer)?
+        else {
+            return Err(BackgroundSchedulerError::Store);
+        };
+        let leased = post
+            .job
+            .filter(|job| {
+                job.job_id == current.job_id
+                    && job.state == JobStatus::Leased
+                    && job.attempt == next_attempt
+                    && job.target_generation == current.target_generation
+            })
+            .ok_or(BackgroundSchedulerError::Store)?;
+        let (outcome, reason) = if post.reconciliation.items.is_empty() {
+            (JobTerminalOutcome::Succeeded, JobTerminalReason::Completed)
+        } else {
+            match reconciliation {
+                Ok(_) => (
+                    JobTerminalOutcome::Failed,
+                    JobTerminalReason::SourceUnavailable,
+                ),
+                Err(ReconcileError::StaleFrontier) => (
+                    JobTerminalOutcome::Failed,
+                    JobTerminalReason::StaleGeneration,
+                ),
+                Err(
+                    ReconcileError::InvalidInput
+                    | ReconcileError::Spool
+                    | ReconcileError::Projection
+                    | ReconcileError::Manifest
+                    | ReconcileError::Domain
+                    | ReconcileError::Commit
+                    | ReconcileError::Acknowledgement
+                    | ReconcileError::Busy,
+                ) => (
+                    JobTerminalOutcome::Failed,
+                    JobTerminalReason::IntegrityFailure,
+                ),
+            }
+        };
+        let progress = self
+            .finish_job(&leased, post.frontier, outcome, reason)
+            .await?;
+        Ok(Some(progress))
+    }
+
     async fn enqueue_procedure_consumers(
         &self,
         snapshot: &CurrentFacts,
@@ -4976,13 +5172,17 @@ fn is_verified_importer_weak_normalization(
     let Some((observation, _)) = current.source_observation(observation_id) else {
         return false;
     };
-    if observation.validate().is_err() {
-        return false;
-    }
     let Some((receipt, _)) = current.source_receipt(observation.source_receipt_ref) else {
         return false;
     };
-    if receipt.validate().is_err() {
+    is_verified_importer_weak_normalization_pair(observation, receipt)
+}
+
+fn is_verified_importer_weak_normalization_pair(
+    observation: &evertrace_domain::evidence::SourceObservation,
+    receipt: &evertrace_domain::evidence::SourceReceipt,
+) -> bool {
+    if observation.validate().is_err() || receipt.validate().is_err() {
         return false;
     }
     let correlation = &observation.correlation;

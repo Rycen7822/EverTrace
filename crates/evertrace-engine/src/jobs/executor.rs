@@ -47,6 +47,10 @@ enum WriterRequest {
         condition: WriterCommitCondition,
         reply: oneshot::Sender<Result<CommitOutcome, WriterActorError>>,
     },
+    CommitBatch {
+        commands: Vec<(JournalCommand, i64)>,
+        reply: oneshot::Sender<Result<Vec<CommitOutcome>, WriterActorError>>,
+    },
     CreateBackup {
         backup_job_id: evertrace_domain::ids::JobId,
         config_path: PathBuf,
@@ -305,6 +309,42 @@ impl WriterHandle {
         self.readers()
             .await?
             .source_observation_revision_has_facts(source, revision)
+            .await
+            .map_err(map_store_error)
+    }
+
+    pub async fn source_ingest_watermark(
+        &self,
+        source: evertrace_domain::evidence::SourceInstanceId,
+        revision: evertrace_domain::evidence::SourceRevision,
+    ) -> Result<Option<evertrace_store::SourceIngestWatermark>, WriterActorError> {
+        self.readers()
+            .await?
+            .source_ingest_watermark(source, revision)
+            .await
+            .map_err(map_store_error)
+    }
+
+    pub async fn reconciliation_frontier_for_observations(
+        &self,
+        observation_ids: Vec<evertrace_domain::ids::SourceObservationId>,
+    ) -> Result<ReconciliationFrontier, WriterActorError> {
+        self.readers()
+            .await?
+            .reconciliation_frontier_for_observations(observation_ids)
+            .await
+            .map_err(map_store_error)
+    }
+
+    pub async fn physical_normalization_state(
+        &self,
+        job_id: evertrace_domain::ids::JobId,
+        observation_id: evertrace_domain::ids::SourceObservationId,
+    ) -> Result<Option<evertrace_store::projections::PhysicalNormalizationState>, WriterActorError>
+    {
+        self.readers()
+            .await?
+            .physical_normalization_state(job_id, observation_id)
             .await
             .map_err(map_store_error)
     }
@@ -908,6 +948,18 @@ impl WriterHandle {
         .await
     }
 
+    pub async fn commit_batch(
+        &self,
+        commands: Vec<(JournalCommand, i64)>,
+    ) -> Result<Vec<CommitOutcome>, WriterActorError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(WriterRequest::CommitBatch { commands, reply })
+            .await
+            .map_err(|_| WriterActorError::Stopped)?;
+        response.await.map_err(|_| WriterActorError::Stopped)?
+    }
+
     async fn commit_with_condition(
         &self,
         command: JournalCommand,
@@ -1272,6 +1324,61 @@ async fn run_writer(
                         )
                     });
                     let reconcile = result.is_ok() && object_deletion_relevant(&command);
+                    let mut reconciled_frontier = None;
+                    if reconcile {
+                        match Box::pin(reconcile_object_deletions(writer)).await {
+                            Ok(frontier) => reconciled_frontier = frontier,
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                return Err(error);
+                            }
+                        }
+                    }
+                    let _ = reply.send(result);
+                    if let Some(frontier) = reconciled_frontier.or(notify) {
+                        recall_frontier.send_replace(frontier);
+                    }
+                    if let Some(frontier) = reconciled_frontier.or(background_notify) {
+                        background_frontier.send_replace(frontier);
+                    }
+                    if let Some(error) = fatal {
+                        return Err(error);
+                    }
+                }
+                WriterRequest::CommitBatch { commands, reply } => {
+                    let writer = writer.as_mut().ok_or(WriterActorError::Stopped)?;
+                    let result = writer
+                        .commit_batch(&commands)
+                        .await
+                        .map_err(map_store_error);
+                    let notify = result.as_ref().ok().and_then(|outcomes| {
+                        commands
+                            .iter()
+                            .zip(outcomes.iter())
+                            .filter(|((command, _), _)| recall_relevant(command))
+                            .map(|(_, outcome)| outcome.last_seq)
+                            .max()
+                    });
+                    let background_notify = result.as_ref().ok().and_then(|outcomes| {
+                        commands
+                            .iter()
+                            .zip(outcomes.iter())
+                            .filter(|((command, _), outcome)| {
+                                !outcome.replayed && background_relevant(command)
+                            })
+                            .map(|(_, outcome)| outcome.last_seq)
+                            .max()
+                    });
+                    let fatal = result.as_ref().err().copied().filter(|error| {
+                        matches!(
+                            error,
+                            WriterActorError::Store | WriterActorError::StoreCorrupt
+                        )
+                    });
+                    let reconcile = result.is_ok()
+                        && commands
+                            .iter()
+                            .any(|(command, _)| object_deletion_relevant(command));
                     let mut reconciled_frontier = None;
                     if reconcile {
                         match Box::pin(reconcile_object_deletions(writer)).await {

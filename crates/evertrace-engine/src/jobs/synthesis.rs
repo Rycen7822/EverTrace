@@ -1055,6 +1055,9 @@ impl SynthesisPlanner {
                     evertrace_domain::semantic::SemanticCompleteness::Partial;
             }
         }
+        if !physical_only {
+            append_unreferenced_input_omission(&mut application, &request.selected_direct_refs);
+        }
         if let Some(episode) = &episode {
             isolate_invalid_candidates(&mut application, episode, request.current)?;
         }
@@ -2383,6 +2386,57 @@ fn materialize_application(
     })
 }
 
+fn append_unreferenced_input_omission(
+    application: &mut SemanticDigestApplication,
+    selected_direct_refs: &[String],
+) {
+    let cited = [
+        &application.progress_delta,
+        &application.decision_delta,
+        &application.failed_routes,
+        &application.resolved_items,
+        &application.open_loops,
+        &application.outcome_delta,
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|item| item.direct_refs.iter())
+    .chain(
+        application
+            .omissions
+            .iter()
+            .flat_map(|item| item.direct_refs.iter()),
+    )
+    .collect::<std::collections::BTreeSet<_>>();
+    if cited.is_empty()
+        || cited
+            .iter()
+            .any(|reference| selected_direct_refs.binary_search(reference).is_err())
+    {
+        return;
+    }
+    let unreferenced = selected_direct_refs
+        .iter()
+        .filter(|reference| !cited.contains(reference))
+        .cloned()
+        .collect::<Vec<_>>();
+    if unreferenced.is_empty() || application.omissions.len() >= 64 {
+        return;
+    }
+    application
+        .omissions
+        .push(evertrace_domain::semantic::SemanticOmission {
+            category: "unreferenced_input".into(),
+            reason:
+                "Supplied episode observations were not individually cited in model summary items."
+                    .into(),
+            direct_refs: unreferenced,
+        });
+    if application.completeness == evertrace_domain::semantic::SemanticCompleteness::Complete {
+        application.completeness = evertrace_domain::semantic::SemanticCompleteness::Partial;
+    }
+}
+
 fn atom_payload_scopes(
     payload: &evertrace_domain::semantic::AtomProposalPayload,
 ) -> Vec<&evertrace_domain::semantic::AtomScope> {
@@ -2764,6 +2818,66 @@ mod daily_usage_tests {
         );
         assert_eq!(app.omissions[0].direct_refs, vec!["obs:aaa", "obs:ccc"]);
         assert!(app.validate().is_ok());
+    }
+
+    #[test]
+    fn append_unreferenced_input_omission_covers_missing_refs_and_rejects_hallucinations() {
+        let selected = vec!["obs:aaa".into(), "obs:bbb".into(), "obs:ccc".into()];
+        let mut partial = SemanticDigestApplication {
+            progress_delta: vec![evertrace_domain::semantic::SemanticStructuredDelta {
+                label: "step".into(),
+                value: "recorded".into(),
+                direct_refs: vec!["obs:aaa".into()],
+            }],
+            decision_delta: Vec::new(),
+            failed_routes: Vec::new(),
+            resolved_items: Vec::new(),
+            open_loops: Vec::new(),
+            outcome_delta: Vec::new(),
+            omissions: Vec::new(),
+            candidates: Vec::new(),
+            completeness: evertrace_domain::semantic::SemanticCompleteness::Complete,
+        };
+        append_unreferenced_input_omission(&mut partial, &selected);
+        assert_eq!(partial.omissions.len(), 1);
+        assert_eq!(partial.omissions[0].category, "unreferenced_input");
+        assert_eq!(partial.omissions[0].direct_refs, vec!["obs:bbb", "obs:ccc"]);
+        assert_eq!(
+            partial.completeness,
+            evertrace_domain::semantic::SemanticCompleteness::Partial
+        );
+
+        let mut hallucinated = SemanticDigestApplication {
+            progress_delta: vec![evertrace_domain::semantic::SemanticStructuredDelta {
+                label: "step".into(),
+                value: "bad".into(),
+                direct_refs: vec!["obs:aaa".into(), "obs:unknown".into()],
+            }],
+            decision_delta: Vec::new(),
+            failed_routes: Vec::new(),
+            resolved_items: Vec::new(),
+            open_loops: Vec::new(),
+            outcome_delta: Vec::new(),
+            omissions: Vec::new(),
+            candidates: Vec::new(),
+            completeness: evertrace_domain::semantic::SemanticCompleteness::Complete,
+        };
+        append_unreferenced_input_omission(&mut hallucinated, &selected);
+        assert!(hallucinated.omissions.is_empty());
+
+        let mut empty = SemanticDigestApplication {
+            progress_delta: Vec::new(),
+            decision_delta: Vec::new(),
+            failed_routes: Vec::new(),
+            resolved_items: Vec::new(),
+            open_loops: Vec::new(),
+            outcome_delta: Vec::new(),
+            omissions: Vec::new(),
+            candidates: Vec::new(),
+            completeness: evertrace_domain::semantic::SemanticCompleteness::Complete,
+        };
+        append_unreferenced_input_omission(&mut empty, &selected);
+        assert!(empty.omissions.is_empty());
     }
 
     #[test]

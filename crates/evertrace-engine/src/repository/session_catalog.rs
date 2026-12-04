@@ -378,7 +378,7 @@ fn qualified_adapter_roots(
     adapter_roots
 }
 
-fn combine_repository_trust(
+pub(super) fn combine_repository_trust(
     codex: RepositoryTrustResult,
     pi: RepositoryTrustResult,
 ) -> RepositoryTrustResult {
@@ -489,7 +489,7 @@ pub(super) fn read_repository_trust_at(
     }
 }
 
-fn read_pi_repository_trust_at(
+pub(super) fn read_pi_repository_trust_at(
     adapter_root: &Path,
     repository_path: Option<&str>,
     deadline: Instant,

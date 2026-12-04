@@ -208,6 +208,13 @@ SELECT row_id, row_class, object_family, object_kind, object_id, current_revisio
 lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, \
 worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, \
 projection_generation FROM object_rows ORDER BY row_id";
+const SELECT_NON_SOURCE_OBJECT_ROWS: &str = "\
+SELECT row_id, row_class, object_family, object_kind, object_id, current_revision_id, \
+lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, \
+worktree_id, task_id, workstream_id, session_id, payload_json, source_event_seq, \
+projection_generation FROM object_rows \
+WHERE object_kind IS NULL OR object_kind NOT IN ('source_receipt', 'source_observation', 'evidence_surface') \
+ORDER BY row_id";
 const SELECT_PROJECTION_OBJECTS: &str = "\
 SELECT row_id, row_class, object_family, object_kind, object_id, current_revision_id, \
  lifecycle, epistemic, authority, publication_state, support_state, project_id, repository_id, \
@@ -267,6 +274,12 @@ pub(crate) struct StartupSqliteState {
 pub(crate) struct AtomicProjectionDelta<'a> {
     pub(crate) objects: &'a [ObjectRow],
     pub(crate) relations: &'a [RelationProjectionRow],
+    pub(crate) search: &'a [SearchProjectionRow],
+    pub(crate) frontier: u64,
+}
+
+pub(crate) struct IncrementalProjectionDelta<'a> {
+    pub(crate) objects: &'a [ObjectRow],
     pub(crate) search: &'a [SearchProjectionRow],
     pub(crate) frontier: u64,
 }
@@ -687,18 +700,6 @@ impl SqliteState {
         self.ensure_usable()?;
         self.revalidate()?;
         self.observe()?;
-        if !journal_rows.is_empty() {
-            let first = journal_rows.first().ok_or(StoreError::StoreCorrupt)?.seq;
-            let last = journal_rows.last().ok_or(StoreError::StoreCorrupt)?.seq;
-            if first.checked_add(journal_rows.len() as u64 - 1) != Some(last)
-                || journal_rows
-                    .windows(2)
-                    .any(|pair| pair[0].seq >= pair[1].seq)
-                || last != delta.frontier
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-        }
         for row in delta.objects {
             row.validate()?;
             if row.source_event_seq > delta.frontier {
@@ -714,6 +715,62 @@ impl SqliteState {
         for row in delta.search {
             row.validate()?;
             if row.source_event_seq > delta.frontier {
+                return Err(StoreError::StoreCorrupt);
+            }
+        }
+        self.commit_delta_tx(journal_rows, delta.frontier, |connection| {
+            sync_object_rows(connection, delta.objects)?;
+            sync_relation_rows(connection, delta.relations)?;
+            let deleted_search_rows = sync_search_rows(connection, delta.search)?;
+            before_commit(&deleted_search_rows)?;
+            Ok(deleted_search_rows)
+        })
+    }
+
+    pub(crate) fn commit_incremental_delta(
+        &mut self,
+        journal_rows: &[JournalRow],
+        delta: &IncrementalProjectionDelta<'_>,
+    ) -> Result<(), StoreError> {
+        self.ensure_usable()?;
+        for row in delta.objects {
+            row.validate()?;
+            if row.source_event_seq > delta.frontier {
+                return Err(StoreError::StoreCorrupt);
+            }
+        }
+        for row in delta.search {
+            row.validate()?;
+            if row.source_event_seq > delta.frontier {
+                return Err(StoreError::StoreCorrupt);
+            }
+        }
+        self.commit_delta_tx(journal_rows, delta.frontier, |connection| {
+            for row in delta.objects {
+                upsert_object_row(connection, row)?;
+            }
+            for row in delta.search {
+                upsert_search_row(connection, row)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn commit_delta_tx<T>(
+        &mut self,
+        journal_rows: &[JournalRow],
+        frontier: u64,
+        apply_projections: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if !journal_rows.is_empty() {
+            let first = journal_rows.first().ok_or(StoreError::StoreCorrupt)?.seq;
+            let last = journal_rows.last().ok_or(StoreError::StoreCorrupt)?.seq;
+            if first.checked_add(journal_rows.len() as u64 - 1) != Some(last)
+                || journal_rows
+                    .windows(2)
+                    .any(|pair| pair[0].seq >= pair[1].seq)
+                || last != frontier
+            {
                 return Err(StoreError::StoreCorrupt);
             }
         }
@@ -735,7 +792,7 @@ impl SqliteState {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|_| StoreError::Io)?;
         let mut poison = false;
-        let outcome: Result<Vec<String>, StoreError> = (|| {
+        let outcome: Result<T, StoreError> = (|| {
             revalidate_physical(&directory.0, directory.1, &file.0, file.1)?;
             let observed: i64 = connection
                 .pragma_query_value(None, "data_version", |row| row.get(0))
@@ -787,38 +844,36 @@ impl SqliteState {
                     )
                     .map_err(precommit_error)?;
             }
-            sync_object_rows(connection, delta.objects)?;
-            sync_relation_rows(connection, delta.relations)?;
-            let deleted_search_rows = sync_search_rows(connection, delta.search)?;
             let updated = connection
                 .execute(
                     "UPDATE store_meta SET frontier = ?1 WHERE id = 1",
-                    params![delta.frontier.to_be_bytes().as_slice()],
+                    params![frontier.to_be_bytes().as_slice()],
                 )
                 .map_err(precommit_error)?;
             if updated != 1 {
                 return Err(StoreError::StoreCorrupt);
             }
-            before_commit(&deleted_search_rows)?;
-            Ok(deleted_search_rows)
+            apply_projections(connection)
         })();
-        let deleted_search_rows = match outcome {
+        let result = match outcome {
             Ok(_) if fail_commit => {
                 let _ = connection.execute_batch("ROLLBACK");
                 poison = true;
-                Vec::new()
+                None
             }
-            Ok(deleted) => {
+            Ok(value) => {
                 if connection.execute_batch("COMMIT").is_err() {
                     poison = true;
+                    None
+                } else {
+                    Some(value)
                 }
-                deleted
             }
             Err(error) => {
                 let rollback = connection.execute_batch("ROLLBACK");
                 if rollback.is_err() || !connection.is_autocommit() {
                     poison = true;
-                    Vec::new()
+                    None
                 } else {
                     return Err(error);
                 }
@@ -831,8 +886,8 @@ impl SqliteState {
             return Err(self.poison());
         }
         self.commit_epoch = self.commit_epoch.saturating_add(1);
-        self.frontier = delta.frontier;
-        Ok(deleted_search_rows)
+        self.frontier = frontier;
+        result.ok_or(StoreError::StoreCorrupt)
     }
 
     #[cfg(test)]
@@ -934,6 +989,10 @@ impl SqliteState {
 
     pub(crate) fn object_rows(&self) -> Result<Vec<ObjectRow>, StoreError> {
         self.with_connection(read_object_rows)
+    }
+
+    pub(crate) fn non_source_object_rows(&self) -> Result<Vec<ObjectRow>, StoreError> {
+        self.with_connection(read_non_source_object_rows)
     }
 
     pub(crate) fn compiled_object_page(
@@ -2323,6 +2382,12 @@ pub(crate) fn read_historical_revision(
 
 pub(crate) fn read_object_rows(connection: &Connection) -> Result<Vec<ObjectRow>, StoreError> {
     read_object_rows_query(connection, SELECT_OBJECT_ROWS, || Ok(()))
+}
+
+pub(crate) fn read_non_source_object_rows(
+    connection: &Connection,
+) -> Result<Vec<ObjectRow>, StoreError> {
+    read_object_rows_query(connection, SELECT_NON_SOURCE_OBJECT_ROWS, || Ok(()))
 }
 
 fn read_object_rows_query(

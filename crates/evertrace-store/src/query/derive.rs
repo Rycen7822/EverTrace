@@ -680,7 +680,7 @@ fn normalized_lifecycle(value: Option<&str>) -> &'static str {
     }
 }
 
-pub(super) fn surface_row(
+pub(crate) fn surface_row(
     surface: &EvidenceSurface,
     receipt: &SourceReceipt,
     seq: u64,

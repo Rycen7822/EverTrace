@@ -178,7 +178,26 @@ pub(super) async fn handle_observe_session_source(
                 .await
                 .map_err(|_| ErrorCode::Untrusted)?
             {
-                let persist = (has_current && learned_pi_root).then_some(base_report);
+                let persist = if has_current {
+                    learned_pi_root.then_some(base_report)
+                } else {
+                    let source_reference =
+                        format!("native_session_source_observation:{}", req.request_id);
+                    if let Ok(observed) = observe_session_source_report(
+                        &observation.transcript_path,
+                        &observation.session_id,
+                        observation.agent_id.as_deref(),
+                        &source_reference,
+                        deadline,
+                    ) {
+                        for root in observed.session_catalog_roots {
+                            base_report.merge_session_root(root);
+                        }
+                        Some(base_report)
+                    } else {
+                        learned_pi_root.then_some(base_report)
+                    }
+                };
                 return Ok((
                     Response::SessionSourceObserved(SessionSourceObservedResponse {
                         changed: false,

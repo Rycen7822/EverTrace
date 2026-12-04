@@ -23,7 +23,9 @@ use crate::{
         CurrentFacts, ProjectionSnapshot, ReconciliationArtifactDescriptor,
         ReconciliationArtifactFrontier, ReconciliationFrontier, StoreState,
     },
-    sqlite_state::{AtomicProjectionDelta, SqliteHandle, SqliteStamp, SqliteState},
+    sqlite_state::{
+        AtomicProjectionDelta, IncrementalProjectionDelta, SqliteHandle, SqliteStamp, SqliteState,
+    },
 };
 
 /// Existing native handles only: no replay, projection repair, or content verification.
@@ -1512,6 +1514,24 @@ impl JournalWriter {
         };
         let rows = rows_for_append(&prepared, self.next_seq, ingested_at_us)?;
         let last_seq = rows.last().ok_or(StoreError::StoreCorrupt)?.seq;
+        if self
+            .state_read()?
+            .can_commit_incrementally(command, &retirements, true)
+        {
+            let first_seq = self.next_seq;
+            let next_seq_after = self
+                .next_seq
+                .checked_add(u64::from(prepared.event_count))
+                .ok_or(StoreError::StoreCorrupt)?;
+            self.apply_incremental_commit(&[(command, rows.as_slice())], &rows, next_seq_after)?;
+            return Ok(CommitOutcome {
+                command_id: prepared.command_id,
+                first_seq,
+                last_seq,
+                event_ids: rows.into_iter().map(|row| row.event_id).collect(),
+                replayed: false,
+            });
+        }
         let next_state = self
             .state_read()?
             .prepare_command(command, &retirements, &rows)?;
@@ -1558,6 +1578,124 @@ impl JournalWriter {
             event_ids: rows.into_iter().map(|row| row.event_id).collect(),
             replayed: false,
         })
+    }
+
+    pub async fn commit_batch(
+        &mut self,
+        commands: &[(JournalCommand, i64)],
+    ) -> Result<Vec<CommitOutcome>, StoreError> {
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+        if commands.len() == 1 {
+            return Ok(vec![self.commit(&commands[0].0, commands[0].1).await?]);
+        }
+        let mut prepared_list = Vec::with_capacity(commands.len());
+        let mut seen_ids = BTreeSet::new();
+        let mut can_batch = true;
+        {
+            let state = self.state_read()?;
+            for (command, ingested_at_us) in commands {
+                if *ingested_at_us < 0
+                    || command.events().iter().any(|event| {
+                        event.algorithm_revision == crate::restore::LEDGER_REVISION
+                            || is_recall_retirement(&event.algorithm_revision)
+                    })
+                {
+                    return Err(StoreError::InvalidInput);
+                }
+                let prepared = prepare_command(command)?;
+                if !seen_ids.insert(prepared.command_id) {
+                    can_batch = false;
+                    break;
+                }
+                if !self.existing_command_rows(prepared.command_id)?.is_empty() {
+                    can_batch = false;
+                    break;
+                }
+                let retirements = state.compile_recall_retirements(
+                    command.events().iter().map(|event| {
+                        (
+                            &event.payload,
+                            event.occurred_at_us,
+                            event.effective_config_hash,
+                        )
+                    }),
+                    None,
+                )?;
+                if !state.can_commit_incrementally(command, &retirements, false) {
+                    can_batch = false;
+                    break;
+                }
+                prepared_list.push(prepared);
+            }
+        }
+        if !can_batch {
+            let mut outcomes = Vec::with_capacity(commands.len());
+            for (command, ingested_at_us) in commands {
+                outcomes.push(self.commit(command, *ingested_at_us).await?);
+            }
+            return Ok(outcomes);
+        }
+        let _ = self.physical_stamp()?;
+        let mut cursor_seq = self.next_seq;
+        let mut per_cmd_rows = Vec::with_capacity(commands.len());
+        let mut all_rows = Vec::new();
+        for (prepared, (_, ingested_at_us)) in prepared_list.iter().zip(commands.iter()) {
+            let rows = rows_for_append(prepared, cursor_seq, *ingested_at_us)?;
+            cursor_seq = cursor_seq
+                .checked_add(u64::from(prepared.event_count))
+                .ok_or(StoreError::StoreCorrupt)?;
+            all_rows.extend(rows.iter().cloned());
+            per_cmd_rows.push(rows);
+        }
+        let items = commands
+            .iter()
+            .zip(per_cmd_rows.iter())
+            .map(|((command, _), rows)| (command, rows.as_slice()))
+            .collect::<Vec<_>>();
+        self.apply_incremental_commit(&items, &all_rows, cursor_seq)?;
+        let mut outcomes = Vec::with_capacity(commands.len());
+        for (prepared, rows) in prepared_list.into_iter().zip(per_cmd_rows) {
+            let first_seq = rows.first().ok_or(StoreError::StoreCorrupt)?.seq;
+            let last_seq = rows.last().ok_or(StoreError::StoreCorrupt)?.seq;
+            outcomes.push(CommitOutcome {
+                command_id: prepared.command_id,
+                first_seq,
+                last_seq,
+                event_ids: rows.into_iter().map(|row| row.event_id).collect(),
+                replayed: false,
+            });
+        }
+        Ok(outcomes)
+    }
+
+    fn apply_incremental_commit(
+        &mut self,
+        items: &[(&JournalCommand, &[crate::JournalRow])],
+        all_rows: &[crate::JournalRow],
+        next_seq_after: u64,
+    ) -> Result<(), StoreError> {
+        let incremental = self.state_read()?.prepare_incremental_batch(items)?;
+        let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
+        let commit_epoch = {
+            let mut sqlite = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
+            sqlite.commit_incremental_delta(
+                all_rows,
+                &IncrementalProjectionDelta {
+                    objects: &incremental.objects,
+                    search: &incremental.search,
+                    frontier: incremental.frontier,
+                },
+            )?;
+            sqlite.commit_epoch()
+        };
+        self._lock.validate_held()?;
+        self.next_seq = next_seq_after;
+        state_guard.apply_incremental_batch_in_place(items)?;
+        drop(state_guard);
+        self.readers.note_commit_epoch(commit_epoch);
+        Ok(())
     }
 
     /// Restore and validate current objects without driving unrelated indexes.
@@ -2637,6 +2775,19 @@ impl JournalWriter {
     }
 
     pub async fn project_current(&self, indexes: bool) -> Result<CurrentFacts, StoreError> {
+        let live = self.validate_live_state(indexes)?;
+        let fast = self.state_read()?.has_no_deletions_or_purges();
+        if fast {
+            let other_rows = self.lock_sqlite()?.non_source_object_rows()?;
+            let guard = self.state_read()?;
+            let facts = CurrentFacts::from_state_and_other_rows(live.frontier, other_rows, &guard)?;
+            drop(guard);
+            self._lock.validate_held()?;
+            if self.physical_stamp()? != live {
+                return Err(StoreError::StoreCorrupt);
+            }
+            return Ok(facts);
+        }
         CurrentFacts::from_full_snapshot(self.load_live_snapshot(indexes)?)
     }
 
@@ -4780,5 +4931,371 @@ mod tests {
         assert_eq!(hashes.get(&live_row_id).map(String::as_str), Some("h-live"));
         assert!(!hashes.contains_key("row:deleted-before-crash"));
         reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incremental_and_batch_commits_match_full_projection_and_l0002() {
+        use crate::{
+            DirtyTarget, DirtyTargetKind, DurableJob, JobBudget, JobLease, JobStatus,
+            JobTerminalAudit, JobTerminalOutcome, JobTerminalReason, NormalizationWatermark,
+            OutboxEntry, SourceIngestWatermark,
+        };
+        use evertrace_domain::{
+            evidence::{
+                CaptureCompleteness, ContentTrust, CorrelationStrength, EvidenceByteRange,
+                EvidenceSourceKind, HostCorrelationEvidence, HostOccurrence, IdentityStrength,
+                NormalizationState, ObservationRole, PairingState, SourceArchiveMode,
+                SourceInstanceId, SourceObservation, SourceReceipt, SourceRecordIdentity,
+                SourceRevision, SourceRevisionMode, SourceRole, hex, payload_fingerprint,
+                source_observation_id, source_receipt_id,
+            },
+            ids::JobId,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = private_store_root(&temp);
+        chmod_private(temp.path());
+        let mut writer = JournalWriter::open(&root).await.unwrap();
+        let instance = SourceInstanceId::parse("inc-test-01").unwrap();
+        let revision = SourceRevision::parse("rev-01").unwrap();
+        let mut batch = Vec::new();
+        let mut obs_ids = Vec::new();
+        for idx in 1..=4_u64 {
+            let record = SourceRecordIdentity::parse(format!("line:{idx}")).unwrap();
+            let obs_id = source_observation_id(&instance, &revision, &record).unwrap();
+            let rec_id = source_receipt_id(&instance, &revision, &record).unwrap();
+            let text = format!("batch message {idx}");
+            let digest = hex(&payload_fingerprint(1, text.as_bytes(), None).unwrap());
+            let receipt = SourceReceipt {
+                source_receipt_id: rec_id,
+                source_observation_id: obs_id,
+                source_kind: EvidenceSourceKind::PiSessionJsonl,
+                identity_domain: "pi-session-jsonl-v1".into(),
+                source_instance_id: instance.clone(),
+                source_revision: revision.clone(),
+                source_revision_mode: SourceRevisionMode::Append,
+                previous_source_revision: None,
+                source_ref: "session:inc-test-01".into(),
+                source_session_ref: "inc-test-01".into(),
+                source_sequence: idx,
+                source_sequence_origin: Some(1),
+                close_watermark: None,
+                source_record_identity: record.clone(),
+                event_time_us: 1_000 + idx as i64,
+                event_time_provenance: None,
+                recorded_at_us: 2_000 + idx as i64,
+                identity_strength: IdentityStrength::StableSourceSequence,
+                capture_completeness: CaptureCompleteness::Complete,
+                observation_role: ObservationRole::Other,
+                cas_ref: digest.clone(),
+                protected_length: text.len() as u64,
+                original_length: text.len() as u64,
+                protected_secret_digest: None,
+                redaction_spans: Vec::new(),
+                protected_presentation: None,
+                archive_mode: SourceArchiveMode::Exact,
+                source_byte_range: None,
+                spool_byte_range: EvidenceByteRange { start: 0, end: 64 },
+                adapter_manifest_ref: "pi-session-import-v1".into(),
+                eligible_event_manifest_ref: "pi-session-import-events-v1".into(),
+                adapter_revision: 1,
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                protection_key_generation: 1,
+                repository_instance_id: None,
+                worktree_instance_id: None,
+                task_id: None,
+                lifecycle: None,
+                unsupported_record_classification: None,
+            };
+            let observation = SourceObservation {
+                source_observation_id: obs_id,
+                source_receipt_ref: rec_id,
+                source_instance_id: instance.clone(),
+                source_revision: revision.clone(),
+                source_record_identity: record,
+                source_role: SourceRole::Imported,
+                content_trust: ContentTrust::ImportedClaim,
+                identity_strength: IdentityStrength::StableSourceSequence,
+                capture_completeness: CaptureCompleteness::Complete,
+                observation_role: ObservationRole::Other,
+                payload_fingerprint: digest,
+                correlation: HostCorrelationEvidence {
+                    occurrence_schema_version: 1,
+                    adapter_revision: 1,
+                    adapter_manifest_ref: "pi-session-import-v1".into(),
+                    pairing_role: ObservationRole::Other,
+                    admission: evertrace_domain::evidence::CorrelationAdmission::Unavailable,
+                    host_instance_id: None,
+                    host_trace_lineage_id: None,
+                    host_lane_key: None,
+                    canonical_event_family: None,
+                    native_request_id: None,
+                    physical_execution_ordinal: None,
+                    partial_correlation_ref: None,
+                    possible_duplicate_group_id: None,
+                    field_provenance: Vec::new(),
+                    strong_gate_receipt_ref: None,
+                },
+                source_local_evidence: None,
+                scope_effect_claims: Vec::new(),
+                adapter_revision: 1,
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+            };
+            receipt.validate().expect("receipt invalid");
+            observation.validate().expect("observation invalid");
+            let surface = crate::search::build_evidence_surface(
+                &receipt,
+                &observation,
+                text.as_bytes(),
+                true,
+            )
+            .unwrap()
+            .expect("surface expected");
+            surface.validate().expect("surface invalid");
+            let surface_dirty = DirtyTarget {
+                target_kind: DirtyTargetKind::EvidenceSurface,
+                target_id: obs_id.to_string(),
+                algorithm_revision: "capture-v1".into(),
+                source_watermark: idx,
+            };
+            let dirty = DirtyTarget {
+                target_kind: DirtyTargetKind::PhysicalNormalization,
+                target_id: obs_id.to_string(),
+                algorithm_revision: "capture-v1".into(),
+                source_watermark: idx,
+            };
+            let watermark = SourceIngestWatermark {
+                source_instance_id: instance.clone(),
+                source_revision: revision.clone(),
+                source_sequence: idx,
+                confirmed_prefix_digest: None,
+                earlier_prefix: None,
+            };
+            let outbox = OutboxEntry {
+                outbox_id: format!("outbox:{idx}"),
+                dirty: dirty.clone(),
+            };
+            let cmd = JournalCommand::new(
+                CommandId::new_v7(),
+                vec![
+                    JournalEventDraft::runtime(
+                        2_000 + idx as i64,
+                        [1u8; 32],
+                        "capture-v1",
+                        JournalPayload::SourceReceiptRecorded(Box::new(receipt)),
+                    ),
+                    JournalEventDraft::runtime(
+                        2_000 + idx as i64,
+                        [1u8; 32],
+                        "capture-v1",
+                        JournalPayload::SourceObservationRecorded(Box::new(observation)),
+                    ),
+                    JournalEventDraft::runtime(
+                        2_000 + idx as i64,
+                        [1u8; 32],
+                        "capture-v1",
+                        JournalPayload::SourceIngestWatermark(watermark),
+                    ),
+                    JournalEventDraft::runtime(
+                        2_000 + idx as i64,
+                        [1u8; 32],
+                        "capture-v1",
+                        JournalPayload::EvidenceSurfaceRecorded(Box::new(surface)),
+                    ),
+                    JournalEventDraft::runtime(
+                        2_000 + idx as i64,
+                        [1u8; 32],
+                        "capture-v1",
+                        JournalPayload::DirtyTarget(surface_dirty),
+                    ),
+                    JournalEventDraft::runtime(
+                        2_000 + idx as i64,
+                        [1u8; 32],
+                        "capture-v1",
+                        JournalPayload::DirtyTarget(dirty),
+                    ),
+                    JournalEventDraft::runtime(
+                        2_000 + idx as i64,
+                        [1u8; 32],
+                        "capture-v1",
+                        JournalPayload::OutboxEnqueued(outbox),
+                    ),
+                ],
+            )
+            .unwrap();
+            obs_ids.push(obs_id);
+            batch.push((cmd, 2_000 + idx as i64));
+        }
+        let outcomes = writer.commit_batch(&batch).await.unwrap();
+        assert_eq!(outcomes.len(), 4);
+        assert!(outcomes.iter().all(|o| !o.replayed));
+
+        // Verify O(1) direct reads for watermark + reconciliation frontier.
+        let readers = writer.read_handle();
+        let wm = readers
+            .source_ingest_watermark(instance.clone(), revision.clone())
+            .await
+            .unwrap()
+            .expect("watermark should exist");
+        assert_eq!(wm.source_sequence, 4);
+        let direct_frontier = readers
+            .reconciliation_frontier_for_observations(vec![obs_ids[0]])
+            .await
+            .unwrap();
+        assert_eq!(direct_frontier.items.len(), 1);
+        assert_eq!(direct_frontier.items[0].target_id, obs_ids[0].to_string());
+
+        // Exercise incremental JobState -> JobLease -> HostOccurrence + NormalizationWatermark -> JobState(Succeeded).
+        let job_id = JobId::new_v7();
+        let dirty_seq = direct_frontier.items[0].source_event_seq;
+        let mut job = DurableJob {
+            job_id,
+            idempotency_key: format!("physical_normalization:{}", obs_ids[0]),
+            target_revision: obs_ids[0].to_string(),
+            target_watermark: dirty_seq,
+            target_generation: dirty_seq.max(1),
+            kind: "physical_normalization".into(),
+            algorithm_revision: "capture-v1".into(),
+            model_id: None,
+            priority: 0,
+            state: JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [1u8; 32],
+            budget: JobBudget {
+                max_items: 1,
+                max_bytes: None,
+                max_wall_time_ms: 5_000,
+                max_input_tokens: None,
+                max_output_tokens: None,
+                max_calls: None,
+            },
+            terminal: None,
+            lease_until_us: None,
+        };
+        let queue_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                3_000,
+                [1u8; 32],
+                "capture-v1",
+                JournalPayload::JobState(job.clone()),
+            )],
+        )
+        .unwrap();
+        writer.commit(&queue_cmd, 3_000).await.unwrap();
+        let phys_state = readers
+            .physical_normalization_state(job_id, obs_ids[0])
+            .await
+            .unwrap()
+            .expect("direct physical state should resolve");
+        assert_eq!(phys_state.job.as_ref().map(|j| j.job_id), Some(job_id));
+        assert_eq!(phys_state.reconciliation.items.len(), 1);
+
+        let lease_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                3_100,
+                [1u8; 32],
+                "capture-v1",
+                JournalPayload::JobLease(JobLease {
+                    job_id,
+                    target_generation: job.target_generation,
+                    attempt: 2,
+                    lease_until_us: 8_100,
+                }),
+            )],
+        )
+        .unwrap();
+        writer.commit(&lease_cmd, 3_100).await.unwrap();
+
+        let norm_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![
+                JournalEventDraft::runtime(
+                    3_200,
+                    [1u8; 32],
+                    "capture-v1",
+                    JournalPayload::HostOccurrenceNormalized(Box::new(HostOccurrence {
+                        host_occurrence_id:
+                            evertrace_domain::evidence::host_occurrence_id_for_nonexact(
+                                obs_ids[0],
+                                CorrelationStrength::Unavailable,
+                            )
+                            .unwrap(),
+                        exact_key: None,
+                        host_instance_id: None,
+                        host_trace_lineage_id: None,
+                        host_lane_key: None,
+                        canonical_event_family: None,
+                        native_request_id: None,
+                        physical_execution_ordinal: None,
+                        correlation_strength: CorrelationStrength::Unavailable,
+                        source_observation_refs: vec![obs_ids[0]],
+                        field_provenance: Vec::new(),
+                        normalization_state: NormalizationState::SingleSource,
+                        pairing_state: PairingState::NotApplicable,
+                        possible_duplicate_group_id: None,
+                        correlation_resolver_version: 1,
+                        normalization_revision: 1,
+                        previous_normalization_revision: None,
+                    })),
+                ),
+                JournalEventDraft::runtime(
+                    3_200,
+                    [1u8; 32],
+                    "capture-v1",
+                    JournalPayload::NormalizationWatermark(NormalizationWatermark {
+                        source_observation_id: obs_ids[0],
+                        resolver_version: 1,
+                    }),
+                ),
+            ],
+        )
+        .unwrap();
+        writer.commit(&norm_cmd, 3_200).await.unwrap();
+
+        job.state = JobStatus::Succeeded;
+        job.attempt = 2;
+        job.lease_until_us = None;
+        job.terminal = Some(Box::new(JobTerminalAudit {
+            outcome: JobTerminalOutcome::Succeeded,
+            reason: JobTerminalReason::Completed,
+            result_ref: Some(obs_ids[0].to_string()),
+        }));
+        let finish_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                3_300,
+                [1u8; 32],
+                "capture-v1",
+                JournalPayload::JobState(job),
+            )],
+        )
+        .unwrap();
+        writer.commit(&finish_cmd, 3_300).await.unwrap();
+
+        // Differential equivalence: persisted SQLite rows MUST match full journal replay byte-for-byte.
+        let persisted_objects = writer.project().await.unwrap();
+        let replayed_objects = writer.full_projection().await.unwrap();
+        assert_eq!(persisted_objects, replayed_objects);
+        let expected_l0002 = crate::query::derive_l0002_projections(&replayed_objects).unwrap();
+        assert_eq!(
+            writer.relation_rows().await.unwrap(),
+            expected_l0002.relations
+        );
+        assert_eq!(writer.search_rows().await.unwrap(), expected_l0002.search);
+        let current_facts = writer.project_current(true).await.unwrap();
+        assert_eq!(
+            current_facts.into_full_snapshot().unwrap(),
+            replayed_objects
+        );
+        writer.shutdown().await.unwrap();
     }
 }

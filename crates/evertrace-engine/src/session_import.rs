@@ -806,7 +806,10 @@ impl SessionCatalogService {
         if let Some(old) = &old {
             reconcile_source_revision(&old.metadata, &mut metadata)
                 .map_err(|_| SessionImportServiceError::Unavailable)?;
-            if metadata.source_revision == old.metadata.source_revision {
+            if metadata.source_revision == old.metadata.source_revision
+                && (old.metadata.workspace_resolution_kind == WorkspaceResolutionKind::Repository
+                    || metadata.source_format != PI_SOURCE_FORMAT)
+            {
                 metadata.workspace_resolution_kind = old.metadata.workspace_resolution_kind;
                 metadata.resolved_repository_instance_id =
                     old.metadata.resolved_repository_instance_id;
@@ -1006,6 +1009,7 @@ impl SessionCatalogService {
                 }
             }
             let mut metadata = item.metadata.clone();
+            apply_pi_workspace_resolution(&mut metadata, &current.repositories);
             retain_read_restrictions(
                 &mut metadata,
                 old.map(|source| &source.metadata),
@@ -1738,18 +1742,19 @@ impl SessionImportAdminService {
                     let location = workspace_location(&current.metadata, deadline)
                         .ok()
                         .flatten();
-                    retain_read_restrictions(
-                        &mut prepared_current.metadata,
-                        Some(&current.metadata),
-                        &repositories,
-                        location.as_ref(),
-                    )?;
                     if current.metadata.repository_read_restrictions.is_none() {
                         prepared_current.metadata.workspace_resolution_kind =
                             WorkspaceResolutionKind::Ambiguous;
                         prepared_current.metadata.resolved_repository_instance_id = None;
                         prepared_current.metadata.resolved_worktree_instance_id = None;
                     }
+                    apply_pi_workspace_resolution(&mut prepared_current.metadata, &repositories);
+                    retain_read_restrictions(
+                        &mut prepared_current.metadata,
+                        Some(&current.metadata),
+                        &repositories,
+                        location.as_ref(),
+                    )?;
                     if prepared_current.metadata.read_restrictions().any(|id| {
                         repositories
                             .repositories
@@ -2564,12 +2569,17 @@ impl CatalogReader<'_> {
         let header = result?;
         let workspace = header.cwd.as_deref();
         let started_at_us = source_timestamp_us(&header.timestamp);
-        let (resolution, repository_id, worktree_id) = resolve_workspace(
-            workspace,
-            &header.git,
-            started_at_us.map(|time| (source_instance_id.as_str(), time)),
-            self.repositories,
-        )?;
+        let (resolution, repository_id, worktree_id) = match self.root_kind {
+            SessionCatalogRootKind::PiSessions => {
+                resolve_pi_workspace(workspace, self.repositories)
+            }
+            SessionCatalogRootKind::CodexSessions => resolve_workspace(
+                workspace,
+                &header.git,
+                started_at_us.map(|time| (source_instance_id.as_str(), time)),
+                self.repositories,
+            )?,
+        };
         let fingerprint = session_source_fingerprint(identity);
         let source_revision =
             session_source_revision(identity).map_err(|_| SessionCatalogError::Unsupported)?;
@@ -3302,26 +3312,32 @@ pub(crate) async fn preflight_import_context(
     {
         origin.closed = true;
     }
+    if current.metadata.repository_read_restrictions.is_none() {
+        metadata.started_at_us = source_timestamp_us(&header.timestamp);
+        let source = current.source_instance();
+        let (kind, repository, worktree) = if current.metadata.source_format == PI_SOURCE_FORMAT {
+            resolve_pi_workspace(metadata.workspace_hint.as_deref(), &repositories)
+        } else {
+            resolve_workspace(
+                metadata.workspace_hint.as_deref(),
+                &header.git,
+                metadata.started_at_us.map(|at| (source.as_str(), at)),
+                &repositories,
+            )
+            .map_err(|_| SessionImportServiceError::Unavailable)?
+        };
+        metadata.workspace_resolution_kind = kind;
+        metadata.resolved_repository_instance_id = repository;
+        metadata.resolved_worktree_instance_id = worktree;
+    } else {
+        apply_pi_workspace_resolution(&mut metadata, &repositories);
+    }
     retain_read_restrictions(
         &mut metadata,
         Some(&current.metadata),
         &repositories,
         location.as_ref(),
     )?;
-    if current.metadata.repository_read_restrictions.is_none() {
-        metadata.started_at_us = source_timestamp_us(&header.timestamp);
-        let source = current.source_instance();
-        let (kind, repository, worktree) = resolve_workspace(
-            metadata.workspace_hint.as_deref(),
-            &header.git,
-            metadata.started_at_us.map(|at| (source.as_str(), at)),
-            &repositories,
-        )
-        .map_err(|_| SessionImportServiceError::Unavailable)?;
-        metadata.workspace_resolution_kind = kind;
-        metadata.resolved_repository_instance_id = repository;
-        metadata.resolved_worktree_instance_id = worktree;
-    }
     let closed_partial_route = current.body_state == SessionBodyState::Partial
         && metadata
             .prospective_origin
@@ -4018,6 +4034,95 @@ pub(crate) async fn source_instance_read_assessment(
         .filter_map(|(row, source)| (permissions.get(&source) == Some(&false)).then_some(row))
         .collect();
     Ok((blocked, revoked))
+}
+
+fn resolve_pi_workspace(
+    workspace: Option<&str>,
+    repositories: &RepositoryCurrentView,
+) -> (
+    WorkspaceResolutionKind,
+    Option<evertrace_domain::ids::RepositoryId>,
+    Option<evertrace_domain::ids::WorktreeId>,
+) {
+    let Some(workspace) = workspace else {
+        return (WorkspaceResolutionKind::Unavailable, None, None);
+    };
+    let workspace_path = Path::new(workspace);
+    let mut exact = repositories.worktrees.values().filter(|worktree| {
+        repositories
+            .repositories
+            .contains_key(&worktree.repository_instance_id)
+            && (worktree.current_path.as_deref() == Some(workspace)
+                || worktree
+                    .path_history
+                    .iter()
+                    .any(|path| path.path == workspace))
+    });
+    if let Some(worktree) = exact.next() {
+        return if exact.next().is_none() {
+            (
+                WorkspaceResolutionKind::Repository,
+                Some(worktree.repository_instance_id),
+                Some(worktree.worktree_instance_id),
+            )
+        } else {
+            (WorkspaceResolutionKind::Ambiguous, None, None)
+        };
+    }
+    let mut best_depth = 0_usize;
+    let mut best = None;
+    let mut tied = false;
+    for worktree in repositories.worktrees.values() {
+        if !repositories
+            .repositories
+            .contains_key(&worktree.repository_instance_id)
+        {
+            continue;
+        }
+        let Some(current_path) = worktree.current_path.as_deref() else {
+            continue;
+        };
+        let candidate = Path::new(current_path);
+        if workspace_path.starts_with(candidate) {
+            let depth = candidate.components().count();
+            if depth > best_depth {
+                best_depth = depth;
+                best = Some((
+                    worktree.repository_instance_id,
+                    worktree.worktree_instance_id,
+                ));
+                tied = false;
+            } else if depth == best_depth {
+                tied = true;
+            }
+        }
+    }
+    match (best, tied) {
+        (Some((repository, worktree)), false) => (
+            WorkspaceResolutionKind::Repository,
+            Some(repository),
+            Some(worktree),
+        ),
+        _ => (WorkspaceResolutionKind::Ambiguous, None, None),
+    }
+}
+
+fn apply_pi_workspace_resolution(
+    metadata: &mut SessionMetadata,
+    repositories: &RepositoryCurrentView,
+) {
+    if metadata.source_format != PI_SOURCE_FORMAT
+        || metadata.workspace_resolution_kind == WorkspaceResolutionKind::Repository
+    {
+        return;
+    }
+    let (kind, repository, worktree) =
+        resolve_pi_workspace(metadata.workspace_hint.as_deref(), repositories);
+    if kind == WorkspaceResolutionKind::Repository {
+        metadata.workspace_resolution_kind = kind;
+        metadata.resolved_repository_instance_id = repository;
+        metadata.resolved_worktree_instance_id = worktree;
+    }
 }
 
 fn resolve_workspace(
@@ -6685,5 +6790,122 @@ mod tests {
         assert!(cursor.has_matching_fresh_pi(sid, path, "/repo", false));
         assert!(!cursor.has_matching_fresh_pi(sid, path, "/repo", true));
         assert!(!cursor.has_matching_fresh_pi(sid, path, "/other", false));
+    }
+
+    #[test]
+    fn pi_historical_workspace_resolves_cwd_against_repository_view_and_stays_ambiguous_on_tie() {
+        use evertrace_domain::{
+            ids::{RepositoryId, WorktreeId},
+            repository::{
+                FilesystemIdentity, GitObjectFormat, GitRegistrationState, PathObservation,
+                RepositoryInstance, WorktreeInstance, WorktreeKind, WorktreeLifecycle,
+            },
+        };
+        use evertrace_store::repository::RepositoryCurrentView;
+
+        let repo_a = RepositoryId::new_v7();
+        let wt_a = WorktreeId::new_v7();
+        let repo_b = RepositoryId::new_v7();
+        let wt_b = WorktreeId::new_v7();
+        let obs_path = |p: &str| PathObservation {
+            path: p.into(),
+            first_observed_at_us: 1,
+            last_observed_at_us: 1,
+            evidence_refs: vec!["path:test".into()],
+        };
+        let mk_repo = |id: RepositoryId, path: &str, common_dir: &str| RepositoryInstance {
+            user_disabled: false,
+            capability_state: None,
+            repository_id: id,
+            repository_revision: 1,
+            predecessor_revision: None,
+            current_path: path.into(),
+            path_history: vec![obs_path(path)],
+            git_common_dir_path: Some(common_dir.into()),
+            common_dir_filesystem: Some(FilesystemIdentity {
+                device: 1,
+                inode: 1,
+            }),
+            object_format: Some(GitObjectFormat::Sha1),
+            remote_fingerprints: Vec::new(),
+            derived_from: None,
+            identity_evidence_refs: vec!["repo:test".into()],
+            recorded_at_us: 1,
+        };
+        let mk_wt = |repo: RepositoryId, id: WorktreeId, path: &str, history: Vec<&str>| {
+            let mut path_history = vec![obs_path(path)];
+            path_history.extend(history.into_iter().map(obs_path));
+            WorktreeInstance {
+                worktree_instance_id: id,
+                worktree_revision: 1,
+                predecessor_revision: None,
+                repository_instance_id: repo,
+                kind: WorktreeKind::Main,
+                lifecycle: WorktreeLifecycle::Active,
+                current_path: Some(path.into()),
+                path_history,
+                git_admin_path_history: vec![obs_path(&format!("{path}/.git"))],
+                git_registration_state: GitRegistrationState::Registered,
+                current_snapshot_id: None,
+                created_event_ref: "wt:test".into(),
+                terminal_event_ref: None,
+                recreated_from_worktree_instance_id: None,
+                recorded_at_us: 1,
+            }
+        };
+        let mut view = RepositoryCurrentView::default();
+        view.repositories
+            .insert(repo_a, mk_repo(repo_a, "/work/repo-a", "/work/repo-a/.git"));
+        view.worktrees.insert(
+            wt_a,
+            mk_wt(repo_a, wt_a, "/work/repo-a", vec!["/work/repo-a-old"]),
+        );
+        view.repositories.insert(
+            repo_b,
+            mk_repo(repo_b, "/work/repo-a/sub", "/work/repo-a/sub/.git"),
+        );
+        view.worktrees
+            .insert(wt_b, mk_wt(repo_b, wt_b, "/work/repo-a/sub", Vec::new()));
+
+        // Exact worktree root match.
+        assert_eq!(
+            resolve_pi_workspace(Some("/work/repo-a"), &view),
+            (
+                WorkspaceResolutionKind::Repository,
+                Some(repo_a),
+                Some(wt_a)
+            )
+        );
+        // Historical path_history exact match.
+        assert_eq!(
+            resolve_pi_workspace(Some("/work/repo-a-old"), &view),
+            (
+                WorkspaceResolutionKind::Repository,
+                Some(repo_a),
+                Some(wt_a)
+            )
+        );
+        // Deepest ancestor worktree wins for nested subdirectory.
+        assert_eq!(
+            resolve_pi_workspace(Some("/work/repo-a/sub/src/lib"), &view),
+            (
+                WorkspaceResolutionKind::Repository,
+                Some(repo_b),
+                Some(wt_b)
+            )
+        );
+        // Unmatched path stays Ambiguous.
+        assert_eq!(
+            resolve_pi_workspace(Some("/work/unrelated"), &view),
+            (WorkspaceResolutionKind::Ambiguous, None, None)
+        );
+        // Tied duplicate worktree at the same path stays Ambiguous.
+        let wt_dup = WorktreeId::new_v7();
+        view.worktrees
+            .insert(wt_dup, mk_wt(repo_b, wt_dup, "/work/repo-a", Vec::new()));
+        assert_eq!(
+            resolve_pi_workspace(Some("/work/repo-a"), &view),
+            (WorkspaceResolutionKind::Ambiguous, None, None)
+        );
     }
 }

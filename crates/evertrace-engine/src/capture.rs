@@ -269,8 +269,11 @@ fn verify_capture_record_with_range(
         };
     let display_bytes = pi_filtered.as_deref().unwrap_or(&protected);
     let receipt = SourceReceipt {
-        protected_presentation: presentation
-            .map(|config| protected_presentation(display_bytes, config)),
+        protected_presentation: if pi_filtered.is_some() {
+            None
+        } else {
+            presentation.map(|config| protected_presentation(&protected, config))
+        },
         source_receipt_id: receipt_id,
         source_observation_id: observation_id,
         source_instance_id: body.source_instance_id.clone(),
@@ -819,27 +822,31 @@ async fn reconcile_selected(
     } else {
         None
     };
-    let current = writer
-        .project_current(false)
-        .await
-        .map_err(map_reconcile_writer)?;
+    let mut current = None;
     let dirty_frontier = if let Some(context) = &selected_artifact_context {
         evertrace_store::ReconciliationFrontier {
             frontier: context.frontier,
             items: Vec::new(),
         }
     } else if let Some(observation_ids) = observation_ids {
-        current
-            .reconciliation_frontier_for_observations(observation_ids)
-            .map_err(|_| ReconcileError::Projection)?
+        writer
+            .reconciliation_frontier_for_observations(observation_ids.to_vec())
+            .await
+            .map_err(map_reconcile_writer)?
     } else {
-        current
+        let snapshot = writer
+            .project_current(false)
+            .await
+            .map_err(map_reconcile_writer)?;
+        let frontier = snapshot
             .reconciliation_frontier(input.max_items)
-            .map_err(|_| ReconcileError::Projection)?
+            .map_err(|_| ReconcileError::Projection)?;
+        if snapshot.frontier() != frontier.frontier {
+            return Err(ReconcileError::StaleFrontier);
+        }
+        current = Some(snapshot);
+        frontier
     };
-    if current.frontier() != dirty_frontier.frontier {
-        return Err(ReconcileError::StaleFrontier);
-    }
     let quarantine_start = dirty_frontier.frontier.wrapping_add(
         u64::try_from(input.occurred_at_us).map_err(|_| ReconcileError::InvalidInput)?,
     );
@@ -989,16 +996,41 @@ async fn reconcile_selected(
     let mut selected = dirty_rows(&dirty_frontier, remaining);
     remaining = remaining.saturating_sub(selected.len());
     normalize_selected_dirty(&selected, &mut state, &mut payloads, &mut progress)?;
-    let observations = state
+    let observations: Vec<_> = state
         .source_receipts
         .iter()
         .map(|receipt| receipt.source_observation_id)
         .collect();
-    for dependency in current
-        .capture_reconciliation_inputs(observations)
-        .map_err(|_| ReconcileError::Projection)?
-    {
-        state.absorb_dependency(dependency.map_err(|_| ReconcileError::Projection)?)?;
+    let needs_capture_inputs = current.is_some()
+        || !observations.is_empty()
+            && (state
+                .source_receipts
+                .iter()
+                .any(|receipt| receipt.lifecycle.is_some())
+                || !state.host_occurrences.is_empty()
+                || selected
+                    .iter()
+                    .any(|dirty| dirty.target_kind != DirtyTargetKind::PhysicalNormalization));
+    if needs_capture_inputs {
+        let snapshot = match current.as_ref() {
+            Some(snapshot) => snapshot,
+            None => {
+                let loaded = writer
+                    .project_current(false)
+                    .await
+                    .map_err(map_reconcile_writer)?;
+                if loaded.frontier() != dirty_frontier.frontier {
+                    return Err(ReconcileError::StaleFrontier);
+                }
+                current.insert(loaded)
+            }
+        };
+        for dependency in snapshot
+            .capture_reconciliation_inputs(observations)
+            .map_err(|_| ReconcileError::Projection)?
+        {
+            state.absorb_dependency(dependency.map_err(|_| ReconcileError::Projection)?)?;
+        }
     }
     progress.inspected_source_receipts = state.source_receipts.len();
     let source_receipts = state.source_receipts.clone();
@@ -3275,5 +3307,135 @@ mod tests {
             lifecycle_incarnation_ref(&explicit, second_observation),
             "incarnation-explicit"
         );
+    }
+
+    #[test]
+    fn pi_filtered_presentation_omits_inline_presentation_while_sanitizing_surface() {
+        use evertrace_capture::{
+            CaptureRecordBody, CasStore, DeviceKeyStore, SpoolRecord, encode_record_body, protect,
+        };
+        use evertrace_domain::{
+            config::CaptureConfig,
+            evidence::{
+                CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceSourceKind,
+                HostCorrelationEvidence, IdentityStrength, ObservationRole, SourceArchiveMode,
+                SourceInstanceId, SourceRecordIdentity, SourceRevision, SourceRevisionMode,
+                SourceRole, source_observation_id,
+            },
+            ids::CommandId,
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("evertrace-pi-capture-test-{}", CommandId::new_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let key = DeviceKeyStore::new(root.join("keys"))
+            .load_or_create()
+            .unwrap();
+        let cas = CasStore::open(root.join("cas")).unwrap();
+        let raw_line = concat!(
+            r#"{"type":"message","id":"m1","timestamp":"2026-11-22T02:44:05Z","#,
+            r#""message":{"role":"assistant","content":["#,
+            r#"{"type":"thinking","thinking":"PRIVATE_CHAIN_OF_THOUGHT","thinkingSignature":"SIG_ABC"},"#,
+            r#"{"type":"text","text":"Visible answer."}]}}"#
+        );
+        let protected = protect(raw_line.as_bytes(), &key).unwrap();
+        let digest = cas.put(&protected).unwrap();
+        let cas_ref = digest.to_string();
+        let instance = SourceInstanceId::parse("pi-session:thinking-test").unwrap();
+        let revision = SourceRevision::parse("rev-1").unwrap();
+        let record_id = SourceRecordIdentity::parse("byte:0").unwrap();
+        let obs_id = source_observation_id(&instance, &revision, &record_id).unwrap();
+        let body = CaptureRecordBody {
+            body_version: evertrace_capture::CAPTURE_RECORD_BODY_VERSION,
+            command_id: CommandId::new_v7(),
+            source_instance_id: instance,
+            source_revision: revision,
+            source_record_identity: record_id,
+            identity_strength: IdentityStrength::StableSourceSequence,
+            source_observation_id_hint: Some(obs_id),
+            source_kind: EvidenceSourceKind::PiSessionJsonl,
+            identity_domain: evertrace_pi::PI_IDENTITY_DOMAIN.into(),
+            source_ref: "session:thinking-test".into(),
+            source_session_ref: "thinking-test".into(),
+            source_sequence: raw_line.len() as u64,
+            source_sequence_origin: Some(1),
+            task_id: None,
+            repository_instance_id: None,
+            worktree_instance_id: None,
+            source_byte_range: Some(EvidenceByteRange {
+                start: 0,
+                end: raw_line.len() as u64,
+            }),
+            source_revision_mode: SourceRevisionMode::Append,
+            previous_source_revision: None,
+            close_watermark: None,
+            observation_role: ObservationRole::Other,
+            correlation: HostCorrelationEvidence {
+                occurrence_schema_version: 1,
+                host_instance_id: None,
+                host_trace_lineage_id: None,
+                host_lane_key: None,
+                canonical_event_family: None,
+                native_request_id: None,
+                physical_execution_ordinal: None,
+                pairing_role: ObservationRole::Other,
+                field_provenance: Vec::new(),
+                adapter_manifest_ref: "pi-session-import-v1".into(),
+                adapter_revision: 1,
+                strong_gate_receipt_ref: None,
+                admission: CorrelationAdmission::Unavailable,
+                partial_correlation_ref: None,
+                possible_duplicate_group_id: None,
+            },
+            scope_effect_claims: Vec::new(),
+            source_local_evidence: None,
+            lifecycle: None,
+            unsupported_record_classification: None,
+            source_role: SourceRole::Imported,
+            content_trust: ContentTrust::ImportedClaim,
+            capture_completeness: CaptureCompleteness::Complete,
+            surface_eligible: true,
+            cas_ref: cas_ref.clone(),
+            archive_mode: SourceArchiveMode::Exact,
+            protected_length: protected.protected_bytes().len() as u64,
+            original_length: raw_line.len() as u64,
+            protected_secret_digest: None,
+            redaction_spans: Vec::new(),
+            adapter_revision: 1,
+            adapter_manifest_ref: "pi-session-import-v1".into(),
+            eligible_event_manifest_ref: "pi-session-import-events-v1".into(),
+            parser_revision: 2,
+            canonicalization_revision: 1,
+            detector_revision: evertrace_capture::protect::DETECTOR_REVISION,
+            redaction_revision: evertrace_capture::protect::REDACTION_REVISION,
+            protection_key_generation: key.generation(),
+            event_time_us: 1_000,
+            recorded_at_us: 2_000,
+            event_time_provenance: None,
+            recovery_preflight: None,
+        };
+        let encoded_body = encode_record_body(&body).unwrap();
+        let record = SpoolRecord {
+            spool_generation: 1,
+            spool_record_id: "rec-1".into(),
+            source_observation_id: obs_id.to_string(),
+            cas_refs: vec![cas_ref],
+            record_body: encoded_body,
+        };
+        let mut remaining = (u64::MAX, u64::MAX);
+        let verified = verify_capture_record_presented(
+            &record,
+            &cas,
+            &mut remaining,
+            Some(&CaptureConfig::default()),
+        )
+        .expect("Pi record with thinkingSignature must validate under live presentation config");
+        assert!(verified.receipt.protected_presentation.is_none());
+        assert!(verified.receipt.validate().is_ok());
+        let surface = verified.surface.expect("sanitized text surface expected");
+        assert!(surface.protected_text.contains("Visible answer."));
+        assert!(!surface.protected_text.contains("PRIVATE_CHAIN_OF_THOUGHT"));
+        assert!(!surface.protected_text.contains("SIG_ABC"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

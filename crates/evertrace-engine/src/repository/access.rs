@@ -9,7 +9,10 @@ use evertrace_store::{JournalCommand, JournalEventDraft, JournalPayload};
 
 pub(crate) enum RepositoryReadAuthority<'a> {
     Observed(&'a evertrace_codex::CodexCapabilities),
-    CurrentConfig(std::path::PathBuf),
+    CurrentConfig {
+        codex: Option<std::path::PathBuf>,
+        pi: Option<std::path::PathBuf>,
+    },
     Unavailable,
 }
 
@@ -22,20 +25,27 @@ impl<'a> RepositoryReadAuthority<'a> {
         if let Some(report) = report {
             return Self::Observed(report);
         }
-        let root = std::env::var_os("CODEX_HOME")
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let codex = std::env::var_os("CODEX_HOME")
             .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".codex"))
+            .or_else(|| home.as_ref().map(|home| home.join(".codex")))
+            .filter(|root| {
+                root.to_str()
+                    .is_some_and(evertrace_codex::binding::valid_lexical_absolute_path)
             });
-        match root {
-            Some(root)
-                if root
-                    .to_str()
-                    .is_some_and(evertrace_codex::binding::valid_lexical_absolute_path) =>
-            {
-                Self::CurrentConfig(root)
-            }
-            _ => Self::Unavailable,
+        let pi_env = std::env::var_os("PI_CODING_AGENT_DIR");
+        let pi = home
+            .as_deref()
+            .and_then(|home| evertrace_pi::default_pi_agent_dir(home, pi_env.as_deref()).ok())
+            .or_else(|| pi_env.map(std::path::PathBuf::from))
+            .filter(|root| {
+                root.to_str()
+                    .is_some_and(evertrace_codex::binding::valid_lexical_absolute_path)
+            });
+        if codex.is_none() && pi.is_none() {
+            Self::Unavailable
+        } else {
+            Self::CurrentConfig { codex, pi }
         }
     }
 
@@ -55,16 +65,29 @@ impl<'a> RepositoryReadAuthority<'a> {
         path: Option<&str>,
         deadline: Instant,
     ) -> evertrace_codex::policy::RepositoryTrustResult {
+        let unknown = || evertrace_codex::policy::RepositoryTrustResult {
+            state: evertrace_codex::policy::RepositoryTrustState::Unknown,
+            canonical_repository_path: None,
+            evidence_refs: Vec::new(),
+        };
         match self {
             Self::Observed(report) => super::read_report_path_trust_before(report, path, deadline),
-            Self::CurrentConfig(root) => {
-                super::session_catalog::read_repository_trust_at(root, path, deadline)
+            Self::CurrentConfig { codex, pi } => {
+                let codex_trust = codex.as_deref().map(|root| {
+                    super::session_catalog::read_repository_trust_at(root, path, deadline)
+                });
+                let pi_trust = pi.as_deref().map(|root| {
+                    super::session_catalog::read_pi_repository_trust_at(root, path, deadline)
+                });
+                match (codex_trust, pi_trust) {
+                    (None, None) => unknown(),
+                    (Some(result), None) | (None, Some(result)) => result,
+                    (Some(codex), Some(pi)) => {
+                        super::session_catalog::combine_repository_trust(codex, pi)
+                    }
+                }
             }
-            Self::Unavailable => evertrace_codex::policy::RepositoryTrustResult {
-                state: evertrace_codex::policy::RepositoryTrustState::Unknown,
-                canonical_repository_path: None,
-                evidence_refs: Vec::new(),
-            },
+            Self::Unavailable => unknown(),
         }
     }
 }
@@ -547,4 +570,55 @@ pub(crate) fn read_inventory_snapshot(
         return Err(crate::WriterActorError::StoreCorrupt);
     }
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evertrace_codex::policy::RepositoryTrustState;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn current_config_combines_pi_and_codex_trust_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "evertrace-retained-trust-{}",
+            evertrace_domain::ids::CommandId::new_v7()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let codex = dir.join("codex");
+        let pi = dir.join("pi");
+        std::fs::create_dir(&codex).unwrap();
+        std::fs::create_dir(&pi).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let repo = "/tmp/example-pi-repo";
+        let pi_trust = pi.join("trust.json");
+        std::fs::write(&pi_trust, format!("{{\"{repo}\":true}}")).unwrap();
+        std::fs::set_permissions(&pi_trust, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let pi_only = RepositoryReadAuthority::CurrentConfig {
+            codex: Some(codex.clone()),
+            pi: Some(pi.clone()),
+        };
+        assert_eq!(
+            pi_only.trust(Some(repo), deadline).state,
+            RepositoryTrustState::Trusted
+        );
+
+        let codex_cfg = codex.join("config.toml");
+        std::fs::write(
+            &codex_cfg,
+            format!("[projects.\"{repo}\"]\ntrust_level = \"untrusted\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            pi_only.trust(Some(repo), deadline).state,
+            RepositoryTrustState::Untrusted
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

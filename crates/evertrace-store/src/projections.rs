@@ -1365,15 +1365,17 @@ fn collect_normalization_dependencies(
         .as_deref()
         .filter(|value| !value.is_empty());
     let mut observation_ids = BTreeSet::from([selected.source_observation_id]);
-    for (value, _) in snapshot.source_observations() {
-        let matches = exact_key
-            .as_ref()
-            .is_some_and(|key| value.correlation.exact_key().as_ref() == Some(key))
-            || partial_ref.is_some_and(|reference| {
-                value.correlation.partial_correlation_ref.as_deref() == Some(reference)
-            });
-        if matches {
-            observation_ids.insert(value.source_observation_id);
+    if exact_key.is_some() || partial_ref.is_some() {
+        for (value, _) in snapshot.source_observations() {
+            let matches = exact_key
+                .as_ref()
+                .is_some_and(|key| value.correlation.exact_key().as_ref() == Some(key))
+                || partial_ref.is_some_and(|reference| {
+                    value.correlation.partial_correlation_ref.as_deref() == Some(reference)
+                });
+            if matches {
+                observation_ids.insert(value.source_observation_id);
+            }
         }
     }
     for id in &observation_ids {
@@ -1839,9 +1841,9 @@ pub(crate) type EvidenceSurfaceFacts = BTreeMap<SourceObservationId, (Arc<Eviden
 pub struct CurrentFacts {
     frontier: u64,
     other_rows: Vec<ObjectRow>,
-    source_receipts: SourceReceiptFacts,
-    source_observations: SourceObservationFacts,
-    evidence_surfaces: EvidenceSurfaceFacts,
+    source_receipts: Arc<SourceReceiptFacts>,
+    source_observations: Arc<SourceObservationFacts>,
+    evidence_surfaces: Arc<EvidenceSurfaceFacts>,
 }
 
 impl CurrentFacts {
@@ -1925,7 +1927,10 @@ impl CurrentFacts {
     }
 
     pub fn other_row(&self, row_id: &str) -> Option<&ObjectRow> {
-        self.other_rows.iter().find(|row| row.row_id == row_id)
+        self.other_rows
+            .binary_search_by(|row| row.row_id.as_str().cmp(row_id))
+            .ok()
+            .map(|index| &self.other_rows[index])
     }
 
     pub fn reconciliation_frontier(
@@ -2237,12 +2242,40 @@ impl CurrentFacts {
                 _ => return Err(StoreError::StoreCorrupt),
             }
         }
+        if !other_rows
+            .windows(2)
+            .all(|pair| pair[0].row_id <= pair[1].row_id)
+        {
+            other_rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
+        }
         let facts = Self {
             frontier,
             other_rows,
-            source_receipts,
-            source_observations,
-            evidence_surfaces,
+            source_receipts: Arc::new(source_receipts),
+            source_observations: Arc::new(source_observations),
+            evidence_surfaces: Arc::new(evidence_surfaces),
+        };
+        facts.validate_frontier()?;
+        Ok(facts)
+    }
+
+    pub(crate) fn from_state_and_other_rows(
+        frontier: u64,
+        mut other_rows: Vec<ObjectRow>,
+        state: &StoreState,
+    ) -> Result<Self, StoreError> {
+        if !other_rows
+            .windows(2)
+            .all(|pair| pair[0].row_id <= pair[1].row_id)
+        {
+            other_rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
+        }
+        let facts = Self {
+            frontier,
+            other_rows,
+            source_receipts: Arc::clone(&state.source_receipts),
+            source_observations: Arc::clone(&state.source_observations),
+            evidence_surfaces: Arc::clone(&state.evidence_surfaces),
         };
         facts.validate_frontier()?;
         Ok(facts)
@@ -2335,6 +2368,7 @@ pub(crate) struct StoreState {
     repository_closures: BTreeMap<RepositoryId, RepositoryClosureKeys>,
     session_imports: BTreeMap<String, crate::session_import::SessionImportCurrent>,
     dirty: BTreeMap<String, (DirtyTarget, u64)>,
+    dirty_by_target: BTreeMap<String, BTreeSet<String>>,
     outbox: BTreeMap<String, (OutboxEntry, u64)>,
     config: Option<(JournalPayload, u64)>,
     config_attempt: Option<(JournalPayload, u64)>,
@@ -2351,6 +2385,7 @@ pub(crate) struct StoreState {
     evidence_surfaces: Arc<EvidenceSurfaceFacts>,
     host_occurrences: BTreeMap<HostOccurrenceId, (HostOccurrence, u64)>,
     host_occurrence_revisions: BTreeMap<(HostOccurrenceId, u32), (HostOccurrence, u64)>,
+    host_occurrences_by_obs: BTreeMap<SourceObservationId, BTreeSet<(HostOccurrenceId, u32)>>,
     operations: BTreeMap<OperationId, (Operation, u64)>,
     operation_revisions: BTreeMap<(OperationId, u32), (Operation, u64)>,
     scope_effects: BTreeMap<ScopeEffectId, (ScopeEffect, u64)>,
@@ -2406,6 +2441,21 @@ pub(crate) struct StoreState {
     jobs: BTreeMap<JobId, (DurableJob, u64)>,
     deletions: Box<ObjectDeletionState>,
     scope_purges: Box<ScopePurgeState>,
+}
+
+pub(crate) struct PreparedIncrementalCommit {
+    pub(crate) objects: Vec<ObjectRow>,
+    pub(crate) search: Vec<crate::SearchProjectionRow>,
+    pub(crate) frontier: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PhysicalNormalizationState {
+    pub frontier: u64,
+    pub job: Option<DurableJob>,
+    pub reconciliation: ReconciliationFrontier,
+    pub observation: Option<Arc<SourceObservation>>,
+    pub receipt: Option<Arc<SourceReceipt>>,
 }
 
 pub(crate) struct SourceFactsRef<'facts> {
@@ -11825,6 +11875,7 @@ impl StoreState {
         for batch in ordered_command_batches(rows)? {
             state = state.apply_row_batch_owned(&batch)?;
         }
+        state.validate_relations(None)?;
         Ok(state)
     }
 
@@ -12117,6 +12168,597 @@ impl StoreState {
         next.validate_relations(Some(first_seq))
             .map_err(|_| StoreError::InvalidInput)?;
         Ok(next)
+    }
+
+    pub(crate) fn has_no_deletions_or_purges(&self) -> bool {
+        self.deletions.events().next().is_none() && self.scope_purges.events().next().is_none()
+    }
+
+    pub(crate) fn source_ingest_watermark(
+        &self,
+        source_instance: &SourceInstanceId,
+        source_revision: &SourceRevision,
+    ) -> Option<SourceIngestWatermark> {
+        let key = SourceIngestWatermark {
+            source_instance_id: source_instance.clone(),
+            source_revision: source_revision.clone(),
+            source_sequence: 0,
+            confirmed_prefix_digest: None,
+            earlier_prefix: None,
+        }
+        .stable_key();
+        self.source_watermarks_raw
+            .get(&key)
+            .map(|(value, _)| value.clone())
+    }
+
+    pub(crate) fn try_direct_reconciliation_frontier_for_observations(
+        &self,
+        observation_ids: &[SourceObservationId],
+    ) -> Result<Option<ReconciliationFrontier>, StoreError> {
+        if !self.has_no_deletions_or_purges() {
+            return Ok(None);
+        }
+        if observation_ids.is_empty()
+            || observation_ids.len() > 16
+            || observation_ids
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .len()
+                != observation_ids.len()
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        let mut items = Vec::new();
+        for &observation_id in observation_ids {
+            let target_id = observation_id.to_string();
+            let Some(keys) = self.dirty_by_target.get(&target_id) else {
+                continue;
+            };
+            for key in keys {
+                let Some((target, dirty_seq)) = self.dirty.get(key) else {
+                    continue;
+                };
+                match target.target_kind {
+                    crate::command::DirtyTargetKind::PhysicalNormalization => {
+                        if self.normalization_watermarks.contains_key(&observation_id) {
+                            continue;
+                        }
+                        let Some((observation, obs_seq)) =
+                            self.source_observations.get(&observation_id)
+                        else {
+                            return Err(StoreError::StoreCorrupt);
+                        };
+                        if observation.source_local_evidence.is_some()
+                            || observation.correlation.exact_key().is_some()
+                            || observation
+                                .correlation
+                                .partial_correlation_ref
+                                .as_deref()
+                                .is_some_and(|value| !value.is_empty())
+                        {
+                            return Ok(None);
+                        }
+                        let Some((receipt, receipt_seq)) =
+                            self.source_receipts.get(&observation.source_receipt_ref)
+                        else {
+                            return Err(StoreError::StoreCorrupt);
+                        };
+                        let mut dependencies = DependencyCollector::default();
+                        dependencies.insert(NamedCurrentDependency {
+                            row_id: format!("object:evidence:source_observation:{observation_id}"),
+                            source_event_seq: *obs_seq,
+                            payload: JournalPayload::SourceObservationRecorded(Box::new(
+                                (**observation).clone(),
+                            )),
+                        })?;
+                        dependencies.insert(NamedCurrentDependency {
+                            row_id: format!(
+                                "object:evidence:source_receipt:{}",
+                                receipt.source_receipt_id
+                            ),
+                            source_event_seq: *receipt_seq,
+                            payload: JournalPayload::SourceReceiptRecorded(Box::new(
+                                (**receipt).clone(),
+                            )),
+                        })?;
+                        if let Some(occ_keys) = self.host_occurrences_by_obs.get(&observation_id) {
+                            for occ_key in occ_keys {
+                                if self
+                                    .operations
+                                    .values()
+                                    .any(|(op, _)| op.host_occurrence_id == occ_key.0)
+                                {
+                                    return Ok(None);
+                                }
+                                if let Some((occ, occ_seq)) =
+                                    self.host_occurrence_revisions.get(occ_key)
+                                {
+                                    dependencies.insert(NamedCurrentDependency {
+                                        row_id: format!(
+                                            "object:evidence:host_occurrence:{}@{}",
+                                            occ.host_occurrence_id, occ.normalization_revision
+                                        ),
+                                        source_event_seq: *occ_seq,
+                                        payload: JournalPayload::HostOccurrenceNormalized(
+                                            Box::new(occ.clone()),
+                                        ),
+                                    })?;
+                                }
+                            }
+                        }
+                        items.push(ReconciliationWorkItem {
+                            row_id: format!("runtime:dirty:{key}"),
+                            target_kind: target.target_kind,
+                            target_id: target.target_id.clone(),
+                            source_event_seq: *dirty_seq,
+                            dependencies: dependencies.into_dependencies(),
+                        });
+                    }
+                    crate::command::DirtyTargetKind::CaptureReconciliation => return Ok(None),
+                    _ => {}
+                }
+            }
+        }
+        items.sort_by(|left, right| {
+            left.source_event_seq
+                .cmp(&right.source_event_seq)
+                .then_with(|| left.row_id.cmp(&right.row_id))
+        });
+        Ok(Some(ReconciliationFrontier {
+            frontier: self.frontier,
+            items,
+        }))
+    }
+
+    pub(crate) fn try_physical_normalization_state(
+        &self,
+        job_id: JobId,
+        observation_id: SourceObservationId,
+    ) -> Result<Option<PhysicalNormalizationState>, StoreError> {
+        let Some(reconciliation) =
+            self.try_direct_reconciliation_frontier_for_observations(&[observation_id])?
+        else {
+            return Ok(None);
+        };
+        let job = self.jobs.get(&job_id).map(|(job, _)| job.clone());
+        let (observation, receipt) = match self.source_observations.get(&observation_id) {
+            Some((obs, _)) => {
+                let receipt = self
+                    .source_receipts
+                    .get(&obs.source_receipt_ref)
+                    .map(|(value, _)| Arc::clone(value));
+                (Some(Arc::clone(obs)), receipt)
+            }
+            None => (None, None),
+        };
+        Ok(Some(PhysicalNormalizationState {
+            frontier: self.frontier,
+            job,
+            reconciliation,
+            observation,
+            receipt,
+        }))
+    }
+
+    pub(crate) fn can_commit_incrementally(
+        &self,
+        command: &JournalCommand,
+        retirements: &[crate::JournalEventDraft],
+        allow_jobs: bool,
+    ) -> bool {
+        if !retirements.is_empty() || !self.has_no_deletions_or_purges() {
+            return false;
+        }
+        command.events().iter().all(|event| match &event.payload {
+            JournalPayload::DirtyTarget(_)
+            | JournalPayload::OutboxEnqueued(_)
+            | JournalPayload::SourceIngestWatermark(_)
+            | JournalPayload::EvidenceSurfaceRecorded(_)
+            | JournalPayload::NormalizationWatermark(_) => true,
+            JournalPayload::JobState(_) | JournalPayload::JobLease(_) => allow_jobs,
+            JournalPayload::SourceReceiptRecorded(receipt) => {
+                receipt.close_watermark.is_none() || self.source_close_reconciliations.is_empty()
+            }
+            JournalPayload::SourceObservationRecorded(obs) => obs.source_local_evidence.is_none(),
+            JournalPayload::HostOccurrenceNormalized(occ) => !self
+                .operations
+                .values()
+                .any(|(op, _)| op.host_occurrence_id == occ.host_occurrence_id),
+            JournalPayload::SessionImportEventRecorded(event) => !matches!(
+                event.event,
+                crate::SessionImportEventKind::MetadataObserved { .. }
+            ),
+            _ => false,
+        })
+    }
+
+    pub(crate) fn prepare_incremental_batch(
+        &self,
+        items: &[(&JournalCommand, &[JournalRow])],
+    ) -> Result<PreparedIncrementalCommit, StoreError> {
+        if items.is_empty() {
+            return Err(StoreError::InvalidInput);
+        }
+        let mut objects_by_id = BTreeMap::<String, ObjectRow>::new();
+        let mut search_by_id = BTreeMap::<String, crate::SearchProjectionRow>::new();
+        let mut batch_receipts = BTreeMap::<SourceReceiptId, &SourceReceipt>::new();
+        let mut batch_observations = BTreeMap::<SourceObservationId, &SourceObservation>::new();
+        let mut batch_surfaces = BTreeMap::<SourceObservationId, (&EvidenceSurface, u64)>::new();
+        let mut batch_watermarks_raw = BTreeMap::<String, SourceIngestWatermark>::new();
+        let mut batch_ranges = BTreeMap::<String, (Option<u64>, Option<u64>, Option<u64>)>::new();
+        let mut batch_outbox = BTreeMap::<String, &OutboxEntry>::new();
+        let mut batch_jobs = BTreeMap::<JobId, DurableJob>::new();
+        let mut batch_occurrences = BTreeMap::<HostOccurrenceId, &HostOccurrence>::new();
+        let mut batch_occurrence_revs = BTreeMap::<(HostOccurrenceId, u32), &HostOccurrence>::new();
+        let mut batch_norm_wm = BTreeMap::<SourceObservationId, &NormalizationWatermark>::new();
+        let mut batch_session_imports =
+            BTreeMap::<String, crate::session_import::SessionImportCurrent>::new();
+        let mut last_seq = self.frontier;
+
+        for (command, rows) in items {
+            if self.validate_command_inputs(command)?.is_some()
+                || rows.len() != command.events().len()
+            {
+                return Err(StoreError::InvalidInput);
+            }
+            for (event, row) in command.events().iter().zip(*rows) {
+                last_seq = last_seq.max(row.seq);
+                match &event.payload {
+                    JournalPayload::DirtyTarget(value) => {
+                        let key = value.stable_key();
+                        let obj = runtime_row(
+                            format!("runtime:dirty:{key}"),
+                            ObjectRowClass::Runtime,
+                            &event.payload,
+                            row.seq,
+                        )?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::OutboxEnqueued(value) => {
+                        let existing = batch_outbox
+                            .get(&value.outbox_id)
+                            .copied()
+                            .or_else(|| self.outbox.get(&value.outbox_id).map(|(v, _)| v));
+                        if existing.is_some_and(|curr| curr != value) {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        batch_outbox.insert(value.outbox_id.clone(), value);
+                        let obj = runtime_row(
+                            format!("runtime:outbox:{}", value.outbox_id),
+                            ObjectRowClass::Runtime,
+                            &event.payload,
+                            row.seq,
+                        )?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::JobState(value) => {
+                        batch_jobs.insert(value.job_id, value.clone());
+                        let obj = runtime_row(
+                            format!("runtime:job:{}", value.job_id),
+                            ObjectRowClass::Runtime,
+                            &event.payload,
+                            row.seq,
+                        )?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::JobLease(value) => {
+                        let mut job = batch_jobs
+                            .get(&value.job_id)
+                            .cloned()
+                            .or_else(|| self.jobs.get(&value.job_id).map(|(j, _)| j.clone()))
+                            .ok_or(StoreError::InvalidInput)?;
+                        job.state = JobStatus::Leased;
+                        job.attempt = value.attempt;
+                        job.lease_until_us = Some(value.lease_until_us);
+                        let obj = runtime_row(
+                            format!("runtime:job:{}", value.job_id),
+                            ObjectRowClass::Runtime,
+                            &JournalPayload::JobState(job.clone()),
+                            row.seq,
+                        )?;
+                        batch_jobs.insert(value.job_id, job);
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::SourceReceiptRecorded(value) => {
+                        if self.synthesis.rejects_late_source_receipt(value)
+                            || self.source_receipts.contains_key(&value.source_receipt_id)
+                            || batch_receipts.contains_key(&value.source_receipt_id)
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        let source_ref =
+                            source_revision_ref(&value.source_instance_id, &value.source_revision);
+                        let (seq_origin, close_wm, last_seen) =
+                            *batch_ranges.entry(source_ref.clone()).or_insert_with(|| {
+                                self.source_ranges.get(&source_ref).map_or(
+                                    (value.source_sequence_origin, value.close_watermark, None),
+                                    |range| {
+                                        (
+                                            range.sequence_origin,
+                                            range.close_watermark,
+                                            range.last_sequence(),
+                                        )
+                                    },
+                                )
+                            });
+                        let next_last = Some(last_seen.map_or(value.source_sequence, |prev| {
+                            prev.max(value.source_sequence)
+                        }));
+                        let next_origin = match (seq_origin, value.source_sequence_origin) {
+                            (Some(curr), Some(origin)) if curr != origin => {
+                                return Err(StoreError::InvalidInput);
+                            }
+                            (curr, origin) => origin.or(curr),
+                        };
+                        let next_close = match (close_wm, value.close_watermark) {
+                            (Some(curr), Some(close)) if curr != close => {
+                                return Err(StoreError::InvalidInput);
+                            }
+                            (_, Some(close)) if next_last.is_some_and(|last| close < last) => {
+                                return Err(StoreError::InvalidInput);
+                            }
+                            (curr, close) => close.or(curr),
+                        };
+                        if next_close
+                            .is_some_and(|close| next_last.is_some_and(|last| last > close))
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        batch_ranges.insert(source_ref, (next_origin, next_close, next_last));
+                        batch_receipts.insert(value.source_receipt_id, value.as_ref());
+                        let obj = source_receipt_row(value.as_ref(), row.seq)?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::SourceObservationRecorded(value) => {
+                        if self
+                            .source_observations
+                            .contains_key(&value.source_observation_id)
+                            || batch_observations.contains_key(&value.source_observation_id)
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        batch_observations.insert(value.source_observation_id, value.as_ref());
+                        let obj = source_observation_row(value.as_ref(), row.seq)?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::SourceIngestWatermark(value) => {
+                        let key = value.stable_key();
+                        let current_raw = batch_watermarks_raw
+                            .get(&key)
+                            .or_else(|| self.source_watermarks_raw.get(&key).map(|(v, _)| v));
+                        let current = current_raw.or_else(|| {
+                            self.source_watermarks
+                                .get(value.source_instance_id.as_str())
+                                .and_then(|values| values.revisions.get(&value.source_revision))
+                        });
+                        let mut receipt: Option<&SourceReceipt> = None;
+                        for cmd_event in command.events() {
+                            let JournalPayload::SourceReceiptRecorded(rec) = &cmd_event.payload
+                            else {
+                                continue;
+                            };
+                            if rec.source_instance_id == value.source_instance_id
+                                && rec.source_revision == value.source_revision
+                                && receipt.replace(rec.as_ref()).is_some()
+                            {
+                                return Err(StoreError::InvalidInput);
+                            }
+                        }
+                        let metadata = session_import_current_for_source(
+                            &self.session_imports,
+                            value.source_instance_id.as_str(),
+                        );
+                        validate_split_receipt_scope(
+                            value,
+                            receipt,
+                            metadata,
+                            &self.worktree_snapshots,
+                            &self.worktrees,
+                        )
+                        .map_err(|_| StoreError::InvalidInput)?;
+                        validate_source_ingest_watermark_transition(
+                            current, value, receipt, metadata,
+                        )
+                        .map_err(|_| StoreError::InvalidInput)?;
+                        let replace = current_raw.is_none_or(|curr| {
+                            curr != value && value.source_sequence >= curr.source_sequence
+                        });
+                        if replace {
+                            batch_watermarks_raw.insert(key.clone(), value.clone());
+                            let obj = runtime_row(
+                                format!("runtime:watermark:source:{key}"),
+                                ObjectRowClass::Runtime,
+                                &event.payload,
+                                row.seq,
+                            )?;
+                            objects_by_id.insert(obj.row_id.clone(), obj);
+                        }
+                    }
+                    JournalPayload::EvidenceSurfaceRecorded(value) => {
+                        let id = value.source_observation_revision_ref;
+                        if self.evidence_surfaces.contains_key(&id)
+                            || batch_surfaces.contains_key(&id)
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        batch_surfaces.insert(id, (value.as_ref(), row.seq));
+                        let obj = surface_row(id, value.as_ref(), row.seq)?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::HostOccurrenceNormalized(value) => {
+                        let current = batch_occurrences
+                            .get(&value.host_occurrence_id)
+                            .copied()
+                            .or_else(|| {
+                                self.host_occurrences
+                                    .get(&value.host_occurrence_id)
+                                    .map(|(v, _)| v)
+                            });
+                        if let Some(current) = current
+                            && current != value.as_ref()
+                            && (value.normalization_revision != current.normalization_revision + 1
+                                || value.previous_normalization_revision
+                                    != Some(current.normalization_revision))
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        batch_occurrences.insert(value.host_occurrence_id, value.as_ref());
+                        let rev_key = (value.host_occurrence_id, value.normalization_revision);
+                        let existing_rev =
+                            batch_occurrence_revs.get(&rev_key).copied().or_else(|| {
+                                self.host_occurrence_revisions.get(&rev_key).map(|(v, _)| v)
+                            });
+                        match existing_rev {
+                            None => {
+                                batch_occurrence_revs.insert(rev_key, value.as_ref());
+                                let mut obj = physical_object_row(
+                                    ObjectFamily::Evidence,
+                                    "host_occurrence",
+                                    value.host_occurrence_id.to_string(),
+                                    format!(
+                                        "{}@{}",
+                                        value.host_occurrence_id, value.normalization_revision
+                                    ),
+                                    &event.payload,
+                                    row.seq,
+                                )?;
+                                obj.row_id = format!(
+                                    "object:evidence:host_occurrence:{}@{}",
+                                    value.host_occurrence_id, value.normalization_revision
+                                );
+                                objects_by_id.insert(obj.row_id.clone(), obj);
+                            }
+                            Some(existing) if existing == value.as_ref() => {}
+                            Some(_) => return Err(StoreError::InvalidInput),
+                        }
+                    }
+                    JournalPayload::NormalizationWatermark(value) => {
+                        let id = value.source_observation_id;
+                        if !batch_observations.contains_key(&id)
+                            && !self.source_observations.contains_key(&id)
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        let existing = batch_norm_wm
+                            .get(&id)
+                            .copied()
+                            .or_else(|| self.normalization_watermarks.get(&id).map(|(v, _)| v));
+                        if existing
+                            .is_some_and(|curr| curr.resolver_version != value.resolver_version)
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        batch_norm_wm.insert(id, value);
+                        let obj = runtime_row(
+                            format!("runtime:watermark:normalization:{id}"),
+                            ObjectRowClass::Runtime,
+                            &event.payload,
+                            row.seq,
+                        )?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::SessionImportEventRecorded(value) => {
+                        if matches!(
+                            value.event,
+                            crate::SessionImportEventKind::MetadataObserved { .. }
+                        ) {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        let source_key = value.source_key();
+                        let current = batch_session_imports
+                            .get(&source_key)
+                            .or_else(|| self.session_imports.get(&source_key));
+                        let next =
+                            crate::session_import::apply_session_event(current, value, row.seq)
+                                .map_err(|_| StoreError::InvalidInput)?;
+                        let obj = crate::session_import::current_row(&next, PROJECTION_GENERATION)?;
+                        batch_session_imports.insert(source_key, next);
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    _ => return Err(StoreError::InvalidInput),
+                }
+            }
+        }
+
+        for observation in batch_observations.values() {
+            let receipt = batch_receipts
+                .get(&observation.source_receipt_ref)
+                .copied()
+                .or_else(|| {
+                    self.source_receipts
+                        .get(&observation.source_receipt_ref)
+                        .map(|(v, _)| v.as_ref())
+                })
+                .ok_or(StoreError::InvalidInput)?;
+            if receipt.source_observation_id != observation.source_observation_id
+                || receipt.source_instance_id != observation.source_instance_id
+                || receipt.source_revision != observation.source_revision
+                || receipt.source_record_identity != observation.source_record_identity
+            {
+                return Err(StoreError::InvalidInput);
+            }
+        }
+        for (&obs_id, &(surface, seq)) in &batch_surfaces {
+            let observation = batch_observations
+                .get(&obs_id)
+                .copied()
+                .or_else(|| {
+                    self.source_observations
+                        .get(&obs_id)
+                        .map(|(v, _)| v.as_ref())
+                })
+                .ok_or(StoreError::InvalidInput)?;
+            let receipt = batch_receipts
+                .get(&observation.source_receipt_ref)
+                .copied()
+                .or_else(|| {
+                    self.source_receipts
+                        .get(&observation.source_receipt_ref)
+                        .map(|(v, _)| v.as_ref())
+                })
+                .ok_or(StoreError::InvalidInput)?;
+            let search = crate::query::surface_row(surface, receipt, seq)?;
+            search_by_id.insert(search.row_id.clone(), search);
+        }
+        for occurrence in batch_occurrences.values() {
+            if occurrence.source_observation_refs.iter().any(|id| {
+                !batch_observations.contains_key(id) && !self.source_observations.contains_key(id)
+            }) {
+                return Err(StoreError::InvalidInput);
+            }
+        }
+        for &obs_id in batch_norm_wm.keys() {
+            if !batch_observations.contains_key(&obs_id)
+                && !self.source_observations.contains_key(&obs_id)
+            {
+                return Err(StoreError::InvalidInput);
+            }
+        }
+        Ok(PreparedIncrementalCommit {
+            objects: objects_by_id.into_values().collect(),
+            search: search_by_id.into_values().collect(),
+            frontier: last_seq,
+        })
+    }
+
+    pub(crate) fn apply_incremental_batch_in_place(
+        &mut self,
+        items: &[(&JournalCommand, &[JournalRow])],
+    ) -> Result<(), StoreError> {
+        for (command, rows) in items {
+            for (event, row) in command.events().iter().zip(*rows) {
+                self.apply_payload(
+                    event.payload.clone(),
+                    row.seq,
+                    &row.event_id,
+                    event.occurred_at_us,
+                )
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            }
+        }
+        Ok(())
     }
 
     fn validate_command_inputs(
@@ -12551,6 +13193,57 @@ impl StoreState {
             parsed.iter().map(|(payload, _, _)| payload),
         )
         .map_err(|_| StoreError::StoreCorrupt)?;
+        let incremental_relations = suffix.is_empty()
+            && pending_repository_closure.is_none()
+            && self.has_no_deletions_or_purges()
+            && parsed.iter().all(|(payload, _, _)| match payload {
+                JournalPayload::DirtyTarget(_)
+                | JournalPayload::OutboxEnqueued(_)
+                | JournalPayload::JobState(_)
+                | JournalPayload::JobLease(_)
+                | JournalPayload::SourceIngestWatermark(_)
+                | JournalPayload::EvidenceSurfaceRecorded(_)
+                | JournalPayload::NormalizationWatermark(_) => true,
+                JournalPayload::SourceReceiptRecorded(receipt) => {
+                    receipt.close_watermark.is_none()
+                        || self.source_close_reconciliations.is_empty()
+                }
+                JournalPayload::SourceObservationRecorded(obs) => {
+                    obs.source_local_evidence.is_none()
+                }
+                JournalPayload::HostOccurrenceNormalized(occ) => !self
+                    .operations
+                    .values()
+                    .any(|(op, _)| op.host_occurrence_id == occ.host_occurrence_id),
+                JournalPayload::SessionImportEventRecorded(event) => !matches!(
+                    event.event,
+                    crate::SessionImportEventKind::MetadataObserved { .. }
+                ),
+                _ => false,
+            });
+        let mut added_observations = Vec::new();
+        let mut added_surfaces = Vec::new();
+        let mut added_occurrences = Vec::new();
+        let mut added_norm_watermarks = Vec::new();
+        if incremental_relations {
+            for (payload, _, _) in &parsed {
+                match payload {
+                    JournalPayload::SourceObservationRecorded(obs) => {
+                        added_observations.push(obs.source_observation_id);
+                    }
+                    JournalPayload::EvidenceSurfaceRecorded(surface) => {
+                        added_surfaces.push(surface.source_observation_revision_ref);
+                    }
+                    JournalPayload::HostOccurrenceNormalized(occ) => {
+                        added_occurrences.push(occ.host_occurrence_id);
+                    }
+                    JournalPayload::NormalizationWatermark(wm) => {
+                        added_norm_watermarks.push(wm.source_observation_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut next = self;
         for (row, (payload, seq, occurred_at_us)) in rows.iter().zip(parsed) {
             if let JournalPayload::SourceIngestWatermark(watermark) = &payload {
@@ -12566,7 +13259,50 @@ impl StoreState {
             let repository_id = closure.repository_id.ok_or(StoreError::StoreCorrupt)?;
             next.repository_closures.insert(repository_id, closure);
         }
-        next.validate_relations(None)?;
+        if incremental_relations {
+            for id in added_observations {
+                let (observation, _) = next
+                    .source_observations
+                    .get(&id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let (receipt, _) = next
+                    .source_receipts
+                    .get(&observation.source_receipt_ref)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                if receipt.source_observation_id != observation.source_observation_id
+                    || receipt.source_instance_id != observation.source_instance_id
+                    || receipt.source_revision != observation.source_revision
+                    || receipt.source_record_identity != observation.source_record_identity
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+            }
+            for id in added_surfaces {
+                if !next.source_observations.contains_key(&id) {
+                    return Err(StoreError::StoreCorrupt);
+                }
+            }
+            for id in added_occurrences {
+                let (occurrence, _) = next
+                    .host_occurrences
+                    .get(&id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                if occurrence
+                    .source_observation_refs
+                    .iter()
+                    .any(|obs| !next.source_observations.contains_key(obs))
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+            }
+            for id in added_norm_watermarks {
+                if !next.source_observations.contains_key(&id) {
+                    return Err(StoreError::StoreCorrupt);
+                }
+            }
+        } else {
+            next.validate_relations(None)?;
+        }
         Ok(next)
     }
 
@@ -13505,25 +14241,32 @@ impl StoreState {
         if payloads.peek().is_none() {
             return Ok(());
         }
-        let mut jobs = self
-            .jobs
-            .iter()
-            .map(|(id, (job, _))| (*id, job.clone()))
-            .collect::<BTreeMap<_, _>>();
+        let mut overlay = BTreeMap::<JobId, DurableJob>::new();
         for (payload, occurred_at_us) in payloads {
             match payload {
                 JournalPayload::JobState(next) => {
-                    if let Some(current) = jobs.get(&next.job_id) {
+                    if let Some(current) = overlay
+                        .get(&next.job_id)
+                        .or_else(|| self.jobs.get(&next.job_id).map(|(job, _)| job))
+                    {
                         validate_job_successor(current, next, occurred_at_us)?;
                     } else if next.state != JobStatus::Queued {
                         return Err(StoreError::StoreCorrupt);
                     }
-                    jobs.insert(next.job_id, next.clone());
+                    overlay.insert(next.job_id, next.clone());
                 }
                 JournalPayload::JobLease(lease) => {
-                    let job = jobs
-                        .get_mut(&lease.job_id)
-                        .ok_or(StoreError::StoreCorrupt)?;
+                    let job = match overlay.entry(lease.job_id) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let existing = self
+                                .jobs
+                                .get(&lease.job_id)
+                                .map(|(job, _)| job.clone())
+                                .ok_or(StoreError::StoreCorrupt)?;
+                            entry.insert(existing)
+                        }
+                    };
                     if job.target_generation != lease.target_generation
                         || job.state != JobStatus::Queued
                         || job.terminal.is_some()
@@ -13620,7 +14363,12 @@ impl StoreState {
     ) -> Result<(), StoreError> {
         match payload {
             JournalPayload::DirtyTarget(value) => {
-                self.dirty.insert(value.stable_key(), (value, seq));
+                let key = value.stable_key();
+                self.dirty_by_target
+                    .entry(value.target_id.clone())
+                    .or_default()
+                    .insert(key.clone());
+                self.dirty.insert(key, (value, seq));
             }
             JournalPayload::OutboxEnqueued(value) => {
                 if let Some((existing, _)) = self.outbox.get(&value.outbox_id)
@@ -13711,6 +14459,12 @@ impl StoreState {
                 let value = *value;
                 replace_occurrence(&mut self.host_occurrences, value.clone(), seq)?;
                 let key = (value.host_occurrence_id, value.normalization_revision);
+                for obs_id in &value.source_observation_refs {
+                    self.host_occurrences_by_obs
+                        .entry(*obs_id)
+                        .or_default()
+                        .insert(key);
+                }
                 match self.host_occurrence_revisions.entry(key) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert((value, seq));
@@ -16570,6 +17324,10 @@ impl StoreState {
                     ObjectRowClass::Runtime,
                     &format!("runtime:dirty:{key}"),
                 )?;
+                self.dirty_by_target
+                    .entry(value.target_id.clone())
+                    .or_default()
+                    .insert(key.clone());
                 self.dirty
                     .insert(key, (value, row.source_event_seq))
                     .is_some()
@@ -16590,6 +17348,7 @@ impl StoreState {
                     ObjectRowClass::Runtime,
                     &format!("runtime:job:{}", value.job_id),
                 )?;
+                record_import_job(&mut self.import_jobs, &value);
                 self.jobs
                     .insert(value.job_id, (value, row.source_event_seq))
                     .is_some()
@@ -16644,6 +17403,7 @@ impl StoreState {
                     None,
                 );
                 require_evidence_object_row(row, &fields)?;
+                record_import_revision(&mut self.source_watermarks, &value, row.source_event_seq);
                 self.source_revisions
                     .insert(key, (value, row.source_event_seq))
                     .is_some()
@@ -16661,6 +17421,7 @@ impl StoreState {
                     ObjectRowClass::Runtime,
                     &format!("runtime:watermark:source:{key}"),
                 )?;
+                record_source_watermark(&mut self.source_watermarks, value.clone());
                 self.source_watermarks_raw
                     .insert(key, (value, row.source_event_seq))
                     .is_some()
@@ -16693,11 +17454,15 @@ impl StoreState {
                         value.host_occurrence_id, value.normalization_revision
                     ),
                 )?;
+                let occ_key = (value.host_occurrence_id, value.normalization_revision);
+                for obs_id in &value.source_observation_refs {
+                    self.host_occurrences_by_obs
+                        .entry(*obs_id)
+                        .or_default()
+                        .insert(occ_key);
+                }
                 self.host_occurrence_revisions
-                    .insert(
-                        (value.host_occurrence_id, value.normalization_revision),
-                        (value, row.source_event_seq),
-                    )
+                    .insert(occ_key, (value, row.source_event_seq))
                     .is_some()
             }
             JournalPayload::OperationDerived(value) => {

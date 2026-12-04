@@ -508,6 +508,8 @@ impl EvidenceIngestor {
         let mut prefix_projection = None;
         let mut prefix_states = BTreeMap::new();
         let mut remaining = (u64::MAX, u64::MAX);
+        let mut batch_commands = Vec::with_capacity(records.len());
+        let mut batch_surfaces = Vec::with_capacity(records.len());
         for record in records {
             let body = canonical_body(record)?;
             if capture_is_purged(&body, &purged) {
@@ -539,14 +541,20 @@ impl EvidenceIngestor {
                 )?,
             )
             .map_err(|_| IngestError::InvalidRecord)?;
-            let outcome = self
+            batch_commands.push((command, recorded_at_us));
+            batch_surfaces.push(surface_count);
+        }
+        if !batch_commands.is_empty() {
+            let outcomes = self
                 .writer
-                .commit(command, recorded_at_us)
+                .commit_batch(batch_commands)
                 .await
                 .map_err(map_writer_error)?;
-            progress.committed_frames += 1;
-            progress.replayed_frames += usize::from(outcome.replayed);
-            progress.projected_surfaces += surface_count;
+            for (outcome, surface_count) in outcomes.into_iter().zip(batch_surfaces) {
+                progress.committed_frames += 1;
+                progress.replayed_frames += usize::from(outcome.replayed);
+                progress.projected_surfaces += surface_count;
+            }
         }
         if progress.committed_frames != 0 {
             progress.synced_frontier = Some(
@@ -583,27 +591,30 @@ impl EvidenceIngestor {
             verified.body.source_revision.as_str().to_owned(),
         );
         if !prefix_states.contains_key(&key) {
-            if prefix_projection.is_none() {
-                *prefix_projection = Some(
-                    self.writer
-                        .project_objects()
-                        .await
-                        .map_err(map_writer_error)?,
-                );
-            }
             let context = self
                 .writer
                 .session_import_context(&key.0)
                 .await
                 .map_err(map_writer_error)?;
-            let origin_fence = context
-                .filter(|context| context.current.metadata.source_revision.as_str() == key.1)
-                .and_then(|context| context.current.metadata.prospective_origin)
+            let matching_context = context
+                .filter(|context| context.current.metadata.source_revision.as_str() == key.1);
+            let origin_fence = matching_context
+                .as_ref()
+                .and_then(|context| context.current.metadata.prospective_origin.as_ref())
                 .and_then(|origin| origin.record_start);
-            let projected = projected_confirmed_prefix(
-                prefix_projection
-                    .as_ref()
-                    .ok_or(IngestError::StoreCorrupt)?,
+            let watermark = match matching_context.and_then(|context| context.watermark) {
+                Some(watermark) => Some(watermark),
+                None => self
+                    .writer
+                    .source_ingest_watermark(
+                        verified.body.source_instance_id.clone(),
+                        verified.body.source_revision.clone(),
+                    )
+                    .await
+                    .map_err(map_writer_error)?,
+            };
+            let projected = confirmed_prefix_from_watermark(
+                watermark,
                 &verified.body.source_instance_id,
                 &verified.body.source_revision,
                 origin_fence,
@@ -633,6 +644,14 @@ impl EvidenceIngestor {
             Ok((Some(exact.digest), None))
         } else if is_committed {
             if state.exact.is_none() {
+                if prefix_projection.is_none() {
+                    *prefix_projection = Some(
+                        self.writer
+                            .project_objects()
+                            .await
+                            .map_err(map_writer_error)?,
+                    );
+                }
                 let watermark = state
                     .committed_watermark
                     .as_ref()
@@ -1214,21 +1233,13 @@ struct ProjectedExactPrefix {
     digest: String,
 }
 
-fn projected_confirmed_prefix(
-    snapshot: &ProjectionSnapshot,
+fn confirmed_prefix_from_watermark(
+    watermark: Option<SourceIngestWatermark>,
     source_instance: &SourceInstanceId,
     source_revision: &SourceRevision,
     origin_fence: Option<u64>,
 ) -> Result<ConfirmedPrefixState, IngestError> {
-    let key = SourceIngestWatermark {
-        source_instance_id: source_instance.clone(),
-        source_revision: source_revision.clone(),
-        source_sequence: 0,
-        confirmed_prefix_digest: None,
-        earlier_prefix: None,
-    }
-    .stable_key();
-    let Some(row) = snapshot.row(&format!("runtime:watermark:source:{key}")) else {
+    let Some(watermark) = watermark else {
         return Ok(ConfirmedPrefixState {
             origin_fence,
             committed_watermark: None,
@@ -1239,15 +1250,6 @@ fn projected_confirmed_prefix(
             prefix_end: 0,
             prefix_digest: None,
         });
-    };
-    let payload: JournalPayload = serde_json::from_str(
-        row.payload_json
-            .as_deref()
-            .ok_or(IngestError::StoreCorrupt)?,
-    )
-    .map_err(|_| IngestError::StoreCorrupt)?;
-    let JournalPayload::SourceIngestWatermark(watermark) = payload else {
-        return Err(IngestError::StoreCorrupt);
     };
     if &watermark.source_instance_id != source_instance
         || &watermark.source_revision != source_revision

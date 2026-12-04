@@ -2,6 +2,7 @@ mod derive;
 mod projection;
 mod relation_assembly;
 
+pub(crate) use derive::surface_row;
 pub use derive::{
     DefaultRetrievalSuppressionGeneration, canonical_lineage_source, canonical_physical_source,
     canonical_procedure_negative_source, canonical_procedure_usage_source,

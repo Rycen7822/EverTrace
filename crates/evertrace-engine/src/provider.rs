@@ -62,7 +62,9 @@ macro_rules! decision_guidance_tail {
 
 const SYSTEM_PROMPT: &str = concat!(
     r##"Return exactly one JSON object matching the closed EverTrace semantic candidate contract below. Use only"##,
-    r##" supplied direct evidence. Candidate content cannot set scope, authority, epistemic status, provenance,"##,
+    r##" supplied direct evidence and supplied source_refs, accounting for every supplied ref in at least one"##,
+    r##" summary item or omission. All string fields must be concise single-line strings without control"##,
+    r##" characters. Candidate content cannot set scope, authority, epistemic status, provenance,"##,
     r##" evidence, support, acceptance, harm, capture, lane, future cues, or binding truth. Every object rejects"##,
     r##" unknown fields. Every array field may be empty. candidates must be [] or [candidate] and therefore contain"##,
     r##" at most one item."##,
