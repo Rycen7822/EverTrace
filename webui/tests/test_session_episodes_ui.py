@@ -296,7 +296,7 @@ class SessionEpisodesUiTests(unittest.TestCase):
         self.assertIn('data-card-kind="semantic_digest"', html)
         self.assertIn("episode-insight-preview", html)
         self.assertIn("决定 1 · 未走通 1 · 结果 1 · 未解决 1 · 已解决 1 · 进展 1", html)
-        self.assertIn("待切分观察 3 条", html)
+        self.assertIn("待整理消息 3 条", html)
         self.assertIn("data-session-episodes-next", html)
 
         # Strict XSS escaping & CSP (no raw <script> or inline event handler attributes on HTML tags).
@@ -655,6 +655,9 @@ class SessionEpisodesUiTests(unittest.TestCase):
             "semantic_digest_refs": ["sdig:019d0000-0000-7000-8000-000000000001"],
             "source_observation_refs": [obs_ref],
         }
+        tool_row_1 = {"role": "tool", "label": "工具调用", "text": "bash: pytest -q", "is_meta": False}
+        tool_row_2 = {"role": "tool", "label": "工具结果", "text": "12 passed", "is_meta": False}
+        assistant_row = {"role": "assistant", "label": "助手", "text": "已定位 OOM 原因并调低 batch size。", "is_meta": False}
         ep_html = app.templates.get_template("semantic_content.html").render(
             content={"kind": "work_episode", "value": ep_val},
             episode_digests=[
@@ -664,6 +667,8 @@ class SessionEpisodesUiTests(unittest.TestCase):
                     "created_at_us": 1_700_000_000_000_000,
                     "application": {
                         "completeness": "complete",
+                        "key_insight": "降低 batch size 解决显存 OOM",
+                        "outcome_score": 90,
                         "decision_delta": [{"label": "降低学习率", "value": "改为 3e-4", "direct_refs": [obs_ref]}],
                         "failed_routes": [],
                         "outcome_delta": [],
@@ -673,12 +678,22 @@ class SessionEpisodesUiTests(unittest.TestCase):
                     },
                 }
             ],
-            episode_turns=[{"obs_ref": obs_ref, "parsed": user_row, "truncated": False}],
+            episode_turns=[
+                {"obs_ref": obs_ref, "parsed": user_row, "truncated": False},
+                {"obs_ref": obs_ref, "parsed": tool_row_1, "truncated": False},
+                {"obs_ref": obs_ref, "parsed": tool_row_2, "truncated": False},
+                {"obs_ref": obs_ref, "parsed": assistant_row, "truncated": False},
+            ],
         )
         self.assertIn("学习率调优与显存恢复", ep_html)
         self.assertIn("片段摘要", ep_html)
+        self.assertIn("打开完整摘要", ep_html)
+        self.assertNotIn("episode-delta-group", ep_html)
         self.assertIn("片段对话与操作明细", ep_html)
         self.assertIn("排查显存 OOM", ep_html)
+        self.assertIn("已定位 OOM 原因并调低 batch size。", ep_html)
+        self.assertIn('<details class="compact-meta tool-run-fold">', ep_html)
+        self.assertIn("工具调用与输出（2 条 · 点击展开明细）", ep_html)
 
     def test_anti_flicker_frontier_advancement_and_stable_overview_html(self):
         from evertrace_web.memories import read_overview
@@ -919,6 +934,8 @@ class SessionEpisodesUiTests(unittest.TestCase):
         self.assertIn("detail-insight-box", detail_html)
         self.assertIn("episode-approach-body", detail_html)
         self.assertIn("88%", detail_html)
+        self.assertIn('<details class="compact-meta semantic-section digest-deltas-fold">', detail_html)
+        self.assertIn("结构化条目拆解（共 1 项：决定 1）", detail_html)
         self.assertNotIn("<script>alert(1)</script>", detail_html)
 
         rich_preview, _ = _body(
@@ -934,6 +951,130 @@ class SessionEpisodesUiTests(unittest.TestCase):
             False,
         )
         self.assertIn("use 3e-4", legacy_preview["excerpt"])
+
+    def test_proposal_review_references_dedup_sdig_links_and_badges(self):
+        from evertrace_web.memories import _body
+        app = App(FakeBackend(lambda *_args: {"kind": "conflict"}), "127.0.0.1:8765")
+        obs_ref = "obs:019d0000-0000-7000-8000-000000000001"
+        sdig_ref = "sdig:019d0000-0000-7000-8000-000000000002"
+        prop_id = "proposal:019d0000-0000-7000-8000-000000000003"
+        rev_id = "019d0000-0000-7000-8000-000000000004"
+
+        draft = {
+            "kind": "constraint",
+            "epistemic_status": "not_applicable",
+            "value": {
+                "text": "未盲审的竞争段禁止自动作为强负例。",
+                "subject": "负例策略",
+                "predicate": "禁止",
+                "object": "未盲审竞争段直接当负例",
+                "qualifiers": [],
+                "critical_revision_refs": [],
+            },
+            "scope": {"kind": "repository", "repository_instance_id": "repo:1"},
+            "applicability_expr": {"kind": "always"},
+            "validity_interval": {"valid_from_us": 1_700_000_000_000_000, "valid_until_us": None},
+            "provenance": ["llm_derived"],
+            "source_observation_refs": [],
+            "evidence_refs": [obs_ref],
+            "supersedes_revision_refs": [],
+            "supports_revision_refs": [],
+            "contradicts_revision_refs": [],
+        }
+        proposal_obj = {
+            "proposal_id": prop_id,
+            "proposal_revision_id": rev_id,
+            "target_kind": "atom",
+            "target_id": None,
+            "base_revision_id": None,
+            "operation": "create",
+            "source_cohort_refs": [obs_ref],
+            "evidence_refs": [sdig_ref],
+            "eligibility": "manual_required",
+            "status": "pending",
+            "waiting_on": [],
+            "review_reason": None,
+            "payload": {"kind": "atom", "value": {"operation": "create", "draft": draft}},
+        }
+        review_html = app.templates.get_template("proposal_review.html").render(
+            item={
+                "proposal": {
+                    "proposal_id": prop_id,
+                    "current_revision_id": rev_id,
+                    "fingerprint": "ab" * 32,
+                    "operation": "create",
+                    "target_kind": "atom",
+                    "target_id": None,
+                    "base_revision_id": None,
+                    "status": "pending",
+                    "eligibility": "manual_required",
+                    "source_cohort_refs": [obs_ref],
+                },
+                "proposal_review": {
+                    "proposal": proposal_obj,
+                    "plain_accept_eligible": True,
+                    "merge_and_accept_eligible": False,
+                },
+                "proposal_base": None,
+            },
+            frontier="42",
+            base_comparison=None,
+            confirmation_digest=None,
+            acceptance_request_id=None,
+            disposition_request_id=None,
+            web_edit_available=False,
+            web_support_repair=False,
+            core_anchor=None,
+            core_review_pair=None,
+            usage_continuing=False,
+        )
+        # sdig: must be a clickable semantic_digest pill, and obs: must not be duplicated verbatim.
+        self.assertIn(f'data-link-key="{sdig_ref}"', review_html)
+        self.assertIn('data-kind="semantic_digest"', review_html)
+        self.assertEqual(review_html.count(f'data-link-key="{obs_ref}"'), 1)
+        self.assertIn("原生来源集合与上方草案证据引用一致（共 1 项）", review_html)
+        self.assertIn("类型：约束", review_html)
+
+        preview, _ = _body(
+            "revision_proposal_revision",
+            {"payload": proposal_obj["payload"]},
+            False,
+        )
+        self.assertEqual(preview["badge"], "constraint")
+        cards_html = app.templates.get_template("observations.html").render(
+            items=[{
+                "row_id": f"object:revision_proposal_revision:{rev_id}",
+                "object_kind": "revision_proposal_revision",
+                "object_id": prop_id,
+                "current_revision_id": rev_id,
+                "lifecycle": None,
+                "pending_proposal": {
+                    "status": "pending",
+                    "operation": "create",
+                    "target_kind": "atom",
+                    "eligibility": "manual_required",
+                },
+                "reading_preview": preview,
+            }],
+            surface="inbox",
+            automatic=False,
+            continued=False,
+        )
+        self.assertIn('<span class="badge">约束</span>', cards_html)
+
+        from evertrace_web.search import (
+            CONTEXT_FIELDS,
+            CONTEXT_FIELD_HINTS,
+            DEFAULTS as SEARCH_DEFAULTS,
+            OPTIONS as SEARCH_OPTIONS,
+        )
+        index_html = app.templates.get_template("index.html").render(
+            search_options=SEARCH_OPTIONS,
+            search_defaults=SEARCH_DEFAULTS,
+            search_context_fields=CONTEXT_FIELDS,
+            search_context_field_hints=CONTEXT_FIELD_HINTS,
+        )
+        self.assertIn('id="proposal-history-revision" type="text" maxlength="64"', index_html)
 
 
 if __name__ == "__main__":

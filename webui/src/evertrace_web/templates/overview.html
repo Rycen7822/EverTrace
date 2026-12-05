@@ -8,18 +8,18 @@
   'not_read': '未取得足以说明生成状态的记录。'
 } %}
 <div class="overview-observation">
-  <p><span data-overview-observed>更新中</span> · 水位 #{{ page.frontier }}</p>
+  <p><span data-overview-observed>更新中</span> · <span class="muted" title="事件日志位置 #{{ page.frontier }}">同步进度 #{{ page.frontier }}</span></p>
   {% if not page.scope_available %}
   <p>所选范围当前不可用，计数未知。</p>
   {% elif not page.complete %}
   <p>部分条目尚未完整读取，请点击具体条目查看。</p>
   {% endif %}
 </div>
-{% for title, key, count, unit in [
-  ('最近摘要', 'summaries', page.summary_count, '条当前摘要修订'),
-  ('正式记忆', 'changes', page.formal_count, '条当前正式修订'),
-  ('未解决事项', 'unresolved', page.loop_count, '项未解决事项'),
-  ('待处理事项', 'reviews', page.review_count, '条当前待处理事项')
+{% for title, key, count, unit, hint in [
+  ('最近摘要', 'summaries', page.summary_count, '条', ''),
+  ('已沉淀记忆', 'changes', page.formal_count, '条', ''),
+  ('片段遗留待办', 'unresolved', page.loop_count, '项', '来自各工作片段中尚未完结的事项。'),
+  ('待确认变更', 'reviews', page.review_count, '条', '等待你确认入库的记忆或方法提案。')
 ] %}
 <section class="overview-section" data-overview-section="{{ key }}">
   <h2>{{ title }}
@@ -27,7 +27,7 @@
       {{ '至少 ' if count.basis == 'lower_bound' else '' }}{{ count.count }} {{ unit }}
     {% endif %}</small>
   </h2>
-  {% if key == 'unresolved' %}<p class="muted">按工作片段列出。</p>{% endif %}
+  {% if hint %}<p class="muted">{{ hint }}</p>{% endif %}
   {% with items=page[key], review_reasons=page.review_reasons,
     surface='inbox' if key == 'reviews' else 'explorer',
     empty_message='当前范围下暂无记录。' %}

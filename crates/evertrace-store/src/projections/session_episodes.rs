@@ -11,7 +11,9 @@ use evertrace_domain::{
     work::EpisodeLifecycle,
 };
 
-const SESSION_EPISODES_PAGE_BYTES: usize = 384 * 1024;
+// Strictly below METADATA_REPLY_BYTES (256 KiB) with envelope headroom so
+// ObjectReadMetadataBatch::validate() never rejects a budgeted page as TooLarge.
+const SESSION_EPISODES_PAGE_BYTES: usize = METADATA_REPLY_BYTES - 32 * 1024;
 
 /// Native-only authorization inputs for a session episode timeline read.
 #[derive(Debug)]
@@ -749,7 +751,7 @@ fn paginate_bounded_items<T, K: Ord, Out: serde::Serialize>(
         let item_bytes = serde_json::to_vec(&item)
             .map_err(|_| StoreError::StoreCorrupt)?
             .len();
-        if items.is_empty() && item_bytes > METADATA_REPLY_BYTES {
+        if items.is_empty() && item_bytes > SESSION_EPISODES_PAGE_BYTES {
             return Ok(None);
         }
         if !items.is_empty() && used_bytes.saturating_add(item_bytes) > SESSION_EPISODES_PAGE_BYTES
@@ -780,7 +782,9 @@ fn session_digest_card(digest: &SemanticDigest) -> SessionDigestCard {
         progress_delta: digest.application.progress_delta.clone(),
         omissions: digest.application.omissions.clone(),
         selected_direct_refs: digest.selected_direct_refs.clone(),
-        approach: digest.application.approach.clone(),
+        // Full narrative approach is fetched on demand via semantic_digest detail;
+        // omit it from timeline cards to keep multi-episode pages well inside byte budgets.
+        approach: None,
         key_insight: digest.application.key_insight.clone(),
         outcome_score: digest.application.outcome_score,
     }

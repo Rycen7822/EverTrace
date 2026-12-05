@@ -247,6 +247,7 @@ pub struct OutboxEntry {
     pub dirty: DirtyTarget,
 }
 
+pub const SEMANTIC_SYNTHESIS_JOB_KIND: &str = "semantic_synthesis_v1";
 pub const PHASE_REFINEMENT_JOB_KIND: &str = "phase_refinement_v1";
 pub const SESSION_SEGMENTATION_JOB_KIND: &str = "session_episode_segmentation_v1";
 pub const ASSET_EXTRACTION_JOB_KIND: &str = "asset_extraction_v1";
@@ -2044,7 +2045,7 @@ fn validate_job(value: &DurableJob) -> Result<(), StoreError> {
     )?;
     let synthesis = matches!(
         value.kind.as_str(),
-        "semantic_synthesis_v1" | PHASE_REFINEMENT_JOB_KIND | ASSET_EXTRACTION_JOB_KIND
+        SEMANTIC_SYNTHESIS_JOB_KIND | PHASE_REFINEMENT_JOB_KIND | ASSET_EXTRACTION_JOB_KIND
     ) || matches!(
         value.kind.as_str(),
         "procedure_review_v1" | SESSION_SEGMENTATION_JOB_KIND

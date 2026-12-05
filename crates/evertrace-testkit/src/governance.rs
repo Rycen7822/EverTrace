@@ -19,6 +19,23 @@ pub async fn read_memories_batch(
     config_hash: [u8; 32],
     report: &Arc<RwLock<Option<CodexCapabilities>>>,
 ) -> MemoryMetadataPage {
+    read_memories_batch_kind(
+        writer,
+        expected_frontier,
+        config_hash,
+        report,
+        MemoryReadingKind::All,
+    )
+    .await
+}
+
+pub async fn read_memories_batch_kind(
+    writer: &WriterHandle,
+    expected_frontier: Option<u64>,
+    config_hash: [u8; 32],
+    report: &Arc<RwLock<Option<CodexCapabilities>>>,
+    kind: MemoryReadingKind,
+) -> MemoryMetadataPage {
     let outcome = EngineService::read_metadata_batch(
         writer.clone(),
         Box::new(MetadataBatchQuery {
@@ -28,7 +45,7 @@ pub async fn read_memories_batch(
                 query: Box::new(MemoryBrowseQuery {
                     selection: MemoryScopeSelection::All,
                     include_global: false,
-                    kind: MemoryReadingKind::All,
+                    kind,
                     order: MemoryBrowseOrder::RecordedNewest,
                     epistemic_status: None,
                     authority: None,

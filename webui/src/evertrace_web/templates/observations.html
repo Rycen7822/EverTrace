@@ -28,6 +28,9 @@
     {% if proposal %}
     <span class="badge">{{ proposal.status|zh_enum }}</span>
     <span class="badge">{{ proposal.operation|zh_enum }} · {{ proposal.target_kind|zh_enum }}</span>
+    {% if preview and preview.state == 'ready' and preview.get('badge') %}
+    <span class="badge">{{ preview.badge|zh_enum }}</span>
+    {% endif %}
     {% elif item.lifecycle %}
     <span class="badge">{{ item.lifecycle|zh_enum }}</span>
     {% endif %}
@@ -53,11 +56,11 @@
 {% else %}
 <div class="empty">
   {% if automatic %}
-  本页没有可读的自动接受记录。
+  暂无已自动采纳的记录。
   {% elif continued %}
-  本页没有待处理条目。
+  本页暂无待处理条目。
   {% else %}
-  当前没有待处理条目。
+  当前暂无待处理条目。
   {% endif %}
 </div>
 {% endfor %}

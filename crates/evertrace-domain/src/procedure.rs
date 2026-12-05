@@ -490,10 +490,65 @@ fn ordered_text(values: &[String]) -> bool {
 fn sorted_text(values: &[String]) -> bool {
     !values.is_empty()
         && values.len() <= MAX_REFS
-        && ordered_text(values)
+        && values.iter().all(|value| text(value))
         && values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 fn strictly_sorted(values: &[RevisionId]) -> bool {
     values.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::RepositoryId;
+    use crate::semantic::{ConstraintField, ConstraintValue};
+
+    #[test]
+    fn procedure_draft_accepts_more_than_64_sorted_evidence_refs_up_to_max_refs() {
+        let expr = ConstraintExpr::Exists {
+            field: ConstraintField::TaskKind,
+        };
+        let mut draft = ProcedureDraft {
+            scope: ProcedureScope::Repository {
+                repository_id: RepositoryId::new_v7(),
+            },
+            title: "Verify guardrail".into(),
+            summary: "Run guardrail check before shipping.".into(),
+            kind: ProcedureKind::Guardrail,
+            when: ProcedureWhen {
+                goals: vec!["verify".into()],
+                targets: vec!["repo".into()],
+                signals: vec!["diff".into()],
+                stage: "verify".into(),
+                requires: Vec::new(),
+                excludes: Vec::new(),
+            },
+            condition_ir_version: 1,
+            applicability_expr: expr.clone(),
+            avoid_expr: ConstraintExpr::Eq {
+                field: ConstraintField::TaskKind,
+                value: ConstraintValue::Text("never".into()),
+            },
+            completion_expr: expr,
+            stage_alignment: None,
+            actions: ProcedureActions {
+                stages: vec!["run tests".into()],
+                branches: Vec::new(),
+                avoid: Vec::new(),
+            },
+            done: ProcedureDone {
+                success: vec!["exit 0".into()],
+                abort: vec!["timeout".into()],
+                verify: vec!["check logs".into()],
+            },
+            pitfalls: Vec::new(),
+            evidence_refs: (0..80).map(|i| format!("obs:{i:04}")).collect(),
+            support_revision_refs: Vec::new(),
+        };
+        assert!(draft.validate().is_ok());
+
+        draft.evidence_refs = (0..=MAX_REFS).map(|i| format!("obs:{i:04}")).collect();
+        assert_eq!(draft.validate(), Err(SemanticError::InvalidProcedure));
+    }
 }

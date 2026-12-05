@@ -10,7 +10,7 @@ from .backend import (
 )
 
 _STATE_LABELS = {
-    "checked": "已核验",
+    "checked": "正常",
     "unavailable": "暂不可用",
     "inconsistent": "不一致",
     "not_checked": "未检查",
@@ -19,6 +19,72 @@ _STATE_LABELS = {
     "exhausted": "配额已满",
     "historical": "历史统计",
 }
+
+_TABLE_LABELS = {
+    "journal": "事件日志（journal）",
+    "objects": "记忆与对象（objects）",
+    "relations": "关联关系（relations）",
+    "search": "检索索引（search）",
+}
+
+_CHECK_LABELS = {
+    "llm_daily_calls": "今日大模型调用次数",
+    "llm_daily_input_tokens": "今日输入 Token",
+    "llm_daily_output_tokens": "今日输出 Token",
+    "llm_daily_wall_time_us": "今日大模型耗时",
+    "jobs_failed_history": "历史失败任务数",
+    "spool_high_watermark_bytes": "暂存队列高水位",
+    "spool_frames": "暂存队列帧数",
+    "projection_checkpoints": "视图检查点",
+    "fts_metadata": "全文索引状态",
+    "spool_metadata": "暂存队列状态",
+    "cas_metadata": "正文归档库状态",
+}
+
+
+def _fmt_duration_us(us):
+    secs = max(0, int(us)) / 1_000_000
+    if secs < 60:
+        return f"{secs:.1f} 秒"
+    if secs < 3600:
+        return f"{secs / 60:.1f} 分钟"
+    return f"{secs / 3600:.2f} 小时"
+
+
+def _fmt_bytes(num):
+    val = float(max(0, int(num)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024 or unit == "GB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024
+    return f"{val:.1f} GB"
+
+
+def _fmt_metric_value(name, value):
+    if value is None:
+        return None
+    if name.endswith("_us"):
+        return _fmt_duration_us(value)
+    if name.endswith("_bytes"):
+        return _fmt_bytes(value)
+    return f"{int(value):,}"
+
+
+def _build_system_summary(checks):
+    by_name = {c["name"]: c for c in checks}
+    summary = []
+    calls = by_name.get("llm_daily_calls")
+    if calls and calls.get("count") is not None:
+        lim = f" / {calls['limit']:,}" if calls.get("limit") is not None else ""
+        summary.append(f"今日大模型调用：{calls['count']:,}{lim} 次")
+    wall = by_name.get("llm_daily_wall_time_us")
+    if wall and wall.get("count") is not None:
+        lim = f" / {_fmt_duration_us(wall['limit'])}" if wall.get("limit") is not None else ""
+        summary.append(f"今日模型耗时：{_fmt_duration_us(wall['count'])}{lim}")
+    failed = by_name.get("jobs_failed_history")
+    if failed and failed.get("count") is not None:
+        summary.append(f"历史失败任务：{failed['count']:,} 次")
+    return summary
 
 
 async def read_system_overview(backend, templates):
@@ -36,7 +102,15 @@ async def read_system_overview(backend, templates):
     checks = [
         {
             **check,
+            "display_name": _CHECK_LABELS.get(check["name"], check["name"]),
             "state_label": _STATE_LABELS.get(check["state"], check["state"]),
+            "count_label": _fmt_metric_value(check["name"], check.get("count")),
+            "limit_label": _fmt_metric_value(check["name"], check.get("limit")),
+            "remaining_label": (
+                _fmt_metric_value(check["name"], max(0, check["limit"] - check["count"]))
+                if check["limit"] is not None and check["count"] is not None
+                else None
+            ),
             "remaining": (
                 max(0, check["limit"] - check["count"])
                 if check["limit"] is not None and check["count"] is not None
@@ -46,13 +120,15 @@ async def read_system_overview(backend, templates):
         for check in diagnostics["checks"]
     ]
     tables = [
-        {"name": name, **table}
+        {"name": name, "display_name": _TABLE_LABELS.get(name, name), **table}
         for name, table in zip(("journal", "objects", "relations", "search"), diagnostics["tables"])
     ]
+    summary_items = _build_system_summary(checks)
     frontier = str(max(int(diag_reply["frontier"]), int(repo_overview["frontier"])))
     html = templates.get_template("system_overview.html").render(
         frontier=frontier,
         diagnostics=diagnostics,
+        summary_items=summary_items,
         tables=tables,
         checks=checks,
         registered_hosts=registered_hosts,

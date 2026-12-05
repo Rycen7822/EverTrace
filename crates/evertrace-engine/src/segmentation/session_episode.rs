@@ -206,11 +206,6 @@ fn format_uuid_v7(digest: [u8; 32]) -> String {
     )
 }
 
-pub(crate) struct SessionEpisodeCoverageIndex {
-    max_covered_seq: BTreeMap<(SourceInstanceId, SourceRevision), u64>,
-    rejected_sessions: BTreeSet<String>,
-}
-
 fn is_session_entry_rejected(entry: &evertrace_store::SessionImportCurrent) -> bool {
     matches!(
         entry.body_state,
@@ -218,59 +213,6 @@ fn is_session_entry_rejected(entry: &evertrace_store::SessionImportCurrent) -> b
             | SessionBodyState::BlockedUnapproved
             | SessionBodyState::BlockedScopeUnresolved
     ) || entry.access_decision == Some(SessionAccessDecision::Revoked)
-}
-
-impl SessionEpisodeCoverageIndex {
-    pub(crate) fn from_current(current: &CurrentFacts) -> Result<Self, SessionEpisodeError> {
-        let episodes = current_non_superseded_episodes(current)?;
-        let mut covered_obs = BTreeSet::new();
-        for episode in episodes.values() {
-            covered_obs.extend(episode.source_observation_refs.iter().copied());
-        }
-        let mut max_covered_seq: BTreeMap<(SourceInstanceId, SourceRevision), u64> =
-            BTreeMap::new();
-        if !covered_obs.is_empty() {
-            for (receipt, _) in current.source_receipts() {
-                if covered_obs.contains(&receipt.source_observation_id) {
-                    let key = (
-                        receipt.source_instance_id.clone(),
-                        receipt.source_revision.clone(),
-                    );
-                    max_covered_seq
-                        .entry(key)
-                        .and_modify(|max| *max = (*max).max(receipt.source_sequence))
-                        .or_insert(receipt.source_sequence);
-                }
-            }
-        }
-        let view = SessionImportCurrentView::from_rows(current.frontier(), current.other_rows())
-            .map_err(|_| SessionEpisodeError::Store)?;
-        let rejected_sessions = view
-            .sessions
-            .values()
-            .filter(|entry| is_session_entry_rejected(entry))
-            .map(|entry| entry.session_id.clone())
-            .collect();
-        Ok(Self {
-            max_covered_seq,
-            rejected_sessions,
-        })
-    }
-
-    pub(crate) fn has_episode_coverage(
-        &self,
-        source_instance_id: &SourceInstanceId,
-        source_revision: &SourceRevision,
-        source_sequence: u64,
-    ) -> bool {
-        self.max_covered_seq
-            .get(&(source_instance_id.clone(), source_revision.clone()))
-            .is_some_and(|&max_seq| max_seq >= source_sequence)
-    }
-
-    pub(crate) fn session_eligible(&self, session_id: &str) -> bool {
-        !session_id.trim().is_empty() && !self.rejected_sessions.contains(session_id)
-    }
 }
 
 pub(crate) fn session_segmentation_budget(
@@ -774,22 +716,6 @@ pub(crate) fn session_candidates(
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-pub(crate) fn session_has_episode_coverage(
-    current: &CurrentFacts,
-    source_instance_id: &SourceInstanceId,
-    source_revision: &SourceRevision,
-    source_sequence: u64,
-) -> Result<bool, SessionEpisodeError> {
-    Ok(
-        SessionEpisodeCoverageIndex::from_current(current)?.has_episode_coverage(
-            source_instance_id,
-            source_revision,
-            source_sequence,
-        ),
-    )
 }
 
 pub(crate) fn derive_session_buffer(
@@ -3048,24 +2974,6 @@ mod tests {
             rows: next_rows,
         })
         .unwrap();
-        assert!(
-            session_has_episode_coverage(
-                &after,
-                &SourceInstanceId::parse(source).unwrap(),
-                &SourceRevision::parse("rev-1").unwrap(),
-                8,
-            )
-            .unwrap()
-        );
-        assert!(
-            !session_has_episode_coverage(
-                &after,
-                &SourceInstanceId::parse(source).unwrap(),
-                &SourceRevision::parse("rev-1").unwrap(),
-                9,
-            )
-            .unwrap()
-        );
         let tail_buffer = derive_session_buffer(&after, None, session_id, &cfg)
             .unwrap()
             .expect("tail buffer expected");

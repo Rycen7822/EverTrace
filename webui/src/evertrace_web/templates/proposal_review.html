@@ -162,10 +162,18 @@
       <p>此目标未开放审核操作。</p>
       <div class="memory-prose">{{ change.summary }}</div>
     {% endif %}
-    <details class="compact-meta">
-      <summary>更多原始来源与证据引用（{{ (summary.source_cohort_refs|length) + (proposal.evidence_refs|length) }} 项）</summary>
-      {{ text_list('原生来源集合', summary.source_cohort_refs) }}
-      {{ text_list('提案证据', proposal.evidence_refs) }}
+    {% set shown_ev = change.draft.evidence_refs
+      if (payload.kind in ('atom', 'procedure') and change.get('draft') is mapping and change.draft.get('evidence_refs'))
+      else [] %}
+    {% set extra_cohort = summary.source_cohort_refs|reject('in', shown_ev)|list %}
+    <details class="compact-meta" open>
+      <summary>提案来源摘要与证据（{{ (proposal.evidence_refs|length) + (extra_cohort|length) }} 项）</summary>
+      {{ text_list('提案来源摘要', proposal.evidence_refs) }}
+      {% if extra_cohort %}
+        {{ text_list('其余原生来源集合', extra_cohort) }}
+      {% elif summary.source_cohort_refs %}
+        <p class="muted">原生来源集合与上方草案证据引用一致（共 {{ summary.source_cohort_refs|length }} 项）。</p>
+      {% endif %}
       {% if proposal.review_reason %}<p class="muted">原生审核原因：{{ proposal.review_reason }}</p>{% endif %}
       {% if proposal.waiting_on %}{{ text_list('仍在等待', proposal.waiting_on) }}{% endif %}
       <p class="muted">普通接受资格：{{ '具备' if review.plain_accept_eligible else '不具备' }}；

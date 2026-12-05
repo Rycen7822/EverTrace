@@ -45,44 +45,7 @@ fn runtime(root: &std::path::Path) -> RuntimeSnapshot {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imported_messages_use_normal_synthesis_and_mcp_without_work_objects() {
-    imported_messages_scenario(false, false, None, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn imported_methods_use_scheduler_and_cross_session_mcp_without_work_objects() {
-    imported_messages_scenario(true, false, None, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn imported_method_terminal_status_excludes_stale_references() {
-    imported_messages_scenario(true, true, None, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn imported_method_inflight_source_revocation_discards_result() {
-    imported_messages_scenario(true, false, Some(InflightInterruption::Revoke), false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn imported_method_inflight_repository_purge_discards_result() {
-    imported_messages_scenario(true, false, Some(InflightInterruption::Purge), false).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn imported_method_inflight_shutdown_drains_without_success() {
-    imported_messages_scenario(true, false, Some(InflightInterruption::Shutdown), false).await;
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InflightInterruption {
-    Revoke,
-    Purge,
-    Shutdown,
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn imported_method_independent_append_remains_live_after_first_proposal() {
-    imported_messages_scenario(true, false, None, true).await;
+    imported_messages_scenario().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -372,12 +335,7 @@ async fn imported_weak_observation_normalizes_without_host_report_and_survives_r
     task.await.unwrap().unwrap();
 }
 
-async fn imported_messages_scenario(
-    method: bool,
-    terminal: bool,
-    interruption: Option<InflightInterruption>,
-    independent: bool,
-) {
+async fn imported_messages_scenario() {
     async fn read(
         mcp: &evertrace_engine::McpActionService,
         bindings: &evertrace_engine::McpBindingAuthority,
@@ -425,62 +383,8 @@ async fn imported_messages_scenario(
             .unwrap()
             .unwrap()
     }
-    async fn read_methods(
-        mcp: &evertrace_engine::McpActionService,
-        binding: &evertrace_engine::McpBindingAuthority,
-        report: &evertrace_codex::CodexCapabilities,
-        workspace: &std::path::Path,
-        session: &str,
-        expected: &[(String, String)],
-    ) {
-        let (mcp, binding, report, workspace, session, expected) = (
-            mcp.clone(),
-            binding.clone(),
-            report.clone(),
-            workspace.to_owned(),
-            session.to_owned(),
-            expected.to_vec(),
-        );
-        tokio::spawn(async move {
-            for (id, revision) in expected {
-                let result = read(
-                    &mcp,
-                    &binding,
-                    &report,
-                    &workspace,
-                    &session,
-                    evertrace_engine::McpServiceAction::Get,
-                    id,
-                )
-                .await;
-                assert!(
-                    result
-                        .items
-                        .iter()
-                        .any(|item| item.object_revision_ref.as_ref() == Some(&revision))
-                );
-            }
-            let result = read(
-                &mcp,
-                &binding,
-                &report,
-                &workspace,
-                &session,
-                evertrace_engine::McpServiceAction::Search,
-                "Saffron".into(),
-            )
-            .await;
-            assert!(result.items.iter().any(|item| {
-                item.text
-                    .as_deref()
-                    .is_some_and(|text| text.contains("Saffron"))
-            }));
-        })
-        .await
-        .unwrap();
-    }
     use evertrace_domain::{
-        config::{DreamingConfig, DurationValue, EpisodeEnrichment, LlmConfig, ValidatedBaseUrl},
+        config::{DreamingConfig, DurationValue, LlmConfig, ValidatedBaseUrl},
         evidence::{ContentTrust, ObservationRole},
         semantic::{SemanticCompleteness, SemanticStructuredDelta},
     };
@@ -551,14 +455,10 @@ async fn imported_messages_scenario(
     let source = format!("session-rollout:{session}:{session}");
     let transcript = dated.join(format!("rollout-2026-09-10T00-00-00-{session}.jsonl"));
     let header = serde_json::json!({"timestamp":timestamp,"type":"session_meta","payload":{"id":session,"session_id":session,"cwd":workspace,"git":{"commit_hash":head}}});
-    let message_text = if method {
-        "Marigold journal recovery method: when a transaction acknowledgement is lost after journal append, first read the original command identity and compare its exact payload against committed events. If it is committed, resume from that receipt without reissuing the mutation; if absent, retry the same command with a fresh current frontier. Verify that replay contains one commit and that current projection matches its receipt. Abort if the payload differs. Reuse this only for ambiguous acknowledgement in this repository's single writer.".to_owned()
-    } else {
-        format!(
-            "marigold descriptive source memory {}",
-            "bounded context ".repeat(300)
-        )
-    };
+    let message_text = format!(
+        "marigold descriptive source memory {}",
+        "bounded context ".repeat(300)
+    );
     let raw_message = serde_json::json!({"type":"response_item","metadata":{"client_authored":false,"fallback_token_limit_override":8192},"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":message_text}]}});
     let message = serde_json::json!({"timestamp":"2026-09-10T00:00:01Z","type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":"turn","item":{"type":"UserMessage","id":"user-1","content":[{"type":"text","text":message_text,"text_elements":[]}]},"completed_at_ms":1788998401000i64}});
     fs::write(&transcript, format!("{header}\n{raw_message}\n{message}\n")).unwrap();
@@ -686,332 +586,6 @@ async fn imported_messages_scenario(
         .next()
         .unwrap();
     drop(snapshot);
-    if method {
-        async move {
-        let content = serde_json::json!({"title":"Marigold journal acknowledgement recovery","summary":"A reusable hypothesis for recovering ambiguous journal acknowledgements; effectiveness remains unverified.","procedure_kind":"diagnostic",
-            "when":{"goals":["Recover an ambiguous commit acknowledgement"],"targets":["repository journal"],"signals":["acknowledgement lost"],"stage":"recover","requires":["Original command identity and payload are available"],"excludes":["Changed command payload"]},
-            "applicability_expr":{"op":"exists","field":"failure_signature"},"avoid_expr":{"op":"eq","field":"phase","value":{"kind":"text","value":"unknown"}},"completion_expr":{"op":"eq","field":"verifier_state","value":{"kind":"text","value":"passed"}},
-            "actions":{"stages":["Look up the original command and compare its exact payload","Resume from the committed receipt, or retry the same absent command at the current frontier"],"branches":[],"avoid":["Never mint another command identity for a lost acknowledgement"]},
-            "done":{"success":["One matching commit and consistent projection"],"abort":["Payload differs"],"verify":["Replay and count the original command commit, then compare projection with its receipt"]},"pitfalls":["A missing acknowledgement does not establish that the transaction failed"]});
-        let body = serde_json::to_vec(&serde_json::json!({"choices":[{"message":{"content":serde_json::json!({"operation":"create","content":content,"direct_refs":[receipt.source_observation_id.to_string()]}).to_string()}}],"usage":{"prompt_tokens":17,"completion_tokens":5}})).unwrap();
-        let (stub, release) = if interruption.is_some() {
-            let (stub, release) = ProviderStub::once_paused(200, body).await;
-            (stub, Some(release))
-        } else { (ProviderStub::repeat(200, body, 2).await, None) };
-        let llm = LlmConfig { base_url: ValidatedBaseUrl::parse(&stub.base_url).unwrap(), api_key_env: "PATH".into(),
-            episode_enrichment: EpisodeEnrichment::Off, ..Default::default() };
-        let dreaming = DreamingConfig { idle_after: DurationValue::from_seconds(1).unwrap(), ..Default::default() };
-        let scheduler = BackgroundScheduler::new(writer.clone(), catalog.clone(), worker.clone(), Arc::clone(&report),
-            runtime(temp.path()), SynthesisPlanner::new(llm.clone()), dreaming.clone());
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        if let Some(release) = release {
-            if interruption == Some(InflightInterruption::Shutdown) {
-                async move {
-                let (_wake, wake) = tokio::sync::watch::channel(0);
-                let (stop, stopping) = tokio::sync::watch::channel(false);
-                let running = tokio::spawn(scheduler.clone().run(wake, stopping));
-                tokio::time::timeout(Duration::from_secs(10), stub.wait_received()).await.unwrap();
-                stop.send(true).unwrap();
-                tokio::time::timeout(Duration::from_secs(2), running).await.unwrap().unwrap().unwrap();
-                release.send(()).unwrap();
-                stub.finish().await;
-                let current = writer.project().await.unwrap();
-                assert!(SemanticCurrentView::from_snapshot(&current).unwrap().proposals.is_empty());
-                assert!(evertrace_store::RuntimeSchedulerView::from_snapshot(&current).unwrap().jobs.iter()
-                    .any(|job| job.kind == "procedure_review_v1" && job.state == JobStatus::Leased && job.terminal.is_none()));
-                drop(current);
-                drop(scheduler); drop(worker); drop(admin); drop(catalog);
-                writer.shutdown().await.unwrap();
-                task.await.unwrap().unwrap();
-                }.await;
-                return;
-            }
-            {
-                let running = scheduler.run_once();
-                tokio::pin!(running);
-                tokio::select! {
-                    _ = stub.wait_received() => {},
-                    result = &mut running => panic!("producer finished before provider gate: {result:?}"),
-                }
-                if interruption == Some(InflightInterruption::Purge) {
-                    let claimed = writer.project().await.unwrap();
-                    let current =
-                        evertrace_store::repository::RepositoryCurrentView::from_snapshot(&claimed)
-                            .unwrap();
-                    let preview = evertrace_store::projections::repository_scope_purge_preview(
-                        &claimed,
-                        repository,
-                        current.repositories[&repository].repository_revision,
-                    )
-                    .unwrap();
-                    assert!(preview.blockers.is_empty());
-                    let command = evertrace_engine::purge::pending_repository_purge_command(
-                        RequestId::new_v7(),
-                        &preview,
-                        preview.deletion_generation,
-                        observed_at_us + 5,
-                        claimed.frontier,
-                        CONFIG,
-                    )
-                    .unwrap();
-                    assert!(command.events().iter().any(|event| matches!(&event.payload,
-                        JournalPayload::JobState(job) if job.kind == "procedure_review_v1" && job.state == JobStatus::Failed && job.lease_until_us.is_none())));
-                    writer
-                        .commit_if_frontier(command, observed_at_us + 5, claimed.frontier)
-                        .await
-                        .unwrap();
-                } else {
-                    admin
-                        .handle(
-                            RequestId::new_v7(),
-                            session,
-                            SessionImportAdminAction::RevokeAccess,
-                            10,
-                        )
-                        .await
-                        .unwrap();
-                }
-                release.send(()).unwrap();
-                running.await.unwrap();
-            }
-            assert!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals.is_empty());
-            let request = stub.finish().await;
-            assert!(String::from_utf8_lossy(&request).contains("Extract at most one nontrivial reusable method"));
-            drop(scheduler); drop(worker); drop(admin); drop(catalog); drop(writer);
-            task.await.unwrap().unwrap();
-            assert!(SemanticCurrentView::from_snapshot(&open_writer(&data).await.unwrap().project().await.unwrap()).unwrap().proposals.is_empty());
-            return;
-        }
-        scheduler.run_once().await.unwrap();
-        let snapshot = writer.project().await.unwrap();
-        let proposals = SemanticCurrentView::from_snapshot(&snapshot).unwrap();
-        assert_eq!(proposals.proposals.len(), 1, "{:?}", evertrace_store::RuntimeSchedulerView::from_snapshot(&snapshot).unwrap().jobs);
-        let proposal = proposals.proposals.values().next().unwrap().clone();
-        assert_eq!(proposal.status, ProposalStatus::Pending);
-        assert_eq!(proposal.eligibility, evertrace_domain::semantic::ProposalEligibility::ManualRequired);
-        assert!(!snapshot.data_rows().any(|row| {
-            matches!(
-                row.object_kind.as_deref(),
-                Some(
-                    "procedure_revision"
-                        | "semantic_digest"
-                        | "procedure_usage"
-                        | "execution_lane"
-                        | "binding_resolution"
-                )
-            )
-        }));
-        assert!(snapshot.data_rows().any(|row| row.object_kind.as_deref() == Some("work_episode")));
-        let requests = stub.finish_all().await;
-        assert_eq!(requests.len(), 2);
-        scheduler.run_once().await.unwrap();
-        let binding = evertrace_engine::McpBindingAuthority::new(DeviceKeyStore::new(temp.path().join("keys")).load_or_create().unwrap());
-        let mcp = evertrace_engine::McpActionService::open(binding.clone(), &data, writer.clone(), runtime(temp.path())).await.unwrap()
-            .with_session_report(Arc::clone(&report));
-        let cross_session = "019d0000-0000-7000-8000-000000000099";
-        for (action, input) in [(evertrace_engine::McpServiceAction::Search, "Marigold".into()),
-            (evertrace_engine::McpServiceAction::Get, proposal.proposal_id.to_string())] {
-            let result = read(&mcp, &binding, &report_value, &workspace, cross_session, action, input).await;
-            let item = result.items.iter().find(|item| item.object_ref.as_deref() == Some(proposal.proposal_id.to_string().as_str()))
-                .unwrap_or_else(|| panic!("method reference missing: {result:?}"));
-            assert_eq!(item.partition, evertrace_engine::McpItemPartition::Evidence);
-            assert_eq!(item.content_trust, ContentTrust::AgentClaim);
-            assert_eq!(item.instruction_authority, evertrace_domain::evidence::InstructionAuthority::None);
-            assert!(item.applicability.as_deref().unwrap().contains("unverified"));
-            assert!(result.items.iter().all(|item| item.partition != evertrace_engine::McpItemPartition::Procedure));
-        }
-        assert_eq!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals.len(), 1);
-        let other = temp.path().join("other-workspace");
-        fs::create_dir(&other).unwrap();
-        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&other).status().unwrap().success());
-        let evidence = evertrace_engine::repository::probe_repository(&other, evertrace_engine::repository::HostTrustDecision::Trusted,
-            std::slice::from_ref(&source), observed_at_us, &evertrace_engine::repository::ProbeLimits::default(), &[], &[]).unwrap();
-        let repositories = evertrace_store::repository::RepositoryCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-        let registration = evertrace_engine::repository::resolve_repository(&evertrace_engine::repository::RepositoryResolveInput {
-            view: &repositories, evidence: &evidence, derived_from_hint: None }).unwrap();
-        writer.commit(registration.journal_command(observed_at_us, CONFIG, "other-attribution").unwrap().unwrap(), observed_at_us).await.unwrap();
-        let repositories = evertrace_store::repository::RepositoryCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-        let other_id = repositories.repositories.values().find(|value| value.current_path == other.to_str().unwrap()).unwrap().repository_id;
-        use std::io::Write;
-        writeln!(fs::OpenOptions::new().append(true).open(adapter.join("config.toml")).unwrap(), "[projects.{}]\ntrust_level = \"trusted\"", serde_json::to_string(other.to_str().unwrap()).unwrap()).unwrap();
-        let other_scope = evertrace_codex::binding::PublicWorkspace::Repository(other_id).canonical();
-        for action in [evertrace_engine::McpServiceAction::Search, evertrace_engine::McpServiceAction::Get] {
-            let input = if action == evertrace_engine::McpServiceAction::Search { "Marigold".into() } else { proposal.proposal_id.to_string() };
-            let grant = binding.issue_with_report(evertrace_engine::McpBindingIssue { session_id: cross_session.into(), turn_id: "other".into(), tool_use_id: "other".into(), agent_id: None,
-                action: if action == evertrace_engine::McpServiceAction::Search { "search" } else { "get" }.into(), workspace: other_scope.clone(), input: input.clone(), refs: vec![], launcher_protocol_revision: 1 }, Some(Arc::new(report_value.clone()))).unwrap();
-            let result = mcp.handle("method-other-repository", evertrace_engine::McpServiceRequest { request_id: RequestId::new_v7(), action,
-                workspace: grant.bound_workspace, input, refs: vec![], client_cwd: workspace.to_str().unwrap().into() }).await.unwrap();
-            assert!(result.items.iter().all(|item| item.object_ref != Some(proposal.proposal_id.to_string())));
-        }
-        if independent {
-            async move {
-            async {
-                let appendix = serde_json::json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":"independent","item":{"type":"UserMessage","id":"independent-method","content":[{"type":"text","text":"Saffron cache replacement method: when rebuilding a repository cache, preserve the live cache while writing the complete replacement into a sibling temporary directory. Validate its manifest and every referenced entry before one atomic rename. Abort on a missing entry; afterward reopen the live cache and compare its manifest against the replacement. This is a reusable suggested method, not proof of successful execution.","text_elements":[]}]},"completed_at_ms":1788998402000i64}});
-                writeln!(fs::OpenOptions::new().append(true).open(&transcript).unwrap(), "{appendix}").unwrap();
-                catalog.refresh(&report_value).await.unwrap();
-                admin.handle(RequestId::new_v7(), session, SessionImportAdminAction::QueueImport, 10).await.unwrap();
-                for _ in 0..4 {
-                    if worker.process_checkpoint(&source, SessionImportBudget { max_bytes: 64 * 1024, max_records: 16, max_work_time: Duration::from_millis(250) }).await.unwrap().completed { break; }
-                }
-                let snapshot = writer.project().await.unwrap();
-                let reference = snapshot.data_rows().filter_map(|row| {
-                    if row.object_kind.as_deref() != Some("source_receipt") { return None; }
-                    match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref().unwrap()).unwrap() {
-                        JournalPayload::SourceReceiptRecorded(value) if value.observation_role == ObservationRole::Message => Some(value), _ => None,
-                    }
-                }).max_by_key(|value| value.source_sequence).unwrap().source_observation_id;
-                let mut second = content.clone();
-                second["title"] = serde_json::json!("Saffron validated atomic cache replacement");
-                second["summary"] = serde_json::json!("Build and validate a sibling replacement before changing the live cache; effectiveness unverified.");
-                second["when"]["goals"] = serde_json::json!(["Replace a repository cache without exposing a partial build"]);
-                second["when"]["requires"] = serde_json::json!(["A sibling temporary directory and expected manifest are available"]);
-                second["actions"]["stages"] = serde_json::json!(["Build a complete sibling cache while preserving the live cache", "Validate the manifest and all entries, then atomically rename the replacement"]);
-                second["done"]["verify"] = serde_json::json!(["Reopen the live cache and compare its manifest with the validated replacement"]);
-                let response = |value: serde_json::Value| serde_json::to_vec(&serde_json::json!({"choices":[{"message":{"content":value.to_string()}}],"usage":{"prompt_tokens":17,"completion_tokens":5}})).unwrap();
-                let stub = ProviderStub::methods(response(serde_json::json!({"operation":"create","content":second,"direct_refs":[reference.to_string()]})), response(serde_json::json!({"operation":"no_op"})), response(serde_json::json!({"operation":"no_op"})), 3).await;
-                let llm = LlmConfig { base_url: ValidatedBaseUrl::parse(&stub.base_url).unwrap(), ..llm.clone() };
-                let runner = BackgroundScheduler::new(writer.clone(), catalog.clone(), worker.clone(), Arc::clone(&report), runtime(temp.path()), SynthesisPlanner::new(llm), dreaming.clone());
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let running = runner.clone();
-                tokio::spawn(async move { running.run_once().await })
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-                assert_eq!(view.proposals.len(), 2, "a previous method must not consume an entire session forever");
-                assert_eq!(view.proposals[&proposal.proposal_id], proposal);
-                assert!(view.proposals.values().any(|value| value.evidence_refs.contains(&reference.to_string())));
-                let requests = stub.finish_all().await;
-                assert_eq!(requests.len(), 3);
-                assert_eq!(requests.iter().filter(|request| String::from_utf8_lossy(request).contains("Extract at most one nontrivial reusable method")).count(), 1);
-                assert_eq!(requests.iter().filter(|request| String::from_utf8_lossy(request).contains("Review one Procedure")).count(), 1);
-                let expected = view.proposals.values().map(|proposal| (proposal.proposal_id.to_string(), proposal.proposal_revision_id.to_string())).collect::<Vec<_>>();
-                read_methods(&mcp, &binding, &report_value, &workspace, cross_session, &expected).await;
-                let review_jobs = |snapshot: &evertrace_store::ProjectionSnapshot| {
-                    evertrace_store::RuntimeSchedulerView::from_snapshot(snapshot)
-                        .unwrap()
-                        .jobs
-                        .into_iter()
-                        .filter(|job| job.kind == "procedure_review_v1")
-                        .collect::<Vec<_>>()
-                };
-                let jobs_before = review_jobs(&writer.project().await.unwrap());
-                runner.run_once().await.unwrap();
-                assert_eq!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals, view.proposals);
-                assert_eq!(review_jobs(&writer.project().await.unwrap()), jobs_before);
-            }.await;
-            drop(mcp); drop(scheduler); drop(worker); drop(admin); drop(catalog); drop(writer);
-            task.await.unwrap().unwrap();
-            let (writer, task) = spawn_writer(open_writer(&data).await.unwrap(), 32).unwrap();
-            let catalog = SessionCatalogService::new(writer.clone(), CONFIG);
-            let worker = SessionImportWorker::new(writer.clone(), runtime(temp.path()), Arc::clone(&report)).unwrap();
-            let runner = BackgroundScheduler::new(writer.clone(), catalog, worker, Arc::clone(&report), runtime(temp.path()), SynthesisPlanner::new(llm), dreaming);
-            let before = writer.project().await.unwrap();
-            runner.run_once().await.unwrap();
-            let after = writer.project().await.unwrap();
-            assert_eq!(SemanticCurrentView::from_snapshot(&after).unwrap().proposals.len(), 2);
-            let review_only = |snapshot: &evertrace_store::ProjectionSnapshot| {
-                evertrace_store::RuntimeSchedulerView::from_snapshot(snapshot)
-                    .unwrap()
-                    .jobs
-                    .into_iter()
-                    .filter(|job| job.kind == "procedure_review_v1")
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(review_only(&before), review_only(&after));
-            drop(runner); drop(writer); task.await.unwrap().unwrap();
-            }.await;
-            return;
-        }
-        async {
-        let jobs_before_tool = evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap()).unwrap()
-            .jobs.into_iter().filter(|job| job.kind == "procedure_review_v1").count();
-        let tool = serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"method-tool-1","output":"A tool result is not a new method-review message"}});
-        writeln!(fs::OpenOptions::new().append(true).open(&transcript).unwrap(), "{tool}").unwrap();
-        catalog.refresh(&report_value).await.unwrap();
-        admin.handle(RequestId::new_v7(), session, SessionImportAdminAction::QueueImport, 10).await.unwrap();
-        for _ in 0..4 {
-            if worker.process_checkpoint(&source, SessionImportBudget { max_bytes: 64 * 1024, max_records: 16,
-                max_work_time: Duration::from_millis(250) }).await.unwrap().completed { break; }
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        scheduler.run_once().await.unwrap();
-        assert_eq!(evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap()).unwrap()
-            .jobs.into_iter().filter(|job| job.kind == "procedure_review_v1").count(), jobs_before_tool);
-        }.await;
-        let appendix = serde_json::json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":"next","item":{"type":"UserMessage","id":"user-2","content":[{"type":"text","text":"Marigold refinement: before counting commits during acknowledgement recovery, wait for the authoritative journal read to finish; a partial read cannot establish absence.","text_elements":[]}]},"completed_at_ms":1788998402000i64}});
-        writeln!(fs::OpenOptions::new().append(true).open(&transcript).unwrap(), "{appendix}").unwrap();
-        catalog.refresh(&report_value).await.unwrap();
-        admin.handle(RequestId::new_v7(), session, SessionImportAdminAction::QueueImport, 10).await.unwrap();
-        for _ in 0..4 {
-            if worker.process_checkpoint(&source, SessionImportBudget { max_bytes: 64 * 1024, max_records: 16,
-                max_work_time: Duration::from_millis(250) }).await.unwrap().completed { break; }
-        }
-        let mut revised = content.clone();
-        revised["summary"] = serde_json::json!("Marigold ambiguous acknowledgement recovery requires a complete authoritative read before treating a command as absent; effectiveness unverified.");
-        revised["pitfalls"].as_array_mut().unwrap().push(serde_json::json!("A partial journal read cannot establish command absence"));
-        let review_body = serde_json::to_vec(&serde_json::json!({"choices":[{"message":{"content":serde_json::json!({"operation":"revise","content":revised}).to_string()}}],"usage":{"prompt_tokens":17,"completion_tokens":5}})).unwrap();
-        let no_op = serde_json::to_vec(&serde_json::json!({"choices":[{"message":{"content":"{\"operation\":\"no_op\"}"}}],"usage":{"prompt_tokens":17,"completion_tokens":5}})).unwrap();
-        let review_stub = ProviderStub::methods(no_op.clone(), review_body, no_op, 3).await;
-        let review_llm = LlmConfig { base_url: ValidatedBaseUrl::parse(&review_stub.base_url).unwrap(), ..llm.clone() };
-        let reviewer = BackgroundScheduler::new(writer.clone(), catalog.clone(), worker.clone(), Arc::clone(&report),
-            runtime(temp.path()), SynthesisPlanner::new(review_llm.clone()), dreaming.clone());
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        reviewer.run_once().await.unwrap();
-        let reviewed = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-        assert_eq!(reviewed.proposals.len(), 1);
-        let successor = reviewed.proposals[&proposal.proposal_id].clone();
-        assert_ne!(successor.proposal_revision_id, proposal.proposal_revision_id);
-        assert_eq!(successor.parent_proposal_revision_id, Some(proposal.proposal_revision_id));
-        assert!(successor.source_cohort_refs.len() > proposal.source_cohort_refs.len());
-        let review_requests = review_stub.finish_all().await;
-        assert_eq!(review_requests.len(), 3);
-        assert_eq!(review_requests.iter().filter(|request| String::from_utf8_lossy(request)
-            .contains("Extract at most one nontrivial reusable method")).count(), 1);
-        assert_eq!(review_requests.iter().filter(|request| String::from_utf8_lossy(request)
-            .contains("Review one Procedure")).count(), 1);
-        assert!(review_requests.iter().all(|request| !String::from_utf8_lossy(request)
-            .contains("A tool result is not a new method-review message")));
-        reviewer.run_once().await.unwrap();
-        assert_eq!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals[&proposal.proposal_id], successor);
-        drop(reviewer);
-        drop(mcp); drop(scheduler); drop(worker); drop(admin); drop(catalog); drop(writer);
-        task.await.unwrap().unwrap();
-        let (writer, task) = spawn_writer(open_writer(&data).await.unwrap(), 32).unwrap();
-        let catalog = SessionCatalogService::new(writer.clone(), CONFIG);
-        let worker = SessionImportWorker::new(writer.clone(), runtime(temp.path()), Arc::clone(&report)).unwrap();
-        let off = BackgroundScheduler::new(writer.clone(), catalog.clone(), worker.clone(), Arc::clone(&report), runtime(temp.path()),
-            SynthesisPlanner::new(LlmConfig { enabled: false, ..review_llm }), dreaming);
-        off.run_once().await.unwrap();
-        assert_eq!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals[&proposal.proposal_id], successor);
-        let mcp = evertrace_engine::McpActionService::open(binding.clone(), &data, writer.clone(), runtime(temp.path())).await.unwrap().with_session_report(Arc::clone(&report));
-        let result = read(&mcp, &binding, &report_value, &workspace, cross_session, evertrace_engine::McpServiceAction::Get, proposal.proposal_id.to_string()).await;
-        assert!(result.items.iter().any(|item| item.object_revision_ref == Some(successor.proposal_revision_id.to_string())));
-        let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), CONFIG);
-        if !terminal {
-        admin.handle(RequestId::new_v7(), session, SessionImportAdminAction::RevokeAccess, 10).await.unwrap();
-        for (action, input) in [(evertrace_engine::McpServiceAction::Search, "Marigold".into()), (evertrace_engine::McpServiceAction::Get, proposal.proposal_id.to_string()), (evertrace_engine::McpServiceAction::Get, proposal.proposal_revision_id.to_string())] {
-            let result = read(&mcp, &binding, &report_value, &workspace, cross_session, action, input).await;
-            assert!(result.items.iter().all(|item| item.object_ref != Some(proposal.proposal_id.to_string())));
-        }
-        } else {
-        let view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
-        let at = observed_at_us + 20_000_000;
-        let evertrace_engine::semantic::ProposalResolution::Revision { command, .. } = evertrace_engine::semantic::RevisionProposalService.revise_status(&view,
-            evertrace_engine::semantic::ProposalCommandContext { command_id: evertrace_domain::ids::CommandId::new_v7(), occurred_at_us: at, effective_config_hash: CONFIG, algorithm_revision: "method-reference-test".into() },
-            proposal.proposal_id, ProposalStatus::Rejected, vec![], Some("Not accepted for execution".into())).unwrap() else { panic!("missing status transition") };
-        writer.commit(command, at).await.unwrap();
-        for (action, input) in [(evertrace_engine::McpServiceAction::Search, "Marigold".into()), (evertrace_engine::McpServiceAction::Get, successor.proposal_revision_id.to_string())] {
-            let result = read(&mcp, &binding, &report_value, &workspace, cross_session, action, input).await;
-            assert!(result.items.iter().all(|item| item.object_ref != Some(proposal.proposal_id.to_string())));
-        }
-        assert_eq!(SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap().proposals[&proposal.proposal_id].status, ProposalStatus::Rejected);
-        }
-        drop(mcp); drop(off); drop(worker); drop(admin); drop(catalog); drop(writer);
-        task.await.unwrap().unwrap();
-        }.await;
-        return;
-    }
     let application = evertrace_engine::provider::ProviderSemanticApplication {
         progress_delta: vec![SemanticStructuredDelta {
             label: "message claim".into(),
@@ -1027,7 +601,16 @@ async fn imported_messages_scenario(
         candidates: vec![],
         completeness: SemanticCompleteness::Complete,
     };
-    let stub = ProviderStub::recovering(serde_json::to_vec(&serde_json::json!({"choices":[{"message":{"content":serde_json::to_string(&application).unwrap()}}],"usage":{"prompt_tokens":17,"completion_tokens":5}})).unwrap()).await;
+    let synth_json = |app: &evertrace_engine::provider::ProviderSemanticApplication| {
+        let mut value = serde_json::to_value(app).unwrap();
+        value.as_object_mut().unwrap().remove("candidates");
+        serde_json::to_vec(&serde_json::json!({
+            "choices": [{"message": {"content": value.to_string()}}],
+            "usage": {"prompt_tokens": 17, "completion_tokens": 5}
+        }))
+        .unwrap()
+    };
+    let stub = ProviderStub::recovering(synth_json(&application)).await;
     let llm = LlmConfig {
         base_url: ValidatedBaseUrl::parse(&stub.base_url).unwrap(),
         api_key_env: "PATH".into(),
@@ -1118,12 +701,8 @@ async fn imported_messages_scenario(
     assert!(digest.application.candidates.is_empty());
     assert_eq!(
         digest.application.completeness,
-        SemanticCompleteness::Partial
+        SemanticCompleteness::Complete
     );
-    assert!(digest.application.omissions.iter().any(|omission| {
-        omission.category == "episode_input_budget"
-            && omission.direct_refs == vec![receipt.source_observation_id.to_string()]
-    }));
     assert!(!snapshot.data_rows().any(|row| matches!(
         row.object_kind.as_deref(),
         Some("execution_lane" | "binding_resolution" | "revision_proposal")
@@ -1136,16 +715,14 @@ async fn imported_messages_scenario(
     drop(snapshot);
     let mut requests = stub.finish_all().await;
     assert!(requests.iter().any(|request| {
-        String::from_utf8_lossy(request).contains("Extract at most one nontrivial reusable method")
-    }));
-    assert!(requests.iter().any(|request| {
         String::from_utf8_lossy(request)
             .contains("partitioning the supplied chronological conversation messages")
     }));
     requests.retain(|request| {
         let text = String::from_utf8_lossy(request);
-        !text.contains("Extract at most one nontrivial reusable method")
-            && !text.contains("partitioning the supplied chronological conversation messages")
+        !text.contains(
+            "Extract only nontrivial, cross-session reusable long-term memory candidates",
+        ) && !text.contains("partitioning the supplied chronological conversation messages")
     });
     assert_eq!(requests.len(), 2);
     let request = requests.pop().unwrap();
@@ -1157,14 +734,17 @@ async fn imported_messages_scenario(
     let request: serde_json::Value = serde_json::from_slice(&request[boundary..]).unwrap();
     let input: serde_json::Value =
         serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-    assert!(input.get("episode_id").is_some() && input.get("source_target").is_none());
-    assert_eq!(
-        input["source_refs"],
-        serde_json::json!([receipt.source_observation_id.to_string()])
-    );
+    assert!(input.get("messages").is_some() && input.get("source_target").is_none());
     assert!(!input.to_string().contains("client_authored"));
     assert!(!input.to_string().contains("fallback_token_limit_override"));
-    let memories = read_memories_batch(&writer, None, &report).await;
+    let memories = evertrace_testkit::governance::read_memories_batch_kind(
+        &writer,
+        None,
+        CONFIG,
+        &report,
+        evertrace_domain::query::MemoryReadingKind::Summaries,
+    )
+    .await;
     assert!(memories.records.iter().any(|item| {
         item["object_kind"] == "semantic_digest"
             && item["object_id"] == digest.semantic_digest_id.to_string()
@@ -1266,8 +846,43 @@ async fn imported_messages_scenario(
     let old_id = digest.semantic_digest_id.to_string();
     drop(final_snapshot);
     let body = fs::read_to_string(&transcript).unwrap();
-    let raw_delta = serde_json::json!({"type":"response_item","metadata":{},"payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"marigold appended claim"}],"phase":"final_answer"}});
-    let delta = serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":"turn","item":{"type":"AgentMessage","id":"agent-1","content":[{"type":"Text","text":"marigold appended claim"}],"phase":"final_answer","memory_citation":{"entries":[{"path":"notes.md","lineStart":1,"lineEnd":2,"note":"source claim"}],"rolloutIds":["prior-rollout"]},"delivery":"async","questions":[{"title":"Continue?","options":["yes","no"]}]},"started_at_ms":1788998401000i64,"completed_at_ms":1788998402000i64}});
+    let delta_text = concat!(
+        "marigold appended claim with detailed repository verification context ",
+        "explaining why the follow-up message must trigger model synthesis ",
+        "rather than trivial greeting skip",
+    );
+    let raw_delta = serde_json::json!({
+        "type": "response_item",
+        "metadata": {},
+        "payload": {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": delta_text}],
+            "phase": "final_answer"
+        }
+    });
+    let delta = serde_json::json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": session,
+            "turn_id": "turn",
+            "item": {
+                "type": "AgentMessage",
+                "id": "agent-1",
+                "content": [{"type": "Text", "text": delta_text}],
+                "phase": "final_answer",
+                "memory_citation": {
+                    "entries": [{"path": "notes.md", "lineStart": 1, "lineEnd": 2, "note": "source claim"}],
+                    "rolloutIds": ["prior-rollout"]
+                },
+                "delivery": "async",
+                "questions": [{"title": "Continue?", "options": ["yes", "no"]}]
+            },
+            "started_at_ms": 1788998401000i64,
+            "completed_at_ms": 1788998402000i64
+        }
+    });
     fs::write(&transcript, format!("{body}{raw_delta}\n")).unwrap();
     catalog.refresh(&report_value).await.unwrap();
     let refreshed = writer.project().await.unwrap();
@@ -1386,7 +1001,7 @@ async fn imported_messages_scenario(
     second_application.progress_delta[0].direct_refs =
         vec![second.source_observation_id.to_string()];
     second_application.progress_delta[0].value = "marigold appended claim".into();
-    let (second_stub, release) = ProviderStub::once_paused(200, serde_json::to_vec(&serde_json::json!({"choices":[{"message":{"content":serde_json::to_string(&second_application).unwrap()}}],"usage":{"prompt_tokens":17,"completion_tokens":5}})).unwrap()).await;
+    let (second_stub, release) = ProviderStub::once_paused(200, synth_json(&second_application)).await;
     let second_scheduler = BackgroundScheduler::new(
         writer.clone(),
         catalog.clone(),
@@ -1482,11 +1097,15 @@ async fn imported_messages_scenario(
         serde_json::from_slice(&second_request[boundary..]).unwrap();
     let second_input: serde_json::Value =
         serde_json::from_str(second_request["messages"][1]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        second_input["source_refs"],
-        serde_json::json!([second.source_observation_id.to_string()])
+    assert!(
+        second_input["messages"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|m| {
+                m["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("marigold appended claim"))
+            }))
     );
-    assert!(second_input["episode_id"].is_string());
     assert_eq!(
         writer
             .project()
@@ -1535,7 +1154,7 @@ async fn imported_messages_scenario(
     let mut third_application = application.clone();
     third_application.progress_delta[0].direct_refs = third_cut_refs;
     third_application.progress_delta[0].value = "marigold next independent message".into();
-    let third_stub = ProviderStub::once(200, serde_json::to_vec(&serde_json::json!({"choices":[{"message":{"content":serde_json::to_string(&third_application).unwrap()}}],"usage":{"prompt_tokens":17,"completion_tokens":5}})).unwrap()).await;
+    let third_stub = ProviderStub::once(200, synth_json(&third_application)).await;
     let third_scheduler = BackgroundScheduler::new(writer.clone(), catalog.clone(), worker.clone(), Arc::clone(&report), runtime(temp.path()),
         SynthesisPlanner::new(LlmConfig { base_url: ValidatedBaseUrl::parse(&third_stub.base_url).unwrap(), ..llm.clone() }), dreaming.clone());
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1627,7 +1246,17 @@ async fn imported_messages_scenario(
         SessionImportWorker::new(writer.clone(), runtime(temp.path()), Arc::clone(&report))
             .unwrap();
     let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), CONFIG);
-    let rewritten = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"marigold replacement claim"}});
+    let rewritten = serde_json::json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "user_message",
+            "message": concat!(
+                "marigold replacement claim with detailed rewrite context ",
+                "so replacement episode synthesis executes through the provider ",
+                "and can be revoked in flight",
+            ),
+        },
+    });
     fs::write(&transcript, format!("{header}\n{rewritten}\n")).unwrap();
     catalog.refresh(&report_value).await.unwrap();
     admin
@@ -1732,7 +1361,13 @@ async fn imported_messages_scenario(
         vec![replacement.source_observation_id.to_string()];
     replacement_application.progress_delta[0].value = "marigold replacement claim".into();
     let response = |application: &evertrace_engine::provider::ProviderSemanticApplication| {
-        serde_json::to_vec(&serde_json::json!({"choices":[{"message":{"content":serde_json::to_string(application).unwrap()}}],"usage":{"prompt_tokens":17,"completion_tokens":5}})).unwrap()
+        let mut value = serde_json::to_value(application).unwrap();
+        value.as_object_mut().unwrap().remove("candidates");
+        serde_json::to_vec(&serde_json::json!({
+            "choices": [{"message": {"content": value.to_string()}}],
+            "usage": {"prompt_tokens": 17, "completion_tokens": 5}
+        }))
+        .unwrap()
     };
     let (revoked_stub, release) =
         ProviderStub::once_paused(200, response(&replacement_application)).await;
@@ -1872,7 +1507,16 @@ async fn imported_messages_scenario(
     purge_header["payload"]["id"]=purge_session.into();
     purge_header["payload"]["session_id"]=purge_session.into();
     purge_header["payload"]["cwd"]=purge_workspace.to_str().unwrap().into();
-    let final_message=serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"marigold purge claim"}});
+    let final_message = serde_json::json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "user_message",
+            "message": concat!(
+                "marigold purge claim with detailed repository scope purge context ",
+                "so episode synthesis calls the provider and can be interrupted in flight",
+            ),
+        },
+    });
     fs::write(&purge_path,format!("{purge_header}\n{final_message}\n")).unwrap();
     let current=evertrace_store::repository::RepositoryCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
     let known_heads=current.snapshots.values().filter_map(|snapshot|snapshot.head_oid.as_deref()).map(|head|evertrace_engine::repository::GitOid::parse(head).unwrap()).collect::<Vec<_>>();
@@ -5129,8 +4773,9 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .iter()
         .filter(|request| {
             let text = String::from_utf8_lossy(request);
-            !text.contains("Extract at most one nontrivial reusable method")
-                && !text.contains("Review one Procedure")
+            !text.contains(
+                "Extract only nontrivial, cross-session reusable long-term memory candidates",
+            ) && !text.contains("Review one Procedure")
                 && !text.contains("partitioning the supplied chronological conversation messages")
         })
         .collect::<Vec<_>>();
@@ -6987,7 +6632,11 @@ async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool
             mk_user(
                 sess_b,
                 "b-1",
-                "Follow-up session checking prior deadlock and training experiment outcomes",
+                concat!(
+                    "Follow-up session checking prior deadlock fix in commit_batch ",
+                    "and training experiment outcomes for cosine warmup and batch_size ",
+                    "settings across previous runs",
+                ),
                 1_788_998_490_000,
             )
         ),
@@ -7391,8 +7040,10 @@ async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool
     drop(snap_pre_q);
 
     let mk_synth_body = |app: &ProviderSemanticApplication| {
+        let mut value = serde_json::to_value(app).unwrap();
+        value.as_object_mut().unwrap().remove("candidates");
         serde_json::to_vec(&serde_json::json!({
-            "choices": [{"message": {"content": serde_json::to_string(app).unwrap()}}],
+            "choices": [{"message": {"content": value.to_string()}}],
             "usage": {"prompt_tokens": 35, "completion_tokens": 20}
         }))
         .unwrap()
@@ -7463,12 +7114,12 @@ async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool
         "usage": {"prompt_tokens": 25, "completion_tokens": 15}
     }))
     .unwrap();
-    // Priority 0 synthesis for ep1 & ep2 runs before priority 8 QuietWindow cut for ep3, then priority 0 synthesis for ep3.
+    // Serial QuietWindow cut runs before parallel episode synthesis; synthesis runs newest-watermark first.
     let synth_stub = ProviderStub::scripted_session(
         vec![quiet_boundary_body],
         vec![
-            mk_synth_body(&app1),
             mk_synth_body(&app2),
+            mk_synth_body(&app1),
             mk_synth_body(&app3),
         ],
     )
@@ -7481,6 +7132,7 @@ async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool
         runtime(temp.path()),
         SynthesisPlanner::new(LlmConfig {
             base_url: ValidatedBaseUrl::parse(&synth_stub.base_url).unwrap(),
+            max_concurrency: 1,
             ..llm_base.clone()
         }),
         dreaming.clone(),
@@ -7499,7 +7151,9 @@ async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool
         .map(|raw| String::from_utf8_lossy(raw).into_owned())
         .filter(|text| {
             !text.contains("partitioning the supplied chronological conversation messages")
-                && !text.contains("Extract at most one nontrivial reusable method")
+                && !text.contains(
+                    "Extract only nontrivial, cross-session reusable long-term memory candidates",
+                )
         })
         .collect();
     assert_eq!(synth_bodies.len(), 3);

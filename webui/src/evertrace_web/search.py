@@ -8,47 +8,54 @@ CURSOR_BYTES = 80 * 1024
 
 OPTIONS = {
     "object_kind": ("内容类型", {
-        "evidence_surface": "原始来源", "semantic_digest": "摘要", "atom_revision": "记忆",
-        "procedure_revision": "方法", "revision_proposal_revision": "候选方法",
-        "core_membership": "Core 成员", "work_episode": "工作阶段", "work_artifact": "产物",
+        "evidence_surface": "原始对话", "semantic_digest": "片段摘要", "atom_revision": "长期记忆",
+        "procedure_revision": "已沉淀方法", "revision_proposal_revision": "待确认方法",
+        "core_membership": "核心规则", "work_episode": "工作片段", "work_artifact": "关联产物",
     }),
     "answer_shape": ("结果形式", {
-        "source_snippet": "片段", "entity_list": "实体列表", "count": "计数",
-        "timeline": "时间线", "latest": "最新项", "temporal_comparison": "比较两个目标",
+        "source_snippet": "命中片段", "entity_list": "条目列表", "count": "数量统计",
+        "timeline": "时间线", "latest": "最新结果", "temporal_comparison": "双目标对比",
     }),
-    "count_unit": ("计数单位", {"source_observation": "来源记录", "object_revision": "对象修订"}),
-    "source_boundary": ("来源", {
-        "user": "用户", "assistant": "助手", "tool": "工具", "host": "宿主", "imported": "导入",
-        "project_policy": "项目规则", "objective_evidence": "客观证据", "agent_inferred": "助手推断",
+    "count_unit": ("计数单位", {"source_observation": "对话记录", "object_revision": "记忆条目"}),
+    "source_boundary": ("来源角色", {
+        "user": "用户", "assistant": "助手", "tool": "工具", "host": "客户端", "imported": "导入",
+        "project_policy": "项目策略", "objective_evidence": "客观证据", "agent_inferred": "模型归纳",
     }),
-    "statement_role": ("陈述角色", {
-        "observed_symptom": "已观察问题", "desired_outcome": "期望结果", "hypothesis": "假设",
-        "disputed_claim": "争议主张", "explicit_constraint": "明确约束", "other": "其他",
+    "statement_role": ("内容性质", {
+        "observed_symptom": "遇到的问题", "desired_outcome": "期望结果", "hypothesis": "假设",
+        "disputed_claim": "争议说法", "explicit_constraint": "明确约束", "other": "其他",
     }),
-    "temporal_mode": ("修订范围", {"current": "当前修订", "any": "含历史修订"}),
+    "temporal_mode": ("版本范围", {"current": "仅当前版本", "any": "包含历史版本"}),
     "time_domain": ("时间依据", {
-        "event_time": "原事件时间", "source_sequence": "同来源序号", "validity_start": "有效期", "supersession": "修订替代",
+        "event_time": "发生时间", "source_sequence": "同对话内顺序", "validity_start": "生效时间", "supersession": "替换时间",
     }),
-    "lifecycle_boundary": ("对象状态", {"active": "活跃", "terminal": "已结束"}),
-    "capture_completeness": ("采集完整度", {"complete": "完整", "partial": "不完整", "opaque": "不可解释"}),
-    "publication": ("方法发布状态", {
-        "active_probationary": "试用", "active_stable": "稳定", "review_hold": "待复核",
-        "suspended": "停用", "rolled_back": "已回滚", "superseded": "已替代",
+    "lifecycle_boundary": ("有效状态", {"active": "有效中", "terminal": "已结束"}),
+    "capture_completeness": ("记录完整度", {"complete": "完整", "partial": "部分缺失", "opaque": "无法解析"}),
+    "publication": ("方法状态", {
+        "active_probationary": "试用中", "active_stable": "已稳定", "review_hold": "待复核",
+        "suspended": "已停用", "rolled_back": "已回滚", "superseded": "已被替代",
     }),
-    "support": ("支持状态", {
-        "valid": "有效", "revalidation_pending": "待复验", "insufficient": "不足", "invalidated": "已失效",
+    "support": ("验证状态", {
+        "valid": "有效", "revalidation_pending": "待复验", "insufficient": "依据不足", "invalidated": "已失效",
     }),
-    "authority": ("记录权威", {
-        "user_explicit": "用户授权", "project_policy": "项目规则", "objective_evidence": "客观证据",
-        "agent_inferred": "助手推断", "imported_claim": "导入声明",
+    "authority": ("权威来源", {
+        "user_explicit": "用户明确授权", "project_policy": "项目策略", "objective_evidence": "客观证据",
+        "agent_inferred": "模型归纳", "imported_claim": "导入声明",
     }),
-    "relation": ("追查关系", {
+    "relation": ("关联关系", {
         "procedure_to_usage,usage_to_verified_result": "方法的使用与验证结果",
-        "procedure_to_usage,usage_to_negative_evidence": "方法的使用与负面证据",
-        "atom_supports": "支持", "atom_contradicts": "矛盾", "atom_supersedes": "替代",
+        "procedure_to_usage,usage_to_negative_evidence": "方法的使用与负面反馈",
+        "atom_supports": "支持关系", "atom_contradicts": "冲突关系", "atom_supersedes": "替代关系",
     }),
 }
-DEFAULTS = {"answer_shape": "source_snippet"}
+DEFAULTS = {"answer_shape": "source_snippet", "temporal_mode": "any"}
+CONTEXT_FIELD_HINTS = (
+    ("task_kind", "任务类型"), ("phase_kind", "工作阶段"), ("toolchain", "工具链"),
+    ("project_family", "项目类型"), ("agent_kind", "代理类型"), ("operation_kind", "操作类型"),
+    ("artifact_kind", "产物类型"), ("environment_profile", "运行环境"), ("verifier_state", "验证状态"),
+    ("failure_signature", "失败特征"), ("experiment_state", "实验状态"), ("revision_active", "是否当前有效"),
+    ("phase", "阶段名"), ("worktree_lineage", "分支谱系"), ("artifact_version", "产物版本"),
+)
 CONTEXT_FIELDS = (
     "agent_kind", "task_kind", "project_family", "toolchain", "operation_kind", "phase_kind", "artifact_kind",
     "environment_profile", "revision_active", "verifier_state", "phase", "failure_signature", "worktree_lineage",

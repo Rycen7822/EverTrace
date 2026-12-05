@@ -718,20 +718,6 @@ select {
   overflow: hidden;
   max-width: 100%;
 }
-.episode-delta-group { margin: 12px 0; }
-.episode-delta-kind {
-  margin: 0 0 6px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--muted);
-  letter-spacing: 0.02em;
-}
-.episode-delta-item { margin: 6px 0 10px; }
-.episode-delta-item .memory-prose { white-space: pre-wrap; }
-.episode-delta-decision .episode-delta-kind { color: var(--accent-dark); }
-.episode-delta-failed .episode-delta-kind { color: var(--danger); }
-.episode-delta-outcome .episode-delta-kind { color: var(--success); }
-.episode-delta-open-loop .episode-delta-kind { color: var(--amber); }
 .digest-score-pill { color: var(--accent-dark); font-variant-numeric: tabular-nums; }
 .episode-insight-box {
   margin: 8px 0 12px;
@@ -797,6 +783,12 @@ select {
 .chat-bubble.chat-role-tool { font-family: var(--font-mono); font-size: 13px; }
 .chat-turn-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; font-variant-numeric: tabular-nums; }
 .chat-turn-body { font-size: 13.5px; line-height: 1.6; max-height: 220px; overflow: hidden; }
+.tool-run-fold { margin: 2px 0; }
+.tool-run-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; }
+.tool-run-list .chat-turn { margin-bottom: 0; }
+.digest-deltas-fold { margin-top: 14px; }
+.digest-delta-sub { margin: 10px 0 0; }
+.digest-delta-sub h4 { margin: 0 0 6px; font-size: 12.5px; color: var(--muted); }
 
 .linked-record {
   border: 1px solid var(--line);

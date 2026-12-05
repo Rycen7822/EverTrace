@@ -13,14 +13,14 @@ def _text(value, limit):
     return encoded[:limit].decode("utf-8", "ignore") or None, len(encoded) > limit
 
 
-def _preview(title, excerpt=None, origin="stored_value", truncated=False):
+def _preview(title, excerpt=None, origin="stored_value", truncated=False, badge=None):
     if isinstance(title, str):
         title = " ".join(title.replace("；", ", ").replace(";", ", ").split())
     title, title_cut = _text(title, 512)
     excerpt, excerpt_cut = _text(excerpt, 1024)
     return {"state": "ready", "title": title, "excerpt": excerpt,
             "origin": origin if title or excerpt else "type_fallback",
-            "truncated": truncated or title_cut or excerpt_cut}
+            "truncated": truncated or title_cut or excerpt_cut, "badge": badge}
 
 
 def _unavailable(state):
@@ -98,13 +98,17 @@ def _body(kind, fields, truncated, episode_fields=None):
         if payload.get("kind") == "atom":
             if draft:
                 atom = draft.get("value", {})
-                return _preview(atom.get("subject"), atom.get("text"), truncated=truncated), draft.get("scope")
+                return _preview(
+                    atom.get("subject"), atom.get("text"), truncated=truncated, badge=draft.get("kind")
+                ), draft.get("scope")
             if value.get("operation") == "deprecate":
                 return _preview("弃用提案", value.get("reason"), truncated=truncated), None
             title = "拆分提案" if value.get("operation") == "split" else "提案参考"
             return _preview(title, origin="type_fallback", truncated=truncated), None
         if payload.get("kind") == "procedure" and draft:
-            return _preview(draft.get("title"), draft.get("summary"), truncated=truncated), draft.get("scope")
+            return _preview(
+                draft.get("title"), draft.get("summary"), truncated=truncated, badge=draft.get("kind")
+            ), draft.get("scope")
         if payload.get("kind") == "core_membership":
             title = "规则晋升提案" if value.get("action") == "create" else "规则冲突处理提案"
             return _preview(title, origin="type_fallback", truncated=truncated), None

@@ -1,9 +1,11 @@
 {% macro ref_pill(reference) -%}
-{%- if reference is string and (reference.startswith('obs:') or reference.startswith('src:')) -%}
+{%- if reference is string and (reference.startswith('obs:') or reference.startswith('src:') or reference.startswith('sdig:')) -%}
+{%- set ref_kind = 'source_receipt' if reference.startswith('src:')
+  else ('semantic_digest' if reference.startswith('sdig:') else 'source_observation') -%}
 <button class="citation-pill" type="button" data-link-key="{{ reference }}"
   data-object="{{ reference }}" data-revision="{{ reference }}"
-  data-kind="{{ 'source_receipt' if reference.startswith('src:') else 'source_observation' }}"
-  title="{{ reference }}">{{ reference|short_ref }}</button>
+  data-kind="{{ ref_kind }}"
+  title="{{ reference }}">{{ ('摘要 ' ~ (reference|short_ref)) if reference.startswith('sdig:') else (reference|short_ref) }}</button>
 {%- else -%}
 <span class="citation-text" title="{{ reference }}">{{ reference|short_ref }}</span>
 {%- endif -%}
@@ -13,14 +15,14 @@
   <h3>{{ title }}</h3>
   {% if entries %}
     {% set first_ref = not record_kind and entries[0] is string
-      and (entries[0].startswith('obs:') or entries[0].startswith('src:')) %}
+      and (entries[0].startswith('obs:') or entries[0].startswith('src:') or entries[0].startswith('sdig:')) %}
     {% if first_ref %}
       <div class="citation-row">{% for entry in entries %}{{ ref_pill(entry) }}{% endfor %}</div>
     {% else %}
       {% if ordered %}<ol class="prose-list">{% else %}<ul>{% endif %}
       {% for entry in entries -%}
         {% set is_pill = not record_kind and entry is string
-          and (entry.startswith('obs:') or entry.startswith('src:')) -%}
+          and (entry.startswith('obs:') or entry.startswith('src:') or entry.startswith('sdig:')) -%}
         <li{% if not record_kind and not is_pill %} class="memory-prose"{% endif %}>{%-
         if record_kind -%}<button class="text-button" type="button" data-link-key="{{ entry }}"
           data-object="{{ entry }}" data-kind="{{ record_kind }}"
@@ -50,7 +52,7 @@
   {{ negative_review_detail(value) }}
 {% elif content.kind in ('atom', 'atom_draft') %}
   <h2>{{ value.value.subject }}</h2>
-  <p class="muted">类型：{{ value.kind }}</p>
+  <p class="muted">类型：{{ value.kind|zh_enum }}</p>
   <div class="memory-prose semantic-body">{{ value.value.text }}</div>
   <details{% if atom_confirmation|default(false) %} open{% endif %}>
     <summary>结构化信息与限定</summary>
@@ -128,8 +130,8 @@
 {% elif content.kind == 'work_episode' %}
   <h2>{{ value.phase_contract.phase_label or '工作片段' }}</h2>
   <p class="muted">阶段：{{ value.phase_contract.phase_kind|zh_enum }}
-    · 生命周期：{{ value.lifecycle_status|zh_enum }} · 边界：{{ value.boundary_status|zh_enum }}
-    · 共 {{ value.source_observation_refs|length }} 条证据</p>
+    · 切分：{{ value.boundary_status|zh_enum }}
+    · 共 {{ value.source_observation_refs|length }} 条记录</p>
   <div class="memory-prose semantic-body">{{ value.phase_contract.local_goal }}</div>
   {% if value.open_loops %}{{ text_list('未解决事项', value.open_loops) }}{% endif %}
   {% if value.phase_contract.primary_targets %}{{ text_list('主要对象', value.phase_contract.primary_targets) }}{% endif %}
@@ -137,38 +139,34 @@
   <section class="semantic-section">
     <h3>片段摘要</h3>
     {% for dig in episode_digests %}
-    <div class="episode-digest">
+    {% set d_app = dig.application %}
+    {% set dns = namespace(counts=[], fallback='') %}
+    {% for title, field in [
+      ('决定', 'decision_delta'), ('未走通', 'failed_routes'), ('结果', 'outcome_delta'),
+      ('未解决', 'open_loops'), ('已解决', 'resolved_items'), ('进展', 'progress_delta')
+    ] %}
+      {% if d_app[field] %}
+        {% set _ = dns.counts.append(title ~ ' ' ~ (d_app[field]|length)) %}
+        {% if not dns.fallback %}{% set dns.fallback = d_app[field][0].value %}{% endif %}
+      {% endif %}
+    {% endfor %}
+    {% set dig_preview = d_app.get('key_insight') or dns.fallback %}
+    <div class="episode-digest episode-digest-legacy episode-card-clickable"
+      data-card-link-key="{{ dig.semantic_digest_id }}" data-card-object="{{ dig.semantic_digest_id }}"
+      data-card-revision="{{ dig.semantic_digest_id }}" data-card-kind="semantic_digest">
       <div class="episode-digest-head">
         <span class="badge">{{ dig.status|zh_enum }}</span>
-        <span class="muted">完整度：{{ dig.application.completeness|zh_enum }} · 生成于 {{ dig.created_at_us|local_time }}</span>
+        {% if d_app.get('outcome_score') is not none %}
+        <span class="badge digest-score-pill" title="模型对该段工作目标达成情况的评分（0–100，非整理进度）">任务达成度 {{ d_app.get('outcome_score') }}%</span>
+        {% endif %}
+        <span class="muted">生成于 {{ dig.created_at_us|local_time }}</span>
+        {% if dns.counts %}<span class="muted episode-digest-counts">· {{ dns.counts|join(' · ') }}</span>{% endif %}
         <button class="text-button episode-detail-link" type="button"
           data-link-key="{{ dig.semantic_digest_id }}" data-object="{{ dig.semantic_digest_id }}"
           data-revision="{{ dig.semantic_digest_id }}" data-kind="semantic_digest"
-          title="{{ dig.semantic_digest_id }}">打开完整摘要</button>
+          title="{{ dig.semantic_digest_id }}">打开完整摘要 ›</button>
       </div>
-      {% for title, field, tone in [
-        ('决定', 'decision_delta', 'decision'),
-        ('未走通路线', 'failed_routes', 'failed'),
-        ('结果', 'outcome_delta', 'outcome'),
-        ('未解决事项', 'open_loops', 'open-loop'),
-        ('已解决事项', 'resolved_items', 'resolved'),
-        ('进展', 'progress_delta', 'progress')
-      ] %}
-      {% if dig.application[field] %}
-      <div class="episode-delta-group episode-delta-{{ tone }}" data-delta-field="{{ field }}">
-        <h4 class="episode-delta-kind">{{ title }}</h4>
-        {% for delta in dig.application[field] %}
-        <div class="semantic-delta episode-delta-item">
-          <h5>{{ delta.label|human_delta_label }}</h5>
-          <div class="memory-prose">{{ delta.value }}</div>
-          {% if delta.direct_refs %}
-          <div class="citation-row">{% for reference in delta.direct_refs %}{{ ref_pill(reference) }}{% endfor %}</div>
-          {% endif %}
-        </div>
-        {% endfor %}
-      </div>
-      {% endif %}
-      {% endfor %}
+      {% if dig_preview %}<p class="episode-insight-preview">{{ dig_preview }}</p>{% endif %}
     </div>
     {% endfor %}
   </section>
@@ -176,32 +174,69 @@
   {{ text_list('语义摘要（确切修订）', value.semantic_digest_refs, record_kind='semantic_digest', exact_revision=true) }}
   {% endif %}
   {% if episode_turns|default(none) %}
+  {% set tns = namespace(blocks=[], tools=[]) %}
+  {% for turn in episode_turns %}
+    {% if turn.parsed.role == 'tool' %}
+      {% set _ = tns.tools.append(turn) %}
+    {% else %}
+      {% if tns.tools %}
+        {% set _ = tns.blocks.append({'kind': 'tools', 'turns': tns.tools}) %}
+        {% set tns.tools = [] %}
+      {% endif %}
+      {% set _ = tns.blocks.append({'kind': 'turn', 'turn': turn}) %}
+    {% endif %}
+  {% endfor %}
+  {% if tns.tools %}
+    {% set _ = tns.blocks.append({'kind': 'tools', 'turns': tns.tools}) %}
+  {% endif %}
   <section class="semantic-section episode-turns-section">
-    <h3>片段对话与操作明细（展示前 {{ episode_turns|length }} 条 / 共 {{ value.source_observation_refs|length }} 条证据）</h3>
+    <h3>片段对话与操作明细（展示前 {{ episode_turns|length }} 条 / 共 {{ value.source_observation_refs|length }} 条记录）</h3>
     <div class="chat-feed">
-      {% for turn in episode_turns %}
-      {% set parsed = turn.parsed %}
-      <button class="linked-record chat-turn chat-role-{{ parsed.role }}" type="button"
-        data-link-key="{{ turn.obs_ref }}" data-object="{{ turn.obs_ref }}"
-        data-revision="{{ turn.obs_ref }}" data-kind="source_observation" title="{{ turn.obs_ref }}">
-        <div class="chat-turn-head">
-          <span class="type-pill">{{ parsed.label }}</span>
-          <span class="muted">{{ turn.obs_ref|short_ref }}</span>
-          {% if turn.truncated %}<span class="badge">点击看全文</span>{% endif %}
-        </div>
-        {% if parsed.text %}
-        <div class="chat-turn-body memory-prose">
-          {%- if parsed.role == 'tool' -%}{{ parsed.text }}{%- else -%}{{ parsed.text|human_prose }}{%- endif -%}
-        </div>
+      {% for block in tns.blocks %}
+        {% if block.kind == 'tools' %}
+        <details class="compact-meta tool-run-fold">
+          <summary>工具调用与输出（{{ block.turns|length }} 条 · 点击展开明细）</summary>
+          <div class="tool-run-list">
+            {% for turn in block.turns %}
+            {% set parsed = turn.parsed %}
+            <button class="linked-record chat-turn chat-role-tool" type="button"
+              data-link-key="{{ turn.obs_ref }}" data-object="{{ turn.obs_ref }}"
+              data-revision="{{ turn.obs_ref }}" data-kind="source_observation" title="{{ turn.obs_ref }}">
+              <div class="chat-turn-head">
+                <span class="type-pill">{{ parsed.label }}</span>
+                <span class="muted">{{ turn.obs_ref|short_ref }}</span>
+                {% if turn.truncated %}<span class="badge">点击看全文</span>{% endif %}
+              </div>
+              {% if parsed.text %}
+              <div class="chat-turn-body memory-prose">{{ parsed.text }}</div>
+              {% endif %}
+            </button>
+            {% endfor %}
+          </div>
+        </details>
+        {% else %}
+        {% set turn = block.turn %}
+        {% set parsed = turn.parsed %}
+        <button class="linked-record chat-turn chat-role-{{ parsed.role }}" type="button"
+          data-link-key="{{ turn.obs_ref }}" data-object="{{ turn.obs_ref }}"
+          data-revision="{{ turn.obs_ref }}" data-kind="source_observation" title="{{ turn.obs_ref }}">
+          <div class="chat-turn-head">
+            <span class="type-pill">{{ parsed.label }}</span>
+            <span class="muted">{{ turn.obs_ref|short_ref }}</span>
+            {% if turn.truncated %}<span class="badge">点击看全文</span>{% endif %}
+          </div>
+          {% if parsed.text %}
+          <div class="chat-turn-body memory-prose">{{ parsed.text|human_prose }}</div>
+          {% endif %}
+        </button>
         {% endif %}
-      </button>
       {% endfor %}
     </div>
   </section>
   {% endif %}
   {% if value.source_observation_refs %}
   <details class="compact-meta">
-    <summary>全部证据引用（{{ value.source_observation_refs|length }} 条，点击直达原记录）</summary>
+    <summary>全部原始记录引用（{{ value.source_observation_refs|length }} 条，点击直达）</summary>
     <div class="citation-row">{% for ref in value.source_observation_refs %}{{ ref_pill(ref) }}{% endfor %}</div>
   </details>
   {% endif %}
@@ -212,10 +247,10 @@
     else ('会话摘要' if value.get('source_target') else '工作摘要')
   }}</h2>
   <p class="muted">{{ {
-    'deterministic_only': '确定性汇总', 'llm_enriched': '模型整理', 'rejected_invalid': '生成结果未通过检查'
-  }[value.status] }} · 完整度：{{ value.application.completeness|zh_enum }}{% if value.application.get('outcome_score') is not none %}
-    · 交付完成度：{{ value.application.get('outcome_score') }}%{% endif %}
-    · 生成时间：{{ value.created_at_us|local_time }}</p>
+    'deterministic_only': '基础汇总', 'llm_enriched': 'AI 已整理', 'rejected_invalid': '生成未通过校验'
+  }[value.status] }}{% if value.application.get('outcome_score') is not none %}
+    · <span title="模型对该段工作目标达成情况的评分（0–100，非整理进度）">任务达成度：{{ value.application.get('outcome_score') }}%</span>{% endif %}
+    · 生成于：{{ value.created_at_us|local_time }}</p>
   {% if digest_episode|default(none) and digest_episode.local_goal %}
   <p class="episode-goal memory-prose">{{ digest_episode.local_goal }}</p>
   {% endif %}
@@ -223,7 +258,7 @@
   <p class="detail-episode-jump">
     <button class="button button-sm" type="button" data-link-key="{{ value.episode_revision_id }}"
       data-object="{{ value.episode_id }}" data-revision="{{ value.episode_revision_id }}"
-      data-kind="work_episode">查看所属工作片段与对话明细（{{ value.selected_direct_refs|length }} 条引用）</button>
+      data-kind="work_episode">查看本段原对话明细（共 {{ value.selected_direct_refs|length }} 条记录）</button>
   </p>
   {% endif %}
   {% if value.application.get('key_insight') %}
@@ -234,38 +269,53 @@
   {% endif %}
   {% if value.application.get('approach') %}
   <section class="semantic-section">
-    <h3>执行过程与关键命令/报错</h3>
+    <h3>执行过程</h3>
     <div class="episode-approach-body memory-prose">{{ value.application.get('approach') }}</div>
   </section>
   {% endif %}
-  {% for title, field in [
+  {% set dgroups = [
     ('决定', 'decision_delta'), ('未走通的路线', 'failed_routes'), ('结果', 'outcome_delta'),
     ('未解决事项', 'open_loops'), ('已解决事项', 'resolved_items'), ('进展', 'progress_delta')
   ] %}
-  {% if value.application[field] %}
-  <section class="semantic-section">
-    <h3>{{ title }}</h3>
-    {% for delta in value.application[field] %}
-    <div class="semantic-delta">
-      <h4>{{ delta.label|human_delta_label }}</h4>
-      <div class="memory-prose">{{ delta.value }}</div>
-      {% if delta.get('direct_refs') %}
-      <div class="citation-row">
-        {% for reference in delta.get('direct_refs') %}{{ ref_pill(reference) }}{% endfor %}
-      </div>
-      {% endif %}
-    </div>
-    {% endfor %}
-  </section>
-  {% endif %}
+  {% set dmeta = namespace(total=0, parts=[]) %}
+  {% for title, field in dgroups %}
+    {% if value.application[field] %}
+      {% set n = value.application[field]|length %}
+      {% set dmeta.total = dmeta.total + n %}
+      {% set _ = dmeta.parts.append(title ~ ' ' ~ n) %}
+    {% endif %}
   {% endfor %}
+  {% if dmeta.total > 0 %}
+  {% set has_narrative = value.application.get('approach') or value.application.get('key_insight') %}
+  <details class="compact-meta semantic-section digest-deltas-fold"{% if not has_narrative %} open{% endif %}>
+    <summary>结构化条目拆解（共 {{ dmeta.total }} 项：{{ dmeta.parts|join(' · ') }}）</summary>
+    {% for title, field in dgroups %}
+    {% if value.application[field] %}
+    <section class="semantic-section digest-delta-sub">
+      <h4>{{ title }}</h4>
+      {% for delta in value.application[field] %}
+      <div class="semantic-delta">
+        <h5>{{ delta.label|human_delta_label }}</h5>
+        <div class="memory-prose">{{ delta.value }}</div>
+        {% if delta.get('direct_refs') %}
+        <div class="citation-row">
+          {% for reference in delta.get('direct_refs') %}{{ ref_pill(reference) }}{% endfor %}
+        </div>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </section>
+    {% endif %}
+    {% endfor %}
+  </details>
+  {% endif %}
   {% if value.application.omissions %}
   <details class="compact-meta semantic-section">
     <summary>未包含或未核实的内容（{{ value.application.omissions|length }} 项）</summary>
     {% for omission in value.application.omissions %}
     <div class="semantic-delta">
-      <h4>{{ omission.category }}</h4>
-      <p class="memory-prose">{{ omission.reason }}</p>
+      <h4>{{ omission.category|human_omission_category }}</h4>
+      <p class="memory-prose">{{ omission.reason|human_omission_reason }}</p>
       {% if omission.get('direct_refs') %}
       <div class="citation-row">{% for reference in omission.get('direct_refs') %}{{ ref_pill(reference) }}{% endfor %}</div>
       {% endif %}
@@ -277,7 +327,8 @@
     {% for candidate in value.application.candidates %}<pre>{{ candidate|pretty }}</pre>{% endfor %}
   </details>{% endif %}
   <details class="compact-meta"><summary>生成信息与全部引用（{{ value.selected_direct_refs|length }} 条）</summary>
-    <p class="muted">模型：{{ value.model_id }} · 水位 {{ value.from_watermark }}–{{ value.to_watermark }} · 触发：{{ value.trigger|zh_enum }}</p>
+    <p class="muted">模型：{{ value.model_id }} · 信息覆盖：{{ value.application.completeness|zh_enum }}
+      · 水位 {{ value.from_watermark }}–{{ value.to_watermark }} · 触发：{{ value.trigger|zh_enum }}</p>
     <div class="citation-row">{% for reference in value.selected_direct_refs %}{{ ref_pill(reference) }}{% endfor %}</div>
     {% if value.get('episode_id') and value.get('episode_revision_id') %}
     <p>输入工作片段：{{ exact_work_link('work_episode', value.episode_revision_id, value.episode_id) }}</p>

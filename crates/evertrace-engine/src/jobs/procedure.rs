@@ -18,19 +18,30 @@ use evertrace_store::{
 use crate::{provider::ProviderProcedureContent, semantic::SemanticServiceError};
 
 pub(crate) const KIND: &str = "procedure_review_v1";
-mod source;
-pub(crate) use source::is_source as has_source_target;
-pub(crate) use source::jobs as source_jobs;
-pub(crate) fn source_scope(snapshot: &CurrentFacts, job: &DurableJob) -> Option<ProcedureScope> {
-    source::scope(snapshot, job)
-}
 
 pub(crate) fn is_current(snapshot: &CurrentFacts, job: &DurableJob) -> bool {
-    if source::is_source(job) {
-        source::current(snapshot, job)
-    } else {
-        current(snapshot, job).is_ok()
-    }
+    current(snapshot, job).is_ok()
+}
+
+fn review_sources(snapshot: &CurrentFacts) -> Vec<(String, String, String)> {
+    snapshot
+        .source_receipts()
+        .filter(|(receipt, _)| {
+            receipt.source_kind.is_session_transcript()
+                && receipt.observation_role == evertrace_domain::evidence::ObservationRole::Message
+                && receipt.unsupported_record_classification.is_none()
+                && receipt.repository_instance_id.is_some()
+                && receipt.worktree_instance_id.is_some()
+                && evertrace_store::is_session_import_source(receipt.source_instance_id.as_str())
+        })
+        .map(|(receipt, _)| {
+            (
+                receipt.source_instance_id.as_str().to_owned(),
+                receipt.source_revision.as_str().to_owned(),
+                receipt.source_observation_id.to_string(),
+            )
+        })
+        .collect()
 }
 
 pub(crate) struct Input {
@@ -157,7 +168,7 @@ impl<'a> ReviewInputs<'a> {
             rows.sort_by_key(|(_, seq)| std::cmp::Reverse(*seq));
             rows.truncate(16);
         }
-        for (instance, revision, observation) in source::review_sources(snapshot)? {
+        for (instance, revision, observation) in review_sources(snapshot) {
             let key = (instance, revision);
             if let Some(surface) = result.observations.get(observation.as_str()) {
                 result
@@ -426,9 +437,7 @@ pub(crate) fn jobs(
     let mut covered = BTreeMap::<&str, u64>::new();
     let mut last_review = BTreeMap::<&str, JobId>::new();
     for job in runtime.jobs.iter().filter(|job| {
-        job.kind == KIND
-            && !source::is_source(job)
-            && (job.state == JobStatus::Succeeded || job.config_hash == config)
+        job.kind == KIND && (job.state == JobStatus::Succeeded || job.config_hash == config)
     }) {
         for reference in std::iter::once(job.idempotency_key.as_str())
             .chain(std::iter::once(job.target_revision.as_str()))
@@ -682,9 +691,6 @@ pub(crate) async fn allowed(
     job: &DurableJob,
     report: Option<&evertrace_codex::CodexCapabilities>,
 ) -> Result<bool, SemanticServiceError> {
-    if source::is_source(job) {
-        return source::allowed(writer, snapshot, job, report).await;
-    }
     let input = match current(snapshot, job) {
         Ok(input) => input,
         Err(SemanticServiceError::BaseConflict | SemanticServiceError::InvalidInput) => {
@@ -1062,15 +1068,8 @@ pub(crate) async fn execute(
     job: &DurableJob,
     report: Option<&evertrace_codex::CodexCapabilities>,
     at: i64,
-    runtime: &evertrace_capture::RuntimeSnapshot,
+    _runtime: &evertrace_capture::RuntimeSnapshot,
 ) -> Result<(JournalCommand, Option<Input>), SemanticServiceError> {
-    if source::is_source(job) {
-        return Box::pin(source::execute(
-            writer, planner, snapshot, job, report, at, runtime,
-        ))
-        .await
-        .map(|command| (command, None));
-    }
     let input = current(&snapshot, job)?;
     if !allowed_input(writer, &snapshot, job, &input, report).await? {
         return Err(SemanticServiceError::BaseConflict);

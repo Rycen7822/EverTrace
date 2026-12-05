@@ -12,22 +12,27 @@
   <h3>任务状态</h3>
   <dl class="observation-facts">
     <dt>当前状态</dt><dd>{{ states.get(job.state, job.state) }}</dd>
-    <dt>终态原因</dt><dd>{{ (job.terminal.reason|zh_enum) if job.terminal else '无' }}</dd>
-    <dt>结果引用</dt><dd>{{ job.terminal.result_ref if job.terminal and job.terminal.result_ref else '无' }}</dd>
-    <dt>目标修订</dt><dd>{{ job.target_revision }}</dd>
-    <dt>目标水位 / 代次</dt><dd>{{ job.target_watermark }} / {{ job.target_generation }}</dd>
-    <dt>尝试次数</dt><dd>{{ job.attempt }}</dd>
+    <dt>完成说明</dt><dd>{{ (job.terminal.reason|zh_enum) if job.terminal else '无' }}</dd>
+    <dt>执行次数</dt><dd>{{ job.attempt }}</dd>
+    <dt>使用模型</dt><dd>{{ job.model_id or '无' }}</dd>
     <dt>下次重试</dt>
     <dd title="{{ job.backoff_until_us if job.backoff_until_us is not none else '' }}">
       {{ job.backoff_until_us|local_time if job.backoff_until_us is not none else '无' }}
     </dd>
-    <dt>租约截至</dt>
-    <dd title="{{ job.lease_until_us if job.lease_until_us is not none else '' }}">
-      {{ job.lease_until_us|local_time if job.lease_until_us is not none else '无' }}
-    </dd>
-    <dt>算法版本</dt><dd>{{ job.algorithm_revision }}</dd>
-    <dt>模型</dt><dd>{{ job.model_id or '无' }}</dd>
   </dl>
+  <details class="compact-meta">
+    <summary>调度技术详情</summary>
+    <dl class="observation-facts">
+      <dt>结果引用</dt><dd>{{ job.terminal.result_ref if job.terminal and job.terminal.result_ref else '无' }}</dd>
+      <dt>目标版本</dt><dd>{{ job.target_revision }}</dd>
+      <dt>位置 / 代次</dt><dd>{{ job.target_watermark }} / {{ job.target_generation }}</dd>
+      <dt>租约截至</dt>
+      <dd title="{{ job.lease_until_us if job.lease_until_us is not none else '' }}">
+        {{ job.lease_until_us|local_time if job.lease_until_us is not none else '无' }}
+      </dd>
+      <dt>算法版本</dt><dd>{{ job.algorithm_revision }}</dd>
+    </dl>
+  </details>
 </section>
 {% if result and result.kind == 'backup' %}
 <section>

@@ -2328,6 +2328,9 @@ impl RevisionProposal {
         {
             return self.validate_procedure_review_successor(next);
         }
+        if next.review_reason.as_deref() == Some("asset_extraction_v1") {
+            return self.validate_asset_reconcile_successor(next);
+        }
         next.validate()?;
         if self.proposal_id != next.proposal_id
             || next.parent_proposal_revision_id != Some(self.proposal_revision_id)
@@ -2433,6 +2436,69 @@ impl RevisionProposal {
             || next.created_at_us < self.created_at_us
             || next.review_reason.as_deref() != Some("procedure_review_v1")
             || self.payload == next.payload
+        {
+            return Err(SemanticError::InvalidProposalSuccessor);
+        }
+        Ok(())
+    }
+
+    /// A bounded background reconcile pass preserves the Inbox identity for
+    /// agent-created proposals while accumulating evidence and refining content.
+    pub fn validate_asset_reconcile_successor(&self, next: &Self) -> Result<(), SemanticError> {
+        next.validate()?;
+        let compatible_payload = match (&self.payload, &next.payload) {
+            (ProposalPayload::Atom(before), ProposalPayload::Atom(after)) => {
+                match (before.as_ref(), after.as_ref()) {
+                    (
+                        AtomProposalPayload::Create { draft: before },
+                        AtomProposalPayload::Create { draft: after },
+                    )
+                    | (
+                        AtomProposalPayload::Replace { draft: before },
+                        AtomProposalPayload::Replace { draft: after },
+                    ) => before.scope == after.scope,
+                    _ => false,
+                }
+            }
+            (ProposalPayload::Procedure(before), ProposalPayload::Procedure(after)) => {
+                matches!(
+                    (before.as_ref(), after.as_ref()),
+                    (
+                        ProcedureProposalPayload::Create { .. },
+                        ProcedureProposalPayload::Create { .. },
+                    ) | (
+                        ProcedureProposalPayload::Replace { .. },
+                        ProcedureProposalPayload::Replace { .. },
+                    )
+                ) && before.draft().scope == after.draft().scope
+                    && before.draft().support_revision_refs == after.draft().support_revision_refs
+            }
+            _ => false,
+        };
+        let has_delta = self.payload != next.payload
+            || is_strict_superset(&next.evidence_refs, &self.evidence_refs)
+            || is_strict_superset(&next.source_cohort_refs, &self.source_cohort_refs);
+        if !compatible_payload
+            || !has_delta
+            || !matches!(
+                self.status,
+                ProposalStatus::Pending | ProposalStatus::Validating
+            )
+            || next.status != self.status
+            || self.proposal_id != next.proposal_id
+            || next.parent_proposal_revision_id != Some(self.proposal_revision_id)
+            || self.proposal_revision_id == next.proposal_revision_id
+            || self.target_kind != next.target_kind
+            || self.target_id != next.target_id
+            || self.base_revision_id != next.base_revision_id
+            || self.operation != next.operation
+            || self.created_by != ProposalCreatedBy::Agent
+            || next.created_by != ProposalCreatedBy::Agent
+            || !contains_all(&next.evidence_refs, &self.evidence_refs)
+            || !contains_all(&next.source_cohort_refs, &self.source_cohort_refs)
+            || next.eligibility != ProposalEligibility::ManualRequired
+            || next.created_at_us < self.created_at_us
+            || next.review_reason.as_deref() != Some("asset_extraction_v1")
         {
             return Err(SemanticError::InvalidProposalSuccessor);
         }
@@ -2581,4 +2647,113 @@ fn contains_all<T: Eq>(values: &[T], required: &[T]) -> bool {
 
 fn is_strict_superset<T: Eq>(values: &[T], required: &[T]) -> bool {
     values.len() > required.len() && contains_all(values, required)
+}
+
+#[cfg(test)]
+mod asset_reconcile_tests {
+    use super::*;
+    use crate::ids::RepositoryId;
+    use crate::semantic::{
+        ApplicabilityExpr, AtomDraft, AtomKind, AtomProvenance, AtomScope, AtomValue,
+        EpistemicStatus, ValidityInterval,
+    };
+
+    fn sample_pending_atom_proposal(repo: RepositoryId, text: &str) -> RevisionProposal {
+        let draft = AtomDraft {
+            kind: AtomKind::Decision,
+            epistemic_status: EpistemicStatus::NotApplicable,
+            value: AtomValue {
+                text: text.into(),
+                subject: "负例筛选策略".into(),
+                predicate: "要求".into(),
+                object: Some("先独立盲审再入负例".into()),
+                qualifiers: Vec::new(),
+                critical_revision_refs: Vec::new(),
+            },
+            scope: AtomScope::Repository {
+                repository_instance_id: repo,
+            },
+            applicability_expr: ApplicabilityExpr::Always,
+            future_cue_lifecycle_exprs: None,
+            validity_interval: ValidityInterval {
+                valid_from_us: 1_000,
+                valid_until_us: None,
+            },
+            provenance: vec![AtomProvenance::LlmDerived],
+            source_observation_refs: Vec::new(),
+            evidence_refs: vec!["obs:001".into()],
+            supersedes_revision_refs: Vec::new(),
+            supports_revision_refs: Vec::new(),
+            contradicts_revision_refs: Vec::new(),
+        };
+        let mut proposal = RevisionProposal {
+            proposal_id: RevisionProposalId::new_v7(),
+            proposal_revision_id: RevisionId::new_v7(),
+            parent_proposal_revision_id: None,
+            target_kind: ProposalTargetKind::Atom,
+            target_id: None,
+            base_revision_id: None,
+            operation: ProposalOperation::Create,
+            payload: ProposalPayload::Atom(Box::new(AtomProposalPayload::Create { draft })),
+            evidence_refs: vec!["sdig:001".into()],
+            source_cohort_refs: vec!["obs:001".into()],
+            source_cohort_hash: [0; 32],
+            fingerprint: [0; 32],
+            eligibility: ProposalEligibility::ManualRequired,
+            status: ProposalStatus::Pending,
+            waiting_on: Vec::new(),
+            review_reason: None,
+            created_by: ProposalCreatedBy::Agent,
+            acceptance: None,
+            created_at_us: 1_000,
+            reviewed_at_us: None,
+        };
+        proposal.source_cohort_hash = proposal.recompute_source_cohort_hash().unwrap();
+        proposal.fingerprint = proposal.recompute_fingerprint().unwrap();
+        proposal
+    }
+
+    #[test]
+    fn asset_reconcile_successor_updates_pending_agent_proposal_and_guards_invariants() {
+        let repo = RepositoryId::new_v7();
+        let before = sample_pending_atom_proposal(repo, "未审竞争段不能自动当负例");
+
+        let mut next = before.clone();
+        next.proposal_revision_id = RevisionId::new_v7();
+        next.parent_proposal_revision_id = Some(before.proposal_revision_id);
+        next.created_at_us = 2_000;
+        next.review_reason = Some("asset_extraction_v1".into());
+        next.evidence_refs = vec!["sdig:001".into(), "sdig:002".into()];
+        next.source_cohort_refs = vec!["obs:001".into(), "obs:002".into()];
+        if let ProposalPayload::Atom(payload) = &mut next.payload
+            && let AtomProposalPayload::Create { draft } = payload.as_mut()
+        {
+            draft.value.text = "未盲审的竞争段禁止自动作为强负例，须经独立盲审后采信".into();
+            draft.evidence_refs = vec!["obs:001".into(), "obs:002".into()];
+        }
+        next.source_cohort_hash = next.recompute_source_cohort_hash().unwrap();
+        next.fingerprint = next.recompute_fingerprint().unwrap();
+        assert!(before.validate_successor(&next).is_ok());
+
+        let mut shrunk = next.clone();
+        shrunk.evidence_refs = vec!["sdig:002".into()];
+        assert_eq!(
+            before.validate_successor(&shrunk),
+            Err(SemanticError::InvalidProposalSuccessor)
+        );
+
+        let mut changed_scope = next.clone();
+        if let ProposalPayload::Atom(payload) = &mut changed_scope.payload
+            && let AtomProposalPayload::Create { draft } = payload.as_mut()
+        {
+            draft.scope = AtomScope::Repository {
+                repository_instance_id: RepositoryId::new_v7(),
+            };
+        }
+        changed_scope.fingerprint = changed_scope.recompute_fingerprint().unwrap();
+        assert_eq!(
+            before.validate_successor(&changed_scope),
+            Err(SemanticError::InvalidProposalSuccessor)
+        );
+    }
 }

@@ -33,8 +33,6 @@ use crate::{
     },
 };
 
-pub(crate) const SYNTHESIS_SESSION_ALGORITHM_REVISION: &str = "semantic_synthesis_v2";
-
 const MAX_OBSERVATIONS: usize = 256;
 const MICRO_EPISODE_MAX_MESSAGES: usize = 2;
 const MICRO_EPISODE_MAX_BYTES: usize = 120;
@@ -886,6 +884,17 @@ where
             .validate()
             .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
         let digest_id = digest.semantic_digest_id;
+        let run = meta.build_run(
+            &prepared.episode,
+            prepared.selected_direct_refs.clone(),
+            DerivationRunStatus::Succeeded,
+            DerivationQuotaUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                calls: 1,
+                wall_time_us: 1,
+            },
+        )?;
         let successor = build_episode_successor(&prepared.episode, digest_id, &digest.application)?;
         let mut terminal = job.clone();
         terminal.state = JobStatus::Succeeded;
@@ -903,6 +912,12 @@ where
                     &scope,
                     job,
                     JournalPayload::SemanticDigestRecorded(Box::new(digest)),
+                ),
+                system_event(
+                    occurred_at_us,
+                    &scope,
+                    job,
+                    JournalPayload::SemanticDerivationRunRecorded(Box::new(run)),
                 ),
                 system_event(
                     occurred_at_us,

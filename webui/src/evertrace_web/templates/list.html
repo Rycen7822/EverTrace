@@ -8,8 +8,8 @@
   'fact': '事实', 'constraint': '约束'
 } %}
 {% set origins = {
-  'stored_value': '已有内容摘录', 'type_fallback': '类型提示', 'digest_deterministic': '确定性汇总',
-  'digest_llm_enriched': '模型整理', 'digest_rejected_generation': '生成结果未通过检查'
+  'stored_value': '已摘录', 'type_fallback': '类型提示', 'digest_deterministic': '基础汇总',
+  'digest_llm_enriched': 'AI 已整理', 'digest_rejected_generation': '生成未通过校验'
 } %}
 {% for item in items %}
 {% set preview = item.get('reading_preview') %}
@@ -24,7 +24,7 @@
     <span class="badge">{{ '已采纳历史提案' if item.proposal.status == 'accepted' else item.proposal.status|zh_enum }}</span>
     {% elif item.publication_state %}
     <span class="badge">{{ item.publication_state|zh_enum }}</span>
-    {% elif item.epistemic and item.epistemic != 'not_applicable' %}
+    {% elif item.epistemic and item.epistemic not in ('not_applicable', 'derived') %}
     <span class="badge">{{ item.epistemic|zh_enum }}</span>
     {% endif %}
   </div>
@@ -40,12 +40,14 @@
   {% set reason = review_reasons.get(item.stable_key) if review_reasons is defined else none %}
   {% if reason %}{% include 'review_reason.html' %}{% endif %}
   <p class="scope-ref" title="{{ item.scope_ref or '' }}">
-    {% if preview and preview.state == 'ready' %}{{ origins[preview.origin] }} · {% endif %}
-    {% if item.authority %}{{ item.authority|zh_enum }} · {% endif %}
-    {% if item.get('event_time_us') is not none %}{{ item.event_time_us|local_time }}
-    {% elif item.get('recorded_at_us') is not none %}录入 {{ item.recorded_at_us|local_time }}
-    {% elif item.scope_ref %}{{ item.scope_ref|short_ref }}
-    {% else %}序号 #{{ item.get('source_event_seq', '-') }}{% endif %}
+    {% set meta_parts = [] %}
+    {% if preview and preview.state == 'ready' %}{% set _ = meta_parts.append(origins[preview.origin]) %}{% endif %}
+    {% if item.authority and item.authority not in ('none', 'not_applicable') %}{% set _ = meta_parts.append(item.authority|zh_enum) %}{% endif %}
+    {% if item.get('event_time_us') is not none %}{% set _ = meta_parts.append(item.event_time_us|local_time) %}
+    {% elif item.get('recorded_at_us') is not none %}{% set _ = meta_parts.append('录入 ' ~ (item.recorded_at_us|local_time)) %}
+    {% elif item.scope_ref %}{% set _ = meta_parts.append(item.scope_ref|short_ref) %}
+    {% else %}{% set _ = meta_parts.append('序号 #' ~ item.get('source_event_seq', '-')) %}{% endif %}
+    {{ meta_parts|join(' · ') }}
   </p>
 </button>
 {% else %}<div class="empty">{{ empty_message }}</div>{% endfor %}

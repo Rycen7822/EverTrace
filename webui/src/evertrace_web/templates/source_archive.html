@@ -27,11 +27,16 @@
 {% else %}
 <h2>归档对话记录</h2>
 <details class="compact-meta">
-  <summary>导入水位、区间筛选与技术信息（修订 {{ page.query.source_revision|short_ref }}）</summary>
+  <summary>导入进度、位置筛选与技术信息（修订 {{ page.query.source_revision|short_ref }}）</summary>
   {% if page.progress %}
   <section class="reading-note" aria-label="来源导入区间" data-archive-progress="{{ page.progress.status }}">
     <h3>{{ page.progress.label }}</h3>
-    {% for note in page.progress.notes %}<p>{{ note }}</p>{% endfor %}
+    {% if page.progress.notes %}
+    <details class="compact-meta">
+      <summary>查看底层同步与校验详情（{{ page.progress.notes|length }} 条）</summary>
+      {% for note in page.progress.notes %}<p>{{ note }}</p>{% endfor %}
+    </details>
+    {% endif %}
   </section>
   {% if page.progress.capture_gaps %}
   <section class="reading-note" data-capture-gap-evidence="{{ page.progress.capture_gaps }}">
@@ -42,9 +47,9 @@
   {% endif %}
   {% endif %}
   <form id="archive-range" class="archive-range-form">
-    <label>序号起点（含）<input id="archive-from" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
+    <label>起始位置（含）<input id="archive-from" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
       value="{{ page.query.from_sequence if page.query.from_sequence is not none else '' }}"></label>
-    <label>序号终点（不含）<input id="archive-until" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
+    <label>结束位置（不含）<input id="archive-until" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
       value="{{ page.query.until_sequence if page.query.until_sequence is not none else '' }}"></label>
     <button class="button" type="submit">读取此区间</button>
   </form>
@@ -80,7 +85,7 @@
     {%- if parsed.role == 'tool' -%}{{ parsed.text }}{%- else -%}{{ parsed.text|human_prose }}{%- endif -%}
   </div>
   {% elif record.presentation == 'non_text' %}<span class="muted">非文本记录</span>
-  {% else %}<span class="muted">无预览文本，点击打开受保护归档</span>{% endif %}
+  {% else %}<span class="muted">结构化操作信号（无对话正文，点击查看详情）</span>{% endif %}
 </button>
 {% else %}<p>当前区间没有可列出的已归档记录。</p>{% endfor %}
 </div>

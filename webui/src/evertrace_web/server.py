@@ -32,7 +32,10 @@ from .sources import (
 )
 from .scopes import read_scopes
 from .memories import _body as _memory_preview_body, _readable_label, read_memories, read_overview
-from .search import CONTEXT_FIELDS, CURSOR_BYTES, DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS, read_search
+from .search import (
+    CONTEXT_FIELD_HINTS, CONTEXT_FIELDS, CURSOR_BYTES,
+    DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS, read_search,
+)
 from .system import read_system_overview, submit_host_check, submit_repository_access, submit_session_import_admin
 from .configuration import precheck_toml_draft, submit_config_reload, submit_config_write
 from .maintenance import (
@@ -108,6 +111,8 @@ class App:
         self.templates.filters["human_validity"] = _format_validity_interval
         self.templates.filters["zh_enum"] = _translate_enum
         self.templates.filters["human_prose"] = _format_human_prose
+        self.templates.filters["human_omission_category"] = _human_omission_category
+        self.templates.filters["human_omission_reason"] = _human_omission_reason
         self.templates.filters["clean_search_hit"] = _clean_search_hit
         self.templates.filters["wbr_snake"] = _wbr_snake
 
@@ -235,7 +240,10 @@ class App:
         path = request.url.path
         if request.method == "GET" and path == "/":
             return HTMLResponse(self.templates.get_template("index.html").render(
-                search_options=SEARCH_OPTIONS, search_defaults=SEARCH_DEFAULTS, search_context_fields=CONTEXT_FIELDS,
+                search_options=SEARCH_OPTIONS,
+                search_defaults=SEARCH_DEFAULTS,
+                search_context_fields=CONTEXT_FIELDS,
+                search_context_field_hints=CONTEXT_FIELD_HINTS,
             ))
         if request.method == "GET" and path in STATIC:
             relative, content_type = STATIC[path]
@@ -505,9 +513,9 @@ class App:
                     empty = (
                         "所选范围不存在或当前不可用。"
                         if not result["scope_available"]
-                        else "这些条件下没有条目；可以清除筛选。"
+                        else "当前筛选条件下没有匹配记录，可尝试清空筛选条件。"
                         if result["total_count"]
-                        else "当前范围没有可列出的元数据记录。"
+                        else "当前范围暂无已沉淀的长期记忆（片段摘要请在「来源」或「最近」中查看，待确认提炼项会在「审核」中出现）。"
                     )
                     data = {
                         "html": self.templates.get_template("list.html").render(
@@ -1191,8 +1199,8 @@ def display_field_value(text):
 _ENUM_LABELS = {
     "active": "活跃", "active_probationary": "试用中", "active_stable": "已稳定",
     "review_hold": "待复核", "suspended": "已停用", "rolled_back": "已回滚",
-    "superseded": "已被替代", "deprecated": "已弃用", "immutable": "不可变",
-    "derived": "派生摘要", "not_applicable": "不适用", "unverified": "未验证",
+    "superseded": "已被替代", "deprecated": "已弃用", "immutable": "已定稿",
+    "derived": "自动摘要", "not_applicable": "不适用", "unverified": "未验证",
     "supported": "有支持", "disputed": "有争议", "refuted": "已反驳",
     "user_explicit": "用户明确授权", "project_policy": "项目策略",
     "objective_evidence": "客观证据", "agent_inferred": "模型归纳", "imported_claim": "导入声明",
@@ -1200,6 +1208,9 @@ _ENUM_LABELS = {
     "manual_required": "需人工确认", "auto_eligible": "可自动接受", "blocked": "已拦截",
     "create": "新建", "replace": "替换", "merge": "合并", "split": "拆分", "deprecate": "弃用",
     "procedure": "方法", "atom": "记忆", "core_membership": "长期规则",
+    "constraint": "约束", "decision": "决策", "failure": "避坑", "fact": "事实",
+    "outcome": "结果", "result": "产物", "hypothesis": "假设", "claim": "断言",
+    "rationale": "理由", "annotation": "注释",
     "workflow": "工作流", "guardrail": "护栏", "checklist": "检查清单", "playbook": "手册",
     "complete": "完整", "partial": "部分", "unknown": "未知", "opaque": "不可解析",
     "user": "用户", "assistant": "助手", "tool": "工具", "system": "系统", "host": "宿主", "imported": "导入",
@@ -1215,12 +1226,12 @@ _ENUM_LABELS = {
     "work_episode": "工作片段", "diagnostic": "诊断", "current": "当前",
     "procedure_revision": "正式方法", "atom_revision": "记忆条目",
     "source_observation": "来源观察", "source_receipt": "来源回执",
-    "proposal": "方法提案", "none": "无", "available": "可执行",
+    "proposal": "提案", "none": "无", "available": "可执行",
     "repository": "仓库", "worktree": "工作树", "task": "任务",
     "session_import_v1": "导入会话", "message_normalize_v1": "消息归一化",
     "physical_normalization": "消息物理归一化",
-    "semantic_synthesis_v1": "语义摘要生成", "semantic_synthesis_v2": "语义摘要生成",
-    "procedure_review_v1": "方法提案生成", "asset_extraction_v1": "长期资产提炼",
+    "semantic_synthesis_v1": "语义摘要生成",
+    "procedure_review_v1": "方法提案复核", "asset_extraction_v1": "长期记忆提炼",
     "session_episode_segmentation_v1": "会话片段切分",
     "episode_finalization": "片段闭合整理", "budget_backstop": "窗口上限整理",
     "manual": "手动整理", "source_archive": "归档整理",
@@ -1229,8 +1240,40 @@ _ENUM_LABELS = {
     "analyze": "分析", "recover": "恢复", "deliver": "交付",
     "open": "进行中", "closed": "已闭合",
     "provisional": "暂定边界", "candidate": "候选边界", "confirmed": "已确认边界",
-    "deterministic_only": "确定性汇总", "llm_enriched": "模型整理", "rejected_invalid": "生成结果未通过检查",
+    "deterministic_only": "基础汇总", "llm_enriched": "AI 已整理", "rejected_invalid": "生成未通过校验",
+    "exact": "完整存档", "truncated": "截断存档",
 }
+
+_OMISSION_CATEGORIES = {
+    "episode_input_budget": "部分工具输出已裁剪",
+    "baseline": "缺少基线对照",
+    "generalization": "泛化范围受限",
+    "provenance": "来源证明未闭环",
+    "open": "未完结事项",
+}
+
+_OMISSION_REASONS = {
+    "Large tool-call outputs were pre-compressed and oversized fields were head+tail trimmed within the provider budget.":
+        "过长的工具调用输出在输入模型前已按长度上限做预压缩与首尾裁剪，原内容仍可在原对话中查看。",
+    "Large tool-call outputs were selectively pre-compressed within the provider budget.":
+        "过长的工具调用输出在输入模型前已按预算做选择性预压缩，原内容仍可在原对话中查看。",
+    "Oversized protected fields were head+tail trimmed within the provider budget.":
+        "部分超长原始字段在输入模型前已按长度上限做首尾裁剪，原内容仍可在原对话中查看。",
+}
+
+
+def _human_omission_category(value):
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return _OMISSION_CATEGORIES.get(text, _readable_label(text) or text)
+
+
+def _human_omission_reason(value):
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return _OMISSION_REASONS.get(text, text)
 
 _RE_BOLD = re.compile(r"\*\*([^\n*]+?)\*\*")
 _RE_CODE = re.compile(r"`([^`\n]+?)`")

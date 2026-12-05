@@ -23,24 +23,24 @@
             <circle cx="6" cy="7" r="3" fill="currentColor" />
             <circle cx="6" cy="16" r="3" fill="currentColor" />
             <circle cx="6" cy="25" r="3" fill="currentColor" /></svg
-          ><span class="brand-copy">EverTrace<small>记忆与证据</small></span></a
+          ><span class="brand-copy">EverTrace<small>对话记录与记忆库</small></span></a
         >
       </div>
       <div class="workspace">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
           <path d="m12 2 10 5-10 5L2 7l10-5ZM2 12l10 5 10-5M2 17l10 5 10-5" /></svg
-        ><span><span class="workspace-name">本地工作区</span><small>全部可读记忆</small></span>
+        ><span><span class="workspace-name">本地工作区</span><small>所有已授权项目</small></span>
       </div>
       <nav>
         <div class="nav-section">
-          <div class="nav-title">工作空间</div>
+          <div class="nav-title">常用视图</div>
           <button class="nav-item" data-route="overview"><span>最近</span></button>
           <button class="nav-item active" data-route="memories" aria-current="page">
             <span>记忆</span>
           </button>
         </div>
         <div class="nav-section">
-          <div class="nav-title">证据与管理</div>
+          <div class="nav-title">来源与管理</div>
           <button class="nav-item" data-route="sources"><span>来源</span></button>
           <button class="nav-item" data-route="review"><span>审核</span></button>
           <button class="nav-item" data-route="system"><span>系统</span></button>
@@ -50,13 +50,14 @@
         <div class="local-card">
           <div class="local-title">
             <span id="status-dot" class="status-dot gray"></span
-            ><span id="connection-status">等待认证</span>
+            ><span id="connection-status">连接中…</span>
           </div>
-          <button id="logout" class="button button-sm sidebar-logout">结束网页会话</button>
+          <button id="logout" class="button button-sm sidebar-logout"
+            title="断开当前浏览器的访问会话，不会停止后台服务或删除数据">锁定本次访问</button>
         </div>
         <div class="profile">
           <span class="avatar">ET</span
-          ><span class="profile-text">个人工作区<small>内容不存入浏览器缓存</small></span>
+          ><span class="profile-text">本地工作区<small>数据不存入浏览器缓存</small></span>
         </div>
       </div>
     </aside>
@@ -77,7 +78,7 @@
             <path d="m16 16 4.5 4.5" /></svg
           ><span>搜索记忆、方法与来源</span>
         </button>
-        <div class="top-actions"><span class="mode-label">本机连接 · 人工确认</span></div>
+        <div class="top-actions"><span class="mode-label">仅限本机访问 · 敏感操作需确认</span></div>
       </header>
       <main id="main-content" class="main-content" tabindex="-1">
         <div class="page-heading">
@@ -85,9 +86,9 @@
             <h1 id="page-title">记忆</h1>
           </div>
           <div class="page-actions">
-            <button id="scope-open" class="button" type="button">范围：全部元数据</button
-            ><label class="global-toggle"
-              ><input id="include-global" type="checkbox" disabled /> <span>同时列 global</span></label
+            <button id="scope-open" class="button" type="button">范围：全部项目</button
+            ><label class="global-toggle" title="选择具体项目后，可勾选是否同时包含全局记忆"
+              ><input id="include-global" type="checkbox" disabled /> <span>含全局记忆</span></label
             ><button id="refresh" class="button">刷新</button>
             <button id="atom-create-open" class="button button-primary" type="button" hidden>新建记忆提案</button>
           </div>
@@ -128,8 +129,8 @@
                     <label>来源记录 ID<input id="source-record-id" type="text" maxlength="256"
                       autocomplete="off" spellcheck="false" required aria-label="来源记录 ID" /></label>
                     <label>记录类型<select id="source-record-kind" aria-label="来源记录类型">
-                      <option value="source_observation">来源观察（obs）</option>
-                      <option value="source_receipt">来源回执（src）</option>
+                      <option value="source_observation">对话消息记录（obs）</option>
+                      <option value="source_receipt">导入记录（src）</option>
                     </select></label>
                     <button class="button" type="submit">按 ID 打开记录</button>
                   </div>
@@ -138,25 +139,25 @@
               <label id="review-view-control" class="compact-select" hidden>审核视图
                 <select id="review-view">
                   <option value="pending">待处理提案</option>
-                  <option value="automatic">自动接受审计</option>
+                  <option value="automatic">已自动采纳记录</option>
                 </select>
               </label>
               <form id="proposal-history-lookup" class="time-filter" hidden>
                 <details class="compact-filters">
-                  <summary>按修订 ID 回查历史提案（高级）</summary>
+                  <summary>按编号回查历史提案（高级）</summary>
                   <div class="compact-filter-body">
-                    <label>提案修订 ID<input id="proposal-history-revision" type="text" maxlength="36"
+                    <label>提案编号<input id="proposal-history-revision" type="text" maxlength="64"
                       autocomplete="off" spellcheck="false" required /></label>
-                    <button class="button" type="submit">读取指定提案修订</button>
+                    <button class="button" type="submit">查看该提案</button>
                   </div>
                 </details>
               </form>
               <form id="job-lookup" class="time-filter" hidden>
                 <details class="compact-filters">
-                  <summary>按 Job ID 精确回查后台任务</summary>
+                  <summary>按任务 ID 精确查找后台任务</summary>
                   <div class="compact-filter-body">
-                    <label>Job ID<input id="job-id" type="text" maxlength="36" autocomplete="off"
-                      spellcheck="false" required aria-label="Job ID" /></label>
+                    <label>任务 ID<input id="job-id" type="text" maxlength="36" autocomplete="off"
+                      spellcheck="false" required aria-label="任务 ID" /></label>
                     <button class="button" type="submit">查看任务</button>
                   </div>
                 </details>
@@ -166,22 +167,22 @@
                   <select id="reading-kind" aria-label="阅读种类">
                     <option value="all">全部记忆</option>
                     <option value="facts_and_constraints">事实与约束</option>
-                    <option value="methods">正式方法</option>
-                    <option value="references">提案参考</option>
+                    <option value="methods">已验证方法</option>
+                    <option value="references">待定/参考记忆</option>
                   </select>
                   <select id="browse-order" aria-label="排序依据">
                     <option value="recorded_newest">最新录入在前</option>
                     <option value="recorded_oldest">最早录入在前</option>
-                    <option value="event_newest">事件时间从新到旧</option>
-                    <option value="event_oldest">事件时间从旧到新</option>
+                    <option value="event_newest">发生时间从新到旧</option>
+                    <option value="event_oldest">发生时间从旧到新</option>
                   </select>
                 </div>
                 <details class="compact-filters">
                   <summary>更多属性筛选</summary>
                   <div class="compact-filter-body">
-                    <select id="epistemic-filter" aria-label="真值状态">
-                      <option value="">全部真值状态</option>
-                      <option value="not_applicable">不适用</option>
+                    <select id="epistemic-filter" aria-label="可信度状态">
+                      <option value="">全部可信度</option>
+                      <option value="not_applicable">无需验证（规则/约束）</option>
                       <option value="unverified">未验证</option>
                       <option value="supported">有支持</option>
                       <option value="disputed">有争议</option>
@@ -195,9 +196,9 @@
                       <option value="agent_inferred">模型归纳</option>
                       <option value="imported_claim">导入声明</option>
                     </select>
-                    <select id="lifecycle-filter" aria-label="生命周期">
-                      <option value="">全部生命周期</option>
-                      <option value="active">活跃</option>
+                    <select id="lifecycle-filter" aria-label="有效状态">
+                      <option value="">全部有效状态</option>
+                      <option value="active">有效中</option>
                       <option value="superseded">已被替代</option>
                       <option value="deprecated">已弃用</option>
                     </select>
@@ -214,16 +215,16 @@
               </label>
               <form id="time-filter" class="time-filter">
                 <details class="compact-filters">
-                  <summary>时间窗筛选</summary>
+                  <summary>按时间范围筛选</summary>
                   <div class="compact-filter-body">
-                    <label>时间依据<select id="time-basis" aria-label="当前修订时间依据">
+                    <label>时间依据<select id="time-basis" aria-label="时间依据">
                       <option value="recorded">录入时间</option>
-                      <option value="event">事件时间</option>
+                      <option value="event">发生时间</option>
                     </select></label>
-                    <label>起点（含）<input id="time-from" type="datetime-local" step="1" aria-label="时间起点" /></label>
-                    <label>终点（不含）<input id="time-until" type="datetime-local" step="1" aria-label="时间终点" /></label>
+                    <label>开始时间<input id="time-from" type="datetime-local" step="1" aria-label="开始时间" /></label>
+                    <label>结束时间<input id="time-until" type="datetime-local" step="1" aria-label="结束时间" /></label>
                     <div class="time-actions">
-                      <button class="button" type="submit">应用时间窗</button>
+                      <button class="button" type="submit">应用时间筛选</button>
                       <button id="time-clear" class="button" type="button">清除</button>
                     </div>
                   </div>
@@ -248,7 +249,7 @@
             <div id="detail-body" class="detail-body">
               <div class="empty">
                 <h2>选择一条记忆</h2>
-                <p>正文和修订将从 daemon 读取。</p>
+                <p>点击列表中的任意条目即可查看详细内容。</p>
               </div>
             </div>
           </article>
@@ -264,12 +265,12 @@
         <button id="scope-close" class="button button-sm" type="button">关闭</button>
       </header>
       <p class="muted">
-        从后端记录的仓库、工作树和任务中选择。这里只切换浏览范围，不授予正文读取权限。
+        选择要查看的项目、分支或任务（仅切换浏览范围，不会更改文件读取权限）。
       </p>
       <div class="scope-entry-actions">
-        <button class="button button-sm" type="button" data-scope-fixed="all">全部元数据</button
-        ><button class="button button-sm" type="button" data-scope-fixed="global">仅 global 资产</button
-        ><button class="button button-sm" type="button" data-scope-fixed="unassigned">未归属元数据</button>
+        <button class="button button-sm" type="button" data-scope-fixed="all">全部项目</button
+        ><button class="button button-sm" type="button" data-scope-fixed="global">仅全局记忆</button
+        ><button class="button button-sm" type="button" data-scope-fixed="unassigned">未关联项目的记录</button>
       </div>
       <form id="scope-search" class="scope-search">
         <input
@@ -281,14 +282,14 @@
         /><button class="button" type="submit">查找</button>
       </form>
       <div class="scope-entry-actions">
-        <button id="scope-root" class="button button-sm" type="button">全部目录</button
+        <button id="scope-root" class="button button-sm" type="button">全部项目列表</button
         ><span class="muted">›</span><span id="scope-parent" class="muted"></span>
       </div>
       <p id="scope-notice" class="notice" role="status"></p>
       <div id="scope-items" class="scope-items"></div>
       <footer>
-        <button id="scope-first" class="button button-sm" type="button">目录首页</button
-        ><button id="scope-next" class="button button-sm" type="button" disabled>目录下一页</button>
+        <button id="scope-first" class="button button-sm" type="button">第一页</button
+        ><button id="scope-next" class="button button-sm" type="button" disabled>下一页</button>
       </footer>
     </dialog>
     <dialog id="atom-create-dialog" class="action-dialog modal-dialog" aria-labelledby="atom-create-title">

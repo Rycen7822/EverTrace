@@ -469,6 +469,11 @@ impl StoreState {
             {
                 continue;
             }
+            if query.kind != MemoryReadingKind::Summaries
+                && matches!(candidate, MemoriesCandidate::Digest(_, _))
+            {
+                continue;
+            }
             total_count += 1;
             if !candidate.matches_query(query) {
                 continue;

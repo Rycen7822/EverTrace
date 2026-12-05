@@ -1,5 +1,3 @@
-use std::str::FromStr;
-
 use evertrace_domain::{
     config::LlmConfig,
     ids::{CommandId, JobId, SemanticDerivationRunId, SemanticDigestId},
@@ -34,6 +32,7 @@ use crate::{
     },
 };
 
+pub(crate) const KIND: &str = evertrace_store::SEMANTIC_SYNTHESIS_JOB_KIND;
 const DAY_US: i64 = 86_400_000_000;
 
 struct CurrentRefIndex {
@@ -132,7 +131,6 @@ pub enum SynthesisTarget {
 }
 
 pub(crate) mod session_summary;
-pub(crate) mod source;
 
 pub struct SynthesisRequest<'a> {
     pub current: &'a CurrentFacts,
@@ -300,14 +298,9 @@ impl SynthesisPlanner {
         let mut episodes = episodes
             .filter(|episode| synthesis_trigger(episode).is_some())
             .filter(|episode| {
-                let key_prefix = if episode.source_observation_refs.is_empty() {
-                    "semantic_synthesis"
-                } else {
-                    session_summary::SYNTHESIS_SESSION_ALGORITHM_REVISION
-                };
                 !covered.contains(&(
                     format!(
-                        "{key_prefix}:{}:{}:{}",
+                        "{KIND}:{}:{}:{}",
                         episode.revision_id, episode.semantic_watermark, episode.source_watermark
                     ),
                     episode.revision_generation,
@@ -326,26 +319,17 @@ impl SynthesisPlanner {
         episodes
             .into_iter()
             .map(|episode| {
-                let is_session = !episode.source_observation_refs.is_empty();
-                let (key_prefix, algo_rev) = if is_session {
-                    (
-                        session_summary::SYNTHESIS_SESSION_ALGORITHM_REVISION,
-                        session_summary::SYNTHESIS_SESSION_ALGORITHM_REVISION,
-                    )
-                } else {
-                    ("semantic_synthesis", "semantic_synthesis_v1")
-                };
                 Ok(DurableJob {
                     job_id: JobId::new_v7(),
                     idempotency_key: format!(
-                        "{key_prefix}:{}:{}:{}",
+                        "{KIND}:{}:{}:{}",
                         episode.revision_id, episode.semantic_watermark, episode.source_watermark
                     ),
                     target_revision: episode.revision_id.to_string(),
                     target_watermark: episode.source_watermark,
                     target_generation: episode.revision_generation,
-                    kind: "semantic_synthesis_v1".into(),
-                    algorithm_revision: algo_rev.into(),
+                    kind: KIND.into(),
+                    algorithm_revision: KIND.into(),
                     model_id: Some(self.llm.model.clone()),
                     priority: if episode.lifecycle_status == EpisodeLifecycle::Closed {
                         0
@@ -607,12 +591,13 @@ impl SynthesisPlanner {
                     .backoff_until_us
                     .is_some_and(|deadline| deadline <= now_us);
             let schema_retry_once = reason == Some(JobTerminalReason::Unsupported)
-                && job.algorithm_revision == session_summary::SYNTHESIS_SESSION_ALGORITHM_REVISION
+                && job.algorithm_revision == KIND
                 && job.attempt <= 2
                 && job
                     .backoff_until_us
                     .is_none_or(|deadline| deadline <= now_us);
-            if job.kind != "semantic_synthesis_v1"
+            if job.kind != KIND
+                || !job.idempotency_key.starts_with("semantic_synthesis_v1:")
                 || job.state != JobStatus::Failed
                 || job.config_hash != effective_config_hash
                 || (!transient_retryable && !schema_retry_once)
@@ -777,13 +762,14 @@ impl SynthesisPlanner {
                 if request.trigger != SemanticDigestTrigger::SourceMessages {
                     return Err(crate::semantic::SemanticServiceError::InvalidInput);
                 }
-                source::validate_input(
+                crate::session_import::source_summary_receipts(
                     request.current,
                     source,
                     *after_sequence,
                     *through_sequence,
                     &request.selected_direct_refs,
-                )?;
+                )
+                .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
                 None
             }
         };
@@ -1245,6 +1231,22 @@ impl SynthesisPlanner {
     }
 }
 
+fn retry_not_before(run: &SemanticDerivationRun, attempt: u32) -> Option<i64> {
+    match run.status {
+        DerivationRunStatus::BudgetExhausted => {
+            Some((run.created_at_us / DAY_US + 1).saturating_mul(DAY_US))
+        }
+        DerivationRunStatus::ProviderUnavailable | DerivationRunStatus::ProviderFailed => Some(
+            run.created_at_us
+                .saturating_add(i64::try_from(run.quota_usage.wall_time_us).unwrap_or(i64::MAX))
+                .saturating_add(
+                    5_000_000_i64.saturating_mul(1_i64 << (attempt / 2).saturating_sub(1).min(4)),
+                ),
+        ),
+        _ => None,
+    }
+}
+
 fn durable_resolution(
     job: &DurableJob,
     resolution: SynthesisResolution,
@@ -1256,7 +1258,7 @@ fn durable_resolution(
         SynthesisResolution::Audit { run, .. }
             if retry_transient || run.source_target.is_some() =>
         {
-            source::retry_not_before(run, job.attempt)
+            retry_not_before(run, job.attempt)
         }
         _ => None,
     };
@@ -1377,11 +1379,9 @@ pub(crate) fn synthesis_identity_is_current(
     job: &DurableJob,
     effective_config_hash: [u8; 32],
 ) -> bool {
-    job.kind == "semantic_synthesis_v1"
-        && matches!(
-            job.algorithm_revision.as_str(),
-            "semantic_synthesis_v1" | session_summary::SYNTHESIS_SESSION_ALGORITHM_REVISION
-        )
+    job.kind == KIND
+        && job.algorithm_revision == KIND
+        && !job.idempotency_key.starts_with("semantic_synthesis_v2:")
         && job.model_id.as_deref() == Some(llm.model.as_str())
         && job.config_hash == effective_config_hash
 }
@@ -1435,10 +1435,7 @@ pub(crate) fn synthesis_target_is_current(current: &CurrentFacts, job: &DurableJ
             }
             scheduled_input(current, job).is_ok()
         }
-        Ok(evertrace_domain::semantic::SemanticJobTarget::Source { .. }) => {
-            source::input(current, job).is_ok()
-        }
-        Err(_) => false,
+        Ok(evertrace_domain::semantic::SemanticJobTarget::Source { .. }) | Err(_) => false,
     }
 }
 

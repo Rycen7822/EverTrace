@@ -10,10 +10,11 @@
 <div class="detail-title">
   <div class="badges">
     {% for label, field in [
-      ('真值', 'epistemic'), ('来源', 'authority'), ('状态', 'lifecycle'),
+      ('真值', 'epistemic'), ('性质', 'authority'), ('状态', 'lifecycle'),
       ('发布', 'publication_state'), ('支持', 'support_state')
     ] if item.get(field) and not (field == 'authority' and item[field] in ('none', 'not_applicable'))
-      and not (field == 'epistemic' and item[field] == 'not_applicable') -%}
+      and not (field == 'epistemic' and item[field] == 'not_applicable')
+      and not (item.object_kind == 'semantic_digest' and field == 'lifecycle' and item[field] == 'immutable') -%}
       <span class="badge">{{ label }}：{{ item[field]|zh_enum }}</span> {% endfor %}
   </div>
   <p class="muted" title="{{ item.revision_ref or item.object_ref }}">
@@ -77,12 +78,13 @@
     <summary>{{ '原始受保护正文' if presentation.kind == 'inline' else '原始受保护预览（截短）' }} · {{ evidence.protected_length }} 字节</summary>
     <pre class="memory-prose source-presentation"></pre>
   </details>
-  {% elif presentation %}<p class="muted">没有可读文本呈现（{{ presentation.kind }}）。</p>
-  {% else %}<p class="muted">此记录没有保存文本呈现字段。</p>{% endif %}
+  {% elif presentation %}<p class="muted">该记录没有可阅读的文本正文（类型：{{ presentation.kind }}）。</p>
+  {% else %}<p class="muted">该记录为结构化操作信号（如工具准备或状态变更），不包含可阅读的对话正文。</p>{% endif %}
   <details class="compact-meta">
-    <summary>采集与目录元数据</summary>
-    <p class="muted">来源：{{ evidence.source_kind }} · 角色：{{ evidence.source_role|zh_enum }} · 信任：{{ evidence.content_trust|zh_enum }}</p>
-    <p class="muted">观察：{{ evidence.observation_role|zh_enum }} · 完整度：{{ evidence.capture_completeness|zh_enum }} · 归档：{{ evidence.archive_mode }}</p>
+    <summary>采集与归档技术信息</summary>
+    <p class="muted">来源格式：{{ evidence.source_kind }} · 角色：{{ evidence.source_role|zh_enum }} · 可信度：{{ evidence.content_trust|zh_enum }}</p>
+    <p class="muted">记录类型：{{ evidence.observation_role|zh_enum }} · 完整度：{{ evidence.capture_completeness|zh_enum }}
+      · 归档方式：{{ evidence.archive_mode|zh_enum }}</p>
     {% if source_context and source_context.directory %}
     <p class="muted">目录：{{ source_context.directory.path }}</p>
     {% endif %}
@@ -94,19 +96,19 @@
 <div class="detail-footer-actions">
   <button class="button" type="button" data-nav-back hidden>← 返回上一条记录</button>
   {% if evidence %}
-  <button class="button" type="button" data-content-open="source_text">分段读取完整归档</button>
+  <button class="button" type="button" data-content-open="source_text">查看完整原始记录</button>
   {% endif %}
   {% if detail and detail.state in ('ready', 'too_large') %}
     {% if item.object_kind == 'atom_revision' %}
-    <button class="button" type="button" data-content-open="text">分段读取完整正文</button>
+    <button class="button" type="button" data-content-open="text">查看完整正文</button>
     {% elif item.object_kind == 'work_episode' %}
-    <button class="button" type="button" data-content-open="text">读取目标与未解决事项文本</button>
+    <button class="button" type="button" data-content-open="text">查看本段目标与遗留问题</button>
     {% endif %}
-    <button class="button" type="button" data-content-open="semantic_json">分段读取完整语义结构</button>
+    <button class="button" type="button" data-content-open="semantic_json">查看完整结构化内容</button>
   {% endif %}
-  <button class="button" type="button" data-sources-open>查看来源与直接关联</button>
+  <button class="button" type="button" data-sources-open>查看关联对话与记忆</button>
   {% if item.object_kind in ('atom_revision', 'procedure_revision', 'core_membership', 'revision_proposal_revision', 'semantic_digest') %}
-  <button class="button" type="button" data-revisions-open>查看此对象的修订历史</button>
+  <button class="button" type="button" data-revisions-open>查看历史版本</button>
   {% endif %}
   <button class="button" type="button" data-export-add data-export-ref="{{ item.object_ref or item.stable_key }}"
     data-export-rev="{{ item.revision_ref or '' }}">加入导出</button>

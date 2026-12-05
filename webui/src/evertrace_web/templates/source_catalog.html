@@ -4,9 +4,9 @@
   <p class="muted" title="{{ group.session_id }}">会话 {{ group.session_id|short_ref }} · {{ group.entries|length }} 个来源</p>
   <div class="catalog-session-actions">
     <button type="button" class="button button-sm" data-session-import="queue_import"
-      data-session-id="{{ group.session_id }}">按 Session 排队导入</button>
+      data-session-id="{{ group.session_id }}">加入导入队列</button>
     <button type="button" class="button button-sm button-danger" data-session-import="revoke_access"
-      data-session-id="{{ group.session_id }}">撤回 Session 读取许可</button>
+      data-session-id="{{ group.session_id }}">取消读取授权</button>
   </div>
 </div>
 {% for item in group.entries %}
@@ -17,7 +17,7 @@
   <h3 class="item-title" title="{{ item.source_instance_id }}">{{ item.session_id|short_ref }}</h3>
   <p class="reading-excerpt" title="{{ item.progress_label }}">{{ item.get('card_summary') or item.progress_label }}</p>
   <div class="item-meta">
-    <span class="source-progress">归属：{{ item.workspace_resolution_kind|zh_enum }} · 目录 v{{ item.catalog_revision }}</span>
+    <span class="source-progress">归属：{{ item.workspace_resolution_kind|zh_enum }} · 版本 v{{ item.catalog_revision }}</span>
     <span class="source-progress">依据：{{ item.selection_label }}</span>
   </div>
   {% if item.selection_note %}<p class="muted" data-source-selection-note>{{ item.selection_note }}</p>{% endif %}

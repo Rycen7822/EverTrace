@@ -47,7 +47,7 @@
   data-page-limit="{{ ep_limit }}"
   data-order="{{ 'desc' if descending|default(true) else 'asc' }}">
   <div class="episode-timeline-head">
-    <h3>工作片段进度</h3>
+    <h3>工作片段</h3>
     <div class="episode-timeline-head-right">
       {% if timeline.state == 'ready' and (timeline.episodes or timeline.legacy_digests) %}
       <label class="episode-order-control">排序
@@ -65,7 +65,7 @@
             <span class="badge">历史摘要 {{ timeline.matching_count if timeline.matching_count is not none else timeline.legacy_digests|length }} 条</span>
           {% endif %}
           {% if timeline.pending_uncut_count > 0 %}
-            <span class="badge episode-pending-badge">待切分观察 {{ timeline.pending_uncut_count }} 条</span>
+            <span class="badge episode-pending-badge">待整理消息 {{ timeline.pending_uncut_count }} 条</span>
           {% endif %}
         {% else %}
           <span class="badge">{{ timeline.state }}</span>
@@ -101,7 +101,7 @@
   {% else %}
     <div class="episode-empty review-reason">
       {% if timeline.pending_uncut_count > 0 %}
-        <p>已收录 {{ timeline.pending_uncut_count }} 条待切分观察，等待后台完成工作片段切分。</p>
+        <p>已收录 {{ timeline.pending_uncut_count }} 条待整理消息，等待后台自动切分为工作片段。</p>
       {% elif item.body_state in ('not_imported', 'queued', 'importing') %}
         <p>正文尚未完成导入（{{ item.body_label }}），导入后将自动切分工作片段。</p>
       {% else %}
@@ -112,22 +112,22 @@
 </section>
 {% endif %}
 <details class="compact-meta">
-<summary>目录、归属与水位元数据</summary>
+<summary>技术与归属详情（高级）</summary>
 <dl class="source-metadata">
-<dt>逻辑 Session</dt><dd>{{ item.session_id }}</dd>
-<dt>独立来源</dt><dd>{{ item.source_instance_id }}</dd>
+<dt>会话 ID</dt><dd>{{ item.session_id }}</dd>
+<dt>来源实例</dt><dd>{{ item.source_instance_id }}</dd>
 <dt>来源修订</dt><dd>{{ item.source_revision }}</dd>
-<dt>目录修订</dt><dd>{{ item.catalog_revision }}</dd>
-<dt>导入状态</dt><dd>{{ item.body_label }} · {{ item.body_state }}</dd>
+<dt>目录版本</dt><dd>{{ item.catalog_revision }}</dd>
+<dt>导入状态</dt><dd>{{ item.body_label }}（{{ item.body_state }}）</dd>
 <dt>历史归属</dt><dd>{{ item.workspace_resolution_kind|zh_enum }}</dd>
 <dt>匹配依据</dt><dd>{{ item.selection_label }}</dd>
-<dt>前瞻仓库 / 工作树</dt><dd>{{ item.prospective_repository_id or '无' }} / {{ item.prospective_worktree_id or '无' }}</dd>
-<dt>已证明仓库 / 工作树</dt><dd>{{ item.resolved_repository_id or '未确定' }} / {{ item.resolved_worktree_id or '未确定' }}</dd>
+<dt>候选项目 / 分支</dt><dd>{{ item.prospective_repository_id or '无' }} / {{ item.prospective_worktree_id or '无' }}</dd>
+<dt>已确认项目 / 分支</dt><dd>{{ item.resolved_repository_id or '未确定' }} / {{ item.resolved_worktree_id or '未确定' }}</dd>
 <dt>工作目录提示</dt><dd>{{ item.workspace_hint or '未记录' }}</dd>
-<dt>归档进度</dt><dd>{{ item.progress_label }}</dd>
+<dt>同步进度</dt><dd>{{ item.progress_label }}</dd>
 <dt>当前导入任务</dt><dd>{% if item.job_id is not none %}{{ item.job_id }} · {{ item.job_state }}{% else %}无{% endif %}</dd>
 <dt>来源格式</dt><dd>{{ item.source_format }}</dd>
 </dl>
 </details>
 </div>
-{% else %}<div class="empty"><h3>选择一个已登记会话</h3><p>点击左侧会话即可查看工作片段进度、归档对话记录与导入状态。</p></div>{% endif %}
+{% else %}<div class="empty"><h3>选择一个已登记会话</h3><p>点击列表中的会话即可查看工作片段、归档对话与导入状态。</p></div>{% endif %}

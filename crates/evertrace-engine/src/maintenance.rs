@@ -451,16 +451,7 @@ fn job_target_is_current(
     cas: Option<&evertrace_capture::CasStore>,
     segmentation: &evertrace_domain::config::SessionSegmentationConfig,
 ) -> Result<bool, evertrace_store::StoreError> {
-    let source_synthesis = job.kind == "semantic_synthesis_v1"
-        && matches!(
-            evertrace_domain::semantic::SemanticJobTarget::parse(&job.target_revision),
-            Ok(evertrace_domain::semantic::SemanticJobTarget::Source { .. })
-        );
-    if !source_synthesis
-        && !(job.kind == crate::jobs::procedure::KIND
-            && crate::jobs::procedure::has_source_target(job))
-        && job.target_watermark > snapshot.frontier()
-    {
+    if job.target_watermark > snapshot.frontier() {
         return Ok(false);
     }
     Ok(match job.kind.as_str() {
@@ -1317,6 +1308,8 @@ impl BackgroundScheduler {
                 matches!(job.state, JobStatus::Queued | JobStatus::Leased)
                     && (job.kind == "session_import_v1"
                         && !import_job_is_current(job, self.runtime.effective_config_hash)
+                        || job.kind == crate::jobs::procedure::KIND
+                            && job.target_revision.starts_with("procedure_source_v1|")
                         || matches!(
                             job.kind.as_str(),
                             PROCEDURE_PROMOTION_JOB_KIND
@@ -1333,8 +1326,13 @@ impl BackgroundScheduler {
                                     .model_id
                                     .as_deref()
                                     .is_some_and(|m| m != self.synthesis.llm.model.as_str()))
-                        || job.kind == "semantic_synthesis_v1"
-                            && (!self
+                        || job.kind == crate::jobs::synthesis::KIND
+                            && (matches!(
+                                evertrace_domain::semantic::SemanticJobTarget::parse(
+                                    &job.target_revision
+                                ),
+                                Ok(evertrace_domain::semantic::SemanticJobTarget::Source { .. })
+                            ) || !self
                                 .synthesis
                                 .job_identity_is_current(job, self.runtime.effective_config_hash)
                                 || !self.synthesis.job_is_current(
@@ -1807,51 +1805,15 @@ impl BackgroundScheduler {
                     max_synthesis_wall_time,
                 )
                 .map_err(|_| BackgroundSchedulerError::Store)?;
-            let sources = self
-                .synthesis
-                .durable_source_jobs(
-                    snapshot,
-                    &self.writer,
-                    report,
-                    self.runtime.effective_config_hash,
-                    PER_LANE_LIMIT,
-                    max_synthesis_wall_time,
-                    selection_time,
-                    |source| {
-                        idle.source_delay(
-                            source.repository_id,
-                            source.worktree_id,
-                            &self.dreaming,
-                            selection_time,
-                        )
-                        .is_some_and(|delay| delay.is_zero())
-                    },
-                )
-                .await
-                .map_err(|_| BackgroundSchedulerError::Store)?;
             let mut candidates = retries;
             candidates.extend(
                 episodes
-                    .iter()
-                    .filter(|job| job.priority < 10)
-                    .take(PER_LANE_LIMIT.saturating_sub(candidates.len()))
-                    .cloned(),
+                    .into_iter()
+                    .take(PER_LANE_LIMIT.saturating_sub(candidates.len())),
             );
-            let mut open = episodes.into_iter().filter(|job| job.priority >= 10);
-            let mut sources = sources.into_iter();
-            while candidates.len() < PER_LANE_LIMIT {
-                let pair = [sources.next(), open.next()];
-                if pair.iter().all(Option::is_none) {
-                    break;
-                }
-                candidates.extend(
-                    pair.into_iter()
-                        .flatten()
-                        .take(PER_LANE_LIMIT - candidates.len()),
-                );
-            }
             candidates
         };
+        let _ = report;
         if self.dreaming.idle_enabled && self.dreaming.max_llm_tasks_per_run != 0 {
             synthesis_candidates.extend(
                 crate::jobs::asset_extraction::plan_jobs(
@@ -1872,27 +1834,6 @@ impl BackgroundScheduler {
                     max_synthesis_wall_time,
                     PER_LANE_LIMIT,
                 )
-                .map_err(|_| BackgroundSchedulerError::Store)?,
-            );
-            synthesis_candidates.extend(
-                crate::jobs::procedure::source_jobs(
-                    snapshot,
-                    &self.synthesis,
-                    self.runtime.effective_config_hash,
-                    max_synthesis_wall_time,
-                    PER_LANE_LIMIT,
-                    (&self.writer, report),
-                    |source| {
-                        idle.source_delay(
-                            source.repository_id,
-                            source.worktree_id,
-                            &self.dreaming,
-                            selection_time,
-                        )
-                        .is_some_and(|delay| delay.is_zero())
-                    },
-                )
-                .await
                 .map_err(|_| BackgroundSchedulerError::Store)?,
             );
         }
@@ -2085,158 +2026,20 @@ impl BackgroundScheduler {
             }
         }
         if optional_allowed && self.dreaming.max_llm_tasks_per_run != 0 {
-            let synthesis_started = std::time::Instant::now();
-            for selected_job in selected
+            let synthesis_jobs = selected
                 .iter()
                 .filter(|selected| selected.lane == BackgroundLane::Synthesis)
                 .take(usize::from(self.dreaming.max_llm_tasks_per_run))
-            {
-                let Some(remaining_wall_time) =
-                    max_synthesis_wall_time.checked_sub(synthesis_started.elapsed())
-                else {
-                    retryable = true;
-                    break;
-                };
-                let Some(claimed) = self
-                    .claim_job_with_idle(&selected_job.job, Some(idle))
-                    .await?
-                else {
-                    retryable = true;
-                    continue;
-                };
-                let job_wall_time = Duration::from_millis(claimed.job.budget.max_wall_time_ms);
-                if claimed.job.kind == crate::segmentation::refinement::KIND {
-                    let progress =
-                        Box::pin(self.run_phase_refinement(claimed, remaining_wall_time)).await?;
-                    completed += progress.completed;
-                    retryable |= progress.retryable;
-                    continue;
-                }
-                if claimed.job.kind == crate::segmentation::session_episode::KIND {
-                    let progress =
-                        Box::pin(self.run_session_segmentation(claimed, remaining_wall_time))
-                            .await?;
-                    completed += progress.completed;
-                    retryable |= progress.retryable;
-                    continue;
-                }
-                if claimed.job.kind == crate::jobs::procedure::KIND {
-                    let progress =
-                        Box::pin(self.run_procedure_review(claimed, remaining_wall_time)).await?;
-                    completed += progress.completed;
-                    retryable |= progress.retryable;
-                    continue;
-                }
-                if claimed.job.kind == crate::jobs::asset_extraction::KIND {
-                    let progress =
-                        Box::pin(self.run_asset_extraction(claimed, remaining_wall_time)).await?;
-                    completed += progress.completed;
-                    retryable |= progress.retryable;
-                    continue;
-                }
-                if !self
-                    .synthesis_repository_allowed(&claimed.current, &claimed.job)
-                    .await?
-                {
-                    let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
-                    self.fail_stale(&claimed.job, frontier).await?;
-                    completed += 1;
-                    continue;
-                }
-                let occurred_at_us = now_us()?;
-                let daily_wall_time = self
-                    .synthesis
-                    .remaining_daily_wall_time(&claimed.current, occurred_at_us)
-                    .map_err(|_| BackgroundSchedulerError::Store)?;
-                let source_job = matches!(
-                    evertrace_domain::semantic::SemanticJobTarget::parse(
-                        &claimed.job.target_revision
-                    ),
-                    Ok(evertrace_domain::semantic::SemanticJobTarget::Source { .. })
-                );
-                let ClaimedJob {
-                    current,
-                    job,
-                    report: claim_report,
-                } = claimed;
-                drop(claim_report);
-                let execution_future = Box::pin(async {
-                    if source_job {
-                        let report = self.report.read().await.clone();
-                        Box::pin(self.synthesis.execute_source_job(
-                            current,
-                            &job,
-                            self.runtime.effective_config_hash,
-                            occurred_at_us,
-                            max_synthesis_wall_time,
-                            &self.runtime,
-                            &self.writer,
-                            report.as_ref(),
-                        ))
-                        .await
-                    } else {
-                        let report = self.report.read().await.clone();
-                        let job_ref = &job;
-                        Box::pin(self.synthesis.execute_owned_episode_job(
-                            current,
-                            &job,
-                            occurred_at_us,
-                            max_synthesis_wall_time,
-                            &self.writer,
-                            (&self.runtime, report.as_ref()),
-                            |refs| async move {
-                                self.check_job_refs_admitted(
-                                    job_ref,
-                                    &refs,
-                                    crate::jobs::synthesis::synthesis_target_is_current,
-                                )
-                                .await
-                            },
-                        ))
-                        .await
-                    }
-                });
-                let execution = if daily_wall_time.is_zero() {
-                    Ok(execution_future.await)
-                } else {
-                    tokio::time::timeout(
-                        remaining_wall_time.min(job_wall_time).min(daily_wall_time),
-                        execution_future,
-                    )
-                    .await
-                };
-                match execution {
-                    Err(_) => {
-                        retryable = true;
-                        break;
-                    }
-                    Ok(Ok(command)) => {
-                        let result = self.commit_source_synthesis(&job, command).await?;
-                        completed += result.completed;
-                        retryable |= result.retryable;
-                    }
-                    Ok(Err(_)) => {
-                        let current = self
-                            .writer
-                            .project_current(true)
-                            .await
-                            .map_err(map_writer)?;
-                        if !RuntimeSchedulerView::from_rows(
-                            current.frontier(),
-                            current.other_rows(),
-                        )
-                        .map_err(|_| BackgroundSchedulerError::Store)?
-                        .jobs
-                        .iter()
-                        .any(|current| current == &job)
-                        {
-                            continue;
-                        }
-                        self.fail_stale(&job, current.frontier()).await?;
-                        completed += 1;
-                    }
-                }
-            }
+                .map(|selected| &selected.job)
+                .collect::<Vec<_>>();
+            let progress = Box::pin(self.dispatch_synthesis_jobs(
+                &synthesis_jobs,
+                idle,
+                max_synthesis_wall_time,
+            ))
+            .await?;
+            completed += progress.completed;
+            retryable |= progress.retryable;
         }
         // Dispatch direct incremental session import after already-idle
         // synthesis jobs so newly imported receipts in the same tick do not
@@ -2300,6 +2103,287 @@ impl BackgroundScheduler {
             completed,
             retryable,
         })
+    }
+
+    async fn dispatch_synthesis_jobs(
+        &self,
+        jobs: &[&DurableJob],
+        idle: &mut SynthesisIdle,
+        max_synthesis_wall_time: Duration,
+    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+        enum ParallelOutcome {
+            Episode(
+                Result<
+                    Result<JournalCommand, crate::semantic::SemanticServiceError>,
+                    tokio::time::error::Elapsed,
+                >,
+            ),
+            AssetExtraction(
+                Result<
+                    Result<(JournalCommand, u64, u64, u64), crate::semantic::SemanticServiceError>,
+                    tokio::time::error::Elapsed,
+                >,
+            ),
+        }
+        type ParallelExecution = (DurableJob, ParallelOutcome);
+        let synthesis_started = std::time::Instant::now();
+        let max_parallel = usize::from(self.synthesis.llm.max_concurrency).max(1);
+        let mut completed = 0_usize;
+        let mut retryable = false;
+        let mut stop_claiming = false;
+        let mut in_flight: Vec<
+            std::pin::Pin<Box<dyn std::future::Future<Output = ParallelExecution> + Send + '_>>,
+        > = Vec::with_capacity(max_parallel);
+        let mut in_flight_targets = BTreeSet::<String>::new();
+
+        for selected_job in jobs {
+            if !is_parallel_synthesis_job(selected_job) {
+                while let Some((done_job, outcome)) = next_ready_future(&mut in_flight).await {
+                    in_flight_targets.remove(&done_job.target_revision);
+                    let (progress, timed_out) = match outcome {
+                        ParallelOutcome::Episode(exec) => {
+                            self.commit_synthesis_execution(&done_job, exec).await?
+                        }
+                        ParallelOutcome::AssetExtraction(exec) => (
+                            self.commit_asset_extraction_execution(&done_job, exec)
+                                .await?,
+                            false,
+                        ),
+                    };
+                    completed += progress.completed;
+                    retryable |= progress.retryable;
+                    if timed_out {
+                        stop_claiming = true;
+                    }
+                }
+                if stop_claiming {
+                    break;
+                }
+                let Some(remaining_wall_time) =
+                    max_synthesis_wall_time.checked_sub(synthesis_started.elapsed())
+                else {
+                    retryable = true;
+                    break;
+                };
+                let Some(claimed) = self.claim_job_with_idle(selected_job, Some(idle)).await?
+                else {
+                    retryable = true;
+                    continue;
+                };
+                let progress =
+                    Box::pin(self.run_serial_synthesis_job(claimed, remaining_wall_time)).await?;
+                completed += progress.completed;
+                retryable |= progress.retryable;
+                continue;
+            }
+
+            while in_flight.len() >= max_parallel
+                || in_flight_targets.contains(&selected_job.target_revision)
+            {
+                let Some((done_job, outcome)) = next_ready_future(&mut in_flight).await else {
+                    break;
+                };
+                in_flight_targets.remove(&done_job.target_revision);
+                let (progress, timed_out) = match outcome {
+                    ParallelOutcome::Episode(exec) => {
+                        self.commit_synthesis_execution(&done_job, exec).await?
+                    }
+                    ParallelOutcome::AssetExtraction(exec) => (
+                        self.commit_asset_extraction_execution(&done_job, exec)
+                            .await?,
+                        false,
+                    ),
+                };
+                completed += progress.completed;
+                retryable |= progress.retryable;
+                if timed_out {
+                    stop_claiming = true;
+                }
+            }
+            if stop_claiming {
+                break;
+            }
+            let Some(remaining_wall_time) =
+                max_synthesis_wall_time.checked_sub(synthesis_started.elapsed())
+            else {
+                retryable = true;
+                break;
+            };
+            let Some(claimed) = self.claim_job_with_idle(selected_job, Some(idle)).await? else {
+                retryable = true;
+                continue;
+            };
+            if !self
+                .synthesis_repository_allowed(&claimed.current, &claimed.job)
+                .await?
+            {
+                let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
+                self.fail_stale(&claimed.job, frontier).await?;
+                completed += 1;
+                continue;
+            }
+            let occurred_at_us = now_us()?;
+            let job_wall_time = Duration::from_millis(claimed.job.budget.max_wall_time_ms);
+            let ClaimedJob {
+                current,
+                job,
+                report: claim_report,
+            } = claimed;
+            drop(claim_report);
+            in_flight_targets.insert(job.target_revision.clone());
+            if job.kind == crate::jobs::asset_extraction::KIND {
+                let timeout_budget = remaining_wall_time.min(job_wall_time);
+                in_flight.push(Box::pin(async move {
+                    let job_for_exec = job.clone();
+                    let execution = tokio::time::timeout(
+                        timeout_budget,
+                        crate::jobs::asset_extraction::execute(
+                            &self.writer,
+                            &self.synthesis,
+                            current,
+                            &job_for_exec,
+                            occurred_at_us,
+                            |refs| {
+                                let check_job = job_for_exec.clone();
+                                async move {
+                                    self.check_job_refs_admitted(
+                                        &check_job,
+                                        &refs,
+                                        crate::jobs::asset_extraction::is_current,
+                                    )
+                                    .await
+                                }
+                            },
+                        ),
+                    )
+                    .await;
+                    (job, ParallelOutcome::AssetExtraction(execution))
+                }));
+            } else {
+                let daily_wall_time = self
+                    .synthesis
+                    .remaining_daily_wall_time(&current, occurred_at_us)
+                    .map_err(|_| BackgroundSchedulerError::Store)?;
+                let timeout_budget = remaining_wall_time.min(job_wall_time).min(daily_wall_time);
+                in_flight.push(Box::pin(async move {
+                    let job_for_exec = job.clone();
+                    let execution_future = async move {
+                        let report = self.report.read().await.clone();
+                        let job_for_closure = job_for_exec.clone();
+                        Box::pin(self.synthesis.execute_owned_episode_job(
+                            current,
+                            &job_for_exec,
+                            occurred_at_us,
+                            max_synthesis_wall_time,
+                            &self.writer,
+                            (&self.runtime, report.as_ref()),
+                            move |refs| {
+                                let check_job = job_for_closure.clone();
+                                async move {
+                                    self.check_job_refs_admitted(
+                                        &check_job,
+                                        &refs,
+                                        crate::jobs::synthesis::synthesis_target_is_current,
+                                    )
+                                    .await
+                                }
+                            },
+                        ))
+                        .await
+                    };
+                    let execution = if daily_wall_time.is_zero() {
+                        Ok(execution_future.await)
+                    } else {
+                        tokio::time::timeout(timeout_budget, execution_future).await
+                    };
+                    (job, ParallelOutcome::Episode(execution))
+                }));
+            }
+        }
+
+        while let Some((done_job, outcome)) = next_ready_future(&mut in_flight).await {
+            in_flight_targets.remove(&done_job.target_revision);
+            let progress = match outcome {
+                ParallelOutcome::Episode(exec) => {
+                    self.commit_synthesis_execution(&done_job, exec).await?.0
+                }
+                ParallelOutcome::AssetExtraction(exec) => {
+                    self.commit_asset_extraction_execution(&done_job, exec)
+                        .await?
+                }
+            };
+            completed += progress.completed;
+            retryable |= progress.retryable;
+        }
+        Ok(BackgroundProgress {
+            completed,
+            retryable,
+        })
+    }
+
+    async fn run_serial_synthesis_job(
+        &self,
+        claimed: ClaimedJob,
+        remaining_wall_time: Duration,
+    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+        if claimed.job.kind == crate::segmentation::refinement::KIND {
+            return Box::pin(self.run_phase_refinement(claimed, remaining_wall_time)).await;
+        }
+        if claimed.job.kind == crate::segmentation::session_episode::KIND {
+            return Box::pin(self.run_session_segmentation(claimed, remaining_wall_time)).await;
+        }
+        if claimed.job.kind == crate::jobs::procedure::KIND {
+            return Box::pin(self.run_procedure_review(claimed, remaining_wall_time)).await;
+        }
+        let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
+        self.fail_stale(&claimed.job, frontier).await?;
+        Ok(BackgroundProgress {
+            completed: 1,
+            retryable: false,
+        })
+    }
+
+    async fn commit_synthesis_execution(
+        &self,
+        job: &DurableJob,
+        execution: Result<
+            Result<JournalCommand, crate::semantic::SemanticServiceError>,
+            tokio::time::error::Elapsed,
+        >,
+    ) -> Result<(BackgroundProgress, bool), BackgroundSchedulerError> {
+        match execution {
+            Err(_) => Ok((
+                BackgroundProgress {
+                    completed: 0,
+                    retryable: true,
+                },
+                true,
+            )),
+            Ok(Ok(command)) => Ok((self.commit_source_synthesis(job, command).await?, false)),
+            Ok(Err(_)) => {
+                let current = self
+                    .writer
+                    .project_current(true)
+                    .await
+                    .map_err(map_writer)?;
+                if !RuntimeSchedulerView::from_rows(current.frontier(), current.other_rows())
+                    .map_err(|_| BackgroundSchedulerError::Store)?
+                    .jobs
+                    .iter()
+                    .any(|current| current == job)
+                {
+                    return Ok((BackgroundProgress::default(), false));
+                }
+                self.fail_stale(job, current.frontier()).await?;
+                Ok((
+                    BackgroundProgress {
+                        completed: 1,
+                        retryable: false,
+                    },
+                    false,
+                ))
+            }
+        }
     }
 
     async fn run_phase_refinement(
@@ -2995,46 +3079,14 @@ impl BackgroundScheduler {
         Err(crate::provider::ProviderError::Disabled)
     }
 
-    async fn run_asset_extraction(
+    async fn commit_asset_extraction_execution(
         &self,
-        claimed: ClaimedJob,
-        remaining: Duration,
+        job: &DurableJob,
+        result: Result<
+            Result<(JournalCommand, u64, u64, u64), crate::semantic::SemanticServiceError>,
+            tokio::time::error::Elapsed,
+        >,
     ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
-        let ClaimedJob {
-            current,
-            job,
-            report: claim_report,
-        } = claimed;
-        drop(claim_report);
-        if !self.synthesis_repository_allowed(&current, &job).await? {
-            let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
-            self.fail_stale(&job, frontier).await?;
-            return Ok(BackgroundProgress {
-                completed: 1,
-                retryable: false,
-            });
-        }
-        let at = now_us()?;
-        let job_ref = &job;
-        let result = tokio::time::timeout(
-            remaining.min(Duration::from_millis(job.budget.max_wall_time_ms)),
-            crate::jobs::asset_extraction::execute(
-                &self.writer,
-                &self.synthesis,
-                current,
-                &job,
-                at,
-                |refs| async move {
-                    self.check_job_refs_admitted(
-                        job_ref,
-                        &refs,
-                        crate::jobs::asset_extraction::is_current,
-                    )
-                    .await
-                },
-            ),
-        )
-        .await;
         let (command, input_tokens, output_tokens, wall_time_us) = match result {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(crate::semantic::SemanticServiceError::Store(_))) => {
@@ -3050,7 +3102,7 @@ impl BackgroundScheduler {
                     .map_err(|_| BackgroundSchedulerError::Store)?
                     .jobs
                     .iter()
-                    .any(|cur| cur == &job)
+                    .any(|cur| cur == job)
                 {
                     return Ok(BackgroundProgress::default());
                 }
@@ -3065,7 +3117,7 @@ impl BackgroundScheduler {
                 };
                 return self
                     .finish_job(
-                        &job,
+                        job,
                         self.writer.sync_frontier().await.map_err(map_writer)?,
                         JobTerminalOutcome::Failed,
                         reason,
@@ -3073,7 +3125,7 @@ impl BackgroundScheduler {
                     .await;
             }
         };
-        let reserved = crate::jobs::synthesis::claim_reservation(&job);
+        let reserved = crate::jobs::synthesis::claim_reservation(job);
         let excess = evertrace_domain::semantic::DerivationQuotaUsage {
             input_tokens: input_tokens.saturating_sub(reserved.input_tokens),
             output_tokens: output_tokens.saturating_sub(reserved.output_tokens),
@@ -3083,7 +3135,7 @@ impl BackgroundScheduler {
         if let Ok(now) = now_us() {
             self.writer.record_extra_llm_usage(now, excess);
         }
-        self.commit_source_synthesis(&job, command).await
+        self.commit_source_synthesis(job, command).await
     }
 
     async fn commit_source_synthesis(
@@ -3120,9 +3172,12 @@ impl BackgroundScheduler {
             if !jobs.jobs.iter().any(|current| current == job) {
                 return Ok(BackgroundProgress::default());
             }
-            if !crate::jobs::synthesis::synthesis_target_is_current(&snapshot, job)
-                || !self.synthesis_repository_allowed(&snapshot, job).await?
-            {
+            let target_current = if job.kind == crate::jobs::asset_extraction::KIND {
+                crate::jobs::asset_extraction::is_current(&snapshot, job)
+            } else {
+                crate::jobs::synthesis::synthesis_target_is_current(&snapshot, job)
+            };
+            if !target_current || !self.synthesis_repository_allowed(&snapshot, job).await? {
                 let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
                 self.fail_stale(job, frontier).await?;
                 return Ok(BackgroundProgress {
@@ -3164,24 +3219,6 @@ impl BackgroundScheduler {
         snapshot: &CurrentFacts,
         job: &DurableJob,
     ) -> Result<bool, BackgroundSchedulerError> {
-        if matches!(
-            evertrace_domain::semantic::SemanticJobTarget::parse(&job.target_revision),
-            Ok(evertrace_domain::semantic::SemanticJobTarget::Source { .. })
-        ) {
-            let Ok(input) = crate::jobs::synthesis::source::input(snapshot, job) else {
-                return Ok(false);
-            };
-            let report = self.report.read().await.clone();
-            return crate::jobs::synthesis::source::allowed(
-                &self.writer,
-                report.as_ref(),
-                snapshot,
-                &input,
-                self.runtime.effective_config_hash,
-            )
-            .await
-            .map_err(|_| BackgroundSchedulerError::Store);
-        }
         let episode_rows = snapshot
             .other_data_rows()
             .filter(|row| {
@@ -5621,7 +5658,22 @@ fn select_jobs_from<'a>(
     });
     let mut lane_counts = BTreeMap::new();
     let mut selected = Vec::new();
+    let mut synthesis_buckets: Vec<(String, std::collections::VecDeque<ScheduledJob>)> = Vec::new();
     for candidate in candidates {
+        if candidate.lane == BackgroundLane::Synthesis {
+            if let Some((_, queue)) = synthesis_buckets
+                .iter_mut()
+                .find(|(kind, _)| kind == &candidate.job.kind)
+            {
+                queue.push_back(candidate);
+            } else {
+                let mut queue = std::collections::VecDeque::new();
+                let kind = candidate.job.kind.clone();
+                queue.push_back(candidate);
+                synthesis_buckets.push((kind, queue));
+            }
+            continue;
+        }
         let count = lane_counts.entry(candidate.lane).or_insert(0_usize);
         if *count == PER_LANE_LIMIT {
             continue;
@@ -5632,6 +5684,31 @@ fn select_jobs_from<'a>(
             break;
         }
     }
+    let mut synthesis_selected = Vec::new();
+    while synthesis_selected.len() < PER_LANE_LIMIT
+        && selected.len() + synthesis_selected.len() < TOTAL_LIMIT
+    {
+        let mut progressed = false;
+        for (_, queue) in &mut synthesis_buckets {
+            if synthesis_selected.len() >= PER_LANE_LIMIT
+                || selected.len() + synthesis_selected.len() >= TOTAL_LIMIT
+            {
+                break;
+            }
+            if let Some(candidate) = queue.pop_front() {
+                synthesis_selected.push(candidate);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    let (parallel_synthesis, serial_synthesis): (Vec<_>, Vec<_>) = synthesis_selected
+        .into_iter()
+        .partition(|candidate| is_parallel_synthesis_job(&candidate.job));
+    selected.extend(serial_synthesis);
+    selected.extend(parallel_synthesis);
     Ok(selected)
 }
 
@@ -5907,15 +5984,6 @@ impl SynthesisIdle {
                 scope.filter(|scope| *scope != evertrace_domain::procedure::ProcedureScope::Global)
             {
                 scopes.insert(revision.clone(), scope);
-            }
-        }
-        for job in runtime.jobs.iter().filter(|job| {
-            job.kind == crate::jobs::procedure::KIND
-                && crate::jobs::procedure::has_source_target(job)
-                && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
-        }) {
-            if let Some(scope) = crate::jobs::procedure::source_scope(snapshot, job) {
-                scopes.insert(job.target_revision.clone(), scope);
             }
         }
         self.procedure_scopes = scopes;
@@ -6225,16 +6293,7 @@ impl SynthesisIdle {
                 })
                 .is_some_and(|delay| delay.is_zero());
         }
-        if let Ok(evertrace_domain::semantic::SemanticJobTarget::Source { .. }) =
-            evertrace_domain::semantic::SemanticJobTarget::parse(&job.target_revision)
-        {
-            return crate::jobs::synthesis::source::job_scope(snapshot, job)
-                .ok()
-                .and_then(|source| {
-                    self.source_delay(source.repository_id, source.worktree_id, config, now)
-                })
-                .is_some_and(|delay| delay.is_zero());
-        }
+        let _ = snapshot;
         self.episodes
             .values()
             .find(|episode| episode.revision_id.to_string() == job.target_revision)
@@ -6514,14 +6573,14 @@ mod idle_tests {
         };
         let mut waiting = job.clone();
         waiting.job_id = JobId::new_v7();
-        let observation = format!("obs:{}", "a".repeat(64));
-        waiting.target_revision = format!("procedure_source_v1|{observation}|{observation}");
+        waiting.kind = crate::jobs::asset_extraction::KIND.into();
+        waiting.algorithm_revision = crate::jobs::asset_extraction::KIND.into();
+        waiting.target_revision = RevisionId::new_v7().to_string();
         waiting.idempotency_key = format!(
             "{}:{}",
-            crate::jobs::procedure::KIND,
-            waiting.target_revision
+            crate::jobs::asset_extraction::KIND,
+            evertrace_domain::ids::SemanticDigestId::new_v7()
         );
-        assert!(crate::jobs::procedure::has_source_target(&waiting));
         let command = |at, payloads: Vec<JournalPayload>| {
             JournalCommand::new(
                 CommandId::new_v7(),
@@ -7087,4 +7146,110 @@ mod idle_tests {
                 .is_zero()
         );
     }
+
+    #[tokio::test]
+    async fn parallel_episode_window_runs_concurrently_and_yields_in_completion_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut in_flight: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send>>> =
+            Vec::new();
+        for (id, delay_ms) in [(1_usize, 80_u64), (2, 15), (3, 45)] {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            in_flight.push(Box::pin(async move {
+                let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now_active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                id
+            }));
+        }
+        let mut order = Vec::new();
+        while let Some(done) = next_ready_future(&mut in_flight).await {
+            order.push(done);
+        }
+        assert_eq!(order, vec![2, 3, 1]);
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn select_jobs_interleaves_synthesis_kinds_without_starvation() {
+        let make = |kind: &str, key: &str, priority: i16, watermark: u64| DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: key.into(),
+            target_revision: RevisionId::new_v7().to_string(),
+            target_watermark: watermark,
+            target_generation: 1,
+            kind: kind.into(),
+            algorithm_revision: kind.into(),
+            model_id: Some("test-model".into()),
+            priority,
+            state: JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [1; 32],
+            budget: JobBudget {
+                max_items: 1,
+                max_bytes: Some(1024),
+                max_input_tokens: Some(1024),
+                max_output_tokens: Some(256),
+                max_calls: Some(1),
+                max_wall_time_ms: 5_000,
+            },
+            terminal: None,
+            lease_until_us: None,
+        };
+        let mut jobs = Vec::new();
+        for idx in 1..=10 {
+            jobs.push(make(
+                crate::jobs::synthesis::KIND,
+                &format!("semantic_synthesis_v1:ep-{idx}"),
+                0,
+                idx,
+            ));
+        }
+        for idx in 1..=3 {
+            jobs.push(make(
+                crate::jobs::asset_extraction::KIND,
+                &format!("asset_extraction_v1:dig-{idx}"),
+                2,
+                idx,
+            ));
+        }
+        jobs.push(make(
+            crate::segmentation::session_episode::KIND,
+            "session_episode_segmentation_v1:tail",
+            8,
+            1,
+        ));
+        let selected = select_jobs_from(jobs.iter(), CaptureAdmissionState::Normal).unwrap();
+        assert_eq!(selected.len(), PER_LANE_LIMIT);
+        let count_kind = |kind: &str| selected.iter().filter(|s| s.job.kind == kind).count();
+        assert_eq!(count_kind(crate::jobs::synthesis::KIND), 4);
+        assert_eq!(count_kind(crate::jobs::asset_extraction::KIND), 3);
+        assert_eq!(count_kind(crate::segmentation::session_episode::KIND), 1);
+    }
+}
+
+fn is_parallel_synthesis_job(job: &DurableJob) -> bool {
+    job.kind == crate::jobs::synthesis::KIND || job.kind == crate::jobs::asset_extraction::KIND
+}
+
+async fn next_ready_future<T>(
+    in_flight: &mut Vec<std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>>>,
+) -> Option<T> {
+    if in_flight.is_empty() {
+        return None;
+    }
+    std::future::poll_fn(|cx| {
+        for idx in 0..in_flight.len() {
+            if let std::task::Poll::Ready(output) = in_flight[idx].as_mut().poll(cx) {
+                drop(in_flight.swap_remove(idx));
+                return std::task::Poll::Ready(Some(output));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }

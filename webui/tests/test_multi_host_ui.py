@@ -261,7 +261,7 @@ class MultiHostUiTests(unittest.TestCase):
         )
         self.assertEqual(status, 200, resp)
         self.assertEqual(resp["source_preview"], payload_text)
-        self.assertIn("来源：pi_hook", resp["html"])
+        self.assertIn("来源格式：pi_hook", resp["html"])
         self.assertIn("目录：/workspace/pi-app", resp["html"])
 
         codex_backend = _SourceDetailBackend("codex_hook", payload_text)
@@ -337,7 +337,7 @@ class MultiHostUiTests(unittest.TestCase):
         overview = asyncio.run(read_system_overview(backend, app.templates))
         self.assertIn('data-run-host-check="codex_installed"', overview["html"])
         self.assertIn('data-run-host-check="pi_installed"', overview["html"])
-        self.assertIn("Pi (受管接入)", overview["html"])
+        self.assertIn("Pi (自动集成)", overview["html"])
 
         status, resp = asyncio.run(_post_json(app, "/api/host-check", {"host_id": "pi_installed"}))
         self.assertEqual(status, 200, resp)

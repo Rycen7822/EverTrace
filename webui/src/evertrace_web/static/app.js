@@ -798,7 +798,9 @@ function followRecord(item, restore = null) {
         episodePager: episodePager ? { ...episodePager, cursors: [...episodePager.cursors] } : null,
       };
       select({ ...item, path: [parent] }, restore);
+      return;
     }
+    select({ ...item, direct: true, path: [] }, restore);
     return;
   }
   const path = current.path || [];
@@ -1391,9 +1393,10 @@ $("source-record-lookup").onsubmit = (event) => {
 };
 $("proposal-history-lookup").onsubmit = (event) => {
   event.preventDefault();
-  const revision = $("proposal-history-revision").value.trim();
-  if (!revision) return;
-  select({ key: revision, kind: "revision_proposal_revision", revision, surface: "explorer", direct: true });
+  const value = $("proposal-history-revision").value.trim();
+  if (!value) return;
+  const revision = value.startsWith("proposal:") ? null : value;
+  select({ key: value, kind: "revision_proposal_revision", revision, surface: "explorer", direct: true });
 };
 function genUuidV7() {
   const bytes = new Uint8Array(16);
@@ -1529,6 +1532,23 @@ async function loadSystemOverview(force = false) {
     }
   } catch (error) {
     if (error?.name === "AbortError") return;
+    if (!container.querySelector(".system-deck")) {
+      container.replaceChildren();
+      const box = document.createElement("div");
+      box.className = "system-card";
+      const h = document.createElement("h3");
+      h.textContent = "系统管理暂未加载完成";
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.textContent = `后台服务当前繁忙或读取受限（${error?.message || "请稍后重试"}），点击下方按钮重新加载。`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "button";
+      btn.dataset.systemOverviewRetry = "1";
+      btn.textContent = "重新加载";
+      box.append(h, p, btn);
+      container.appendChild(box);
+    }
   } finally {
     if (overviewController === controller) overviewController = null;
   }
@@ -1575,12 +1595,12 @@ async function readObservations(controller, health, { background = false, retrie
   state.frontier = page.frontier;
   state.next = page.next_cursor;
   updateListHtml(page.html, listScroll);
-  if (!system) $("records-title").textContent = automatic ? "自动接受审计" : "待处理条目";
+  if (!system) $("records-title").textContent = automatic ? "已自动采纳记录" : "待处理条目";
   $("page-count").textContent = "本页 " + page.count + " 条";
   updateListPager();
   if (page.degraded) {
     notice(
-      "后台存在失败任务记录，当前审核队列读取正常。",
+      "检测到历史后台任务有失败记录（不影响当前审核列表）。",
       !system ? { label: "查看系统后台任务 →", onClick: () => route("system") } : null,
     );
   } else {
@@ -1590,6 +1610,7 @@ async function readObservations(controller, health, { background = false, retrie
   if (
     selected &&
     (selected.direct ||
+      selected.path?.length ||
       [...$("memory-items").querySelectorAll(".memory-item")].some((row) => row.dataset.key === selected.key))
   ) {
     await readSelection(selected, controller, detailScroll);
@@ -1597,12 +1618,12 @@ async function readObservations(controller, health, { background = false, retrie
     state.selected = null;
     renderEmpty(
       $("detail-body"),
-      system ? "选择一个后台任务" : automatic ? "选择一条自动接受记录" : "选择一条待审核提案",
+      system ? "选择一个后台任务" : automatic ? "选择一条自动采纳记录" : "选择一条待审核提案",
       system
-        ? "点击左侧任务查看运行状态、结果与详情。"
+        ? "点击列表中的任务即可查看运行状态、结果与详情。"
         : automatic
-          ? "点击左侧记录查看自动接受审计与来源。"
-          : "点击左侧待处理条目查看正文、证据与审核操作。",
+          ? "点击列表中的记录即可查看自动采纳详情与来源。"
+          : "点击列表中的待处理条目即可查看正文、依据与审核操作。",
     );
   }
 }
@@ -1694,11 +1715,11 @@ async function readOverview(controller, { background = false, retried = false } 
   );
   const visible = selected && [...$("memory-items").querySelectorAll(".memory-item")]
     .some((row) => row.dataset.key === selected.key);
-  if (selected && (selected.direct || visible)) {
+  if (selected && (selected.direct || selected.path?.length || visible)) {
     await readSelection(selected, controller, detailScroll);
   } else {
     state.selected = null;
-    renderEmpty($("detail-body"), "选择一条记录", "点击左侧任意条目即可阅读正文、引用与关联证据。");
+    renderEmpty($("detail-body"), "选择一条记录", "点击列表中的任意条目即可查看详细内容与关联对话。");
   }
 }
 function searchTarget(button) {
@@ -1746,7 +1767,7 @@ async function readSearch(controller, restore) {
     renderEmpty(
       $("detail-body"),
       selected ? "原引用不再可读" : "选择一条搜索命中",
-      selected ? "该记录可能已更新或权限变更，请重新选择。" : "点击左侧任意命中中的“查看详情”或“查看原对话”。",
+      selected ? "该记录可能已更新或权限变更，请重新选择。" : "点击列表中的「查看详情」或「查看原对话」即可打开。",
     );
   }
 }
@@ -1816,7 +1837,7 @@ async function refresh(restore = null, options = {}) {
   try {
     const health = await api("status", undefined, controller.signal);
     if (state.controller !== controller || document.hidden) return;
-    $("connection-status").textContent = "daemon 已连接";
+    $("connection-status").textContent = "本地服务运行中";
     if (state.route === "search") {
       await readSearch(controller, restore);
       return;
@@ -1915,7 +1936,7 @@ async function refresh(restore = null, options = {}) {
       state.content = null;
       state.revisions = null;
       state.links = null;
-      renderEmpty($("detail-body"), "选择一条记忆", "点击左侧列表中的摘要、正式方法或条目即可查看正文。");
+      renderEmpty($("detail-body"), "选择一条记忆", "点击列表中的记忆、方法或待定条目即可查看正文。");
     }
   } catch {
     if (state.controller === controller && !controller.signal.aborted) {
@@ -2005,9 +2026,9 @@ function route(name) {
   $("page-title").textContent = label;
   document.title = label + " · EverTrace";
   if (name === "search") {
-    renderEmpty($("detail-body"), "搜索记忆、方法与来源", "在左侧输入关键词、符号、路径或精确 ID，点击搜索即可查看命中与原记录。");
+    renderEmpty($("detail-body"), "搜索记忆、方法与来源", "输入关键词、报错、路径或编号，点击搜索即可查看结果与原对话。");
   }
-  notice(name === "search" ? "输入查询；范围和筛选由后端执行。" : connected ? "正在读取…" : "该页面尚未接入真实后端。");
+  notice(name === "search" ? "输入关键词、报错或符号开始检索。" : connected ? "正在读取…" : "该页面尚未接入本地服务。");
   refresh();
 }
 $("detail-body").oninput = (event) => {
@@ -2281,12 +2302,12 @@ function clearDirectory() {
 const scopeNames = new Map();
 function scopeLabel(selection) {
   const labels = {
-    all: "全部元数据",
-    global: "仅 global",
-    unassigned: "未归属元数据",
+    all: "全部项目",
+    global: "仅全局记忆",
+    unassigned: "未关联项目",
     task: "任务",
-    repository: "仓库",
-    worktree: "工作树",
+    repository: "项目",
+    worktree: "分支",
   };
   const id = selection.task_id || selection.repository_id || selection.worktree_id;
   const friendly = id ? scopeNames.get(id) || id.split(":").at(-1).slice(0, 8) : "";
@@ -2647,6 +2668,10 @@ $("system-overview").oninput = (event) => {
   if (event.target.id === "config-toml-editor") state.configDirty = true;
 };
 $("system-overview").onclick = (event) => {
+  if (event.target.closest("[data-system-overview-retry]")) {
+    void loadSystemOverview(true);
+    return;
+  }
   const hostBtn = event.target.closest("[data-run-host-check]");
   if (hostBtn && !hostBtn.disabled) {
     $("host-check-status").textContent = "正在运行已登记 Host 检查…";

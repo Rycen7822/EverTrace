@@ -162,7 +162,9 @@ impl ProviderStub {
                 .map(str::to_owned)
         })
         .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-        .is_some_and(|content| content.get("candidates").is_some());
+        .is_some_and(|content| {
+            content.get("candidates").is_some() || content.get("completeness").is_some()
+        });
         let mut body = body;
         let task = tokio::spawn(async move {
             let mut captured = Vec::with_capacity(count);
@@ -197,16 +199,19 @@ impl ProviderStub {
                     }
                 }
                 let request = String::from_utf8_lossy(&bytes);
-                let method_request =
-                    request.contains("Extract at most one nontrivial reusable method");
+                let asset_request = request.contains(
+                    "Extract ONLY durable, cross-session reusable long-term memory candidates",
+                );
+                let reconcile_request = request
+                    .contains("You are a memory reconciler for a long-term memory review queue");
                 let review_request = request.contains("Review one Procedure");
                 let boundary_request = request
                     .contains("partitioning the supplied chronological conversation messages");
-                let auto_method_no_op = (summary && method_request)
+                let auto_asset_no_op = (summary && (asset_request || reconcile_request))
                     || (matches!(body, StubBody::Scripted { .. })
-                        && (method_request || review_request));
+                        && (asset_request || reconcile_request || review_request));
                 let auto_boundary = summary && boundary_request;
-                let auto_auxiliary = auto_method_no_op || auto_boundary;
+                let auto_auxiliary = auto_asset_no_op || auto_boundary;
                 let auto_boundary_body = auto_boundary.then(|| auto_boundary_response(&bytes));
                 let scripted_body = match &mut body {
                     StubBody::Scripted {
@@ -243,7 +248,7 @@ impl ProviderStub {
                             review,
                             summary,
                         } => {
-                            if method_request {
+                            if asset_request {
                                 source
                             } else if review_request {
                                 review
@@ -257,7 +262,7 @@ impl ProviderStub {
                 let notify_and_pause = !auto_auxiliary
                     && match &body {
                         StubBody::Repeat(_) | StubBody::Scripted { .. } => true,
-                        StubBody::Methods { .. } => method_request,
+                        StubBody::Methods { .. } => asset_request,
                     };
                 captured.push(bytes);
                 if notify_and_pause {
@@ -274,13 +279,29 @@ impl ProviderStub {
                 } else {
                     status
                 };
-                let no_op = concat!(
+                let review_no_op = concat!(
                     r#"{"choices":[{"message":{"content":"{\"operation\":\"no_op\"}"}}],"#,
                     r#""usage":{"prompt_tokens":17,"completion_tokens":5}}"#,
                 )
                 .as_bytes();
-                let response_body = if auto_method_no_op {
-                    no_op
+                let asset_no_op = concat!(
+                    r#"{"choices":[{"message":{"content":"{\"atoms\":[],\"procedure\":null}"}}],"#,
+                    r#""usage":{"prompt_tokens":17,"completion_tokens":5}}"#,
+                )
+                .as_bytes();
+                let reconcile_no_op = concat!(
+                    r#"{"choices":[{"message":{"content":"{\"ops\":[]}"}}],"#,
+                    r#""usage":{"prompt_tokens":17,"completion_tokens":5}}"#,
+                )
+                .as_bytes();
+                let response_body = if auto_asset_no_op {
+                    if asset_request {
+                        asset_no_op
+                    } else if reconcile_request {
+                        reconcile_no_op
+                    } else {
+                        review_no_op
+                    }
                 } else {
                     selected_body
                 };
@@ -316,7 +337,10 @@ impl ProviderStub {
         if requests.len() > 1 {
             requests.retain(|request| {
                 let text = String::from_utf8_lossy(request);
-                !text.contains("Extract at most one nontrivial reusable method")
+                !text.contains(
+                    "Extract ONLY durable, cross-session reusable long-term memory candidates",
+                ) && !text
+                    .contains("You are a memory reconciler for a long-term memory review queue")
                     && !text
                         .contains("partitioning the supplied chronological conversation messages")
             });

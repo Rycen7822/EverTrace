@@ -2,11 +2,13 @@
   'session_import_v1': '导入会话',
   'session_episode_segmentation_v1': '会话片段切分',
   'semantic_synthesis_v1': 'AI 整理摘要',
+  'asset_extraction_v1': 'AI 提炼长期记忆',
+  'phase_refinement_v1': 'AI 细化片段阶段',
   'procedure_review_v1': 'AI 方法提案复核',
-  'physical_normalization': '消息物理归一化',
-  'quiesced_backup_create_v1': '创建备份',
-  'quiesced_backup_verify_v1': '验证备份',
-  'orphan_gc_v1': '孤儿垃圾回收'
+  'physical_normalization': '消息格式整理',
+  'quiesced_backup_create_v1': '创建后台备份',
+  'quiesced_backup_verify_v1': '校验备份',
+  'orphan_gc_v1': '清理冗余临时文件'
 } %}
 {% set states = {'queued': '排队中', 'leased': '执行中', 'succeeded': '已完成', 'failed': '失败', 'cancelled': '已取消'} %}
 {% set norm_jobs = jobs|selectattr('kind', 'equalto', 'physical_normalization')|list %}
@@ -30,12 +32,12 @@
 {% endfor %}
 {% if norm_jobs %}
 <details class="compact-meta">
-  <summary>底层归一化任务（{{ norm_jobs|length }} 条）</summary>
+  <summary>后台格式整理任务（{{ norm_jobs|length }} 条）</summary>
   {% for job in norm_jobs %}
   <button class="memory-item" data-key="runtime:job:{{ job.job_id }}" data-revision=""
     data-kind="job" data-object="runtime:job:{{ job.job_id }}" data-surface="system">
     <div class="item-topline">
-      <span class="type-pill">归一化</span>
+      <span class="type-pill">格式整理</span>
       <span class="badge">{{ states.get(job.state, job.state) }}</span>
     </div>
     <p class="muted" title="{{ job.target_revision }}">{{ job.target_revision|short_ref }} · {{ job.job_id|short_ref }}</p>

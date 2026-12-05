@@ -1,19 +1,21 @@
 <div class="system-deck" data-system-frontier="{{ frontier }}">
   <section class="system-card" data-system-card="diagnostics">
-    <h3>运行状态与存储诊断</h3>
+    <h3>运行状态与用量</h3>
     <p class="muted">
-      水位 #{{ frontier }} · 配置 v{{ diagnostics.config_version }} · 算法 v{{ diagnostics.algorithm_revision }} · 摘要 {{ diagnostics.config_hash[:12] }}
+      {% if summary_items|default([]) %}{{ summary_items|join(' · ') }} · {% endif %}索引进度 #{{ frontier }}
     </p>
     <details class="compact-meta">
-      <summary>展开存储表与配额指标（{{ tables|length }} 张表 · {{ checks|length }} 项指标）</summary>
+      <summary>展开开发者存储与配额指标（{{ tables|length }} 张表 · {{ checks|length }} 项指标）</summary>
+      <p class="muted">配置 v{{ diagnostics.config_version }} · 算法 v{{ diagnostics.algorithm_revision }} · 摘要 {{ diagnostics.config_hash[:12] }}</p>
       <div class="system-grid">
         <div>
           <h4>存储表状态</h4>
           <ul class="system-list">
             {% for table in tables %}
             <li>
-              <strong>{{ table.name }}</strong> · 版本 {{ table.version if table.version is not none else '未知' }}
-              · 检查点 {{ table.checkpoint if table.checkpoint is not none else '未知' }}
+              <strong>{{ table.display_name }}</strong>
+              {% if table.version is not none %} · 版本 {{ table.version }}{% endif %}
+              · 检查点 {{ table.checkpoint if table.checkpoint is not none else '未记录' }}
             </li>
             {% endfor %}
           </ul>
@@ -23,9 +25,9 @@
           <ul class="system-list">
             {% for check in checks %}
             <li>
-              <strong>{{ check.name }}</strong>：{{ check.state_label }}
-              {% if check.count is not none %} · 已记 {{ check.count }}{% endif %}
-              {% if check.limit is not none %} / 上限 {{ check.limit }}（余 {{ check.remaining }}）{% endif %}
+              <strong title="{{ check.name }}">{{ check.display_name }}</strong>：{{ check.state_label }}
+              {% if check.count_label is not none %} · 已用 {{ check.count_label }}{% endif %}
+              {% if check.limit_label is not none %} / 上限 {{ check.limit_label }}（余 {{ check.remaining_label }}）{% endif %}
             </li>
             {% endfor %}
           </ul>
@@ -35,15 +37,15 @@
   </section>
 
   <section class="system-card" data-system-card="host">
-    <h3>宿主接线检查</h3>
-    <p class="muted">触发已登记宿主的接线健康检查。</p>
+    <h3>客户端集成检查</h3>
+    <p class="muted">检查已接入的 AI 编程客户端是否正常上报对话记录。</p>
     {% for host in registered_hosts %}
     <div class="system-row">
-      <span><strong>{{ host.label }}</strong> · 接线：{{ '已核验' if host.wiring_verified else '未就绪' }}</span>
+      <span><strong>{{ host.label|replace('受管接入', '自动集成') }}</strong> · 集成状态：{{ '已连接' if host.wiring_verified else '未配置' }}</span>
       <button type="button" class="button" data-run-host-check="{{ host.host_id }}"
-        {% if not host.wiring_verified %}disabled title="当前宿主尚未完成本地接线核验"{% endif %}>运行宿主检查</button>
+        {% if not host.wiring_verified %}disabled title="需先在客户端完成本地集成配置"{% endif %}>运行连接检查</button>
       {% if not host.wiring_verified %}
-      <span class="muted">（需先完成宿主本地接线配置后方可运行检查）</span>
+      <span class="muted">（需先完成客户端本地集成配置后才可运行检查）</span>
       {% endif %}
     </div>
     {% endfor %}
@@ -53,22 +55,22 @@
       最近检查：{{ diag_host.status }} · native={{ diag_host.native_delivery_observed }} · mcp={{ diag_host.mcp_claim_consumed }}
     </p>
     {% else %}
-    <p class="muted" id="host-check-status">本次运行尚未执行宿主检查。</p>
+    <p class="muted" id="host-check-status">本次启动后尚未运行连接检查。</p>
     {% endif %}
   </section>
 
   <section class="system-card" data-system-card="repos">
-    <h3>仓库权限与数据管理</h3>
+    <h3>项目读取权限与数据管理</h3>
     {% for repo in repositories %}
     <div class="system-repo" data-repo-id="{{ repo.repository_id }}" data-repo-rev="{{ repo.repository_revision }}">
       <p>
         <strong>{{ repo.get('display_name') or repo.repository_id|short_ref }}</strong>
-        · 读取：{{ '已启用' if repo.read_allowed else '已禁用' }}
+        · 读取权限：{{ '已启用' if repo.read_allowed else '已禁用' }}
         {% if repo.purged %} · 已清空{% endif %}
       </p>
       <div class="system-actions">
-        <label class="inline-field">目标工作树
-          <select data-repo-worktree aria-label="目标工作树">
+        <label class="inline-field">目标分支
+          <select data-repo-worktree aria-label="目标分支">
             {% for wt in repo.worktrees %}
             <option value="{{ wt.worktree_id }}" {% if not wt.has_path %}disabled{% endif %}>
               {{ wt.get('label') or wt.worktree_id|short_ref }}
@@ -76,8 +78,8 @@
             {% endfor %}
           </select>
         </label>
-        <label class="inline-field">库存参考（可选）
-          <select data-repo-inventory aria-label="Inventory 参考">
+        <label class="inline-field">文件清单快照（可选）
+          <select data-repo-inventory aria-label="文件清单快照">
             <option value="">自动选择最新</option>
             {% for inv in repo.latest_inventory_refs %}
             <option value="{{ inv.job_id }}">{{ inv.job_id|short_ref }} (rev {{ inv.repository_revision }})</option>
@@ -91,56 +93,58 @@
         <button type="button" class="button" data-repo-access="rescan"
           {% if repo.purged or not repo.worktrees %}disabled{% endif %}>重新扫描</button>
         <button type="button" class="button button-danger" data-purge-preview="{{ repo.repository_id }}"
-          data-purge-rev="{{ repo.repository_revision }}" {% if repo.purged %}disabled{% endif %}>清空预览</button>
+          data-purge-rev="{{ repo.repository_revision }}" title="先预览删除影响，不会立即清空"
+          {% if repo.purged %}disabled{% endif %}>清空项目数据…</button>
       </div>
       <div class="muted" data-purge-box></div>
     </div>
     {% else %}
-    <p class="muted">尚无已登记仓库。</p>
+    <p class="muted">尚无已登记项目。</p>
     {% endfor %}
     <p id="repo-access-status" class="muted" role="status"></p>
   </section>
 
   <section class="system-card" data-system-card="config">
-    <h3>配置管理与热加载</h3>
+    <h3>配置管理（高级）</h3>
     {% if config_doc %}
     {% set pending_hash = config_doc.get('pending_hash') %}
     <p class="muted" id="config-hashes">
-      生效配置 {{ config_doc.get('active_hash', '')[:12] }} · 待生效 {{ pending_hash[:12] if pending_hash else '无' }}
+      当前生效配置 {{ config_doc.get('active_hash', '')[:12] }} · 待生效 {{ pending_hash[:12] if pending_hash else '无' }}（修改后建议先点「语法预检」）
     </p>
     <textarea id="config-toml-editor" rows="10" spellcheck="false"
       data-file-hash="{{ config_doc.file_hash }}">{{ config_doc.source }}</textarea>
     <div class="system-actions">
       <button type="button" class="button" id="config-precheck">语法预检</button>
       <button type="button" class="button button-primary" id="config-write">保存并热加载</button>
-      <button type="button" class="button" id="config-reload">重新加载磁盘配置</button>
+      <button type="button" class="button" id="config-reload">重新读取磁盘配置</button>
     </div>
     {% else %}
-    <p class="muted">配置文档当前不可读。</p>
+    <p class="muted">配置文件当前不可读。</p>
     {% endif %}
     <p id="config-feedback" class="muted" role="status"></p>
   </section>
 
   <section class="system-card" data-system-card="maintenance">
-    <h3>备份、校验与垃圾回收</h3>
+    <h3>备份与存储清理</h3>
     <div class="system-actions">
-      <button type="button" class="button button-primary" id="maintenance-backup-create">创建静默备份</button>
-      <button type="button" class="button" id="maintenance-gc-collect">运行孤儿回收</button>
-      <input id="verify-backup-job-id" type="text" maxlength="36" placeholder="输入备份 Job ID" autocomplete="off" />
+      <button type="button" class="button button-primary" id="maintenance-backup-create">创建后台备份</button>
+      <button type="button" class="button" id="maintenance-gc-collect"
+        title="仅清理未被主索引引用的冗余临时文件，不会删除有效记忆">清理冗余临时文件</button>
+      <input id="verify-backup-job-id" type="text" maxlength="36" placeholder="输入备份任务 ID" autocomplete="off" />
       <button type="button" class="button" id="maintenance-backup-verify">校验备份</button>
     </div>
     <p id="maintenance-feedback" class="muted" role="status"></p>
   </section>
 
   <section class="system-card" data-system-card="export">
-    <h3>受保护导出（最多 64 项）</h3>
-    <p class="muted">可在任意详情页点击“加入导出”，或在此填入精确引用。</p>
+    <h3>数据导出（最多 64 项）</h3>
+    <p class="muted">可在任意详情页点击「加入导出」，或在此手动填入对象编号。</p>
     <div class="system-actions">
-      <input id="export-manual-ref" type="text" maxlength="256" placeholder="对象引用 ID" autocomplete="off" />
-      <input id="export-manual-rev" type="text" maxlength="256" placeholder="修订 ID（可选）" autocomplete="off" />
+      <input id="export-manual-ref" type="text" maxlength="256" placeholder="对象编号" autocomplete="off" />
+      <input id="export-manual-rev" type="text" maxlength="256" placeholder="版本编号（可选）" autocomplete="off" />
       <button type="button" class="button" id="export-add-manual">加入列表</button>
       <button type="button" class="button" id="export-clear-list">清空列表</button>
-      <button type="button" class="button button-primary" id="export-submit">生成受保护导出</button>
+      <button type="button" class="button button-primary" id="export-submit">生成导出包</button>
     </div>
     <ul id="export-selection-list" class="system-list"></ul>
     <div id="export-result" class="muted" role="status"></div>

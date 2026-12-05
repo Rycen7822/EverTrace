@@ -16,7 +16,7 @@ _SOURCE_SELECTION_LABELS = {
     "retained_record":"已保留归档记录的范围", "task_request":"Task引用的原始请求", "unassigned":"暂无已证明仓库/工作树",
 }
 _BODY_LABELS = {
-    "not_imported":"尚未导入", "queued":"已排队", "importing":"正在导入", "imported":"已记录导入完成",
+    "not_imported":"尚未导入", "queued":"排队导入中", "importing":"正在导入", "imported":"已导入",
     "blocked_untrusted":"信任限制", "blocked_unapproved":"未获读取许可", "blocked_scope_unresolved":"归属未确定",
     "partial":"部分已处理", "failed":"导入失败", "source_replaced":"来源已改写",
 }

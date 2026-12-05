@@ -1,20 +1,22 @@
 {% for item in items %}
 <div class="scope-entry" data-selection='{{ item.selection|tojson }}' data-scope-label="{{ item.label }}">
   <div class="item-topline">
-    <span class="type-pill">{{ {'task': '任务', 'repository': '仓库', 'worktree': '工作树'}[item.selection.kind] }}</span>
+    <span class="type-pill">{{ {'task': '任务', 'repository': '项目', 'worktree': '分支'}[item.selection.kind] }}</span>
     <strong>{{ item.label }}</strong>
     {% if item.lifecycle %}<span class="badge">{{ item.lifecycle|zh_enum }}</span>{% endif %}
   </div>
   {% if item.path_hint %}<p class="scope-path muted">{{ item.path_hint }}</p>{% endif %}
   {% if item.branch_hint %}<p class="muted">{{ item.branch_hint }}</p>{% endif %}
   {% if item.title_state in ('access_denied', 'unavailable') %}<p class="muted">暂时读不到这个任务的名称。</p>{% endif %}
-  <p class="muted">读取限制：{% for restriction in item.restrictions %}{{ {
-    'current_access_not_evaluated': '正文权限待检查', 'user_disabled': '仓库已停用',
-    'trust_revoked': '仓库信任已撤销', 'worktree_not_active': '工作树当前不活跃'
+  {% if item.restrictions %}
+  <p class="muted">权限提示：{% for restriction in item.restrictions %}{{ {
+    'current_access_not_evaluated': '读取权限待核验', 'user_disabled': '已停用读取',
+    'trust_revoked': '读取授权已取消', 'worktree_not_active': '该分支当前不活跃'
   }[restriction] }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+  {% endif %}
   <div class="scope-entry-actions">
     <button class="button button-sm" type="button" data-scope-choose>选择此范围</button>
-    {% if item.has_children %}<button class="button button-sm" type="button" data-scope-children>查看下级</button>{% endif %}
+    {% if item.has_children %}<button class="button button-sm" type="button" data-scope-children>展开子项</button>{% endif %}
   </div>
 </div>
 {% else %}<div class="empty">这一页没有找到匹配项。</div>{% endfor %}
