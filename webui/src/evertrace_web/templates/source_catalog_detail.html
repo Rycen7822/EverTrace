@@ -44,22 +44,33 @@
   data-source-instance-id="{{ item.source_instance_id }}"
   data-frontier="{{ timeline.frontier }}"
   data-total-count="{{ total_items }}"
-  data-page-limit="{{ ep_limit }}">
+  data-page-limit="{{ ep_limit }}"
+  data-order="{{ 'desc' if descending|default(false) else 'asc' }}">
   <div class="episode-timeline-head">
     <h3>工作片段进度</h3>
-    <div class="episode-timeline-badges">
-      {% if timeline.state == 'ready' %}
-        {% if timeline.episodes %}
-          <span class="badge">{{ timeline.matching_count if timeline.matching_count is not none else timeline.episodes|length }} 个片段</span>
-        {% elif timeline.legacy_digests %}
-          <span class="badge">历史摘要 {{ timeline.matching_count if timeline.matching_count is not none else timeline.legacy_digests|length }} 条</span>
-        {% endif %}
-        {% if timeline.pending_uncut_count > 0 %}
-          <span class="badge episode-pending-badge">待切分观察 {{ timeline.pending_uncut_count }} 条</span>
-        {% endif %}
-      {% else %}
-        <span class="badge">{{ timeline.state }}</span>
+    <div class="episode-timeline-head-right">
+      {% if timeline.state == 'ready' and (timeline.episodes or timeline.legacy_digests) %}
+      <label class="episode-order-control">排序
+        <select data-session-episodes-order aria-label="工作片段时间排序">
+          <option value="asc"{% if not descending|default(false) %} selected{% endif %}>时间正序（最早在前）</option>
+          <option value="desc"{% if descending|default(false) %} selected{% endif %}>时间倒序（最新在前）</option>
+        </select>
+      </label>
       {% endif %}
+      <div class="episode-timeline-badges">
+        {% if timeline.state == 'ready' %}
+          {% if timeline.episodes %}
+            <span class="badge">{{ timeline.matching_count if timeline.matching_count is not none else timeline.episodes|length }} 个片段</span>
+          {% elif timeline.legacy_digests %}
+            <span class="badge">历史摘要 {{ timeline.matching_count if timeline.matching_count is not none else timeline.legacy_digests|length }} 条</span>
+          {% endif %}
+          {% if timeline.pending_uncut_count > 0 %}
+            <span class="badge episode-pending-badge">待切分观察 {{ timeline.pending_uncut_count }} 条</span>
+          {% endif %}
+        {% else %}
+          <span class="badge">{{ timeline.state }}</span>
+        {% endif %}
+      </div>
     </div>
   </div>
   {% if timeline.state == 'access_denied' %}

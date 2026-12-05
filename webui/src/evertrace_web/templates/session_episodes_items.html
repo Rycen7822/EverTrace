@@ -59,12 +59,17 @@
 {%- endmacro %}
 {% if timeline.state == 'ready' %}
   {% if timeline.episodes %}
+    {% set base_idx = start_index|default(1) %}
+    {% set is_desc = descending|default(false) %}
     {% for ep in timeline.episodes %}
+    {% set ep_num = (base_idx - loop.index0) if is_desc else (base_idx + loop.index0) %}
+    {% set ep_time = ep|episode_time_range %}
     <article class="episode-card" data-episode-id="{{ ep.episode_id }}">
       <div class="episode-card-head">
-        <span class="episode-seq">#{{ (start_index|default(1)) + loop.index0 }}</span>
+        {% if ep_num >= 1 %}<span class="episode-seq">#{{ ep_num }}</span>{% endif %}
         <span class="type-pill episode-phase-pill">{{ ep.phase_kind|zh_enum }}</span>
         {% if ep.phase_label %}<strong class="episode-phase-label">{{ ep.phase_label }}</strong>{% endif %}
+        {% if ep_time %}<span class="episode-time-range" title="原时间戳范围：{{ ep_time.full }}">{{ ep_time.short }}</span>{% endif %}
         {% if ep.lifecycle_status != 'closed' %}<span class="badge">{{ ep.lifecycle_status|zh_enum }}</span>{% endif %}
         {% if ep.boundary_status != 'confirmed' %}<span class="badge">{{ ep.boundary_status|zh_enum }}</span>{% endif %}
         <span class="muted episode-obs-count">{{ ep.observation_count }} 条证据</span>

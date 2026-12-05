@@ -971,6 +971,7 @@ impl StoreReadHandle {
         source_instance_id: Option<String>,
         after: Option<String>,
         limit: u16,
+        descending: bool,
         cancelled: Arc<AtomicBool>,
         deadline: Instant,
         config_hash: [u8; 32],
@@ -988,6 +989,7 @@ impl StoreReadHandle {
                 source_instance_id.as_deref(),
                 after.as_deref(),
                 limit,
+                descending,
                 &cancelled,
                 deadline,
             )?;

@@ -436,6 +436,7 @@ async fn read_session_episodes(
                 source_instance_id: source_instance_id.map(str::to_owned),
                 after,
                 limit,
+                descending: false,
             }],
         }),
         CONFIG,

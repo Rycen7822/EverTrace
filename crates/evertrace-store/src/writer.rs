@@ -1999,6 +1999,7 @@ impl JournalWriter {
         source_instance_id: Option<&str>,
         after: Option<&str>,
         limit: u16,
+        descending: bool,
         cancelled: &std::sync::atomic::AtomicBool,
         deadline: std::time::Instant,
         config_hash: [u8; 32],
@@ -2016,6 +2017,7 @@ impl JournalWriter {
             source_instance_id,
             after,
             limit,
+            descending,
             cancelled,
             deadline,
         )?;

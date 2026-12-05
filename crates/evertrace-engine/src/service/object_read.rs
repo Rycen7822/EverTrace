@@ -1701,6 +1701,7 @@ impl EngineService {
         source_instance_id: Option<&str>,
         after: Option<&str>,
         limit: u16,
+        descending: bool,
         state: &evertrace_domain::query::ObjectReadState,
         config_hash: [u8; 32],
         cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1717,6 +1718,7 @@ impl EngineService {
                 source_instance_id,
                 after,
                 limit,
+                descending,
                 cancelled.clone(),
                 deadline,
                 config_hash,
@@ -2234,6 +2236,7 @@ impl EngineService {
                         source_instance_id,
                         after,
                         limit,
+                        descending,
                     } = item
                     {
                         match Self::read_session_episodes_metadata(
@@ -2242,6 +2245,7 @@ impl EngineService {
                             source_instance_id.as_deref(),
                             after.as_deref(),
                             *limit,
+                            *descending,
                             &state,
                             effective_config_hash,
                             &cancelled,

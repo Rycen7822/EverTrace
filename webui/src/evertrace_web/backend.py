@@ -588,23 +588,25 @@ class Backend:
                              else {"kind":"record", "sequence":after["sequence"], "receipt":after["receipt"]})
                 value = {"kind":kind, "query":query, "after":after, "limit":item.get("limit", 32)}
             elif kind == "session_episodes":
-                if set(item) - {"kind", "session_id", "source_instance_id", "after", "limit"}:
+                if set(item) - {"kind", "session_id", "source_instance_id", "after", "limit", "descending"}:
                     raise BackendError("invalid_input")
                 session_id = item.get("session_id")
                 source_instance_id = item.get("source_instance_id")
                 after = item.get("after")
                 item_limit = item.get("limit", 32)
+                descending = item.get("descending", False)
                 if (
                     not _bounded_text(session_id, 512)
                     or (source_instance_id is not None and not _bounded_text(source_instance_id, 1024))
                     or (after is not None and (frontier is None or identity is None or not _bounded_text(after, 512)))
                     or type(item_limit) is not int
                     or not 1 <= item_limit <= 32
+                    or type(descending) is not bool
                 ):
                     raise BackendError("invalid_input")
                 value = {
                     "kind": kind, "session_id": session_id, "source_instance_id": source_instance_id,
-                    "after": after, "limit": item_limit,
+                    "after": after, "limit": item_limit, "descending": descending,
                 }
             elif kind == "sources":
                 if set(item) - {"kind", "query", "after", "limit"}:

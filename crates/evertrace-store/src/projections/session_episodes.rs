@@ -25,12 +25,14 @@ pub struct SessionEpisodesReadContext {
 }
 
 impl StoreState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn session_episodes_metadata(
         &self,
         session_id: &str,
         source_instance_id: Option<&str>,
         after: Option<&str>,
         limit: u16,
+        descending: bool,
         cancelled: &std::sync::atomic::AtomicBool,
         deadline: std::time::Instant,
     ) -> Result<O<SessionEpisodesReadContext>, StoreError> {
@@ -238,6 +240,8 @@ impl StoreState {
         let mut matching_episodes: Vec<&WorkEpisode> = Vec::new();
         let mut matched_episode_ids: BTreeSet<WorkEpisodeId> = BTreeSet::new();
         let mut episode_digest_links: BTreeMap<String, WorkEpisodeId> = BTreeMap::new();
+        let mut episode_times: BTreeMap<WorkEpisodeId, (Option<i64>, Option<i64>)> =
+            BTreeMap::new();
         let mut committed_obs: std::collections::HashSet<SourceObservationId> =
             std::collections::HashSet::new();
         let mut hwm_by_source: BTreeMap<(&str, &SourceRevision), u64> = BTreeMap::new();
@@ -282,6 +286,8 @@ impl StoreState {
             }
             let mut ep_source_instances: BTreeSet<&str> = BTreeSet::new();
             let mut ep_blocked_or_missing = false;
+            let mut ep_started_us: Option<i64> = None;
+            let mut ep_ended_us: Option<i64> = None;
             for obs_id in &ep_obs_ids {
                 committed_obs.insert(*obs_id);
                 let Some(receipt) = resolve_obs_receipt(*obs_id) else {
@@ -289,6 +295,15 @@ impl StoreState {
                     continue;
                 };
                 ep_source_instances.insert(receipt.source_instance_id.as_str());
+                let ts = if receipt.event_time_us > 0 {
+                    receipt.event_time_us
+                } else {
+                    receipt.recorded_at_us
+                };
+                if ts > 0 {
+                    ep_started_us = Some(ep_started_us.map_or(ts, |cur| cur.min(ts)));
+                    ep_ended_us = Some(ep_ended_us.map_or(ts, |cur| cur.max(ts)));
+                }
                 let key = (
                     receipt.source_instance_id.as_str(),
                     &receipt.source_revision,
@@ -337,13 +352,16 @@ impl StoreState {
             for digest_ref in &episode.semantic_digest_refs {
                 episode_digest_links.insert(digest_ref.clone(), episode.episode_id);
             }
+            episode_times.insert(episode.episode_id, (ep_started_us, ep_ended_us));
             matched_episode_ids.insert(episode.episode_id);
             matching_episodes.push(episode);
         }
         matching_episodes.sort_by(|left, right| {
-            left.source_watermark
+            let ord = left
+                .source_watermark
                 .cmp(&right.source_watermark)
-                .then_with(|| left.episode_id.cmp(&right.episode_id))
+                .then_with(|| left.episode_id.cmp(&right.episode_id));
+            if descending { ord.reverse() } else { ord }
         });
 
         let digest_sources_if_allowed =
@@ -535,6 +553,7 @@ impl StoreState {
                 matching_episodes,
                 after_key,
                 usize::from(limit),
+                descending,
                 cancelled,
                 deadline,
                 |episode| (episode.source_watermark, episode.episode_id),
@@ -561,6 +580,10 @@ impl StoreState {
                             .collect::<BTreeSet<_>>();
                         u32::try_from(burst_obs.len()).unwrap_or(u32::MAX)
                     };
+                    let (started_at_us, ended_at_us) = episode_times
+                        .get(&episode.episode_id)
+                        .copied()
+                        .unwrap_or((None, None));
                     SessionEpisodeTimelineItem {
                         episode_id: episode.episode_id,
                         episode_revision_id: episode.revision_id,
@@ -571,6 +594,8 @@ impl StoreState {
                         boundary_status: episode.boundary_status,
                         source_watermark: episode.source_watermark,
                         observation_count,
+                        started_at_us,
+                        ended_at_us,
                         digests: ep_digests.into_iter().map(session_digest_card).collect(),
                     }
                 },
@@ -600,15 +625,18 @@ impl StoreState {
                 None => None,
             };
             legacy_digests.sort_by(|left, right| {
-                left.from_watermark
+                let ord = left
+                    .from_watermark
                     .cmp(&right.from_watermark)
-                    .then_with(|| left.semantic_digest_id.cmp(&right.semantic_digest_id))
+                    .then_with(|| left.semantic_digest_id.cmp(&right.semantic_digest_id));
+                if descending { ord.reverse() } else { ord }
             });
             context.page.matching_count = Some(legacy_digests.len() as u64);
             let Some((cards, has_more)) = paginate_bounded_items(
                 legacy_digests,
                 after_key,
                 usize::from(limit),
+                descending,
                 cancelled,
                 deadline,
                 |digest| (digest.from_watermark, digest.semantic_digest_id),
@@ -682,10 +710,12 @@ impl StoreState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paginate_bounded_items<T, K: Ord, Out: serde::Serialize>(
     source: Vec<T>,
     after_key: Option<K>,
     limit: usize,
+    descending: bool,
     cancelled: &std::sync::atomic::AtomicBool,
     deadline: std::time::Instant,
     key_fn: impl Fn(&T) -> K,
@@ -701,7 +731,14 @@ fn paginate_bounded_items<T, K: Ord, Out: serde::Serialize>(
         if std::time::Instant::now() >= deadline {
             return Ok(None);
         }
-        if after_key.as_ref().is_some_and(|key| key_fn(&entry) <= *key) {
+        if after_key.as_ref().is_some_and(|key| {
+            let item_key = key_fn(&entry);
+            if descending {
+                item_key >= *key
+            } else {
+                item_key <= *key
+            }
+        }) {
             continue;
         }
         if items.len() >= limit {

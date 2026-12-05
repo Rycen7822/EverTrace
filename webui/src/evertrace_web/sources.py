@@ -139,11 +139,12 @@ async def _read_keyset_page(backend, item, after, expected, identity):
 
 
 async def read_session_episodes(
-    backend, session_id, source_instance_id=None, after=None, frontier=None, data_identity=None, limit=32
+    backend, session_id, source_instance_id=None, after=None, frontier=None, data_identity=None, limit=32, descending=False
 ):
     if (
         type(limit) is not int
         or not 1 <= limit <= 32
+        or type(descending) is not bool
         or not _bounded_text(session_id, 512)
         or (source_instance_id is not None and not _bounded_text(source_instance_id, 1024))
     ):
@@ -153,7 +154,10 @@ async def read_session_episodes(
     if after is not None:
         cursor = _decode_cursor(after)
         expected_keys = {"algorithm", "session_id", "source_instance_id", "frontier", "data_identity", "position"}
-        if (not isinstance(cursor, dict) or set(cursor) != expected_keys
+        cursor_keys = set(cursor) - {"descending"} if isinstance(cursor, dict) else set()
+        cursor_desc = cursor.get("descending", False) if isinstance(cursor, dict) else None
+        if (not isinstance(cursor, dict) or cursor_keys != expected_keys
+            or type(cursor_desc) is not bool or cursor_desc != descending
             or cursor["algorithm"] != _SESSION_EPISODES_ALGORITHM
             or cursor["session_id"] != session_id
             or cursor["source_instance_id"] != source_instance_id):
@@ -170,6 +174,7 @@ async def read_session_episodes(
         "source_instance_id": source_instance_id,
         "after": position,
         "limit": limit,
+        "descending": descending,
     }
     result = await _read_keyset_page(backend, item, after, expected, identity)
     if result["kind"] == "conflict":
@@ -190,6 +195,7 @@ async def read_session_episodes(
                 "frontier": batch["state"]["frontier"],
                 "data_identity": batch["state"]["data_identity"],
                 "position": page["next"],
+                "descending": descending,
             },
             ensure_ascii=False,
             separators=(",", ":"),

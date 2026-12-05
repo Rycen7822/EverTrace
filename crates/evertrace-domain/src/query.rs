@@ -2172,6 +2172,8 @@ pub enum MetadataReadQuery {
         source_instance_id: Option<String>,
         after: Option<String>,
         limit: u16,
+        #[serde(default)]
+        descending: bool,
     },
     Sources {
         query: crate::source::SourceCatalogQuery,
@@ -2264,6 +2266,7 @@ impl MetadataReadQuery {
                 source_instance_id,
                 after,
                 limit,
+                descending: _,
             } => {
                 !session_id.is_empty()
                     && session_id.len() <= 512
@@ -2720,6 +2723,10 @@ pub struct SessionEpisodeTimelineItem {
     pub boundary_status: crate::work::BoundaryStatus,
     pub source_watermark: u64,
     pub observation_count: u32,
+    #[serde(default)]
+    pub started_at_us: Option<i64>,
+    #[serde(default)]
+    pub ended_at_us: Option<i64>,
     pub digests: Vec<SessionDigestCard>,
 }
 

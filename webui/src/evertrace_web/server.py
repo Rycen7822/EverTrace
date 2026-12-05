@@ -100,6 +100,7 @@ class App:
         ).decode()
         self.templates.filters["field_value"] = display_field_value
         self.templates.filters["local_time"] = _format_local_time
+        self.templates.filters["episode_time_range"] = _format_episode_time_range
         self.templates.filters["short_ref"] = _shorten_ref
         self.templates.filters["human_jsonl"] = _human_jsonl
         self.templates.filters["human_bytes"] = _human_size
@@ -675,7 +676,7 @@ class App:
                             ),
                             "detail_html": self.templates.get_template(
                                 "source_catalog_detail.html"
-                            ).render(item=selected, timeline=timeline, page_limit=12, start_index=1),
+                            ).render(item=selected, timeline=timeline, page_limit=12, start_index=1, descending=False),
                             "query": page["query"],
                             "frontier": str(effective_frontier),
                             "next_cursor": page["next_cursor"],
@@ -685,7 +686,10 @@ class App:
                             "count_basis": page["count_basis"],
                         }
             elif payload.get("kind") == "session_episodes" and not (
-                set(payload) - {"kind", "session_id", "source_instance_id", "after", "expected_frontier", "limit", "start_index"}
+                set(payload) - {
+                    "kind", "session_id", "source_instance_id", "after", "expected_frontier",
+                    "limit", "start_index", "descending",
+                }
             ):
                 frontier = parse_frontier(payload.get("expected_frontier"), optional=True)
                 session_id = payload.get("session_id")
@@ -693,6 +697,7 @@ class App:
                 after = payload.get("after")
                 limit = payload.get("limit", 12)
                 start_index = payload.get("start_index", 1)
+                descending = payload.get("descending", False)
                 if (
                     not valid_ref(session_id)
                     or not valid_ref(source_instance_id, optional=True)
@@ -701,10 +706,17 @@ class App:
                     or not 1 <= limit <= 32
                     or type(start_index) is not int
                     or not 1 <= start_index <= 1_000_000
+                    or type(descending) is not bool
                 ):
                     return JSONResponse({"error": "invalid_read"}, 400)
                 result = await read_session_episodes(
-                    self.backend, session_id, source_instance_id, after=after, frontier=frontier, limit=limit
+                    self.backend,
+                    session_id,
+                    source_instance_id,
+                    after=after,
+                    frontier=frontier,
+                    limit=limit,
+                    descending=descending,
                 )
                 if result["kind"] == "conflict":
                     data = {"conflict": True}
@@ -712,7 +724,7 @@ class App:
                     page = result["page"]
                     data = {
                         "html": self.templates.get_template("session_episodes_items.html").render(
-                            timeline=page, start_index=start_index
+                            timeline=page, start_index=start_index, descending=descending
                         ),
                         "state": page["state"],
                         "frontier": str(page["frontier"]),
@@ -1261,6 +1273,41 @@ def _format_local_time(value, seconds=False):
         return datetime.fromtimestamp(us / 1_000_000).strftime(fmt)
     except (ValueError, TypeError, OverflowError, OSError):
         return str(value)
+
+
+def _format_episode_time_range(ep):
+    if not isinstance(ep, dict):
+        return None
+    start_us = ep.get("started_at_us")
+    end_us = ep.get("ended_at_us")
+    if start_us is None and end_us is None:
+        return None
+    if start_us is None:
+        start_us = end_us
+    elif end_us is None:
+        end_us = start_us
+    try:
+        start = datetime.fromtimestamp(int(start_us) / 1_000_000)
+        end = datetime.fromtimestamp(int(end_us) / 1_000_000)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+    if end < start:
+        start, end = end, start
+    full_start = start.strftime("%Y-%m-%d %H:%M:%S")
+    full_end = end.strftime("%Y-%m-%d %H:%M:%S")
+    full = full_start if full_start == full_end else f"{full_start} ~ {full_end}"
+    if full_start == full_end:
+        short = full_start
+    elif start.date() == end.date():
+        if start.strftime("%H:%M") == end.strftime("%H:%M"):
+            short = f"{full_start} ~ {end.strftime('%H:%M:%S')}"
+        else:
+            short = f"{start.strftime('%Y-%m-%d %H:%M')} ~ {end.strftime('%H:%M')}"
+    elif start.year == end.year:
+        short = f"{start.strftime('%Y-%m-%d %H:%M')} ~ {end.strftime('%m-%d %H:%M')}"
+    else:
+        short = f"{start.strftime('%Y-%m-%d %H:%M')} ~ {end.strftime('%Y-%m-%d %H:%M')}"
+    return {"short": short, "full": full}
 
 
 def _shorten_ref(value):

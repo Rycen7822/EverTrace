@@ -894,11 +894,13 @@ function initEpisodePagerFromDom() {
   const nextCursor = nextBtn?.dataset.sessionEpisodesNext || null;
   const limit = Number(section.dataset.pageLimit) || 12;
   const totalCount = Number(section.dataset.totalCount) || 0;
+  const descending = (section.dataset.order || "asc") === "desc";
   episodePager = {
     sessionId: section.dataset.sessionId || "",
     sourceId: section.dataset.sourceInstanceId || null,
     page: 1,
     limit,
+    descending,
     cursors: nextCursor ? [null, nextCursor] : [null],
     nextCursor,
     frontier: section.dataset.frontier || null,
@@ -909,7 +911,8 @@ function initEpisodePagerFromDom() {
 function syncEpisodePagerDom(section) {
   if (!section || !episodePager) return;
   const totalPages = Math.max(1, Math.ceil((episodePager.totalCount || 0) / episodePager.limit));
-  section.dataset.paginated = episodePager.page > 1 || episodePager.limit !== 12 ? "1" : "0";
+  section.dataset.order = episodePager.descending ? "desc" : "asc";
+  section.dataset.paginated = episodePager.page > 1 || episodePager.limit !== 12 || episodePager.descending ? "1" : "0";
   section.dataset.sourceInstanceId = episodePager.sourceId || "";
   for (const btn of section.querySelectorAll("[data-session-episodes-first]")) {
     btn.disabled = episodePager.page <= 1;
@@ -934,8 +937,11 @@ function syncEpisodePagerDom(section) {
   for (const sel of section.querySelectorAll("[data-session-episodes-limit]")) {
     sel.value = String(episodePager.limit);
   }
+  for (const sel of section.querySelectorAll("[data-session-episodes-order]")) {
+    sel.value = episodePager.descending ? "desc" : "asc";
+  }
 }
-async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScroll = null) {
+async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScroll = null, newDescending = null) {
   const section = $("detail-body").querySelector("[data-session-episodes]");
   if (!section) return;
   if (!episodePager || episodePager.sourceId !== (section.dataset.sourceInstanceId || null)) {
@@ -943,13 +949,17 @@ async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScrol
   }
   if (!episodePager || !episodePager.sessionId) return;
   const limit = newLimit || episodePager.limit;
-  if (newLimit && newLimit !== episodePager.limit) {
-    episodePager = { ...episodePager, limit, page: 1, cursors: [null] };
+  const descending = newDescending === null ? Boolean(episodePager.descending) : Boolean(newDescending);
+  if ((newLimit && newLimit !== episodePager.limit) || descending !== Boolean(episodePager.descending)) {
+    episodePager = { ...episodePager, limit, descending, page: 1, cursors: [null] };
     targetPage = 1;
   }
   if (targetPage < 1) return;
   const cursor = targetPage === 1 ? null : episodePager.cursors[targetPage - 1] ?? null;
   if (targetPage > 1 && !cursor) return;
+  const startIndex = descending
+    ? Math.max(1, (episodePager.totalCount || 1) - (targetPage - 1) * limit)
+    : (targetPage - 1) * limit + 1;
   const controller = new AbortController();
   const prevController = state.controller;
   const list = section.querySelector("[data-session-episodes-list]");
@@ -964,7 +974,8 @@ async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScrol
         after: cursor,
         expected_frontier: null,
         limit,
-        start_index: (targetPage - 1) * limit + 1,
+        start_index: startIndex,
+        descending,
       },
       controller.signal,
     );
@@ -982,6 +993,7 @@ async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScrol
     if (list) list.replaceChildren(htmlFragment(page.html || ""));
     episodePager.page = targetPage;
     episodePager.limit = limit;
+    episodePager.descending = descending;
     episodePager.nextCursor = page.next_cursor || null;
     episodePager.frontier = page.frontier || episodePager.frontier;
     if (page.matching_count !== null && page.matching_count !== undefined) {
@@ -1323,10 +1335,15 @@ async function readCatalogue(controller, { background = false, retried = false, 
         restore?.catalog
         && restore.episodePager
         && restore.episodePager.sourceId === page.query.source_instance_id
-        && (restore.episodePager.page > 1 || restore.episodePager.limit !== 12)
+        && (restore.episodePager.page > 1 || restore.episodePager.limit !== 12 || restore.episodePager.descending)
       ) {
         episodePager = { ...restore.episodePager, cursors: [...restore.episodePager.cursors] };
-        await loadSessionEpisodesPage(restore.episodePager.page, restore.episodePager.limit, restore.scroll);
+        await loadSessionEpisodesPage(
+          restore.episodePager.page,
+          restore.episodePager.limit,
+          restore.scroll,
+          Boolean(restore.episodePager.descending),
+        );
       } else if (replaced || restore?.catalog) {
         body.scrollTop = restore?.catalog ? restore.scroll : detailScroll;
       }
@@ -2583,6 +2600,11 @@ $("next-page").onclick = () => {
   }
 };
 $("detail-body").onchange = (event) => {
+  const orderSel = event.target.closest("[data-session-episodes-order]");
+  if (orderSel) {
+    void loadSessionEpisodesPage(1, null, null, orderSel.value === "desc");
+    return;
+  }
   const limitSel = event.target.closest("[data-session-episodes-limit]");
   if (limitSel) {
     const nextLimit = Number(limitSel.value);
