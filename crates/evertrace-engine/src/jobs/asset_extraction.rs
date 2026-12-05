@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use evertrace_domain::{
     ids::{CommandId, JobId, SemanticDigestId},
-    procedure::{ProcedureDraft, ProcedureScope},
+    procedure::ProcedureDraft,
     revision::RevisionId,
     semantic::{
         AtomDraft, AtomProvenance, AtomScope, EpistemicStatus, SemanticDigest,
@@ -19,7 +19,7 @@ use evertrace_store::{
     projections::CurrentFacts,
 };
 
-mod reconcile;
+pub(crate) mod reconcile;
 
 use self::reconcile::{
     CandidateEntry, EmitCtx, PreparedDraft, apply_reconcile_plan, collect_repo_candidates,
@@ -34,33 +34,22 @@ pub(crate) const KIND: &str = evertrace_store::ASSET_EXTRACTION_JOB_KIND;
 const ASSET_EXTRACTION_MAX_INPUT_TOKENS: u64 = 16_384;
 const ASSET_EXTRACTION_MAX_OUTPUT_TOKENS: u64 = 4_096;
 const ASSET_RECONCILE_MAX_OUTPUT_TOKENS: u64 = 1_536;
-const MIN_PROCEDURE_OUTCOME_SCORE: u8 = 40;
-const MAX_ATOMS_PER_EPISODE: usize = 3;
+const MAX_ATOMS_PER_EPISODE: usize = 2;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct AssetExtractionEligibility {
-    pub(crate) allow_atoms: bool,
-    pub(crate) allow_procedure: bool,
-}
-
-/// Layered value filter for Stage B downstream asset extraction:
+/// Value filter for Stage B single-episode Atom extraction:
 /// - Requires an `LlmEnriched` digest on a closed WorkEpisode with repository scope.
 /// - Requires at least one exploration or user-correction signal (with fallback for
 ///   legacy digests lacking explicit signal flags when they record failed routes or decisions).
-/// - Low `outcome_score` (< 40) episodes still qualify for failure/constraint Atoms,
-///   but only episodes with `outcome_score >= 40` (or unset on legacy digests) qualify
-///   for reusable `Procedure` candidates.
-pub(crate) fn digest_eligibility(
-    digest: &SemanticDigest,
-    episode: &WorkEpisode,
-) -> Option<AssetExtractionEligibility> {
+/// - Reusable multi-step Procedures are no longer emitted from a single episode here;
+///   they are distilled across multiple repository digests by `procedure_distillation_v1`.
+pub(crate) fn digest_eligibility(digest: &SemanticDigest, episode: &WorkEpisode) -> bool {
     if digest.status != SemanticDigestStatus::LlmEnriched
         || digest.source_target.is_some()
         || episode.lifecycle_status != EpisodeLifecycle::Closed
         || episode.repository_instance_id.is_none()
         || digest.selected_direct_refs.is_empty()
     {
-        return None;
+        return false;
     }
     let app = &digest.application;
     let has_signal = match (app.has_exploration, app.has_user_correction) {
@@ -70,24 +59,13 @@ pub(crate) fn digest_eligibility(
         (None, None) => !app.failed_routes.is_empty() || !app.decision_delta.is_empty(),
     };
     if !has_signal {
-        return None;
+        return false;
     }
-    let has_content = app.approach.is_some()
+    app.approach.is_some()
         || app.key_insight.is_some()
         || !app.decision_delta.is_empty()
         || !app.failed_routes.is_empty()
-        || !app.outcome_delta.is_empty()
-        || !app.resolved_items.is_empty();
-    if !has_content {
-        return None;
-    }
-    let allow_procedure = app
-        .outcome_score
-        .is_none_or(|score| score >= MIN_PROCEDURE_OUTCOME_SCORE);
-    Some(AssetExtractionEligibility {
-        allow_atoms: true,
-        allow_procedure,
-    })
+        || !app.resolved_items.is_empty()
 }
 
 pub(crate) fn job_budget(
@@ -139,7 +117,9 @@ fn parse_digest_id(job: &DurableJob) -> Option<SemanticDigestId> {
     SemanticDigestId::from_str(tail).ok()
 }
 
-fn current_digests(current: &CurrentFacts) -> BTreeMap<SemanticDigestId, SemanticDigest> {
+pub(crate) fn current_digests_with_seq(
+    current: &CurrentFacts,
+) -> BTreeMap<SemanticDigestId, (SemanticDigest, u64)> {
     let mut out = BTreeMap::new();
     for row in current
         .other_rows()
@@ -150,10 +130,17 @@ fn current_digests(current: &CurrentFacts) -> BTreeMap<SemanticDigestId, Semanti
             && let Ok(JournalPayload::SemanticDigestRecorded(digest)) =
                 serde_json::from_str::<JournalPayload>(json)
         {
-            out.insert(digest.semantic_digest_id, *digest);
+            out.insert(digest.semantic_digest_id, (*digest, row.source_event_seq));
         }
     }
     out
+}
+
+fn current_digests(current: &CurrentFacts) -> BTreeMap<SemanticDigestId, SemanticDigest> {
+    current_digests_with_seq(current)
+        .into_iter()
+        .map(|(id, (digest, _))| (id, digest))
+        .collect()
 }
 
 pub(crate) fn plan_jobs(
@@ -193,7 +180,7 @@ pub(crate) fn plan_jobs(
             let Some(digest) = digests.get(&digest_id) else {
                 continue;
             };
-            if digest_eligibility(digest, episode).is_none() {
+            if !digest_eligibility(digest, episode) {
                 continue;
             }
             let key = idempotency_key(digest_id);
@@ -226,10 +213,11 @@ pub(crate) fn plan_jobs(
     Ok(planned)
 }
 
-fn system_event(
+pub(crate) fn system_event(
     occurred_at_us: i64,
     scope: &EventScope,
     config_hash: [u8; 32],
+    algorithm_revision: &'static str,
     payload: JournalPayload,
 ) -> JournalEventDraft {
     JournalEventDraft {
@@ -239,7 +227,7 @@ fn system_event(
         causation_id: None,
         correlation_id: None,
         effective_config_hash: config_hash,
-        algorithm_revision: KIND.into(),
+        algorithm_revision: algorithm_revision.into(),
         payload,
     }
 }
@@ -247,12 +235,7 @@ fn system_event(
 fn resolve_target(
     snapshot: &CurrentFacts,
     job: &DurableJob,
-) -> Option<(
-    SemanticDigestId,
-    WorkEpisode,
-    SemanticDigest,
-    AssetExtractionEligibility,
-)> {
+) -> Option<(SemanticDigestId, WorkEpisode, SemanticDigest)> {
     let digest_id = parse_digest_id(job)?;
     let rev_id = RevisionId::from_str(&job.target_revision).ok()?;
     let episodes = super::synthesis::current_synthesis_episodes(snapshot).ok()?;
@@ -264,8 +247,7 @@ fn resolve_target(
         return None;
     }
     let digest = current_digests(snapshot).remove(&digest_id)?;
-    let eligibility = digest_eligibility(&digest, &episode)?;
-    Some((digest_id, episode, digest, eligibility))
+    digest_eligibility(&digest, &episode).then_some((digest_id, episode, digest))
 }
 
 pub(crate) fn is_current(snapshot: &CurrentFacts, job: &DurableJob) -> bool {
@@ -337,7 +319,7 @@ fn normalize_text_list(items: &mut Vec<String>, max_bytes: usize) {
     items.truncate(64);
 }
 
-fn normalize_procedure_draft(draft: &mut ProcedureDraft) {
+pub(crate) fn normalize_procedure_draft(draft: &mut ProcedureDraft) {
     draft.title = sanitize_single_line(&draft.title, 2048);
     draft.summary = sanitize_single_line(&draft.summary, 2048);
     draft.when.stage = sanitize_single_line(&draft.when.stage, 2048);
@@ -369,7 +351,6 @@ fn normalize_procedure_draft(draft: &mut ProcedureDraft) {
 
 fn prepare_drafts(
     output: crate::provider::AssetExtractionOutput,
-    eligibility: AssetExtractionEligibility,
     episode: &WorkEpisode,
     digest: &SemanticDigest,
     digest_id: SemanticDigestId,
@@ -387,106 +368,56 @@ fn prepare_drafts(
             task_id: episode.task_id,
         },
     };
-    let proc_scope = match (episode.repository_instance_id, episode.worktree_instance_id) {
-        (Some(repository_id), Some(worktree_id)) => ProcedureScope::Worktree {
-            repository_id,
-            worktree_id,
-        },
-        (Some(repository_id), None) => ProcedureScope::Repository { repository_id },
-        _ => ProcedureScope::Global,
-    };
 
     let mut prepared = Vec::new();
-    if eligibility.allow_atoms {
-        for atom in output.atoms.into_iter().take(MAX_ATOMS_PER_EPISODE) {
-            let mut value: evertrace_domain::semantic::AtomValue = atom.value.into();
-            normalize_atom_value(&mut value);
-            let mut applicability_expr = atom.applicability_expr;
-            if let evertrace_domain::semantic::ApplicabilityExpr::Constraint(expr) =
-                &mut applicability_expr
-            {
-                normalize_constraint_expr(expr);
-            }
-            if applicability_expr.validate().is_err() {
-                applicability_expr = evertrace_domain::semantic::ApplicabilityExpr::Always;
-            }
-            let item_refs = select_supporting_refs(digest, &atom.supporting_refs);
-            let draft = AtomDraft {
-                kind: atom.atom_kind,
-                epistemic_status: if atom.atom_kind.is_normative() {
-                    EpistemicStatus::NotApplicable
-                } else {
-                    EpistemicStatus::Unverified
-                },
-                value,
-                scope: atom_scope.clone(),
-                applicability_expr,
-                future_cue_lifecycle_exprs: None,
-                validity_interval: ValidityInterval {
-                    valid_from_us: occurred_at_us,
-                    valid_until_us: None,
-                },
-                provenance: vec![AtomProvenance::LlmDerived],
-                source_observation_refs: Vec::new(),
-                evidence_refs: item_refs.clone(),
-                supersedes_revision_refs: Vec::new(),
-                supports_revision_refs: Vec::new(),
-                contradicts_revision_refs: Vec::new(),
-            };
-            if let Err(err) = draft.validate_unprivileged() {
-                tracing::warn!(
-                    target: "evertrace_lifecycle",
-                    digest = %digest_id,
-                    error = ?err,
-                    "asset extraction dropped invalid atom draft"
-                );
-                continue;
-            }
-            prepared.push(PreparedDraft::Atom {
-                draft: Box::new(draft),
-                source_refs: item_refs,
-            });
+    for atom in output.atoms.into_iter().take(MAX_ATOMS_PER_EPISODE) {
+        let mut value: evertrace_domain::semantic::AtomValue = atom.value.into();
+        normalize_atom_value(&mut value);
+        let mut applicability_expr = atom.applicability_expr;
+        if let evertrace_domain::semantic::ApplicabilityExpr::Constraint(expr) =
+            &mut applicability_expr
+        {
+            normalize_constraint_expr(expr);
         }
-    }
-
-    if eligibility.allow_procedure
-        && !matches!(proc_scope, ProcedureScope::Global)
-        && let Some(content) = output.procedure
-        && content.stage_alignment.is_none()
-    {
-        let item_refs = select_supporting_refs(digest, &output.procedure_supporting_refs);
-        let mut draft = ProcedureDraft {
-            scope: proc_scope,
-            title: content.title,
-            summary: content.summary,
-            kind: content.procedure_kind,
-            when: content.when,
-            condition_ir_version: 1,
-            applicability_expr: content.applicability_expr,
-            avoid_expr: content.avoid_expr,
-            completion_expr: content.completion_expr,
-            stage_alignment: None,
-            actions: content.actions,
-            done: content.done,
-            pitfalls: content.pitfalls,
+        if applicability_expr.validate().is_err() {
+            applicability_expr = evertrace_domain::semantic::ApplicabilityExpr::Always;
+        }
+        let item_refs = select_supporting_refs(digest, &atom.supporting_refs);
+        let draft = AtomDraft {
+            kind: atom.atom_kind,
+            epistemic_status: if atom.atom_kind.is_normative() {
+                EpistemicStatus::NotApplicable
+            } else {
+                EpistemicStatus::Unverified
+            },
+            value,
+            scope: atom_scope.clone(),
+            applicability_expr,
+            future_cue_lifecycle_exprs: None,
+            validity_interval: ValidityInterval {
+                valid_from_us: occurred_at_us,
+                valid_until_us: None,
+            },
+            provenance: vec![AtomProvenance::LlmDerived],
+            source_observation_refs: Vec::new(),
             evidence_refs: item_refs.clone(),
-            support_revision_refs: Vec::new(),
+            supersedes_revision_refs: Vec::new(),
+            supports_revision_refs: Vec::new(),
+            contradicts_revision_refs: Vec::new(),
         };
-        normalize_procedure_draft(&mut draft);
-        match draft.validate() {
-            Ok(()) => prepared.push(PreparedDraft::Procedure {
-                draft: Box::new(draft),
-                source_refs: item_refs,
-            }),
-            Err(err) => {
-                tracing::warn!(
-                    target: "evertrace_lifecycle",
-                    digest = %digest_id,
-                    error = ?err,
-                    "asset extraction dropped invalid procedure draft"
-                );
-            }
+        if let Err(err) = draft.validate_unprivileged() {
+            tracing::warn!(
+                target: "evertrace_lifecycle",
+                digest = %digest_id,
+                error = ?err,
+                "asset extraction dropped invalid atom draft"
+            );
+            continue;
         }
+        prepared.push(PreparedDraft::Atom {
+            draft: Box::new(draft),
+            source_refs: item_refs,
+        });
     }
     prepared
 }
@@ -503,7 +434,7 @@ where
     F: Fn(Vec<String>) -> Fut + Sync,
     Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
 {
-    let (digest_id, episode, digest, eligibility) =
+    let (digest_id, episode, digest) =
         resolve_target(&current, job).ok_or(crate::semantic::SemanticServiceError::BaseConflict)?;
 
     let episode_time_us = episode_event_time_us(&current, &digest, occurred_at_us);
@@ -519,15 +450,12 @@ where
     let input = AssetExtractionInput {
         episode_label: episode.phase_contract.phase_label.clone(),
         episode_goal: episode.phase_contract.local_goal.clone(),
-        allow_procedure: eligibility.allow_procedure,
         outcome_score: digest.application.outcome_score,
         key_insight: digest.application.key_insight.clone(),
         approach: digest.application.approach.clone(),
         decision_delta: digest.application.decision_delta.clone(),
         failed_routes: digest.application.failed_routes.clone(),
-        outcome_delta: digest.application.outcome_delta.clone(),
         resolved_items: digest.application.resolved_items.clone(),
-        open_loops: digest.application.open_loops.clone(),
     };
     drop(current);
 
@@ -569,14 +497,8 @@ where
     let mut total_output_tokens = outcome.output_tokens;
     let mut total_wall_time_us = outcome.wall_time_us;
 
-    let prepared_drafts = prepare_drafts(
-        outcome.output,
-        eligibility,
-        &episode,
-        &digest,
-        digest_id,
-        occurred_at_us,
-    );
+    let prepared_drafts =
+        prepare_drafts(outcome.output, &episode, &digest, digest_id, occurred_at_us);
 
     let mut offered_candidates: Vec<Vec<(String, CandidateEntry, f64)>> = Vec::new();
     let mut reconcile_ops = Vec::new();
@@ -672,7 +594,8 @@ where
             scope: &scope,
             config_hash: job.config_hash,
             occurred_at_us,
-            digest_id,
+            algorithm_revision: KIND,
+            evidence_digests: vec![digest_id.to_string()],
         };
         apply_reconcile_plan(
             &ctx,
@@ -696,6 +619,7 @@ where
         occurred_at_us,
         &scope,
         job.config_hash,
+        KIND,
         JournalPayload::JobState(terminal),
     ));
 
@@ -837,33 +761,21 @@ mod tests {
     }
 
     #[test]
-    fn digest_eligibility_enforces_layered_value_gate_and_outcome_score_routing() {
+    fn digest_eligibility_enforces_signal_and_repository_value_gate() {
         let ep = sample_episode(true);
         let ep_no_repo = sample_episode(false);
 
         let routine = sample_digest(&ep, Some(90), Some(false), Some(false));
-        assert_eq!(digest_eligibility(&routine, &ep), None);
+        assert!(!digest_eligibility(&routine, &ep));
 
         let high_no_repo = sample_digest(&ep_no_repo, Some(90), Some(true), Some(false));
-        assert_eq!(digest_eligibility(&high_no_repo, &ep_no_repo), None);
+        assert!(!digest_eligibility(&high_no_repo, &ep_no_repo));
 
         let failed_lesson = sample_digest(&ep, Some(25), Some(true), Some(false));
-        assert_eq!(
-            digest_eligibility(&failed_lesson, &ep),
-            Some(AssetExtractionEligibility {
-                allow_atoms: true,
-                allow_procedure: false,
-            })
-        );
+        assert!(digest_eligibility(&failed_lesson, &ep));
 
         let verified_win = sample_digest(&ep, Some(85), Some(false), Some(true));
-        assert_eq!(
-            digest_eligibility(&verified_win, &ep),
-            Some(AssetExtractionEligibility {
-                allow_atoms: true,
-                allow_procedure: true,
-            })
-        );
+        assert!(digest_eligibility(&verified_win, &ep));
     }
 
     #[test]
@@ -1041,7 +953,8 @@ mod tests {
             scope: &scope,
             config_hash: [7; 32],
             occurred_at_us: 6_000,
-            digest_id: SemanticDigestId::new_v7(),
+            algorithm_revision: KIND,
+            evidence_digests: vec![SemanticDigestId::new_v7().to_string()],
         };
         let (blocked_events, blocked_count) = apply_reconcile_plan(
             &blocked_ctx,
@@ -1061,7 +974,8 @@ mod tests {
             scope: &scope,
             config_hash: [7; 32],
             occurred_at_us: 6_000,
-            digest_id: new_digest,
+            algorithm_revision: KIND,
+            evidence_digests: vec![new_digest.to_string()],
         };
         let (events, count) =
             apply_reconcile_plan(&ctx, vec![refined_draft], &offered, &ops, false, 6_000);
@@ -1081,5 +995,17 @@ mod tests {
             updated.source_cohort_refs,
             vec!["obs:0001".to_owned(), "obs:0002".to_owned()]
         );
+
+        // Small same-kind pool still surfaces low-lexical-overlap candidates for semantic reconcile.
+        let different_wording = PreparedDraft::Atom {
+            draft: Box::new(make_atom_draft(
+                "blind review policy",
+                "Require independent evaluation before admitting training candidates",
+                "obs:0003",
+            )),
+            source_refs: vec!["obs:0003".into()],
+        };
+        let small_pool = rank_candidates(&different_wording, std::slice::from_ref(&cand_entry));
+        assert_eq!(small_pool.len(), 1);
     }
 }

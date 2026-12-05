@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use evertrace_domain::{
-    ids::{CommandId, RepositoryId, RevisionProposalId, SemanticDigestId},
-    procedure::{ProcedureDraft, ProcedureRevision, ProcedureScope},
+    ids::{CommandId, RepositoryId, RevisionProposalId},
+    procedure::{ProcedureRevision, ProcedureScope},
     revision::RevisionId,
     semantic::{
         Atom, AtomDraft, AtomKind, AtomLifecycleStatus, AtomProposalPayload, AtomScope, AtomValue,
@@ -16,7 +16,7 @@ use evertrace_store::{
     ObjectDeletionCandidateAdmissionView, SemanticCurrentView, projections::CurrentFacts,
 };
 
-use super::{KIND, system_event};
+use super::system_event;
 use crate::{
     provider::{
         AssetReconcileAction, AssetReconcileCandidate, AssetReconcileDraft, AssetReconcileOp,
@@ -27,22 +27,19 @@ use crate::{
     },
 };
 
-pub(super) const MAX_PROPOSAL_SOURCE_REFS: usize = 12;
+pub(crate) const MAX_PROPOSAL_SOURCE_REFS: usize = 12;
 pub(super) const FALLBACK_DIRECT_REFS: usize = 4;
-const MAX_RECONCILE_CANDIDATES: usize = 6;
+const MAX_RECONCILE_CANDIDATES: usize = 8;
+const SMALL_SAME_KIND_POOL: usize = 12;
 pub(super) const MIN_CANDIDATE_SIMILARITY: f64 = 0.12;
 const HIGH_SIMILARITY_FALLBACK_SKIP: f64 = 0.55;
 const INTRA_BATCH_DUPLICATE_SIMILARITY: f64 = 0.72;
-const MAX_DOMAIN_REFS: usize = 256;
+pub(crate) const MAX_DOMAIN_REFS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(super) enum PreparedDraft {
     Atom {
         draft: Box<AtomDraft>,
-        source_refs: Vec<String>,
-    },
-    Procedure {
-        draft: Box<ProcedureDraft>,
         source_refs: Vec<String>,
     },
 }
@@ -51,20 +48,24 @@ impl PreparedDraft {
     pub(super) fn asset_kind(&self) -> &'static str {
         match self {
             Self::Atom { .. } => "atom",
-            Self::Procedure { .. } => "procedure",
         }
     }
 
     pub(super) fn source_refs(&self) -> &[String] {
         match self {
-            Self::Atom { source_refs, .. } | Self::Procedure { source_refs, .. } => source_refs,
+            Self::Atom { source_refs, .. } => source_refs,
+        }
+    }
+
+    fn kind_label(&self) -> String {
+        match self {
+            Self::Atom { draft, .. } => format!("{:?}", draft.kind).to_ascii_lowercase(),
         }
     }
 
     fn search_text(&self) -> String {
         match self {
             Self::Atom { draft, .. } => atom_search_text(&draft.value),
-            Self::Procedure { draft, .. } => procedure_search_text(draft),
         }
     }
 
@@ -83,41 +84,27 @@ impl PreparedDraft {
                 text: draft.value.text.clone(),
                 episode_time_us,
             },
-            Self::Procedure { draft, .. } => AssetReconcileDraft {
-                draft_idx: idx,
-                asset_kind: "procedure",
-                kind: format!("{:?}", draft.kind).to_ascii_lowercase(),
-                title: draft.title.clone(),
-                predicate: None,
-                text: format!(
-                    "{} | steps: {}",
-                    draft.summary,
-                    draft.actions.stages.join("; ")
-                ),
-                episode_time_us,
-            },
         }
     }
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum CandidateTarget {
+pub(crate) enum CandidateTarget {
     ActiveAtom(Box<Atom>),
-    ActiveProcedure(Box<ProcedureRevision>),
     PendingProposal(Box<RevisionProposal>),
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct CandidateEntry {
-    pub(super) candidate_id: String,
-    pub(super) source: &'static str,
-    pub(super) asset_kind: &'static str,
-    pub(super) kind: String,
-    pub(super) title: String,
-    pub(super) text: String,
-    pub(super) created_at_us: i64,
-    pub(super) features: BTreeSet<String>,
-    pub(super) target: CandidateTarget,
+pub(crate) struct CandidateEntry {
+    pub(crate) candidate_id: String,
+    pub(crate) source: &'static str,
+    pub(crate) asset_kind: &'static str,
+    pub(crate) kind: String,
+    pub(crate) title: String,
+    pub(crate) text: String,
+    pub(crate) created_at_us: i64,
+    pub(crate) features: BTreeSet<String>,
+    pub(crate) target: CandidateTarget,
 }
 
 impl CandidateEntry {
@@ -134,19 +121,21 @@ impl CandidateEntry {
     }
 }
 
-pub(super) struct EmitCtx<'a> {
-    pub(super) view: &'a SemanticCurrentView,
-    pub(super) deletion_admission: &'a ObjectDeletionCandidateAdmissionView,
-    pub(super) scope: &'a EventScope,
-    pub(super) config_hash: [u8; 32],
-    pub(super) occurred_at_us: i64,
-    pub(super) digest_id: SemanticDigestId,
+pub(crate) struct EmitCtx<'a> {
+    pub(crate) view: &'a SemanticCurrentView,
+    pub(crate) deletion_admission: &'a ObjectDeletionCandidateAdmissionView,
+    pub(crate) scope: &'a EventScope,
+    pub(crate) config_hash: [u8; 32],
+    pub(crate) occurred_at_us: i64,
+    pub(crate) algorithm_revision: &'static str,
+    pub(crate) evidence_digests: Vec<String>,
 }
 
 impl EmitCtx<'_> {
-    fn submit_proposal(
+    pub(crate) fn submit_proposal(
         &self,
         events: &mut Vec<JournalEventDraft>,
+        evidence_digests: &[String],
         source_refs: &[String],
         target_kind: ProposalTargetKind,
         target_id: Option<ProposalTargetId>,
@@ -160,7 +149,7 @@ impl EmitCtx<'_> {
             base_revision_id,
             operation,
             payload,
-            evidence_refs: vec![self.digest_id.to_string()],
+            evidence_refs: evidence_digests.to_vec(),
             source_cohort_refs: source_refs.to_vec(),
             eligibility: ProposalEligibility::ManualRequired,
             created_by: ProposalCreatedBy::Agent,
@@ -172,7 +161,7 @@ impl EmitCtx<'_> {
                 command_id: CommandId::new_v7(),
                 occurred_at_us: self.occurred_at_us,
                 effective_config_hash: self.config_hash,
-                algorithm_revision: KIND.into(),
+                algorithm_revision: self.algorithm_revision.into(),
             },
             submit,
         ) {
@@ -184,10 +173,10 @@ impl EmitCtx<'_> {
             Err(err) => {
                 tracing::warn!(
                     target: "evertrace_lifecycle",
-                    digest = %self.digest_id,
+                    job_kind = self.algorithm_revision,
                     target_kind = ?target_kind,
                     error = ?err,
-                    "asset extraction proposal submission rejected"
+                    "proposal submission rejected"
                 );
                 return false;
             }
@@ -197,17 +186,19 @@ impl EmitCtx<'_> {
                 self.occurred_at_us,
                 self.scope,
                 self.config_hash,
+                self.algorithm_revision,
                 event.payload.clone(),
             ));
         }
         true
     }
 
-    fn emit_pending_successor(
+    pub(crate) fn emit_pending_successor(
         &self,
         events: &mut Vec<JournalEventDraft>,
         proposal_id: RevisionProposalId,
         updated_payload: Option<ProposalPayload>,
+        evidence_digests: &[String],
         new_source_refs: &[String],
     ) -> bool {
         let Some(existing) = self.view.proposals.get(&proposal_id) else {
@@ -216,9 +207,10 @@ impl EmitCtx<'_> {
         let Some(mut next) = build_pending_reconcile_successor(
             existing,
             updated_payload,
-            self.digest_id,
+            evidence_digests,
             new_source_refs,
             self.occurred_at_us,
+            self.algorithm_revision,
         ) else {
             return false;
         };
@@ -236,6 +228,7 @@ impl EmitCtx<'_> {
             self.occurred_at_us,
             self.scope,
             self.config_hash,
+            self.algorithm_revision,
             JournalPayload::RevisionProposalRecorded(Box::new(next)),
         ));
         true
@@ -249,15 +242,6 @@ fn atom_search_text(value: &AtomValue) -> String {
         value.predicate,
         value.object.as_deref().unwrap_or(""),
         value.text
-    )
-}
-
-fn procedure_search_text(draft: &ProcedureDraft) -> String {
-    format!(
-        "{} {} {}",
-        draft.title,
-        draft.summary,
-        draft.actions.stages.join(" ")
     )
 }
 
@@ -278,26 +262,6 @@ fn atom_candidate(
         text: value.text.clone(),
         created_at_us,
         features: feature_set(&atom_search_text(value)),
-        target,
-    }
-}
-
-fn procedure_candidate(
-    candidate_id: String,
-    source: &'static str,
-    draft: &ProcedureDraft,
-    created_at_us: i64,
-    target: CandidateTarget,
-) -> CandidateEntry {
-    CandidateEntry {
-        candidate_id,
-        source,
-        asset_kind: "procedure",
-        kind: format!("{:?}", draft.kind).to_ascii_lowercase(),
-        title: draft.title.clone(),
-        text: draft.summary.clone(),
-        created_at_us,
-        features: feature_set(&procedure_search_text(draft)),
         target,
     }
 }
@@ -351,7 +315,7 @@ pub(super) fn select_supporting_refs(digest: &SemanticDigest, cited: &[String]) 
     filter_valid(digest.selected_direct_refs.clone(), FALLBACK_DIRECT_REFS)
 }
 
-pub(super) fn episode_event_time_us(
+pub(crate) fn episode_event_time_us(
     snapshot: &CurrentFacts,
     digest: &SemanticDigest,
     occurred_at_us: i64,
@@ -380,7 +344,7 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
-pub(super) fn feature_set(text: &str) -> BTreeSet<String> {
+pub(crate) fn feature_set(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut ascii_buf = String::new();
     let mut cjk_run: Vec<char> = Vec::new();
@@ -423,7 +387,7 @@ pub(super) fn feature_set(text: &str) -> BTreeSet<String> {
     out
 }
 
-fn lexical_similarity(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
+pub(crate) fn lexical_similarity(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
     if left.is_empty() || right.is_empty() {
         return 0.0;
     }
@@ -449,7 +413,7 @@ fn atom_scope_repo(scope: &AtomScope) -> Option<RepositoryId> {
     }
 }
 
-fn procedure_scope_repo(scope: &ProcedureScope) -> Option<RepositoryId> {
+pub(crate) fn procedure_scope_repo(scope: &ProcedureScope) -> Option<RepositoryId> {
     match *scope {
         ProcedureScope::Repository { repository_id }
         | ProcedureScope::Worktree { repository_id, .. } => Some(repository_id),
@@ -457,7 +421,7 @@ fn procedure_scope_repo(scope: &ProcedureScope) -> Option<RepositoryId> {
     }
 }
 
-fn latest_repo_procedures(
+pub(crate) fn latest_repo_procedures(
     snapshot: &CurrentFacts,
     repo_id: RepositoryId,
 ) -> Vec<ProcedureRevision> {
@@ -488,8 +452,8 @@ fn latest_repo_procedures(
     latest.into_values().collect()
 }
 
-pub(super) fn collect_repo_candidates(
-    snapshot: &CurrentFacts,
+pub(crate) fn collect_repo_candidates(
+    _snapshot: &CurrentFacts,
     view: &SemanticCurrentView,
     repo_id: RepositoryId,
 ) -> Vec<CandidateEntry> {
@@ -508,16 +472,6 @@ pub(super) fn collect_repo_candidates(
             ));
         }
     }
-    for rev in latest_repo_procedures(snapshot, repo_id) {
-        let draft = rev.draft.clone();
-        out.push(procedure_candidate(
-            rev.procedure_id.to_string(),
-            "active_procedure",
-            &draft,
-            rev.created_at_us,
-            CandidateTarget::ActiveProcedure(Box::new(rev)),
-        ));
-    }
     for proposal in view.proposals.values() {
         if !matches!(
             proposal.status,
@@ -525,35 +479,19 @@ pub(super) fn collect_repo_candidates(
         ) {
             continue;
         }
-        match &proposal.payload {
-            ProposalPayload::Atom(payload) => {
-                if let AtomProposalPayload::Create { draft }
-                | AtomProposalPayload::Replace { draft } = payload.as_ref()
-                    && atom_scope_repo(&draft.scope) == Some(repo_id)
-                {
-                    out.push(atom_candidate(
-                        proposal.proposal_id.to_string(),
-                        "pending_proposal",
-                        draft.kind,
-                        &draft.value,
-                        proposal.created_at_us,
-                        CandidateTarget::PendingProposal(Box::new(proposal.clone())),
-                    ));
-                }
-            }
-            ProposalPayload::Procedure(payload) => {
-                let draft = payload.draft();
-                if procedure_scope_repo(&draft.scope) == Some(repo_id) {
-                    out.push(procedure_candidate(
-                        proposal.proposal_id.to_string(),
-                        "pending_proposal",
-                        draft,
-                        proposal.created_at_us,
-                        CandidateTarget::PendingProposal(Box::new(proposal.clone())),
-                    ));
-                }
-            }
-            _ => {}
+        if let ProposalPayload::Atom(payload) = &proposal.payload
+            && let AtomProposalPayload::Create { draft } | AtomProposalPayload::Replace { draft } =
+                payload.as_ref()
+            && atom_scope_repo(&draft.scope) == Some(repo_id)
+        {
+            out.push(atom_candidate(
+                proposal.proposal_id.to_string(),
+                "pending_proposal",
+                draft.kind,
+                &draft.value,
+                proposal.created_at_us,
+                CandidateTarget::PendingProposal(Box::new(proposal.clone())),
+            ));
         }
     }
     out
@@ -564,12 +502,28 @@ pub(super) fn rank_candidates<'a>(
     candidates: &'a [CandidateEntry],
 ) -> Vec<(&'a CandidateEntry, f64)> {
     let draft_features = feature_set(&draft.search_text());
-    let mut scored: Vec<(&CandidateEntry, f64)> = candidates
+    let draft_kind = draft.kind_label();
+    let same_asset: Vec<&CandidateEntry> = candidates
         .iter()
         .filter(|cand| cand.asset_kind == draft.asset_kind())
+        .collect();
+    let same_kind_count = same_asset
+        .iter()
+        .filter(|cand| cand.kind == draft_kind)
+        .count();
+    let include_small_same_kind = same_kind_count <= SMALL_SAME_KIND_POOL;
+
+    let mut scored: Vec<(&CandidateEntry, f64)> = same_asset
+        .into_iter()
         .filter_map(|cand| {
             let score = lexical_similarity(&draft_features, &cand.features);
-            (score >= MIN_CANDIDATE_SIMILARITY).then_some((cand, score))
+            if score >= MIN_CANDIDATE_SIMILARITY
+                || (include_small_same_kind && cand.kind == draft_kind)
+            {
+                Some((cand, score))
+            } else {
+                None
+            }
         })
         .collect();
     scored.sort_by(|a, b| {
@@ -581,7 +535,7 @@ pub(super) fn rank_candidates<'a>(
     scored
 }
 
-fn merge_bounded_refs(existing: &[String], added: &[String], cap: usize) -> Vec<String> {
+pub(crate) fn merge_bounded_refs(existing: &[String], added: &[String], cap: usize) -> Vec<String> {
     let mut merged: BTreeSet<String> = existing.iter().cloned().collect();
     for reference in added {
         if merged.len() >= cap {
@@ -606,17 +560,6 @@ fn replace_pending_payload(
                 _ => return None,
             };
             Some((ProposalPayload::Atom(Box::new(payload)), source_refs))
-        }
-        (ProposalPayload::Procedure(old_pl), PreparedDraft::Procedure { draft, source_refs }) => {
-            let payload = match old_pl.as_ref() {
-                ProcedureProposalPayload::Create { .. } => {
-                    ProcedureProposalPayload::Create { draft: *draft }
-                }
-                ProcedureProposalPayload::Replace { .. } => {
-                    ProcedureProposalPayload::Replace { draft: *draft }
-                }
-            };
-            Some((ProposalPayload::Procedure(Box::new(payload)), source_refs))
         }
         _ => None,
     }
@@ -654,9 +597,10 @@ fn payload_evidence_refs(payload: &ProposalPayload) -> Option<&[String]> {
 fn build_pending_reconcile_successor(
     existing: &RevisionProposal,
     updated_payload: Option<ProposalPayload>,
-    digest_id: SemanticDigestId,
+    evidence_digests: &[String],
     new_source_refs: &[String],
     occurred_at_us: i64,
+    algorithm_revision: &'static str,
 ) -> Option<RevisionProposal> {
     if !matches!(
         existing.status,
@@ -671,12 +615,9 @@ fn build_pending_reconcile_successor(
     next.parent_proposal_revision_id = Some(existing.proposal_revision_id);
     next.created_at_us = occurred_at_us;
     next.eligibility = ProposalEligibility::ManualRequired;
-    next.review_reason = Some(KIND.into());
-    next.evidence_refs = merge_bounded_refs(
-        &existing.evidence_refs,
-        &[digest_id.to_string()],
-        MAX_DOMAIN_REFS,
-    );
+    next.review_reason = Some(algorithm_revision.into());
+    next.evidence_refs =
+        merge_bounded_refs(&existing.evidence_refs, evidence_digests, MAX_DOMAIN_REFS);
     if let Some(mut payload) = updated_payload {
         let cohort_cap = existing
             .source_cohort_refs
@@ -748,7 +689,13 @@ pub(super) fn apply_reconcile_plan(
                     && !used_targets.contains(tid)
                     && let Some((_, cand, _)) = cands.iter().find(|(id, _, _)| id == tid)
                     && let CandidateTarget::PendingProposal(existing) = &cand.target
-                    && ctx.emit_pending_successor(&mut events, existing.proposal_id, None, &[])
+                    && ctx.emit_pending_successor(
+                        &mut events,
+                        existing.proposal_id,
+                        None,
+                        &ctx.evidence_digests,
+                        &[],
+                    )
                 {
                     used_targets.insert(tid.to_owned());
                     applied_count += 1;
@@ -764,7 +711,7 @@ pub(super) fn apply_reconcile_plan(
                 if episode_time_us < cand.created_at_us {
                     tracing::warn!(
                         target: "evertrace_lifecycle",
-                        digest = %ctx.digest_id,
+                        job_kind = ctx.algorithm_revision,
                         target = %tid,
                         episode_time_us,
                         target_created_at_us = cand.created_at_us,
@@ -802,7 +749,13 @@ fn apply_update(
             let Some((next_pl, refs)) = replace_pending_payload(&existing.payload, draft) else {
                 return false;
             };
-            ctx.emit_pending_successor(events, existing.proposal_id, Some(next_pl), &refs)
+            ctx.emit_pending_successor(
+                events,
+                existing.proposal_id,
+                Some(next_pl),
+                &ctx.evidence_digests,
+                &refs,
+            )
         }
         (
             CandidateTarget::ActiveAtom(atom),
@@ -823,6 +776,7 @@ fn apply_update(
             payload.validate().is_ok()
                 && ctx.submit_proposal(
                     events,
+                    &ctx.evidence_digests,
                     &source_refs,
                     ProposalTargetKind::Atom,
                     Some(ProposalTargetId::Atom(atom.atom_id)),
@@ -831,36 +785,6 @@ fn apply_update(
                     ProposalPayload::Atom(Box::new(payload)),
                 )
         }
-        (
-            CandidateTarget::ActiveProcedure(proc_rev),
-            PreparedDraft::Procedure {
-                mut draft,
-                source_refs,
-            },
-        ) => {
-            if !proc_rev.draft.scope.contains(&draft.scope) {
-                return false;
-            }
-            draft.evidence_refs = merge_bounded_refs(
-                &proc_rev.draft.evidence_refs,
-                &draft.evidence_refs,
-                MAX_DOMAIN_REFS,
-            );
-            if draft.validate().is_err() {
-                return false;
-            }
-            let payload = ProcedureProposalPayload::Replace { draft: *draft };
-            ctx.submit_proposal(
-                events,
-                &source_refs,
-                ProposalTargetKind::Procedure,
-                Some(ProposalTargetId::Procedure(proc_rev.procedure_id)),
-                Some(proc_rev.revision_id),
-                payload.operation(),
-                ProposalPayload::Procedure(Box::new(payload)),
-            )
-        }
-        _ => false,
     }
 }
 
@@ -875,6 +799,7 @@ fn apply_create(
             payload.validate().is_ok()
                 && ctx.submit_proposal(
                     events,
+                    &ctx.evidence_digests,
                     &source_refs,
                     ProposalTargetKind::Atom,
                     None,
@@ -882,18 +807,6 @@ fn apply_create(
                     payload.operation(),
                     ProposalPayload::Atom(Box::new(payload)),
                 )
-        }
-        PreparedDraft::Procedure { draft, source_refs } => {
-            let payload = ProcedureProposalPayload::Create { draft: *draft };
-            ctx.submit_proposal(
-                events,
-                &source_refs,
-                ProposalTargetKind::Procedure,
-                None,
-                None,
-                payload.operation(),
-                ProposalPayload::Procedure(Box::new(payload)),
-            )
         }
     }
 }

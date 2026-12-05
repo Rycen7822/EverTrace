@@ -2328,7 +2328,10 @@ impl RevisionProposal {
         {
             return self.validate_procedure_review_successor(next);
         }
-        if next.review_reason.as_deref() == Some("asset_extraction_v1") {
+        if matches!(
+            next.review_reason.as_deref(),
+            Some("asset_extraction_v1" | "procedure_distillation_v1")
+        ) {
             return self.validate_asset_reconcile_successor(next);
         }
         next.validate()?;
@@ -2498,7 +2501,10 @@ impl RevisionProposal {
             || !contains_all(&next.source_cohort_refs, &self.source_cohort_refs)
             || next.eligibility != ProposalEligibility::ManualRequired
             || next.created_at_us < self.created_at_us
-            || next.review_reason.as_deref() != Some("asset_extraction_v1")
+            || !matches!(
+                next.review_reason.as_deref(),
+                Some("asset_extraction_v1" | "procedure_distillation_v1")
+            )
         {
             return Err(SemanticError::InvalidProposalSuccessor);
         }
@@ -2734,6 +2740,10 @@ mod asset_reconcile_tests {
         next.source_cohort_hash = next.recompute_source_cohort_hash().unwrap();
         next.fingerprint = next.recompute_fingerprint().unwrap();
         assert!(before.validate_successor(&next).is_ok());
+
+        let mut distilled = next.clone();
+        distilled.review_reason = Some("procedure_distillation_v1".into());
+        assert!(before.validate_successor(&distilled).is_ok());
 
         let mut shrunk = next.clone();
         shrunk.evidence_refs = vec!["sdig:002".into()];

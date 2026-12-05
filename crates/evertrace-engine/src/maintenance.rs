@@ -510,6 +510,10 @@ fn job_target_is_current(
             job.config_hash == config_hash
                 && crate::jobs::asset_extraction::is_current(snapshot, job)
         }
+        crate::jobs::procedure_distillation::KIND => {
+            job.config_hash == config_hash
+                && crate::jobs::procedure_distillation::is_current(snapshot, job)
+        }
         crate::segmentation::refinement::KIND => {
             job.config_hash == config_hash
                 && crate::segmentation::refinement::current_episode(snapshot, job).is_some()
@@ -1090,6 +1094,7 @@ impl BackgroundScheduler {
                         | "semantic_synthesis_v1"
                         | crate::jobs::procedure::KIND
                         | crate::jobs::asset_extraction::KIND
+                        | crate::jobs::procedure_distillation::KIND
                         | crate::segmentation::refinement::KIND
                         | crate::segmentation::session_episode::KIND
                         | PROCEDURE_PROMOTION_JOB_KIND
@@ -1316,6 +1321,7 @@ impl BackgroundScheduler {
                                 | PROCEDURE_USAGE_JOB_KIND
                                 | crate::jobs::procedure::KIND
                                 | crate::jobs::asset_extraction::KIND
+                                | crate::jobs::procedure_distillation::KIND
                                 | crate::segmentation::refinement::KIND
                         ) && job.state == JobStatus::Queued
                             && job.config_hash != self.runtime.effective_config_hash
@@ -1817,6 +1823,17 @@ impl BackgroundScheduler {
         if self.dreaming.idle_enabled && self.dreaming.max_llm_tasks_per_run != 0 {
             synthesis_candidates.extend(
                 crate::jobs::asset_extraction::plan_jobs(
+                    snapshot,
+                    view,
+                    &self.synthesis,
+                    self.runtime.effective_config_hash,
+                    max_synthesis_wall_time,
+                    PER_LANE_LIMIT,
+                )
+                .map_err(|_| BackgroundSchedulerError::Store)?,
+            );
+            synthesis_candidates.extend(
+                crate::jobs::procedure_distillation::plan_jobs(
                     snapshot,
                     view,
                     &self.synthesis,
@@ -2334,6 +2351,9 @@ impl BackgroundScheduler {
         }
         if claimed.job.kind == crate::jobs::procedure::KIND {
             return Box::pin(self.run_procedure_review(claimed, remaining_wall_time)).await;
+        }
+        if claimed.job.kind == crate::jobs::procedure_distillation::KIND {
+            return Box::pin(self.run_procedure_distillation(claimed, remaining_wall_time)).await;
         }
         let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
         self.fail_stale(&claimed.job, frontier).await?;
@@ -3079,6 +3099,53 @@ impl BackgroundScheduler {
         Err(crate::provider::ProviderError::Disabled)
     }
 
+    async fn run_procedure_distillation(
+        &self,
+        claimed: ClaimedJob,
+        remaining_wall_time: Duration,
+    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+        if !self
+            .synthesis_repository_allowed(&claimed.current, &claimed.job)
+            .await?
+        {
+            let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
+            self.fail_stale(&claimed.job, frontier).await?;
+            return Ok(BackgroundProgress {
+                completed: 1,
+                retryable: false,
+            });
+        }
+        let occurred_at_us = now_us()?;
+        let job_wall_time = Duration::from_millis(claimed.job.budget.max_wall_time_ms);
+        let timeout_budget = remaining_wall_time.min(job_wall_time);
+        let job = claimed.job;
+        let job_for_exec = job.clone();
+        let execution = tokio::time::timeout(
+            timeout_budget,
+            crate::jobs::procedure_distillation::execute(
+                &self.writer,
+                &self.synthesis,
+                claimed.current,
+                &job_for_exec,
+                occurred_at_us,
+                |refs| {
+                    let check_job = job_for_exec.clone();
+                    async move {
+                        self.check_job_refs_admitted(
+                            &check_job,
+                            &refs,
+                            crate::jobs::procedure_distillation::is_current,
+                        )
+                        .await
+                    }
+                },
+            ),
+        )
+        .await;
+        self.commit_asset_extraction_execution(&job, execution)
+            .await
+    }
+
     async fn commit_asset_extraction_execution(
         &self,
         job: &DurableJob,
@@ -3174,6 +3241,8 @@ impl BackgroundScheduler {
             }
             let target_current = if job.kind == crate::jobs::asset_extraction::KIND {
                 crate::jobs::asset_extraction::is_current(&snapshot, job)
+            } else if job.kind == crate::jobs::procedure_distillation::KIND {
+                crate::jobs::procedure_distillation::is_current(&snapshot, job)
             } else {
                 crate::jobs::synthesis::synthesis_target_is_current(&snapshot, job)
             };
@@ -3219,6 +3288,41 @@ impl BackgroundScheduler {
         snapshot: &CurrentFacts,
         job: &DurableJob,
     ) -> Result<bool, BackgroundSchedulerError> {
+        if job.kind == crate::jobs::procedure_distillation::KIND {
+            let Some((repo_id, obs_refs)) =
+                crate::jobs::procedure_distillation::target_repository_and_refs(snapshot, job)
+            else {
+                return Ok(false);
+            };
+            let report = self.report.read().await.clone();
+            if !crate::repository::blocked_repositories(
+                &self.writer,
+                BTreeSet::from([repo_id]),
+                report.as_ref(),
+                self.runtime.effective_config_hash,
+            )
+            .await
+            .map_err(map_writer)?
+            .is_empty()
+            {
+                return Ok(false);
+            }
+            for chunk in obs_refs.chunks(64) {
+                let blocked = crate::session_import::blocked_source_observations(
+                    &self.writer,
+                    report.as_ref(),
+                    snapshot,
+                    chunk,
+                    self.runtime.effective_config_hash,
+                )
+                .await
+                .map_err(|_| BackgroundSchedulerError::Store)?;
+                if !blocked.is_empty() {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         let episode_rows = snapshot
             .other_data_rows()
             .filter(|row| {
@@ -3743,6 +3847,7 @@ impl BackgroundScheduler {
                         "semantic_synthesis_v1"
                             | crate::jobs::procedure::KIND
                             | crate::jobs::asset_extraction::KIND
+                            | crate::jobs::procedure_distillation::KIND
                             | crate::segmentation::refinement::KIND
                             | crate::segmentation::session_episode::KIND
                     ))
@@ -5030,6 +5135,7 @@ impl BackgroundScheduler {
             "semantic_synthesis_v1"
                 | crate::jobs::procedure::KIND
                 | crate::jobs::asset_extraction::KIND
+                | crate::jobs::procedure_distillation::KIND
                 | crate::segmentation::refinement::KIND
         ) {
             let mut fresh = SynthesisIdle::default();
@@ -5079,6 +5185,7 @@ impl BackgroundScheduler {
             "semantic_synthesis_v1"
                 | crate::jobs::procedure::KIND
                 | crate::jobs::asset_extraction::KIND
+                | crate::jobs::procedure_distillation::KIND
                 | crate::segmentation::refinement::KIND
                 | crate::segmentation::session_episode::KIND
         );
@@ -5524,6 +5631,7 @@ async fn fail_exhausted_llm_job(
             "semantic_synthesis_v1"
                 | crate::jobs::procedure::KIND
                 | crate::jobs::asset_extraction::KIND
+                | crate::jobs::procedure_distillation::KIND
                 | crate::segmentation::refinement::KIND
                 | crate::segmentation::session_episode::KIND
         )
@@ -5613,6 +5721,7 @@ fn select_jobs_from<'a>(
                 "semantic_synthesis_v1"
                     | crate::jobs::procedure::KIND
                     | crate::jobs::asset_extraction::KIND
+                    | crate::jobs::procedure_distillation::KIND
                     | crate::segmentation::refinement::KIND
                     | crate::segmentation::session_episode::KIND
             ) || job.backoff_until_us.is_none_or(|deadline| deadline <= now))
@@ -5726,6 +5835,7 @@ fn executable_job(job: &DurableJob) -> bool {
             | "semantic_synthesis_v1"
             | crate::jobs::procedure::KIND
             | crate::jobs::asset_extraction::KIND
+            | crate::jobs::procedure_distillation::KIND
             | crate::segmentation::refinement::KIND
             | crate::segmentation::session_episode::KIND
             | PROCEDURE_PROMOTION_JOB_KIND
@@ -5750,6 +5860,7 @@ fn job_lane(job: &DurableJob) -> BackgroundLane {
         "semantic_synthesis_v1"
         | crate::jobs::procedure::KIND
         | crate::jobs::asset_extraction::KIND
+        | crate::jobs::procedure_distillation::KIND
         | crate::segmentation::refinement::KIND
         | crate::segmentation::session_episode::KIND => BackgroundLane::Synthesis,
         _ => BackgroundLane::Maintenance,
@@ -6265,6 +6376,22 @@ impl SynthesisIdle {
                 .and_then(|episode| self.delay(episode, config, now))
                 .is_some_and(|delay| delay.is_zero());
         }
+        if job.kind == crate::jobs::procedure_distillation::KIND {
+            if !config.idle_enabled {
+                return false;
+            }
+            return job
+                .target_revision
+                .parse::<evertrace_domain::ids::RepositoryId>()
+                .ok()
+                .is_some_and(|repo_id| {
+                    self.repositories.get(&repo_id).is_none_or(|last| {
+                        last.saturating_add(
+                            config.idle_after.seconds().saturating_mul(1_000_000) as i64
+                        ) <= now
+                    })
+                });
+        }
         if job.kind == crate::jobs::procedure::KIND {
             if !config.idle_enabled {
                 return false;
@@ -6365,6 +6492,7 @@ impl SynthesisIdle {
                 "semantic_synthesis_v1"
                     | crate::jobs::procedure::KIND
                     | crate::jobs::asset_extraction::KIND
+                    | crate::jobs::procedure_distillation::KIND
                     | crate::segmentation::refinement::KIND
                     | crate::segmentation::session_episode::KIND
             ) || self.job_ready(snapshot, job, config, now);
@@ -6377,6 +6505,10 @@ impl SynthesisIdle {
             }
             let target_present = if job.kind == crate::jobs::procedure::KIND {
                 self.procedure_scopes.contains_key(&job.target_revision)
+            } else if job.kind == crate::jobs::procedure_distillation::KIND {
+                job.target_revision
+                    .parse::<evertrace_domain::ids::RepositoryId>()
+                    .is_ok_and(|repo_id| self.repositories.contains_key(&repo_id))
             } else {
                 self.episodes.values().any(|episode| {
                     episode.revision_id.to_string() == job.target_revision

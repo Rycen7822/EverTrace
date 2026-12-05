@@ -204,12 +204,18 @@ impl ProviderStub {
                 );
                 let reconcile_request = request
                     .contains("You are a memory reconciler for a long-term memory review queue");
+                let distill_request =
+                    request.contains("You distill abstract, reusable problem-solving Procedures");
                 let review_request = request.contains("Review one Procedure");
                 let boundary_request = request
                     .contains("partitioning the supplied chronological conversation messages");
-                let auto_asset_no_op = (summary && (asset_request || reconcile_request))
+                let auto_asset_no_op = (summary
+                    && (asset_request || reconcile_request || distill_request))
                     || (matches!(body, StubBody::Scripted { .. })
-                        && (asset_request || reconcile_request || review_request));
+                        && (asset_request
+                            || reconcile_request
+                            || distill_request
+                            || review_request));
                 let auto_boundary = summary && boundary_request;
                 let auto_auxiliary = auto_asset_no_op || auto_boundary;
                 let auto_boundary_body = auto_boundary.then(|| auto_boundary_response(&bytes));
@@ -285,7 +291,7 @@ impl ProviderStub {
                 )
                 .as_bytes();
                 let asset_no_op = concat!(
-                    r#"{"choices":[{"message":{"content":"{\"atoms\":[],\"procedure\":null}"}}],"#,
+                    r#"{"choices":[{"message":{"content":"{\"atoms\":[]}"}}],"#,
                     r#""usage":{"prompt_tokens":17,"completion_tokens":5}}"#,
                 )
                 .as_bytes();
@@ -297,7 +303,7 @@ impl ProviderStub {
                 let response_body = if auto_asset_no_op {
                     if asset_request {
                         asset_no_op
-                    } else if reconcile_request {
+                    } else if reconcile_request || distill_request {
                         reconcile_no_op
                     } else {
                         review_no_op
@@ -341,6 +347,7 @@ impl ProviderStub {
                     "Extract ONLY durable, cross-session reusable long-term memory candidates",
                 ) && !text
                     .contains("You are a memory reconciler for a long-term memory review queue")
+                    && !text.contains("You distill abstract, reusable problem-solving Procedures")
                     && !text
                         .contains("partitioning the supplied chronological conversation messages")
             });

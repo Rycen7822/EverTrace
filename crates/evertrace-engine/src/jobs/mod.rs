@@ -6,6 +6,7 @@ mod import;
 mod inventory;
 pub(crate) mod llm_budget;
 pub(crate) mod procedure;
+pub(crate) mod procedure_distillation;
 pub(crate) mod synthesis;
 
 pub use deterministic::{

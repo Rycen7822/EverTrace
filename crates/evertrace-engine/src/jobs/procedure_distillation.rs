@@ -1,0 +1,1516 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+use std::time::Duration;
+
+use evertrace_domain::{
+    ids::{CommandId, JobId, RepositoryId, SemanticDigestId},
+    procedure::{ProcedureDraft, ProcedureRevision, ProcedureScope},
+    semantic::{
+        ProcedureProposalPayload, ProposalOperation, ProposalPayload, ProposalStatus,
+        ProposalTargetId, ProposalTargetKind, RevisionProposal, SemanticDigest,
+    },
+    work::WorkEpisode,
+};
+use evertrace_store::{
+    DurableJob, EventScope, JobBudget, JobStatus, JobTerminalAudit, JobTerminalOutcome,
+    JobTerminalReason, JournalCommand, JournalEventDraft, JournalPayload,
+    ObjectDeletionCandidateAdmissionView, RuntimeSchedulerView, SemanticCurrentView,
+    projections::CurrentFacts,
+};
+
+use super::SynthesisPlanner;
+use super::asset_extraction::{
+    current_digests_with_seq, digest_eligibility, normalize_procedure_draft,
+    reconcile::{
+        EmitCtx, MAX_DOMAIN_REFS, MAX_PROPOSAL_SOURCE_REFS, episode_event_time_us, feature_set,
+        latest_repo_procedures, lexical_similarity, merge_bounded_refs, procedure_scope_repo,
+    },
+    system_event,
+};
+use crate::provider::{
+    AssetReconcileAction, ProcedureDistillationDigest, ProcedureDistillationExisting,
+    ProcedureDistillationInput, ProcedureDistillationOp, ProviderError,
+};
+
+pub(crate) const KIND: &str = evertrace_store::PROCEDURE_DISTILLATION_JOB_KIND;
+const DISTILLATION_MAX_INPUT_TOKENS: u64 = 24_576;
+const DISTILLATION_MAX_OUTPUT_TOKENS: u64 = 4_096;
+const MIN_SUCCESS_OUTCOME_SCORE: u8 = 60;
+const MIN_NEW_DIGESTS_INITIAL: usize = 3;
+const MIN_SUCCESS_DIGESTS_INITIAL: usize = 2;
+const MIN_NEW_DIGESTS_INCREMENTAL: usize = 2;
+const MIN_CORROBORATING_DIGESTS_FOR_ADD: usize = 2;
+const MAX_BATCH_DIGESTS: usize = 8;
+const MAX_SUPPORTING_DIGESTS: usize = 6;
+const MAX_EXISTING_PROCEDURES: usize = 10;
+const FALLBACK_REFS_PER_DIGEST: usize = 4;
+
+#[derive(Clone)]
+struct RepoDigestEntry {
+    digest_id: SemanticDigestId,
+    seq: u64,
+    episode: WorkEpisode,
+    digest: SemanticDigest,
+    is_failure_only: bool,
+    features: BTreeSet<String>,
+}
+
+impl RepoDigestEntry {
+    fn to_prompt_digest(&self) -> ProcedureDistillationDigest {
+        let app = &self.digest.application;
+        let mut refs = self.digest.selected_direct_refs.clone();
+        refs.sort();
+        refs.dedup();
+        refs.truncate(MAX_PROPOSAL_SOURCE_REFS);
+        ProcedureDistillationDigest {
+            digest_id: self.digest_id.to_string(),
+            episode_label: self.episode.phase_contract.phase_label.clone(),
+            episode_goal: self.episode.phase_contract.local_goal.clone(),
+            outcome_score: app.outcome_score,
+            is_failure_only: self.is_failure_only,
+            key_insight: app.key_insight.clone(),
+            approach: app.approach.clone(),
+            decision_highlights: app
+                .decision_delta
+                .iter()
+                .map(|d| format!("{}: {}", d.label, d.value))
+                .collect(),
+            failed_routes: app
+                .failed_routes
+                .iter()
+                .map(|d| format!("{}: {}", d.label, d.value))
+                .collect(),
+            direct_refs: refs,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ExistingProcedureTarget {
+    Active(Box<ProcedureRevision>),
+    Pending(Box<RevisionProposal>),
+}
+
+#[derive(Clone)]
+struct ExistingProcedureEntry {
+    candidate_id: String,
+    source: &'static str,
+    draft: ProcedureDraft,
+    evidence_refs: Vec<String>,
+    created_at_us: i64,
+    features: BTreeSet<String>,
+    target: ExistingProcedureTarget,
+}
+
+impl ExistingProcedureEntry {
+    fn to_prompt_existing(&self) -> ProcedureDistillationExisting {
+        ProcedureDistillationExisting {
+            candidate_id: self.candidate_id.clone(),
+            source: self.source,
+            kind: format!("{:?}", self.draft.kind).to_ascii_lowercase(),
+            title: self.draft.title.clone(),
+            summary: self.draft.summary.clone(),
+            stages: self.draft.actions.stages.clone(),
+            pitfalls: self.draft.pitfalls.clone(),
+            evidence_count: self.evidence_refs.len().max(1),
+            created_at_us: self.created_at_us,
+        }
+    }
+}
+
+fn is_failure_only_digest(digest: &SemanticDigest) -> bool {
+    digest
+        .application
+        .outcome_score
+        .is_some_and(|score| score < MIN_SUCCESS_OUTCOME_SCORE)
+}
+
+fn digest_search_text(episode: &WorkEpisode, digest: &SemanticDigest) -> String {
+    let mut parts = vec![
+        episode.phase_contract.phase_label.as_str(),
+        episode.phase_contract.local_goal.as_str(),
+    ];
+    if let Some(insight) = digest.application.key_insight.as_deref() {
+        parts.push(insight);
+    }
+    if let Some(approach) = digest.application.approach.as_deref() {
+        parts.push(approach);
+    }
+    for delta in digest
+        .application
+        .decision_delta
+        .iter()
+        .chain(&digest.application.failed_routes)
+    {
+        parts.push(delta.label.as_str());
+        parts.push(delta.value.as_str());
+    }
+    parts.join(" ")
+}
+
+fn procedure_features(draft: &ProcedureDraft) -> BTreeSet<String> {
+    feature_set(&format!(
+        "{} {} {} {}",
+        draft.title,
+        draft.summary,
+        draft.actions.stages.join(" "),
+        draft.pitfalls.join(" ")
+    ))
+}
+
+fn collect_repo_digests(
+    snapshot: &CurrentFacts,
+) -> Result<BTreeMap<RepositoryId, Vec<RepoDigestEntry>>, crate::semantic::SemanticServiceError> {
+    let episodes = super::synthesis::current_synthesis_episodes(snapshot)?;
+    let digests = current_digests_with_seq(snapshot);
+    let mut by_repo: BTreeMap<RepositoryId, Vec<RepoDigestEntry>> = BTreeMap::new();
+    for episode in episodes.values() {
+        let Some(repo_id) = episode.repository_instance_id else {
+            continue;
+        };
+        for digest_ref in &episode.semantic_digest_refs {
+            let Ok(digest_id) = SemanticDigestId::from_str(digest_ref) else {
+                continue;
+            };
+            let Some((digest, seq)) = digests.get(&digest_id) else {
+                continue;
+            };
+            if !digest_eligibility(digest, episode) {
+                continue;
+            }
+            let features = feature_set(&digest_search_text(episode, digest));
+            by_repo.entry(repo_id).or_default().push(RepoDigestEntry {
+                digest_id,
+                seq: *seq,
+                episode: episode.clone(),
+                digest: digest.clone(),
+                is_failure_only: is_failure_only_digest(digest),
+                features,
+            });
+        }
+    }
+    for entries in by_repo.values_mut() {
+        entries.sort_by(|a, b| {
+            a.seq
+                .cmp(&b.seq)
+                .then_with(|| a.digest_id.cmp(&b.digest_id))
+        });
+    }
+    Ok(by_repo)
+}
+
+fn collect_existing_procedures(
+    snapshot: &CurrentFacts,
+    view: &SemanticCurrentView,
+    repo_id: RepositoryId,
+) -> Vec<ExistingProcedureEntry> {
+    let mut out = Vec::new();
+    for rev in latest_repo_procedures(snapshot, repo_id) {
+        let draft = rev.draft.clone();
+        let features = procedure_features(&draft);
+        out.push(ExistingProcedureEntry {
+            candidate_id: rev.procedure_id.to_string(),
+            source: "active_procedure",
+            evidence_refs: draft.evidence_refs.clone(),
+            created_at_us: rev.created_at_us,
+            draft,
+            features,
+            target: ExistingProcedureTarget::Active(Box::new(rev)),
+        });
+    }
+    for proposal in view.proposals.values() {
+        if !matches!(
+            proposal.status,
+            ProposalStatus::Pending | ProposalStatus::Validating | ProposalStatus::Deferred
+        ) {
+            continue;
+        }
+        let ProposalPayload::Procedure(payload) = &proposal.payload else {
+            continue;
+        };
+        let draft = payload.draft();
+        if procedure_scope_repo(&draft.scope) != Some(repo_id) {
+            continue;
+        }
+        out.push(ExistingProcedureEntry {
+            candidate_id: proposal.proposal_id.to_string(),
+            source: "pending_proposal",
+            draft: draft.clone(),
+            evidence_refs: proposal.evidence_refs.clone(),
+            created_at_us: proposal.created_at_us,
+            features: procedure_features(draft),
+            target: ExistingProcedureTarget::Pending(Box::new(proposal.clone())),
+        });
+    }
+    out
+}
+
+fn repo_last_succeeded_watermark(
+    view: &RuntimeSchedulerView,
+    repo_key: &str,
+    config_hash: [u8; 32],
+) -> u64 {
+    view.jobs
+        .iter()
+        .filter(|job| {
+            job.kind == KIND
+                && job.config_hash == config_hash
+                && job.target_revision == repo_key
+                && job.state == JobStatus::Succeeded
+        })
+        .map(|job| job.target_watermark)
+        .max()
+        .unwrap_or(0)
+}
+
+fn repo_has_active_job(view: &RuntimeSchedulerView, repo_key: &str, config_hash: [u8; 32]) -> bool {
+    view.jobs.iter().any(|job| {
+        job.kind == KIND
+            && job.config_hash == config_hash
+            && job.target_revision == repo_key
+            && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+    })
+}
+
+pub(crate) fn job_budget(
+    planner: &SynthesisPlanner,
+    max_wall_time: Duration,
+) -> Result<JobBudget, crate::semantic::SemanticServiceError> {
+    let max_wall_time_ms = planner
+        .llm
+        .timeout
+        .seconds()
+        .saturating_mul(1_000)
+        .min(u64::try_from(max_wall_time.as_millis()).unwrap_or(u64::MAX))
+        .min(
+            planner
+                .llm
+                .daily_wall_time_budget
+                .seconds()
+                .saturating_mul(1_000),
+        );
+    if max_wall_time_ms == 0 {
+        return Err(crate::semantic::SemanticServiceError::InvalidInput);
+    }
+    Ok(JobBudget {
+        max_items: MAX_BATCH_DIGESTS as u32,
+        max_bytes: Some(256 * 1024),
+        max_input_tokens: Some(
+            planner
+                .llm
+                .daily_input_token_budget
+                .clamp(1, DISTILLATION_MAX_INPUT_TOKENS),
+        ),
+        max_output_tokens: Some(
+            planner
+                .llm
+                .daily_output_token_budget
+                .clamp(1, DISTILLATION_MAX_OUTPUT_TOKENS),
+        ),
+        max_calls: Some(1),
+        max_wall_time_ms,
+    })
+}
+
+fn idempotency_key(repo_id: RepositoryId, watermark: u64) -> String {
+    format!("{KIND}:{repo_id}:{watermark}")
+}
+
+pub(crate) fn plan_jobs(
+    snapshot: &CurrentFacts,
+    view: &RuntimeSchedulerView,
+    planner: &SynthesisPlanner,
+    effective_config_hash: [u8; 32],
+    max_wall_time: Duration,
+    limit: usize,
+) -> Result<Vec<DurableJob>, crate::semantic::SemanticServiceError> {
+    if limit == 0 || !planner.llm.enabled || planner.provider.is_none() {
+        return Ok(Vec::new());
+    }
+    let Ok(budget) = job_budget(planner, max_wall_time) else {
+        return Ok(Vec::new());
+    };
+    let by_repo = collect_repo_digests(snapshot)?;
+    if by_repo.is_empty() {
+        return Ok(Vec::new());
+    }
+    let semantic_view = SemanticCurrentView::from_rows(snapshot.frontier(), snapshot.other_rows())?;
+    let covered: BTreeSet<(String, [u8; 32])> = view
+        .jobs
+        .iter()
+        .filter(|job| job.kind == KIND && job.config_hash == effective_config_hash)
+        .map(|job| (job.idempotency_key.clone(), job.config_hash))
+        .collect();
+
+    let mut planned = Vec::new();
+    for (repo_id, entries) in by_repo {
+        let repo_key = repo_id.to_string();
+        if repo_has_active_job(view, &repo_key, effective_config_hash) {
+            continue;
+        }
+        let last_watermark = repo_last_succeeded_watermark(view, &repo_key, effective_config_hash);
+        let new_items: Vec<&RepoDigestEntry> = entries
+            .iter()
+            .filter(|entry| entry.seq > last_watermark)
+            .take(MAX_BATCH_DIGESTS)
+            .collect();
+        let has_existing =
+            !collect_existing_procedures(snapshot, &semantic_view, repo_id).is_empty();
+        let eligible = if has_existing {
+            new_items.len() >= MIN_NEW_DIGESTS_INCREMENTAL
+        } else {
+            let success_count = new_items.iter().filter(|e| !e.is_failure_only).count();
+            new_items.len() >= MIN_NEW_DIGESTS_INITIAL
+                && success_count >= MIN_SUCCESS_DIGESTS_INITIAL
+        };
+        if !eligible {
+            continue;
+        }
+        let Some(batch_watermark) = new_items.last().map(|entry| entry.seq.max(1)) else {
+            continue;
+        };
+        let key = idempotency_key(repo_id, batch_watermark);
+        if covered.contains(&(key.clone(), effective_config_hash)) {
+            continue;
+        }
+        planned.push(DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: key,
+            target_revision: repo_key,
+            target_watermark: batch_watermark,
+            target_generation: 1,
+            kind: KIND.into(),
+            algorithm_revision: KIND.into(),
+            model_id: Some(planner.llm.model.clone()),
+            priority: 3,
+            state: JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: effective_config_hash,
+            budget: budget.clone(),
+            terminal: None,
+            lease_until_us: None,
+        });
+        if planned.len() >= limit {
+            break;
+        }
+    }
+    Ok(planned)
+}
+
+fn select_batch_and_history(
+    snapshot: &CurrentFacts,
+    job: &DurableJob,
+) -> Option<(RepositoryId, Vec<RepoDigestEntry>, Vec<RepoDigestEntry>)> {
+    let repo_id = RepositoryId::from_str(&job.target_revision).ok()?;
+    let mut entries = collect_repo_digests(snapshot).ok()?.remove(&repo_id)?;
+    entries.retain(|entry| entry.seq <= job.target_watermark);
+    if entries.is_empty() {
+        return None;
+    }
+    let view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows()).ok()?;
+    let prev_watermark =
+        repo_last_succeeded_watermark(&view, &job.target_revision, job.config_hash);
+    let mut new_batch = Vec::new();
+    let mut history = Vec::new();
+    for entry in entries {
+        if entry.seq > prev_watermark {
+            new_batch.push(entry);
+        } else {
+            history.push(entry);
+        }
+    }
+    if new_batch.is_empty() {
+        return None;
+    }
+    new_batch.truncate(MAX_BATCH_DIGESTS);
+    Some((repo_id, new_batch, history))
+}
+
+pub(crate) fn is_current(snapshot: &CurrentFacts, job: &DurableJob) -> bool {
+    job.kind == KIND
+        && job.algorithm_revision == KIND
+        && select_batch_and_history(snapshot, job).is_some()
+}
+
+pub(crate) fn target_repository_and_refs(
+    snapshot: &CurrentFacts,
+    job: &DurableJob,
+) -> Option<(RepositoryId, Vec<String>)> {
+    let (repo_id, new_batch, history) = select_batch_and_history(snapshot, job)?;
+    let mut refs = Vec::new();
+    for entry in new_batch.iter().chain(history.iter()) {
+        refs.extend(entry.digest.selected_direct_refs.iter().cloned());
+    }
+    refs.sort();
+    refs.dedup();
+    Some((repo_id, refs))
+}
+
+fn select_existing_for_prompt(
+    mut existing: Vec<ExistingProcedureEntry>,
+    batch_features: &BTreeSet<String>,
+) -> Vec<ExistingProcedureEntry> {
+    if existing.len() <= MAX_EXISTING_PROCEDURES {
+        existing.sort_by(|a, b| {
+            b.created_at_us
+                .cmp(&a.created_at_us)
+                .then_with(|| a.candidate_id.cmp(&b.candidate_id))
+        });
+        return existing;
+    }
+    existing.sort_by(|a, b| {
+        let sa = lexical_similarity(batch_features, &a.features);
+        let sb = lexical_similarity(batch_features, &b.features);
+        sb.total_cmp(&sa)
+            .then_with(|| b.created_at_us.cmp(&a.created_at_us))
+            .then_with(|| a.candidate_id.cmp(&b.candidate_id))
+    });
+    existing.truncate(MAX_EXISTING_PROCEDURES);
+    existing
+}
+
+fn select_supporting_digests(
+    history: Vec<RepoDigestEntry>,
+    existing: &[ExistingProcedureEntry],
+    batch_features: &BTreeSet<String>,
+) -> Vec<RepoDigestEntry> {
+    if history.is_empty() {
+        return Vec::new();
+    }
+    let lineage_ids: BTreeSet<&str> = existing
+        .iter()
+        .flat_map(|proc| proc.evidence_refs.iter().map(String::as_str))
+        .collect();
+    let mut ranked: Vec<(bool, f64, u8, RepoDigestEntry)> = history
+        .into_iter()
+        .map(|entry| {
+            let in_lineage = lineage_ids.contains(entry.digest_id.to_string().as_str());
+            let sim = lexical_similarity(batch_features, &entry.features);
+            let score = entry.digest.application.outcome_score.unwrap_or(60);
+            (in_lineage, sim, score, entry)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.seq.cmp(&a.3.seq))
+    });
+    ranked
+        .into_iter()
+        .take(MAX_SUPPORTING_DIGESTS)
+        .map(|(_, _, _, entry)| entry)
+        .collect()
+}
+
+fn select_op_source_refs(
+    cited_digests: &[String],
+    cited_refs: &[String],
+    digest_map: &BTreeMap<String, &RepoDigestEntry>,
+) -> Vec<String> {
+    let mut valid = BTreeSet::new();
+    let mut fallback = Vec::new();
+    for sdig in cited_digests {
+        let Some(entry) = digest_map.get(sdig) else {
+            continue;
+        };
+        for r in &entry.digest.selected_direct_refs {
+            valid.insert(r.as_str());
+        }
+        for r in entry
+            .digest
+            .selected_direct_refs
+            .iter()
+            .take(FALLBACK_REFS_PER_DIGEST)
+        {
+            fallback.push(r.clone());
+        }
+    }
+    let mut chosen: Vec<String> = cited_refs
+        .iter()
+        .filter(|r| valid.contains(r.as_str()))
+        .cloned()
+        .collect();
+    chosen.sort();
+    chosen.dedup();
+    chosen.truncate(MAX_PROPOSAL_SOURCE_REFS);
+    if !chosen.is_empty() {
+        return chosen;
+    }
+    fallback.sort();
+    fallback.dedup();
+    fallback.truncate(MAX_PROPOSAL_SOURCE_REFS);
+    fallback
+}
+
+fn apply_distillation_ops(
+    ctx: &EmitCtx<'_>,
+    repo_id: RepositoryId,
+    ops: Vec<ProcedureDistillationOp>,
+    existing_map: &BTreeMap<String, ExistingProcedureEntry>,
+    digest_map: &BTreeMap<String, &RepoDigestEntry>,
+    new_digest_ids: &[String],
+    latest_episode_time_us: i64,
+) -> (Vec<JournalEventDraft>, usize) {
+    let mut events = Vec::new();
+    let mut applied = 0_usize;
+    let mut used_targets = BTreeSet::new();
+
+    for op in ops {
+        let mut cited_digests: Vec<String> = op
+            .supporting_digests
+            .into_iter()
+            .filter(|id| digest_map.contains_key(id))
+            .collect();
+        cited_digests.sort();
+        cited_digests.dedup();
+
+        match op.action {
+            AssetReconcileAction::Skip => {
+                let Some(tid) = op.target_id.as_deref() else {
+                    continue;
+                };
+                if used_targets.contains(tid) {
+                    continue;
+                }
+                let digests = if cited_digests.is_empty() {
+                    new_digest_ids.to_vec()
+                } else {
+                    cited_digests
+                };
+                if digests.is_empty() {
+                    continue;
+                }
+                if let Some(existing) = existing_map.get(tid)
+                    && let ExistingProcedureTarget::Pending(proposal) = &existing.target
+                    && digests.iter().any(|d| !proposal.evidence_refs.contains(d))
+                    && ctx.emit_pending_successor(
+                        &mut events,
+                        proposal.proposal_id,
+                        None,
+                        &digests,
+                        &[],
+                    )
+                {
+                    used_targets.insert(tid.to_owned());
+                    applied += 1;
+                }
+            }
+            AssetReconcileAction::Add => {
+                if cited_digests.len() < MIN_CORROBORATING_DIGESTS_FOR_ADD {
+                    tracing::info!(
+                        target: "evertrace_lifecycle",
+                        repo = %repo_id,
+                        cited = cited_digests.len(),
+                        "blocked procedure distillation add without multi-digest corroboration"
+                    );
+                    continue;
+                }
+                let has_success = cited_digests.iter().any(|id| {
+                    digest_map
+                        .get(id)
+                        .is_some_and(|entry| !entry.is_failure_only)
+                });
+                if !has_success {
+                    tracing::info!(
+                        target: "evertrace_lifecycle",
+                        repo = %repo_id,
+                        "blocked procedure distillation add backed only by failed episodes"
+                    );
+                    continue;
+                }
+                let Some(content) = op.procedure else {
+                    continue;
+                };
+                if content.stage_alignment.is_some() {
+                    continue;
+                }
+                let source_refs =
+                    select_op_source_refs(&cited_digests, &op.supporting_refs, digest_map);
+                if source_refs.is_empty() {
+                    continue;
+                }
+                let mut draft = ProcedureDraft {
+                    scope: ProcedureScope::Repository {
+                        repository_id: repo_id,
+                    },
+                    title: content.title,
+                    summary: content.summary,
+                    kind: content.procedure_kind,
+                    when: content.when,
+                    condition_ir_version: 1,
+                    applicability_expr: content.applicability_expr,
+                    avoid_expr: content.avoid_expr,
+                    completion_expr: content.completion_expr,
+                    stage_alignment: None,
+                    actions: content.actions,
+                    done: content.done,
+                    pitfalls: content.pitfalls,
+                    evidence_refs: source_refs.clone(),
+                    support_revision_refs: Vec::new(),
+                };
+                normalize_procedure_draft(&mut draft);
+                if draft.validate().is_err() {
+                    continue;
+                }
+                let payload = ProcedureProposalPayload::Create { draft };
+                if ctx.submit_proposal(
+                    &mut events,
+                    &cited_digests,
+                    &source_refs,
+                    ProposalTargetKind::Procedure,
+                    None,
+                    None,
+                    payload.operation(),
+                    ProposalPayload::Procedure(Box::new(payload)),
+                ) {
+                    applied += 1;
+                }
+            }
+            AssetReconcileAction::Update => {
+                let Some(tid) = op.target_id.as_deref() else {
+                    continue;
+                };
+                if used_targets.contains(tid) {
+                    continue;
+                }
+                let Some(existing) = existing_map.get(tid) else {
+                    continue;
+                };
+                if latest_episode_time_us < existing.created_at_us {
+                    tracing::warn!(
+                        target: "evertrace_lifecycle",
+                        repo = %repo_id,
+                        target = %tid,
+                        latest_episode_time_us,
+                        target_created_at_us = existing.created_at_us,
+                        "blocked procedure distillation update from older episode batch"
+                    );
+                    continue;
+                }
+                let Some(content) = op.procedure else {
+                    continue;
+                };
+                if content.stage_alignment.is_some() {
+                    continue;
+                }
+                let digests = if cited_digests.is_empty() {
+                    new_digest_ids.to_vec()
+                } else {
+                    cited_digests
+                };
+                let source_refs = select_op_source_refs(&digests, &op.supporting_refs, digest_map);
+                let mut draft = ProcedureDraft {
+                    scope: existing.draft.scope.clone(),
+                    title: content.title,
+                    summary: content.summary,
+                    kind: content.procedure_kind,
+                    when: content.when,
+                    condition_ir_version: 1,
+                    applicability_expr: content.applicability_expr,
+                    avoid_expr: content.avoid_expr,
+                    completion_expr: content.completion_expr,
+                    stage_alignment: None,
+                    actions: content.actions,
+                    done: content.done,
+                    pitfalls: content.pitfalls,
+                    evidence_refs: merge_bounded_refs(
+                        &existing.draft.evidence_refs,
+                        &source_refs,
+                        MAX_DOMAIN_REFS,
+                    ),
+                    support_revision_refs: Vec::new(),
+                };
+                normalize_procedure_draft(&mut draft);
+                if draft.validate().is_err() {
+                    continue;
+                }
+                let ok = match &existing.target {
+                    ExistingProcedureTarget::Pending(proposal) => {
+                        let next_pl = match &proposal.payload {
+                            ProposalPayload::Procedure(pl) => match pl.as_ref() {
+                                ProcedureProposalPayload::Create { .. } => {
+                                    ProcedureProposalPayload::Create { draft }
+                                }
+                                ProcedureProposalPayload::Replace { .. } => {
+                                    ProcedureProposalPayload::Replace { draft }
+                                }
+                            },
+                            _ => continue,
+                        };
+                        ctx.emit_pending_successor(
+                            &mut events,
+                            proposal.proposal_id,
+                            Some(ProposalPayload::Procedure(Box::new(next_pl))),
+                            &digests,
+                            &source_refs,
+                        )
+                    }
+                    ExistingProcedureTarget::Active(proc_rev) => {
+                        let payload = ProcedureProposalPayload::Replace { draft };
+                        ctx.submit_proposal(
+                            &mut events,
+                            &digests,
+                            &source_refs,
+                            ProposalTargetKind::Procedure,
+                            Some(ProposalTargetId::Procedure(proc_rev.procedure_id)),
+                            Some(proc_rev.revision_id),
+                            ProposalOperation::Replace,
+                            ProposalPayload::Procedure(Box::new(payload)),
+                        )
+                    }
+                };
+                if ok {
+                    used_targets.insert(tid.to_owned());
+                    applied += 1;
+                }
+            }
+        }
+    }
+
+    (events, applied)
+}
+
+pub(crate) async fn execute<F, Fut>(
+    writer: &crate::WriterHandle,
+    planner: &SynthesisPlanner,
+    current: CurrentFacts,
+    job: &DurableJob,
+    occurred_at_us: i64,
+    admission: F,
+) -> Result<(JournalCommand, u64, u64, u64), crate::semantic::SemanticServiceError>
+where
+    F: Fn(Vec<String>) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
+{
+    let (repo_id, new_batch, history) = select_batch_and_history(&current, job)
+        .ok_or(crate::semantic::SemanticServiceError::BaseConflict)?;
+
+    let latest_episode_time_us = new_batch
+        .iter()
+        .map(|entry| episode_event_time_us(&current, &entry.digest, occurred_at_us))
+        .max()
+        .unwrap_or(occurred_at_us);
+
+    let mut batch_features = BTreeSet::new();
+    for entry in &new_batch {
+        batch_features.extend(entry.features.iter().cloned());
+    }
+
+    let pre_view = SemanticCurrentView::from_rows(current.frontier(), current.other_rows())?;
+    let existing_for_prompt = select_existing_for_prompt(
+        collect_existing_procedures(&current, &pre_view, repo_id),
+        &batch_features,
+    );
+    let supporting = select_supporting_digests(history, &existing_for_prompt, &batch_features);
+
+    let mut all_source_refs = Vec::new();
+    for entry in new_batch.iter().chain(supporting.iter()) {
+        all_source_refs.extend(entry.digest.selected_direct_refs.iter().cloned());
+    }
+    all_source_refs.sort();
+    all_source_refs.dedup();
+
+    let scope = EventScope::default();
+    let input = ProcedureDistillationInput {
+        latest_episode_time_us,
+        existing_procedures: existing_for_prompt
+            .iter()
+            .map(ExistingProcedureEntry::to_prompt_existing)
+            .collect(),
+        new_digests: new_batch
+            .iter()
+            .map(RepoDigestEntry::to_prompt_digest)
+            .collect(),
+        supporting_digests: supporting
+            .iter()
+            .map(RepoDigestEntry::to_prompt_digest)
+            .collect(),
+    };
+    drop(current);
+
+    let Some(provider) = planner.provider.as_ref() else {
+        return Err(crate::semantic::SemanticServiceError::InvalidInput);
+    };
+    let check_all = || {
+        let refs = all_source_refs.clone();
+        let admission = &admission;
+        async move {
+            for chunk in refs.chunks(64) {
+                admission(chunk.to_vec()).await?;
+            }
+            Ok(())
+        }
+    };
+    let max_out = job
+        .budget
+        .max_output_tokens
+        .unwrap_or(DISTILLATION_MAX_OUTPUT_TOKENS);
+    let outcome = provider
+        .distill_procedures(&input, max_out, &check_all)
+        .await
+        .map_err(|err| {
+            tracing::warn!(
+                target: "evertrace_lifecycle",
+                repo = %repo_id,
+                error = ?err,
+                "procedure distillation provider call failed"
+            );
+            match err {
+                ProviderError::Schema => crate::semantic::SemanticServiceError::InvalidInput,
+                _ => crate::semantic::SemanticServiceError::BaseConflict,
+            }
+        })?;
+
+    for chunk in all_source_refs.chunks(64) {
+        admission(chunk.to_vec())
+            .await
+            .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
+    }
+
+    let (mut events, applied) = if outcome.output.ops.is_empty() {
+        (Vec::new(), 0)
+    } else {
+        let fresh = writer
+            .project_current(true)
+            .await
+            .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
+        let view = SemanticCurrentView::from_rows(fresh.frontier(), fresh.other_rows())?;
+        let existing_map: BTreeMap<String, ExistingProcedureEntry> =
+            collect_existing_procedures(&fresh, &view, repo_id)
+                .into_iter()
+                .map(|entry| (entry.candidate_id.clone(), entry))
+                .collect();
+        let digest_map: BTreeMap<String, &RepoDigestEntry> = new_batch
+            .iter()
+            .chain(supporting.iter())
+            .map(|entry| (entry.digest_id.to_string(), entry))
+            .collect();
+        let new_digest_ids: Vec<String> = new_batch
+            .iter()
+            .map(|entry| entry.digest_id.to_string())
+            .collect();
+        let deletion_admission = ObjectDeletionCandidateAdmissionView::for_candidate_refs_current(
+            &fresh,
+            &all_source_refs,
+        )?;
+        let ctx = EmitCtx {
+            view: &view,
+            deletion_admission: &deletion_admission,
+            scope: &scope,
+            config_hash: job.config_hash,
+            occurred_at_us,
+            algorithm_revision: KIND,
+            evidence_digests: Vec::new(),
+        };
+        apply_distillation_ops(
+            &ctx,
+            repo_id,
+            outcome.output.ops,
+            &existing_map,
+            &digest_map,
+            &new_digest_ids,
+            latest_episode_time_us,
+        )
+    };
+
+    let mut terminal = job.clone();
+    terminal.state = JobStatus::Succeeded;
+    terminal.lease_until_us = None;
+    terminal.terminal = Some(Box::new(JobTerminalAudit {
+        outcome: JobTerminalOutcome::Succeeded,
+        reason: JobTerminalReason::Completed,
+        result_ref: Some(format!("{repo_id}:{applied}")),
+    }));
+    events.push(system_event(
+        occurred_at_us,
+        &scope,
+        job.config_hash,
+        KIND,
+        JournalPayload::JobState(terminal),
+    ));
+
+    let command = JournalCommand::new(CommandId::new_v7(), events)
+        .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
+    Ok((
+        command,
+        outcome.input_tokens,
+        outcome.output_tokens,
+        outcome.wall_time_us,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ProviderProcedureContent;
+    use evertrace_domain::{
+        ids::{RevisionProposalId, TaskId, WorkEpisodeId, WorkstreamId},
+        procedure::{ProcedureActions, ProcedureDone, ProcedureKind, ProcedureWhen},
+        revision::RevisionId,
+        semantic::{
+            ConstraintExpr, ConstraintField, ConstraintValue, SemanticCompleteness,
+            SemanticDigestApplication, SemanticDigestStatus, SemanticDigestTrigger,
+        },
+        work::{
+            BoundaryStatus, CaptureSummary, EpisodeLifecycle, PendingDeltaStats, PhaseContract,
+            PhaseKind,
+        },
+    };
+
+    fn sample_entry(
+        repo: RepositoryId,
+        seq: u64,
+        score: u8,
+        obs: &str,
+        label: &str,
+    ) -> RepoDigestEntry {
+        let ep = WorkEpisode {
+            episode_id: WorkEpisodeId::new_v7(),
+            revision_id: RevisionId::new_v7(),
+            predecessor_revision_id: None,
+            revision_generation: 1,
+            task_id: TaskId::new_v7(),
+            workstream_id: WorkstreamId::new_v7(),
+            repository_instance_id: Some(repo),
+            worktree_instance_id: None,
+            phase_contract: PhaseContract {
+                local_goal: label.into(),
+                phase_kind: PhaseKind::Verify,
+                phase_label: label.into(),
+                primary_targets: Vec::new(),
+                entry_conditions: Vec::new(),
+                acceptance_boundary: "verified".into(),
+                expected_state_transition: "done".into(),
+            },
+            lifecycle_status: EpisodeLifecycle::Closed,
+            boundary_status: BoundaryStatus::Confirmed,
+            source_watermark: seq,
+            semantic_watermark: seq,
+            confirmation_watermark: seq,
+            capture_watermark: seq,
+            entry_worktree_snapshot_id: None,
+            exit_worktree_snapshot_id: None,
+            session_ids: vec!["s1".into()],
+            execution_lane_ids: Vec::new(),
+            attempt_ids: Vec::new(),
+            competing_attempt_group_ids: Vec::new(),
+            operation_burst_refs: Vec::new(),
+            worktree_transition_refs: Vec::new(),
+            failed_attempt_ids: Vec::new(),
+            interrupted_attempt_ids: Vec::new(),
+            returned_but_unselected_attempt_ids: Vec::new(),
+            selected_attempt_ids: Vec::new(),
+            failure_refs: Vec::new(),
+            interruption_refs: Vec::new(),
+            completed_outcome_refs: Vec::new(),
+            selected_outcome_refs: Vec::new(),
+            verification_refs: Vec::new(),
+            open_loops: Vec::new(),
+            checkpoint_refs: Vec::new(),
+            capture_receipt_revision_ids: Vec::new(),
+            capture_gap_refs: Vec::new(),
+            capture_outage_refs: Vec::new(),
+            pending_delta_stats: PendingDeltaStats::default(),
+            pending_semantic_delta: None,
+            boundary_candidate: None,
+            capture_summary: CaptureSummary::default(),
+            segmentation_correction_refs: Vec::new(),
+            work_artifact_refs: Vec::new(),
+            semantic_digest_refs: Vec::new(),
+            source_observation_refs: Vec::new(),
+        };
+        let digest_id = SemanticDigestId::new_v7();
+        let digest = SemanticDigest {
+            semantic_digest_id: digest_id,
+            episode_id: Some(ep.episode_id),
+            episode_revision_id: Some(ep.revision_id),
+            task_id: Some(ep.task_id),
+            repository_id: Some(repo),
+            worktree_id: None,
+            from_watermark: 0,
+            to_watermark: seq,
+            episode_source_watermark: Some(seq),
+            episode_confirmation_watermark: Some(seq),
+            trigger: SemanticDigestTrigger::EpisodeFinalization,
+            status: SemanticDigestStatus::LlmEnriched,
+            selected_direct_refs: vec![obs.into()],
+            application: SemanticDigestApplication {
+                decision_delta: Vec::new(),
+                failed_routes: Vec::new(),
+                outcome_delta: Vec::new(),
+                open_loops: Vec::new(),
+                resolved_items: Vec::new(),
+                progress_delta: Vec::new(),
+                omissions: Vec::new(),
+                candidates: Vec::new(),
+                completeness: SemanticCompleteness::Complete,
+                approach: Some(format!("1. Executed {label}")),
+                key_insight: Some(format!("Insight for {label}")),
+                outcome_score: Some(score),
+                has_exploration: Some(true),
+                has_user_correction: Some(false),
+            },
+            model_id: "test-model".into(),
+            prompt_hash: [1; 32],
+            schema_version: 1,
+            algorithm_revision: evertrace_store::SEMANTIC_SYNTHESIS_JOB_KIND.into(),
+            effective_config_hash: [2; 32],
+            job_fingerprint: [3; 32],
+            created_at_us: 10_000,
+            source_target: None,
+        };
+        let features = feature_set(&digest_search_text(&ep, &digest));
+        let is_failure_only = is_failure_only_digest(&digest);
+        RepoDigestEntry {
+            digest_id,
+            seq,
+            episode: ep,
+            digest,
+            is_failure_only,
+            features,
+        }
+    }
+
+    fn sample_procedure_content(title: &str) -> ProviderProcedureContent {
+        let eq = |field, val: &str| ConstraintExpr::Eq {
+            field,
+            value: ConstraintValue::Text(val.into()),
+        };
+        ProviderProcedureContent {
+            title: title.into(),
+            summary: "Rebuild signed artifacts in a staging dir and verify before swap.".into(),
+            procedure_kind: ProcedureKind::Guardrail,
+            when: ProcedureWhen {
+                goals: vec!["update signed release outputs".into()],
+                targets: vec!["artifact directory".into()],
+                signals: vec!["existing signed output needs edit".into()],
+                stage: "deliver".into(),
+                requires: vec!["verification assertions".into()],
+                excludes: vec!["in-place edits".into()],
+            },
+            applicability_expr: eq(ConstraintField::PhaseKind, "deliver"),
+            avoid_expr: eq(ConstraintField::VerifierState, "failed"),
+            completion_expr: eq(ConstraintField::VerifierState, "passed"),
+            stage_alignment: None,
+            actions: ProcedureActions {
+                stages: vec![
+                    "Rebuild artifacts in a staging directory".into(),
+                    "Run invariant assertions".into(),
+                    "Swap verified files atomically".into(),
+                ],
+                branches: Vec::new(),
+                avoid: vec!["Overwrite signed files in place".into()],
+            },
+            done: ProcedureDone {
+                success: vec!["All assertions pass and hashes updated".into()],
+                abort: vec!["Any assertion fails".into()],
+                verify: vec!["Recompute file sha256".into()],
+            },
+            pitfalls: vec!["Editing final outputs in place leaves partial corruption".into()],
+        }
+    }
+
+    #[test]
+    fn distillation_ops_enforce_multi_digest_gate_and_pending_update_time_guard() {
+        let repo = RepositoryId::new_v7();
+        let e1 = sample_entry(repo, 10, 85, "obs:0001", "Staging swap A");
+        let e2 = sample_entry(repo, 11, 88, "obs:0002", "Staging swap B");
+        let e_fail = sample_entry(repo, 12, 30, "obs:0003", "Failed attempt C");
+        let e_fail2 = sample_entry(repo, 13, 25, "obs:0004", "Failed attempt D");
+
+        let digest_map: BTreeMap<String, &RepoDigestEntry> = [
+            (e1.digest_id.to_string(), &e1),
+            (e2.digest_id.to_string(), &e2),
+            (e_fail.digest_id.to_string(), &e_fail),
+            (e_fail2.digest_id.to_string(), &e_fail2),
+        ]
+        .into_iter()
+        .collect();
+        let new_ids = vec![e1.digest_id.to_string(), e2.digest_id.to_string()];
+
+        let view = SemanticCurrentView::default();
+        let admission = ObjectDeletionCandidateAdmissionView::from_rows(&[]).unwrap();
+        let scope = EventScope::default();
+        let ctx = EmitCtx {
+            view: &view,
+            deletion_admission: &admission,
+            scope: &scope,
+            config_hash: [9; 32],
+            occurred_at_us: 20_000,
+            algorithm_revision: KIND,
+            evidence_digests: Vec::new(),
+        };
+
+        // Single digest add must be rejected by code hard gate.
+        let single_op = ProcedureDistillationOp {
+            action: AssetReconcileAction::Add,
+            target_id: None,
+            supporting_digests: vec![e1.digest_id.to_string()],
+            supporting_refs: vec!["obs:0001".into()],
+            procedure: Some(Box::new(sample_procedure_content("One-off SOP"))),
+            reason: None,
+        };
+        let (ev, count) = apply_distillation_ops(
+            &ctx,
+            repo,
+            vec![single_op],
+            &BTreeMap::new(),
+            &digest_map,
+            &new_ids,
+            20_000,
+        );
+        assert_eq!(count, 0);
+        assert!(ev.is_empty());
+
+        // Failure-only digests (even >= 2) must not create a new procedure.
+        let fail_only_op = ProcedureDistillationOp {
+            action: AssetReconcileAction::Add,
+            target_id: None,
+            supporting_digests: vec![e_fail.digest_id.to_string(), e_fail2.digest_id.to_string()],
+            supporting_refs: vec!["obs:0003".into(), "obs:0004".into()],
+            procedure: Some(Box::new(sample_procedure_content("Unverified SOP"))),
+            reason: None,
+        };
+        let (ev, count) = apply_distillation_ops(
+            &ctx,
+            repo,
+            vec![fail_only_op],
+            &BTreeMap::new(),
+            &digest_map,
+            &new_ids,
+            20_000,
+        );
+        assert_eq!(count, 0);
+        assert!(ev.is_empty());
+
+        // Two corroborating digests with >= 1 success create a Repository-scoped procedure.
+        let good_add = ProcedureDistillationOp {
+            action: AssetReconcileAction::Add,
+            target_id: None,
+            supporting_digests: vec![e1.digest_id.to_string(), e2.digest_id.to_string()],
+            supporting_refs: vec!["obs:0001".into(), "obs:0002".into()],
+            procedure: Some(Box::new(sample_procedure_content(
+                "Safe Staging Artifact Replacement",
+            ))),
+            reason: Some("Recurring pattern".into()),
+        };
+        let (ev, count) = apply_distillation_ops(
+            &ctx,
+            repo,
+            vec![good_add],
+            &BTreeMap::new(),
+            &digest_map,
+            &new_ids,
+            20_000,
+        );
+        assert_eq!(count, 1);
+        assert_eq!(ev.len(), 1);
+        let JournalPayload::RevisionProposalRecorded(created) = &ev[0].payload else {
+            panic!("expected RevisionProposalRecorded");
+        };
+        assert_eq!(created.evidence_refs.len(), 2);
+        let ProposalPayload::Procedure(pl) = &created.payload else {
+            panic!("expected Procedure payload");
+        };
+        assert_eq!(
+            pl.draft().scope,
+            ProcedureScope::Repository {
+                repository_id: repo,
+            }
+        );
+
+        // Update on pending proposal respects time-order guard and merges new digest evidence.
+        let mut existing = (**created).clone();
+        existing.proposal_id = RevisionProposalId::new_v7();
+        existing.created_at_us = 15_000;
+        let mut view2 = SemanticCurrentView::default();
+        view2
+            .proposals
+            .insert(existing.proposal_id, existing.clone());
+        let existing_entry = ExistingProcedureEntry {
+            candidate_id: existing.proposal_id.to_string(),
+            source: "pending_proposal",
+            draft: pl.draft().clone(),
+            evidence_refs: existing.evidence_refs.clone(),
+            created_at_us: existing.created_at_us,
+            features: procedure_features(pl.draft()),
+            target: ExistingProcedureTarget::Pending(Box::new(existing.clone())),
+        };
+        let existing_map: BTreeMap<String, ExistingProcedureEntry> =
+            [(existing_entry.candidate_id.clone(), existing_entry)]
+                .into_iter()
+                .collect();
+        let ctx2 = EmitCtx {
+            view: &view2,
+            deletion_admission: &admission,
+            scope: &scope,
+            config_hash: [9; 32],
+            occurred_at_us: 25_000,
+            algorithm_revision: KIND,
+            evidence_digests: Vec::new(),
+        };
+
+        let update_op = ProcedureDistillationOp {
+            action: AssetReconcileAction::Update,
+            target_id: Some(existing.proposal_id.to_string()),
+            supporting_digests: vec![e_fail.digest_id.to_string()],
+            supporting_refs: vec!["obs:0003".into()],
+            procedure: Some(Box::new(sample_procedure_content(
+                "Safe Staging Artifact Replacement (with Pitfall)",
+            ))),
+            reason: Some("Added pitfall".into()),
+        };
+        // Older batch time (< 15_000) must be blocked.
+        let (blocked_ev, blocked_cnt) = apply_distillation_ops(
+            &ctx2,
+            repo,
+            vec![update_op.clone()],
+            &existing_map,
+            &digest_map,
+            &new_ids,
+            10_000,
+        );
+        assert_eq!(blocked_cnt, 0);
+        assert!(blocked_ev.is_empty());
+
+        // Newer batch time (>= 15_000) updates in place and accumulates evidence.
+        let (upd_ev, upd_cnt) = apply_distillation_ops(
+            &ctx2,
+            repo,
+            vec![update_op],
+            &existing_map,
+            &digest_map,
+            &new_ids,
+            25_000,
+        );
+        assert_eq!(upd_cnt, 1);
+        let JournalPayload::RevisionProposalRecorded(updated) = &upd_ev[0].payload else {
+            panic!("expected updated RevisionProposalRecorded");
+        };
+        assert_eq!(updated.proposal_id, existing.proposal_id);
+        assert_eq!(
+            updated.review_reason.as_deref(),
+            Some("procedure_distillation_v1")
+        );
+        assert!(
+            updated
+                .evidence_refs
+                .contains(&e_fail.digest_id.to_string())
+        );
+        assert_eq!(updated.evidence_refs.len(), 3);
+    }
+
+    #[test]
+    fn plan_jobs_enforces_initial_and_incremental_thresholds_with_watermark_cursor() {
+        use evertrace_domain::config::LlmConfig;
+        use evertrace_store::{ObjectFamily, ObjectRow, ObjectRowClass, ProjectionSnapshot};
+
+        let repo = RepositoryId::new_v7();
+        let cfg_hash = [5; 32];
+        let llm = LlmConfig {
+            enabled: true,
+            model: "test-model".into(),
+            api_key_env: "PATH".into(),
+            ..LlmConfig::default()
+        };
+        let planner = SynthesisPlanner::new(llm);
+
+        let make_rows = |entries: &[RepoDigestEntry], extra: Vec<ObjectRow>| {
+            let mut rows = Vec::new();
+            for entry in entries {
+                let mut ep = entry.episode.clone();
+                ep.semantic_digest_refs = vec![entry.digest_id.to_string()];
+                rows.push(ObjectRow {
+                    row_id: format!("object:work_episode:{}", ep.revision_id),
+                    row_class: Some(ObjectRowClass::Object),
+                    object_family: Some(ObjectFamily::Work),
+                    object_kind: Some("work_episode".into()),
+                    object_id: Some(ep.episode_id.to_string()),
+                    current_revision_id: Some(ep.revision_id.to_string()),
+                    repository_id: Some(repo.to_string()),
+                    task_id: Some(ep.task_id.to_string()),
+                    workstream_id: Some(ep.workstream_id.to_string()),
+                    source_event_seq: entry.seq,
+                    projection_generation: 1,
+                    payload_json: Some(
+                        serde_json::to_string(&JournalPayload::WorkEpisodeRecorded(Box::new(ep)))
+                            .unwrap()
+                            .into(),
+                    ),
+                    ..ObjectRow::default()
+                });
+                rows.push(ObjectRow {
+                    row_id: format!("object:semantic_digest:{}", entry.digest_id),
+                    row_class: Some(ObjectRowClass::Object),
+                    object_family: Some(ObjectFamily::Work),
+                    object_kind: Some("semantic_digest".into()),
+                    object_id: Some(entry.digest_id.to_string()),
+                    current_revision_id: Some(entry.digest_id.to_string()),
+                    repository_id: Some(repo.to_string()),
+                    task_id: Some(entry.episode.task_id.to_string()),
+                    workstream_id: Some(entry.episode.workstream_id.to_string()),
+                    source_event_seq: entry.seq,
+                    projection_generation: 1,
+                    payload_json: Some(
+                        serde_json::to_string(&JournalPayload::SemanticDigestRecorded(Box::new(
+                            entry.digest.clone(),
+                        )))
+                        .unwrap()
+                        .into(),
+                    ),
+                    ..ObjectRow::default()
+                });
+            }
+            rows.extend(extra);
+            let frontier = rows.iter().map(|r| r.source_event_seq).max().unwrap_or(1);
+            CurrentFacts::try_from(ProjectionSnapshot { frontier, rows }).unwrap()
+        };
+
+        let e1 = sample_entry(repo, 10, 80, "obs:1", "Run A");
+        let e2 = sample_entry(repo, 11, 82, "obs:2", "Run B");
+        let e3 = sample_entry(repo, 12, 35, "obs:3", "Run C fail");
+        let e4 = sample_entry(repo, 13, 85, "obs:4", "Run D");
+        let e5 = sample_entry(repo, 14, 90, "obs:5", "Run E");
+
+        // Only 2 digests (< MIN_NEW_DIGESTS_INITIAL=3): should not plan.
+        let snap2 = make_rows(&[e1.clone(), e2.clone()], Vec::new());
+        let view_empty =
+            RuntimeSchedulerView::from_rows(snap2.frontier(), snap2.other_rows()).unwrap();
+        let jobs = plan_jobs(
+            &snap2,
+            &view_empty,
+            &planner,
+            cfg_hash,
+            Duration::from_secs(60),
+            4,
+        )
+        .unwrap();
+        assert!(jobs.is_empty());
+
+        // 3 digests with >=2 successes: plans 1 job with watermark=12.
+        let snap3 = make_rows(&[e1.clone(), e2.clone(), e3.clone()], Vec::new());
+        let view3 = RuntimeSchedulerView::from_rows(snap3.frontier(), snap3.other_rows()).unwrap();
+        let jobs3 = plan_jobs(
+            &snap3,
+            &view3,
+            &planner,
+            cfg_hash,
+            Duration::from_secs(60),
+            4,
+        )
+        .unwrap();
+        assert_eq!(jobs3.len(), 1);
+        assert_eq!(jobs3[0].target_revision, repo.to_string());
+        assert_eq!(jobs3[0].target_watermark, 12);
+
+        // Once that job succeeds and a pending procedure exists, 2 new digests (seq 13, 14)
+        // satisfy the incremental threshold (>=2) and advance watermark to 14.
+        let mut done_job = jobs3[0].clone();
+        done_job.state = JobStatus::Succeeded;
+        done_job.terminal = Some(Box::new(JobTerminalAudit {
+            outcome: JobTerminalOutcome::Succeeded,
+            reason: JobTerminalReason::Completed,
+            result_ref: Some(format!("{repo}:1")),
+        }));
+        let existing_proc = {
+            let mut draft = ProcedureDraft {
+                scope: ProcedureScope::Repository {
+                    repository_id: repo,
+                },
+                title: "Existing".into(),
+                summary: "Existing summary".into(),
+                kind: ProcedureKind::Guardrail,
+                when: sample_procedure_content("Existing").when,
+                condition_ir_version: 1,
+                applicability_expr: sample_procedure_content("Existing").applicability_expr,
+                avoid_expr: sample_procedure_content("Existing").avoid_expr,
+                completion_expr: sample_procedure_content("Existing").completion_expr,
+                stage_alignment: None,
+                actions: sample_procedure_content("Existing").actions,
+                done: sample_procedure_content("Existing").done,
+                pitfalls: Vec::new(),
+                evidence_refs: vec!["obs:1".into()],
+                support_revision_refs: Vec::new(),
+            };
+            normalize_procedure_draft(&mut draft);
+            let mut proposal = RevisionProposal {
+                proposal_id: RevisionProposalId::new_v7(),
+                proposal_revision_id: RevisionId::new_v7(),
+                parent_proposal_revision_id: None,
+                target_kind: ProposalTargetKind::Procedure,
+                target_id: None,
+                base_revision_id: None,
+                operation: ProposalOperation::Create,
+                payload: ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Create {
+                    draft,
+                })),
+                evidence_refs: vec![e1.digest_id.to_string(), e2.digest_id.to_string()],
+                source_cohort_refs: vec!["obs:1".into()],
+                source_cohort_hash: [0; 32],
+                fingerprint: [0; 32],
+                eligibility: evertrace_domain::semantic::ProposalEligibility::ManualRequired,
+                status: ProposalStatus::Pending,
+                waiting_on: Vec::new(),
+                review_reason: Some(KIND.into()),
+                created_by: evertrace_domain::semantic::ProposalCreatedBy::Agent,
+                acceptance: None,
+                created_at_us: 15_000,
+                reviewed_at_us: None,
+            };
+            proposal.source_cohort_hash = proposal.recompute_source_cohort_hash().unwrap();
+            proposal.fingerprint = proposal.recompute_fingerprint().unwrap();
+            proposal
+        };
+        let extra_rows = vec![
+            ObjectRow {
+                row_id: format!("runtime:job:{}", done_job.job_id),
+                row_class: Some(ObjectRowClass::Runtime),
+                source_event_seq: 15,
+                projection_generation: 1,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::JobState(done_job))
+                        .unwrap()
+                        .into(),
+                ),
+                ..ObjectRow::default()
+            },
+            ObjectRow {
+                row_id: format!(
+                    "object:revision_proposal:{}",
+                    existing_proc.proposal_revision_id
+                ),
+                row_class: Some(ObjectRowClass::Object),
+                object_family: Some(ObjectFamily::RevisionProposal),
+                object_kind: Some("revision_proposal_revision".into()),
+                object_id: Some(existing_proc.proposal_id.to_string()),
+                current_revision_id: Some(existing_proc.proposal_revision_id.to_string()),
+                repository_id: Some(repo.to_string()),
+                source_event_seq: 16,
+                projection_generation: 1,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::RevisionProposalRecorded(Box::new(
+                        existing_proc,
+                    )))
+                    .unwrap()
+                    .into(),
+                ),
+                ..ObjectRow::default()
+            },
+        ];
+        let snap5 = make_rows(&[e1, e2, e3, e4, e5], extra_rows);
+        let view5 = RuntimeSchedulerView::from_rows(snap5.frontier(), snap5.other_rows()).unwrap();
+        let jobs5 = plan_jobs(
+            &snap5,
+            &view5,
+            &planner,
+            cfg_hash,
+            Duration::from_secs(60),
+            4,
+        )
+        .unwrap();
+        assert_eq!(jobs5.len(), 1);
+        assert_eq!(jobs5[0].target_watermark, 14);
+    }
+}

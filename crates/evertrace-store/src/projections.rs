@@ -10727,6 +10727,10 @@ fn job_targets_repository(
                 .parse::<RevisionId>()
                 .is_ok_and(|id| episode_revision_ids.contains(&id))
         }
+        crate::command::PROCEDURE_DISTILLATION_JOB_KIND => job
+            .target_revision
+            .parse::<RepositoryId>()
+            .is_ok_and(|id| id == repository_id),
         crate::command::SESSION_SEGMENTATION_JOB_KIND => {
             session_ids.contains(job.target_revision.as_str())
         }
@@ -15508,6 +15512,7 @@ fn validate_job_successor(
                     | crate::command::PHASE_REFINEMENT_JOB_KIND
                     | crate::command::SESSION_SEGMENTATION_JOB_KIND
                     | crate::command::ASSET_EXTRACTION_JOB_KIND
+                    | crate::command::PROCEDURE_DISTILLATION_JOB_KIND
             ) && next == &expected
                 && current.lease_until_us.is_none()
                 && current.terminal.is_none()
