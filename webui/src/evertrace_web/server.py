@@ -509,7 +509,7 @@ class App:
                     data = {"conflict": True}
                 else:
                     empty = (
-                        "范围不存在、已移除或当前不可用；这不表示记忆数量为零。"
+                        "所选范围不存在或当前不可用。"
                         if not result["scope_available"]
                         else "这些条件下没有条目；可以清除筛选。"
                         if result["total_count"]
@@ -617,7 +617,7 @@ class App:
                             query[key] = str(query[key]) if query[key] is not None else None
                     data = {
                         "html": self.templates.get_template("source_archive.html").render(
-                            page=page
+                            page=page, page_limit=payload.get("limit", 32)
                         ),
                         "query": query,
                         "frontier": str(page["frontier"]),
@@ -655,7 +655,7 @@ class App:
                             selected["source_instance_id"],
                             frontier=None,
                             data_identity=page["data_identity"],
-                            limit=32,
+                            limit=12,
                         )
                         if timeline_result["kind"] == "conflict":
                             conflict = True
@@ -675,7 +675,7 @@ class App:
                             ),
                             "detail_html": self.templates.get_template(
                                 "source_catalog_detail.html"
-                            ).render(item=selected, timeline=timeline),
+                            ).render(item=selected, timeline=timeline, page_limit=12, start_index=1),
                             "query": page["query"],
                             "frontier": str(effective_frontier),
                             "next_cursor": page["next_cursor"],
@@ -685,19 +685,22 @@ class App:
                             "count_basis": page["count_basis"],
                         }
             elif payload.get("kind") == "session_episodes" and not (
-                set(payload) - {"kind", "session_id", "source_instance_id", "after", "expected_frontier", "limit"}
+                set(payload) - {"kind", "session_id", "source_instance_id", "after", "expected_frontier", "limit", "start_index"}
             ):
                 frontier = parse_frontier(payload.get("expected_frontier"), optional=True)
                 session_id = payload.get("session_id")
                 source_instance_id = payload.get("source_instance_id")
                 after = payload.get("after")
-                limit = payload.get("limit", 32)
+                limit = payload.get("limit", 12)
+                start_index = payload.get("start_index", 1)
                 if (
                     not valid_ref(session_id)
                     or not valid_ref(source_instance_id, optional=True)
                     or not valid_ref(after, optional=True)
                     or type(limit) is not int
                     or not 1 <= limit <= 32
+                    or type(start_index) is not int
+                    or not 1 <= start_index <= 1_000_000
                 ):
                     return JSONResponse({"error": "invalid_read"}, 400)
                 result = await read_session_episodes(
@@ -709,7 +712,7 @@ class App:
                     page = result["page"]
                     data = {
                         "html": self.templates.get_template("session_episodes_items.html").render(
-                            timeline=page
+                            timeline=page, start_index=start_index
                         ),
                         "state": page["state"],
                         "frontier": str(page["frontier"]),
@@ -1198,6 +1201,7 @@ _ENUM_LABELS = {
     "proposal": "方法提案", "none": "无", "available": "可执行",
     "repository": "仓库", "worktree": "工作树", "task": "任务",
     "session_import_v1": "导入会话", "message_normalize_v1": "消息归一化",
+    "physical_normalization": "消息物理归一化",
     "semantic_synthesis_v1": "语义摘要生成", "procedure_review_v1": "方法提案生成",
     "session_episode_segmentation_v1": "会话片段切分",
     "episode_finalization": "片段闭合整理", "budget_backstop": "窗口上限整理",

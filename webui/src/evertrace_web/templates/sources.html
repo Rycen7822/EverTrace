@@ -5,7 +5,7 @@
   {% if matching_count is not none %}<span class="badge">共 {{ matching_count }} 条直接关联</span>{% endif %}
 </div>
 <h2>来源与直接关联</h2>
-<p class="muted">显式修订保持原版；逻辑对象打开本次水位的当前修订。来源修订级关联不代表该记录的通道覆盖。</p>
+<p class="muted">查看此记录关联的来源与引用。</p>
 {% if matching_count is none and status == 'ready' %}
 <p class="reading-note">完整任务正文不可读；这里只列仍获授权的当前工作线，不显示关联总数。</p>
 {% endif %}

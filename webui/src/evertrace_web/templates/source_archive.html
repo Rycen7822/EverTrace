@@ -1,9 +1,13 @@
 {% from 'source_time.html' import source_time %}
-<div class="source-archive" data-hide-meta="1">
+{% set arch_limit = page_limit|default(32) %}
+{% set arch_total_pages = ((page.matching_count + arch_limit - 1) // arch_limit) if page.matching_count else 1 %}
+<div class="source-archive" data-hide-meta="1" data-archive-total-pages="{{ arch_total_pages }}">
 <div class="archive-topbar">
   <div class="detail-actions">
-    <button class="button button-sm" type="button" data-archive-up>← 返回上一页</button>
-    <button class="button button-sm" type="button" data-archive-first>本组首页</button>
+    <button class="button button-sm" type="button" data-archive-up>← 返回来源详情</button>
+    <button class="button button-sm" type="button" data-archive-first disabled>首页</button>
+    <button class="button button-sm" type="button" data-archive-prev disabled>上一页</button>
+    <span class="page-num" data-archive-page-info>第 1 / {{ arch_total_pages }} 页</span>
     {% if page.state == 'ready' %}
     <button class="button button-sm" type="button" data-archive-next {% if page.next_cursor is none %}disabled{% endif %}>下一页</button>
     {% endif %}
@@ -63,6 +67,7 @@
   data-archive-record{% if parsed and parsed.is_meta %} data-archive-meta="1"{% endif %} data-link-key="{{ record.stable_key }}"
   data-revision="{{ record.observation_id }}" data-object="{{ record.observation_id }}" data-kind="source_observation">
   <div class="chat-turn-head">
+    <span class="episode-seq">#{{ record.sequence }}</span>
     <span class="type-pill">{{ parsed.label if parsed else record.source_role|zh_enum }}</span>
     <span class="muted">{{ (record.event_time_us or record.recorded_at_us)|local_time(true) }}</span>
     <span class="muted" title="{{ record.observation_id }}">{{ record.observation_id|short_ref }}</span>
@@ -85,7 +90,11 @@
 <p class="reading-note">归档读取状态：{{ page.state }}。</p>
 {% endif %}
 {% if page.state == 'ready' %}
-<div class="archive-footer">
+<div class="archive-footer detail-actions">
+  <button class="button button-sm" type="button" data-archive-up>← 返回来源详情</button>
+  <button class="button button-sm" type="button" data-archive-first disabled>首页</button>
+  <button class="button button-sm" type="button" data-archive-prev disabled>上一页</button>
+  <span class="page-num" data-archive-page-info>第 1 / {{ arch_total_pages }} 页</span>
   <button class="button button-sm" type="button" data-archive-next {% if page.next_cursor is none %}disabled{% endif %}>下一页</button>
 </div>
 {% endif %}

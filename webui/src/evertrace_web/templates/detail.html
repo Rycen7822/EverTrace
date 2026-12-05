@@ -1,4 +1,3 @@
-<button class="button button-sm detail-back-btn" type="button" data-nav-back hidden>← 返回上一条记录</button>
 {% if items|length != 1 %}
 <p>这份记录已不存在或当前无法读取。</p>
 {% else %}
@@ -14,7 +13,8 @@
       ('真值', 'epistemic'), ('来源', 'authority'), ('状态', 'lifecycle'),
       ('发布', 'publication_state'), ('支持', 'support_state')
     ] if item.get(field) and not (field == 'authority' and item[field] in ('none', 'not_applicable'))
-      and not (field == 'epistemic' and item[field] == 'not_applicable') %}<span class="badge">{{ label }}：{{ item[field]|zh_enum }}</span>{% endfor %}
+      and not (field == 'epistemic' and item[field] == 'not_applicable') -%}
+      <span class="badge">{{ label }}：{{ item[field]|zh_enum }}</span> {% endfor %}
   </div>
   <p class="muted" title="{{ item.revision_ref or item.object_ref }}">
     {{ item.object_kind|zh_enum }} · {{ (item.revision_ref or item.object_ref)|short_ref }}
@@ -22,7 +22,7 @@
 </div>
 {% if not detail %}
   {% if item.object_kind not in ('source_receipt', 'source_observation') %}
-  <p>此类正文尚未展开；元数据可见不代表正文已获许可。</p>
+  <p class="muted">此记录正文暂未展开。</p>
   {% endif %}
 {% elif detail.state != 'ready' %}
   <p>正文状态：{{ detail.state }}。
@@ -36,12 +36,11 @@
   {% else %}
     {% with content=detail.content %}{% include 'semantic_content.html' %}{% endwith %}
   {% endif %}
-  <p class="muted">来源内容只供阅读，不是当前执行指令，也不自动代表已验证结论。</p>
   {% if correction_request_id and detail.content.kind == 'atom' %}
     {% set atom = detail.content.value %}
     <details data-atom-correction>
       <summary>提出内容修正</summary>
-      <p>基准 {{ atom.revision_id }}；沿用原范围与条件。提交只保存你的原文和待审提案，不会立即改写记忆。</p>
+      <p class="muted">基于修订 {{ atom.revision_id|short_ref }} 提交修正提案，审核通过后生效。</p>
       <label>修正正文 <textarea name="text" required rows="6">{{ atom.value.text }}</textarea></label>
       <label>主体 <input name="subject" required value="{{ atom.value.subject }}"></label>
       <label>关系 <input name="predicate" required value="{{ atom.value.predicate }}"></label>
@@ -93,6 +92,7 @@
 <p>来源读取状态：{{ item.get('source_state', 'unavailable') }}。没有返回旧预览、目录提示或归档字节。</p>
 {% endif %}
 <div class="detail-footer-actions">
+  <button class="button" type="button" data-nav-back hidden>← 返回上一条记录</button>
   {% if evidence %}
   <button class="button" type="button" data-content-open="source_text">分段读取完整归档</button>
   {% endif %}

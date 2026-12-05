@@ -1,9 +1,9 @@
 <div class="review-reason">
 {% if reason.kind == 'proposal' %}
-  {% if reason.status == 'validating' %}<p>提案还在校验，不表示已经需要人工决定。</p>
-  {% elif reason.status == 'deferred' %}<p>提案正在等待条件变化；不会按时间自动重新打开。</p>
+  {% if reason.status == 'validating' %}<p>提案正在校验中。</p>
+  {% elif reason.status == 'deferred' %}<p>提案当前处于延期等待状态。</p>
   {% elif reason.eligibility == 'manual_required' %}<p>这份提案需要人工决定。</p>
-  {% else %}<p>提案尚未接受。当前资格：{{ reason.eligibility }}；不代表已通过全部检查。</p>{% endif %}
+  {% else %}<p>提案待审核（当前资格：{{ reason.eligibility }}）。</p>{% endif %}
 {% elif reason.kind == 'support' %}
   {% if reason.state == 'revalidation_pending' %}<p>支持依据还在重新核对，结论未定。</p>
   {% elif reason.state == 'insufficient' %}<p>当前有效的支持依据不足。</p>
@@ -25,6 +25,6 @@
   <p class="reading-origin">内容 {{ reason.payload }} · 顺序 {{ reason.ordering }} · 失败可观测性 {{ reason.admission }}</p>
 {% elif reason.kind == 'lineage' %}<p>工作树沿袭关系尚未证明：{{ reason.assessment }}。</p>
 {% elif reason.kind == 'recovery' %}
-  <p>{{ '恢复捕获尚在处理，不表示已经完成。' if reason.status == 'pending' else '恢复捕获只完成了一部分。' }}</p>
+  <p>{{ '恢复捕获处理中。' if reason.status == 'pending' else '恢复捕获仅完成部分内容。' }}</p>
 {% endif %}
 </div>

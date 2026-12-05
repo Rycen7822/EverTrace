@@ -11,9 +11,6 @@
 {% set states = {'queued': '排队中', 'leased': '执行中', 'succeeded': '已完成', 'failed': '失败', 'cancelled': '已取消'} %}
 {% set norm_jobs = jobs|selectattr('kind', 'equalto', 'physical_normalization')|list %}
 {% set main_jobs = jobs|rejectattr('kind', 'equalto', 'physical_normalization')|list %}
-{% if norm_jobs %}
-<p class="muted">本页另有 {{ norm_jobs|length }} 条底层消息归一化任务已自动归类（展开底部可查看）。</p>
-{% endif %}
 {% for job in main_jobs %}
 <button class="memory-item" data-key="runtime:job:{{ job.job_id }}" data-revision=""
   data-kind="job" data-object="runtime:job:{{ job.job_id }}" data-surface="system">

@@ -27,17 +27,15 @@
       {{ '至少 ' if count.basis == 'lower_bound' else '' }}{{ count.count }} {{ unit }}
     {% endif %}</small>
   </h2>
-  {% if key == 'unresolved' %}<p class="muted">按工作片段列出。一个片段可能包含多项未解决事项。</p>{% endif %}
-  {% if key == 'reviews' %}<p class="muted">来自原生审核队列；正在校验、等待条件和需要决定的状态分别列明。</p>{% endif %}
+  {% if key == 'unresolved' %}<p class="muted">按工作片段列出。</p>{% endif %}
   {% with items=page[key], review_reasons=page.review_reasons,
     surface='inbox' if key == 'reviews' else 'explorer',
-    empty_message='本次读取未列出条目；请结合范围、时间窗和计数判断。' %}
+    empty_message='当前范围下暂无记录。' %}
     {% include 'list.html' %}
   {% endwith %}
   {% if key == 'summaries' and (page.summary_count.count is none or page.summary_count.count == 0) %}
   <div class="overview-observation">
-    <h3>生成观察</h3>
-    <p>这些是当前配置和已记录事实，不单凭它们判定没有摘要的原因。</p>
+    <h3>当前状态</h3>
     <ul>{% for reason in page.generation.observations %}<li>{{ reasons[reason] }}</li>{% endfor %}</ul>
     {% set run = page.generation.last_run %}
     {% if run %}

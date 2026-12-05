@@ -80,6 +80,8 @@ impl StoreState {
 
         let deletions = product_deletion_ids(&self.deletions, &self.scenario_core);
         let has_deletions = self.deletions.events().next().is_some();
+        let has_visibility_filters =
+            !deletions.revision_ids.is_empty() || self.scope_purges.events().next().is_some();
         let lookup = CandidateSourceLookup::Current {
             observations: &self.source_observations,
             receipts: &self.source_receipts,
@@ -95,6 +97,9 @@ impl StoreState {
             ))
         };
         let row_visible = |row: ObjectRow| -> Result<bool, StoreError> {
+            if !has_visibility_filters {
+                return Ok(true);
+            }
             Ok(!filter_product_rows(
                 vec![row],
                 &deletions,
@@ -108,7 +113,7 @@ impl StoreState {
         let mut known_session_sources = BTreeSet::new();
         let mut scope_tasks = BTreeSet::new();
         let mut scope_worktrees = BTreeSet::new();
-        let mut ref_rows: BTreeMap<String, ObjectRow> = BTreeMap::new();
+        let mut ref_rows = BTreeMap::new();
 
         if let Some(sid) = source_instance_id {
             if let Some((_, current)) = self.source_catalog_entry(sid) {
@@ -180,8 +185,11 @@ impl StoreState {
             if receipt.source_session_ref != session_id {
                 continue;
             }
-            known_session_sources.insert(receipt.source_instance_id.as_str().to_owned());
-            if source_instance_id.is_some_and(|sid| receipt.source_instance_id.as_str() != sid) {
+            let sid_str = receipt.source_instance_id.as_str();
+            if !known_session_sources.contains(sid_str) {
+                known_session_sources.insert(sid_str.to_owned());
+            }
+            if source_instance_id.is_some_and(|sid| sid_str != sid) {
                 continue;
             }
             let Some((observation, obs_seq)) =
@@ -189,13 +197,15 @@ impl StoreState {
             else {
                 continue;
             };
-            if !row_visible(source_observation_row(observation, *obs_seq)?)? {
+            if has_visibility_filters
+                && !row_visible(source_observation_row(observation, *obs_seq)?)?
+            {
                 continue;
             }
             has_session_presence = true;
-            context
-                .source_instances
-                .insert(receipt.source_instance_id.as_str().to_owned());
+            if !context.source_instances.contains(sid_str) {
+                context.source_instances.insert(sid_str.to_owned());
+            }
             if let Some(repo_id) = receipt.repository_instance_id {
                 context.repository_ids.insert(repo_id);
             }
@@ -205,9 +215,15 @@ impl StoreState {
             if let Some(wt_id) = receipt.worktree_instance_id {
                 scope_worktrees.insert(wt_id);
             }
-            let row =
-                evidence_object_row_fields(source_receipt_parts(receipt.as_ref()).0, *receipt_seq);
-            ref_rows.entry(row.row_id.clone()).or_insert(row);
+            let scope_key = (
+                "source_receipt",
+                receipt.repository_instance_id,
+                receipt.task_id,
+                receipt.worktree_instance_id,
+            );
+            ref_rows.entry(scope_key).or_insert_with(|| {
+                evidence_object_row_fields(source_receipt_parts(receipt.as_ref()).0, *receipt_seq)
+            });
             visible_session_receipts.push(receipt.as_ref());
         }
 
@@ -222,8 +238,9 @@ impl StoreState {
         let mut matching_episodes: Vec<&WorkEpisode> = Vec::new();
         let mut matched_episode_ids: BTreeSet<WorkEpisodeId> = BTreeSet::new();
         let mut episode_digest_links: BTreeMap<String, WorkEpisodeId> = BTreeMap::new();
-        let mut committed_obs: BTreeSet<SourceObservationId> = BTreeSet::new();
-        let mut hwm_by_source: BTreeMap<(SourceInstanceId, SourceRevision), u64> = BTreeMap::new();
+        let mut committed_obs: std::collections::HashSet<SourceObservationId> =
+            std::collections::HashSet::new();
+        let mut hwm_by_source: BTreeMap<(&str, &SourceRevision), u64> = BTreeMap::new();
         let mut has_any_session_episode = false;
 
         for (episode, seq) in self.episodes.values() {
@@ -236,12 +253,22 @@ impl StoreState {
             {
                 continue;
             }
-            let row = inbox_work_row(
-                &JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone())),
-                *seq,
-            )?;
-            if !row_visible(row.clone())? {
-                continue;
+            let ep_scope_key = (
+                "work_episode",
+                episode.repository_instance_id,
+                Some(episode.task_id),
+                episode.worktree_instance_id,
+            );
+            let mut ep_row = None;
+            if has_visibility_filters {
+                let row = inbox_work_row(
+                    &JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone())),
+                    *seq,
+                )?;
+                if !row_visible(row.clone())? {
+                    continue;
+                }
+                ep_row = Some(row);
             }
             let mut ep_obs_ids = episode.source_observation_refs.clone();
             if ep_obs_ids.is_empty() && !episode.operation_burst_refs.is_empty() {
@@ -253,7 +280,7 @@ impl StoreState {
                     }
                 }
             }
-            let mut ep_source_instances = BTreeSet::new();
+            let mut ep_source_instances: BTreeSet<&str> = BTreeSet::new();
             let mut ep_blocked_or_missing = false;
             for obs_id in &ep_obs_ids {
                 committed_obs.insert(*obs_id);
@@ -261,10 +288,10 @@ impl StoreState {
                     ep_blocked_or_missing = true;
                     continue;
                 };
-                ep_source_instances.insert(receipt.source_instance_id.as_str().to_owned());
+                ep_source_instances.insert(receipt.source_instance_id.as_str());
                 let key = (
-                    receipt.source_instance_id.clone(),
-                    receipt.source_revision.clone(),
+                    receipt.source_instance_id.as_str(),
+                    &receipt.source_revision,
                 );
                 hwm_by_source
                     .entry(key)
@@ -285,7 +312,11 @@ impl StoreState {
                 continue;
             }
             has_session_presence = true;
-            context.source_instances.extend(ep_source_instances);
+            for sid_str in ep_source_instances {
+                if !context.source_instances.contains(sid_str) {
+                    context.source_instances.insert(sid_str.to_owned());
+                }
+            }
             if let Some(repo_id) = episode.repository_instance_id {
                 context.repository_ids.insert(repo_id);
             }
@@ -293,7 +324,16 @@ impl StoreState {
             if let Some(wt_id) = episode.worktree_instance_id {
                 scope_worktrees.insert(wt_id);
             }
-            ref_rows.entry(row.row_id.clone()).or_insert(row);
+            if let std::collections::btree_map::Entry::Vacant(slot) = ref_rows.entry(ep_scope_key) {
+                let row = match ep_row {
+                    Some(row) => row,
+                    None => inbox_work_row(
+                        &JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone())),
+                        *seq,
+                    )?,
+                };
+                slot.insert(row);
+            }
             for digest_ref in &episode.semantic_digest_refs {
                 episode_digest_links.insert(digest_ref.clone(), episode.episode_id);
             }
@@ -353,9 +393,19 @@ impl StoreState {
                 .filter(|id| matched_episode_ids.contains(id))
                 .or_else(|| episode_digest_links.get(&digest_id.to_string()).copied());
             if let Some(ep_id) = linked_ep {
-                let row = synthesis::digest_row(*digest_id, digest.clone(), *digest_seq)?;
-                if !row_visible(row.clone())? {
-                    continue;
+                let digest_scope_key = (
+                    "semantic_digest",
+                    digest.repository_id,
+                    digest.task_id,
+                    digest.worktree_id,
+                );
+                let mut d_row = None;
+                if has_visibility_filters {
+                    let row = synthesis::digest_row(*digest_id, digest.clone(), *digest_seq)?;
+                    if !row_visible(row.clone())? {
+                        continue;
+                    }
+                    d_row = Some(row);
                 }
                 let Some(digest_sources) = digest_sources_if_allowed(digest)? else {
                     continue;
@@ -370,7 +420,15 @@ impl StoreState {
                 if let Some(wt_id) = digest.worktree_id {
                     scope_worktrees.insert(wt_id);
                 }
-                ref_rows.entry(row.row_id.clone()).or_insert(row);
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    ref_rows.entry(digest_scope_key)
+                {
+                    let row = match d_row {
+                        Some(row) => row,
+                        None => synthesis::digest_row(*digest_id, digest.clone(), *digest_seq)?,
+                    };
+                    slot.insert(row);
+                }
                 digests_by_episode
                     .entry(ep_id)
                     .or_default()
@@ -388,9 +446,19 @@ impl StoreState {
                 if !source_matches {
                     continue;
                 }
-                let row = synthesis::digest_row(*digest_id, digest.clone(), *digest_seq)?;
-                if !row_visible(row.clone())? {
-                    continue;
+                let digest_scope_key = (
+                    "semantic_digest",
+                    digest.repository_id,
+                    digest.task_id,
+                    digest.worktree_id,
+                );
+                let mut d_row = None;
+                if has_visibility_filters {
+                    let row = synthesis::digest_row(*digest_id, digest.clone(), *digest_seq)?;
+                    if !row_visible(row.clone())? {
+                        continue;
+                    }
+                    d_row = Some(row);
                 }
                 let Some(digest_sources) = digest_sources_if_allowed(digest)? else {
                     continue;
@@ -402,7 +470,15 @@ impl StoreState {
                     .insert(target.source_instance_id.as_str().to_owned());
                 context.repository_ids.insert(target.repository_id);
                 scope_worktrees.insert(target.worktree_id);
-                ref_rows.entry(row.row_id.clone()).or_insert(row);
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    ref_rows.entry(digest_scope_key)
+                {
+                    let row = match d_row {
+                        Some(row) => row,
+                        None => synthesis::digest_row(*digest_id, digest.clone(), *digest_seq)?,
+                    };
+                    slot.insert(row);
+                }
                 legacy_digests.push(digest);
             }
         }
@@ -420,8 +496,8 @@ impl StoreState {
                 || committed_obs.contains(&receipt.source_observation_id)
                 || hwm_by_source
                     .get(&(
-                        receipt.source_instance_id.clone(),
-                        receipt.source_revision.clone(),
+                        receipt.source_instance_id.as_str(),
+                        &receipt.source_revision,
                     ))
                     .is_some_and(|&hwm| receipt.source_sequence <= hwm)
                 || obs_suppressed(receipt.source_observation_id)?

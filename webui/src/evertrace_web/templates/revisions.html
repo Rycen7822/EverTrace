@@ -5,8 +5,8 @@
     {% if status == "ready" %}<span class="badge">共 {{ matching_count }} 个保留修订</span>{% endif %}
   </div>
   <h2>此对象的修订历史</h2>
-  <p class="muted">按录入顺序从新到旧。这里只列当前保留的修订元数据；正文逐版复验权限，不按状态或序号猜测哪一版是当前版本。</p>
-  {% if status != "ready" %}<p class="warning">历史元数据当前不可读（{{ status }}）；数量未知，未返回旧记录。</p>{% endif %}
+  <p class="muted">按录入时间从新到旧排列。</p>
+  {% if status != "ready" %}<p class="warning">历史元数据当前不可读（{{ status }}）。</p>{% endif %}
   {% for item in items %}
   <div class="revision-row">
     <button class="memory-item revision-item" type="button" data-revision-key="{{ item.stable_key }}" data-revision="{{ item.revision_ref }}">

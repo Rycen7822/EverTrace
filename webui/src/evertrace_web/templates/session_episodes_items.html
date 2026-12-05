@@ -62,6 +62,7 @@
     {% for ep in timeline.episodes %}
     <article class="episode-card" data-episode-id="{{ ep.episode_id }}">
       <div class="episode-card-head">
+        <span class="episode-seq">#{{ (start_index|default(1)) + loop.index0 }}</span>
         <span class="type-pill episode-phase-pill">{{ ep.phase_kind|zh_enum }}</span>
         {% if ep.phase_label %}<strong class="episode-phase-label">{{ ep.phase_label }}</strong>{% endif %}
         {% if ep.lifecycle_status != 'closed' %}<span class="badge">{{ ep.lifecycle_status|zh_enum }}</span>{% endif %}

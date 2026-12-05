@@ -16,7 +16,6 @@
   {% endif %}
   <details class="compact-meta">
     <summary>提案审计元数据（{{ proposal.proposal_id|short_ref }}）</summary>
-    <p class="muted">这里只读原记录；记录的状态和资格属于这份修订，不表示当前可接受或可执行。</p>
     <dl class="observation-facts">
       <dt>提案</dt><dd>{{ proposal.proposal_id }}</dd>
       <dt>记录状态</dt><dd>{{ proposal.status|zh_enum }}</dd>

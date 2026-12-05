@@ -22,9 +22,6 @@
   </p>
 </div>
 {% if surface == 'inbox' %}
-<p class="notice detail-notice">
-  只显示原生允许的审核操作；能见到元数据不代表正文可读、提案可接受或支持已恢复。
-</p>
 {% if item.proposal %}{% with hide_proposal_heading=true %}{% include 'proposal_review.html' %}{% endwith %}{% endif %}
 {% for field, label in [
   ('negative_review', '负面证据审核'),

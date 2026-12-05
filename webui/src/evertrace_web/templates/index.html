@@ -96,23 +96,16 @@
         <div id="acceptance-receipt" class="notice" hidden>
           <span id="acceptance-status" role="status"></span>
         </div>
-        <section id="system-panel" class="system-connection" aria-label="系统管理" hidden>
-          <div class="system-status-bar">
-            <strong>连接状态</strong><span id="system-status"></span>
-          </div>
-          <div id="system-overview" class="system-overview"></div>
-        </section>
+        <div id="system-status-bar" class="system-status-bar" hidden>
+          <strong>连接状态</strong><span id="system-status"></span>
+        </div>
         <section id="reader" class="browser" aria-label="记录阅读" hidden>
           <div class="browser-list">
             <div class="browser-list-head">
               <div class="toolbar">
-                <h2 id="records-title" class="records-heading">记忆记录</h2><span class="muted">只读</span>
+                <h2 id="records-title" class="records-heading">记忆记录</h2>
               </div>
-              <div class="tabs">
-                <span class="tab active"
-                  >当前条目<span id="page-count" class="tab-count">正在读取</span></span
-                >
-              </div>
+              <p id="page-count" class="list-subcount">正在读取</p>
               {% include 'search_form.html' %}
               <form id="source-filter" class="time-filter" hidden>
                 <details class="compact-filters">
@@ -177,7 +170,7 @@
                     <option value="methods">正式方法</option>
                     <option value="references">提案参考</option>
                   </select>
-                  <select id="browse-order" aria-label="排序依据" title="事件时间来自原生记录，不代表来源消息时间">
+                  <select id="browse-order" aria-label="排序依据">
                     <option value="recorded_newest">最新录入在前</option>
                     <option value="recorded_oldest">最早录入在前</option>
                     <option value="event_newest">事件时间从新到旧</option>
@@ -241,12 +234,15 @@
             </div>
             <div id="memory-items" class="memory-items"></div>
             <div class="list-footer">
-              <button id="first-page" class="button button-sm">返回首页</button
-              ><button id="next-page" class="button button-sm" disabled>下一页</button>
+              <button id="first-page" class="button button-sm" disabled>首页</button>
+              <button id="prev-page" class="button button-sm" disabled>上一页</button>
+              <span id="page-num" class="page-num"></span>
+              <button id="next-page" class="button button-sm" disabled>下一页</button>
             </div>
           </div>
           <article class="memory-detail">
             <div class="detail-toolbar">
+              <button id="detail-back" class="button button-sm" type="button" data-nav-back hidden>← 返回</button>
               <span id="detail-ref" class="detail-ref"></span>
               <div id="detail-actions" class="detail-actions"></div>
             </div>
@@ -257,6 +253,9 @@
               </div>
             </div>
           </article>
+        </section>
+        <section id="system-panel" class="system-connection" aria-label="系统管理" hidden>
+          <div id="system-overview" class="system-overview"></div>
         </section>
       </main>
     </div>

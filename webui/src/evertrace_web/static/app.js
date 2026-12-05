@@ -18,6 +18,7 @@ const state = {
     time_range: null,
   },
   after: null,
+  pageStack: [],
   frontier: null,
   next: null,
   selected: null,
@@ -32,11 +33,13 @@ const state = {
 };
 let restoreSourceControls = false;
 let archive = null;
+let episodePager = null;
 let search = null;
 let sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false };
 const directory = {
   query: { parent: null, name: "" },
   after: null,
+  pageStack: [],
   frontier: null,
   next: null,
   controller: null,
@@ -65,8 +68,19 @@ function clear() {
   $("detail-ref").textContent = "";
   $("system-status").replaceChildren();
   $("page-count").textContent = "";
+  $("first-page").disabled = true;
+  $("prev-page").disabled = true;
+  $("page-num").textContent = "";
   $("next-page").disabled = true;
+  $("detail-back").hidden = true;
   $("atom-create-open").hidden = true;
+}
+function updateListPager() {
+  const onFirst = state.pageStack.length === 0;
+  $("first-page").disabled = onFirst;
+  $("prev-page").disabled = onFirst;
+  $("next-page").disabled = !state.next;
+  $("page-num").textContent = onFirst ? "" : "第 " + (state.pageStack.length + 1) + " 页";
 }
 let overviewController = null;
 function cancel() {
@@ -75,12 +89,27 @@ function cancel() {
   overviewController?.abort();
   overviewController = null;
 }
-function notice(text) {
-  $("notice").textContent = text;
-  $("notice").hidden = !text;
+function notice(text, action = null) {
+  const el = $("notice");
+  el.replaceChildren();
+  if (!text) {
+    el.hidden = true;
+    return;
+  }
+  el.append(document.createTextNode(text));
+  if (action) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "text-button";
+    btn.textContent = action.label;
+    btn.onclick = action.onClick;
+    el.append(" ", btn);
+  }
+  el.hidden = false;
 }
 function closed(text, broadcast = false) {
   archive = null;
+  episodePager = null;
   search = null;
   $("search-form").reset();
   $("search-open").disabled = true;
@@ -119,9 +148,11 @@ function closed(text, broadcast = false) {
   state.content = null;
   state.revisions = null;
   state.after = null;
+  state.pageStack = [];
   state.frontier = null;
   state.next = null;
   $("reader").hidden = true;
+  $("system-status-bar").hidden = true;
   $("system-panel").hidden = true;
   $("system-overview").replaceChildren();
   state.exportSelections = [];
@@ -225,6 +256,10 @@ function markSelectedItem() {
   }
 }
 function renderEmpty(target, title, desc = "") {
+  if (target === $("detail-body")) {
+    $("detail-ref").textContent = "";
+    $("detail-back").hidden = true;
+  }
   const sig = "empty:" + title + "\n" + desc;
   if (target._lastHtml === sig) return;
   target._lastHtml = sig;
@@ -242,12 +277,27 @@ function renderEmpty(target, title, desc = "") {
   target.replaceChildren(box);
 }
 function navigationControls() {
+  const previous = state.selected?.path?.at(-1);
+  const label = !previous
+    ? "← 返回"
+    : previous.search
+      ? "← 返回搜索结果"
+      : previous.catalog
+        ? "← 返回来源片段"
+        : previous.archive
+          ? "← 返回归档记录"
+          : "← 返回上一条记录";
+  const topBack = $("detail-back");
+  if (topBack) {
+    topBack.hidden = !previous;
+    topBack.textContent = label;
+  }
   for (const button of $("detail-body").querySelectorAll("[data-nav-back]")) {
-    const previous = state.selected?.path?.at(-1);
     button.hidden = !previous;
-    if (previous?.search) button.textContent = "返回搜索结果";
+    button.textContent = label;
   }
 }
+$("detail-back").onclick = () => returnSource();
 
 const detailDraftForms = ["[data-atom-correction]"];
 const openDetailDrafts = detailDraftForms.map((selector) => `${selector}[open]`).join(", ");
@@ -309,7 +359,7 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
   const body = $("detail-body");
   if (result.conflict) {
     resetRendered(body);
-    body.textContent = "记录已变化，请重新选择；没有改用当前版本。";
+    body.textContent = "记录已更新，请重新选择。";
     if (item.path?.length) {
       const back = document.createElement("button");
       back.type = "button";
@@ -412,7 +462,7 @@ async function confirmProposal(button) {
       button.disabled = false;
       return;
     }
-    if (confirmation === "conflict") message = "提案或水位已变化，请重新选择；没有改用当前版本。";
+    if (confirmation === "conflict") message = "提案或数据已更新，请重新选择。";
   } catch {
     // Do not keep the old review body when current access could not be re-established.
   } finally {
@@ -748,6 +798,7 @@ function followRecord(item, restore = null) {
       const parent = {
         catalog: true,
         scroll: $("detail-body").scrollTop,
+        episodePager: episodePager ? { ...episodePager, cursors: [...episodePager.cursors] } : null,
       };
       select({ ...item, path: [parent] }, restore);
     }
@@ -797,8 +848,8 @@ function returnSource() {
     state.links = null;
     state.revisions = null;
     cancel();
-    $("detail-body").replaceChildren();
     $("detail-ref").textContent = "";
+    setLoading($("detail-body"), true);
     void refresh(previous);
     return;
   }
@@ -808,7 +859,15 @@ function returnSource() {
     state.links = null;
     state.revisions = null;
     archive = previous.archive;
-    openArchive(archive.query, archive.after, archive.parent, previous.scroll, archive.frontier);
+    openArchive(
+      archive.query,
+      archive.after,
+      archive.parent,
+      previous.scroll,
+      archive.frontier,
+      archive.page || 1,
+      archive.cursors || [null],
+    );
     return;
   }
   if (previous.catalog) {
@@ -817,40 +876,102 @@ function returnSource() {
     state.links = null;
     state.revisions = null;
     cancel();
-    $("detail-body").replaceChildren();
     $("detail-ref").textContent = "";
-    void refresh();
+    $("detail-back").hidden = true;
+    setLoading($("detail-body"), true);
+    void refresh(previous);
     return;
   }
   select({ ...previous.item, path: path.slice(0, -1) }, previous);
 }
-async function loadMoreSessionEpisodes(button) {
-  const cursor = button.dataset.sessionEpisodesNext;
-  const sessionId = button.dataset.sessionId;
-  const sourceInstanceId = button.dataset.sourceInstanceId || null;
-  const frontier = button.dataset.frontier || null;
-  if (!cursor || !sessionId || button.disabled) return;
-  button.disabled = true;
+function initEpisodePagerFromDom() {
+  const section = $("detail-body").querySelector("[data-session-episodes]");
+  if (!section || section.dataset.timelineState !== "ready") {
+    episodePager = null;
+    return;
+  }
+  const nextBtn = section.querySelector("[data-session-episodes-next]");
+  const nextCursor = nextBtn?.dataset.sessionEpisodesNext || null;
+  const limit = Number(section.dataset.pageLimit) || 12;
+  const totalCount = Number(section.dataset.totalCount) || 0;
+  episodePager = {
+    sessionId: section.dataset.sessionId || "",
+    sourceId: section.dataset.sourceInstanceId || null,
+    page: 1,
+    limit,
+    cursors: nextCursor ? [null, nextCursor] : [null],
+    nextCursor,
+    frontier: section.dataset.frontier || null,
+    totalCount,
+  };
+  syncEpisodePagerDom(section);
+}
+function syncEpisodePagerDom(section) {
+  if (!section || !episodePager) return;
+  const totalPages = Math.max(1, Math.ceil((episodePager.totalCount || 0) / episodePager.limit));
+  section.dataset.paginated = episodePager.page > 1 || episodePager.limit !== 12 ? "1" : "0";
+  section.dataset.sourceInstanceId = episodePager.sourceId || "";
+  for (const btn of section.querySelectorAll("[data-session-episodes-first]")) {
+    btn.disabled = episodePager.page <= 1;
+  }
+  for (const btn of section.querySelectorAll("[data-session-episodes-prev]")) {
+    btn.disabled = episodePager.page <= 1;
+  }
+  for (const info of section.querySelectorAll("[data-session-episodes-page-info]")) {
+    info.textContent = `第 ${episodePager.page} / ${totalPages} 页`;
+  }
+  for (const btn of section.querySelectorAll("[data-session-episodes-next], [data-session-episodes-next-btn]")) {
+    btn.disabled = !episodePager.nextCursor;
+    if (episodePager.nextCursor) {
+      btn.setAttribute("data-session-episodes-next", episodePager.nextCursor);
+      btn.removeAttribute("data-session-episodes-next-btn");
+    } else {
+      btn.removeAttribute("data-session-episodes-next");
+      btn.setAttribute("data-session-episodes-next-btn", "");
+    }
+    btn.dataset.frontier = episodePager.frontier || "";
+  }
+  for (const sel of section.querySelectorAll("[data-session-episodes-limit]")) {
+    sel.value = String(episodePager.limit);
+  }
+}
+async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScroll = null) {
+  const section = $("detail-body").querySelector("[data-session-episodes]");
+  if (!section) return;
+  if (!episodePager || episodePager.sourceId !== (section.dataset.sourceInstanceId || null)) {
+    initEpisodePagerFromDom();
+  }
+  if (!episodePager || !episodePager.sessionId) return;
+  const limit = newLimit || episodePager.limit;
+  if (newLimit && newLimit !== episodePager.limit) {
+    episodePager = { ...episodePager, limit, page: 1, cursors: [null] };
+    targetPage = 1;
+  }
+  if (targetPage < 1) return;
+  const cursor = targetPage === 1 ? null : episodePager.cursors[targetPage - 1] ?? null;
+  if (targetPage > 1 && !cursor) return;
   const controller = new AbortController();
   const prevController = state.controller;
-  let removed = false;
+  const list = section.querySelector("[data-session-episodes-list]");
+  setLoading(list, true);
   try {
     const page = await api(
       "read",
       {
         kind: "session_episodes",
-        session_id: sessionId,
-        source_instance_id: sourceInstanceId,
+        session_id: episodePager.sessionId,
+        source_instance_id: episodePager.sourceId,
         after: cursor,
-        expected_frontier: frontier,
-        limit: 32,
+        expected_frontier: null,
+        limit,
+        start_index: (targetPage - 1) * limit + 1,
       },
       controller.signal,
     );
     if (
       state.route !== "sources"
       || state.controller !== prevController
-      || !button.isConnected
+      || !section.isConnected
       || document.hidden
     ) return;
     if (page.conflict) {
@@ -858,28 +979,24 @@ async function loadMoreSessionEpisodes(button) {
       refresh();
       return;
     }
-    const section = button.closest("[data-session-episodes]");
-    const list = section?.querySelector("[data-session-episodes-list]");
-    if (section) {
-      section.dataset.paginated = "1";
-      section.dataset.sourceInstanceId = sourceInstanceId || "";
+    if (list) list.replaceChildren(htmlFragment(page.html || ""));
+    episodePager.page = targetPage;
+    episodePager.limit = limit;
+    episodePager.nextCursor = page.next_cursor || null;
+    episodePager.frontier = page.frontier || episodePager.frontier;
+    if (page.matching_count !== null && page.matching_count !== undefined) {
+      episodePager.totalCount = Number(page.matching_count) || episodePager.totalCount;
     }
-    if (list && page.html) list.append(htmlFragment(page.html));
-    if (page.next_cursor) {
-      button.dataset.sessionEpisodesNext = page.next_cursor;
-      button.dataset.frontier = page.frontier;
-    } else {
-      button.closest(".episode-timeline-more")?.remove();
-      removed = true;
-    }
+    episodePager.cursors[targetPage - 1] = cursor;
+    episodePager.cursors[targetPage] = page.next_cursor || null;
+    syncEpisodePagerDom(section);
+    const body = $("detail-body");
+    if (restoreScroll !== null) body.scrollTop = restoreScroll;
+    else body.scrollTop = Math.max(0, section.offsetTop - 12);
   } catch (error) {
-    if (error.name !== "AbortError" && button.isConnected) {
-      notice("更多会话片段暂不可读取。");
-    }
+    if (error.name !== "AbortError" && section.isConnected) notice("读取片段页面失败，请稍后重试。");
   } finally {
-    if (!removed && button.isConnected) {
-      button.disabled = false;
-    }
+    setLoading(list, false);
   }
 }
 async function readRevisions(item, after, frontier, controller, scroll = 0) {
@@ -947,7 +1064,7 @@ async function readContent(item, representation, after, controller, scroll = 0) 
     $("detail-ref").textContent = "";
     fragmentInto(
       $("detail-body"),
-      '<p>读取水位不可用；没有换用当前修订。</p><button class="button" type="button" data-nav-back hidden>返回上一条记录</button>',
+      '<p>数据水位已更新，请返回重试。</p><button class="button" type="button" data-nav-back hidden>返回上一条记录</button>',
     );
     navigationControls();
     return;
@@ -1046,6 +1163,20 @@ async function readSelection(item, controller, scroll = 0) {
     );
   else await detail(item, state.frontier, controller, scroll);
 }
+function syncArchivePagerDom() {
+  const box = $("detail-body").querySelector(".source-archive");
+  if (!box || !archive) return;
+  const pageNum = archive.page || 1;
+  const totalPages = Math.max(1, Number(box.dataset.archiveTotalPages) || 1);
+  const upLabel = archive.parent ? "← 返回修订列表" : "← 返回来源详情";
+  for (const btn of box.querySelectorAll("[data-archive-up]")) btn.textContent = upLabel;
+  for (const btn of box.querySelectorAll("[data-archive-first]")) btn.disabled = pageNum <= 1;
+  for (const btn of box.querySelectorAll("[data-archive-prev]")) btn.disabled = pageNum <= 1;
+  for (const info of box.querySelectorAll("[data-archive-page-info]")) {
+    info.textContent = `第 ${pageNum} / ${totalPages} 页`;
+  }
+  for (const btn of box.querySelectorAll("[data-archive-next]")) btn.disabled = !archive.next;
+}
 async function readArchive(controller, scroll = 0, { background = false, retried = false } = {}) {
   const current = archive;
   const page = await api(
@@ -1054,34 +1185,39 @@ async function readArchive(controller, scroll = 0, { background = false, retried
       kind: "source_archive",
       query: current.query,
       after: current.after,
-      // Restart the exact archive independently of the catalogue; only a continuation pins the old frontier.
-      expected_frontier: current.after ? current.frontier : null,
+      expected_frontier: null,
     },
     controller.signal,
   );
   if (state.controller !== controller || document.hidden || archive !== current) return;
   $("detail-ref").textContent = "";
+  $("detail-back").hidden = true;
   if (page.conflict) {
     if (!current.after && !retried) {
       return readArchive(controller, scroll, { background, retried: true });
     }
     if (background) {
-      notice("归档目录水位已更新；点击「本组首页」可查看最新记录。");
+      notice("归档目录水位已更新；点击「首页」可查看最新记录。");
       return;
     }
-    archive = { ...current, after: null, frontier: null, next: null };
+    archive = { ...current, after: null, frontier: null, next: null, page: 1, cursors: [null] };
     fragmentInto(
       $("detail-body"),
-      `<p>归档目录水位已变化，没有拼接旧页。</p>
-      <button class="button" type="button" data-archive-first>重新读取本组首页</button>
-      <button class="button" type="button" data-archive-up>返回上一页</button>`,
+      `<p>归档目录水位已变化，请回到首页重新读取。</p>
+      <button class="button" type="button" data-archive-first>回到首页</button>
+      <button class="button" type="button" data-archive-up>返回来源详情</button>`,
     );
     return;
   }
-  archive = { ...current, query: page.query, frontier: page.frontier, next: page.next_cursor };
+  const cursors = [...(current.cursors || [null])];
+  const pageNum = current.page || 1;
+  cursors[pageNum - 1] = current.after;
+  cursors[pageNum] = page.next_cursor || null;
+  archive = { ...current, query: page.query, frontier: page.frontier, next: page.next_cursor, page: pageNum, cursors };
   if (patchHtml($("detail-body"), page.html)) $("detail-body").scrollTop = scroll;
+  syncArchivePagerDom();
 }
-async function openArchive(query, after = null, parent = null, scroll = 0, frontier = null) {
+async function openArchive(query, after = null, parent = null, scroll = 0, frontier = null, page = 1, cursors = [null]) {
   if (!state.active || document.hidden) return;
   cancel();
   const controller = new AbortController();
@@ -1091,14 +1227,14 @@ async function openArchive(query, after = null, parent = null, scroll = 0, front
   state.links = null;
   state.revisions = null;
   state.comparison = null;
-  archive = { query, after, parent, frontier, next: null };
+  archive = { query, after, parent, frontier, next: null, page, cursors: [...cursors] };
   setLoading($("detail-body"), true);
   try {
     await readArchive(controller, scroll);
   } catch {
     if (state.controller === controller && !controller.signal.aborted) {
       clear();
-      notice("归档记录读取不可用，旧字段和续页引用已清除。");
+      notice("归档记录暂不可读，请刷新后重试。");
     }
   } finally {
     if (state.controller === controller) {
@@ -1110,7 +1246,7 @@ async function openArchive(query, after = null, parent = null, scroll = 0, front
 function archiveUp() {
   if (archive?.parent) {
     const parent = archive.parent;
-    openArchive(parent.query, parent.after, null, parent.scroll, parent.frontier);
+    openArchive(parent.query, parent.after, null, parent.scroll, parent.frontier, parent.page || 1, parent.cursors || [null]);
   } else {
     cancel();
     archive = null;
@@ -1119,7 +1255,7 @@ function archiveUp() {
     refresh();
   }
 }
-async function readCatalogue(controller, { background = false, retried = false } = {}) {
+async function readCatalogue(controller, { background = false, retried = false, restore = null } = {}) {
   const page = await api(
     "read",
     {
@@ -1135,7 +1271,7 @@ async function readCatalogue(controller, { background = false, retried = false }
     detailScroll = $("detail-body").scrollTop;
   if (page.conflict) {
     if (!state.after && !retried) {
-      return readCatalogue(controller, { background, retried: true });
+      return readCatalogue(controller, { background, retried: true, restore });
     }
     if (background) {
       notice("来源目录水位已更新；点击「返回首页」或「刷新」读取最新内容。");
@@ -1161,6 +1297,8 @@ async function readCatalogue(controller, { background = false, retried = false }
   if (state.selected) await readSelection(state.selected, controller, detailScroll);
   else if (archive) await readArchive(controller, detailScroll, { background });
   else {
+    $("detail-back").hidden = true;
+    $("detail-ref").textContent = "";
     const body = $("detail-body");
     const paginated = body.querySelector("[data-session-episodes][data-paginated='1']");
     if (
@@ -1169,7 +1307,6 @@ async function readCatalogue(controller, { background = false, retried = false }
       && page.query.source_instance_id
       && paginated.dataset.sourceInstanceId === page.query.source_instance_id
     ) {
-      // Preserve expanded multi-page Episode timeline during 5s background polls; update badges in place.
       const fresh = htmlFragment(page.detail_html);
       const freshBadges = fresh.querySelector(".episode-timeline-badges");
       const curBadges = paginated.querySelector(".episode-timeline-badges");
@@ -1177,8 +1314,22 @@ async function readCatalogue(controller, { background = false, retried = false }
       const freshSub = fresh.querySelector(".source-subtitle");
       const curSub = body.querySelector(".source-subtitle");
       if (freshSub && curSub) curSub.textContent = freshSub.textContent;
-    } else if (patchHtml(body, page.detail_html)) {
-      body.scrollTop = detailScroll;
+    } else {
+      const replaced = patchHtml(body, page.detail_html);
+      if (replaced || !episodePager || episodePager.sourceId !== (page.query.source_instance_id || null)) {
+        initEpisodePagerFromDom();
+      }
+      if (
+        restore?.catalog
+        && restore.episodePager
+        && restore.episodePager.sourceId === page.query.source_instance_id
+        && (restore.episodePager.page > 1 || restore.episodePager.limit !== 12)
+      ) {
+        episodePager = { ...restore.episodePager, cursors: [...restore.episodePager.cursors] };
+        await loadSessionEpisodesPage(restore.episodePager.page, restore.episodePager.limit, restore.scroll);
+      } else if (replaced || restore?.catalog) {
+        body.scrollTop = restore?.catalog ? restore.scroll : detailScroll;
+      }
     }
   }
   const count = page.matching_count === null ? "未知" : page.matching_count;
@@ -1187,23 +1338,21 @@ async function readCatalogue(controller, { background = false, retried = false }
   if (page.query.session_id) conditions.push("Session：" + page.query.session_id);
   if (page.query.source_instance_id) conditions.push("来源：" + page.query.source_instance_id);
   if (page.query.unassigned_only) conditions.push("仅历史归属未确定");
-  $("source-picked").textContent = conditions.join("；") + "；按原生来源键分页，不是时间排序。";
-  $("next-page").disabled = !page.next_cursor;
-  notice(
-    page.state === "ready"
-      ? "只读已登记来源，范围匹配不改变历史归属。目录不表示宿主历史已全部发现，也不表示正文已获许可或全部导入。"
-      : `来源范围当前不可读取（${page.state}），计数未知；没有换成全部来源。`,
-  );
+  $("source-picked").textContent = conditions.join(" · ");
+  updateListPager();
+  notice(page.state === "ready" ? "" : `来源范围当前不可读取（${page.state}）。`);
 }
 function changeSourceQuery(patch) {
   cancel();
   archive = null;
+  episodePager = null;
   state.selected = null;
   state.content = null;
   state.links = null;
   state.revisions = null;
   sourceQuery = { ...sourceQuery, ...patch };
   state.after = null;
+  state.pageStack = [];
   state.frontier = null;
   state.next = null;
   setLoading($("detail-body"), true);
@@ -1332,7 +1481,31 @@ async function loadSystemOverview(force = false) {
     const saved = [
       "repo-access-status", "config-feedback", "maintenance-feedback",
     ].map((id) => [id, $(id)?.textContent || ""]);
-    if (patchHtml(container, res.html)) {
+    const existingDeck = container.querySelector(".system-deck");
+    if (!force && existingDeck) {
+      const fresh = htmlFragment(res.html);
+      const nextDeck = fresh.querySelector(".system-deck");
+      if (nextDeck) {
+        existingDeck.dataset.systemFrontier = nextDeck.dataset.systemFrontier || "";
+        for (const nextCard of nextDeck.querySelectorAll("[data-system-card]")) {
+          const cardId = nextCard.dataset.systemCard;
+          const curCard = existingDeck.querySelector(`[data-system-card="${cardId}"]`);
+          if (!curCard || !patchHtml(curCard, nextCard.innerHTML)) continue;
+          if (cardId === "config") state.configDirty = false;
+          for (const [id, text] of saved) {
+            if (text && curCard.querySelector(`#${id}`)) $(id).textContent = text;
+          }
+          if (cardId === "export") {
+            renderExportQueue();
+            renderExportResult();
+          }
+        }
+        container._lastHtml = res.html;
+      }
+    } else if (patchHtml(container, res.html)) {
+      for (const card of container.querySelectorAll("[data-system-card]")) {
+        card._lastHtml = card.innerHTML;
+      }
       state.configDirty = false;
       for (const [id, text] of saved) {
         if (text && $(id)) $(id).textContent = text;
@@ -1382,29 +1555,28 @@ async function readObservations(controller, health, { background = false, retrie
     state.frontier = null;
     state.next = null;
     state.selected = null;
-    notice("列表水位有变化；请从首页重新读取。没有拼接旧页。");
+    notice("列表已更新，请从首页重新读取。");
     return;
   }
   state.frontier = page.frontier;
   state.next = page.next_cursor;
   updateListHtml(page.html, listScroll);
   if (!system) $("records-title").textContent = automatic ? "自动接受审计" : "待处理条目";
-  $("page-count").textContent = "本页 " + page.count + " · 原生分页";
-  $("next-page").disabled = !page.next_cursor;
-  notice(
-    page.degraded
-      ? "后台存在失败任务记录（可在「系统」页查看）；当前审核队列读取正常。"
-      : system
-        ? "只观察原任务和结果；离开页面不取消任务，也不自动重试。可用 CLI 返回的 Job ID 精确回查。"
-        : automatic
-          ? "只读精确接受历史和来源。历史记录不代表当前有效，也不会重新打开审核。"
-          : "打开条目查看正文、来源和当前可用操作。",
-  );
+  $("page-count").textContent = "本页 " + page.count + " 条";
+  updateListPager();
+  if (page.degraded) {
+    notice(
+      "后台存在失败任务记录，当前审核队列读取正常。",
+      !system ? { label: "查看系统后台任务 →", onClick: () => route("system") } : null,
+    );
+  } else {
+    notice("");
+  }
   const selected = state.selected;
   if (
     selected &&
     (selected.direct ||
-      [...$("memory-items").children].some((row) => row.dataset.key === selected.key))
+      [...$("memory-items").querySelectorAll(".memory-item")].some((row) => row.dataset.key === selected.key))
   ) {
     await readSelection(selected, controller, detailScroll);
   } else {
@@ -1413,9 +1585,9 @@ async function readObservations(controller, health, { background = false, retrie
       $("detail-body"),
       system ? "选择一个后台任务" : automatic ? "选择一条自动接受记录" : "选择一条待审核提案",
       system
-        ? "点击左侧任务即可查看原生运行状态、结果与耗时信息。"
+        ? "点击左侧任务查看运行状态、结果与详情。"
         : automatic
-          ? "点击左侧记录查看原始自动接受审计与来源。"
+          ? "点击左侧记录查看自动接受审计与来源。"
           : "点击左侧待处理条目查看正文、证据与审核操作。",
     );
   }
@@ -1439,7 +1611,7 @@ $("job-lookup").onsubmit = async (event) => {
     );
     if (state.controller !== controller || document.hidden || state.route !== "system") return;
     if (result.conflict) {
-      notice("任务水位有变化；没有用其它任务代替，请刷新后重查。");
+      notice("任务状态已更新，请刷新后重查。");
       return;
     }
     fragmentInto($("detail-body"), result.html);
@@ -1448,7 +1620,7 @@ $("job-lookup").onsubmit = async (event) => {
   } catch {
     if (state.controller === controller && !controller.signal.aborted) {
       clear();
-      notice("Job ID 无效或任务暂不可读；没有提交或重试任务。");
+      notice("Job ID 无效或任务暂不可读。");
     }
   } finally {
     if (state.controller === controller) state.controller = null;
@@ -1501,10 +1673,10 @@ async function readOverview(controller, { background = false, retried = false } 
   $("page-count").textContent = "所选范围 · 当前修订";
   notice(
     !page.scope_available
-      ? "范围不可用，未回退到其它范围。"
+      ? "所选范围当前不可用。"
       : !page.complete
-        ? "部分记录或正文未能完整读取；未触发生成或重试。"
-        : "只读当前记录；这里的读取不会生成摘要，也不会提交或接受提案。",
+        ? "部分记录未能完整读取。"
+        : "",
   );
   const visible = selected && [...$("memory-items").querySelectorAll(".memory-item")]
     .some((row) => row.dataset.key === selected.key);
@@ -1546,7 +1718,7 @@ async function readSearch(controller, restore) {
   if (list.childNodes.length !== fresh.childNodes.length ||
       [...list.childNodes].some((node, index) => !node.isEqualNode(fresh.childNodes[index]))) list.replaceChildren(fresh);
   list.scrollTop = scroll;
-  $("next-page").disabled = !page.next_cursor;
+  updateListPager();
   $("page-count").textContent = page.count ? `本页 ${page.count} 条 · ${page.status}` : page.status;
   notice("搜索结果来自实时后端查询；修改条件后按回车或点击“搜索”更新。");
   const anchor = restore?.anchor || selected?.path?.[0]?.anchor;
@@ -1568,6 +1740,7 @@ async function readSearch(controller, restore) {
 function showSearchPage(after = null) {
   if (!search || !state.active || state.route !== "search") return;
   cancel();
+  if (after === null) state.pageStack = [];
   state.selected = null;
   state.content = null;
   state.links = null;
@@ -1645,7 +1818,7 @@ async function refresh(restore = null, options = {}) {
       return;
     }
     if (state.route === "sources") {
-      await readCatalogue(controller, { background });
+      await readCatalogue(controller, { background, restore });
       return;
     }
     if (state.route === "overview") {
@@ -1702,23 +1875,23 @@ async function refresh(restore = null, options = {}) {
         (page.counts_complete ? "" : "已判定范围 ≥ ") +
         "筛选 " +
         page.matching_count +
-        " / 当前条目 " +
-        page.total_count;
-    $("next-page").disabled = !page.next_cursor;
+        " / 共 " +
+        page.total_count +
+        " 条";
+    updateListPager();
     notice(
       !page.scope_available
-        ? "所选身份不存在、已移除或当前不可用，未改查全部范围。"
+        ? "所选范围当前不可用。"
         : page.degraded
-          ? "只读数据有降级；不是完整成功。"
-          : "按" + browseOrderLabel(page.query.order) + "浏览所选关联范围；计数不是可读正文数，也不表示方法可执行。" +
-            (page.unresolved_scope_count !== "0"
-              ? " 另有 " + page.unresolved_scope_count + " 条元数据归属尚未判定。"
-              : ""),
+          ? "部分数据处于降级状态，结果可能不完整。"
+          : page.unresolved_scope_count !== "0"
+            ? "另有 " + page.unresolved_scope_count + " 条记录的归属尚未判定。"
+            : "",
     );
     const anchor = state.selected?.path?.[0]?.item || state.selected;
     if (
       anchor &&
-      [...$("memory-items").children].some(
+      [...$("memory-items").querySelectorAll(".memory-item")].some(
         (row) => row.dataset.object === anchor.object && row.dataset.kind === anchor.kind,
       )
     ) {
@@ -1742,7 +1915,9 @@ async function refresh(restore = null, options = {}) {
         if (search) search = { ...search, stale: true };
         state.selected = null;
         state.next = null;
-        notice("没有取得搜索结果，请核对条件或刷新。");
+        updateListPager();
+        renderEmpty($("detail-body"), "搜索暂未返回结果", "请尝试更具体的关键词或缩小筛选范围后重试。");
+        notice("本次搜索未返回结果（可能超出查询上限或条件需调整），请修改条件后重试。");
         return;
       }
       if (state.route === "sources") {
@@ -1763,6 +1938,7 @@ async function refresh(restore = null, options = {}) {
 }
 function route(name) {
   archive = null;
+  episodePager = null;
   search = null;
   $("search-form").reset();
   cancel();
@@ -1770,6 +1946,7 @@ function route(name) {
   state.links = null;
   state.route = name;
   state.after = null;
+  state.pageStack = [];
   state.frontier = null;
   state.selected = null;
   state.content = null;
@@ -1784,6 +1961,7 @@ function route(name) {
   const reading = ["overview", "memories"].includes(name);
   const connected = ["overview", "memories", "sources", "review", "system", "search"].includes(name);
   $("reader").hidden = !state.active || !connected;
+  $("system-status-bar").hidden = !state.active || name !== "system";
   $("system-panel").hidden = !state.active || name !== "system";
   if (name !== "system") {
     $("system-overview").replaceChildren();
@@ -1839,7 +2017,8 @@ $("detail-body").oninput = (event) => {
 $("detail-body").onclick = (event) => {
   const button = event.target.closest(
     `[data-archive-revisions], [data-archive-revision], [data-archive-record],
-    [data-archive-next], [data-archive-first], [data-archive-up], [data-session-episodes-next], [data-content-open],
+    [data-archive-next], [data-archive-prev], [data-archive-first], [data-archive-up],
+    [data-session-episodes-first], [data-session-episodes-prev], [data-session-episodes-next], [data-content-open],
     [data-content-nav], [data-revisions-open], [data-revisions-next], [data-detail-open],
     [data-revision-key], [data-sources-open], [data-sources-next], [data-link-key], [data-proposal-confirm], [data-proposal-accept],
     [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-procedure-usage-page],
@@ -1869,24 +2048,48 @@ $("detail-body").onclick = (event) => {
     return;
   }
   if (button.hasAttribute("data-archive-next")) {
-    if (archive?.next)
-      openArchive(archive.query, archive.next, archive.parent, 0, archive.frontier);
+    if (archive?.next) {
+      const nextPage = (archive.page || 1) + 1;
+      const cursors = [...(archive.cursors || [null])];
+      cursors[nextPage - 1] = archive.next;
+      openArchive(archive.query, archive.next, archive.parent, 0, archive.frontier, nextPage, cursors);
+    }
+    return;
+  }
+  if (button.hasAttribute("data-archive-prev")) {
+    if (archive && (archive.page || 1) > 1) {
+      const prevPage = archive.page - 1;
+      const prevCursor = prevPage === 1 ? null : archive.cursors?.[prevPage - 1] || null;
+      openArchive(archive.query, prevCursor, archive.parent, 0, archive.frontier, prevPage, archive.cursors || [null]);
+    }
     return;
   }
   if (button.hasAttribute("data-archive-first")) {
-    if (archive) openArchive(archive.query, null, archive.parent);
+    if (archive) openArchive(archive.query, null, archive.parent, 0, null, 1, [null]);
     return;
   }
   if (button.hasAttribute("data-archive-up")) {
     archiveUp();
     return;
   }
+  if (button.hasAttribute("data-session-episodes-first")) {
+    void loadSessionEpisodesPage(1);
+    return;
+  }
+  if (button.hasAttribute("data-session-episodes-prev")) {
+    if (episodePager && episodePager.page > 1) void loadSessionEpisodesPage(episodePager.page - 1);
+    return;
+  }
   if (button.hasAttribute("data-session-episodes-next")) {
-    void loadMoreSessionEpisodes(button);
+    const nextPage = (episodePager?.page || 1) + 1;
+    void loadSessionEpisodesPage(nextPage);
     return;
   }
   if (button.hasAttribute("data-archive-record")) {
-    const parent = { archive: { ...archive }, scroll: $("detail-body").scrollTop };
+    const parent = {
+      archive: { ...archive, cursors: [...(archive.cursors || [null])] },
+      scroll: $("detail-body").scrollTop,
+    };
     select({
       key: button.dataset.linkKey,
       revision: button.dataset.revision,
@@ -2097,6 +2300,8 @@ async function loadDirectory(silent = false) {
     directory.frontier = page.frontier;
     directory.next = page.next_cursor;
     if (patchHtml($("scope-items"), page.html)) $("scope-items").scrollTop = scroll;
+    $("scope-root").disabled = !directory.query.parent && !directory.query.name;
+    $("scope-first").disabled = !directory.after;
     $("scope-next").disabled = !page.next_cursor;
     $("scope-parent").textContent = directory.query.parent
       ? scopeLabel(directory.query.parent)
@@ -2107,7 +2312,7 @@ async function loadDirectory(silent = false) {
         ? "本次目录读取未完成；可继续下一页或重新读取。"
         : !page.names_complete
           ? `部分任务名称暂时读不到；${page.matching_count === null ? "匹配数量未知" : `共 ${page.matching_count} 个匹配身份`}。`
-          : `共 ${page.matching_count} 个匹配身份，按稳定身份排列；目录可见不代表正文可读。`;
+          : `共 ${page.matching_count} 个匹配项`;
   } catch {
     if (directory.controller === controller && !controller.signal.aborted) {
       if (silent) {
@@ -2209,6 +2414,7 @@ $("overview-limit").onchange = () => changeQuery();
 function changeQuery() {
   cancel();
   state.after = null;
+  state.pageStack = [];
   state.frontier = null;
   state.selected = null;
   state.content = null;
@@ -2246,23 +2452,21 @@ function displayTime(value) {
 }
 function browseOrderLabel(order) {
   return {
-    recorded_newest: "录入顺序（后录入在前）",
-    recorded_oldest: "录入顺序（先录入在前）",
-    event_newest: "原生事件时间（从新到旧）",
-    event_oldest: "原生事件时间（从旧到新）",
+    recorded_newest: "录入时间（从新到旧）",
+    recorded_oldest: "录入时间（从旧到新）",
+    event_newest: "事件时间（从新到旧）",
+    event_oldest: "事件时间（从旧到新）",
   }[order] || "未知顺序";
 }
 function showTimeRange(range, order = state.query.order) {
-  const sort = "按" + browseOrderLabel(order) + "排序。";
   $("time-applied").textContent = range
-    ? "已应用" +
-      (range.basis === "recorded" ? "原生录入时间" : "原生事件时间") +
-      "：[" +
+    ? "时间筛选（" +
+      (range.basis === "recorded" ? "录入时间" : "事件时间") +
+      "）：" +
       displayTime(range.from_us) +
-      "，" +
-      displayTime(range.until_us) +
-      ")；不是来源消息或生成时间。" + sort
-    : "未设时间窗；" + sort;
+      " ~ " +
+      displayTime(range.until_us)
+    : "";
 }
 function timeInput(id) {
   const value = $(id).value;
@@ -2322,16 +2526,35 @@ $("refresh").onclick = () => {
 };
 $("first-page").onclick = () => {
   if (state.route === "search") {
+    state.pageStack = [];
     showSearchPage();
     return;
   }
   cancel();
   if (state.route === "sources") {
     archive = null;
+    episodePager = null;
     sourceQuery = { ...sourceQuery, source_instance_id: null };
   }
   state.after = null;
+  state.pageStack = [];
   state.frontier = null;
+  state.selected = null;
+  state.content = null;
+  state.revisions = null;
+  setLoading($("memory-items"), true);
+  setLoading($("detail-body"), true);
+  refresh();
+};
+$("prev-page").onclick = () => {
+  if (state.pageStack.length === 0) return;
+  const prevCursor = state.pageStack.pop();
+  if (state.route === "search") {
+    showSearchPage(prevCursor);
+    return;
+  }
+  cancel();
+  state.after = prevCursor;
   state.selected = null;
   state.content = null;
   state.revisions = null;
@@ -2341,11 +2564,15 @@ $("first-page").onclick = () => {
 };
 $("next-page").onclick = () => {
   if (state.route === "search") {
-    if (state.next) showSearchPage(state.next);
+    if (state.next) {
+      state.pageStack.push(search?.after ?? null);
+      showSearchPage(state.next);
+    }
     return;
   }
   if (state.next) {
     cancel();
+    state.pageStack.push(state.after);
     state.after = state.next;
     state.selected = null;
     state.content = null;
@@ -2356,6 +2583,12 @@ $("next-page").onclick = () => {
   }
 };
 $("detail-body").onchange = (event) => {
+  const limitSel = event.target.closest("[data-session-episodes-limit]");
+  if (limitSel) {
+    const nextLimit = Number(limitSel.value);
+    if (nextLimit >= 1 && nextLimit <= 32) void loadSessionEpisodesPage(1, nextLimit);
+    return;
+  }
   const toggle = event.target.closest("[data-archive-hide-meta]");
   if (!toggle) return;
   const container = toggle.closest(".source-archive");

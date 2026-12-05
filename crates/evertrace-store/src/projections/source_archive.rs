@@ -175,7 +175,13 @@ impl StoreState {
                     until_sequence.map_or(Unbounded, Excluded),
                 );
                 let deletions = product_deletion_ids(&self.deletions, &self.scenario_core);
+                let has_deletions = self.deletions.events().next().is_some();
+                let has_visibility_filters = !deletions.revision_ids.is_empty()
+                    || self.scope_purges.events().next().is_some();
                 let visible = |observation: &SourceObservation, seq| {
+                    if !has_visibility_filters {
+                        return Ok(true);
+                    }
                     filter_product_rows(
                         vec![source_observation_row(observation, seq)?],
                         &deletions,
@@ -184,16 +190,16 @@ impl StoreState {
                     )
                     .map(|rows| !rows.is_empty())
                 };
+                let mut scanned = 0_usize;
                 for (sequence, ids) in known.receipt_ids.range(bounds) {
-                    check()?;
-                    if std::time::Instant::now() >= deadline {
-                        return Ok(O::TooLarge);
-                    }
                     for id in ids {
-                        check()?;
-                        if std::time::Instant::now() >= deadline {
-                            return Ok(O::TooLarge);
+                        if scanned % 256 == 0 {
+                            check()?;
+                            if std::time::Instant::now() >= deadline {
+                                return Ok(O::TooLarge);
+                            }
                         }
+                        scanned += 1;
                         let (receipt, receipt_seq) = self
                             .source_receipts
                             .get(id)
@@ -211,22 +217,26 @@ impl StoreState {
                         {
                             return Err(StoreError::StoreCorrupt);
                         }
-                        if !visible(observation, *seq)? {
+                        if has_visibility_filters && !visible(observation, *seq)? {
                             continue;
                         }
                         count = count.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
-                        let reference = evidence_object_row_fields(
-                            source_receipt_parts(receipt.as_ref()).0,
-                            *receipt_seq,
+                        let scope_key = (
+                            receipt.repository_instance_id,
+                            receipt.task_id,
+                            receipt.worktree_instance_id,
                         );
-                        let key = (
-                            reference.repository_id.clone(),
-                            reference.task_id.clone(),
-                            reference.worktree_id.clone(),
-                        );
-                        scopes.entry(key).or_insert(reference);
-                        if scopes.len() >= READ_DEPENDENCY_LIMIT {
-                            return Ok(O::TooLarge);
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            scopes.entry(scope_key)
+                        {
+                            let reference = evidence_object_row_fields(
+                                source_receipt_parts(receipt.as_ref()).0,
+                                *receipt_seq,
+                            );
+                            slot.insert(reference);
+                            if scopes.len() >= READ_DEPENDENCY_LIMIT {
+                                return Ok(O::TooLarge);
+                            }
                         }
                         let is_after = match after {
                             Some(SourceArchivePosition::Record {
@@ -238,16 +248,21 @@ impl StoreState {
                         if !is_after || records.len() > usize::from(limit) {
                             continue;
                         }
+                        let suppressed = if has_deletions {
+                            source_suppressed(
+                                self.deletions.events(),
+                                lookup
+                                    .suppression_refs(receipt.source_observation_id)?
+                                    .as_ref(),
+                            )
+                        } else {
+                            false
+                        };
                         records.push(
                             SourceRecordMetadata::from_records(
                                 receipt.as_ref(),
                                 observation.as_ref(),
-                                source_suppressed(
-                                    self.deletions.events(),
-                                    lookup
-                                        .suppression_refs(receipt.source_observation_id)?
-                                        .as_ref(),
-                                ),
+                                suppressed,
                             )
                             .ok_or(StoreError::StoreCorrupt)?,
                         );
@@ -273,19 +288,19 @@ impl StoreState {
                         .source_observations
                         .get(&receipt.source_observation_id)
                         .ok_or(StoreError::StoreCorrupt)?;
-                    if !visible(observation, *seq)? {
+                    if has_visibility_filters && !visible(observation, *seq)? {
                         return Ok(O::Page(Box::new(context)));
                     }
+                    let scope_key = (
+                        receipt.repository_instance_id,
+                        receipt.task_id,
+                        receipt.worktree_instance_id,
+                    );
                     let reference = evidence_object_row_fields(
                         source_receipt_parts(receipt.as_ref()).0,
                         *receipt_seq,
                     );
-                    let key = (
-                        reference.repository_id.clone(),
-                        reference.task_id.clone(),
-                        reference.worktree_id.clone(),
-                    );
-                    scopes.insert(key, reference);
+                    scopes.insert(scope_key, reference);
                 }
                 let mut scope_rows = BTreeMap::new();
                 let mut scope_bytes = 0_u64;

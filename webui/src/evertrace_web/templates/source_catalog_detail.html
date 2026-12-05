@@ -11,7 +11,40 @@
   <button class="button" type="button" data-archive-revisions="{{ item.source_instance_id }}">全部已保留归档修订</button>
 </div>
 {% if timeline %}
-<section class="episode-timeline" data-session-episodes data-timeline-state="{{ timeline.state }}">
+{% set ep_limit = page_limit|default(12) %}
+{% set fallback_count = timeline.episodes|length if timeline.episodes else timeline.legacy_digests|length %}
+{% set total_items = timeline.matching_count if timeline.matching_count is not none else fallback_count %}
+{% set total_pages = ((total_items + ep_limit - 1) // ep_limit) if total_items > 0 else 1 %}
+{% macro episode_pager(show_size=false) -%}
+<div class="episode-pager" data-episode-pager>
+  <div class="episode-pager-nav">
+    <button class="button button-sm" type="button" data-session-episodes-first disabled>首页</button>
+    <button class="button button-sm" type="button" data-session-episodes-prev disabled>上一页</button>
+    <span class="page-num" data-session-episodes-page-info>第 1 / {{ total_pages }} 页</span>
+    <button class="button button-sm" type="button"
+      {% if timeline.next_cursor %}data-session-episodes-next="{{ timeline.next_cursor }}"{% else %}data-session-episodes-next-btn disabled{% endif %}
+      data-session-id="{{ item.session_id }}"
+      data-source-instance-id="{{ item.source_instance_id }}"
+      data-frontier="{{ timeline.frontier }}">下一页</button>
+  </div>
+  {% if show_size %}
+  <label class="episode-pager-size">每页
+    <select data-session-episodes-limit aria-label="每页显示片段数">
+      <option value="12"{% if ep_limit == 12 %} selected{% endif %}>12 条</option>
+      <option value="20"{% if ep_limit == 20 %} selected{% endif %}>20 条</option>
+      <option value="32"{% if ep_limit == 32 %} selected{% endif %}>32 条</option>
+    </select>
+  </label>
+  {% endif %}
+</div>
+{%- endmacro %}
+<section class="episode-timeline" data-session-episodes
+  data-timeline-state="{{ timeline.state }}"
+  data-session-id="{{ item.session_id }}"
+  data-source-instance-id="{{ item.source_instance_id }}"
+  data-frontier="{{ timeline.frontier }}"
+  data-total-count="{{ total_items }}"
+  data-page-limit="{{ ep_limit }}">
   <div class="episode-timeline-head">
     <h3>工作片段进度</h3>
     <div class="episode-timeline-badges">
@@ -42,14 +75,18 @@
       <p>片段进度当前不可读取（状态：{{ timeline.state }}）。</p>
     </div>
   {% elif timeline.episodes %}
+    {% if total_items > ep_limit or timeline.next_cursor %}{{ episode_pager(true) }}{% endif %}
     <div class="episode-timeline-list" data-session-episodes-list>
       {% include 'session_episodes_items.html' %}
     </div>
+    {% if total_items > ep_limit or timeline.next_cursor %}{{ episode_pager(false) }}{% endif %}
   {% elif timeline.legacy_digests %}
     <p class="muted episode-fallback-note">该会话尚未切分为工作片段，以下展示已保留的历史会话摘要。</p>
+    {% if total_items > ep_limit or timeline.next_cursor %}{{ episode_pager(true) }}{% endif %}
     <div class="episode-timeline-list" data-session-episodes-list>
       {% include 'session_episodes_items.html' %}
     </div>
+    {% if total_items > ep_limit or timeline.next_cursor %}{{ episode_pager(false) }}{% endif %}
   {% else %}
     <div class="episode-empty review-reason">
       {% if timeline.pending_uncut_count > 0 %}
@@ -59,15 +96,6 @@
       {% else %}
         <p>该会话暂无已生成的工作片段。</p>
       {% endif %}
-    </div>
-  {% endif %}
-  {% if timeline.state == 'ready' and timeline.next_cursor %}
-    <div class="episode-timeline-more">
-      <button class="button" type="button"
-        data-session-episodes-next="{{ timeline.next_cursor }}"
-        data-session-id="{{ item.session_id }}"
-        data-source-instance-id="{{ item.source_instance_id }}"
-        data-frontier="{{ timeline.frontier }}">加载更多片段</button>
     </div>
   {% endif %}
 </section>

@@ -128,6 +128,16 @@ async def read_source_catalog(backend, query=None, after=None, frontier=None, li
                       "time_kind":"current", "accuracy":"exact" if page["matching_count"] is not None else "unknown"}}}
 
 
+async def _read_keyset_page(backend, item, after, expected, identity):
+    result = await backend.read_batch([item], expected, identity)
+    if result["kind"] == "conflict" and after is not None and identity is not None and expected is not None:
+        probe = {"kind": "sources", "query": {"selection": {"kind": "all"}}, "after": None, "limit": 1}
+        fresh = await backend.read_batch([probe], None, identity)
+        if fresh["kind"] == "metadata_batch" and fresh["page"]["state"]["frontier"] >= expected:
+            result = await backend.read_batch([item], fresh["page"]["state"]["frontier"], identity)
+    return result
+
+
 async def read_session_episodes(
     backend, session_id, source_instance_id=None, after=None, frontier=None, data_identity=None, limit=32
 ):
@@ -161,7 +171,7 @@ async def read_session_episodes(
         "after": position,
         "limit": limit,
     }
-    result = await backend.read_batch([item], expected, identity)
+    result = await _read_keyset_page(backend, item, after, expected, identity)
     if result["kind"] == "conflict":
         return result
     batch = result["page"]
@@ -434,11 +444,11 @@ async def read_source_archive(backend, query, after=None, frontier=None, limit=3
             or cursor["algorithm"] != _ARCHIVE_ALGORITHM or cursor["query"] != query):
             raise BackendError("invalid_input")
         expected, identity = _read_boundary(cursor["frontier"], cursor["data_identity"])
-        if expected is None or identity is None or expected != frontier or not isinstance(cursor["position"], dict):
+        if expected is None or identity is None or (frontier is not None and expected != frontier) or not isinstance(cursor["position"], dict):
             raise BackendError("invalid_input")
         position = cursor["position"]
     item = {"kind":"archive", "query":query, "after":position, "limit":limit}
-    result = await backend.read_batch([item], expected, identity)
+    result = await _read_keyset_page(backend, item, after, expected, identity)
     if result["kind"] == "conflict":
         return result
     batch = result["page"]
@@ -476,7 +486,11 @@ async def read_source_archive(backend, query, after=None, frontier=None, limit=3
         page["entries"] = {"kind":"records", "records":records}
         # Recheck current permissions/visibility on the same data_identity without rejecting
         # harmless background appends that advance frontier during preview reads.
-        final = await backend.read_batch([item], None, identity)
+        final = (
+            await _read_keyset_page(backend, item, after, expected, identity)
+            if after is not None
+            else await backend.read_batch([item], None, identity)
+        )
         if final["kind"] == "conflict":
             return final
         final_state = final["page"]["state"]

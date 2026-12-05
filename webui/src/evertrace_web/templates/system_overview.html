@@ -1,5 +1,5 @@
 <div class="system-deck" data-system-frontier="{{ frontier }}">
-  <section class="system-card">
+  <section class="system-card" data-system-card="diagnostics">
     <h3>运行状态与存储诊断</h3>
     <p class="muted">
       水位 #{{ frontier }} · 配置 v{{ diagnostics.config_version }} · 算法 v{{ diagnostics.algorithm_revision }} · 摘要 {{ diagnostics.config_hash[:12] }}
@@ -34,7 +34,7 @@
     </details>
   </section>
 
-  <section class="system-card">
+  <section class="system-card" data-system-card="host">
     <h3>宿主接线检查</h3>
     <p class="muted">触发已登记宿主的接线健康检查。</p>
     {% for host in registered_hosts %}
@@ -57,7 +57,7 @@
     {% endif %}
   </section>
 
-  <section class="system-card">
+  <section class="system-card" data-system-card="repos">
     <h3>仓库权限与数据管理</h3>
     {% for repo in repositories %}
     <div class="system-repo" data-repo-id="{{ repo.repository_id }}" data-repo-rev="{{ repo.repository_revision }}">
@@ -101,7 +101,7 @@
     <p id="repo-access-status" class="muted" role="status"></p>
   </section>
 
-  <section class="system-card">
+  <section class="system-card" data-system-card="config">
     <h3>配置管理与热加载</h3>
     {% if config_doc %}
     {% set pending_hash = config_doc.get('pending_hash') %}
@@ -121,7 +121,7 @@
     <p id="config-feedback" class="muted" role="status"></p>
   </section>
 
-  <section class="system-card">
+  <section class="system-card" data-system-card="maintenance">
     <h3>备份、校验与垃圾回收</h3>
     <div class="system-actions">
       <button type="button" class="button button-primary" id="maintenance-backup-create">创建静默备份</button>
@@ -132,7 +132,7 @@
     <p id="maintenance-feedback" class="muted" role="status"></p>
   </section>
 
-  <section class="system-card">
+  <section class="system-card" data-system-card="export">
     <h3>受保护导出（最多 64 项）</h3>
     <p class="muted">可在任意详情页点击“加入导出”，或在此填入精确引用。</p>
     <div class="system-actions">
