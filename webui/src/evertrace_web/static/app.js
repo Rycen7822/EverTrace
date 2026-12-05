@@ -231,7 +231,7 @@ function renderEmpty(target, title, desc = "") {
   target._lastDetailSig = null;
   const box = document.createElement("div");
   box.className = "empty";
-  const h = document.createElement("h3");
+  const h = document.createElement("h2");
   h.textContent = title;
   box.appendChild(h);
   if (desc) {

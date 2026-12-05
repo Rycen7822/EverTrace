@@ -64,8 +64,8 @@
       <div class="episode-card-head">
         <span class="type-pill episode-phase-pill">{{ ep.phase_kind|zh_enum }}</span>
         {% if ep.phase_label %}<strong class="episode-phase-label">{{ ep.phase_label }}</strong>{% endif %}
-        <span class="badge">{{ ep.lifecycle_status|zh_enum }}</span>
-        <span class="badge">{{ ep.boundary_status|zh_enum }}</span>
+        {% if ep.lifecycle_status != 'closed' %}<span class="badge">{{ ep.lifecycle_status|zh_enum }}</span>{% endif %}
+        {% if ep.boundary_status != 'confirmed' %}<span class="badge">{{ ep.boundary_status|zh_enum }}</span>{% endif %}
         <span class="muted episode-obs-count">{{ ep.observation_count }} 条证据</span>
         <button class="text-button episode-detail-link" type="button"
           data-link-key="{{ ep.episode_revision_id }}" data-object="{{ ep.episode_id }}"
@@ -78,7 +78,7 @@
       {% if ep.digests %}
         {% for digest in ep.digests %}{{ digest_card(digest, false) }}{% endfor %}
       {% else %}
-        <p class="muted episode-digest-pending">该片段尚未生成语义摘要。</p>
+        <div class="episode-card-foot"><span class="episode-digest-pending">待整理摘要</span></div>
       {% endif %}
     </article>
     {% endfor %}

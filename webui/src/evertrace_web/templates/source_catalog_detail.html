@@ -1,7 +1,10 @@
 {% if item %}
 <div class="source-catalog-detail">
 <h2>会话来源 · {{ item.session_id|short_ref }}</h2>
-<p class="muted source-subtitle">{{ item.body_label }} · {{ item.started_label }} ~ {{ item.ended_label }} · {{ item.file_size }} 字节</p>
+<p class="muted source-subtitle">
+  {{ item.body_label }} · {{ item.started_label }} ~ {{ item.ended_label }}
+  · <span title="{{ item.file_size }} 字节">{{ item.file_size|human_bytes }}</span>
+</p>
 <div class="detail-actions source-primary-actions">
   <button class="button button-primary" type="button" data-archive-revision="{{ item.source_revision }}"
     data-archive-source="{{ item.source_instance_id }}">查看归档对话记录</button>

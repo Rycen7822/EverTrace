@@ -32,10 +32,24 @@ def _source_time(value):
         return str(value)
 
 
+def _human_size(value):
+    try:
+        size = int(value)
+    except (ValueError, TypeError):
+        return str(value)
+    if size < 1024:
+        return f"{size} B"
+    for unit in ("KB", "MB", "GB"):
+        size /= 1024.0
+        if size < 1024.0 or unit == "GB":
+            return f"{size:.1f} {unit}"
+
+
 def _source_entry(record):
     origin, start, through, earlier = (record[key] for key in ("observed_end", "record_start", "archived_through", "earlier_through"))
     if origin is None:
         progress = f"已确认前缀水位 {through}" if through is not None else "此修订尚无已提交归档水位"
+        card_summary = f"已确认前缀 {_human_size(through)}" if through is not None else "尚无已提交归档水位"
     else:
         progress = f"观察边界 {origin}；" + (f"后续完整记录起点 {start}" if start is not None else "后续完整记录起点未确定")
         progress += "；观察边界" + ("已关闭" if record["origin_closed"] else "未关闭")
@@ -43,10 +57,15 @@ def _source_entry(record):
             progress += f"；后续水位 {through}；较早前缀水位 " + (str(earlier) if earlier is not None else "未记录")
         else:
             progress += "；此修订尚无已提交归档水位"
+        file_size = record.get("file_size")
+        size_part = f"文件 {_human_size(file_size)}" if file_size is not None else ""
+        wm_part = f"已归档 {_human_size(through)}" if through is not None else "等待归档水位"
+        card_summary = " · ".join(part for part in (size_part, wm_part) if part)
     retained_note = "这个范围命中的是保留的归档记录，不能据此认定当前文件也属于这里。"
     return {**record, "selection_label":_SOURCE_SELECTION_LABELS[record["selection_basis"]],
             "selection_note":retained_note if record["selection_basis"] == "retained_record" else None,
             "body_label":_BODY_LABELS.get(record["body_state"], record["body_state"]), "progress_label":progress,
+            "card_summary":card_summary,
             "started_label":_source_time(record["started_at_us"]), "ended_label":_source_time(record["ended_at_us"])}
 
 

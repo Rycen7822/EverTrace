@@ -27,7 +27,7 @@ from .review import core_review_atom_refs, draft_changes, read_base_comparison, 
 from .usage import USAGE_DETAIL_KINDS, read_procedure_detail, read_usage_detail
 from .content import DETAIL_KINDS, NATIVE_DETAIL_KINDS, read_record_content, read_record_detail, read_source_content
 from .sources import (
-    read_revisions, read_session_episodes, read_source_archive,
+    _human_size, read_revisions, read_session_episodes, read_source_archive,
     read_source_catalog, read_source_detail, read_source_links,
 )
 from .scopes import read_scopes
@@ -102,6 +102,7 @@ class App:
         self.templates.filters["local_time"] = _format_local_time
         self.templates.filters["short_ref"] = _shorten_ref
         self.templates.filters["human_jsonl"] = _human_jsonl
+        self.templates.filters["human_bytes"] = _human_size
         self.templates.filters["human_delta_label"] = lambda value: _readable_label(value) or ""
         self.templates.filters["human_validity"] = _format_validity_interval
         self.templates.filters["zh_enum"] = _translate_enum
@@ -242,7 +243,7 @@ class App:
                 or not file.is_file()
             ):
                 return Response(status_code=404)
-            return FileResponse(file, media_type=content_type)
+            return FileResponse(file, media_type=content_type, headers={"Cache-Control": "no-cache"})
         if not path.startswith("/api/"):
             return Response(status_code=404)
         if request.headers.get("x-evertrace-web") != "1":
@@ -1357,9 +1358,11 @@ def _parse_truncated_jsonl(stripped):
         summary = fields.get("summary") or fields.get("cwd") or _first_trunc_field(stripped, "text") or ctype
         return _jsonl_turn("system", label, summary, ts, is_meta=True)
     role = fields.get("role")
-    if top_type != "message" or role not in ("user", "assistant", "toolResult", "bashExecution"):
+    if top_type != "message" or role not in ("user", "assistant", "toolResult", "bashExecution", "system", "developer"):
         return None
     text_val = _first_trunc_field(stripped, "text")
+    if role in ("system", "developer"):
+        return _jsonl_turn("system", "系统指令", text_val or "（系统上下文预览截断）", ts, is_meta=True)
     if role == "user":
         return _jsonl_turn("user", "用户", text_val or "（长消息预览截断，点击查看完整原文）", ts)
     if role == "toolResult":

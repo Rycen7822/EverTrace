@@ -15,7 +15,7 @@
     <span class="type-pill">已登记来源</span><span class="badge">{{ item.body_label }}</span>
   </div>
   <h3 class="item-title" title="{{ item.source_instance_id }}">{{ item.session_id|short_ref }}</h3>
-  <p class="reading-excerpt">{{ item.progress_label }}</p>
+  <p class="reading-excerpt" title="{{ item.progress_label }}">{{ item.get('card_summary') or item.progress_label }}</p>
   <div class="item-meta">
     <span class="source-progress">归属：{{ item.workspace_resolution_kind|zh_enum }} · 目录 v{{ item.catalog_revision }}</span>
     <span class="source-progress">依据：{{ item.selection_label }}</span>
