@@ -3288,54 +3288,43 @@ impl BackgroundScheduler {
         snapshot: &CurrentFacts,
         job: &DurableJob,
     ) -> Result<bool, BackgroundSchedulerError> {
-        if job.kind == crate::jobs::procedure_distillation::KIND {
-            let Some((repo_id, obs_refs)) =
+        let (ids, mut obs_refs) = if job.kind == crate::jobs::procedure_distillation::KIND {
+            let Some((repo_id, refs)) =
                 crate::jobs::procedure_distillation::target_repository_and_refs(snapshot, job)
             else {
                 return Ok(false);
             };
-            let report = self.report.read().await.clone();
-            if !crate::repository::blocked_repositories(
-                &self.writer,
-                BTreeSet::from([repo_id]),
-                report.as_ref(),
-                self.runtime.effective_config_hash,
-            )
-            .await
-            .map_err(map_writer)?
-            .is_empty()
-            {
-                return Ok(false);
-            }
-            for chunk in obs_refs.chunks(64) {
-                let blocked = crate::session_import::blocked_source_observations(
-                    &self.writer,
-                    report.as_ref(),
-                    snapshot,
-                    chunk,
-                    self.runtime.effective_config_hash,
-                )
-                .await
+            (BTreeSet::from([repo_id]), refs)
+        } else {
+            let episode_rows = snapshot
+                .other_data_rows()
+                .filter(|row| {
+                    row.object_kind.as_deref() == Some("work_episode")
+                        && row.current_revision_id.as_deref() == Some(job.target_revision.as_str())
+                })
+                .collect::<Vec<_>>();
+            let ids = episode_rows
+                .iter()
+                .filter_map(|row| row.repository_id.as_deref())
+                .map(str::parse)
+                .collect::<Result<BTreeSet<_>, _>>()
                 .map_err(|_| BackgroundSchedulerError::Store)?;
-                if !blocked.is_empty() {
-                    return Ok(false);
+            let mut refs = Vec::new();
+            for row in episode_rows {
+                if let Some(payload_json) = row.payload_json.as_deref()
+                    && let Ok(JournalPayload::WorkEpisodeRecorded(episode)) =
+                        serde_json::from_str::<JournalPayload>(payload_json)
+                {
+                    refs.extend(
+                        episode
+                            .source_observation_refs
+                            .iter()
+                            .map(ToString::to_string),
+                    );
                 }
             }
-            return Ok(true);
-        }
-        let episode_rows = snapshot
-            .other_data_rows()
-            .filter(|row| {
-                row.object_kind.as_deref() == Some("work_episode")
-                    && row.current_revision_id.as_deref() == Some(job.target_revision.as_str())
-            })
-            .collect::<Vec<_>>();
-        let ids = episode_rows
-            .iter()
-            .filter_map(|row| row.repository_id.as_deref())
-            .map(str::parse)
-            .collect::<Result<std::collections::BTreeSet<_>, _>>()
-            .map_err(|_| BackgroundSchedulerError::Store)?;
+            (ids, refs)
+        };
         let report = self.report.read().await.clone();
         if !crate::repository::blocked_repositories(
             &self.writer,
@@ -3348,20 +3337,6 @@ impl BackgroundScheduler {
         .is_empty()
         {
             return Ok(false);
-        }
-        let mut obs_refs = Vec::new();
-        for row in episode_rows {
-            if let Some(payload_json) = row.payload_json.as_deref()
-                && let Ok(JournalPayload::WorkEpisodeRecorded(episode)) =
-                    serde_json::from_str::<JournalPayload>(payload_json)
-            {
-                obs_refs.extend(
-                    episode
-                        .source_observation_refs
-                        .iter()
-                        .map(ToString::to_string),
-                );
-            }
         }
         if !obs_refs.is_empty() {
             obs_refs.sort();
@@ -3841,16 +3816,7 @@ impl BackgroundScheduler {
             .jobs
             .iter()
             .filter(|job| {
-                (is_capture_job(job)
-                    || matches!(
-                        job.kind.as_str(),
-                        "semantic_synthesis_v1"
-                            | crate::jobs::procedure::KIND
-                            | crate::jobs::asset_extraction::KIND
-                            | crate::jobs::procedure_distillation::KIND
-                            | crate::segmentation::refinement::KIND
-                            | crate::segmentation::session_episode::KIND
-                    ))
+                (is_capture_job(job) || is_synthesis_llm_job_kind(&job.kind))
                     && matches!(job.state, JobStatus::Queued | JobStatus::Failed)
             })
             .filter_map(|job| job.backoff_until_us)
@@ -5180,15 +5146,7 @@ impl BackgroundScheduler {
             }
         }
         let occurred_at_us = now_us()?;
-        let llm_job = matches!(
-            current.kind.as_str(),
-            "semantic_synthesis_v1"
-                | crate::jobs::procedure::KIND
-                | crate::jobs::asset_extraction::KIND
-                | crate::jobs::procedure_distillation::KIND
-                | crate::segmentation::refinement::KIND
-                | crate::segmentation::session_episode::KIND
-        );
+        let llm_job = is_synthesis_llm_job_kind(&current.kind);
         if llm_job
             && current
                 .backoff_until_us
@@ -5626,15 +5584,7 @@ async fn fail_exhausted_llm_job(
     if current.state != JobStatus::Queued
         || current.attempt < 6
         || current.terminal.is_some()
-        || !matches!(
-            current.kind.as_str(),
-            "semantic_synthesis_v1"
-                | crate::jobs::procedure::KIND
-                | crate::jobs::asset_extraction::KIND
-                | crate::jobs::procedure_distillation::KIND
-                | crate::segmentation::refinement::KIND
-                | crate::segmentation::session_episode::KIND
-        )
+        || !is_synthesis_llm_job_kind(&current.kind)
     {
         return Err(BackgroundSchedulerError::Store);
     }
@@ -5716,15 +5666,8 @@ fn select_jobs_from<'a>(
     let mut active = BTreeMap::<(String, String), DurableJob>::new();
     for job in jobs.into_iter().filter(|job| {
         job.state == JobStatus::Queued
-            && (!matches!(
-                job.kind.as_str(),
-                "semantic_synthesis_v1"
-                    | crate::jobs::procedure::KIND
-                    | crate::jobs::asset_extraction::KIND
-                    | crate::jobs::procedure_distillation::KIND
-                    | crate::segmentation::refinement::KIND
-                    | crate::segmentation::session_episode::KIND
-            ) || job.backoff_until_us.is_none_or(|deadline| deadline <= now))
+            && (!is_synthesis_llm_job_kind(&job.kind)
+                || job.backoff_until_us.is_none_or(|deadline| deadline <= now))
             && executable_job(job)
     }) {
         let key = (job.kind.clone(), job.idempotency_key.clone());
@@ -6487,15 +6430,8 @@ impl SynthesisIdle {
             {
                 continue;
             }
-            let ready = !matches!(
-                job.kind.as_str(),
-                "semantic_synthesis_v1"
-                    | crate::jobs::procedure::KIND
-                    | crate::jobs::asset_extraction::KIND
-                    | crate::jobs::procedure_distillation::KIND
-                    | crate::segmentation::refinement::KIND
-                    | crate::segmentation::session_episode::KIND
-            ) || self.job_ready(snapshot, job, config, now);
+            let ready =
+                !is_synthesis_llm_job_kind(&job.kind) || self.job_ready(snapshot, job, config, now);
             if ready {
                 selectable.push(job);
                 continue;
@@ -7362,6 +7298,18 @@ mod idle_tests {
         assert_eq!(count_kind(crate::jobs::asset_extraction::KIND), 3);
         assert_eq!(count_kind(crate::segmentation::session_episode::KIND), 1);
     }
+}
+
+fn is_synthesis_llm_job_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "semantic_synthesis_v1"
+            | crate::jobs::procedure::KIND
+            | crate::jobs::asset_extraction::KIND
+            | crate::jobs::procedure_distillation::KIND
+            | crate::segmentation::refinement::KIND
+            | crate::segmentation::session_episode::KIND
+    )
 }
 
 fn is_parallel_synthesis_job(job: &DurableJob) -> bool {

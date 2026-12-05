@@ -20,7 +20,8 @@ use evertrace_store::{
 
 use super::SynthesisPlanner;
 use super::asset_extraction::{
-    current_digests_with_seq, digest_eligibility, normalize_procedure_draft,
+    capped_wall_time_ms, check_refs_chunked, current_digests_with_seq, digest_eligibility,
+    normalize_procedure_draft,
     reconcile::{
         EmitCtx, MAX_DOMAIN_REFS, MAX_PROPOSAL_SOURCE_REFS, episode_event_time_us, feature_set,
         latest_repo_procedures, lexical_similarity, merge_bounded_refs, procedure_scope_repo,
@@ -29,7 +30,7 @@ use super::asset_extraction::{
 };
 use crate::provider::{
     AssetReconcileAction, ProcedureDistillationDigest, ProcedureDistillationExisting,
-    ProcedureDistillationInput, ProcedureDistillationOp, ProviderError,
+    ProcedureDistillationInput, ProcedureDistillationOp, ProviderError, ProviderProcedureContent,
 };
 
 pub(crate) const KIND: &str = evertrace_store::PROCEDURE_DISTILLATION_JOB_KIND;
@@ -276,22 +277,7 @@ pub(crate) fn job_budget(
     planner: &SynthesisPlanner,
     max_wall_time: Duration,
 ) -> Result<JobBudget, crate::semantic::SemanticServiceError> {
-    let max_wall_time_ms = planner
-        .llm
-        .timeout
-        .seconds()
-        .saturating_mul(1_000)
-        .min(u64::try_from(max_wall_time.as_millis()).unwrap_or(u64::MAX))
-        .min(
-            planner
-                .llm
-                .daily_wall_time_budget
-                .seconds()
-                .saturating_mul(1_000),
-        );
-    if max_wall_time_ms == 0 {
-        return Err(crate::semantic::SemanticServiceError::InvalidInput);
-    }
+    let max_wall_time_ms = capped_wall_time_ms(planner, max_wall_time)?;
     Ok(JobBudget {
         max_items: MAX_BATCH_DIGESTS as u32,
         max_bytes: Some(256 * 1024),
@@ -433,18 +419,55 @@ pub(crate) fn is_current(snapshot: &CurrentFacts, job: &DurableJob) -> bool {
         && select_batch_and_history(snapshot, job).is_some()
 }
 
+fn collect_source_refs<'a>(entries: impl IntoIterator<Item = &'a RepoDigestEntry>) -> Vec<String> {
+    let mut refs = Vec::new();
+    for entry in entries {
+        refs.extend(entry.digest.selected_direct_refs.iter().cloned());
+    }
+    refs.sort();
+    refs.dedup();
+    refs
+}
+
+fn build_validated_procedure_draft(
+    scope: ProcedureScope,
+    content: ProviderProcedureContent,
+    evidence_refs: Vec<String>,
+) -> Option<ProcedureDraft> {
+    if content.stage_alignment.is_some() {
+        return None;
+    }
+    let mut draft = ProcedureDraft {
+        scope,
+        title: content.title,
+        summary: content.summary,
+        kind: content.procedure_kind,
+        when: content.when,
+        condition_ir_version: 1,
+        applicability_expr: content.applicability_expr,
+        avoid_expr: content.avoid_expr,
+        completion_expr: content.completion_expr,
+        stage_alignment: None,
+        actions: content.actions,
+        done: content.done,
+        pitfalls: content.pitfalls,
+        evidence_refs,
+        support_revision_refs: Vec::new(),
+    };
+    normalize_procedure_draft(&mut draft);
+    draft.validate().ok()?;
+    Some(draft)
+}
+
 pub(crate) fn target_repository_and_refs(
     snapshot: &CurrentFacts,
     job: &DurableJob,
 ) -> Option<(RepositoryId, Vec<String>)> {
     let (repo_id, new_batch, history) = select_batch_and_history(snapshot, job)?;
-    let mut refs = Vec::new();
-    for entry in new_batch.iter().chain(history.iter()) {
-        refs.extend(entry.digest.selected_direct_refs.iter().cloned());
-    }
-    refs.sort();
-    refs.dedup();
-    Some((repo_id, refs))
+    Some((
+        repo_id,
+        collect_source_refs(new_batch.iter().chain(history.iter())),
+    ))
 }
 
 fn select_existing_for_prompt(
@@ -623,37 +646,20 @@ fn apply_distillation_ops(
                 let Some(content) = op.procedure else {
                     continue;
                 };
-                if content.stage_alignment.is_some() {
-                    continue;
-                }
                 let source_refs =
                     select_op_source_refs(&cited_digests, &op.supporting_refs, digest_map);
                 if source_refs.is_empty() {
                     continue;
                 }
-                let mut draft = ProcedureDraft {
-                    scope: ProcedureScope::Repository {
+                let Some(draft) = build_validated_procedure_draft(
+                    ProcedureScope::Repository {
                         repository_id: repo_id,
                     },
-                    title: content.title,
-                    summary: content.summary,
-                    kind: content.procedure_kind,
-                    when: content.when,
-                    condition_ir_version: 1,
-                    applicability_expr: content.applicability_expr,
-                    avoid_expr: content.avoid_expr,
-                    completion_expr: content.completion_expr,
-                    stage_alignment: None,
-                    actions: content.actions,
-                    done: content.done,
-                    pitfalls: content.pitfalls,
-                    evidence_refs: source_refs.clone(),
-                    support_revision_refs: Vec::new(),
-                };
-                normalize_procedure_draft(&mut draft);
-                if draft.validate().is_err() {
+                    *content,
+                    source_refs.clone(),
+                ) else {
                     continue;
-                }
+                };
                 let payload = ProcedureProposalPayload::Create { draft };
                 if ctx.submit_proposal(
                     &mut events,
@@ -692,40 +698,23 @@ fn apply_distillation_ops(
                 let Some(content) = op.procedure else {
                     continue;
                 };
-                if content.stage_alignment.is_some() {
-                    continue;
-                }
                 let digests = if cited_digests.is_empty() {
                     new_digest_ids.to_vec()
                 } else {
                     cited_digests
                 };
                 let source_refs = select_op_source_refs(&digests, &op.supporting_refs, digest_map);
-                let mut draft = ProcedureDraft {
-                    scope: existing.draft.scope.clone(),
-                    title: content.title,
-                    summary: content.summary,
-                    kind: content.procedure_kind,
-                    when: content.when,
-                    condition_ir_version: 1,
-                    applicability_expr: content.applicability_expr,
-                    avoid_expr: content.avoid_expr,
-                    completion_expr: content.completion_expr,
-                    stage_alignment: None,
-                    actions: content.actions,
-                    done: content.done,
-                    pitfalls: content.pitfalls,
-                    evidence_refs: merge_bounded_refs(
+                let Some(draft) = build_validated_procedure_draft(
+                    existing.draft.scope.clone(),
+                    *content,
+                    merge_bounded_refs(
                         &existing.draft.evidence_refs,
                         &source_refs,
                         MAX_DOMAIN_REFS,
                     ),
-                    support_revision_refs: Vec::new(),
-                };
-                normalize_procedure_draft(&mut draft);
-                if draft.validate().is_err() {
+                ) else {
                     continue;
-                }
+                };
                 let ok = match &existing.target {
                     ExistingProcedureTarget::Pending(proposal) => {
                         let next_pl = match &proposal.payload {
@@ -805,12 +794,7 @@ where
     );
     let supporting = select_supporting_digests(history, &existing_for_prompt, &batch_features);
 
-    let mut all_source_refs = Vec::new();
-    for entry in new_batch.iter().chain(supporting.iter()) {
-        all_source_refs.extend(entry.digest.selected_direct_refs.iter().cloned());
-    }
-    all_source_refs.sort();
-    all_source_refs.dedup();
+    let all_source_refs = collect_source_refs(new_batch.iter().chain(supporting.iter()));
 
     let scope = EventScope::default();
     let input = ProcedureDistillationInput {
@@ -833,16 +817,7 @@ where
     let Some(provider) = planner.provider.as_ref() else {
         return Err(crate::semantic::SemanticServiceError::InvalidInput);
     };
-    let check_all = || {
-        let refs = all_source_refs.clone();
-        let admission = &admission;
-        async move {
-            for chunk in refs.chunks(64) {
-                admission(chunk.to_vec()).await?;
-            }
-            Ok(())
-        }
-    };
+    let check_all = || check_refs_chunked(&all_source_refs, &admission);
     let max_out = job
         .budget
         .max_output_tokens
@@ -863,11 +838,9 @@ where
             }
         })?;
 
-    for chunk in all_source_refs.chunks(64) {
-        admission(chunk.to_vec())
-            .await
-            .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
-    }
+    check_refs_chunked(&all_source_refs, &admission)
+        .await
+        .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
 
     let (mut events, applied) = if outcome.output.ops.is_empty() {
         (Vec::new(), 0)

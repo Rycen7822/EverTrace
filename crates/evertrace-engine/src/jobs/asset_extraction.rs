@@ -68,11 +68,11 @@ pub(crate) fn digest_eligibility(digest: &SemanticDigest, episode: &WorkEpisode)
         || !app.resolved_items.is_empty()
 }
 
-pub(crate) fn job_budget(
+pub(crate) fn capped_wall_time_ms(
     planner: &SynthesisPlanner,
     max_wall_time: Duration,
-) -> Result<JobBudget, crate::semantic::SemanticServiceError> {
-    let max_wall_time_ms = planner
+) -> Result<u64, crate::semantic::SemanticServiceError> {
+    let ms = planner
         .llm
         .timeout
         .seconds()
@@ -85,9 +85,30 @@ pub(crate) fn job_budget(
                 .seconds()
                 .saturating_mul(1_000),
         );
-    if max_wall_time_ms == 0 {
-        return Err(crate::semantic::SemanticServiceError::InvalidInput);
+    (ms > 0)
+        .then_some(ms)
+        .ok_or(crate::semantic::SemanticServiceError::InvalidInput)
+}
+
+pub(crate) async fn check_refs_chunked<F, Fut>(
+    refs: &[String],
+    admission: &F,
+) -> Result<(), ProviderError>
+where
+    F: Fn(Vec<String>) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
+{
+    for chunk in refs.chunks(64) {
+        admission(chunk.to_vec()).await?;
     }
+    Ok(())
+}
+
+pub(crate) fn job_budget(
+    planner: &SynthesisPlanner,
+    max_wall_time: Duration,
+) -> Result<JobBudget, crate::semantic::SemanticServiceError> {
+    let max_wall_time_ms = capped_wall_time_ms(planner, max_wall_time)?;
     Ok(JobBudget {
         max_items: 1,
         max_bytes: Some(128 * 1024),
@@ -463,16 +484,7 @@ where
         return Err(crate::semantic::SemanticServiceError::InvalidInput);
     };
 
-    let check_all = || {
-        let refs = all_source_refs.clone();
-        let admission = &admission;
-        async move {
-            for chunk in refs.chunks(64) {
-                admission(chunk.to_vec()).await?;
-            }
-            Ok(())
-        }
-    };
+    let check_all = || check_refs_chunked(&all_source_refs, &admission);
     let max_out = job
         .budget
         .max_output_tokens
@@ -564,11 +576,9 @@ where
         }
     }
 
-    for chunk in all_source_refs.chunks(64) {
-        admission(chunk.to_vec())
-            .await
-            .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
-    }
+    check_refs_chunked(&all_source_refs, &admission)
+        .await
+        .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
 
     let (mut events, created_proposals) = if prepared_drafts.is_empty() {
         (Vec::new(), 0)
