@@ -5607,6 +5607,15 @@ fn select_jobs_from<'a>(
         left.lane
             .cmp(&right.lane)
             .then_with(|| left.job.priority.cmp(&right.job.priority))
+            .then_with(|| {
+                if left.job.kind == "semantic_synthesis_v1"
+                    && right.job.kind == "semantic_synthesis_v1"
+                {
+                    right.job.target_watermark.cmp(&left.job.target_watermark)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| left.job.idempotency_key.cmp(&right.job.idempotency_key))
             .then_with(|| left.job.job_id.cmp(&right.job.job_id))
     });

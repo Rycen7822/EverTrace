@@ -84,9 +84,9 @@ class App:
         self.backend = backend
         self.host = host
         self.origin = f"http://{host}"
-        self.cookie = f"evertrace_web_{host.rsplit(':', 1)[1]}"
-        self.capability = secrets.token_hex(32)
-        self.bootstrap_deadline = time.monotonic() + 120
+        port = host.rsplit(":", 1)[1]
+        self.allowed_hosts = {host, f"localhost:{port}"}
+        self.cookie = f"evertrace_web_{port}"
         self.session = None
         self.templates = Environment(
             loader=FileSystemLoader(str(ROOT / "templates")),
@@ -223,9 +223,11 @@ class App:
             or any(sum(key.lower() == name for key, _ in raw) > 1 for name in sensitive)
         ):
             return JSONResponse({"error": "invalid_headers"}, status_code=400)
+        req_host = request.headers.get("host")
+        req_origin = request.headers.get("origin")
         if (
-            request.headers.get("host") != self.host
-            or request.headers.get("origin", self.origin) != self.origin
+            req_host not in self.allowed_hosts
+            or (req_origin is not None and req_origin != f"http://{req_host}")
         ):
             return JSONResponse({"error": "wrong_origin"}, status_code=403)
         if request.method not in ("GET", "POST"):
@@ -252,7 +254,6 @@ class App:
         expected_method = {
             "/api/session": "GET",
             "/api/status": "GET",
-            "/api/bootstrap": "POST",
             "/api/logout": "POST",
             "/api/read": "POST",
             "/api/search": "POST",
@@ -282,7 +283,7 @@ class App:
         payload = None
         if request.method == "POST":
             if (
-                request.headers.get("origin") != self.origin
+                req_origin != f"http://{req_host}"
                 or request.headers.get("content-type") != "application/json"
             ):
                 return JSONResponse({"error": "invalid_post"}, status_code=403)
@@ -310,24 +311,18 @@ class App:
                 or path == "/api/proposal-accept" and not (payload.keys() & PROPOSAL_EDIT_FIELDS.keys())
             ):
                 return JSONResponse({"error": "body_too_large"}, status_code=413)
-        if path == "/api/bootstrap":
-            supplied = payload.get("token")
-            if (
-                set(payload) != {"token"}
-                or not isinstance(supplied, str)
-                or self.capability is None
-                or time.monotonic() >= self.bootstrap_deadline
-                or not hmac.compare_digest(supplied, self.capability)
-            ):
-                return JSONResponse({"error": "invalid_capability"}, status_code=403)
-            now = time.monotonic()
-            self.capability = None
-            self.session = {
-                "token": secrets.token_hex(32),
-                "csrf": secrets.token_hex(32),
-                "started": now,
-                "seen": now,
-            }
+        if path == "/api/session":
+            if not self.authenticated(request, touch=True):
+                now = time.monotonic()
+                if self.session is None or now - self.session["started"] >= 8 * 3600 or now - self.session["seen"] >= 15 * 60:
+                    self.session = {
+                        "token": secrets.token_hex(32),
+                        "csrf": secrets.token_hex(32),
+                        "started": now,
+                        "seen": now,
+                    }
+                else:
+                    self.session["seen"] = now
             response = JSONResponse({"csrf": self.session["csrf"]})
             response.set_cookie(
                 self.cookie, self.session["token"], httponly=True, samesite="strict", path="/"
@@ -340,8 +335,6 @@ class App:
             request.headers.get("x-evertrace-csrf", ""), current["csrf"]
         ):
             return JSONResponse({"error": "csrf_required"}, status_code=403)
-        if path == "/api/session":
-            return JSONResponse({"csrf": current["csrf"]})
         if path == "/api/logout":
             if payload:
                 return JSONResponse({"error": "invalid_body"}, status_code=400)
@@ -657,6 +650,7 @@ class App:
                             frontier=None,
                             data_identity=page["data_identity"],
                             limit=12,
+                            descending=True,
                         )
                         if timeline_result["kind"] == "conflict":
                             conflict = True
@@ -670,13 +664,24 @@ class App:
                             if timeline is not None
                             else int(page["frontier"])
                         )
+                        initial_total = (
+                            timeline.get("matching_count")
+                            if timeline and timeline.get("matching_count") is not None
+                            else len(timeline.get("episodes") or []) if timeline else 0
+                        )
                         data = {
                             "html": self.templates.get_template("source_catalog.html").render(
                                 groups=page["groups"], state=page["state"]
                             ),
                             "detail_html": self.templates.get_template(
                                 "source_catalog_detail.html"
-                            ).render(item=selected, timeline=timeline, page_limit=12, start_index=1, descending=False),
+                            ).render(
+                                item=selected,
+                                timeline=timeline,
+                                page_limit=12,
+                                start_index=max(1, int(initial_total)),
+                                descending=True,
+                            ),
                             "query": page["query"],
                             "frontier": str(effective_frontier),
                             "next_cursor": page["next_cursor"],
@@ -697,7 +702,7 @@ class App:
                 after = payload.get("after")
                 limit = payload.get("limit", 12)
                 start_index = payload.get("start_index", 1)
-                descending = payload.get("descending", False)
+                descending = payload.get("descending", True)
                 if (
                     not valid_ref(session_id)
                     or not valid_ref(source_instance_id, optional=True)
@@ -1620,7 +1625,7 @@ async def serve(socket_path, config_hash, build_id, port):
             timeout_keep_alive=0,
             h11_max_incomplete_event_size=16_384,
         )
-        print(f"WebUI: {app.origin}/#bootstrap={app.capability}", flush=True)
+        print(f"WebUI: {app.origin}/", flush=True)
         await uvicorn.Server(config).serve(sockets=[listener])
     finally:
         listener.close()

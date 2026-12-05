@@ -1,7 +1,4 @@
 const $ = (id) => document.getElementById(id);
-let fragment = location.hash.slice(1);
-let bootstrap = /^bootstrap=[0-9a-f]{64}$/.test(fragment) ? fragment.slice(10) : null;
-fragment = null;
 let poller = null;
 const state = {
   csrf: null,
@@ -894,7 +891,7 @@ function initEpisodePagerFromDom() {
   const nextCursor = nextBtn?.dataset.sessionEpisodesNext || null;
   const limit = Number(section.dataset.pageLimit) || 12;
   const totalCount = Number(section.dataset.totalCount) || 0;
-  const descending = (section.dataset.order || "asc") === "desc";
+  const descending = (section.dataset.order || "desc") === "desc";
   episodePager = {
     sessionId: section.dataset.sessionId || "",
     sourceId: section.dataset.sourceInstanceId || null,
@@ -912,7 +909,7 @@ function syncEpisodePagerDom(section) {
   if (!section || !episodePager) return;
   const totalPages = Math.max(1, Math.ceil((episodePager.totalCount || 0) / episodePager.limit));
   section.dataset.order = episodePager.descending ? "desc" : "asc";
-  section.dataset.paginated = episodePager.page > 1 || episodePager.limit !== 12 || episodePager.descending ? "1" : "0";
+  section.dataset.paginated = episodePager.page > 1 || episodePager.limit !== 12 || !episodePager.descending ? "1" : "0";
   section.dataset.sourceInstanceId = episodePager.sourceId || "";
   for (const btn of section.querySelectorAll("[data-session-episodes-first]")) {
     btn.disabled = episodePager.page <= 1;
@@ -1335,7 +1332,7 @@ async function readCatalogue(controller, { background = false, retried = false, 
         restore?.catalog
         && restore.episodePager
         && restore.episodePager.sourceId === page.query.source_instance_id
-        && (restore.episodePager.page > 1 || restore.episodePager.limit !== 12 || restore.episodePager.descending)
+        && (restore.episodePager.page > 1 || restore.episodePager.limit !== 12 || !restore.episodePager.descending)
       ) {
         episodePager = { ...restore.episodePager, cursors: [...restore.episodePager.cursors] };
         await loadSessionEpisodesPage(
@@ -2042,7 +2039,22 @@ $("detail-body").onclick = (event) => {
     [data-nav-back], [data-submit-atom-correction], [data-submit-procedure-suspend], [data-negative-decision],
     [data-export-add], [data-forget-preview], [data-forget-confirm]`,
   );
-  if (!button || button.disabled) return;
+  if (!button || button.disabled) {
+    const card = event.target.closest("[data-card-link-key]");
+    if (
+      card
+      && !event.target.closest("a, button, summary, details, input, select, textarea")
+      && !window.getSelection?.().toString()
+    ) {
+      followRecord({
+        key: card.dataset.cardLinkKey,
+        revision: card.dataset.cardRevision,
+        object: card.dataset.cardObject,
+        kind: card.dataset.cardKind,
+      });
+    }
+    return;
+  }
   if (button.hasAttribute("data-archive-revisions")) {
     openArchive({ kind: "revisions", source_instance_id: button.dataset.archiveRevisions });
     return;
@@ -2840,23 +2852,13 @@ document.addEventListener("visibilitychange", () => {
     refresh(null, { background: true });
   }
 });
-window.addEventListener("hashchange", () => {
-  if (state.active) return;
-  const hash = location.hash.slice(1);
-  if (/^bootstrap=[0-9a-f]{64}$/.test(hash)) {
-    bootstrap = hash.slice(10);
-    history.replaceState(null, "", "#memories");
-    void start();
-  }
-});
 window.addEventListener("pagehide", () => closed("网页会话已离开。"));
 window.addEventListener("pageshow", (event) => {
   if (event.persisted) start();
 });
 async function start() {
   try {
-    const login = bootstrap ? await api("bootstrap", { token: bootstrap }) : await api("session");
-    bootstrap = null;
+    const login = await api("session");
     state.csrf = login.csrf;
     state.active = true;
     $("search-open").disabled = false;
@@ -2864,8 +2866,7 @@ async function start() {
     poller = setInterval(() => refresh(null, { background: true }), 5000);
     route("memories");
   } catch {
-    bootstrap = null;
-    closed("请使用终端打印的一次性链接打开网页；不要分享该链接。");
+    closed("无法连接本地 EverTrace 服务，请确认服务正在运行后刷新页面。");
   }
 }
 start();

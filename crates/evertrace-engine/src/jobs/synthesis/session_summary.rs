@@ -1112,7 +1112,12 @@ where
         application,
         SemanticDigestStatus::LlmEnriched,
     );
-    if digest.validate().is_err() {
+    if let Err(err) = digest.validate() {
+        tracing::warn!(
+            episode_id = %live_episode.episode_id,
+            error = ?err,
+            "materialized episode digest failed domain validation"
+        );
         return meta.audit_durable(
             &live_episode,
             prepared.selected_direct_refs,

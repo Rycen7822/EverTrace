@@ -1,74 +1,46 @@
-{% from 'semantic_content.html' import ref_pill %}
-{% macro digest_card(digest, legacy=false) -%}
-<div class="episode-digest{% if legacy %} episode-digest-legacy{% endif %}" data-digest-id="{{ digest.semantic_digest_id }}">
+{% macro digest_preview(digest, legacy=false) -%}
+{% set ns = namespace(counts=[], fallback='') %}
+{% for title, field in [
+  ('决定', 'decision_delta'),
+  ('未走通', 'failed_routes'),
+  ('结果', 'outcome_delta'),
+  ('未解决', 'open_loops'),
+  ('已解决', 'resolved_items'),
+  ('进展', 'progress_delta')
+] %}
+  {% if digest[field] %}
+    {% set _ = ns.counts.append(title ~ ' ' ~ (digest[field]|length)) %}
+    {% if not ns.fallback %}
+      {% set ns.fallback = digest[field][0].value %}
+    {% endif %}
+  {% endif %}
+{% endfor %}
+{% if digest.omissions %}
+  {% set _ = ns.counts.append('省略 ' ~ (digest.omissions|length)) %}
+{% endif %}
+{% set preview_text = digest.get('key_insight') or ns.fallback %}
+<div class="episode-digest{% if legacy %} episode-digest-legacy episode-card-clickable{% endif %}"
+  data-digest-id="{{ digest.semantic_digest_id }}"
+  {% if legacy %}
+  data-card-link-key="{{ digest.semantic_digest_id }}" data-card-object="{{ digest.semantic_digest_id }}"
+  data-card-revision="{{ digest.semantic_digest_id }}" data-card-kind="semantic_digest"
+  {% endif %}>
   <div class="episode-digest-head">
     <span class="badge">{{ digest.status|zh_enum }}</span>
     {% if digest.get('outcome_score') is not none %}
     <span class="badge digest-score-pill" title="交付完成度评分（结果导向）">完成度 {{ digest.get('outcome_score') }}%</span>
     {% endif %}
     <span class="muted">完整度：{{ digest.completeness|zh_enum }} · {{ digest.created_at_us|local_time }}</span>
+    {% if ns.counts %}
+    <span class="muted episode-digest-counts">· {{ ns.counts|join(' · ') }}</span>
+    {% endif %}
     <button class="text-button episode-detail-link" type="button"
       data-link-key="{{ digest.semantic_digest_id }}" data-object="{{ digest.semantic_digest_id }}"
       data-revision="{{ digest.semantic_digest_id }}" data-kind="semantic_digest"
-      title="{{ digest.semantic_digest_id }}">查看摘要</button>
+      title="{{ digest.semantic_digest_id }}">查看摘要 ›</button>
   </div>
-  {% if digest.get('key_insight') %}
-  <div class="episode-insight-box">
-    <span class="episode-insight-label">关键洞察</span>
-    <p class="memory-prose">{{ digest.get('key_insight') }}</p>
-  </div>
-  {% endif %}
-  {% set ns = namespace(has_deltas=false) %}
-  {% for title, field, tone in [
-    ('决定', 'decision_delta', 'decision'),
-    ('未走通路线', 'failed_routes', 'failed'),
-    ('结果', 'outcome_delta', 'outcome'),
-    ('未解决事项', 'open_loops', 'open-loop'),
-    ('已解决事项', 'resolved_items', 'resolved'),
-    ('进展', 'progress_delta', 'progress')
-  ] %}
-  {% if digest[field] %}
-  {% set ns.has_deltas = true %}
-  <div class="episode-delta-group episode-delta-{{ tone }}" data-delta-field="{{ field }}">
-    <h4 class="episode-delta-kind">{{ title }}</h4>
-    {% for delta in digest[field] %}
-    <div class="semantic-delta episode-delta-item">
-      <h5>{{ delta.label|human_delta_label }}</h5>
-      <div class="memory-prose">{{ delta.value }}</div>
-      {% if delta.get('direct_refs') %}
-      <div class="citation-row">
-        {% for reference in delta.get('direct_refs') %}{{ ref_pill(reference) }}{% endfor %}
-      </div>
-      {% endif %}
-    </div>
-    {% endfor %}
-  </div>
-  {% endif %}
-  {% endfor %}
-  {% if digest.get('approach') %}
-  <details class="compact-meta episode-approach-fold">
-    <summary>展开执行过程与关键命令/报错</summary>
-    <div class="episode-approach-body memory-prose">{{ digest.get('approach') }}</div>
-  </details>
-  {% endif %}
-  {% if not ns.has_deltas and not digest.get('approach') and not digest.get('key_insight') and digest.selected_direct_refs %}
-  <div class="citation-row">
-    {% for reference in digest.selected_direct_refs %}{{ ref_pill(reference) }}{% endfor %}
-  </div>
-  {% endif %}
-  {% if digest.omissions %}
-  <details class="compact-meta episode-omissions">
-    <summary>未包含或未核实的内容（{{ digest.omissions|length }} 项）</summary>
-    {% for omission in digest.omissions %}
-    <div class="semantic-delta">
-      <h5>{{ omission.category }}</h5>
-      <p class="memory-prose">{{ omission.reason }}</p>
-      {% if omission.get('direct_refs') %}
-      <div class="citation-row">{% for reference in omission.get('direct_refs') %}{{ ref_pill(reference) }}{% endfor %}</div>
-      {% endif %}
-    </div>
-    {% endfor %}
-  </details>
+  {% if preview_text %}
+  <p class="episode-insight-preview">{{ preview_text }}</p>
   {% endif %}
 </div>
 {%- endmacro %}
@@ -79,7 +51,15 @@
     {% for ep in timeline.episodes %}
     {% set ep_num = (base_idx - loop.index0) if is_desc else (base_idx + loop.index0) %}
     {% set ep_time = ep|episode_time_range %}
-    <article class="episode-card" data-episode-id="{{ ep.episode_id }}">
+    {% set primary_digest = ep.digests[0] if ep.digests else none %}
+    <article class="episode-card episode-card-clickable" data-episode-id="{{ ep.episode_id }}"
+      {% if primary_digest %}
+      data-card-link-key="{{ primary_digest.semantic_digest_id }}" data-card-object="{{ primary_digest.semantic_digest_id }}"
+      data-card-revision="{{ primary_digest.semantic_digest_id }}" data-card-kind="semantic_digest"
+      {% else %}
+      data-card-link-key="{{ ep.episode_revision_id }}" data-card-object="{{ ep.episode_id }}"
+      data-card-revision="{{ ep.episode_revision_id }}" data-card-kind="work_episode"
+      {% endif %}>
       <div class="episode-card-head">
         {% if ep_num >= 1 %}<span class="episode-seq">#{{ ep_num }}</span>{% endif %}
         <span class="type-pill episode-phase-pill">{{ ep.phase_kind|zh_enum }}</span>
@@ -97,13 +77,13 @@
       <p class="episode-goal memory-prose">{{ ep.local_goal }}</p>
       {% endif %}
       {% if ep.digests %}
-        {% for digest in ep.digests %}{{ digest_card(digest, false) }}{% endfor %}
+        {% for digest in ep.digests %}{{ digest_preview(digest, false) }}{% endfor %}
       {% else %}
         <div class="episode-card-foot"><span class="episode-digest-pending">待整理摘要</span></div>
       {% endif %}
     </article>
     {% endfor %}
   {% elif timeline.legacy_digests %}
-    {% for digest in timeline.legacy_digests %}{{ digest_card(digest, true) }}{% endfor %}
+    {% for digest in timeline.legacy_digests %}{{ digest_preview(digest, true) }}{% endfor %}
   {% endif %}
 {% endif %}

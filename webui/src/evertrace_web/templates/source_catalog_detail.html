@@ -45,15 +45,15 @@
   data-frontier="{{ timeline.frontier }}"
   data-total-count="{{ total_items }}"
   data-page-limit="{{ ep_limit }}"
-  data-order="{{ 'desc' if descending|default(false) else 'asc' }}">
+  data-order="{{ 'desc' if descending|default(true) else 'asc' }}">
   <div class="episode-timeline-head">
     <h3>工作片段进度</h3>
     <div class="episode-timeline-head-right">
       {% if timeline.state == 'ready' and (timeline.episodes or timeline.legacy_digests) %}
       <label class="episode-order-control">排序
         <select data-session-episodes-order aria-label="工作片段时间排序">
-          <option value="asc"{% if not descending|default(false) %} selected{% endif %}>时间正序（最早在前）</option>
-          <option value="desc"{% if descending|default(false) %} selected{% endif %}>时间倒序（最新在前）</option>
+          <option value="desc"{% if descending|default(true) %} selected{% endif %}>时间倒序（最新在前）</option>
+          <option value="asc"{% if not descending|default(true) %} selected{% endif %}>时间正序（最早在前）</option>
         </select>
       </label>
       {% endif %}

@@ -290,20 +290,12 @@ class SessionEpisodesUiTests(unittest.TestCase):
             item=_sample_catalog_item(), timeline=timeline
         )
 
-        # Field priority ordering: decision -> failed_routes -> outcome -> open_loops -> resolved -> progress.
-        positions = [
-            html.index('data-delta-field="decision_delta"'),
-            html.index('data-delta-field="failed_routes"'),
-            html.index('data-delta-field="outcome_delta"'),
-            html.index('data-delta-field="open_loops"'),
-            html.index('data-delta-field="resolved_items"'),
-            html.index('data-delta-field="progress_delta"'),
-        ]
-        self.assertEqual(positions, sorted(positions))
-
-        # Clickable ref_pill citations & pending badge & load-more button.
-        self.assertIn(f'data-link-key="{obs_ref}"', html)
-        self.assertIn('data-kind="source_observation"', html)
+        # Timeline cards stay compact (no inline expanded delta groups); clicking opens digest detail.
+        self.assertNotIn('data-delta-field="decision_delta"', html)
+        self.assertNotIn("episode-approach-fold", html)
+        self.assertIn('data-card-kind="semantic_digest"', html)
+        self.assertIn("episode-insight-preview", html)
+        self.assertIn("决定 1 · 未走通 1 · 结果 1 · 未解决 1 · 已解决 1 · 进展 1", html)
         self.assertIn("待切分观察 3 条", html)
         self.assertIn("data-session-episodes-next", html)
 
@@ -334,7 +326,7 @@ class SessionEpisodesUiTests(unittest.TestCase):
         )
         self.assertIn("以下展示已保留的历史会话摘要", legacy_html)
         self.assertIn("episode-digest-legacy", legacy_html)
-        self.assertIn('data-kind="source_receipt"', legacy_html)
+        self.assertIn('data-card-kind="semantic_digest"', legacy_html)
 
         denied_html = app.templates.get_template("source_catalog_detail.html").render(
             item=_sample_catalog_item(),
@@ -885,10 +877,12 @@ class SessionEpisodesUiTests(unittest.TestCase):
             start_index=2,
             descending=True,
         )
-        self.assertIn("episode-insight-box", html)
+        self.assertIn("episode-insight-preview", html)
         self.assertIn("digest-score-pill", html)
         self.assertIn("88%", html)
-        self.assertIn('<details class="compact-meta episode-approach-fold">', html)
+        self.assertIn('data-card-kind="semantic_digest"', html)
+        self.assertNotIn("episode-approach-fold", html)
+        self.assertNotIn("episode-delta-group", html)
         self.assertNotIn("<script>alert(1)</script>", html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
         self.assertNotIn("<b>lock_a", html)

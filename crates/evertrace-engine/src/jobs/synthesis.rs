@@ -318,7 +318,7 @@ impl SynthesisPlanner {
         episodes.sort_by_key(|episode| {
             (
                 episode.lifecycle_status != EpisodeLifecycle::Closed,
-                episode.source_watermark,
+                std::cmp::Reverse(episode.source_watermark),
                 episode.revision_id,
             )
         });
@@ -598,19 +598,24 @@ impl SynthesisPlanner {
             .collect::<std::collections::BTreeMap<_, _>>();
         let mut retries = Vec::new();
         for job in jobs {
+            let reason = job.terminal.as_deref().map(|audit| audit.reason);
+            let transient_retryable = matches!(
+                reason,
+                Some(JobTerminalReason::SourceUnavailable | JobTerminalReason::BudgetExhausted)
+            ) && job.attempt < 6
+                && job
+                    .backoff_until_us
+                    .is_some_and(|deadline| deadline <= now_us);
+            let schema_retry_once = reason == Some(JobTerminalReason::Unsupported)
+                && job.algorithm_revision == session_summary::SYNTHESIS_SESSION_ALGORITHM_REVISION
+                && job.attempt <= 2
+                && job
+                    .backoff_until_us
+                    .is_none_or(|deadline| deadline <= now_us);
             if job.kind != "semantic_synthesis_v1"
                 || job.state != JobStatus::Failed
-                || job.attempt >= 6
                 || job.config_hash != effective_config_hash
-                || !job
-                    .backoff_until_us
-                    .is_some_and(|deadline| deadline <= now_us)
-                || !job.terminal.as_deref().is_some_and(|audit| {
-                    matches!(
-                        audit.reason,
-                        JobTerminalReason::SourceUnavailable | JobTerminalReason::BudgetExhausted
-                    )
-                })
+                || (!transient_retryable && !schema_retry_once)
             {
                 continue;
             }
@@ -633,11 +638,10 @@ impl SynthesisPlanner {
             retry.terminal = None;
             if self.job_is_current(&retry, effective_config_hash, budget) {
                 retries.push(retry);
-                if retries.len() == limit {
-                    break;
-                }
             }
         }
+        retries.sort_by_key(|job| (std::cmp::Reverse(job.target_watermark), job.job_id));
+        retries.truncate(limit);
         retries
     }
 
@@ -2017,9 +2021,23 @@ impl<'a> DailyLlmUsage<'a> {
                         self.usage.wall_time_us.saturating_add(actual.wall_time_us);
                     self.run_command = Some(row.command_id);
                 }
+                JournalPayload::SemanticDigestRecorded(digest)
+                    if digest.status == SemanticDigestStatus::DeterministicOnly =>
+                {
+                    self.run_command = Some(row.command_id);
+                }
                 JournalPayload::JobState(job)
-                    if job.kind == "semantic_synthesis_v1"
-                        && self.run_command == Some(row.command_id) =>
+                    if (job.kind == "semantic_synthesis_v1"
+                        && self.run_command == Some(row.command_id))
+                        || (self.jobs.contains_key(&job.job_id)
+                            && job.state == JobStatus::Failed
+                            && matches!(
+                                job.terminal.as_deref().map(|t| t.reason),
+                                Some(
+                                    JobTerminalReason::StaleGeneration
+                                        | JobTerminalReason::Unsupported
+                                )
+                            )) =>
                 {
                     if let Some(count) = self.claims.get_mut(&job.job_id) {
                         *count = count.saturating_sub(1);
@@ -2798,6 +2816,30 @@ mod daily_usage_tests {
         assert_eq!(reduce(&rows, &terminal, DAY_US - 1), reserved);
         assert_eq!(
             reduce(&rows, &terminal, DAY_US + 3),
+            DerivationQuotaUsage::default()
+        );
+
+        // Pre-call failures (StaleGeneration / Unsupported) release same-day reservations.
+        let mut stale = terminal;
+        stale.terminal = Some(Box::new(JobTerminalAudit {
+            outcome: JobTerminalOutcome::Failed,
+            reason: JobTerminalReason::StaleGeneration,
+            result_ref: None,
+        }));
+        let stale_rows = vec![
+            row(
+                JournalPayload::JobLease(evertrace_store::JobLease {
+                    job_id: stale.job_id,
+                    target_generation: 1,
+                    attempt: 2,
+                    lease_until_us: DAY_US + 1000,
+                }),
+                DAY_US - 2,
+            ),
+            row(JournalPayload::JobState(stale.clone()), DAY_US - 1),
+        ];
+        assert_eq!(
+            reduce(&stale_rows, &stale, DAY_US - 1),
             DerivationQuotaUsage::default()
         );
     }

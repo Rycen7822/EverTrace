@@ -883,7 +883,11 @@ impl<'a> MemoriesCandidate<'a> {
                 Some("immutable"),
             ),
         };
-        (query.kind == MemoryReadingKind::All || query.kind == kind)
+        let kind_matches = match query.kind {
+            MemoryReadingKind::All => kind != MemoryReadingKind::Summaries,
+            requested => requested == kind,
+        };
+        kind_matches
             && query
                 .epistemic_status
                 .is_none_or(|v| epistemic == Some(v.as_str()))

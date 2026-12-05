@@ -249,9 +249,9 @@ const EPISODE_SUMMARY_SYSTEM_PROMPT: &str = concat!(
     r##" OOM, crash, or timeout with hypothesis refutation. Distinguish verified-passing vs written-untested vs"##,
     r##" reverted state explicitly."##,
     "\n",
-    r##"Return exactly one JSON object with these fields (unknown fields are forbidden):"##,
+    r##"Return one top-level JSON object directly (do NOT wrap it in a "response" key; unknown fields are forbidden):"##,
     "\n",
-    r##"response={"approach":string,"key_insight":string,"outcome_score":u8,"has_exploration":bool,"##,
+    r##"{"approach":string,"key_insight":string,"outcome_score":u8,"has_exploration":bool,"##,
     r##""has_user_correction":bool,"decision_delta":[delta],"failed_routes":[delta],"outcome_delta":[delta],"##,
     r##""open_loops":[delta],"resolved_items":[delta],"progress_delta":[delta],"omissions":[omission],"##,
     r##""completeness":"complete|partial|unknown"}"##,
@@ -595,7 +595,7 @@ pub(crate) struct EpisodeTrajectoryInput {
 pub(crate) struct ProviderSummaryDelta {
     pub label: String,
     pub value: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub direct_refs: Vec<String>,
 }
 
@@ -604,23 +604,68 @@ pub(crate) struct ProviderSummaryDelta {
 pub(crate) struct ProviderSummaryOmission {
     pub category: String,
     pub reason: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub direct_refs: Vec<String>,
+}
+
+fn deserialize_default_on_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn default_completeness() -> SemanticCompleteness {
+    SemanticCompleteness::Unknown
+}
+
+fn deserialize_completeness<'de, D>(deserializer: D) -> Result<SemanticCompleteness, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(raw) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(SemanticCompleteness::Unknown);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "complete" => Ok(SemanticCompleteness::Complete),
+        "partial" => Ok(SemanticCompleteness::Partial),
+        "unknown" | "" => Ok(SemanticCompleteness::Unknown),
+        other => Err(serde::de::Error::unknown_variant(
+            other,
+            &["complete", "partial", "unknown"],
+        )),
+    }
 }
 
 fn deserialize_outcome_score<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let raw = Option::<f64>::deserialize(deserializer)?;
-    Ok(raw.map(|v| {
-        if !v.is_finite() || v < 0.0 {
-            0
-        } else if v <= 1.0 && v.fract() != 0.0 {
-            (v * 100.0).round().clamp(0.0, 100.0) as u8
-        } else {
-            v.round().clamp(0.0, 100.0) as u8
+    let Some(val) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let v = match val {
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| serde::de::Error::custom("invalid outcome_score number"))?,
+        serde_json::Value::String(s) => s
+            .trim()
+            .trim_end_matches('%')
+            .parse::<f64>()
+            .map_err(|_| serde::de::Error::custom("invalid outcome_score string"))?,
+        _ => {
+            return Err(serde::de::Error::custom(
+                "expected number for outcome_score",
+            ));
         }
+    };
+    Ok(Some(if !v.is_finite() || v < 0.0 {
+        0
+    } else if v <= 1.0 && v.fract() != 0.0 {
+        (v * 100.0).round().clamp(0.0, 100.0) as u8
+    } else {
+        v.round().clamp(0.0, 100.0) as u8
     }))
 }
 
@@ -633,25 +678,75 @@ pub(crate) struct ProviderEpisodeSummary {
     pub key_insight: Option<String>,
     #[serde(default, deserialize_with = "deserialize_outcome_score")]
     pub outcome_score: Option<u8>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub has_exploration: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub has_user_correction: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub progress_delta: Vec<ProviderSummaryDelta>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub decision_delta: Vec<ProviderSummaryDelta>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub failed_routes: Vec<ProviderSummaryDelta>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub resolved_items: Vec<ProviderSummaryDelta>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub open_loops: Vec<ProviderSummaryDelta>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub outcome_delta: Vec<ProviderSummaryDelta>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub omissions: Vec<ProviderSummaryOmission>,
+    #[serde(
+        default = "default_completeness",
+        deserialize_with = "deserialize_completeness"
+    )]
     pub completeness: SemanticCompleteness,
+}
+
+fn strip_json_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some((_, body)) = rest.split_once('\n') {
+            if let Some(inner) = body.trim_end().strip_suffix("```") {
+                return inner.trim();
+            }
+        }
+    }
+    trimmed
+}
+
+fn parse_provider_json<T: serde::de::DeserializeOwned>(
+    content: &str,
+) -> Result<T, serde_json::Error> {
+    let cleaned = strip_json_code_fence(content);
+    let mut value: serde_json::Value = serde_json::from_str(cleaned)?;
+    if let serde_json::Value::Object(ref mut map) = value {
+        if map.len() == 1
+            && map
+                .get("response")
+                .is_some_and(serde_json::Value::is_object)
+        {
+            if let Some(inner) = map.remove("response") {
+                value = inner;
+            }
+        }
+    }
+    serde_json::from_value(value)
+}
+
+fn parse_provider_output<T: serde::de::DeserializeOwned>(
+    content: &str,
+    label: &str,
+) -> Result<T, ProviderError> {
+    parse_provider_json(content).map_err(|err| {
+        tracing::warn!(
+            kind = label,
+            error = %err,
+            content_len = content.len(),
+            "provider output failed schema parsing"
+        );
+        ProviderError::Schema
+    })
 }
 
 #[derive(Debug)]
@@ -724,7 +819,7 @@ pub(crate) struct ProviderExtractedAtom {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AssetExtractionOutput {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub atoms: Vec<ProviderExtractedAtom>,
     #[serde(default)]
     pub procedure: Option<Box<ProviderProcedureContent>>,
@@ -1186,8 +1281,7 @@ impl SemanticProvider {
         .await
         .map_err(|_| ProviderError::Timeout)??;
         let (content, input_tokens, output_tokens) = response_content(self.protocol, &envelope)?;
-        let summary: ProviderEpisodeSummary =
-            serde_json::from_str(&content).map_err(|_| ProviderError::Schema)?;
+        let summary: ProviderEpisodeSummary = parse_provider_output(&content, "episode_summary")?;
         Ok(ProviderEpisodeSummaryOutcome {
             summary,
             input_tokens,
@@ -1220,8 +1314,7 @@ impl SemanticProvider {
         .await
         .map_err(|_| ProviderError::Timeout)??;
         let (content, input_tokens, output_tokens) = response_content(self.protocol, &envelope)?;
-        let parsed: ToolPreCompressResponse =
-            serde_json::from_str(&content).map_err(|_| ProviderError::Schema)?;
+        let parsed: ToolPreCompressResponse = parse_provider_output(&content, "tool_pre_compress")?;
         if parsed.compressed_items.len() != items.len()
             || parsed
                 .compressed_items
@@ -1260,7 +1353,7 @@ impl SemanticProvider {
         .map_err(|_| ProviderError::Timeout)??;
         let (content, input_tokens, output_tokens) = response_content(self.protocol, &envelope)?;
         let mut output: AssetExtractionOutput =
-            serde_json::from_str(&content).map_err(|_| ProviderError::Schema)?;
+            parse_provider_output(&content, "asset_extraction")?;
         if !input.allow_procedure {
             output.procedure = None;
         }
@@ -2595,5 +2688,37 @@ mod tests {
         assert!(parsed.has_exploration);
         assert!(!parsed.has_user_correction);
         assert!(parsed.approach.as_deref().unwrap().contains('\n'));
+    }
+
+    #[test]
+    fn episode_summary_parser_unwraps_response_handles_nulls_and_blocks_unknown_fields() {
+        let wrapped = r#"```json
+        {"response": {
+            "approach": "1. Checked logs",
+            "key_insight": "Prompt wrapper caused rejection",
+            "outcome_score": "78%",
+            "has_exploration": null,
+            "has_user_correction": null,
+            "decision_delta": null,
+            "failed_routes": [{"label": "old", "value": "failed", "direct_refs": null}],
+            "completeness": "Partial"
+        }}
+        ```"#;
+        let parsed: ProviderEpisodeSummary = parse_provider_json(wrapped).unwrap();
+        assert_eq!(parsed.outcome_score, Some(78));
+        assert!(!parsed.has_exploration);
+        assert!(parsed.decision_delta.is_empty());
+        assert_eq!(parsed.failed_routes.len(), 1);
+        assert_eq!(parsed.completeness, SemanticCompleteness::Partial);
+
+        let missing_completeness = r#"{"approach":"1. Done","key_insight":"Ok"}"#;
+        let parsed_min: ProviderEpisodeSummary = parse_provider_json(missing_completeness).unwrap();
+        assert_eq!(parsed_min.completeness, SemanticCompleteness::Unknown);
+
+        // Authority injection inside or alongside wrapper must still be rejected.
+        let injected_inside = r#"{"response":{"approach":"x","authority":"user_explicit","completeness":"complete"}}"#;
+        assert!(parse_provider_json::<ProviderEpisodeSummary>(injected_inside).is_err());
+        let injected_outside = r#"{"response":{"approach":"x","completeness":"complete"},"authority":"user_explicit"}"#;
+        assert!(parse_provider_json::<ProviderEpisodeSummary>(injected_outside).is_err());
     }
 }

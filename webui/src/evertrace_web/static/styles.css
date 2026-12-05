@@ -170,7 +170,7 @@ select {
 
 .empty { padding: 48px 24px; text-align: center; color: var(--muted); }
 .empty h2, .empty h3 { color: var(--text); margin-bottom: 8px; font-size: 16px; font-weight: 600; }
-.empty p { font-size: 13px; max-width: 42ch; margin: 0 auto; }
+.empty p { font-size: 13px; max-width: 100%; margin: 0 auto; }
 .toolbar { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .records-heading { font-size: 15px; font-weight: 600; color: var(--text); letter-spacing: -0.01em; }
 
@@ -249,7 +249,7 @@ select {
 .profile-text small { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
 
 .app-main {
-  --content-max: 1760px;
+  --content-max: 100%;
   display: flex;
   flex-direction: column;
   margin-left: var(--sidebar);
@@ -515,7 +515,7 @@ select {
 .detail-title .badges { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
 .detail-title h2 { font-size: 21px; line-height: 1.4; margin-bottom: 6px; }
 .detail-title p { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.memory-prose { font-size: 15px; line-height: 1.78; color: var(--text); max-width: 72ch; }
+.memory-prose { font-size: 15px; line-height: 1.78; color: var(--text); max-width: 100%; }
 .prose-list { padding-left: 22px; }
 .prose-list li { margin-bottom: 6px; }
 .inline-code {
@@ -675,11 +675,20 @@ select {
 .episode-obs-count { font-size: 12px; font-variant-numeric: tabular-nums; }
 .episode-detail-link { margin-left: auto; font-size: 12.5px; color: var(--accent-dark); }
 .episode-detail-link:hover { text-decoration: underline; text-underline-offset: 2px; }
-.episode-goal { margin: 0 0 8px; font-size: 14px; line-height: 1.65; color: #2e2a26; max-width: 72ch; }
+.episode-goal { margin: 0 0 8px; font-size: 14px; line-height: 1.65; color: #2e2a26; max-width: 100%; }
 .episode-card-foot { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.episode-card-clickable {
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+.episode-card-clickable:hover {
+  border-color: var(--accent-border);
+  background: #fffdfb;
+  box-shadow: 0 2px 10px rgba(31, 28, 25, 0.04);
+}
 .episode-digest {
-  margin-top: 12px;
-  padding-top: 12px;
+  margin-top: 8px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
 }
 .episode-digest-legacy {
@@ -693,9 +702,21 @@ select {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 10px;
+  gap: 6px 8px;
+  margin-bottom: 4px;
   font-size: 12px;
+}
+.episode-digest-counts { font-size: 12px; font-variant-numeric: tabular-nums; }
+.episode-insight-preview {
+  margin: 4px 0 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-width: 100%;
 }
 .episode-delta-group { margin: 12px 0; }
 .episode-delta-kind {
@@ -728,20 +749,19 @@ select {
   letter-spacing: 0.02em;
 }
 .detail-insight-box { margin: 12px 0 16px; }
-.episode-approach-fold { margin: 10px 0 4px; }
 .episode-approach-body {
   margin-top: 8px;
-  padding: 11px 14px;
+  padding: 12px 16px;
   border: 1px solid var(--line);
   border-radius: 7px;
   background: var(--paper, #fbf9f6);
   font-size: 13.5px;
-  line-height: 1.7;
+  line-height: 1.75;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  max-width: 100%;
 }
 .episode-digest-pending { margin: 0; font-size: 12px; color: var(--soft); }
-.episode-omissions { margin-top: 10px; }
 .episode-empty p { margin: 0; }
 
 .chat-feed { display: flex; flex-direction: column; gap: 9px; margin: 12px 0; }
