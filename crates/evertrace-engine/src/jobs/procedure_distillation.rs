@@ -567,6 +567,40 @@ fn select_op_source_refs(
     fallback
 }
 
+fn collect_op_candidate_refs(
+    op: &ProcedureDistillationOp,
+    existing_map: &BTreeMap<String, ExistingProcedureEntry>,
+    digest_map: &BTreeMap<String, &RepoDigestEntry>,
+    new_digest_ids: &[String],
+) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    let mut cited: Vec<String> = op
+        .supporting_digests
+        .iter()
+        .filter(|id| digest_map.contains_key(id.as_str()))
+        .cloned()
+        .collect();
+    cited.sort();
+    cited.dedup();
+    if cited.is_empty() && !matches!(op.action, AssetReconcileAction::Add) {
+        cited = new_digest_ids.to_vec();
+    }
+    if !matches!(op.action, AssetReconcileAction::Skip) {
+        refs.extend(select_op_source_refs(
+            &cited,
+            &op.supporting_refs,
+            digest_map,
+        ));
+    }
+    if let Some(tid) = op.target_id.as_deref()
+        && let Some(existing) = existing_map.get(tid)
+        && let ExistingProcedureTarget::Pending(proposal) = &existing.target
+    {
+        refs.extend(proposal.source_cohort_refs.iter().cloned());
+    }
+    refs
+}
+
 fn apply_distillation_ops(
     ctx: &EmitCtx<'_>,
     repo_id: RepositoryId,
@@ -576,9 +610,32 @@ fn apply_distillation_ops(
     new_digest_ids: &[String],
     latest_episode_time_us: i64,
 ) -> (Vec<JournalEventDraft>, usize) {
+    let mut used_targets = BTreeSet::new();
+    apply_distillation_ops_with_targets(
+        ctx,
+        repo_id,
+        ops,
+        existing_map,
+        digest_map,
+        new_digest_ids,
+        latest_episode_time_us,
+        &mut used_targets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_distillation_ops_with_targets(
+    ctx: &EmitCtx<'_>,
+    repo_id: RepositoryId,
+    ops: Vec<ProcedureDistillationOp>,
+    existing_map: &BTreeMap<String, ExistingProcedureEntry>,
+    digest_map: &BTreeMap<String, &RepoDigestEntry>,
+    new_digest_ids: &[String],
+    latest_episode_time_us: i64,
+    used_targets: &mut BTreeSet<String>,
+) -> (Vec<JournalEventDraft>, usize) {
     let mut events = Vec::new();
     let mut applied = 0_usize;
-    let mut used_targets = BTreeSet::new();
 
     for op in ops {
         let mut cited_digests: Vec<String> = op
@@ -864,28 +921,82 @@ where
             .iter()
             .map(|entry| entry.digest_id.to_string())
             .collect();
-        let deletion_admission = ObjectDeletionCandidateAdmissionView::for_candidate_refs_current(
-            &fresh,
-            &all_source_refs,
-        )?;
-        let ctx = EmitCtx {
-            view: &view,
-            deletion_admission: &deletion_admission,
-            scope: &scope,
-            config_hash: job.config_hash,
-            occurred_at_us,
-            algorithm_revision: KIND,
-            evidence_digests: Vec::new(),
-        };
-        apply_distillation_ops(
-            &ctx,
-            repo_id,
-            outcome.output.ops,
-            &existing_map,
-            &digest_map,
-            &new_digest_ids,
-            latest_episode_time_us,
-        )
+        let candidate_refs: Vec<String> = outcome
+            .output
+            .ops
+            .iter()
+            .flat_map(|op| {
+                collect_op_candidate_refs(op, &existing_map, &digest_map, &new_digest_ids)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if candidate_refs.is_empty() {
+            (Vec::new(), 0)
+        } else if candidate_refs.len() <= 256 {
+            let deletion_admission =
+                ObjectDeletionCandidateAdmissionView::for_candidate_refs_current(
+                    &fresh,
+                    &candidate_refs,
+                )?;
+            let ctx = EmitCtx {
+                view: &view,
+                deletion_admission: &deletion_admission,
+                scope: &scope,
+                config_hash: job.config_hash,
+                occurred_at_us,
+                algorithm_revision: KIND,
+                evidence_digests: Vec::new(),
+            };
+            apply_distillation_ops(
+                &ctx,
+                repo_id,
+                outcome.output.ops,
+                &existing_map,
+                &digest_map,
+                &new_digest_ids,
+                latest_episode_time_us,
+            )
+        } else {
+            let mut events = Vec::new();
+            let mut applied = 0_usize;
+            let mut used_targets = BTreeSet::new();
+            for op in outcome.output.ops {
+                let op_refs: Vec<String> =
+                    collect_op_candidate_refs(&op, &existing_map, &digest_map, &new_digest_ids)
+                        .into_iter()
+                        .collect();
+                if op_refs.is_empty() || op_refs.len() > 256 {
+                    continue;
+                }
+                let deletion_admission =
+                    ObjectDeletionCandidateAdmissionView::for_candidate_refs_current(
+                        &fresh, &op_refs,
+                    )?;
+                let ctx = EmitCtx {
+                    view: &view,
+                    deletion_admission: &deletion_admission,
+                    scope: &scope,
+                    config_hash: job.config_hash,
+                    occurred_at_us,
+                    algorithm_revision: KIND,
+                    evidence_digests: Vec::new(),
+                };
+                let (mut op_events, op_applied) = apply_distillation_ops_with_targets(
+                    &ctx,
+                    repo_id,
+                    vec![op],
+                    &existing_map,
+                    &digest_map,
+                    &new_digest_ids,
+                    latest_episode_time_us,
+                    &mut used_targets,
+                );
+                events.append(&mut op_events);
+                applied += op_applied;
+            }
+            (events, applied)
+        }
     };
 
     let mut terminal = job.clone();
@@ -1485,5 +1596,40 @@ mod tests {
         .unwrap();
         assert_eq!(jobs5.len(), 1);
         assert_eq!(jobs5[0].target_watermark, 14);
+    }
+
+    #[test]
+    fn collect_op_candidate_refs_stays_bounded_when_digests_exceed_256_refs() {
+        let repo = RepositoryId::new_v7();
+        let mut e1 = sample_entry(repo, 10, 80, "obs:0", "Large batch A");
+        let mut e2 = sample_entry(repo, 11, 85, "obs:200", "Large batch B");
+        e1.digest.selected_direct_refs = (0..180).map(|i| format!("obs:{i}")).collect();
+        e2.digest.selected_direct_refs = (180..360).map(|i| format!("obs:{i}")).collect();
+        let all_refs = collect_source_refs([&e1, &e2]);
+        assert_eq!(all_refs.len(), 360);
+
+        let digest_map = BTreeMap::from([
+            (e1.digest_id.to_string(), &e1),
+            (e2.digest_id.to_string(), &e2),
+        ]);
+        let op = ProcedureDistillationOp {
+            action: AssetReconcileAction::Add,
+            target_id: None,
+            supporting_digests: vec![e1.digest_id.to_string(), e2.digest_id.to_string()],
+            supporting_refs: vec!["obs:5".into(), "obs:250".into()],
+            procedure: Some(Box::new(sample_procedure_content("Bounded refs"))),
+            reason: None,
+        };
+        let refs = collect_op_candidate_refs(&op, &BTreeMap::new(), &digest_map, &[]);
+        assert_eq!(refs.len(), 2);
+        assert!(refs.contains("obs:5") && refs.contains("obs:250"));
+
+        let fallback_op = ProcedureDistillationOp {
+            supporting_refs: Vec::new(),
+            ..op
+        };
+        let fallback_refs =
+            collect_op_candidate_refs(&fallback_op, &BTreeMap::new(), &digest_map, &[]);
+        assert!(!fallback_refs.is_empty() && fallback_refs.len() <= MAX_PROPOSAL_SOURCE_REFS);
     }
 }
