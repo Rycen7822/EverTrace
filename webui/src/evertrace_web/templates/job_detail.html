@@ -45,7 +45,7 @@
     <dt>预检所需 / 当时可用字节</dt>
     <dd>{{ result.summary.required_space_bytes }} / {{ result.summary.available_space_bytes_at_preflight }}</dd>
   </dl>
-  <details>
+  <details class="compact-meta">
     <summary>备份结果元数据</summary>
     <pre>{{ result.summary|pretty }}</pre>
   </details>
@@ -59,7 +59,7 @@
     删除 {{ result.summary.deleted_count }} 个、{{ result.summary.deleted_bytes }} 字节；
     未知 {{ result.summary.unknown_count }} 个。
   </p>
-  <details><summary>GC 水位与校验记录</summary><pre>{{ result.summary|pretty }}</pre></details>
+  <details class="compact-meta"><summary>GC 水位与校验记录</summary><pre>{{ result.summary|pretty }}</pre></details>
 </section>
 {% endif %}
 {% if result and result.kind == 'history_cleanup_unverified' %}

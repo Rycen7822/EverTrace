@@ -288,7 +288,8 @@
   {% endif %}
   {% set base = item.get('proposal_base') %}
   {% if base and base.state == 'ready' and base.content %}
-    <details{% if support_repair|default(false) or (acceptance_request_id and summary.operation == 'deprecate') %} open{% endif %}>
+    <details class="compact-meta"{% if support_repair|default(false)
+      or (acceptance_request_id and summary.operation == 'deprecate') %} open{% endif %}>
     <summary>原基准修订</summary>
     {% with content=base.content %}{% include 'semantic_content.html' %}{% endwith %}</details>
   {% elif summary.base_revision_id %}

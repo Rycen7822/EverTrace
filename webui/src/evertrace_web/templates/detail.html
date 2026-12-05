@@ -7,6 +7,8 @@
 {% from 'source_time.html' import source_time %}
 {% from 'procedure_usage_page.html' import procedure_usage_page %}
 {% set source_context = item.get('source_context') %}
+{% set is_proposal_detail = detail and detail.state == 'ready' and detail.content.kind == 'proposal' %}
+{% if not is_proposal_detail %}
 <div class="detail-title">
   <div class="badges">
     {% for label, field in [
@@ -21,6 +23,7 @@
     {{ item.object_kind|zh_enum }} · {{ (item.revision_ref or item.object_ref)|short_ref }}
   </p>
 </div>
+{% endif %}
 {% if not detail %}
   {% if item.object_kind not in ('source_receipt', 'source_observation') %}
   <p class="muted">此记录正文暂未展开。</p>
@@ -39,7 +42,7 @@
   {% endif %}
   {% if correction_request_id and detail.content.kind == 'atom' %}
     {% set atom = detail.content.value %}
-    <details data-atom-correction>
+    <details class="compact-meta" data-atom-correction>
       <summary>提出内容修正</summary>
       <p class="muted">基于修订 {{ atom.revision_id|short_ref }} 提交修正提案，审核通过后生效。</p>
       <label>修正正文 <textarea name="text" required rows="6">{{ atom.value.text }}</textarea></label>

@@ -4,6 +4,7 @@
     <span class="badge" data-history-status>{{ proposal.status|zh_enum }}</span>
     <span class="badge">{{ proposal.operation|zh_enum }} · {{ proposal.target_kind|zh_enum }}</span>
     <span class="badge">历史提案修订</span>
+    <span class="muted proposal-rev-ref" title="{{ proposal.proposal_revision_id }}">{{ proposal.proposal_revision_id|short_ref }}</span>
   </div>
   {% set payload = proposal.payload %}
   {% set draft = payload.value.get('draft') %}
@@ -76,6 +77,6 @@
       {% endif %}
     </section>
     {% endif %}
-    <details><summary>原接受审计</summary><pre>{{ audit|pretty }}</pre></details>
+    <details class="compact-meta"><summary>原接受审计</summary><pre>{{ audit|pretty }}</pre></details>
   {% endif %}
 </section>
