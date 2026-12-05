@@ -670,6 +670,20 @@ impl WriterHandle {
             .map_err(map_store_error)
     }
 
+    pub(crate) async fn proposal_review_snapshot(
+        &self,
+        id: evertrace_domain::ids::RevisionProposalId,
+        revision: RevisionId,
+        expected_frontier: u64,
+        deadline: Instant,
+    ) -> Result<Option<ProjectionSnapshot>, WriterActorError> {
+        self.readers()
+            .await?
+            .proposal_review_snapshot(id, revision, expected_frontier, deadline)
+            .await
+            .map_err(map_store_error)
+    }
+
     pub(crate) async fn read_stored_fields_context(
         &self,
         query: Box<evertrace_domain::query::ExactReadQuery>,

@@ -116,11 +116,21 @@ NATIVE_DETAIL_KINDS = {"work_episode", "procedure_negative_evidence", "procedure
 OPENABLE_DETAIL_KINDS = set(DETAIL_KINDS) | {"source_receipt", "source_observation"}
 
 
+def _append_window(window, encoded, total):
+    if window["start"] != len(encoded) or not window["start"] < window["end"] <= total:
+        raise BackendError("invalid_read_response")
+    encoded.extend(window["text"].encode())
+    if window["end"] != len(encoded):
+        raise BackendError("invalid_read_response")
+
+
 async def read_record_detail(backend, reference, frontier, revision, object_kind, *, data_identity=None):
     """A selected reading detail, never an Inbox/action or Work/System qualification projection."""
     if object_kind not in DETAIL_KINDS:
         raise BackendError("invalid_input")
-    reply = await backend.read_record_window(reference, revision, data_identity=data_identity)
+    reply = await backend.read_record_window(
+        reference, revision, {"kind": "json"}, {"offset": 0, "length": _LIMIT}, data_identity=data_identity,
+    )
     if reply["kind"] == "conflict":
         return reply
     meta = reply["page"]
@@ -134,67 +144,70 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
     revision = row["current_revision_id"]
     identity, selection = meta["state"]["data_identity"], meta["selection"]
     state, record, total = meta["content_state"], None, None
+    final_frontier, needs_recheck = meta["state"]["frontier"], False
     if state == "ready":
         maximum = {
-            "atom_revision": 64 * 1024,
-            "procedure_revision": 128 * 1024,
-            "revision_proposal_revision": 128 * 1024,
-            "semantic_digest": 128 * 1024,
+            "atom_revision": 64 * 1024, "procedure_revision": 128 * 1024,
+            "revision_proposal_revision": 128 * 1024, "semantic_digest": 128 * 1024,
             "work_episode": 128 * 1024,
         }.get(object_kind, _LIMIT)
-        encoded = bytearray()
-        try:
-            async with asyncio.timeout(10) as budget:
-                while True:
-                    reply = await backend.read_record_window(reference, revision, {"kind": "json"},
-                        {"offset": len(encoded), "length": _LIMIT}, identity, selection)
-                    if reply["kind"] == "conflict":
-                        return reply
-                    page = reply["page"]
-                    state = page["content_state"]
-                    if page["metadata"] != row or page["selection"] != selection:
-                        return {"kind": "conflict"}
-                    if state != "ready":
-                        break
-                    if page["info"] != meta["info"]:
-                        return {"kind": "conflict"}
-                    window = page["window"]
-                    total = window["total_bytes"]
-                    if total > maximum:
-                        state = "too_large"
-                        break
-                    if window["start"] != len(encoded) or not window["start"] < window["end"] <= total:
-                        raise BackendError("invalid_read_response")
-                    encoded.extend(window["text"].encode())
-                    if window["end"] != len(encoded):
-                        raise BackendError("invalid_read_response")
-                    if len(encoded) == total:
-                        record = _decode(encoded)
-                        if not isinstance(record, dict):
-                            raise BackendError("invalid_read_response")
-                        break
-                if asyncio.get_running_loop().time() >= budget.when():
-                    raise TimeoutError
-        except TimeoutError as error:
-            raise BackendError("read_deadline") from error
-    # Recheck after decoding, under the same Native selection/watermark and current access rules.
-    reply = await backend.read_record_window(reference, revision, data_identity=identity, selection=selection)
-    if reply["kind"] == "conflict":
-        return reply
-    final = reply["page"]
-    if final["metadata"] != row or final["selection"] != selection:
-        return {"kind": "conflict"}
-    if final["content_state"] != "ready":
-        state, record, total = final["content_state"], None, None
-    elif final["info"] != meta["info"] or final["state"]["data_identity"] != identity:
-        return {"kind": "conflict"}
+        window = meta.get("window")
+        if not isinstance(window, dict):
+            raise BackendError("invalid_read_response")
+        total = window["total_bytes"]
+        if total > maximum:
+            state = "too_large"
+        else:
+            encoded = bytearray()
+            _append_window(window, encoded, total)
+            if len(encoded) < total:
+                needs_recheck = True
+                try:
+                    async with asyncio.timeout(10) as budget:
+                        while len(encoded) < total:
+                            reply = await backend.read_record_window(
+                                reference, revision, {"kind": "json"},
+                                {"offset": len(encoded), "length": _LIMIT}, identity, selection,
+                            )
+                            if reply["kind"] == "conflict":
+                                return reply
+                            page = reply["page"]
+                            state = page["content_state"]
+                            if page["metadata"] != row or page["selection"] != selection:
+                                return {"kind": "conflict"}
+                            if state != "ready":
+                                break
+                            if page["info"] != meta["info"] or page["window"]["total_bytes"] != total:
+                                return {"kind": "conflict"}
+                            _append_window(page["window"], encoded, total)
+                        if asyncio.get_running_loop().time() >= budget.when():
+                            raise TimeoutError
+                except TimeoutError as error:
+                    raise BackendError("read_deadline") from error
+            if state == "ready" and len(encoded) == total:
+                record = _decode(encoded)
+                if not isinstance(record, dict):
+                    raise BackendError("invalid_read_response")
+    if needs_recheck:
+        # Recheck multi-chunk reads under the same Native selection/watermark and current access rules.
+        reply = await backend.read_record_window(reference, revision, data_identity=identity, selection=selection)
+        if reply["kind"] == "conflict":
+            return reply
+        final = reply["page"]
+        if final["metadata"] != row or final["selection"] != selection:
+            return {"kind": "conflict"}
+        if final["content_state"] != "ready":
+            state, record, total = final["content_state"], None, None
+        elif final["info"] != meta["info"] or final["state"]["data_identity"] != identity:
+            return {"kind": "conflict"}
+        final_frontier = final["state"]["frontier"]
     detail = {
         "object_ref": row["object_id"], "revision_ref": revision, "state": state,
         "preview": None, "original_bytes": total,
         "content": {"kind": DETAIL_KINDS[object_kind], "value": record} if record is not None else None}
     item = {**row, "stable_key": row["row_id"], "object_ref": row["object_id"], "revision_ref": revision,
             "semantic_detail": detail, "proposal": None}
-    return {"kind": "detail", "items": [item], "read_boundary": (final["state"]["frontier"], identity)}
+    return {"kind": "detail", "items": [item], "read_boundary": (final_frontier, identity)}
 
 
 _RECORD_ALGORITHM = "exact_record_utf8_v1"

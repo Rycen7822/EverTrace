@@ -1060,7 +1060,90 @@ class SessionEpisodesUiTests(unittest.TestCase):
             automatic=False,
             continued=False,
         )
-        self.assertIn('<span class="badge">约束</span>', cards_html)
+        self.assertIn('<span class="type-pill type-pill-atom">记忆提案</span>', cards_html)
+        self.assertIn('<span class="badge subtype-badge">约束</span>', cards_html)
+
+        proc_preview, _ = _body(
+            "revision_proposal_revision",
+            {
+                "payload": {
+                    "kind": "procedure",
+                    "value": {
+                        "operation": "create",
+                        "draft": {
+                            "title": "双证来源准入筛查流程",
+                            "summary": "先冻源再门禁。",
+                            "kind": "workflow",
+                            "scope": {"kind": "global"},
+                        },
+                    },
+                }
+            },
+            False,
+        )
+        self.assertEqual(proc_preview["badge"], "workflow")
+        proc_rev_preview, _ = _body(
+            "procedure_revision",
+            {"draft": {"title": "回归护栏", "summary": "阻断异常", "kind": "guardrail", "scope": {"kind": "global"}}},
+            False,
+        )
+        self.assertEqual(proc_rev_preview["badge"], "guardrail")
+        list_html = app.templates.get_template("list.html").render(
+            items=[
+                {
+                    "stable_key": f"object:revision_proposal_revision:{rev_id}",
+                    "object_kind": "revision_proposal_revision",
+                    "object_ref": prop_id,
+                    "revision_ref": rev_id,
+                    "proposal": {
+                        "status": "pending",
+                        "operation": "create",
+                        "eligibility": "manual_required",
+                        "target_kind": "procedure",
+                    },
+                    "reading_preview": proc_preview,
+                    "scope_ref": None,
+                    "authority": None,
+                    "source_event_seq": 100,
+                },
+                {
+                    "stable_key": f"object:revision_proposal_revision:{rev_id}:2",
+                    "object_kind": "revision_proposal_revision",
+                    "object_ref": prop_id,
+                    "revision_ref": rev_id,
+                    "proposal": {
+                        "status": "pending",
+                        "operation": "replace",
+                        "eligibility": "manual_required",
+                        "target_kind": "atom",
+                    },
+                    "reading_preview": preview,
+                    "scope_ref": None,
+                    "authority": None,
+                    "source_event_seq": 99,
+                },
+                {
+                    "stable_key": "object:procedure:1",
+                    "object_kind": "procedure_revision",
+                    "object_ref": "proc:1",
+                    "revision_ref": rev_id,
+                    "proposal": None,
+                    "publication_state": "active_stable",
+                    "reading_preview": proc_rev_preview,
+                    "scope_ref": None,
+                    "authority": None,
+                    "source_event_seq": 98,
+                },
+            ],
+            empty_message="empty",
+        )
+        self.assertIn('<span class="type-pill type-pill-procedure" title="revision_proposal_revision">方法提案</span>', list_html)
+        self.assertIn('<span class="badge subtype-badge">工作流</span>', list_html)
+        self.assertIn('<span class="type-pill type-pill-atom" title="revision_proposal_revision">记忆提案</span>', list_html)
+        self.assertIn('<span class="badge subtype-badge">约束</span>', list_html)
+        self.assertIn('<span class="badge">替换</span>', list_html)
+        self.assertIn('<span class="type-pill type-pill-procedure" title="procedure_revision">方法</span>', list_html)
+        self.assertIn('<span class="badge subtype-badge">护栏</span>', list_html)
 
         from evertrace_web.search import (
             CONTEXT_FIELDS,
@@ -1075,6 +1158,66 @@ class SessionEpisodesUiTests(unittest.TestCase):
             search_context_field_hints=CONTEXT_FIELD_HINTS,
         )
         self.assertIn('id="proposal-history-revision" type="text" maxlength="64"', index_html)
+
+    def test_read_record_detail_single_window_and_multichunk(self):
+        from evertrace_web.content import read_record_detail
+
+        small_payload = json.dumps({"ok": True, "text": "hello"}).encode("utf-8")
+        large_payload = json.dumps({"ok": True, "text": "x" * 10000}).encode("utf-8")
+
+        class WindowBackend:
+            def __init__(self, raw):
+                self.raw = raw
+                self.calls = []
+
+            async def read_record_window(self, reference, revision, field=None, byte_range=None, data_identity=None, selection=None):
+                self.calls.append((field, byte_range))
+                window = None
+                if field == {"kind": "json"}:
+                    start = byte_range["offset"]
+                    end = min(start + byte_range["length"], len(self.raw))
+                    window = {
+                        "start": start,
+                        "end": end,
+                        "total_bytes": len(self.raw),
+                        "text": self.raw[start:end].decode("utf-8"),
+                    }
+                return {
+                    "kind": "record_window",
+                    "page": {
+                        "state": {"frontier": 10, "data_identity": DATA_IDENTITY, "effective_config_hash": CONFIG_HASH},
+                        "metadata": {
+                            "row_id": reference,
+                            "object_id": "proposal:1",
+                            "object_kind": "revision_proposal_revision",
+                            "current_revision_id": revision,
+                        },
+                        "selection": {
+                            "object_kind": "revision_proposal_revision",
+                            "object_ref": "proposal:1",
+                            "revision_ref": revision,
+                            "source_event_seq": 10,
+                        },
+                        "content_state": "ready",
+                        "info": {"kind": "record"},
+                        "window": window,
+                    },
+                }
+
+        small_backend = WindowBackend(small_payload)
+        small_res = asyncio.run(
+            read_record_detail(small_backend, "row:1", 5, "rev:1", "revision_proposal_revision")
+        )
+        self.assertEqual(len(small_backend.calls), 1)
+        self.assertEqual(small_res["items"][0]["semantic_detail"]["content"]["value"], {"ok": True, "text": "hello"})
+
+        large_backend = WindowBackend(large_payload)
+        large_res = asyncio.run(
+            read_record_detail(large_backend, "row:1", 5, "rev:1", "revision_proposal_revision")
+        )
+        self.assertEqual(len(large_backend.calls), 3)
+        self.assertEqual(large_backend.calls[-1], (None, None))
+        self.assertEqual(len(large_res["items"][0]["semantic_detail"]["content"]["value"]["text"]), 10000)
 
 
 if __name__ == "__main__":

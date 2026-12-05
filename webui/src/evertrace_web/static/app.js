@@ -233,8 +233,10 @@ function patchHtml(target, html) {
   return true;
 }
 function updateListHtml(html, scroll) {
-  if (patchHtml($("memory-items"), html)) $("memory-items").scrollTop = scroll;
+  const changed = patchHtml($("memory-items"), html);
+  if (changed) $("memory-items").scrollTop = scroll;
   markSelectedItem();
+  return changed;
 }
 function markSelectedItem() {
   const anchor = state.selected?.path?.[0]?.item || state.selected;
@@ -1592,9 +1594,10 @@ async function readObservations(controller, health, { background = false, retrie
     notice("列表已更新，请从首页重新读取。");
     return;
   }
+  const prevFrontier = state.frontier;
   state.frontier = page.frontier;
   state.next = page.next_cursor;
-  updateListHtml(page.html, listScroll);
+  const listChanged = updateListHtml(page.html, listScroll);
   if (!system) $("records-title").textContent = automatic ? "已自动采纳记录" : "待处理条目";
   $("page-count").textContent = "本页 " + page.count + " 条";
   updateListPager();
@@ -1613,7 +1616,9 @@ async function readObservations(controller, health, { background = false, retrie
       selected.path?.length ||
       [...$("memory-items").querySelectorAll(".memory-item")].some((row) => row.dataset.key === selected.key))
   ) {
-    await readSelection(selected, controller, detailScroll);
+    if (!(background && !system && prevFrontier !== null && String(page.frontier) === String(prevFrontier) && !listChanged)) {
+      await readSelection(selected, controller, detailScroll);
+    }
   } else {
     state.selected = null;
     renderEmpty(
@@ -1694,8 +1699,9 @@ async function readOverview(controller, { background = false, retried = false } 
     notice("读取水位已变化，请刷新。");
     return;
   }
+  const prevFrontier = state.frontier;
   state.frontier = page.frontier;
-  updateListHtml(page.html, listScroll);
+  const listChanged = updateListHtml(page.html, listScroll);
   const obsEl = $("memory-items").querySelector("[data-overview-observed]");
   if (obsEl) {
     obsEl.textContent = "更新于 " + (page.observed_label || displayTime(page.observed_at_us));
@@ -1716,7 +1722,9 @@ async function readOverview(controller, { background = false, retried = false } 
   const visible = selected && [...$("memory-items").querySelectorAll(".memory-item")]
     .some((row) => row.dataset.key === selected.key);
   if (selected && (selected.direct || selected.path?.length || visible)) {
-    await readSelection(selected, controller, detailScroll);
+    if (!(background && prevFrontier !== null && String(page.frontier) === String(prevFrontier) && !listChanged)) {
+      await readSelection(selected, controller, detailScroll);
+    }
   } else {
     state.selected = null;
     renderEmpty($("detail-body"), "选择一条记录", "点击列表中的任意条目即可查看详细内容与关联对话。");
@@ -1897,10 +1905,11 @@ async function refresh(restore = null, options = {}) {
       notice("分页水位已变化；请刷新读取当前列表。");
       return;
     }
+    const prevFrontier = state.frontier;
     state.frontier = page.frontier;
     state.next = page.next_cursor;
     $("atom-create-open").hidden = !(page.scope_available && atomCreationScope());
-    updateListHtml(page.html, listScroll);
+    const listChanged = updateListHtml(page.html, listScroll);
     showTimeRange(page.query.time_range, page.query.order);
     $("page-count").textContent = !page.scope_available
       ? "范围不可用 · 计数未知"
@@ -1930,7 +1939,9 @@ async function refresh(restore = null, options = {}) {
         (row) => row.dataset.object === anchor.object && row.dataset.kind === anchor.kind,
       )
     ) {
-      await readSelection(state.selected, controller, detailScroll);
+      if (!(background && prevFrontier !== null && String(page.frontier) === String(prevFrontier) && !listChanged)) {
+        await readSelection(state.selected, controller, detailScroll);
+      }
     } else {
       state.selected = null;
       state.content = null;

@@ -24,15 +24,23 @@
   data-surface="{{ surface }}"
 >
   <div class="item-topline">
-    <span class="type-pill">{{ categories.get(item.object_kind, item.object_kind) }}</span>
+    {% set proposal_kinds = {'procedure': '方法提案', 'atom': '记忆提案', 'core_membership': '规则提案'} %}
     {% if proposal %}
-    <span class="badge">{{ proposal.status|zh_enum }}</span>
-    <span class="badge">{{ proposal.operation|zh_enum }} · {{ proposal.target_kind|zh_enum }}</span>
-    {% if preview and preview.state == 'ready' and preview.get('badge') %}
-    <span class="badge">{{ preview.badge|zh_enum }}</span>
-    {% endif %}
-    {% elif item.lifecycle %}
-    <span class="badge">{{ item.lifecycle|zh_enum }}</span>
+      {% set pill_label = proposal_kinds.get(proposal.target_kind, '提案') %}
+      {% set pill_tone = 'procedure' if proposal.target_kind == 'procedure' else ('rule' if proposal.target_kind == 'core_membership' else 'atom') %}
+      <span class="type-pill type-pill-{{ pill_tone }}">{{ pill_label }}</span>
+      {% if preview and preview.state == 'ready' and preview.get('badge') %}
+      <span class="badge subtype-badge">{{ preview.badge|zh_enum }}</span>
+      {% endif %}
+      {% if proposal.operation and proposal.operation != 'create' %}
+      <span class="badge">{{ proposal.operation|zh_enum }}</span>
+      {% endif %}
+      <span class="badge">{{ proposal.status|zh_enum }}</span>
+    {% else %}
+      <span class="type-pill">{{ categories.get(item.object_kind, item.object_kind) }}</span>
+      {% if item.lifecycle %}
+      <span class="badge">{{ item.lifecycle|zh_enum }}</span>
+      {% endif %}
     {% endif %}
   </div>
   <h3>{% if preview and preview.state == 'ready' and preview.title %}{{ preview.title }}{% else %}

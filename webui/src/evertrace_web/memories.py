@@ -1,9 +1,29 @@
 """On-demand memory cards over Native selections and individually authorized stored fields."""
 
+import asyncio
+from collections import OrderedDict
 import json
 import time
 
 from .backend import BackendError, _decode
+
+_FIELDS_CACHE_MAX = 512
+_FIELDS_CACHE = OrderedDict()
+_CARD_CONCURRENCY = 4
+
+
+def _fields_cache_key(backend, revision, boundary):
+    ident = boundary.get("data_identity")
+    if not isinstance(ident, dict):
+        return None
+    return (
+        id(backend),
+        ident.get("database_device"),
+        ident.get("database_inode"),
+        ident.get("incarnation"),
+        boundary.get("frontier"),
+        revision,
+    )
 
 
 def _text(value, limit):
@@ -42,7 +62,9 @@ def _body(kind, fields, truncated, episode_fields=None):
         return _preview(value.get("subject"), value.get("text"), truncated=truncated), fields.get("scope")
     if kind == "procedure_revision":
         draft = fields.get("draft", {})
-        return _preview(draft.get("title"), draft.get("summary"), truncated=truncated), draft.get("scope")
+        return _preview(
+            draft.get("title"), draft.get("summary"), truncated=truncated, badge=draft.get("kind")
+        ), draft.get("scope")
     if kind == "work_episode":
         phase = fields.get("phase_contract", {})
         loops = fields.get("open_loops", [])
@@ -123,12 +145,20 @@ def _scope(row, stored):
 
 
 async def _fields(backend, revision, boundary):
+    key = _fields_cache_key(backend, revision, boundary)
+    if key is not None and key in _FIELDS_CACHE:
+        _FIELDS_CACHE.move_to_end(key)
+        return _FIELDS_CACHE[key]
     page = (await backend.read_exact(revision))["page"]
     if page["state"]["data_identity"] != boundary["data_identity"]:
         return None
     selected = page.get("selection")
     if selected is not None and (selected["revision_ref"] != revision or selected["source_event_seq"] > boundary["frontier"]):
         return None
+    if key is not None and page["state"].get("frontier") == boundary.get("frontier"):
+        _FIELDS_CACHE[key] = page
+        if len(_FIELDS_CACHE) > _FIELDS_CACHE_MAX:
+            _FIELDS_CACHE.popitem(last=False)
     return page
 
 
@@ -181,8 +211,27 @@ async def _card(backend, row, boundary):
     if kind == "atom_revision":
         item["display_kind"] = fields.get("kind")
     if kind == "revision_proposal_revision":
-        item["proposal"] = {name: fields.get(name) for name in ("status", "eligibility", "operation")}
+        payload = fields.get("payload", {})
+        item["proposal"] = {
+            "status": fields.get("status"),
+            "eligibility": fields.get("eligibility"),
+            "operation": fields.get("operation"),
+            "target_kind": payload.get("kind") if isinstance(payload, dict) else None,
+        }
     return item
+
+
+async def _gather_cards(backend, rows, boundary, metadata_only=None):
+    sem = asyncio.Semaphore(_CARD_CONCURRENCY)
+
+    async def load(row):
+        if metadata_only and row["row_id"] in metadata_only:
+            return {**_metadata_card(row), "reading_preview": None}
+        async with sem:
+            return await _card(backend, row, boundary)
+
+    items = list(await asyncio.gather(*(load(row) for row in rows)))
+    return None if any(item is None for item in items) else items
 
 
 async def read_memories(backend, query=None, after=None, expected_frontier=None):
@@ -206,12 +255,9 @@ async def read_memories(backend, query=None, after=None, expected_frontier=None)
         return result
     boundary = result["page"]["state"]
     page = result["page"]["items"][0]["page"]
-    items = []
-    for row in page["records"]:
-        item = await _card(backend, row, boundary)
-        if item is None:
-            return {"kind": "conflict"}
-        items.append(item)
+    items = await _gather_cards(backend, page["records"], boundary)
+    if items is None:
+        return {"kind": "conflict"}
     cursor = None
     if page["next_cursor"] is not None:
         cursor = json.dumps({"frontier": boundary["frontier"], "data_identity": boundary["data_identity"],
@@ -294,15 +340,9 @@ async def read_overview(backend, query, expected_frontier=None):
     sections = {}
     for name, rows in (("summaries", summaries["records"]), ("changes", changes[:limit]),
                        ("unresolved", work["records"]), ("reviews", reviews["records"])):
-        cards = []
-        for row in rows:
-            if name == "reviews" and row["row_id"] in metadata_only:
-                item = {**_metadata_card(row), "reading_preview": None}
-            else:
-                item = await _card(backend, row, boundary)
-                if item is None:
-                    return {"kind": "conflict"}
-            cards.append(item)
+        cards = await _gather_cards(backend, rows, boundary, metadata_only if name == "reviews" else None)
+        if cards is None:
+            return {"kind": "conflict"}
         sections[name] = cards
     complete = scope_available and metadata_complete and all(
         (item["reading_preview"] or {}).get("state") == "ready" or item["stable_key"] in metadata_only

@@ -311,31 +311,50 @@ def normalize_archive_query(query):
     return value
 
 
+class _Channel:
+    __slots__ = ("lock", "reader", "writer", "max_frame", "health_cache", "health_at")
+
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.reader = None
+        self.writer = None
+        self.max_frame = MAX_FRAME
+        self.health_cache = None
+        self.health_at = 0.0
+
+    def close(self):
+        writer = self.writer
+        self.reader = None
+        self.writer = None
+        self.max_frame = MAX_FRAME
+        self.health_cache = None
+        self.health_at = 0.0
+        if writer is not None:
+            writer.transport.abort()
+
+
 class Backend:
+    _READ_POOL_SIZE = 4
+
     def __init__(self, socket_path, config_hash, build_id=None):
         self.path = Path(socket_path)
         self.config_hash = config_hash
         self.build_id = _default_build_id() if build_id is None else build_id
-        self._lock = asyncio.Lock()
-        self._reader = None
-        self._writer = None
-        self._max_frame = MAX_FRAME
-        self._health_cache = None
-        self._health_at = 0.0
+        self._channels = [_Channel() for _ in range(self._READ_POOL_SIZE)]
+        self._next_channel = 0
 
     @property
     def confirmation_available(self):
         return True
 
+    def _invalidate_health(self):
+        for channel in self._channels:
+            channel.health_cache = None
+            channel.health_at = 0.0
+
     def _close(self):
-        writer = self._writer
-        self._reader = None
-        self._writer = None
-        self._max_frame = MAX_FRAME
-        self._health_cache = None
-        self._health_at = 0.0
-        if writer is not None:
-            writer.transport.abort()
+        for channel in self._channels:
+            channel.close()
 
     def close(self):
         self._close()
@@ -998,8 +1017,7 @@ class Backend:
         return result
 
     def _sync_applied_config(self, result):
-        self._health_cache = None
-        self._health_at = 0.0
+        self._invalidate_health()
         if result.get("outcome") in ("applied", "restart_required"):
             active = result.get("active_hash")
             if isinstance(active, (bytes, bytearray, list)) and len(active) == 32:
@@ -1075,10 +1093,23 @@ class Backend:
             raise BackendError("invalid_frame")
         return _decode(await reader.readexactly(size))
 
-    async def _ensure_connected(self):
-        if self._writer is not None and self._reader is not None:
-            if self._reader.at_eof() or self._writer.is_closing():
-                self._close()
+    def _select_channel(self, *, write):
+        if write:
+            return self._channels[0]
+        for channel in self._channels:
+            if not channel.lock.locked() and channel.writer is not None and not channel.writer.is_closing():
+                return channel
+        for channel in self._channels:
+            if not channel.lock.locked():
+                return channel
+        channel = self._channels[self._next_channel % len(self._channels)]
+        self._next_channel = (self._next_channel + 1) % len(self._channels)
+        return channel
+
+    async def _ensure_connected(self, channel):
+        if channel.writer is not None and channel.reader is not None:
+            if channel.reader.at_eof() or channel.writer.is_closing():
+                channel.close()
             else:
                 return True
         before = _private_socket(self.path)
@@ -1111,25 +1142,25 @@ class Backend:
                 or not 0 < body["max_frame"] <= maximum
             ):
                 raise BackendError("version_mismatch")
-            self._reader = reader
-            self._writer = writer
-            self._max_frame = body["max_frame"]
-            self._health_cache = None
-            self._health_at = 0.0
+            channel.reader = reader
+            channel.writer = writer
+            channel.max_frame = body["max_frame"]
+            channel.health_cache = None
+            channel.health_at = 0.0
             return False
         except BaseException:
             writer.transport.abort()
             raise
 
-    async def _call(self, command, identity=None):
+    async def _call(self, channel, command, identity=None):
         identity = _request_id() if identity is None else identity
         await self._send_frame(
-            self._writer,
+            channel.writer,
             {"kind": "command", "body": {"request_id": identity, "command": command}},
-            self._max_frame,
+            channel.max_frame,
         )
         for _ in range(32):
-            response = await self._receive_frame(self._reader, self._max_frame)
+            response = await self._receive_frame(channel.reader, channel.max_frame)
             if response.get("kind") == "notification":
                 continue
             body = response.get("body", {})
@@ -1142,18 +1173,18 @@ class Backend:
             return body["response"]
         raise BackendError("notification_budget")
 
-    async def _health_ok(self, *, force=False, raw_command=None):
+    async def _health_ok(self, channel, *, force=False, raw_command=None):
         now = time.monotonic()
         if (
             not force
             and raw_command != "config_reload"
-            and self._health_cache is not None
-            and (now - self._health_at) < HEALTH_CACHE_TTL
+            and channel.health_cache is not None
+            and (now - channel.health_at) < HEALTH_CACHE_TTL
         ):
-            return self._health_cache
-        health = (await self._call("health"))["health"]
-        self._health_cache = health
-        self._health_at = time.monotonic()
+            return channel.health_cache
+        health = (await self._call(channel, "health"))["health"]
+        channel.health_cache = health
+        channel.health_at = time.monotonic()
         return health
 
     def _validate_health(self, health, raw_command=None):
@@ -1165,53 +1196,59 @@ class Backend:
         ):
             raise BackendError("inactive_configuration", keep_channel=True)
 
-    async def _dispatch(self, read, *, action=None, request_id=None, raw_command=None):
+    async def _dispatch(self, channel, read, *, action=None, request_id=None, raw_command=None):
         if raw_command is not None:
-            return await self._call(raw_command, request_id)
+            return await self._call(channel, raw_command, request_id)
         if action is not None:
-            return (await self._call({"human_governance": action}, request_id))["human_governance"]
-        response = await self._call({"human_governance": {"operation": "read", "request": read}})
+            return (await self._call(channel, {"human_governance": action}, request_id))["human_governance"]
+        response = await self._call(channel, {"human_governance": {"operation": "read", "request": read}})
         result = response["human_governance"]
         if result.get("kind") not in _VALID_READ_KINDS:
             raise BackendError("invalid_read_response")
         return result
 
-    async def _checked_health(self, *, force_fresh, raw_command):
+    async def _checked_health(self, channel, *, force_fresh, raw_command):
         for attempt in range(2):
-            reused = await self._ensure_connected()
+            reused = await self._ensure_connected(channel)
             try:
-                return await self._health_ok(force=force_fresh or not reused, raw_command=raw_command)
+                return await self._health_ok(channel, force=force_fresh or not reused, raw_command=raw_command)
             except BackendError as error:
                 if error.keep_channel:
                     raise
-                self._close()
+                channel.close()
                 if not reused or attempt == 1:
                     raise
             except (OSError, asyncio.IncompleteReadError):
-                self._close()
+                channel.close()
                 if not reused or attempt == 1:
                     raise
             except BaseException:
-                self._close()
+                channel.close()
                 raise
 
     async def _request(self, read, *, write=False, action=None, request_id=None, raw_command=None, timeout=5.0):
         pure_health = read is None and action is None and raw_command is None
 
         async def run_once():
-            async with self._lock:
-                health = await self._checked_health(force_fresh=pure_health or write, raw_command=raw_command)
+            channel = self._select_channel(write=write)
+            async with channel.lock:
+                health = await self._checked_health(channel, force_fresh=pure_health or write, raw_command=raw_command)
                 if pure_health:
                     return health
                 self._validate_health(health, raw_command=raw_command)
                 try:
-                    return await self._dispatch(read, action=action, request_id=request_id, raw_command=raw_command)
+                    result = await self._dispatch(
+                        channel, read, action=action, request_id=request_id, raw_command=raw_command,
+                    )
+                    if write:
+                        self._invalidate_health()
+                    return result
                 except BackendError as error:
                     if not error.keep_channel:
-                        self._close()
+                        channel.close()
                     raise
                 except BaseException:
-                    self._close()
+                    channel.close()
                     raise
 
         async def run_with_retry():

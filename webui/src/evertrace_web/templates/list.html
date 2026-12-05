@@ -5,7 +5,15 @@
   'procedure_state_event': '方法发布状态', 'work_binding': '工作归属', 'competing_attempt_group': '尝试采纳',
   'attempt': '中断尝试', 'execution_lane': '执行通道', 'capture_receipt': '捕获完整性',
   'worktree_transition': '工作树沿袭', 'recovery_capture_request_revision': '恢复捕获',
-  'fact': '事实', 'constraint': '约束'
+  'fact': '事实', 'constraint': '约束', 'decision': '决策', 'failure': '避坑', 'outcome': '结果'
+} %}
+{% set proposal_kinds = {
+  'procedure': '方法提案', 'atom': '记忆提案', 'core_membership': '规则提案'
+} %}
+{% set proposal_tones = {'procedure': 'procedure', 'core_membership': 'rule'} %}
+{% set object_tones = {
+  'procedure_revision': 'procedure', 'core_membership': 'rule',
+  'semantic_digest': 'digest', 'work_episode': 'episode'
 } %}
 {% set origins = {
   'stored_value': '已摘录', 'type_fallback': '类型提示', 'digest_deterministic': '基础汇总',
@@ -19,8 +27,19 @@
   {% if surface is defined %}data-surface="{{ surface }}"{% endif %}>
   <div class="item-topline">
     {% set display_kind = item.get("display_kind") or item.object_kind %}
-    <span class="type-pill" title="{{ item.object_kind }}">{{ kinds.get(display_kind, display_kind) }}</span>
+    {% set target_kind = item.proposal.get('target_kind') if item.proposal else none %}
+    {% set pill_label = proposal_kinds.get(target_kind, '提案参考') if item.proposal
+      else kinds.get(display_kind, display_kind|zh_enum) %}
+    {% set pill_tone = proposal_tones.get(target_kind, 'atom') if item.proposal
+      else object_tones.get(item.object_kind, 'atom') %}
+    <span class="type-pill type-pill-{{ pill_tone }}" title="{{ item.object_kind }}">{{ pill_label }}</span>
+    {% if preview and preview.state == 'ready' and preview.get('badge') %}
+    <span class="badge subtype-badge">{{ preview.badge|zh_enum }}</span>
+    {% endif %}
     {% if item.proposal %}
+    {% if item.proposal.get('operation') and item.proposal.operation != 'create' %}
+    <span class="badge">{{ item.proposal.operation|zh_enum }}</span>
+    {% endif %}
     <span class="badge">{{ '已采纳历史提案' if item.proposal.status == 'accepted' else item.proposal.status|zh_enum }}</span>
     {% elif item.publication_state %}
     <span class="badge">{{ item.publication_state|zh_enum }}</span>

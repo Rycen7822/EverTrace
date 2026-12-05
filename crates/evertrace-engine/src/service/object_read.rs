@@ -1098,50 +1098,56 @@ impl EngineService {
                 .await
                 .map_err(|_| ErrorCode::ResourceExhausted)??
         };
-        let current = match writer
-            .read_stored_fields_context(request, cancelled, deadline, effective_config_hash)
-            .await
-            .map_err(|_| ErrorCode::Internal)?
-        {
-            Outcome::Page(context) => context,
-            Outcome::Conflict(frontier) => return Ok(Outcome::Conflict(frontier)),
-            Outcome::TooLarge => return Err(ErrorCode::ResourceExhausted),
-        };
-        result.state = current.state.clone();
-        result.selection = fields_metadata(&current)?.selection;
-        result.metadata = current
-            .selected
-            .as_ref()
-            .map(|row| evertrace_store::JournalWriter::metadata_record(row, None));
-        if let Err(code) = source_fields_access(&writer, &current, &report, deadline).await {
-            result.content_state = if code == ErrorCode::Untrusted {
-                State::AccessDenied
-            } else {
-                State::Unavailable
+        let is_external_cas = root.object_kind.as_deref() == Some("work_artifact");
+        if is_external_cas {
+            let current = match writer
+                .read_stored_fields_context(request, cancelled, deadline, effective_config_hash)
+                .await
+                .map_err(|_| ErrorCode::Internal)?
+            {
+                Outcome::Page(context) => context,
+                Outcome::Conflict(frontier) => return Ok(Outcome::Conflict(frontier)),
+                Outcome::TooLarge => return Err(ErrorCode::ResourceExhausted),
             };
-        } else if current.selected.is_none() {
-            result.content_state = State::Missing;
-        } else if before.state.data_identity != current.state.data_identity
-            || before.selected != current.selected
-            || before.rows != current.rows
-            || before.source_suppressed != current.source_suppressed
-            || before.current_support_validation != current.current_support_validation
-            || before.current_support != current.current_support
-        {
-            return Ok(Outcome::Conflict(current.state.frontier));
+            result.state = current.state.clone();
+            result.selection = fields_metadata(&current)?.selection;
+            result.metadata = current
+                .selected
+                .as_ref()
+                .map(|row| evertrace_store::JournalWriter::metadata_record(row, None));
+            if let Err(code) = source_fields_access(&writer, &current, &report, deadline).await {
+                result.content_state = if code == ErrorCode::Untrusted {
+                    State::AccessDenied
+                } else {
+                    State::Unavailable
+                };
+            } else if current.selected.is_none() {
+                result.content_state = State::Missing;
+            } else if before.state.data_identity != current.state.data_identity
+                || before.selected != current.selected
+                || before.rows != current.rows
+                || before.source_suppressed != current.source_suppressed
+                || before.current_support_validation != current.current_support_validation
+                || before.current_support != current.current_support
+            {
+                return Ok(Outcome::Conflict(current.state.frontier));
+            } else {
+                result.content_state = read_state;
+                if let Some((info, window)) = data {
+                    result.info = Some(info);
+                    result.window = window;
+                }
+            }
         } else {
             result.content_state = read_state;
             if let Some((mut info, window)) = data {
                 if matches!(
-                    current
-                        .selected
-                        .as_ref()
-                        .and_then(|row| row.object_kind.as_deref()),
+                    root.object_kind.as_deref(),
                     Some("global_support_contract" | "global_support_validation")
                 ) {
                     info = evertrace_domain::query::ExactRecordInfo::GlobalSupport {
-                        current_validation: current.current_support_validation,
-                        current: current.current_support,
+                        current_validation: before.current_support_validation,
+                        current: before.current_support,
                     };
                 }
                 result.info = Some(info);
@@ -1221,31 +1227,12 @@ impl EngineService {
             _ => return Err(ErrorCode::InvalidInput),
         };
         let (fields, truncated_fields) = bounded_stored_fields(fields)?;
-        let current = writer
-            .read_stored_fields_context(query, cancelled, deadline, effective_config_hash)
-            .await
-            .map_err(|_| ErrorCode::Internal)?;
-        let MetadataReadOutcome::Page(current) = current else {
-            return Err(ErrorCode::ResourceExhausted);
-        };
-        if context.state.data_identity != current.state.data_identity
-            || context.selected != current.selected
-            || context.rows != current.rows
-            || current.source_suppressed
-        {
-            result.content_state = State::Unavailable;
-            return Ok(result);
-        }
-        if let Err(code) = fields_access(&writer, &current, &report, deadline).await {
-            denied_fields(&mut result, code);
-            return Ok(result);
-        }
-        result.state = current.state;
+        result.state = context.state;
         result.content_state = State::Ready;
         result.fields = Some(fields);
         result.fields_complete = truncated_fields.is_empty();
         result.truncated_fields = truncated_fields;
-        result.source_observation_refs = current
+        result.source_observation_refs = context
             .rows
             .iter()
             .filter(|row| row.object_kind.as_deref() == Some("source_observation"))

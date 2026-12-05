@@ -294,6 +294,19 @@ impl StoreReadHandle {
             .await
     }
 
+    pub async fn proposal_review_snapshot(
+        &self,
+        id: evertrace_domain::ids::RevisionProposalId,
+        revision: RevisionId,
+        expected_frontier: u64,
+        deadline: Instant,
+    ) -> Result<Option<ProjectionSnapshot>, StoreError> {
+        self.read_live_state(move |state, _| {
+            state.proposal_review_snapshot(id, revision, expected_frontier, deadline)
+        })
+        .await
+    }
+
     pub async fn project(&self) -> Result<ProjectionSnapshot, StoreError> {
         self.read_live_wal(|state, connection, cancel, _| {
             cancel.check()?;

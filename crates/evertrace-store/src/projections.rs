@@ -6844,6 +6844,59 @@ impl StoreState {
         Ok(Some(refs))
     }
 
+    fn source_row_dependencies(&self, row: &ObjectRow) -> Option<Vec<String>> {
+        let kind = row.object_kind.as_deref()?;
+        if !matches!(
+            kind,
+            "source_receipt" | "source_observation" | "evidence_surface"
+        ) {
+            return None;
+        }
+        let mut deps: Vec<String> = [
+            row.task_id.as_ref(),
+            row.worktree_id.as_ref(),
+            row.repository_id.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+        match kind {
+            "source_receipt" => {
+                if let Some(id) = row
+                    .object_id
+                    .as_deref()
+                    .and_then(|v| v.parse::<SourceReceiptId>().ok())
+                    && let Some((receipt, _)) = self.source_receipts.get(&id)
+                {
+                    deps.push(receipt.source_observation_id.to_string());
+                }
+            }
+            "source_observation" => {
+                if let Some(id) = row
+                    .object_id
+                    .as_deref()
+                    .and_then(|v| v.parse::<SourceObservationId>().ok())
+                    && let Some((obs, _)) = self.source_observations.get(&id)
+                {
+                    deps.push(obs.source_receipt_ref.to_string());
+                }
+            }
+            "evidence_surface" => {
+                if let Some(id) = row
+                    .current_revision_id
+                    .as_deref()
+                    .and_then(|v| v.parse::<SourceObservationId>().ok())
+                    && let Some((surface, _)) = self.evidence_surfaces.get(&id)
+                {
+                    deps.push(surface.source_observation_revision_ref.to_string());
+                }
+            }
+            _ => {}
+        }
+        Some(deps)
+    }
+
     pub(crate) fn stored_fields_context_for_row(
         &self,
         selected: Option<ObjectRow>,
@@ -7190,6 +7243,17 @@ impl StoreState {
                 if rows.contains_key(&row.row_id) {
                     continue;
                 }
+                if let Some(source_deps) = self.source_row_dependencies(&row) {
+                    pending.extend(source_deps);
+                    budget.rows += 1;
+                    budget.bytes += row.payload_json.as_ref().map_or(0, |v| v.len()) as u64;
+                    if budget.rows >= READ_DEPENDENCY_LIMIT || budget.bytes > READ_DEPENDENCY_BYTES
+                    {
+                        return Ok(Outcome::TooLarge);
+                    }
+                    rows.insert(row.row_id.clone(), row);
+                    continue;
+                }
                 let payload: JournalPayload = serde_json::from_str(
                     row.payload_json
                         .as_deref()
@@ -7210,13 +7274,7 @@ impl StoreState {
                 if !correction_scope_only
                     && (!source_cohort
                         && !matches!(&payload, JournalPayload::CaptureReceiptRecorded(_))
-                        || receipt_proof
-                        || matches!(
-                            &payload,
-                            JournalPayload::SourceReceiptRecorded(_)
-                                | JournalPayload::SourceObservationRecorded(_)
-                                | JournalPayload::EvidenceSurfaceRecorded(_)
-                        ))
+                        || receipt_proof)
                 {
                     let Some(mut dependencies) = self.stored_read_dependencies(
                         &row,
@@ -17846,6 +17904,283 @@ impl StoreState {
             return Err(StoreError::StoreCorrupt);
         }
         Ok(())
+    }
+
+    fn push_semantic_review_base_rows(
+        &self,
+        rows_by_id: &mut BTreeMap<String, ObjectRow>,
+    ) -> Result<(), StoreError> {
+        let mut insert_row = |row: ObjectRow| {
+            rows_by_id.entry(row.row_id.clone()).or_insert(row);
+        };
+        let mut conflicted = scenario_core::conflicted_revisions(
+            &self.atom_revisions,
+            self.proposals.values().map(|(proposal, _)| proposal),
+            |_| true,
+        );
+        self.scenario_core
+            .block_conflicted_dependents(&mut conflicted);
+        for row in self
+            .procedure
+            .rows(PROJECTION_GENERATION, &self.scenario_core)?
+        {
+            insert_row(row);
+        }
+        for row in
+            self.scenario_core
+                .rows(&self.atom_revisions, &conflicted, PROJECTION_GENERATION)?
+        {
+            insert_row(row);
+        }
+        for row in self.synthesis.clone().rows()? {
+            insert_row(row);
+        }
+        for row in self.inventory.clone().rows()? {
+            insert_row(row);
+        }
+        for (repo_id, (value, seq)) in &self.repositories {
+            insert_row(physical_object_row(
+                ObjectFamily::Work,
+                "repository",
+                repo_id.to_string(),
+                format!("{repo_id}@{}", value.repository_revision),
+                &JournalPayload::RepositoryInstanceRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for (tree_id, (value, seq)) in &self.worktrees {
+            insert_row(physical_object_row(
+                ObjectFamily::Work,
+                "worktree",
+                tree_id.to_string(),
+                format!("{tree_id}@{}", value.worktree_revision),
+                &JournalPayload::WorktreeInstanceRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for (snap_id, (value, seq)) in &self.worktree_snapshots {
+            insert_row(physical_object_row(
+                ObjectFamily::Work,
+                "worktree_snapshot",
+                snap_id.to_string(),
+                snap_id.to_string(),
+                &JournalPayload::WorktreeSnapshotRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for (task_id, (value, seq)) in &self.tasks {
+            insert_row(work_identity_row(
+                "task",
+                task_id.to_string(),
+                value.revision_id.to_string(),
+                value.lifecycle.as_str(),
+                Some(value.task_id.to_string()),
+                None,
+                None,
+                None,
+                &JournalPayload::TaskRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for (ws_id, (value, seq)) in &self.workstreams {
+            insert_row(work_identity_row(
+                "workstream",
+                ws_id.to_string(),
+                value.revision_id.to_string(),
+                value.status.as_str(),
+                Some(value.task_id.to_string()),
+                Some(value.workstream_id.to_string()),
+                value.repository_instance_id.map(|id| id.to_string()),
+                value.active_worktree_instance_id.map(|id| id.to_string()),
+                &JournalPayload::WorkstreamRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for (value, seq) in self.episode_revisions.values() {
+            insert_row(inbox_work_row(
+                &JournalPayload::WorkEpisodeRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for (value, seq) in self.atom_revisions.values() {
+            let mut row = semantic_atom_row(
+                value,
+                &JournalPayload::AtomRecorded(Box::new(value.clone())),
+                *seq,
+            )?;
+            row.support_state = self
+                .scenario_core
+                .atom_support_state(value.revision_id)
+                .map(str::to_owned);
+            insert_row(row);
+        }
+        for (value, seq) in self.proposal_revisions.values() {
+            insert_row(semantic_proposal_row(
+                value,
+                &JournalPayload::RevisionProposalRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for row in self.deletions.rows()? {
+            insert_row(row);
+        }
+        for row in self.scope_purges.rows()? {
+            insert_row(row);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn proposal_review_snapshot(
+        &self,
+        id: RevisionProposalId,
+        revision: RevisionId,
+        expected_frontier: u64,
+        deadline: std::time::Instant,
+    ) -> Result<Option<ProjectionSnapshot>, StoreError> {
+        if !self.has_no_deletions_or_purges() {
+            return Ok(None);
+        }
+        let frontier = self.committed_frontier();
+        if frontier < expected_frontier {
+            return Ok(Some(ProjectionSnapshot {
+                frontier,
+                rows: Vec::new(),
+            }));
+        }
+        let Some((proposal, _)) = self.proposals.get(&id).filter(|(p, _)| {
+            p.status.is_open() || p.status == evertrace_domain::semantic::ProposalStatus::Deferred
+        }) else {
+            return Ok(Some(ProjectionSnapshot {
+                frontier,
+                rows: Vec::new(),
+            }));
+        };
+        if proposal.proposal_revision_id != revision {
+            let mut rows = self
+                .proposal_revisions
+                .values()
+                .filter(|(value, _)| value.proposal_id == id)
+                .map(|(value, seq)| {
+                    semantic_proposal_row(
+                        value,
+                        &JournalPayload::RevisionProposalRecorded(Box::new(value.clone())),
+                        *seq,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
+            return Ok(Some(ProjectionSnapshot { frontier, rows }));
+        }
+
+        let mut rows_by_id = BTreeMap::new();
+        self.push_semantic_review_base_rows(&mut rows_by_id)?;
+        let mut insert_row = |row: ObjectRow| {
+            rows_by_id.entry(row.row_id.clone()).or_insert(row);
+        };
+
+        let mut pending = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        pending.insert(revision.to_string());
+        if let Some(base) = proposal.base_revision_id {
+            pending.insert(base.to_string());
+        }
+        if let Some(inputs) = proposal.atom_merge_inputs() {
+            pending.extend(inputs.iter().map(ToString::to_string));
+        }
+        if let Some((member_id, member_rev, atom_rev, _)) = proposal.core_member_base() {
+            pending.insert(member_id.to_string());
+            pending.insert(member_rev.to_string());
+            pending.insert(atom_rev.to_string());
+        }
+        if let Some(repl) = proposal.core_replacement_atom() {
+            pending.insert(repl.to_string());
+        }
+        if let Some((left, right, _)) = proposal
+            .core_conflict()
+            .or_else(|| proposal.core_conflict_declaration())
+        {
+            pending.insert(left.to_string());
+            pending.insert(right.to_string());
+        }
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let mut suppressed = false;
+        let mut expanded = 0usize;
+        while let Some(reference) = pending.pop_first() {
+            if std::time::Instant::now() >= deadline || expanded >= READ_DEPENDENCY_LIMIT {
+                return Ok(None);
+            }
+            if !visited.insert(reference.clone()) {
+                continue;
+            }
+            expanded += 1;
+            if let Ok(obs_id) = reference.parse::<SourceObservationId>() {
+                if let Some((obs, seq)) = self.source_observations.get(&obs_id) {
+                    let row = source_observation_row(obs, *seq)?;
+                    pending.insert(obs.source_receipt_ref.to_string());
+                    insert_row(row);
+                }
+                if let Some((surface, seq)) = self.evidence_surfaces.get(&obs_id) {
+                    let row = surface_row(obs_id, surface, *seq)?;
+                    insert_row(row);
+                }
+                continue;
+            }
+            if let Ok(rec_id) = reference.parse::<SourceReceiptId>() {
+                if let Some((rec, seq)) = self.source_receipts.get(&rec_id) {
+                    let row = source_receipt_row(rec, *seq)?;
+                    pending.insert(rec.source_observation_id.to_string());
+                    insert_row(row);
+                }
+                continue;
+            }
+            if let Ok(dig_id) = reference.parse::<evertrace_domain::ids::SemanticDigestId>() {
+                if let Some((digest, _)) = self.synthesis.digests().get(&dig_id) {
+                    if digest.source_target.is_some() {
+                        return Ok(None);
+                    }
+                    pending.extend(digest.selected_direct_refs.iter().cloned());
+                    if let Some(ep_rev) = digest.episode_revision_id {
+                        pending.insert(ep_rev.to_string());
+                    }
+                }
+                continue;
+            }
+            let dep_rows = self.stored_reference_rows(&reference)?;
+            for row in dep_rows {
+                let payload: JournalPayload = serde_json::from_str(
+                    row.payload_json
+                        .as_deref()
+                        .ok_or(StoreError::StoreCorrupt)?,
+                )
+                .map_err(|_| StoreError::StoreCorrupt)?;
+                if matches!(
+                    &payload,
+                    JournalPayload::SemanticDigestRecorded(d) if d.source_target.is_some()
+                ) {
+                    return Ok(None);
+                }
+                if let Some(next_refs) = self.stored_read_dependencies(
+                    &row,
+                    &payload,
+                    &cancelled,
+                    deadline,
+                    &mut suppressed,
+                    None,
+                )? {
+                    pending.extend(next_refs);
+                } else {
+                    return Ok(None);
+                }
+                insert_row(row);
+            }
+        }
+        let rows = filter_product_rows(
+            rows_by_id.into_values().collect(),
+            &product_deletion_ids(&self.deletions, &self.scenario_core),
+            &self.scope_purges,
+            self.repository_closures.values(),
+        )?;
+        Ok(Some(ProjectionSnapshot { frontier, rows }))
     }
 
     pub(crate) fn snapshot_rows(&self) -> Result<Vec<ObjectRow>, StoreError> {

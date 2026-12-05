@@ -107,6 +107,11 @@ input::placeholder, textarea::placeholder { color: var(--soft); }
   font-weight: 600;
   white-space: nowrap;
 }
+.type-pill-procedure { background: #edf3f9; color: #1d4e78; }
+.type-pill-rule { background: var(--amber-soft); color: var(--amber); }
+.type-pill-digest { background: #ecf5f0; color: #1f6b45; }
+.type-pill-episode { background: #efece6; color: var(--text); }
+.subtype-badge { background: var(--panel); border-color: var(--line-strong); color: var(--text); font-weight: 600; }
 
 .status-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--success); flex: none; }
 .status-dot.gray { background: #a8a29e; }

@@ -268,24 +268,31 @@ pub(crate) async fn check_source_access_split(
     index: Option<&BTreeMap<&str, Vec<&ObjectRow>>>,
     deadline: Instant,
 ) -> Result<(), ErrorCode> {
-    let empty_lookup = BTreeMap::new();
-    for chunk in source_rows.chunks(usize::from(evertrace_domain::query::METADATA_READ_LIMIT)) {
-        if Instant::now() >= deadline {
-            return Err(ErrorCode::ResourceExhausted);
-        }
-        let lookup = (!chunk.iter().any(|row| {
+    if Instant::now() >= deadline {
+        return Err(ErrorCode::ResourceExhausted);
+    }
+    if !source_rows.is_empty() {
+        let needs_obs_lookup = source_rows.iter().any(|row| {
             matches!(
                 row.object_kind.as_deref(),
                 Some("evidence_surface" | "work_episode" | "semantic_digest")
             )
-        }))
-        .then_some(&empty_lookup);
+        });
+        let obs_lookup = if needs_obs_lookup {
+            all_rows
+                .iter()
+                .filter(|row| row.object_kind.as_deref() == Some("source_observation"))
+                .map(|row| (row.row_id.as_str(), row))
+                .collect::<BTreeMap<_, _>>()
+        } else {
+            BTreeMap::new()
+        };
         if !crate::session_import::source_rows_read_assessment(
             writer,
             authority,
             all_rows,
-            chunk,
-            lookup,
+            source_rows,
+            Some(&obs_lookup),
             Some(deadline),
         )
         .await

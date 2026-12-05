@@ -31,11 +31,20 @@ impl HumanGovernanceService {
         expected_frontier: u64,
         include_metadata: bool,
     ) -> Result<Result<(u64, WebProposalReview), u64>, HumanGovernanceError> {
-        let snapshot = self
+        let deadline = std::time::Instant::now() + READ_DEADLINE;
+        let snapshot = match self
             .writer
-            .project_objects()
+            .proposal_review_snapshot(id, revision, expected_frontier, deadline)
             .await
-            .map_err(|_| HumanGovernanceError::Store)?;
+            .map_err(|_| HumanGovernanceError::Store)?
+        {
+            Some(snapshot) => snapshot,
+            None => self
+                .writer
+                .project_objects()
+                .await
+                .map_err(|_| HumanGovernanceError::Store)?,
+        };
         let frontier = snapshot.frontier;
         if frontier < expected_frontier {
             return Ok(Err(frontier));
@@ -63,8 +72,12 @@ impl HumanGovernanceService {
             stable_key: include_metadata.then(|| row.row_id.clone()),
             ..WebProposalReview::default()
         };
-        let deadline = std::time::Instant::now() + READ_DEADLINE;
-        match self.readable_row(&snapshot, row, deadline).await {
+        let index = export::presentation_index(&snapshot, deadline)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        match self
+            .readable_indexed_row(&snapshot, row, &index, deadline)
+            .await
+        {
             Ok(()) => (),
             Err(export::Failure::Corrupt) => return Err(HumanGovernanceError::Store),
             Err(error) => {

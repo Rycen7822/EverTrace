@@ -3857,6 +3857,9 @@ pub(crate) async fn source_rows_read_assessment(
                 .insert(instance_id.clone());
         }
     }
+    let has_deletion_rows = all_rows.iter().any(|row| {
+        row.object_kind.as_deref() == Some(evertrace_store::purge::OBJECT_DELETION_LEDGER_KIND)
+    });
     for (row_id, obs_list) in derived_observations {
         let mut session_obs_refs = BTreeSet::new();
         for (obs_id, require_present) in obs_list {
@@ -3885,7 +3888,7 @@ pub(crate) async fn source_rows_read_assessment(
                 None => {}
             }
         }
-        if !blocked.contains(&row_id) && !session_obs_refs.is_empty() {
+        if has_deletion_rows && !blocked.contains(&row_id) && !session_obs_refs.is_empty() {
             let refs_vec: Vec<String> = session_obs_refs.into_iter().collect();
             for chunk in refs_vec.chunks(64) {
                 let suppressed =
@@ -3933,33 +3936,39 @@ pub(crate) async fn source_rows_read_assessment(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
+    let mut combined_scopes = evertrace_store::projections::ObservationRepositoryScopes::new();
+    let mut repo_ids = BTreeSet::new();
     for ids in physical.chunks(usize::from(evertrace_domain::query::METADATA_READ_LIMIT)) {
         let scopes = writer
             .observation_repository_scopes(ids.iter().copied().collect(), deadline)
             .await
             .map_err(map_writer)?
             .ok_or(SessionImportServiceError::Unavailable)?;
-        let (denied_repositories, observations) = crate::repository::repository_read_assessment(
-            writer,
-            scopes.values().flatten().copied().collect(),
-            authority,
-            deadline,
-        )
-        .await
-        .map_err(map_writer)?;
+        for (obs_id, repos) in scopes {
+            repo_ids.extend(repos.iter().copied());
+            combined_scopes.entry(obs_id).or_default().extend(repos);
+        }
+    }
+    if !repo_ids.is_empty() {
+        let (denied_repositories, observations) =
+            crate::repository::repository_read_assessment(writer, repo_ids, authority, deadline)
+                .await
+                .map_err(map_writer)?;
         revoked.extend(observations);
-        blocked.extend(
-            physical_sources
-                .iter()
-                .filter(|(_, obs_ids)| {
-                    obs_ids.iter().any(|id| {
-                        scopes
-                            .get(id)
-                            .is_some_and(|ids| !ids.is_disjoint(&denied_repositories))
+        if !denied_repositories.is_empty() {
+            blocked.extend(
+                physical_sources
+                    .iter()
+                    .filter(|(_, obs_ids)| {
+                        obs_ids.iter().any(|id| {
+                            combined_scopes
+                                .get(id)
+                                .is_some_and(|ids| !ids.is_disjoint(&denied_repositories))
+                        })
                     })
-                })
-                .map(|(row, _)| row.clone()),
-        );
+                    .map(|(row, _)| row.clone()),
+            );
+        }
     }
     Ok((blocked, revoked))
 }
