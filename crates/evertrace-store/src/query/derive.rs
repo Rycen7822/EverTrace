@@ -403,6 +403,9 @@ pub(super) fn closed_episode_search_row(
     }
     for digest in &valid_digests {
         fields.push(format!("digest:{}", digest.semantic_digest_id));
+        if let Some(insight) = &digest.application.key_insight {
+            fields.push(insight.clone());
+        }
     }
     for priority in 0..6 {
         for digest in &valid_digests {
@@ -413,6 +416,9 @@ pub(super) fn closed_episode_search_row(
         }
     }
     for digest in &valid_digests {
+        if let Some(approach) = &digest.application.approach {
+            fields.push(approach.clone());
+        }
         fields.extend(digest.selected_direct_refs.iter().cloned());
     }
     fields.push(episode.phase_contract.acceptance_boundary.clone());
@@ -589,7 +595,27 @@ fn allowlisted_object_text(
         }
         JournalPayload::SemanticDigestRecorded(value) => {
             let mut text = Vec::new();
-            for delta in prioritized_digest_deltas(&value.application) {
+            if let Some(insight) = &value.application.key_insight {
+                text.push(insight.clone());
+            }
+            for delta in [
+                &value.application.decision_delta,
+                &value.application.failed_routes,
+                &value.application.outcome_delta,
+            ] {
+                for item in delta {
+                    text.push(item.label.clone());
+                    text.push(item.value.clone());
+                }
+            }
+            if let Some(approach) = &value.application.approach {
+                text.push(approach.clone());
+            }
+            for delta in [
+                &value.application.open_loops,
+                &value.application.resolved_items,
+                &value.application.progress_delta,
+            ] {
                 for item in delta {
                     text.push(item.label.clone());
                     text.push(item.value.clone());
@@ -632,12 +658,6 @@ fn allowlisted_object_text(
     }
 }
 
-fn safe_artifact_fields(logical_name: &str, media_type: &str) -> Vec<String> {
-    vec![logical_name.into(), media_type.into()]
-}
-
-const MAX_SEARCH_TEXT_BYTES: usize = 8 * 1024;
-
 fn prioritized_digest_deltas(
     application: &evertrace_domain::semantic::SemanticDigestApplication,
 ) -> [&[evertrace_domain::semantic::SemanticStructuredDelta]; 6] {
@@ -650,6 +670,12 @@ fn prioritized_digest_deltas(
         &application.progress_delta,
     ]
 }
+
+fn safe_artifact_fields(logical_name: &str, media_type: &str) -> Vec<String> {
+    vec![logical_name.into(), media_type.into()]
+}
+
+const MAX_SEARCH_TEXT_BYTES: usize = 16 * 1024;
 
 fn bounded_search_text(identifier: &str, values: &[String]) -> String {
     let mut output = identifier.to_owned();
@@ -896,6 +922,11 @@ mod tests {
                 omissions: Vec::new(),
                 candidates: Vec::new(),
                 completeness: SemanticCompleteness::Complete,
+                approach: Some("1. Run pytest\n   - Result: passed".into()),
+                key_insight: Some("Cosine schedule avoided gradient spike".into()),
+                outcome_score: Some(90),
+                has_exploration: Some(true),
+                has_user_correction: Some(false),
             },
             model_id: "test-model".into(),
             prompt_hash: [1; 32],

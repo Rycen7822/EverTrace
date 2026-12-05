@@ -206,10 +206,16 @@
   </details>
   {% endif %}
 {% elif content.kind == 'digest' %}
-  <h2>{{ digest_episode.phase_label if digest_episode|default(none) and digest_episode.phase_label else ('会话摘要' if value.get('source_target') else '工作摘要') }}</h2>
+  <h2>{{
+    digest_episode.phase_label
+    if digest_episode|default(none) and digest_episode.phase_label
+    else ('会话摘要' if value.get('source_target') else '工作摘要')
+  }}</h2>
   <p class="muted">{{ {
     'deterministic_only': '确定性汇总', 'llm_enriched': '模型整理', 'rejected_invalid': '生成结果未通过检查'
-  }[value.status] }} · 完整度：{{ value.application.completeness|zh_enum }} · 生成时间：{{ value.created_at_us|local_time }}</p>
+  }[value.status] }} · 完整度：{{ value.application.completeness|zh_enum }}{% if value.application.get('outcome_score') is not none %}
+    · 交付完成度：{{ value.application.get('outcome_score') }}%{% endif %}
+    · 生成时间：{{ value.created_at_us|local_time }}</p>
   {% if digest_episode|default(none) and digest_episode.local_goal %}
   <p class="episode-goal memory-prose">{{ digest_episode.local_goal }}</p>
   {% endif %}
@@ -219,6 +225,18 @@
       data-object="{{ value.episode_id }}" data-revision="{{ value.episode_revision_id }}"
       data-kind="work_episode">查看所属工作片段与对话明细（{{ value.selected_direct_refs|length }} 条引用）</button>
   </p>
+  {% endif %}
+  {% if value.application.get('key_insight') %}
+  <div class="episode-insight-box detail-insight-box">
+    <span class="episode-insight-label">关键洞察</span>
+    <p class="memory-prose">{{ value.application.get('key_insight') }}</p>
+  </div>
+  {% endif %}
+  {% if value.application.get('approach') %}
+  <section class="semantic-section">
+    <h3>执行过程与关键命令/报错</h3>
+    <div class="episode-approach-body memory-prose">{{ value.application.get('approach') }}</div>
+  </section>
   {% endif %}
   {% for title, field in [
     ('决定', 'decision_delta'), ('未走通的路线', 'failed_routes'), ('结果', 'outcome_delta'),
@@ -231,9 +249,9 @@
     <div class="semantic-delta">
       <h4>{{ delta.label|human_delta_label }}</h4>
       <div class="memory-prose">{{ delta.value }}</div>
-      {% if delta.direct_refs %}
+      {% if delta.get('direct_refs') %}
       <div class="citation-row">
-        {% for reference in delta.direct_refs %}{{ ref_pill(reference) }}{% endfor %}
+        {% for reference in delta.get('direct_refs') %}{{ ref_pill(reference) }}{% endfor %}
       </div>
       {% endif %}
     </div>
@@ -248,8 +266,8 @@
     <div class="semantic-delta">
       <h4>{{ omission.category }}</h4>
       <p class="memory-prose">{{ omission.reason }}</p>
-      {% if omission.direct_refs %}
-      <div class="citation-row">{% for reference in omission.direct_refs %}{{ ref_pill(reference) }}{% endfor %}</div>
+      {% if omission.get('direct_refs') %}
+      <div class="citation-row">{% for reference in omission.get('direct_refs') %}{{ ref_pill(reference) }}{% endfor %}</div>
       {% endif %}
     </div>
     {% endfor %}

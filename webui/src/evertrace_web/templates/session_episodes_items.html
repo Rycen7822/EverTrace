@@ -3,12 +3,21 @@
 <div class="episode-digest{% if legacy %} episode-digest-legacy{% endif %}" data-digest-id="{{ digest.semantic_digest_id }}">
   <div class="episode-digest-head">
     <span class="badge">{{ digest.status|zh_enum }}</span>
+    {% if digest.get('outcome_score') is not none %}
+    <span class="badge digest-score-pill" title="交付完成度评分（结果导向）">完成度 {{ digest.get('outcome_score') }}%</span>
+    {% endif %}
     <span class="muted">完整度：{{ digest.completeness|zh_enum }} · {{ digest.created_at_us|local_time }}</span>
     <button class="text-button episode-detail-link" type="button"
       data-link-key="{{ digest.semantic_digest_id }}" data-object="{{ digest.semantic_digest_id }}"
       data-revision="{{ digest.semantic_digest_id }}" data-kind="semantic_digest"
       title="{{ digest.semantic_digest_id }}">查看摘要</button>
   </div>
+  {% if digest.get('key_insight') %}
+  <div class="episode-insight-box">
+    <span class="episode-insight-label">关键洞察</span>
+    <p class="memory-prose">{{ digest.get('key_insight') }}</p>
+  </div>
+  {% endif %}
   {% set ns = namespace(has_deltas=false) %}
   {% for title, field, tone in [
     ('决定', 'decision_delta', 'decision'),
@@ -26,9 +35,9 @@
     <div class="semantic-delta episode-delta-item">
       <h5>{{ delta.label|human_delta_label }}</h5>
       <div class="memory-prose">{{ delta.value }}</div>
-      {% if delta.direct_refs %}
+      {% if delta.get('direct_refs') %}
       <div class="citation-row">
-        {% for reference in delta.direct_refs %}{{ ref_pill(reference) }}{% endfor %}
+        {% for reference in delta.get('direct_refs') %}{{ ref_pill(reference) }}{% endfor %}
       </div>
       {% endif %}
     </div>
@@ -36,7 +45,13 @@
   </div>
   {% endif %}
   {% endfor %}
-  {% if not ns.has_deltas and digest.selected_direct_refs %}
+  {% if digest.get('approach') %}
+  <details class="compact-meta episode-approach-fold">
+    <summary>展开执行过程与关键命令/报错</summary>
+    <div class="episode-approach-body memory-prose">{{ digest.get('approach') }}</div>
+  </details>
+  {% endif %}
+  {% if not ns.has_deltas and not digest.get('approach') and not digest.get('key_insight') and digest.selected_direct_refs %}
   <div class="citation-row">
     {% for reference in digest.selected_direct_refs %}{{ ref_pill(reference) }}{% endfor %}
   </div>
@@ -48,8 +63,8 @@
     <div class="semantic-delta">
       <h5>{{ omission.category }}</h5>
       <p class="memory-prose">{{ omission.reason }}</p>
-      {% if omission.direct_refs %}
-      <div class="citation-row">{% for reference in omission.direct_refs %}{{ ref_pill(reference) }}{% endfor %}</div>
+      {% if omission.get('direct_refs') %}
+      <div class="citation-row">{% for reference in omission.get('direct_refs') %}{{ ref_pill(reference) }}{% endfor %}</div>
       {% endif %}
     </div>
     {% endfor %}

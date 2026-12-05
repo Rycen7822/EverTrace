@@ -283,7 +283,7 @@ pub(crate) async fn blocked_repositories_before(
     let (blocked, revoked) = repository_read_assessment(
         writer,
         ids,
-        &RepositoryReadAuthority::observed(report),
+        &RepositoryReadAuthority::retained(report),
         deadline,
     )
     .await?;

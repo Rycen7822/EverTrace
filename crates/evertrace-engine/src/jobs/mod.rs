@@ -1,3 +1,4 @@
+pub(crate) mod asset_extraction;
 mod deterministic;
 pub(crate) mod embedding_backfill;
 mod executor;

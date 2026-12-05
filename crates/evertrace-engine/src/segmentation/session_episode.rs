@@ -1079,7 +1079,7 @@ fn build_session_buffer(
         boundary_messages.push(BoundaryMessageInput {
             idx: idx as u32,
             role: msg.role,
-            timestamp_us: msg.timestamp_us,
+            timestamp: crate::provider::format_prompt_timestamp(msg.timestamp_us),
             text: msg.text,
         });
     }
@@ -2307,6 +2307,63 @@ fn extract_pi_tool_calls(content: &serde_json::Value) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SynthesisRole {
+    User,
+    Assistant,
+    ToolCall,
+    ToolResult,
+    Context,
+}
+
+impl SynthesisRole {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::ToolCall => "tool_call",
+            Self::ToolResult => "tool_result",
+            Self::Context => "context",
+        }
+    }
+
+    pub(crate) const fn is_message(self) -> bool {
+        matches!(self, Self::User | Self::Assistant)
+    }
+}
+
+pub(crate) fn extract_synthesis_entry(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    receipt: &SourceReceipt,
+) -> Option<(SynthesisRole, String)> {
+    match parse_receipt_content(current, cas, receipt, true)? {
+        ParsedReceiptContent::Message { role, text } => {
+            let synth_role = match role {
+                "user" => SynthesisRole::User,
+                "assistant" => SynthesisRole::Assistant,
+                _ => SynthesisRole::Context,
+            };
+            Some((synth_role, text))
+        }
+        ParsedReceiptContent::Tool { text } => {
+            let text = text?;
+            let synth_role = if text.starts_with("[tool_call:") {
+                SynthesisRole::ToolCall
+            } else if text.starts_with("[tool_output") || text.starts_with("[bash ") {
+                SynthesisRole::ToolResult
+            } else if text.starts_with("[context]") || text.starts_with("[branch_abandoned]") {
+                SynthesisRole::Context
+            } else if receipt.observation_role == ObservationRole::Intent {
+                SynthesisRole::ToolCall
+            } else {
+                SynthesisRole::ToolResult
+            };
+            Some((synth_role, text))
+        }
+    }
 }
 
 pub(crate) fn extract_synthesis_text(

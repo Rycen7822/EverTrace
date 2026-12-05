@@ -206,35 +206,23 @@ fn handle_chat_completion(
         return chat_completion_envelope(decision);
     }
 
-    // 3. Episode semantic synthesis
+    // 2b. Background asset extraction
+    if user_json.get("digest").is_some() && user_json.get("allow_procedure").is_some() {
+        return chat_completion_envelope(serde_json::json!({
+            "atoms": [],
+            "procedure": null
+        }));
+    }
+
+    // 3. Episode semantic synthesis (trajectory summary v2)
     counters.synthesis_calls.fetch_add(1, Ordering::SeqCst);
-    let direct_delta = user_json["direct_delta"]
+    let trajectory = user_json["messages"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let mut all_refs = user_json["source_refs"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect::<Vec<_>>();
-    if all_refs.is_empty() {
-        for item in &direct_delta {
-            if let Some(arr) = item["direct_refs"].as_array() {
-                for r in arr {
-                    if let Some(s) = r.as_str()
-                        && !all_refs.iter().any(|existing| existing == s)
-                    {
-                        all_refs.push(s.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    let combined_text = direct_delta
+    let combined_text = trajectory
         .iter()
-        .filter_map(|item| item["value"].as_str())
+        .filter_map(|item| item["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -242,63 +230,68 @@ fn handle_chat_completion(
         serde_json::json!({
             "progress_delta": [{
                 "label": "deadlock_repro",
-                "value": "Reproduced mutex deadlock in crates/store/src/lock.rs",
-                "direct_refs": all_refs
+                "value": "Reproduced mutex deadlock in crates/store/src/lock.rs"
             }],
             "decision_delta": [],
             "failed_routes": [{
                 "label": "reverted_lock_free_queue",
-                "value": "Lock-free queue attempt in crates/store/src/lock.rs failed race test and was reverted",
-                "direct_refs": all_refs
+                "value": "Lock-free queue attempt in crates/store/src/lock.rs failed race test and was reverted"
             }],
             "resolved_items": [],
             "open_loops": [{
                 "label": "deadlock_fix_pending",
-                "value": "Need deterministic lock ordering fix for crates/store/src/lock.rs",
-                "direct_refs": all_refs
+                "value": "Need deterministic lock ordering fix for crates/store/src/lock.rs"
             }],
             "outcome_delta": [{
                 "label": "race_test_fail",
-                "value": "cargo test lock_race failed on lock-free queue (reverted)",
-                "direct_refs": all_refs
+                "value": "cargo test lock_race failed on lock-free queue (reverted)"
             }],
             "omissions": [],
-            "candidates": [],
+            "approach": concat!(
+                "1. Reproduced mutex deadlock in crates/store/src/lock.rs.\n",
+                "2. Tried lock-free queue and reverted after cargo test lock_race failed."
+            ),
+            "key_insight": "Lock-free queue fails race test; deterministic lock ordering is needed.",
+            "outcome_score": 30,
+            "has_exploration": true,
+            "has_user_correction": false,
             "completeness": "complete"
         })
     } else if combined_text.contains("canonical lock ordering") {
         serde_json::json!({
             "progress_delta": [{
                 "label": "lock_ordering_landed",
-                "value": "Implemented canonical lock ordering (lock_a before lock_b) in crates/store/src/lock.rs",
-                "direct_refs": all_refs
+                "value": "Implemented canonical lock ordering (lock_a before lock_b) in crates/store/src/lock.rs"
             }],
             "decision_delta": [{
                 "label": "verified_lock_ordering_fix",
                 "value": concat!(
                     "Adopted canonical lock ordering (lock_a before lock_b) ",
                     "in crates/store/src/lock.rs — verified-passing via cargo test lock_order"
-                ),
-                "direct_refs": all_refs
+                )
             }],
             "failed_routes": [],
             "resolved_items": [{
                 "label": "deadlock_resolved",
-                "value": "Mutex deadlock fixed and verified-passing with cargo test lock_order",
-                "direct_refs": all_refs
+                "value": "Mutex deadlock fixed and verified-passing with cargo test lock_order"
             }],
             "open_loops": [{
                 "label": "untested_bench_helper",
-                "value": "scripts/bench_helper.py written-untested; benchmark run still pending",
-                "direct_refs": all_refs
+                "value": "scripts/bench_helper.py written-untested; benchmark run still pending"
             }],
             "outcome_delta": [{
                 "label": "cargo_test_lock_order_pass",
-                "value": "cargo test lock_order verified-passing (0 failures); scripts/bench_helper.py written-untested",
-                "direct_refs": all_refs
+                "value": "cargo test lock_order verified-passing (0 failures); scripts/bench_helper.py written-untested"
             }],
             "omissions": [],
-            "candidates": [],
+            "approach": concat!(
+                "1. Enforced canonical lock ordering (lock_a before lock_b) in crates/store/src/lock.rs.\n",
+                "2. Verified via cargo test lock_order (0 failures)."
+            ),
+            "key_insight": "Canonical lock ordering eliminates deadlock without race regressions.",
+            "outcome_score": 85,
+            "has_exploration": false,
+            "has_user_correction": false,
             "completeness": "complete"
         })
     } else if combined_text.contains("batch_size=128") {
@@ -310,8 +303,7 @@ fn handle_chat_completion(
         serde_json::json!({
             "progress_delta": [{
                 "label": "exp1_runs",
-                "value": "Ran autoresearch exp1 ablations on train.py (lr=1e-3 and batch_size=128)",
-                "direct_refs": all_refs
+                "value": "Ran autoresearch exp1 ablations on train.py (lr=1e-3 and batch_size=128)"
             }],
             "decision_delta": [],
             "failed_routes": [{
@@ -319,65 +311,67 @@ fn handle_chat_completion(
                 "value": concat!(
                     "batch_size=128 hit scoreless CUDA out of memory crash at step 42 ",
                     "(peak 23.9GB) with no valid val_bpb — runtime failure, not hypothesis refutation"
-                ),
-                "direct_refs": all_refs
+                )
             }],
             "resolved_items": [],
             "open_loops": [{
                 "label": "reduce_batch_size",
-                "value": "Retry lower lr=3e-4 within 24GB VRAM budget",
-                "direct_refs": all_refs
+                "value": "Retry lower lr=3e-4 within 24GB VRAM budget"
             }],
             "outcome_delta": [{
                 "label": "measured_degradation_vs_scoreless_oom",
                 "value": concat!(
                     "lr=1e-3 on comparable eval_v1 showed measured degradation ",
                     "(val_bpb 1.210 -> 1.265); batch_size=128 ended in scoreless CUDA out of memory crash"
-                ),
-                "direct_refs": all_refs
+                )
             }],
             "omissions": [],
-            "candidates": [],
+            "approach": "1. Tested lr=1e-3 on eval_v1 (val_bpb 1.210 -> 1.265).\n2. Tested batch_size=128 which hit CUDA OOM at step 42 (23.9GB).",
+            "key_insight": "Separate measured lr=1e-3 degradation from scoreless CUDA OOM crash at batch_size=128.",
+            "outcome_score": 35,
+            "has_exploration": true,
+            "has_user_correction": false,
             "completeness": "complete"
         })
     } else if combined_text.contains("eval_v2") {
         serde_json::json!({
             "progress_delta": [{
                 "label": "exp2_cosine_warmup",
-                "value": "Evaluated lr=3e-4 cosine warmup on eval_v1 and observed separate eval_v2 run",
-                "direct_refs": all_refs
+                "value": "Evaluated lr=3e-4 cosine warmup on eval_v1 and observed separate eval_v2 run"
             }],
             "decision_delta": [{
                 "label": "adopt_lr_3e4_cosine",
-                "value": "Selected lr=3e-4 with cosine warmup after comparable eval_v1 improvement (val_bpb 1.210 -> 1.178)",
-                "direct_refs": all_refs
+                "value": "Selected lr=3e-4 with cosine warmup after comparable eval_v1 improvement (val_bpb 1.210 -> 1.178)"
             }],
             "failed_routes": [],
             "resolved_items": [{
                 "label": "exp2_verified_improvement",
-                "value": "val_bpb improved on comparable eval_v1 from 1.210 to 1.178",
-                "direct_refs": all_refs
+                "value": "val_bpb improved on comparable eval_v1 from 1.210 to 1.178"
             }],
             "open_loops": [],
             "outcome_delta": [{
                 "label": "eval_v1_measured_gain",
-                "value": "Comparable eval_v1 baseline 1.210 improved to 1.178; eval_v2 reported 1.120 under a changed dataset/eval protocol",
-                "direct_refs": all_refs
+                "value": "Comparable eval_v1 baseline 1.210 improved to 1.178; eval_v2 reported 1.120 under a changed dataset/eval protocol"
             }],
             "omissions": [{
                 "category": "non_comparable_baseline",
-                "reason": "eval_v2 dataset and evaluation protocol changed relative to eval_v1; comparison omitted with no percentage claim",
-                "direct_refs": all_refs
+                "reason": "eval_v2 dataset and evaluation protocol changed relative to eval_v1; comparison omitted with no percentage claim"
             }],
-            "candidates": [],
+            "approach": concat!(
+                "1. Evaluated lr=3e-4 cosine warmup on eval_v1 (1.210 -> 1.178).\n",
+                "2. Recorded eval_v2 1.120 separately without cross-protocol percentage claim."
+            ),
+            "key_insight": "Keep eval_v1 comparisons strict; do not compare eval_v2 across changed eval protocol.",
+            "outcome_score": 90,
+            "has_exploration": false,
+            "has_user_correction": false,
             "completeness": "complete"
         })
     } else {
         serde_json::json!({
             "progress_delta": [{
                 "label": "session_b_orient",
-                "value": "Started follow-up session to inspect GPU memory and lock contention history",
-                "direct_refs": all_refs
+                "value": "Started follow-up session to inspect GPU memory and lock contention history"
             }],
             "decision_delta": [],
             "failed_routes": [],
@@ -385,7 +379,11 @@ fn handle_chat_completion(
             "open_loops": [],
             "outcome_delta": [],
             "omissions": [],
-            "candidates": [],
+            "approach": "1. Reviewed prior GPU memory and lock contention history.",
+            "key_insight": null,
+            "outcome_score": 50,
+            "has_exploration": false,
+            "has_user_correction": false,
             "completeness": "complete"
         })
     };

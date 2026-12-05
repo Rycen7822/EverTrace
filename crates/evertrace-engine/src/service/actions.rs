@@ -731,21 +731,47 @@ pub(super) fn format_semantic_digest_for_mcp(
                 if *trunc {
                     break;
                 }
-                let refs = item.direct_refs.join(", ");
-                let line = format!("- {}: {} [refs: {}]\n", item.label, item.value, refs);
+                let line = if item.direct_refs.is_empty() {
+                    format!("- {}: {}\n", item.label, item.value)
+                } else {
+                    let refs = item.direct_refs.join(", ");
+                    format!("- {}: {} [refs: {}]\n", item.label, item.value, refs)
+                };
                 push_bounded(buf, &line, trunc);
             }
         };
+    let score_tag = app
+        .outcome_score
+        .map(|s| format!(", outcome_score={s}/100"))
+        .unwrap_or_default();
     push_bounded(
         &mut out,
         &format!(
-            "{} (completeness={:?})\n",
+            "{} (completeness={:?}{score_tag})\n",
             digest.semantic_digest_id, app.completeness
         ),
         &mut truncated,
     );
+    if let Some(insight) = app.key_insight.as_deref()
+        && !truncated
+    {
+        push_bounded(
+            &mut out,
+            &format!("\n[key_insight]\n{insight}\n"),
+            &mut truncated,
+        );
+    }
     for (name, items) in high_priority_sections {
         push_delta_section(&mut out, &mut truncated, name, items);
+    }
+    if let Some(approach) = app.approach.as_deref()
+        && !truncated
+    {
+        push_bounded(
+            &mut out,
+            &format!("\n[approach]\n{approach}\n"),
+            &mut truncated,
+        );
     }
     if !app.omissions.is_empty() && !truncated {
         push_bounded(&mut out, "\n[omissions]\n", &mut truncated);
@@ -1309,6 +1335,11 @@ mod tests {
                 omissions: Vec::new(),
                 candidates: Vec::new(),
                 completeness: evertrace_domain::semantic::SemanticCompleteness::Complete,
+                approach: None,
+                key_insight: None,
+                outcome_score: None,
+                has_exploration: None,
+                has_user_correction: None,
             },
             model_id: "m".into(),
             prompt_hash: [0; 32],
@@ -1370,6 +1401,11 @@ mod tests {
                 }],
                 candidates: Vec::new(),
                 completeness: SemanticCompleteness::Partial,
+                approach: None,
+                key_insight: None,
+                outcome_score: None,
+                has_exploration: None,
+                has_user_correction: None,
             },
             model_id: "m".into(),
             prompt_hash: [0; 32],

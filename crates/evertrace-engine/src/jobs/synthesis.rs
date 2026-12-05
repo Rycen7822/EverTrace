@@ -131,6 +131,7 @@ pub enum SynthesisTarget {
     },
 }
 
+pub(crate) mod session_summary;
 pub(crate) mod source;
 
 pub struct SynthesisRequest<'a> {
@@ -299,9 +300,14 @@ impl SynthesisPlanner {
         let mut episodes = episodes
             .filter(|episode| synthesis_trigger(episode).is_some())
             .filter(|episode| {
+                let key_prefix = if episode.source_observation_refs.is_empty() {
+                    "semantic_synthesis"
+                } else {
+                    session_summary::SYNTHESIS_SESSION_ALGORITHM_REVISION
+                };
                 !covered.contains(&(
                     format!(
-                        "semantic_synthesis:{}:{}:{}",
+                        "{key_prefix}:{}:{}:{}",
                         episode.revision_id, episode.semantic_watermark, episode.source_watermark
                     ),
                     episode.revision_generation,
@@ -320,17 +326,26 @@ impl SynthesisPlanner {
         episodes
             .into_iter()
             .map(|episode| {
+                let is_session = !episode.source_observation_refs.is_empty();
+                let (key_prefix, algo_rev) = if is_session {
+                    (
+                        session_summary::SYNTHESIS_SESSION_ALGORITHM_REVISION,
+                        session_summary::SYNTHESIS_SESSION_ALGORITHM_REVISION,
+                    )
+                } else {
+                    ("semantic_synthesis", "semantic_synthesis_v1")
+                };
                 Ok(DurableJob {
                     job_id: JobId::new_v7(),
                     idempotency_key: format!(
-                        "semantic_synthesis:{}:{}:{}",
+                        "{key_prefix}:{}:{}:{}",
                         episode.revision_id, episode.semantic_watermark, episode.source_watermark
                     ),
                     target_revision: episode.revision_id.to_string(),
                     target_watermark: episode.source_watermark,
                     target_generation: episode.revision_generation,
                     kind: "semantic_synthesis_v1".into(),
-                    algorithm_revision: "semantic_synthesis_v1".into(),
+                    algorithm_revision: algo_rev.into(),
                     model_id: Some(self.llm.model.clone()),
                     priority: if episode.lifecycle_status == EpisodeLifecycle::Closed {
                         0
@@ -480,6 +495,24 @@ impl SynthesisPlanner {
         Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
     {
         let cas = evertrace_capture::CasStore::open_existing(access.0.cas_dir.clone()).ok();
+        if let Ok(evertrace_domain::semantic::SemanticJobTarget::Episode(revision_id)) =
+            evertrace_domain::semantic::SemanticJobTarget::parse(&job.target_revision)
+            && let Ok(episode) = current_episode(&current, revision_id)
+            && !episode.source_observation_refs.is_empty()
+        {
+            return Box::pin(session_summary::execute_session_episode_job(
+                self,
+                current,
+                job,
+                episode,
+                occurred_at_us,
+                max_wall_time,
+                writer,
+                cas.as_ref(),
+                admission,
+            ))
+            .await;
+        }
         let input = scheduled_input_with_cas(&current, job, cas.as_ref())?;
         let mut all_episode_refs = input
             .episode
@@ -1341,12 +1374,15 @@ pub(crate) fn synthesis_identity_is_current(
     effective_config_hash: [u8; 32],
 ) -> bool {
     job.kind == "semantic_synthesis_v1"
-        && job.algorithm_revision == "semantic_synthesis_v1"
+        && matches!(
+            job.algorithm_revision.as_str(),
+            "semantic_synthesis_v1" | session_summary::SYNTHESIS_SESSION_ALGORITHM_REVISION
+        )
         && job.model_id.as_deref() == Some(llm.model.as_str())
         && job.config_hash == effective_config_hash
 }
 
-pub(crate) const SYNTHESIS_JOB_MAX_INPUT_TOKENS: u64 = 32_768;
+pub(crate) const SYNTHESIS_JOB_MAX_INPUT_TOKENS: u64 = 100_000;
 pub(crate) const SYNTHESIS_JOB_MAX_OUTPUT_TOKENS: u64 = 8_192;
 
 pub(crate) fn synthesis_budget(
@@ -1363,8 +1399,8 @@ pub(crate) fn synthesis_budget(
         return Err(crate::semantic::SemanticServiceError::InvalidInput);
     }
     Ok(JobBudget {
-        max_items: 64,
-        max_bytes: Some(256 * 1024),
+        max_items: 256,
+        max_bytes: Some(512 * 1024),
         max_input_tokens: Some(
             llm.daily_input_token_budget
                 .clamp(1, SYNTHESIS_JOB_MAX_INPUT_TOKENS),
@@ -1941,6 +1977,7 @@ impl<'a> DailyLlmUsage<'a> {
                             job.kind.as_str(),
                             "semantic_synthesis_v1"
                                 | super::procedure::KIND
+                                | super::asset_extraction::KIND
                                 | crate::segmentation::refinement::KIND
                                 | evertrace_store::SESSION_SEGMENTATION_JOB_KIND
                         )
@@ -2397,6 +2434,11 @@ fn materialize_application(
         omissions,
         candidates,
         completeness: provider.completeness,
+        approach: None,
+        key_insight: None,
+        outcome_score: None,
+        has_exploration: None,
+        has_user_correction: None,
     })
 }
 
@@ -2851,6 +2893,11 @@ mod daily_usage_tests {
             omissions: Vec::new(),
             candidates: Vec::new(),
             completeness: evertrace_domain::semantic::SemanticCompleteness::Complete,
+            approach: None,
+            key_insight: None,
+            outcome_score: None,
+            has_exploration: None,
+            has_user_correction: None,
         };
         append_unreferenced_input_omission(&mut partial, &selected);
         assert_eq!(partial.omissions.len(), 1);
@@ -2875,6 +2922,11 @@ mod daily_usage_tests {
             omissions: Vec::new(),
             candidates: Vec::new(),
             completeness: evertrace_domain::semantic::SemanticCompleteness::Complete,
+            approach: None,
+            key_insight: None,
+            outcome_score: None,
+            has_exploration: None,
+            has_user_correction: None,
         };
         append_unreferenced_input_omission(&mut hallucinated, &selected);
         assert!(hallucinated.omissions.is_empty());
@@ -2889,6 +2941,11 @@ mod daily_usage_tests {
             omissions: Vec::new(),
             candidates: Vec::new(),
             completeness: evertrace_domain::semantic::SemanticCompleteness::Complete,
+            approach: None,
+            key_insight: None,
+            outcome_score: None,
+            has_exploration: None,
+            has_user_correction: None,
         };
         append_unreferenced_input_omission(&mut empty, &selected);
         assert!(empty.omissions.is_empty());

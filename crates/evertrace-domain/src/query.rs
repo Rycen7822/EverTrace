@@ -2709,6 +2709,12 @@ pub struct SessionDigestCard {
     pub progress_delta: Vec<crate::semantic::SemanticStructuredDelta>,
     pub omissions: Vec<crate::semantic::SemanticOmission>,
     pub selected_direct_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approach: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_insight: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_score: Option<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

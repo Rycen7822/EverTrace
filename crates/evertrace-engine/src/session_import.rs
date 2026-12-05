@@ -3555,7 +3555,7 @@ pub(crate) async fn blocked_source_observations(
 ) -> Result<std::collections::BTreeSet<String>, SessionImportServiceError> {
     let (blocked, revoked) = source_observations_read_assessment(
         writer,
-        &crate::repository::RepositoryReadAuthority::observed(report),
+        &crate::repository::RepositoryReadAuthority::retained(report),
         current,
         refs,
     )

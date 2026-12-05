@@ -80,7 +80,16 @@ def _body(kind, fields, truncated, episode_fields=None):
             or (_readable_label(delta.get("label")) if delta else None)
             or "摘要"
         )
-        excerpt = (delta.get("value") if delta else None) or phase.get("local_goal")
+        approach_first = next(
+            (line.strip() for line in (application.get("approach") or "").splitlines() if line.strip()),
+            None,
+        )
+        excerpt = (
+            (application.get("key_insight") or "").strip()
+            or (delta.get("value") if delta else None)
+            or approach_first
+            or phase.get("local_goal")
+        )
         return _preview(title, excerpt, origin, truncated), None
     if kind == "revision_proposal_revision":
         payload = fields.get("payload", {})

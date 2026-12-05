@@ -706,10 +706,40 @@ select {
   letter-spacing: 0.02em;
 }
 .episode-delta-item { margin: 6px 0 10px; }
+.episode-delta-item .memory-prose { white-space: pre-wrap; }
 .episode-delta-decision .episode-delta-kind { color: var(--accent-dark); }
 .episode-delta-failed .episode-delta-kind { color: var(--danger); }
 .episode-delta-outcome .episode-delta-kind { color: var(--success); }
 .episode-delta-open-loop .episode-delta-kind { color: var(--amber); }
+.digest-score-pill { color: var(--accent-dark); font-variant-numeric: tabular-nums; }
+.episode-insight-box {
+  margin: 8px 0 12px;
+  padding: 10px 13px;
+  border-left: 3px solid var(--accent);
+  border-radius: 0 7px 7px 0;
+  background: var(--subtle);
+}
+.episode-insight-box p { margin: 4px 0 0; font-size: 14px; line-height: 1.65; white-space: pre-wrap; }
+.episode-insight-label {
+  display: inline-block;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-dark);
+  letter-spacing: 0.02em;
+}
+.detail-insight-box { margin: 12px 0 16px; }
+.episode-approach-fold { margin: 10px 0 4px; }
+.episode-approach-body {
+  margin-top: 8px;
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--paper, #fbf9f6);
+  font-size: 13.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .episode-digest-pending { margin: 0; font-size: 12px; color: var(--soft); }
 .episode-omissions { margin-top: 10px; }
 .episode-empty p { margin: 0; }

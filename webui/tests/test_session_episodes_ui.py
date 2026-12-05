@@ -859,6 +859,88 @@ class SessionEpisodesUiTests(unittest.TestCase):
         self.assertEqual(h1, h2)
         self.assertIn("data-overview-observed", h1)
 
+    def test_rich_digest_renders_insight_score_foldable_approach_and_backward_compat(self):
+        from evertrace_web.memories import _body
+
+        app = App(FakeBackend(lambda *_args: {"kind": "conflict"}), "127.0.0.1:8765")
+        obs = "obs:019d0000-0000-7000-8000-000000000099"
+        rich_ep = _sample_episode("ep:1", "rev:1", 2, obs)
+        rich_ep["digests"][0]["key_insight"] = "Use <script>alert(1)</script> lock ordering"
+        rich_ep["digests"][0]["approach"] = "1. Reproduce deadlock\n2. Apply <b>lock_a < lock_b</b>"
+        rich_ep["digests"][0]["outcome_score"] = 88
+        rich_ep["digests"][0]["decision_delta"] = [{"label": "rule", "value": "lock_a first"}]
+
+        legacy_ep = _sample_episode("ep:2", "rev:2", 3, obs)
+        legacy_ep["digests"][0].pop("key_insight", None)
+        legacy_ep["digests"][0].pop("approach", None)
+        legacy_ep["digests"][0].pop("outcome_score", None)
+
+        html = app.templates.get_template("session_episodes_items.html").render(
+            timeline={
+                "state": "ready",
+                "episodes": [rich_ep, legacy_ep],
+                "has_more": False,
+                "next_after": None,
+            },
+            start_index=2,
+            descending=True,
+        )
+        self.assertIn("episode-insight-box", html)
+        self.assertIn("digest-score-pill", html)
+        self.assertIn("88%", html)
+        self.assertIn('<details class="compact-meta episode-approach-fold">', html)
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertNotIn("<b>lock_a", html)
+
+        detail_html = app.templates.get_template("semantic_content.html").render(
+            content={
+                "kind": "digest",
+                "value": {
+                    "status": "llm_enriched",
+                    "created_at_us": 1_700_000_000_000_000,
+                    "model_id": "test-model",
+                    "from_watermark": 1,
+                    "to_watermark": 2,
+                    "trigger": "episode_finalization",
+                    "selected_direct_refs": [obs],
+                    "application": {
+                        "completeness": "complete",
+                        "key_insight": rich_ep["digests"][0]["key_insight"],
+                        "approach": rich_ep["digests"][0]["approach"],
+                        "outcome_score": 88,
+                        "decision_delta": rich_ep["digests"][0]["decision_delta"],
+                        "failed_routes": [],
+                        "outcome_delta": [],
+                        "open_loops": [],
+                        "resolved_items": [],
+                        "progress_delta": [],
+                        "omissions": [],
+                        "candidates": [],
+                    },
+                },
+            },
+            digest_episode=None,
+        )
+        self.assertIn("detail-insight-box", detail_html)
+        self.assertIn("episode-approach-body", detail_html)
+        self.assertIn("88%", detail_html)
+        self.assertNotIn("<script>alert(1)</script>", detail_html)
+
+        rich_preview, _ = _body(
+            "semantic_digest",
+            {"status": "llm_enriched", "application": rich_ep["digests"][0]},
+            False,
+        )
+        self.assertEqual(rich_preview["excerpt"], "Use <script>alert(1)</script> lock ordering")
+
+        legacy_preview, _ = _body(
+            "semantic_digest",
+            {"status": "llm_enriched", "application": legacy_ep["digests"][0]},
+            False,
+        )
+        self.assertIn("use 3e-4", legacy_preview["excerpt"])
+
 
 if __name__ == "__main__":
     unittest.main()

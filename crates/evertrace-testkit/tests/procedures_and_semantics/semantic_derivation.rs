@@ -1154,7 +1154,7 @@ async fn provider_rejects_non_success_and_authority_injection() {
     );
     let _ = malformed.finish().await;
 
-    let oversized = ProviderStub::once(200, vec![b'x'; 256 * 1024 + 1]).await;
+    let oversized = ProviderStub::once(200, vec![b'x'; 512 * 1024 + 1]).await;
     let provider = SemanticProvider::new(&config(&oversized.base_url)).unwrap();
     assert_eq!(
         provider.derive(&input()).await.unwrap_err(),

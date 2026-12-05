@@ -15,6 +15,9 @@ use super::{AtomProposalPayload, ProcedureProposalPayload, SemanticError};
 const MAX_REFS: usize = 256;
 const MAX_ITEMS: usize = 64;
 const MAX_TEXT: usize = 4096;
+const MAX_DELTA_VALUE_TEXT: usize = 8 * 1024;
+const MAX_APPROACH_TEXT: usize = 16 * 1024;
+const MAX_DERIVATION_CALLS: u32 = 32;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,12 +144,15 @@ pub enum SemanticCompleteness {
 pub struct SemanticStructuredDelta {
     pub label: String,
     pub value: String,
+    #[serde(default)]
     pub direct_refs: Vec<String>,
 }
 
 impl SemanticStructuredDelta {
     fn validate(&self) -> bool {
-        valid_text(&self.label) && valid_text(&self.value) && valid_refs(&self.direct_refs, false)
+        valid_text(&self.label)
+            && valid_multiline_text(&self.value, MAX_DELTA_VALUE_TEXT)
+            && valid_refs(&self.direct_refs, true)
     }
 }
 
@@ -155,6 +161,7 @@ impl SemanticStructuredDelta {
 pub struct SemanticOmission {
     pub category: String,
     pub reason: String,
+    #[serde(default)]
     pub direct_refs: Vec<String>,
 }
 
@@ -257,6 +264,16 @@ pub struct SemanticDigestApplication {
     pub omissions: Vec<SemanticOmission>,
     pub candidates: Vec<SemanticCandidate>,
     pub completeness: SemanticCompleteness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approach: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_insight: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_exploration: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_user_correction: Option<bool>,
 }
 
 impl SemanticDigestApplication {
@@ -276,6 +293,15 @@ impl SemanticDigestApplication {
         if self.omissions.len() > MAX_ITEMS
             || !self.omissions.iter().all(SemanticOmission::validate)
             || self.candidates.len() > 8
+            || self
+                .approach
+                .as_deref()
+                .is_some_and(|v| !valid_multiline_text(v, MAX_APPROACH_TEXT))
+            || self
+                .key_insight
+                .as_deref()
+                .is_some_and(|v| !valid_multiline_text(v, MAX_TEXT))
+            || self.outcome_score.is_some_and(|score| score > 100)
         {
             return Err(SemanticError::InvalidProposal);
         }
@@ -370,11 +396,11 @@ impl SemanticDigest {
                 .flat_map(|item| &item.direct_refs),
         )
         .collect::<std::collections::BTreeSet<_>>();
-        let output_refs_valid = output_refs
-            == self
-                .selected_direct_refs
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>();
+        let selected_set = self
+            .selected_direct_refs
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let output_refs_valid = output_refs.is_subset(&selected_set);
         if self.from_watermark >= self.to_watermark
             || self.worktree_id.is_some() && self.repository_id.is_none()
             || !valid_refs(&self.selected_direct_refs, false)
@@ -482,8 +508,11 @@ impl SemanticDerivationRun {
             || self.schema_version == 0
             || self.created_at_us < 0
             || self.status == DerivationRunStatus::Succeeded
-                && (self.quota_usage.calls != 1 || self.quota_usage.wall_time_us == 0)
-            || self.status != DerivationRunStatus::Succeeded && self.quota_usage.calls > 1
+                && (self.quota_usage.calls == 0
+                    || self.quota_usage.calls > MAX_DERIVATION_CALLS
+                    || self.quota_usage.wall_time_us == 0)
+            || self.status != DerivationRunStatus::Succeeded
+                && self.quota_usage.calls > MAX_DERIVATION_CALLS
         {
             return Err(SemanticError::InvalidProposal);
         }
@@ -641,6 +670,12 @@ pub fn source_job_fingerprint(
 
 fn valid_text(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= MAX_TEXT && !value.chars().any(char::is_control)
+}
+
+fn valid_multiline_text(value: &str, max_bytes: usize) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= max_bytes
+        && !value.chars().any(|ch| ch.is_control() && ch != '\n')
 }
 
 fn valid_refs(values: &[String], allow_empty: bool) -> bool {

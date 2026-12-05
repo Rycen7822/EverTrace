@@ -11,7 +11,7 @@ use evertrace_domain::{
     work::EpisodeLifecycle,
 };
 
-const SESSION_EPISODES_PAGE_BYTES: usize = 192 * 1024;
+const SESSION_EPISODES_PAGE_BYTES: usize = 384 * 1024;
 
 /// Native-only authorization inputs for a session episode timeline read.
 #[derive(Debug)]
@@ -780,5 +780,8 @@ fn session_digest_card(digest: &SemanticDigest) -> SessionDigestCard {
         progress_delta: digest.application.progress_delta.clone(),
         omissions: digest.application.omissions.clone(),
         selected_direct_refs: digest.selected_direct_refs.clone(),
+        approach: digest.application.approach.clone(),
+        key_insight: digest.application.key_insight.clone(),
+        outcome_score: digest.application.outcome_score,
     }
 }
