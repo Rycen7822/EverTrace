@@ -84,6 +84,12 @@
         <div class="page-heading">
           <div>
             <h1 id="page-title">记忆</h1>
+            <p class="layer-legend" aria-label="记忆层级说明">
+              <span><span class="layer-tag layer-tag-l0">L0</span> 原始对话/证据</span>
+              <span><span class="layer-tag layer-tag-l1">L1</span> 工作片段/摘要</span>
+              <span><span class="layer-tag layer-tag-l2">L2</span> 长期记忆/方法</span>
+              <span><span class="layer-tag layer-tag-l3">L3</span> 核心规则</span>
+            </p>
           </div>
           <div class="page-actions">
             <button id="scope-open" class="button" type="button">范围：全部项目</button
@@ -166,9 +172,8 @@
                 <div class="browse-filters-primary">
                   <select id="reading-kind" aria-label="阅读种类">
                     <option value="all">全部记忆</option>
-                    <option value="facts_and_constraints">事实与约束</option>
-                    <option value="methods">已验证方法</option>
-                    <option value="references">待定/参考记忆</option>
+                    <option value="facts_and_constraints">L2/L3 事实与约束</option>
+                    <option value="methods">L2 已验证方法</option>
                   </select>
                   <select id="browse-order" aria-label="排序依据">
                     <option value="recorded_newest">最新录入在前</option>

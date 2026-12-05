@@ -469,8 +469,10 @@ impl StoreState {
             {
                 continue;
             }
-            if query.kind != MemoryReadingKind::Summaries
-                && matches!(candidate, MemoriesCandidate::Digest(_, _))
+            if (query.kind != MemoryReadingKind::Summaries
+                && matches!(candidate, MemoriesCandidate::Digest(_, _)))
+                || (query.kind != MemoryReadingKind::References
+                    && matches!(candidate, MemoriesCandidate::Proposal(_, _)))
             {
                 continue;
             }
@@ -889,7 +891,10 @@ impl<'a> MemoriesCandidate<'a> {
             ),
         };
         let kind_matches = match query.kind {
-            MemoryReadingKind::All => kind != MemoryReadingKind::Summaries,
+            MemoryReadingKind::All => !matches!(
+                kind,
+                MemoryReadingKind::Summaries | MemoryReadingKind::References
+            ),
             requested => requested == kind,
         };
         kind_matches

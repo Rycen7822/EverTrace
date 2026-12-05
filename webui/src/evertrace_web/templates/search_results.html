@@ -24,9 +24,13 @@
   {% set kind = hit.object_kind or 'evidence_surface' %}
   {% set parsed = candidate.text|human_jsonl if candidate and kind == 'evidence_surface' else none %}
   {% set cleaned = candidate.text|clean_search_hit if candidate and kind != 'evidence_surface' else none %}
+  {% set layer = memory_layer(kind) %}
+  {% set raw_label = types.get(kind, kind) %}
+  {% set clean_label = raw_label.removeprefix(layer.code ~ ' ') if layer else raw_label %}
   <article class="search-hit" data-search-hit="{{ hit.candidate_id }}">
     <div class="item-topline">
-      <span class="type-pill">{{ parsed.label if parsed and not parsed.is_raw else types.get(kind, kind) }}</span>
+      {% if layer %}<span class="layer-tag layer-tag-{{ layer.tone }}" title="{{ layer.desc }}">{{ layer.code }}</span>{% endif %}
+      <span class="type-pill">{{ parsed.label if parsed and not parsed.is_raw else clean_label }}</span>
       {% if cleaned and cleaned.badge %}<span class="badge">{{ cleaned.badge }}</span>{% endif %}
       {% if candidate and candidate.get('source_time') %}
       {% set st = candidate.source_time %}

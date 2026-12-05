@@ -25,7 +25,7 @@
 </button>
 {% else %}<p>没有可列出的已提交归档修订。</p>{% endfor %}
 {% else %}
-<h2>归档对话记录</h2>
+<h2 class="heading-with-layer"><span class="layer-tag layer-tag-l0" title="L0 原始证据">L0</span> 归档对话记录</h2>
 <details class="compact-meta">
   <summary>导入进度、位置筛选与技术信息（修订 {{ page.query.source_revision|short_ref }}）</summary>
   {% if page.progress %}

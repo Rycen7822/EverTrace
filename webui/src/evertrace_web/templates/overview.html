@@ -15,14 +15,14 @@
   <p>部分条目尚未完整读取，请点击具体条目查看。</p>
   {% endif %}
 </div>
-{% for title, key, count, unit, hint in [
-  ('最近摘要', 'summaries', page.summary_count, '条', ''),
-  ('已沉淀记忆', 'changes', page.formal_count, '条', ''),
-  ('片段遗留待办', 'unresolved', page.loop_count, '项', '来自各工作片段中尚未完结的事项。'),
-  ('待确认变更', 'reviews', page.review_count, '条', '等待你确认入库的记忆或方法提案。')
+{% for layer_code, layer_tone, title, key, count, unit, hint in [
+  ('L1', 'l1', '最近摘要', 'summaries', page.summary_count, '条', ''),
+  ('L2/L3', 'l2', '已沉淀记忆', 'changes', page.formal_count, '条', ''),
+  ('L1', 'l1', '片段遗留待办', 'unresolved', page.loop_count, '项', '来自各工作片段中尚未完结的事项。'),
+  ('L2/L3', 'l2', '待确认变更', 'reviews', page.review_count, '条', '等待你确认入库的记忆或方法提案。')
 ] %}
 <section class="overview-section" data-overview-section="{{ key }}">
-  <h2>{{ title }}
+  <h2><span class="overview-section-title"><span class="layer-tag layer-tag-{{ layer_tone }}">{{ layer_code }}</span> {{ title }}</span>
     <small>{% if count.count is none %}数量未知{% else %}
       {{ '至少 ' if count.basis == 'lower_bound' else '' }}{{ count.count }} {{ unit }}
     {% endif %}</small>

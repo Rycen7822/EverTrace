@@ -115,6 +115,7 @@ class App:
         self.templates.filters["human_omission_reason"] = _human_omission_reason
         self.templates.filters["clean_search_hit"] = _clean_search_hit
         self.templates.filters["wbr_snake"] = _wbr_snake
+        self.templates.globals["memory_layer"] = _memory_layer
 
     def authenticated(self, request, touch=False):
         current = self.session
@@ -1196,6 +1197,36 @@ def display_field_value(text):
     # Preserve Native's bounded JSON presentation instead of expanding deeply
     # nested values or re-encoding their numbers in the Web process.
     return value if isinstance(value, str) else text
+
+
+_MEMORY_LAYERS = {
+    "source_observation": ("L0", "原始证据", "原始证据：采集或导入的原始对话与工具记录"),
+    "source_receipt": ("L0", "原始证据", "原始证据：受保护的来源导入与采集回执"),
+    "evidence_surface": ("L0", "原始对话", "原始对话：可供追溯检索的原始会话正文"),
+    "work_episode": ("L1", "工作片段", "片段与摘要：按阶段切分的工作过程片段"),
+    "semantic_digest": ("L1", "摘要", "片段与摘要：从会话或工作片段整理出的摘要"),
+    "atom_revision": ("L2", "长期记忆", "长期资产：经确认生效的长期事实、决策或约束"),
+    "procedure_revision": ("L2", "正式方法", "长期资产：跨多次实践沉淀的可复用方法"),
+    "core_membership": ("L3", "核心规则", "核心规则：经授权纳入仓库或全局 Core 的长期约束"),
+}
+
+_PROPOSAL_LAYERS = {
+    "core_membership": ("L3", "规则提案", "候选提案：拟纳入仓库或全局 Core 的核心规则，待审"),
+    "procedure": ("L2", "方法提案", "候选提案：拟沉淀为正式方法，审核通过前仅作参考"),
+    "atom": ("L2", "记忆提案", "候选提案：拟沉淀为长期记忆条目，审核通过前仅作参考"),
+}
+
+
+def _memory_layer(object_kind, target_kind=None):
+    entry = (
+        _PROPOSAL_LAYERS.get(target_kind, _PROPOSAL_LAYERS["atom"])
+        if object_kind == "revision_proposal_revision"
+        else _MEMORY_LAYERS.get(object_kind)
+    )
+    if entry is None:
+        return None
+    code, name, desc = entry
+    return {"code": code, "label": f"{code} {name}", "tone": code.lower(), "desc": f"{code} {desc}"}
 
 
 _ENUM_LABELS = {

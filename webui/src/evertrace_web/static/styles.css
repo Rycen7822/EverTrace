@@ -118,6 +118,37 @@ input::placeholder, textarea::placeholder { color: var(--soft); }
 .type-pill-rule { background: var(--amber-soft); color: var(--amber); }
 .type-pill-digest { background: #ecf5f0; color: #1f6b45; }
 .type-pill-episode { background: #efece6; color: var(--text); }
+.layer-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  font-size: var(--text-caption);
+  font-weight: 700;
+  line-height: 1.45;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.layer-tag-l0 { background: #f1efeb; border-color: #d6d1c8; color: #57534e; }
+.layer-tag-l1 { background: #e8f3ec; border-color: #bdd9c7; color: #1b5e3c; }
+.layer-tag-l2 { background: #eaf1f8; border-color: #bfd3e8; color: #1a4971; }
+.layer-tag-l3 { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+.layer-legend {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin-top: 6px;
+  font-size: var(--text-caption);
+  color: var(--muted);
+}
+.layer-legend > span { display: inline-flex; align-items: center; gap: 5px; }
+.route-memories .layer-legend,
+.route-overview .layer-legend,
+.route-review .layer-legend { display: flex; }
+.heading-with-layer, .overview-section-title { display: inline-flex; align-items: center; gap: 7px; }
 .subtype-badge { background: var(--panel); border-color: var(--line-strong); color: var(--text); font-weight: 600; }
 
 .status-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--success); flex: none; }

@@ -9,8 +9,12 @@
 {% set source_context = item.get('source_context') %}
 {% set is_proposal_detail = detail and detail.state == 'ready' and detail.content.kind == 'proposal' %}
 {% if not is_proposal_detail %}
+{% set layer = memory_layer(item.object_kind) %}
 <div class="detail-title">
   <div class="badges">
+    {% if layer %}
+    <span class="layer-tag layer-tag-{{ layer.tone }}" title="{{ layer.desc }}">{{ layer.label }}</span>
+    {% endif %}
     {% for label, field in [
       ('真值', 'epistemic'), ('性质', 'authority'), ('状态', 'lifecycle'),
       ('发布', 'publication_state'), ('支持', 'support_state')

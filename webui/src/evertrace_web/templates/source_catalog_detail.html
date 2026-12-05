@@ -7,7 +7,7 @@
 </p>
 <div class="detail-actions source-primary-actions">
   <button class="button button-primary" type="button" data-archive-revision="{{ item.source_revision }}"
-    data-archive-source="{{ item.source_instance_id }}">查看归档对话记录</button>
+    data-archive-source="{{ item.source_instance_id }}">查看 L0 归档对话记录</button>
   <button class="button" type="button" data-archive-revisions="{{ item.source_instance_id }}">全部已保留归档修订</button>
 </div>
 {% if timeline %}
@@ -48,7 +48,7 @@
   data-page-limit="{{ ep_limit }}"
   data-order="{{ 'desc' if descending|default(true) else 'asc' }}">
   <div class="episode-timeline-head">
-    <h3>工作片段</h3>
+    <h3 class="heading-with-layer"><span class="layer-tag layer-tag-l1" title="L1 片段与摘要">L1</span> 工作片段</h3>
     <div class="episode-timeline-head-right">
       {% if timeline.state == 'ready' and (timeline.episodes or timeline.legacy_digests) %}
       <label class="episode-order-control">排序

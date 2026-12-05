@@ -1144,20 +1144,105 @@ class SessionEpisodesUiTests(unittest.TestCase):
         self.assertIn('<span class="badge">替换</span>', list_html)
         self.assertIn('<span class="type-pill type-pill-procedure" title="procedure_revision">方法</span>', list_html)
         self.assertIn('<span class="badge subtype-badge">护栏</span>', list_html)
+        self.assertIn('class="layer-tag layer-tag-l2"', list_html)
+
+        def _row(kind, ref, seq, proposal=None):
+            return {
+                "stable_key": f"object:{kind}:{seq}", "object_kind": kind, "object_ref": ref,
+                "revision_ref": rev_id, "proposal": proposal, "publication_state": None,
+                "epistemic": None, "reading_preview": None, "scope_ref": None,
+                "authority": None, "source_event_seq": seq,
+            }
+
+        core_prop = {"status": "pending", "operation": "create", "eligibility": "manual_required", "target_kind": "core_membership"}
+        layer_list_html = app.templates.get_template("list.html").render(
+            items=[
+                _row("source_observation", "obs:1", 10),
+                _row("semantic_digest", "sdig:1", 11),
+                _row("core_membership", "coremem:1", 12),
+                _row("revision_proposal_revision", prop_id, 13, core_prop),
+                _row("attempt", "att:1", 14),
+            ],
+            empty_message="empty",
+        )
+        self.assertIn('class="layer-tag layer-tag-l0"', layer_list_html)
+        self.assertIn('class="layer-tag layer-tag-l1"', layer_list_html)
+        self.assertEqual(layer_list_html.count('class="layer-tag layer-tag-l3"'), 2)
+        self.assertNotIn("layer-tag-l2", layer_list_html)
 
         from evertrace_web.search import (
-            CONTEXT_FIELDS,
-            CONTEXT_FIELD_HINTS,
-            DEFAULTS as SEARCH_DEFAULTS,
-            OPTIONS as SEARCH_OPTIONS,
+            CONTEXT_FIELDS, CONTEXT_FIELD_HINTS,
+            DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS,
         )
         index_html = app.templates.get_template("index.html").render(
-            search_options=SEARCH_OPTIONS,
-            search_defaults=SEARCH_DEFAULTS,
-            search_context_fields=CONTEXT_FIELDS,
-            search_context_field_hints=CONTEXT_FIELD_HINTS,
+            search_options=SEARCH_OPTIONS, search_defaults=SEARCH_DEFAULTS,
+            search_context_fields=CONTEXT_FIELDS, search_context_field_hints=CONTEXT_FIELD_HINTS,
         )
         self.assertIn('id="proposal-history-revision" type="text" maxlength="64"', index_html)
+        self.assertIn('class="layer-legend"', index_html)
+        self.assertIn("L2/L3 事实与约束", index_html)
+        self.assertNotIn('value="references"', index_html)
+
+        search_html = app.templates.get_template("search_results.html").render(
+            messages=[],
+            hits=[{"candidate_id": "c1", "object_kind": "semantic_digest", "row_variant": "semantic_digest", "source_ref": "sdig:1"}],
+            candidates={"c1": {"text": "摘要内容"}}, citations={},
+            types=SEARCH_OPTIONS["object_kind"][1], order={}, view=None,
+            status="complete", projection=10, authority=10,
+        )
+        self.assertIn('class="layer-tag layer-tag-l1"', search_html)
+        self.assertIn('<span class="type-pill">片段摘要</span>', search_html)
+        self.assertNotIn('<span class="type-pill">L1 片段摘要</span>', search_html)
+
+        detail_html = app.templates.get_template("detail.html").render(
+            items=[{
+                **_row("core_membership", "coremem:1", 12),
+                "semantic_detail": None, "evidence_detail": None, "source_context": None,
+            }],
+            correction_request_id=None, suspend_request_id=None,
+        )
+        self.assertIn('class="layer-tag layer-tag-l3"', detail_html)
+        self.assertIn("L3 核心规则", detail_html)
+
+        sources_html = app.templates.get_template("sources.html").render(
+            status="ready", matching_count=1,
+            items=[{**_row("source_observation", "obs:1", 10), "lifecycle": None}],
+            unavailable=[],
+        )
+        self.assertIn('class="layer-tag layer-tag-l0"', sources_html)
+
+        zero = {"count": 0, "basis": "exact"}
+        overview_html = app.templates.get_template("overview.html").render(page={
+            "frontier": 42, "scope_available": True, "complete": True,
+            "summary_count": zero, "formal_count": zero, "loop_count": zero, "review_count": zero,
+            "summaries": [], "changes": [], "unresolved": [], "reviews": [],
+            "review_reasons": {}, "generation": {"observations": [], "last_run": None},
+        })
+        self.assertIn('class="layer-tag layer-tag-l1"', overview_html)
+        self.assertIn('class="layer-tag layer-tag-l2"', overview_html)
+
+        review_html = app.templates.get_template("proposal_review.html").render(
+            item={
+                "proposal": {
+                    "proposal_id": prop_id, "current_revision_id": rev_id, "fingerprint": "0" * 64,
+                    "operation": "create", "target_kind": "procedure", "target_id": None,
+                    "base_revision_id": None, "status": "pending", "eligibility": "manual_required",
+                },
+                "proposal_review": None,
+            },
+            frontier=42, base_comparison=None, acceptance_request_id=None,
+        )
+        self.assertIn("L2 方法提案", review_html)
+
+        history_html = app.templates.get_template("proposal_history.html").render(proposal={
+            "proposal_id": prop_id, "proposal_revision_id": rev_id, "parent_proposal_revision_id": None,
+            "base_revision_id": None, "status": "pending", "operation": "create",
+            "target_kind": "core_membership", "payload": {"kind": "core_membership", "value": {}},
+            "review_reason": None, "source_cohort_refs": [], "evidence_refs": [],
+            "waiting_on": [], "acceptance": None,
+        })
+        self.assertIn('class="layer-tag layer-tag-l3"', history_html)
+        self.assertIn("L3 规则提案", history_html)
 
     def test_read_record_detail_single_window_and_multichunk(self):
         from evertrace_web.content import read_record_detail

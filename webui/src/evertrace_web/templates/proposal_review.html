@@ -4,8 +4,10 @@
 {% from 'proposal_changes.html' import proposal_changes %}
 {% set summary = item.proposal %}
 {% set review = item.get('proposal_review') %}
+{% set layer = memory_layer('revision_proposal_revision', summary.target_kind) %}
 <section data-proposal-review>
   <div class="proposal-header-bar">
+    {% if layer %}<span class="layer-tag layer-tag-{{ layer.tone }}" title="{{ layer.desc }}">{{ layer.label }}</span>{% endif %}
     <span class="badge">{{ summary.status|zh_enum }}</span>
     <span class="badge">{{ summary.operation|zh_enum }} · {{ summary.target_kind|zh_enum }}</span>
     <span class="badge">{{ summary.eligibility|zh_enum }}</span>

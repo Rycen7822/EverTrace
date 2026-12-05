@@ -28,10 +28,14 @@
   <div class="item-topline">
     {% set display_kind = item.get("display_kind") or item.object_kind %}
     {% set target_kind = item.proposal.get('target_kind') if item.proposal else none %}
+    {% set layer = memory_layer(item.object_kind, target_kind) %}
     {% set pill_label = proposal_kinds.get(target_kind, '提案参考') if item.proposal
       else kinds.get(display_kind, display_kind|zh_enum) %}
     {% set pill_tone = proposal_tones.get(target_kind, 'atom') if item.proposal
       else object_tones.get(item.object_kind, 'atom') %}
+    {% if layer %}
+    <span class="layer-tag layer-tag-{{ layer.tone }}" title="{{ layer.desc }}">{{ layer.code }}</span>
+    {% endif %}
     <span class="type-pill type-pill-{{ pill_tone }}" title="{{ item.object_kind }}">{{ pill_label }}</span>
     {% if preview and preview.state == 'ready' and preview.get('badge') %}
     <span class="badge subtype-badge">{{ preview.badge|zh_enum }}</span>

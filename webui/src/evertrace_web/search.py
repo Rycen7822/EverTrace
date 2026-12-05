@@ -8,9 +8,10 @@ CURSOR_BYTES = 80 * 1024
 
 OPTIONS = {
     "object_kind": ("内容类型", {
-        "evidence_surface": "原始对话", "semantic_digest": "片段摘要", "atom_revision": "长期记忆",
-        "procedure_revision": "已沉淀方法", "revision_proposal_revision": "待确认方法",
-        "core_membership": "核心规则", "work_episode": "工作片段", "work_artifact": "关联产物",
+        "evidence_surface": "L0 原始对话", "work_episode": "L1 工作片段", "semantic_digest": "L1 片段摘要",
+        "atom_revision": "L2 长期记忆", "procedure_revision": "L2 已沉淀方法",
+        "revision_proposal_revision": "L2 待确认提案", "core_membership": "L3 核心规则",
+        "work_artifact": "关联产物",
     }),
     "answer_shape": ("结果形式", {
         "source_snippet": "命中片段", "entity_list": "条目列表", "count": "数量统计",

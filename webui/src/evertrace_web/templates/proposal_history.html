@@ -1,6 +1,8 @@
 {% from 'semantic_content.html' import exact_work_link, text_list %}
+{% set layer = memory_layer('revision_proposal_revision', proposal.target_kind) %}
 <section aria-label="提案修订审计" data-proposal-history>
   <div class="proposal-header-bar">
+    {% if layer %}<span class="layer-tag layer-tag-{{ layer.tone }}" title="{{ layer.desc }}">{{ layer.label }}</span>{% endif %}
     <span class="badge" data-history-status>{{ proposal.status|zh_enum }}</span>
     <span class="badge">{{ proposal.operation|zh_enum }} · {{ proposal.target_kind|zh_enum }}</span>
     <span class="badge">历史提案修订</span>

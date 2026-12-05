@@ -1396,6 +1396,24 @@ async fn web_accept_edit_and_dispose_use_one_real_command_for_atom_procedure_and
     };
     handle.commit(atom_submit, 2).await.unwrap();
     let atom_frontier = handle.project().await.unwrap().frontier;
+    let pending_browse = evertrace_testkit::governance::read_memories_batch(
+        &handle,
+        Some(atom_frontier),
+        CONFIG,
+        &report,
+    )
+    .await;
+    assert!(pending_browse.records.is_empty());
+    assert_eq!(pending_browse.total_count, Some(0));
+    let pending_refs = evertrace_testkit::governance::read_memories_batch_kind(
+        &handle,
+        Some(atom_frontier),
+        CONFIG,
+        &report,
+        evertrace_domain::query::MemoryReadingKind::References,
+    )
+    .await;
+    assert_eq!(pending_refs.records.len(), 1);
     let atom_intent = WebAcceptanceIntent::for_review(&atom_proposal, atom_frontier, None).unwrap();
     let atom_digest = atom_intent.digest_hex();
     let atom_request = RequestId::new_v7();
@@ -1439,6 +1457,16 @@ async fn web_accept_edit_and_dispose_use_one_real_command_for_atom_procedure_and
         .into_values()
         .find(|atom| atom.accepted_proposal_id == Some(atom_proposal.proposal_id))
         .unwrap();
+    let accepted_browse =
+        evertrace_testkit::governance::read_memories_batch(&handle, None, CONFIG, &report).await;
+    assert_eq!(accepted_browse.records.len(), 1);
+    assert_eq!(accepted_browse.records[0]["object_kind"], "atom_revision");
+    assert!(
+        !accepted_browse
+            .records
+            .iter()
+            .any(|row| row["object_kind"] == "revision_proposal_revision")
+    );
 
     let mut edit_draft = atom_draft(repository_id, &receipt, &observation);
     edit_draft.value.text = "initial review text".into();
