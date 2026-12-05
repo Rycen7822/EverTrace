@@ -481,81 +481,7 @@ impl HumanAcceptanceService {
         {
             return Ok(conflict());
         }
-        let snapshot = self
-            .writer
-            .project_objects()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let view = SemanticCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
         let frontier = intent.reviewed_frontier;
-        let Some(proposal) = view.proposals.get(&id).filter(|proposal| {
-            snapshot.frontier == frontier && proposal.proposal_revision_id == revision
-        }) else {
-            return Ok(conflict());
-        };
-        if ((proposal.support_atom_validation().is_some()
-            || proposal.procedure_support_replacement().is_some())
-            && !service
-                .web_support_proposal_current_at(&snapshot, &view, proposal)
-                .await?)
-            || ((proposal.operation == ProposalOperation::Replace
-                || intent.deprecated_atom_scope.is_some()
-                || intent.edit().is_some())
-                && !service.web_base_accessible(&snapshot, proposal).await?)
-            || !Box::pin(authored_creation_scope_current(
-                service, &snapshot, proposal,
-            ))
-            .await?
-            || ((intent.edit().is_some() || intent.reauthorization.is_some())
-                && !service.proposal_accessible(&snapshot, proposal).await?)
-            || (intent.reauthorization.is_some()
-                && !global_atom_creation_support_current(&snapshot, &view, proposal)?)
-            || (intent.is_plain_global_creation(proposal)
-                && !service
-                    .web_global_creation_current_at(&snapshot, &view, proposal)
-                    .await?)
-        {
-            return Ok(conflict());
-        }
-        if proposal.atom_merge_inputs().is_some()
-            && (RevisionProposalService
-                .validate_atom_merge(&view, id)
-                .is_err()
-                || !service.web_merge_accessible_at(&snapshot, proposal).await?)
-        {
-            return Ok(conflict());
-        }
-        if !deletion_admission(&snapshot, &view, proposal)?
-            .permits_web_acceptance(intent.reauthorization.as_deref())
-        {
-            if intent.reauthorization.is_some() {
-                return Ok(conflict());
-            }
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "web_acceptance_requires_reauthorization",
-            });
-        }
-        if ((intent.keep_core_atom.is_some() || proposal.core_conflict_declaration().is_some())
-            && !service
-                .web_core_conflict_current_at(&snapshot, &view, proposal)
-                .await?)
-            || (proposal.core_member_base().is_some()
-                && !service.proposal_accessible(&snapshot, proposal).await?)
-            || ((proposal.core_creation().is_some() || proposal.core_member_base().is_some())
-                && service
-                    .web_core_anchor_at(&snapshot, &view, proposal)
-                    .await?
-                    .is_none())
-            || core_membership_already_active(&snapshot, proposal)?
-        {
-            return Ok(conflict());
-        }
-        let canonical = intent
-            .canonical(proposal)
-            .ok_or(HumanGovernanceError::Store)?;
-        let record_id = intent.record_identity(proposal);
-        let scope = acceptance_capture_scope(proposal, &view)?;
         let data_dir = runtime
             .data_dir()
             .map_err(|_| HumanGovernanceError::Store)?;
@@ -566,36 +492,133 @@ impl HumanAcceptanceService {
         let key = DeviceKeyStore::new(runtime.device_key_dir.clone())
             .load()
             .map_err(|_| HumanGovernanceError::Store)?;
-        let capture_record =
-            human_acceptance_capture_input(proposal, &canonical, &record_id, scope)?;
-        let record = prepare_direct_record(runtime, &cas, &key, capture_record, command)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let verified =
-            verify_capture_record(&record, &cas).map_err(|_| HumanGovernanceError::Store)?;
-        let at = now_us()?;
-        let batch =
-            match self.web_acceptance_command(&verified, &snapshot, &view, proposal, &intent, at) {
+
+        const MAX_FRONTIER_RETRIES: usize = 3;
+        for attempt in 0..MAX_FRONTIER_RETRIES {
+            let snapshot = self
+                .writer
+                .project_objects()
+                .await
+                .map_err(|_| HumanGovernanceError::Store)?;
+            let commit_frontier = snapshot.frontier;
+            let view = SemanticCurrentView::from_snapshot(&snapshot)
+                .map_err(|_| HumanGovernanceError::Store)?;
+            let Some(proposal) = view.proposals.get(&id).filter(|proposal| {
+                commit_frontier >= frontier && proposal.proposal_revision_id == revision
+            }) else {
+                return Ok(conflict());
+            };
+            if ((proposal.support_atom_validation().is_some()
+                || proposal.procedure_support_replacement().is_some())
+                && !service
+                    .web_support_proposal_current_at(&snapshot, &view, proposal)
+                    .await?)
+                || ((proposal.operation == ProposalOperation::Replace
+                    || intent.deprecated_atom_scope.is_some()
+                    || intent.edit().is_some())
+                    && !service.web_base_accessible(&snapshot, proposal).await?)
+                || !Box::pin(authored_creation_scope_current(
+                    service, &snapshot, proposal,
+                ))
+                .await?
+                || ((intent.edit().is_some() || intent.reauthorization.is_some())
+                    && !service.proposal_accessible(&snapshot, proposal).await?)
+                || (intent.reauthorization.is_some()
+                    && !global_atom_creation_support_current(&snapshot, &view, proposal)?)
+                || (intent.is_plain_global_creation(proposal)
+                    && !service
+                        .web_global_creation_current_at(&snapshot, &view, proposal)
+                        .await?)
+            {
+                return Ok(conflict());
+            }
+            if proposal.atom_merge_inputs().is_some()
+                && (RevisionProposalService
+                    .validate_atom_merge(&view, id)
+                    .is_err()
+                    || !service.web_merge_accessible_at(&snapshot, proposal).await?)
+            {
+                return Ok(conflict());
+            }
+            if !deletion_admission(&snapshot, &view, proposal)?
+                .permits_web_acceptance(intent.reauthorization.as_deref())
+            {
+                if intent.reauthorization.is_some() {
+                    return Ok(conflict());
+                }
+                return Ok(HumanActionOutcome::Unavailable {
+                    reason: "web_acceptance_requires_reauthorization",
+                });
+            }
+            if ((intent.keep_core_atom.is_some() || proposal.core_conflict_declaration().is_some())
+                && !service
+                    .web_core_conflict_current_at(&snapshot, &view, proposal)
+                    .await?)
+                || (proposal.core_member_base().is_some()
+                    && !service.proposal_accessible(&snapshot, proposal).await?)
+                || ((proposal.core_creation().is_some() || proposal.core_member_base().is_some())
+                    && service
+                        .web_core_anchor_at(&snapshot, &view, proposal)
+                        .await?
+                        .is_none())
+                || core_membership_already_active(&snapshot, proposal)?
+            {
+                return Ok(conflict());
+            }
+            let canonical = intent
+                .canonical(proposal)
+                .ok_or(HumanGovernanceError::Store)?;
+            let record_id = intent.record_identity(proposal);
+            let scope = acceptance_capture_scope(proposal, &view)?;
+            let capture_record =
+                human_acceptance_capture_input(proposal, &canonical, &record_id, scope)?;
+            let record = prepare_direct_record(runtime, &cas, &key, capture_record, command)
+                .map_err(|_| HumanGovernanceError::Store)?;
+            let verified =
+                verify_capture_record(&record, &cas).map_err(|_| HumanGovernanceError::Store)?;
+            let at = now_us()?;
+            let batch = match self
+                .web_acceptance_command(&verified, &snapshot, &view, proposal, &intent, at)
+            {
                 Err(HumanGovernanceError::InvalidInput) => return Ok(conflict()),
                 result => result?,
             };
-        match self.writer.commit_if_frontier(batch, at, frontier).await {
-            Ok(_) => (),
-            Err(
-                crate::WriterActorError::StaleFrontier
-                | crate::WriterActorError::IdempotencyConflict,
-            ) => return Ok(conflict()),
-            Err(_) => return Err(HumanGovernanceError::Store),
+            match self
+                .writer
+                .commit_if_frontier(batch, at, commit_frontier)
+                .await
+            {
+                Ok(_) => {
+                    let committed = self
+                        .writer
+                        .committed_command(command)
+                        .await
+                        .map_err(|_| HumanGovernanceError::Store)?
+                        .ok_or(HumanGovernanceError::Store)?;
+                    verify_acceptance_payload_cohort(
+                        &committed.payloads,
+                        &verified,
+                        proposal,
+                        &intent,
+                    )?;
+                    let outcome =
+                        web_acceptance_outcome(&committed, proposal, |saved| saved == &intent)
+                            .ok_or(HumanGovernanceError::Store)?;
+                    return Ok(outcome);
+                }
+                Err(crate::WriterActorError::StaleFrontier)
+                    if attempt + 1 < MAX_FRONTIER_RETRIES =>
+                {
+                    continue;
+                }
+                Err(
+                    crate::WriterActorError::StaleFrontier
+                    | crate::WriterActorError::IdempotencyConflict,
+                ) => return Ok(conflict()),
+                Err(_) => return Err(HumanGovernanceError::Store),
+            }
         }
-        let committed = self
-            .writer
-            .committed_command(command)
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?
-            .ok_or(HumanGovernanceError::Store)?;
-        verify_acceptance_payload_cohort(&committed.payloads, &verified, proposal, &intent)?;
-        let outcome = web_acceptance_outcome(&committed, proposal, |saved| saved == &intent)
-            .ok_or(HumanGovernanceError::Store)?;
-        Ok(outcome)
+        Ok(conflict())
     }
 
     pub async fn reviewed_web_outcome(
@@ -658,72 +681,89 @@ impl HumanAcceptanceService {
         digest: &str,
         waiting_on: Option<ProposalWaitingOn>,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        let snapshot = self
-            .writer
-            .project_objects()
-            .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let view = SemanticCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let current = view.proposals.get(&reviewed.proposal_id);
-        let conflict = || HumanActionOutcome::Conflict {
-            current_revision_ref: current.map(|proposal| proposal.proposal_revision_id.to_string()),
-        };
-        if snapshot.frontier != frontier || current != Some(reviewed) || !reviewed.status.is_open()
-        {
-            return Ok(conflict());
-        }
-        if let Some(base) = reviewed.base_revision_id {
-            let reference = base.to_string();
-            let selected =
-                evertrace_store::projections::select_object_row_rows(&snapshot.rows, &reference)
-                    .map_err(|_| HumanGovernanceError::Store)?;
-            if !matches!(selected, Some((row, true)) if row.current_revision_id.as_deref() == Some(reference.as_str()))
+        const MAX_FRONTIER_RETRIES: usize = 3;
+        for attempt in 0..MAX_FRONTIER_RETRIES {
+            let snapshot = self
+                .writer
+                .project_objects()
+                .await
+                .map_err(|_| HumanGovernanceError::Store)?;
+            let commit_frontier = snapshot.frontier;
+            let view = SemanticCurrentView::from_snapshot(&snapshot)
+                .map_err(|_| HumanGovernanceError::Store)?;
+            let current = view.proposals.get(&reviewed.proposal_id);
+            let conflict = || HumanActionOutcome::Conflict {
+                current_revision_ref: current
+                    .map(|proposal| proposal.proposal_revision_id.to_string()),
+            };
+            if commit_frontier < frontier || current != Some(reviewed) || !reviewed.status.is_open()
             {
                 return Ok(conflict());
             }
+            if let Some(base) = reviewed.base_revision_id {
+                let reference = base.to_string();
+                let selected = evertrace_store::projections::select_object_row_rows(
+                    &snapshot.rows,
+                    &reference,
+                )
+                .map_err(|_| HumanGovernanceError::Store)?;
+                if !matches!(selected, Some((row, true)) if row.current_revision_id.as_deref() == Some(reference.as_str()))
+                {
+                    return Ok(conflict());
+                }
+            }
+            let context = command_context(request_id, self.effective_config_hash)?;
+            let (status, reason) = web_disposition_status(waiting_on);
+            let ProposalResolution::Revision { value, command } = RevisionProposalService
+                .revise_status(
+                    &view,
+                    context,
+                    reviewed.proposal_id,
+                    status,
+                    waiting_on.into_iter().collect(),
+                    Some(reason.into()),
+                )
+                .map_err(|_| HumanGovernanceError::Store)?
+            else {
+                return Err(HumanGovernanceError::Store);
+            };
+            let [event] = command.events() else {
+                return Err(HumanGovernanceError::Store);
+            };
+            let mut event = event.clone();
+            event.causation_id = Some(web_disposition_cause(frontier, digest));
+            let command = JournalCommand::new(command.command_id(), vec![event])
+                .map_err(|_| HumanGovernanceError::Store)?;
+            match self
+                .writer
+                .commit_if_frontier(command, now_us()?, commit_frontier)
+                .await
+            {
+                Ok(outcome) => {
+                    return Ok(HumanActionOutcome::Applied {
+                        current_revision_ref: value.proposal_revision_id.to_string(),
+                        audit_event_ref: outcome
+                            .event_ids
+                            .into_iter()
+                            .next()
+                            .ok_or(HumanGovernanceError::Store)?,
+                    });
+                }
+                Err(crate::WriterActorError::StaleFrontier)
+                    if attempt + 1 < MAX_FRONTIER_RETRIES =>
+                {
+                    continue;
+                }
+                Err(
+                    crate::WriterActorError::StaleFrontier
+                    | crate::WriterActorError::IdempotencyConflict,
+                ) => return Ok(conflict()),
+                Err(_) => return Err(HumanGovernanceError::Store),
+            }
         }
-        let context = command_context(request_id, self.effective_config_hash)?;
-        let (status, reason) = web_disposition_status(waiting_on);
-        let ProposalResolution::Revision { value, command } = RevisionProposalService
-            .revise_status(
-                &view,
-                context,
-                reviewed.proposal_id,
-                status,
-                waiting_on.into_iter().collect(),
-                Some(reason.into()),
-            )
-            .map_err(|_| HumanGovernanceError::Store)?
-        else {
-            return Err(HumanGovernanceError::Store);
-        };
-        let [event] = command.events() else {
-            return Err(HumanGovernanceError::Store);
-        };
-        let mut event = event.clone();
-        event.causation_id = Some(web_disposition_cause(frontier, digest));
-        let command = JournalCommand::new(command.command_id(), vec![event])
-            .map_err(|_| HumanGovernanceError::Store)?;
-        match self
-            .writer
-            .commit_if_frontier(command, now_us()?, frontier)
-            .await
-        {
-            Ok(outcome) => Ok(HumanActionOutcome::Applied {
-                current_revision_ref: value.proposal_revision_id.to_string(),
-                audit_event_ref: outcome
-                    .event_ids
-                    .into_iter()
-                    .next()
-                    .ok_or(HumanGovernanceError::Store)?,
-            }),
-            Err(
-                crate::WriterActorError::StaleFrontier
-                | crate::WriterActorError::IdempotencyConflict,
-            ) => Ok(conflict()),
-            Err(_) => Err(HumanGovernanceError::Store),
-        }
+        Ok(HumanActionOutcome::Conflict {
+            current_revision_ref: None,
+        })
     }
 
     pub async fn web_disposition_outcome(

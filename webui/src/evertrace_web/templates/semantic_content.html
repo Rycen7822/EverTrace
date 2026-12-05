@@ -112,13 +112,23 @@
   <p class="muted semantic-subtitle">{{ '待审核方法' if content.kind == 'procedure_draft' else '正式方法' }} · {{ draft.kind|zh_enum }}</p>
   <div class="memory-prose semantic-body">{{ draft.summary }}</div>
   {{ text_list('步骤', draft.actions.stages, true) }}
-  {% for branch in draft.actions.branches %}
+  {% if draft.actions.branches %}
   <section class="semantic-section">
-    <h3>分支：{{ branch.label }}</h3>
-    <details class="compact-meta"><summary>分支条件</summary><pre>{{ branch.condition|pretty }}</pre></details>
-    <ol class="prose-list">{% for stage in branch.stages %}<li class="memory-prose">{{ stage }}</li>{% endfor %}</ol>
+    <h3>分支处理</h3>
+    <div class="branch-list">
+      {% for branch in draft.actions.branches %}
+      <div class="branch-card">
+        <h4>{{ branch.label }}</h4>
+        {% if branch.stages|length == 1 %}
+        <p class="memory-prose branch-action">{{ branch.stages[0] }}</p>
+        {% elif branch.stages %}
+        <ol class="prose-list">{% for stage in branch.stages %}<li class="memory-prose">{{ stage }}</li>{% endfor %}</ol>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
   </section>
-  {% endfor %}
+  {% endif %}
   {% if draft.actions.avoid %}{{ text_list('应避免的做法', draft.actions.avoid) }}{% endif %}
   {{ text_list('完成标准', draft.done.success) }}
   {% if draft.done.verify %}{{ text_list('验证方式', draft.done.verify) }}{% endif %}
@@ -131,13 +141,23 @@
   </section>
   {% endif %}
   <details class="compact-meta">
-    <summary>适用条件、范围与技术参数</summary>
-    <p>适用阶段：{{ draft.when.stage }}</p>
-    {{ text_list('目标', draft.when.goals) }}
-    {{ text_list('对象', draft.when.targets) }}
-    {{ text_list('信号', draft.when.signals) }}
-    {{ text_list('前提描述', draft.when.requires) }}
-    {{ text_list('排除描述', draft.when.excludes) }}
+    <summary>适用条件、范围与技术参数（高级）</summary>
+    <dl class="observation-facts semantic-facts">
+      <dt>适用阶段</dt><dd>{{ draft.when.stage }}</dd>
+      <dt>范围</dt><dd>{{ draft.scope.kind|zh_enum }}</dd>
+    </dl>
+    {% if draft.when.goals %}{{ text_list('目标', draft.when.goals) }}{% endif %}
+    {% if draft.when.targets %}{{ text_list('对象', draft.when.targets) }}{% endif %}
+    {% if draft.when.signals %}{{ text_list('信号', draft.when.signals) }}{% endif %}
+    {% if draft.when.requires %}{{ text_list('前提描述', draft.when.requires) }}{% endif %}
+    {% if draft.when.excludes %}{{ text_list('排除描述', draft.when.excludes) }}{% endif %}
+    {% if draft.actions.branches %}
+    <h3>分支触发条件（IR）</h3>
+    {% for branch in draft.actions.branches %}
+    <p class="muted branch-ir-label">{{ branch.label }}</p>
+    <pre>{{ branch.condition|pretty }}</pre>
+    {% endfor %}
+    {% endif %}
     <h3>范围</h3><pre>{{ draft.scope|pretty }}</pre>
     <h3>适用条件（IR v{{ draft.condition_ir_version }}）</h3><pre>{{ draft.applicability_expr|pretty }}</pre>
     <h3>避免条件</h3><pre>{{ draft.avoid_expr|pretty }}</pre>

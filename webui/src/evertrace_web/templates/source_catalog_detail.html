@@ -44,6 +44,7 @@
   data-source-instance-id="{{ item.source_instance_id }}"
   data-frontier="{{ timeline.frontier }}"
   data-total-count="{{ total_items }}"
+  data-initial-count="{{ fallback_count }}"
   data-page-limit="{{ ep_limit }}"
   data-order="{{ 'desc' if descending|default(true) else 'asc' }}">
   <div class="episode-timeline-head">

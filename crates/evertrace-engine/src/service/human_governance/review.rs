@@ -87,9 +87,14 @@ impl HumanGovernanceService {
             Ok(value) => value,
             Err(frontier) => return Ok(Err(frontier)),
         };
-        if expected_digest.is_some() && frontier != expected_frontier {
+        if frontier < expected_frontier {
             return Ok(Err(frontier));
         }
+        let digest_frontier = if expected_digest.is_some() {
+            expected_frontier
+        } else {
+            frontier
+        };
         let base = selected.base;
         let core_anchor = selected.core_anchor;
         let mut result = WebReview {
@@ -100,9 +105,12 @@ impl HumanGovernanceService {
         };
         if let Some(review) = &result.review {
             let proposal = &review.proposal;
-            if let Some((digest, intent)) =
-                web_review_confirmation(review, base.as_ref(), frontier, core_anchor.as_ref())
-            {
+            if let Some((digest, intent)) = web_review_confirmation(
+                review,
+                base.as_ref(),
+                digest_frontier,
+                core_anchor.as_ref(),
+            ) {
                 if expected_digest.is_some_and(|expected| expected != digest) {
                     return Ok(Err(frontier));
                 }
@@ -110,7 +118,8 @@ impl HumanGovernanceService {
                 if selected.acceptance_current {
                     result.accept = intent;
                     result.can_keep_core_atom =
-                        WebAcceptanceIntent::core_conflict_digest(proposal, frontier).is_some();
+                        WebAcceptanceIntent::core_conflict_digest(proposal, digest_frontier)
+                            .is_some();
                 }
             }
             result.can_edit = selected.base_current
@@ -264,7 +273,7 @@ impl HumanGovernanceService {
             Ok(value) => value,
             Err(_) => return Ok(conflict()),
         };
-        if current_frontier != frontier {
+        if current_frontier < frontier {
             return Ok(conflict());
         }
         let Some(review) = selected.review else {

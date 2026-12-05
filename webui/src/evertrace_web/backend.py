@@ -1226,7 +1226,7 @@ class Backend:
                 channel.close()
                 raise
 
-    async def _request(self, read, *, write=False, action=None, request_id=None, raw_command=None, timeout=5.0):
+    async def _request(self, read, *, write=False, action=None, request_id=None, raw_command=None, timeout=8.5):
         pure_health = read is None and action is None and raw_command is None
 
         async def run_once():

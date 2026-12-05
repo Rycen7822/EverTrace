@@ -1,5 +1,14 @@
 const $ = (id) => document.getElementById(id);
+const POLL_INTERVAL_MS = 10000;
+const IMMUTABLE_EXPLORER_KINDS = new Set([
+  "revision_proposal_revision",
+  "semantic_digest",
+  "work_episode",
+  "source_observation",
+  "source_receipt",
+]);
 let poller = null;
+let backgroundFailures = 0;
 const state = {
   csrf: null,
   active: false,
@@ -46,6 +55,7 @@ const channel = new BroadcastChannel("evertrace-web-session");
 function resetRendered(el) {
   el._lastHtml = null;
   el._lastDetailSig = null;
+  el._lastDetailStableSig = null;
 }
 function clearRendered(el) {
   resetRendered(el);
@@ -88,12 +98,16 @@ function cancel() {
 }
 function notice(text, action = null) {
   const el = $("notice");
+  const nextText = text || "";
+  if (!action && !el._hasNoticeAction && el._lastNoticeText === nextText) return;
+  el._lastNoticeText = nextText;
+  el._hasNoticeAction = Boolean(action);
   el.replaceChildren();
-  if (!text) {
+  if (!nextText) {
     el.hidden = true;
     return;
   }
-  el.append(document.createTextNode(text));
+  el.append(document.createTextNode(nextText));
   if (action) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -122,6 +136,7 @@ function closed(text, broadcast = false) {
   showAcceptanceReceipt();
   clearInterval(poller);
   poller = null;
+  backgroundFailures = 0;
   state.csrf = null;
   state.active = false;
   $("job-id").value = "";
@@ -225,6 +240,7 @@ function fragmentInto(target, html) {
   restoreUiState(fresh, ui);
   target._lastHtml = html;
   target._lastDetailSig = null;
+  target._lastDetailStableSig = null;
   target.replaceChildren(fresh);
 }
 function patchHtml(target, html) {
@@ -263,6 +279,7 @@ function renderEmpty(target, title, desc = "") {
   if (target._lastHtml === sig) return;
   target._lastHtml = sig;
   target._lastDetailSig = null;
+  target._lastDetailStableSig = null;
   const box = document.createElement("div");
   box.className = "empty";
   const h = document.createElement("h2");
@@ -341,6 +358,23 @@ function renderDetailDraft(body, html) {
   body.replaceChildren(fresh);
   restoreFocus?.();
 }
+function normalizeDetailHtml(html) {
+  return String(html || "")
+    .replace(/\sdata-request-id="[^"]*"/g, "")
+    .replace(/\sdata-frontier="[^"]*"/g, "");
+}
+function syncDetailTokens(body, html) {
+  const fresh = htmlFragment(html);
+  const nextEls = fresh.querySelectorAll("[data-request-id], [data-frontier]");
+  const curEls = body.querySelectorAll("[data-request-id], [data-frontier]");
+  if (nextEls.length !== curEls.length) return false;
+  for (let i = 0; i < curEls.length; i += 1) {
+    if (curEls[i].tagName !== nextEls[i].tagName) return false;
+    if (nextEls[i].hasAttribute("data-request-id")) curEls[i].dataset.requestId = nextEls[i].dataset.requestId;
+    if (nextEls[i].hasAttribute("data-frontier")) curEls[i].dataset.frontier = nextEls[i].dataset.frontier;
+  }
+  return true;
+}
 async function detail(item, frontier, controller, scroll = 0, preserveDraft = false) {
   const request = item.kind === "job" && item.surface === "system"
     ? { kind: "job", job_id: item.key.slice("runtime:job:".length), frontier }
@@ -373,15 +407,25 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
     return;
   }
   const detailSig = JSON.stringify([result.html, result.source_preview ?? null, result.semantic_text ?? null]);
+  const stableSig = JSON.stringify([
+    normalizeDetailHtml(result.html),
+    result.source_preview ?? null,
+    result.semantic_text ?? null,
+  ]);
   let replaced = false;
   if (preserveDraft) {
     resetRendered(body);
     renderDetailDraft(body, result.html);
     replaced = true;
   } else if (body._lastDetailSig !== detailSig) {
-    fragmentInto(body, result.html);
-    body._lastDetailSig = detailSig;
-    replaced = true;
+    if (body._lastDetailStableSig === stableSig && syncDetailTokens(body, result.html)) {
+      body._lastDetailSig = detailSig;
+    } else {
+      fragmentInto(body, result.html);
+      body._lastDetailSig = detailSig;
+      body._lastDetailStableSig = stableSig;
+      replaced = true;
+    }
   }
   // Native resolves exact public-ID aliases; keep its identity for subsequent navigation.
   if (result.selection) state.selected = { ...state.selected, ...result.selection };
@@ -572,9 +616,11 @@ function acceptanceResultText({ status, input, result, reauthorize }, operation)
 }
 function showAcceptanceReceipt() {
   const receipt = state.acceptance;
-  $("acceptance-receipt").hidden = !receipt;
+  const el = $("acceptance-receipt");
+  el.hidden = !receipt;
   const operation = receipt && proposalOperation(receipt);
   $("acceptance-status").textContent = receipt ? acceptanceResultText(receipt, operation) : "";
+  if (receipt) el.scrollIntoView?.({ block: "nearest" });
 }
 async function resolveAcceptance(receipt) {
   const input = receipt.input;
@@ -591,13 +637,36 @@ async function resolveAcceptance(receipt) {
     receipt.status = "unknown";
   } finally {
     if (state.acceptance === receipt) showAcceptanceReceipt();
-    if (state.active && ["applied", "no_delta"].includes(receipt.status)) void refresh();
+    if (state.active && ["applied", "no_delta", "conflict", "unavailable"].includes(receipt.status)) {
+      if (["applied", "no_delta"].includes(receipt.status)) {
+        if (state.route === "review" && input.proposal_id) {
+          for (const row of $("memory-items").querySelectorAll(".memory-item")) {
+            if (row.dataset.object === input.proposal_id) row.remove();
+          }
+          $("memory-items")._lastHtml = null;
+          const remaining = $("memory-items").querySelectorAll(".memory-item").length;
+          $("page-count").textContent = "本页 " + remaining + " 条";
+        }
+        if (state.after) {
+          state.after = null;
+          state.pageStack = [];
+        }
+      }
+      cancel();
+      void refresh();
+    }
   }
 }
 function actOnProposal(button) {
   const { proposalId, revision, frontier, reviewDigest, requestId, proposalDisposition } = button.dataset;
   if (document.hidden || !state.active || proposalId !== state.selected?.object || revision !== state.selected?.revision) return;
-  if (["pending", "unknown"].includes(state.acceptance?.status)) return;
+  if (
+    state.acceptance?.status === "pending"
+    || (state.acceptance?.status === "unknown" && state.acceptance?.input?.request_id === requestId)
+  ) {
+    showAcceptanceReceipt();
+    return;
+  }
   const input = { request_id: requestId, proposal_id: proposalId, revision, frontier, review_digest: reviewDigest };
   const action = button.dataset.proposalAccept;
   let prompt = ({ merge: "合并并接受", edit: "编辑并接受" }[action] || "接受")
@@ -895,6 +964,7 @@ function initEpisodePagerFromDom() {
   const nextCursor = nextBtn?.dataset.sessionEpisodesNext || null;
   const limit = Number(section.dataset.pageLimit) || 12;
   const totalCount = Number(section.dataset.totalCount) || 0;
+  const initialCount = Number(section.dataset.initialCount) || Math.min(limit, totalCount);
   const descending = (section.dataset.order || "desc") === "desc";
   episodePager = {
     sessionId: section.dataset.sessionId || "",
@@ -903,6 +973,8 @@ function initEpisodePagerFromDom() {
     limit,
     descending,
     cursors: nextCursor ? [null, nextCursor] : [null],
+    offsets: [0, initialCount],
+    counts: [initialCount],
     nextCursor,
     frontier: section.dataset.frontier || null,
     totalCount,
@@ -911,7 +983,12 @@ function initEpisodePagerFromDom() {
 }
 function syncEpisodePagerDom(section) {
   if (!section || !episodePager) return;
-  const totalPages = Math.max(1, Math.ceil((episodePager.totalCount || 0) / episodePager.limit));
+  const before = episodePager.offsets?.[episodePager.page - 1] ?? (episodePager.page - 1) * episodePager.limit;
+  const curCount = episodePager.counts?.[episodePager.page - 1] ?? 0;
+  const remaining = Math.max(0, (episodePager.totalCount || 0) - (before + curCount));
+  const totalPages = episodePager.nextCursor
+    ? episodePager.page + Math.max(1, Math.ceil(remaining / episodePager.limit))
+    : Math.max(1, episodePager.page);
   section.dataset.order = episodePager.descending ? "desc" : "asc";
   section.dataset.paginated = episodePager.page > 1 || episodePager.limit !== 12 || !episodePager.descending ? "1" : "0";
   section.dataset.sourceInstanceId = episodePager.sourceId || "";
@@ -952,15 +1029,16 @@ async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScrol
   const limit = newLimit || episodePager.limit;
   const descending = newDescending === null ? Boolean(episodePager.descending) : Boolean(newDescending);
   if ((newLimit && newLimit !== episodePager.limit) || descending !== Boolean(episodePager.descending)) {
-    episodePager = { ...episodePager, limit, descending, page: 1, cursors: [null] };
+    episodePager = { ...episodePager, limit, descending, page: 1, cursors: [null], offsets: [0], counts: [] };
     targetPage = 1;
   }
   if (targetPage < 1) return;
   const cursor = targetPage === 1 ? null : episodePager.cursors[targetPage - 1] ?? null;
   if (targetPage > 1 && !cursor) return;
+  const before = targetPage === 1 ? 0 : (episodePager.offsets?.[targetPage - 1] ?? (targetPage - 1) * limit);
   const startIndex = descending
-    ? Math.max(1, (episodePager.totalCount || 1) - (targetPage - 1) * limit)
-    : (targetPage - 1) * limit + 1;
+    ? Math.max(1, (episodePager.totalCount || 1) - before)
+    : before + 1;
   const controller = new AbortController();
   const prevController = state.controller;
   const list = section.querySelector("[data-session-episodes-list]");
@@ -992,6 +1070,9 @@ async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScrol
       return;
     }
     if (list) list.replaceChildren(htmlFragment(page.html || ""));
+    const pageCount = Number.isFinite(Number(page.count))
+      ? Number(page.count)
+      : (list ? list.querySelectorAll("[data-episode-id], [data-digest-id]").length : 0);
     episodePager.page = targetPage;
     episodePager.limit = limit;
     episodePager.descending = descending;
@@ -1002,6 +1083,11 @@ async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScrol
     }
     episodePager.cursors[targetPage - 1] = cursor;
     episodePager.cursors[targetPage] = page.next_cursor || null;
+    episodePager.offsets = episodePager.offsets || [0];
+    episodePager.counts = episodePager.counts || [];
+    episodePager.offsets[targetPage - 1] = before;
+    episodePager.offsets[targetPage] = before + pageCount;
+    episodePager.counts[targetPage - 1] = pageCount;
     syncEpisodePagerDom(section);
     const body = $("detail-body");
     if (restoreScroll !== null) body.scrollTop = restoreScroll;
@@ -1180,7 +1266,8 @@ function syncArchivePagerDom() {
   const box = $("detail-body").querySelector(".source-archive");
   if (!box || !archive) return;
   const pageNum = archive.page || 1;
-  const totalPages = Math.max(1, Number(box.dataset.archiveTotalPages) || 1);
+  const rawTotalPages = Math.max(1, Number(box.dataset.archiveTotalPages) || 1);
+  const totalPages = archive.next ? Math.max(pageNum + 1, rawTotalPages) : Math.max(pageNum, rawTotalPages);
   const upLabel = archive.parent ? "← 返回修订列表" : "← 返回来源详情";
   for (const btn of box.querySelectorAll("[data-archive-up]")) btn.textContent = upLabel;
   for (const btn of box.querySelectorAll("[data-archive-first]")) btn.disabled = pageNum <= 1;
@@ -1835,6 +1922,7 @@ $("search-form").oninput = () => {
 async function refresh(restore = null, options = {}) {
   const background = Boolean(options?.background);
   if (!state.active || document.hidden || $("atom-create-dialog").open) return;
+  if (background && state.acceptance?.status === "pending") return;
   if ($("scope-dialog").open) {
     await loadDirectory(true);
     return;
@@ -1842,6 +1930,7 @@ async function refresh(restore = null, options = {}) {
   if (state.controller) return;
   const controller = new AbortController();
   state.controller = controller;
+  let failed = false;
   try {
     const health = await api("status", undefined, controller.signal);
     if (state.controller !== controller || document.hidden) return;
@@ -1939,7 +2028,15 @@ async function refresh(restore = null, options = {}) {
         (row) => row.dataset.object === anchor.object && row.dataset.kind === anchor.kind,
       )
     ) {
-      if (!(background && prevFrontier !== null && String(page.frontier) === String(prevFrontier) && !listChanged)) {
+      const sameImmutableSelection =
+        background &&
+        !listChanged &&
+        !state.revisions &&
+        !state.content &&
+        !state.links &&
+        IMMUTABLE_EXPLORER_KINDS.has(state.selected?.kind);
+      const sameFrontier = background && prevFrontier !== null && String(page.frontier) === String(prevFrontier) && !listChanged;
+      if (!sameFrontier && !sameImmutableSelection) {
         await readSelection(state.selected, controller, detailScroll);
       }
     } else {
@@ -1950,10 +2047,14 @@ async function refresh(restore = null, options = {}) {
       renderEmpty($("detail-body"), "选择一条记忆", "点击列表中的记忆、方法或待定条目即可查看正文。");
     }
   } catch {
+    failed = true;
     if (state.controller === controller && !controller.signal.aborted) {
       if (background && state.active) {
-        $("connection-status").textContent = "连接波动，稍后重试";
-        notice("读取暂时波动，已保留当前内容，稍后自动重试。");
+        backgroundFailures += 1;
+        if (backgroundFailures >= 3) {
+          $("connection-status").textContent = "连接波动，稍后重试";
+          notice("读取暂时波动，已保留当前内容，稍后自动重试。");
+        }
         return;
       }
       clear();
@@ -1975,6 +2076,9 @@ async function refresh(restore = null, options = {}) {
       notice("daemon 或读取暂不可用，旧内容已清除。");
     }
   } finally {
+    if (!failed && !controller.signal.aborted && state.controller === controller) {
+      backgroundFailures = 0;
+    }
     if (state.controller === controller) {
       state.controller = null;
       setLoading($("memory-items"), false);
@@ -2884,7 +2988,7 @@ document.addEventListener("visibilitychange", () => {
     directory.controller?.abort();
     directory.controller = null;
   } else if (state.active) {
-    if (!poller) poller = setInterval(() => refresh(null, { background: true }), 5000);
+    if (!poller) poller = setInterval(() => refresh(null, { background: true }), POLL_INTERVAL_MS);
     refresh(null, { background: true });
   }
 });
@@ -2899,7 +3003,7 @@ async function start() {
     state.active = true;
     $("search-open").disabled = false;
     clearInterval(poller);
-    poller = setInterval(() => refresh(null, { background: true }), 5000);
+    poller = setInterval(() => refresh(null, { background: true }), POLL_INTERVAL_MS);
     route("memories");
   } catch {
     closed("无法连接本地 EverTrace 服务，请确认服务正在运行后刷新页面。");

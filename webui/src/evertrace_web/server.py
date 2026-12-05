@@ -160,7 +160,7 @@ class App:
         disconnected = asyncio.Event()
         loop = asyncio.get_running_loop()
         slow_route = scope.get("path") in ("/api/export", "/api/export-download", "/api/host-check")
-        deadline = loop.time() + (36 if slow_route else 5)
+        deadline = loop.time() + (36 if slow_route else 9)
         started = False
 
         async def incoming():
@@ -735,6 +735,7 @@ class App:
                     data = {"conflict": True}
                 else:
                     page = result["page"]
+                    item_count = len(page["episodes"]) if page.get("episodes") else len(page.get("legacy_digests") or [])
                     data = {
                         "html": self.templates.get_template("session_episodes_items.html").render(
                             timeline=page, start_index=start_index, descending=descending
@@ -742,6 +743,7 @@ class App:
                         "state": page["state"],
                         "frontier": str(page["frontier"]),
                         "next_cursor": page["next_cursor"],
+                        "count": item_count,
                         "matching_count": str(page["matching_count"]) if page["matching_count"] is not None else None,
                         "pending_uncut_count": page["pending_uncut_count"],
                     }
