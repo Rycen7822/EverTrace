@@ -8,8 +8,9 @@ use evertrace_domain::{
     procedure::{ProcedureRevision, ProcedureScope},
     revision::RevisionId,
     semantic::{
-        Atom, AtomLifecycleStatus, AtomProposalPayload, AtomScope, ProcedureProposalPayload,
-        ProposalOperation, ProposalPayload, ProposalTargetId, ProposalTargetKind, SemanticDigest,
+        Atom, AtomDraft, AtomLifecycleStatus, AtomProposalPayload, AtomScope,
+        ProcedureProposalPayload, ProposalPayload, ProposalTargetId, ProposalTargetKind,
+        SemanticDigest,
     },
 };
 use evertrace_store::{
@@ -63,6 +64,43 @@ pub(super) struct ActiveApplyCtx<'a> {
     pub repo_id: RepositoryId,
     pub scope: &'a EventScope,
     pub occurred_at_us: i64,
+}
+
+impl ActiveApplyCtx<'_> {
+    fn emit_proposal(
+        &self,
+        events: &mut Vec<JournalEventDraft>,
+        evidence_refs: &[String],
+        source_refs: &[String],
+        target: (ProposalTargetId, RevisionId),
+        payload: ProposalPayload,
+    ) -> Result<bool, SemanticServiceError> {
+        let (target_kind, operation) = match &payload {
+            ProposalPayload::Atom(pl) => (ProposalTargetKind::Atom, pl.operation()),
+            ProposalPayload::Procedure(pl) => (ProposalTargetKind::Procedure, pl.operation()),
+            _ => return Ok(false),
+        };
+        let admission = deletion_admission_for_refs(self.snapshot, evidence_refs)?;
+        let emit = EmitCtx {
+            view: self.view,
+            deletion_admission: &admission,
+            scope: self.scope,
+            config_hash: self.job.config_hash,
+            occurred_at_us: self.occurred_at_us,
+            algorithm_revision: KIND,
+            evidence_digests: Vec::new(),
+        };
+        Ok(emit.submit_proposal(
+            events,
+            evidence_refs,
+            source_refs,
+            target_kind,
+            Some(target.0),
+            Some(target.1),
+            operation,
+            payload,
+        ))
+    }
 }
 
 fn atom_scope_label(scope: &AtomScope) -> String {
@@ -257,7 +295,7 @@ pub(super) fn prepare_active_calls(
         }
     }
 
-    clusters.sort_by(|a, b| b.0.cmp(&a.0));
+    clusters.sort_by_key(|b| std::cmp::Reverse(b.0));
     clusters.truncate(remaining_budget);
 
     clusters
@@ -448,24 +486,6 @@ fn select_op_evidence(
     Some((evidence_refs, source_refs, max_time_us))
 }
 
-fn atom_to_draft(atom: &Atom) -> evertrace_domain::semantic::AtomDraft {
-    evertrace_domain::semantic::AtomDraft {
-        kind: atom.kind,
-        epistemic_status: atom.epistemic_status,
-        value: atom.value.clone(),
-        scope: atom.scope.clone(),
-        applicability_expr: atom.applicability_expr.clone(),
-        future_cue_lifecycle_exprs: atom.future_cue_lifecycle_exprs.clone(),
-        validity_interval: atom.validity_interval.clone(),
-        provenance: atom.provenance.clone(),
-        source_observation_refs: atom.source_observation_refs.clone(),
-        evidence_refs: atom.evidence_refs.clone(),
-        supersedes_revision_refs: atom.supersedes_revision_refs.clone(),
-        supports_revision_refs: atom.supports_revision_refs.clone(),
-        contradicts_revision_refs: atom.contradicts_revision_refs.clone(),
-    }
-}
-
 pub(super) fn apply_active_ops(
     ctx: &ActiveApplyCtx<'_>,
     cluster: &ActiveCluster,
@@ -525,7 +545,7 @@ pub(super) fn apply_active_ops(
                         let Some(refined) = op.refined_atom.as_deref() else {
                             continue;
                         };
-                        let base_draft = atom_to_draft(live);
+                        let base_draft = AtomDraft::from(live);
                         let merged_ev =
                             merge_bounded_refs(&live.evidence_refs, &source_refs, MAX_DOMAIN_REFS);
                         let Some(next_draft) =
@@ -540,26 +560,13 @@ pub(super) fn apply_active_ops(
                         if payload.validate().is_err() {
                             continue;
                         }
-                        let admission = deletion_admission_for_refs(ctx.snapshot, &evidence_refs)?;
-                        let emit = EmitCtx {
-                            view: ctx.view,
-                            deletion_admission: &admission,
-                            scope: ctx.scope,
-                            config_hash: ctx.job.config_hash,
-                            occurred_at_us: ctx.occurred_at_us,
-                            algorithm_revision: KIND,
-                            evidence_digests: Vec::new(),
-                        };
-                        if emit.submit_proposal(
+                        if ctx.emit_proposal(
                             &mut events,
                             &evidence_refs,
                             &source_refs,
-                            ProposalTargetKind::Atom,
-                            Some(ProposalTargetId::Atom(live.atom_id)),
-                            Some(live.revision_id),
-                            ProposalOperation::Replace,
+                            (ProposalTargetId::Atom(live.atom_id), live.revision_id),
                             ProposalPayload::Atom(Box::new(payload)),
-                        ) {
+                        )? {
                             targeted_atoms.insert(atom_id);
                             applied = applied.saturating_add(1);
                         }
@@ -612,7 +619,7 @@ pub(super) fn apply_active_ops(
                                 MAX_DOMAIN_REFS,
                             );
                         }
-                        let mut base_draft = atom_to_draft(live);
+                        let mut base_draft = AtomDraft::from(live);
                         base_draft.supersedes_revision_refs = merged_revision_refs.clone();
                         let Some(mut next_draft) =
                             build_refined_atom_draft(&base_draft, refined, merged_ev.clone())
@@ -632,27 +639,13 @@ pub(super) fn apply_active_ops(
                         }
                         let combined_evidence =
                             merge_bounded_refs(&merged_ev, &evidence_refs, MAX_DOMAIN_REFS);
-                        let admission =
-                            deletion_admission_for_refs(ctx.snapshot, &combined_evidence)?;
-                        let emit = EmitCtx {
-                            view: ctx.view,
-                            deletion_admission: &admission,
-                            scope: ctx.scope,
-                            config_hash: ctx.job.config_hash,
-                            occurred_at_us: ctx.occurred_at_us,
-                            algorithm_revision: KIND,
-                            evidence_digests: Vec::new(),
-                        };
-                        if emit.submit_proposal(
+                        if ctx.emit_proposal(
                             &mut events,
                             &combined_evidence,
                             &source_refs,
-                            ProposalTargetKind::Atom,
-                            Some(ProposalTargetId::Atom(live.atom_id)),
-                            Some(live.revision_id),
-                            ProposalOperation::Merge,
+                            (ProposalTargetId::Atom(live.atom_id), live.revision_id),
                             ProposalPayload::Atom(Box::new(payload)),
-                        ) {
+                        )? {
                             for atom in inputs {
                                 targeted_atoms.insert(atom.atom_id);
                             }
@@ -675,26 +668,13 @@ pub(super) fn apply_active_ops(
                         if payload.validate().is_err() {
                             continue;
                         }
-                        let admission = deletion_admission_for_refs(ctx.snapshot, &evidence_refs)?;
-                        let emit = EmitCtx {
-                            view: ctx.view,
-                            deletion_admission: &admission,
-                            scope: ctx.scope,
-                            config_hash: ctx.job.config_hash,
-                            occurred_at_us: ctx.occurred_at_us,
-                            algorithm_revision: KIND,
-                            evidence_digests: Vec::new(),
-                        };
-                        if emit.submit_proposal(
+                        if ctx.emit_proposal(
                             &mut events,
                             &evidence_refs,
                             &source_refs,
-                            ProposalTargetKind::Atom,
-                            Some(ProposalTargetId::Atom(live.atom_id)),
-                            Some(live.revision_id),
-                            ProposalOperation::Deprecate,
+                            (ProposalTargetId::Atom(live.atom_id), live.revision_id),
                             ProposalPayload::Atom(Box::new(payload)),
-                        ) {
+                        )? {
                             targeted_atoms.insert(atom_id);
                             applied = applied.saturating_add(1);
                         }
@@ -769,27 +749,16 @@ pub(super) fn apply_active_ops(
                         }
                         let combined_evidence =
                             merge_bounded_refs(&merged_ev, &evidence_refs, MAX_DOMAIN_REFS);
-                        let admission =
-                            deletion_admission_for_refs(ctx.snapshot, &combined_evidence)?;
-                        let emit = EmitCtx {
-                            view: ctx.view,
-                            deletion_admission: &admission,
-                            scope: ctx.scope,
-                            config_hash: ctx.job.config_hash,
-                            occurred_at_us: ctx.occurred_at_us,
-                            algorithm_revision: KIND,
-                            evidence_digests: Vec::new(),
-                        };
-                        if emit.submit_proposal(
+                        if ctx.emit_proposal(
                             &mut events,
                             &combined_evidence,
                             &source_refs,
-                            ProposalTargetKind::Procedure,
-                            Some(ProposalTargetId::Procedure(live.procedure_id)),
-                            Some(live.revision_id),
-                            ProposalOperation::Replace,
+                            (
+                                ProposalTargetId::Procedure(live.procedure_id),
+                                live.revision_id,
+                            ),
                             ProposalPayload::Procedure(Box::new(payload)),
-                        ) {
+                        )? {
                             targeted_procs.insert(proc_id);
                             applied = applied.saturating_add(1);
                         }
@@ -859,27 +828,16 @@ pub(super) fn apply_active_ops(
                         }
                         let combined_evidence =
                             merge_bounded_refs(&merged_ev, &evidence_refs, MAX_DOMAIN_REFS);
-                        let admission =
-                            deletion_admission_for_refs(ctx.snapshot, &combined_evidence)?;
-                        let emit = EmitCtx {
-                            view: ctx.view,
-                            deletion_admission: &admission,
-                            scope: ctx.scope,
-                            config_hash: ctx.job.config_hash,
-                            occurred_at_us: ctx.occurred_at_us,
-                            algorithm_revision: KIND,
-                            evidence_digests: Vec::new(),
-                        };
-                        if emit.submit_proposal(
+                        if ctx.emit_proposal(
                             &mut events,
                             &combined_evidence,
                             &source_refs,
-                            ProposalTargetKind::Procedure,
-                            Some(ProposalTargetId::Procedure(live.procedure_id)),
-                            Some(live.revision_id),
-                            ProposalOperation::Merge,
+                            (
+                                ProposalTargetId::Procedure(live.procedure_id),
+                                live.revision_id,
+                            ),
                             ProposalPayload::Procedure(Box::new(payload)),
-                        ) {
+                        )? {
                             for proc in inputs {
                                 targeted_procs.insert(proc.procedure_id);
                             }
@@ -902,26 +860,16 @@ pub(super) fn apply_active_ops(
                         if payload.validate().is_err() {
                             continue;
                         }
-                        let admission = deletion_admission_for_refs(ctx.snapshot, &evidence_refs)?;
-                        let emit = EmitCtx {
-                            view: ctx.view,
-                            deletion_admission: &admission,
-                            scope: ctx.scope,
-                            config_hash: ctx.job.config_hash,
-                            occurred_at_us: ctx.occurred_at_us,
-                            algorithm_revision: KIND,
-                            evidence_digests: Vec::new(),
-                        };
-                        if emit.submit_proposal(
+                        if ctx.emit_proposal(
                             &mut events,
                             &evidence_refs,
                             &source_refs,
-                            ProposalTargetKind::Procedure,
-                            Some(ProposalTargetId::Procedure(live.procedure_id)),
-                            Some(live.revision_id),
-                            ProposalOperation::Deprecate,
+                            (
+                                ProposalTargetId::Procedure(live.procedure_id),
+                                live.revision_id,
+                            ),
                             ProposalPayload::Procedure(Box::new(payload)),
-                        ) {
+                        )? {
                             targeted_procs.insert(proc_id);
                             applied = applied.saturating_add(1);
                         }

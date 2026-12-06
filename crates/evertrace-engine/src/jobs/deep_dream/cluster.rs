@@ -3,17 +3,17 @@ use std::str::FromStr;
 
 use evertrace_domain::{
     ids::{RepositoryId, WorktreeId},
-    procedure::{ProcedureRevision, ProcedureScope},
+    procedure::ProcedureRevision,
     revision::RevisionId,
     semantic::{
-        AtomProposalPayload, AtomScope, ProposalCreatedBy, ProposalPayload, ProposalTargetKind,
+        AtomProposalPayload, ProposalCreatedBy, ProposalPayload, ProposalTargetKind,
         RevisionProposal,
     },
 };
 use evertrace_store::{SemanticCurrentView, projections::CurrentFacts};
 
 use super::super::asset_extraction::reconcile::{
-    atom_search_text, feature_set, lexical_similarity,
+    atom_search_text, feature_set, lexical_similarity, proposal_scope_target,
 };
 use super::{KIND, group_indices, procedure_search_text};
 
@@ -70,60 +70,10 @@ pub(super) fn proposal_scoped_target(
     view: &SemanticCurrentView,
     procedures: &BTreeMap<RevisionId, ProcedureRevision>,
 ) -> Option<ScopedTarget> {
-    match &proposal.payload {
-        ProposalPayload::Atom(payload) => {
-            let scope = match payload.as_ref() {
-                AtomProposalPayload::Create { draft }
-                | AtomProposalPayload::Replace { draft }
-                | AtomProposalPayload::Merge { draft, .. }
-                | AtomProposalPayload::Reclassify { draft } => &draft.scope,
-                AtomProposalPayload::Deprecate { .. } => {
-                    let base = proposal.base_revision_id?;
-                    &view.atom_revisions.get(&base)?.scope
-                }
-                AtomProposalPayload::Split { .. } => return None,
-            };
-            match *scope {
-                AtomScope::Repository {
-                    repository_instance_id,
-                } => Some(ScopedTarget {
-                    repo_id: repository_instance_id,
-                    worktree_id: None,
-                }),
-                AtomScope::Worktree {
-                    repository_instance_id,
-                    worktree_instance_id,
-                } => Some(ScopedTarget {
-                    repo_id: repository_instance_id,
-                    worktree_id: Some(worktree_instance_id),
-                }),
-                AtomScope::Global | AtomScope::Task { .. } => None,
-            }
-        }
-        ProposalPayload::Procedure(payload) => {
-            let scope = if let Some(draft) = payload.draft() {
-                draft.scope
-            } else {
-                let base = proposal.base_revision_id?;
-                procedures.get(&base)?.draft.scope
-            };
-            match scope {
-                ProcedureScope::Repository { repository_id } => Some(ScopedTarget {
-                    repo_id: repository_id,
-                    worktree_id: None,
-                }),
-                ProcedureScope::Worktree {
-                    repository_id,
-                    worktree_id,
-                } => Some(ScopedTarget {
-                    repo_id: repository_id,
-                    worktree_id: Some(worktree_id),
-                }),
-                ProcedureScope::Global => None,
-            }
-        }
-        ProposalPayload::CoreMembership(_) | ProposalPayload::ReservedTarget { .. } => None,
-    }
+    proposal_scope_target(proposal, view, procedures).map(|(repo_id, worktree_id)| ScopedTarget {
+        repo_id,
+        worktree_id,
+    })
 }
 
 fn proposal_features_and_kind(

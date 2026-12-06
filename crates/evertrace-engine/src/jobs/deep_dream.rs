@@ -512,18 +512,23 @@ pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     text[..end].to_owned()
 }
 
+fn resolve_direct_obs_ref(snapshot: &CurrentFacts, reference: &str) -> Option<String> {
+    if SourceObservationId::from_str(reference).is_ok() {
+        return Some(reference.to_owned());
+    }
+    let receipt_id = SourceReceiptId::from_str(reference).ok()?;
+    let (receipt, _) = snapshot.source_receipt(receipt_id)?;
+    Some(receipt.source_observation_id.to_string())
+}
+
 pub(super) fn collect_digest_direct_obs_refs(
     snapshot: &CurrentFacts,
     digest: &SemanticDigest,
     out: &mut BTreeSet<String>,
 ) {
     for direct in &digest.selected_direct_refs {
-        if SourceObservationId::from_str(direct).is_ok() {
-            out.insert(direct.clone());
-        } else if let Ok(receipt_id) = SourceReceiptId::from_str(direct)
-            && let Some((receipt, _)) = snapshot.source_receipt(receipt_id)
-        {
-            out.insert(receipt.source_observation_id.to_string());
+        if let Some(obs_ref) = resolve_direct_obs_ref(snapshot, direct) {
+            out.insert(obs_ref);
         }
     }
 }
@@ -610,15 +615,9 @@ pub(super) fn collect_grounded_digests_and_snippets(
     let mut obs_to_check: BTreeSet<String> = BTreeSet::new();
     let mut snippet_candidates: BTreeSet<String> = BTreeSet::new();
     for r in cited_refs {
-        if SourceObservationId::from_str(r).is_ok() {
-            obs_to_check.insert(r.clone());
-            snippet_candidates.insert(r.clone());
-        } else if let Ok(receipt_id) = SourceReceiptId::from_str(r)
-            && let Some((receipt, _)) = snapshot.source_receipt(receipt_id)
-        {
-            let obs_str = receipt.source_observation_id.to_string();
-            obs_to_check.insert(obs_str.clone());
-            snippet_candidates.insert(obs_str);
+        if let Some(obs_ref) = resolve_direct_obs_ref(snapshot, r) {
+            obs_to_check.insert(obs_ref.clone());
+            snippet_candidates.insert(obs_ref);
         }
     }
     for (_, _, _, d) in &ranked_digests {
@@ -641,12 +640,8 @@ pub(super) fn collect_grounded_digests_and_snippets(
         }
         selected_digests.push(digest_to_summary(digest));
         for direct in digest.selected_direct_refs.iter().take(4) {
-            if SourceObservationId::from_str(direct).is_ok() {
-                snippet_candidates.insert(direct.clone());
-            } else if let Ok(receipt_id) = SourceReceiptId::from_str(direct)
-                && let Some((receipt, _)) = snapshot.source_receipt(receipt_id)
-            {
-                snippet_candidates.insert(receipt.source_observation_id.to_string());
+            if let Some(obs_ref) = resolve_direct_obs_ref(snapshot, direct) {
+                snippet_candidates.insert(obs_ref);
             }
         }
         if selected_digests.len() >= MAX_DIGESTS_PER_PROMPT {
@@ -808,41 +803,21 @@ pub(super) fn format_review_reason(short_reason: Option<&str>) -> String {
     }
 }
 
-pub(super) fn normalize_conflict_text(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
 pub(super) fn deep_dream_atom_conflicts(draft: &AtomDraft, existing: &Atom) -> bool {
-    if existing.lifecycle_status != AtomLifecycleStatus::Active
-        || !(existing.scope.contains(&draft.scope) || draft.scope.contains(&existing.scope))
-    {
-        return false;
-    }
-    if normalize_conflict_text(&existing.value.text) == normalize_conflict_text(&draft.value.text) {
+    if draft.conflicts_with_active_atom(existing) {
         return true;
     }
-    if (existing.kind == draft.kind || existing.kind.is_normative())
-        && normalize_conflict_text(&existing.value.subject)
-            == normalize_conflict_text(&draft.value.subject)
-        && normalize_conflict_text(&existing.value.predicate)
-            == normalize_conflict_text(&draft.value.predicate)
+    if existing.lifecycle_status == AtomLifecycleStatus::Active
+        && existing.kind.is_normative()
+        && (existing.scope.contains(&draft.scope) || draft.scope.contains(&existing.scope))
     {
-        return true;
-    }
-    if existing.kind.is_normative() {
         let draft_features = feature_set(&super::asset_extraction::reconcile::atom_search_text(
             &draft.value,
         ));
         let existing_features = feature_set(&super::asset_extraction::reconcile::atom_search_text(
             &existing.value,
         ));
-        if lexical_similarity(&draft_features, &existing_features) >= 0.45 {
-            return true;
-        }
+        return lexical_similarity(&draft_features, &existing_features) >= 0.45;
     }
     false
 }

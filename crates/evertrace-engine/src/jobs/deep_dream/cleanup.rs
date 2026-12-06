@@ -767,6 +767,29 @@ pub(super) fn try_auto_accept_descriptive(
     ]))
 }
 
+fn admit_pending_successor(
+    ctx: &CleanupApplyCtx<'_>,
+    next: &mut RevisionProposal,
+) -> Result<bool, SemanticServiceError> {
+    let all_refs = merge_bounded_refs(
+        &next.evidence_refs,
+        &next.source_cohort_refs,
+        MAX_DOMAIN_REFS,
+    );
+    let admission = deletion_admission_for_refs(ctx.snapshot, &all_refs)?;
+    let base_atom = next
+        .base_revision_id
+        .and_then(|id| ctx.view.atom_revisions.get(&id));
+    match admission.classify_proposal(next, base_atom)? {
+        ObjectDeletionCandidateAdmission::Clear => Ok(true),
+        ObjectDeletionCandidateAdmission::FixedSuppression => Ok(false),
+        ObjectDeletionCandidateAdmission::HistoricalConflict { .. } => {
+            next.eligibility = ProposalEligibility::ManualRequired;
+            Ok(true)
+        }
+    }
+}
+
 pub(super) fn apply_cleanup_decisions(
     ctx: &CleanupApplyCtx<'_>,
     cluster: &PendingCluster,
@@ -829,21 +852,8 @@ pub(super) fn apply_cleanup_decisions(
                 ) else {
                     continue;
                 };
-                let all_refs = merge_bounded_refs(
-                    &next.evidence_refs,
-                    &next.source_cohort_refs,
-                    MAX_DOMAIN_REFS,
-                );
-                let admission = deletion_admission_for_refs(ctx.snapshot, &all_refs)?;
-                let base_atom = next
-                    .base_revision_id
-                    .and_then(|id| ctx.view.atom_revisions.get(&id));
-                match admission.classify_proposal(&next, base_atom)? {
-                    ObjectDeletionCandidateAdmission::Clear => {}
-                    ObjectDeletionCandidateAdmission::FixedSuppression => continue,
-                    ObjectDeletionCandidateAdmission::HistoricalConflict { .. } => {
-                        next.eligibility = ProposalEligibility::ManualRequired;
-                    }
+                if !admit_pending_successor(ctx, &mut next)? {
+                    continue;
                 }
                 handled.insert(proposal_id);
                 events.push(system_event(
@@ -938,21 +948,8 @@ pub(super) fn apply_cleanup_decisions(
                 ) else {
                     continue;
                 };
-                let all_refs = merge_bounded_refs(
-                    &next_keeper.evidence_refs,
-                    &next_keeper.source_cohort_refs,
-                    MAX_DOMAIN_REFS,
-                );
-                let admission = deletion_admission_for_refs(ctx.snapshot, &all_refs)?;
-                let base_atom = next_keeper
-                    .base_revision_id
-                    .and_then(|id| ctx.view.atom_revisions.get(&id));
-                match admission.classify_proposal(&next_keeper, base_atom)? {
-                    ObjectDeletionCandidateAdmission::Clear => {}
-                    ObjectDeletionCandidateAdmission::FixedSuppression => continue,
-                    ObjectDeletionCandidateAdmission::HistoricalConflict { .. } => {
-                        next_keeper.eligibility = ProposalEligibility::ManualRequired;
-                    }
+                if !admit_pending_successor(ctx, &mut next_keeper)? {
+                    continue;
                 }
                 let mut superseded_losers = Vec::with_capacity(losers.len());
                 for (_, loser_live) in &losers {

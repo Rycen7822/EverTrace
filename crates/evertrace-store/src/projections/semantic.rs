@@ -2083,30 +2083,6 @@ fn validate_accepted_edit_boundary(
     Ok(Some(original_id))
 }
 
-fn normalize_conflict_text(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-fn deep_dream_atom_conflicts(draft: &AtomDraft, existing: &Atom) -> bool {
-    if existing.lifecycle_status != AtomLifecycleStatus::Active
-        || !(existing.scope.contains(&draft.scope) || draft.scope.contains(&existing.scope))
-    {
-        return false;
-    }
-    if normalize_conflict_text(&existing.value.text) == normalize_conflict_text(&draft.value.text) {
-        return true;
-    }
-    (existing.kind == draft.kind || existing.kind.is_normative())
-        && normalize_conflict_text(&existing.value.subject)
-            == normalize_conflict_text(&draft.value.subject)
-        && normalize_conflict_text(&existing.value.predicate)
-            == normalize_conflict_text(&draft.value.predicate)
-}
-
 fn validate_deep_dream_descriptive_command(
     current_atoms: &BTreeMap<AtomId, (Atom, u64)>,
     current_proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
@@ -2204,7 +2180,7 @@ fn validate_deep_dream_descriptive_command(
             .values()
             .map(|(atom, _)| atom)
             .chain(accepted_atoms_in_command.iter().copied())
-            .any(|existing| deep_dream_atom_conflicts(draft, existing))
+            .any(|existing| draft.conflicts_with_active_atom(existing))
         {
             return Err(error);
         }

@@ -515,6 +515,24 @@ impl AtomDraft {
             && current.validity_interval == self.validity_interval
     }
 
+    pub fn conflicts_with_active_atom(&self, existing: &Atom) -> bool {
+        if existing.lifecycle_status != AtomLifecycleStatus::Active
+            || !(existing.scope.contains(&self.scope) || self.scope.contains(&existing.scope))
+        {
+            return false;
+        }
+        if normalize_conflict_text(&existing.value.text)
+            == normalize_conflict_text(&self.value.text)
+        {
+            return true;
+        }
+        (existing.kind == self.kind || existing.kind.is_normative())
+            && normalize_conflict_text(&existing.value.subject)
+                == normalize_conflict_text(&self.value.subject)
+            && normalize_conflict_text(&existing.value.predicate)
+                == normalize_conflict_text(&self.value.predicate)
+    }
+
     pub fn semantic_digest(&self) -> Result<[u8; 32], SemanticError> {
         self.validate_unprivileged()?;
         let serialized = toml::to_string(self).map_err(|_| SemanticError::InvalidAtom)?;
@@ -1071,4 +1089,12 @@ fn strictly_sorted<T: Ord>(values: &[T]) -> bool {
 
 fn contains_all<T: Eq>(values: &[T], required: &[T]) -> bool {
     required.iter().all(|value| values.contains(value))
+}
+
+fn normalize_conflict_text(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }

@@ -129,16 +129,23 @@ fn sample_procedure_draft(scope: ProcedureScope, title: &str) -> ProcedureDraft 
 }
 
 fn build_proposal(
-    target_kind: ProposalTargetKind,
-    operation: ProposalOperation,
-    target_id: Option<ProposalTargetId>,
-    base_revision_id: Option<RevisionId>,
+    target: Option<(ProposalTargetId, RevisionId)>,
     payload: ProposalPayload,
     evidence_refs: Vec<String>,
     source_cohort_refs: Vec<String>,
     created_by: ProposalCreatedBy,
     created_at_us: i64,
 ) -> RevisionProposal {
+    let (target_kind, operation) = match &payload {
+        ProposalPayload::Atom(pl) => (ProposalTargetKind::Atom, pl.operation()),
+        ProposalPayload::Procedure(pl) => (ProposalTargetKind::Procedure, pl.operation()),
+        ProposalPayload::CoreMembership(pl) => (ProposalTargetKind::CoreMembership, pl.operation()),
+        ProposalPayload::ReservedTarget { .. } => unreachable!(),
+    };
+    let (target_id, base_revision_id) = match target {
+        Some((id, rev)) => (Some(id), Some(rev)),
+        None => (None, None),
+    };
     let mut ev = evidence_refs;
     ev.sort();
     ev.dedup();
@@ -530,9 +537,6 @@ fn clustering_groups_overlapping_agent_proposals_excludes_user_and_global_and_an
         repository_instance_id: repo,
     };
     let p1 = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -548,9 +552,6 @@ fn clustering_groups_overlapping_agent_proposals_excludes_user_and_global_and_an
         1_000,
     );
     let p2 = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -566,9 +567,6 @@ fn clustering_groups_overlapping_agent_proposals_excludes_user_and_global_and_an
         2_000,
     );
     let user_p = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -584,9 +582,6 @@ fn clustering_groups_overlapping_agent_proposals_excludes_user_and_global_and_an
         2_500,
     );
     let global_p = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -602,9 +597,6 @@ fn clustering_groups_overlapping_agent_proposals_excludes_user_and_global_and_an
         3_000,
     );
     let task_p = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -648,9 +640,6 @@ fn clustering_groups_overlapping_agent_proposals_excludes_user_and_global_and_an
 
     // New neighbor joining at seq 15 re-activates the cluster.
     let p3 = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -686,9 +675,6 @@ fn cleanup_enforces_merge_refine_reject_defer_and_normative_downgrade_guard() {
         repository_instance_id: repo,
     };
     let keeper = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -704,9 +690,6 @@ fn cleanup_enforces_merge_refine_reject_defer_and_normative_downgrade_guard() {
         1_000,
     );
     let loser = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -722,9 +705,6 @@ fn cleanup_enforces_merge_refine_reject_defer_and_normative_downgrade_guard() {
         1_500,
     );
     let reject_me = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -740,9 +720,6 @@ fn cleanup_enforces_merge_refine_reject_defer_and_normative_downgrade_guard() {
         1_600,
     );
     let defer_me = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -925,9 +902,6 @@ fn auto_accept_descriptive_gate_enforces_corroboration_conflict_deletion_and_ord
         d2.semantic_digest_id.to_string(),
     ];
     let good_digests = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: good_digests_draft,
@@ -950,9 +924,6 @@ fn auto_accept_descriptive_gate_enforces_corroboration_conflict_deletion_and_ord
     );
     good_sessions_draft.evidence_refs = vec![obs1.to_string(), obs2.to_string()];
     let good_sessions = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: good_sessions_draft,
@@ -963,9 +934,6 @@ fn auto_accept_descriptive_gate_enforces_corroboration_conflict_deletion_and_ord
         4_100,
     );
     let dangling_ref = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -983,9 +951,6 @@ fn auto_accept_descriptive_gate_enforces_corroboration_conflict_deletion_and_ord
         4_150,
     );
     let single_digest_only = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -1001,9 +966,6 @@ fn auto_accept_descriptive_gate_enforces_corroboration_conflict_deletion_and_ord
         4_200,
     );
     let normative = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -1160,9 +1122,6 @@ fn auto_accept_descriptive_gate_enforces_corroboration_conflict_deletion_and_ord
         },
     );
     let prop_with_tombstoned_digest = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(
@@ -1232,7 +1191,7 @@ fn auto_accept_descriptive_gate_enforces_corroboration_conflict_deletion_and_ord
     let sup_job_id = JobId::new_v7();
     let sup_event = ObjectDeletionLedgerEvent {
         schema_version: 1,
-        target: sup_target.clone(),
+        target: sup_target,
         phase: ObjectDeletionPhase::Purged,
         exact_revision_ids: vec![RevisionId::new_v7()],
         semantic_kind_hash: "00".repeat(32),
@@ -1327,9 +1286,6 @@ fn auto_accept_descriptive_gate_enforces_corroboration_conflict_deletion_and_ord
         d_sup_receipt.semantic_digest_id.to_string(),
     ];
     let prop_sup = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: prop_sup_draft,
@@ -1529,9 +1485,6 @@ fn plan_jobs_honors_cooldown_delta_and_runtime_job_seq_watermark() {
     };
 
     let p1 = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(AtomKind::Claim, repo_scope.clone(), "s1", "t1"),
@@ -1542,9 +1495,6 @@ fn plan_jobs_honors_cooldown_delta_and_runtime_job_seq_watermark() {
         1_000,
     );
     let p2 = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
             draft: sample_atom_draft(AtomKind::Claim, repo_scope, "s2", "t2"),
@@ -1677,10 +1627,10 @@ fn procedure_merge_and_deprecate_acceptance_emit_expected_state_events_and_super
     let mut merged_refs = vec![proc1.revision_id, proc2.revision_id];
     merged_refs.sort();
     let merge_prop = build_proposal(
-        ProposalTargetKind::Procedure,
-        ProposalOperation::Merge,
-        Some(ProposalTargetId::Procedure(proc1.procedure_id)),
-        Some(proc1.revision_id),
+        Some((
+            ProposalTargetId::Procedure(proc1.procedure_id),
+            proc1.revision_id,
+        )),
         ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Merge {
             draft: sample_procedure_draft(proc_scope, "Merged Proc"),
             merged_revision_refs: merged_refs.clone(),
@@ -1691,10 +1641,10 @@ fn procedure_merge_and_deprecate_acceptance_emit_expected_state_events_and_super
         2_000,
     );
     let competing_on_proc2 = build_proposal(
-        ProposalTargetKind::Procedure,
-        ProposalOperation::Replace,
-        Some(ProposalTargetId::Procedure(proc2.procedure_id)),
-        Some(proc2.revision_id),
+        Some((
+            ProposalTargetId::Procedure(proc2.procedure_id),
+            proc2.revision_id,
+        )),
         ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Replace {
             draft: sample_procedure_draft(proc_scope, "Competing update on proc 2"),
         })),
@@ -1704,10 +1654,10 @@ fn procedure_merge_and_deprecate_acceptance_emit_expected_state_events_and_super
         2_100,
     );
     let dep_prop = build_proposal(
-        ProposalTargetKind::Procedure,
-        ProposalOperation::Deprecate,
-        Some(ProposalTargetId::Procedure(proc1.procedure_id)),
-        Some(proc1.revision_id),
+        Some((
+            ProposalTargetId::Procedure(proc1.procedure_id),
+            proc1.revision_id,
+        )),
         ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Deprecate {
             reason: "Superseded by newer workflow".into(),
         })),
@@ -2060,9 +2010,6 @@ async fn deep_dream_descriptive_auto_accept_commits_through_real_store_writer() 
     );
     prop_draft.evidence_refs = vec![obs1.to_string(), obs2.to_string()];
     let prop = build_proposal(
-        ProposalTargetKind::Atom,
-        ProposalOperation::Create,
-        None,
         None,
         ProposalPayload::Atom(Box::new(AtomProposalPayload::Create { draft: prop_draft })),
         vec![obs1.to_string(), obs2.to_string()],

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use evertrace_domain::{
-    ids::{CommandId, RepositoryId, RevisionProposalId},
+    ids::{CommandId, RepositoryId, RevisionProposalId, WorktreeId},
     procedure::{ProcedureRevision, ProcedureScope},
     revision::RevisionId,
     semantic::{
@@ -421,34 +421,61 @@ pub(crate) fn procedure_scope_repo(scope: &ProcedureScope) -> Option<RepositoryI
     }
 }
 
+pub(crate) fn proposal_scope_target(
+    proposal: &RevisionProposal,
+    view: &SemanticCurrentView,
+    procedures: &BTreeMap<RevisionId, ProcedureRevision>,
+) -> Option<(RepositoryId, Option<WorktreeId>)> {
+    match &proposal.payload {
+        ProposalPayload::Atom(payload) => {
+            let scope = match payload.as_ref() {
+                AtomProposalPayload::Create { draft }
+                | AtomProposalPayload::Replace { draft }
+                | AtomProposalPayload::Merge { draft, .. }
+                | AtomProposalPayload::Reclassify { draft } => &draft.scope,
+                AtomProposalPayload::Deprecate { .. } => {
+                    let base = proposal.base_revision_id?;
+                    &view.atom_revisions.get(&base)?.scope
+                }
+                AtomProposalPayload::Split { .. } => return None,
+            };
+            match *scope {
+                AtomScope::Repository {
+                    repository_instance_id,
+                } => Some((repository_instance_id, None)),
+                AtomScope::Worktree {
+                    repository_instance_id,
+                    worktree_instance_id,
+                } => Some((repository_instance_id, Some(worktree_instance_id))),
+                AtomScope::Global | AtomScope::Task { .. } => None,
+            }
+        }
+        ProposalPayload::Procedure(payload) => {
+            let scope = if let Some(draft) = payload.draft() {
+                draft.scope
+            } else {
+                let base = proposal.base_revision_id?;
+                procedures.get(&base)?.draft.scope
+            };
+            match scope {
+                ProcedureScope::Repository { repository_id } => Some((repository_id, None)),
+                ProcedureScope::Worktree {
+                    repository_id,
+                    worktree_id,
+                } => Some((repository_id, Some(worktree_id))),
+                ProcedureScope::Global => None,
+            }
+        }
+        ProposalPayload::CoreMembership(_) | ProposalPayload::ReservedTarget { .. } => None,
+    }
+}
+
 pub(crate) fn proposal_scope_repo(
     proposal: &RevisionProposal,
     view: &SemanticCurrentView,
     procedures: &BTreeMap<RevisionId, ProcedureRevision>,
 ) -> Option<RepositoryId> {
-    match &proposal.payload {
-        ProposalPayload::Atom(payload) => match payload.as_ref() {
-            AtomProposalPayload::Create { draft }
-            | AtomProposalPayload::Replace { draft }
-            | AtomProposalPayload::Merge { draft, .. }
-            | AtomProposalPayload::Reclassify { draft } => atom_scope_repo(&draft.scope),
-            AtomProposalPayload::Deprecate { .. } => proposal
-                .base_revision_id
-                .and_then(|rev| view.atom_revisions.get(&rev))
-                .and_then(|atom| atom_scope_repo(&atom.scope)),
-            AtomProposalPayload::Split { .. } => None,
-        },
-        ProposalPayload::Procedure(payload) => payload
-            .draft()
-            .and_then(|draft| procedure_scope_repo(&draft.scope))
-            .or_else(|| {
-                proposal
-                    .base_revision_id
-                    .and_then(|rev| procedures.get(&rev))
-                    .and_then(|proc| procedure_scope_repo(&proc.draft.scope))
-            }),
-        ProposalPayload::CoreMembership(_) | ProposalPayload::ReservedTarget { .. } => None,
-    }
+    proposal_scope_target(proposal, view, procedures).map(|(repo_id, _)| repo_id)
 }
 
 pub(crate) fn latest_repo_procedures(
@@ -657,8 +684,7 @@ pub(crate) fn build_pending_reconcile_successor(
             existing
                 .source_cohort_refs
                 .len()
-                .max(MAX_PROPOSAL_SOURCE_REFS)
-                .min(MAX_DOMAIN_REFS)
+                .clamp(MAX_PROPOSAL_SOURCE_REFS, MAX_DOMAIN_REFS)
         };
         next.source_cohort_refs =
             merge_bounded_refs(&existing.source_cohort_refs, new_source_refs, cohort_cap);
@@ -671,8 +697,7 @@ pub(crate) fn build_pending_reconcile_successor(
         } else {
             old_refs
                 .len()
-                .max(MAX_PROPOSAL_SOURCE_REFS)
-                .min(MAX_DOMAIN_REFS)
+                .clamp(MAX_PROPOSAL_SOURCE_REFS, MAX_DOMAIN_REFS)
         };
         *new_refs = merge_bounded_refs(old_refs, new_refs, ref_cap);
         next.payload = payload;
