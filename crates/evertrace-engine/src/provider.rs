@@ -1236,14 +1236,6 @@ pub(crate) struct AssetExtractionOutput {
     pub atoms: Vec<ProviderExtractedAtom>,
 }
 
-#[derive(Debug)]
-pub(crate) struct AssetExtractionOutcome {
-    pub output: AssetExtractionOutput,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub wall_time_us: u64,
-}
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProcedureDistillationDigest {
@@ -1303,14 +1295,6 @@ pub(crate) struct ProcedureDistillationOp {
 pub(crate) struct ProcedureDistillationOutput {
     #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub ops: Vec<ProcedureDistillationOp>,
-}
-
-#[derive(Debug)]
-pub(crate) struct ProcedureDistillationOutcome {
-    pub output: ProcedureDistillationOutput,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub wall_time_us: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1375,14 +1359,6 @@ pub(crate) struct AssetReconcileOp {
 pub(crate) struct AssetReconcileOutput {
     #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub ops: Vec<AssetReconcileOp>,
-}
-
-#[derive(Debug)]
-pub(crate) struct AssetReconcileOutcome {
-    pub output: AssetReconcileOutput,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub wall_time_us: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1505,8 +1481,8 @@ pub(crate) struct DeepDreamCleanupOutput {
 }
 
 #[derive(Debug)]
-pub(crate) struct DeepDreamCleanupOutcome {
-    pub output: DeepDreamCleanupOutput,
+pub(crate) struct ProviderOutcome<T> {
+    pub output: T,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub wall_time_us: u64,
@@ -1573,14 +1549,6 @@ pub(crate) struct DeepDreamActiveOp {
 pub(crate) struct DeepDreamActiveInspectOutput {
     #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub ops: Vec<DeepDreamActiveOp>,
-}
-
-#[derive(Debug)]
-pub(crate) struct DeepDreamActiveInspectOutcome {
-    pub output: DeepDreamActiveInspectOutput,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub wall_time_us: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -2087,31 +2055,18 @@ impl SemanticProvider {
         input: &AssetExtractionInput,
         max_output_tokens: u64,
         admission: &F,
-    ) -> Result<AssetExtractionOutcome, ProviderError>
+    ) -> Result<ProviderOutcome<AssetExtractionOutput>, ProviderError>
     where
         F: Fn() -> Fut + Sync,
         Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
     {
-        let started = std::time::Instant::now();
         let prompt = asset_extraction_prompt();
-        let input_json = serde_json::to_string(input).map_err(|_| ProviderError::Schema)?;
-        let envelope = tokio::time::timeout(
-            self.timeout,
-            self.complete_json(&prompt, input_json, Some(max_output_tokens), admission),
-        )
-        .await
-        .map_err(|_| ProviderError::Timeout)??;
-        let (content, input_tokens, output_tokens) = response_content(self.protocol, &envelope)?;
-        let mut output = parse_asset_extraction_output(&content)?;
-        if output.atoms.len() > 2 {
+        self.complete_structured_json(&prompt, input, max_output_tokens, admission, |content| {
+            let mut output = parse_asset_extraction_output(content)?;
             output.atoms.truncate(2);
-        }
-        Ok(AssetExtractionOutcome {
-            output,
-            input_tokens,
-            output_tokens,
-            wall_time_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Ok(output)
         })
+        .await
     }
 
     pub(crate) async fn distill_procedures<F, Fut>(
@@ -2119,31 +2074,18 @@ impl SemanticProvider {
         input: &ProcedureDistillationInput,
         max_output_tokens: u64,
         admission: &F,
-    ) -> Result<ProcedureDistillationOutcome, ProviderError>
+    ) -> Result<ProviderOutcome<ProcedureDistillationOutput>, ProviderError>
     where
         F: Fn() -> Fut + Sync,
         Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
     {
-        let started = std::time::Instant::now();
         let prompt = procedure_distillation_prompt();
-        let input_json = serde_json::to_string(input).map_err(|_| ProviderError::Schema)?;
-        let envelope = tokio::time::timeout(
-            self.timeout,
-            self.complete_json(&prompt, input_json, Some(max_output_tokens), admission),
-        )
-        .await
-        .map_err(|_| ProviderError::Timeout)??;
-        let (content, input_tokens, output_tokens) = response_content(self.protocol, &envelope)?;
-        let mut output = parse_procedure_distillation_output(&content)?;
-        if output.ops.len() > 3 {
+        self.complete_structured_json(&prompt, input, max_output_tokens, admission, |content| {
+            let mut output = parse_procedure_distillation_output(content)?;
             output.ops.truncate(3);
-        }
-        Ok(ProcedureDistillationOutcome {
-            output,
-            input_tokens,
-            output_tokens,
-            wall_time_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Ok(output)
         })
+        .await
     }
 
     pub(crate) async fn reconcile_assets<F, Fut>(
@@ -2151,8 +2093,31 @@ impl SemanticProvider {
         input: &AssetReconcileInput,
         max_output_tokens: u64,
         admission: &F,
-    ) -> Result<AssetReconcileOutcome, ProviderError>
+    ) -> Result<ProviderOutcome<AssetReconcileOutput>, ProviderError>
     where
+        F: Fn() -> Fut + Sync,
+        Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
+    {
+        self.complete_structured_json(
+            ASSET_RECONCILE_SYSTEM_PROMPT,
+            input,
+            max_output_tokens,
+            admission,
+            parse_asset_reconcile_output,
+        )
+        .await
+    }
+
+    async fn complete_structured_json<I, O, F, Fut>(
+        &self,
+        prompt: &str,
+        input: &I,
+        max_output_tokens: u64,
+        admission: &F,
+        parse: impl FnOnce(&str) -> Result<O, ProviderError>,
+    ) -> Result<ProviderOutcome<O>, ProviderError>
+    where
+        I: Serialize,
         F: Fn() -> Fut + Sync,
         Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
     {
@@ -2160,18 +2125,13 @@ impl SemanticProvider {
         let input_json = serde_json::to_string(input).map_err(|_| ProviderError::Schema)?;
         let envelope = tokio::time::timeout(
             self.timeout,
-            self.complete_json(
-                ASSET_RECONCILE_SYSTEM_PROMPT,
-                input_json,
-                Some(max_output_tokens),
-                admission,
-            ),
+            self.complete_json(prompt, input_json, Some(max_output_tokens), admission),
         )
         .await
         .map_err(|_| ProviderError::Timeout)??;
         let (content, input_tokens, output_tokens) = response_content(self.protocol, &envelope)?;
-        let output = parse_asset_reconcile_output(&content)?;
-        Ok(AssetReconcileOutcome {
+        let output = parse(&content)?;
+        Ok(ProviderOutcome {
             output,
             input_tokens,
             output_tokens,
@@ -2184,28 +2144,20 @@ impl SemanticProvider {
         input: &DeepDreamCleanupInput,
         max_output_tokens: u64,
         admission: &F,
-    ) -> Result<DeepDreamCleanupOutcome, ProviderError>
+    ) -> Result<ProviderOutcome<DeepDreamCleanupOutput>, ProviderError>
     where
         F: Fn() -> Fut + Sync,
         Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
     {
-        let started = std::time::Instant::now();
         let prompt = deep_dream_cleanup_prompt();
-        let input_json = serde_json::to_string(input).map_err(|_| ProviderError::Schema)?;
-        let envelope = tokio::time::timeout(
-            self.timeout,
-            self.complete_json(&prompt, input_json, Some(max_output_tokens), admission),
+        self.complete_structured_json(
+            &prompt,
+            input,
+            max_output_tokens,
+            admission,
+            parse_deep_dream_cleanup_output,
         )
         .await
-        .map_err(|_| ProviderError::Timeout)??;
-        let (content, input_tokens, output_tokens) = response_content(self.protocol, &envelope)?;
-        let output = parse_deep_dream_cleanup_output(&content)?;
-        Ok(DeepDreamCleanupOutcome {
-            output,
-            input_tokens,
-            output_tokens,
-            wall_time_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        })
     }
 
     pub(crate) async fn deep_dream_inspect_active<F, Fut>(
@@ -2213,31 +2165,18 @@ impl SemanticProvider {
         input: &DeepDreamActiveInspectInput,
         max_output_tokens: u64,
         admission: &F,
-    ) -> Result<DeepDreamActiveInspectOutcome, ProviderError>
+    ) -> Result<ProviderOutcome<DeepDreamActiveInspectOutput>, ProviderError>
     where
         F: Fn() -> Fut + Sync,
         Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
     {
-        let started = std::time::Instant::now();
         let prompt = deep_dream_active_inspect_prompt();
-        let input_json = serde_json::to_string(input).map_err(|_| ProviderError::Schema)?;
-        let envelope = tokio::time::timeout(
-            self.timeout,
-            self.complete_json(&prompt, input_json, Some(max_output_tokens), admission),
-        )
-        .await
-        .map_err(|_| ProviderError::Timeout)??;
-        let (content, input_tokens, output_tokens) = response_content(self.protocol, &envelope)?;
-        let mut output = parse_deep_dream_active_inspect_output(&content)?;
-        if output.ops.len() > 4 {
+        self.complete_structured_json(&prompt, input, max_output_tokens, admission, |content| {
+            let mut output = parse_deep_dream_active_inspect_output(content)?;
             output.ops.truncate(4);
-        }
-        Ok(DeepDreamActiveInspectOutcome {
-            output,
-            input_tokens,
-            output_tokens,
-            wall_time_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            Ok(output)
         })
+        .await
     }
 
     pub(crate) async fn refine_phase<F, Fut>(

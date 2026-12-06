@@ -85,6 +85,45 @@ fn record_provider_usage(
     }
 }
 
+async fn run_provider_call<T, Fut>(
+    call: Fut,
+    spent_usage: &Mutex<DerivationQuotaUsage>,
+    repo_id: RepositoryId,
+    stage: &'static str,
+) -> Result<Option<T>, SemanticServiceError>
+where
+    Fut: std::future::Future<Output = Result<crate::provider::ProviderOutcome<T>, ProviderError>>,
+{
+    match call.await {
+        Ok(outcome) => {
+            record_provider_usage(
+                spent_usage,
+                outcome.input_tokens,
+                outcome.output_tokens,
+                1,
+                outcome.wall_time_us,
+            );
+            Ok(Some(outcome.output))
+        }
+        Err(ProviderError::Disabled) => Err(SemanticServiceError::BaseConflict),
+        Err(err) => {
+            tracing::warn!(
+                target: "evertrace_lifecycle",
+                job_kind = KIND,
+                repo = %repo_id,
+                stage,
+                error = ?err,
+                "deep dream provider call failed"
+            );
+            if matches!(err, ProviderError::Transport | ProviderError::Timeout) {
+                Err(SemanticServiceError::BaseConflict)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute<F, Fut>(
     writer: &crate::WriterHandle,
@@ -176,33 +215,15 @@ where
     for (cluster, call) in stage1_prompts {
         let obs_refs = call.obs_refs.clone();
         let check_refs = || check_refs_chunked(&obs_refs, &admission);
-        match provider
-            .deep_dream_cleanup(&call.input, max_out, &check_refs)
-            .await
+        if let Some(output) = run_provider_call(
+            provider.deep_dream_cleanup(&call.input, max_out, &check_refs),
+            spent_usage,
+            repo_id,
+            "cleanup",
+        )
+        .await?
         {
-            Ok(outcome) => {
-                record_provider_usage(
-                    spent_usage,
-                    outcome.input_tokens,
-                    outcome.output_tokens,
-                    1,
-                    outcome.wall_time_us,
-                );
-                stage1_results.push((cluster, outcome.output));
-            }
-            Err(ProviderError::Disabled) => return Err(SemanticServiceError::BaseConflict),
-            Err(err) => {
-                tracing::warn!(
-                    target: "evertrace_lifecycle",
-                    job_kind = KIND,
-                    repo = %repo_id,
-                    error = ?err,
-                    "deep dream cleanup provider call failed"
-                );
-                if matches!(err, ProviderError::Transport | ProviderError::Timeout) {
-                    return Err(SemanticServiceError::BaseConflict);
-                }
-            }
+            stage1_results.push((cluster, output));
         }
     }
 
@@ -210,33 +231,15 @@ where
     for call in stage2_prompts {
         let obs_refs = call.obs_refs.clone();
         let check_refs = || check_refs_chunked(&obs_refs, &admission);
-        match provider
-            .deep_dream_inspect_active(&call.input, max_out, &check_refs)
-            .await
+        if let Some(output) = run_provider_call(
+            provider.deep_dream_inspect_active(&call.input, max_out, &check_refs),
+            spent_usage,
+            repo_id,
+            "active_inspect",
+        )
+        .await?
         {
-            Ok(outcome) => {
-                record_provider_usage(
-                    spent_usage,
-                    outcome.input_tokens,
-                    outcome.output_tokens,
-                    1,
-                    outcome.wall_time_us,
-                );
-                stage2_results.push((call.cluster, outcome.output));
-            }
-            Err(ProviderError::Disabled) => return Err(SemanticServiceError::BaseConflict),
-            Err(err) => {
-                tracing::warn!(
-                    target: "evertrace_lifecycle",
-                    job_kind = KIND,
-                    repo = %repo_id,
-                    error = ?err,
-                    "deep dream active inspect provider call failed"
-                );
-                if matches!(err, ProviderError::Transport | ProviderError::Timeout) {
-                    return Err(SemanticServiceError::BaseConflict);
-                }
-            }
+            stage2_results.push((call.cluster, output));
         }
     }
 

@@ -123,6 +123,48 @@ fn proc_scope_label(scope: ProcedureScope) -> String {
     }
 }
 
+fn collect_overlapping_clusters<T: Clone>(
+    items: &[(T, u64, BTreeSet<String>)],
+    last_run_seq: u64,
+    has_new_digests: bool,
+    are_related: impl Fn(&(T, u64, BTreeSet<String>), &(T, u64, BTreeSet<String>)) -> bool,
+    wrap: impl Fn(Vec<T>) -> ActiveCluster,
+) -> Vec<(usize, ActiveCluster)> {
+    group_indices(items, are_related)
+        .into_iter()
+        .filter(|idxs| {
+            idxs.len() >= 2 && (has_new_digests || idxs.iter().any(|&i| items[i].1 > last_run_seq))
+        })
+        .map(|idxs| {
+            let group: Vec<T> = idxs
+                .into_iter()
+                .take(MAX_ACTIVE_CLUSTER_ITEMS)
+                .map(|i| items[i].0.clone())
+                .collect();
+            (group.len(), wrap(group))
+        })
+        .collect()
+}
+
+fn collect_stale_items<T: Clone, Id: Ord>(
+    items: &[(T, u64, BTreeSet<String>)],
+    already_clustered: &BTreeSet<Id>,
+    new_digests: &[(&SemanticDigest, BTreeSet<String>)],
+    id_of: impl Fn(&T) -> Id,
+) -> Vec<T> {
+    items
+        .iter()
+        .filter(|(item, _, feats)| {
+            !already_clustered.contains(&id_of(item))
+                && new_digests
+                    .iter()
+                    .any(|(_, dfeats)| lexical_similarity(feats, dfeats) >= STALE_DIGEST_SIMILARITY)
+        })
+        .map(|(item, _, _)| item.clone())
+        .take(MAX_ACTIVE_CLUSTER_ITEMS)
+        .collect()
+}
+
 pub(super) fn prepare_active_calls(
     snapshot: &CurrentFacts,
     view: &SemanticCurrentView,
@@ -198,57 +240,33 @@ pub(super) fn prepare_active_calls(
     active_proc_list.sort_by_key(|(p, _, _)| p.procedure_id);
 
     let mut clusters: Vec<(usize, ActiveCluster)> = Vec::new();
+    let has_new_digests = !new_digests.is_empty();
+    clusters.extend(collect_overlapping_clusters(
+        &active_atoms,
+        last_run_seq,
+        has_new_digests,
+        |a, b| {
+            a.0.kind == b.0.kind
+                && (a.0.scope.contains(&b.0.scope) || b.0.scope.contains(&a.0.scope))
+                && lexical_similarity(&a.2, &b.2) >= ACTIVE_ATOM_SIMILARITY
+        },
+        ActiveCluster::Atoms,
+    ));
+    clusters.extend(collect_overlapping_clusters(
+        &active_proc_list,
+        last_run_seq,
+        has_new_digests,
+        |a, b| {
+            a.0.draft.kind == b.0.draft.kind
+                && (a.0.draft.scope.contains(&b.0.draft.scope)
+                    || b.0.draft.scope.contains(&a.0.draft.scope))
+                && lexical_similarity(&a.2, &b.2) >= ACTIVE_PROC_SIMILARITY
+        },
+        ActiveCluster::Procedures,
+    ));
 
-    // 1. Overlapping active Atom clusters (size >= 2 with at least one new atom or new digest).
-    for idxs in group_indices(&active_atoms, |a, b| {
-        a.0.kind == b.0.kind
-            && (a.0.scope.contains(&b.0.scope) || b.0.scope.contains(&a.0.scope))
-            && lexical_similarity(&a.2, &b.2) >= ACTIVE_ATOM_SIMILARITY
-    }) {
-        if idxs.len() < 2 {
-            continue;
-        }
-        let has_new =
-            idxs.iter().any(|&i| active_atoms[i].1 > last_run_seq) || !new_digests.is_empty();
-        if !has_new {
-            continue;
-        }
-        let mut items: Vec<Atom> = idxs
-            .into_iter()
-            .map(|i| active_atoms[i].0.clone())
-            .collect();
-        items.truncate(MAX_ACTIVE_CLUSTER_ITEMS);
-        let len = items.len();
-        clusters.push((len, ActiveCluster::Atoms(items)));
-    }
-
-    // 2. Overlapping active Procedure clusters (size >= 2).
-    for idxs in group_indices(&active_proc_list, |a, b| {
-        a.0.draft.kind == b.0.draft.kind
-            && (a.0.draft.scope.contains(&b.0.draft.scope)
-                || b.0.draft.scope.contains(&a.0.draft.scope))
-            && lexical_similarity(&a.2, &b.2) >= ACTIVE_PROC_SIMILARITY
-    }) {
-        if idxs.len() < 2 {
-            continue;
-        }
-        let has_new =
-            idxs.iter().any(|&i| active_proc_list[i].1 > last_run_seq) || !new_digests.is_empty();
-        if !has_new {
-            continue;
-        }
-        let mut items: Vec<ProcedureRevision> = idxs
-            .into_iter()
-            .map(|i| active_proc_list[i].0.clone())
-            .collect();
-        items.truncate(MAX_ACTIVE_CLUSTER_ITEMS);
-        let len = items.len();
-        clusters.push((len, ActiveCluster::Procedures(items)));
-    }
-
-    // 3. Stale/drift active Procedures & Atoms overlapping new repository digests.
-    if !new_digests.is_empty() {
-        let already_in_proc: BTreeSet<ProcedureId> = clusters
+    if has_new_digests {
+        let clustered_procs: BTreeSet<ProcedureId> = clusters
             .iter()
             .filter_map(|(_, c)| match c {
                 ActiveCluster::Procedures(list) => Some(list.iter().map(|p| p.procedure_id)),
@@ -256,22 +274,15 @@ pub(super) fn prepare_active_calls(
             })
             .flatten()
             .collect();
-        let stale_procs: Vec<ProcedureRevision> = active_proc_list
-            .iter()
-            .filter(|(proc, _, feats)| {
-                !already_in_proc.contains(&proc.procedure_id)
-                    && new_digests.iter().any(|(_, dfeats)| {
-                        lexical_similarity(feats, dfeats) >= STALE_DIGEST_SIMILARITY
-                    })
-            })
-            .map(|(proc, _, _)| proc.clone())
-            .take(MAX_ACTIVE_CLUSTER_ITEMS)
-            .collect();
+        let stale_procs =
+            collect_stale_items(&active_proc_list, &clustered_procs, &new_digests, |p| {
+                p.procedure_id
+            });
         if !stale_procs.is_empty() {
             clusters.push((1, ActiveCluster::Procedures(stale_procs)));
         }
 
-        let already_in_atom: BTreeSet<AtomId> = clusters
+        let clustered_atoms: BTreeSet<AtomId> = clusters
             .iter()
             .filter_map(|(_, c)| match c {
                 ActiveCluster::Atoms(list) => Some(list.iter().map(|a| a.atom_id)),
@@ -279,17 +290,8 @@ pub(super) fn prepare_active_calls(
             })
             .flatten()
             .collect();
-        let stale_atoms: Vec<Atom> = active_atoms
-            .iter()
-            .filter(|(atom, _, feats)| {
-                !already_in_atom.contains(&atom.atom_id)
-                    && new_digests.iter().any(|(_, dfeats)| {
-                        lexical_similarity(feats, dfeats) >= STALE_DIGEST_SIMILARITY
-                    })
-            })
-            .map(|(atom, _, _)| atom.clone())
-            .take(MAX_ACTIVE_CLUSTER_ITEMS)
-            .collect();
+        let stale_atoms =
+            collect_stale_items(&active_atoms, &clustered_atoms, &new_digests, |a| a.atom_id);
         if !stale_atoms.is_empty() {
             clusters.push((1, ActiveCluster::Atoms(stale_atoms)));
         }
@@ -486,6 +488,29 @@ fn select_op_evidence(
     Some((evidence_refs, source_refs, max_time_us))
 }
 
+fn validated_deprecate_reason(
+    op: &DeepDreamActiveOp,
+    cited_time_us: i64,
+    live_created_at_us: i64,
+) -> Option<String> {
+    if cited_time_us == 0 || cited_time_us < live_created_at_us {
+        return None;
+    }
+    let reason = op
+        .reason
+        .as_deref()
+        .map(|r| sanitize_single_line(r, 1024))
+        .unwrap_or_default();
+    (!reason.is_empty()).then_some(reason)
+}
+
+fn sorted_unique_revs(revs: impl Iterator<Item = RevisionId>) -> Vec<RevisionId> {
+    let mut out: Vec<RevisionId> = revs.collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub(super) fn apply_active_ops(
     ctx: &ActiveApplyCtx<'_>,
     cluster: &ActiveCluster,
@@ -493,387 +518,357 @@ pub(super) fn apply_active_ops(
     targeted_atoms: &mut BTreeSet<AtomId>,
     targeted_procs: &mut BTreeSet<ProcedureId>,
 ) -> Result<(Vec<JournalEventDraft>, usize), SemanticServiceError> {
+    match cluster {
+        ActiveCluster::Atoms(atoms) => {
+            apply_active_atom_ops(ctx, atoms, output.ops, targeted_atoms)
+        }
+        ActiveCluster::Procedures(procs) => {
+            apply_active_procedure_ops(ctx, procs, output.ops, targeted_procs)
+        }
+    }
+}
+
+fn apply_active_atom_ops(
+    ctx: &ActiveApplyCtx<'_>,
+    cluster_atoms: &[Atom],
+    ops: Vec<DeepDreamActiveOp>,
+    targeted_atoms: &mut BTreeSet<AtomId>,
+) -> Result<(Vec<JournalEventDraft>, usize), SemanticServiceError> {
     let mut events = Vec::new();
     let mut applied = 0_usize;
+    let by_id: BTreeMap<AtomId, &Atom> = cluster_atoms.iter().map(|a| (a.atom_id, a)).collect();
 
-    match cluster {
-        ActiveCluster::Atoms(cluster_atoms) => {
-            let by_id: BTreeMap<AtomId, &Atom> =
-                cluster_atoms.iter().map(|a| (a.atom_id, a)).collect();
-            for op in output.ops {
-                if op.action == DeepDreamActiveAction::NoOp {
-                    continue;
-                }
-                let Ok(atom_id) = AtomId::from_str(&op.target_id) else {
-                    continue;
-                };
-                if targeted_atoms.contains(&atom_id) {
-                    continue;
-                }
-                let Some(snap_atom) = by_id.get(&atom_id).copied() else {
-                    continue;
-                };
-                let Some(live) = ctx.view.atoms.get(&atom_id) else {
-                    continue;
-                };
-                if live.revision_id != snap_atom.revision_id
-                    || live.lifecycle_status != AtomLifecycleStatus::Active
-                    || ctx
-                        .view
-                        .proposals
-                        .values()
-                        .any(|p| proposal_already_open_for_atom(p, live))
-                {
-                    continue;
-                }
+    for op in ops {
+        if op.action == DeepDreamActiveAction::NoOp {
+            continue;
+        }
+        let Ok(atom_id) = AtomId::from_str(&op.target_id) else {
+            continue;
+        };
+        if targeted_atoms.contains(&atom_id) {
+            continue;
+        }
+        let (Some(snap_atom), Some(live)) =
+            (by_id.get(&atom_id).copied(), ctx.view.atoms.get(&atom_id))
+        else {
+            continue;
+        };
+        if live.revision_id != snap_atom.revision_id
+            || live.lifecycle_status != AtomLifecycleStatus::Active
+            || ctx
+                .view
+                .proposals
+                .values()
+                .any(|p| proposal_already_open_for_atom(p, live))
+        {
+            continue;
+        }
 
-                let Some((evidence_refs, source_refs, cited_time_us)) =
-                    select_op_evidence(ctx, &op, &live.evidence_refs)
+        let Some((evidence_refs, source_refs, cited_time_us)) =
+            select_op_evidence(ctx, &op, &live.evidence_refs)
+        else {
+            continue;
+        };
+        if evidence_refs.is_empty() || source_refs.is_empty() {
+            continue;
+        }
+        let target = (ProposalTargetId::Atom(live.atom_id), live.revision_id);
+
+        match op.action {
+            DeepDreamActiveAction::NoOp => {}
+            DeepDreamActiveAction::Replace => {
+                if cited_time_us == 0 || cited_time_us < live.created_at_us {
+                    continue;
+                }
+                let Some(refined) = op.refined_atom.as_deref() else {
+                    continue;
+                };
+                let base_draft = AtomDraft::from(live);
+                let merged_ev =
+                    merge_bounded_refs(&live.evidence_refs, &source_refs, MAX_DOMAIN_REFS);
+                let Some(next_draft) = build_refined_atom_draft(&base_draft, refined, merged_ev)
                 else {
                     continue;
                 };
-                if evidence_refs.is_empty() || source_refs.is_empty() {
+                if next_draft.value == live.value && next_draft.kind == live.kind {
                     continue;
                 }
-
-                match op.action {
-                    DeepDreamActiveAction::NoOp => {}
-                    DeepDreamActiveAction::Replace => {
-                        if cited_time_us == 0 || cited_time_us < live.created_at_us {
-                            continue;
-                        }
-                        let Some(refined) = op.refined_atom.as_deref() else {
-                            continue;
-                        };
-                        let base_draft = AtomDraft::from(live);
-                        let merged_ev =
-                            merge_bounded_refs(&live.evidence_refs, &source_refs, MAX_DOMAIN_REFS);
-                        let Some(next_draft) =
-                            build_refined_atom_draft(&base_draft, refined, merged_ev)
-                        else {
-                            continue;
-                        };
-                        if next_draft.value == live.value && next_draft.kind == live.kind {
-                            continue;
-                        }
-                        let payload = AtomProposalPayload::Replace { draft: next_draft };
-                        if payload.validate().is_err() {
-                            continue;
-                        }
-                        if ctx.emit_proposal(
-                            &mut events,
-                            &evidence_refs,
-                            &source_refs,
-                            (ProposalTargetId::Atom(live.atom_id), live.revision_id),
-                            ProposalPayload::Atom(Box::new(payload)),
-                        )? {
-                            targeted_atoms.insert(atom_id);
-                            applied = applied.saturating_add(1);
-                        }
+                let payload = AtomProposalPayload::Replace { draft: next_draft };
+                if payload.validate().is_ok()
+                    && ctx.emit_proposal(
+                        &mut events,
+                        &evidence_refs,
+                        &source_refs,
+                        target,
+                        ProposalPayload::Atom(Box::new(payload)),
+                    )?
+                {
+                    targeted_atoms.insert(atom_id);
+                    applied = applied.saturating_add(1);
+                }
+            }
+            DeepDreamActiveAction::Merge => {
+                let Some(refined) = op.refined_atom.as_deref() else {
+                    continue;
+                };
+                let mut inputs = vec![live];
+                let mut seen = BTreeSet::from([live.atom_id]);
+                for raw in &op.merge_target_ids {
+                    let Ok(other_id) = AtomId::from_str(raw) else {
+                        continue;
+                    };
+                    if !seen.insert(other_id) || targeted_atoms.contains(&other_id) {
+                        continue;
                     }
-                    DeepDreamActiveAction::Merge => {
-                        let Some(refined) = op.refined_atom.as_deref() else {
-                            continue;
-                        };
-                        let mut inputs: Vec<&Atom> = vec![live];
-                        let mut seen = BTreeSet::from([live.atom_id]);
-                        for raw in &op.merge_target_ids {
-                            let Ok(other_id) = AtomId::from_str(raw) else {
-                                continue;
-                            };
-                            if !seen.insert(other_id) || targeted_atoms.contains(&other_id) {
-                                continue;
-                            }
-                            let Some(snap_other) = by_id.get(&other_id).copied() else {
-                                continue;
-                            };
-                            let Some(live_other) = ctx.view.atoms.get(&other_id) else {
-                                continue;
-                            };
-                            if live_other.revision_id != snap_other.revision_id
-                                || live_other.lifecycle_status != AtomLifecycleStatus::Active
-                                || live_other.kind != live.kind
-                                || !live_other.scope.contains(&live.scope)
-                                || ctx
-                                    .view
-                                    .proposals
-                                    .values()
-                                    .any(|p| proposal_already_open_for_atom(p, live_other))
-                            {
-                                continue;
-                            }
-                            inputs.push(live_other);
-                        }
-                        if inputs.len() < 2 {
-                            continue;
-                        }
-                        let mut merged_revision_refs: Vec<RevisionId> =
-                            inputs.iter().map(|a| a.revision_id).collect();
-                        merged_revision_refs.sort();
-                        merged_revision_refs.dedup();
-                        let mut merged_ev = source_refs.clone();
-                        for atom in &inputs {
-                            merged_ev = merge_bounded_refs(
-                                &merged_ev,
-                                &atom.evidence_refs,
-                                MAX_DOMAIN_REFS,
-                            );
-                        }
-                        let mut base_draft = AtomDraft::from(live);
-                        base_draft.supersedes_revision_refs = merged_revision_refs.clone();
-                        let Some(mut next_draft) =
-                            build_refined_atom_draft(&base_draft, refined, merged_ev.clone())
-                        else {
-                            continue;
-                        };
-                        if next_draft.kind != live.kind {
-                            continue;
-                        }
-                        next_draft.supersedes_revision_refs = merged_revision_refs.clone();
-                        let payload = AtomProposalPayload::Merge {
-                            draft: next_draft,
-                            merged_revision_refs,
-                        };
-                        if payload.validate().is_err() {
-                            continue;
-                        }
-                        let combined_evidence =
-                            merge_bounded_refs(&merged_ev, &evidence_refs, MAX_DOMAIN_REFS);
-                        if ctx.emit_proposal(
-                            &mut events,
-                            &combined_evidence,
-                            &source_refs,
-                            (ProposalTargetId::Atom(live.atom_id), live.revision_id),
-                            ProposalPayload::Atom(Box::new(payload)),
-                        )? {
-                            for atom in inputs {
-                                targeted_atoms.insert(atom.atom_id);
-                            }
-                            applied = applied.saturating_add(1);
-                        }
+                    let (Some(snap_other), Some(live_other)) =
+                        (by_id.get(&other_id).copied(), ctx.view.atoms.get(&other_id))
+                    else {
+                        continue;
+                    };
+                    if live_other.revision_id != snap_other.revision_id
+                        || live_other.lifecycle_status != AtomLifecycleStatus::Active
+                        || live_other.kind != live.kind
+                        || !live_other.scope.contains(&live.scope)
+                        || ctx
+                            .view
+                            .proposals
+                            .values()
+                            .any(|p| proposal_already_open_for_atom(p, live_other))
+                    {
+                        continue;
                     }
-                    DeepDreamActiveAction::Deprecate => {
-                        if cited_time_us == 0 || cited_time_us < live.created_at_us {
-                            continue;
-                        }
-                        let reason = op
-                            .reason
-                            .as_deref()
-                            .map(|r| sanitize_single_line(r, 1024))
-                            .unwrap_or_default();
-                        if reason.is_empty() {
-                            continue;
-                        }
-                        let payload = AtomProposalPayload::Deprecate { reason };
-                        if payload.validate().is_err() {
-                            continue;
-                        }
-                        if ctx.emit_proposal(
-                            &mut events,
-                            &evidence_refs,
-                            &source_refs,
-                            (ProposalTargetId::Atom(live.atom_id), live.revision_id),
-                            ProposalPayload::Atom(Box::new(payload)),
-                        )? {
-                            targeted_atoms.insert(atom_id);
-                            applied = applied.saturating_add(1);
-                        }
-                    }
+                    inputs.push(live_other);
+                }
+                if inputs.len() < 2 {
+                    continue;
+                }
+                let merged_revision_refs = sorted_unique_revs(inputs.iter().map(|a| a.revision_id));
+                let merged_ev = inputs.iter().fold(source_refs.clone(), |acc, atom| {
+                    merge_bounded_refs(&acc, &atom.evidence_refs, MAX_DOMAIN_REFS)
+                });
+                let mut base_draft = AtomDraft::from(live);
+                base_draft.supersedes_revision_refs = merged_revision_refs.clone();
+                let Some(mut next_draft) =
+                    build_refined_atom_draft(&base_draft, refined, merged_ev.clone())
+                else {
+                    continue;
+                };
+                if next_draft.kind != live.kind {
+                    continue;
+                }
+                next_draft.supersedes_revision_refs = merged_revision_refs.clone();
+                let payload = AtomProposalPayload::Merge {
+                    draft: next_draft,
+                    merged_revision_refs,
+                };
+                let combined_ev = merge_bounded_refs(&merged_ev, &evidence_refs, MAX_DOMAIN_REFS);
+                if payload.validate().is_ok()
+                    && ctx.emit_proposal(
+                        &mut events,
+                        &combined_ev,
+                        &source_refs,
+                        target,
+                        ProposalPayload::Atom(Box::new(payload)),
+                    )?
+                {
+                    targeted_atoms.extend(inputs.iter().map(|a| a.atom_id));
+                    applied = applied.saturating_add(1);
+                }
+            }
+            DeepDreamActiveAction::Deprecate => {
+                let Some(reason) =
+                    validated_deprecate_reason(&op, cited_time_us, live.created_at_us)
+                else {
+                    continue;
+                };
+                let payload = AtomProposalPayload::Deprecate { reason };
+                if payload.validate().is_ok()
+                    && ctx.emit_proposal(
+                        &mut events,
+                        &evidence_refs,
+                        &source_refs,
+                        target,
+                        ProposalPayload::Atom(Box::new(payload)),
+                    )?
+                {
+                    targeted_atoms.insert(atom_id);
+                    applied = applied.saturating_add(1);
                 }
             }
         }
-        ActiveCluster::Procedures(cluster_procs) => {
-            let by_id: BTreeMap<ProcedureId, &ProcedureRevision> =
-                cluster_procs.iter().map(|p| (p.procedure_id, p)).collect();
-            for op in output.ops {
-                if op.action == DeepDreamActiveAction::NoOp {
-                    continue;
-                }
-                let Ok(proc_id) = ProcedureId::from_str(&op.target_id) else {
-                    continue;
-                };
-                if targeted_procs.contains(&proc_id) {
-                    continue;
-                }
-                let Some(snap_proc) = by_id.get(&proc_id).copied() else {
-                    continue;
-                };
-                let Some(live_entry) = ctx.active_procs.get(&proc_id) else {
-                    continue;
-                };
-                let live = &live_entry.revision;
-                if live.revision_id != snap_proc.revision_id
-                    || ctx
-                        .view
-                        .proposals
-                        .values()
-                        .any(|p| proposal_already_open_for_procedure(p, live))
-                {
-                    continue;
-                }
+    }
 
-                let Some((evidence_refs, source_refs, cited_time_us)) =
-                    select_op_evidence(ctx, &op, &live.draft.evidence_refs)
+    Ok((events, applied))
+}
+
+fn apply_active_procedure_ops(
+    ctx: &ActiveApplyCtx<'_>,
+    cluster_procs: &[ProcedureRevision],
+    ops: Vec<DeepDreamActiveOp>,
+    targeted_procs: &mut BTreeSet<ProcedureId>,
+) -> Result<(Vec<JournalEventDraft>, usize), SemanticServiceError> {
+    let mut events = Vec::new();
+    let mut applied = 0_usize;
+    let by_id: BTreeMap<ProcedureId, &ProcedureRevision> =
+        cluster_procs.iter().map(|p| (p.procedure_id, p)).collect();
+
+    for op in ops {
+        if op.action == DeepDreamActiveAction::NoOp {
+            continue;
+        }
+        let Ok(proc_id) = ProcedureId::from_str(&op.target_id) else {
+            continue;
+        };
+        if targeted_procs.contains(&proc_id) {
+            continue;
+        }
+        let (Some(snap_proc), Some(live_entry)) =
+            (by_id.get(&proc_id).copied(), ctx.active_procs.get(&proc_id))
+        else {
+            continue;
+        };
+        let live = &live_entry.revision;
+        if live.revision_id != snap_proc.revision_id
+            || ctx
+                .view
+                .proposals
+                .values()
+                .any(|p| proposal_already_open_for_procedure(p, live))
+        {
+            continue;
+        }
+
+        let Some((evidence_refs, source_refs, cited_time_us)) =
+            select_op_evidence(ctx, &op, &live.draft.evidence_refs)
+        else {
+            continue;
+        };
+        if evidence_refs.is_empty() || source_refs.is_empty() {
+            continue;
+        }
+        let target = (
+            ProposalTargetId::Procedure(live.procedure_id),
+            live.revision_id,
+        );
+
+        match op.action {
+            DeepDreamActiveAction::NoOp => {}
+            DeepDreamActiveAction::Replace => {
+                if cited_time_us == 0 || cited_time_us < live.created_at_us {
+                    continue;
+                }
+                let Some(refined) = op.refined_procedure.as_deref() else {
+                    continue;
+                };
+                let merged_ev =
+                    merge_bounded_refs(&live.draft.evidence_refs, &source_refs, MAX_DOMAIN_REFS);
+                let Some(next_draft) =
+                    build_refined_procedure_draft(&live.draft, refined, merged_ev.clone())
                 else {
                     continue;
                 };
-                if evidence_refs.is_empty() || source_refs.is_empty() {
+                if next_draft == live.draft {
                     continue;
                 }
-
-                match op.action {
-                    DeepDreamActiveAction::NoOp => {}
-                    DeepDreamActiveAction::Replace => {
-                        if cited_time_us == 0 || cited_time_us < live.created_at_us {
-                            continue;
-                        }
-                        let Some(refined) = op.refined_procedure.as_deref() else {
-                            continue;
-                        };
-                        let merged_ev = merge_bounded_refs(
-                            &live.draft.evidence_refs,
-                            &source_refs,
-                            MAX_DOMAIN_REFS,
-                        );
-                        let Some(next_draft) =
-                            build_refined_procedure_draft(&live.draft, refined, merged_ev.clone())
-                        else {
-                            continue;
-                        };
-                        if next_draft == live.draft {
-                            continue;
-                        }
-                        let payload = ProcedureProposalPayload::Replace { draft: next_draft };
-                        if payload.validate().is_err() {
-                            continue;
-                        }
-                        let combined_evidence =
-                            merge_bounded_refs(&merged_ev, &evidence_refs, MAX_DOMAIN_REFS);
-                        if ctx.emit_proposal(
-                            &mut events,
-                            &combined_evidence,
-                            &source_refs,
-                            (
-                                ProposalTargetId::Procedure(live.procedure_id),
-                                live.revision_id,
-                            ),
-                            ProposalPayload::Procedure(Box::new(payload)),
-                        )? {
-                            targeted_procs.insert(proc_id);
-                            applied = applied.saturating_add(1);
-                        }
+                let payload = ProcedureProposalPayload::Replace { draft: next_draft };
+                let combined_ev = merge_bounded_refs(&merged_ev, &evidence_refs, MAX_DOMAIN_REFS);
+                if payload.validate().is_ok()
+                    && ctx.emit_proposal(
+                        &mut events,
+                        &combined_ev,
+                        &source_refs,
+                        target,
+                        ProposalPayload::Procedure(Box::new(payload)),
+                    )?
+                {
+                    targeted_procs.insert(proc_id);
+                    applied = applied.saturating_add(1);
+                }
+            }
+            DeepDreamActiveAction::Merge => {
+                let Some(refined) = op.refined_procedure.as_deref() else {
+                    continue;
+                };
+                let mut inputs = vec![live];
+                let mut seen = BTreeSet::from([live.procedure_id]);
+                for raw in &op.merge_target_ids {
+                    let Ok(other_id) = ProcedureId::from_str(raw) else {
+                        continue;
+                    };
+                    if !seen.insert(other_id) || targeted_procs.contains(&other_id) {
+                        continue;
                     }
-                    DeepDreamActiveAction::Merge => {
-                        let Some(refined) = op.refined_procedure.as_deref() else {
-                            continue;
-                        };
-                        let mut inputs: Vec<&ProcedureRevision> = vec![live];
-                        let mut seen = BTreeSet::from([live.procedure_id]);
-                        for raw in &op.merge_target_ids {
-                            let Ok(other_id) = ProcedureId::from_str(raw) else {
-                                continue;
-                            };
-                            if !seen.insert(other_id) || targeted_procs.contains(&other_id) {
-                                continue;
-                            }
-                            let Some(snap_other) = by_id.get(&other_id).copied() else {
-                                continue;
-                            };
-                            let Some(live_other_entry) = ctx.active_procs.get(&other_id) else {
-                                continue;
-                            };
-                            let live_other = &live_other_entry.revision;
-                            if live_other.revision_id != snap_other.revision_id
-                                || live_other.draft.kind != live.draft.kind
-                                || !live_other.draft.scope.contains(&live.draft.scope)
-                                || ctx
-                                    .view
-                                    .proposals
-                                    .values()
-                                    .any(|p| proposal_already_open_for_procedure(p, live_other))
-                            {
-                                continue;
-                            }
-                            inputs.push(live_other);
-                        }
-                        if inputs.len() < 2 {
-                            continue;
-                        }
-                        let mut merged_revision_refs: Vec<RevisionId> =
-                            inputs.iter().map(|p| p.revision_id).collect();
-                        merged_revision_refs.sort();
-                        merged_revision_refs.dedup();
-                        let mut merged_ev = source_refs.clone();
-                        for proc in &inputs {
-                            merged_ev = merge_bounded_refs(
-                                &merged_ev,
-                                &proc.draft.evidence_refs,
-                                MAX_DOMAIN_REFS,
-                            );
-                        }
-                        let Some(next_draft) =
-                            build_refined_procedure_draft(&live.draft, refined, merged_ev.clone())
-                        else {
-                            continue;
-                        };
-                        if next_draft.kind != live.draft.kind {
-                            continue;
-                        }
-                        let payload = ProcedureProposalPayload::Merge {
-                            draft: next_draft,
-                            merged_revision_refs,
-                        };
-                        if payload.validate().is_err() {
-                            continue;
-                        }
-                        let combined_evidence =
-                            merge_bounded_refs(&merged_ev, &evidence_refs, MAX_DOMAIN_REFS);
-                        if ctx.emit_proposal(
-                            &mut events,
-                            &combined_evidence,
-                            &source_refs,
-                            (
-                                ProposalTargetId::Procedure(live.procedure_id),
-                                live.revision_id,
-                            ),
-                            ProposalPayload::Procedure(Box::new(payload)),
-                        )? {
-                            for proc in inputs {
-                                targeted_procs.insert(proc.procedure_id);
-                            }
-                            applied = applied.saturating_add(1);
-                        }
+                    let (Some(snap_other), Some(live_other_entry)) = (
+                        by_id.get(&other_id).copied(),
+                        ctx.active_procs.get(&other_id),
+                    ) else {
+                        continue;
+                    };
+                    let live_other = &live_other_entry.revision;
+                    if live_other.revision_id != snap_other.revision_id
+                        || live_other.draft.kind != live.draft.kind
+                        || !live_other.draft.scope.contains(&live.draft.scope)
+                        || ctx
+                            .view
+                            .proposals
+                            .values()
+                            .any(|p| proposal_already_open_for_procedure(p, live_other))
+                    {
+                        continue;
                     }
-                    DeepDreamActiveAction::Deprecate => {
-                        if cited_time_us == 0 || cited_time_us < live.created_at_us {
-                            continue;
-                        }
-                        let reason = op
-                            .reason
-                            .as_deref()
-                            .map(|r| sanitize_single_line(r, 1024))
-                            .unwrap_or_default();
-                        if reason.is_empty() {
-                            continue;
-                        }
-                        let payload = ProcedureProposalPayload::Deprecate { reason };
-                        if payload.validate().is_err() {
-                            continue;
-                        }
-                        if ctx.emit_proposal(
-                            &mut events,
-                            &evidence_refs,
-                            &source_refs,
-                            (
-                                ProposalTargetId::Procedure(live.procedure_id),
-                                live.revision_id,
-                            ),
-                            ProposalPayload::Procedure(Box::new(payload)),
-                        )? {
-                            targeted_procs.insert(proc_id);
-                            applied = applied.saturating_add(1);
-                        }
-                    }
+                    inputs.push(live_other);
+                }
+                if inputs.len() < 2 {
+                    continue;
+                }
+                let merged_revision_refs = sorted_unique_revs(inputs.iter().map(|p| p.revision_id));
+                let merged_ev = inputs.iter().fold(source_refs.clone(), |acc, proc| {
+                    merge_bounded_refs(&acc, &proc.draft.evidence_refs, MAX_DOMAIN_REFS)
+                });
+                let Some(next_draft) =
+                    build_refined_procedure_draft(&live.draft, refined, merged_ev.clone())
+                else {
+                    continue;
+                };
+                if next_draft.kind != live.draft.kind {
+                    continue;
+                }
+                let payload = ProcedureProposalPayload::Merge {
+                    draft: next_draft,
+                    merged_revision_refs,
+                };
+                let combined_ev = merge_bounded_refs(&merged_ev, &evidence_refs, MAX_DOMAIN_REFS);
+                if payload.validate().is_ok()
+                    && ctx.emit_proposal(
+                        &mut events,
+                        &combined_ev,
+                        &source_refs,
+                        target,
+                        ProposalPayload::Procedure(Box::new(payload)),
+                    )?
+                {
+                    targeted_procs.extend(inputs.iter().map(|p| p.procedure_id));
+                    applied = applied.saturating_add(1);
+                }
+            }
+            DeepDreamActiveAction::Deprecate => {
+                let Some(reason) =
+                    validated_deprecate_reason(&op, cited_time_us, live.created_at_us)
+                else {
+                    continue;
+                };
+                let payload = ProcedureProposalPayload::Deprecate { reason };
+                if payload.validate().is_ok()
+                    && ctx.emit_proposal(
+                        &mut events,
+                        &evidence_refs,
+                        &source_refs,
+                        target,
+                        ProposalPayload::Procedure(Box::new(payload)),
+                    )?
+                {
+                    targeted_procs.insert(proc_id);
+                    applied = applied.saturating_add(1);
                 }
             }
         }

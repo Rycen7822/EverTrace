@@ -65,70 +65,57 @@ pub(super) struct CleanupApplyCtx<'a> {
 
 fn pending_member_to_prompt(member: &PendingMember) -> DeepDreamPendingProposalItem {
     let p = &member.proposal;
-    let operation = format!("{:?}", p.operation).to_ascii_lowercase();
-    match &p.payload {
-        ProposalPayload::Atom(pl) => {
-            let (title, predicate, text) = match pl.as_ref() {
-                AtomProposalPayload::Create { draft }
-                | AtomProposalPayload::Replace { draft }
-                | AtomProposalPayload::Merge { draft, .. }
-                | AtomProposalPayload::Reclassify { draft } => (
-                    draft.value.subject.clone(),
-                    Some(draft.value.predicate.clone()),
-                    draft.value.text.clone(),
-                ),
-                AtomProposalPayload::Deprecate { reason } => {
-                    ("deprecate".to_owned(), None, reason.clone())
-                }
-                AtomProposalPayload::Split { .. } => ("split".to_owned(), None, String::new()),
-            };
-            DeepDreamPendingProposalItem {
-                proposal_id: p.proposal_id.to_string(),
-                target_kind: "atom",
-                operation,
-                scope: member.scope.label(),
-                kind: member.kind_label.clone(),
-                title,
-                predicate,
-                text,
-                procedure: None,
-                evidence_refs: p.evidence_refs.clone(),
-                source_cohort_refs: p.source_cohort_refs.clone(),
-                created_at_us: p.created_at_us,
-                previously_audited: member.audited_unchanged,
+    let (target_kind, title, predicate, text, procedure) = match &p.payload {
+        ProposalPayload::Atom(pl) => match pl.as_ref() {
+            AtomProposalPayload::Create { draft }
+            | AtomProposalPayload::Replace { draft }
+            | AtomProposalPayload::Merge { draft, .. }
+            | AtomProposalPayload::Reclassify { draft } => (
+                "atom",
+                draft.value.subject.clone(),
+                Some(draft.value.predicate.clone()),
+                draft.value.text.clone(),
+                None,
+            ),
+            AtomProposalPayload::Deprecate { reason } => {
+                ("atom", "deprecate".to_owned(), None, reason.clone(), None)
             }
-        }
-        ProposalPayload::Procedure(pl) => {
-            let (title, text, procedure) = if let Some(draft) = pl.draft() {
-                (
-                    draft.title.clone(),
-                    draft.summary.clone(),
-                    Some(procedure_content_from_draft(draft)),
-                )
-            } else {
+            AtomProposalPayload::Split { .. } => {
+                ("atom", "split".to_owned(), None, String::new(), None)
+            }
+        },
+        ProposalPayload::Procedure(pl) => match pl.draft() {
+            Some(draft) => (
+                "procedure",
+                draft.title.clone(),
+                None,
+                draft.summary.clone(),
+                Some(procedure_content_from_draft(draft)),
+            ),
+            None => {
                 let reason = match pl.as_ref() {
                     ProcedureProposalPayload::Deprecate { reason } => reason.clone(),
                     _ => String::new(),
                 };
-                ("deprecate".to_owned(), reason, None)
-            };
-            DeepDreamPendingProposalItem {
-                proposal_id: p.proposal_id.to_string(),
-                target_kind: "procedure",
-                operation,
-                scope: member.scope.label(),
-                kind: member.kind_label.clone(),
-                title,
-                predicate: None,
-                text,
-                procedure,
-                evidence_refs: p.evidence_refs.clone(),
-                source_cohort_refs: p.source_cohort_refs.clone(),
-                created_at_us: p.created_at_us,
-                previously_audited: member.audited_unchanged,
+                ("procedure", "deprecate".to_owned(), None, reason, None)
             }
-        }
+        },
         _ => unreachable!(),
+    };
+    DeepDreamPendingProposalItem {
+        proposal_id: p.proposal_id.to_string(),
+        target_kind,
+        operation: format!("{:?}", p.operation).to_ascii_lowercase(),
+        scope: member.scope.label(),
+        kind: member.kind_label.clone(),
+        title,
+        predicate,
+        text,
+        procedure,
+        evidence_refs: p.evidence_refs.clone(),
+        source_cohort_refs: p.source_cohort_refs.clone(),
+        created_at_us: p.created_at_us,
+        previously_audited: member.audited_unchanged,
     }
 }
 
@@ -499,6 +486,19 @@ fn evidence_exists_in_snapshot(
         })
 }
 
+fn find_object_payload(
+    snapshot: &CurrentFacts,
+    kind: &str,
+    reference: &str,
+) -> Option<JournalPayload> {
+    snapshot.other_rows().iter().find_map(|row| {
+        (row.object_kind.as_deref() == Some(kind) && row.object_id.as_deref() == Some(reference))
+            .then_some(row.payload_json.as_deref())
+            .flatten()
+            .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
+    })
+}
+
 fn objective_evidence_exists_in_snapshot(snapshot: &CurrentFacts, reference: &str) -> bool {
     let obs_is_objective = |obs_id: SourceObservationId| -> bool {
         snapshot.source_observation(obs_id).is_some_and(|(obs, _)| {
@@ -511,44 +511,22 @@ fn objective_evidence_exists_in_snapshot(snapshot: &CurrentFacts, reference: &st
             .source_receipt(id)
             .is_some_and(|(receipt, _)| obs_is_objective(receipt.source_observation_id))
     }) || SourceObservationId::from_str(reference).is_ok_and(obs_is_objective)
-        || ResultEvidenceId::from_str(reference).is_ok_and(|_| {
-            snapshot.other_rows().iter().any(|row| {
-                row.object_kind.as_deref() == Some("result_evidence")
-                    && row.object_id.as_deref() == Some(reference)
-                    && row
-                        .payload_json
-                        .as_deref()
-                        .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
-                        .is_some_and(|payload| {
-                            matches!(
-                                payload,
-                                JournalPayload::ResultEvidenceRecorded(result)
-                                    if result.completeness == EvidenceCompleteness::Complete
-                                        && result.verifier_receipt.as_ref().is_some_and(
-                                            |r| r.status == VerifierStatus::Passed
-                                        )
-                            )
-                        })
-            })
-        })
-        || WorkArtifactId::from_str(reference).is_ok_and(|_| {
-            snapshot.other_rows().iter().any(|row| {
-                row.object_kind.as_deref() == Some("work_artifact")
-                    && row.object_id.as_deref() == Some(reference)
-                    && row
-                        .payload_json
-                        .as_deref()
-                        .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
-                        .is_some_and(|payload| {
-                            matches!(
-                                payload,
-                                JournalPayload::WorkArtifactRecorded(artifact)
-                                    if artifact.revision.payload_status
-                                        == ArtifactPayloadStatus::Available
-                            )
-                        })
-            })
-        })
+        || (ResultEvidenceId::from_str(reference).is_ok()
+            && matches!(
+                find_object_payload(snapshot, "result_evidence", reference),
+                Some(JournalPayload::ResultEvidenceRecorded(result))
+                    if result.completeness == EvidenceCompleteness::Complete
+                        && result
+                            .verifier_receipt
+                            .as_ref()
+                            .is_some_and(|r| r.status == VerifierStatus::Passed)
+            ))
+        || (WorkArtifactId::from_str(reference).is_ok()
+            && matches!(
+                find_object_payload(snapshot, "work_artifact", reference),
+                Some(JournalPayload::WorkArtifactRecorded(artifact))
+                    if artifact.revision.payload_status == ArtifactPayloadStatus::Available
+            ))
 }
 
 pub(super) fn try_auto_accept_descriptive(
@@ -790,231 +768,255 @@ fn admit_pending_successor(
     }
 }
 
+fn proposal_event(ctx: &CleanupApplyCtx<'_>, proposal: RevisionProposal) -> JournalEventDraft {
+    system_event(
+        ctx.occurred_at_us,
+        ctx.scope,
+        ctx.job.config_hash,
+        KIND,
+        JournalPayload::RevisionProposalRecorded(Box::new(proposal)),
+    )
+}
+
+fn payload_draft_refs(payload: &ProposalPayload) -> &[String] {
+    match payload {
+        ProposalPayload::Atom(pl) => match pl.as_ref() {
+            AtomProposalPayload::Create { draft }
+            | AtomProposalPayload::Replace { draft }
+            | AtomProposalPayload::Merge { draft, .. }
+            | AtomProposalPayload::Reclassify { draft } => &draft.evidence_refs,
+            _ => &[],
+        },
+        ProposalPayload::Procedure(pl) => pl.draft().map_or(&[], |d| d.evidence_refs.as_slice()),
+        _ => &[],
+    }
+}
+
+struct CleanupBatch<'a> {
+    ctx: &'a CleanupApplyCtx<'a>,
+    cluster: &'a PendingCluster,
+    member_by_id: BTreeMap<RevisionProposalId, &'a PendingMember>,
+    handled: BTreeSet<RevisionProposalId>,
+    events: Vec<JournalEventDraft>,
+    accepted_atoms: &'a mut Vec<Atom>,
+}
+
+impl<'a> CleanupBatch<'a> {
+    fn emit_status(
+        &mut self,
+        live: &RevisionProposal,
+        status: ProposalStatus,
+        waiting_on: Vec<ProposalWaitingOn>,
+        reason: Option<&str>,
+    ) -> bool {
+        let Some(next) = build_status_transition(
+            live,
+            status,
+            waiting_on,
+            format_review_reason(reason),
+            self.ctx.occurred_at_us,
+        ) else {
+            return false;
+        };
+        self.handled.insert(live.proposal_id);
+        self.events.push(proposal_event(self.ctx, next));
+        true
+    }
+
+    fn apply_merge(
+        &mut self,
+        member: &PendingMember,
+        live: &RevisionProposal,
+        decision: &crate::provider::DeepDreamCleanupDecision,
+    ) -> Result<bool, SemanticServiceError> {
+        if self.cluster.members.len() < 2 {
+            return Ok(false);
+        }
+        let mut losers = Vec::new();
+        let mut seen_losers = BTreeSet::new();
+        for raw_id in &decision.merged_proposal_ids {
+            let Ok(loser_id) = RevisionProposalId::from_str(raw_id) else {
+                continue;
+            };
+            if loser_id == live.proposal_id
+                || self.handled.contains(&loser_id)
+                || !seen_losers.insert(loser_id)
+            {
+                continue;
+            }
+            let Some(loser_member) = self.member_by_id.get(&loser_id).copied() else {
+                continue;
+            };
+            if loser_member.proposal.target_kind != live.target_kind
+                || !member.scope.contains(loser_member.scope)
+            {
+                continue;
+            }
+            if let Some(loser_live) = current_unchanged_agent(self.ctx.view, loser_member) {
+                losers.push(loser_live);
+            }
+        }
+        if losers.is_empty() {
+            return Ok(false);
+        }
+
+        let mut extra_evidence = Vec::new();
+        let mut extra_cohort = Vec::new();
+        let mut extra_draft_refs = Vec::new();
+        let has_normative_loser = losers
+            .iter()
+            .any(|loser| payload_is_normative_atom(&loser.payload));
+        for loser in &losers {
+            extra_evidence.extend(loser.evidence_refs.iter().cloned());
+            extra_cohort.extend(loser.source_cohort_refs.iter().cloned());
+            extra_draft_refs.extend(payload_draft_refs(&loser.payload).iter().cloned());
+        }
+        let Some(updated_payload) = build_refined_payload(live, decision, &extra_draft_refs) else {
+            return Ok(false);
+        };
+        if has_normative_loser && !payload_is_normative_atom(&updated_payload) {
+            return Ok(false);
+        }
+        let Some(mut next_keeper) = build_pending_reconcile_successor(
+            live,
+            Some(updated_payload),
+            &extra_evidence,
+            &extra_cohort,
+            self.ctx.occurred_at_us,
+            KIND,
+        ) else {
+            return Ok(false);
+        };
+        if !admit_pending_successor(self.ctx, &mut next_keeper)? {
+            return Ok(false);
+        }
+        let superseded_losers: Vec<RevisionProposal> = losers
+            .iter()
+            .filter_map(|loser_live| {
+                build_status_transition(
+                    loser_live,
+                    ProposalStatus::Superseded,
+                    Vec::new(),
+                    "deep_dream_merged".to_owned(),
+                    self.ctx.occurred_at_us,
+                )
+            })
+            .collect();
+        if superseded_losers.is_empty() {
+            return Ok(false);
+        }
+
+        self.handled.insert(live.proposal_id);
+        self.handled
+            .extend(superseded_losers.iter().map(|s| s.proposal_id));
+        self.events
+            .push(proposal_event(self.ctx, next_keeper.clone()));
+        self.events.extend(
+            superseded_losers
+                .into_iter()
+                .map(|s| proposal_event(self.ctx, s)),
+        );
+        if decision.auto_accept_recommended
+            && let Some(mut accept_events) =
+                try_auto_accept_descriptive(self.ctx, &next_keeper, self.accepted_atoms)?
+        {
+            self.events.append(&mut accept_events);
+        }
+        Ok(true)
+    }
+}
+
+fn current_unchanged_agent<'a>(
+    view: &'a SemanticCurrentView,
+    member: &PendingMember,
+) -> Option<&'a RevisionProposal> {
+    let live = view.proposals.get(&member.proposal.proposal_id)?;
+    (live.proposal_revision_id == member.proposal.proposal_revision_id
+        && live.status.is_open()
+        && live.created_by == ProposalCreatedBy::Agent)
+        .then_some(live)
+}
+
 pub(super) fn apply_cleanup_decisions(
     ctx: &CleanupApplyCtx<'_>,
     cluster: &PendingCluster,
     output: DeepDreamCleanupOutput,
     accepted_atoms_in_run: &mut Vec<Atom>,
 ) -> Result<(Vec<JournalEventDraft>, usize), SemanticServiceError> {
-    let member_by_id: BTreeMap<RevisionProposalId, &PendingMember> = cluster
-        .members
-        .iter()
-        .map(|m| (m.proposal.proposal_id, m))
-        .collect();
-    let mut handled: BTreeSet<RevisionProposalId> = BTreeSet::new();
-    let mut events = Vec::new();
-    let mut applied = 0_usize;
-
-    let current_unchanged = |member: &PendingMember| -> Option<&RevisionProposal> {
-        let live = ctx.view.proposals.get(&member.proposal.proposal_id)?;
-        (live.proposal_revision_id == member.proposal.proposal_revision_id
-            && live.status.is_open()
-            && live.created_by == ProposalCreatedBy::Agent)
-            .then_some(live)
+    let mut batch = CleanupBatch {
+        ctx,
+        cluster,
+        member_by_id: cluster
+            .members
+            .iter()
+            .map(|m| (m.proposal.proposal_id, m))
+            .collect(),
+        handled: BTreeSet::new(),
+        events: Vec::new(),
+        accepted_atoms: accepted_atoms_in_run,
     };
+    let mut applied = 0_usize;
 
     for decision in output.decisions {
         let Ok(proposal_id) = RevisionProposalId::from_str(&decision.proposal_id) else {
             continue;
         };
-        if handled.contains(&proposal_id) {
+        if batch.handled.contains(&proposal_id) {
             continue;
         }
-        let Some(member) = member_by_id.get(&proposal_id).copied() else {
+        let Some(member) = batch.member_by_id.get(&proposal_id).copied() else {
             continue;
         };
-        let Some(live) = current_unchanged(member) else {
+        let Some(live) = current_unchanged_agent(ctx.view, member) else {
             continue;
         };
 
-        match decision.action {
+        let changed = match decision.action {
             DeepDreamCleanupAction::Keep => {
-                handled.insert(proposal_id);
+                batch.handled.insert(proposal_id);
                 if decision.auto_accept_recommended
                     && let Some(mut accept_events) =
-                        try_auto_accept_descriptive(ctx, live, accepted_atoms_in_run)?
+                        try_auto_accept_descriptive(ctx, live, batch.accepted_atoms)?
                 {
-                    events.append(&mut accept_events);
-                    applied = applied.saturating_add(1);
+                    batch.events.append(&mut accept_events);
+                    true
+                } else {
+                    false
                 }
             }
             DeepDreamCleanupAction::Refine => {
-                let Some(updated_payload) = build_refined_payload(live, &decision, &[]) else {
-                    continue;
-                };
-                let Some(mut next) = build_pending_reconcile_successor(
-                    live,
-                    Some(updated_payload),
-                    &[],
-                    &[],
-                    ctx.occurred_at_us,
-                    KIND,
-                ) else {
+                let Some(mut next) = build_refined_payload(live, &decision, &[]).and_then(|pl| {
+                    build_pending_reconcile_successor(
+                        live,
+                        Some(pl),
+                        &[],
+                        &[],
+                        ctx.occurred_at_us,
+                        KIND,
+                    )
+                }) else {
                     continue;
                 };
                 if !admit_pending_successor(ctx, &mut next)? {
                     continue;
                 }
-                handled.insert(proposal_id);
-                events.push(system_event(
-                    ctx.occurred_at_us,
-                    ctx.scope,
-                    ctx.job.config_hash,
-                    KIND,
-                    JournalPayload::RevisionProposalRecorded(Box::new(next.clone())),
-                ));
-                applied = applied.saturating_add(1);
+                batch.handled.insert(proposal_id);
+                batch.events.push(proposal_event(ctx, next.clone()));
                 if decision.auto_accept_recommended
                     && let Some(mut accept_events) =
-                        try_auto_accept_descriptive(ctx, &next, accepted_atoms_in_run)?
+                        try_auto_accept_descriptive(ctx, &next, batch.accepted_atoms)?
                 {
-                    events.append(&mut accept_events);
+                    batch.events.append(&mut accept_events);
                 }
+                true
             }
-            DeepDreamCleanupAction::Merge => {
-                if cluster.members.len() < 2 {
-                    continue;
-                }
-                let mut losers: Vec<(&PendingMember, &RevisionProposal)> = Vec::new();
-                let mut seen_losers = BTreeSet::new();
-                for raw_id in &decision.merged_proposal_ids {
-                    let Ok(loser_id) = RevisionProposalId::from_str(raw_id) else {
-                        continue;
-                    };
-                    if loser_id == proposal_id
-                        || handled.contains(&loser_id)
-                        || !seen_losers.insert(loser_id)
-                    {
-                        continue;
-                    }
-                    let Some(loser_member) = member_by_id.get(&loser_id).copied() else {
-                        continue;
-                    };
-                    if loser_member.proposal.target_kind != live.target_kind
-                        || !member.scope.contains(loser_member.scope)
-                    {
-                        continue;
-                    }
-                    if let Some(loser_live) = current_unchanged(loser_member) {
-                        losers.push((loser_member, loser_live));
-                    }
-                }
-                if losers.is_empty() {
-                    continue;
-                }
-                let mut extra_evidence = Vec::new();
-                let mut extra_cohort = Vec::new();
-                let mut extra_draft_refs = Vec::new();
-                let mut has_normative_loser = false;
-                for (_, loser) in &losers {
-                    if payload_is_normative_atom(&loser.payload) {
-                        has_normative_loser = true;
-                    }
-                    extra_evidence.extend(loser.evidence_refs.iter().cloned());
-                    extra_cohort.extend(loser.source_cohort_refs.iter().cloned());
-                    match &loser.payload {
-                        ProposalPayload::Atom(pl) => match pl.as_ref() {
-                            AtomProposalPayload::Create { draft }
-                            | AtomProposalPayload::Replace { draft }
-                            | AtomProposalPayload::Merge { draft, .. }
-                            | AtomProposalPayload::Reclassify { draft } => {
-                                extra_draft_refs.extend(draft.evidence_refs.iter().cloned());
-                            }
-                            _ => {}
-                        },
-                        ProposalPayload::Procedure(pl) => {
-                            if let Some(draft) = pl.draft() {
-                                extra_draft_refs.extend(draft.evidence_refs.iter().cloned());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let Some(updated_payload) =
-                    build_refined_payload(live, &decision, &extra_draft_refs)
-                else {
-                    continue;
-                };
-                if has_normative_loser && !payload_is_normative_atom(&updated_payload) {
-                    continue;
-                }
-                let Some(mut next_keeper) = build_pending_reconcile_successor(
-                    live,
-                    Some(updated_payload),
-                    &extra_evidence,
-                    &extra_cohort,
-                    ctx.occurred_at_us,
-                    KIND,
-                ) else {
-                    continue;
-                };
-                if !admit_pending_successor(ctx, &mut next_keeper)? {
-                    continue;
-                }
-                let mut superseded_losers = Vec::with_capacity(losers.len());
-                for (_, loser_live) in &losers {
-                    if let Some(sup) = build_status_transition(
-                        loser_live,
-                        ProposalStatus::Superseded,
-                        Vec::new(),
-                        "deep_dream_merged".to_owned(),
-                        ctx.occurred_at_us,
-                    ) {
-                        superseded_losers.push(sup);
-                    }
-                }
-                if superseded_losers.is_empty() {
-                    continue;
-                }
-                handled.insert(proposal_id);
-                for sup in &superseded_losers {
-                    handled.insert(sup.proposal_id);
-                }
-                events.push(system_event(
-                    ctx.occurred_at_us,
-                    ctx.scope,
-                    ctx.job.config_hash,
-                    KIND,
-                    JournalPayload::RevisionProposalRecorded(Box::new(next_keeper.clone())),
-                ));
-                for sup in superseded_losers {
-                    events.push(system_event(
-                        ctx.occurred_at_us,
-                        ctx.scope,
-                        ctx.job.config_hash,
-                        KIND,
-                        JournalPayload::RevisionProposalRecorded(Box::new(sup)),
-                    ));
-                }
-                applied = applied.saturating_add(1);
-                if decision.auto_accept_recommended
-                    && let Some(mut accept_events) =
-                        try_auto_accept_descriptive(ctx, &next_keeper, accepted_atoms_in_run)?
-                {
-                    events.append(&mut accept_events);
-                }
-            }
-            DeepDreamCleanupAction::Reject => {
-                let reason = format_review_reason(decision.reason.as_deref());
-                let Some(next) = build_status_transition(
-                    live,
-                    ProposalStatus::Rejected,
-                    Vec::new(),
-                    reason,
-                    ctx.occurred_at_us,
-                ) else {
-                    continue;
-                };
-                handled.insert(proposal_id);
-                events.push(system_event(
-                    ctx.occurred_at_us,
-                    ctx.scope,
-                    ctx.job.config_hash,
-                    KIND,
-                    JournalPayload::RevisionProposalRecorded(Box::new(next)),
-                ));
-                applied = applied.saturating_add(1);
-            }
+            DeepDreamCleanupAction::Merge => batch.apply_merge(member, live, &decision)?,
+            DeepDreamCleanupAction::Reject => batch.emit_status(
+                live,
+                ProposalStatus::Rejected,
+                Vec::new(),
+                decision.reason.as_deref(),
+            ),
             DeepDreamCleanupAction::Defer => {
                 let waiting_on = vec![match decision.defer_waiting_on {
                     Some(DeepDreamDeferReason::ConflictResolution) => {
@@ -1022,28 +1024,18 @@ pub(super) fn apply_cleanup_decisions(
                     }
                     _ => ProposalWaitingOn::NewEvidence,
                 }];
-                let reason = format_review_reason(decision.reason.as_deref());
-                let Some(next) = build_status_transition(
+                batch.emit_status(
                     live,
                     ProposalStatus::Deferred,
                     waiting_on,
-                    reason,
-                    ctx.occurred_at_us,
-                ) else {
-                    continue;
-                };
-                handled.insert(proposal_id);
-                events.push(system_event(
-                    ctx.occurred_at_us,
-                    ctx.scope,
-                    ctx.job.config_hash,
-                    KIND,
-                    JournalPayload::RevisionProposalRecorded(Box::new(next)),
-                ));
-                applied = applied.saturating_add(1);
+                    decision.reason.as_deref(),
+                )
             }
+        };
+        if changed {
+            applied = applied.saturating_add(1);
         }
     }
 
-    Ok((events, applied))
+    Ok((batch.events, applied))
 }

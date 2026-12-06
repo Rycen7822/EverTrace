@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use evertrace_domain::{
     config::DreamingConfig,
-    ids::{JobId, RepositoryId, RequestId},
-    procedure::ProcedurePublicationState,
+    ids::{JobId, ProcedureId, RepositoryId, RequestId},
+    procedure::{ProcedurePublicationState, ProcedureRevision},
     revision::RevisionId,
     semantic::{AtomLifecycleStatus, ProposalCreatedBy, SemanticDigestStatus},
 };
@@ -18,7 +18,7 @@ use evertrace_store::{
 use super::super::SynthesisPlanner;
 use super::super::asset_extraction::{
     capped_wall_time_ms, current_digests_with_seq,
-    reconcile::{atom_scope_repo, latest_repo_procedures, proposal_scope_repo},
+    reconcile::{atom_scope_repo, procedure_scope_repo, proposal_scope_repo},
 };
 use super::{
     DEEP_DREAM_MAX_INPUT_TOKENS, DEEP_DREAM_MAX_OUTPUT_TOKENS, KIND, MANUAL_KEY_PREFIX,
@@ -176,31 +176,63 @@ fn collect_repo_activity(
         }
     }
 
-    let mut proc_repos = BTreeSet::new();
+    let mut latest_procs: BTreeMap<ProcedureId, &ProcedureRevision> = BTreeMap::new();
     for rev in all_proc_revs.values() {
-        if let Some(repo_id) =
-            super::super::asset_extraction::reconcile::procedure_scope_repo(&rev.draft.scope)
+        if procedure_scope_repo(&rev.draft.scope).is_none() {
+            continue;
+        }
+        if latest_procs
+            .get(&rev.procedure_id)
+            .is_none_or(|cur| rev.revision_generation > cur.revision_generation)
         {
-            proc_repos.insert(repo_id);
+            latest_procs.insert(rev.procedure_id, rev);
         }
     }
-    for repo_id in proc_repos {
-        for rev in latest_repo_procedures(snapshot, repo_id) {
-            let is_active = matches!(
-                usage.publication_state(rev.revision_id),
-                Some(
-                    ProcedurePublicationState::ActiveProbationary
-                        | ProcedurePublicationState::ActiveStable
-                )
-            );
-            if !is_active {
-                continue;
-            }
+    for rev in latest_procs.into_values() {
+        let Some(repo_id) = procedure_scope_repo(&rev.draft.scope) else {
+            continue;
+        };
+        if matches!(
+            usage.publication_state(rev.revision_id),
+            Some(
+                ProcedurePublicationState::ActiveProbationary
+                    | ProcedurePublicationState::ActiveStable
+            )
+        ) {
             let seq = seq_by_rev.get(&rev.revision_id).copied().unwrap_or(1);
             by_repo.entry(repo_id).or_default().record(seq);
         }
     }
     by_repo
+}
+
+fn queued_deep_dream_job(
+    idempotency_key: String,
+    target_revision: String,
+    target_watermark: u64,
+    priority: i16,
+    model_id: &str,
+    config_hash: [u8; 32],
+    budget: JobBudget,
+) -> DurableJob {
+    DurableJob {
+        job_id: JobId::new_v7(),
+        idempotency_key,
+        target_revision,
+        target_watermark,
+        target_generation: 1,
+        kind: KIND.into(),
+        algorithm_revision: KIND.into(),
+        model_id: Some(model_id.to_owned()),
+        priority,
+        state: JobStatus::Queued,
+        attempt: 1,
+        backoff_until_us: None,
+        config_hash,
+        budget,
+        terminal: None,
+        lease_until_us: None,
+    }
 }
 
 fn known_repository_ids(snapshot: &CurrentFacts) -> BTreeSet<RepositoryId> {
@@ -286,24 +318,15 @@ pub(crate) fn plan_jobs(
         if covered.contains(&(key.clone(), effective_config_hash)) {
             continue;
         }
-        planned.push(DurableJob {
-            job_id: JobId::new_v7(),
-            idempotency_key: key,
-            target_revision: repo_key,
+        planned.push(queued_deep_dream_job(
+            key,
+            repo_key,
             target_watermark,
-            target_generation: 1,
-            kind: KIND.into(),
-            algorithm_revision: KIND.into(),
-            model_id: Some(planner.llm.model.clone()),
-            priority: 4,
-            state: JobStatus::Queued,
-            attempt: 1,
-            backoff_until_us: None,
-            config_hash: effective_config_hash,
-            budget: budget.clone(),
-            terminal: None,
-            lease_until_us: None,
-        });
+            4,
+            &planner.llm.model,
+            effective_config_hash,
+            budget.clone(),
+        ));
         if planned.len() >= limit {
             break;
         }
@@ -387,24 +410,15 @@ pub async fn plan_manual_jobs(
             skipped = skipped.saturating_add(1);
             continue;
         }
-        jobs.push(DurableJob {
-            job_id: JobId::new_v7(),
-            idempotency_key: format!("{MANUAL_KEY_PREFIX}{repo_id}:{request_id}"),
-            target_revision: repo_key,
+        jobs.push(queued_deep_dream_job(
+            format!("{MANUAL_KEY_PREFIX}{repo_id}:{request_id}"),
+            repo_key,
             target_watermark,
-            target_generation: 1,
-            kind: KIND.into(),
-            algorithm_revision: KIND.into(),
-            model_id: Some(planner.llm.model.clone()),
-            priority: 2,
-            state: JobStatus::Queued,
-            attempt: 1,
-            backoff_until_us: None,
-            config_hash: effective_config_hash,
-            budget: budget.clone(),
-            terminal: None,
-            lease_until_us: None,
-        });
+            2,
+            &planner.llm.model,
+            effective_config_hash,
+            budget.clone(),
+        ));
     }
     let status = if !jobs.is_empty() {
         DeepDreamTriggerStatus::Queued
