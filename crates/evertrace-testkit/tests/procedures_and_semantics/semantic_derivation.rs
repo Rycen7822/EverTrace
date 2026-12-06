@@ -538,7 +538,14 @@ fn mutate_procedure_command_drafts(
                             }
                             | evertrace_domain::semantic::ProcedureProposalPayload::Replace {
                                 draft,
+                            }
+                            | evertrace_domain::semantic::ProcedureProposalPayload::Merge {
+                                draft,
+                                ..
                             } => draft,
+                            evertrace_domain::semantic::ProcedureProposalPayload::Deprecate {
+                                ..
+                            } => continue,
                         };
                         mutate(draft);
                     }
@@ -548,9 +555,14 @@ fn mutate_procedure_command_drafts(
                 if let ProposalPayload::Procedure(payload) = &mut proposal.payload {
                     let draft = match payload.as_mut() {
                         evertrace_domain::semantic::ProcedureProposalPayload::Create { draft }
-                        | evertrace_domain::semantic::ProcedureProposalPayload::Replace { draft } => {
-                            draft
-                        }
+                        | evertrace_domain::semantic::ProcedureProposalPayload::Replace { draft }
+                        | evertrace_domain::semantic::ProcedureProposalPayload::Merge {
+                            draft,
+                            ..
+                        } => draft,
+                        evertrace_domain::semantic::ProcedureProposalPayload::Deprecate {
+                            ..
+                        } => continue,
                     };
                     mutate(draft);
                     proposal.fingerprint = proposal.recompute_fingerprint().unwrap();
@@ -2723,7 +2735,7 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
     else {
         panic!("one procedure proposal is required")
     };
-    let draft = payload.draft();
+    let draft = payload.draft().unwrap();
     let coverage = evertrace_engine::procedure::resolve_procedure_coverage(
         &handle,
         &bindings,
@@ -2795,81 +2807,33 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
             .len(),
         1
     );
+}
 
+#[tokio::test]
+async fn deep_dream_revises_procedure_honors_budget_revocation_and_recovers() {
+    use evertrace_domain::{
+        config::{DreamingConfig, DurationValue},
+        ids::RequestId,
+        semantic::ProcedureProposalPayload,
+    };
+    use evertrace_engine::jobs::deep_dream;
+    use evertrace_protocol::response::DeepDreamTriggerStatus;
+    use evertrace_store::{JobStatus, JobTerminalReason, RuntimeSchedulerView};
     use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
     use tokio::sync::RwLock;
-    let adapter = temp.path().join("adapter");
-    let dated = adapter.join("sessions/2026/09/11");
-    fs::create_dir_all(&dated).unwrap();
-    fs::create_dir_all(&seed.repository.current_path).unwrap();
-    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(
-        adapter.join("config.toml"),
-        format!(
-            "[projects.{}]\ntrust_level = 'trusted'\n",
-            serde_json::to_string(&seed.repository.current_path).unwrap()
-        ),
-    )
-    .unwrap();
-    let session = "019d0000-0000-7000-8000-000000000026";
-    let transcript = dated.join(format!("rollout-2026-09-11T00-00-00-{session}.jsonl"));
-    fs::write(&transcript, format!("{}\n", serde_json::json!({"timestamp":"2026-09-11T00:00:00Z","type":"session_meta","payload":{"id":session,"session_id":session,"cwd":seed.repository.current_path}}))).unwrap();
-    let report = Arc::new(RwLock::new(Some(
-        evertrace_engine::repository::observe_session_catalog_report(
-            transcript.to_str(),
-            session,
-            "procedure-review",
-            None,
-        )
-        .unwrap(),
-    )));
-    evertrace_capture::CaptureRuntime::open(runtime.clone()).unwrap();
-    let (handle, actor) = evertrace_engine::spawn_writer(seed.writer, 16).unwrap();
-    let make_scheduler = |llm| {
-        evertrace_engine::BackgroundScheduler::new(
-            handle.clone(),
-            evertrace_engine::session_import::SessionCatalogService::new(handle.clone(), CONFIG),
-            evertrace_engine::jobs::SessionImportWorker::new(
-                handle.clone(),
-                runtime.clone(),
-                Arc::clone(&report),
-            )
-            .unwrap(),
-            Arc::clone(&report),
-            runtime.clone(),
-            SynthesisPlanner::new(llm),
-            evertrace_domain::config::DreamingConfig::default(),
-        )
-    };
-    let scheduler = make_scheduler(config("http://127.0.0.1:9/v1"));
-    scheduler.run_once().await.unwrap();
-    let snapshot = handle.project().await.unwrap();
-    let reviews = evertrace_store::RuntimeSchedulerView::from_snapshot(&snapshot)
-        .unwrap()
-        .jobs
-        .into_iter()
-        .filter(|job| job.kind == "procedure_review_v1")
-        .collect::<Vec<_>>();
-    assert!(reviews.is_empty(), "a proposal is not new review evidence");
-    let original = SemanticCurrentView::from_snapshot(&snapshot)
-        .unwrap()
-        .proposals
-        .into_values()
-        .next()
-        .unwrap();
-    drop(snapshot);
-    scheduler.run_once().await.unwrap();
-    assert_eq!(
-        evertrace_store::RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap())
-            .unwrap()
-            .jobs
-            .iter()
-            .filter(|job| job.kind == "procedure_review_v1")
-            .count(),
-        0
+
+    let temp = TempDir::new().unwrap();
+    let store_path = temp.path().join("store");
+    let mut writer = JournalWriter::open(&store_path).await.unwrap();
+    let (repository, worktree, task, _stream) = task_and_stream(&store_path);
+    let (receipt, observation) = source(
+        "dd-proc-cohort",
+        "Deep dream procedure evidence cohort",
+        task.task_id,
+        repository.repository_id,
+        worktree.worktree_instance_id,
     );
-    drop(scheduler);
-    let surface = |receipt: &SourceReceipt, observation: &SourceObservation, text: &str| {
+    let surface_payload = |receipt: &SourceReceipt, observation: &SourceObservation, text: &str| {
         JournalPayload::EvidenceSurfaceRecorded(Box::new(
             evertrace_domain::evidence::EvidenceSurface {
                 source_observation_revision_ref: observation.source_observation_id,
@@ -2897,87 +2861,207 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
             },
         ))
     };
-    for (label, text) in [
-        (
-            "review-first",
-            "A failed restoration must retain the old journal.",
-        ),
-        (
-            "review-second",
-            "Retaining the previous journal permits rollback.",
-        ),
-    ] {
-        let (receipt, observation) = source(
-            label,
-            text,
-            seed.task.task_id,
-            seed.repository.repository_id,
-            seed.worktree.worktree_instance_id,
-        );
-        handle
-            .commit(
-                command(
-                    4,
-                    vec![
-                        JournalPayload::SourceReceiptRecorded(Box::new(receipt.clone())),
-                        JournalPayload::SourceObservationRecorded(Box::new(observation.clone())),
-                        JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
-                            source_instance_id: receipt.source_instance_id.clone(),
-                            source_revision: receipt.source_revision.clone(),
-                            source_sequence: 1,
-                            confirmed_prefix_digest: None,
-                            earlier_prefix: None,
-                        }),
-                        JournalPayload::DirtyTarget(DirtyTarget {
-                            target_kind: DirtyTargetKind::EvidenceSurface,
-                            target_id: observation.source_observation_id.to_string(),
-                            algorithm_revision: "s26-v1".into(),
-                            source_watermark: 1,
-                        }),
-                        JournalPayload::DirtyTarget(DirtyTarget {
-                            target_kind: DirtyTargetKind::PhysicalNormalization,
-                            target_id: observation.source_observation_id.to_string(),
-                            algorithm_revision: "s26-v1".into(),
-                            source_watermark: 1,
-                        }),
-                        surface(&receipt, &observation, text),
-                    ],
-                ),
-                4,
-            )
-            .await
-            .unwrap();
-    }
-    let ProposalPayload::Procedure(payload) = &original.payload else {
-        unreachable!()
-    };
-    let mut reviewed = match procedure_application().candidates.remove(0) {
+    writer
+        .commit(
+            &command(
+                1,
+                vec![
+                    JournalPayload::RepositoryInstanceRecorded(Box::new(repository.clone())),
+                    JournalPayload::WorktreeInstanceRecorded(Box::new(worktree.clone())),
+                    JournalPayload::TaskRecorded(Box::new(task.clone())),
+                    JournalPayload::SourceReceiptRecorded(Box::new(receipt.clone())),
+                    JournalPayload::SourceObservationRecorded(Box::new(observation.clone())),
+                    JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+                        source_instance_id: receipt.source_instance_id.clone(),
+                        source_revision: receipt.source_revision.clone(),
+                        source_sequence: 1,
+                        confirmed_prefix_digest: None,
+                        earlier_prefix: None,
+                    }),
+                    JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::EvidenceSurface,
+                        target_id: observation.source_observation_id.to_string(),
+                        algorithm_revision: "s26-v1".into(),
+                        source_watermark: 1,
+                    }),
+                    JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::PhysicalNormalization,
+                        target_id: observation.source_observation_id.to_string(),
+                        algorithm_revision: "s26-v1".into(),
+                        source_watermark: 1,
+                    }),
+                    surface_payload(
+                        &receipt,
+                        &observation,
+                        "Deep dream procedure evidence cohort",
+                    ),
+                ],
+            ),
+            1,
+        )
+        .await
+        .unwrap();
+
+    let base_content = match procedure_application().candidates.remove(0) {
         ProviderSemanticCandidate::ProcedureCandidate { content, .. } => *content,
         _ => unreachable!(),
     };
-    reviewed.stage_alignment = payload.draft().stage_alignment.clone();
-    reviewed
+    let obs_ref = observation.source_observation_id.to_string();
+    let original_draft = ProcedureDraft {
+        scope: evertrace_domain::procedure::ProcedureScope::Worktree {
+            repository_id: repository.repository_id,
+            worktree_id: worktree.worktree_instance_id,
+        },
+        title: base_content.title.clone(),
+        summary: base_content.summary.clone(),
+        kind: base_content.procedure_kind,
+        when: base_content.when.clone(),
+        condition_ir_version: 1,
+        applicability_expr: base_content.applicability_expr.clone(),
+        avoid_expr: base_content.avoid_expr.clone(),
+        completion_expr: base_content.completion_expr.clone(),
+        stage_alignment: None,
+        actions: base_content.actions.clone(),
+        done: base_content.done.clone(),
+        pitfalls: base_content.pitfalls.clone(),
+        evidence_refs: vec![obs_ref.clone()],
+        support_revision_refs: Vec::new(),
+    };
+    original_draft.validate().unwrap();
+    let view = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
+    let ProposalResolution::Revision {
+        value: original,
+        command: submit_cmd,
+    } = RevisionProposalService
+        .submit(
+            &view,
+            proposal_context(2),
+            SubmitProposalRequest {
+                target_kind: ProposalTargetKind::Procedure,
+                target_id: None,
+                base_revision_id: None,
+                operation: ProposalOperation::Create,
+                payload: ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Create {
+                    draft: original_draft.clone(),
+                })),
+                evidence_refs: vec![obs_ref.clone()],
+                source_cohort_refs: vec![obs_ref.clone()],
+                eligibility: ProposalEligibility::ManualRequired,
+                created_by: ProposalCreatedBy::Agent,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected pending procedure proposal")
+    };
+    writer.commit(&submit_cmd, 2).await.unwrap();
+    let original = *original;
+
+    let adapter = temp.path().join("adapter");
+    let dated = adapter.join("sessions/2026/09/11");
+    fs::create_dir_all(&dated).unwrap();
+    fs::create_dir_all(&repository.current_path).unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    let write_trust = |level: &str| {
+        fs::write(
+            adapter.join("config.toml"),
+            format!(
+                "[projects.{}]\ntrust_level = '{level}'\n",
+                serde_json::to_string(&repository.current_path).unwrap()
+            ),
+        )
+        .unwrap();
+    };
+    write_trust("trusted");
+    let session = "019d0000-0000-7000-8000-000000000026";
+    let transcript = dated.join(format!("rollout-2026-09-11T00-00-00-{session}.jsonl"));
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "timestamp": "2026-09-11T00:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": session,
+                    "session_id": session,
+                    "cwd": repository.current_path
+                }
+            })
+        ),
+    )
+    .unwrap();
+    let report = Arc::new(RwLock::new(Some(
+        evertrace_engine::repository::observe_session_catalog_report(
+            transcript.to_str(),
+            session,
+            "deep-dream-lifecycle",
+            None,
+        )
+        .unwrap(),
+    )));
+    let runtime = scheduler_runtime(temp.path());
+    evertrace_capture::CaptureRuntime::open(runtime.clone()).unwrap();
+    let (handle, actor) = evertrace_engine::spawn_writer(writer, 16).unwrap();
+    let dreaming = DreamingConfig {
+        deep_enabled: true,
+        deep_interval: DurationValue::from_seconds(60).unwrap(),
+        deep_min_delta: 1,
+        ..DreamingConfig::default()
+    };
+    let make_scheduler = |llm| {
+        evertrace_engine::BackgroundScheduler::new(
+            handle.clone(),
+            evertrace_engine::session_import::SessionCatalogService::new(handle.clone(), CONFIG),
+            evertrace_engine::jobs::SessionImportWorker::new(
+                handle.clone(),
+                runtime.clone(),
+                Arc::clone(&report),
+            )
+            .unwrap(),
+            Arc::clone(&report),
+            runtime.clone(),
+            SynthesisPlanner::new(llm),
+            dreaming.clone(),
+        )
+    };
+
+    // 1. Disabled LLM neither plans deep_dream_v1 nor calls the provider.
+    let mut revised = base_content.clone();
+    revised.stage_alignment = None;
+    revised.when.signals.push("journal rollback check".into());
+    revised
+        .actions
+        .stages
+        .push("Verify previous journal survives failed restore.".into());
+    revised
+        .done
+        .verify
+        .push("confirm journal integrity after rollback".into());
+    revised
         .pitfalls
         .push("A failed restoration must retain the old journal.".into());
-    let (stub, release) = ProviderStub::once_paused(
-        200,
-        response(serde_json::json!({"operation":"revise","content":reviewed})),
-    )
-    .await;
+    let refine_body = response(serde_json::json!({
+        "decisions": [{
+            "action": "refine",
+            "proposal_id": original.proposal_id.to_string(),
+            "refined_procedure": revised
+        }]
+    }));
+    let (stub, release) = ProviderStub::once_paused(200, refine_body).await;
     let mut disabled = config(&stub.base_url);
     disabled.enabled = false;
     let disabled_scheduler = make_scheduler(disabled);
     disabled_scheduler.run_once().await.unwrap();
-    let queued =
-        evertrace_store::RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap())
+    assert_eq!(
+        RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap())
             .unwrap()
             .jobs
-            .into_iter()
-            .find(|job| job.kind == "procedure_review_v1" && job.model_id.is_some())
-            .unwrap();
-    assert_eq!(queued.state, evertrace_store::JobStatus::Queued);
-    assert_eq!(queued.attempt, 1);
-    assert!(queued.lease_until_us.is_none() && queued.terminal.is_none());
+            .iter()
+            .filter(|job| job.kind == deep_dream::KIND)
+            .count(),
+        0
+    );
     let (_wakeup, wakeup) = tokio::sync::watch::channel(0);
     let (shutdown, stopping) = tokio::sync::watch::channel(false);
     let mut disabled_run = tokio::spawn(disabled_scheduler.run(wakeup, stopping));
@@ -2988,14 +3072,9 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
     }
     shutdown.send(true).unwrap();
     disabled_run.await.unwrap().unwrap();
-    assert_eq!(
-        evertrace_store::RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap())
-            .unwrap()
-            .jobs
-            .into_iter()
-            .find(|job| job.job_id == queued.job_id),
-        Some(queued)
-    );
+
+    // 2. Enabled deep_dream_v1 revises Procedure steps while preserving scope & support_revision_refs,
+    //    and recovers cleanly when run_once() is dropped immediately after the writer commit.
     let scheduler = make_scheduler(config(&stub.base_url));
     let mut activity = handle.subscribe_background_frontier();
     {
@@ -3003,12 +3082,10 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
         tokio::pin!(running);
         tokio::select! {
             _ = stub.wait_received() => {},
-            result = &mut running => panic!("review finished before provider gate: {result:?}"),
+            result = &mut running => panic!("deep dream finished before provider gate: {result:?}"),
         }
         release.send(()).unwrap();
         let mut committed = false;
-        // Stop polling after the writer commits, leaving the actual completion
-        // acknowledgement unread. Ordinary idle/reopen must recover this result.
         for _ in 0..128 {
             let mut polled = false;
             let result = std::future::poll_fn(|cx| {
@@ -3021,7 +3098,7 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
             .await;
             assert!(
                 result.is_pending(),
-                "scheduler ended before the review commit: {result:?}"
+                "scheduler ended before the deep dream commit: {result:?}"
             );
             if !activity.has_changed().unwrap() {
                 continue;
@@ -3053,88 +3130,103 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
     );
     assert_eq!(reviewed.eligibility, ProposalEligibility::ManualRequired);
     assert_eq!(reviewed.status, ProposalStatus::Pending);
+    assert_eq!(reviewed.review_reason.as_deref(), Some(deep_dream::KIND));
     assert_ne!(reviewed.fingerprint, original.fingerprint);
     assert_eq!(
         after.proposal_revisions.get(&original.proposal_revision_id),
         Some(&original)
     );
+    let ProposalPayload::Procedure(reviewed_payload) = &reviewed.payload else {
+        unreachable!()
+    };
+    let reviewed_draft = reviewed_payload.draft().unwrap();
+    assert_eq!(reviewed_draft.scope, original_draft.scope);
+    assert_eq!(
+        reviewed_draft.support_revision_refs,
+        original_draft.support_revision_refs
+    );
+    assert!(
+        reviewed_draft
+            .when
+            .signals
+            .iter()
+            .any(|s| s.contains("journal rollback"))
+    );
+    assert!(
+        reviewed_draft
+            .actions
+            .stages
+            .iter()
+            .any(|s| s.contains("previous journal"))
+    );
+    assert!(
+        reviewed_draft
+            .done
+            .verify
+            .iter()
+            .any(|s| s.contains("journal integrity"))
+    );
+    assert!(
+        reviewed_draft
+            .pitfalls
+            .iter()
+            .any(|s| s.contains("retain the old journal"))
+    );
+
+    // 3. Watermark anti-thrashing: re-running with no delta creates 0 additional deep_dream_v1 jobs.
     scheduler.run_once().await.unwrap();
     assert_eq!(
-        evertrace_store::RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap())
+        RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap())
             .unwrap()
             .jobs
             .iter()
-            .filter(|job| job.kind == "procedure_review_v1")
+            .filter(|job| job.kind == deep_dream::KIND)
             .count(),
         1
     );
     drop(scheduler);
-    let add_evidence = |label: &str, text: &str| {
-        let (receipt, observation) = source(
-            label,
-            text,
-            seed.task.task_id,
-            seed.repository.repository_id,
-            seed.worktree.worktree_instance_id,
-        );
-        command(
-            5,
-            vec![
-                JournalPayload::SourceReceiptRecorded(Box::new(receipt.clone())),
-                JournalPayload::SourceObservationRecorded(Box::new(observation.clone())),
-                JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
-                    source_instance_id: receipt.source_instance_id.clone(),
-                    source_revision: receipt.source_revision.clone(),
-                    source_sequence: 1,
-                    confirmed_prefix_digest: None,
-                    earlier_prefix: None,
-                }),
-                JournalPayload::DirtyTarget(DirtyTarget {
-                    target_kind: DirtyTargetKind::EvidenceSurface,
-                    target_id: observation.source_observation_id.to_string(),
-                    algorithm_revision: "s26-v1".into(),
-                    source_watermark: 1,
-                }),
-                JournalPayload::DirtyTarget(DirtyTarget {
-                    target_kind: DirtyTargetKind::PhysicalNormalization,
-                    target_id: observation.source_observation_id.to_string(),
-                    algorithm_revision: "s26-v1".into(),
-                    source_watermark: 1,
-                }),
-                surface(&receipt, &observation, text),
-            ],
-        )
-    };
+
+    // 4. Daily call budget exhaustion keeps the queued deep_dream_v1 job with backoff_until_us.
+    let rep_guard = report.read().await.clone();
+    let mut limited = config("http://127.0.0.1:9/v1");
+    limited.daily_call_budget = 1;
+    let limited_planner = SynthesisPlanner::new(limited.clone());
+    let current = current_facts(&handle.project().await.unwrap());
+    let (budget_jobs, budget_status, _) = deep_dream::plan_manual_jobs(
+        &handle,
+        &current,
+        rep_guard.as_ref(),
+        CONFIG,
+        &limited_planner,
+        &dreaming,
+        Some(repository.repository_id),
+        RequestId::new_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(budget_status, DeepDreamTriggerStatus::Queued);
+    assert_eq!(budget_jobs.len(), 1);
+    let budget_job_id = budget_jobs[0].job_id;
     handle
         .commit(
-            add_evidence(
-                "review-budget",
-                "Further evidence changes the bounded cohort.",
+            command(
+                4,
+                budget_jobs
+                    .into_iter()
+                    .map(JournalPayload::JobState)
+                    .collect(),
             ),
-            5,
+            4,
         )
         .await
         .unwrap();
-    let mut limited = config("http://127.0.0.1:9/v1");
-    limited.daily_call_budget = 1;
     let scheduler = make_scheduler(limited);
     scheduler.run_once().await.unwrap();
-    let jobs =
-        evertrace_store::RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap())
-            .unwrap()
-            .jobs;
-    assert_eq!(
-        jobs.iter()
-            .filter(|job| job.kind == "procedure_review_v1")
-            .count(),
-        2
-    );
-    let waiting = jobs
-        .iter()
-        .find(|job| {
-            job.kind == "procedure_review_v1" && job.state == evertrace_store::JobStatus::Queued
-        })
-        .unwrap();
+    let jobs = RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap())
+        .unwrap()
+        .jobs;
+    let waiting = jobs.iter().find(|job| job.job_id == budget_job_id).unwrap();
+    assert_eq!(waiting.state, JobStatus::Queued);
     assert_eq!(waiting.attempt, 1);
     assert!(waiting.lease_until_us.is_none());
     assert!(waiting.terminal.is_none());
@@ -3143,31 +3235,115 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
     scheduler.run_once().await.unwrap();
     assert_eq!(handle.project().await.unwrap().frontier, waiting_frontier);
     drop(scheduler);
+
+    // 5. Trust revocation during an in-flight deep_dream_v1 call fails as StaleGeneration.
+    let repo2_dir = temp.path().join("repo2");
+    fs::create_dir_all(&repo2_dir).unwrap();
+    let (repo2, wt2, task2, _) = task_and_stream(&repo2_dir);
+    fs::create_dir_all(&repo2.current_path).unwrap();
+    let write_both_trust = |level2: &str| {
+        fs::write(
+            adapter.join("config.toml"),
+            format!(
+                "[projects.{}]\ntrust_level = 'trusted'\n[projects.{}]\ntrust_level = '{level2}'\n",
+                serde_json::to_string(&repository.current_path).unwrap(),
+                serde_json::to_string(&repo2.current_path).unwrap()
+            ),
+        )
+        .unwrap();
+    };
+    write_both_trust("trusted");
+    let (extra_receipt, extra_obs) = source(
+        "dd-revocation",
+        "Revocation check evidence",
+        task2.task_id,
+        repo2.repository_id,
+        wt2.worktree_instance_id,
+    );
+    let extra_ref = extra_obs.source_observation_id.to_string();
     handle
         .commit(
-            add_evidence(
-                "review-revocation",
-                "Check authorization again before saving the new boundary.",
+            command(
+                5,
+                vec![
+                    JournalPayload::RepositoryInstanceRecorded(Box::new(repo2.clone())),
+                    JournalPayload::WorktreeInstanceRecorded(Box::new(wt2.clone())),
+                    JournalPayload::TaskRecorded(Box::new(task2.clone())),
+                    JournalPayload::SourceReceiptRecorded(Box::new(extra_receipt.clone())),
+                    JournalPayload::SourceObservationRecorded(Box::new(extra_obs.clone())),
+                    JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+                        source_instance_id: extra_receipt.source_instance_id.clone(),
+                        source_revision: extra_receipt.source_revision.clone(),
+                        source_sequence: 1,
+                        confirmed_prefix_digest: None,
+                        earlier_prefix: None,
+                    }),
+                    JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::EvidenceSurface,
+                        target_id: extra_ref.clone(),
+                        algorithm_revision: "s26-v1".into(),
+                        source_watermark: 1,
+                    }),
+                    JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::PhysicalNormalization,
+                        target_id: extra_ref.clone(),
+                        algorithm_revision: "s26-v1".into(),
+                        source_watermark: 1,
+                    }),
+                    surface_payload(&extra_receipt, &extra_obs, "Revocation check evidence"),
+                ],
             ),
             5,
         )
         .await
         .unwrap();
+    let mut second_draft = original_draft.clone();
+    second_draft.scope = evertrace_domain::procedure::ProcedureScope::Worktree {
+        repository_id: repo2.repository_id,
+        worktree_id: wt2.worktree_instance_id,
+    };
+    second_draft.title = "Verify rollback guardrails".into();
+    second_draft.evidence_refs = vec![extra_ref.clone()];
+    let view_before_second =
+        SemanticCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+    let ProposalResolution::Revision {
+        command: second_submit,
+        ..
+    } = RevisionProposalService
+        .submit(
+            &view_before_second,
+            proposal_context(6),
+            SubmitProposalRequest {
+                target_kind: ProposalTargetKind::Procedure,
+                target_id: None,
+                base_revision_id: None,
+                operation: ProposalOperation::Create,
+                payload: ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Create {
+                    draft: second_draft,
+                })),
+                evidence_refs: vec![extra_ref.clone()],
+                source_cohort_refs: vec![extra_ref],
+                eligibility: ProposalEligibility::ManualRequired,
+                created_by: ProposalCreatedBy::Agent,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected second proposal")
+    };
+    handle.commit(second_submit, 6).await.unwrap();
+    let proposals_before_revoke =
+        SemanticCurrentView::from_snapshot(&handle.project().await.unwrap())
+            .unwrap()
+            .proposals;
     let (stub, release) =
-        ProviderStub::once_paused(200, response(serde_json::json!({"operation":"no_op"}))).await;
+        ProviderStub::once_paused(200, response(serde_json::json!({"decisions": []}))).await;
     let scheduler = make_scheduler(config(&stub.base_url));
     let running = tokio::spawn(async move { scheduler.run_once().await });
     tokio::time::timeout(std::time::Duration::from_secs(10), stub.wait_received())
         .await
         .unwrap();
-    fs::write(
-        adapter.join("config.toml"),
-        format!(
-            "[projects.{}]\ntrust_level = 'untrusted'\n",
-            serde_json::to_string(&seed.repository.current_path).unwrap()
-        ),
-    )
-    .unwrap();
+    write_both_trust("untrusted");
     release.send(()).unwrap();
     running.await.unwrap().unwrap();
     let _ = stub.finish().await;
@@ -3176,32 +3352,33 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
         SemanticCurrentView::from_snapshot(&snapshot)
             .unwrap()
             .proposals,
-        after.proposals
+        proposals_before_revoke
     );
     assert!(
-        evertrace_store::RuntimeSchedulerView::from_snapshot(&snapshot)
+        RuntimeSchedulerView::from_snapshot(&snapshot)
             .unwrap()
             .jobs
             .iter()
-            .any(|job| job.kind == "procedure_review_v1"
-                && job.terminal.as_ref().is_some_and(|terminal| terminal.reason
-                    == evertrace_store::JobTerminalReason::StaleGeneration))
+            .any(|job| job.kind == deep_dream::KIND
+                && job
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| terminal.reason == JobTerminalReason::StaleGeneration))
     );
+
+    // 6. Reopen restart idempotency preserves proposals and deep_dream_v1 job states.
     handle.shutdown().await.unwrap();
     actor.await.unwrap().unwrap();
-    let writer = JournalWriter::open(&temp.path().join("store"))
-        .await
-        .unwrap();
+    let writer = JournalWriter::open(&store_path).await.unwrap();
     assert_eq!(
         SemanticCurrentView::from_snapshot(&writer.project().await.unwrap())
             .unwrap()
             .proposals,
-        after.proposals
+        proposals_before_revoke
     );
-    let before_restart =
-        evertrace_store::RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap())
-            .unwrap()
-            .jobs;
+    let before_restart = RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap())
+        .unwrap()
+        .jobs;
     let (reopened, reopened_actor) = evertrace_engine::spawn_writer(writer, 16).unwrap();
     let scheduler = evertrace_engine::BackgroundScheduler::new(
         reopened.clone(),
@@ -3215,7 +3392,7 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
         report,
         runtime,
         SynthesisPlanner::new(config("http://127.0.0.1:9/v1")),
-        evertrace_domain::config::DreamingConfig::default(),
+        dreaming,
     );
     scheduler.run_once().await.unwrap();
     let restarted = reopened.project().await.unwrap();
@@ -3223,19 +3400,19 @@ async fn procedure_scope_ir_and_evidence_are_fixed_by_the_engine() {
         SemanticCurrentView::from_snapshot(&restarted)
             .unwrap()
             .proposals,
-        after.proposals
+        proposals_before_revoke
     );
     assert_eq!(
-        evertrace_store::RuntimeSchedulerView::from_snapshot(&restarted)
+        RuntimeSchedulerView::from_snapshot(&restarted)
             .unwrap()
             .jobs
             .iter()
-            .filter(|job| job.kind == "procedure_review_v1")
+            .filter(|job| job.kind == deep_dream::KIND)
             .cloned()
             .collect::<Vec<_>>(),
         before_restart
             .into_iter()
-            .filter(|job| job.kind == "procedure_review_v1")
+            .filter(|job| job.kind == deep_dream::KIND)
             .collect::<Vec<_>>()
     );
     drop(scheduler);

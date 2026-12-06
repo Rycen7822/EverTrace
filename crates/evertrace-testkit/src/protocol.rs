@@ -396,3 +396,127 @@ fn auto_boundary_response(raw_request: &[u8]) -> Vec<u8> {
 fn endpoint_base(address: SocketAddr) -> String {
     format!("http://{address}/v1")
 }
+
+/// Captured OpenAI-compatible chat-completions request sent to [`DynamicProviderStub`].
+#[derive(Clone, Debug)]
+pub struct CapturedProviderCall {
+    pub system_prompt: String,
+    pub user_input: serde_json::Value,
+}
+
+/// Reusable local HTTP stub that handles 0..N requests via a closure and tracks exact calls.
+pub struct DynamicProviderStub {
+    pub base_url: String,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<CapturedProviderCall>>>,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DynamicProviderStub {
+    pub async fn spawn<F>(mut handler: F) -> Self
+    where
+        F: FnMut(&CapturedProviderCall) -> serde_json::Value + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&calls);
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            loop {
+                let accept = tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    conn = listener.accept() => conn,
+                };
+                let Ok((mut stream, _)) = accept else {
+                    break;
+                };
+                let mut bytes = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    let Ok(read) = stream.read(&mut chunk).await else {
+                        break None;
+                    };
+                    if read == 0 {
+                        break bytes.windows(4).position(|value| value == b"\r\n\r\n");
+                    }
+                    bytes.extend_from_slice(&chunk[..read]);
+                    let Some(pos) = bytes.windows(4).position(|value| value == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&bytes[..pos]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.split_once(':').and_then(|(name, value)| {
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= pos + 4 + content_length {
+                        break Some(pos);
+                    }
+                };
+                let Some(pos) = header_end else {
+                    continue;
+                };
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes[pos + 4..]).unwrap_or(serde_json::Value::Null);
+                let system_prompt = body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let user_input = body["messages"][1]["content"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let call = CapturedProviderCall {
+                    system_prompt,
+                    user_input,
+                };
+                let content_json = handler(&call);
+                recorded.lock().unwrap().push(call);
+                let envelope = serde_json::to_vec(&serde_json::json!({
+                    "choices": [{"message": {"content": content_json.to_string()}}],
+                    "usage": {"prompt_tokens": 17, "completion_tokens": 5}
+                }))
+                .unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: application/json\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    envelope.len()
+                );
+                if stream.write_all(response.as_bytes()).await.is_ok() {
+                    let _ = stream.write_all(&envelope).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+        Self {
+            base_url: endpoint_base(address),
+            calls,
+            shutdown: Some(shutdown_tx),
+            task,
+        }
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+
+    pub fn calls(&self) -> Vec<CapturedProviderCall> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    pub async fn shutdown(mut self) -> Vec<CapturedProviderCall> {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.task.await;
+        self.calls.lock().unwrap().clone()
+    }
+}

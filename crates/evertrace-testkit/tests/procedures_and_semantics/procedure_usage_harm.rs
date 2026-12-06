@@ -2926,24 +2926,14 @@ async fn local_harm_quarantines_new_apply_and_delays_promotion_until_next_succes
     let ProposalPayload::Procedure(request_payload) = &request_proposal.payload else {
         panic!("revision request must create a Procedure proposal")
     };
+    let request_draft = request_payload.draft().unwrap();
     let negative_ref = localized_id.to_string();
     let negative_result_ref = harm_prepared.result.result_evidence_id.to_string();
-    assert!(
-        request_payload
-            .draft()
-            .evidence_refs
-            .contains(&negative_ref)
-    );
+    assert!(request_draft.evidence_refs.contains(&negative_ref));
     assert!(request_proposal.evidence_refs.contains(&negative_ref));
+    assert!(request_draft.evidence_refs.contains(&negative_result_ref));
     assert!(
-        request_payload
-            .draft()
-            .evidence_refs
-            .contains(&negative_result_ref)
-    );
-    assert!(
-        request_payload
-            .draft()
+        request_draft
             .evidence_refs
             .iter()
             .all(|reference| request_proposal.evidence_refs.contains(reference))
@@ -5679,7 +5669,9 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
             matches!(
                 &proposal.payload,
                 ProposalPayload::Procedure(payload)
-                    if payload.draft().stage_alignment.as_ref() == Some(&mapping)
+                    if payload
+                        .draft()
+                        .is_some_and(|draft| draft.stage_alignment.as_ref() == Some(&mapping))
             )
         })
         .unwrap()
@@ -5687,10 +5679,10 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
     let ProposalPayload::Procedure(payload) = &proposal.payload else {
         unreachable!()
     };
-    payload.draft().validate().unwrap();
+    let draft = payload.draft().unwrap();
+    draft.validate().unwrap();
     assert!(
-        payload
-            .draft()
+        draft
             .evidence_refs
             .iter()
             .all(|reference| proposal.source_cohort_refs.contains(reference))

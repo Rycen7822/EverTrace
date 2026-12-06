@@ -1819,12 +1819,13 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     let ProposalPayload::Procedure(procedure_payload) = &procedure_proposal.payload else {
         panic!("procedure proposal expected")
     };
+    let procedure_draft = procedure_payload.draft().unwrap();
     assert_eq!(
         procedure_preview.guards.source_derivation_guard_hash,
         expected_source_guard(
             procedure_target,
-            &serde_json::to_string(&procedure_payload.draft().kind).unwrap(),
-            &serde_json::to_string(&procedure_payload.draft().scope).unwrap(),
+            &serde_json::to_string(&procedure_draft.kind).unwrap(),
+            &serde_json::to_string(&procedure_draft.scope).unwrap(),
             &procedure_proposal.source_cohort_refs,
         )
     );
