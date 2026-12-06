@@ -150,6 +150,7 @@ input::placeholder, textarea::placeholder { color: var(--soft); }
 .route-review .layer-legend { display: flex; }
 .heading-with-layer, .overview-section-title { display: inline-flex; align-items: center; gap: 7px; }
 .subtype-badge { background: var(--panel); border-color: var(--line-strong); color: var(--text); font-weight: 600; }
+.badge-deep-dream { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-dark); font-weight: 600; }
 
 .status-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--success); flex: none; }
 .status-dot.gray { background: #a8a29e; }
@@ -214,8 +215,23 @@ select {
 .empty { padding: 48px 24px; text-align: center; color: var(--muted); }
 .empty h2, .empty h3 { color: var(--text); margin-bottom: 8px; font-size: var(--text-section); font-weight: 600; }
 .empty p { font-size: var(--text-meta); max-width: 100%; margin: 0 auto; }
-.toolbar { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.toolbar { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 .records-heading { font-size: var(--text-section); font-weight: 600; color: var(--text); letter-spacing: -0.01em; }
+.deep-dream-trigger { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-dark); }
+.deep-dream-trigger:hover { background: #f8e6d9; border-color: var(--accent); color: var(--accent-dark); }
+.deep-dream-status {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--subtle);
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.deep-dream-status[data-tone="ok"] { border-color: #bdd9c7; background: #ecf5f0; color: var(--success); }
+.deep-dream-status[data-tone="warn"] { border-color: var(--amber-border); background: var(--amber-soft); color: var(--amber); }
+.deep-dream-status[data-tone="error"] { border-color: var(--danger-border); background: var(--danger-soft); color: var(--danger); }
 
 .list-subcount { font-size: var(--text-caption); color: var(--muted); font-variant-numeric: tabular-nums; margin-top: -2px; }
 .page-num { font-size: var(--text-caption); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }

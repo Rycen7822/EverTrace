@@ -111,8 +111,11 @@
             <div class="browser-list-head">
               <div class="toolbar">
                 <h2 id="records-title" class="records-heading">记忆记录</h2>
+                <button id="deep-dream-trigger" class="button button-sm deep-dream-trigger" type="button" hidden
+                  title="对全部已授权项目触发深度整理：归并待审提案并巡检长期记忆与方法">深度整理</button>
               </div>
               <p id="page-count" class="list-subcount">正在读取</p>
+              <p id="deep-dream-status" class="deep-dream-status" role="status" hidden></p>
               {% include 'search_form.html' %}
               <form id="source-filter" class="time-filter" hidden>
                 <details class="compact-filters">

@@ -1078,6 +1078,34 @@ class Backend:
         )
         return reply["host_canary"]
 
+    async def trigger_deep_dream(self, repository_id=None, *, request_id=None):
+        if repository_id is not None and not _valid_prefixed_id(repository_id, "repo:"):
+            raise BackendError("invalid_input")
+        if request_id is not None and not _valid_uuid7(request_id):
+            raise BackendError("invalid_input")
+        reply = await self._request(
+            None,
+            write=True,
+            raw_command={"trigger_deep_dream": {"repository_id": repository_id}},
+            request_id=request_id,
+        )
+        result = reply.get("deep_dream_triggered") if isinstance(reply, dict) else None
+        valid_statuses = ("queued", "already_active", "no_eligible_repositories", "llm_unavailable")
+        if (
+            not isinstance(result, dict)
+            or result.get("status") not in valid_statuses
+            or not isinstance(result.get("queued_job_ids"), list)
+            or not all(_valid_uuid7(job_id) for job_id in result["queued_job_ids"])
+            or type(result.get("skipped_repositories")) is not int
+            or result["skipped_repositories"] < 0
+        ):
+            raise BackendError("invalid_action_response")
+        return {
+            "status": result["status"],
+            "queued_job_ids": result["queued_job_ids"],
+            "skipped_repositories": result["skipped_repositories"],
+        }
+
     @staticmethod
     async def _send_frame(writer, value, maximum):
         raw = _encode(value)

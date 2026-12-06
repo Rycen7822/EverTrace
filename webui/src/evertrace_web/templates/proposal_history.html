@@ -12,7 +12,12 @@
   {% set draft = payload.value.get('draft') %}
   {% if draft and payload.kind == 'atom' %}
     {% with content={'kind': 'atom_draft', 'value': draft} %}{% include 'semantic_content.html' %}{% endwith %}
+  {% elif payload.kind == 'procedure' and proposal.operation == 'deprecate' %}
+    <h3>弃用理由</h3><div class="memory-prose semantic-body">{{ payload.value.reason }}</div>
   {% elif draft and payload.kind == 'procedure' %}
+    {% if proposal.operation == 'merge' and payload.value.get('merged_revision_refs') %}
+      {{ text_list('拟合并的精确修订', payload.value.merged_revision_refs, record_kind='procedure_revision', exact_revision=true) }}
+    {% endif %}
     {% with content={'kind': 'procedure_draft', 'value': payload.value} %}{% include 'semantic_content.html' %}{% endwith %}
   {% else %}
     <h3>记录的候选结构</h3><pre>{{ payload.value|pretty }}</pre>
@@ -28,7 +33,7 @@
         {% set kind = {'atom': 'atom_revision', 'procedure': 'procedure_revision', 'core_membership': 'core_membership'} %}
         <dt>目标基准</dt><dd>{{ exact_work_link(kind[proposal.target_kind], proposal.base_revision_id) }}</dd>
       {% endif %}
-      {% if proposal.review_reason %}<dt>记录原因</dt><dd>{{ proposal.review_reason }}</dd>{% endif %}
+      {% if proposal.review_reason %}<dt>记录原因</dt><dd>{{ proposal.review_reason|human_review_reason }}</dd>{% endif %}
     </dl>
   </details>
   <details class="compact-meta">
@@ -77,6 +82,23 @@
       {% else %}
         <p class="reading-note" data-core-gate-unrecorded>此历史记录未保存逐项门槛结果，不用当前状态补推。</p>
       {% endif %}
+    </section>
+    {% elif basis.kind == 'deep_dream_descriptive' %}
+    <section aria-label="深度整理自动接受" data-deep-dream-automatic-audit>
+      <h3>{{ basis.kind|zh_enum }}</h3>
+      <p>深度整理在多来源佐证且无冲突条件下自动采纳了这条描述性记忆；原证据保留供审计。</p>
+      <dl class="observation-facts">
+        <dt>接受方式</dt><dd>{{ basis.kind|zh_enum }}</dd>
+        <dt>接受时间</dt><dd title="{{ audit.accepted_at_us }}">{{ audit.accepted_at_us|local_time(true) }}</dd>
+        <dt>整理任务 ID</dt><dd><code>{{ basis.job_id }}</code>（可在系统页精确回查）</dd>
+        <dt>原待审提案</dt><dd>{{ exact_work_link('revision_proposal_revision', audit.reviewed_proposal_revision_id) }}</dd>
+        {% if audit.accepted_target.kind == 'atom' %}
+        <dt>已发布记忆</dt><dd>
+          {{ exact_work_link('atom_revision', audit.accepted_target.atom_revision_id, audit.accepted_target.atom_id) }}
+        </dd>
+        {% endif %}
+      </dl>
+      {{ text_list('佐证依据', basis.corroborating_refs) }}
     </section>
     {% endif %}
     <details class="compact-meta"><summary>原接受审计</summary><pre>{{ audit|pretty }}</pre></details>

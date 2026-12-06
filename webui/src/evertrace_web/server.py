@@ -19,7 +19,7 @@ import orjson
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from .backend import (
-    Backend, BackendError, _decode, _request_id, _valid_uuid7 as _uuid7,
+    Backend, BackendError, _decode, _request_id, _valid_prefixed_id, _valid_uuid7 as _uuid7,
     parse_frontier, valid_hex64, valid_procedure_usage_cursor,
 )
 from .jobs import read_job, read_jobs
@@ -110,6 +110,7 @@ class App:
         self.templates.filters["human_delta_label"] = lambda value: _readable_label(value) or ""
         self.templates.filters["human_validity"] = _format_validity_interval
         self.templates.filters["zh_enum"] = _translate_enum
+        self.templates.filters["human_review_reason"] = _format_review_reason
         self.templates.filters["human_prose"] = _format_human_prose
         self.templates.filters["human_omission_category"] = _human_omission_category
         self.templates.filters["human_omission_reason"] = _human_omission_reason
@@ -284,6 +285,7 @@ class App:
             "/api/export": "POST",
             "/api/export-download": "POST",
             "/api/host-check": "POST",
+            "/api/trigger-deep-dream": "POST",
         }.get(path)
         if expected_method is None:
             return Response(status_code=404)
@@ -498,6 +500,15 @@ class App:
                 )
             elif path == "/api/host-check":
                 data = await submit_host_check(self.backend, payload)
+            elif path == "/api/trigger-deep-dream":
+                if set(payload) - {"repository_id"}:
+                    raise BackendError("invalid_input")
+                repository_id = payload.get("repository_id")
+                if repository_id is not None and not _valid_prefixed_id(repository_id, "repo:"):
+                    raise BackendError("invalid_input")
+                data = await _run_uncertain_on_transport(
+                    self.backend.trigger_deep_dream(repository_id), None
+                )
             elif path != "/api/read":
                 return JSONResponse({"error": "read_unavailable"}, status_code=400)
             elif payload.get("kind") == "list" and not (
@@ -894,9 +905,12 @@ class App:
                 result = await self.backend.proposal_review(proposal, revision, frontier, digest, edit={edit_key: edit})
                 if result["kind"] == "conflict":
                     data = {"conflict": True}
-                elif (candidate := result.get(edit_key + "_preview")) is not None and result["confirmation_digest"]:
+                elif (
+                    (candidate := result.get(edit_key + "_preview")) is not None
+                    and result["confirmation_digest"]
+                    and (original := result["review"]["proposal"]["payload"]["value"].get("draft")) is not None
+                ):
                     original_proposal = result["review"]["proposal"]
-                    original = original_proposal["payload"]["value"]["draft"]
                     target = edit_key.removesuffix("_edit")
                     changes = draft_changes(target, original, candidate if target == "atom" else candidate["draft"])
                     data = {"html": self.templates.get_template("proposal_edit.html").render(
@@ -1014,7 +1028,7 @@ async def _run_uncertain_on_transport(coro, request_id):
     try:
         return await coro
     except BackendError as error:
-        if error.code in ("invalid_input", "conflict", "untrusted", "maintenance_mode"):
+        if error.code in ("invalid_input", "conflict", "untrusted", "not_found", "maintenance_mode"):
             raise
         return {"status": "unknown", "request_id": request_id}
 
@@ -1265,6 +1279,10 @@ _ENUM_LABELS = {
     "physical_normalization": "消息物理归一化",
     "semantic_synthesis_v1": "语义摘要生成",
     "procedure_review_v1": "方法提案复核", "asset_extraction_v1": "长期记忆提炼",
+    "procedure_distillation_v1": "方法提炼",
+    "deep_dream_v1": "深度整理",
+    "deep_dream_descriptive": "深度整理自动接受",
+    "deep_dream_merged": "深度整理已合并",
     "session_episode_segmentation_v1": "会话片段切分",
     "episode_finalization": "片段闭合整理", "budget_backstop": "窗口上限整理",
     "manual": "手动整理", "source_archive": "归档整理",
@@ -1344,6 +1362,16 @@ def _translate_enum(value):
     if value is None:
         return ""
     return _ENUM_LABELS.get(str(value), str(value))
+
+
+def _format_review_reason(value):
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if text.startswith("deep_dream_v1:"):
+        detail = text.split(":", 1)[1].strip()
+        return f"深度整理：{detail}" if detail else "深度整理"
+    return _ENUM_LABELS.get(text, text)
 
 
 def _format_local_time(value, seconds=False):

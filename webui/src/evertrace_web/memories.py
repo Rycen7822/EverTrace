@@ -127,10 +127,14 @@ def _body(kind, fields, truncated, episode_fields=None):
                 return _preview("弃用提案", value.get("reason"), truncated=truncated), None
             title = "拆分提案" if value.get("operation") == "split" else "提案参考"
             return _preview(title, origin="type_fallback", truncated=truncated), None
-        if payload.get("kind") == "procedure" and draft:
-            return _preview(
-                draft.get("title"), draft.get("summary"), truncated=truncated, badge=draft.get("kind")
-            ), draft.get("scope")
+        if payload.get("kind") == "procedure":
+            if draft:
+                return _preview(
+                    draft.get("title"), draft.get("summary"), truncated=truncated, badge=draft.get("kind")
+                ), draft.get("scope")
+            if value.get("operation") == "deprecate":
+                return _preview("弃用方法提案", value.get("reason"), truncated=truncated), None
+            return _preview("方法提案参考", origin="type_fallback", truncated=truncated), None
         if payload.get("kind") == "core_membership":
             title = "规则晋升提案" if value.get("action") == "create" else "规则冲突处理提案"
             return _preview(title, origin="type_fallback", truncated=truncated), None

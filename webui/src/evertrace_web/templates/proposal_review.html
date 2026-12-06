@@ -5,12 +5,18 @@
 {% set summary = item.proposal %}
 {% set review = item.get('proposal_review') %}
 {% set layer = memory_layer('revision_proposal_revision', summary.target_kind) %}
+{% set review_reason = review.proposal.get('review_reason') if review else none %}
 <section data-proposal-review>
   <div class="proposal-header-bar">
     {% if layer %}<span class="layer-tag layer-tag-{{ layer.tone }}" title="{{ layer.desc }}">{{ layer.label }}</span>{% endif %}
     <span class="badge">{{ summary.status|zh_enum }}</span>
     <span class="badge">{{ summary.operation|zh_enum }} · {{ summary.target_kind|zh_enum }}</span>
     <span class="badge">{{ summary.eligibility|zh_enum }}</span>
+    {% if review_reason and review_reason.startswith('deep_dream') %}
+      <span class="badge badge-deep-dream" title="{{ review_reason|human_review_reason }}">
+        {{- '深度整理已合并' if review_reason == 'deep_dream_merged' else '深度整理' -}}
+      </span>
+    {% endif %}
   </div>
   <details class="compact-meta">
     <summary>版本与指纹元数据（{{ summary.proposal_id|short_ref }} · 水位 {{ frontier }}）</summary>
@@ -83,7 +89,16 @@
           {% include 'semantic_content.html' %}
         {% endwith %}
       {% endif %}
+    {% elif payload.kind == 'procedure' and summary.operation == 'deprecate' %}
+      <h4>弃用理由</h4><div class="memory-prose semantic-body">{{ change.reason }}</div>
+      {% if acceptance_request_id %}
+        <p>确认后将把原基准 Procedure 标记为已被替代并退出现行方法；原修订正文与历史保留，不改写历史也不创建新修订。</p>
+      {% endif %}
     {% elif payload.kind == 'procedure' %}
+      {% if summary.operation == 'merge' %}
+        {{ text_list('拟合并的精确修订', change.merged_revision_refs, record_kind='procedure_revision', exact_revision=true) }}
+        <p>可逐项查看这些原修订。接受后会发布下面的合并后 Procedure 草案，并将所有被合并的原修订标记为已被替代，不改写历史。</p>
+      {% endif %}
       {% with content={'kind': 'procedure_draft', 'value': change} %}{% include 'semantic_content.html' %}{% endwith %}
       {{ procedure_coverage(review.get('capability_coverage')) }}
       {% if summary.base_revision_id %}
@@ -176,7 +191,11 @@
       {% elif summary.source_cohort_refs %}
         <p class="muted">原生来源集合与上方草案证据引用一致（共 {{ summary.source_cohort_refs|length }} 项）。</p>
       {% endif %}
-      {% if proposal.review_reason %}<p class="muted">原生审核原因：{{ proposal.review_reason }}</p>{% endif %}
+      {% if proposal.review_reason %}
+        {% set reason_label = proposal.review_reason|human_review_reason %}
+        <p class="muted">审核来源与原因：{{ reason_label }}{% if reason_label != proposal.review_reason %}
+          （<code>{{ proposal.review_reason }}</code>）{% endif %}</p>
+      {% endif %}
       {% if proposal.waiting_on %}{{ text_list('仍在等待', proposal.waiting_on) }}{% endif %}
       <p class="muted">普通接受资格：{{ '具备' if review.plain_accept_eligible else '不具备' }}；
         合并接受资格：{{ '具备' if review.merge_and_accept_eligible else '不具备' }}。</p>
@@ -200,7 +219,7 @@
             'declare_core_conflict' if payload.kind == 'core_membership' and change.action == 'declare_conflict' else
             'create_global' if global_creation else summary.operation %}
           <button class="button button-primary" type="button" data-proposal-accept="{{ action }}"
-            data-proposal-id="{{ summary.proposal_id }}"
+            data-target-kind="{{ summary.target_kind }}" data-proposal-id="{{ summary.proposal_id }}"
             data-request-id="{{ acceptance_request_id }}" data-revision="{{ summary.current_revision_id }}"
             data-frontier="{{ frontier }}" data-review-digest="{{ confirmation_digest }}">
             {% if action == 'reauthorize' %}确认再授权为新记录
@@ -208,7 +227,7 @@
             {% elif action == 'withdraw_core' %}确认撤回授权并移出 Core
             {% elif action == 'replace_core' %}确认撤回旧授权并替换 Core 成员
             {% elif action == 'declare_core_conflict' %}确认冲突并送交裁决
-            {% elif action == 'deprecate' %}确认弃用此 Atom
+            {% elif action == 'deprecate' %}确认弃用此 {{ 'Procedure' if payload.kind == 'procedure' else 'Atom' }}
             {% elif action == 'support_replace' %}确认替换此 {{ 'Procedure' if procedure_repair else 'Atom' }} 的支持
             {% else %}确认接受这份提案{% endif %}</button>
         {% endif %}
@@ -217,7 +236,7 @@
           data-review-digest="{{ confirmation_digest }}">复核当前提案</button>
       </div>
       <p class="muted" data-proposal-confirmation-result role="status">只核对这份提案；点击“复核”不会提交审核决定。</p>
-      {% if web_edit_available and payload.kind == 'atom' %}
+      {% if web_edit_available and payload.kind == 'atom' and change.get('draft') is mapping %}
         {% set value = change.draft.value %}
         <fieldset class="edit-form-stack" data-atom-edit>
           <legend>编辑记忆正文</legend>
@@ -234,7 +253,7 @@
           <p data-atom-edit-status role="status"></p>
           <div data-atom-edit-content></div>
         </fieldset>
-      {% elif web_edit_available and payload.kind == 'procedure' %}
+      {% elif web_edit_available and payload.kind == 'procedure' and change.get('draft') is mapping %}
         {% set draft = change.draft %}
         <fieldset class="edit-form-stack" data-procedure-edit>
           <legend>编辑方法正文</legend>

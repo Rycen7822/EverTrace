@@ -38,6 +38,7 @@ const state = {
   lastExport: null,
 };
 let restoreSourceControls = false;
+let deepDreamInFlight = false;
 let archive = null;
 let episodePager = null;
 let search = null;
@@ -140,6 +141,14 @@ function closed(text, broadcast = false) {
   state.csrf = null;
   state.active = false;
   $("job-id").value = "";
+  deepDreamInFlight = false;
+  const dreamBtn = $("deep-dream-trigger");
+  if (dreamBtn) {
+    dreamBtn.hidden = true;
+    dreamBtn.disabled = false;
+    dreamBtn.textContent = "深度整理";
+  }
+  showDeepDreamStatus("");
   state.query = {
     ...state.query,
     selection: { kind: "all" },
@@ -688,7 +697,9 @@ function actOnProposal(button) {
     prompt = "确认将提案修订 " + revision + " 的内容授权为 Global Atom，并采用所列支持修订？来源范围不变。";
   }
   if (action === "deprecate") {
-    prompt = "按提案修订 " + revision + " 弃用这份 Atom？原正文与授权保留，依赖将重新校验。";
+    prompt = button.dataset.targetKind === "procedure"
+      ? "按提案修订 " + revision + " 弃用这份 Procedure？它将退出现行方法，原修订与历史保留。"
+      : "按提案修订 " + revision + " 弃用这份 Atom？原正文与授权保留，依赖将重新校验。";
   }
   if (action === "support_replace") {
     prompt = "按提案修订 " + revision + " 替换支持并发布新合同？原正文与历史保留，依赖将重新校验。";
@@ -1720,6 +1731,63 @@ async function readObservations(controller, health, { background = false, retrie
   }
 }
 $("review-view").onchange = () => route("review");
+function showDeepDreamStatus(text, tone = "") {
+  const el = $("deep-dream-status");
+  if (!el) return;
+  el.textContent = text || "";
+  if (tone) el.dataset.tone = tone;
+  else delete el.dataset.tone;
+  el.hidden = !text;
+}
+async function triggerDeepDream() {
+  const btn = $("deep-dream-trigger");
+  if (!btn || !state.active || document.hidden || state.route !== "review" || deepDreamInFlight) return;
+  const sel = state.query.selection;
+  const repositoryId = sel.kind === "repository" && sel.repository_id ? sel.repository_id : null;
+  deepDreamInFlight = true;
+  btn.disabled = true;
+  btn.textContent = "整理触发中…";
+  showDeepDreamStatus(repositoryId ? "正在为当前项目提交深度整理任务…" : "正在提交深度整理任务…");
+  try {
+    const { ok, status, data } = await apiStatus("trigger-deep-dream", { repository_id: repositoryId });
+    if (!state.active || state.route !== "review") return;
+    if (!ok) {
+      const errMap = {
+        maintenance_mode: "当前处于维护模式，暂不可触发深度整理。",
+        untrusted: "所选项目暂无读取授权，未触发深度整理。",
+        not_found: "未找到所选项目，请重新选择范围。",
+        invalid_input: "请求参数无效，未能触发深度整理。",
+      };
+      showDeepDreamStatus(errMap[data.error] || `触发深度整理失败（${data.error || status}），请确认后台服务正常。`, "error");
+      return;
+    }
+    const count = Array.isArray(data.queued_job_ids) ? data.queued_job_ids.length : 0;
+    const skipped = data.skipped_repositories ? `，跳过 ${data.skipped_repositories} 个项目` : "";
+    if (data.status === "queued") {
+      showDeepDreamStatus(`已排入 ${count} 个深度整理任务${skipped}，可在「系统」页查看进度。`, "ok");
+      void refresh(null, { background: true });
+    } else if (data.status === "already_active") {
+      showDeepDreamStatus("深度整理任务已在排队或执行中，无需重复触发。", "warn");
+    } else if (data.status === "no_eligible_repositories") {
+      showDeepDreamStatus("当前没有符合条件的已授权项目可执行深度整理。", "warn");
+    } else if (data.status === "llm_unavailable") {
+      showDeepDreamStatus("大模型未启用或当前不可用，无法执行深度整理。", "warn");
+    } else if (data.status === "unknown") {
+      showDeepDreamStatus("提交结果未知，请前往「系统」页核对任务状态，勿盲目重试。", "error");
+    } else {
+      showDeepDreamStatus(`深度整理状态：${data.status || "unknown"}`);
+    }
+  } catch {
+    if (state.active && state.route === "review") {
+      showDeepDreamStatus("连接本地服务失败，结果未知，请刷新核对。", "error");
+    }
+  } finally {
+    deepDreamInFlight = false;
+    btn.textContent = "深度整理";
+    btn.disabled = !state.active;
+  }
+}
+$("deep-dream-trigger").onclick = () => void triggerDeepDream();
 $("job-lookup").onsubmit = async (event) => {
   event.preventDefault();
   if (!state.active || document.hidden || state.route !== "system") return;
@@ -2126,6 +2194,8 @@ function route(name) {
   $("source-record-lookup").hidden = name !== "sources";
   $("review-view-control").hidden = name !== "review";
   $("proposal-history-lookup").hidden = name !== "review";
+  $("deep-dream-trigger").hidden = name !== "review";
+  if (name !== "review") showDeepDreamStatus("");
   $("frame").className = "app-main route-" + name;
   for (const d of document.querySelectorAll(".browser-list-head details[open]")) d.open = false;
   $("search-open").hidden = name === "search";
@@ -2506,6 +2576,12 @@ function updateScopeControls() {
   $("include-global").disabled = !["task", "repository", "worktree"].includes(selection.kind);
   $("scope-open").textContent = "范围：" + (state.route === "search" && selection.kind === "all"
     ? "已授权范围" : scopeLabel(selection));
+  const dreamBtn = $("deep-dream-trigger");
+  if (dreamBtn) {
+    dreamBtn.title = selection.kind === "repository" && selection.repository_id
+      ? `对当前所选项目触发深度整理（${scopeLabel(selection)}）`
+      : "对全部已授权项目触发深度整理：归并待审提案并巡检长期记忆与方法";
+  }
   document.querySelector('[data-scope-fixed="unassigned"]').hidden = state.route === "search";
   for (const btn of document.querySelectorAll("[data-scope-fixed]")) {
     btn.classList.toggle("button-primary", btn.dataset.scopeFixed === selection.kind);
