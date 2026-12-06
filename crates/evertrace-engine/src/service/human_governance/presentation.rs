@@ -277,7 +277,11 @@ impl HumanGovernanceService {
         snapshot: &ProjectionSnapshot,
         proposal: &RevisionProposal,
     ) -> Result<bool, HumanGovernanceError> {
-        let Some(inputs) = proposal.atom_merge_inputs() else {
+        let (object_kind, inputs) = if let Some(inputs) = proposal.atom_merge_inputs() {
+            ("atom_revision", inputs)
+        } else if let Some(inputs) = proposal.procedure_merge_inputs() {
+            ("procedure_revision", inputs)
+        } else {
             return Ok(true);
         };
         let mut pending = inputs
@@ -289,7 +293,7 @@ impl HumanGovernanceService {
             .map_err(|_| HumanGovernanceError::Store)?;
         for row in snapshot
             .data_rows()
-            .filter(|row| row.object_kind.as_deref() == Some("atom_revision"))
+            .filter(|row| row.object_kind.as_deref() == Some(object_kind))
         {
             if !row
                 .current_revision_id
@@ -378,7 +382,9 @@ impl HumanGovernanceService {
         ) else {
             return Ok(None);
         };
-        let draft = payload.draft();
+        let Some(draft) = payload.draft() else {
+            return Ok(None);
+        };
         let refs = if proposal.procedure_support_replacement().is_some() {
             &draft.evidence_refs
         } else {

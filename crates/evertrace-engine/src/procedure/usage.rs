@@ -563,6 +563,15 @@ impl ProcedureUsageCurrentView {
             .then_some(procedure)
     }
 
+    pub(crate) fn publication_state(
+        &self,
+        revision_id: RevisionId,
+    ) -> Option<ProcedurePublicationState> {
+        self.publications
+            .get(&revision_id)
+            .map(|(state, _)| state.to_state)
+    }
+
     pub(crate) fn support_review_hold(
         &self,
         validation: &evertrace_domain::semantic::GlobalSupportValidationEvent,

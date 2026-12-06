@@ -3614,7 +3614,7 @@ fn proposal_review(
     admission: &ObjectDeletionCandidateAdmissionView,
     proposal: &RevisionProposal,
 ) -> Result<HumanProposalReview, HumanGovernanceError> {
-    let (plain, merge) = proposal_acceptance_eligibility(view, proposal);
+    let (plain, merge) = proposal_acceptance_eligibility(snapshot, view, proposal);
     let (clear, reauthorization) = if proposal.status.is_open() {
         let base = proposal
             .base_revision_id

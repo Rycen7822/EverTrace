@@ -266,6 +266,7 @@ pub(crate) fn accepted_proposal_successor_with_audit(
             audit.authority_basis,
             ProposalAcceptanceAuthority::ObjectiveEvidence { .. }
                 | ProposalAcceptanceAuthority::CoreAutomatic { .. }
+                | ProposalAcceptanceAuthority::DeepDreamDescriptive { .. }
         ) {
             "automatic_acceptance"
         } else {
@@ -958,12 +959,13 @@ fn status_successor(
     Ok(next)
 }
 
-pub(super) fn acceptance_command(
+pub(crate) fn acceptance_command(
     view: &SemanticCurrentView,
     command_id: CommandId,
     mut events: Vec<JournalEventDraft>,
 ) -> Result<JournalCommand, SemanticServiceError> {
     let mut changed = BTreeMap::<RevisionId, Vec<(ProposalTargetId, usize)>>::new();
+    let mut superseded_procedures = BTreeMap::<RevisionId, usize>::new();
     let mut handled = BTreeSet::new();
     for (index, event) in events.iter().enumerate() {
         let (target, base) = match &event.payload {
@@ -975,6 +977,15 @@ pub(super) fn acceptance_command(
                 ProposalTargetId::Procedure(value.procedure_id),
                 value.parent_revision_id,
             ),
+            JournalPayload::ProcedureStateRecorded(value)
+                if value.to_state
+                    == evertrace_domain::procedure::ProcedurePublicationState::Superseded =>
+            {
+                superseded_procedures
+                    .entry(value.procedure_revision_id)
+                    .or_insert(index);
+                continue;
+            }
             JournalPayload::CoreMembershipRecorded(value) => (
                 ProposalTargetId::CoreMembership(value.core_membership_id),
                 value.supersedes_membership_revision_id,
@@ -989,13 +1000,13 @@ pub(super) fn acceptance_command(
             changed.entry(base).or_default().push((target, index));
         }
     }
-    if !changed.is_empty() {
+    if !changed.is_empty() || !superseded_procedures.is_empty() {
         for proposal in view
             .proposals
             .values()
             .filter(|value| value.status.is_open())
         {
-            let Some(index) = proposal
+            let index = proposal
                 .base_revision_id
                 .and_then(|base| changed.get(&base))
                 .and_then(|targets| {
@@ -1003,7 +1014,21 @@ pub(super) fn acceptance_command(
                         (Some(*target) == proposal.target_id).then_some(*index)
                     })
                 })
-            else {
+                .or_else(|| {
+                    if proposal.target_kind != ProposalTargetKind::Procedure {
+                        return None;
+                    }
+                    proposal
+                        .base_revision_id
+                        .and_then(|base| superseded_procedures.get(&base).copied())
+                        .or_else(|| {
+                            proposal.procedure_merge_inputs().and_then(|refs| {
+                                refs.iter()
+                                    .find_map(|rev| superseded_procedures.get(rev).copied())
+                            })
+                        })
+                });
+            let Some(index) = index else {
                 continue;
             };
             if handled.contains(&proposal.proposal_id) {

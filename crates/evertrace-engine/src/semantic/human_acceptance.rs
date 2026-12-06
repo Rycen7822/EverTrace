@@ -37,7 +37,8 @@ use crate::{
     ingest::capture_event_drafts,
     procedure::{
         EditedProcedureAcceptance, ProcedureAcceptanceContext, ProcedureAcceptanceResolution,
-        accept_procedure, accept_procedure_edited, accept_procedure_support_repair,
+        accept_procedure, accept_procedure_edited, accept_procedure_merge,
+        accept_procedure_support_repair,
     },
     semantic::{
         AtomAcceptanceContext, CoreMembershipAcceptanceContext, ProposalCommandContext,
@@ -418,6 +419,18 @@ impl HumanAcceptanceService {
                     current.as_ref().ok_or(HumanGovernanceError::InvalidInput)?,
                     &self.global_promotion,
                 )
+            } else if reviewed.procedure_merge_inputs().is_some() {
+                let merged_inputs = validate_procedure_merge(snapshot, reviewed)?;
+                accept_procedure_merge(
+                    view,
+                    context,
+                    reviewed.proposal_id,
+                    ProcedureAcceptanceContext::Manual(authority),
+                    current.as_ref(),
+                    publication,
+                    &merged_inputs,
+                    &self.global_promotion,
+                )
             } else {
                 accept_procedure(
                     view,
@@ -515,6 +528,7 @@ impl HumanAcceptanceService {
                     .await?)
                 || ((proposal.operation == ProposalOperation::Replace
                     || intent.deprecated_atom_scope.is_some()
+                    || intent.deprecated_procedure_scope.is_some()
                     || intent.edit().is_some())
                     && !service.web_base_accessible(&snapshot, proposal).await?)
                 || !Box::pin(authored_creation_scope_current(
@@ -536,6 +550,12 @@ impl HumanAcceptanceService {
                 && (RevisionProposalService
                     .validate_atom_merge(&view, id)
                     .is_err()
+                    || !service.web_merge_accessible_at(&snapshot, proposal).await?)
+            {
+                return Ok(conflict());
+            }
+            if proposal.procedure_merge_inputs().is_some()
+                && (validate_procedure_merge(&snapshot, proposal).is_err()
                     || !service.web_merge_accessible_at(&snapshot, proposal).await?)
             {
                 return Ok(conflict());
@@ -569,7 +589,7 @@ impl HumanAcceptanceService {
                 .canonical(proposal)
                 .ok_or(HumanGovernanceError::Store)?;
             let record_id = intent.record_identity(proposal);
-            let scope = acceptance_capture_scope(proposal, &view)?;
+            let scope = acceptance_capture_scope(&snapshot, proposal, &view)?;
             let capture_record =
                 human_acceptance_capture_input(proposal, &canonical, &record_id, scope)?;
             let record = prepare_direct_record(runtime, &cas, &key, capture_record, command)
@@ -1024,6 +1044,7 @@ pub(crate) fn global_atom_creation_support_current(
 }
 
 pub(crate) fn proposal_acceptance_eligibility(
+    snapshot: &ProjectionSnapshot,
     view: &SemanticCurrentView,
     proposal: &RevisionProposal,
 ) -> (bool, bool) {
@@ -1038,11 +1059,25 @@ pub(crate) fn proposal_acceptance_eligibility(
                     | AtomProposalPayload::Deprecate { .. }
                     | AtomProposalPayload::Reclassify { .. }
             ),
-            ProposalPayload::Procedure(payload) => matches!(
-                payload.as_ref(),
+            ProposalPayload::Procedure(payload) => match payload.as_ref() {
                 evertrace_domain::semantic::ProcedureProposalPayload::Create { .. }
-                    | evertrace_domain::semantic::ProcedureProposalPayload::Replace { .. }
-            ),
+                | evertrace_domain::semantic::ProcedureProposalPayload::Replace { .. } => true,
+                evertrace_domain::semantic::ProcedureProposalPayload::Deprecate { .. } => {
+                    current_procedure(snapshot, proposal).is_ok_and(|(cur, pub_state)| {
+                        cur.is_some()
+                            && matches!(
+                                pub_state,
+                                Some(
+                                    ProcedurePublicationState::ActiveProbationary
+                                        | ProcedurePublicationState::ActiveStable
+                                        | ProcedurePublicationState::ReviewHold
+                                        | ProcedurePublicationState::Suspended
+                                )
+                            )
+                    })
+                }
+                evertrace_domain::semantic::ProcedureProposalPayload::Merge { .. } => false,
+            },
             ProposalPayload::CoreMembership(payload) => matches!(
                 payload.as_ref(),
                 CoreMembershipProposalPayload::Create { .. }
@@ -1050,14 +1085,15 @@ pub(crate) fn proposal_acceptance_eligibility(
             ProposalPayload::ReservedTarget { .. } => false,
         };
     let merge = reviewable
-        && matches!(
+        && ((matches!(
             &proposal.payload,
             ProposalPayload::Atom(payload)
                 if matches!(payload.as_ref(), AtomProposalPayload::Merge { .. })
-        )
-        && RevisionProposalService
+        ) && RevisionProposalService
             .validate_atom_merge(view, proposal.proposal_id)
-            .is_ok();
+            .is_ok())
+            || (proposal.procedure_merge_inputs().is_some()
+                && validate_procedure_merge(snapshot, proposal).is_ok()));
     (plain, merge)
 }
 
@@ -1068,7 +1104,24 @@ struct AcceptanceCaptureScope {
     worktree_id: Option<evertrace_domain::ids::WorktreeId>,
 }
 
+fn procedure_proposal_scope(
+    snapshot: &ProjectionSnapshot,
+    proposal: &RevisionProposal,
+) -> Result<ProcedureScope, HumanGovernanceError> {
+    let ProposalPayload::Procedure(payload) = &proposal.payload else {
+        return Err(HumanGovernanceError::InvalidInput);
+    };
+    if let Some(draft) = payload.draft() {
+        return Ok(draft.scope);
+    }
+    let (Some(current), _) = current_procedure(snapshot, proposal)? else {
+        return Err(HumanGovernanceError::InvalidInput);
+    };
+    Ok(current.draft.scope)
+}
+
 fn proposal_scope(
+    snapshot: &ProjectionSnapshot,
     proposal: &RevisionProposal,
     view: &SemanticCurrentView,
 ) -> Result<AtomScope, HumanGovernanceError> {
@@ -1089,7 +1142,7 @@ fn proposal_scope(
             AtomProposalPayload::Merge { draft, .. } => Ok(draft.scope.clone()),
             AtomProposalPayload::Split { .. } => Err(HumanGovernanceError::InvalidInput),
         },
-        ProposalPayload::Procedure(payload) => Ok(match payload.draft().scope {
+        ProposalPayload::Procedure(_) => Ok(match procedure_proposal_scope(snapshot, proposal)? {
             ProcedureScope::Worktree { repository_id, .. }
             | ProcedureScope::Repository { repository_id } => AtomScope::Repository {
                 repository_instance_id: repository_id,
@@ -1119,10 +1172,11 @@ fn proposal_scope(
 }
 
 fn acceptance_capture_scope(
+    snapshot: &ProjectionSnapshot,
     proposal: &RevisionProposal,
     view: &SemanticCurrentView,
 ) -> Result<AcceptanceCaptureScope, HumanGovernanceError> {
-    let scope = proposal_scope(proposal, view)?;
+    let scope = proposal_scope(snapshot, proposal, view)?;
     let mut capture = AcceptanceCaptureScope {
         task_id: None,
         repository_id: None,
@@ -1142,11 +1196,11 @@ fn acceptance_capture_scope(
         }
         AtomScope::Global => {}
     }
-    if let ProposalPayload::Procedure(payload) = &proposal.payload
+    if matches!(proposal.payload, ProposalPayload::Procedure(_))
         && let ProcedureScope::Worktree {
             repository_id,
             worktree_id,
-        } = payload.draft().scope
+        } = procedure_proposal_scope(snapshot, proposal)?
     {
         capture.repository_id = Some(repository_id);
         capture.worktree_id = Some(worktree_id);
@@ -1293,6 +1347,104 @@ fn current_procedure(
     found
         .map(|value| (Some(value.0), Some(value.1)))
         .ok_or(HumanGovernanceError::InvalidInput)
+}
+
+fn parse_procedure_publication(
+    state: Option<&str>,
+) -> Result<ProcedurePublicationState, HumanGovernanceError> {
+    match state {
+        Some("active_probationary") => Ok(ProcedurePublicationState::ActiveProbationary),
+        Some("review_hold") => Ok(ProcedurePublicationState::ReviewHold),
+        Some("active_stable") => Ok(ProcedurePublicationState::ActiveStable),
+        Some("suspended") => Ok(ProcedurePublicationState::Suspended),
+        Some("rolled_back") => Ok(ProcedurePublicationState::RolledBack),
+        Some("superseded") => Ok(ProcedurePublicationState::Superseded),
+        _ => Err(HumanGovernanceError::Store),
+    }
+}
+
+pub(crate) fn validate_procedure_merge(
+    snapshot: &ProjectionSnapshot,
+    proposal: &RevisionProposal,
+) -> Result<
+    Vec<(
+        evertrace_domain::procedure::ProcedureRevision,
+        ProcedurePublicationState,
+    )>,
+    HumanGovernanceError,
+> {
+    let (Some(ProposalTargetId::Procedure(target_id)), Some(base_revision_id)) =
+        (proposal.target_id, proposal.base_revision_id)
+    else {
+        return Err(HumanGovernanceError::InvalidInput);
+    };
+    let ProposalPayload::Procedure(payload) = &proposal.payload else {
+        return Err(HumanGovernanceError::InvalidInput);
+    };
+    let evertrace_domain::semantic::ProcedureProposalPayload::Merge {
+        draft,
+        merged_revision_refs,
+    } = payload.as_ref()
+    else {
+        return Err(HumanGovernanceError::InvalidInput);
+    };
+    if proposal.operation != ProposalOperation::Merge
+        || merged_revision_refs.len() < 2
+        || !merged_revision_refs.contains(&base_revision_id)
+    {
+        return Err(HumanGovernanceError::InvalidInput);
+    }
+    let wanted: std::collections::BTreeSet<String> = merged_revision_refs
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let mut matched = std::collections::BTreeMap::new();
+    for row in snapshot.data_rows().filter(|row| {
+        row.object_kind.as_deref() == Some("procedure_revision")
+            && row
+                .current_revision_id
+                .as_deref()
+                .is_some_and(|id| wanted.contains(id))
+    }) {
+        let payload: JournalPayload = serde_json::from_str(
+            row.payload_json
+                .as_deref()
+                .ok_or(HumanGovernanceError::Store)?,
+        )
+        .map_err(|_| HumanGovernanceError::Store)?;
+        let JournalPayload::ProcedureRevisionRecorded(value) = payload else {
+            return Err(HumanGovernanceError::Store);
+        };
+        let publication = parse_procedure_publication(row.publication_state.as_deref())?;
+        if matched
+            .insert(value.revision_id, (*value, publication))
+            .is_some()
+        {
+            return Err(HumanGovernanceError::Store);
+        }
+    }
+    let mut distinct_ids = std::collections::BTreeSet::new();
+    let mut results = Vec::with_capacity(merged_revision_refs.len());
+    for rev_id in merged_revision_refs {
+        let Some((rev, publication)) = matched.remove(rev_id) else {
+            return Err(HumanGovernanceError::InvalidInput);
+        };
+        if !matches!(
+            publication,
+            ProcedurePublicationState::ActiveProbationary | ProcedurePublicationState::ActiveStable
+        ) || rev.draft.kind != draft.kind
+            || !rev.draft.scope.contains(&draft.scope)
+            || (rev.revision_id == base_revision_id && rev.procedure_id != target_id)
+        {
+            return Err(HumanGovernanceError::InvalidInput);
+        }
+        distinct_ids.insert(rev.procedure_id);
+        results.push((rev, publication));
+    }
+    if distinct_ids.len() < 2 {
+        return Err(HumanGovernanceError::InvalidInput);
+    }
+    Ok(results)
 }
 
 fn prepare_edit_candidate(

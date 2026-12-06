@@ -40,7 +40,7 @@ impl SemanticSearchResolution {
 
 pub(super) fn acceptance_source(
     authority: &ProposalAcceptanceAuthority,
-) -> evertrace_domain::ids::SourceObservationId {
+) -> Option<evertrace_domain::ids::SourceObservationId> {
     match authority {
         ProposalAcceptanceAuthority::CurrentTaskExactMessage {
             user_source_observation_ref,
@@ -55,7 +55,8 @@ pub(super) fn acceptance_source(
         | ProposalAcceptanceAuthority::CoreAutomatic {
             user_source_observation_ref,
             ..
-        } => *user_source_observation_ref,
+        } => Some(*user_source_observation_ref),
+        ProposalAcceptanceAuthority::DeepDreamDescriptive { .. } => None,
     }
 }
 
@@ -434,7 +435,7 @@ pub(crate) async fn checked_core_rule(
             else {
                 return None;
             };
-            approvals.insert(acceptance_source(&proposal.acceptance?.authority_basis));
+            approvals.insert(acceptance_source(&proposal.acceptance?.authority_basis)?);
         }
         for id in &contract.support_revision_refs {
             find(&id.to_string())?;

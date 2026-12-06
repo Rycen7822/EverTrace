@@ -12,6 +12,8 @@ pub use emission::{
 };
 pub use evertrace_domain::semantic::{HumanAtomAuthoring, HumanAuthoringTarget};
 pub use human_acceptance::HumanAcceptanceService;
+#[cfg(test)]
+pub(crate) use proposal::acceptance_command;
 pub use proposal::{
     AcceptedProposalCommand, AtomAcceptanceContext, DeletionAwareProposalResolution,
     ProposalCommandContext, ProposalResolution, RevisionProposalService, SubmitProposalRequest,

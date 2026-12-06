@@ -1,13 +1,25 @@
 pub(crate) mod asset_extraction;
+pub mod deep_dream;
 mod deterministic;
 pub(crate) mod embedding_backfill;
 mod executor;
 mod import;
 mod inventory;
 pub(crate) mod llm_budget;
-pub(crate) mod procedure;
 pub(crate) mod procedure_distillation;
 pub(crate) mod synthesis;
+
+pub(crate) fn review_budget(
+    planner: &SynthesisPlanner,
+    wall: std::time::Duration,
+) -> Result<evertrace_store::JobBudget, crate::semantic::SemanticServiceError> {
+    let mut budget = planner.durable_budget(wall)?;
+    budget.max_items = 16;
+    budget.max_bytes = Some(16 * 1024);
+    budget.max_input_tokens = Some(budget.max_input_tokens.unwrap().min(8192));
+    budget.max_output_tokens = Some(budget.max_output_tokens.unwrap().min(4096));
+    Ok(budget)
+}
 
 pub use deterministic::{
     JobResultDisposition, RecoveryAction, SupportClosureAction, classify_job_result,

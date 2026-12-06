@@ -1086,19 +1086,24 @@ impl SynthesisPlanner {
         }
         let coverage = match (application.candidates.first(), &self.inventory) {
             (Some(SemanticCandidate::ProcedureProposal { payload, .. }), Some(inventory)) => {
-                match inventory
-                    .procedure_coverage(request.current, payload.draft(), &evidence_refs)
-                    .await
-                {
-                    Ok(coverage) => Some(coverage),
-                    Err(
-                        crate::semantic::SemanticServiceError::InvalidInput
-                        | crate::semantic::SemanticServiceError::BaseConflict,
-                    ) => {
-                        application.candidates.clear();
-                        None
+                if let Some(draft) = payload.draft() {
+                    match inventory
+                        .procedure_coverage(request.current, draft, &evidence_refs)
+                        .await
+                    {
+                        Ok(coverage) => Some(coverage),
+                        Err(
+                            crate::semantic::SemanticServiceError::InvalidInput
+                            | crate::semantic::SemanticServiceError::BaseConflict,
+                        ) => {
+                            application.candidates.clear();
+                            None
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
+                } else {
+                    application.candidates.clear();
+                    None
                 }
             }
             _ => None,
@@ -1977,8 +1982,10 @@ impl<'a> DailyLlmUsage<'a> {
                         && matches!(
                             job.kind.as_str(),
                             "semantic_synthesis_v1"
-                                | super::procedure::KIND
+                                | "procedure_review_v1"
                                 | super::asset_extraction::KIND
+                                | super::procedure_distillation::KIND
+                                | super::deep_dream::KIND
                                 | crate::segmentation::refinement::KIND
                                 | evertrace_store::SESSION_SEGMENTATION_JOB_KIND
                         )
@@ -2233,7 +2240,7 @@ fn validate_candidates(
                     }
                     _ => return Err(crate::semantic::SemanticServiceError::InvalidInput),
                 };
-                if payload.draft().scope != expected {
+                if payload.draft().is_none_or(|draft| draft.scope != expected) {
                     return Err(crate::semantic::SemanticServiceError::InvalidInput);
                 }
                 if let Some(target_id) = target_id {
@@ -2735,11 +2742,11 @@ mod daily_usage_tests {
         let job = DurableJob {
             job_id: JobId::new_v7(),
             idempotency_key: "review-cohort".into(),
-            target_revision: RevisionId::new_v7().to_string(),
+            target_revision: evertrace_domain::ids::RepositoryId::new_v7().to_string(),
             target_watermark: 1,
             target_generation: 1,
-            kind: super::super::procedure::KIND.into(),
-            algorithm_revision: super::super::procedure::KIND.into(),
+            kind: super::super::deep_dream::KIND.into(),
+            algorithm_revision: super::super::deep_dream::KIND.into(),
             model_id: Some("test".into()),
             priority: 5,
             state: JobStatus::Queued,
@@ -2776,7 +2783,7 @@ mod daily_usage_tests {
             causation_id: None,
             correlation_id: None,
             effective_config_hash: [1; 32],
-            algorithm_revision: super::super::procedure::KIND.into(),
+            algorithm_revision: super::super::deep_dream::KIND.into(),
         };
         let mut rows = vec![
             row(JournalPayload::JobState(job.clone()), DAY_US - 2),

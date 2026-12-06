@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use evertrace_domain::{
     config::{GlobalPromotionConfig, PromotionLevel},
     ids::ProcedureId,
@@ -11,11 +13,12 @@ use evertrace_domain::{
     semantic::{
         AcceptedProposalTarget, ConstraintState, ConstraintTruth, GlobalSupportState,
         ProcedureProposalPayload, ProposalAcceptanceAuthority, ProposalEligibility,
-        ProposalPayload, ProposalTargetId, ProposalTargetKind, RevisionProposal,
+        ProposalPayload, ProposalStatus, ProposalTargetId, ProposalTargetKind, RevisionProposal,
     },
 };
 use evertrace_store::{
-    JournalCommand, JournalEventDraft, JournalPayload, ProjectionSnapshot, SemanticCurrentView,
+    JournalCommand, JournalEventDraft, JournalPayload, ObjectDeletionCandidateAdmission,
+    ObjectDeletionCandidateAdmissionView, ProjectionSnapshot, SemanticCurrentView, StoreError,
 };
 
 use crate::semantic::{
@@ -90,7 +93,7 @@ impl VerifiedProcedureCoverage {
             return false;
         };
         self.frontier == view.frontier
-            && &self.draft == payload.draft()
+            && payload.draft() == Some(&self.draft)
             && self.source_refs == proposal.source_cohort_refs
             && !self.summary.inventory_refs.is_empty()
             && self.summary.omissions.is_empty()
@@ -731,6 +734,30 @@ pub fn accept_procedure(
         proposal_id,
         current,
         current_publication,
+        &[],
+        global_config,
+        ProcedureAcceptanceInput::Standard(acceptance_context),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn accept_procedure_merge(
+    view: &SemanticCurrentView,
+    context: ProposalCommandContext,
+    proposal_id: evertrace_domain::ids::RevisionProposalId,
+    acceptance_context: ProcedureAcceptanceContext,
+    current: Option<&ProcedureRevision>,
+    current_publication: Option<ProcedurePublicationState>,
+    merged_inputs: &[(ProcedureRevision, ProcedurePublicationState)],
+    global_config: &GlobalPromotionConfig,
+) -> Result<ProcedureAcceptanceResolution, SemanticServiceError> {
+    accept_procedure_inner(
+        view,
+        context,
+        proposal_id,
+        current,
+        current_publication,
+        merged_inputs,
         global_config,
         ProcedureAcceptanceInput::Standard(acceptance_context),
     )
@@ -750,6 +777,7 @@ pub(crate) fn accept_procedure_support_repair(
         proposal_id,
         Some(current),
         Some(ProcedurePublicationState::ReviewHold),
+        &[],
         global_config,
         ProcedureAcceptanceInput::SupportRepair(source),
     )
@@ -770,17 +798,20 @@ pub(crate) fn accept_procedure_edited(
         proposal_id,
         current,
         current_publication,
+        &[],
         global_config,
         ProcedureAcceptanceInput::Edited(acceptance),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn accept_procedure_inner(
     view: &SemanticCurrentView,
     context: ProposalCommandContext,
     proposal_id: evertrace_domain::ids::RevisionProposalId,
     current: Option<&ProcedureRevision>,
     current_publication: Option<ProcedurePublicationState>,
+    merged_inputs: &[(ProcedureRevision, ProcedurePublicationState)],
     global_config: &GlobalPromotionConfig,
     acceptance: ProcedureAcceptanceInput<'_>,
 ) -> Result<ProcedureAcceptanceResolution, SemanticServiceError> {
@@ -808,7 +839,90 @@ fn accept_procedure_inner(
     let ProposalPayload::Procedure(payload) = &proposal.payload else {
         return Err(SemanticServiceError::UnsupportedTarget);
     };
-    let draft = payload.draft();
+    payload
+        .validate()
+        .map_err(|_| SemanticServiceError::InvalidInput)?;
+    if matches!(payload.as_ref(), ProcedureProposalPayload::Deprecate { .. }) {
+        if support_repair || edit_original.is_some() {
+            return Err(SemanticServiceError::InvalidInput);
+        }
+        let ProcedureAcceptanceContext::Manual(manual) = acceptance_context else {
+            return Err(SemanticServiceError::InvalidInput);
+        };
+        let current = current.ok_or(SemanticServiceError::BaseConflict)?;
+        let publication = current_publication.ok_or(SemanticServiceError::BaseConflict)?;
+        if proposal.target_id != Some(ProposalTargetId::Procedure(current.procedure_id))
+            || proposal.base_revision_id != Some(current.revision_id)
+            || !matches!(
+                publication,
+                ProcedurePublicationState::ActiveProbationary
+                    | ProcedurePublicationState::ActiveStable
+                    | ProcedurePublicationState::ReviewHold
+                    | ProcedurePublicationState::Suspended
+            )
+        {
+            return Err(SemanticServiceError::BaseConflict);
+        }
+        require_manual_scope(&manual, current.draft.scope)?;
+        let accepted_target = AcceptedProposalTarget::Procedure {
+            procedure_id: current.procedure_id,
+            procedure_revision_id: current.revision_id,
+            auto_full_audit: None,
+        };
+        let accepted_rev_id = RevisionId::new_v7();
+        let (accepted, mut payloads) = accepted_proposal_successor(
+            proposal,
+            &context,
+            &manual,
+            accepted_rev_id,
+            accepted_target,
+        )?;
+        let mut evidence_refs = proposal.evidence_refs.clone();
+        evidence_refs.push(accepted.proposal_revision_id.to_string());
+        if let ProposalAcceptanceAuthority::WebAcceptance {
+            user_source_observation_ref,
+            ..
+        } = manual.authority_basis()?
+        {
+            evidence_refs.push(user_source_observation_ref.to_string());
+        }
+        evidence_refs.sort();
+        evidence_refs.dedup();
+        evidence_refs.truncate(256);
+        let state = ProcedureStateEvent {
+            state_event_id: RevisionId::new_v7(),
+            procedure_revision_id: current.revision_id,
+            from_state: Some(publication),
+            to_state: ProcedurePublicationState::Superseded,
+            reason: ProcedureStateReason::Manual,
+            resume_state: None,
+            evidence_refs,
+            created_at_us: context.occurred_at_us,
+        };
+        state
+            .validate()
+            .map_err(|_| SemanticServiceError::InvalidInput)?;
+        payloads.push(JournalPayload::ProcedureStateRecorded(Box::new(state)));
+        let command = JournalCommand::new(
+            context.command_id,
+            payloads
+                .into_iter()
+                .map(|payload| {
+                    JournalEventDraft::runtime(
+                        context.occurred_at_us,
+                        context.effective_config_hash,
+                        S24_ALGORITHM,
+                        payload,
+                    )
+                })
+                .collect(),
+        )?;
+        return Ok(ProcedureAcceptanceResolution::AcceptedExisting {
+            proposal: Box::new(accepted),
+            command,
+        });
+    }
+    let draft = payload.draft().ok_or(SemanticServiceError::InvalidInput)?;
     draft
         .validate()
         .map_err(|_| SemanticServiceError::InvalidInput)?;
@@ -830,7 +944,7 @@ fn accept_procedure_inner(
     }) {
         return Err(SemanticServiceError::InvalidInput);
     }
-    let (procedure_id, generation, parent, old_state) = match payload.as_ref() {
+    let (procedure_id, generation, parent, superseded_states) = match payload.as_ref() {
         ProcedureProposalPayload::Create { .. } => {
             if current.is_some()
                 || current_publication.is_some()
@@ -839,7 +953,7 @@ fn accept_procedure_inner(
             {
                 return Err(SemanticServiceError::BaseConflict);
             }
-            (ProcedureId::new_v7(), 1, None, None)
+            (ProcedureId::new_v7(), 1, None, Vec::new())
         }
         ProcedureProposalPayload::Replace { .. } => {
             let current = current.ok_or(SemanticServiceError::BaseConflict)?;
@@ -908,9 +1022,67 @@ fn accept_procedure_inner(
                 current.procedure_id,
                 current.revision_generation.saturating_add(1),
                 Some(current.revision_id),
-                Some((current.revision_id, publication)),
+                vec![(current.revision_id, publication)],
             )
         }
+        ProcedureProposalPayload::Merge {
+            merged_revision_refs,
+            ..
+        } => {
+            if support_repair
+                || edit_original.is_some()
+                || !matches!(acceptance_context, ProcedureAcceptanceContext::Manual(_))
+            {
+                return Err(SemanticServiceError::InvalidInput);
+            }
+            let current = current.ok_or(SemanticServiceError::BaseConflict)?;
+            let publication = current_publication.ok_or(SemanticServiceError::BaseConflict)?;
+            if proposal.target_id != Some(ProposalTargetId::Procedure(current.procedure_id))
+                || proposal.base_revision_id != Some(current.revision_id)
+                || !merged_revision_refs.contains(&current.revision_id)
+                || !matches!(
+                    publication,
+                    ProcedurePublicationState::ActiveProbationary
+                        | ProcedurePublicationState::ActiveStable
+                )
+            {
+                return Err(SemanticServiceError::BaseConflict);
+            }
+            let input_map: BTreeMap<RevisionId, (&ProcedureRevision, ProcedurePublicationState)> =
+                merged_inputs
+                    .iter()
+                    .map(|(rev, state)| (rev.revision_id, (rev, *state)))
+                    .collect();
+            let mut proc_ids = BTreeSet::new();
+            let mut to_supersede = Vec::with_capacity(merged_revision_refs.len());
+            for rev_id in merged_revision_refs {
+                let (rev, pub_state) = input_map
+                    .get(rev_id)
+                    .copied()
+                    .ok_or(SemanticServiceError::BaseConflict)?;
+                if !matches!(
+                    pub_state,
+                    ProcedurePublicationState::ActiveProbationary
+                        | ProcedurePublicationState::ActiveStable
+                ) || rev.draft.kind != draft.kind
+                    || !rev.draft.scope.contains(&draft.scope)
+                {
+                    return Err(SemanticServiceError::BaseConflict);
+                }
+                proc_ids.insert(rev.procedure_id);
+                to_supersede.push((*rev_id, pub_state));
+            }
+            if proc_ids.len() < 2 {
+                return Err(SemanticServiceError::BaseConflict);
+            }
+            (
+                current.procedure_id,
+                current.revision_generation.saturating_add(1),
+                Some(current.revision_id),
+                to_supersede,
+            )
+        }
+        ProcedureProposalPayload::Deprecate { .. } => unreachable!(),
     };
     let revision_id = RevisionId::new_v7();
     let procedure = ProcedureRevision {
@@ -1010,7 +1182,7 @@ fn accept_procedure_inner(
         JournalPayload::ProcedureRevisionRecorded(Box::new(procedure.clone())),
         JournalPayload::ProcedureStateRecorded(Box::new(state.clone())),
     ]);
-    if let Some((old_revision, old_publication)) = old_state {
+    for (old_revision, old_publication) in superseded_states {
         payloads.push(JournalPayload::ProcedureStateRecorded(Box::new(
             ProcedureStateEvent {
                 state_event_id: RevisionId::new_v7(),
@@ -1386,6 +1558,241 @@ fn empty() -> ProcedureRouteResult {
         status: "no_applicable_procedure",
         items: Vec::new(),
     }
+}
+
+pub(crate) async fn readable_revisions(
+    writer: &crate::WriterHandle,
+    snapshot: &ProjectionSnapshot,
+    report: Option<&evertrace_codex::CodexCapabilities>,
+    config: [u8; 32],
+    scope: (
+        Option<evertrace_domain::ids::RepositoryId>,
+        Option<evertrace_domain::ids::WorktreeId>,
+    ),
+    selected: Option<&BTreeSet<String>>,
+    deadline: std::time::Instant,
+) -> Result<BTreeSet<String>, SemanticServiceError> {
+    readable_revisions_from_rows(
+        writer,
+        &snapshot.rows,
+        report,
+        config,
+        scope,
+        selected,
+        deadline,
+    )
+    .await
+}
+
+pub(crate) async fn readable_revisions_from_rows(
+    writer: &crate::WriterHandle,
+    all_rows: &[evertrace_store::ObjectRow],
+    report: Option<&evertrace_codex::CodexCapabilities>,
+    config: [u8; 32],
+    scope: (
+        Option<evertrace_domain::ids::RepositoryId>,
+        Option<evertrace_domain::ids::WorktreeId>,
+    ),
+    selected: Option<&BTreeSet<String>>,
+    deadline: std::time::Instant,
+) -> Result<BTreeSet<String>, SemanticServiceError> {
+    let mut output = BTreeSet::new();
+    let (repository, worktree) = scope;
+    let Some(repository) = repository else {
+        return Ok(output);
+    };
+    if selected.is_some_and(BTreeSet::is_empty) {
+        return Ok(output);
+    }
+    let mut refs_index = BTreeMap::<&str, Vec<&evertrace_store::ObjectRow>>::new();
+    let mut lookup = BTreeMap::new();
+    let mut current = BTreeMap::<&str, &evertrace_store::ObjectRow>::new();
+    for row in all_rows {
+        lookup.insert(row.row_id.as_str(), row);
+        for reference in row
+            .object_id
+            .iter()
+            .chain(row.current_revision_id.iter())
+            .collect::<BTreeSet<_>>()
+        {
+            refs_index.entry(reference).or_default().push(row);
+        }
+        if matches!(
+            row.object_kind.as_deref(),
+            Some("revision_proposal_revision" | "procedure_revision")
+        ) {
+            let id = row.object_id.as_deref().ok_or(StoreError::StoreCorrupt)?;
+            match current.get(id) {
+                Some(previous) if previous.source_event_seq > row.source_event_seq => {}
+                Some(previous) if previous.source_event_seq == row.source_event_seq => {
+                    return Err(StoreError::StoreCorrupt.into());
+                }
+                _ => {
+                    current.insert(id, row);
+                }
+            }
+        }
+    }
+    let candidate_rows = current
+        .values()
+        .filter(|row| {
+            row.object_kind.as_deref() == Some("revision_proposal_revision")
+                && matches!(row.lifecycle.as_deref(), Some("pending" | "validating"))
+                && selected.is_none_or(|ids| {
+                    row.current_revision_id
+                        .as_ref()
+                        .is_some_and(|id| ids.contains(id))
+                })
+        })
+        .collect::<Vec<_>>();
+    if candidate_rows.is_empty() {
+        return Ok(output);
+    }
+    let deletion = ObjectDeletionCandidateAdmissionView::from_rows(all_rows)?;
+    let mut candidates = Vec::new();
+    let mut union = BTreeMap::new();
+    for row in candidate_rows {
+        let JournalPayload::RevisionProposalRecorded(proposal) = serde_json::from_str(
+            row.payload_json
+                .as_deref()
+                .ok_or(StoreError::StoreCorrupt)?,
+        )
+        .map_err(|_| StoreError::StoreCorrupt)?
+        else {
+            return Err(StoreError::StoreCorrupt.into());
+        };
+        proposal.validate().map_err(|_| StoreError::StoreCorrupt)?;
+        if row.row_class != Some(evertrace_store::objects::ObjectRowClass::Object)
+            || row.object_id.as_deref() != Some(proposal.proposal_id.to_string().as_str())
+            || row.current_revision_id.as_deref()
+                != Some(proposal.proposal_revision_id.to_string().as_str())
+        {
+            return Err(StoreError::StoreCorrupt.into());
+        }
+        let ProposalPayload::Procedure(payload) = &proposal.payload else {
+            continue;
+        };
+        if let Some(ProposalTargetId::Procedure(id)) = proposal.target_id
+            && proposal.base_revision_id.is_none_or(|revision| {
+                current.get(id.to_string().as_str()).is_none_or(|base_row| {
+                    base_row.object_kind.as_deref() != Some("procedure_revision")
+                        || base_row.current_revision_id.as_deref()
+                            != Some(revision.to_string().as_str())
+                })
+            })
+        {
+            continue;
+        }
+        let proc_scope = if let Some(draft) = payload.draft() {
+            draft.scope
+        } else {
+            let Some(ProposalTargetId::Procedure(id)) = proposal.target_id else {
+                continue;
+            };
+            let Some(base_row) = current.get(id.to_string().as_str()) else {
+                continue;
+            };
+            let JournalPayload::ProcedureRevisionRecorded(base_proc) = serde_json::from_str(
+                base_row
+                    .payload_json
+                    .as_deref()
+                    .ok_or(StoreError::StoreCorrupt)?,
+            )
+            .map_err(|_| StoreError::StoreCorrupt)?
+            else {
+                return Err(StoreError::StoreCorrupt.into());
+            };
+            base_proc.draft.scope
+        };
+        let in_scope = match proc_scope {
+            ProcedureScope::Worktree {
+                repository_id,
+                worktree_id,
+            } => repository_id == repository && Some(worktree_id) == worktree,
+            ProcedureScope::Repository { repository_id } => repository_id == repository,
+            ProcedureScope::Global => false,
+        };
+        if !in_scope
+            || !matches!(
+                proposal.status,
+                ProposalStatus::Pending | ProposalStatus::Validating
+            )
+            || !matches!(
+                deletion.classify_proposal(&proposal, None)?,
+                ObjectDeletionCandidateAdmission::Clear
+            )
+        {
+            continue;
+        }
+        let mut refs = proposal.source_cohort_refs.clone();
+        refs.extend(proposal.evidence_refs.clone());
+        if let Some(draft) = payload.draft() {
+            refs.extend(draft.evidence_refs.clone());
+        }
+        if let Some(merged) = payload.merged_revision_refs() {
+            refs.extend(merged.iter().map(ToString::to_string));
+        }
+        refs.sort();
+        refs.dedup();
+        if refs
+            .iter()
+            .any(|reference| !refs_index.contains_key(reference.as_str()))
+        {
+            continue;
+        }
+        let rows = refs
+            .iter()
+            .flat_map(|reference| refs_index[reference.as_str()].iter().copied())
+            .map(|row| (row.row_id.as_str(), row))
+            .collect::<BTreeMap<_, _>>();
+        if rows.len() > 64 {
+            continue;
+        }
+        union.extend(rows.iter().map(|(id, row)| (*id, *row)));
+        candidates.push((
+            proposal.proposal_revision_id.to_string(),
+            rows.into_values().collect::<Vec<_>>(),
+        ));
+    }
+    if candidates.is_empty() {
+        return Ok(output);
+    }
+    let rows = union.into_values().collect::<Vec<_>>();
+    let contexts = crate::repository::row_repository_contexts_from_scopes(all_rows.iter(), &rows)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let ids = contexts
+        .values()
+        .flatten()
+        .copied()
+        .chain([repository])
+        .collect();
+    let blocked_repositories =
+        crate::repository::blocked_repositories_before(writer, ids, report, config, deadline)
+            .await
+            .map_err(|_| StoreError::StoreCorrupt)?;
+    if blocked_repositories.contains(&repository) {
+        return Ok(output);
+    }
+    let blocked_sources = crate::session_import::blocked_source_rows_from_rows_before(
+        writer,
+        report,
+        all_rows,
+        &rows,
+        config,
+        Some(&lookup),
+        Some(deadline),
+    )
+    .await
+    .map_err(|_| StoreError::StoreCorrupt)?;
+    for (revision, rows) in candidates {
+        if rows.iter().all(|row| {
+            !blocked_sources.contains(&row.row_id)
+                && contexts[row.row_id.as_str()].is_disjoint(&blocked_repositories)
+        }) {
+            output.insert(revision);
+        }
+    }
+    Ok(output)
 }
 
 pub(crate) mod alignment;

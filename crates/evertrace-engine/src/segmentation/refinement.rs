@@ -386,7 +386,7 @@ pub(crate) async fn jobs(
     if !planner.llm.enabled || planner.provider.is_none() {
         return Ok(jobs);
     }
-    let budget = crate::jobs::procedure::budget(planner, wall).map_err(|_| Error::Store)?;
+    let budget = crate::jobs::review_budget(planner, wall).map_err(|_| Error::Store)?;
     for episode in episodes {
         if jobs.len() >= limit {
             break;

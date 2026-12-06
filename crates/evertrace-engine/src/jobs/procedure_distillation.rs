@@ -229,7 +229,9 @@ fn collect_existing_procedures(
         let ProposalPayload::Procedure(payload) = &proposal.payload else {
             continue;
         };
-        let draft = payload.draft();
+        let Some(draft) = payload.draft() else {
+            continue;
+        };
         if procedure_scope_repo(&draft.scope) != Some(repo_id) {
             continue;
         }
@@ -782,6 +784,8 @@ fn apply_distillation_ops_with_targets(
                                 ProcedureProposalPayload::Replace { .. } => {
                                     ProcedureProposalPayload::Replace { draft }
                                 }
+                                ProcedureProposalPayload::Merge { .. }
+                                | ProcedureProposalPayload::Deprecate { .. } => continue,
                             },
                             _ => continue,
                         };
@@ -1299,7 +1303,7 @@ mod tests {
             panic!("expected Procedure payload");
         };
         assert_eq!(
-            pl.draft().scope,
+            pl.draft().unwrap().scope,
             ProcedureScope::Repository {
                 repository_id: repo,
             }
@@ -1316,10 +1320,10 @@ mod tests {
         let existing_entry = ExistingProcedureEntry {
             candidate_id: existing.proposal_id.to_string(),
             source: "pending_proposal",
-            draft: pl.draft().clone(),
+            draft: pl.draft().unwrap().clone(),
             evidence_refs: existing.evidence_refs.clone(),
             created_at_us: existing.created_at_us,
-            features: procedure_features(pl.draft()),
+            features: procedure_features(pl.draft().unwrap()),
             target: ExistingProcedureTarget::Pending(Box::new(existing.clone())),
         };
         let existing_map: BTreeMap<String, ExistingProcedureEntry> =

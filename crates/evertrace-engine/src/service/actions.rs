@@ -885,15 +885,18 @@ fn classify_object_row(
         .or_else(|| row.repository_id.clone())
         .or_else(|| match &payload {
             Some(JournalPayload::RevisionProposalRecorded(proposal)) => match &proposal.payload {
-                ProposalPayload::Procedure(value) => match value.draft().scope {
-                    evertrace_domain::procedure::ProcedureScope::Repository { repository_id } => {
-                        Some(repository_id.to_string())
-                    }
-                    evertrace_domain::procedure::ProcedureScope::Worktree {
-                        worktree_id, ..
-                    } => Some(worktree_id.to_string()),
-                    evertrace_domain::procedure::ProcedureScope::Global => None,
-                },
+                ProposalPayload::Procedure(value) => {
+                    value.draft().and_then(|draft| match draft.scope {
+                        evertrace_domain::procedure::ProcedureScope::Repository {
+                            repository_id,
+                        } => Some(repository_id.to_string()),
+                        evertrace_domain::procedure::ProcedureScope::Worktree {
+                            worktree_id,
+                            ..
+                        } => Some(worktree_id.to_string()),
+                        evertrace_domain::procedure::ProcedureScope::Global => None,
+                    })
+                }
                 _ => None,
             },
             _ => None,

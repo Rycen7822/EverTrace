@@ -235,7 +235,7 @@ impl EmitCtx<'_> {
     }
 }
 
-fn atom_search_text(value: &AtomValue) -> String {
+pub(crate) fn atom_search_text(value: &AtomValue) -> String {
     format!(
         "{} {} {} {}",
         value.subject,
@@ -400,7 +400,7 @@ pub(crate) fn lexical_similarity(left: &BTreeSet<String>, right: &BTreeSet<Strin
     0.5 * (intersection / union) + 0.5 * (intersection / min_len)
 }
 
-fn atom_scope_repo(scope: &AtomScope) -> Option<RepositoryId> {
+pub(crate) fn atom_scope_repo(scope: &AtomScope) -> Option<RepositoryId> {
     match *scope {
         AtomScope::Repository {
             repository_instance_id,
@@ -418,6 +418,36 @@ pub(crate) fn procedure_scope_repo(scope: &ProcedureScope) -> Option<RepositoryI
         ProcedureScope::Repository { repository_id }
         | ProcedureScope::Worktree { repository_id, .. } => Some(repository_id),
         ProcedureScope::Global => None,
+    }
+}
+
+pub(crate) fn proposal_scope_repo(
+    proposal: &RevisionProposal,
+    view: &SemanticCurrentView,
+    procedures: &BTreeMap<RevisionId, ProcedureRevision>,
+) -> Option<RepositoryId> {
+    match &proposal.payload {
+        ProposalPayload::Atom(payload) => match payload.as_ref() {
+            AtomProposalPayload::Create { draft }
+            | AtomProposalPayload::Replace { draft }
+            | AtomProposalPayload::Merge { draft, .. }
+            | AtomProposalPayload::Reclassify { draft } => atom_scope_repo(&draft.scope),
+            AtomProposalPayload::Deprecate { .. } => proposal
+                .base_revision_id
+                .and_then(|rev| view.atom_revisions.get(&rev))
+                .and_then(|atom| atom_scope_repo(&atom.scope)),
+            AtomProposalPayload::Split { .. } => None,
+        },
+        ProposalPayload::Procedure(payload) => payload
+            .draft()
+            .and_then(|draft| procedure_scope_repo(&draft.scope))
+            .or_else(|| {
+                proposal
+                    .base_revision_id
+                    .and_then(|rev| procedures.get(&rev))
+                    .and_then(|proc| procedure_scope_repo(&proc.draft.scope))
+            }),
+        ProposalPayload::CoreMembership(_) | ProposalPayload::ReservedTarget { .. } => None,
     }
 }
 
@@ -575,7 +605,9 @@ fn payload_evidence_refs_mut(payload: &mut ProposalPayload) -> Option<&mut Vec<S
         },
         ProposalPayload::Procedure(pl) => match pl.as_mut() {
             ProcedureProposalPayload::Create { draft }
-            | ProcedureProposalPayload::Replace { draft } => Some(&mut draft.evidence_refs),
+            | ProcedureProposalPayload::Replace { draft }
+            | ProcedureProposalPayload::Merge { draft, .. } => Some(&mut draft.evidence_refs),
+            ProcedureProposalPayload::Deprecate { .. } => None,
         },
         _ => None,
     }
@@ -589,18 +621,18 @@ fn payload_evidence_refs(payload: &ProposalPayload) -> Option<&[String]> {
             }
             _ => None,
         },
-        ProposalPayload::Procedure(pl) => Some(&pl.draft().evidence_refs),
+        ProposalPayload::Procedure(pl) => pl.draft().map(|draft| draft.evidence_refs.as_slice()),
         _ => None,
     }
 }
 
-fn build_pending_reconcile_successor(
+pub(crate) fn build_pending_reconcile_successor(
     existing: &RevisionProposal,
     updated_payload: Option<ProposalPayload>,
     evidence_digests: &[String],
     new_source_refs: &[String],
     occurred_at_us: i64,
-    algorithm_revision: &'static str,
+    review_reason: &str,
 ) -> Option<RevisionProposal> {
     if !matches!(
         existing.status,
@@ -615,23 +647,33 @@ fn build_pending_reconcile_successor(
     next.parent_proposal_revision_id = Some(existing.proposal_revision_id);
     next.created_at_us = occurred_at_us;
     next.eligibility = ProposalEligibility::ManualRequired;
-    next.review_reason = Some(algorithm_revision.into());
+    next.review_reason = Some(review_reason.into());
     next.evidence_refs =
         merge_bounded_refs(&existing.evidence_refs, evidence_digests, MAX_DOMAIN_REFS);
-    if let Some(mut payload) = updated_payload {
-        let cohort_cap = existing
-            .source_cohort_refs
-            .len()
-            .max(MAX_PROPOSAL_SOURCE_REFS)
-            .min(MAX_DOMAIN_REFS);
+    if !new_source_refs.is_empty() || updated_payload.is_some() {
+        let cohort_cap = if review_reason == evertrace_store::DEEP_DREAM_JOB_KIND {
+            MAX_DOMAIN_REFS
+        } else {
+            existing
+                .source_cohort_refs
+                .len()
+                .max(MAX_PROPOSAL_SOURCE_REFS)
+                .min(MAX_DOMAIN_REFS)
+        };
         next.source_cohort_refs =
             merge_bounded_refs(&existing.source_cohort_refs, new_source_refs, cohort_cap);
+    }
+    if let Some(mut payload) = updated_payload {
         let old_refs = payload_evidence_refs(&existing.payload)?;
         let new_refs = payload_evidence_refs_mut(&mut payload)?;
-        let ref_cap = old_refs
-            .len()
-            .max(MAX_PROPOSAL_SOURCE_REFS)
-            .min(MAX_DOMAIN_REFS);
+        let ref_cap = if review_reason == evertrace_store::DEEP_DREAM_JOB_KIND {
+            MAX_DOMAIN_REFS
+        } else {
+            old_refs
+                .len()
+                .max(MAX_PROPOSAL_SOURCE_REFS)
+                .min(MAX_DOMAIN_REFS)
+        };
         *new_refs = merge_bounded_refs(old_refs, new_refs, ref_cap);
         next.payload = payload;
     }

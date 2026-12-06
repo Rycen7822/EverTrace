@@ -622,7 +622,7 @@ impl McpActionService {
         )
         .map_err(|_| McpServiceError::Store)?
         .searchable_procedure_revisions(include_probationary);
-        let methods = crate::jobs::procedure::readable_revisions_from_rows(
+        let methods = crate::procedure::readable_revisions_from_rows(
             &self.writer,
             &scope.context.rows,
             repository_report,
@@ -1297,7 +1297,7 @@ impl McpActionService {
                 .project()
                 .await
                 .map_err(|_| McpServiceError::Store)?;
-            let methods = crate::jobs::procedure::readable_revisions(
+            let methods = crate::procedure::readable_revisions(
                 &self.writer,
                 &fresh,
                 repository_report,

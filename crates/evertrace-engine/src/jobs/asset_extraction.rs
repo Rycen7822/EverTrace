@@ -275,7 +275,7 @@ pub(crate) fn is_current(snapshot: &CurrentFacts, job: &DurableJob) -> bool {
     job.kind == KIND && job.algorithm_revision == KIND && resolve_target(snapshot, job).is_some()
 }
 
-fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
+pub(crate) fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
     let cleaned = raw
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -291,7 +291,7 @@ fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
     compact[..end].trim_end().to_owned()
 }
 
-fn normalize_constraint_expr(expr: &mut evertrace_domain::semantic::ConstraintExpr) {
+pub(crate) fn normalize_constraint_expr(expr: &mut evertrace_domain::semantic::ConstraintExpr) {
     use evertrace_domain::semantic::ConstraintExpr;
     match expr {
         ConstraintExpr::All { terms } | ConstraintExpr::Any { terms } => {
@@ -311,7 +311,7 @@ fn normalize_constraint_expr(expr: &mut evertrace_domain::semantic::ConstraintEx
     }
 }
 
-fn normalize_atom_value(value: &mut evertrace_domain::semantic::AtomValue) {
+pub(crate) fn normalize_atom_value(value: &mut evertrace_domain::semantic::AtomValue) {
     value.text = sanitize_single_line(&value.text, 16 * 1024);
     value.subject = sanitize_single_line(&value.subject, 1024);
     value.predicate = sanitize_single_line(&value.predicate, 1024);
