@@ -2482,6 +2482,7 @@ pub(crate) fn read_automatic_acceptance_refs(
                 audit.authority_basis,
                 ProposalAcceptanceAuthority::CoreAutomatic { .. }
                     | ProposalAcceptanceAuthority::ObjectiveEvidence { .. }
+                    | ProposalAcceptanceAuthority::DeepDreamDescriptive { .. }
             )
         }) {
             refs.push(revision);

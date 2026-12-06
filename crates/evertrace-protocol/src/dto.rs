@@ -747,10 +747,14 @@ fn review_intent(
         return None;
     }
     let mut deprecated_atom_scope = None;
+    let mut deprecated_procedure_scope = None;
     if let Some(revision) = review.proposal.base_revision_id {
         let base = base.filter(|base| base.state == HumanContentState::Ready)?;
         let matches_base = match base.content.as_ref() {
             Some(HumanSemanticContent::Procedure(base)) => {
+                if review.proposal.operation == ProposalOperation::Deprecate {
+                    deprecated_procedure_scope = Some(base.draft.scope);
+                }
                 base.revision_id == revision
                     && review.proposal.target_id
                         == Some(ProposalTargetId::Procedure(base.procedure_id))
@@ -782,6 +786,13 @@ fn review_intent(
     }
     if let Some(scope) = deprecated_atom_scope {
         return evertrace_domain::semantic::WebAcceptanceIntent::for_atom_deprecation(
+            &review.proposal,
+            frontier,
+            scope,
+        );
+    }
+    if let Some(scope) = deprecated_procedure_scope {
+        return evertrace_domain::semantic::WebAcceptanceIntent::for_procedure_deprecation(
             &review.proposal,
             frontier,
             scope,
@@ -1316,5 +1327,122 @@ impl HostCanaryDiagnostic {
                         && !self.capture_receipt_observed
                 }
             }
+    }
+}
+
+#[cfg(test)]
+mod procedure_deprecation_review_tests {
+    use super::*;
+    use evertrace_domain::{
+        ids::{ProcedureId, RepositoryId},
+        procedure::{
+            ProcedureActions, ProcedureDone, ProcedureKind, ProcedureRevision, ProcedureScope,
+            ProcedureWhen,
+        },
+        semantic::{
+            ConstraintExpr, ConstraintField, ProcedureProposalPayload, ProposalCreatedBy,
+            ProposalEligibility, ProposalPayload, ProposalStatus, RevisionProposal,
+        },
+    };
+
+    #[test]
+    fn web_review_confirmation_builds_procedure_deprecation_intent() {
+        let repo = RepositoryId::new_v7();
+        let proc_id = ProcedureId::new_v7();
+        let base_rev = RevisionId::new_v7();
+        let scope = ProcedureScope::Repository {
+            repository_id: repo,
+        };
+        let base_proc = ProcedureRevision {
+            procedure_id: proc_id,
+            revision_id: base_rev,
+            parent_revision_id: None,
+            revision_generation: 1,
+            draft: ProcedureDraft {
+                scope,
+                title: "old".into(),
+                summary: "old".into(),
+                kind: ProcedureKind::Workflow,
+                when: ProcedureWhen {
+                    goals: vec!["g".into()],
+                    targets: vec!["t".into()],
+                    signals: vec!["s".into()],
+                    stage: "build".into(),
+                    requires: vec!["r".into()],
+                    excludes: Vec::new(),
+                },
+                condition_ir_version: 1,
+                applicability_expr: ConstraintExpr::Exists {
+                    field: ConstraintField::Toolchain,
+                },
+                avoid_expr: ConstraintExpr::Exists {
+                    field: ConstraintField::FailureSignature,
+                },
+                completion_expr: ConstraintExpr::Exists {
+                    field: ConstraintField::VerifierState,
+                },
+                stage_alignment: None,
+                actions: ProcedureActions {
+                    stages: vec!["s1".into()],
+                    branches: Vec::new(),
+                    avoid: Vec::new(),
+                },
+                done: ProcedureDone {
+                    success: vec!["ok".into()],
+                    abort: vec!["err".into()],
+                    verify: vec!["test".into()],
+                },
+                pitfalls: Vec::new(),
+                evidence_refs: vec!["obs:1".into()],
+                support_revision_refs: Vec::new(),
+            },
+            source_watermark: 1,
+            created_at_us: 100,
+        };
+        let mut proposal = RevisionProposal {
+            proposal_id: RevisionProposalId::new_v7(),
+            proposal_revision_id: RevisionId::new_v7(),
+            parent_proposal_revision_id: None,
+            target_kind: ProposalTargetKind::Procedure,
+            target_id: Some(ProposalTargetId::Procedure(proc_id)),
+            base_revision_id: Some(base_rev),
+            operation: ProposalOperation::Deprecate,
+            payload: ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Deprecate {
+                reason: "superseded".into(),
+            })),
+            evidence_refs: vec!["obs:1".into()],
+            source_cohort_refs: vec!["obs:1".into()],
+            source_cohort_hash: [0; 32],
+            fingerprint: [0; 32],
+            eligibility: ProposalEligibility::ManualRequired,
+            status: ProposalStatus::Pending,
+            waiting_on: Vec::new(),
+            review_reason: None,
+            created_by: ProposalCreatedBy::Agent,
+            acceptance: None,
+            created_at_us: 200,
+            reviewed_at_us: None,
+        };
+        proposal.source_cohort_hash = proposal.recompute_source_cohort_hash().unwrap();
+        proposal.fingerprint = proposal.recompute_fingerprint().unwrap();
+        let review = HumanProposalReview {
+            proposal: Box::new(proposal),
+            plain_accept_eligible: true,
+            merge_and_accept_eligible: false,
+            capability_coverage: None,
+            reauthorization: None,
+        };
+        let base = HumanSemanticDetail {
+            object_ref: Some(proc_id.to_string()),
+            revision_ref: Some(base_rev.to_string()),
+            state: HumanContentState::Ready,
+            preview: None,
+            original_bytes: 0,
+            content: Some(HumanSemanticContent::Procedure(Box::new(base_proc))),
+        };
+        let (_, intent) = web_review_confirmation(&review, Some(&base), 42, None).unwrap();
+        let intent = intent.expect("procedure deprecation intent");
+        assert_eq!(intent.deprecated_procedure_scope, Some(scope));
+        assert!(intent.procedure_coverage.is_none());
     }
 }

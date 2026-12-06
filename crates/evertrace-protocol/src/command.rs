@@ -1,5 +1,5 @@
 use evertrace_domain::{
-    ids::{RecoveryBundleId, RecoveryCaptureRequestId, RequestId, WorktreeId},
+    ids::{RecoveryBundleId, RecoveryCaptureRequestId, RepositoryId, RequestId, WorktreeId},
     recall::{PresentationAttemptState, RecallCueSnapshot},
     repository::RecoveryApplicationKind,
     revision::RevisionId,
@@ -38,6 +38,10 @@ pub enum Command {
     RecallCue(RecallCueCommand),
     SessionImportAdmin(SessionImportAdminCommand),
     HumanGovernance(HumanGovernanceRequest),
+    TriggerDeepDream {
+        #[serde(default)]
+        repository_id: Option<RepositoryId>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -69,6 +73,7 @@ impl Command {
                 | Self::ConfigReload
                 | Self::RequestRecovery(_)
                 | Self::RunRegisteredHostCanary(_)
+                | Self::TriggerDeepDream { .. }
                 | Self::HumanGovernance(HumanGovernanceRequest::Export { .. })
         ) || matches!(self, Self::HumanGovernance(request) if request.is_web_action())
     }
@@ -201,5 +206,59 @@ impl RecoveryBarrierLocator {
             && self.spool_record_id.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.')
             })
+    }
+}
+
+#[cfg(test)]
+mod deep_dream_wire_tests {
+    use super::*;
+    use crate::response::{DeepDreamTriggerResponse, DeepDreamTriggerStatus, Response};
+    use evertrace_domain::ids::{JobId, RepositoryId};
+
+    #[test]
+    fn trigger_deep_dream_command_and_response_wire_contract() {
+        let repo = RepositoryId::new_v7();
+        let cmd_repo = Command::TriggerDeepDream {
+            repository_id: Some(repo),
+        };
+        assert!(cmd_repo.is_durable_web_action());
+        let json = serde_json::to_value(&cmd_repo).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "trigger_deep_dream": { "repository_id": repo.to_string() } })
+        );
+        assert_eq!(serde_json::from_value::<Command>(json).unwrap(), cmd_repo);
+
+        let cmd_all = Command::TriggerDeepDream {
+            repository_id: None,
+        };
+        assert!(cmd_all.is_durable_web_action());
+        let json_all = serde_json::to_value(&cmd_all).unwrap();
+        assert_eq!(
+            json_all,
+            serde_json::json!({ "trigger_deep_dream": { "repository_id": null } })
+        );
+        let omitted: Command =
+            serde_json::from_value(serde_json::json!({ "trigger_deep_dream": {} })).unwrap();
+        assert_eq!(omitted, cmd_all);
+
+        let job = JobId::new_v7();
+        let resp = Response::DeepDreamTriggered(DeepDreamTriggerResponse {
+            status: DeepDreamTriggerStatus::Queued,
+            queued_job_ids: vec![job],
+            skipped_repositories: 1,
+        });
+        let resp_json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            resp_json,
+            serde_json::json!({
+                "deep_dream_triggered": {
+                    "status": "queued",
+                    "queued_job_ids": [job.to_string()],
+                    "skipped_repositories": 1
+                }
+            })
+        );
+        assert_eq!(serde_json::from_value::<Response>(resp_json).unwrap(), resp);
     }
 }

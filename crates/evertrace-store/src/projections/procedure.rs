@@ -1078,9 +1078,18 @@ impl ProcedureState {
                     .collect::<Vec<_>>();
                 states.sort_by_key(|state| state.0);
                 let mut expected = Vec::new();
-                if !materialized.is_empty() {
+                if proposal.operation == evertrace_domain::semantic::ProposalOperation::Deprecate {
+                    if !materialized.is_empty() {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    expected.push((*procedure_revision_id, S::Superseded, R::Manual));
+                } else if !materialized.is_empty() {
                     expected.push((*procedure_revision_id, S::ActiveProbationary, R::Accepted));
-                    if let Some(base) = proposal.base_revision_id {
+                    if let Some(merged_refs) = procedure_payload.merged_revision_refs() {
+                        for rev_id in merged_refs {
+                            expected.push((*rev_id, S::Superseded, R::Replaced));
+                        }
+                    } else if let Some(base) = proposal.base_revision_id {
                         expected.push((base, S::Superseded, R::Replaced));
                     }
                     expected.sort_by_key(|state| state.0);
@@ -1102,7 +1111,7 @@ impl ProcedureState {
                 }
                 match materialized.as_slice() {
                     [revision]
-                        if revision.draft == *procedure_payload.draft()
+                        if procedure_payload.draft() == Some(&revision.draft)
                             && match proposal.operation {
                                 evertrace_domain::semantic::ProposalOperation::Create => {
                                     proposal.target_id.is_none()
@@ -1110,7 +1119,8 @@ impl ProcedureState {
                                         && revision.parent_revision_id.is_none()
                                         && revision.revision_generation == 1
                                 }
-                                evertrace_domain::semantic::ProposalOperation::Replace => {
+                                evertrace_domain::semantic::ProposalOperation::Replace
+                                | evertrace_domain::semantic::ProposalOperation::Merge => {
                                     proposal.target_id
                                         == Some(
                                             evertrace_domain::semantic::ProposalTargetId::Procedure(
@@ -1135,6 +1145,30 @@ impl ProcedureState {
                 .get(procedure_id)
                 .map(|(revision, _)| revision)
                 .ok_or(StoreError::StoreCorrupt)?;
+            if proposal.operation == evertrace_domain::semantic::ProposalOperation::Deprecate {
+                if !matches!(
+                    procedure_payload.as_ref(),
+                    evertrace_domain::semantic::ProcedureProposalPayload::Deprecate { .. }
+                ) || proposal.target_id
+                    != Some(evertrace_domain::semantic::ProposalTargetId::Procedure(
+                        *procedure_id,
+                    ))
+                    || proposal.base_revision_id != Some(*procedure_revision_id)
+                    || current.revision_id != *procedure_revision_id
+                    || !matches!(
+                        self.publication(*procedure_revision_id),
+                        Some(
+                            ProcedurePublicationState::ActiveProbationary
+                                | ProcedurePublicationState::ActiveStable
+                                | ProcedurePublicationState::ReviewHold
+                                | ProcedurePublicationState::Suspended
+                        )
+                    )
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                continue;
+            }
             if proposal.operation != evertrace_domain::semantic::ProposalOperation::Replace
                 || !matches!(
                     procedure_payload.as_ref(),
@@ -1146,7 +1180,7 @@ impl ProcedureState {
                     ))
                 || proposal.base_revision_id != Some(*procedure_revision_id)
                 || current.revision_id != *procedure_revision_id
-                || current.draft != *procedure_payload.draft()
+                || procedure_payload.draft() != Some(&current.draft)
                 || !matches!(
                     self.publication(*procedure_revision_id),
                     Some(

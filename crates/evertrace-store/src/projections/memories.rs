@@ -800,7 +800,15 @@ impl StoreState {
                         vec![atom.scope.clone()]
                     }
                 },
-                P::Procedure(value) => vec![procedure_scope(&value.draft().scope)],
+                P::Procedure(value) => match value.draft() {
+                    Some(draft) => vec![procedure_scope(&draft.scope)],
+                    None => {
+                        let revision = proposal
+                            .base_revision_id
+                            .and_then(|id| self.procedure.revision(id))?;
+                        vec![procedure_scope(&revision.draft.scope)]
+                    }
+                },
                 P::CoreMembership(value) => vec![core_scope(value.scope_identity())],
                 P::ReservedTarget { .. } => return None,
             },

@@ -1,5 +1,5 @@
 use evertrace_domain::{
-    ids::{RecoveryApplicationId, RecoveryBundleId, RecoveryCaptureRequestId, RequestId},
+    ids::{JobId, RecoveryApplicationId, RecoveryBundleId, RecoveryCaptureRequestId, RequestId},
     repository::{RecoveryApplicationStatus, RecoveryRequestStatus},
     revision::RevisionId,
 };
@@ -31,6 +31,24 @@ pub enum Response {
     RecallCue(RecallCueResponse),
     SessionImportAdmin(SessionImportAdminResponse),
     HumanGovernance(HumanGovernanceResponse),
+    DeepDreamTriggered(DeepDreamTriggerResponse),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeepDreamTriggerStatus {
+    Queued,
+    AlreadyActive,
+    NoEligibleRepositories,
+    LlmUnavailable,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeepDreamTriggerResponse {
+    pub status: DeepDreamTriggerStatus,
+    pub queued_job_ids: Vec<JobId>,
+    pub skipped_repositories: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

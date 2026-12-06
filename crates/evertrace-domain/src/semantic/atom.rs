@@ -51,6 +51,18 @@ impl AtomKind {
         )
     }
 
+    pub const fn is_valid_agent_inferred_descriptive_epistemic(
+        self,
+        epistemic: EpistemicStatus,
+    ) -> bool {
+        self.is_descriptive()
+            && matches!(
+                (self, epistemic),
+                (_, EpistemicStatus::Unverified)
+                    | (Self::Annotation, EpistemicStatus::NotApplicable)
+            )
+    }
+
     const fn supports_objective_evidence(self) -> bool {
         matches!(
             self,

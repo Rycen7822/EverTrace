@@ -236,7 +236,6 @@ impl SemanticCandidate {
                 payload,
             } => {
                 payload
-                    .draft()
                     .validate()
                     .map_err(|_| SemanticError::InvalidProposal)?;
                 if payload.operation() == super::ProposalOperation::Create

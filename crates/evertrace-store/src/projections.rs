@@ -3368,15 +3368,19 @@ fn read_dependencies_with_support(
                 refs.extend([left.to_string(), right.to_string()]);
             }
             if let ProposalPayload::Procedure(method) = &value.payload {
-                refs.extend(method.draft().evidence_refs.iter().cloned());
-                refs.extend(
-                    method
-                        .draft()
-                        .support_revision_refs
-                        .iter()
-                        .filter(|id| keep_support(id))
-                        .map(ToString::to_string),
-                );
+                if let Some(draft) = method.draft() {
+                    refs.extend(draft.evidence_refs.iter().cloned());
+                    refs.extend(
+                        draft
+                            .support_revision_refs
+                            .iter()
+                            .filter(|id| keep_support(id))
+                            .map(ToString::to_string),
+                    );
+                }
+                if let Some(merged) = method.merged_revision_refs() {
+                    refs.extend(merged.iter().map(ToString::to_string));
+                }
             } else if let Some(draft) = value
                 .global_atom_creation_draft()
                 .or_else(|| value.atom_support_replacement().map(|(_, draft)| draft))
@@ -10004,6 +10008,7 @@ fn derive_repository_scope_purge_preview(
                 repository_id,
                 &target_task_ids,
                 inputs.atom_revisions,
+                inputs.procedure,
             )? {
                 global_target_proposal_ids.insert(proposal.proposal_id);
             }
@@ -10595,18 +10600,21 @@ fn proposal_references_repository_closure(
             })
         }
         ProposalPayload::Procedure(payload) => {
-            let draft = payload.draft();
-            matches!(
-                draft.scope,
-                ProcedureScope::Repository { repository_id: id }
-                    | ProcedureScope::Worktree { repository_id: id, .. }
-                    if id == repository_id
-            ) || draft.evidence_refs.iter().any(|reference| {
-                typed_text_references_target(reference, observations, receipts, revisions)
-            }) || draft
-                .support_revision_refs
-                .iter()
-                .any(|id| revisions.contains(id))
+            payload.draft().is_some_and(|draft| {
+                matches!(
+                    draft.scope,
+                    ProcedureScope::Repository { repository_id: id }
+                        | ProcedureScope::Worktree { repository_id: id, .. }
+                        if id == repository_id
+                ) || draft.evidence_refs.iter().any(|reference| {
+                    typed_text_references_target(reference, observations, receipts, revisions)
+                }) || draft
+                    .support_revision_refs
+                    .iter()
+                    .any(|id| revisions.contains(id))
+            }) || payload
+                .merged_revision_refs()
+                .is_some_and(|refs| refs.iter().any(|id| revisions.contains(id)))
         }
         ProposalPayload::CoreMembership(payload) => match payload.as_ref() {
             CoreMembershipProposalPayload::Create {
@@ -10659,6 +10667,7 @@ fn proposal_targets_outside_repository(
     repository_id: RepositoryId,
     task_ids: &BTreeSet<TaskId>,
     atom_revisions: &BTreeMap<RevisionId, (Atom, u64)>,
+    procedure: &procedure::ProcedureState,
 ) -> Result<bool, StoreError> {
     let atom_scope_is_local = |scope: &evertrace_domain::semantic::AtomScope| {
         atom_scope_repository(scope, repository_id, task_ids)
@@ -10680,12 +10689,43 @@ fn proposal_targets_outside_repository(
                 !atom_scope_is_local(&base.scope)
             }
         },
-        ProposalPayload::Procedure(payload) => !matches!(
-            payload.draft().scope,
-            ProcedureScope::Repository { repository_id: id }
-                | ProcedureScope::Worktree { repository_id: id, .. }
-                if id == repository_id
-        ),
+        ProposalPayload::Procedure(payload) => {
+            let local_scope = |scope: ProcedureScope| {
+                matches!(
+                    scope,
+                    ProcedureScope::Repository { repository_id: id }
+                        | ProcedureScope::Worktree { repository_id: id, .. }
+                        if id == repository_id
+                )
+            };
+            let target_scope = match payload.draft() {
+                Some(draft) => draft.scope,
+                None => {
+                    let base_revision_id =
+                        proposal.base_revision_id.ok_or(StoreError::StoreCorrupt)?;
+                    procedure
+                        .revision(base_revision_id)
+                        .ok_or(StoreError::StoreCorrupt)?
+                        .draft
+                        .scope
+                }
+            };
+            let mut outside = !local_scope(target_scope);
+            if !outside && let Some(merged_refs) = payload.merged_revision_refs() {
+                for revision_id in merged_refs {
+                    let input_scope = procedure
+                        .revision(*revision_id)
+                        .ok_or(StoreError::StoreCorrupt)?
+                        .draft
+                        .scope;
+                    if !local_scope(input_scope) {
+                        outside = true;
+                        break;
+                    }
+                }
+            }
+            outside
+        }
         ProposalPayload::CoreMembership(payload) => !matches!(
             payload.scope_identity(),
             evertrace_domain::semantic::CoreScopeIdentity::Repository(id) if *id == repository_id
@@ -10727,10 +10767,11 @@ fn job_targets_repository(
                 .parse::<RevisionId>()
                 .is_ok_and(|id| episode_revision_ids.contains(&id))
         }
-        crate::command::PROCEDURE_DISTILLATION_JOB_KIND => job
-            .target_revision
-            .parse::<RepositoryId>()
-            .is_ok_and(|id| id == repository_id),
+        crate::command::PROCEDURE_DISTILLATION_JOB_KIND | crate::command::DEEP_DREAM_JOB_KIND => {
+            job.target_revision
+                .parse::<RepositoryId>()
+                .is_ok_and(|id| id == repository_id)
+        }
         crate::command::SESSION_SEGMENTATION_JOB_KIND => {
             session_ids.contains(job.target_revision.as_str())
         }
@@ -11596,14 +11637,24 @@ fn other_live_source_observations(
                 evertrace_domain::semantic::ProposalAcceptanceAuthority::CurrentTaskExactMessage {
                     user_source_observation_ref,
                 }
-                | evertrace_domain::semantic::ProposalAcceptanceAuthority::WebAcceptance { user_source_observation_ref, .. }
+                | evertrace_domain::semantic::ProposalAcceptanceAuthority::WebAcceptance {
+                    user_source_observation_ref,
+                    ..
+                }
                 | evertrace_domain::semantic::ProposalAcceptanceAuthority::ObjectiveEvidence {
                     user_source_observation_ref,
                 }
-                | evertrace_domain::semantic::ProposalAcceptanceAuthority::CoreAutomatic { user_source_observation_ref, .. } =>
+                | evertrace_domain::semantic::ProposalAcceptanceAuthority::CoreAutomatic {
                     user_source_observation_ref,
+                    ..
+                } => Some(user_source_observation_ref),
+                evertrace_domain::semantic::ProposalAcceptanceAuthority::DeepDreamDescriptive {
+                    ..
+                } => None,
             };
-            refs.insert(observation);
+            if let Some(observation) = observation {
+                refs.insert(observation);
+            }
         }
     }
     for reference in inputs
@@ -14196,6 +14247,18 @@ impl StoreState {
                 return Err(error);
             }
             self.validate_changed_supports(proposal, payloads, error)?;
+            if has_tombstone
+                && let Some(ProposalAcceptanceAuthority::DeepDreamDescriptive {
+                    corroborating_refs,
+                    ..
+                }) = proposal
+                    .acceptance
+                    .as_ref()
+                    .map(|audit| &audit.authority_basis)
+                && self.deep_dream_corroborating_refs_suppressed(corroborating_refs)?
+            {
+                return Err(error);
+            }
             let admission = self.classify_deletion_proposal(proposal)?;
             if let Some(ProposalAcceptanceAuthority::WebAcceptance { intent, .. }) = proposal
                 .acceptance
@@ -14260,6 +14323,53 @@ impl StoreState {
             }
         }
         Ok(())
+    }
+
+    fn deep_dream_corroborating_refs_suppressed(
+        &self,
+        corroborating_refs: &[String],
+    ) -> Result<bool, StoreError> {
+        let lookup = CandidateSourceLookup::Current {
+            observations: &self.source_observations,
+            receipts: &self.source_receipts,
+            surfaces: &self.evidence_surfaces,
+        };
+        let source_ref_suppressed = |reference: &str| -> Result<bool, StoreError> {
+            let is_source_ref = reference.parse::<SourceObservationId>().is_ok()
+                || reference.parse::<SourceReceiptId>().is_ok();
+            let Some(observation_id) = lookup.observation_for_ref(reference) else {
+                return Ok(is_source_ref);
+            };
+            let Some(hashes) = lookup.suppression_refs(observation_id)? else {
+                return Ok(false);
+            };
+            Ok(source_suppressed(self.deletions.events(), Some(&hashes)))
+        };
+        for reference in corroborating_refs {
+            if let Ok(digest_id) = reference.parse::<evertrace_domain::ids::SemanticDigestId>() {
+                let Some((digest, _)) = self.synthesis.digests().get(&digest_id) else {
+                    return Ok(true);
+                };
+                for direct_ref in &digest.selected_direct_refs {
+                    if source_ref_suppressed(direct_ref)?
+                        || direct_ref.parse::<RevisionId>().is_ok_and(|revision| {
+                            self.deletions
+                                .events()
+                                .any(|event| event.exact_revision_ids.contains(&revision))
+                        })
+                    {
+                        return Ok(true);
+                    }
+                }
+            } else if reference.parse::<SourceObservationId>().is_ok() {
+                if source_ref_suppressed(reference)? {
+                    return Ok(true);
+                }
+            } else {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn classify_direct_atom(
@@ -15048,6 +15158,12 @@ pub(crate) fn proposal_targets_deleted(
         || proposal
             .core_conflict_declaration()
             .is_some_and(|(left, right, _)| revisions.contains(&left) || revisions.contains(&right))
+        || proposal
+            .procedure_merge_inputs()
+            .is_some_and(|inputs| inputs.iter().any(|revision| revisions.contains(revision)))
+        || proposal
+            .atom_merge_inputs()
+            .is_some_and(|inputs| inputs.iter().any(|revision| revisions.contains(revision)))
         || proposal.acceptance.as_ref().is_some_and(|acceptance| {
             match &acceptance.accepted_target {
                 AcceptedProposalTarget::CoreConflict => false,
@@ -15513,6 +15629,7 @@ fn validate_job_successor(
                     | crate::command::SESSION_SEGMENTATION_JOB_KIND
                     | crate::command::ASSET_EXTRACTION_JOB_KIND
                     | crate::command::PROCEDURE_DISTILLATION_JOB_KIND
+                    | crate::command::DEEP_DREAM_JOB_KIND
             ) && next == &expected
                 && current.lease_until_us.is_none()
                 && current.terminal.is_none()
@@ -18089,7 +18206,10 @@ impl StoreState {
         if let Some(base) = proposal.base_revision_id {
             pending.insert(base.to_string());
         }
-        if let Some(inputs) = proposal.atom_merge_inputs() {
+        if let Some(inputs) = proposal
+            .atom_merge_inputs()
+            .or_else(|| proposal.procedure_merge_inputs())
+        {
             pending.extend(inputs.iter().map(ToString::to_string));
         }
         if let Some((member_id, member_rev, atom_rev, _)) = proposal.core_member_base() {
@@ -21346,7 +21466,11 @@ mod tests {
         let mut waiting = job.clone();
         waiting.backoff_until_us = Some(100);
         assert!(validate_job_successor(&job, &waiting, 10).is_err());
-        for kind in ["semantic_synthesis_v1", "procedure_review_v1"] {
+        for kind in [
+            "semantic_synthesis_v1",
+            "procedure_review_v1",
+            crate::command::DEEP_DREAM_JOB_KIND,
+        ] {
             let mut llm = job.clone();
             llm.kind = kind.into();
             llm.model_id = Some("test".into());
@@ -22080,5 +22204,1137 @@ mod tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
         ));
+    }
+
+    fn m1_deep_dream_job(
+        job_id: evertrace_domain::ids::JobId,
+        repo_id: RepositoryId,
+        state: JobStatus,
+    ) -> DurableJob {
+        DurableJob {
+            job_id,
+            idempotency_key: format!("deep_dream_v1:{repo_id}:1"),
+            target_revision: repo_id.to_string(),
+            target_watermark: 1,
+            target_generation: 1,
+            kind: crate::command::DEEP_DREAM_JOB_KIND.into(),
+            algorithm_revision: crate::command::DEEP_DREAM_JOB_KIND.into(),
+            model_id: Some("test-model".into()),
+            priority: 10,
+            state,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [0; 32],
+            budget: crate::command::JobBudget {
+                max_items: 6,
+                max_bytes: Some(65_536),
+                max_input_tokens: Some(8_192),
+                max_output_tokens: Some(2_048),
+                max_calls: Some(6),
+                max_wall_time_ms: 60_000,
+            },
+            terminal: (state == JobStatus::Succeeded).then(|| {
+                Box::new(crate::command::JobTerminalAudit {
+                    outcome: crate::command::JobTerminalOutcome::Succeeded,
+                    reason: JobTerminalReason::Completed,
+                    result_ref: None,
+                })
+            }),
+            lease_until_us: (state == JobStatus::Leased).then_some(999_999),
+        }
+    }
+
+    fn m1_procedure_draft(
+        scope: ProcedureScope,
+        title: &str,
+        obs: SourceObservationId,
+    ) -> evertrace_domain::procedure::ProcedureDraft {
+        use evertrace_domain::procedure::{
+            ProcedureActions, ProcedureDone, ProcedureDraft, ProcedureKind, ProcedureWhen,
+        };
+        use evertrace_domain::semantic::{ConstraintExpr, ConstraintField};
+        ProcedureDraft {
+            scope,
+            title: title.into(),
+            summary: format!("{title} summary"),
+            kind: ProcedureKind::Workflow,
+            when: ProcedureWhen {
+                goals: vec!["goal".into()],
+                targets: vec!["target".into()],
+                signals: vec!["signal".into()],
+                stage: "build".into(),
+                requires: vec!["req".into()],
+                excludes: Vec::new(),
+            },
+            condition_ir_version: 1,
+            applicability_expr: ConstraintExpr::Exists {
+                field: ConstraintField::Toolchain,
+            },
+            avoid_expr: ConstraintExpr::Exists {
+                field: ConstraintField::FailureSignature,
+            },
+            completion_expr: ConstraintExpr::Exists {
+                field: ConstraintField::VerifierState,
+            },
+            stage_alignment: None,
+            actions: ProcedureActions {
+                stages: vec!["step-1".into()],
+                branches: Vec::new(),
+                avoid: Vec::new(),
+            },
+            done: ProcedureDone {
+                success: vec!["ok".into()],
+                abort: vec!["err".into()],
+                verify: vec!["cargo test".into()],
+            },
+            pitfalls: vec!["pitfall".into()],
+            evidence_refs: vec![obs.to_string()],
+            support_revision_refs: Vec::new(),
+        }
+    }
+
+    fn m1_web_acceptance_capture(
+        proposal: &RevisionProposal,
+        intent: &evertrace_domain::semantic::WebAcceptanceIntent,
+        at: i64,
+    ) -> (SourceObservationId, Vec<JournalPayload>) {
+        use evertrace_domain::evidence::{
+            EvidenceByteRange, IdentityStrength, ObservationRole, SourceArchiveMode,
+            SourceRecordIdentity, SourceRevision, SourceRevisionMode,
+        };
+        use evertrace_domain::semantic::WEB_ACCEPTANCE_EVENT_MANIFEST_REF;
+        let scope = intent.reviewed_scope(proposal).unwrap();
+        let canonical = intent.canonical(proposal).unwrap();
+        let instance =
+            SourceInstanceId::parse(format!("web-acceptance:{}", proposal.proposal_id)).unwrap();
+        let revision = SourceRevision::parse(proposal.proposal_revision_id.to_string()).unwrap();
+        let record = SourceRecordIdentity::parse(intent.record_identity(proposal)).unwrap();
+        let obs_id =
+            evertrace_domain::evidence::source_observation_id(&instance, &revision, &record)
+                .unwrap();
+        let rec_id =
+            evertrace_domain::evidence::source_receipt_id(&instance, &revision, &record).unwrap();
+        let fp =
+            hex(
+                &evertrace_domain::evidence::payload_fingerprint(1, canonical.as_bytes(), None)
+                    .unwrap(),
+            );
+        let cas =
+            evertrace_capture::CasDigest::for_protected_bytes(canonical.as_bytes()).to_string();
+        let receipt = SourceReceipt {
+            protected_presentation: None,
+            source_receipt_id: rec_id,
+            source_observation_id: obs_id,
+            source_instance_id: instance.clone(),
+            source_kind: EvidenceSourceKind::Other,
+            identity_domain: WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into(),
+            source_ref: proposal.proposal_id.to_string(),
+            source_session_ref: "human-governance".into(),
+            source_revision: revision.clone(),
+            source_record_identity: record.clone(),
+            identity_strength: IdentityStrength::StableNative,
+            source_sequence: 1,
+            source_sequence_origin: Some(1),
+            task_id: scope.task_id(),
+            repository_instance_id: scope.repository_id(),
+            worktree_instance_id: scope.worktree_id(),
+            source_byte_range: None,
+            spool_byte_range: EvidenceByteRange { start: 0, end: 1 },
+            source_revision_mode: SourceRevisionMode::Append,
+            previous_source_revision: None,
+            close_watermark: None,
+            observation_role: ObservationRole::Message,
+            unsupported_record_classification: None,
+            capture_completeness: CaptureCompleteness::Complete,
+            archive_mode: SourceArchiveMode::Exact,
+            cas_ref: cas,
+            protected_length: canonical.len() as u64,
+            original_length: canonical.len() as u64,
+            protected_secret_digest: None,
+            redaction_spans: Vec::new(),
+            adapter_revision: 1,
+            adapter_manifest_ref: WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into(),
+            eligible_event_manifest_ref: WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into(),
+            parser_revision: 1,
+            canonicalization_revision: 1,
+            detector_revision: 1,
+            redaction_revision: 1,
+            protection_key_generation: 1,
+            event_time_us: at,
+            recorded_at_us: at,
+            event_time_provenance: None,
+            lifecycle: None,
+        };
+        let observation = SourceObservation {
+            source_observation_id: obs_id,
+            source_instance_id: instance.clone(),
+            source_revision: revision.clone(),
+            source_record_identity: record,
+            observation_role: ObservationRole::Message,
+            identity_strength: IdentityStrength::StableNative,
+            payload_fingerprint: fp,
+            source_receipt_ref: rec_id,
+            source_role: SourceRole::User,
+            content_trust: ContentTrust::UserStatement,
+            capture_completeness: CaptureCompleteness::Complete,
+            adapter_revision: 1,
+            parser_revision: 1,
+            canonicalization_revision: 1,
+            detector_revision: 1,
+            redaction_revision: 1,
+            correlation: evertrace_domain::evidence::HostCorrelationEvidence {
+                occurrence_schema_version: 1,
+                admission: evertrace_domain::evidence::CorrelationAdmission::Unavailable,
+                host_instance_id: None,
+                host_trace_lineage_id: None,
+                host_lane_key: None,
+                canonical_event_family: None,
+                native_request_id: None,
+                physical_execution_ordinal: None,
+                pairing_role: ObservationRole::Message,
+                strong_gate_receipt_ref: None,
+                partial_correlation_ref: None,
+                possible_duplicate_group_id: None,
+                adapter_manifest_ref: WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into(),
+                adapter_revision: 1,
+                field_provenance: Vec::new(),
+            },
+            scope_effect_claims: Vec::new(),
+            source_local_evidence: None,
+        };
+        (obs_id, r105_capture_payloads(&receipt, &observation, None))
+    }
+
+    #[tokio::test]
+    async fn deep_dream_descriptive_auto_accept_enforces_boundaries_and_replays() {
+        use evertrace_domain::semantic::{
+            ApplicabilityExpr, AtomAuthority, AtomDraft, AtomKind, AtomLifecycleStatus,
+            AtomProposalPayload, AtomProvenance, AtomScope, AtomValue, EpistemicStatus,
+            ProposalAcceptance, ProposalCreatedBy, ProposalEligibility, ProposalTargetKind,
+            ValidityInterval,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("store");
+        let mut writer = JournalWriter::open(&root).await.unwrap();
+        let (repository, worktree) = r105_repository_and_worktree();
+        let repo_id = repository.repository_id;
+        let (r1, o1, s1) = r105_capture("dd-a", 1, &repository, &worktree, true);
+        let (r1_same, o1_same, s1_same) = r105_capture("dd-a", 2, &repository, &worktree, true);
+        let (r2, o2, s2) = r105_capture("dd-b", 1, &repository, &worktree, true);
+        let (r3, o3, s3) = r105_capture("dd-c", 1, &repository, &worktree, true);
+        let (r4, o4, s4) = r105_capture("dd-d", 1, &repository, &worktree, true);
+
+        for (at, payloads) in [
+            (
+                10,
+                vec![
+                    JournalPayload::RepositoryInstanceRecorded(Box::new(repository.clone())),
+                    JournalPayload::WorktreeInstanceRecorded(Box::new(worktree.clone())),
+                ],
+            ),
+            (20, r105_capture_payloads(&r1, &o1, s1.as_ref())),
+            (
+                30,
+                r105_capture_payloads(&r1_same, &o1_same, s1_same.as_ref()),
+            ),
+            (40, r105_capture_payloads(&r2, &o2, s2.as_ref())),
+            (45, r105_capture_payloads(&r3, &o3, s3.as_ref())),
+            (47, r105_capture_payloads(&r4, &o4, s4.as_ref())),
+        ] {
+            let cmd = r105_command(at, payloads);
+            writer.commit(&cmd, at).await.unwrap();
+        }
+
+        let job_id = evertrace_domain::ids::JobId::new_v7();
+        let queued = m1_deep_dream_job(job_id, repo_id, JobStatus::Queued);
+        assert!(job_targets_repository(
+            &queued,
+            repo_id,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        ));
+
+        // Create pending descriptive Atom proposals across 1-session and 2-session cohorts.
+        let mut two_sessions = vec![
+            o1.source_observation_id.to_string(),
+            o2.source_observation_id.to_string(),
+        ];
+        two_sessions.sort();
+        let mut one_session = vec![
+            o1.source_observation_id.to_string(),
+            o1_same.source_observation_id.to_string(),
+        ];
+        one_session.sort();
+        let mut del_sessions = vec![
+            o3.source_observation_id.to_string(),
+            o4.source_observation_id.to_string(),
+        ];
+        del_sessions.sort();
+
+        let make_pending =
+            |kind: AtomKind, subject: &str, text: &str, scope: AtomScope, refs: Vec<String>| {
+                let draft = AtomDraft {
+                    kind,
+                    epistemic_status: EpistemicStatus::Unverified,
+                    value: AtomValue {
+                        text: text.into(),
+                        subject: subject.into(),
+                        predicate: "uses".into(),
+                        object: Some("cargo".into()),
+                        qualifiers: Vec::new(),
+                        critical_revision_refs: Vec::new(),
+                    },
+                    scope,
+                    applicability_expr: ApplicabilityExpr::Always,
+                    future_cue_lifecycle_exprs: None,
+                    validity_interval: ValidityInterval {
+                        valid_from_us: 50,
+                        valid_until_us: None,
+                    },
+                    provenance: vec![AtomProvenance::LlmDerived],
+                    source_observation_refs: Vec::new(),
+                    evidence_refs: refs.clone(),
+                    supersedes_revision_refs: Vec::new(),
+                    supports_revision_refs: Vec::new(),
+                    contradicts_revision_refs: Vec::new(),
+                };
+                let mut p = RevisionProposal {
+                    proposal_id: RevisionProposalId::new_v7(),
+                    proposal_revision_id: RevisionId::new_v7(),
+                    parent_proposal_revision_id: None,
+                    target_kind: ProposalTargetKind::Atom,
+                    target_id: None,
+                    base_revision_id: None,
+                    operation: ProposalOperation::Create,
+                    payload: ProposalPayload::Atom(Box::new(AtomProposalPayload::Create { draft })),
+                    evidence_refs: refs.clone(),
+                    source_cohort_refs: refs,
+                    source_cohort_hash: [0; 32],
+                    fingerprint: [0; 32],
+                    eligibility: ProposalEligibility::ManualRequired,
+                    status: ProposalStatus::Pending,
+                    waiting_on: Vec::new(),
+                    review_reason: None,
+                    created_by: ProposalCreatedBy::Agent,
+                    acceptance: None,
+                    created_at_us: 50,
+                    reviewed_at_us: None,
+                };
+                p.source_cohort_hash = p.recompute_source_cohort_hash().unwrap();
+                p.fingerprint = p.recompute_fingerprint().unwrap();
+                p
+            };
+
+        let mut suppressed_pair = vec![
+            o1.source_observation_id.to_string(),
+            o3.source_observation_id.to_string(),
+        ];
+        suppressed_pair.sort();
+        let wt_scope = AtomScope::Worktree {
+            repository_instance_id: repo_id,
+            worktree_instance_id: worktree.worktree_instance_id,
+        };
+        let p_ok = make_pending(
+            AtomKind::Claim,
+            "build",
+            "repo uses cargo 1.97.1",
+            wt_scope.clone(),
+            two_sessions.clone(),
+        );
+        let p_single_sess = make_pending(
+            AtomKind::Claim,
+            "lint",
+            "single session note",
+            wt_scope.clone(),
+            one_session.clone(),
+        );
+        let p_conflict = make_pending(
+            AtomKind::Claim,
+            "build",
+            "repo uses make",
+            wt_scope.clone(),
+            two_sessions.clone(),
+        );
+        let p_to_delete = make_pending(
+            AtomKind::Fact,
+            "ci",
+            "ci runs clippy",
+            wt_scope.clone(),
+            del_sessions.clone(),
+        );
+        let p_tombstoned = make_pending(
+            AtomKind::Claim,
+            "deploy",
+            "uses suppressed evidence",
+            wt_scope,
+            suppressed_pair.clone(),
+        );
+
+        for (offset, p) in [&p_ok, &p_single_sess, &p_conflict, &p_to_delete]
+            .into_iter()
+            .enumerate()
+        {
+            let at = 60 + offset as i64;
+            let cmd = r105_command(
+                at,
+                vec![JournalPayload::RevisionProposalRecorded(Box::new(
+                    p.clone(),
+                ))],
+            );
+            writer.commit(&cmd, at).await.unwrap();
+        }
+
+        let build_accept = |pending: &RevisionProposal, corr: Vec<String>, at: i64| {
+            let ProposalPayload::Atom(ap) = &pending.payload else {
+                unreachable!()
+            };
+            let AtomProposalPayload::Create { draft } = ap.as_ref() else {
+                unreachable!()
+            };
+            let atom_id = AtomId::new_v7();
+            let atom_rev = RevisionId::new_v7();
+            let acc_rev = RevisionId::new_v7();
+            let atom = Atom {
+                atom_id,
+                revision_id: atom_rev,
+                parent_revision_id: None,
+                kind: draft.kind,
+                epistemic_status: draft.epistemic_status,
+                lifecycle_status: AtomLifecycleStatus::Active,
+                authority: AtomAuthority::AgentInferred,
+                value: draft.value.clone(),
+                scope: draft.scope.clone(),
+                condition_ir_version: 1,
+                applicability_expr: draft.applicability_expr.clone(),
+                future_cue_lifecycle_exprs: None,
+                validity_interval: draft.validity_interval.clone(),
+                provenance: draft.provenance.clone(),
+                user_authorization_provenance: None,
+                policy_authority_provenance: None,
+                source_observation_refs: Vec::new(),
+                evidence_refs: draft.evidence_refs.clone(),
+                supersedes_revision_refs: Vec::new(),
+                supports_revision_refs: Vec::new(),
+                contradicts_revision_refs: Vec::new(),
+                accepted_proposal_id: Some(pending.proposal_id),
+                accepted_proposal_revision_id: Some(acc_rev),
+                created_at_us: at,
+            };
+            let mut acc = pending.clone();
+            acc.proposal_revision_id = acc_rev;
+            acc.parent_proposal_revision_id = Some(pending.proposal_revision_id);
+            acc.eligibility = ProposalEligibility::AutoEligible;
+            acc.status = ProposalStatus::Accepted;
+            acc.reviewed_at_us = Some(at);
+            acc.acceptance = Some(ProposalAcceptance {
+                reviewer_identity: format!("deep_dream_v1:{job_id}"),
+                acceptance_event_ref: job_id.to_string(),
+                reviewed_proposal_revision_id: pending.proposal_revision_id,
+                reviewed_fingerprint: pending.fingerprint,
+                accepted_target: AcceptedProposalTarget::Atom {
+                    atom_id,
+                    atom_revision_id: atom_rev,
+                    structure_hash: atom.semantic_structure_hash().unwrap(),
+                },
+                authority_basis: ProposalAcceptanceAuthority::DeepDreamDescriptive {
+                    job_id,
+                    corroborating_refs: corr,
+                },
+                accepted_at_us: at,
+            });
+            (acc, atom)
+        };
+
+        // Negative 1: fails without leased deep_dream_v1 job.
+        let (acc_ok, atom_ok) = build_accept(&p_ok, two_sessions.clone(), 80);
+        let unleased_cmd = r105_command(
+            80,
+            vec![
+                JournalPayload::RevisionProposalRecorded(Box::new(acc_ok.clone())),
+                JournalPayload::AtomRecorded(Box::new(atom_ok.clone())),
+            ],
+        );
+        assert!(writer.commit(&unleased_cmd, 80).await.is_err());
+
+        // Queue & lease deep_dream_v1 job.
+        writer
+            .commit(
+                &r105_command(70, vec![JournalPayload::JobState(queued)]),
+                70,
+            )
+            .await
+            .unwrap();
+        writer
+            .commit(
+                &r105_command(
+                    75,
+                    vec![JournalPayload::JobLease(crate::command::JobLease {
+                        job_id,
+                        target_generation: 1,
+                        attempt: 2,
+                        lease_until_us: 999_999,
+                    })],
+                ),
+                75,
+            )
+            .await
+            .unwrap();
+
+        // Negative 2: single session (2 obs in same session) fails store corroboration check.
+        let (acc_single, atom_single) = build_accept(&p_single_sess, one_session, 80);
+        let single_cmd = r105_command(
+            80,
+            vec![
+                JournalPayload::RevisionProposalRecorded(Box::new(acc_single)),
+                JournalPayload::AtomRecorded(Box::new(atom_single)),
+            ],
+        );
+        assert!(writer.commit(&single_cmd, 80).await.is_err());
+
+        // Negative 2b: timestamp mismatch against command event time MUST fail.
+        let bad_ts_cmd = r105_command(
+            85,
+            vec![
+                JournalPayload::RevisionProposalRecorded(Box::new(acc_ok.clone())),
+                JournalPayload::AtomRecorded(Box::new(atom_ok.clone())),
+            ],
+        );
+        assert!(writer.commit(&bad_ts_cmd, 85).await.is_err());
+
+        // Negative 2c: forged atom relation refs diverging from proposal draft MUST fail.
+        let (acc_ok_85, mut forged_atom) = build_accept(&p_ok, two_sessions.clone(), 85);
+        forged_atom.supports_revision_refs = vec![RevisionId::new_v7()];
+        let mut acc_forged = acc_ok_85.clone();
+        if let Some(a) = &mut acc_forged.acceptance {
+            a.accepted_target = AcceptedProposalTarget::Atom {
+                atom_id: forged_atom.atom_id,
+                atom_revision_id: forged_atom.revision_id,
+                structure_hash: forged_atom.semantic_structure_hash().unwrap(),
+            };
+        }
+        let forged_cmd = r105_command(
+            85,
+            vec![
+                JournalPayload::RevisionProposalRecorded(Box::new(acc_forged)),
+                JournalPayload::AtomRecorded(Box::new(forged_atom)),
+            ],
+        );
+        assert!(writer.commit(&forged_cmd, 85).await.is_err());
+
+        // Positive: commits cleanly with leased job, passes replay, and appears in automatic acceptances.
+        let (acc_ok, atom_ok) = build_accept(&p_ok, two_sessions.clone(), 85);
+        let ok_cmd = r105_command(
+            85,
+            vec![
+                JournalPayload::RevisionProposalRecorded(Box::new(acc_ok.clone())),
+                JournalPayload::AtomRecorded(Box::new(atom_ok.clone())),
+            ],
+        );
+        writer.commit(&ok_cmd, 85).await.unwrap();
+        let conn = rusqlite::Connection::open(
+            crate::connection::native_root(&root).join(crate::sqlite_state::SQLITE_FILE_NAME),
+        )
+        .unwrap();
+        let (auto_refs, _) =
+            crate::sqlite_state::read_automatic_acceptance_refs(&conn, writer.frontier(), None, 8)
+                .unwrap()
+                .unwrap();
+        assert_eq!(auto_refs, vec![acc_ok.proposal_revision_id]);
+
+        // Negative 3: conflicting active Atom in same scope is rejected.
+        let (acc_conflict, atom_conflict) = build_accept(&p_conflict, two_sessions, 90);
+        let conflict_cmd = r105_command(
+            90,
+            vec![
+                JournalPayload::RevisionProposalRecorded(Box::new(acc_conflict)),
+                JournalPayload::AtomRecorded(Box::new(atom_conflict)),
+            ],
+        );
+        assert!(writer.commit(&conflict_cmd, 90).await.is_err());
+
+        // Negative 4: tombstone suppressing o3 blocks DeepDreamDescriptive on unrelated proposal citing o3.
+        let (acc_del, atom_del) = build_accept(&p_to_delete, del_sessions, 91);
+        writer
+            .commit(
+                &r105_command(
+                    91,
+                    vec![
+                        JournalPayload::RevisionProposalRecorded(Box::new(acc_del)),
+                        JournalPayload::AtomRecorded(Box::new(atom_del.clone())),
+                    ],
+                ),
+                91,
+            )
+            .await
+            .unwrap();
+        let snapshot = writer.full_projection().await.unwrap();
+        let preview = object_deletion_preview(
+            &snapshot,
+            ObjectDeletionTarget::Atom {
+                atom_id: atom_del.atom_id,
+            },
+        )
+        .unwrap();
+        let (deletion_event, deletion_job) = crate::purge::pending_object_deletion(
+            &preview,
+            evertrace_domain::ids::JobId::new_v7(),
+            92,
+            writer.frontier(),
+            [0; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            deletion_event
+                .default_retrieval_suppression_ref_hashes
+                .len(),
+            2
+        );
+        let manual_delete = JournalCommand::new(
+            CommandId::new_v7(),
+            [
+                JournalPayload::ObjectDeletionLedgerRecorded(Box::new(deletion_event)),
+                JournalPayload::JobState(deletion_job),
+            ]
+            .into_iter()
+            .map(|payload| {
+                let mut draft = JournalEventDraft::runtime(92, [0; 32], "r105-v1", payload);
+                draft.source_kind = SourceKind::Manual;
+                draft
+            })
+            .collect(),
+        )
+        .unwrap();
+        writer.commit(&manual_delete, 92).await.unwrap();
+        // Different AtomKind (Claim vs deleted Fact) is Clear under classify_deletion_proposal,
+        // so creating Pending succeeds, while DeepDreamDescriptive citing suppressed o3 is blocked.
+        writer
+            .commit(
+                &r105_command(
+                    93,
+                    vec![JournalPayload::RevisionProposalRecorded(Box::new(
+                        p_tombstoned.clone(),
+                    ))],
+                ),
+                93,
+            )
+            .await
+            .unwrap();
+        let (acc_tomb, atom_tomb) = build_accept(&p_tombstoned, suppressed_pair, 94);
+        let tomb_cmd = r105_command(
+            94,
+            vec![
+                JournalPayload::RevisionProposalRecorded(Box::new(acc_tomb)),
+                JournalPayload::AtomRecorded(Box::new(atom_tomb)),
+            ],
+        );
+        assert!(writer.commit(&tomb_cmd, 94).await.is_err());
+
+        // Complete job and verify full replay succeeds with prior acceptance before tombstone.
+        let mut done = m1_deep_dream_job(job_id, repo_id, JobStatus::Succeeded);
+        done.attempt = 2;
+        writer
+            .commit(&r105_command(95, vec![JournalPayload::JobState(done)]), 95)
+            .await
+            .unwrap();
+        r105_assert_projection_eq(&writer, &root, writer.frontier()).await;
+    }
+
+    #[tokio::test]
+    async fn procedure_merge_and_deprecate_store_boundaries_and_replay() {
+        use evertrace_domain::procedure::{
+            ProcedurePublicationState, ProcedureStateEvent, ProcedureStateReason,
+        };
+        use evertrace_domain::semantic::{
+            ProposalAcceptance, ProposalCreatedBy, ProposalEligibility, ProposalTargetKind,
+            WebAcceptanceIntent,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("store");
+        let mut writer = JournalWriter::open(&root).await.unwrap();
+        let (repository, worktree) = r105_repository_and_worktree();
+        let repo_id = repository.repository_id;
+        let scope = ProcedureScope::Repository {
+            repository_id: repo_id,
+        };
+        let (r1, o1, s1) = r105_capture("proc-a", 1, &repository, &worktree, true);
+
+        writer
+            .commit(
+                &r105_command(
+                    10,
+                    vec![
+                        JournalPayload::RepositoryInstanceRecorded(Box::new(repository.clone())),
+                        JournalPayload::WorktreeInstanceRecorded(Box::new(worktree.clone())),
+                    ],
+                ),
+                10,
+            )
+            .await
+            .unwrap();
+        writer
+            .commit(
+                &r105_command(20, r105_capture_payloads(&r1, &o1, s1.as_ref())),
+                20,
+            )
+            .await
+            .unwrap();
+
+        // Seed two active Procedures through real WebAcceptance Create flows.
+        let coverage = evertrace_domain::inventory::CapabilityCoverageSummary {
+            inventory_refs: Vec::new(),
+            present_assets: 0,
+            unobserved_sources: 0,
+            unknown_contracts: 0,
+            equivalent_assets: Vec::new(),
+            incremental_base_revision: None,
+            omissions: Vec::new(),
+            likely_redundant: false,
+        };
+        let state_ev = |rev, from, to, reason, at| ProcedureStateEvent {
+            state_event_id: RevisionId::new_v7(),
+            procedure_revision_id: rev,
+            from_state: from,
+            to_state: to,
+            reason,
+            resume_state: None,
+            evidence_refs: vec![o1.source_observation_id.to_string()],
+            created_at_us: at,
+        };
+        let mut seeded = Vec::new();
+        for (idx, title) in ["proc-1", "proc-2"].into_iter().enumerate() {
+            let at = 30 + (idx as i64) * 4;
+            let draft = m1_procedure_draft(scope, title, o1.source_observation_id);
+            let mut pending = RevisionProposal {
+                proposal_id: RevisionProposalId::new_v7(),
+                proposal_revision_id: RevisionId::new_v7(),
+                parent_proposal_revision_id: None,
+                target_kind: ProposalTargetKind::Procedure,
+                target_id: None,
+                base_revision_id: None,
+                operation: ProposalOperation::Create,
+                payload: ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Create {
+                    draft: draft.clone(),
+                })),
+                evidence_refs: vec![o1.source_observation_id.to_string()],
+                source_cohort_refs: vec![o1.source_observation_id.to_string()],
+                source_cohort_hash: [0; 32],
+                fingerprint: [0; 32],
+                eligibility: ProposalEligibility::ManualRequired,
+                status: ProposalStatus::Pending,
+                waiting_on: Vec::new(),
+                review_reason: None,
+                created_by: ProposalCreatedBy::Agent,
+                acceptance: None,
+                created_at_us: at,
+                reviewed_at_us: None,
+            };
+            pending.source_cohort_hash = pending.recompute_source_cohort_hash().unwrap();
+            pending.fingerprint = pending.recompute_fingerprint().unwrap();
+            writer
+                .commit(
+                    &r105_command(
+                        at,
+                        vec![JournalPayload::RevisionProposalRecorded(Box::new(
+                            pending.clone(),
+                        ))],
+                    ),
+                    at,
+                )
+                .await
+                .unwrap();
+            let intent =
+                WebAcceptanceIntent::for_review(&pending, writer.frontier(), Some(&coverage))
+                    .unwrap();
+            let (obs_id, mut payloads) = m1_web_acceptance_capture(&pending, &intent, at + 1);
+            let proc_id = ProcedureId::new_v7();
+            let proc_rev = RevisionId::new_v7();
+            let mut val = pending.clone();
+            val.proposal_revision_id = RevisionId::new_v7();
+            val.parent_proposal_revision_id = Some(pending.proposal_revision_id);
+            val.status = ProposalStatus::Validating;
+            let mut acc = val.clone();
+            acc.proposal_revision_id = RevisionId::new_v7();
+            acc.parent_proposal_revision_id = Some(val.proposal_revision_id);
+            acc.status = ProposalStatus::Accepted;
+            acc.reviewed_at_us = Some(at + 1);
+            acc.acceptance = Some(ProposalAcceptance {
+                reviewer_identity: format!("user_source:{obs_id}"),
+                acceptance_event_ref: obs_id.to_string(),
+                reviewed_proposal_revision_id: pending.proposal_revision_id,
+                reviewed_fingerprint: pending.fingerprint,
+                accepted_target: AcceptedProposalTarget::Procedure {
+                    procedure_id: proc_id,
+                    procedure_revision_id: proc_rev,
+                    auto_full_audit: None,
+                },
+                authority_basis: ProposalAcceptanceAuthority::WebAcceptance {
+                    user_source_observation_ref: obs_id,
+                    authorized_scope_ceiling: scope.into(),
+                    intent,
+                },
+                accepted_at_us: at + 1,
+            });
+            let rev = ProcedureRevision {
+                procedure_id: proc_id,
+                revision_id: proc_rev,
+                parent_revision_id: None,
+                revision_generation: 1,
+                draft,
+                source_watermark: 1,
+                created_at_us: at + 1,
+            };
+            payloads.extend([
+                JournalPayload::RevisionProposalRecorded(Box::new(val)),
+                JournalPayload::RevisionProposalRecorded(Box::new(acc)),
+                JournalPayload::ProcedureRevisionRecorded(Box::new(rev)),
+                JournalPayload::ProcedureStateRecorded(Box::new(state_ev(
+                    proc_rev,
+                    None,
+                    ProcedurePublicationState::ActiveProbationary,
+                    ProcedureStateReason::Accepted,
+                    at + 1,
+                ))),
+            ]);
+            writer
+                .commit(&r105_command(at + 1, payloads), at + 1)
+                .await
+                .unwrap();
+            seeded.push((proc_id, proc_rev));
+        }
+        let (p1_id, p1_rev) = seeded[0];
+        let (_p2_id, p2_rev) = seeded[1];
+
+        // 1. Procedure Merge proposal + WebAcceptance -> supersedes BOTH inputs & publishes merged rev.
+        let mut merged_refs = vec![p1_rev, p2_rev];
+        merged_refs.sort();
+        let merged_draft = m1_procedure_draft(scope, "merged-proc", o1.source_observation_id);
+        let mut merge_pending = RevisionProposal {
+            proposal_id: RevisionProposalId::new_v7(),
+            proposal_revision_id: RevisionId::new_v7(),
+            parent_proposal_revision_id: None,
+            target_kind: ProposalTargetKind::Procedure,
+            target_id: Some(ProposalTargetId::Procedure(p1_id)),
+            base_revision_id: Some(p1_rev),
+            operation: ProposalOperation::Merge,
+            payload: ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Merge {
+                draft: merged_draft.clone(),
+                merged_revision_refs: merged_refs.clone(),
+            })),
+            evidence_refs: vec![o1.source_observation_id.to_string()],
+            source_cohort_refs: vec![o1.source_observation_id.to_string()],
+            source_cohort_hash: [0; 32],
+            fingerprint: [0; 32],
+            eligibility: ProposalEligibility::ManualRequired,
+            status: ProposalStatus::Pending,
+            waiting_on: Vec::new(),
+            review_reason: None,
+            created_by: ProposalCreatedBy::Agent,
+            acceptance: None,
+            created_at_us: 40,
+            reviewed_at_us: None,
+        };
+        merge_pending.source_cohort_hash = merge_pending.recompute_source_cohort_hash().unwrap();
+        merge_pending.fingerprint = merge_pending.recompute_fingerprint().unwrap();
+        writer
+            .commit(
+                &r105_command(
+                    40,
+                    vec![JournalPayload::RevisionProposalRecorded(Box::new(
+                        merge_pending.clone(),
+                    ))],
+                ),
+                40,
+            )
+            .await
+            .unwrap();
+
+        let merge_intent =
+            WebAcceptanceIntent::for_review(&merge_pending, writer.frontier(), Some(&coverage))
+                .unwrap();
+        let (m_obs_id, mut merge_payloads_missing_absorbed) =
+            m1_web_acceptance_capture(&merge_pending, &merge_intent, 50);
+        let mut merge_val = merge_pending.clone();
+        merge_val.proposal_revision_id = RevisionId::new_v7();
+        merge_val.parent_proposal_revision_id = Some(merge_pending.proposal_revision_id);
+        merge_val.status = ProposalStatus::Validating;
+        let merged_rev_id = RevisionId::new_v7();
+        let mut merge_acc = merge_val.clone();
+        merge_acc.proposal_revision_id = RevisionId::new_v7();
+        merge_acc.parent_proposal_revision_id = Some(merge_val.proposal_revision_id);
+        merge_acc.status = ProposalStatus::Accepted;
+        merge_acc.reviewed_at_us = Some(50);
+        merge_acc.acceptance = Some(ProposalAcceptance {
+            reviewer_identity: format!("user_source:{m_obs_id}"),
+            acceptance_event_ref: m_obs_id.to_string(),
+            reviewed_proposal_revision_id: merge_pending.proposal_revision_id,
+            reviewed_fingerprint: merge_pending.fingerprint,
+            accepted_target: AcceptedProposalTarget::Procedure {
+                procedure_id: p1_id,
+                procedure_revision_id: merged_rev_id,
+                auto_full_audit: None,
+            },
+            authority_basis: ProposalAcceptanceAuthority::WebAcceptance {
+                user_source_observation_ref: m_obs_id,
+                authorized_scope_ceiling: scope.into(),
+                intent: merge_intent,
+            },
+            accepted_at_us: 50,
+        });
+        let merged_proc_rev = ProcedureRevision {
+            procedure_id: p1_id,
+            revision_id: merged_rev_id,
+            parent_revision_id: Some(p1_rev),
+            revision_generation: 2,
+            draft: merged_draft,
+            source_watermark: 2,
+            created_at_us: 50,
+        };
+        merge_payloads_missing_absorbed.extend([
+            JournalPayload::RevisionProposalRecorded(Box::new(merge_val)),
+            JournalPayload::RevisionProposalRecorded(Box::new(merge_acc)),
+            JournalPayload::ProcedureRevisionRecorded(Box::new(merged_proc_rev)),
+            JournalPayload::ProcedureStateRecorded(Box::new(state_ev(
+                merged_rev_id,
+                None,
+                ProcedurePublicationState::ActiveProbationary,
+                ProcedureStateReason::Accepted,
+                50,
+            ))),
+            JournalPayload::ProcedureStateRecorded(Box::new(state_ev(
+                p1_rev,
+                Some(ProcedurePublicationState::ActiveProbationary),
+                ProcedurePublicationState::Superseded,
+                ProcedureStateReason::Replaced,
+                50,
+            ))),
+        ]);
+        // Missing superseded state for absorbed p2_rev MUST fail.
+        assert!(
+            writer
+                .commit(
+                    &r105_command(50, merge_payloads_missing_absorbed.clone()),
+                    50
+                )
+                .await
+                .is_err()
+        );
+
+        let mut merge_payloads_ok = merge_payloads_missing_absorbed;
+        merge_payloads_ok.push(JournalPayload::ProcedureStateRecorded(Box::new(state_ev(
+            p2_rev,
+            Some(ProcedurePublicationState::ActiveProbationary),
+            ProcedurePublicationState::Superseded,
+            ProcedureStateReason::Replaced,
+            50,
+        ))));
+        writer
+            .commit(&r105_command(50, merge_payloads_ok), 50)
+            .await
+            .unwrap();
+
+        // 2. Procedure Deprecate proposal + WebAcceptance -> 0 new revisions, Superseded/Manual.
+        let mut dep_pending = RevisionProposal {
+            proposal_id: RevisionProposalId::new_v7(),
+            proposal_revision_id: RevisionId::new_v7(),
+            parent_proposal_revision_id: None,
+            target_kind: ProposalTargetKind::Procedure,
+            target_id: Some(ProposalTargetId::Procedure(p1_id)),
+            base_revision_id: Some(merged_rev_id),
+            operation: ProposalOperation::Deprecate,
+            payload: ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Deprecate {
+                reason: "obsolete after refactor".into(),
+            })),
+            evidence_refs: vec![o1.source_observation_id.to_string()],
+            source_cohort_refs: vec![o1.source_observation_id.to_string()],
+            source_cohort_hash: [0; 32],
+            fingerprint: [0; 32],
+            eligibility: ProposalEligibility::ManualRequired,
+            status: ProposalStatus::Pending,
+            waiting_on: Vec::new(),
+            review_reason: None,
+            created_by: ProposalCreatedBy::Agent,
+            acceptance: None,
+            created_at_us: 60,
+            reviewed_at_us: None,
+        };
+        dep_pending.source_cohort_hash = dep_pending.recompute_source_cohort_hash().unwrap();
+        dep_pending.fingerprint = dep_pending.recompute_fingerprint().unwrap();
+        writer
+            .commit(
+                &r105_command(
+                    60,
+                    vec![JournalPayload::RevisionProposalRecorded(Box::new(
+                        dep_pending.clone(),
+                    ))],
+                ),
+                60,
+            )
+            .await
+            .unwrap();
+
+        // Forged wrong scope on deprecation intent MUST fail.
+        let wrong_scope = ProcedureScope::Repository {
+            repository_id: RepositoryId::new_v7(),
+        };
+        let bad_intent = WebAcceptanceIntent::for_procedure_deprecation(
+            &dep_pending,
+            writer.frontier(),
+            wrong_scope,
+        )
+        .unwrap();
+        let (b_obs_id, mut bad_payloads) = m1_web_acceptance_capture(&dep_pending, &bad_intent, 70);
+        let mut dep_val = dep_pending.clone();
+        dep_val.proposal_revision_id = RevisionId::new_v7();
+        dep_val.parent_proposal_revision_id = Some(dep_pending.proposal_revision_id);
+        dep_val.status = ProposalStatus::Validating;
+        let mut bad_acc = dep_val.clone();
+        bad_acc.proposal_revision_id = RevisionId::new_v7();
+        bad_acc.parent_proposal_revision_id = Some(dep_val.proposal_revision_id);
+        bad_acc.status = ProposalStatus::Accepted;
+        bad_acc.reviewed_at_us = Some(70);
+        bad_acc.acceptance = Some(ProposalAcceptance {
+            reviewer_identity: format!("user_source:{b_obs_id}"),
+            acceptance_event_ref: b_obs_id.to_string(),
+            reviewed_proposal_revision_id: dep_pending.proposal_revision_id,
+            reviewed_fingerprint: dep_pending.fingerprint,
+            accepted_target: AcceptedProposalTarget::Procedure {
+                procedure_id: p1_id,
+                procedure_revision_id: merged_rev_id,
+                auto_full_audit: None,
+            },
+            authority_basis: ProposalAcceptanceAuthority::WebAcceptance {
+                user_source_observation_ref: b_obs_id,
+                authorized_scope_ceiling: wrong_scope.into(),
+                intent: bad_intent,
+            },
+            accepted_at_us: 70,
+        });
+        bad_payloads.extend([
+            JournalPayload::RevisionProposalRecorded(Box::new(dep_val.clone())),
+            JournalPayload::RevisionProposalRecorded(Box::new(bad_acc)),
+            JournalPayload::ProcedureStateRecorded(Box::new(state_ev(
+                merged_rev_id,
+                Some(ProcedurePublicationState::ActiveProbationary),
+                ProcedurePublicationState::Superseded,
+                ProcedureStateReason::Manual,
+                70,
+            ))),
+        ]);
+        assert!(
+            writer
+                .commit(&r105_command(70, bad_payloads), 70)
+                .await
+                .is_err()
+        );
+
+        // Valid Procedure Deprecate acceptance commits cleanly & passes full replay.
+        let ok_intent =
+            WebAcceptanceIntent::for_procedure_deprecation(&dep_pending, writer.frontier(), scope)
+                .unwrap();
+        let (d_obs_id, mut ok_payloads) = m1_web_acceptance_capture(&dep_pending, &ok_intent, 75);
+        let mut dep_acc = dep_val.clone();
+        dep_acc.proposal_revision_id = RevisionId::new_v7();
+        dep_acc.parent_proposal_revision_id = Some(dep_val.proposal_revision_id);
+        dep_acc.status = ProposalStatus::Accepted;
+        dep_acc.reviewed_at_us = Some(75);
+        dep_acc.acceptance = Some(ProposalAcceptance {
+            reviewer_identity: format!("user_source:{d_obs_id}"),
+            acceptance_event_ref: d_obs_id.to_string(),
+            reviewed_proposal_revision_id: dep_pending.proposal_revision_id,
+            reviewed_fingerprint: dep_pending.fingerprint,
+            accepted_target: AcceptedProposalTarget::Procedure {
+                procedure_id: p1_id,
+                procedure_revision_id: merged_rev_id,
+                auto_full_audit: None,
+            },
+            authority_basis: ProposalAcceptanceAuthority::WebAcceptance {
+                user_source_observation_ref: d_obs_id,
+                authorized_scope_ceiling: scope.into(),
+                intent: ok_intent,
+            },
+            accepted_at_us: 75,
+        });
+        ok_payloads.extend([
+            JournalPayload::RevisionProposalRecorded(Box::new(dep_val)),
+            JournalPayload::RevisionProposalRecorded(Box::new(dep_acc)),
+            JournalPayload::ProcedureStateRecorded(Box::new(state_ev(
+                merged_rev_id,
+                Some(ProcedurePublicationState::ActiveProbationary),
+                ProcedurePublicationState::Superseded,
+                ProcedureStateReason::Manual,
+                75,
+            ))),
+        ]);
+        writer
+            .commit(&r105_command(75, ok_payloads), 75)
+            .await
+            .unwrap();
+
+        r105_assert_projection_eq(&writer, &root, writer.frontier()).await;
+
+        let replayed = writer.full_projection().await.unwrap();
+        let preview = repository_scope_purge_preview(&replayed, repo_id, 1).unwrap();
+        assert_eq!(preview.repository_derived_global_dependency_count, 0);
+
+        // Merge referencing an outside-repository (Global) procedure input counts as outside repo.
+        let mut global_state = procedure::ProcedureState::default();
+        let local_rev = RevisionId::new_v7();
+        let global_rev = RevisionId::new_v7();
+        let mut global_draft = m1_procedure_draft(
+            ProcedureScope::Global,
+            "global-proc",
+            o1.source_observation_id,
+        );
+        global_draft.support_revision_refs = vec![RevisionId::new_v7()];
+        global_state
+            .apply(
+                JournalPayload::ProcedureRevisionRecorded(Box::new(ProcedureRevision {
+                    procedure_id: p1_id,
+                    revision_id: local_rev,
+                    parent_revision_id: None,
+                    revision_generation: 1,
+                    draft: m1_procedure_draft(scope, "local", o1.source_observation_id),
+                    source_watermark: 1,
+                    created_at_us: 1,
+                })),
+                1,
+            )
+            .unwrap();
+        global_state
+            .apply(
+                JournalPayload::ProcedureRevisionRecorded(Box::new(ProcedureRevision {
+                    procedure_id: ProcedureId::new_v7(),
+                    revision_id: global_rev,
+                    parent_revision_id: None,
+                    revision_generation: 1,
+                    draft: global_draft,
+                    source_watermark: 1,
+                    created_at_us: 2,
+                })),
+                2,
+            )
+            .unwrap();
+        let mut cross_refs = vec![local_rev, global_rev];
+        cross_refs.sort();
+        let mut cross_merge = merge_pending.clone();
+        cross_merge.base_revision_id = Some(local_rev);
+        cross_merge.payload =
+            ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Merge {
+                draft: m1_procedure_draft(scope, "merged-local", o1.source_observation_id),
+                merged_revision_refs: cross_refs,
+            }));
+        assert!(
+            proposal_targets_outside_repository(
+                &cross_merge,
+                repo_id,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &global_state,
+            )
+            .unwrap()
+        );
     }
 }

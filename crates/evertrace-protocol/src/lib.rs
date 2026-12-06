@@ -699,7 +699,8 @@ pub async fn request_health(
         | Response::McpReturned
         | Response::RecallCue(_)
         | Response::SessionImportAdmin(_)
-        | Response::HumanGovernance(_) => Err(ProtocolError::UnexpectedMessage),
+        | Response::HumanGovernance(_)
+        | Response::DeepDreamTriggered(_) => Err(ProtocolError::UnexpectedMessage),
     }
 }
 

@@ -691,7 +691,9 @@ impl SynthesisState {
                                 }
                                 _ => return Err(StoreError::StoreCorrupt),
                             };
-                            let draft = payload.draft();
+                            let Some(draft) = payload.draft() else {
+                                return Err(StoreError::StoreCorrupt);
+                            };
                             if draft.scope != expected
                                 || draft.condition_ir_version != 1
                                 || draft.evidence_refs != expected_source_cohort
@@ -1196,6 +1198,7 @@ mod tests {
                     reauthorization: None,
                     keep_core_atom: None,
                     deprecated_atom_scope: None,
+                    deprecated_procedure_scope: None,
                 },
             },
             accepted_at_us: 2,

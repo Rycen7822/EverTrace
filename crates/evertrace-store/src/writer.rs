@@ -171,8 +171,10 @@ fn normal_search_proposal_references(rows: &[ObjectRow]) -> Result<BTreeSet<Stri
         };
         references.extend(proposal.source_cohort_refs.iter().cloned());
         references.extend(proposal.evidence_refs.iter().cloned());
-        if let evertrace_domain::semantic::ProposalPayload::Procedure(payload) = &proposal.payload {
-            references.extend(payload.draft().evidence_refs.iter().cloned());
+        if let evertrace_domain::semantic::ProposalPayload::Procedure(payload) = &proposal.payload
+            && let Some(draft) = payload.draft()
+        {
+            references.extend(draft.evidence_refs.iter().cloned());
         }
     }
     Ok(references)

@@ -459,18 +459,19 @@ fn object_identifier_row(
         ),
         JournalPayload::RevisionProposalRecorded(proposal) => match &proposal.payload {
             evertrace_domain::semantic::ProposalPayload::Procedure(value) => {
-                match value.draft().scope {
-                    evertrace_domain::procedure::ProcedureScope::Repository { repository_id } => {
-                        (Some(repository_id.to_string()), None)
-                    }
-                    evertrace_domain::procedure::ProcedureScope::Worktree {
+                match value.draft().map(|draft| draft.scope) {
+                    Some(evertrace_domain::procedure::ProcedureScope::Repository {
+                        repository_id,
+                    }) => (Some(repository_id.to_string()), None),
+                    Some(evertrace_domain::procedure::ProcedureScope::Worktree {
                         repository_id,
                         worktree_id,
-                    } => (
+                    }) => (
                         Some(repository_id.to_string()),
                         Some(worktree_id.to_string()),
                     ),
-                    evertrace_domain::procedure::ProcedureScope::Global => (None, None),
+                    Some(evertrace_domain::procedure::ProcedureScope::Global) => (None, None),
+                    None => (row.repository_id.clone(), row.worktree_id.clone()),
                 }
             }
             _ => (None, None),
@@ -637,18 +638,23 @@ fn allowlisted_object_text(
             else {
                 return None;
             };
-            let draft = payload.draft();
-            let mut text = vec![
-                "Unaccepted method hypothesis; effectiveness unverified.".into(),
-                draft.title.clone(),
-                draft.summary.clone(),
-            ];
-            text.extend(draft.when.goals.clone());
-            text.extend(draft.when.requires.clone());
-            text.extend(draft.actions.stages.clone());
-            text.extend(draft.done.verify.clone());
-            text.extend(draft.pitfalls.clone());
-            text.extend(draft.evidence_refs.clone());
+            let mut text = vec!["Unaccepted method hypothesis; effectiveness unverified.".into()];
+            match payload.as_ref() {
+                evertrace_domain::semantic::ProcedureProposalPayload::Deprecate { reason } => {
+                    text.push(reason.clone());
+                }
+                _ => {
+                    let draft = payload.draft()?;
+                    text.push(draft.title.clone());
+                    text.push(draft.summary.clone());
+                    text.extend(draft.when.goals.clone());
+                    text.extend(draft.when.requires.clone());
+                    text.extend(draft.actions.stages.clone());
+                    text.extend(draft.done.verify.clone());
+                    text.extend(draft.pitfalls.clone());
+                    text.extend(draft.evidence_refs.clone());
+                }
+            }
             Some((text, value.created_at_us))
         }
         JournalPayload::CoreMembershipRecorded(_)

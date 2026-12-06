@@ -252,6 +252,7 @@ pub const PHASE_REFINEMENT_JOB_KIND: &str = "phase_refinement_v1";
 pub const SESSION_SEGMENTATION_JOB_KIND: &str = "session_episode_segmentation_v1";
 pub const ASSET_EXTRACTION_JOB_KIND: &str = "asset_extraction_v1";
 pub const PROCEDURE_DISTILLATION_JOB_KIND: &str = "procedure_distillation_v1";
+pub const DEEP_DREAM_JOB_KIND: &str = "deep_dream_v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1517,7 +1518,62 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                     else {
                         return Err(StoreError::InvalidInput);
                     };
-                    if matching.is_empty()
+                    let require_superseded_state = |rev_id,
+                                                    expected_reason|
+                     -> Result<(), StoreError> {
+                        let states = events
+                            .iter()
+                            .filter_map(|event| match &event.payload {
+                                JournalPayload::ProcedureStateRecorded(value)
+                                    if value.procedure_revision_id == rev_id =>
+                                {
+                                    Some(value.as_ref())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let [superseded] = states.as_slice() else {
+                            return Err(StoreError::InvalidInput);
+                        };
+                        if superseded.from_state.is_none()
+                            || superseded.to_state
+                                != evertrace_domain::procedure::ProcedurePublicationState::Superseded
+                            || superseded.reason != expected_reason
+                            || superseded.resume_state.is_some()
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        Ok(())
+                    };
+                    if proposal.operation
+                        == evertrace_domain::semantic::ProposalOperation::Deprecate
+                    {
+                        if !matching.is_empty()
+                            || !matches!(
+                                payload.as_ref(),
+                                evertrace_domain::semantic::ProcedureProposalPayload::Deprecate { .. }
+                            )
+                            || proposal.target_id
+                                != Some(evertrace_domain::semantic::ProposalTargetId::Procedure(
+                                    procedure_id,
+                                ))
+                            || proposal.base_revision_id != Some(procedure_revision_id)
+                            || events.iter().any(|event| {
+                                matches!(
+                                    &event.payload,
+                                    JournalPayload::ProcedureRevisionRecorded(value)
+                                        if value.procedure_id == procedure_id
+                                )
+                            })
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        require_superseded_state(
+                            procedure_revision_id,
+                            evertrace_domain::procedure::ProcedureStateReason::Manual,
+                        )?;
+                        (procedure_revision_id.to_string(), None, None, true)
+                    } else if matching.is_empty()
                         && proposal.operation
                             == evertrace_domain::semantic::ProposalOperation::Replace
                         && matches!(
@@ -1546,27 +1602,28 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                         let [procedure] = matching.as_slice() else {
                             return Err(StoreError::InvalidInput);
                         };
-                        if procedure.draft != *payload.draft() {
+                        let Some(expected_draft) = payload.draft() else {
+                            return Err(StoreError::InvalidInput);
+                        };
+                        if procedure.draft != *expected_draft {
                             return Err(StoreError::InvalidInput);
                         }
-                        match (&proposal.payload, proposal.operation) {
+                        match (payload.as_ref(), proposal.operation) {
                             (
-                                evertrace_domain::semantic::ProposalPayload::Procedure(payload),
+                                evertrace_domain::semantic::ProcedureProposalPayload::Create {
+                                    ..
+                                },
                                 evertrace_domain::semantic::ProposalOperation::Create,
-                            ) if matches!(
-                                payload.as_ref(),
-                                evertrace_domain::semantic::ProcedureProposalPayload::Create { .. }
-                            ) && proposal.target_id.is_none()
+                            ) if proposal.target_id.is_none()
                                 && proposal.base_revision_id.is_none()
                                 && procedure.parent_revision_id.is_none()
                                 && procedure.revision_generation == 1 => {}
                             (
-                                evertrace_domain::semantic::ProposalPayload::Procedure(payload),
+                                evertrace_domain::semantic::ProcedureProposalPayload::Replace {
+                                    ..
+                                },
                                 evertrace_domain::semantic::ProposalOperation::Replace,
-                            ) if matches!(
-                                payload.as_ref(),
-                                evertrace_domain::semantic::ProcedureProposalPayload::Replace { .. }
-                            ) && proposal.target_id
+                            ) if proposal.target_id
                                 == Some(
                                     evertrace_domain::semantic::ProposalTargetId::Procedure(
                                         procedure.procedure_id,
@@ -1574,6 +1631,23 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                                 )
                                 && proposal.base_revision_id == procedure.parent_revision_id
                                 && procedure.revision_generation > 1 => {}
+                            (
+                                evertrace_domain::semantic::ProcedureProposalPayload::Merge {
+                                    merged_revision_refs,
+                                    ..
+                                },
+                                evertrace_domain::semantic::ProposalOperation::Merge,
+                            ) if proposal.target_id
+                                == Some(
+                                    evertrace_domain::semantic::ProposalTargetId::Procedure(
+                                        procedure.procedure_id,
+                                    ),
+                                )
+                                && proposal.base_revision_id == procedure.parent_revision_id
+                                && procedure.revision_generation > 1
+                                && procedure
+                                    .parent_revision_id
+                                    .is_some_and(|base| merged_revision_refs.contains(&base)) => {}
                             _ => return Err(StoreError::InvalidInput),
                         }
                         let target_states = events
@@ -1591,38 +1665,26 @@ fn validate_semantic_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
                             return Err(StoreError::InvalidInput);
                         };
                         if initial_state.from_state.is_some()
-                        || initial_state.to_state
-                            != evertrace_domain::procedure::ProcedurePublicationState::ActiveProbationary
-                        || initial_state.reason
-                            != evertrace_domain::procedure::ProcedureStateReason::Accepted
-                        || initial_state.resume_state.is_some()
-                    {
-                        return Err(StoreError::InvalidInput);
-                    }
-                        if let Some(parent_revision_id) = procedure.parent_revision_id {
-                            let parent_states = events
-                                .iter()
-                                .filter_map(|event| match &event.payload {
-                                    JournalPayload::ProcedureStateRecorded(value)
-                                        if value.procedure_revision_id == parent_revision_id =>
-                                    {
-                                        Some(value.as_ref())
-                                    }
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>();
-                            let [superseded_parent] = parent_states.as_slice() else {
-                                return Err(StoreError::InvalidInput);
-                            };
-                            if superseded_parent.from_state.is_none()
-                            || superseded_parent.to_state
-                                != evertrace_domain::procedure::ProcedurePublicationState::Superseded
-                            || superseded_parent.reason
-                                != evertrace_domain::procedure::ProcedureStateReason::Replaced
-                            || superseded_parent.resume_state.is_some()
+                            || initial_state.to_state
+                                != evertrace_domain::procedure::ProcedurePublicationState::ActiveProbationary
+                            || initial_state.reason
+                                != evertrace_domain::procedure::ProcedureStateReason::Accepted
+                            || initial_state.resume_state.is_some()
                         {
                             return Err(StoreError::InvalidInput);
                         }
+                        if let Some(merged_refs) = payload.merged_revision_refs() {
+                            for rev_id in merged_refs {
+                                require_superseded_state(
+                                    *rev_id,
+                                    evertrace_domain::procedure::ProcedureStateReason::Replaced,
+                                )?;
+                            }
+                        } else if let Some(parent_revision_id) = procedure.parent_revision_id {
+                            require_superseded_state(
+                                parent_revision_id,
+                                evertrace_domain::procedure::ProcedureStateReason::Replaced,
+                            )?;
                         }
                         (
                             procedure_revision_id.to_string(),
@@ -2050,6 +2112,7 @@ fn validate_job(value: &DurableJob) -> Result<(), StoreError> {
             | PHASE_REFINEMENT_JOB_KIND
             | ASSET_EXTRACTION_JOB_KIND
             | PROCEDURE_DISTILLATION_JOB_KIND
+            | DEEP_DREAM_JOB_KIND
     ) || matches!(
         value.kind.as_str(),
         "procedure_review_v1" | SESSION_SEGMENTATION_JOB_KIND

@@ -243,6 +243,11 @@ pub struct DreamingConfig {
     pub integrity_sweep_interval: DurationValue,
     pub max_llm_tasks_per_run: u8,
     pub max_wall_time: DurationValue,
+    pub deep_enabled: bool,
+    pub deep_interval: DurationValue,
+    pub deep_min_delta: u32,
+    pub deep_max_clusters_per_run: u8,
+    pub deep_auto_accept_descriptive: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -362,6 +367,11 @@ impl Default for DreamingConfig {
             integrity_sweep_interval: duration("24h"),
             max_llm_tasks_per_run: 4,
             max_wall_time: duration("10m"),
+            deep_enabled: true,
+            deep_interval: duration("24h"),
+            deep_min_delta: 5,
+            deep_max_clusters_per_run: 6,
+            deep_auto_accept_descriptive: true,
         }
     }
 }
@@ -578,6 +588,24 @@ fn validate(config: &ConfigFile) -> Result<(), ConfigError> {
         60,
         86_400,
         "dreaming.max_wall_time",
+    )?;
+    range_duration(
+        config.dreaming.deep_interval,
+        60,
+        2_592_000,
+        "dreaming.deep_interval",
+    )?;
+    range_u64(
+        u64::from(config.dreaming.deep_min_delta),
+        1,
+        10_000,
+        "dreaming.deep_min_delta",
+    )?;
+    range_u64(
+        u64::from(config.dreaming.deep_max_clusters_per_run),
+        1,
+        32,
+        "dreaming.deep_max_clusters_per_run",
     )?;
     if !(3..=256).contains(&config.procedure.stable_min_outcome_supported) {
         return Err(ConfigError::OutOfRange(
@@ -981,6 +1009,51 @@ mod tests {
             assert!(
                 EffectiveConfig::parse_toml(invalid).is_err(),
                 "expected invalid config: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_dream_config_defaults_preserve_existing_fields_and_validate_bounds() {
+        let default_cfg = EffectiveConfig::default();
+        let dreaming = &default_cfg.config().dreaming;
+        assert!(dreaming.deep_enabled);
+        assert_eq!(dreaming.deep_interval.seconds(), 86_400);
+        assert_eq!(dreaming.deep_min_delta, 5);
+        assert_eq!(dreaming.deep_max_clusters_per_run, 6);
+        assert!(dreaming.deep_auto_accept_descriptive);
+        assert_eq!(dreaming.max_wall_time.seconds(), 600);
+
+        let parsed = EffectiveConfig::parse_toml(concat!(
+            "config_version = 1\n",
+            "[dreaming]\n",
+            "deep_enabled = false\n",
+            "deep_interval = \"60s\"\n",
+            "deep_min_delta = 1\n",
+            "deep_max_clusters_per_run = 32\n",
+            "deep_auto_accept_descriptive = false\n",
+        ))
+        .unwrap();
+        let dreaming = &parsed.config().dreaming;
+        assert!(!dreaming.deep_enabled);
+        assert_eq!(dreaming.deep_interval.seconds(), 60);
+        assert_eq!(dreaming.deep_min_delta, 1);
+        assert_eq!(dreaming.deep_max_clusters_per_run, 32);
+        assert!(!dreaming.deep_auto_accept_descriptive);
+        assert_eq!(dreaming.max_wall_time.seconds(), 600);
+
+        for invalid in [
+            "config_version = 1\n[dreaming]\ndeep_interval = \"59s\"\n",
+            "config_version = 1\n[dreaming]\ndeep_interval = \"31d\"\n",
+            "config_version = 1\n[dreaming]\ndeep_min_delta = 0\n",
+            "config_version = 1\n[dreaming]\ndeep_min_delta = 10001\n",
+            "config_version = 1\n[dreaming]\ndeep_max_clusters_per_run = 0\n",
+            "config_version = 1\n[dreaming]\ndeep_max_clusters_per_run = 33\n",
+            "config_version = 1\n[dreaming]\nunknown_deep = true\n",
+        ] {
+            assert!(
+                EffectiveConfig::parse_toml(invalid).is_err(),
+                "expected invalid deep dream config: {invalid}"
             );
         }
     }

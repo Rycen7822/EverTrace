@@ -6,10 +6,10 @@ use evertrace_domain::{
         SourceRevisionMode, SourceRole, hex, payload_fingerprint,
     },
     ids::{
-        AtomId, CommandId, RepositoryId, ResultEvidenceId, RevisionProposalId, SemanticDigestId,
-        SourceObservationId, SourceReceiptId, TaskId, WorkArtifactId, WorktreeId,
+        AtomId, CommandId, JobId, RepositoryId, ResultEvidenceId, RevisionProposalId,
+        SemanticDigestId, SourceObservationId, SourceReceiptId, TaskId, WorkArtifactId, WorktreeId,
     },
-    procedure::{ProcedureRevision, ProcedureScope},
+    procedure::{ProcedurePublicationState, ProcedureRevision, ProcedureScope},
     purge::ObjectDeletionTarget,
     repository::{RepositoryInstance, WorktreeInstance},
     revision::RevisionId,
@@ -19,9 +19,9 @@ use evertrace_domain::{
         HUMAN_CREATION_MANIFEST, HumanAtomAuthoring, HumanAuthoringTarget, HumanCreationScope,
         ProcedureProposalPayload, ProposalAcceptance, ProposalAcceptanceAuthority,
         ProposalCreatedBy, ProposalEligibility, ProposalOperation, ProposalPayload, ProposalStatus,
-        ProposalTargetId, ProposalTargetKind, RevisionProposal, UserAuthorizationMode,
-        VerifierStatus, WEB_ACCEPTANCE_EVENT_MANIFEST_REF, WebAcceptanceIntent,
-        is_human_authoring_manifest,
+        ProposalTargetId, ProposalTargetKind, RevisionProposal, SemanticDigestStatus,
+        UserAuthorizationMode, VerifierStatus, WEB_ACCEPTANCE_EVENT_MANIFEST_REF,
+        WebAcceptanceIntent, is_human_authoring_manifest,
     },
     work::{ArtifactPayloadStatus, Task, WorkArtifact},
 };
@@ -702,6 +702,13 @@ pub(crate) fn validate_command_boundary<'a>(
         &events,
         error,
     )?;
+    validate_deep_dream_descriptive_command(
+        current_atoms,
+        current_proposals,
+        jobs,
+        &events,
+        error,
+    )?;
     if events
         .iter()
         .any(|(_, _, _, revision)| *revision == super::STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION)
@@ -961,6 +968,16 @@ pub(crate) fn validate_command_boundary<'a>(
                 *occurred_at_us,
                 *config_hash,
                 &payloads,
+                error,
+            )?;
+        }
+        if accepted.target_kind == ProposalTargetKind::Procedure
+            && accepted.operation == ProposalOperation::Merge
+        {
+            validate_accepted_procedure_merge_boundary(
+                current_procedures,
+                &payloads,
+                accepted,
                 error,
             )?;
         }
@@ -1546,11 +1563,19 @@ fn validate_web_acceptance_boundary(
     }
     if let (Some(ProposalTargetId::Procedure(id)), Some(base)) =
         (reviewed.target_id, reviewed.base_revision_id)
-        && procedures
-            .current_revision(id)
-            .is_none_or(|current| current.revision_id != base)
     {
-        return Err(error);
+        let Some(current) = procedures.current_revision(id) else {
+            return Err(error);
+        };
+        if current.revision_id != base {
+            return Err(error);
+        }
+        if reviewed.operation == ProposalOperation::Deprecate
+            && (intent.deprecated_procedure_scope != Some(current.draft.scope)
+                || intent.procedure_coverage.is_some())
+        {
+            return Err(error);
+        }
     }
     let observation = payloads
         .iter()
@@ -2058,6 +2083,155 @@ fn validate_accepted_edit_boundary(
     Ok(Some(original_id))
 }
 
+fn normalize_conflict_text(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn deep_dream_atom_conflicts(draft: &AtomDraft, existing: &Atom) -> bool {
+    if existing.lifecycle_status != AtomLifecycleStatus::Active
+        || !(existing.scope.contains(&draft.scope) || draft.scope.contains(&existing.scope))
+    {
+        return false;
+    }
+    if normalize_conflict_text(&existing.value.text) == normalize_conflict_text(&draft.value.text) {
+        return true;
+    }
+    (existing.kind == draft.kind || existing.kind.is_normative())
+        && normalize_conflict_text(&existing.value.subject)
+            == normalize_conflict_text(&draft.value.subject)
+        && normalize_conflict_text(&existing.value.predicate)
+            == normalize_conflict_text(&draft.value.predicate)
+}
+
+fn validate_deep_dream_descriptive_command(
+    current_atoms: &BTreeMap<AtomId, (Atom, u64)>,
+    current_proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
+    jobs: &BTreeMap<JobId, (crate::DurableJob, u64)>,
+    events: &[(&JournalPayload, i64, [u8; 32], &str)],
+    error: StoreError,
+) -> Result<(), StoreError> {
+    let mut accepted_atoms_in_command: Vec<&Atom> = Vec::new();
+    for (payload, at, _, _) in events {
+        let JournalPayload::RevisionProposalRecorded(proposal) = payload else {
+            continue;
+        };
+        let Some(acceptance) = &proposal.acceptance else {
+            continue;
+        };
+        let ProposalAcceptanceAuthority::DeepDreamDescriptive { job_id, .. } =
+            &acceptance.authority_basis
+        else {
+            continue;
+        };
+        let ProposalPayload::Atom(atom_payload) = &proposal.payload else {
+            return Err(error);
+        };
+        let AtomProposalPayload::Create { draft } = atom_payload.as_ref() else {
+            return Err(error);
+        };
+        let target_repo = match draft.scope {
+            AtomScope::Repository {
+                repository_instance_id,
+            }
+            | AtomScope::Worktree {
+                repository_instance_id,
+                ..
+            } => repository_instance_id,
+            _ => return Err(error),
+        };
+        let expected_target = target_repo.to_string();
+        let (leased, _) = jobs.get(job_id).ok_or(error)?;
+        if leased.kind != crate::DEEP_DREAM_JOB_KIND
+            || leased.state != crate::JobStatus::Leased
+            || leased.lease_until_us.is_none_or(|end| *at >= end)
+            || leased.target_revision != expected_target
+            || acceptance.accepted_at_us != *at
+        {
+            return Err(error);
+        }
+        if events.iter().any(|(event_payload, _, _, _)| {
+            matches!(
+                event_payload,
+                JournalPayload::JobState(job)
+                    if job.job_id == *job_id
+                        && (job.kind != crate::DEEP_DREAM_JOB_KIND
+                            || job.state != crate::JobStatus::Succeeded
+                            || job.target_revision != expected_target)
+            )
+        }) {
+            return Err(error);
+        }
+        let prior_is_open_non_user = current_proposals
+            .get(&proposal.proposal_id)
+            .map(|(prior, _)| prior.status.is_open() && prior.created_by != ProposalCreatedBy::User)
+            .unwrap_or_else(|| {
+                events.iter().any(|(event_payload, _, _, _)| {
+                    matches!(
+                        event_payload,
+                        JournalPayload::RevisionProposalRecorded(prior)
+                            if prior.proposal_id == proposal.proposal_id
+                                && prior.proposal_revision_id == acceptance.reviewed_proposal_revision_id
+                                && prior.status.is_open()
+                                && prior.created_by != ProposalCreatedBy::User
+                    )
+                })
+            });
+        if !prior_is_open_non_user {
+            return Err(error);
+        }
+        let (accepted_atom_id, accepted_atom_revision_id, _) =
+            acceptance.accepted_atom().ok_or(error)?;
+        let (matching_atom, atom_at) = events
+            .iter()
+            .find_map(|(event_payload, event_at, _, _)| match event_payload {
+                JournalPayload::AtomRecorded(atom)
+                    if atom.atom_id == accepted_atom_id
+                        && atom.revision_id == accepted_atom_revision_id =>
+                {
+                    Some((atom.as_ref(), *event_at))
+                }
+                _ => None,
+            })
+            .ok_or(error)?;
+        if matching_atom.created_at_us != *at || atom_at != *at {
+            return Err(error);
+        }
+        if current_atoms
+            .values()
+            .map(|(atom, _)| atom)
+            .chain(accepted_atoms_in_command.iter().copied())
+            .any(|existing| deep_dream_atom_conflicts(draft, existing))
+        {
+            return Err(error);
+        }
+        accepted_atoms_in_command.push(matching_atom);
+    }
+    Ok(())
+}
+
+fn validate_merge_input_set<Id: Ord>(
+    base_revision_id: RevisionId,
+    merged_revision_refs: &[RevisionId],
+    mut check_input: impl FnMut(RevisionId) -> Result<Id, StoreError>,
+    error: StoreError,
+) -> Result<(), StoreError> {
+    if !merged_revision_refs.contains(&base_revision_id) {
+        return Err(error);
+    }
+    let mut input_ids = BTreeSet::new();
+    for &revision_id in merged_revision_refs {
+        input_ids.insert(check_input(revision_id)?);
+    }
+    if input_ids.len() < 2 {
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn validate_accepted_merge_boundary(
     current_atoms: &BTreeMap<AtomId, (Atom, u64)>,
     payloads: &[&JournalPayload],
@@ -2080,30 +2254,30 @@ fn validate_accepted_merge_boundary(
         return Err(error);
     };
     if merged_revision_refs != &draft.supersedes_revision_refs
-        || !merged_revision_refs.contains(&base_revision_id)
         || current_atoms
             .get(&target_atom_id)
             .is_none_or(|(atom, _)| atom.revision_id != base_revision_id)
     {
         return Err(error);
     }
-    let mut input_atom_ids = BTreeSet::new();
-    for revision_id in merged_revision_refs {
-        let atom = current_atoms
-            .values()
-            .find_map(|(atom, _)| (atom.revision_id == *revision_id).then_some(atom))
-            .ok_or(error)?;
-        if atom.lifecycle_status != AtomLifecycleStatus::Active
-            || atom.kind != draft.kind
-            || !atom.scope.contains(&draft.scope)
-        {
-            return Err(error);
-        }
-        input_atom_ids.insert(atom.atom_id);
-    }
-    if input_atom_ids.len() < 2 {
-        return Err(error);
-    }
+    validate_merge_input_set(
+        base_revision_id,
+        merged_revision_refs,
+        |revision_id| {
+            let atom = current_atoms
+                .values()
+                .find_map(|(atom, _)| (atom.revision_id == revision_id).then_some(atom))
+                .ok_or(error)?;
+            if atom.lifecycle_status != AtomLifecycleStatus::Active
+                || atom.kind != draft.kind
+                || !atom.scope.contains(&draft.scope)
+            {
+                return Err(error);
+            }
+            Ok(atom.atom_id)
+        },
+        error,
+    )?;
     let result_atoms = payloads
         .iter()
         .filter_map(|payload| match payload {
@@ -2120,6 +2294,77 @@ fn validate_accepted_merge_boundary(
         || result.kind != draft.kind
         || result.scope != draft.scope
         || result.supersedes_revision_refs != *merged_revision_refs
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn validate_accepted_procedure_merge_boundary(
+    current_procedures: &super::procedure::ProcedureState,
+    payloads: &[&JournalPayload],
+    proposal: &RevisionProposal,
+    error: StoreError,
+) -> Result<(), StoreError> {
+    let (Some(ProposalTargetId::Procedure(target_procedure_id)), Some(base_revision_id)) =
+        (proposal.target_id, proposal.base_revision_id)
+    else {
+        return Err(error);
+    };
+    let ProposalPayload::Procedure(payload) = &proposal.payload else {
+        return Err(error);
+    };
+    let ProcedureProposalPayload::Merge {
+        draft,
+        merged_revision_refs,
+    } = payload.as_ref()
+    else {
+        return Err(error);
+    };
+    let base = current_procedures
+        .current_revision(target_procedure_id)
+        .filter(|current| current.revision_id == base_revision_id)
+        .ok_or(error)?;
+    validate_merge_input_set(
+        base_revision_id,
+        merged_revision_refs,
+        |revision_id| {
+            let revision = current_procedures.revision(revision_id).ok_or(error)?;
+            let is_current = current_procedures
+                .current_revision(revision.procedure_id)
+                .is_some_and(|current| current.revision_id == revision_id);
+            let is_active = matches!(
+                current_procedures.publication(revision_id),
+                Some(
+                    ProcedurePublicationState::ActiveProbationary
+                        | ProcedurePublicationState::ActiveStable
+                )
+            );
+            if !is_current
+                || !is_active
+                || revision.draft.kind != draft.kind
+                || !revision.draft.scope.contains(&draft.scope)
+            {
+                return Err(error);
+            }
+            Ok(revision.procedure_id)
+        },
+        error,
+    )?;
+    let results = payloads
+        .iter()
+        .filter_map(|payload| match payload {
+            JournalPayload::ProcedureRevisionRecorded(value) => Some(value.as_ref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [result] = results.as_slice() else {
+        return Err(error);
+    };
+    if result.procedure_id != target_procedure_id
+        || result.parent_revision_id != Some(base_revision_id)
+        || result.revision_generation != base.revision_generation + 1
+        || result.draft != *draft
     {
         return Err(error);
     }
@@ -2700,14 +2945,53 @@ fn validate_proposal_relations(
         else {
             return Err(StoreError::StoreCorrupt);
         };
-        match (
+        let base_procedure = match (
             proposal.operation,
             proposal.target_id,
             proposal.base_revision_id,
         ) {
-            (ProposalOperation::Create, None, None) => {}
-            (ProposalOperation::Replace, Some(ProposalTargetId::Procedure(_)), Some(_)) => {}
+            (ProposalOperation::Create, None, None) => None,
+            (
+                ProposalOperation::Replace
+                | ProposalOperation::Merge
+                | ProposalOperation::Deprecate,
+                Some(ProposalTargetId::Procedure(procedure_id)),
+                Some(base_revision_id),
+            ) => {
+                let base = input
+                    .procedure
+                    .revision(base_revision_id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                if base.procedure_id != procedure_id {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                Some(base)
+            }
             _ => return Err(StoreError::StoreCorrupt),
+        };
+        if let ProcedureProposalPayload::Merge {
+            draft,
+            merged_revision_refs,
+        } = payload.as_ref()
+        {
+            let base_revision_id = proposal.base_revision_id.ok_or(StoreError::StoreCorrupt)?;
+            validate_merge_input_set(
+                base_revision_id,
+                merged_revision_refs,
+                |revision_id| {
+                    let revision = input
+                        .procedure
+                        .revision(revision_id)
+                        .ok_or(StoreError::StoreCorrupt)?;
+                    if revision.draft.kind != draft.kind
+                        || !revision.draft.scope.contains(&draft.scope)
+                    {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    Ok(revision.procedure_id)
+                },
+                StoreError::StoreCorrupt,
+            )?;
         }
         if proposal.status == ProposalStatus::Accepted {
             let acceptance = proposal
@@ -2715,12 +2999,36 @@ fn validate_proposal_relations(
                 .as_ref()
                 .ok_or(StoreError::StoreCorrupt)?;
             let evertrace_domain::semantic::AcceptedProposalTarget::Procedure {
+                procedure_id,
+                procedure_revision_id,
                 auto_full_audit,
-                ..
             } = &acceptance.accepted_target
             else {
                 return Err(StoreError::StoreCorrupt);
             };
+            if proposal.operation == ProposalOperation::Deprecate {
+                let base = base_procedure.ok_or(StoreError::StoreCorrupt)?;
+                if auto_full_audit.is_some()
+                    || base.procedure_id != *procedure_id
+                    || base.revision_id != *procedure_revision_id
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+            } else if let ProcedureProposalPayload::Merge { draft, .. } = payload.as_ref() {
+                let base = base_procedure.ok_or(StoreError::StoreCorrupt)?;
+                let accepted = input
+                    .procedure
+                    .revision(*procedure_revision_id)
+                    .ok_or(StoreError::StoreCorrupt)?;
+                if auto_full_audit.is_some()
+                    || accepted.procedure_id != *procedure_id
+                    || accepted.procedure_id != base.procedure_id
+                    || accepted.parent_revision_id != Some(base.revision_id)
+                    || accepted.draft != *draft
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+            }
             match &acceptance.authority_basis {
                 ProposalAcceptanceAuthority::WebAcceptance {
                     user_source_observation_ref,
@@ -2728,7 +3036,13 @@ fn validate_proposal_relations(
                     intent,
                 } => {
                     let sources = validate_acceptance_sources(proposal, input)?;
+                    let deprecation_scope_ok = proposal.operation != ProposalOperation::Deprecate
+                        || base_procedure.is_some_and(|base| {
+                            intent.deprecated_procedure_scope == Some(base.draft.scope)
+                                && intent.procedure_coverage.is_none()
+                        });
                     if auto_full_audit.is_some()
+                        || !deprecation_scope_ok
                         || *user_source_observation_ref != sources.observation_id
                         || !validate_web_capture(intent, authorized_scope_ceiling, &sources, input)?
                     {
@@ -2738,9 +3052,16 @@ fn validate_proposal_relations(
                 ProposalAcceptanceAuthority::ObjectiveEvidence {
                     user_source_observation_ref,
                 } => {
+                    if !matches!(
+                        proposal.operation,
+                        ProposalOperation::Create | ProposalOperation::Replace
+                    ) {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    let draft = payload.draft().ok_or(StoreError::StoreCorrupt)?;
                     let audit = auto_full_audit.as_deref().ok_or(StoreError::StoreCorrupt)?;
                     audit
-                        .validate(matches!(payload.draft().scope, ProcedureScope::Global))
+                        .validate(matches!(draft.scope, ProcedureScope::Global))
                         .map_err(|_| StoreError::StoreCorrupt)?;
                     if audit.eligibility.verifier_observation_ref
                         != Some(*user_source_observation_ref)
@@ -2773,7 +3094,8 @@ fn validate_proposal_relations(
                     }
                 }
                 ProposalAcceptanceAuthority::CurrentTaskExactMessage { .. }
-                | ProposalAcceptanceAuthority::CoreAutomatic { .. } => {
+                | ProposalAcceptanceAuthority::CoreAutomatic { .. }
+                | ProposalAcceptanceAuthority::DeepDreamDescriptive { .. } => {
                     return Err(StoreError::StoreCorrupt);
                 }
             }
@@ -2802,6 +3124,13 @@ fn validate_proposal_relations(
             .acceptance
             .as_ref()
             .ok_or(StoreError::StoreCorrupt)?;
+        if let ProposalAcceptanceAuthority::DeepDreamDescriptive {
+            corroborating_refs, ..
+        } = &acceptance.authority_basis
+        {
+            validate_deep_dream_atom_acceptance(proposal, acceptance, corroborating_refs, input)?;
+            return Ok(());
+        }
         let sources = validate_acceptance_sources(proposal, input)?;
         let acceptance_observation_id = sources.observation_id;
         let reviewed = sources.reviewed;
@@ -2843,7 +3172,8 @@ fn validate_proposal_relations(
                 }
             }
             ProposalAcceptanceAuthority::CoreAutomatic { .. }
-            | ProposalAcceptanceAuthority::ObjectiveEvidence { .. } => {
+            | ProposalAcceptanceAuthority::ObjectiveEvidence { .. }
+            | ProposalAcceptanceAuthority::DeepDreamDescriptive { .. } => {
                 return Err(StoreError::StoreCorrupt);
             }
         }
@@ -2996,28 +3326,29 @@ fn validate_proposal_relations(
                 let Some(ProposalTargetId::Atom(target_atom_id)) = proposal.target_id else {
                     return Err(StoreError::StoreCorrupt);
                 };
-                let mut input_atom_ids = BTreeSet::new();
-                if merged_revision_refs != &draft.supersedes_revision_refs
-                    || !merged_revision_refs.contains(&base_revision_id)
-                {
+                if merged_revision_refs != &draft.supersedes_revision_refs {
                     return Err(StoreError::StoreCorrupt);
                 }
-                for revision_id in merged_revision_refs {
-                    let input = &input
-                        .atom_revisions
-                        .get(revision_id)
-                        .ok_or(StoreError::StoreCorrupt)?
-                        .0;
-                    if input.lifecycle_status != AtomLifecycleStatus::Active
-                        || input.kind != draft.kind
-                        || !input.scope.contains(&draft.scope)
-                    {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                    input_atom_ids.insert(input.atom_id);
-                }
-                if input_atom_ids.len() < 2
-                    || atom.atom_id != target_atom_id
+                validate_merge_input_set(
+                    base_revision_id,
+                    merged_revision_refs,
+                    |revision_id| {
+                        let input = &input
+                            .atom_revisions
+                            .get(&revision_id)
+                            .ok_or(StoreError::StoreCorrupt)?
+                            .0;
+                        if input.lifecycle_status != AtomLifecycleStatus::Active
+                            || input.kind != draft.kind
+                            || !input.scope.contains(&draft.scope)
+                        {
+                            return Err(StoreError::StoreCorrupt);
+                        }
+                        Ok(input.atom_id)
+                    },
+                    StoreError::StoreCorrupt,
+                )?;
+                if atom.atom_id != target_atom_id
                     || atom.parent_revision_id != Some(base_revision_id)
                     || atom.lifecycle_status != AtomLifecycleStatus::Active
                     || atom.kind != draft.kind
@@ -3040,30 +3371,11 @@ struct AcceptanceSources<'a> {
     reviewed: &'a RevisionProposal,
 }
 
-fn validate_acceptance_sources<'a>(
+fn validate_reviewed_proposal_parent<'a>(
     proposal: &RevisionProposal,
+    acceptance: &ProposalAcceptance,
     input: &'a SemanticRelationInputs<'a>,
-) -> Result<AcceptanceSources<'a>, StoreError> {
-    let acceptance = proposal
-        .acceptance
-        .as_ref()
-        .ok_or(StoreError::StoreCorrupt)?;
-    let observation_id = acceptance
-        .acceptance_event_ref
-        .parse::<SourceObservationId>()
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let observation = &input
-        .source_observations
-        .get(&observation_id)
-        .ok_or(StoreError::StoreCorrupt)?
-        .0;
-    if observation.source_role != SourceRole::User
-        || observation.content_trust != ContentTrust::UserStatement
-        || observation.observation_role != ObservationRole::Message
-        || acceptance.reviewer_identity != format!("user_source:{observation_id}")
-    {
-        return Err(StoreError::StoreCorrupt);
-    }
+) -> Result<&'a RevisionProposal, StoreError> {
     let reviewed = &input
         .proposal_revisions
         .get(&acceptance.reviewed_proposal_revision_id)
@@ -3091,6 +3403,151 @@ fn validate_acceptance_sources<'a>(
     {
         return Err(StoreError::StoreCorrupt);
     }
+    Ok(reviewed)
+}
+
+fn validate_deep_dream_atom_acceptance(
+    proposal: &RevisionProposal,
+    acceptance: &ProposalAcceptance,
+    corroborating_refs: &[String],
+    input: &SemanticRelationInputs<'_>,
+) -> Result<(), StoreError> {
+    if proposal.operation != ProposalOperation::Create
+        || proposal.target_id.is_some()
+        || proposal.base_revision_id.is_some()
+        || proposal.created_by == ProposalCreatedBy::User
+        || proposal.eligibility != ProposalEligibility::AutoEligible
+    {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let reviewed = validate_reviewed_proposal_parent(proposal, acceptance, input)?;
+    if reviewed.created_by == ProposalCreatedBy::User {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let ProposalPayload::Atom(payload) = &proposal.payload else {
+        return Err(StoreError::StoreCorrupt);
+    };
+    let AtomProposalPayload::Create { draft } = payload.as_ref() else {
+        return Err(StoreError::StoreCorrupt);
+    };
+    let (accepted_atom_id, accepted_atom_revision_id, _) =
+        acceptance.accepted_atom().ok_or(StoreError::StoreCorrupt)?;
+    let atom = &input
+        .atom_revisions
+        .get(&accepted_atom_revision_id)
+        .ok_or(StoreError::StoreCorrupt)?
+        .0;
+    let target_repo = match atom.scope {
+        AtomScope::Repository {
+            repository_instance_id,
+        }
+        | AtomScope::Worktree {
+            repository_instance_id,
+            ..
+        } => repository_instance_id,
+        _ => return Err(StoreError::StoreCorrupt),
+    };
+    if atom.atom_id != accepted_atom_id
+        || atom.parent_revision_id.is_some()
+        || atom.accepted_proposal_id != Some(proposal.proposal_id)
+        || atom.accepted_proposal_revision_id != Some(proposal.proposal_revision_id)
+        || atom.lifecycle_status != AtomLifecycleStatus::Active
+        || atom.kind != draft.kind
+        || atom.epistemic_status != draft.epistemic_status
+        || atom.value != draft.value
+        || atom.scope != draft.scope
+        || atom.applicability_expr != draft.applicability_expr
+        || atom.future_cue_lifecycle_exprs != draft.future_cue_lifecycle_exprs
+        || atom.validity_interval != draft.validity_interval
+        || atom.provenance != draft.provenance
+        || atom.supersedes_revision_refs != draft.supersedes_revision_refs
+        || atom.supports_revision_refs != draft.supports_revision_refs
+        || atom.contradicts_revision_refs != draft.contradicts_revision_refs
+        || atom.source_observation_refs != draft.source_observation_refs
+        || !draft
+            .evidence_refs
+            .iter()
+            .all(|reference| atom.evidence_refs.contains(reference))
+    {
+        return Err(StoreError::StoreCorrupt);
+    }
+    validate_accepted_authority(atom, proposal, acceptance)?;
+    let mut distinct_digests = BTreeSet::new();
+    let mut distinct_sessions = BTreeSet::new();
+    for reference in corroborating_refs {
+        let cited = proposal.evidence_refs.contains(reference)
+            || proposal.source_cohort_refs.contains(reference)
+            || atom.evidence_refs.contains(reference)
+            || reference
+                .parse::<SourceObservationId>()
+                .is_ok_and(|obs_id| atom.source_observation_refs.contains(&obs_id));
+        if !cited {
+            return Err(StoreError::StoreCorrupt);
+        }
+        if let Ok(digest_id) = reference.parse::<SemanticDigestId>() {
+            let (digest, _) = input
+                .semantic_digests
+                .get(&digest_id)
+                .ok_or(StoreError::StoreCorrupt)?;
+            if digest.status == SemanticDigestStatus::RejectedInvalid
+                || digest.repository_id != Some(target_repo)
+            {
+                return Err(StoreError::StoreCorrupt);
+            }
+            distinct_digests.insert(digest_id);
+        } else if let Ok(obs_id) = reference.parse::<SourceObservationId>() {
+            let (obs, _) = input
+                .source_observations
+                .get(&obs_id)
+                .ok_or(StoreError::StoreCorrupt)?;
+            let (receipt, _) = input
+                .source_receipts
+                .get(&obs.source_receipt_ref)
+                .ok_or(StoreError::StoreCorrupt)?;
+            if receipt.repository_instance_id != Some(target_repo) {
+                return Err(StoreError::StoreCorrupt);
+            }
+            let session_key = if receipt.source_session_ref.is_empty() {
+                receipt.source_instance_id.as_str()
+            } else {
+                receipt.source_session_ref.as_str()
+            };
+            distinct_sessions.insert(session_key);
+        } else {
+            return Err(StoreError::StoreCorrupt);
+        }
+    }
+    if distinct_digests.len() < 2 && distinct_sessions.len() < 2 {
+        return Err(StoreError::StoreCorrupt);
+    }
+    Ok(())
+}
+
+fn validate_acceptance_sources<'a>(
+    proposal: &RevisionProposal,
+    input: &'a SemanticRelationInputs<'a>,
+) -> Result<AcceptanceSources<'a>, StoreError> {
+    let acceptance = proposal
+        .acceptance
+        .as_ref()
+        .ok_or(StoreError::StoreCorrupt)?;
+    let observation_id = acceptance
+        .acceptance_event_ref
+        .parse::<SourceObservationId>()
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let observation = &input
+        .source_observations
+        .get(&observation_id)
+        .ok_or(StoreError::StoreCorrupt)?
+        .0;
+    if observation.source_role != SourceRole::User
+        || observation.content_trust != ContentTrust::UserStatement
+        || observation.observation_role != ObservationRole::Message
+        || acceptance.reviewer_identity != format!("user_source:{observation_id}")
+    {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let reviewed = validate_reviewed_proposal_parent(proposal, acceptance, input)?;
     let receipt = &input
         .source_receipts
         .get(&observation.source_receipt_ref)
@@ -3239,6 +3696,26 @@ fn validate_accepted_authority(
                 return Err(StoreError::StoreCorrupt);
             }
         }
+        ProposalAcceptanceAuthority::DeepDreamDescriptive { job_id, .. } => {
+            if proposal.operation != ProposalOperation::Create
+                || proposal.created_by == ProposalCreatedBy::User
+                || proposal.eligibility != ProposalEligibility::AutoEligible
+                || atom.authority != AtomAuthority::AgentInferred
+                || !atom
+                    .kind
+                    .is_valid_agent_inferred_descriptive_epistemic(atom.epistemic_status)
+                || !matches!(
+                    atom.scope,
+                    AtomScope::Repository { .. } | AtomScope::Worktree { .. }
+                )
+                || atom.user_authorization_provenance.is_some()
+                || atom.policy_authority_provenance.is_some()
+                || acceptance.reviewer_identity != format!("deep_dream_v1:{job_id}")
+                || acceptance.acceptance_event_ref != job_id.to_string()
+            {
+                return Err(StoreError::StoreCorrupt);
+            }
+        }
     }
     Ok(())
 }
@@ -3315,9 +3792,7 @@ fn valid_procedure_negative_reference(
         )
         && payload
             .draft()
-            .evidence_refs
-            .iter()
-            .any(|value| value == reference)
+            .is_some_and(|draft| draft.evidence_refs.iter().any(|value| value == reference))
         && input
             .procedure
             .negative_entry(negative_id)

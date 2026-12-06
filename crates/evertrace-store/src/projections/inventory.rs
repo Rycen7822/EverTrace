@@ -142,8 +142,9 @@ impl InventoryAdmission<'_> {
             let ProposalPayload::Procedure(procedure) = &proposal.payload else {
                 return Err(error);
             };
+            let draft = procedure.draft().ok_or(error)?;
             self.validate_procedure_inventory_refs(
-                procedure.draft().scope,
+                draft.scope,
                 &proposal.source_cohort_refs,
                 refs,
                 &payloads,
@@ -523,12 +524,16 @@ impl InventoryState {
                 else {
                     return Err(StoreError::StoreCorrupt);
                 };
-                if !payload.draft().scope.contains(
-                    &evertrace_domain::procedure::ProcedureScope::Worktree {
+                let Some(draft) = payload.draft() else {
+                    return Err(StoreError::StoreCorrupt);
+                };
+                if !draft
+                    .scope
+                    .contains(&evertrace_domain::procedure::ProcedureScope::Worktree {
                         repository_id: fact.context.repository_id,
                         worktree_id: fact.context.worktree_id,
-                    },
-                ) {
+                    })
+                {
                     return Err(StoreError::StoreCorrupt);
                 }
             }

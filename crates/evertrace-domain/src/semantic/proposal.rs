@@ -70,6 +70,8 @@ pub struct WebAcceptanceIntent {
     pub keep_core_atom: Option<RevisionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deprecated_atom_scope: Option<AtomScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated_procedure_scope: Option<ProcedureScope>,
 }
 
 /// Content-only edit; identity, authority, conditions and provenance stay with the reviewed proposal.
@@ -164,7 +166,13 @@ impl WebProcedureEdit {
         let ProposalPayload::Procedure(payload) = &proposal.payload else {
             return None;
         };
-        Some(payload.draft())
+        match (proposal.operation, payload.as_ref()) {
+            (ProposalOperation::Create, ProcedureProposalPayload::Create { draft })
+            | (ProposalOperation::Replace, ProcedureProposalPayload::Replace { draft }) => {
+                Some(draft)
+            }
+            _ => None,
+        }
     }
 
     pub fn from_draft(draft: &ProcedureDraft) -> Self {
@@ -699,7 +707,7 @@ impl WebAcceptanceIntent {
                 Some(payload.scope_identity().atom_scope())
             }
             ProposalPayload::Procedure(payload) if proposal.operation == payload.operation() => {
-                Some(payload.draft().scope.into())
+                payload.draft().map(|draft| draft.scope.into())
             }
             _ => None,
         }
@@ -723,6 +731,7 @@ impl WebAcceptanceIntent {
             reauthorization: None,
             keep_core_atom: None,
             deprecated_atom_scope: None,
+            deprecated_procedure_scope: None,
         })
     }
 
@@ -741,7 +750,51 @@ impl WebAcceptanceIntent {
             reauthorization: None,
             keep_core_atom: None,
             deprecated_atom_scope: Some(scope),
+            deprecated_procedure_scope: None,
         })
+    }
+
+    pub fn for_procedure_deprecation(
+        proposal: &RevisionProposal,
+        frontier: u64,
+        scope: ProcedureScope,
+    ) -> Option<Self> {
+        let review_digest = Self::procedure_deprecation_digest(proposal, frontier, &scope)?;
+        Some(Self {
+            reviewed_frontier: frontier,
+            review_digest,
+            procedure_coverage: None,
+            atom_edit: None,
+            procedure_edit: None,
+            reauthorization: None,
+            keep_core_atom: None,
+            deprecated_atom_scope: None,
+            deprecated_procedure_scope: Some(scope),
+        })
+    }
+
+    fn procedure_deprecation_digest(
+        proposal: &RevisionProposal,
+        frontier: u64,
+        scope: &ProcedureScope,
+    ) -> Option<[u8; 32]> {
+        if frontier == 0
+            || !proposal.status.is_open()
+            || proposal.eligibility != ProposalEligibility::ManualRequired
+            || proposal.operation != ProposalOperation::Deprecate
+            || !matches!(
+                &proposal.payload,
+                ProposalPayload::Procedure(payload)
+                    if matches!(payload.as_ref(), ProcedureProposalPayload::Deprecate { .. })
+            )
+        {
+            return None;
+        }
+        proposal_review_digest(
+            frontier,
+            ("deprecate_procedure", proposal, scope),
+            proposal.base_revision_id,
+        )
     }
 
     fn atom_deprecation_digest(
@@ -798,6 +851,7 @@ impl WebAcceptanceIntent {
             reauthorization: None,
             keep_core_atom: Some(keep),
             deprecated_atom_scope: None,
+            deprecated_procedure_scope: None,
         };
         intent.core_conflict_loser(proposal)?;
         Some(intent)
@@ -830,6 +884,7 @@ impl WebAcceptanceIntent {
             reauthorization: Some(Box::new(reference.clone())),
             keep_core_atom: None,
             deprecated_atom_scope: None,
+            deprecated_procedure_scope: None,
         };
         intent.review_digest = intent.reauthorization_digest(proposal, reference)?;
         Some(intent)
@@ -911,6 +966,7 @@ impl WebAcceptanceIntent {
             reauthorization: None,
             keep_core_atom: None,
             deprecated_atom_scope: None,
+            deprecated_procedure_scope: None,
         })
     }
 
@@ -930,6 +986,7 @@ impl WebAcceptanceIntent {
             reauthorization: None,
             keep_core_atom: None,
             deprecated_atom_scope: None,
+            deprecated_procedure_scope: None,
         })
     }
 
@@ -985,13 +1042,21 @@ impl WebAcceptanceIntent {
         self.reauthorization.is_none()
             && self.edit().is_none()
             && self.procedure_coverage.is_none()
+            && self.deprecated_atom_scope.is_none()
+            && self.deprecated_procedure_scope.is_none()
             && proposal.web_global_creation_draft().is_some()
     }
 
     pub fn reviewed_scope(&self, original: &RevisionProposal) -> Option<AtomScope> {
         if let Some(scope) = &self.deprecated_atom_scope {
+            if self.deprecated_procedure_scope.is_some() {
+                return None;
+            }
             Self::atom_deprecation_digest(original, self.reviewed_frontier, scope)?;
             Some(scope.clone())
+        } else if let Some(scope) = &self.deprecated_procedure_scope {
+            Self::procedure_deprecation_digest(original, self.reviewed_frontier, scope)?;
+            Some((*scope).into())
         } else if self.keep_core_atom.is_some() {
             self.core_conflict_loser(original)?;
             original
@@ -1056,6 +1121,16 @@ impl WebAcceptanceIntent {
         coverage: Option<&WebProcedureCoverage>,
     ) -> bool {
         match (&proposal.payload, coverage) {
+            (ProposalPayload::Procedure(payload), None)
+                if matches!(payload.as_ref(), ProcedureProposalPayload::Deprecate { .. }) =>
+            {
+                true
+            }
+            (ProposalPayload::Procedure(payload), Some(_))
+                if matches!(payload.as_ref(), ProcedureProposalPayload::Deprecate { .. }) =>
+            {
+                false
+            }
             (ProposalPayload::Procedure(_), Some(value)) => {
                 value.permits_manual(proposal.operation)
             }
@@ -1069,7 +1144,8 @@ impl WebAcceptanceIntent {
             return None;
         }
         let (action, digest) = if let Some(scope) = &self.deprecated_atom_scope {
-            if self.keep_core_atom.is_some()
+            if self.deprecated_procedure_scope.is_some()
+                || self.keep_core_atom.is_some()
                 || self.reauthorization.is_some()
                 || self.edit().is_some()
                 || self.procedure_coverage.is_some()
@@ -1079,6 +1155,18 @@ impl WebAcceptanceIntent {
             (
                 "accept",
                 Self::atom_deprecation_digest(proposal, self.reviewed_frontier, scope)?,
+            )
+        } else if let Some(scope) = &self.deprecated_procedure_scope {
+            if self.keep_core_atom.is_some()
+                || self.reauthorization.is_some()
+                || self.edit().is_some()
+                || self.procedure_coverage.is_some()
+            {
+                return None;
+            }
+            (
+                "accept",
+                Self::procedure_deprecation_digest(proposal, self.reviewed_frontier, scope)?,
             )
         } else {
             match (
@@ -1408,8 +1496,19 @@ pub enum ProposalPayload {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProcedureProposalPayload {
-    Create { draft: ProcedureDraft },
-    Replace { draft: ProcedureDraft },
+    Create {
+        draft: ProcedureDraft,
+    },
+    Replace {
+        draft: ProcedureDraft,
+    },
+    Merge {
+        draft: ProcedureDraft,
+        merged_revision_refs: Vec<RevisionId>,
+    },
+    Deprecate {
+        reason: String,
+    },
 }
 
 impl ProcedureProposalPayload {
@@ -1417,12 +1516,53 @@ impl ProcedureProposalPayload {
         match self {
             Self::Create { .. } => ProposalOperation::Create,
             Self::Replace { .. } => ProposalOperation::Replace,
+            Self::Merge { .. } => ProposalOperation::Merge,
+            Self::Deprecate { .. } => ProposalOperation::Deprecate,
         }
     }
 
-    pub fn draft(&self) -> &ProcedureDraft {
+    pub fn draft(&self) -> Option<&ProcedureDraft> {
         match self {
-            Self::Create { draft } | Self::Replace { draft } => draft,
+            Self::Create { draft } | Self::Replace { draft } | Self::Merge { draft, .. } => {
+                Some(draft)
+            }
+            Self::Deprecate { .. } => None,
+        }
+    }
+
+    pub fn merged_revision_refs(&self) -> Option<&[RevisionId]> {
+        match self {
+            Self::Merge {
+                merged_revision_refs,
+                ..
+            } => Some(merged_revision_refs),
+            _ => None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), SemanticError> {
+        match self {
+            Self::Create { draft } | Self::Replace { draft } => draft.validate(),
+            Self::Merge {
+                draft,
+                merged_revision_refs,
+            } => {
+                draft.validate()?;
+                if merged_revision_refs.len() < 2
+                    || merged_revision_refs.len() > MAX_REFS
+                    || !strictly_sorted(merged_revision_refs)
+                {
+                    return Err(SemanticError::InvalidProposal);
+                }
+                Ok(())
+            }
+            Self::Deprecate { reason } => {
+                if valid_review_text(reason) {
+                    Ok(())
+                } else {
+                    Err(SemanticError::InvalidProposal)
+                }
+            }
         }
     }
 }
@@ -1590,7 +1730,7 @@ impl ProposalPayload {
     fn validate(&self, target_kind: ProposalTargetKind) -> Result<(), SemanticError> {
         match (target_kind, self) {
             (ProposalTargetKind::Atom, Self::Atom(payload)) => payload.validate(),
-            (ProposalTargetKind::Procedure, Self::Procedure(payload)) => payload.draft().validate(),
+            (ProposalTargetKind::Procedure, Self::Procedure(payload)) => payload.validate(),
             (ProposalTargetKind::CoreMembership, Self::CoreMembership(payload)) => {
                 match payload.as_ref() {
                     CoreMembershipProposalPayload::DeclareConflict {
@@ -1753,6 +1893,10 @@ pub enum ProposalAcceptanceAuthority {
         validator_job_id: crate::ids::JobId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gate_results: Option<CoreAutomaticGateResults>,
+    },
+    DeepDreamDescriptive {
+        job_id: crate::ids::JobId,
+        corroborating_refs: Vec<String>,
     },
 }
 
@@ -2036,6 +2180,19 @@ impl RevisionProposal {
         }
     }
 
+    pub fn procedure_merge_inputs(&self) -> Option<&[RevisionId]> {
+        let ProposalPayload::Procedure(payload) = &self.payload else {
+            return None;
+        };
+        match payload.as_ref() {
+            ProcedureProposalPayload::Merge {
+                merged_revision_refs,
+                ..
+            } if self.operation == ProposalOperation::Merge => Some(merged_revision_refs),
+            _ => None,
+        }
+    }
+
     pub fn core_creation(&self) -> Option<(RevisionId, &CoreScopeIdentity)> {
         let ProposalPayload::CoreMembership(payload) = &self.payload else {
             return None;
@@ -2202,7 +2359,30 @@ impl RevisionProposal {
         match (&self.payload, self.operation) {
             (ProposalPayload::Atom(payload), operation) if payload.operation() == operation => {}
             (ProposalPayload::Procedure(payload), operation)
-                if payload.operation() == operation => {}
+                if payload.operation() == operation =>
+            {
+                match payload.as_ref() {
+                    ProcedureProposalPayload::Merge {
+                        merged_revision_refs,
+                        ..
+                    } => {
+                        if self.eligibility != ProposalEligibility::ManualRequired
+                            || !self
+                                .base_revision_id
+                                .is_some_and(|base| merged_revision_refs.contains(&base))
+                        {
+                            return Err(SemanticError::InvalidProposal);
+                        }
+                    }
+                    ProcedureProposalPayload::Deprecate { .. } => {
+                        if self.eligibility != ProposalEligibility::ManualRequired {
+                            return Err(SemanticError::InvalidProposal);
+                        }
+                    }
+                    ProcedureProposalPayload::Create { .. }
+                    | ProcedureProposalPayload::Replace { .. } => {}
+                }
+            }
             (ProposalPayload::CoreMembership(payload), operation)
                 if payload.operation() == operation =>
             {
@@ -2312,6 +2492,45 @@ impl RevisionProposal {
             {
                 return Err(SemanticError::InvalidProposal);
             }
+            if let ProposalAcceptanceAuthority::DeepDreamDescriptive {
+                job_id,
+                corroborating_refs,
+            } = &acceptance.authority_basis
+            {
+                let valid_draft = matches!(
+                    &self.payload,
+                    ProposalPayload::Atom(payload) if matches!(
+                        payload.as_ref(),
+                        AtomProposalPayload::Create { draft }
+                            if draft
+                                .kind
+                                .is_valid_agent_inferred_descriptive_epistemic(draft.epistemic_status)
+                                && matches!(
+                                    draft.scope,
+                                    AtomScope::Repository { .. } | AtomScope::Worktree { .. }
+                                )
+                    )
+                );
+                let valid_refs = (2..=MAX_REFS).contains(&corroborating_refs.len())
+                    && strictly_sorted(corroborating_refs)
+                    && corroborating_refs.iter().all(|reference| {
+                        reference.parse::<crate::ids::SemanticDigestId>().is_ok()
+                            || reference.parse::<SourceObservationId>().is_ok()
+                    });
+                if self.target_kind != ProposalTargetKind::Atom
+                    || self.operation != ProposalOperation::Create
+                    || self.target_id.is_some()
+                    || self.base_revision_id.is_some()
+                    || self.created_by == ProposalCreatedBy::User
+                    || self.eligibility != ProposalEligibility::AutoEligible
+                    || !valid_draft
+                    || !valid_refs
+                    || acceptance.reviewer_identity != format!("deep_dream_v1:{job_id}")
+                    || acceptance.acceptance_event_ref != job_id.to_string()
+                {
+                    return Err(SemanticError::InvalidProposal);
+                }
+            }
             if !target_matches
                 || acceptance.reviewed_fingerprint != self.fingerprint
                 || acceptance.reviewed_proposal_revision_id == self.proposal_revision_id
@@ -2331,10 +2550,21 @@ impl RevisionProposal {
         if matches!(
             next.review_reason.as_deref(),
             Some("asset_extraction_v1" | "procedure_distillation_v1")
-        ) {
+        ) || (next.review_reason.as_deref() == Some("deep_dream_v1")
+            && next.status == self.status
+            && self.status.is_open())
+        {
             return self.validate_asset_reconcile_successor(next);
         }
         next.validate()?;
+        if self.created_by == ProposalCreatedBy::User
+            && next
+                .review_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("deep_dream_"))
+        {
+            return Err(SemanticError::InvalidProposalSuccessor);
+        }
         if self.proposal_id != next.proposal_id
             || next.parent_proposal_revision_id != Some(self.proposal_revision_id)
             || self.target_kind != next.target_kind
@@ -2379,15 +2609,22 @@ impl RevisionProposal {
             {
                 return Err(SemanticError::InvalidProposalSuccessor);
             }
+            let is_deep_dream_accept = next.status == ProposalStatus::Accepted
+                && matches!(
+                    next.acceptance.as_ref().map(|audit| &audit.authority_basis),
+                    Some(ProposalAcceptanceAuthority::DeepDreamDescriptive { .. })
+                );
             let valid_status = match self.status {
-                ProposalStatus::Pending => matches!(
-                    next.status,
-                    ProposalStatus::Pending
-                        | ProposalStatus::Validating
-                        | ProposalStatus::Rejected
-                        | ProposalStatus::Deferred
-                        | ProposalStatus::Superseded
-                ),
+                ProposalStatus::Pending => {
+                    matches!(
+                        next.status,
+                        ProposalStatus::Pending
+                            | ProposalStatus::Validating
+                            | ProposalStatus::Rejected
+                            | ProposalStatus::Deferred
+                            | ProposalStatus::Superseded
+                    ) || is_deep_dream_accept
+                }
                 ProposalStatus::Validating => matches!(
                     next.status,
                     ProposalStatus::Validating
@@ -2398,7 +2635,16 @@ impl RevisionProposal {
                 ),
                 _ => false,
             };
+            let eligibility_ok = !matches!(
+                (self.eligibility, next.eligibility, next.status),
+                (
+                    ProposalEligibility::ManualRequired,
+                    ProposalEligibility::AutoEligible,
+                    ProposalStatus::Accepted
+                )
+            ) || is_deep_dream_accept;
             if !valid_status
+                || !eligibility_ok
                 || self.status == next.status
                     && self.eligibility == next.eligibility
                     && !is_strict_superset(&next.evidence_refs, &self.evidence_refs)
@@ -2418,7 +2664,19 @@ impl RevisionProposal {
         else {
             return Err(SemanticError::InvalidProposalSuccessor);
         };
+        let (Some(before_draft), Some(after_draft)) = (before.draft(), after.draft()) else {
+            return Err(SemanticError::InvalidProposalSuccessor);
+        };
         if !matches!(
+            (before.as_ref(), after.as_ref()),
+            (
+                ProcedureProposalPayload::Create { .. },
+                ProcedureProposalPayload::Create { .. },
+            ) | (
+                ProcedureProposalPayload::Replace { .. },
+                ProcedureProposalPayload::Replace { .. },
+            )
+        ) || !matches!(
             self.status,
             ProposalStatus::Pending | ProposalStatus::Validating
         ) || next.status != self.status
@@ -2432,9 +2690,9 @@ impl RevisionProposal {
             || self.created_by != next.created_by
             || !contains_all(&next.source_cohort_refs, &self.source_cohort_refs)
             || !contains_all(&next.evidence_refs, &self.evidence_refs)
-            || before.draft().scope != after.draft().scope
-            || !contains_all(&after.draft().evidence_refs, &before.draft().evidence_refs)
-            || before.draft().support_revision_refs != after.draft().support_revision_refs
+            || before_draft.scope != after_draft.scope
+            || !contains_all(&after_draft.evidence_refs, &before_draft.evidence_refs)
+            || before_draft.support_revision_refs != after_draft.support_revision_refs
             || next.eligibility != ProposalEligibility::ManualRequired
             || next.created_at_us < self.created_at_us
             || next.review_reason.as_deref() != Some("procedure_review_v1")
@@ -2459,7 +2717,12 @@ impl RevisionProposal {
                     | (
                         AtomProposalPayload::Replace { draft: before },
                         AtomProposalPayload::Replace { draft: after },
-                    ) => before.scope == after.scope,
+                    ) => {
+                        before.scope == after.scope
+                            && !(next.review_reason.as_deref() == Some("deep_dream_v1")
+                                && before.kind.is_normative()
+                                && !after.kind.is_normative())
+                    }
                     _ => false,
                 }
             }
@@ -2473,8 +2736,13 @@ impl RevisionProposal {
                         ProcedureProposalPayload::Replace { .. },
                         ProcedureProposalPayload::Replace { .. },
                     )
-                ) && before.draft().scope == after.draft().scope
-                    && before.draft().support_revision_refs == after.draft().support_revision_refs
+                ) && before
+                    .draft()
+                    .zip(after.draft())
+                    .is_some_and(|(before, after)| {
+                        before.scope == after.scope
+                            && before.support_revision_refs == after.support_revision_refs
+                    })
             }
             _ => false,
         };
@@ -2503,7 +2771,7 @@ impl RevisionProposal {
             || next.created_at_us < self.created_at_us
             || !matches!(
                 next.review_reason.as_deref(),
-                Some("asset_extraction_v1" | "procedure_distillation_v1")
+                Some("asset_extraction_v1" | "procedure_distillation_v1" | "deep_dream_v1")
             )
         {
             return Err(SemanticError::InvalidProposalSuccessor);
@@ -2765,5 +3033,326 @@ mod asset_reconcile_tests {
             before.validate_successor(&changed_scope),
             Err(SemanticError::InvalidProposalSuccessor)
         );
+    }
+
+    fn sample_procedure_draft(repo: RepositoryId, title: &str) -> ProcedureDraft {
+        use crate::procedure::{
+            ProcedureActions, ProcedureDone, ProcedureKind, ProcedureScope, ProcedureWhen,
+        };
+        use crate::semantic::{ConstraintExpr, ConstraintField};
+        ProcedureDraft {
+            scope: ProcedureScope::Repository {
+                repository_id: repo,
+            },
+            title: title.into(),
+            summary: "summary".into(),
+            kind: ProcedureKind::Workflow,
+            when: ProcedureWhen {
+                goals: vec!["goal".into()],
+                targets: vec!["target".into()],
+                signals: vec!["signal".into()],
+                stage: "build".into(),
+                requires: vec!["req".into()],
+                excludes: Vec::new(),
+            },
+            condition_ir_version: 1,
+            applicability_expr: ConstraintExpr::Exists {
+                field: ConstraintField::Toolchain,
+            },
+            avoid_expr: ConstraintExpr::Exists {
+                field: ConstraintField::FailureSignature,
+            },
+            completion_expr: ConstraintExpr::Exists {
+                field: ConstraintField::VerifierState,
+            },
+            stage_alignment: None,
+            actions: ProcedureActions {
+                stages: vec!["step-1".into()],
+                branches: Vec::new(),
+                avoid: Vec::new(),
+            },
+            done: ProcedureDone {
+                success: vec!["ok".into()],
+                abort: vec!["err".into()],
+                verify: vec!["cargo test".into()],
+            },
+            pitfalls: vec!["pitfall".into()],
+            evidence_refs: vec!["obs:001".into()],
+            support_revision_refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn deep_dream_successor_and_descriptive_authority_invariants() {
+        use crate::ids::{JobId, SemanticDigestId, WorktreeId};
+
+        let repo = RepositoryId::new_v7();
+        let wt = WorktreeId::new_v7();
+        let job_id = JobId::new_v7();
+        let mut refs = vec![
+            SemanticDigestId::new_v7().to_string(),
+            SemanticDigestId::new_v7().to_string(),
+        ];
+        refs.sort();
+
+        // Deep Dream can refine pending Procedure steps while keeping scope & support invariant.
+        let mut proc_before = RevisionProposal {
+            proposal_id: RevisionProposalId::new_v7(),
+            proposal_revision_id: RevisionId::new_v7(),
+            parent_proposal_revision_id: None,
+            target_kind: ProposalTargetKind::Procedure,
+            target_id: None,
+            base_revision_id: None,
+            operation: ProposalOperation::Create,
+            payload: ProposalPayload::Procedure(Box::new(ProcedureProposalPayload::Create {
+                draft: sample_procedure_draft(repo, "old"),
+            })),
+            evidence_refs: vec!["obs:001".into()],
+            source_cohort_refs: vec!["obs:001".into()],
+            source_cohort_hash: [0; 32],
+            fingerprint: [0; 32],
+            eligibility: ProposalEligibility::ManualRequired,
+            status: ProposalStatus::Pending,
+            waiting_on: Vec::new(),
+            review_reason: None,
+            created_by: ProposalCreatedBy::Agent,
+            acceptance: None,
+            created_at_us: 1_000,
+            reviewed_at_us: None,
+        };
+        proc_before.source_cohort_hash = proc_before.recompute_source_cohort_hash().unwrap();
+        proc_before.fingerprint = proc_before.recompute_fingerprint().unwrap();
+
+        let mut proc_refined = proc_before.clone();
+        proc_refined.proposal_revision_id = RevisionId::new_v7();
+        proc_refined.parent_proposal_revision_id = Some(proc_before.proposal_revision_id);
+        proc_refined.created_at_us = 2_000;
+        proc_refined.review_reason = Some("deep_dream_v1".into());
+        if let ProposalPayload::Procedure(p) = &mut proc_refined.payload
+            && let ProcedureProposalPayload::Create { draft } = p.as_mut()
+        {
+            draft.actions.stages.push("step-2".into());
+            draft.pitfalls.push("watch out".into());
+        }
+        proc_refined.fingerprint = proc_refined.recompute_fingerprint().unwrap();
+        assert!(proc_before.validate_successor(&proc_refined).is_ok());
+
+        // Deep Dream can reject or defer unchanged pending proposals using review_reason="deep_dream_v1".
+        let mut proc_rejected = proc_before.clone();
+        proc_rejected.proposal_revision_id = RevisionId::new_v7();
+        proc_rejected.parent_proposal_revision_id = Some(proc_before.proposal_revision_id);
+        proc_rejected.status = ProposalStatus::Rejected;
+        proc_rejected.review_reason = Some("deep_dream_v1".into());
+        proc_rejected.reviewed_at_us = Some(2_000);
+        assert!(proc_before.validate_successor(&proc_rejected).is_ok());
+
+        // Deep Dream must never reject, defer, or supersede User-created proposals.
+        let mut user_prop = proc_before.clone();
+        user_prop.created_by = ProposalCreatedBy::User;
+        for (status, waiting_on, reason) in [
+            (ProposalStatus::Rejected, Vec::new(), "deep_dream_v1"),
+            (ProposalStatus::Rejected, Vec::new(), "deep_dream_v1:stale"),
+            (
+                ProposalStatus::Deferred,
+                vec![ProposalWaitingOn::NewEvidence],
+                "deep_dream_v1",
+            ),
+            (ProposalStatus::Superseded, Vec::new(), "deep_dream_merged"),
+        ] {
+            let mut next = user_prop.clone();
+            next.proposal_revision_id = RevisionId::new_v7();
+            next.parent_proposal_revision_id = Some(user_prop.proposal_revision_id);
+            next.status = status;
+            next.waiting_on = waiting_on;
+            next.review_reason = Some(reason.into());
+            next.reviewed_at_us = Some(2_000);
+            assert_eq!(
+                user_prop.validate_successor(&next),
+                Err(SemanticError::InvalidProposalSuccessor)
+            );
+        }
+
+        // Historical procedure_review_v1 replay stays valid.
+        let mut legacy = proc_refined.clone();
+        legacy.review_reason = Some("procedure_review_v1".into());
+        assert!(proc_before.validate_successor(&legacy).is_ok());
+
+        // Deep Dream cannot downgrade normative Atom to descriptive during refinement.
+        let norm_before = sample_pending_atom_proposal(repo, "normative rule");
+        let mut downgraded = norm_before.clone();
+        downgraded.proposal_revision_id = RevisionId::new_v7();
+        downgraded.parent_proposal_revision_id = Some(norm_before.proposal_revision_id);
+        downgraded.review_reason = Some("deep_dream_v1".into());
+        if let ProposalPayload::Atom(p) = &mut downgraded.payload
+            && let AtomProposalPayload::Create { draft } = p.as_mut()
+        {
+            draft.kind = AtomKind::Claim;
+            draft.epistemic_status = EpistemicStatus::Unverified;
+        }
+        downgraded.fingerprint = downgraded.recompute_fingerprint().unwrap();
+        assert_eq!(
+            norm_before.validate_successor(&downgraded),
+            Err(SemanticError::InvalidProposalSuccessor)
+        );
+
+        // Positive DeepDreamDescriptive auto-accept on Worktree descriptive Claim & Annotation.
+        for (kind, epistemic, scope) in [
+            (
+                AtomKind::Claim,
+                EpistemicStatus::Unverified,
+                AtomScope::Worktree {
+                    repository_instance_id: repo,
+                    worktree_instance_id: wt,
+                },
+            ),
+            (
+                AtomKind::Annotation,
+                EpistemicStatus::NotApplicable,
+                AtomScope::Repository {
+                    repository_instance_id: repo,
+                },
+            ),
+        ] {
+            let mut pending = sample_pending_atom_proposal(repo, "descriptive note");
+            if let ProposalPayload::Atom(p) = &mut pending.payload
+                && let AtomProposalPayload::Create { draft } = p.as_mut()
+            {
+                draft.kind = kind;
+                draft.epistemic_status = epistemic;
+                draft.scope = scope;
+            }
+            pending.fingerprint = pending.recompute_fingerprint().unwrap();
+
+            let mut accepted = pending.clone();
+            accepted.proposal_revision_id = RevisionId::new_v7();
+            accepted.parent_proposal_revision_id = Some(pending.proposal_revision_id);
+            accepted.eligibility = ProposalEligibility::AutoEligible;
+            accepted.status = ProposalStatus::Accepted;
+            accepted.reviewed_at_us = Some(2_000);
+            accepted.acceptance = Some(ProposalAcceptance {
+                reviewer_identity: format!("deep_dream_v1:{job_id}"),
+                acceptance_event_ref: job_id.to_string(),
+                reviewed_proposal_revision_id: pending.proposal_revision_id,
+                reviewed_fingerprint: pending.fingerprint,
+                accepted_target: AcceptedProposalTarget::Atom {
+                    atom_id: AtomId::new_v7(),
+                    atom_revision_id: RevisionId::new_v7(),
+                    structure_hash: [3; 32],
+                },
+                authority_basis: ProposalAcceptanceAuthority::DeepDreamDescriptive {
+                    job_id,
+                    corroborating_refs: refs.clone(),
+                },
+                accepted_at_us: 2_000,
+            });
+            assert!(pending.validate_successor(&accepted).is_ok());
+
+            // Must fail for User-created or <2 corroborating refs.
+            let mut user_created = accepted.clone();
+            user_created.created_by = ProposalCreatedBy::User;
+            assert!(user_created.validate().is_err());
+
+            let mut single_ref = accepted.clone();
+            if let Some(a) = &mut single_ref.acceptance {
+                a.authority_basis = ProposalAcceptanceAuthority::DeepDreamDescriptive {
+                    job_id,
+                    corroborating_refs: vec![refs[0].clone()],
+                };
+            }
+            assert!(single_ref.validate().is_err());
+        }
+
+        // Negative: normative Atom cannot use DeepDreamDescriptive.
+        let mut bad_norm = norm_before.clone();
+        bad_norm.proposal_revision_id = RevisionId::new_v7();
+        bad_norm.parent_proposal_revision_id = Some(norm_before.proposal_revision_id);
+        bad_norm.eligibility = ProposalEligibility::AutoEligible;
+        bad_norm.status = ProposalStatus::Accepted;
+        bad_norm.reviewed_at_us = Some(2_000);
+        bad_norm.acceptance = Some(ProposalAcceptance {
+            reviewer_identity: format!("deep_dream_v1:{job_id}"),
+            acceptance_event_ref: job_id.to_string(),
+            reviewed_proposal_revision_id: norm_before.proposal_revision_id,
+            reviewed_fingerprint: norm_before.fingerprint,
+            accepted_target: AcceptedProposalTarget::Atom {
+                atom_id: AtomId::new_v7(),
+                atom_revision_id: RevisionId::new_v7(),
+                structure_hash: [3; 32],
+            },
+            authority_basis: ProposalAcceptanceAuthority::DeepDreamDescriptive {
+                job_id,
+                corroborating_refs: refs,
+            },
+            accepted_at_us: 2_000,
+        });
+        assert!(bad_norm.validate().is_err());
+    }
+
+    #[test]
+    fn procedure_merge_and_deprecate_payloads_and_web_intent() {
+        let repo = RepositoryId::new_v7();
+        let proc_id = ProcedureId::new_v7();
+        let mut merged = vec![RevisionId::new_v7(), RevisionId::new_v7()];
+        merged.sort();
+        let draft = sample_procedure_draft(repo, "merged");
+
+        let merge_payload = ProcedureProposalPayload::Merge {
+            draft: draft.clone(),
+            merged_revision_refs: merged.clone(),
+        };
+        assert_eq!(merge_payload.operation(), ProposalOperation::Merge);
+        assert_eq!(merge_payload.draft(), Some(&draft));
+        assert!(merge_payload.validate().is_ok());
+
+        let mut merge_prop = RevisionProposal {
+            proposal_id: RevisionProposalId::new_v7(),
+            proposal_revision_id: RevisionId::new_v7(),
+            parent_proposal_revision_id: None,
+            target_kind: ProposalTargetKind::Procedure,
+            target_id: Some(ProposalTargetId::Procedure(proc_id)),
+            base_revision_id: Some(merged[0]),
+            operation: ProposalOperation::Merge,
+            payload: ProposalPayload::Procedure(Box::new(merge_payload)),
+            evidence_refs: vec!["obs:001".into()],
+            source_cohort_refs: vec!["obs:001".into()],
+            source_cohort_hash: [0; 32],
+            fingerprint: [0; 32],
+            eligibility: ProposalEligibility::ManualRequired,
+            status: ProposalStatus::Pending,
+            waiting_on: Vec::new(),
+            review_reason: None,
+            created_by: ProposalCreatedBy::Agent,
+            acceptance: None,
+            created_at_us: 1_000,
+            reviewed_at_us: None,
+        };
+        merge_prop.source_cohort_hash = merge_prop.recompute_source_cohort_hash().unwrap();
+        merge_prop.fingerprint = merge_prop.recompute_fingerprint().unwrap();
+        assert!(merge_prop.validate().is_ok());
+        assert!(WebProcedureEdit::draft(&merge_prop).is_none());
+
+        // Deprecate payload has no draft, supports for_procedure_deprecation with coverage=None.
+        let dep_payload = ProcedureProposalPayload::Deprecate {
+            reason: "obsolete workflow".into(),
+        };
+        assert_eq!(dep_payload.draft(), None);
+        assert!(dep_payload.validate().is_ok());
+
+        let mut dep_prop = merge_prop.clone();
+        dep_prop.operation = ProposalOperation::Deprecate;
+        dep_prop.payload = ProposalPayload::Procedure(Box::new(dep_payload));
+        dep_prop.fingerprint = dep_prop.recompute_fingerprint().unwrap();
+        assert!(dep_prop.validate().is_ok());
+        assert!(WebProcedureEdit::draft(&dep_prop).is_none());
+        assert!(WebAcceptanceIntent::for_review(&dep_prop, 10, None).is_none());
+
+        let scope = ProcedureScope::Repository {
+            repository_id: repo,
+        };
+        let intent = WebAcceptanceIntent::for_procedure_deprecation(&dep_prop, 10, scope).unwrap();
+        assert_eq!(intent.deprecated_procedure_scope, Some(scope));
+        assert!(intent.procedure_coverage.is_none());
+        assert_eq!(intent.reviewed_scope(&dep_prop), Some(scope.into()));
+        assert!(intent.canonical(&dep_prop).is_some());
     }
 }
