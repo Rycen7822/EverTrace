@@ -6,12 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+evertrace-domain = { path = "../evertrace-domain" }
 evertrace-engine = { path = "../evertrace-engine" }
 evertrace-protocol = { path = "../evertrace-protocol" }
+evertrace-store = { path = "../evertrace-store" }
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 tikv-jemallocator = { version = "=0.6.1", default-features = true, features = ["background_threads"] }

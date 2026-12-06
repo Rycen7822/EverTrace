@@ -70,6 +70,9 @@ pub(crate) async fn dispatch_command(
         ProtocolCommand::HumanGovernance(command) => {
             web::handle_human_governance(req, command).await
         }
+        ProtocolCommand::TriggerDeepDream { repository_id } => {
+            ops::handle_trigger_deep_dream(req, repository_id).await
+        }
     }
 }
 

@@ -1,13 +1,13 @@
 use std::{path::Path, time::Duration};
 
-use evertrace_domain::ids::RequestId;
+use evertrace_domain::ids::{RepositoryId, RequestId};
 use evertrace_protocol::{
     LocalClient,
     command::{Command, SessionImportAdminAction, SessionImportAdminCommand},
     dto::ClientKind,
     error::ProtocolError,
     request_health,
-    response::{HealthResponse, Response, SessionImportAdminResponse},
+    response::{DeepDreamTriggerResponse, HealthResponse, Response, SessionImportAdminResponse},
 };
 
 pub async fn health(socket: &Path) -> Result<HealthResponse, ProtocolError> {
@@ -132,6 +132,27 @@ pub async fn session_import_admin(
         .await?
     {
         Response::SessionImportAdmin(response) => Ok(response),
+        _ => Err(ProtocolError::UnexpectedMessage),
+    }
+}
+
+pub async fn trigger_deep_dream(
+    socket: &Path,
+    repository_id: Option<RepositoryId>,
+) -> Result<DeepDreamTriggerResponse, ProtocolError> {
+    let mut client = LocalClient::connect(
+        socket,
+        env!("CARGO_PKG_VERSION"),
+        ClientKind::Cli,
+        Duration::from_secs(10),
+    )
+    .await?;
+    let request_id = RequestId::new_v7();
+    match client
+        .request(request_id, Command::TriggerDeepDream { repository_id })
+        .await?
+    {
+        Response::DeepDreamTriggered(response) => Ok(response),
         _ => Err(ProtocolError::UnexpectedMessage),
     }
 }

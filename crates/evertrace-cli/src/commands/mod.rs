@@ -60,5 +60,6 @@ pub async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             )
             .await
         }
+        Command::DeepDream { repository_id } => admin::deep_dream(args.config, repository_id).await,
     }
 }

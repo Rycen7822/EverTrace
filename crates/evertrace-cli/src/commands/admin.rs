@@ -6,6 +6,17 @@ use evertrace_protocol::{
 
 use crate::{args::AdminSessionAction, commands::config, daemon_client};
 
+fn daemon_socket(config_path: Option<PathBuf>) -> Result<PathBuf, Box<dyn Error>> {
+    let effective = config::load(config_path)?;
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let data = resolve_data_dir(
+        &effective.config().runtime.data_dir,
+        home.as_deref(),
+        |name| env::var_os(name),
+    )?;
+    Ok(data.join("runtime/evertraced-v1.sock"))
+}
+
 pub async fn repository(
     config_path: Option<PathBuf>,
     action: evertrace_protocol::dto::RepositoryAccessAction,
@@ -24,15 +35,9 @@ pub async fn repository(
         },
         response::Response,
     };
-    let effective = config::load(config_path)?;
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let data = resolve_data_dir(
-        &effective.config().runtime.data_dir,
-        home.as_deref(),
-        |name| env::var_os(name),
-    )?;
+    let socket = daemon_socket(config_path)?;
     let mut client = LocalClient::connect(
-        &data.join("runtime/evertraced-v1.sock"),
+        &socket,
         env!("CARGO_PKG_VERSION"),
         ClientKind::Cli,
         std::time::Duration::from_secs(10),
@@ -86,23 +91,12 @@ pub async fn run(
     action: AdminSessionAction,
     session_id: String,
 ) -> Result<(), Box<dyn Error>> {
-    let effective = config::load(config_path)?;
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let data_dir = resolve_data_dir(
-        &effective.config().runtime.data_dir,
-        home.as_deref(),
-        |name| env::var_os(name),
-    )?;
+    let socket = daemon_socket(config_path)?;
     let action = match action {
         AdminSessionAction::Queue => SessionImportAdminAction::QueueImport,
         AdminSessionAction::Revoke => SessionImportAdminAction::RevokeAccess,
     };
-    let response = daemon_client::session_import_admin(
-        &data_dir.join("runtime/evertraced-v1.sock"),
-        session_id,
-        action,
-    )
-    .await?;
+    let response = daemon_client::session_import_admin(&socket, session_id, action).await?;
     println!(
         "{}",
         match response {
@@ -118,5 +112,15 @@ pub async fn run(
             ),
         }
     );
+    Ok(())
+}
+
+pub async fn deep_dream(
+    config_path: Option<PathBuf>,
+    repository_id: Option<evertrace_domain::ids::RepositoryId>,
+) -> Result<(), Box<dyn Error>> {
+    let socket = daemon_socket(config_path)?;
+    let response = daemon_client::trigger_deep_dream(&socket, repository_id).await?;
+    println!("{}", serde_json::to_string(&response)?);
     Ok(())
 }

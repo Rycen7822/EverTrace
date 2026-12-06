@@ -36,7 +36,7 @@ See the [full example](../config/evertrace.example.toml) for fields/defaults and
 | 配置段 / Section | 作用和注意事项 / Purpose and cautions |
 |---|---|
 | `runtime` | 数据目录与日志级别；数据目录变更需重启。 / Data location and log level; changing the data location requires restart. |
-| `dreaming` | 空闲维护与复核预算；不是每个周期必然生成新记忆。 / Idle maintenance/review budgets, not a promise of new memory every cycle. |
+| `dreaming` | 空闲维护、复核与深度整理（`deep_*`）预算；不是每个周期必然生成新记忆。 / Idle maintenance, review, and Deep Dream (`deep_*`) budgets. |
 | `procedure` | 方法候选与晋升设置；完整 AutoFull 尚未可运行。 / Proposal and promotion settings; complete AutoFull is not yet operational. |
 | `global_promotion` | 各资产进入全局范围的策略；仓库来源不自动变成全局权限。 / Global promotion policy; repository evidence is not global authority. |
 | `search` | search/get 的输出预算；不是模型质量分数。 / Search/get output budgets, not quality scores. |
@@ -44,6 +44,17 @@ See the [full example](../config/evertrace.example.toml) for fields/defaults and
 | `capture` | 预览、inline payload 大小；有界采集可能产生明确的部分状态。 / Preview and inline size limits; bounded capture can be partial. |
 | `recovery` | 捕获超时和恢复包大小；不是任意文件/命令都可完整恢复的保证。 / Capture timeouts and bundle limits, not universal recovery guarantees. |
 | `llm` | 提供方、模型、凭据变量、并发、日预算与语义丰富策略。 / Provider, model, credential variable, concurrency, daily budgets and enrichment. |
+
+`dreaming` 中的 `deep_enabled`、`deep_interval`（`60s`–`30d`）、`deep_min_delta`（`1`–`10000`）、
+`deep_max_clusters_per_run`（`1`–`32`）和 `deep_auto_accept_descriptive` 控制低频后台深度整理（`deep_dream_v1`）。
+自动接受仅限多证据支撑、无冲突且未删除的仓库/工作树描述性 Atom 新建提案；规范性约束、Procedure 与用户提案始终需人工审核。
+手动触发绕过空闲、间隔与增量阈值，但仍受 `llm.enabled`、日预算和仓库访问控制约束。
+
+Under `dreaming`, `deep_enabled`, `deep_interval` (`60s`–`30d`), `deep_min_delta` (`1`–`10000`),
+`deep_max_clusters_per_run` (`1`–`32`), and `deep_auto_accept_descriptive` control low-frequency `deep_dream_v1`
+consolidation. Auto-acceptance applies only to corroborated, conflict-free repository/worktree descriptive Atom
+creations; normative constraints, Procedures, and user proposals always remain manual. Manual triggers bypass idle,
+interval, and delta thresholds while still honoring `llm.enabled`, daily budgets, and repository access controls.
 
 ## 后台模型 / Background model
 

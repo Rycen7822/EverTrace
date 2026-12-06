@@ -56,6 +56,9 @@ pub enum Command {
         worktree_id: Option<evertrace_domain::ids::WorktreeId>,
         inventory_ref: Option<evertrace_domain::ids::JobId>,
     },
+    DeepDream {
+        repository_id: Option<evertrace_domain::ids::RepositoryId>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,6 +137,8 @@ const HOST_TARGET_REQUIRED: &str = "--host requires codex or pi";
 const UNINSTALL_HOST_REQUIRED: &str = "--uninstall --host requires codex, pi, or all";
 const WEB_PORT_REQUIRED: &str = "--web --port requires a decimal port from 0 to 65535";
 const MCP_LOCATOR_REQUIRED: &str = "--mcp host observation requires --host-executable ABSOLUTE_HOST_EXECUTABLE --host-config ABSOLUTE_CONFIG_PATH";
+const DEEP_DREAM_REPO_REQUIRED: &str =
+    "--deep-dream --repo requires a valid repository ID (repo:<uuid7>)";
 
 impl Args {
     pub fn parse(mut values: impl Iterator<Item = OsString>) -> Result<Self, ParseError> {
@@ -224,6 +229,9 @@ impl Args {
                 host_locator: parse_host_locator(&mut values)?,
             },
             b"--admin" => parse_admin(&mut values)?,
+            b"--deep-dream" => Command::DeepDream {
+                repository_id: parse_deep_dream_repo(&mut values)?,
+            },
             _ => return Err(ParseError::Usage),
         };
         if values.next().is_some() {
@@ -446,6 +454,23 @@ fn parse_admin(values: &mut impl Iterator<Item = OsString>) -> Result<Command, P
     }
 }
 
+fn parse_deep_dream_repo(
+    values: &mut impl Iterator<Item = OsString>,
+) -> Result<Option<evertrace_domain::ids::RepositoryId>, ParseError> {
+    match values.next() {
+        None => Ok(None),
+        Some(flag) if flag == "--repo" => {
+            let repository_id = values
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .and_then(|value| value.parse().ok())
+                .ok_or(ParseError::Rejected(DEEP_DREAM_REPO_REQUIRED))?;
+            Ok(Some(repository_id))
+        }
+        _ => Err(ParseError::Usage),
+    }
+}
+
 // Shared by both binaries; the standalone MCP transport never prints it.
 #[allow(dead_code)]
 pub const fn usage() -> &'static str {
@@ -479,6 +504,8 @@ Modes:
   --admin session queue|revoke SESSION_ID
   --admin repository disable REPOSITORY_ID REVISION
   --admin repository enable|rescan REPOSITORY_ID REVISION WORKTREE_ID [INVENTORY_JOB_ID]
+  --deep-dream [--repo REPOSITORY_ID]
+      Queue a manual Deep Dream memory governance run via the running daemon.
 
 Backup commands submit durable jobs. Exit 0 means queued, not completed.
 Use evertrace --web and inspect the job in System for its final result."
@@ -646,5 +673,84 @@ mod tests {
         );
         assert!(parse(&["--doctor", "--refresh-host"]).is_err());
         assert!(parse(&["--doctor", "--host", "pi"]).is_err());
+    }
+
+    #[test]
+    fn deep_dream_command_parses_optional_repo_and_rejects_invalid_args() {
+        let parse = |args: &[&str]| Args::parse(args.iter().map(OsString::from));
+        let repo_id = evertrace_domain::ids::RepositoryId::new_v7();
+        let worktree_id = evertrace_domain::ids::WorktreeId::new_v7();
+
+        assert_eq!(
+            parse(&["--deep-dream"]).unwrap(),
+            Args {
+                config: None,
+                command: Command::DeepDream {
+                    repository_id: None,
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["--config", "/config.toml", "--deep-dream"]).unwrap(),
+            Args {
+                config: Some(PathBuf::from("/config.toml")),
+                command: Command::DeepDream {
+                    repository_id: None,
+                },
+            }
+        );
+        assert_eq!(
+            parse(&["--deep-dream", "--repo", &repo_id.to_string()]).unwrap(),
+            Args {
+                config: None,
+                command: Command::DeepDream {
+                    repository_id: Some(repo_id),
+                },
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "--config",
+                "/config.toml",
+                "--deep-dream",
+                "--repo",
+                &repo_id.to_string(),
+            ])
+            .unwrap(),
+            Args {
+                config: Some(PathBuf::from("/config.toml")),
+                command: Command::DeepDream {
+                    repository_id: Some(repo_id),
+                },
+            }
+        );
+        assert!(usage().contains("--deep-dream [--repo REPOSITORY_ID]"));
+
+        assert_eq!(
+            parse(&["--deep-dream", "--repo"]),
+            Err(ParseError::Rejected(DEEP_DREAM_REPO_REQUIRED))
+        );
+        assert_eq!(
+            parse(&["--deep-dream", "--repo", "invalid"]),
+            Err(ParseError::Rejected(DEEP_DREAM_REPO_REQUIRED))
+        );
+        assert_eq!(
+            parse(&["--deep-dream", "--repo", &worktree_id.to_string()]),
+            Err(ParseError::Rejected(DEEP_DREAM_REPO_REQUIRED))
+        );
+        for invalid in [
+            vec!["--deep-dream", &repo_id.to_string()],
+            vec!["--deep-dream", "--unknown"],
+            vec!["--deep-dream", "--repo", &repo_id.to_string(), "extra"],
+            vec![
+                "--deep-dream",
+                "--repo",
+                &repo_id.to_string(),
+                "--repo",
+                &repo_id.to_string(),
+            ],
+        ] {
+            assert_eq!(parse(&invalid), Err(ParseError::Usage), "{invalid:?}");
+        }
     }
 }

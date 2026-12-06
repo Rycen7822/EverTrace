@@ -305,3 +305,25 @@ evertrace --config /absolute/config.toml --admin repository rescan REPOSITORY_ID
 disable/enable/rescan 不等于 Forget 或物理 purge，也不自动授予宿主未给出的信任。删除、导出和维护的区别见[运维与隐私](operations.md)。
 
 Disable/enable/rescan are not Forget or physical purge, and do not manufacture host trust. See [Operations and privacy](operations.md) for deletion, export and maintenance distinctions.
+
+### 手动触发深度整理 / Manual Deep Dream trigger
+
+向运行中的 daemon 提交手动 `deep_dream_v1` 任务（可针对全部已授权活跃仓库或指定 `REPOSITORY_ID`）：
+
+Queue a manual `deep_dream_v1` run on the running daemon (for all eligible repositories or a specific `REPOSITORY_ID`):
+
+```sh
+evertrace --config /absolute/config.toml --deep-dream
+evertrace --config /absolute/config.toml --deep-dream --repo REPOSITORY_ID
+```
+
+该命令输出 JSON（包含 `status`、`queued_job_ids` 和 `skipped_repositories`），并立即唤醒后台调度器。
+手动触发会绕过 `idle_enabled`、`deep_enabled`、`idle_after`、`deep_interval` 和 `deep_min_delta`，但仍要求后台
+LLM 已启用、遵守每日预算与仓库访问控制，并对同一仓库已在排队或执行中的任务去重（`already_active`）。
+退出码 0 仅表示请求已受理或已排入队列，最终结果请在 WebUI 的 System 页面查看。
+
+The command prints JSON (`status`, `queued_job_ids`, and `skipped_repositories`) and wakes the background scheduler
+immediately. Manual triggers bypass `idle_enabled`, `deep_enabled`, `idle_after`, `deep_interval`, and
+`deep_min_delta`, while still enforcing `llm.enabled`, daily budgets, repository access checks, and active-job
+deduplication (`already_active`). Exit 0 means handled/queued rather than completed; inspect final job state in
+WebUI System.
