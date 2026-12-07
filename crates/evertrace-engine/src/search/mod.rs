@@ -17,7 +17,7 @@ mod resolution;
 
 pub(crate) use resolution::scoped_rule_semantics;
 
-pub use query::{ProductionSearch, SearchError};
+pub use query::{ProductionSearch, SearchError, VitalitySearchMode, VitalitySearchOverlay};
 
 pub(crate) const ATOM_SUPERSEDES: &str = "atom_supersedes";
 

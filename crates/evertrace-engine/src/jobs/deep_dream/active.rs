@@ -165,6 +165,7 @@ fn collect_stale_items<T: Clone, Id: Ord>(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_active_calls(
     snapshot: &CurrentFacts,
     view: &SemanticCurrentView,

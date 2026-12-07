@@ -80,7 +80,8 @@ pub fn evaluate_mechanical_forgetting(
     let usage =
         ProcedureUsageCurrentView::from_promotion_rows(snapshot.frontier(), snapshot.other_rows())
             .map_err(|_| StoreError::StoreCorrupt)?;
-    let deletions = ObjectDeletionCurrentView::from_rows(0, snapshot.other_rows().iter())?;
+    let deletions =
+        ObjectDeletionCurrentView::from_rows(snapshot.frontier(), snapshot.other_rows().iter())?;
 
     let (active_core_atoms, terminal_tasks, closed_worktrees, defer_counts) =
         collect_auxiliary_state(snapshot, &semantic)?;

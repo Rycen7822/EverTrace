@@ -23,7 +23,11 @@
       and not (item.object_kind == 'semantic_digest' and field == 'lifecycle' and item[field] == 'immutable') -%}
       <span class="badge">{{ label }}：{{ item[field]|zh_enum }}</span> {% endfor %}
     {% if item.get('vitality_state') in ('fading', 'dormant') %}
-      <span class="badge">活跃度：{{ item.vitality_state|zh_enum }}{% if item.get('vitality_fade_pct') and item.vitality_state == 'fading' %} (-{{ item.vitality_fade_pct }}%){% endif %}</span>
+      <span class="badge">活跃度：{{ item.vitality_state|zh_enum -}}
+        {%- if item.get('vitality_fade_pct') and item.vitality_state == 'fading' %}
+          (-{{ item.vitality_fade_pct }}%)
+        {%- endif -%}
+      </span>
     {% endif %}
   </div>
   {% if item.get('vitality_state') == 'dormant' %}

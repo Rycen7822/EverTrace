@@ -21,7 +21,9 @@
 } %}
 {% for item in items %}
 {% set preview = item.get('reading_preview') %}
-<button class="memory-item{% if (item.proposal and item.proposal.status == 'accepted') or item.get('vitality_state') in ('fading', 'dormant') %} memory-item-muted{% endif %}"
+{% set muted = (item.proposal and item.proposal.status == 'accepted')
+  or item.get('vitality_state') in ('fading', 'dormant') %}
+<button class="memory-item{% if muted %} memory-item-muted{% endif %}"
   data-key="{{ item.stable_key }}" data-revision="{{ item.revision_ref or '' }}"
   data-kind="{{ item.object_kind }}" data-object="{{ item.object_ref or '' }}"
   {% if surface is defined %}data-surface="{{ surface }}"{% endif %}>
