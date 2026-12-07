@@ -1,11 +1,12 @@
 //! Safe offline compaction for legacy session-transcript stores.
 //!
 //! Converts historical Pi/Codex `.jsonl` session receipts to `SourceArchiveMode::ExternalIndexed`,
-//! strips redundant `protected_presentation` and non-`Message` `EvidenceSurface` bloat, coalesces
-//! contiguous unreferenced tool/probe noise into `indexed_noise_span` markers while recomputing
-//! valid `confirmed_prefix_digest` chains, drops orphaned unreferenced physical normalizations,
-//! atomically replaces and `VACUUM`s SQLite, and deletes unreferenced CAS blobs under exclusive
-//! writer + maintenance locks.
+//! strips redundant `protected_presentation`, weak-import `PhysicalNormalization` dirty targets,
+//! and non-`Message` `EvidenceSurface` bloat, coalesces contiguous unreferenced tool/probe noise
+//! into `indexed_noise_span` markers while recomputing valid `confirmed_prefix_digest` chains,
+//! prunes unreferenced legacy `PiHook`/`CodexHook` captures, drops orphaned/weak-import physical
+//! normalizations and their `physical_normalization` jobs, atomically replaces and `VACUUM`s
+//! SQLite, and deletes unreferenced CAS blobs under exclusive writer + maintenance locks.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -19,12 +20,12 @@ use evertrace_capture::{
 };
 use evertrace_domain::{
     evidence::{
-        CaptureCompleteness, CorrelationAdmission, EvidenceByteRange, IdentityStrength,
-        ObservationRole, SourceArchiveMode, SourceInstanceId, SourceObservation, SourceReceipt,
-        SourceRecordIdentity, SourceRevision, SourceRevisionMode, payload_fingerprint,
-        source_observation_id, source_receipt_id,
+        CaptureCompleteness, CorrelationAdmission, EvidenceByteRange, EvidenceSourceKind,
+        IdentityStrength, ObservationRole, SourceArchiveMode, SourceInstanceId, SourceObservation,
+        SourceReceipt, SourceRecordIdentity, SourceRevision, SourceRevisionMode,
+        payload_fingerprint, source_observation_id, source_receipt_id,
     },
-    ids::{CommandId, HostOccurrenceId, SourceObservationId, SourceReceiptId},
+    ids::{CommandId, HostOccurrenceId, JobId, SourceObservationId, SourceReceiptId},
 };
 
 use crate::{
@@ -48,6 +49,8 @@ pub struct CompactSummary {
     pub externalized_receipts: u64,
     pub stripped_surfaces: u64,
     pub dropped_orphan_normalizations: u64,
+    pub dropped_legacy_hook_receipts: u64,
+    pub dropped_orphan_normalization_jobs: u64,
     pub deleted_cas_blobs: u64,
     pub deleted_cas_bytes: u64,
     pub before_sqlite_bytes: u64,
@@ -60,6 +63,13 @@ struct ReferenceClosure {
     observations: HashSet<SourceObservationId>,
     receipts: HashSet<SourceReceiptId>,
     occurrences: HashSet<HostOccurrenceId>,
+    protected_sources: HashSet<SourceInstanceId>,
+}
+
+struct LegacyHookCaptureInfo {
+    receipt_id: SourceReceiptId,
+    obs_id: SourceObservationId,
+    source_instance_id: SourceInstanceId,
 }
 
 struct NormalizationCmdInfo {
@@ -88,7 +98,7 @@ struct SessionCaptureCmd {
     watermark_draft: JournalEventDraft,
     surface_draft: Option<JournalEventDraft>,
     surface_dirty_draft: JournalEventDraft,
-    norm_dirty_draft: JournalEventDraft,
+    norm_dirty_draft: Option<JournalEventDraft>,
     revision_draft: Option<JournalEventDraft>,
 }
 
@@ -110,13 +120,15 @@ struct PendingNoiseSpan {
     first_watermark: SourceIngestWatermark,
     first_watermark_draft: JournalEventDraft,
     first_surface_dirty_draft: JournalEventDraft,
-    first_norm_dirty_draft: JournalEventDraft,
+    first_norm_dirty_draft: Option<JournalEventDraft>,
 }
 
 struct CompactPass {
     watermarks: BTreeMap<(SourceInstanceId, SourceRevision), SourceIngestWatermark>,
     pending_noise: Option<PendingNoiseSpan>,
     kept_obs_ids: HashSet<SourceObservationId>,
+    weak_session_obs_ids: HashSet<SourceObservationId>,
+    dropped_job_ids: HashSet<JobId>,
     state: StoreState,
     compacted_rows: Vec<JournalRow>,
     retained_cas_refs: BTreeSet<String>,
@@ -132,6 +144,8 @@ impl Default for CompactPass {
             watermarks: BTreeMap::new(),
             pending_noise: None,
             kept_obs_ids: HashSet::new(),
+            weak_session_obs_ids: HashSet::new(),
+            dropped_job_ids: HashSet::new(),
             state: StoreState::default(),
             compacted_rows: Vec::new(),
             retained_cas_refs: BTreeSet::new(),
@@ -245,7 +259,7 @@ fn collect_references(sqlite: &SqliteState) -> Result<ReferenceClosure, StoreErr
     sqlite.for_each_journal_command(|batch| {
         closure.before_events = closure.before_events.saturating_add(batch.len() as u64);
         let parsed = validate_and_parse_command(batch)?;
-        if is_pure_session_capture(&parsed) {
+        if is_pure_session_capture(&parsed) || extract_legacy_hook_capture(&parsed).is_some() {
             return Ok(());
         }
         if let Some(norm) = classify_normalization(&parsed) {
@@ -257,7 +271,24 @@ fn collect_references(sqlite: &SqliteState) -> Result<ReferenceClosure, StoreErr
             norm_commands.push(norm);
             return Ok(());
         }
-        for row in batch {
+        for (row, (payload, _, _)) in batch.iter().zip(&parsed) {
+            match payload {
+                JournalPayload::SourceCloseReconciliation(value) => {
+                    closure
+                        .protected_sources
+                        .extend(value.sources.iter().map(|s| s.source_instance_id.clone()));
+                }
+                JournalPayload::SourceRevisionRecorded(value) => {
+                    closure
+                        .protected_sources
+                        .insert(value.source_instance_id.clone());
+                }
+                JournalPayload::JobState(job) if job.kind == "physical_normalization" => {
+                    continue;
+                }
+                JournalPayload::JobLease(_) => continue,
+                _ => {}
+            }
             scan_row_ids(&row.payload_json, &mut closure);
         }
         Ok(())
@@ -350,9 +381,82 @@ fn is_pure_session_capture(parsed: &[(JournalPayload, u64, i64)]) -> bool {
         && observations == 1
         && watermarks == 1
         && surface_dirty == 1
-        && norm_dirty == 1
+        && norm_dirty <= 1
         && surfaces <= 1
         && revisions <= 1
+}
+
+fn extract_legacy_hook_capture(
+    parsed: &[(JournalPayload, u64, i64)],
+) -> Option<LegacyHookCaptureInfo> {
+    let mut receipt_info = None;
+    let mut obs_id = None;
+    let mut receipts = 0usize;
+    let mut observations = 0usize;
+    let mut watermarks = 0usize;
+    let mut surfaces = 0usize;
+    let mut surface_dirty = 0usize;
+    let mut norm_dirty = 0usize;
+    let mut recon_dirty = 0usize;
+
+    for (payload, _, _) in parsed {
+        match payload {
+            JournalPayload::SourceReceiptRecorded(value) => {
+                receipts += 1;
+                if matches!(
+                    value.source_kind,
+                    EvidenceSourceKind::PiHook | EvidenceSourceKind::CodexHook
+                ) && value.source_revision_mode == SourceRevisionMode::Append
+                    && value.close_watermark.is_none()
+                    && value.lifecycle.is_none()
+                {
+                    receipt_info =
+                        Some((value.source_receipt_id, value.source_instance_id.clone()));
+                }
+            }
+            JournalPayload::SourceObservationRecorded(value) => {
+                observations += 1;
+                obs_id = Some(value.source_observation_id);
+            }
+            JournalPayload::SourceIngestWatermark(_) => watermarks += 1,
+            JournalPayload::EvidenceSurfaceRecorded(_) => surfaces += 1,
+            JournalPayload::DirtyTarget(d) if d.target_kind == DirtyTargetKind::EvidenceSurface => {
+                surface_dirty += 1;
+            }
+            JournalPayload::DirtyTarget(d)
+                if d.target_kind == DirtyTargetKind::PhysicalNormalization =>
+            {
+                norm_dirty += 1;
+            }
+            JournalPayload::DirtyTarget(d)
+                if d.target_kind == DirtyTargetKind::CaptureReconciliation =>
+            {
+                recon_dirty += 1;
+            }
+            _ => return None,
+        }
+    }
+    let (receipt_id, source_instance_id) = receipt_info?;
+    let obs_id = obs_id?;
+    (receipts == 1
+        && observations == 1
+        && watermarks == 1
+        && surface_dirty == 1
+        && norm_dirty <= 1
+        && recon_dirty <= 1
+        && surfaces <= 1)
+        .then_some(LegacyHookCaptureInfo {
+            receipt_id,
+            obs_id,
+            source_instance_id,
+        })
+}
+
+fn is_job_only_command(parsed: &[(JournalPayload, u64, i64)]) -> bool {
+    !parsed.is_empty()
+        && parsed
+            .iter()
+            .all(|(p, _, _)| matches!(p, JournalPayload::JobState(_) | JournalPayload::JobLease(_)))
 }
 
 fn extract_session_capture(
@@ -419,7 +523,7 @@ fn extract_session_capture(
         watermark_draft: watermark_draft.ok_or(StoreError::StoreCorrupt)?,
         surface_draft,
         surface_dirty_draft: surface_dirty_draft.ok_or(StoreError::StoreCorrupt)?,
-        norm_dirty_draft: norm_dirty_draft.ok_or(StoreError::StoreCorrupt)?,
+        norm_dirty_draft,
         revision_draft,
     }))
 }
@@ -570,16 +674,69 @@ fn process_command(
 
     flush_pending_noise(pass)?;
 
+    if let Some(hook) = extract_legacy_hook_capture(&parsed)
+        && !refs.observations.contains(&hook.obs_id)
+        && !refs.receipts.contains(&hook.receipt_id)
+        && !refs.protected_sources.contains(&hook.source_instance_id)
+    {
+        pass.summary.dropped_legacy_hook_receipts += 1;
+        return Ok(());
+    }
+
     if let Some(norm) = classify_normalization(&parsed)
         && !norm.has_op_or_effect
         && !norm.occ_ids.iter().any(|id| refs.occurrences.contains(id))
         && norm
             .obs_ids
             .iter()
-            .any(|id| !pass.kept_obs_ids.contains(id))
+            .any(|id| !pass.kept_obs_ids.contains(id) || pass.weak_session_obs_ids.contains(id))
     {
         pass.summary.dropped_orphan_normalizations += 1;
         return Ok(());
+    }
+
+    if is_job_only_command(&parsed) {
+        let mut kept_drafts = Vec::with_capacity(batch.len());
+        let mut dropped_any = false;
+        for (row, (payload, _, _)) in batch.iter().zip(&parsed) {
+            match payload {
+                JournalPayload::JobState(job) if job.kind == "physical_normalization" => {
+                    let already_dropped = pass.dropped_job_ids.contains(&job.job_id);
+                    let target_orphan_or_weak = already_dropped
+                        || SourceObservationId::from_str(&job.target_revision).is_ok_and(
+                            |obs_id| {
+                                !pass.kept_obs_ids.contains(&obs_id)
+                                    || pass.weak_session_obs_ids.contains(&obs_id)
+                            },
+                        );
+                    if target_orphan_or_weak {
+                        if pass.dropped_job_ids.insert(job.job_id) {
+                            pass.summary.dropped_orphan_normalization_jobs += 1;
+                        }
+                        dropped_any = true;
+                        continue;
+                    }
+                }
+                JournalPayload::JobLease(lease) if pass.dropped_job_ids.contains(&lease.job_id) => {
+                    dropped_any = true;
+                    continue;
+                }
+                _ => {}
+            }
+            kept_drafts.push(draft_from_row(row, payload.clone()));
+        }
+        if dropped_any {
+            if kept_drafts.is_empty() {
+                return Ok(());
+            }
+            let rows = rebuild_command_rows(
+                batch[0].command_id,
+                batch[0].seq,
+                batch[0].ingested_at_us,
+                kept_drafts,
+            )?;
+            return emit_command(pass, rows);
+        }
     }
 
     // Rewrite standalone SourceIngestWatermark re-assertions (e.g. inside SessionImportEventRecorded)
@@ -645,6 +802,12 @@ fn emit_kept_session_capture(
         changed = true;
     }
 
+    if crate::session_import::is_weak_session_import_observation(&cap.observation, &cap.receipt)
+        && cap.norm_dirty_draft.take().is_some()
+    {
+        changed = true;
+    }
+
     let next_watermark =
         advance_session_watermark(&mut pass.watermarks, &cap.watermark, &cap.receipt)?;
     if next_watermark != cap.watermark {
@@ -669,7 +832,9 @@ fn emit_kept_session_capture(
         drafts.push(surface);
     }
     drafts.push(cap.surface_dirty_draft);
-    drafts.push(cap.norm_dirty_draft);
+    if let Some(norm_dirty) = cap.norm_dirty_draft {
+        drafts.push(norm_dirty);
+    }
 
     let rows = rebuild_command_rows(cap.command_id, cap.first_seq, cap.ingested_at_us, drafts)?;
     emit_command(pass, rows)
@@ -758,7 +923,11 @@ fn flush_pending_noise(pass: &mut CompactPass) -> Result<(), StoreError> {
     let mut obs_draft = span.first_obs_draft;
     let mut wm_draft = span.first_watermark_draft;
     let mut surf_dirty_draft = span.first_surface_dirty_draft;
-    let mut norm_dirty_draft = span.first_norm_dirty_draft;
+    let keep_norm_dirty =
+        !crate::session_import::is_weak_session_import_observation(&obs, &receipt);
+    let mut norm_dirty_draft = keep_norm_dirty
+        .then_some(span.first_norm_dirty_draft)
+        .flatten();
 
     let target_id = obs.source_observation_id.to_string();
     let seq_wm = receipt.source_sequence;
@@ -770,23 +939,19 @@ fn flush_pending_noise(pass: &mut CompactPass) -> Result<(), StoreError> {
         dirty.target_id = target_id.clone();
         dirty.source_watermark = seq_wm;
     }
-    if let JournalPayload::DirtyTarget(ref mut dirty) = norm_dirty_draft.payload {
+    if let Some(ref mut norm_draft) = norm_dirty_draft
+        && let JournalPayload::DirtyTarget(ref mut dirty) = norm_draft.payload
+    {
         dirty.target_id = target_id;
         dirty.source_watermark = seq_wm;
     }
 
-    let rows = rebuild_command_rows(
-        span.command_id,
-        span.first_seq,
-        span.ingested_at_us,
-        vec![
-            receipt_draft,
-            obs_draft,
-            wm_draft,
-            surf_dirty_draft,
-            norm_dirty_draft,
-        ],
-    )?;
+    let mut drafts = vec![receipt_draft, obs_draft, wm_draft, surf_dirty_draft];
+    if let Some(norm_draft) = norm_dirty_draft {
+        drafts.push(norm_draft);
+    }
+
+    let rows = rebuild_command_rows(span.command_id, span.first_seq, span.ingested_at_us, drafts)?;
     emit_command(pass, rows)
 }
 
@@ -928,15 +1093,19 @@ fn emit_command(pass: &mut CompactPass, rows: Vec<JournalRow>) -> Result<(), Sto
         pass.last_event_hash = event_tip_hash(row.seq, &row.command_hash, &row.content_hash)?;
     }
 
+    let mut cmd_receipt: Option<&SourceReceipt> = None;
+    let mut cmd_obs: Option<&SourceObservation> = None;
     for (payload, _, _) in &parsed {
         match payload {
             JournalPayload::SourceObservationRecorded(obs) => {
                 pass.kept_obs_ids.insert(obs.source_observation_id);
+                cmd_obs = Some(obs.as_ref());
             }
             JournalPayload::SourceReceiptRecorded(receipt) => {
                 if receipt.archive_mode != SourceArchiveMode::ExternalIndexed {
                     pass.retained_cas_refs.insert(receipt.cas_ref.clone());
                 }
+                cmd_receipt = Some(receipt.as_ref());
             }
             JournalPayload::WorkArtifactRecorded(value) => {
                 if let Some(id) = value.revision.content_blob_ref {
@@ -970,6 +1139,11 @@ fn emit_command(pass: &mut CompactPass, rows: Vec<JournalRow>) -> Result<(), Sto
             }
             _ => {}
         }
+    }
+    if let (Some(obs), Some(receipt)) = (cmd_obs, cmd_receipt)
+        && crate::session_import::is_weak_session_import_observation(obs, receipt)
+    {
+        pass.weak_session_obs_ids.insert(obs.source_observation_id);
     }
 
     let state = std::mem::take(&mut pass.state);
@@ -1446,164 +1620,335 @@ mod tests {
         );
         writer.commit(&c6, 600).await.unwrap();
 
-        // 4) Non-session Exact CAS blob (live hook) must survive GC untouched.
-        let hook_protected = protect(b"{\"hook\":\"live_event\"}", &key).unwrap();
-        let hook_digest = cas.put(&hook_protected).unwrap();
-        let hook_cas_ref = hook_digest.as_hex();
-        let hook_source = SourceInstanceId::parse("pi-hook:live-1").unwrap();
-        let hook_rev = SourceRevision::parse("hook-rev-1").unwrap();
-        let hook_rec_id = SourceRecordIdentity::parse("seq:1").unwrap();
-        let hook_receipt_id = source_receipt_id(&hook_source, &hook_rev, &hook_rec_id).unwrap();
-        let hook_obs_id = source_observation_id(&hook_source, &hook_rev, &hook_rec_id).unwrap();
-        let hook_len = hook_protected.protected_bytes().len() as u64;
-        let hook_fp =
-            encode_hex(&payload_fingerprint(1, hook_protected.protected_bytes(), None).unwrap());
-        let hook_receipt = SourceReceipt {
-            source_receipt_id: hook_receipt_id,
-            source_observation_id: hook_obs_id,
-            source_instance_id: hook_source.clone(),
-            source_kind: EvidenceSourceKind::PiHook,
-            identity_domain: "pi-hook-v1".into(),
-            source_ref: "session:live-1".into(),
-            source_session_ref: "live-1".into(),
-            source_revision: hook_rev.clone(),
-            source_record_identity: hook_rec_id.clone(),
-            identity_strength: IdentityStrength::StableSourceSequence,
-            source_sequence: 1,
-            source_sequence_origin: Some(0),
-            task_id: None,
-            repository_instance_id: None,
-            worktree_instance_id: None,
-            source_byte_range: None,
-            spool_byte_range: EvidenceByteRange {
-                start: 0,
-                end: hook_len,
-            },
-            source_revision_mode: SourceRevisionMode::Append,
-            previous_source_revision: None,
-            close_watermark: None,
-            observation_role: ObservationRole::StateProbe,
-            unsupported_record_classification: None,
-            capture_completeness: CaptureCompleteness::Complete,
-            archive_mode: SourceArchiveMode::Exact,
-            cas_ref: hook_cas_ref.clone(),
-            protected_length: hook_len,
-            protected_presentation: None,
-            original_length: hook_len,
-            protected_secret_digest: None,
-            redaction_spans: Vec::new(),
-            adapter_revision: 1,
-            adapter_manifest_ref: "pi-hook-v1".into(),
-            eligible_event_manifest_ref: "pi-hook-events-v1".into(),
-            parser_revision: 1,
-            canonicalization_revision: 1,
-            detector_revision: 1,
-            redaction_revision: 1,
-            protection_key_generation: 1,
-            event_time_us: 1_700_000_000_000_000,
-            recorded_at_us: 1_700_000_000_000_000,
-            event_time_provenance: None,
-            lifecycle: None,
-        };
-        let hook_obs = SourceObservation {
-            source_observation_id: hook_obs_id,
-            source_instance_id: hook_source.clone(),
-            source_revision: hook_rev.clone(),
-            source_record_identity: hook_rec_id,
-            observation_role: ObservationRole::StateProbe,
-            identity_strength: IdentityStrength::StableSourceSequence,
-            payload_fingerprint: hook_fp,
-            source_receipt_ref: hook_receipt_id,
-            source_role: SourceRole::Host,
-            content_trust: ContentTrust::Observed,
-            capture_completeness: CaptureCompleteness::Complete,
-            adapter_revision: 1,
-            parser_revision: 1,
-            canonicalization_revision: 1,
-            detector_revision: 1,
-            redaction_revision: 1,
-            correlation: HostCorrelationEvidence {
-                occurrence_schema_version: 1,
-                host_instance_id: None,
-                host_trace_lineage_id: None,
-                host_lane_key: None,
-                canonical_event_family: None,
-                native_request_id: None,
-                physical_execution_ordinal: None,
-                pairing_role: ObservationRole::StateProbe,
-                field_provenance: Vec::new(),
-                adapter_manifest_ref: "pi-hook-v1".into(),
+        // 4) Unreferenced legacy PiHook capture -> must be pruned and its CAS blob reclaimed.
+        let make_hook_capture = |instance: &str, body: &[u8]| {
+            let protected = protect(body, &key).unwrap();
+            let digest = cas.put(&protected).unwrap();
+            let cas_ref = digest.as_hex();
+            let source = SourceInstanceId::parse(instance).unwrap();
+            let rev = SourceRevision::parse("hook-rev-1").unwrap();
+            let rec_id = SourceRecordIdentity::parse("seq:1").unwrap();
+            let receipt_id = source_receipt_id(&source, &rev, &rec_id).unwrap();
+            let obs_id = source_observation_id(&source, &rev, &rec_id).unwrap();
+            let len = protected.protected_bytes().len() as u64;
+            let fp =
+                encode_hex(&payload_fingerprint(1, protected.protected_bytes(), None).unwrap());
+            let receipt = SourceReceipt {
+                source_receipt_id: receipt_id,
+                source_observation_id: obs_id,
+                source_instance_id: source.clone(),
+                source_kind: EvidenceSourceKind::PiHook,
+                identity_domain: "pi-hook-v1".into(),
+                source_ref: format!("session:{instance}"),
+                source_session_ref: instance.into(),
+                source_revision: rev.clone(),
+                source_record_identity: rec_id.clone(),
+                identity_strength: IdentityStrength::StableSourceSequence,
+                source_sequence: 1,
+                source_sequence_origin: Some(0),
+                task_id: None,
+                repository_instance_id: None,
+                worktree_instance_id: None,
+                source_byte_range: None,
+                spool_byte_range: EvidenceByteRange { start: 0, end: len },
+                source_revision_mode: SourceRevisionMode::Append,
+                previous_source_revision: None,
+                close_watermark: None,
+                observation_role: ObservationRole::StateProbe,
+                unsupported_record_classification: None,
+                capture_completeness: CaptureCompleteness::Complete,
+                archive_mode: SourceArchiveMode::Exact,
+                cas_ref,
+                protected_length: len,
+                protected_presentation: None,
+                original_length: len,
+                protected_secret_digest: None,
+                redaction_spans: Vec::new(),
                 adapter_revision: 1,
-                strong_gate_receipt_ref: None,
-                admission: CorrelationAdmission::Unavailable,
-                partial_correlation_ref: None,
-                possible_duplicate_group_id: None,
+                adapter_manifest_ref: "pi-hook-v1".into(),
+                eligible_event_manifest_ref: "pi-hook-events-v1".into(),
+                parser_revision: 1,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                protection_key_generation: 1,
+                event_time_us: 1_700_000_000_000_000,
+                recorded_at_us: 1_700_000_000_000_000,
+                event_time_provenance: None,
+                lifecycle: None,
+            };
+            let obs = SourceObservation {
+                source_observation_id: obs_id,
+                source_instance_id: source.clone(),
+                source_revision: rev.clone(),
+                source_record_identity: rec_id,
+                observation_role: ObservationRole::StateProbe,
+                identity_strength: IdentityStrength::StableSourceSequence,
+                payload_fingerprint: fp,
+                source_receipt_ref: receipt_id,
+                source_role: SourceRole::Host,
+                content_trust: ContentTrust::Observed,
+                capture_completeness: CaptureCompleteness::Complete,
+                adapter_revision: 1,
+                parser_revision: 1,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                correlation: HostCorrelationEvidence {
+                    occurrence_schema_version: 1,
+                    host_instance_id: None,
+                    host_trace_lineage_id: None,
+                    host_lane_key: None,
+                    canonical_event_family: None,
+                    native_request_id: None,
+                    physical_execution_ordinal: None,
+                    pairing_role: ObservationRole::StateProbe,
+                    field_provenance: Vec::new(),
+                    adapter_manifest_ref: "pi-hook-v1".into(),
+                    adapter_revision: 1,
+                    strong_gate_receipt_ref: None,
+                    admission: CorrelationAdmission::Unavailable,
+                    partial_correlation_ref: None,
+                    possible_duplicate_group_id: None,
+                },
+                scope_effect_claims: Vec::new(),
+                source_local_evidence: None,
+            };
+            let wm = SourceIngestWatermark {
+                source_instance_id: source,
+                source_revision: rev,
+                source_sequence: 1,
+                confirmed_prefix_digest: None,
+                earlier_prefix: None,
+            };
+            let draft = |payload| JournalEventDraft {
+                occurred_at_us: 1_700_000_000_000_000,
+                source_kind: SourceKind::Hook,
+                scope: EventScope::default(),
+                causation_id: None,
+                correlation_id: None,
+                effective_config_hash: [1; 32],
+                algorithm_revision: "capture-ingest-v1".into(),
+                payload,
+            };
+            let cmd = JournalCommand::new(
+                CommandId::new_v7(),
+                vec![
+                    draft(JournalPayload::SourceReceiptRecorded(Box::new(receipt))),
+                    draft(JournalPayload::SourceObservationRecorded(Box::new(obs))),
+                    draft(JournalPayload::SourceIngestWatermark(wm)),
+                    draft(JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::EvidenceSurface,
+                        target_id: obs_id.to_string(),
+                        algorithm_revision: "evidence-surface-v1".into(),
+                        source_watermark: 1,
+                    })),
+                    draft(JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::PhysicalNormalization,
+                        target_id: obs_id.to_string(),
+                        algorithm_revision: "physical-norm-v1".into(),
+                        source_watermark: 1,
+                    })),
+                ],
+            )
+            .unwrap();
+            (cmd, obs_id, digest)
+        };
+
+        let (unreferenced_hook_cmd, unreferenced_hook_obs, unreferenced_hook_digest) =
+            make_hook_capture("pi-hook:unreferenced-1", b"{\"hook\":\"drop_me\"}");
+        writer.commit(&unreferenced_hook_cmd, 700).await.unwrap();
+
+        // 5) Referenced legacy PiHook capture (cited by an Atom) -> must survive with its CAS blob.
+        let (referenced_hook_cmd, referenced_hook_obs, referenced_hook_digest) =
+            make_hook_capture("pi-hook:referenced-1", b"{\"hook\":\"keep_me\"}");
+        writer.commit(&referenced_hook_cmd, 750).await.unwrap();
+        let pin_atom = evertrace_domain::semantic::Atom {
+            atom_id: evertrace_domain::ids::AtomId::new_v7(),
+            revision_id: evertrace_domain::revision::RevisionId::new_v7(),
+            parent_revision_id: None,
+            kind: evertrace_domain::semantic::AtomKind::Claim,
+            epistemic_status: evertrace_domain::semantic::EpistemicStatus::Unverified,
+            lifecycle_status: evertrace_domain::semantic::AtomLifecycleStatus::Active,
+            authority: evertrace_domain::semantic::AtomAuthority::AgentInferred,
+            value: evertrace_domain::semantic::AtomValue {
+                text: "Pin referenced legacy hook".into(),
+                subject: "hook".into(),
+                predicate: "pinned".into(),
+                object: None,
+                qualifiers: Vec::new(),
+                critical_revision_refs: Vec::new(),
             },
-            scope_effect_claims: Vec::new(),
-            source_local_evidence: None,
+            scope: evertrace_domain::semantic::AtomScope::Global,
+            condition_ir_version: 1,
+            applicability_expr: evertrace_domain::semantic::ApplicabilityExpr::Constraint(
+                evertrace_domain::semantic::ConstraintExpr::Exists {
+                    field: evertrace_domain::semantic::ConstraintField::Phase,
+                },
+            ),
+            future_cue_lifecycle_exprs: None,
+            validity_interval: evertrace_domain::semantic::ValidityInterval {
+                valid_from_us: 1,
+                valid_until_us: None,
+            },
+            provenance: vec![evertrace_domain::semantic::AtomProvenance::AgentClaimed],
+            user_authorization_provenance: None,
+            policy_authority_provenance: None,
+            source_observation_refs: vec![referenced_hook_obs],
+            evidence_refs: vec![referenced_hook_obs.to_string()],
+            supersedes_revision_refs: Vec::new(),
+            supports_revision_refs: Vec::new(),
+            contradicts_revision_refs: Vec::new(),
+            accepted_proposal_id: None,
+            accepted_proposal_revision_id: None,
+            created_at_us: 800,
         };
-        let hook_wm = SourceIngestWatermark {
-            source_instance_id: hook_source,
-            source_revision: hook_rev,
-            source_sequence: 1,
-            confirmed_prefix_digest: None,
-            earlier_prefix: None,
+        let pin_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                800,
+                [1; 32],
+                "test-pin-v1",
+                JournalPayload::AtomRecorded(Box::new(pin_atom)),
+            )],
+        )
+        .unwrap();
+        writer.commit(&pin_cmd, 800).await.unwrap();
+
+        // 6) Orphan/weak physical_normalization jobs (standalone + leased, and co-batched with
+        //    an unrelated objects_projection job that must be preserved).
+        let job_budget = crate::JobBudget {
+            max_items: 1,
+            max_bytes: None,
+            max_wall_time_ms: 5_000,
+            max_input_tokens: None,
+            max_output_tokens: None,
+            max_calls: None,
         };
-        let hook_draft = |payload| JournalEventDraft {
-            occurred_at_us: 1_700_000_000_000_000,
-            source_kind: SourceKind::Hook,
-            scope: EventScope::default(),
-            causation_id: None,
-            correlation_id: None,
-            effective_config_hash: [1; 32],
-            algorithm_revision: "capture-ingest-v1".into(),
-            payload,
+        let dropped_hook_job_id = JobId::new_v7();
+        let dropped_hook_job = crate::DurableJob {
+            job_id: dropped_hook_job_id,
+            idempotency_key: format!("physical_normalization:{unreferenced_hook_obs}"),
+            target_revision: unreferenced_hook_obs.to_string(),
+            target_watermark: 1,
+            target_generation: 1,
+            kind: "physical_normalization".into(),
+            algorithm_revision: "capture-reconcile-v1".into(),
+            model_id: None,
+            priority: 1,
+            state: crate::JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [1; 32],
+            budget: job_budget.clone(),
+            terminal: None,
+            lease_until_us: None,
         };
-        let hook_cmd = JournalCommand::new(
+        let weak_msg_job = crate::DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: format!("physical_normalization:{msg_obs}"),
+            target_revision: msg_obs.to_string(),
+            target_watermark: 620,
+            target_generation: 620,
+            kind: "physical_normalization".into(),
+            algorithm_revision: "capture-reconcile-v1".into(),
+            model_id: None,
+            priority: 1,
+            state: crate::JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [1; 32],
+            budget: job_budget.clone(),
+            terminal: None,
+            lease_until_us: None,
+        };
+        let kept_proj_job_id = JobId::new_v7();
+        let kept_proj_job = crate::DurableJob {
+            job_id: kept_proj_job_id,
+            idempotency_key: "objects_projection:1".into(),
+            target_revision: "1".into(),
+            target_watermark: 1,
+            target_generation: 1,
+            kind: "objects_projection".into(),
+            algorithm_revision: "objects-projection-v1".into(),
+            model_id: None,
+            priority: 1,
+            state: crate::JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [1; 32],
+            budget: job_budget,
+            terminal: None,
+            lease_until_us: None,
+        };
+        let queue_hook_job_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                850,
+                [1; 32],
+                "capture-reconcile-v1",
+                JournalPayload::JobState(dropped_hook_job),
+            )],
+        )
+        .unwrap();
+        writer.commit(&queue_hook_job_cmd, 850).await.unwrap();
+        let lease_hook_job_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                860,
+                [1; 32],
+                "capture-reconcile-v1",
+                JournalPayload::JobLease(crate::JobLease {
+                    job_id: dropped_hook_job_id,
+                    attempt: 2,
+                    target_generation: 1,
+                    lease_until_us: 900,
+                }),
+            )],
+        )
+        .unwrap();
+        writer.commit(&lease_hook_job_cmd, 860).await.unwrap();
+        let mixed_batch_cmd = JournalCommand::new(
             CommandId::new_v7(),
             vec![
-                hook_draft(JournalPayload::SourceReceiptRecorded(Box::new(
-                    hook_receipt,
-                ))),
-                hook_draft(JournalPayload::SourceObservationRecorded(Box::new(
-                    hook_obs,
-                ))),
-                hook_draft(JournalPayload::SourceIngestWatermark(hook_wm)),
-                hook_draft(JournalPayload::DirtyTarget(DirtyTarget {
-                    target_kind: DirtyTargetKind::EvidenceSurface,
-                    target_id: hook_obs_id.to_string(),
-                    algorithm_revision: "evidence-surface-v1".into(),
-                    source_watermark: 1,
-                })),
-                hook_draft(JournalPayload::DirtyTarget(DirtyTarget {
-                    target_kind: DirtyTargetKind::PhysicalNormalization,
-                    target_id: hook_obs_id.to_string(),
-                    algorithm_revision: "physical-norm-v1".into(),
-                    source_watermark: 1,
-                })),
+                JournalEventDraft::runtime(
+                    870,
+                    [1; 32],
+                    "capture-reconcile-v1",
+                    JournalPayload::JobState(weak_msg_job),
+                ),
+                JournalEventDraft::runtime(
+                    870,
+                    [1; 32],
+                    "objects-projection-v1",
+                    JournalPayload::JobState(kept_proj_job),
+                ),
             ],
         )
         .unwrap();
-        writer.commit(&hook_cmd, 700).await.unwrap();
+        writer.commit(&mixed_batch_cmd, 870).await.unwrap();
         drop(writer);
 
         // Run compaction!
         let summary = compact_externalized_sessions(&data_dir).await.unwrap();
         assert_eq!(summary.coalesced_noise_receipts, 3); // (3-1) + (2-1)
         assert_eq!(summary.stripped_surfaces, 3); // c2, c3, c6
-        assert_eq!(summary.deleted_cas_blobs, 6); // all 6 session blobs removed
+        assert_eq!(summary.dropped_legacy_hook_receipts, 1); // unreferenced PiHook dropped
+        assert_eq!(summary.dropped_orphan_normalization_jobs, 2); // dropped hook + weak msg jobs
+        assert_eq!(summary.deleted_cas_blobs, 7); // 6 session blobs + 1 unreferenced hook blob
         assert!(summary.after_events < summary.before_events);
 
-        // Session CAS blobs are deleted; live hook Exact CAS blob is preserved.
+        // Session blobs + unreferenced hook blob are deleted; referenced hook blob survives.
         for deleted in [cas1, cas2, cas3, cas4, cas5, cas6] {
             assert!(
                 !cas.blob_path(&CasStore::parse_digest(&deleted).unwrap())
                     .exists()
             );
         }
-        assert!(cas.blob_path(&hook_digest).exists());
+        assert!(!cas.blob_path(&unreferenced_hook_digest).exists());
+        assert!(cas.blob_path(&referenced_hook_digest).exists());
 
-        // Reopen with strict --verify-journal and verify core Message surface & search survive.
+        // Reopen with strict --verify-journal and verify preserved objects & stripped jobs/dirty.
         let verified = JournalWriter::open_with_options(
             &data_dir,
             StoreOpenOptions {
@@ -1613,26 +1958,42 @@ mod tests {
         .await
         .unwrap();
         let search_rows = verified.search_rows().await.unwrap();
-        assert_eq!(search_rows.len(), 1);
-        assert!(
-            search_rows[0]
-                .text
+        assert_eq!(search_rows.len(), 2); // 1 preserved Message surface + 1 pinning Atom
+        assert!(search_rows.iter().any(|row| {
+            row.text
                 .contains("Preserve this key architectural decision")
-        );
+        }));
+        let obj_rows = verified.object_rows().await.unwrap();
         let expected_surface_row_id = format!("projection:evidence_surface:{msg_obs}");
-        let surface_row = verified
-            .object_rows()
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|row| row.row_id == expected_surface_row_id);
-        assert!(surface_row.is_some());
+        assert!(
+            obj_rows
+                .iter()
+                .any(|row| row.row_id == expected_surface_row_id)
+        );
+        assert!(
+            !obj_rows
+                .iter()
+                .any(|row| row.row_id == format!("runtime:dirty:physical_normalization:{msg_obs}"))
+        );
+        assert!(
+            obj_rows
+                .iter()
+                .any(|row| row.row_id == format!("runtime:job:{kept_proj_job_id}"))
+        );
+        assert!(
+            !obj_rows
+                .iter()
+                .any(|row| row.row_id == format!("runtime:job:{dropped_hook_job_id}"))
+        );
         drop(verified);
 
-        // Running compaction a second time must be idempotent (0 coalesced, 0 deleted).
+        // Running compaction a second time must be strictly idempotent.
         let second = compact_externalized_sessions(&data_dir).await.unwrap();
         assert_eq!(second.coalesced_noise_receipts, 0);
         assert_eq!(second.stripped_surfaces, 0);
+        assert_eq!(second.dropped_legacy_hook_receipts, 0);
+        assert_eq!(second.dropped_orphan_normalization_jobs, 0);
+        assert_eq!(second.dropped_orphan_normalizations, 0);
         assert_eq!(second.deleted_cas_blobs, 0);
         assert_eq!(second.after_events, summary.after_events);
     }

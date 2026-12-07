@@ -45,6 +45,14 @@ pub async fn compact(config: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
         "dropped_orphan_normalizations={}",
         summary.dropped_orphan_normalizations
     );
+    println!(
+        "dropped_legacy_hook_receipts={}",
+        summary.dropped_legacy_hook_receipts
+    );
+    println!(
+        "dropped_orphan_normalization_jobs={}",
+        summary.dropped_orphan_normalization_jobs
+    );
     println!("deleted_cas_blobs={}", summary.deleted_cas_blobs);
     println!("deleted_cas_bytes={}", summary.deleted_cas_bytes);
     println!("before_sqlite_bytes={}", summary.before_sqlite_bytes);
