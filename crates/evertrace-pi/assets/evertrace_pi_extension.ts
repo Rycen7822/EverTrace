@@ -11,6 +11,7 @@ const MAX_PAYLOAD_BYTES = 64 * 1024;
 const MAX_ACTIVE_BASH_BYTES = 256 * 1024;
 const MAX_TOOL_INPUT_BYTES = 16 * 1024;
 const VALID_START_REASONS = new Set(["startup", "new", "resume", "fork", "reload"]);
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
 interface PiContext {
   cwd?: string; model?: { provider?: string; id?: string };
@@ -35,29 +36,6 @@ function boundJsonValue(value: unknown, maxBytes: number): unknown {
     if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") <= maxBytes) return safe;
     return { _truncated: true, preview: truncateUtf8(serialized ?? "", Math.max(0, maxBytes - 128)) };
   } catch { return { _truncated: true }; }
-}
-function buildToolResponse(event: Record<string, unknown>): Record<string, unknown> {
-  const parts: string[] = [];
-  if (Array.isArray(event.content)) {
-    for (const block of event.content) {
-      if (!block || typeof block !== "object") continue;
-      const rec = block as Record<string, unknown>;
-      if (rec.type === "text" && typeof rec.text === "string") parts.push(rec.text);
-      else if (rec.type === "image") parts.push("[image]");
-    }
-  }
-  if (event.structuredContent !== undefined) {
-    try { const s = JSON.stringify(event.structuredContent); if (s) parts.push(s); } catch {}
-  }
-  const isError = Boolean(event.isError);
-  let limit = MAX_PAYLOAD_BYTES - 256, text = truncateUtf8(parts.join("\n"), limit);
-  while (limit > 0) {
-    const response = { isError, text };
-    if (Buffer.byteLength(JSON.stringify(response), "utf8") <= MAX_PAYLOAD_BYTES) return response;
-    limit = Math.floor(limit * 0.75);
-    text = truncateUtf8(text, limit);
-  }
-  return { isError, text: "" };
 }
 function readRecoveryPolicy(): { active: boolean; timeoutMs: number } {
   const fallback = { active: false, timeoutMs: 2_000 };
@@ -139,14 +117,12 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
     pendingFresh = Boolean(info?.sessionFile && (source === "startup" || source === "new") && !existsSync(info.sessionFile));
     if (info) invokeHook({ ...baseEvent(info, "SessionStart"), source }, 500);
   });
-  // D4: Zero Recall Cue injection — lightweight observation only; always returns undefined.
+  // D4: Zero Recall Cue injection — lightweight session notification only; always returns undefined.
   pi.on("before_agent_start", (event, ctx) => {
     if (event.messageType !== "user") return undefined;
     turnId = nextTurnId(0); turnIdFromPrompt = true;
     const info = readContext(ctx);
-    if (!info) return undefined;
-    const prompt = typeof event.prompt === "string" ? truncateUtf8(event.prompt, MAX_PAYLOAD_BYTES) : "";
-    invokeHook({ ...baseEvent(info, "UserPromptSubmit"), turn_id: turnId, prompt }, 500);
+    if (info) invokeHook({ ...baseEvent(info, "UserPromptSubmit"), turn_id: turnId, prompt: "" }, 500);
     return undefined;
   });
   pi.on("message_start", (_event, ctx) => confirmFresh(ctx));
@@ -170,27 +146,27 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
       }
       return undefined;
     }
+    if (READ_ONLY_TOOLS.has(toolName)) return undefined;
+    const policy = readRecoveryPolicy();
+    if (!policy.active) return undefined;
+    const timeoutMs = Math.min(125_000, Math.max(2_000, policy.timeoutMs + 2_000));
+    let payload: unknown;
     if (toolName === "bash") {
-      const policy = readRecoveryPolicy();
-      const timeoutMs = policy.active ? Math.min(125_000, Math.max(2_000, policy.timeoutMs + 2_000)) : 5_000;
-      let payload: unknown = { ...envelope, tool_input: boundJsonValue(event.input, MAX_PAYLOAD_BYTES) };
-      if (policy.active) {
-        let serialized = "";
-        try { serialized = JSON.stringify({ ...envelope, tool_input: event.input ?? {} }) ?? ""; } catch { serialized = ""; }
-        if (!serialized || Buffer.byteLength(serialized, "utf8") > MAX_ACTIVE_BASH_BYTES) {
-          return { block: true, reason: "Blocked by EverTrace recovery barrier: bash input exceeds preflight size limit" };
-        }
-        payload = serialized;
+      let serialized = "";
+      try { serialized = JSON.stringify({ ...envelope, tool_input: event.input ?? {} }) ?? ""; } catch { serialized = ""; }
+      if (!serialized || Buffer.byteLength(serialized, "utf8") > MAX_ACTIVE_BASH_BYTES) {
+        return { block: true, reason: "Blocked by EverTrace recovery barrier: bash input exceeds preflight size limit" };
       }
-      const res = invokeHook(payload, timeoutMs), decision = extractBlockDecision(res.out);
-      if (decision) return decision;
-      const specific = res.out?.hookSpecificOutput as Record<string, unknown> | undefined;
-      if (policy.active && (!res.ok || specific?.permissionDecision !== "allow")) {
-        return { block: true, reason: "Blocked by EverTrace recovery barrier: hook preflight did not confirm allow" };
-      }
-      return undefined;
+      payload = serialized;
+    } else {
+      payload = { ...envelope, tool_input: boundJsonValue(event.input, MAX_TOOL_INPUT_BYTES) };
     }
-    invokeHook({ ...envelope, tool_input: boundJsonValue(event.input, MAX_TOOL_INPUT_BYTES) }, 500);
+    const res = invokeHook(payload, timeoutMs), decision = extractBlockDecision(res.out);
+    if (decision) return decision;
+    const specific = res.out?.hookSpecificOutput as Record<string, unknown> | undefined;
+    if (!res.ok || specific?.permissionDecision !== "allow") {
+      return { block: true, reason: "Blocked by EverTrace recovery barrier: hook preflight did not confirm allow" };
+    }
     return undefined;
   });
   pi.on("tool_result", (event, ctx) => {
@@ -198,10 +174,10 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
     const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : "";
     if (!toolName || !toolCallId || toolName === EVERTRACE_TOOL) return undefined;
     const info = readContext(ctx);
-    if (!info) return undefined;
+    if (!info?.sessionFile) return undefined;
     invokeHook({
       ...baseEvent(info, "PostToolUse"), turn_id: ensureTurnId(), tool_name: toolName, tool_use_id: toolCallId,
-      tool_input: boundJsonValue(event.input, MAX_TOOL_INPUT_BYTES), tool_response: buildToolResponse(event),
+      tool_input: {}, tool_response: {},
     }, 500);
     return undefined;
   });

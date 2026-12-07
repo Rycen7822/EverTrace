@@ -79,33 +79,136 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
             binding_rewrite(&snapshot, bytes)
         }
         (None, Some(native), None, None, None) => {
-            let native_cwd = std::path::PathBuf::from(&native.cwd);
-            let mut normalized =
-                CaptureHookInput::from_native(native, snapshot.generation).map_err(|_| ())?;
-            normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
-            capture(snapshot, normalized, Some(native_cwd), started)
+            native.validate_host_fields().map_err(|_| ())?;
+            match native.hook_event_name {
+                NativeToolUseEvent::PreToolUse
+                    if native.host_kind == NativeHostKind::Pi
+                        && snapshot.recovery_gate == RecoveryGateMode::Active =>
+                {
+                    if evertrace_pi::recovery::is_pi_read_only_tool(&native.tool_name) {
+                        return Ok(());
+                    }
+                    let is_bash = native.tool_name == "bash";
+                    let native_cwd = std::path::PathBuf::from(&native.cwd);
+                    let raw = std::str::from_utf8(bytes).map_err(|_| ())?;
+                    let mut normalized = CaptureHookInput::from_native(native, snapshot.generation)
+                        .map_err(|_| ())?;
+                    normalized.payload = raw.to_owned();
+                    pi_recovery_pretool(snapshot, normalized, native_cwd, is_bash, started)
+                }
+                NativeToolUseEvent::PostToolUse => {
+                    let fresh_cwd = (native.host_kind == NativeHostKind::Pi).then_some(native.cwd);
+                    notify_session_source(
+                        &snapshot,
+                        started,
+                        native.session_id,
+                        native.transcript_path,
+                        native.agent_id,
+                        fresh_cwd,
+                    )
+                }
+                NativeToolUseEvent::PreToolUse => Ok(()),
+            }
         }
         (None, None, Some(submission), None, None) => {
-            let mut normalized = CaptureHookInput::from_submission(submission, snapshot.generation)
-                .map_err(|_| ())?;
-            normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
-            capture(snapshot, normalized, None, started)
+            let fresh_cwd = (submission.host_kind == NativeHostKind::Pi).then_some(submission.cwd);
+            notify_session_source(
+                &snapshot,
+                started,
+                submission.session_id,
+                submission.transcript_path,
+                submission.agent_id,
+                fresh_cwd,
+            )
         }
         (None, None, None, Some(session_start), None) => {
-            let mut normalized =
-                CaptureHookInput::from_session_start(session_start, snapshot.generation)
-                    .map_err(|_| ())?;
-            normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
-            capture(snapshot, normalized, None, started)
+            let fresh_cwd = (session_start.host_kind == NativeHostKind::Pi
+                && matches!(session_start.source.as_str(), "startup" | "new"))
+            .then_some(session_start.cwd);
+            notify_session_source(
+                &snapshot,
+                started,
+                session_start.session_id,
+                session_start.transcript_path,
+                None,
+                fresh_cwd,
+            )
         }
-        (None, None, None, None, Some(stop)) => {
-            let mut normalized =
-                CaptureHookInput::from_stop(stop, snapshot.generation).map_err(|_| ())?;
-            normalized.payload = std::str::from_utf8(bytes).map_err(|_| ())?.to_owned();
-            capture(snapshot, normalized, None, started)
-        }
+        (None, None, None, None, Some(stop)) => notify_session_source(
+            &snapshot,
+            started,
+            stop.session_id,
+            stop.transcript_path,
+            None,
+            None,
+        ),
         _ => Err(()),
     }
+}
+
+fn notify_session_source(
+    snapshot: &RuntimeSnapshot,
+    started: Instant,
+    session_id: String,
+    transcript_path: Option<String>,
+    agent_id: Option<String>,
+    fresh_session_cwd: Option<String>,
+) -> Result<(), ()> {
+    let Some(transcript_path) = transcript_path else {
+        return Ok(());
+    };
+    let request = evertrace_protocol::command::ObserveSessionSourceCommand {
+        session_id,
+        transcript_path,
+        agent_id,
+        fresh_session_cwd,
+    };
+    if !request.validate() {
+        return Ok(());
+    }
+    let timeout = CHILD_TIMEOUT.saturating_sub(started.elapsed());
+    if timeout >= Duration::from_millis(1) {
+        let _ = request_session_source_observation_sync(
+            &snapshot.recovery_socket_path,
+            env!("CARGO_PKG_VERSION"),
+            request,
+            timeout,
+        );
+    }
+    Ok(())
+}
+
+fn pi_recovery_pretool(
+    snapshot: RuntimeSnapshot,
+    normalized: CaptureHookInput,
+    native_cwd: std::path::PathBuf,
+    is_bash: bool,
+    started: Instant,
+) -> Result<(), ()> {
+    if is_bash {
+        match evertrace_pi::recovery::check_pi_bash_command_budget(&normalized.payload) {
+            evertrace_pi::recovery::PiBashInputCheck::Classifiable => {}
+            evertrace_pi::recovery::PiBashInputCheck::MissingOrTruncated => {
+                let _ = emit_pi_recovery_block(
+                    io::stdout().lock(),
+                    "Blocked by EverTrace recovery barrier: bash command missing or truncated",
+                );
+                return Ok(());
+            }
+            evertrace_pi::recovery::PiBashInputCheck::ExceedsClassifierBudget => {
+                let _ = emit_pi_recovery_block(
+                    io::stdout().lock(),
+                    "Blocked by EverTrace recovery barrier: bash command exceeds classifier budget",
+                );
+                return Ok(());
+            }
+        }
+    }
+    if !recovery_candidate_matches_at(&snapshot, &normalized, &native_cwd) {
+        let _ = emit_pi_recovery_allow(io::stdout().lock());
+        return Ok(());
+    }
+    capture(snapshot, normalized, Some(native_cwd), started)
 }
 
 fn read_input() -> Result<Vec<u8>, ()> {
@@ -203,8 +306,9 @@ fn capture(
         evertrace_domain::evidence::SourceLocalEvidence::NativeCall(call)
     });
     let cue_host_kind = host_kind_for_source(input.source_kind);
-    let is_pi_bash = cue_host_kind == NativeHostKind::Pi
-        && input.event_kind == HookEventKind::PreToolUse
+    let is_pi_recovery_pretool =
+        cue_host_kind == NativeHostKind::Pi && input.event_kind == HookEventKind::PreToolUse;
+    let is_pi_bash = is_pi_recovery_pretool
         && evertrace_pi::recovery::is_pi_bash_pretool_payload(&input.payload);
     let gate = snapshot.recovery_gate;
     if is_pi_bash && gate == RecoveryGateMode::Active {
@@ -230,7 +334,7 @@ fn capture(
     let mut runtime = match CaptureRuntime::open_for_admission(snapshot.clone()) {
         Ok(runtime) => runtime,
         Err(_) => {
-            if is_pi_bash && gate == RecoveryGateMode::Active {
+            if is_pi_recovery_pretool && gate == RecoveryGateMode::Active {
                 let _ = emit_pi_recovery_block(
                     io::stdout().lock(),
                     "Blocked by EverTrace recovery barrier: capture storage unavailable",
@@ -315,7 +419,7 @@ fn capture(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(_) => {
-            if (preflight_requested || (is_pi_bash && gate == RecoveryGateMode::Active))
+            if (preflight_requested || (is_pi_recovery_pretool && gate == RecoveryGateMode::Active))
                 && cue_host_kind == NativeHostKind::Pi
             {
                 let _ = emit_pi_recovery_block(
@@ -399,7 +503,7 @@ fn capture(
             );
         }
     }
-    if is_pi_bash && gate == RecoveryGateMode::Active {
+    if is_pi_recovery_pretool && gate == RecoveryGateMode::Active {
         let _ = emit_pi_recovery_allow(io::stdout().lock());
     }
     if let Some(cue) = select_recall_cue(
@@ -641,7 +745,7 @@ fn recovery_candidate_matches_at(
                 == DestructiveDetectionStatus::Matched
         }
         EvidenceSourceKind::PiHook => {
-            evertrace_pi::recovery::classify_pi_bash_pretool_candidate(&input.payload, cwd)
+            evertrace_pi::recovery::classify_pi_pretool_candidate(&input.payload, cwd)
                 .detection_status
                 == DestructiveDetectionStatus::Matched
         }

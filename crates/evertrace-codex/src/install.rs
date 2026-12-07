@@ -403,6 +403,7 @@ fn wiring_with_host(
         "PreToolUse",
         "PostToolUse",
         "UserPromptSubmit",
+        "Stop",
     ] {
         hooks["hooks"][event][0]["hooks"][0]["command"] = command.clone().into();
     }
@@ -453,6 +454,8 @@ struct HookLocations {
     post: Vec<toml::Spanned<LocatedHook>>,
     #[serde(default, rename = "UserPromptSubmit")]
     submit: Vec<toml::Spanned<LocatedHook>>,
+    #[serde(default, rename = "Stop")]
+    stop: Vec<toml::Spanned<LocatedHook>>,
 }
 
 #[derive(Deserialize)]
@@ -523,6 +526,7 @@ fn wiring_declarations(bytes: &[u8]) -> Result<WiringDeclarations, InstallError>
         ("PreToolUse", locations.hooks.pre),
         ("PostToolUse", locations.hooks.post),
         ("UserPromptSubmit", locations.hooks.submit),
+        ("Stop", locations.hooks.stop),
     ] {
         let selected: Vec<_> = entries
             .iter()
@@ -1432,6 +1436,8 @@ mod tests {
         let rendered = fs::read_to_string(&host_config).unwrap();
         assert!(rendered.contains("model = \"gpt-5\""));
         assert!(rendered.contains("--runtime-snapshot"));
+        assert!(rendered.contains("^mcp__evertrace__evertrace$"));
+        assert!(rendered.contains("[[hooks.Stop]]"));
         assert!(!rendered.contains("--launcher-root"));
 
         let targets = installed_wiring_targets(&data_root, &paths.config, &host_config).unwrap();

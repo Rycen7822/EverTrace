@@ -611,7 +611,13 @@ impl HostCanaryService {
         let result = match host_kind {
             CanaryHostKind::Codex => {
                 let native_delivery = self
-                    .run_local_hook_smoke(&identity, &directory, &nonce, Duration::from_secs(5))
+                    .run_local_hook_smoke(
+                        &identity,
+                        &directory,
+                        &nonce,
+                        Duration::from_secs(5),
+                        &mut guard.extra_dir,
+                    )
                     .await;
                 let mcp_claim_consumed = self.verify_binding_roundtrip(&directory, &nonce);
                 if !identity.wiring_valid() {
@@ -725,51 +731,60 @@ impl HostCanaryService {
         directory: &std::path::Path,
         nonce: &str,
         timeout: std::time::Duration,
+        extra_dir: &mut Option<(std::path::PathBuf, (u64, u64))>,
     ) -> Result<bool, HostCanaryStatus> {
-        use std::{os::unix::fs::DirBuilderExt, time::Instant};
-        let smoke_data = directory.join("data");
-        if std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&smoke_data)
-            .is_err()
-            || std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(smoke_data.join("runtime"))
-                .is_err()
-            || evertrace_capture::DeviceKeyStore::new(smoke_data.join("keys"))
-                .load_or_create()
-                .is_err()
-        {
-            return Err(HostCanaryStatus::Unavailable);
-        }
+        use evertrace_protocol::{
+            command::Command as ProtocolCommand,
+            response::{Response, SessionSourceObservedResponse},
+        };
+        use std::time::Instant;
+
+        let deadline = Instant::now() + timeout;
+        let (smoke_data, listener) = prepare_smoke_uds("et-cx-smoke", nonce, extra_dir)?;
         let (snapshot_path, limits) =
             self.prepare_smoke_snapshot(&smoke_data, identity.generation)?;
+        let session_id = format!("smoke-{nonce}");
+        let transcript = smoke_data
+            .join(format!("rollout-smoke-{nonce}.jsonl"))
+            .to_string_lossy()
+            .into_owned();
         let Ok(payload) = serde_json::to_vec(&evertrace_codex::binding::NativeToolUse {
             host_kind: evertrace_codex::binding::NativeHostKind::Codex,
             cwd: directory.to_string_lossy().into_owned(),
             hook_event_name: evertrace_codex::binding::NativeToolUseEvent::PostToolUse,
             model: "smoke".into(),
             permission_mode: evertrace_codex::binding::NativePermissionMode::Default,
-            session_id: format!("smoke-{nonce}"),
+            session_id: session_id.clone(),
             tool_input: serde_json::json!({ "command": "true" }),
             tool_response: Some(serde_json::json!({ "exit_code": 0 })),
             tool_name: "Bash".into(),
             tool_use_id: format!("smoke-tool-{nonce}"),
-            transcript_path: None,
+            transcript_path: Some(transcript.clone()),
             turn_id: format!("smoke-turn-{nonce}"),
             agent_id: None,
             agent_type: None,
         }) else {
             return Err(HostCanaryStatus::Unavailable);
         };
-        let status = spawn_hook_and_wait(
+        let (observed, _, ok) = run_hook_with_smoke_rpc(
             &identity.hook,
             &snapshot_path,
             &payload,
-            Instant::now() + timeout,
+            &listener,
+            deadline,
+            |command| match command {
+                ProtocolCommand::ObserveSessionSource(obs)
+                    if obs.session_id == session_id && obs.transcript_path == transcript =>
+                {
+                    Some(Response::SessionSourceObserved(
+                        SessionSourceObservedResponse { changed: true },
+                    ))
+                }
+                _ => None,
+            },
         )
         .await?;
-        Ok(status.success() && verify_single_smoke_receipt(&smoke_data, limits, None))
+        Ok(ok && observed && verify_smoke_spool_empty(&smoke_data, limits))
     }
 
     async fn run_pi_local_smoke(
@@ -786,58 +801,13 @@ impl HostCanaryService {
         };
         use evertrace_protocol::{
             command::Command as ProtocolCommand,
-            dto::{ClientKind, MAX_FRAME_SIZE, PROTOCOL_VERSION},
-            envelope::{ClientEnvelope, ServerEnvelope},
-            frame::{read_frame_sync, write_frame_sync},
-            handshake::HandshakeAck,
             mcp::{McpAction, McpToolInput},
-            response::{McpBindingIssuedResponse, Response, ResponseEnvelope},
+            response::{McpBindingIssuedResponse, Response, SessionSourceObservedResponse},
         };
-        use std::{
-            io::{Read, Write},
-            os::unix::{
-                fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-                net::UnixListener as StdUnixListener,
-            },
-            process::{Command, Stdio},
-            time::{Duration, Instant},
-        };
+        use std::time::Instant;
 
         let deadline = Instant::now() + timeout;
-        let short_nonce = &nonce[..nonce.len().min(12)];
-        let smoke_data =
-            std::env::temp_dir().join(format!("et-pi-smoke-{}-{short_nonce}", std::process::id()));
-        if std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&smoke_data)
-            .is_err()
-        {
-            return Err(HostCanaryStatus::Unavailable);
-        }
-        let Ok(smoke_meta) = std::fs::symlink_metadata(&smoke_data) else {
-            return Err(HostCanaryStatus::Unavailable);
-        };
-        *extra_dir = Some((smoke_data.clone(), (smoke_meta.dev(), smoke_meta.ino())));
-        if std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(smoke_data.join("runtime"))
-            .is_err()
-            || evertrace_capture::DeviceKeyStore::new(smoke_data.join("keys"))
-                .load_or_create()
-                .is_err()
-        {
-            return Err(HostCanaryStatus::Unavailable);
-        }
-        let sock_path = smoke_data.join("runtime/evertraced-v1.sock");
-        let std_listener =
-            StdUnixListener::bind(&sock_path).map_err(|_| HostCanaryStatus::Unavailable)?;
-        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| HostCanaryStatus::Unavailable)?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|_| HostCanaryStatus::Unavailable)?;
-        let listener = tokio::net::UnixListener::from_std(std_listener)
-            .map_err(|_| HostCanaryStatus::Unavailable)?;
+        let (smoke_data, listener) = prepare_smoke_uds("et-pi-smoke", nonce, extra_dir)?;
         let (snapshot_path, limits) =
             self.prepare_smoke_snapshot(&smoke_data, identity.generation)?;
 
@@ -867,127 +837,46 @@ impl HostCanaryService {
         }) else {
             return Err(HostCanaryStatus::Unavailable);
         };
-        let mut child = Command::new(&identity.hook)
-            .arg("--runtime-snapshot")
-            .arg(&snapshot_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| HostCanaryStatus::Unavailable)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&pretool_payload);
-        }
-        let mut owned = SmokeChildGuard(Some(child));
-        let mut native_binding_rpc_seen = false;
-        let pretool_status = loop {
-            if !native_binding_rpc_seen {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else {
-                            break None;
-                        };
-                        let Ok(mut std_stream) = stream.into_std() else {
-                            break None;
-                        };
-                        let _ = std_stream.set_nonblocking(false);
-                        let rem = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(10));
-                        let _ = std_stream.set_read_timeout(Some(rem));
-                        let _ = std_stream.set_write_timeout(Some(rem));
-                        let Ok(ClientEnvelope::Handshake(handshake)) =
-                            read_frame_sync(&mut std_stream, MAX_FRAME_SIZE)
-                        else {
-                            break None;
-                        };
-                        if handshake.client_kind != ClientKind::Hook
-                            || write_frame_sync(
-                                &mut std_stream,
-                                &ServerEnvelope::HandshakeAck(HandshakeAck {
-                                    protocol_version: PROTOCOL_VERSION,
-                                    build_id: "pi-canary-smoke".into(),
-                                    max_frame: MAX_FRAME_SIZE as u32,
-                                }),
-                                MAX_FRAME_SIZE,
-                            )
-                            .is_err()
-                        {
-                            break None;
-                        }
-                        let Ok(ClientEnvelope::Command(command)) =
-                            read_frame_sync(&mut std_stream, MAX_FRAME_SIZE)
-                        else {
-                            break None;
-                        };
-                        let ProtocolCommand::IssueMcpBinding(issue) = command.command else {
-                            break None;
-                        };
-                        if issue.session_id != session_id
-                            || issue.tool_use_id != "call_1/0"
-                            || issue.original_input.workspace != workspace
-                            || issue.original_input.input != nonce
-                        {
-                            break None;
-                        }
-                        let Ok(grant) = self.bindings.issue(crate::McpBindingIssue {
-                            session_id: issue.session_id,
-                            turn_id: issue.turn_id,
-                            tool_use_id: issue.tool_use_id,
-                            agent_id: issue.agent_id,
-                            action: issue.original_input.action.as_str().into(),
-                            workspace: issue.original_input.workspace,
-                            input: issue.original_input.input,
-                            refs: issue.original_input.refs,
-                            launcher_protocol_revision: BINDING_PROTOCOL_REVISION,
-                        }) else {
-                            break None;
-                        };
-                        let _ = write_frame_sync(
-                            &mut std_stream,
-                            &ServerEnvelope::Response(ResponseEnvelope {
-                                request_id: command.request_id,
-                                response: Response::McpBindingIssued(McpBindingIssuedResponse {
-                                    bound_workspace: grant.bound_workspace,
-                                    expires_at_us: grant.expires_at_us,
-                                }),
-                            }),
-                            MAX_FRAME_SIZE,
-                        );
-                        native_binding_rpc_seen = true;
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                        match owned.0.as_mut().expect("child present").try_wait().map_err(|_| HostCanaryStatus::Unavailable)? {
-                            Some(status) => break Some(status),
-                            None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
-                            None => {}
-                        }
-                    }
-                }
-            } else {
-                match owned
-                    .0
-                    .as_mut()
-                    .expect("child present")
-                    .try_wait()
-                    .map_err(|_| HostCanaryStatus::Unavailable)?
+        let (native_binding_rpc_seen, stdout_bytes, pretool_ok) = run_hook_with_smoke_rpc(
+            &identity.hook,
+            &snapshot_path,
+            &pretool_payload,
+            &listener,
+            deadline,
+            |command| {
+                let ProtocolCommand::IssueMcpBinding(issue) = command else {
+                    return None;
+                };
+                if issue.session_id != session_id
+                    || issue.tool_use_id != "call_1/0"
+                    || issue.original_input.workspace != workspace
+                    || issue.original_input.input != nonce
                 {
-                    Some(status) => break Some(status),
-                    None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
-                    None => tokio::time::sleep(Duration::from_millis(10)).await,
+                    return None;
                 }
-            }
-        };
-        let mut stdout_bytes = Vec::new();
-        if let Some(mut child) = owned.0.take() {
-            if let Some(mut stdout) = child.stdout.take() {
-                let _ = stdout.read_to_end(&mut stdout_bytes);
-            }
-            if pretool_status.is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+                let grant = self
+                    .bindings
+                    .issue(crate::McpBindingIssue {
+                        session_id: issue.session_id,
+                        turn_id: issue.turn_id,
+                        tool_use_id: issue.tool_use_id,
+                        agent_id: issue.agent_id,
+                        action: issue.original_input.action.as_str().into(),
+                        workspace: issue.original_input.workspace,
+                        input: issue.original_input.input,
+                        refs: issue.original_input.refs,
+                        launcher_protocol_revision: BINDING_PROTOCOL_REVISION,
+                    })
+                    .ok()?;
+                Some(Response::McpBindingIssued(McpBindingIssuedResponse {
+                    bound_workspace: grant.bound_workspace,
+                    expires_at_us: grant.expires_at_us,
+                }))
+            },
+        )
+        .await?;
         let mcp_claim_consumed = native_binding_rpc_seen
-            && pretool_status.is_some_and(|status| status.success())
+            && pretool_ok
             && serde_json::from_slice::<serde_json::Value>(&stdout_bytes)
                 .ok()
                 .and_then(|value| {
@@ -1016,39 +905,54 @@ impl HostCanaryService {
                     })
                 });
 
-        // Step 2: PostToolUse(host_kind = Pi) verifies PiHook durable spool receipt + CAS blob.
+        // Step 2: PostToolUse(host_kind = Pi) verifies lightweight ObserveSessionSource RPC with zero spool write.
+        let transcript = smoke_data
+            .join(format!("pi-smoke-{nonce}.jsonl"))
+            .to_string_lossy()
+            .into_owned();
         let Ok(posttool_payload) = serde_json::to_vec(&NativeToolUse {
             host_kind: NativeHostKind::Pi,
             cwd: directory.to_string_lossy().into_owned(),
             hook_event_name: NativeToolUseEvent::PostToolUse,
             model: "pi-smoke".into(),
             permission_mode: NativePermissionMode::Default,
-            session_id,
-            tool_input: serde_json::json!({ "command": "true" }),
-            tool_response: Some(serde_json::json!({ "isError": false, "text": "" })),
+            session_id: session_id.clone(),
+            tool_input: serde_json::json!({}),
+            tool_response: Some(serde_json::json!({})),
             tool_name: "bash".into(),
             tool_use_id: "call_1/1".into(),
-            transcript_path: None,
+            transcript_path: Some(transcript.clone()),
             turn_id: format!("pi-smoke-turn-{nonce}"),
             agent_id: None,
             agent_type: None,
         }) else {
             return Err(HostCanaryStatus::Unavailable);
         };
-        let post_status =
-            spawn_hook_and_wait(&identity.hook, &snapshot_path, &posttool_payload, deadline)
-                .await?;
-        let capture_receipt_observed = post_status.success()
-            && verify_single_smoke_receipt(
-                &smoke_data,
-                limits,
-                Some(evertrace_domain::evidence::EvidenceSourceKind::PiHook),
-            );
-        let native_delivery_observed = native_binding_rpc_seen && capture_receipt_observed;
+        let (observe_rpc_seen, _, post_ok) = run_hook_with_smoke_rpc(
+            &identity.hook,
+            &snapshot_path,
+            &posttool_payload,
+            &listener,
+            deadline,
+            |command| match command {
+                ProtocolCommand::ObserveSessionSource(obs)
+                    if obs.session_id == session_id && obs.transcript_path == transcript =>
+                {
+                    Some(Response::SessionSourceObserved(
+                        SessionSourceObservedResponse { changed: true },
+                    ))
+                }
+                _ => None,
+            },
+        )
+        .await?;
+        let observe_verified =
+            post_ok && observe_rpc_seen && verify_smoke_spool_empty(&smoke_data, limits);
+        let native_delivery_observed = native_binding_rpc_seen && observe_verified;
         Ok((
             native_delivery_observed,
             mcp_claim_consumed,
-            capture_receipt_observed,
+            observe_verified,
         ))
     }
 
@@ -1095,22 +999,76 @@ impl Drop for SmokeChildGuard {
     }
 }
 
-async fn spawn_hook_and_wait(
+fn prepare_smoke_uds(
+    prefix: &str,
+    nonce: &str,
+    extra_dir: &mut Option<(std::path::PathBuf, (u64, u64))>,
+) -> Result<(std::path::PathBuf, tokio::net::UnixListener), HostCanaryStatus> {
+    use std::os::unix::{
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        net::UnixListener as StdUnixListener,
+    };
+    let short_nonce = &nonce[..nonce.len().min(12)];
+    let smoke_data =
+        std::env::temp_dir().join(format!("{prefix}-{}-{short_nonce}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&smoke_data)
+        .map_err(|_| HostCanaryStatus::Unavailable)?;
+    let smoke_meta =
+        std::fs::symlink_metadata(&smoke_data).map_err(|_| HostCanaryStatus::Unavailable)?;
+    *extra_dir = Some((smoke_data.clone(), (smoke_meta.dev(), smoke_meta.ino())));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(smoke_data.join("runtime"))
+        .map_err(|_| HostCanaryStatus::Unavailable)?;
+    evertrace_capture::DeviceKeyStore::new(smoke_data.join("keys"))
+        .load_or_create()
+        .map_err(|_| HostCanaryStatus::Unavailable)?;
+    let sock_path = smoke_data.join("runtime/evertraced-v1.sock");
+    let std_listener =
+        StdUnixListener::bind(&sock_path).map_err(|_| HostCanaryStatus::Unavailable)?;
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| HostCanaryStatus::Unavailable)?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|_| HostCanaryStatus::Unavailable)?;
+    let listener = tokio::net::UnixListener::from_std(std_listener)
+        .map_err(|_| HostCanaryStatus::Unavailable)?;
+    Ok((smoke_data, listener))
+}
+
+async fn run_hook_with_smoke_rpc<F>(
     hook: &std::path::Path,
     snapshot_path: &std::path::Path,
     payload: &[u8],
+    listener: &tokio::net::UnixListener,
     deadline: std::time::Instant,
-) -> Result<std::process::ExitStatus, HostCanaryStatus> {
+    mut handle: F,
+) -> Result<(bool, Vec<u8>, bool), HostCanaryStatus>
+where
+    F: FnMut(
+        evertrace_protocol::command::Command,
+    ) -> Option<evertrace_protocol::response::Response>,
+{
+    use evertrace_protocol::{
+        dto::{ClientKind, MAX_FRAME_SIZE, PROTOCOL_VERSION},
+        envelope::{ClientEnvelope, ServerEnvelope},
+        frame::{read_frame_sync, write_frame_sync},
+        handshake::HandshakeAck,
+        response::ResponseEnvelope,
+    };
     use std::{
-        io::Write,
+        io::{Read, Write},
         process::{Command, Stdio},
         time::{Duration, Instant},
     };
+
     let mut child = Command::new(hook)
         .arg("--runtime-snapshot")
         .arg(snapshot_path)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| HostCanaryStatus::Unavailable)?;
@@ -1118,53 +1076,112 @@ async fn spawn_hook_and_wait(
         let _ = stdin.write_all(payload);
     }
     let mut owned = SmokeChildGuard(Some(child));
-    loop {
-        match owned
-            .0
-            .as_mut()
-            .expect("child present")
-            .try_wait()
-            .map_err(|_| HostCanaryStatus::Unavailable)?
-        {
-            Some(status) => {
-                owned.0 = None;
-                return Ok(status);
+    let mut rpc_seen = false;
+    let status = loop {
+        if !rpc_seen {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break None;
+                    };
+                    let Ok(mut std_stream) = stream.into_std() else {
+                        break None;
+                    };
+                    let _ = std_stream.set_nonblocking(false);
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(10));
+                    let _ = std_stream.set_read_timeout(Some(rem));
+                    let _ = std_stream.set_write_timeout(Some(rem));
+                    let Ok(ClientEnvelope::Handshake(handshake)) =
+                        read_frame_sync(&mut std_stream, MAX_FRAME_SIZE)
+                    else {
+                        break None;
+                    };
+                    if handshake.client_kind != ClientKind::Hook
+                        || write_frame_sync(
+                            &mut std_stream,
+                            &ServerEnvelope::HandshakeAck(HandshakeAck {
+                                protocol_version: PROTOCOL_VERSION,
+                                build_id: "canary-smoke".into(),
+                                max_frame: MAX_FRAME_SIZE as u32,
+                            }),
+                            MAX_FRAME_SIZE,
+                        )
+                        .is_err()
+                    {
+                        break None;
+                    }
+                    let Ok(ClientEnvelope::Command(command)) =
+                        read_frame_sync(&mut std_stream, MAX_FRAME_SIZE)
+                    else {
+                        break None;
+                    };
+                    let Some(response) = handle(command.command) else {
+                        break None;
+                    };
+                    let _ = write_frame_sync(
+                        &mut std_stream,
+                        &ServerEnvelope::Response(ResponseEnvelope {
+                            request_id: command.request_id,
+                            response,
+                        }),
+                        MAX_FRAME_SIZE,
+                    );
+                    rpc_seen = true;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    match owned
+                        .0
+                        .as_mut()
+                        .expect("child present")
+                        .try_wait()
+                        .map_err(|_| HostCanaryStatus::Unavailable)?
+                    {
+                        Some(status) => break Some(status),
+                        None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
+                        None => {}
+                    }
+                }
             }
-            None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
-            None => tokio::time::sleep(Duration::from_millis(10)).await,
+        } else {
+            match owned
+                .0
+                .as_mut()
+                .expect("child present")
+                .try_wait()
+                .map_err(|_| HostCanaryStatus::Unavailable)?
+            {
+                Some(status) => break Some(status),
+                None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    };
+    let mut stdout_bytes = Vec::new();
+    if let Some(mut child) = owned.0.take() {
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_end(&mut stdout_bytes);
+        }
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
+    Ok((rpc_seen, stdout_bytes, status.is_some_and(|s| s.success())))
 }
 
-fn verify_single_smoke_receipt(
+fn verify_smoke_spool_empty(
     smoke_data: &std::path::Path,
     limits: evertrace_capture::SpoolLimits,
-    expected_source_kind: Option<evertrace_domain::evidence::EvidenceSourceKind>,
 ) -> bool {
-    let Ok(spool) =
-        evertrace_capture::DurableSpool::open_read_only(smoke_data.join("spool"), limits)
-    else {
-        return false;
-    };
-    let Ok(records) = spool.read_durable_records(4, 1 << 20) else {
-        return false;
-    };
-    let [record] = records.as_slice() else {
-        return false;
-    };
-    let Ok((body, _)) = evertrace_capture::decode_validated_record_body(record) else {
-        return false;
-    };
-    if expected_source_kind.is_some_and(|expected| body.source_kind != expected) {
-        return false;
+    let spool_dir = smoke_data.join("spool");
+    if !spool_dir.exists() {
+        return true;
     }
-    let Ok(cas) = evertrace_capture::CasStore::open_existing(smoke_data.join("cas")) else {
-        return false;
-    };
-    let Ok(digest) = evertrace_capture::CasStore::parse_digest(&body.cas_ref) else {
-        return false;
-    };
-    cas.read_bounded(&digest, 1 << 20, 1 << 20).is_ok()
+    evertrace_capture::DurableSpool::open_read_only(spool_dir, limits)
+        .and_then(|spool| spool.read_durable_records(4, 1 << 20))
+        .is_ok_and(|records| records.is_empty())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

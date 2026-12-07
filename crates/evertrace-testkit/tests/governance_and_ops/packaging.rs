@@ -375,7 +375,7 @@ async fn protected_export_cli_and_system_publish_complete_cas() {
         "complete protected export ".repeat(4000)
     );
     let native = serde_json::json!({"cwd":paths.data_root,"hook_event_name":"PreToolUse","model":"test","permission_mode":"default","session_id":"export-source","tool_input":{"command":text},"tool_name":"Bash","tool_use_id":"one","transcript_path":null,"turn_id":"one"});
-    invoke(&paths, &serde_json::to_vec(&native).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&native).unwrap());
     struct Daemon(std::process::Child);
     impl Drop for Daemon {
         fn drop(&mut self) {
@@ -792,7 +792,19 @@ async fn mcp_output_budgets_are_consumed_by_the_running_daemon() {
         )
     };
     fs::write(&paths.host_config, host_trust("trusted")).unwrap();
-    invoke(&paths, &serde_json::to_vec(&json!({"cwd":paths.data_root,"hook_event_name":"PreToolUse","model":"test","permission_mode":"default","session_id":"budget-session","tool_input":{"command":"echo budgetneedle ".repeat(2500)},"tool_name":"Bash","tool_use_id":"budget-tool","transcript_path":null,"turn_id":"budget-turn"})).unwrap());
+    let budget_native = json!({
+        "cwd": paths.data_root,
+        "hook_event_name": "PreToolUse",
+        "model": "test",
+        "permission_mode": "default",
+        "session_id": "budget-session",
+        "tool_input": {"command": "echo budgetneedle ".repeat(2500)},
+        "tool_name": "Bash",
+        "tool_use_id": "budget-tool",
+        "transcript_path": null,
+        "turn_id": "budget-turn",
+    });
+    invoke_capture(&paths, &serde_json::to_vec(&budget_native).unwrap());
     let runtime = RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(&paths.data_root)).unwrap();
     let (mut spool, _) =
         DurableSpool::open(runtime.spool_dir.clone(), runtime.spool_limits().unwrap()).unwrap();
@@ -1371,7 +1383,7 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
     .unwrap();
     install_offline(&paths, false).unwrap();
     let mut native = serde_json::json!({"cwd":paths.data_root,"hook_event_name":"PreToolUse","model":"test","permission_mode":"default","session_id":"ordinary-fault","tool_input":{"command":"echo preserved memory"},"tool_name":"Bash","tool_use_id":"one","transcript_path":null,"turn_id":"one"});
-    invoke(&paths, &serde_json::to_vec(&native).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&native).unwrap());
     let runtime = RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(&paths.data_root)).unwrap();
     let socket = paths.data_root.join("runtime/evertraced-v1.sock");
     struct Daemon(std::process::Child);
@@ -1467,7 +1479,7 @@ async fn ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_f
     drop(client);
     drop(daemon);
     native["tool_use_id"] = "two".into();
-    invoke(&paths, &serde_json::to_vec(&native).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&native).unwrap());
     let active = runtime.spool_dir.join("main/active.open");
     fs::OpenOptions::new()
         .append(true)
@@ -1593,7 +1605,7 @@ async fn ordinary_daemon_imports_offline_active_and_replay_but_never_acks_bad_ca
     .unwrap();
     install_offline(&paths, false).unwrap();
     let native = serde_json::json!({"cwd":paths.data_root,"hook_event_name":"PreToolUse","model":"test","permission_mode":"default","session_id":"ordinary-backlog","tool_input":{"command":"true ".repeat(500)},"tool_name":"Bash","tool_use_id":"one","transcript_path":null,"turn_id":"one"});
-    invoke(&paths, &serde_json::to_vec(&native).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&native).unwrap());
     let runtime = RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(&paths.data_root)).unwrap();
     let spool =
         DurableSpool::open_read_only(runtime.spool_dir.clone(), runtime.spool_limits().unwrap())
@@ -1813,7 +1825,7 @@ async fn ordinary_daemon_imports_offline_active_and_replay_but_never_acks_bad_ca
             }
         }
         if replay {
-            invoke(&paths, &serde_json::to_vec(&native).unwrap());
+            invoke_capture(&paths, &serde_json::to_vec(&native).unwrap());
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             loop {
                 let rows = evertrace_store::StoreReadHandle::open_read_only(&paths.data_root)
@@ -1849,7 +1861,7 @@ async fn ordinary_daemon_imports_offline_active_and_replay_but_never_acks_bad_ca
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-    invoke(&paths, &serde_json::to_vec(&native).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&native).unwrap());
     let spool =
         DurableSpool::open_read_only(runtime.spool_dir.clone(), runtime.spool_limits().unwrap())
             .unwrap();
@@ -1924,14 +1936,14 @@ async fn submitted_inputs_are_weak_independent_and_visible_after_automatic_inges
         )
         .is_err()
     );
-    invoke(&paths, &serde_json::to_vec(&raw).unwrap());
-    invoke(&paths, &serde_json::to_vec(&raw).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&raw).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&raw).unwrap());
     raw["agent_id"] = "child-declaration".into();
     raw["agent_type"] = "worker".into();
     raw["prompt"] = "different submitted input in the same turn "
         .repeat(1800)
         .into();
-    invoke(&paths, &serde_json::to_vec(&raw).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&raw).unwrap());
     let runtime = RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(&paths.data_root)).unwrap();
     let spool =
         DurableSpool::open_read_only(&runtime.spool_dir, runtime.spool_limits().unwrap()).unwrap();
@@ -2193,6 +2205,25 @@ fn invoke(paths: &ManagedInstallPaths, bytes: &[u8]) {
     assert!(output.stdout.is_empty());
 }
 
+fn invoke_capture(paths: &ManagedInstallPaths, native_bytes: &[u8]) {
+    use evertrace_codex::{
+        binding::{NativeInputSubmission, NativeToolUse},
+        hook_input::CaptureHookInput,
+    };
+    let generation = RuntimeSnapshot::load(&RuntimeSnapshot::snapshot_path(&paths.data_root))
+        .unwrap()
+        .generation;
+    let mut input = if let Ok(native) = NativeToolUse::from_json(native_bytes) {
+        CaptureHookInput::from_native(native, generation).unwrap()
+    } else if let Ok(sub) = NativeInputSubmission::from_json(native_bytes) {
+        CaptureHookInput::from_submission(sub, generation).unwrap()
+    } else {
+        panic!("unsupported test fixture payload for invoke_capture");
+    };
+    input.payload = std::str::from_utf8(native_bytes).unwrap().to_owned();
+    invoke(paths, &input.to_json().unwrap());
+}
+
 #[tokio::test]
 async fn submitted_sources_bootstrap_work_through_managed_mcp() {
     use evertrace_domain::ids::{RequestId, TaskId, WorkstreamId};
@@ -2302,7 +2333,7 @@ async fn submitted_sources_bootstrap_work_through_managed_mcp() {
     let raw = json!({"cwd":paths.data_root,"hook_event_name":"UserPromptSubmit","model":"test",
         "permission_mode":"default","session_id":"work-session","turn_id":"work-turn",
         "transcript_path":null,"prompt":"organize the submitted workneedle api_key=work-secret-canary"});
-    invoke(&paths, &serde_json::to_vec(&raw).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&raw).unwrap());
     struct Daemon(std::process::Child);
     impl Drop for Daemon {
         fn drop(&mut self) {
@@ -2455,7 +2486,7 @@ async fn submitted_sources_bootstrap_work_through_managed_mcp() {
     let mut another = raw.clone();
     another["session_id"] = "other-session".into();
     another["prompt"] = "continue worknext".into();
-    invoke(&paths, &serde_json::to_vec(&another).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&another).unwrap());
     let next_reference = loop {
         let result = call(&paths, "other-session", "search", "worknext", &[]);
         if let Some(reference) = result["items"]["evidence"][0]["object_ref"].as_str() {
@@ -2720,12 +2751,25 @@ async fn installed_native_capture_is_weak_durable_and_replay_safe() {
     );
     let mut native = serde_json::json!({"cwd": paths.data_root, "hook_event_name":"PreToolUse", "model":"test", "permission_mode":"default", "session_id":"installed-session", "tool_input":{"command":"echo protected-native-input"}, "tool_name":"Bash", "tool_use_id":"tool-1", "transcript_path":null, "turn_id":"turn-1"});
     let bytes = serde_json::to_vec(&native).unwrap();
+    // Raw native tool events no longer write to spool/CAS.
     invoke(&paths, &bytes);
-    invoke(&paths, &bytes);
+    let mut post_native = native.clone();
+    post_native["hook_event_name"] = "PostToolUse".into();
+    post_native["tool_name"] = "apply_patch".into();
+    post_native["tool_response"] = serde_json::json!({"output":"updated"});
+    invoke(&paths, &serde_json::to_vec(&post_native).unwrap());
+    let (spool_check, _) =
+        DurableSpool::open(runtime.spool_dir.clone(), runtime.spool_limits().unwrap()).unwrap();
+    assert!(spool_check.read_active().unwrap().is_empty());
+    drop(spool_check);
+
+    // Explicit v5 CaptureHookInput remains weak, durable, and replay-safe.
+    invoke_capture(&paths, &bytes);
+    invoke_capture(&paths, &bytes);
     native["hook_event_name"] = "PostToolUse".into();
     native["tool_name"] = "apply_patch".into();
     native["tool_response"] = serde_json::json!({"output":"updated"});
-    invoke(&paths, &serde_json::to_vec(&native).unwrap());
+    invoke_capture(&paths, &serde_json::to_vec(&native).unwrap());
     let (mut spool, _) =
         DurableSpool::open(runtime.spool_dir.clone(), runtime.spool_limits().unwrap()).unwrap();
     assert_eq!(spool.read_active().unwrap().len(), 3);

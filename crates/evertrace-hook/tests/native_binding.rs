@@ -8,11 +8,10 @@ use std::{
 
 use evertrace_capture::{
     CaptureRuntime, DeviceKeyStore, DurableSpool, RUNTIME_SNAPSHOT_VERSION, RecallCueGateMode,
-    RecoveryGateMode, RuntimeSnapshot, SpoolLimits, decode_validated_record_body,
+    RecoveryGateMode, RuntimeSnapshot, SpoolLimits,
 };
 use evertrace_codex::binding::CODEX_EVERTRACE_TOOL_NAME;
 use evertrace_domain::{
-    evidence::{EvidenceSourceKind, ObservationRole, SourceLocalEvidence},
     ids::{ExecutionLaneId, PresentationAttemptId, RecoveryBundleId},
     recall::RecallCueSnapshot,
     repository::RecoveryRequestStatus,
@@ -187,7 +186,7 @@ fn stable_launcher_performs_native_pretooluse_uds_issue_and_exact_rewrite() {
 }
 
 #[test]
-fn pi_hooks_bind_nested_codemode_skip_recall_cue_and_capture_pi_hook() {
+fn pi_hooks_bind_nested_codemode_skip_recall_cue_and_notify_without_spool() {
     let raw_root = unique_root();
     fs::create_dir(&raw_root).unwrap();
     fs::set_permissions(&raw_root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -262,7 +261,7 @@ fn pi_hooks_bind_nested_codemode_skip_recall_cue_and_capture_pi_hook() {
 
     let expected_transcript = transcript_str.clone();
     let server = thread::spawn(move || {
-        for expected in 0..4 {
+        for expected in 0..5 {
             let (mut stream, _) = listener.accept().unwrap();
             let ClientEnvelope::Handshake(handshake) =
                 read_frame_sync(&mut stream, MAX_FRAME_SIZE).unwrap()
@@ -286,7 +285,7 @@ fn pi_hooks_bind_nested_codemode_skip_recall_cue_and_capture_pi_hook() {
                 panic!("expected command")
             };
             let response = match (expected, command.command) {
-                (0 | 1 | 3, ProtocolCommand::ObserveSessionSource(observe)) => {
+                (0 | 1 | 3 | 4, ProtocolCommand::ObserveSessionSource(observe)) => {
                     assert_eq!(observe.session_id, session_id);
                     assert_eq!(observe.transcript_path, expected_transcript);
                     Response::SessionSourceObserved(SessionSourceObservedResponse {
@@ -409,29 +408,11 @@ fn pi_hooks_bind_nested_codemode_skip_recall_cue_and_capture_pi_hook() {
     let spool = DurableSpool::open_read_only(&snapshot.spool_dir, snapshot.spool_limits().unwrap())
         .unwrap();
     let frames = spool.read_active().unwrap();
-    assert_eq!(frames.len(), 5);
-    let mut saw_post_tool = false;
-    for frame in &frames {
-        let (body, _) = decode_validated_record_body(&frame.record).unwrap();
-        assert_eq!(body.source_kind, EvidenceSourceKind::PiHook);
-        assert_eq!(body.identity_domain, "pi-hook-delivery-v1");
-        assert_eq!(body.eligible_event_manifest_ref, "pi_host_events_v1");
-        if body.observation_role == ObservationRole::Result {
-            saw_post_tool = true;
-            let Some(SourceLocalEvidence::NativeCall(call)) = &body.source_local_evidence else {
-                panic!("expected NativeCall on Pi PostToolUse")
-            };
-            assert_eq!(call.request_id, "call_1/0");
-            assert_eq!(call.tool_name, "bash");
-            let witness = call
-                .namespace_witness
-                .as_ref()
-                .expect("Pi namespace witness frozen");
-            assert_eq!(witness.namespace.root_session, session_id);
-            assert_eq!(witness.transcript_path, transcript_str);
-        }
-    }
-    assert!(saw_post_tool);
+    assert!(
+        frames.is_empty(),
+        "ordinary native hooks must not write spool frames, got {}",
+        frames.len()
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -484,7 +465,7 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
     snapshot.publish(&snapshot_path).unwrap();
 
     let server = thread::spawn(move || {
-        for step in 0..4 {
+        for step in 0..5 {
             let (mut stream, _) = listener.accept().unwrap();
             let ClientEnvelope::Handshake(handshake) =
                 read_frame_sync(&mut stream, MAX_FRAME_SIZE).unwrap()
@@ -521,7 +502,7 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
                     request_id: Some(command.request_id),
                 })
             } else {
-                let (status, bundle) = if step == 0 {
+                let (status, bundle) = if step == 0 || step == 4 {
                     (
                         RecoveryRequestStatus::Complete,
                         Some(RecoveryBundleId::new_v7()),
@@ -607,8 +588,59 @@ fn pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex
         "expected fail-closed deny on probe Internal error, got: {probe_err_out}"
     );
 
+    // Step 4: non-read-only Pi custom tool triggers RecoveryBarrier and returns explicit allow on Complete.
+    let custom_payload = format!(
+        concat!(
+            "{{\"host_kind\":\"pi\",\"cwd\":\"{}\",\"hook_event_name\":\"PreToolUse\",",
+            "\"model\":\"claude-sonnet-4-5\",\"permission_mode\":\"default\",",
+            "\"session_id\":\"pi-recovery-sess\",\"tool_input\":{{\"target\":\"a.rs\"}},",
+            "\"tool_name\":\"deploy_patch\",\"tool_use_id\":\"call_custom_1\",",
+            "\"transcript_path\":null,\"turn_id\":\"turn-1\"}}"
+        ),
+        worktree.display()
+    );
+    let mut custom_child = Command::new(env!("CARGO_BIN_EXE_evertrace-hook"))
+        .args(["--runtime-snapshot", snapshot_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    custom_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(custom_payload.as_bytes())
+        .unwrap();
+    let custom_out = String::from_utf8(custom_child.wait_with_output().unwrap().stdout).unwrap();
+    assert!(
+        custom_out.contains("\"permissionDecision\":\"allow\""),
+        "expected allow for custom Pi tool after Complete snapshot, got: {custom_out}"
+    );
+
     // Wait for mock daemon to exit so socket is now unreachable.
     server.join().unwrap();
+
+    // Custom Pi tool when daemon is offline -> fail-closed deny.
+    let mut offline_custom = Command::new(env!("CARGO_BIN_EXE_evertrace-hook"))
+        .args(["--runtime-snapshot", snapshot_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    offline_custom
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(custom_payload.as_bytes())
+        .unwrap();
+    let offline_custom_out =
+        String::from_utf8(offline_custom.wait_with_output().unwrap().stdout).unwrap();
+    assert!(
+        offline_custom_out.contains("\"permissionDecision\":\"deny\""),
+        "expected fail-closed deny for offline custom Pi tool, got: {offline_custom_out}"
+    );
 
     // Truncated bash tool_input (`{_truncated:true}`) under Active mode -> explicit fail-closed deny.
     let trunc_payload = format!(
@@ -910,6 +942,10 @@ fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_erro
             "writeFileSync(\"{sess}\", '{{\"type\":\"session\",\"version\":3}}\\n');\n",
             "handlers.message_start({{}}, ctx);\n",
             "handlers.message_start({{}}, ctx);\n",
+            "const roRes = handlers.tool_call({{ toolName: 'read', toolCallId: 'tc-ro', input: {{ path: 'a.rs' }} }}, ctx);\n",
+            "const custRes = handlers.tool_call({{ toolName: 'deploy_patch', toolCallId: 'tc-c', input: {{ path: 'a.rs' }} }}, ctx);\n",
+            "handlers.tool_result({{ toolName: 'deploy_patch', toolCallId: 'tc-c', content: [{{ type: 'text', text: 'huge' }}] }}, ctx);\n",
+            "process.stdout.write(JSON.stringify({{ ro: roRes ?? null, cust: custRes ?? null }}));\n",
         ),
         ext = ext_log.display(),
         cwd = root.display(),
@@ -926,6 +962,11 @@ fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_erro
         "fresh driver failed: {}",
         String::from_utf8_lossy(&fresh_out.stderr)
     );
+    let fresh_stdout = String::from_utf8(fresh_out.stdout).unwrap();
+    assert!(
+        fresh_stdout.contains("\"ro\":null") && fresh_stdout.contains("\"cust\":{\"block\":true"),
+        "expected read-only tool allowed without hook and custom tool fail-closed blocked when hook omits allow: {fresh_stdout}"
+    );
     let logged = fs::read_to_string(&log_file).unwrap();
     let session_starts = logged
         .lines()
@@ -934,6 +975,21 @@ fn pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_erro
     assert_eq!(
         session_starts, 2,
         "expected initial SessionStart plus exactly one early confirmation on message_start after file creation, got:\n{logged}"
+    );
+    assert!(
+        !logged.contains("\"tool_name\":\"read\""),
+        "read-only Pi tool_call must not spawn evertrace-hook:\n{logged}"
+    );
+    let post_custom = logged
+        .lines()
+        .find(|line| {
+            line.contains("\"hook_event_name\":\"PostToolUse\"")
+                && line.contains("\"tool_name\":\"deploy_patch\"")
+        })
+        .expect("custom tool_result must still emit lightweight PostToolUse refresh");
+    assert!(
+        !post_custom.contains("huge"),
+        "lightweight PostToolUse refresh must not copy tool_response body:\n{post_custom}"
     );
 
     fs::remove_dir_all(root).unwrap();
