@@ -157,6 +157,76 @@ pub fn is_session_import_source(instance: &str) -> bool {
     instance.starts_with("session-rollout:") || instance.starts_with("session-pi:")
 }
 
+/// Returns `true` when `(observation, receipt)` is a verified weak session-transcript
+/// import that carries no host correlation, local native evidence, scope-effect claims,
+/// or lifecycle state, and therefore never needs `physical_normalization`.
+pub fn is_weak_session_import_observation(
+    observation: &evertrace_domain::evidence::SourceObservation,
+    receipt: &evertrace_domain::evidence::SourceReceipt,
+) -> bool {
+    if observation.validate().is_err() || receipt.validate().is_err() {
+        return false;
+    }
+    let correlation = &observation.correlation;
+    observation.source_role == evertrace_domain::evidence::SourceRole::Imported
+        && observation.content_trust == evertrace_domain::evidence::ContentTrust::ImportedClaim
+        && observation.source_instance_id == receipt.source_instance_id
+        && observation.source_revision == receipt.source_revision
+        && observation.source_record_identity == receipt.source_record_identity
+        && observation.source_receipt_ref == receipt.source_receipt_id
+        && receipt.source_observation_id == observation.source_observation_id
+        && is_session_import_source(receipt.source_instance_id.as_str())
+        && matches!(
+            (
+                receipt.source_kind,
+                receipt.identity_domain.as_str(),
+                receipt.adapter_manifest_ref.as_str(),
+                receipt.eligible_event_manifest_ref.as_str(),
+            ),
+            (
+                evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl,
+                "codex-session-jsonl-v1",
+                "codex-session-import-v1",
+                "codex-session-import-events-v1",
+            ) | (
+                evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl,
+                "pi-session-jsonl-v1",
+                "pi-session-import-v1",
+                "pi-session-import-events-v1",
+            )
+        )
+        && receipt.source_ref.strip_prefix("session:") == Some(receipt.source_session_ref.as_str())
+        && receipt.adapter_revision == 1
+        && matches!(receipt.parser_revision, 1 | 2)
+        && receipt.canonicalization_revision == 1
+        && observation.adapter_revision == receipt.adapter_revision
+        && correlation.occurrence_schema_version == 1
+        && correlation.adapter_revision == receipt.adapter_revision
+        && correlation.adapter_manifest_ref == receipt.adapter_manifest_ref
+        && observation.parser_revision == receipt.parser_revision
+        && observation.canonicalization_revision == receipt.canonicalization_revision
+        && observation.detector_revision == receipt.detector_revision
+        && observation.redaction_revision == receipt.redaction_revision
+        && observation.identity_strength == receipt.identity_strength
+        && observation.capture_completeness == receipt.capture_completeness
+        && observation.observation_role == receipt.observation_role
+        && correlation.pairing_role == receipt.observation_role
+        && correlation.admission == evertrace_domain::evidence::CorrelationAdmission::Unavailable
+        && correlation.host_instance_id.is_none()
+        && correlation.host_trace_lineage_id.is_none()
+        && correlation.host_lane_key.is_none()
+        && correlation.canonical_event_family.is_none()
+        && correlation.native_request_id.is_none()
+        && correlation.physical_execution_ordinal.is_none()
+        && correlation.field_provenance.is_empty()
+        && correlation.strong_gate_receipt_ref.is_none()
+        && correlation.partial_correlation_ref.is_none()
+        && correlation.possible_duplicate_group_id.is_none()
+        && observation.source_local_evidence.is_none()
+        && observation.scope_effect_claims.is_empty()
+        && receipt.lifecycle.is_none()
+}
+
 pub use evertrace_domain::source::{
     MetadataState, SessionAccessDecision, SessionBodyState, WorkspaceResolutionKind,
 };

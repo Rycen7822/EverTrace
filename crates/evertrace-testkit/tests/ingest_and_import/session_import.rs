@@ -49,7 +49,7 @@ async fn imported_messages_use_normal_synthesis_and_mcp_without_work_objects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn imported_weak_observation_normalizes_without_host_report_and_survives_reopen() {
+async fn imported_weak_observation_skips_physical_normalization_and_survives_reopen() {
     use evertrace_engine::{BackgroundScheduler, SynthesisPlanner};
 
     let temp = TempDir::new().unwrap();
@@ -166,6 +166,14 @@ async fn imported_weak_observation_normalizes_without_host_report_and_survives_r
             .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
             .is_some_and(|payload| matches!(payload, JournalPayload::NormalizationWatermark(_)))
     }));
+    assert!(
+        imported
+            .reconciliation_frontier_for_observations(&observation_ids)
+            .unwrap()
+            .items
+            .is_empty(),
+        "weak session imports must not emit PhysicalNormalization dirty targets"
+    );
     drop(imported);
 
     *report.write().await = None;
@@ -182,7 +190,8 @@ async fn imported_weak_observation_normalizes_without_host_report_and_survives_r
         }),
         evertrace_domain::config::DreamingConfig::default(),
     );
-    scheduler.run_once().await.unwrap();
+    let first_run = scheduler.run_once().await.unwrap();
+    assert_eq!(first_run.completed, 0);
 
     let normalized = handle.project().await.unwrap();
     let payloads = normalized
@@ -193,51 +202,15 @@ async fn imported_weak_observation_normalizes_without_host_report_and_survives_r
                 .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
         })
         .collect::<Vec<_>>();
-    let occurrences = payloads
-        .iter()
-        .filter_map(|payload| match payload {
-            JournalPayload::HostOccurrenceNormalized(value) => Some(value.as_ref()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(occurrences.len(), observation_ids.len());
-    let mut occurrence_observation_ids = occurrences
-        .iter()
-        .map(|occurrence| {
-            assert_eq!(occurrence.source_observation_refs.len(), 1);
-            occurrence.source_observation_refs[0]
-        })
-        .collect::<Vec<_>>();
-    occurrence_observation_ids.sort_unstable();
-    assert_eq!(occurrence_observation_ids, observation_ids);
-    for occurrence in &occurrences {
-        assert_eq!(
-            occurrence.correlation_strength,
-            evertrace_domain::evidence::CorrelationStrength::Unavailable
-        );
-        assert_eq!(
-            occurrence.normalization_state,
-            evertrace_domain::evidence::NormalizationState::SingleSource
-        );
-        assert!(occurrence.exact_key.is_none());
-        assert!(occurrence.possible_duplicate_group_id.is_none());
-    }
     assert!(payloads.iter().all(|payload| !matches!(
         payload,
-        JournalPayload::OperationDerived(_)
+        JournalPayload::HostOccurrenceNormalized(_)
+            | JournalPayload::NormalizationWatermark(_)
+            | JournalPayload::OperationDerived(_)
             | JournalPayload::ScopeEffectDerived(_)
             | JournalPayload::ExecutionLaneRecorded(_)
             | JournalPayload::CaptureReceiptRecorded(_)
     )));
-    let mut watermarked_observation_ids = payloads
-        .iter()
-        .filter_map(|payload| match payload {
-            JournalPayload::NormalizationWatermark(value) => Some(value.source_observation_id),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    watermarked_observation_ids.sort_unstable();
-    assert_eq!(watermarked_observation_ids, observation_ids);
     assert!(
         normalized
             .reconciliation_frontier_for_observations(&observation_ids)
@@ -246,28 +219,13 @@ async fn imported_weak_observation_normalizes_without_host_report_and_survives_r
             .is_empty()
     );
     let completed_frontier = normalized.frontier;
-    let mut completed_occurrence_ids = occurrences
-        .iter()
-        .map(|occurrence| occurrence.host_occurrence_id)
-        .collect::<Vec<_>>();
-    completed_occurrence_ids.sort_unstable();
     let completed_jobs = RuntimeSchedulerView::from_snapshot(&normalized)
         .unwrap()
         .jobs
         .into_iter()
         .filter(|job| job.kind == "physical_normalization")
         .collect::<Vec<_>>();
-    assert_eq!(completed_jobs.len(), observation_ids.len());
-    assert!(
-        completed_jobs
-            .iter()
-            .all(|job| job.state == JobStatus::Succeeded)
-    );
-    let mut completed_job_ids = completed_jobs
-        .iter()
-        .map(|job| job.job_id)
-        .collect::<Vec<_>>();
-    completed_job_ids.sort_unstable();
+    assert!(completed_jobs.is_empty());
 
     drop(normalized);
     drop(scheduler);
@@ -299,36 +257,13 @@ async fn imported_weak_observation_normalizes_without_host_report_and_survives_r
     let reopened = handle.project().await.unwrap();
     assert_eq!(repeated.completed, 0);
     assert_eq!(reopened.frontier, completed_frontier);
-    let reopened_payloads = reopened
-        .data_rows()
-        .filter_map(|row| {
-            row.payload_json
-                .as_deref()
-                .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
-        })
-        .collect::<Vec<_>>();
-    let mut reopened_occurrence_ids = reopened_payloads
-        .iter()
-        .filter_map(|payload| match payload {
-            JournalPayload::HostOccurrenceNormalized(value) => Some(value.host_occurrence_id),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    reopened_occurrence_ids.sort_unstable();
-    assert_eq!(reopened_occurrence_ids, completed_occurrence_ids);
     let reopened_jobs = RuntimeSchedulerView::from_snapshot(&reopened)
         .unwrap()
         .jobs
         .into_iter()
         .filter(|job| job.kind == "physical_normalization")
         .collect::<Vec<_>>();
-    assert_eq!(reopened_jobs.len(), completed_jobs.len());
-    let mut reopened_job_ids = reopened_jobs
-        .iter()
-        .map(|job| job.job_id)
-        .collect::<Vec<_>>();
-    reopened_job_ids.sort_unstable();
-    assert_eq!(reopened_job_ids, completed_job_ids);
+    assert!(reopened_jobs.is_empty());
     drop(reopened);
     drop(scheduler);
     drop(handle);

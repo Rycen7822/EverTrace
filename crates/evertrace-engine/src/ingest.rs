@@ -1121,12 +1121,17 @@ fn capture_event_drafts_with_watermark(
         algorithm_revision: algorithm_revision.to_owned(),
         source_watermark: verified.body.source_sequence,
     }));
-    payloads.push(JournalPayload::DirtyTarget(DirtyTarget {
-        target_kind: DirtyTargetKind::PhysicalNormalization,
-        target_id: verified.observation.source_observation_id.to_string(),
-        algorithm_revision: algorithm_revision.to_owned(),
-        source_watermark: verified.body.source_sequence,
-    }));
+    if !evertrace_store::is_weak_session_import_observation(
+        &verified.observation,
+        &verified.receipt,
+    ) {
+        payloads.push(JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::PhysicalNormalization,
+            target_id: verified.observation.source_observation_id.to_string(),
+            algorithm_revision: algorithm_revision.to_owned(),
+            source_watermark: verified.body.source_sequence,
+        }));
+    }
     if verified.body.lifecycle.is_some() {
         payloads.push(JournalPayload::DirtyTarget(DirtyTarget {
             target_kind: DirtyTargetKind::CaptureReconciliation,

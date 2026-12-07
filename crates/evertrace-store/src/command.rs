@@ -2347,7 +2347,7 @@ fn validate_evidence_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
         || observations.len() != 1
         || watermarks.len() != 1
         || surface_dirty.len() != 1
-        || normalization_dirty.len() != 1
+        || normalization_dirty.len() > 1
         || surfaces.len() > 1
     {
         return Err(StoreError::InvalidInput);
@@ -2356,7 +2356,12 @@ fn validate_evidence_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
     let observation = observations[0];
     let watermark = watermarks[0];
     let surface_dirty = surface_dirty[0];
-    let normalization_dirty = normalization_dirty[0];
+    let normalization_dirty = normalization_dirty.first().copied();
+    if normalization_dirty.is_none()
+        && !crate::session_import::is_weak_session_import_observation(observation, receipt)
+    {
+        return Err(StoreError::InvalidInput);
+    }
     let historical_prefix_receipt =
         crate::session_import::is_session_import_source(watermark.source_instance_id.as_str())
             && watermark.earlier_prefix.as_ref().is_some_and(|prefix| {
@@ -2378,8 +2383,10 @@ fn validate_evidence_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
         || (receipt.source_sequence != watermark.source_sequence && !historical_prefix_receipt)
         || surface_dirty.target_id != observation.source_observation_id.to_string()
         || surface_dirty.source_watermark != receipt.source_sequence
-        || normalization_dirty.target_id != observation.source_observation_id.to_string()
-        || normalization_dirty.source_watermark != receipt.source_sequence
+        || normalization_dirty.is_some_and(|dirty| {
+            dirty.target_id != observation.source_observation_id.to_string()
+                || dirty.source_watermark != receipt.source_sequence
+        })
         || surfaces.first().is_some_and(|surface| {
             surface.source_observation_revision_ref != observation.source_observation_id
         })

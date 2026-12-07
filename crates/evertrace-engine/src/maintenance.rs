@@ -1645,15 +1645,19 @@ impl BackgroundScheduler {
                     receipt
                         .validate()
                         .map_err(|_| BackgroundSchedulerError::Store)?;
-                    let weak_import = dirty.target_kind == DirtyTargetKind::PhysicalNormalization
-                        && is_verified_importer_weak_normalization_pair(&observation, &receipt);
+                    if dirty.target_kind == DirtyTargetKind::PhysicalNormalization
+                        && evertrace_store::is_weak_session_import_observation(
+                            &observation,
+                            &receipt,
+                        )
+                    {
+                        continue;
+                    }
                     let manifest = receipt.adapter_manifest_ref.as_str();
                     let native_physical = physical
                         && native_generation_manifest(manifest, self.runtime.generation).is_some();
-                    let admitted = !(current_manifest.is_none()
-                        && !native_physical
-                        && !weak_import)
-                        && (weak_import || current_manifest == Some(manifest) || native_physical);
+                    let admitted = !(current_manifest.is_none() && !native_physical)
+                        && (current_manifest == Some(manifest) || native_physical);
                     if admitted {
                         page.push(target_id);
                         if page.len() > CAPTURE_PROBE_LIMIT {
@@ -1727,16 +1731,25 @@ impl BackgroundScheduler {
                         && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
                 })
                 .collect::<Vec<_>>();
-            let current_active = active
-                .iter()
-                .filter(|existing| {
-                    existing.kind == kind
-                        && existing.idempotency_key == idempotency_key
-                        && existing.target_watermark == item.source_event_seq
-                        && existing.target_generation == item.source_event_seq.max(1)
-                        && capture_job_is_current(existing, self.runtime.effective_config_hash)
-                })
-                .count();
+            let weak_import = is_verified_importer_weak_normalization(
+                snapshot,
+                item.target_kind,
+                &item.target_id,
+            );
+            let current_active = if weak_import {
+                0
+            } else {
+                active
+                    .iter()
+                    .filter(|existing| {
+                        existing.kind == kind
+                            && existing.idempotency_key == idempotency_key
+                            && existing.target_watermark == item.source_event_seq
+                            && existing.target_generation == item.source_event_seq.max(1)
+                            && capture_job_is_current(existing, self.runtime.effective_config_hash)
+                    })
+                    .count()
+            };
             if current_active > 1 {
                 return Err(BackgroundSchedulerError::Store);
             }
@@ -1745,7 +1758,8 @@ impl BackgroundScheduler {
                     && existing.idempotency_key == idempotency_key
                     && existing.target_watermark == item.source_event_seq
                     && existing.target_generation == item.source_event_seq.max(1);
-                if exact_tuple
+                if !weak_import
+                    && exact_tuple
                     && capture_job_is_current(existing, self.runtime.effective_config_hash)
                 {
                     continue;
@@ -1753,9 +1767,10 @@ impl BackgroundScheduler {
                 let mut failed = (*existing).clone();
                 failed.state = JobStatus::Failed;
                 failed.lease_until_us = None;
+                failed.backoff_until_us = None;
                 failed.terminal = Some(Box::new(JobTerminalAudit {
                     outcome: JobTerminalOutcome::Failed,
-                    reason: if exact_tuple {
+                    reason: if weak_import || exact_tuple {
                         JobTerminalReason::Unsupported
                     } else {
                         JobTerminalReason::StaleGeneration
@@ -1764,7 +1779,7 @@ impl BackgroundScheduler {
                 }));
                 capture_jobs.push(failed);
             }
-            if current_active == 1 {
+            if weak_import || current_active == 1 {
                 continue;
             }
             let matching = |job: &DurableJob| {
@@ -1778,13 +1793,7 @@ impl BackgroundScheduler {
                 .jobs
                 .iter()
                 .any(|job| matching(job) && !capture_stale_retry(job));
-            if covered
-                || (!is_verified_importer_weak_normalization(
-                    snapshot,
-                    item.target_kind,
-                    &item.target_id,
-                ) && resolve_capture_manifests(&item, report, &self.runtime).is_none())
-            {
+            if covered || resolve_capture_manifests(&item, report, &self.runtime).is_none() {
                 continue;
             }
             if let Some(previous) = view
@@ -4312,16 +4321,23 @@ impl BackgroundScheduler {
                 )
                 .await;
         }
-        let adapter_manifests = if is_verified_importer_weak_normalization(
+        if is_verified_importer_weak_normalization(
             &claimed.current,
             item.target_kind,
             &item.target_id,
         ) {
-            Vec::new()
-        } else {
+            return self
+                .finish_job(
+                    &claimed.job,
+                    claimed.current.frontier(),
+                    JobTerminalOutcome::Failed,
+                    JobTerminalReason::Unsupported,
+                )
+                .await;
+        }
+        let adapter_manifests =
             resolve_capture_manifests(item, report_guard.as_ref(), &self.runtime)
-                .ok_or(BackgroundSchedulerError::Store)?
-        };
+                .ok_or(BackgroundSchedulerError::Store)?;
         let reconciliation = reconcile_observations_once(
             ReconcileInput {
                 runtime_snapshot: self.runtime.clone(),
@@ -4441,19 +4457,51 @@ impl BackgroundScheduler {
         };
         let is_weak = match (state.observation.as_deref(), state.receipt.as_deref()) {
             (Some(observation), Some(receipt)) => {
-                is_verified_importer_weak_normalization_pair(&observation, &receipt)
+                evertrace_store::is_weak_session_import_observation(&observation, &receipt)
             }
             _ => false,
         };
-        let adapter_manifests = if is_weak {
-            Vec::new()
-        } else {
-            let Some(manifests) =
-                resolve_capture_manifests(item, report_guard.as_ref(), &self.runtime)
-            else {
-                return Ok(Some(BackgroundProgress::default()));
+        if is_weak {
+            let mut failed = current.clone();
+            failed.state = JobStatus::Failed;
+            failed.lease_until_us = None;
+            failed.backoff_until_us = None;
+            failed.terminal = Some(Box::new(JobTerminalAudit {
+                outcome: JobTerminalOutcome::Failed,
+                reason: JobTerminalReason::Unsupported,
+                result_ref: Some(failed.target_revision.clone()),
+            }));
+            let occurred_at_us = now_us()?;
+            let command = JournalCommand::new(
+                CommandId::new_v7(),
+                vec![JournalEventDraft::runtime(
+                    occurred_at_us,
+                    failed.config_hash,
+                    failed.algorithm_revision.clone(),
+                    JournalPayload::JobState(failed),
+                )],
+            )
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+            return match self
+                .writer
+                .commit_if_frontier(command, occurred_at_us, state.frontier)
+                .await
+            {
+                Ok(outcome) => Ok(Some(BackgroundProgress {
+                    completed: usize::from(!outcome.replayed),
+                    retryable: false,
+                })),
+                Err(WriterActorError::StaleFrontier) => Ok(Some(BackgroundProgress {
+                    completed: 0,
+                    retryable: true,
+                })),
+                Err(error) => Err(map_writer(error)),
             };
-            manifests
+        }
+        let Some(adapter_manifests) =
+            resolve_capture_manifests(item, report_guard.as_ref(), &self.runtime)
+        else {
+            return Ok(Some(BackgroundProgress::default()));
         };
         let occurred_at_us = now_us()?;
         let next_attempt = current
@@ -5413,12 +5461,7 @@ impl BackgroundScheduler {
                     item.target_kind == expected_kind
                         && item.target_id == current.target_revision
                         && item.source_event_seq == current.target_watermark
-                        && (is_verified_importer_weak_normalization(
-                            &snapshot,
-                            item.target_kind,
-                            &item.target_id,
-                        ) || resolve_capture_manifests(item, report.as_ref(), &self.runtime)
-                            .is_some())
+                        && resolve_capture_manifests(item, report.as_ref(), &self.runtime).is_some()
                 })
             {
                 return Ok(None);
@@ -5689,74 +5732,7 @@ fn is_verified_importer_weak_normalization(
     let Some((receipt, _)) = current.source_receipt(observation.source_receipt_ref) else {
         return false;
     };
-    is_verified_importer_weak_normalization_pair(&observation, &receipt)
-}
-
-fn is_verified_importer_weak_normalization_pair(
-    observation: &evertrace_domain::evidence::SourceObservation,
-    receipt: &evertrace_domain::evidence::SourceReceipt,
-) -> bool {
-    if observation.validate().is_err() || receipt.validate().is_err() {
-        return false;
-    }
-    let correlation = &observation.correlation;
-    observation.source_role == evertrace_domain::evidence::SourceRole::Imported
-        && observation.content_trust == evertrace_domain::evidence::ContentTrust::ImportedClaim
-        && observation.source_instance_id == receipt.source_instance_id
-        && observation.source_revision == receipt.source_revision
-        && observation.source_record_identity == receipt.source_record_identity
-        && observation.source_receipt_ref == receipt.source_receipt_id
-        && receipt.source_observation_id == observation.source_observation_id
-        && evertrace_store::is_session_import_source(receipt.source_instance_id.as_str())
-        && matches!(
-            (
-                receipt.source_kind,
-                receipt.identity_domain.as_str(),
-                receipt.adapter_manifest_ref.as_str(),
-                receipt.eligible_event_manifest_ref.as_str(),
-            ),
-            (
-                evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl,
-                "codex-session-jsonl-v1",
-                "codex-session-import-v1",
-                "codex-session-import-events-v1",
-            ) | (
-                evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl,
-                evertrace_pi::PI_IDENTITY_DOMAIN,
-                "pi-session-import-v1",
-                "pi-session-import-events-v1",
-            )
-        )
-        && receipt.source_ref.strip_prefix("session:") == Some(receipt.source_session_ref.as_str())
-        && receipt.adapter_revision == 1
-        && matches!(receipt.parser_revision, 1 | 2)
-        && receipt.canonicalization_revision == 1
-        && observation.adapter_revision == receipt.adapter_revision
-        && correlation.occurrence_schema_version == 1
-        && correlation.adapter_revision == receipt.adapter_revision
-        && correlation.adapter_manifest_ref == receipt.adapter_manifest_ref
-        && observation.parser_revision == receipt.parser_revision
-        && observation.canonicalization_revision == receipt.canonicalization_revision
-        && observation.detector_revision == receipt.detector_revision
-        && observation.redaction_revision == receipt.redaction_revision
-        && observation.identity_strength == receipt.identity_strength
-        && observation.capture_completeness == receipt.capture_completeness
-        && observation.observation_role == receipt.observation_role
-        && correlation.pairing_role == receipt.observation_role
-        && correlation.admission == evertrace_domain::evidence::CorrelationAdmission::Unavailable
-        && correlation.host_instance_id.is_none()
-        && correlation.host_trace_lineage_id.is_none()
-        && correlation.host_lane_key.is_none()
-        && correlation.canonical_event_family.is_none()
-        && correlation.native_request_id.is_none()
-        && correlation.physical_execution_ordinal.is_none()
-        && correlation.field_provenance.is_empty()
-        && correlation.strong_gate_receipt_ref.is_none()
-        && correlation.partial_correlation_ref.is_none()
-        && correlation.possible_duplicate_group_id.is_none()
-        && observation.source_local_evidence.is_none()
-        && observation.scope_effect_claims.is_empty()
-        && receipt.lifecycle.is_none()
+    evertrace_store::is_weak_session_import_observation(&observation, &receipt)
 }
 
 fn native_generation_manifest(manifest_id: &str, max_generation: u64) -> Option<CodexCapabilities> {
