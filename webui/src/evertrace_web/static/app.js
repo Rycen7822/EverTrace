@@ -38,6 +38,9 @@ const state = {
   exportSelections: [],
   configDirty: false,
   lastExport: null,
+  systemTab: "overview",
+  daemonMode: null,
+  daemonConfigHash: "",
 };
 let restoreSourceControls = false;
 let deepDreamInFlight = false;
@@ -186,11 +189,15 @@ function closed(text, broadcast = false) {
   state.next = null;
   $("reader").hidden = true;
   $("system-status-bar").hidden = true;
+  $("system-tabs").hidden = true;
   $("system-panel").hidden = true;
   $("system-overview").replaceChildren();
   state.exportSelections = [];
   state.configDirty = false;
   state.lastExport = null;
+  state.systemTab = "overview";
+  state.daemonMode = null;
+  state.daemonConfigHash = "";
   notice(text);
   if (broadcast) channel.postMessage("closed");
 }
@@ -1634,29 +1641,154 @@ function shortRefText(ref) {
   }
   return s.length > 20 ? s.slice(0, 12) + "…" : s;
 }
+function formatBytes(num) {
+  let val = Math.max(0, Number(num) || 0);
+  for (const unit of ["B", "KB", "MB", "GB"]) {
+    if (val < 1024 || unit === "GB") return unit === "B" ? `${Math.round(val)} B` : `${val.toFixed(1)} ${unit}`;
+    val /= 1024;
+  }
+  return `${val.toFixed(1)} GB`;
+}
+const ACTION_STATUS_LABELS = {
+  applied: "已执行",
+  no_delta: "无需变更",
+  conflict: "状态已变化，请刷新后重试",
+  unavailable: "暂不可用",
+  unknown: "结果待确认（连接中断）",
+};
+const CONFIG_OUTCOME_LABELS = {
+  applied: "已保存并热加载生效",
+  prepared: "已准备待生效",
+  rejected: "配置校验未通过，原生效配置保持不变",
+  restart_required: "已写入磁盘，需重启本地服务后生效",
+};
+const EXPORT_STATUS_LABELS = {
+  published: "导出已完成",
+  publication_uncertain: "导出状态待确认（请核对导出目录）",
+  conflict: "导出冲突（对象版本已变化）",
+  denied: "导出被拒绝",
+  failed: "导出失败",
+};
+function syncSystemDaemonStatus() {
+  const mode = state.daemonMode;
+  const bar = $("system-status-bar");
+  const statusEl = $("system-status");
+  if (statusEl) {
+    if (mode && mode !== "normal") {
+      statusEl.textContent = mode === "maintenance"
+        ? "本地服务当前处于维护模式，部分写入与后台整理任务暂不可用。"
+        : `本地服务当前处于 ${mode} 模式。`;
+      statusEl.title = state.daemonConfigHash ? "完整配置指纹：" + state.daemonConfigHash : "";
+    } else {
+      statusEl.textContent = "";
+      statusEl.title = "";
+    }
+  }
+  if (bar) bar.hidden = !state.active || state.route !== "system" || !mode || mode === "normal";
+  const overview = $("system-overview");
+  const deck = overview?.querySelector(".system-deck");
+  const paused = deck?.dataset.schedulerPaused === "1";
+  const modeNode = overview?.querySelector("[data-system-daemon-mode]");
+  if (modeNode && mode) {
+    modeNode.textContent = mode === "maintenance"
+      ? "维护模式"
+      : mode === "normal"
+        ? (paused ? "运行中（仅浏览）" : "正常运行")
+        : mode;
+  }
+  const dotNode = overview?.querySelector("[data-system-daemon-dot]");
+  if (dotNode && mode) {
+    dotNode.classList.toggle("gray", mode !== "normal");
+    dotNode.classList.toggle("warn", mode === "normal" && paused);
+  }
+}
+function formatTabCount(num) {
+  if (num > 999) return "999+";
+  return String(num);
+}
+function syncSystemBadges() {
+  const deck = $("system-overview")?.querySelector(".system-deck");
+  const repoCount = Number(deck?.dataset.repoCount || 0);
+  const activeJobs = Number(deck?.dataset.activeJobs || 0);
+  const exportCount = state.exportSelections.length;
+  const values = {
+    projects: repoCount > 0 ? [formatTabCount(repoCount), `共 ${repoCount} 个已登记项目`] : ["", ""],
+    jobs: activeJobs > 0 ? [formatTabCount(activeJobs), `当前有 ${activeJobs.toLocaleString()} 个排队或执行中任务`] : ["", ""],
+    maintenance: exportCount > 0 ? [`导出 ${exportCount}`, `导出清单已选 ${exportCount} 项`] : ["", ""],
+  };
+  for (const [key, [text, tip]] of Object.entries(values)) {
+    const badge = document.querySelector(`[data-tab-badge="${key}"]`);
+    if (!badge) continue;
+    badge.textContent = text;
+    badge.title = tip;
+    badge.hidden = !text;
+  }
+}
+function applySystemTab(tab, { load = true } = {}) {
+  const valid = ["overview", "projects", "jobs", "maintenance"];
+  const nextTab = valid.includes(tab) ? tab : "overview";
+  state.systemTab = nextTab;
+  const isSystem = state.active && state.route === "system";
+  $("system-tabs").hidden = !isSystem;
+  for (const btn of document.querySelectorAll("[data-system-tab]")) {
+    const active = btn.dataset.systemTab === nextTab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+    btn.tabIndex = active ? 0 : -1;
+  }
+  if (isSystem) {
+    $("reader").hidden = nextTab !== "jobs";
+    $("system-panel").hidden = nextTab === "jobs";
+    for (const panel of $("system-overview").querySelectorAll("[data-system-tab-panel]")) {
+      panel.hidden = panel.dataset.systemTabPanel !== nextTab;
+    }
+    syncSystemDaemonStatus();
+    syncSystemBadges();
+    if (load) {
+      if (nextTab === "jobs") {
+        void refresh();
+      } else if (!$("system-overview").querySelector(".system-deck")) {
+        void loadSystemOverview(true);
+      }
+    }
+  }
+}
 function renderExportQueue() {
   const list = $("export-selection-list");
-  if (!list) return;
-  list.replaceChildren();
-  for (const [idx, item] of state.exportSelections.entries()) {
-    const li = document.createElement("li");
-    li.className = "export-queue-item";
-    const span = document.createElement("span");
-    const full = `${item.object_ref}${item.expected_revision_ref ? " @ " + item.expected_revision_ref : ""}`;
-    span.title = full;
-    span.textContent = shortRefText(item.object_ref)
-      + (item.expected_revision_ref ? " @ " + shortRefText(item.expected_revision_ref) : "");
-    const rm = document.createElement("button");
-    rm.type = "button";
-    rm.className = "button button-sm";
-    rm.textContent = "移除";
-    rm.onclick = () => {
-      state.exportSelections.splice(idx, 1);
-      renderExportQueue();
-    };
-    li.append(span, rm);
-    list.appendChild(li);
+  const emptyHint = $("export-empty-hint");
+  const countBadge = $("export-queue-count");
+  const submitBtn = $("export-submit");
+  const clearBtn = $("export-clear-list");
+  const count = state.exportSelections.length;
+  if (countBadge) countBadge.textContent = `已选 ${count} / 64 项`;
+  if (emptyHint) emptyHint.hidden = count > 0;
+  if (submitBtn) submitBtn.disabled = count === 0;
+  if (clearBtn) clearBtn.disabled = count === 0;
+  if (list) {
+    list.hidden = count === 0;
+    list.replaceChildren();
+    for (const [idx, item] of state.exportSelections.entries()) {
+      const li = document.createElement("li");
+      li.className = "export-queue-item";
+      const span = document.createElement("span");
+      span.className = "system-mono-id";
+      const full = `${item.object_ref}${item.expected_revision_ref ? " @ " + item.expected_revision_ref : ""}`;
+      span.title = full;
+      span.textContent = shortRefText(item.object_ref)
+        + (item.expected_revision_ref ? " @ " + shortRefText(item.expected_revision_ref) : "");
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "button button-sm";
+      rm.textContent = "移除";
+      rm.onclick = () => {
+        state.exportSelections.splice(idx, 1);
+        renderExportQueue();
+      };
+      li.append(span, rm);
+      list.appendChild(li);
+    }
   }
+  syncSystemBadges();
 }
 function renderExportResult() {
   const box = $("export-result");
@@ -1665,18 +1797,23 @@ function renderExportResult() {
   const res = state.lastExport;
   if (!res) return;
   const summary = document.createElement("p");
-  summary.textContent = `导出状态=${res.status} · 对象数=${res.object_count} · 字节=${res.total_bytes}`
-    + (res.export_id ? ` · ID=${res.export_id}` : "")
-    + (res.reason ? ` · 原因=${res.reason}` : "");
+  const statusLabel = EXPORT_STATUS_LABELS[res.status] || `状态：${res.status}`;
+  summary.textContent = `${statusLabel} · 共 ${res.object_count} 项 · ${formatBytes(res.total_bytes)}`
+    + (res.reason ? ` · 说明：${res.reason}` : "");
   box.appendChild(summary);
-  for (const file of res.files || []) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "button";
-    btn.dataset.exportDownload = file.file_name;
-    btn.dataset.exportId = res.export_id;
-    btn.textContent = `下载 ${file.file_name} (${file.size_bytes} B)`;
-    box.appendChild(btn);
+  if (res.files?.length) {
+    const actions = document.createElement("div");
+    actions.className = "system-actions";
+    for (const file of res.files) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "button";
+      btn.dataset.exportDownload = file.file_name;
+      btn.dataset.exportId = res.export_id;
+      btn.textContent = `下载 ${file.file_name}（${formatBytes(file.size_bytes)}）`;
+      actions.appendChild(btn);
+    }
+    box.appendChild(actions);
   }
 }
 function isEditingSystemOverview(container) {
@@ -1702,21 +1839,43 @@ async function loadSystemOverview(force = false) {
     lastSystemOverviewAt = Date.now();
     const saved = [
       "repo-access-status", "config-feedback", "maintenance-feedback",
-    ].map((id) => [id, $(id)?.textContent || ""]);
+    ].map((id) => {
+      const el = $(id);
+      return [id, el && el.childNodes.length ? [...el.childNodes] : []];
+    });
+    const unsavedConfig = state.configDirty && $("config-toml-editor")
+      ? { value: $("config-toml-editor").value, fileHash: $("config-toml-editor").dataset.fileHash }
+      : null;
+    const restoreFeedback = (root) => {
+      for (const [id, nodes] of saved) {
+        const target = nodes.length ? root.querySelector(`#${id}`) : null;
+        if (target) target.replaceChildren(...nodes);
+      }
+    };
+    const restoreUnsavedConfig = (root) => {
+      if (!unsavedConfig) return;
+      const editor = root.querySelector("#config-toml-editor");
+      if (editor) {
+        editor.value = unsavedConfig.value;
+        editor.dataset.fileHash = unsavedConfig.fileHash;
+      }
+      state.configDirty = true;
+    };
     const existingDeck = container.querySelector(".system-deck");
     if (!force && existingDeck) {
       const fresh = htmlFragment(res.html);
       const nextDeck = fresh.querySelector(".system-deck");
       if (nextDeck) {
         existingDeck.dataset.systemFrontier = nextDeck.dataset.systemFrontier || "";
+        existingDeck.dataset.repoCount = nextDeck.dataset.repoCount || "0";
+        existingDeck.dataset.activeJobs = nextDeck.dataset.activeJobs || "0";
+        existingDeck.dataset.schedulerPaused = nextDeck.dataset.schedulerPaused || "0";
         for (const nextCard of nextDeck.querySelectorAll("[data-system-card]")) {
           const cardId = nextCard.dataset.systemCard;
           const curCard = existingDeck.querySelector(`[data-system-card="${cardId}"]`);
           if (!curCard || !patchHtml(curCard, nextCard.innerHTML)) continue;
           if (cardId === "config") state.configDirty = false;
-          for (const [id, text] of saved) {
-            if (text && curCard.querySelector(`#${id}`)) $(id).textContent = text;
-          }
+          restoreFeedback(curCard);
           if (cardId === "export") {
             renderExportQueue();
             renderExportResult();
@@ -1728,23 +1887,22 @@ async function loadSystemOverview(force = false) {
       for (const card of container.querySelectorAll("[data-system-card]")) {
         card._lastHtml = card.innerHTML;
       }
-      state.configDirty = false;
-      for (const [id, text] of saved) {
-        if (text && $(id)) $(id).textContent = text;
-      }
+      if (unsavedConfig) restoreUnsavedConfig(container);
+      else state.configDirty = false;
+      restoreFeedback(container);
       renderExportQueue();
       renderExportResult();
     }
+    applySystemTab(state.systemTab, { load: false });
   } catch (error) {
     if (error?.name === "AbortError") return;
     if (!container.querySelector(".system-deck")) {
       container.replaceChildren();
       const box = document.createElement("div");
-      box.className = "system-card";
+      box.className = "empty system-empty";
       const h = document.createElement("h3");
-      h.textContent = "系统管理暂未加载完成";
+      h.textContent = "系统信息暂未加载完成";
       const p = document.createElement("p");
-      p.className = "muted";
       p.textContent = `后台服务当前繁忙或读取受限（${error?.message || "请稍后重试"}），点击下方按钮重新加载。`;
       const btn = document.createElement("button");
       btn.type = "button";
@@ -1758,8 +1916,20 @@ async function loadSystemOverview(force = false) {
     if (overviewController === controller) overviewController = null;
   }
 }
-async function readObservations(controller, { background = false, retried = false } = {}) {
+async function readObservations(controller, { background = false, retried = false, forceOverview = false } = {}) {
   const system = state.route === "system";
+  if (system && state.systemTab !== "jobs") {
+    const [health] = await Promise.all([
+      api("status", undefined, controller.signal),
+      loadSystemOverview(forceOverview || (!background && !$("system-overview").querySelector(".system-deck"))),
+    ]);
+    if (state.controller !== controller || document.hidden || state.route !== "system") return;
+    state.daemonMode = health?.mode || "normal";
+    state.daemonConfigHash = String(health?.config_hash || "");
+    syncSystemDaemonStatus();
+    notice("");
+    return;
+  }
   const view = $("review-view").value;
   const automatic = !system && view === "automatic";
   const pageReq = api(
@@ -1779,9 +1949,9 @@ async function readObservations(controller, { background = false, retried = fals
   const listScroll = $("memory-items").scrollTop,
     detailScroll = $("detail-body").scrollTop;
   if (system && health) {
-    const hash = String(health.config_hash || "");
-    $("system-status").textContent = "daemon：" + health.mode + " · 配置摘要：" + (hash.slice(0, 12) || "无");
-    $("system-status").title = hash ? "完整配置指纹：" + hash : "";
+    state.daemonMode = health.mode || "normal";
+    state.daemonConfigHash = String(health.config_hash || "");
+    syncSystemDaemonStatus();
     void loadSystemOverview(false);
   }
   if (page.conflict) {
@@ -1810,7 +1980,7 @@ async function readObservations(controller, { background = false, retried = fals
   if (page.degraded) {
     notice(
       "检测到历史后台任务有失败记录（不影响当前审核列表）。",
-      !system ? { label: "查看系统后台任务 →", onClick: () => route("system") } : null,
+      !system ? { label: "查看系统后台任务 →", onClick: () => route("system", { systemTab: "jobs" }) } : null,
     );
   } else {
     notice("");
@@ -2139,7 +2309,7 @@ async function refresh(restore = null, options = {}) {
       return;
     }
     if (state.route === "system" || state.route === "review") {
-      await readObservations(controller, { background });
+      await readObservations(controller, { background, forceOverview: Boolean(options?.forceOverview) });
       return;
     }
     if (state.route === "sources") {
@@ -2285,7 +2455,7 @@ async function refresh(restore = null, options = {}) {
     }
   }
 }
-function route(name) {
+function route(name, options = {}) {
   closeConfirmDialog(false);
   archive = null;
   episodePager = null;
@@ -2301,6 +2471,9 @@ function route(name) {
   state.selected = null;
   state.content = null;
   state.revisions = null;
+  if (name === "system") {
+    state.systemTab = options.systemTab || "overview";
+  }
   history.replaceState(null, "", "#" + name);
   for (const button of document.querySelectorAll("[data-route]")) {
     const active = button.dataset.route === name;
@@ -2310,12 +2483,15 @@ function route(name) {
   }
   const reading = ["overview", "memories"].includes(name);
   const connected = ["overview", "memories", "sources", "review", "system", "search"].includes(name);
-  $("reader").hidden = !state.active || !connected;
-  $("system-status-bar").hidden = !state.active || name !== "system";
-  $("system-panel").hidden = !state.active || name !== "system";
+  $("reader").hidden = !state.active || !connected || (name === "system" && state.systemTab !== "jobs");
+  $("system-tabs").hidden = !state.active || name !== "system";
+  $("system-panel").hidden = !state.active || name !== "system" || state.systemTab === "jobs";
   if (name !== "system") {
+    $("system-status-bar").hidden = true;
     $("system-overview").replaceChildren();
     state.configDirty = false;
+  } else {
+    applySystemTab(state.systemTab, { load: false });
   }
   $("job-lookup").hidden = name !== "system";
   $("job-id").value = "";
@@ -2375,7 +2551,7 @@ $("detail-body").onclick = (event) => {
     [data-revision-key], [data-sources-open], [data-sources-next], [data-link-key], [data-proposal-confirm], [data-proposal-accept],
     [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-procedure-usage-page],
     [data-nav-back], [data-submit-atom-correction], [data-submit-procedure-suspend], [data-negative-decision],
-    [data-export-add], [data-forget-preview], [data-forget-confirm], [data-wake-memory]`,
+    [data-export-add], [data-forget-preview], [data-forget-confirm], [data-wake-memory], [data-copy-text]`,
   );
   if (!button || button.disabled) {
     const card = event.target.closest("[data-card-link-key]");
@@ -2474,6 +2650,21 @@ $("detail-body").onclick = (event) => {
   if (button.matches("[data-atom-edit-preview], [data-procedure-edit-preview]")) previewProposalEdit(button);
   if (button.hasAttribute("data-submit-atom-correction")) submitAtomCorrection(button);
   if (button.hasAttribute("data-submit-procedure-suspend")) submitProcedureSuspend(button);
+  if (button.hasAttribute("data-copy-text")) {
+    const text = button.dataset.copyText || "";
+    const original = button.textContent;
+    if (!navigator.clipboard?.writeText) {
+      notice(`请手动复制：${text}`);
+      return;
+    }
+    void navigator.clipboard.writeText(text).then(() => {
+      button.textContent = "已复制";
+      setTimeout(() => { if (button.isConnected && button.textContent === "已复制") button.textContent = original; }, 1600);
+    }).catch(() => {
+      notice(`请手动复制：${text}`);
+    });
+    return;
+  }
   if (button.hasAttribute("data-export-add")) {
     const objRef = button.dataset.exportRef;
     const revRef = button.dataset.exportRev || null;
@@ -2483,7 +2674,10 @@ $("detail-body").onclick = (event) => {
     }
     const label = `✓ 已加入导出（共 ${state.exportSelections.length} 项）`;
     button.textContent = label;
-    notice(`已加入导出列表（共 ${state.exportSelections.length} 项），可在系统页生成导出。`);
+    notice(
+      `已加入导出清单（共 ${state.exportSelections.length} 项）。`,
+      { label: "去系统页导出 →", onClick: () => route("system", { systemTab: "maintenance" }) },
+    );
     setTimeout(() => { if (button.isConnected && button.textContent === label) button.textContent = "加入导出"; }, 1800);
     return;
   }
@@ -2492,7 +2686,7 @@ $("detail-body").onclick = (event) => {
     const id = button.dataset.wakeId;
     const keyField = kind === "atom" ? "atom_id" : "procedure_id";
     button.disabled = true;
-    const reqId = uuidv7();
+    const reqId = genUuidV7();
     void apiStatus("wake-memory", {
       request_id: reqId,
       frontier: String(state.frontier ?? 0),
@@ -2865,15 +3059,7 @@ function displayTime(value) {
     (us % 1000n ? " (" + value + " µs)" : "")
   );
 }
-function browseOrderLabel(order) {
-  return {
-    recorded_newest: "录入时间（从新到旧）",
-    recorded_oldest: "录入时间（从旧到新）",
-    event_newest: "事件时间（从新到旧）",
-    event_oldest: "事件时间（从旧到新）",
-  }[order] || "未知顺序";
-}
-function showTimeRange(range, order = state.query.order) {
+function showTimeRange(range) {
   $("time-applied").textContent = range
     ? "时间筛选（" +
       (range.basis === "recorded" ? "录入时间" : "事件时间") +
@@ -2938,7 +3124,7 @@ for (const id of [
   $(id).onchange = changeQuery;
 $("refresh").onclick = () => {
   if (state.route === "search" && search) search = { ...search, stale: false };
-  refresh();
+  refresh(null, { forceOverview: state.route === "system" });
 };
 $("first-page").onclick = () => {
   if (state.route === "search") {
@@ -3027,25 +3213,81 @@ $("detail-body").onsubmit = (event) => {
     archive.parent,
   );
 };
+$("system-tabs").onclick = (event) => {
+  const tabBtn = event.target.closest("[data-system-tab]");
+  if (!tabBtn) return;
+  applySystemTab(tabBtn.dataset.systemTab);
+};
+$("system-tabs").onkeydown = (event) => {
+  const tabs = [...document.querySelectorAll("[data-system-tab]")];
+  const idx = tabs.indexOf(document.activeElement);
+  if (idx === -1) return;
+  let nextIdx = -1;
+  if (event.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+  else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+  else if (event.key === "Home") nextIdx = 0;
+  else if (event.key === "End") nextIdx = tabs.length - 1;
+  if (nextIdx === -1) return;
+  event.preventDefault();
+  tabs[nextIdx].focus();
+  applySystemTab(tabs[nextIdx].dataset.systemTab);
+};
 function currentSystemFrontier() {
-  return state.frontier || $("system-overview").querySelector("[data-system-frontier]")?.dataset.systemFrontier;
+  const sys = $("system-overview").querySelector("[data-system-frontier]")?.dataset.systemFrontier;
+  const cur = state.frontier != null ? String(state.frontier) : "";
+  if (sys && cur) {
+    try {
+      return BigInt(sys) >= BigInt(cur) ? sys : cur;
+    } catch {
+      return sys;
+    }
+  }
+  return sys || cur || "0";
 }
 $("system-overview").oninput = (event) => {
   if (event.target.id === "config-toml-editor") state.configDirty = true;
 };
 $("system-overview").onclick = (event) => {
+  const jumpBtn = event.target.closest("[data-jump-system-tab]");
+  if (jumpBtn) {
+    applySystemTab(jumpBtn.dataset.jumpSystemTab);
+    return;
+  }
   if (event.target.closest("[data-system-overview-retry]")) {
     void loadSystemOverview(true);
     return;
   }
   const hostBtn = event.target.closest("[data-run-host-check]");
   if (hostBtn && !hostBtn.disabled) {
-    $("host-check-status").textContent = "正在运行已登记 Host 检查…";
+    const initialStatusBox = $("host-check-status");
+    const origLabel = hostBtn.textContent;
+    hostBtn.disabled = true;
+    hostBtn.textContent = "检测中…";
+    if (initialStatusBox) {
+      initialStatusBox.className = "system-inline-note";
+      initialStatusBox.textContent = "正在检测本地客户端上报链路（不会调用付费模型）…";
+    }
     void apiStatus("host-check", { host_id: hostBtn.dataset.runHostCheck }).then(({ ok, data }) => {
-      if (!ok) { $("host-check-status").textContent = `Host 检查拒绝：${data.error || "error"}`; return; }
-      const d = data.diagnostic;
-      $("host-check-status").textContent = `Host 检查结果：status=${d.status} · native=${d.native_delivery_observed}`
-        + ` · mcp=${d.mcp_claim_consumed} · capture=${d.capture_receipt_observed} · paid_provider=未授权`;
+      const statusBox = $("host-check-status");
+      if (!statusBox) return;
+      if (!ok) {
+        statusBox.textContent = `连接检测未能执行：${data.error || "服务暂不可用"}`;
+        return;
+      }
+      const d = data.diagnostic || {};
+      const label = data.status_label || d.status || "未知";
+      statusBox.className = d.status === "observed" ? "system-inline-note system-inline-note-ok" : "system-inline-note";
+      statusBox.textContent = `检测结果：${label} · 本地通道${d.native_delivery_observed ? "已验证" : "未观测"}`
+        + ` · MCP 响应${d.mcp_claim_consumed ? "已验证" : "未观测"}`
+        + ` · 采集回执${d.capture_receipt_observed ? "已入库" : "未观测"}（未触发付费模型）`;
+    }).catch(() => {
+      const statusBox = $("host-check-status");
+      if (statusBox) statusBox.textContent = "连接检测请求失败，请确认本地服务正在运行。";
+    }).finally(() => {
+      if (hostBtn.isConnected) {
+        hostBtn.disabled = false;
+        hostBtn.textContent = origLabel;
+      }
     });
     return;
   }
@@ -3067,11 +3309,19 @@ $("system-overview").onclick = (event) => {
       const inv = row.querySelector("[data-repo-inventory]")?.value || "";
       if (inv) payload.inventory_ref = inv;
     }
+    const actionLabel = { enable: "启用并扫描", rescan: "重新扫描", disable: "禁用读取" }[action] || action;
     void apiStatus("repository-access", payload).then(({ ok, data }) => {
-      $("repo-access-status").textContent = ok
-        ? `仓库权限更新：status=${data.status} · request_id=${reqId} · ref=${data.current_revision_ref || "-"}`
-        : `仓库权限更新失败：${data.error || "error"} · request_id=${reqId}`;
+      const fb = $("repo-access-status");
+      if (fb) {
+        const statusText = ACTION_STATUS_LABELS[data.status] || data.status || "未知";
+        fb.textContent = ok
+          ? `「${actionLabel}」${statusText}（请求 ${shortRefText(reqId)}）`
+          : `「${actionLabel}」未能执行：${data.error || "请刷新后重试"}`;
+      }
       void loadSystemOverview(true);
+    }).catch(() => {
+      const fb = $("repo-access-status");
+      if (fb) fb.textContent = `「${actionLabel}」请求失败，请确认本地服务正在运行。`;
     });
     return;
   }
@@ -3082,29 +3332,31 @@ $("system-overview").onclick = (event) => {
     const repoId = purgeBtn.dataset.purgePreview;
     const rev = Number(purgeBtn.dataset.purgeRev);
     box.className = "danger-confirm-box";
-    box.textContent = "正在加载仓库清空预览…";
+    box.textContent = "正在计算项目清空影响…";
     void apiStatus("read", { kind: "purge_preview", repository_id: repoId, repository_revision: rev }).then(({ ok, data }) => {
+      if (!box.isConnected) return;
       if (!ok || data.status !== "available" || !data.preview) {
-        box.textContent = `清空预览不可用：${data.error || data.status}`;
+        box.textContent = `无法预览清空影响：${data.error || data.status}`;
         return;
       }
       const p = data.preview;
       box.replaceChildren();
       const summary = document.createElement("p");
-      summary.textContent = `代次 ${p.deletion_generation} · 独占 CAS ${p.planned_exclusive_cas_count}`
-        + ` · 保留共享 CAS ${p.shared_cas_retained_count} · 跨范围全局依赖 ${p.repository_derived_global_dependency_count}`
-        + ` · 阻塞项：${(p.blockers || []).join("、") || "无"}`;
+      summary.textContent = `将清理本项目独占归档 ${p.planned_exclusive_cas_count} 份`
+        + `，保留与其他项目共享的归档 ${p.shared_cas_retained_count} 份`
+        + `，影响跨项目全局依赖 ${p.repository_derived_global_dependency_count} 项`
+        + `；阻塞项：${(p.blockers || []).join("、") || "无"}。`;
       const confirmRow = document.createElement("div");
       confirmRow.className = "danger-confirm-row";
       const input = document.createElement("input");
       input.type = "text";
       input.className = "danger-confirm-input";
-      input.placeholder = `输入 ${repoId} 确认清空`;
+      input.placeholder = `请输入 ${repoId} 确认清空`;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "button button-danger-solid";
       btn.disabled = !data.permits_pending;
-      btn.textContent = data.permits_pending ? "确认清空仓库" : "存在阻塞，禁止清空";
+      btn.textContent = data.permits_pending ? "确认清空项目数据" : "存在阻塞，暂不可清空";
       btn.onclick = () => {
         const reqId = genUuidV7();
         void apiStatus("purge-repository", {
@@ -3115,14 +3367,23 @@ $("system-overview").onclick = (event) => {
           repository_revision: rev,
           expected_deletion_generation: p.deletion_generation,
         }).then(({ ok: ok2, data: d2 }) => {
-          $("repo-access-status").textContent = ok2
-            ? `仓库清空提交：status=${d2.status} · request_id=${reqId} · ref=${d2.current_revision_ref || "-"}`
-            : `仓库清空被拒：${d2.error || "error"} · request_id=${reqId}`;
+          const fb = $("repo-access-status");
+          if (fb) {
+            const statusText = ACTION_STATUS_LABELS[d2.status] || d2.status || "未知";
+            fb.textContent = ok2
+              ? `清空项目数据：${statusText}（请求 ${shortRefText(reqId)}）`
+              : `项目清空未通过：${d2.error || "请核对项目编号后重试"}`;
+          }
           void loadSystemOverview(true);
+        }).catch(() => {
+          const fb = $("repo-access-status");
+          if (fb) fb.textContent = "项目清空请求失败，请确认本地服务正在运行。";
         });
       };
       confirmRow.append(input, btn);
       box.append(summary, confirmRow);
+    }).catch(() => {
+      if (box.isConnected) box.textContent = "预览清空影响失败，请确认本地服务正在运行。";
     });
     return;
   }
@@ -3131,9 +3392,14 @@ $("system-overview").onclick = (event) => {
   if (btn.id === "config-precheck") {
     const source = $("config-toml-editor")?.value || "";
     void apiStatus("config-precheck", { source }).then(({ ok, data }) => {
-      $("config-feedback").textContent = ok
-        ? (data.valid ? "草稿 TOML 预检通过（非权威，仍需 Native 校验）" : `草稿无效：${data.error}`)
-        : `预检请求失败：${data.error || "error"}`;
+      const fb = $("config-feedback");
+      if (!fb) return;
+      fb.textContent = ok
+        ? (data.valid ? "语法预检通过（保存时将由本地服务执行最终校验）。" : `格式有误：${data.error}`)
+        : `预检未能完成：${data.error || "请稍后重试"}`;
+    }).catch(() => {
+      const fb = $("config-feedback");
+      if (fb) fb.textContent = "语法预检请求失败，请确认本地服务正在运行。";
     });
   } else if (btn.id === "config-write") {
     const editor = $("config-toml-editor");
@@ -3143,25 +3409,50 @@ $("system-overview").onclick = (event) => {
       source: editor.value,
       expected_file_hash: editor.dataset.fileHash,
     }).then(({ ok, status, data }) => {
+      const fb = $("config-feedback");
       if (!ok) {
-        $("config-feedback").textContent = status === 409
-          ? `配置写入冲突 (${status})：磁盘文件已被外部修改，未覆盖！`
-          : `配置写入拒绝：${data.error || status} · request_id=${reqId}`;
+        if (fb) {
+          fb.textContent = status === 409
+            ? "保存未执行：磁盘配置文件已被其他进程修改，请先「重新读取磁盘配置」后再编辑。"
+            : `配置保存未通过：${data.error || status}`;
+        }
+        return;
+      }
+      if (data.status === "unknown" || typeof data.active_hash !== "string") {
+        if (fb) fb.textContent = "配置保存结果待确认（本地连接中断），请点击「重新读取磁盘配置」核对当前磁盘状态。";
         return;
       }
       state.configDirty = false;
-      editor.dataset.fileHash = data.file_hash;
-      $("config-feedback").textContent = `配置结果=${data.outcome} · active=${data.active_hash.slice(0, 12)}`
-        + ` · pending=${data.pending_hash ? data.pending_hash.slice(0, 12) : "无"} · request_id=${reqId}`;
+      if (typeof data.file_hash === "string") editor.dataset.fileHash = data.file_hash;
+      const outcomeLabel = CONFIG_OUTCOME_LABELS[data.outcome] || data.outcome || "已处理";
+      if (fb) {
+        fb.textContent = `${outcomeLabel}（生效指纹 ${data.active_hash.slice(0, 12)}`
+          + `${typeof data.pending_hash === "string" ? ` · 待生效 ${data.pending_hash.slice(0, 12)}` : ""}）。`;
+      }
       void loadSystemOverview(true);
+    }).catch(() => {
+      const fb = $("config-feedback");
+      if (fb) fb.textContent = "保存配置请求失败，请确认本地服务正在运行。";
     });
   } else if (btn.id === "config-reload") {
     const reqId = genUuidV7();
     void apiStatus("config-reload", { request_id: reqId }).then(({ ok, data }) => {
-      if (!ok) { $("config-feedback").textContent = `重载失败：${data.error || "error"}`; return; }
+      const fb = $("config-feedback");
+      if (!ok) {
+        if (fb) fb.textContent = `读取磁盘配置失败：${data.error || "请稍后重试"}`;
+        return;
+      }
+      if (data.status === "unknown" || typeof data.active_hash !== "string") {
+        if (fb) fb.textContent = "读取磁盘配置结果待确认（本地连接中断），请稍后重试。";
+        return;
+      }
       state.configDirty = false;
-      $("config-feedback").textContent = `重载结果=${data.outcome} · active=${data.active_hash.slice(0, 12)} · request_id=${reqId}`;
+      const outcomeLabel = CONFIG_OUTCOME_LABELS[data.outcome] || data.outcome || "已读取";
+      if (fb) fb.textContent = `已重新读取磁盘配置：${outcomeLabel}（指纹 ${data.active_hash.slice(0, 12)}）。`;
       void loadSystemOverview(true);
+    }).catch(() => {
+      const fb = $("config-feedback");
+      if (fb) fb.textContent = "读取磁盘配置请求失败，请确认本地服务正在运行。";
     });
   } else if (btn.id === "maintenance-backup-create" || btn.id === "maintenance-gc-collect" || btn.id === "maintenance-backup-verify") {
     const reqId = genUuidV7();
@@ -3169,31 +3460,81 @@ $("system-overview").onclick = (event) => {
     const jobKind = btn.id === "maintenance-backup-create" ? "create_backup"
       : btn.id === "maintenance-gc-collect" ? "collect_garbage" : "verify_backup";
     const payload = { request_id: reqId, frontier, job_kind: jobKind };
-    if (jobKind === "verify_backup") payload.backup_job_id = $("verify-backup-job-id")?.value.trim();
+    if (jobKind === "verify_backup") {
+      const backupId = $("verify-backup-job-id")?.value.trim() || "";
+      if (!backupId) {
+        $("maintenance-feedback").textContent = "请先粘贴要校验的备份任务 ID（可在「后台任务」详情中复制）。";
+        $("verify-backup-job-id")?.focus();
+        return;
+      }
+      payload.backup_job_id = backupId;
+    }
+    const kindLabel = { create_backup: "创建后台备份", collect_garbage: "清理冗余文件", verify_backup: "校验备份" }[jobKind];
     void apiStatus("maintenance-job", payload).then(({ ok, data }) => {
-      $("maintenance-feedback").textContent = ok
-        ? `任务已提交：status=${data.status} · job_id=${reqId} · ref=${data.current_revision_ref || "-"}`
-        : `任务提交失败：${data.error || "error"} · request_id=${reqId}`;
-      refresh();
+      const fb = $("maintenance-feedback");
+      if (!fb) return;
+      fb.replaceChildren();
+      const appendJobsJump = (label) => {
+        const jump = document.createElement("button");
+        jump.type = "button";
+        jump.className = "text-button inline-jump";
+        jump.dataset.jumpSystemTab = "jobs";
+        jump.textContent = label;
+        fb.append(jump);
+      };
+      if (!ok) {
+        fb.textContent = `「${kindLabel}」未能提交：${data.error || "请确认服务状态或任务 ID 格式后重试"}`;
+      } else if (data.status === "applied" || data.status === "no_delta") {
+        fb.append(document.createTextNode(`已提交「${kindLabel}」任务（任务编号 ${shortRefText(reqId)}），`));
+        appendJobsJump("前往后台任务查看进度 →");
+      } else if (data.status === "unknown") {
+        fb.append(document.createTextNode(`「${kindLabel}」提交结果待确认（本地连接中断），请先`));
+        appendJobsJump("前往后台任务核对 →");
+      } else {
+        const reason = data.reason || ACTION_STATUS_LABELS[data.status] || data.status || "请刷新后重试";
+        fb.textContent = `「${kindLabel}」未执行：${reason}`;
+      }
+      void loadSystemOverview(true);
+    }).catch(() => {
+      const fb = $("maintenance-feedback");
+      if (fb) fb.textContent = `「${kindLabel}」请求失败，请确认本地服务正在运行。`;
     });
   } else if (btn.id === "export-add-manual") {
-    const ref = $("export-manual-ref")?.value.trim();
-    const rev = $("export-manual-rev")?.value.trim() || null;
-    if (ref && state.exportSelections.length < 64) {
+    const refInput = $("export-manual-ref");
+    const revInput = $("export-manual-rev");
+    const ref = refInput?.value.trim();
+    const rev = revInput?.value.trim() || null;
+    if (!ref) {
+      $("export-result").textContent = "请先输入要导出的对象编号。";
+      refInput?.focus();
+      return;
+    }
+    if (state.exportSelections.length >= 64) {
+      $("export-result").textContent = "导出清单已达到 64 项上限。";
+      return;
+    }
+    if (!state.exportSelections.some((x) => x.object_ref === ref)) {
       state.exportSelections.push({ object_ref: ref, expected_revision_ref: rev });
       renderExportQueue();
+      $("export-result").textContent = "";
     }
+    if (refInput) refInput.value = "";
+    if (revInput) revInput.value = "";
   } else if (btn.id === "export-clear-list") {
     state.exportSelections = [];
     renderExportQueue();
   } else if (btn.id === "export-submit") {
     void apiStatus("export", { selections: state.exportSelections }).then(({ ok, data }) => {
+      const box = $("export-result");
       if (!ok) {
-        $("export-result").textContent = `导出失败：${data.error || "error"}`;
+        if (box) box.textContent = `导出未能完成：${data.error || "请检查导出清单后重试"}`;
         return;
       }
       state.lastExport = data;
       renderExportResult();
+    }).catch(() => {
+      const box = $("export-result");
+      if (box) box.textContent = "导出请求失败，请确认本地服务正在运行。";
     });
   } else if (btn.dataset.exportDownload) {
     const exportId = btn.dataset.exportId;
@@ -3221,6 +3562,8 @@ $("system-overview").onclick = (event) => {
       a.download = fileName;
       a.click();
       URL.revokeObjectURL(url);
+    }).catch(() => {
+      notice("导出文件下载失败，请确认本地服务正在运行。");
     });
   }
 };

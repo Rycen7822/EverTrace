@@ -188,15 +188,20 @@ class _SystemBackend:
         return {
             "frontier": 88,
             "diagnostics": {
-                "config_version": 2,
+                "config_version": 1,
                 "algorithm_revision": 1,
                 "config_hash": CONFIG_HASH,
                 "tables": [{"version": 1, "checkpoint": 88}] * 4,
-                "checks": [{"name": "host_wiring", "state": "checked", "count": 2, "limit": 2}],
+                "checks": [
+                    {"name": "host_wiring", "state": "checked", "count": 2, "limit": 2},
+                    {"name": "jobs_failed_history", "state": "historical", "count": 0, "limit": None},
+                    {"name": "llm_daily_calls", "state": "disabled", "count": None, "limit": 100},
+                ],
                 "host": {
                     "status": "observed",
                     "native_delivery_observed": True,
                     "mcp_claim_consumed": True,
+                    "capture_receipt_observed": True,
                 },
             },
             "registered_hosts": [
@@ -338,10 +343,13 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertIn('data-run-host-check="codex_installed"', overview["html"])
         self.assertIn('data-run-host-check="pi_installed"', overview["html"])
         self.assertIn("Pi (自动集成)", overview["html"])
+        self.assertNotIn("（余 None）", overview["html"])
+        self.assertNotIn("历史失败 0 次", overview["html"])
 
         status, resp = asyncio.run(_post_json(app, "/api/host-check", {"host_id": "pi_installed"}))
         self.assertEqual(status, 200, resp)
         self.assertEqual(resp["host_id"], "pi_installed")
+        self.assertEqual(resp["status_label"], "通信链路正常")
         self.assertFalse(resp["paid_provider_authorized"])
         self.assertEqual(resp["diagnostic"]["status"], "observed")
         self.assertTrue(resp["diagnostic"]["capture_receipt_observed"])
@@ -362,6 +370,71 @@ class MultiHostUiTests(unittest.TestCase):
             bad_status, bad_resp = asyncio.run(_post_json(app, "/api/host-check", bad_payload))
             self.assertEqual(bad_status, 400, bad_resp)
             self.assertEqual(bad_resp, {"error": "invalid_input"})
+
+    def test_system_overview_splits_normalization_and_browse_only_paused_state(self):
+        class _PausedBackend(_SystemBackend):
+            async def diagnostics(self):
+                reply = await super().diagnostics()
+                reply["diagnostics"]["checks"] = [
+                    {"name": "background_scheduler", "state": "disabled", "count": None, "limit": None},
+                    {"name": "jobs_queued", "state": "checked", "count": 15291, "limit": None},
+                    {"name": "jobs_queued_primary", "state": "checked", "count": 108, "limit": None},
+                    {"name": "jobs_queued_normalization", "state": "checked", "count": 15183, "limit": None},
+                    {"name": "jobs_leased", "state": "checked", "count": 0, "limit": None},
+                ]
+                return reply
+
+        paused = _PausedBackend()
+        app = App(paused, "127.0.0.1:8765")
+        overview = asyncio.run(read_system_overview(paused, app.templates))
+        self.assertIn("运行中（仅浏览）", overview["html"])
+        self.assertIn("调度已暂停", overview["html"])
+        self.assertIn("待处理 108 项", overview["html"])
+        self.assertIn("格式整理 15,183 条", overview["html"])
+        self.assertIn('data-active-jobs="0"', overview["html"])
+        self.assertIn('data-scheduler-paused="1"', overview["html"])
+
+    def test_jobs_list_and_detail_share_labels_and_expired_lease_status(self):
+        app = App(_SystemBackend(), "127.0.0.1:8765")
+        jobs = [
+            {
+                "job_id": "019d0000-0000-7000-8000-0000000000f1",
+                "kind": "mechanical_forgetting_v1",
+                "state": "leased",
+                "target_revision": "repo:019d0000-0000-7000-8000-0000000000aa",
+                "attempt": 1,
+                "terminal": None,
+                "model_id": None,
+                "backoff_until_us": None,
+                "target_watermark": 10,
+                "target_generation": 1,
+                "lease_until_us": 1_000,
+                "algorithm_revision": 1,
+            },
+            {
+                "job_id": "019d0000-0000-7000-8000-0000000000f2",
+                "kind": "physical_normalization",
+                "state": "failed",
+                "target_revision": "obs:019d0000-0000-7000-8000-0000000000bb",
+                "attempt": 2,
+                "terminal": {"reason": "revoked", "result_ref": None},
+                "model_id": None,
+                "backoff_until_us": None,
+                "target_watermark": 11,
+                "target_generation": 1,
+                "lease_until_us": None,
+                "algorithm_revision": 1,
+            },
+        ]
+        jobs_html = app.templates.get_template("jobs.html").render(jobs=jobs, now_us=2_000)
+        self.assertIn("记忆自动休眠巡检", jobs_html)
+        self.assertIn("消息格式整理", jobs_html)
+        self.assertIn("租约已过期", jobs_html)
+        detail_html = app.templates.get_template("job_detail.html").render(job=jobs[0], result=None, now_us=2_000)
+        self.assertIn("<h2>记忆自动休眠巡检</h2>", detail_html)
+        self.assertIn("租约已过期（等待后台调度恢复）", detail_html)
+        revoked_detail = app.templates.get_template("job_detail.html").render(job=jobs[1], result=None, now_us=2_000)
+        self.assertIn("已撤销", revoked_detail)
 
 
 if __name__ == "__main__":

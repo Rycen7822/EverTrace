@@ -1,152 +1,471 @@
-<div class="system-deck" data-system-frontier="{{ frontier }}">
-  <section class="system-card" data-system-card="diagnostics">
-    <h3>运行状态与用量</h3>
-    <p class="muted">
-      {% if summary_items|default([]) %}{{ summary_items|join(' · ') }} · {% endif %}索引进度 #{{ frontier }}
-    </p>
-    <details class="compact-meta">
-      <summary>展开开发者存储与配额指标（{{ tables|length }} 张表 · {{ checks|length }} 项指标）</summary>
-      <p class="muted">配置 v{{ diagnostics.config_version }} · 算法 v{{ diagnostics.algorithm_revision }} · 摘要 {{ diagnostics.config_hash[:12] }}</p>
-      <div class="system-grid">
+<div
+  class="system-deck"
+  data-system-frontier="{{ frontier }}"
+  data-repo-count="{{ metrics.repo_count }}"
+  data-active-jobs="{{ metrics.active_tab_jobs }}"
+  data-scheduler-paused="{{ '1' if metrics.scheduler_paused else '0' }}"
+>
+  <div class="system-tab-panel" id="sys-panel-overview" role="tabpanel" aria-labelledby="sys-tab-overview" data-system-tab-panel="overview">
+    <section class="system-section" data-system-card="diagnostics">
+      <div class="system-section-head">
         <div>
-          <h4>存储表状态</h4>
-          <ul class="system-list">
-            {% for table in tables %}
-            <li>
-              <strong>{{ table.display_name }}</strong>
-              {% if table.version is not none %} · 版本 {{ table.version }}{% endif %}
-              · 检查点 {{ table.checkpoint if table.checkpoint is not none else '未记录' }}
-            </li>
-            {% endfor %}
-          </ul>
+          <h2>运行状态与今日用量</h2>
+          <p class="muted">本地服务状态、客户端接入概况与今日大模型预算使用情况。</p>
         </div>
-        <div>
-          <h4>检查项与配额</h4>
-          <ul class="system-list">
-            {% for check in checks %}
-            <li>
-              <strong title="{{ check.name }}">{{ check.display_name }}</strong>：{{ check.state_label }}
-              {% if check.count_label is not none %} · 已用 {{ check.count_label }}{% endif %}
-              {% if check.limit_label is not none %} / 上限 {{ check.limit_label }}（余 {{ check.remaining_label }}）{% endif %}
-            </li>
-            {% endfor %}
-          </ul>
+        {% if metrics.objects_count_label %}
+        <span class="badge" title="当前事件水位 #{{ frontier }}">已存储 {{ metrics.objects_count_label }} 条对象</span>
+        {% endif %}
+      </div>
+
+      <div class="system-summary-strip">
+        <div class="system-metric">
+          <span class="system-metric-label">本地服务</span>
+          <div class="system-metric-value">
+            <span class="status-dot {{ 'warn' if metrics.scheduler_paused else '' }}" data-system-daemon-dot></span>
+            <span data-system-daemon-mode>{{ '运行中（仅浏览）' if metrics.scheduler_paused else '正常运行' }}</span>
+          </div>
+          <p class="system-metric-sub" title="完整配置指纹：{{ diagnostics.config_hash }}">
+            {% if metrics.scheduler_paused -%}
+              后台调度已暂停 · 水位 #{{ frontier }}
+            {%- else -%}
+              配置 v{{ diagnostics.config_version }} · 水位 #{{ frontier }}
+            {%- endif %}
+          </p>
+        </div>
+
+        <div class="system-metric">
+          <span class="system-metric-label">AI 客户端</span>
+          <div class="system-metric-value">
+            {{ metrics.connected_host_count }} / {{ metrics.total_host_count }} 已接入
+          </div>
+          <p class="system-metric-sub">
+            {% if metrics.connected_host_names %}
+              {{ metrics.connected_host_names|join('、') }} 已就绪
+            {% else %}
+              尚未配置本地客户端
+            {% endif %}
+          </p>
+        </div>
+
+        <div class="system-metric">
+          <span class="system-metric-label">今日大模型用量</span>
+          <div class="system-metric-value">
+            {% if metrics.llm_state == 'disabled' %}
+              已关闭
+            {% elif metrics.llm_calls_count is not none %}
+              {{ metrics.llm_calls_count }}{% if metrics.llm_calls_limit %} / {{ metrics.llm_calls_limit }}{% endif %} 次
+            {% else %}
+              {{ metrics.llm_state_label }}
+            {% endif %}
+          </div>
+          {% if metrics.llm_calls_pct is not none %}
+          <progress
+            class="usage-meter"
+            value="{{ metrics.llm_calls_pct }}"
+            max="100"
+            aria-label="今日大模型调用配额使用率 {{ metrics.llm_calls_pct }}%"
+          ></progress>
+          {% endif %}
+          <p class="system-metric-sub">
+            {% if metrics.llm_wall_count %}
+              耗时 {{ metrics.llm_wall_count }}{% if metrics.llm_wall_limit %} / {{ metrics.llm_wall_limit }}{% endif %}
+              {% if metrics.llm_tokens_summary %} · {{ metrics.llm_tokens_summary }}{% endif %}
+            {% else %}
+              暂无今日大模型调用记录
+            {% endif %}
+          </p>
+        </div>
+
+        <div class="system-metric">
+          <span class="system-metric-label">后台任务队列</span>
+          <div class="system-metric-value">
+            {% if metrics.scheduler_paused %}
+              调度已暂停
+            {% elif metrics.jobs_leased %}
+              执行中 {{ metrics.jobs_leased_label }}{% if metrics.jobs_primary %} · 待处理 {{ metrics.jobs_primary_label }}{% endif %}
+            {% elif metrics.jobs_primary %}
+              待处理 {{ metrics.jobs_primary_label }} 项
+            {% elif metrics.jobs_norm %}
+              待整理 {{ metrics.jobs_norm_label }} 条消息
+            {% else %}
+              当前空闲
+            {% endif %}
+          </div>
+          <p class="system-metric-sub">
+            {% if metrics.scheduler_paused %}
+              {% if metrics.jobs_primary or metrics.jobs_norm %}
+                {% if metrics.jobs_primary %}待处理 {{ metrics.jobs_primary_label }} 项{% endif -%}
+                {%- if metrics.jobs_primary and metrics.jobs_norm %} · {% endif -%}
+                {%- if metrics.jobs_norm %}格式整理 {{ metrics.jobs_norm_label }} 条{% endif %} ·
+              {% else %}
+                队列为空 ·
+              {% endif %}
+            {% elif (metrics.jobs_leased or metrics.jobs_primary) and metrics.jobs_norm %}
+              另 {{ metrics.jobs_norm_label }} 条格式整理待处理 ·
+            {% elif metrics.jobs_failed %}
+              历史失败 {{ metrics.jobs_failed_label }} 次 ·
+            {% endif %}
+            <button type="button" class="text-button inline-jump" data-jump-system-tab="jobs">查看任务 →</button>
+          </p>
         </div>
       </div>
-    </details>
-  </section>
 
-  <section class="system-card" data-system-card="host">
-    <h3>客户端集成检查</h3>
-    <p class="muted">检查已接入的 AI 编程客户端是否正常上报对话记录。</p>
-    {% for host in registered_hosts %}
-    <div class="system-row">
-      <span><strong>{{ host.label|replace('受管接入', '自动集成') }}</strong> · 集成状态：{{ '已连接' if host.wiring_verified else '未配置' }}</span>
-      <button type="button" class="button" data-run-host-check="{{ host.host_id }}"
-        {% if not host.wiring_verified %}disabled title="需先在客户端完成本地集成配置"{% endif %}>运行连接检查</button>
-      {% if not host.wiring_verified %}
-      <span class="muted">（需先完成客户端本地集成配置后才可运行检查）</span>
-      {% endif %}
-    </div>
-    {% endfor %}
-    {% set diag_host = diagnostics.get('host') %}
-    {% if diag_host %}
-    <p class="muted" id="host-check-status">
-      最近检查：{{ diag_host.status }} · native={{ diag_host.native_delivery_observed }} · mcp={{ diag_host.mcp_claim_consumed }}
-    </p>
-    {% else %}
-    <p class="muted" id="host-check-status">本次启动后尚未运行连接检查。</p>
-    {% endif %}
-  </section>
+      <details class="compact-meta">
+        <summary>开发者诊断：底层存储与全部指标（{{ tables|length }} 张表 · {{ checks|length }} 项）</summary>
+        <p class="muted system-fold-meta">
+          配置 v{{ diagnostics.config_version }} · 算法 v{{ diagnostics.algorithm_revision }} · 指纹
+          <code class="inline-code" title="{{ diagnostics.config_hash }}">{{ diagnostics.config_hash[:12] }}</code>
+        </p>
+        <div class="system-diag-grid">
+          <div>
+            <h3>存储表检查点</h3>
+            <dl class="system-diag-list">
+              {% for table in tables %}
+              <div class="system-diag-row">
+                <dt>{{ table.display_name }}</dt>
+                <dd>
+                  {% if table.version is not none %}v{{ table.version }} · {% endif %}
+                  检查点 {{ table.checkpoint if table.checkpoint is not none else '未记录' }}
+                </dd>
+              </div>
+              {% endfor %}
+            </dl>
+          </div>
+          <div>
+            <h3>全部运行与配额指标</h3>
+            <dl class="system-diag-list">
+              {% for check in checks %}
+              <div class="system-diag-row">
+                <dt title="{{ check.name }}">{{ check.display_name }}</dt>
+                <dd>
+                  <span class="status-pill status-pill-{{ check.state_tone }}">{{ check.state_label }}</span>
+                  {% if check.count_label is not none %}
+                    <span>{{ check.count_label }}</span>
+                  {% endif %}
+                  {% if check.limit_label is not none %}
+                    <span class="muted">
+                      / {{ check.limit_label }}{% if check.remaining_label is not none %}（余 {{ check.remaining_label }}）{% endif %}
+                    </span>
+                  {% endif %}
+                </dd>
+              </div>
+              {% endfor %}
+            </dl>
+          </div>
+        </div>
+      </details>
+    </section>
 
-  <section class="system-card" data-system-card="repos">
-    <h3>项目读取权限与数据管理</h3>
-    {% for repo in repositories %}
-    <div class="system-repo" data-repo-id="{{ repo.repository_id }}" data-repo-rev="{{ repo.repository_revision }}">
-      <p>
-        <strong>{{ repo.get('display_name') or repo.repository_id|short_ref }}</strong>
-        · 读取权限：{{ '已启用' if repo.read_allowed else '已禁用' }}
-        {% if repo.purged %} · 已清空{% endif %}
+    <section class="system-section" data-system-card="host">
+      <div class="system-section-head">
+        <div>
+          <h2>AI 客户端接入</h2>
+          <p class="muted">接入本地 AI 编程工具后，EverTrace 会自动记录对话并提炼记忆。</p>
+        </div>
+      </div>
+
+      <div class="system-item-list">
+        {% for host in registered_hosts %}
+        <div class="system-item-row">
+          <div class="system-item-info">
+            <div class="system-item-title-row">
+              <strong>{{ host.display_label }}</strong>
+              <span class="status-pill {{ 'status-pill-ok' if host.wiring_verified else 'status-pill-muted' }}">
+                {{ '已接入' if host.wiring_verified else '未配置' }}
+              </span>
+            </div>
+            <p class="muted">
+              {% if host.wiring_verified %}
+                已检测到本地集成配置，可随时运行检测以确认上报通道正常。
+              {% else %}
+                尚未在客户端完成本地集成配置；完成配置后即可运行连接检测。
+              {% endif %}
+            </p>
+          </div>
+          <div class="system-item-action">
+            <button
+              type="button"
+              class="button"
+              data-run-host-check="{{ host.host_id }}"
+              {% if not host.wiring_verified %}disabled title="需先在客户端完成本地集成配置"{% endif %}
+            >
+              检测连接
+            </button>
+          </div>
+        </div>
+        {% else %}
+        <p class="system-inline-note">暂无可检测的本地客户端集成。</p>
+        {% endfor %}
+      </div>
+
+      {% if metrics.host_diagnostic %}
+      {% set hd = metrics.host_diagnostic %}
+      <p class="system-inline-note {{ 'system-inline-note-ok' if hd.is_ok else '' }}" id="host-check-status" role="status">
+        最近检测：{{ hd.status_label }} · 本地通道{{ '已验证' if hd.native_ok else '未观测' }} ·
+        MCP 响应{{ '已验证' if hd.mcp_ok else '未观测' }}{% if hd.capture_ok is not none %} · 采集回执{{ '已入库' if hd.capture_ok else '未观测' }}{% endif %}
       </p>
-      <div class="system-actions">
-        <label class="inline-field">目标分支
-          <select data-repo-worktree aria-label="目标分支">
-            {% for wt in repo.worktrees %}
-            <option value="{{ wt.worktree_id }}" {% if not wt.has_path %}disabled{% endif %}>
-              {{ wt.get('label') or wt.worktree_id|short_ref }}
-            </option>
-            {% endfor %}
-          </select>
-        </label>
-        <label class="inline-field">文件清单快照（可选）
-          <select data-repo-inventory aria-label="文件清单快照">
-            <option value="">自动选择最新</option>
-            {% for inv in repo.latest_inventory_refs %}
-            <option value="{{ inv.job_id }}">{{ inv.job_id|short_ref }} (rev {{ inv.repository_revision }})</option>
-            {% endfor %}
-          </select>
-        </label>
-        <button type="button" class="button button-danger" data-repo-access="disable"
-          {% if repo.purged %}disabled{% endif %}>禁用读取</button>
-        <button type="button" class="button" data-repo-access="enable"
-          {% if repo.purged or not repo.worktrees %}disabled{% endif %}>启用并扫描</button>
-        <button type="button" class="button" data-repo-access="rescan"
-          {% if repo.purged or not repo.worktrees %}disabled{% endif %}>重新扫描</button>
-        <button type="button" class="button button-danger" data-purge-preview="{{ repo.repository_id }}"
-          data-purge-rev="{{ repo.repository_revision }}" title="先预览删除影响，不会立即清空"
-          {% if repo.purged %}disabled{% endif %}>清空项目数据…</button>
+      {% else %}
+      <p class="system-inline-note" id="host-check-status" role="status">
+        本次启动后尚未运行连接检测。检测仅验证本地上报链路，不会触发付费模型调用。
+      </p>
+      {% endif %}
+    </section>
+  </div>
+
+  <div class="system-tab-panel" id="sys-panel-projects" role="tabpanel" aria-labelledby="sys-tab-projects" data-system-tab-panel="projects" hidden>
+    <section class="system-section" data-system-card="repos">
+      <div class="system-section-head">
+        <div>
+          <h2>项目读取权限</h2>
+          <p class="muted">控制 EverTrace 可读取和扫描的本地代码项目；禁用后将停止索引新变更。</p>
+        </div>
       </div>
-      <div class="muted" data-purge-box></div>
-    </div>
-    {% else %}
-    <p class="muted">尚无已登记项目。</p>
-    {% endfor %}
-    <p id="repo-access-status" class="muted" role="status"></p>
-  </section>
 
-  <section class="system-card" data-system-card="config">
-    <h3>配置管理（高级）</h3>
-    {% if config_doc %}
-    {% set pending_hash = config_doc.get('pending_hash') %}
-    <p class="muted" id="config-hashes">
-      当前生效配置 {{ config_doc.get('active_hash', '')[:12] }} · 待生效 {{ pending_hash[:12] if pending_hash else '无' }}（修改后建议先点「语法预检」）
-    </p>
-    <textarea id="config-toml-editor" rows="10" spellcheck="false"
-      data-file-hash="{{ config_doc.file_hash }}">{{ config_doc.source }}</textarea>
-    <div class="system-actions">
-      <button type="button" class="button" id="config-precheck">语法预检</button>
-      <button type="button" class="button button-primary" id="config-write">保存并热加载</button>
-      <button type="button" class="button" id="config-reload">重新读取磁盘配置</button>
-    </div>
-    {% else %}
-    <p class="muted">配置文件当前不可读。</p>
-    {% endif %}
-    <p id="config-feedback" class="muted" role="status"></p>
-  </section>
+      {% if repositories %}
+      <div class="system-item-list">
+        {% for repo in repositories %}
+        <div class="system-repo-row" data-repo-id="{{ repo.repository_id }}" data-repo-rev="{{ repo.repository_revision }}">
+          <div class="system-repo-top">
+            <div class="system-item-info">
+              <div class="system-item-title-row">
+                <strong>{{ repo.get('display_name') or repo.repository_id|short_ref }}</strong>
+                {% if repo.purged %}
+                  <span class="status-pill status-pill-muted">已清空</span>
+                {% elif repo.read_allowed %}
+                  <span class="status-pill status-pill-ok">允许读取</span>
+                {% else %}
+                  <span class="status-pill status-pill-warn">已禁用</span>
+                {% endif %}
+                <span class="system-mono-id" title="{{ repo.repository_id }}">{{ repo.repository_id|short_ref }}</span>
+              </div>
+            </div>
+            <div class="system-actions">
+              <button
+                type="button"
+                class="button {{ 'button-primary' if not repo.read_allowed and not repo.purged else '' }}"
+                data-repo-access="enable"
+                {% if repo.purged or not repo.worktrees %}disabled{% endif %}
+              >
+                启用并扫描
+              </button>
+              <button
+                type="button"
+                class="button"
+                data-repo-access="rescan"
+                {% if repo.purged or not repo.worktrees %}disabled{% endif %}
+              >
+                重新扫描
+              </button>
+              <button
+                type="button"
+                class="button button-danger"
+                data-repo-access="disable"
+                {% if repo.purged %}disabled{% endif %}
+              >
+                禁用读取
+              </button>
+            </div>
+          </div>
 
-  <section class="system-card" data-system-card="maintenance">
-    <h3>备份与存储清理</h3>
-    <div class="system-actions">
-      <button type="button" class="button button-primary" id="maintenance-backup-create">创建后台备份</button>
-      <button type="button" class="button" id="maintenance-gc-collect"
-        title="仅清理未被主索引引用的冗余临时文件，不会删除有效记忆">清理冗余临时文件</button>
-      <input id="verify-backup-job-id" type="text" maxlength="36" placeholder="输入备份任务 ID" autocomplete="off" />
-      <button type="button" class="button" id="maintenance-backup-verify">校验备份</button>
-    </div>
-    <p id="maintenance-feedback" class="muted" role="status"></p>
-  </section>
+          <div class="system-repo-controls">
+            <label class="inline-field">目标分支
+              <select data-repo-worktree aria-label="目标分支">
+                {% for wt in repo.worktrees %}
+                <option value="{{ wt.worktree_id }}" {% if not wt.has_path %}disabled{% endif %}>
+                  {{ wt.get('label') or wt.worktree_id|short_ref }}
+                </option>
+                {% endfor %}
+              </select>
+            </label>
+            <details class="system-inline-details">
+              <summary>快照选择与清空数据</summary>
+              <div class="system-inline-details-body">
+                <label class="inline-field">文件清单快照（可选）
+                  <select data-repo-inventory aria-label="文件清单快照">
+                    <option value="">自动选择最新</option>
+                    {% for inv in repo.latest_inventory_refs %}
+                    <option value="{{ inv.job_id }}">{{ inv.job_id|short_ref }} (rev {{ inv.repository_revision }})</option>
+                    {% endfor %}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  class="button button-danger"
+                  data-purge-preview="{{ repo.repository_id }}"
+                  data-purge-rev="{{ repo.repository_revision }}"
+                  title="先预览删除影响，不会立即清空"
+                  {% if repo.purged %}disabled{% endif %}
+                >
+                  清空项目数据…
+                </button>
+              </div>
+            </details>
+          </div>
+          <div class="muted" data-purge-box></div>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div class="empty system-empty">
+        <h3>还没有已登记的本地项目</h3>
+        <p>
+          通过已接入的 AI 客户端在代码仓库中对话，或使用命令行登记项目目录后，项目会出现在这里。
+          届时你可以单独管理读取权限、触发重新扫描，或安全清空单个项目的记忆数据。
+        </p>
+      </div>
+      {% endif %}
+      <p id="repo-access-status" class="system-feedback" role="status"></p>
+    </section>
+  </div>
 
-  <section class="system-card" data-system-card="export">
-    <h3>数据导出（最多 64 项）</h3>
-    <p class="muted">可在任意详情页点击「加入导出」，或在此手动填入对象编号。</p>
-    <div class="system-actions">
-      <input id="export-manual-ref" type="text" maxlength="256" placeholder="对象编号" autocomplete="off" />
-      <input id="export-manual-rev" type="text" maxlength="256" placeholder="版本编号（可选）" autocomplete="off" />
-      <button type="button" class="button" id="export-add-manual">加入列表</button>
-      <button type="button" class="button" id="export-clear-list">清空列表</button>
-      <button type="button" class="button button-primary" id="export-submit">生成导出包</button>
-    </div>
-    <ul id="export-selection-list" class="system-list"></ul>
-    <div id="export-result" class="muted" role="status"></div>
-  </section>
+  <div class="system-tab-panel" id="sys-panel-maintenance" role="tabpanel" aria-labelledby="sys-tab-maintenance" data-system-tab-panel="maintenance" hidden>
+    <section class="system-section" data-system-card="maintenance">
+      <div class="system-section-head">
+        <div>
+          <h2>备份与存储清理</h2>
+          <p class="muted">保护本地记忆数据安全，或回收不再被引用的孤立临时文件。</p>
+        </div>
+      </div>
+
+      <div class="system-item-list">
+        <div class="system-item-row">
+          <div class="system-item-info">
+            <strong>创建本地备份</strong>
+            <p class="muted">
+              为当前数据库与归档创建一致性快照{% if metrics.backup_count -%}
+                （历史已成功备份 {{ metrics.backup_count }} 次{% if metrics.backup_size_label %}，最近 {{ metrics.backup_size_label }}{% endif %}）
+              {%- endif %}。提交后可在「后台任务」查看进度。
+            </p>
+          </div>
+          <div class="system-item-action">
+            <button type="button" class="button" id="maintenance-backup-create">创建后台备份</button>
+          </div>
+        </div>
+
+        <div class="system-item-row">
+          <div class="system-item-info">
+            <strong>清理冗余临时文件</strong>
+            <p class="muted">仅回收未被主索引引用的孤立临时文件，不会删除有效记忆或原始对话。</p>
+          </div>
+          <div class="system-item-action">
+            <button type="button" class="button" id="maintenance-gc-collect">清理冗余文件</button>
+          </div>
+        </div>
+
+        <div class="system-item-row">
+          <div class="system-item-info">
+            <strong>校验已有备份</strong>
+            <p class="muted">输入备份任务 ID（可在「后台任务」详情中一键复制），核验备份文件完整性。</p>
+          </div>
+          <div class="system-inline-form">
+            <input
+              id="verify-backup-job-id"
+              type="text"
+              maxlength="36"
+              placeholder="粘贴备份任务 ID"
+              aria-label="备份任务 ID"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" class="button" id="maintenance-backup-verify">校验备份</button>
+          </div>
+        </div>
+      </div>
+      <p id="maintenance-feedback" class="system-feedback" role="status"></p>
+    </section>
+
+    <section class="system-section" data-system-card="export">
+      <div class="system-section-head">
+        <div>
+          <h2>选择性数据导出</h2>
+          <p class="muted">在任意详情页点击「加入导出」收集条目，回到此处一键打包下载（最多 64 项）。</p>
+        </div>
+        <span class="badge" id="export-queue-count">已选 0 / 64 项</span>
+      </div>
+
+      <p id="export-empty-hint" class="system-inline-note">
+        当前导出清单为空。打开任意记忆或来源详情页，点击「加入导出」即可添加到此处。
+      </p>
+      <ul id="export-selection-list" class="system-export-list" hidden></ul>
+
+      <div class="system-actions">
+        <button type="button" class="button button-primary" id="export-submit" disabled>生成导出包</button>
+        <button type="button" class="button" id="export-clear-list" disabled>清空列表</button>
+      </div>
+      <div id="export-result" class="system-feedback" role="status"></div>
+
+      <details class="compact-meta">
+        <summary>按对象编号手动添加（高级）</summary>
+        <div class="system-actions">
+          <input
+            id="export-manual-ref"
+            type="text"
+            maxlength="256"
+            placeholder="对象编号（如 atom:...）"
+            aria-label="对象编号"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <input
+            id="export-manual-rev"
+            type="text"
+            maxlength="256"
+            placeholder="版本编号（可选）"
+            aria-label="版本编号"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" class="button" id="export-add-manual">加入列表</button>
+        </div>
+      </details>
+    </section>
+
+    <section class="system-section" data-system-card="config">
+      <div class="system-section-head">
+        <div>
+          <h2>配置文件（高级）</h2>
+          <p class="muted">用于调整大模型配额、深度整理周期与本地存储路径。常规使用无需手动编辑。</p>
+        </div>
+        {% if config_doc %}
+        {% set pending_hash = config_doc.get('pending_hash') %}
+        <div class="system-head-badges">
+          <span
+            class="status-pill status-pill-ok"
+            id="config-hashes"
+            title="当前生效配置指纹：{{ config_doc.get('active_hash', '') }}"
+          >
+            已生效 · {{ config_doc.get('active_hash', '')[:12] }}
+          </span>
+          {% if pending_hash %}
+          <span class="status-pill status-pill-warn" title="待生效配置指纹：{{ pending_hash }}">
+            待生效 · {{ pending_hash[:12] }}
+          </span>
+          {% endif %}
+        </div>
+        {% endif %}
+      </div>
+
+      {% if config_doc %}
+      <details class="compact-meta">
+        <summary>展开编辑 TOML 配置文件</summary>
+        <p class="muted system-fold-meta">修改后建议先点击「语法预检」确认格式无误，再点击「保存并热加载」。</p>
+        <textarea
+          id="config-toml-editor"
+          rows="14"
+          spellcheck="false"
+          aria-label="TOML 配置文件内容"
+          data-file-hash="{{ config_doc.file_hash }}"
+        >{{ config_doc.source }}</textarea>
+        <div class="system-actions">
+          <button type="button" class="button" id="config-precheck">语法预检</button>
+          <button type="button" class="button button-primary" id="config-write">保存并热加载</button>
+          <button type="button" class="button" id="config-reload">重新读取磁盘配置</button>
+        </div>
+      </details>
+      {% else %}
+      <p class="system-inline-note">配置文件当前不可读。</p>
+      {% endif %}
+      <p id="config-feedback" class="system-feedback" role="status"></p>
+    </section>
+  </div>
 </div>

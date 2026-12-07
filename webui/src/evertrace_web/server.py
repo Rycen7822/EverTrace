@@ -22,7 +22,7 @@ from .backend import (
     Backend, BackendError, _decode, _request_id, _valid_prefixed_id, _valid_uuid7 as _uuid7,
     parse_frontier, valid_hex64, valid_procedure_usage_cursor,
 )
-from .jobs import read_job, read_jobs
+from .jobs import present_job_status, read_job, read_jobs
 from .review import core_review_atom_refs, draft_changes, read_base_comparison, read_core_review_pair, review_item
 from .usage import USAGE_DETAIL_KINDS, read_procedure_detail, read_usage_detail
 from .content import DETAIL_KINDS, NATIVE_DETAIL_KINDS, read_record_content, read_record_detail, read_source_content
@@ -120,6 +120,7 @@ class App:
         self.templates.filters["clean_search_hit"] = _clean_search_hit
         self.templates.filters["wbr_snake"] = _wbr_snake
         self.templates.globals["memory_layer"] = _memory_layer
+        self.templates.globals["job_status"] = present_job_status
 
     def authenticated(self, request, touch=False):
         current = self.session
@@ -586,18 +587,7 @@ class App:
                 frontier = parse_frontier(payload.get("expected_frontier"), optional=True)
                 if not valid_ref(after, optional=True):
                     return JSONResponse({"error": "invalid_read"}, 400)
-                result = await read_jobs(self.backend, after, frontier)
-                if result["kind"] == "conflict":
-                    data = {"conflict": True}
-                else:
-                    data = {
-                        "html": self.templates.get_template("jobs.html").render(jobs=result["records"]),
-                        "frontier": str(result["frontier"]),
-                        "next_cursor": result["next_cursor"],
-                        "count": len(result["records"]),
-                        "total_count": result["total_count"],
-                        "degraded": False,
-                    }
+                data = await read_jobs(self.backend, self.templates, after, frontier)
             elif payload.get("kind") == "inbox" and not (
                 set(payload) - {"kind", "after", "expected_frontier", "view"}
             ):
@@ -1281,11 +1271,12 @@ _ENUM_LABELS = {
     "complete": "完整", "partial": "部分", "unknown": "未知", "opaque": "不可解析",
     "user": "用户", "assistant": "助手", "tool": "工具", "system": "系统", "host": "宿主", "imported": "导入",
     "message": "对话消息", "tool_call": "工具调用", "tool_result": "工具结果", "intent": "工具意图",
-    "ambiguous": "归属待定", "verified": "已核验", "exact": "精确归属",
+    "ambiguous": "归属待定", "verified": "已核验", "non_repository": "非仓库目录",
     "valid": "有效", "insufficient": "支持不足", "invalidated": "已失效", "revalidation_pending": "待复验",
     "user_statement": "用户原话", "agent_claim": "助手陈述", "observed": "客观观察",
     "completed": "正常完成", "unsupported": "不支持", "budget_exhausted": "预算不足",
     "stale_generation": "版本已过期", "source_unavailable": "来源不可用",
+    "source_replaced": "来源已改写", "revoked": "已撤销", "integrity_failure": "完整性校验失败",
     "inventory_missing": "缺少库存快照", "historical_capture_unobserved": "历史未观测",
     "natural_execution_unobserved": "自然执行未观测",
     "revision_proposal_revision": "待审提案修订", "semantic_digest": "会话摘要",
@@ -1295,11 +1286,22 @@ _ENUM_LABELS = {
     "proposal": "提案", "none": "无", "available": "可执行",
     "repository": "仓库", "worktree": "工作树", "task": "任务",
     "session_import_v1": "导入会话", "message_normalize_v1": "消息归一化",
-    "physical_normalization": "消息物理归一化",
-    "semantic_synthesis_v1": "语义摘要生成",
-    "procedure_review_v1": "方法提案复核", "asset_extraction_v1": "长期记忆提炼",
+    "physical_normalization": "消息格式整理",
+    "capture_reconciliation": "采集归档核对",
+    "semantic_synthesis_v1": "AI 整理摘要",
+    "phase_refinement_v1": "AI 细化片段阶段",
+    "procedure_review_v1": "AI 方法提案复核", "asset_extraction_v1": "AI 提炼长期记忆",
     "procedure_distillation_v1": "方法提炼",
     "deep_dream_v1": "深度整理",
+    "mechanical_forgetting_v1": "记忆自动休眠巡检",
+    "core_automatic_membership_v1": "核心记忆自动归属",
+    "capability_inventory_v1": "代码库能力清单扫描",
+    "repository_scope_purge_v1": "清空项目数据",
+    "object_forget_v1": "记忆遗忘清理",
+    "two_pass_gc_v1": "存储空间回收",
+    "orphan_gc_v1": "清理冗余临时文件",
+    "quiesced_backup_create_v1": "创建后台备份",
+    "quiesced_backup_verify_v1": "校验备份",
     "deep_dream_descriptive": "深度整理自动接受",
     "deep_dream_merged": "深度整理已合并",
     "session_episode_segmentation_v1": "会话片段切分",
@@ -1311,7 +1313,7 @@ _ENUM_LABELS = {
     "open": "进行中", "closed": "已闭合",
     "provisional": "暂定边界", "candidate": "候选边界", "confirmed": "已确认边界",
     "deterministic_only": "基础汇总", "llm_enriched": "AI 已整理", "rejected_invalid": "生成未通过校验",
-    "exact": "完整存档", "truncated": "截断存档",
+    "exact": "完整存档", "redacted": "已脱敏存档", "truncated": "截断存档",
 }
 
 _OMISSION_CATEGORIES = {

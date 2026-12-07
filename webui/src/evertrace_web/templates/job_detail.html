@@ -1,28 +1,32 @@
 {% if job %}
+{% set st = job_status(job, now_us|default(0)) %}
 <div class="detail-title">
   <div class="badges">
+    <span class="status-pill status-pill-{{ st.state_tone }}">{{ st.state_label }}</span>
     <span class="badge">后台任务</span>
-    <span class="badge">{{ job.kind }}</span>
   </div>
   <h2>{{ job.kind|zh_enum }}</h2>
-  <p class="muted" title="{{ job.job_id }}">{{ job.job_id|short_ref }}</p>
+  <div class="job-id-row">
+    <code class="inline-code" title="{{ job.job_id }}">{{ job.job_id }}</code>
+    <button type="button" class="button button-sm" data-copy-text="{{ job.job_id }}">复制任务 ID</button>
+  </div>
 </div>
-{% set states = {'queued': '排队中', 'leased': '执行中', 'succeeded': '已完成', 'failed': '失败', 'cancelled': '已取消'} %}
 <section>
-  <h3>任务状态</h3>
+  <h3>任务概览</h3>
   <dl class="observation-facts">
-    <dt>当前状态</dt><dd>{{ states.get(job.state, job.state) }}</dd>
-    <dt>完成说明</dt><dd>{{ (job.terminal.reason|zh_enum) if job.terminal else '无' }}</dd>
-    <dt>执行次数</dt><dd>{{ job.attempt }}</dd>
-    <dt>使用模型</dt><dd>{{ job.model_id or '无' }}</dd>
+    <dt>当前状态</dt><dd>{{ st.detail_state_label }}</dd>
+    <dt>完成说明</dt><dd>{{ (job.terminal.reason|zh_enum) if job.terminal else '执行中或尚未结束' }}</dd>
+    <dt>{{ '已处理批次' if job.kind == 'session_import_v1' else '尝试次数' }}</dt><dd>{{ job.attempt }}</dd>
+    <dt>使用模型</dt><dd>{{ job.model_id or '未调用大模型' }}</dd>
+    {% if job.backoff_until_us is not none %}
     <dt>下次重试</dt>
-    <dd title="{{ job.backoff_until_us if job.backoff_until_us is not none else '' }}">
-      {{ job.backoff_until_us|local_time if job.backoff_until_us is not none else '无' }}
-    </dd>
+    <dd title="{{ job.backoff_until_us }}">{{ job.backoff_until_us|local_time }}</dd>
+    {% endif %}
   </dl>
   <details class="compact-meta">
     <summary>调度技术详情</summary>
     <dl class="observation-facts">
+      <dt>任务类型标识</dt><dd><code class="inline-code">{{ job.kind }}</code></dd>
       <dt>结果引用</dt><dd>{{ job.terminal.result_ref if job.terminal and job.terminal.result_ref else '无' }}</dd>
       <dt>目标版本</dt><dd>{{ job.target_revision }}</dd>
       <dt>位置 / 代次</dt><dd>{{ job.target_watermark }} / {{ job.target_generation }}</dd>
@@ -30,7 +34,7 @@
       <dd title="{{ job.lease_until_us if job.lease_until_us is not none else '' }}">
         {{ job.lease_until_us|local_time if job.lease_until_us is not none else '无' }}
       </dd>
-      <dt>算法版本</dt><dd>{{ job.algorithm_revision }}</dd>
+      <dt>算法版本</dt><dd>v{{ job.algorithm_revision }}</dd>
     </dl>
   </details>
 </section>
@@ -38,28 +42,28 @@
 <section>
   <h3>备份结果</h3>
   <dl class="observation-facts">
-    <dt>验证依据</dt><dd>{{ 'verify_job_passed' if result.verify_job else 'verified_before_publish' }}</dd>
-    <dt>备份水位</dt><dd>{{ result.summary.frontier }}</dd>
-    <dt>文件数 / 声明字节</dt>
-    <dd>{{ result.summary.file_count }} / {{ result.summary.total_bytes }}</dd>
-    <dt>预检所需 / 当时可用字节</dt>
-    <dd>{{ result.summary.required_space_bytes }} / {{ result.summary.available_space_bytes_at_preflight }}</dd>
+    <dt>校验方式</dt><dd>{{ '已完成独立校验' if result.verify_job else '发布前已自动校验' }}</dd>
+    <dt>备份水位</dt><dd>#{{ result.summary.frontier }}</dd>
+    <dt>备份文件与大小</dt>
+    <dd>{{ result.summary.file_count }} 个文件 · {{ result.summary.total_bytes|human_bytes }}</dd>
+    <dt>空间预检</dt>
+    <dd>需 {{ result.summary.required_space_bytes|human_bytes }} / 当时可用 {{ result.summary.available_space_bytes_at_preflight|human_bytes }}</dd>
   </dl>
   <details class="compact-meta">
-    <summary>备份结果元数据</summary>
+    <summary>原始备份元数据</summary>
     <pre>{{ result.summary|pretty }}</pre>
   </details>
 </section>
 {% endif %}
 {% if result and result.kind == 'gc' %}
 <section>
-  <h3>垃圾回收结果</h3>
+  <h3>清理结果</h3>
   <p>
-    检查 {{ result.summary.examined_files }} 个文件；标记 {{ result.summary.marked_candidates }} 个候选；
-    删除 {{ result.summary.deleted_count }} 个、{{ result.summary.deleted_bytes }} 字节；
-    未知 {{ result.summary.unknown_count }} 个。
+    共扫描 {{ result.summary.examined_files }} 个文件，标记 {{ result.summary.marked_candidates }} 个候选，
+    实际回收 {{ result.summary.deleted_count }} 个文件（释放 {{ result.summary.deleted_bytes|human_bytes }}），
+    跳过未知文件 {{ result.summary.unknown_count }} 个。
   </p>
-  <details class="compact-meta"><summary>GC 水位与校验记录</summary><pre>{{ result.summary|pretty }}</pre></details>
+  <details class="compact-meta"><summary>清理水位与校验明细</summary><pre>{{ result.summary|pretty }}</pre></details>
 </section>
 {% endif %}
 {% if result and result.kind == 'history_cleanup_unverified' %}

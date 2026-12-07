@@ -90,6 +90,7 @@
               <span><span class="layer-tag layer-tag-l2">L2</span> 长期记忆/方法</span>
               <span><span class="layer-tag layer-tag-l3">L3</span> 核心规则</span>
             </p>
+            <p class="system-subtitle">查看本地服务与客户端连接，管理项目读取权限、后台任务与备份配置。</p>
           </div>
           <div class="page-actions">
             <button id="scope-open" class="button" type="button">范围：全部项目</button
@@ -104,7 +105,53 @@
           <span id="acceptance-status" role="status"></span>
         </div>
         <div id="system-status-bar" class="system-status-bar" hidden>
-          <strong>连接状态</strong><span id="system-status"></span>
+          <strong>运行提醒</strong><span id="system-status"></span>
+        </div>
+        <div id="system-tabs" class="system-tabs" role="tablist" aria-label="系统功能分区" hidden>
+          <button
+            type="button"
+            class="system-tab active"
+            role="tab"
+            id="sys-tab-overview"
+            aria-selected="true"
+            aria-controls="sys-panel-overview"
+            data-system-tab="overview"
+          >
+            <span>运行概览</span>
+          </button>
+          <button
+            type="button"
+            class="system-tab"
+            role="tab"
+            id="sys-tab-projects"
+            aria-selected="false"
+            aria-controls="sys-panel-projects"
+            data-system-tab="projects"
+          >
+            <span>项目权限</span><span class="system-tab-badge" data-tab-badge="projects" hidden></span>
+          </button>
+          <button
+            type="button"
+            class="system-tab"
+            role="tab"
+            id="sys-tab-jobs"
+            aria-selected="false"
+            aria-controls="reader"
+            data-system-tab="jobs"
+          >
+            <span>后台任务</span><span class="system-tab-badge" data-tab-badge="jobs" hidden></span>
+          </button>
+          <button
+            type="button"
+            class="system-tab"
+            role="tab"
+            id="sys-tab-maintenance"
+            aria-selected="false"
+            aria-controls="sys-panel-maintenance"
+            data-system-tab="maintenance"
+          >
+            <span>维护与配置</span><span class="system-tab-badge" data-tab-badge="maintenance" hidden></span>
+          </button>
         </div>
         <section id="reader" class="browser" aria-label="记录阅读" hidden>
           <div class="browser-list">
