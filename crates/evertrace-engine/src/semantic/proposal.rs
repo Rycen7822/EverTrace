@@ -244,6 +244,7 @@ pub(crate) fn accepted_proposal_successor_with_audit(
         validating.proposal_revision_id = RevisionId::new_v7();
         validating.parent_proposal_revision_id = Some(current.proposal_revision_id);
         validating.status = ProposalStatus::Validating;
+        validating.review_reason = None;
         validating.created_at_us = context.occurred_at_us;
         current
             .validate_successor(&validating)
@@ -1063,4 +1064,124 @@ pub(crate) fn payload_command(
 fn normalize_refs(values: &mut Vec<String>) {
     values.sort();
     values.dedup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evertrace_domain::{
+        ids::{AtomId, CommandId, RepositoryId, SourceObservationId},
+        semantic::{
+            ApplicabilityExpr, AtomDraft, AtomKind, AtomProvenance, AtomScope, AtomValue,
+            EpistemicStatus, ProposalAcceptanceAuthority, ProposalCreatedBy, ProposalEligibility,
+            ProposalOperation, ValidityInterval, WebAcceptanceIntent,
+        },
+    };
+
+    #[test]
+    fn accepting_reconciled_pending_proposal_transitions_through_validating() {
+        let repo = RepositoryId::new_v7();
+        let draft = AtomDraft {
+            kind: AtomKind::Decision,
+            epistemic_status: EpistemicStatus::NotApplicable,
+            value: AtomValue {
+                text: "reconciled decision".into(),
+                subject: "策略".into(),
+                predicate: "要求".into(),
+                object: Some("允许重排".into()),
+                qualifiers: Vec::new(),
+                critical_revision_refs: Vec::new(),
+            },
+            scope: AtomScope::Repository {
+                repository_instance_id: repo,
+            },
+            applicability_expr: ApplicabilityExpr::Always,
+            future_cue_lifecycle_exprs: None,
+            validity_interval: ValidityInterval {
+                valid_from_us: 1_000,
+                valid_until_us: None,
+            },
+            provenance: vec![AtomProvenance::LlmDerived],
+            source_observation_refs: Vec::new(),
+            evidence_refs: vec!["obs:001".into()],
+            supersedes_revision_refs: Vec::new(),
+            supports_revision_refs: Vec::new(),
+            contradicts_revision_refs: Vec::new(),
+        };
+        let mut base = RevisionProposal {
+            proposal_id: RevisionProposalId::new_v7(),
+            proposal_revision_id: RevisionId::new_v7(),
+            parent_proposal_revision_id: Some(RevisionId::new_v7()),
+            target_kind: ProposalTargetKind::Atom,
+            target_id: None,
+            base_revision_id: None,
+            operation: ProposalOperation::Create,
+            payload: ProposalPayload::Atom(Box::new(AtomProposalPayload::Create { draft })),
+            evidence_refs: vec!["sdig:001".into(), "sdig:002".into()],
+            source_cohort_refs: vec!["obs:001".into()],
+            source_cohort_hash: [0; 32],
+            fingerprint: [0; 32],
+            eligibility: ProposalEligibility::ManualRequired,
+            status: ProposalStatus::Pending,
+            waiting_on: Vec::new(),
+            review_reason: None,
+            created_by: ProposalCreatedBy::Agent,
+            acceptance: None,
+            created_at_us: 2_000,
+            reviewed_at_us: None,
+        };
+        base.source_cohort_hash = base.recompute_source_cohort_hash().unwrap();
+        base.fingerprint = base.recompute_fingerprint().unwrap();
+        for reason in ["asset_extraction_v1", "procedure_distillation_v1"] {
+            let mut proposal = base.clone();
+            proposal.review_reason = Some(reason.into());
+            let context = ProposalCommandContext {
+                command_id: CommandId::new_v7(),
+                occurred_at_us: 3_000,
+                effective_config_hash: [7; 32],
+                algorithm_revision: "web-acceptance-test-v1".into(),
+            };
+            let intent = WebAcceptanceIntent::for_review(&proposal, 10, None).unwrap();
+            let audit = ProposalAcceptanceAudit {
+                reviewer_identity: "user:web".into(),
+                acceptance_event_ref: "evt:accept".into(),
+                authority_basis: ProposalAcceptanceAuthority::WebAcceptance {
+                    user_source_observation_ref: SourceObservationId::from_digest([1; 32]),
+                    authorized_scope_ceiling: AtomScope::Repository {
+                        repository_instance_id: repo,
+                    },
+                    intent,
+                },
+            };
+            let target = AcceptedProposalTarget::Atom {
+                atom_id: AtomId::new_v7(),
+                atom_revision_id: RevisionId::new_v7(),
+                structure_hash: [9; 32],
+            };
+            let (accepted, payloads) = accepted_proposal_successor_with_audit(
+                &proposal,
+                &context,
+                RevisionId::new_v7(),
+                target,
+                audit,
+            )
+            .expect("reconciled proposal must transition cleanly to Validating then Accepted");
+            assert_eq!(accepted.status, ProposalStatus::Accepted);
+            assert_eq!(accepted.review_reason.as_deref(), Some("manual_acceptance"));
+            assert_eq!(payloads.len(), 2);
+            let JournalPayload::RevisionProposalRecorded(validating) = &payloads[0] else {
+                panic!("expected validating proposal payload");
+            };
+            assert_eq!(validating.status, ProposalStatus::Validating);
+            assert_eq!(validating.review_reason, None);
+            assert_eq!(
+                validating.parent_proposal_revision_id,
+                Some(proposal.proposal_revision_id)
+            );
+            assert_eq!(
+                accepted.parent_proposal_revision_id,
+                Some(validating.proposal_revision_id)
+            );
+        }
+    }
 }

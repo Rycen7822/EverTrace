@@ -2533,12 +2533,9 @@ impl RevisionProposal {
         {
             return self.validate_procedure_review_successor(next);
         }
-        if matches!(
-            next.review_reason.as_deref(),
-            Some("asset_extraction_v1" | "procedure_distillation_v1")
-        ) || (next.review_reason.as_deref() == Some("deep_dream_v1")
+        if is_asset_reconcile_reason(next.review_reason.as_deref())
             && next.status == self.status
-            && self.status.is_open())
+            && self.status.is_open()
         {
             return self.validate_asset_reconcile_successor(next);
         }
@@ -2782,10 +2779,7 @@ impl RevisionProposal {
             || !contains_all(&next.source_cohort_refs, &self.source_cohort_refs)
             || next.eligibility != ProposalEligibility::ManualRequired
             || next.created_at_us < self.created_at_us
-            || !matches!(
-                next.review_reason.as_deref(),
-                Some("asset_extraction_v1" | "procedure_distillation_v1" | "deep_dream_v1")
-            )
+            || !is_asset_reconcile_reason(next.review_reason.as_deref())
         {
             return Err(SemanticError::InvalidProposalSuccessor);
         }
@@ -2855,6 +2849,13 @@ impl RevisionProposal {
             self.base_revision_id,
         )
     }
+}
+
+fn is_asset_reconcile_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some("asset_extraction_v1" | "procedure_distillation_v1" | "deep_dream_v1")
+    )
 }
 
 fn valid_review_text(value: &str) -> bool {
@@ -3046,6 +3047,34 @@ mod asset_reconcile_tests {
             before.validate_successor(&changed_scope),
             Err(SemanticError::InvalidProposalSuccessor)
         );
+
+        // Transitioning a reconciled Pending proposal to Validating must succeed even if
+        // review_reason is inherited or cleared, while payload mutation across a status change
+        // must still be rejected.
+        for reconciled in [&next, &distilled] {
+            let mut validating = reconciled.clone();
+            validating.proposal_revision_id = RevisionId::new_v7();
+            validating.parent_proposal_revision_id = Some(reconciled.proposal_revision_id);
+            validating.status = ProposalStatus::Validating;
+            validating.created_at_us = 3_000;
+            assert!(reconciled.validate_successor(&validating).is_ok());
+
+            let mut cleared = validating.clone();
+            cleared.review_reason = None;
+            assert!(reconciled.validate_successor(&cleared).is_ok());
+
+            let mut mutated = validating.clone();
+            if let ProposalPayload::Atom(payload) = &mut mutated.payload
+                && let AtomProposalPayload::Create { draft } = payload.as_mut()
+            {
+                draft.value.text = "tampered during validating".into();
+            }
+            mutated.fingerprint = mutated.recompute_fingerprint().unwrap();
+            assert_eq!(
+                reconciled.validate_successor(&mutated),
+                Err(SemanticError::InvalidProposalSuccessor)
+            );
+        }
     }
 
     fn sample_procedure_draft(repo: RepositoryId, title: &str) -> ProcedureDraft {
