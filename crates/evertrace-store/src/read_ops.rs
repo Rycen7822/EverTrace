@@ -43,7 +43,7 @@ use crate::{
     sqlite_state::{
         JournalTimeReader, has_malformed_object_row_id, read_admission_command_end,
         read_checkpoint_tool_revisions, read_committed_rows, read_compiled_object_page,
-        read_historical_revision, read_non_source_object_rows, read_object_row, read_object_rows,
+        read_historical_revision, read_hot_boot_object_rows, read_object_row, read_object_rows,
         read_persisted_frontier, read_rows_until, read_search_fts_matches_rows,
         read_store_meta_frontier, read_with_memory_journal_times, search_fts_present_ro,
     },
@@ -358,7 +358,7 @@ impl StoreReadHandle {
                     return Ok(None);
                 }
                 let frontier = state.committed_frontier();
-                let other_rows = read_non_source_object_rows(connection)?;
+                let other_rows = read_hot_boot_object_rows(connection)?;
                 let facts = CurrentFacts::from_state_and_other_rows(frontier, other_rows, state)?;
                 Ok(Some(facts))
             })
@@ -385,6 +385,37 @@ impl StoreReadHandle {
                 return Err(StoreError::StoreCorrupt);
             }
             crate::projections::reduce_journal(&rows[..end])
+        })
+        .await
+    }
+
+    pub async fn deletion_current_view(
+        &self,
+    ) -> Result<(u64, crate::purge::ObjectDeletionCurrentView), StoreError> {
+        self.read_live_wal(|state, _connection, cancel, _| {
+            cancel.check()?;
+            Ok((state.committed_frontier(), state.deletion_current_view()))
+        })
+        .await
+    }
+
+    pub async fn web_search_state_rows(&self) -> Result<(u64, Vec<ObjectRow>), StoreError> {
+        self.read_live_wal(|state, connection, cancel, _| {
+            cancel.check()?;
+            let rows = crate::sqlite_state::read_non_source_data_object_rows(connection)?;
+            Ok((state.committed_frontier(), rows))
+        })
+        .await
+    }
+
+    pub async fn web_search_candidate_rows(
+        &self,
+        references: Vec<String>,
+    ) -> Result<Vec<ObjectRow>, StoreError> {
+        self.read_live_wal(move |state, connection, cancel, _| {
+            cancel.check()?;
+            let row_ids = state.web_search_candidate_row_ids(&references);
+            crate::sqlite_state::read_object_rows_by_ids(connection, &row_ids)
         })
         .await
     }

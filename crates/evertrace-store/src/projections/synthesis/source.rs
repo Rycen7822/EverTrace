@@ -81,12 +81,12 @@ impl SynthesisState {
                 let id = reference
                     .parse::<SourceObservationId>()
                     .map_err(|_| StoreError::StoreCorrupt)?;
-                let observation = &view
+                let observation = view
                     .source_observations
                     .get(&id)
                     .ok_or(StoreError::StoreCorrupt)?
                     .0;
-                Ok(&view
+                Ok(view
                     .source_receipts
                     .get(&observation.source_receipt_ref)
                     .ok_or(StoreError::StoreCorrupt)?

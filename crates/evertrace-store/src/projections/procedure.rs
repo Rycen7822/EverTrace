@@ -1573,8 +1573,8 @@ impl ProcedureState {
             })
     }
 
-    pub(super) fn revision_refs(&self) -> impl Iterator<Item = &RevisionId> {
-        self.revisions.keys()
+    pub(super) fn contains_revision(&self, revision_id: RevisionId) -> bool {
+        self.revisions.contains_key(&revision_id)
     }
 
     pub(super) fn current_revision(

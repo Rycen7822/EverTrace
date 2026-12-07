@@ -658,7 +658,9 @@ async fn end_to_end_coding_and_autoresearch_six_decision_quality_criteria() {
             msg_line(
                 "2026-09-11T00:00:07Z",
                 "assistant",
-                "lr=1e-3 degraded val_bpb from 1.210 to 1.265 on eval_v1; batch_size=128 crashed with scoreless OOM.",
+                &format!(
+                    "lr=1e-3 degraded val_bpb from 1.210 to 1.265 on eval_v1; batch_size=128 crashed with scoreless OOM.\n{long_oom_log}"
+                ),
             ),
             msg_line(
                 "2026-09-11T00:00:08Z",

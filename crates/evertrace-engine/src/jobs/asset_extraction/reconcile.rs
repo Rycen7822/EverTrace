@@ -320,18 +320,18 @@ pub(crate) fn episode_event_time_us(
     digest: &SemanticDigest,
     occurred_at_us: i64,
 ) -> i64 {
-    let wanted: BTreeSet<&str> = digest
+    digest
         .selected_direct_refs
         .iter()
-        .map(String::as_str)
-        .collect();
-    snapshot
-        .source_receipts()
-        .filter_map(|(receipt, _)| {
-            let obs_id = receipt.source_observation_id.to_string();
-            wanted
-                .contains(obs_id.as_str())
-                .then_some(receipt.event_time_us)
+        .filter_map(|reference| {
+            reference
+                .parse::<evertrace_domain::ids::SourceObservationId>()
+                .ok()
+        })
+        .filter_map(|obs_id| {
+            let (obs, _) = snapshot.source_observation(obs_id)?;
+            let (receipt, _) = snapshot.source_receipt(obs.source_receipt_ref)?;
+            (receipt.source_observation_id == obs_id).then_some(receipt.event_time_us)
         })
         .max()
         .unwrap_or_else(|| digest.created_at_us.min(occurred_at_us))

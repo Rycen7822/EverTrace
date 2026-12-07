@@ -296,7 +296,7 @@ impl StoreState {
             && let Some((value, seq)) = self.source_receipts.get(&id)
         {
             observation = Some(value.source_observation_id);
-            selected = Some(source_receipt_row(value.as_ref(), *seq)?);
+            selected = Some(source_receipt_row(value.as_ref(), seq)?);
         }
         let raw = reference
             .strip_prefix(observation_prefix)
@@ -309,14 +309,14 @@ impl StoreState {
             selected = if reference.starts_with(surface_prefix) {
                 self.evidence_surfaces
                     .get(&id)
-                    .map(|(value, seq)| surface_row(id, value.as_ref(), *seq))
+                    .map(|(value, seq)| surface_row(id, value.as_ref(), seq))
                     .transpose()?
             } else if let Some((value, seq)) = self.source_observations.get(&id) {
-                Some(source_observation_row(value.as_ref(), *seq)?)
+                Some(source_observation_row(value.as_ref(), seq)?)
             } else {
                 self.evidence_surfaces
                     .get(&id)
-                    .map(|(value, seq)| surface_row(id, value.as_ref(), *seq))
+                    .map(|(value, seq)| surface_row(id, value.as_ref(), seq))
                     .transpose()?
             };
         }

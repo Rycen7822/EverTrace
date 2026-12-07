@@ -15,6 +15,7 @@ pub mod spool;
 pub use admission::{
     CaptureAdmissionState, CaptureError, CaptureOutcome, CaptureRecordInput, CaptureRuntime,
     DurableRecoveryPreflight, IsolatedCaptureOutcome, prepare_direct_record,
+    prepare_external_indexed_record,
 };
 pub use cas::{
     CasDeleteOutcome, CasDigest, CasError, CasStore, MaintenanceFence, MaintenanceGuard,

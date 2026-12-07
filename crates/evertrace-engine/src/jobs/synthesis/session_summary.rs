@@ -126,21 +126,23 @@ pub(crate) fn collect_session_episode(
     }
 
     let mut raw_entries = Vec::new();
-    for (receipt, journal_seq) in current.source_receipts() {
-        if !target.contains(&receipt.source_observation_id)
+    for obs_id in &target {
+        let reference = obs_id.to_string();
+        if suppressed.contains(&reference) {
+            continue;
+        }
+        let Some((obs, _)) = current.source_observation(*obs_id) else {
+            continue;
+        };
+        let Some((receipt, journal_seq)) = current.source_receipt(obs.source_receipt_ref) else {
+            continue;
+        };
+        if receipt.source_observation_id != *obs_id
             || receipt.unsupported_record_classification.is_some()
         {
             continue;
         }
-        let reference = receipt.source_observation_id.to_string();
-        if suppressed.contains(&reference)
-            || current
-                .source_observation(receipt.source_observation_id)
-                .is_none()
-        {
-            continue;
-        }
-        let Some((role, text)) = extract_synthesis_entry(current, cas, receipt) else {
+        let Some((role, text)) = extract_synthesis_entry(current, cas, &receipt) else {
             continue;
         };
         if text.trim().is_empty() {

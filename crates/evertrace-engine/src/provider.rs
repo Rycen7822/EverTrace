@@ -1659,6 +1659,84 @@ impl DeepSearchRewriteDecision {
     }
 }
 
+#[derive(Default)]
+struct TransportCircuitEntry {
+    consecutive_failures: u32,
+    cooldown_until: Option<std::time::Instant>,
+}
+
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+const CIRCUIT_COOLDOWN_TIERS_SECS: [u64; 3] = [60, 300, 900];
+
+fn transport_circuits()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, TransportCircuitEntry>> {
+    static CIRCUITS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, TransportCircuitEntry>>,
+    > = std::sync::OnceLock::new();
+    CIRCUITS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn circuit_cooldown_for_failures(failures: u32) -> Option<Duration> {
+    if failures < CIRCUIT_FAILURE_THRESHOLD {
+        return None;
+    }
+    let idx = usize::try_from(failures - CIRCUIT_FAILURE_THRESHOLD)
+        .unwrap_or(CIRCUIT_COOLDOWN_TIERS_SECS.len() - 1)
+        .min(CIRCUIT_COOLDOWN_TIERS_SECS.len() - 1);
+    Some(Duration::from_secs(CIRCUIT_COOLDOWN_TIERS_SECS[idx]))
+}
+
+fn llm_endpoint_for_config(config: &LlmConfig) -> Option<String> {
+    if !config.enabled {
+        return None;
+    }
+    let path = match config.provider.as_str() {
+        "openai_compatible" => "chat/completions",
+        "openai_responses" => "responses",
+        "anthropic" => "messages",
+        _ => return None,
+    };
+    Some(format!(
+        "{}/{path}",
+        config.base_url.as_str().trim_end_matches('/')
+    ))
+}
+
+pub(crate) fn llm_transport_cooldown_remaining(config: &LlmConfig) -> Option<Duration> {
+    let endpoint = llm_endpoint_for_config(config)?;
+    endpoint_cooldown_remaining(&endpoint)
+}
+
+fn endpoint_cooldown_remaining(endpoint: &str) -> Option<Duration> {
+    let now = std::time::Instant::now();
+    let guard = transport_circuits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .get(endpoint)
+        .and_then(|entry| entry.cooldown_until)
+        .and_then(|until| until.checked_duration_since(now))
+}
+
+fn record_endpoint_transport_failure(endpoint: &str) {
+    let now = std::time::Instant::now();
+    let mut guard = transport_circuits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = guard.entry(endpoint.to_owned()).or_default();
+    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+    if let Some(cooldown) = circuit_cooldown_for_failures(entry.consecutive_failures) {
+        entry.cooldown_until = Some(now + cooldown);
+    }
+}
+
+fn record_endpoint_transport_success(endpoint: &str) {
+    let mut guard = transport_circuits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(endpoint);
+}
+
 #[derive(Clone)]
 pub struct SemanticProvider {
     client: reqwest::Client,
@@ -1768,6 +1846,27 @@ mod concurrency_tests {
         .unwrap();
         assert_eq!(result, Err(ProviderError::NonSuccess));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn transport_circuit_backs_off_and_resets_on_success() {
+        let ep = "http://127.0.0.1:19999/test-circuit-unit/chat/completions";
+        record_endpoint_transport_success(ep);
+        assert!(endpoint_cooldown_remaining(ep).is_none());
+        record_endpoint_transport_failure(ep);
+        record_endpoint_transport_failure(ep);
+        assert!(endpoint_cooldown_remaining(ep).is_none());
+        record_endpoint_transport_failure(ep);
+        let c1 = endpoint_cooldown_remaining(ep).expect("tier 1 cooldown");
+        assert!(c1 > Duration::from_secs(50) && c1 <= Duration::from_secs(60));
+        record_endpoint_transport_failure(ep);
+        let c2 = endpoint_cooldown_remaining(ep).expect("tier 2 cooldown");
+        assert!(c2 > Duration::from_secs(290) && c2 <= Duration::from_secs(300));
+        record_endpoint_transport_failure(ep);
+        let c3 = endpoint_cooldown_remaining(ep).expect("tier 3 cooldown");
+        assert!(c3 > Duration::from_secs(890) && c3 <= Duration::from_secs(900));
+        record_endpoint_transport_success(ep);
+        assert!(endpoint_cooldown_remaining(ep).is_none());
     }
 
     #[test]
@@ -2351,6 +2450,9 @@ relative to strategy_base_revision when present, otherwise the full declared str
         {
             return Err(ProviderError::RequestOversize);
         }
+        if endpoint_cooldown_remaining(&self.endpoint).is_some() {
+            return Err(ProviderError::Transport);
+        }
         let _permit = self.concurrency.acquire().await;
         admission().await?;
         let request = self.client.post(&self.endpoint);
@@ -2360,12 +2462,21 @@ relative to strategy_base_revision when present, otherwise the full declared str
                 .header("anthropic-version", "2023-06-01"),
             _ => request.bearer_auth(secret),
         };
-        let response = request
+        let response = match request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(encoded)
             .send()
             .await
-            .map_err(|_| ProviderError::Transport)?;
+        {
+            Ok(response) => {
+                record_endpoint_transport_success(&self.endpoint);
+                response
+            }
+            Err(_) => {
+                record_endpoint_transport_failure(&self.endpoint);
+                return Err(ProviderError::Transport);
+            }
+        };
         read_bounded_json(response, PROVIDER_RESPONSE_MAX_BYTES).await
     }
 }

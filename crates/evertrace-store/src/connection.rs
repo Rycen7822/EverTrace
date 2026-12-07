@@ -78,7 +78,7 @@ fn open_read_connection(
         .busy_timeout(READ_BUSY_TIMEOUT)
         .map_err(|_| crate::StoreError::Io)?;
     connection
-        .execute_batch("PRAGMA query_only = ON;")
+        .execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -16384; PRAGMA mmap_size = 0;")
         .map_err(|_| crate::StoreError::Io)?;
     Ok(connection)
 }

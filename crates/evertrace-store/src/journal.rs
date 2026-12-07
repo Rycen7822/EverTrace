@@ -78,6 +78,65 @@ pub(crate) fn validate_complete_command(rows: &[JournalRow]) -> Result<(), Store
     validate_complete_command_refs(rows.iter().collect()).map(|_| ())
 }
 
+/// Validates a complete command's contiguous rows and returns its parsed payloads once
+/// so streaming startup replay never deserializes `payload_json` twice.
+pub(crate) fn validate_and_parse_command(
+    rows: &[JournalRow],
+) -> Result<Vec<(JournalPayload, u64, i64)>, StoreError> {
+    if rows.is_empty() {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let expected_count = rows[0].command_event_count;
+    if expected_count == 0 || rows.len() != usize::from(expected_count) {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let command_id = rows[0].command_id;
+    let first_seq = rows[0].seq;
+    let mut drafts = Vec::with_capacity(rows.len());
+    let mut parsed = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        if row.command_id != command_id
+            || row.command_event_count != expected_count
+            || usize::from(row.ordinal) != index
+            || row.seq != first_seq.saturating_add(index as u64)
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+        let payload = row.payload()?;
+        payload.validate().map_err(|_| StoreError::StoreCorrupt)?;
+        drafts.push(JournalEventDraft {
+            occurred_at_us: row.occurred_at_us,
+            source_kind: row.source_kind,
+            scope: row.scope.clone(),
+            causation_id: row.causation_id.clone(),
+            correlation_id: row.correlation_id.clone(),
+            effective_config_hash: row.effective_config_hash,
+            algorithm_revision: row.algorithm_revision.clone(),
+            payload: payload.clone(),
+        });
+        parsed.push((payload, row.seq, row.occurred_at_us));
+    }
+    let command = JournalCommand::new(command_id, drafts)?;
+    let prepared = prepare_command(&command)?;
+    if rows
+        .iter()
+        .any(|row| row.command_hash != prepared.command_hash)
+    {
+        return Err(StoreError::StoreCorrupt);
+    }
+    for (row, expected) in rows.iter().zip(&prepared.events) {
+        if row.event_id != expected.event_id
+            || row.event_type != expected.event_type
+            || row.record_class != expected.record_class
+            || row.payload_json != expected.payload_json
+            || row.content_hash != expected.content_hash
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+    }
+    Ok(parsed)
+}
+
 fn validate_complete_command_refs(
     mut ordered: Vec<&JournalRow>,
 ) -> Result<Vec<&JournalRow>, StoreError> {

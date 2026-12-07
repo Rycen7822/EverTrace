@@ -22,7 +22,7 @@ use tokio::sync::watch;
 
 use crate::{
     WriterActorError, WriterHandle,
-    capture::{verify_capture_frame_presented, verify_capture_record_presented},
+    capture::{verify_capture_external_record_presented, verify_capture_frame_presented},
 };
 
 const MAX_SEGMENTS_PER_DRAIN: usize = 16;
@@ -475,9 +475,9 @@ impl EvidenceIngestor {
         Ok(())
     }
 
-    pub(crate) async fn ingest_direct_records(
+    pub(crate) async fn ingest_direct_external_records(
         &self,
-        records: &[SpoolRecord],
+        records: &[(SpoolRecord, Vec<u8>)],
         _fence: &evertrace_capture::MaintenanceGuard,
     ) -> Result<DrainProgress, IngestError> {
         if records.is_empty() {
@@ -490,11 +490,9 @@ impl EvidenceIngestor {
         let effective_config_hash = config
             .as_ref()
             .map_or(self.effective_config_hash, |config| config.hash());
-        let cas =
-            CasStore::open_existing(self.snapshot.cas_dir.clone()).map_err(|_| IngestError::Cas)?;
         let repositories = records
             .iter()
-            .map_while(|record| canonical_body(record).ok())
+            .map_while(|(record, _)| canonical_body(record).ok())
             .filter_map(|body| body.repository_instance_id)
             .collect();
         let CapturePurgeScope {
@@ -507,18 +505,16 @@ impl EvidenceIngestor {
         let mut progress = DrainProgress::default();
         let mut prefix_projection = None;
         let mut prefix_states = BTreeMap::new();
-        let mut remaining = (u64::MAX, u64::MAX);
         let mut batch_commands = Vec::with_capacity(records.len());
         let mut batch_surfaces = Vec::with_capacity(records.len());
-        for record in records {
+        for (record, protected_bytes) in records {
             let body = canonical_body(record)?;
             if capture_is_purged(&body, &purged) {
                 continue;
             }
-            let verified = verify_capture_record_presented(
+            let verified = verify_capture_external_record_presented(
                 record,
-                &cas,
-                &mut remaining,
+                protected_bytes,
                 config.as_ref().map(|config| &config.config().capture),
             )?;
             let surface_count = usize::from(verified.surface.is_some());

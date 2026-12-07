@@ -7,7 +7,8 @@ use std::{
 
 use evertrace_capture::{
     CaptureRecordInput, CasStore, ConfinedEntryType, ConfinedFileIdentity, ConfinedRoot, DeviceKey,
-    DeviceKeyStore, MaintenanceFence, RuntimeSnapshot, SpoolRecord, prepare_direct_record,
+    DeviceKeyStore, MaintenanceFence, RuntimeSnapshot, SpoolRecord,
+    prepare_external_indexed_record,
 };
 use evertrace_codex::CodexCapabilities;
 use evertrace_domain::{
@@ -348,7 +349,7 @@ impl SessionImportWorker {
             .map_err(|_| SessionImportError::Persistence)?;
         let fence =
             MaintenanceFence::open(data_dir).map_err(|_| SessionImportError::Persistence)?;
-        let cas = CasStore::open(self.runtime.cas_dir.clone())
+        CasStore::open(self.runtime.cas_dir.clone())
             .map_err(|_| SessionImportError::Persistence)?;
         let maintenance = fence
             .shared()
@@ -359,7 +360,6 @@ impl SessionImportWorker {
         let mut consumed = 0_usize;
         let mut batch = ImportRecordBuilder {
             runtime: &self.runtime,
-            cas: &cas,
             key: &key,
             context: &context,
             previous_revision: previous_revision.as_ref(),
@@ -379,6 +379,7 @@ impl SessionImportWorker {
             None
         };
         let mut skipped_span: Option<(u64, u64, usize)> = None;
+        let mut noise_span: Option<(u64, u64, usize)> = None;
         self.consume_body_turn(&context, import_range.kind, &pending_ranges)
             .await;
         while !batch.is_full()
@@ -437,7 +438,9 @@ impl SessionImportWorker {
                     if let Some(prefix) = fork_prefix.as_mut() {
                         prefix.in_prefix = false;
                     }
-                    if batch.flush_fork_skip(&mut skipped_span)? {
+                    if batch.flush_fork_skip(&mut skipped_span)?
+                        || batch.flush_noise_span(&mut noise_span)?
+                    {
                         break;
                     }
                     batch.push_pi_gap(
@@ -457,6 +460,9 @@ impl SessionImportWorker {
                     if evertrace_pi::session_import::extract_entry_id(line)
                         .is_some_and(|id| prefix.parent_ids.contains(&id))
                     {
+                        if batch.flush_noise_span(&mut noise_span)? {
+                            break;
+                        }
                         match &mut skipped_span {
                             Some((_, span_end, count)) => {
                                 *span_end = line_end;
@@ -475,10 +481,27 @@ impl SessionImportWorker {
                     }
                 }
                 match classify_record_for_format(&current.metadata.source_format, line) {
+                    Ok(visibility) if is_coalesceable_session_noise(visibility) => {
+                        match &mut noise_span {
+                            Some((_, span_end, count)) => {
+                                *span_end = line_end;
+                                *count += 1;
+                            }
+                            None => {
+                                noise_span = Some((line_start, line_end, 1));
+                            }
+                        }
+                    }
                     Ok(visibility) => {
+                        if batch.flush_noise_span(&mut noise_span)? {
+                            break;
+                        }
                         batch.push_record(line, line_start, line_end, visibility)?;
                     }
                     Err(SessionImportError::Unsupported) if is_pi && line_start > 0 => {
+                        if batch.flush_noise_span(&mut noise_span)? {
+                            break;
+                        }
                         batch.push_pi_gap(
                             line_start,
                             line_end,
@@ -496,6 +519,8 @@ impl SessionImportWorker {
                 .ok_or(SessionImportError::Budget)?;
             if is_pi
                 && batch.is_empty()
+                && skipped_span.is_none()
+                && noise_span.is_none()
                 && pending.len() == MAX_RECORD_BYTES
                 && consumed >= budget.max_bytes
                 && cursor < import_range.end
@@ -520,7 +545,9 @@ impl SessionImportWorker {
                 if let Some(prefix) = fork_prefix.as_mut() {
                     prefix.in_prefix = false;
                 }
-                if batch.flush_fork_skip(&mut skipped_span)? {
+                if batch.flush_fork_skip(&mut skipped_span)?
+                    || batch.flush_noise_span(&mut noise_span)?
+                {
                     break;
                 }
                 let line_start = pending_start;
@@ -564,6 +591,7 @@ impl SessionImportWorker {
             }
         }
         let _ = batch.flush_fork_skip(&mut skipped_span)?;
+        let _ = batch.flush_noise_span(&mut noise_span)?;
         let records = batch.records;
         if records.is_empty() {
             drop(maintenance);
@@ -602,7 +630,7 @@ impl SessionImportWorker {
         }
         let background = self.writer.subscribe_background_frontier();
         let progress = ingestor
-            .ingest_direct_records(&records, &maintenance)
+            .ingest_direct_external_records(&records, &maintenance)
             .await
             .map_err(|_| SessionImportError::Persistence)?;
         drop(maintenance);
@@ -2084,12 +2112,19 @@ fn pi_prefix_matches_parent(
 
 struct ImportRecordBuilder<'a> {
     runtime: &'a RuntimeSnapshot,
-    cas: &'a CasStore,
     key: &'a DeviceKey,
     context: &'a SessionImportContext,
     previous_revision: Option<&'a SourceRevision>,
     max_records: usize,
-    records: Vec<SpoolRecord>,
+    records: Vec<(SpoolRecord, Vec<u8>)>,
+}
+
+fn is_coalesceable_session_noise(visibility: RecordVisibility) -> bool {
+    visibility.unsupported.is_none()
+        && matches!(
+            visibility.role,
+            ObservationRole::StateProbe | ObservationRole::Intent | ObservationRole::Result
+        )
 }
 
 impl ImportRecordBuilder<'_> {
@@ -2134,7 +2169,7 @@ impl ImportRecordBuilder<'_> {
         input.repository_instance_id = repository_instance_id;
         input.worktree_instance_id = worktree_instance_id;
         let record =
-            prepare_direct_record(self.runtime, self.cas, self.key, input, CommandId::new_v7())
+            prepare_external_indexed_record(self.runtime, self.key, input, CommandId::new_v7())
                 .map_err(|_| SessionImportError::Persistence)?;
         self.records.push(record);
         Ok(())
@@ -2179,6 +2214,29 @@ impl ImportRecordBuilder<'_> {
         if let Some((start, end, skipped_entries)) = skipped_span.take() {
             let payload = format!(
                 "{{\"type\":\"fork_prefix_dedup\",\"skipped_entries\":{skipped_entries},\"start_byte\":{start},\"end_byte\":{end}}}"
+            );
+            self.push_record(
+                payload.as_bytes(),
+                start,
+                end,
+                RecordVisibility {
+                    source_time: None,
+                    role: ObservationRole::StateProbe,
+                    unsupported: None,
+                    surface_eligible: false,
+                },
+            )?;
+        }
+        Ok(self.is_full())
+    }
+
+    fn flush_noise_span(
+        &mut self,
+        noise_span: &mut Option<(u64, u64, usize)>,
+    ) -> Result<bool, SessionImportError> {
+        if let Some((start, end, skipped_entries)) = noise_span.take() {
+            let payload = format!(
+                "{{\"type\":\"indexed_noise_span\",\"skipped_entries\":{skipped_entries},\"start_byte\":{start},\"end_byte\":{end}}}"
             );
             self.push_record(
                 payload.as_bytes(),
@@ -2477,16 +2535,35 @@ fn classify_record(bytes: &[u8]) -> Result<RecordVisibility, SessionImportError>
             }
         }
         "response_item"
-            if matches!(
-                record.payload.get("type").and_then(|value| value.as_str()),
-                Some("message" | "function_call" | "function_call_output")
-            ) =>
+            if record.payload.get("type").and_then(|value| value.as_str()) == Some("message") =>
         {
             RecordVisibility {
                 source_time: None,
                 role: ObservationRole::Other,
                 unsupported: None,
                 surface_eligible: true,
+            }
+        }
+        "response_item"
+            if record.payload.get("type").and_then(|value| value.as_str())
+                == Some("function_call") =>
+        {
+            RecordVisibility {
+                source_time: None,
+                role: ObservationRole::Intent,
+                unsupported: None,
+                surface_eligible: false,
+            }
+        }
+        "response_item"
+            if record.payload.get("type").and_then(|value| value.as_str())
+                == Some("function_call_output") =>
+        {
+            RecordVisibility {
+                source_time: None,
+                role: ObservationRole::Result,
+                unsupported: None,
+                surface_eligible: false,
             }
         }
         "response_item" => RecordVisibility {

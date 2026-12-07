@@ -423,16 +423,13 @@ impl<'a> SemanticRelationInputs<'a> {
     fn source_observation(
         &self,
         id: &SourceObservationId,
-    ) -> Option<&'a (std::sync::Arc<SourceObservation>, u64)> {
+    ) -> Option<(std::sync::Arc<SourceObservation>, u64)> {
         self.extra_source_observations
             .and_then(|extra| extra.get(id))
             .or_else(|| self.source_observations.get(id))
     }
 
-    fn source_receipt(
-        &self,
-        id: &SourceReceiptId,
-    ) -> Option<&'a (std::sync::Arc<SourceReceipt>, u64)> {
+    fn source_receipt(&self, id: &SourceReceiptId) -> Option<(std::sync::Arc<SourceReceipt>, u64)> {
         self.extra_source_receipts
             .and_then(|extra| extra.get(id))
             .or_else(|| self.source_receipts.get(id))
@@ -2924,8 +2921,8 @@ fn validate_proposal_relations(
                     || authorized_scope_ceiling != &atom.scope
                     || !intent.capture_matches(
                         sources.reviewed,
-                        sources.receipt,
-                        sources.observation,
+                        &sources.receipt,
+                        &sources.observation,
                     )
                 {
                     return Err(StoreError::StoreCorrupt);
@@ -2995,7 +2992,7 @@ fn validate_proposal_relations(
             if *user_source_observation_ref != sources.observation_id
                 || intent.reviewed_scope(sources.reviewed).as_ref()
                     != Some(authorized_scope_ceiling)
-                || !intent.capture_matches(sources.reviewed, sources.receipt, sources.observation)
+                || !intent.capture_matches(sources.reviewed, &sources.receipt, &sources.observation)
             {
                 return Err(StoreError::StoreCorrupt);
             }
@@ -3201,7 +3198,7 @@ fn validate_proposal_relations(
             .get(&accepted_atom_revision_id)
             .ok_or(StoreError::StoreCorrupt)?
             .0;
-        let acceptance_receipt = sources.receipt;
+        let acceptance_receipt = &sources.receipt;
         match &acceptance.authority_basis {
             ProposalAcceptanceAuthority::CurrentTaskExactMessage {
                 user_source_observation_ref,
@@ -3410,8 +3407,8 @@ fn validate_proposal_relations(
 
 struct AcceptanceSources<'a> {
     observation_id: SourceObservationId,
-    observation: &'a SourceObservation,
-    receipt: &'a SourceReceipt,
+    observation: std::sync::Arc<SourceObservation>,
+    receipt: std::sync::Arc<SourceReceipt>,
     reviewed: &'a RevisionProposal,
 }
 
@@ -3550,9 +3547,9 @@ fn validate_deep_dream_atom_acceptance(
                 return Err(StoreError::StoreCorrupt);
             }
             let session_key = if receipt.source_session_ref.is_empty() {
-                receipt.source_instance_id.as_str()
+                receipt.source_instance_id.as_str().to_owned()
             } else {
-                receipt.source_session_ref.as_str()
+                receipt.source_session_ref.clone()
             };
             distinct_sessions.insert(session_key);
         } else {
@@ -3577,7 +3574,7 @@ fn validate_acceptance_sources<'a>(
         .acceptance_event_ref
         .parse::<SourceObservationId>()
         .map_err(|_| StoreError::StoreCorrupt)?;
-    let observation = &input
+    let observation = input
         .source_observation(&observation_id)
         .ok_or(StoreError::StoreCorrupt)?
         .0;
@@ -3589,7 +3586,7 @@ fn validate_acceptance_sources<'a>(
         return Err(StoreError::StoreCorrupt);
     }
     let reviewed = validate_reviewed_proposal_parent(proposal, acceptance, input)?;
-    let receipt = &input
+    let receipt = input
         .source_receipt(&observation.source_receipt_ref)
         .ok_or(StoreError::StoreCorrupt)?
         .0;
@@ -3658,7 +3655,7 @@ fn validate_web_capture(
     Ok(
         intent.reviewed_scope(original).as_ref() == Some(authorized_scope_ceiling)
             && intent.matches_reviewed(original, sources.reviewed)
-            && intent.capture_matches(original, sources.receipt, sources.observation),
+            && intent.capture_matches(original, &sources.receipt, &sources.observation),
     )
 }
 

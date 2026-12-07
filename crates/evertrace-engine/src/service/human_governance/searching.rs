@@ -13,13 +13,11 @@ use evertrace_domain::{
     },
     semantic::ConstraintTruth,
 };
-use evertrace_store::{JournalPayload, ObjectDeletionCurrentView, ObjectRow, SearchIndex};
+use evertrace_store::{JournalPayload, ObjectRow, SearchIndex};
 
 use crate::search::{
     ProductionSearch,
-    detail::{
-        check_source_access, cursor_binding_hash, decode_search_cursor, encode_search_cursor,
-    },
+    detail::{cursor_binding_hash, decode_search_cursor, encode_search_cursor},
     protection,
 };
 
@@ -54,12 +52,10 @@ impl HumanGovernanceService {
             .state()
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        let snapshot = self
-            .writer
-            .project_objects()
+        let (frontier, deletion_ledger) = reader
+            .deletion_current_view()
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        let frontier = snapshot.frontier;
 
         if let Some(reason) = crate::search::unresolved_negation(&protected.facets) {
             return Ok(empty_page(
@@ -124,14 +120,16 @@ impl HumanGovernanceService {
             }
         }
 
-        let deletion_ledger = ObjectDeletionCurrentView::from_snapshot(&snapshot)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let state_revisions = protected
-            .facets
-            .record_states
-            .as_ref()
-            .map(|states| resolve_state_revisions(&snapshot.rows, states))
-            .transpose()?;
+        let state_revisions = match protected.facets.record_states.as_ref() {
+            Some(states) => {
+                let (_, state_rows) = reader
+                    .web_search_state_rows()
+                    .await
+                    .map_err(|_| HumanGovernanceError::Store)?;
+                Some(resolve_state_revisions(&state_rows, states)?)
+            }
+            None => None,
+        };
 
         let mut facets = protected.facets;
         if facets.scope_boundary.is_none() {
@@ -220,12 +218,7 @@ impl HumanGovernanceService {
 
         if !result.candidates.is_empty() {
             let (mut authorized, any_restricted) = self
-                .filter_authorized_candidates(
-                    &snapshot.rows,
-                    &result.candidates,
-                    report.as_ref(),
-                    deadline,
-                )
+                .filter_authorized_candidates(&result.candidates, report.as_ref(), deadline)
                 .await?;
             // Strictly post-authorization reranking over redacted projection text.
             crate::search::query::rerank_authorized_candidates(
@@ -279,11 +272,38 @@ impl HumanGovernanceService {
 
     async fn filter_authorized_candidates(
         &self,
-        rows: &[ObjectRow],
         candidates: &[SearchCandidate],
         report: Option<&evertrace_codex::CodexCapabilities>,
         deadline: Instant,
     ) -> Result<(Vec<SearchCandidate>, bool), HumanGovernanceError> {
+        let mut refs = BTreeSet::new();
+        for candidate in candidates {
+            match candidate.row_variant {
+                SearchCandidateVariant::EvidenceSurface => {
+                    refs.insert(candidate.source_ref.clone());
+                }
+                SearchCandidateVariant::Object => {
+                    refs.insert(candidate.candidate_id.clone());
+                    refs.insert(candidate.source_ref.clone());
+                }
+            }
+        }
+        let rows = self
+            .writer
+            .read_handle()
+            .web_search_candidate_rows(refs.into_iter().collect())
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let mut index = BTreeMap::<&str, Vec<&ObjectRow>>::new();
+        for row in &rows {
+            index.entry(row.row_id.as_str()).or_default().push(row);
+            if let Some(id) = row.object_id.as_deref() {
+                index.entry(id).or_default().push(row);
+            }
+            if let Some(rev) = row.current_revision_id.as_deref() {
+                index.entry(rev).or_default().push(row);
+            }
+        }
         let authority = crate::repository::RepositoryReadAuthority::retained(report);
         let mut authorized = Vec::with_capacity(candidates.len());
         let mut restricted = false;
@@ -292,23 +312,34 @@ impl HumanGovernanceService {
                 SearchCandidateVariant::EvidenceSurface => candidate.source_ref.as_str(),
                 SearchCandidateVariant::Object => candidate.candidate_id.as_str(),
             };
-            let matched_rows = rows
-                .iter()
-                .filter(|row| {
-                    row.row_id == target_ref
-                        || row.current_revision_id.as_deref() == Some(target_ref)
-                        || row.object_id.as_deref() == Some(target_ref)
-                        || (candidate.row_variant == SearchCandidateVariant::Object
-                            && (row.object_id.as_deref() == Some(candidate.source_ref.as_str())
-                                || row.current_revision_id.as_deref()
-                                    == Some(candidate.source_ref.as_str())))
-                })
-                .collect::<Vec<_>>();
+            let mut matched_by_id = BTreeMap::<&str, &ObjectRow>::new();
+            if let Some(found) = index.get(target_ref) {
+                for row in found {
+                    matched_by_id.insert(row.row_id.as_str(), row);
+                }
+            }
+            if candidate.row_variant == SearchCandidateVariant::Object
+                && let Some(found) = index.get(candidate.source_ref.as_str())
+            {
+                for row in found {
+                    matched_by_id.insert(row.row_id.as_str(), row);
+                }
+            }
+            let matched_rows = matched_by_id.into_values().collect::<Vec<_>>();
             if matched_rows.is_empty() {
                 restricted = true;
                 continue;
             }
-            match check_source_access(&self.writer, &authority, rows, &matched_rows, deadline).await
+            match crate::search::detail::check_source_access_split(
+                &self.writer,
+                &authority,
+                &rows,
+                &matched_rows,
+                &matched_rows,
+                Some(&index),
+                deadline,
+            )
+            .await
             {
                 Ok(()) => authorized.push(candidate.clone()),
                 Err(_) => restricted = true,
@@ -806,7 +837,7 @@ mod tests {
             semantic_resolution: None,
         };
         let (authorized, restricted) = service
-            .filter_authorized_candidates(&[], &[orphan], None, Instant::now() + SEARCH_DEADLINE)
+            .filter_authorized_candidates(&[orphan], None, Instant::now() + SEARCH_DEADLINE)
             .await
             .unwrap();
         assert!(authorized.is_empty());

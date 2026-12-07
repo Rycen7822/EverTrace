@@ -253,11 +253,7 @@ fn known_repository_ids(snapshot: &CurrentFacts) -> BTreeSet<RepositoryId> {
             ids.insert(id);
         }
     }
-    for (receipt, _) in snapshot.source_receipts() {
-        if let Some(id) = receipt.repository_instance_id {
-            ids.insert(id);
-        }
-    }
+    ids.extend(snapshot.distinct_receipt_repository_ids());
     ids
 }
 

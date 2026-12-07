@@ -848,6 +848,32 @@ impl EngineService {
                 .map_err(|_| ErrorCode::StoreCorrupt)?;
             None
         };
+        let external_source = if query.field == SourceTextField::Protected
+            && receipt.archive_mode
+                == evertrace_domain::evidence::SourceArchiveMode::ExternalIndexed
+        {
+            let session_ctx = writer
+                .session_import_context(receipt.source_instance_id.as_str())
+                .await
+                .ok()
+                .flatten();
+            let caps = report.read().await.clone();
+            session_ctx.zip(caps).and_then(|(ctx, caps)| {
+                let kind = crate::session_import::session_root_kind_for_format(
+                    &ctx.current.metadata.source_format,
+                )?;
+                let roots = crate::session_import::qualified_roots_for_kind(&caps, kind)
+                    .into_iter()
+                    .map(|root| root.path().to_path_buf())
+                    .collect::<Vec<_>>();
+                (!roots.is_empty()).then_some((
+                    roots,
+                    std::path::PathBuf::from(ctx.current.metadata.source_path),
+                ))
+            })
+        } else {
+            None
+        };
         let read = if let Some(range) = query
             .range
             .clone()
@@ -866,6 +892,35 @@ impl EngineService {
                             Ok(())
                         };
                         check()?;
+                        if receipt.archive_mode
+                            == evertrace_domain::evidence::SourceArchiveMode::ExternalIndexed
+                        {
+                            let Some((roots, relative)) = external_source else {
+                                return Err(evertrace_store::StoreError::Io);
+                            };
+                            let protected =
+                                crate::session_import::read_external_indexed_protected_bytes(
+                                    &cas_dir,
+                                    &roots,
+                                    &relative,
+                                    &receipt,
+                                    None,
+                                    deadline,
+                                    || {
+                                        check().map_err(|_| {
+                                            crate::session_import::ExternalSliceError::Unavailable
+                                        })
+                                    },
+                                )
+                                .map_err(|_| evertrace_store::StoreError::Io)?;
+                            return evertrace_capture::CasStore::read_source_text_window_from_bytes(
+                                &receipt,
+                                &observation,
+                                &protected,
+                                bytes,
+                            )
+                            .map_err(|_| evertrace_store::StoreError::Io);
+                        }
                         let cas = evertrace_capture::CasStore::open_existing(cas_dir)
                             .map_err(|_| evertrace_store::StoreError::Io)?;
                         let result = cas

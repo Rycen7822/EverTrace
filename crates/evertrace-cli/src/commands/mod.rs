@@ -26,6 +26,7 @@ pub async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         Command::ConfigReload { socket } => config::reload(args.config, socket).await,
         Command::Doctor { refresh_host } => doctor::run(args.config, refresh_host).await,
         Command::Upgrade => restore::upgrade(args.config).await,
+        Command::Compact => restore::compact(args.config).await,
         Command::Install {
             host,
             host_executable,

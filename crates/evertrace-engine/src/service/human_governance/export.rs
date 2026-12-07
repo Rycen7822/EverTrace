@@ -95,8 +95,20 @@ impl HumanGovernanceService {
             .await?;
         let rows = selection.rows.clone();
         let frontier = snapshot.frontier;
+        let caps = match &self.session_report {
+            Some(report) => report.read().await.clone(),
+            None => None,
+        };
         let mut stage = tokio::task::spawn_blocking(move || {
-            stage(&data_dir, &cas_dir, &snapshot, &rows, frontier, deadline)
+            stage(
+                &data_dir,
+                &cas_dir,
+                &snapshot,
+                &rows,
+                frontier,
+                caps.as_ref(),
+                deadline,
+            )
         })
         .await
         .map_err(|_| Failure::Io)??;
@@ -1024,12 +1036,60 @@ pub(super) fn validate_source_archive(
     verifier.finish().map_err(|_| Failure::Corrupt)
 }
 
+fn read_external_indexed_export_bytes(
+    cas: &Path,
+    snapshot: &ProjectionSnapshot,
+    caps: Option<&evertrace_codex::CodexCapabilities>,
+    receipt: &evertrace_domain::evidence::SourceReceipt,
+    encoded_remaining: u64,
+    decoded_remaining: u64,
+    deadline: Instant,
+) -> ExportResult<(Vec<u8>, u64)> {
+    let caps = caps.ok_or(Failure::Corrupt)?;
+    let current = snapshot
+        .data_rows()
+        .filter_map(|row| {
+            evertrace_store::session_import::restore_current(row)
+                .ok()
+                .flatten()
+        })
+        .find(|current| current.source_instance() == receipt.source_instance_id.as_str())
+        .ok_or(Failure::Corrupt)?;
+    let kind = crate::session_import::session_root_kind_for_format(&current.metadata.source_format)
+        .ok_or(Failure::Corrupt)?;
+    let roots = crate::session_import::qualified_roots_for_kind(caps, kind)
+        .into_iter()
+        .map(|root| root.path().to_path_buf())
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Err(Failure::Corrupt);
+    }
+    let relative = PathBuf::from(&current.metadata.source_path);
+    let max_bytes = Some(encoded_remaining.min(decoded_remaining));
+    let bytes = crate::session_import::read_external_indexed_protected_bytes(
+        cas,
+        &roots,
+        &relative,
+        receipt,
+        max_bytes,
+        deadline,
+        || check_deadline(deadline).map_err(|_| crate::session_import::ExternalSliceError::Limit),
+    )
+    .map_err(|error| match error {
+        crate::session_import::ExternalSliceError::Limit => Failure::Limit,
+        crate::session_import::ExternalSliceError::Unavailable => Failure::Corrupt,
+    })?;
+    let len = bytes.len() as u64;
+    Ok((bytes, len))
+}
+
 fn stage(
     data: &Path,
     cas: &Path,
     snapshot: &ProjectionSnapshot,
     rows: &[ObjectRow],
     frontier: u64,
+    caps: Option<&evertrace_codex::CodexCapabilities>,
     deadline: Instant,
 ) -> ExportResult<Stage> {
     let mut stage = Stage::create(data)?;
@@ -1081,17 +1141,31 @@ fn stage(
             _ => None,
         };
         if let Some(receipt) = receipt {
-            if cas_store.is_none() {
-                cas_store = Some(CasStore::open_existing(cas).map_err(|_| Failure::Corrupt)?);
-            }
-            let cas = cas_store.as_ref().ok_or(Failure::Corrupt)?;
-            let digest = CasStore::parse_digest(&receipt.cas_ref).map_err(|_| Failure::Corrupt)?;
-            let (bytes, encoded) = cas
-                .read_bounded(&digest, encoded_remaining, decoded_remaining)
-                .map_err(|error| match error {
-                    evertrace_capture::CasError::ReadBudgetExceeded => Failure::Limit,
-                    _ => Failure::Corrupt,
-                })?;
+            let (bytes, encoded) = if receipt.archive_mode
+                == evertrace_domain::evidence::SourceArchiveMode::ExternalIndexed
+            {
+                read_external_indexed_export_bytes(
+                    cas,
+                    snapshot,
+                    caps,
+                    &receipt,
+                    encoded_remaining,
+                    decoded_remaining,
+                    deadline,
+                )?
+            } else {
+                if cas_store.is_none() {
+                    cas_store = Some(CasStore::open_existing(cas).map_err(|_| Failure::Corrupt)?);
+                }
+                let cas = cas_store.as_ref().ok_or(Failure::Corrupt)?;
+                let digest =
+                    CasStore::parse_digest(&receipt.cas_ref).map_err(|_| Failure::Corrupt)?;
+                cas.read_bounded(&digest, encoded_remaining, decoded_remaining)
+                    .map_err(|error| match error {
+                        evertrace_capture::CasError::ReadBudgetExceeded => Failure::Limit,
+                        _ => Failure::Corrupt,
+                    })?
+            };
             encoded_remaining = encoded_remaining
                 .checked_sub(encoded)
                 .ok_or(Failure::Limit)?;
@@ -1233,6 +1307,7 @@ mod tests {
             &snapshot,
             &selected.rows,
             snapshot.frontier,
+            None,
             deadline,
         )
         .unwrap();

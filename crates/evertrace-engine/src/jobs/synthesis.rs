@@ -1474,13 +1474,18 @@ fn session_episode_has_live_receipts(current: &CurrentFacts, episode: &WorkEpiso
             }
         }
     }
-    current.source_receipts().any(|(receipt, _)| {
-        target.contains(&receipt.source_observation_id)
+    target.iter().any(|obs_id| {
+        if suppressed.contains(&obs_id.to_string()) {
+            return false;
+        }
+        let Some((obs, _)) = current.source_observation(*obs_id) else {
+            return false;
+        };
+        let Some((receipt, _)) = current.source_receipt(obs.source_receipt_ref) else {
+            return false;
+        };
+        receipt.source_observation_id == *obs_id
             && receipt.unsupported_record_classification.is_none()
-            && !suppressed.contains(&receipt.source_observation_id.to_string())
-            && current
-                .source_observation(receipt.source_observation_id)
-                .is_some()
     })
 }
 
@@ -1651,22 +1656,24 @@ fn direct_session_episode_input(
         text: String,
     }
     let mut raw_entries = Vec::new();
-    for (receipt, journal_seq) in current.source_receipts() {
-        if !target.contains(&receipt.source_observation_id)
+    for obs_id in &target {
+        let reference = obs_id.to_string();
+        if suppressed.contains(&reference) {
+            continue;
+        }
+        let Some((obs, _)) = current.source_observation(*obs_id) else {
+            continue;
+        };
+        let Some((receipt, journal_seq)) = current.source_receipt(obs.source_receipt_ref) else {
+            continue;
+        };
+        if receipt.source_observation_id != *obs_id
             || receipt.unsupported_record_classification.is_some()
         {
             continue;
         }
-        let reference = receipt.source_observation_id.to_string();
-        if suppressed.contains(&reference)
-            || current
-                .source_observation(receipt.source_observation_id)
-                .is_none()
-        {
-            continue;
-        }
         let Some((is_message, text)) =
-            crate::segmentation::session_episode::extract_synthesis_text(current, cas, receipt)
+            crate::segmentation::session_episode::extract_synthesis_text(current, cas, &receipt)
         else {
             continue;
         };
@@ -3562,7 +3569,7 @@ mod daily_usage_tests {
                 worktree_id: Some(wt_id.to_string()),
                 task_id: None,
                 workstream_id: None,
-                session_id: None,
+                session_id: Some(receipt.source_session_ref.clone()),
                 payload_json: Some(
                     serde_json::to_string(&JournalPayload::SourceReceiptRecorded(Box::new(
                         receipt,
@@ -3894,7 +3901,7 @@ mod daily_usage_tests {
                 worktree_id: Some(wt_id.to_string()),
                 task_id: None,
                 workstream_id: None,
-                session_id: None,
+                session_id: Some(receipt.source_session_ref.clone()),
                 payload_json: Some(
                     serde_json::to_string(&JournalPayload::SourceReceiptRecorded(Box::new(
                         receipt,

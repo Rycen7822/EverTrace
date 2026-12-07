@@ -172,7 +172,11 @@ fn capture_input(
         source_revision_mode: SourceRevisionMode::Append,
         previous_source_revision: None,
         close_watermark: None,
-        observation_role: ObservationRole::Result,
+        observation_role: if unapproved_session {
+            ObservationRole::Message
+        } else {
+            ObservationRole::Result
+        },
         correlation: HostCorrelationEvidence {
             occurrence_schema_version: 1,
             host_instance_id: None,
@@ -181,7 +185,11 @@ fn capture_input(
             canonical_event_family: None,
             native_request_id: None,
             physical_execution_ordinal: None,
-            pairing_role: ObservationRole::Result,
+            pairing_role: if unapproved_session {
+                ObservationRole::Message
+            } else {
+                ObservationRole::Result
+            },
             field_provenance: Vec::new(),
             adapter_manifest_ref: "adapter-3d".into(),
             adapter_revision: 1,

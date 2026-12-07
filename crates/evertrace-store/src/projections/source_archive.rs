@@ -147,7 +147,7 @@ impl StoreState {
                 let instance = SourceInstanceId::parse(source_instance_id.clone())
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 let Some(known) = self
-                    .source_ranges
+                    .source_ranges_ref()
                     .get(&source_revision_ref(&instance, source_revision))
                 else {
                     return Ok(O::Page(Box::new(context)));
@@ -217,7 +217,7 @@ impl StoreState {
                         {
                             return Err(StoreError::StoreCorrupt);
                         }
-                        if has_visibility_filters && !visible(observation, *seq)? {
+                        if has_visibility_filters && !visible(&observation, seq)? {
                             continue;
                         }
                         count = count.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
@@ -231,7 +231,7 @@ impl StoreState {
                         {
                             let reference = evidence_object_row_fields(
                                 source_receipt_parts(receipt.as_ref()).0,
-                                *receipt_seq,
+                                receipt_seq,
                             );
                             slot.insert(reference);
                             if scopes.len() >= READ_DEPENDENCY_LIMIT {
@@ -288,7 +288,7 @@ impl StoreState {
                         .source_observations
                         .get(&receipt.source_observation_id)
                         .ok_or(StoreError::StoreCorrupt)?;
-                    if has_visibility_filters && !visible(observation, *seq)? {
+                    if has_visibility_filters && !visible(&observation, seq)? {
                         return Ok(O::Page(Box::new(context)));
                     }
                     let scope_key = (
@@ -298,7 +298,7 @@ impl StoreState {
                     );
                     let reference = evidence_object_row_fields(
                         source_receipt_parts(receipt.as_ref()).0,
-                        *receipt_seq,
+                        receipt_seq,
                     );
                     scopes.insert(scope_key, reference);
                 }

@@ -1176,7 +1176,16 @@ impl McpActionService {
                     }
                     trusted_repos.insert(repository);
                 }
-                let text = presentation_text(&receipt);
+                let fallback = source.source_rows.iter().find_map(|row| {
+                    let json = row.payload_json.as_deref()?;
+                    match serde_json::from_str::<evertrace_store::JournalPayload>(json).ok()? {
+                        evertrace_store::JournalPayload::EvidenceSurfaceRecorded(surface) => {
+                            Some(surface.protected_text)
+                        }
+                        _ => None,
+                    }
+                });
+                let text = presentation_text(&receipt, fallback.as_deref());
                 if window && !text.to_lowercase().contains(&input.to_lowercase()) {
                     continue;
                 }
@@ -1470,9 +1479,25 @@ impl McpActionService {
                 {
                     continue;
                 }
+                let fallback = snapshot
+                    .row(&format!(
+                        "projection:evidence_surface:{}",
+                        receipt.source_observation_id
+                    ))
+                    .and_then(|surface_row| surface_row.payload_json.as_deref())
+                    .and_then(
+                        |json| match serde_json::from_str::<evertrace_store::JournalPayload>(json)
+                            .ok()?
+                        {
+                            evertrace_store::JournalPayload::EvidenceSurfaceRecorded(surface) => {
+                                Some(surface.protected_text)
+                            }
+                            _ => None,
+                        },
+                    );
                 items.push(evidence_item(
                     row,
-                    presentation_text(&receipt),
+                    presentation_text(&receipt, fallback.as_deref()),
                     observation.content_trust,
                 ));
             }
@@ -1515,11 +1540,19 @@ fn digest_repo_scope(
         .map(|repo_id| (repo_id, digest.worktree_id))
 }
 
-fn presentation_text(receipt: &evertrace_domain::evidence::SourceReceipt) -> String {
+fn presentation_text(
+    receipt: &evertrace_domain::evidence::SourceReceipt,
+    fallback_surface_text: Option<&str>,
+) -> String {
     use evertrace_domain::evidence::ProtectedPresentation;
     let presentation = receipt
         .protected_presentation
         .clone()
+        .or_else(|| {
+            fallback_surface_text.map(|text| ProtectedPresentation::Inline {
+                text: text.to_owned(),
+            })
+        })
         .map(|value| match value {
             ProtectedPresentation::Inline { mut text } if text.len() > 65_536 => {
                 let mut end = 65_536;

@@ -595,6 +595,11 @@ fn command_purge_vector_targets(command: &JournalCommand) -> (bool, Vec<String>)
     (hard_purge, row_ids.into_iter().collect())
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StoreOpenOptions {
+    pub verify_journal: bool,
+}
+
 pub struct JournalWriter {
     sqlite: SqliteHandle,
     vector_index: crate::connection::SharedVectorIndex,
@@ -866,19 +871,34 @@ impl JournalWriter {
     }
 
     pub async fn open(data_dir: &Path) -> Result<Self, StoreError> {
+        Self::open_with_options(data_dir, StoreOpenOptions::default()).await
+    }
+
+    pub async fn open_with_options(
+        data_dir: &Path,
+        options: StoreOpenOptions,
+    ) -> Result<Self, StoreError> {
         let lock = SiblingWriterLock::acquire(data_dir)?;
         let readers = StoreReadHandle::open(data_dir);
-        Self::open_with_lock(lock, readers).await
+        Self::open_with_lock_options(lock, readers, options).await
     }
 
     pub(crate) async fn open_with_lock(
         lock: SiblingWriterLock,
         readers: StoreReadHandle,
     ) -> Result<Self, StoreError> {
+        Self::open_with_lock_options(lock, readers, StoreOpenOptions::default()).await
+    }
+
+    async fn open_with_lock_options(
+        lock: SiblingWriterLock,
+        readers: StoreReadHandle,
+        options: StoreOpenOptions,
+    ) -> Result<Self, StoreError> {
         let data_dir = lock.data_dir().to_owned();
         crate::connection::prepare_native_root(&data_dir)?;
         lock.validate_held()?;
-        Self::open_on_sqlite(lock, &data_dir, readers).await
+        Self::open_on_sqlite(lock, &data_dir, readers, options).await
     }
 
     pub(crate) fn store_database_exists(data_dir: &Path) -> Result<bool, StoreError> {
@@ -899,52 +919,129 @@ impl JournalWriter {
         readers: StoreReadHandle,
     ) -> Result<Self, StoreError> {
         lock.validate_held()?;
-        Self::open_on_sqlite(lock, data_dir, readers).await
+        Self::open_on_sqlite(lock, data_dir, readers, StoreOpenOptions::default()).await
     }
 
     async fn open_on_sqlite(
         lock: SiblingWriterLock,
         data_dir: &Path,
         readers: StoreReadHandle,
+        options: StoreOpenOptions,
     ) -> Result<Self, StoreError> {
         lock.validate_held()?;
         let (mut sqlite_state, startup) = SqliteState::open_for_writer(data_dir)?;
-        let journal_frontier = startup.journal_rows.last().map(|row| row.seq).unwrap_or(0);
-        let state = StoreState::from_journal_rows(&startup.journal_rows)?;
-        if startup.meta_frontier > journal_frontier {
+        if startup.meta_frontier > startup.journal_frontier {
             return Err(StoreError::StoreCorrupt);
         }
-        if journal_frontier == 0
-            && (startup.object_rows_count > 0
-                || startup.relation_rows_count > 0
-                || startup.search_rows_count > 0)
+        if startup.journal_frontier == 0
+            && (startup.has_object_rows || startup.has_relation_rows || startup.has_search_rows)
         {
             return Err(StoreError::StoreCorrupt);
         }
-        let needs_rebuild = startup.meta_frontier < journal_frontier
-            || (journal_frontier > 0 && startup.object_rows_count == 0);
-        let live_search_rows = if needs_rebuild {
-            let (objects, l0002) = state.materialize_commit_projections(journal_frontier)?;
-            sqlite_state.commit_atomic_delta(
-                &[],
-                &AtomicProjectionDelta {
-                    objects: &objects,
-                    relations: &l0002.relations,
-                    search: &l0002.search,
-                    frontier: journal_frontier,
-                },
-            )?;
-            l0002.search
+        let cold_backing = crate::cold_facts::ColdBacking::new(
+            sqlite_state.path().to_path_buf(),
+            sqlite_state.file_identity(),
+        );
+        let fast_boot_empty = !options.verify_journal
+            && !startup.migrated_from_v4
+            && startup.journal_frontier == 0
+            && startup.meta_frontier == 0
+            && startup.meta_digest == crate::sqlite_state::EMPTY_DIGEST
+            && startup.meta_last_event_hash == crate::sqlite_state::EMPTY_DIGEST
+            && !startup.has_object_rows
+            && sqlite_state.search_fts_matches_rows()?;
+        let fast_boot_nonempty = !options.verify_journal
+            && !startup.migrated_from_v4
+            && startup.journal_frontier > 0
+            && startup.meta_frontier == startup.journal_frontier
+            && startup.meta_digest != crate::sqlite_state::EMPTY_DIGEST
+            && startup.meta_last_event_hash == startup.journal_tip_hash
+            && startup.has_object_rows
+            && sqlite_state.search_fts_matches_rows()?;
+
+        let (state, journal_frontier, needs_rebuild, mut live_search_rows) = if fast_boot_empty {
+            let mut state = StoreState::default();
+            state.attach_cold_backing(Arc::clone(&cold_backing));
+            (state, 0_u64, false, None)
+        } else if fast_boot_nonempty {
+            let hot_rows = sqlite_state.hot_boot_object_rows()?;
+            match StoreState::from_hot_boot_rows(
+                &hot_rows,
+                startup.journal_frontier,
+                Arc::clone(&cold_backing),
+            ) {
+                Ok(state) => (state, startup.journal_frontier, false, None),
+                Err(_) => {
+                    let (mut state, journal_frontier, digest, tip_hash) =
+                        sqlite_state.stream_replay_state()?;
+                    if journal_frontier != startup.journal_frontier {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    let (rebuilt, search_rows) = if startup.meta_digest == digest
+                        && startup.meta_last_event_hash == tip_hash
+                    {
+                        (false, None)
+                    } else {
+                        let (objects, l0002) =
+                            state.materialize_commit_projections(journal_frontier)?;
+                        sqlite_state.commit_atomic_rebuild(
+                            &AtomicProjectionDelta {
+                                objects: &objects,
+                                relations: &l0002.relations,
+                                search: &l0002.search,
+                                frontier: journal_frontier,
+                            },
+                            digest,
+                            tip_hash,
+                        )?;
+                        (true, Some(l0002.search))
+                    };
+                    state.attach_cold_backing(Arc::clone(&cold_backing));
+                    (state, journal_frontier, rebuilt, search_rows)
+                }
+            }
         } else {
-            if !sqlite_state.search_fts_matches_rows()? {
+            let (mut state, journal_frontier, digest, tip_hash) =
+                sqlite_state.stream_replay_state()?;
+            if journal_frontier != startup.journal_frontier {
                 return Err(StoreError::StoreCorrupt);
             }
-            sqlite_state.search_rows()?
+            if startup.meta_frontier > journal_frontier {
+                return Err(StoreError::StoreCorrupt);
+            }
+            let needs_rebuild = startup.migrated_from_v4
+                || startup.meta_frontier < journal_frontier
+                || (journal_frontier > 0 && !startup.has_object_rows)
+                || (journal_frontier > 0
+                    && (startup.meta_digest != digest || startup.meta_last_event_hash != tip_hash));
+            let live_search_rows = if needs_rebuild {
+                let (objects, l0002) = state.materialize_commit_projections(journal_frontier)?;
+                sqlite_state.commit_atomic_rebuild(
+                    &AtomicProjectionDelta {
+                        objects: &objects,
+                        relations: &l0002.relations,
+                        search: &l0002.search,
+                        frontier: journal_frontier,
+                    },
+                    digest,
+                    tip_hash,
+                )?;
+                Some(l0002.search)
+            } else {
+                if !sqlite_state.search_fts_matches_rows()? {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                if startup.meta_digest != digest || startup.meta_last_event_hash != tip_hash {
+                    sqlite_state.seal_store_meta(journal_frontier, digest, tip_hash)?;
+                }
+                None
+            };
+            state.attach_cold_backing(Arc::clone(&cold_backing));
+            (state, journal_frontier, needs_rebuild, live_search_rows)
         };
         let next_seq = journal_frontier
             .checked_add(1)
             .ok_or(StoreError::StoreCorrupt)?;
-        let sqlite = sqlite_state.handle();
         let native_dir = crate::connection::native_root(data_dir);
         let zvec_path = native_dir.join(crate::vector_index::VECTOR_INDEX_DIR);
         // Validate existing Zvec directory confinement fail-closed, reconcile any crash-interrupted
@@ -954,7 +1051,11 @@ impl JournalWriter {
                 evertrace_capture::ConfinedRoot::open_owned_private(&zvec_path)
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 if needs_rebuild || crate::vector_index::has_pending_cleanup(&zvec_path) {
-                    let live_refs = live_search_rows
+                    let rows = match live_search_rows.take() {
+                        Some(rows) => rows,
+                        None => sqlite_state.search_rows()?,
+                    };
+                    let live_refs = rows
                         .iter()
                         .map(|row| row.row_id.as_str())
                         .collect::<Vec<_>>();
@@ -968,6 +1069,7 @@ impl JournalWriter {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return Err(StoreError::Io),
         }
+        let sqlite = sqlite_state.handle();
         let vector_index: crate::connection::SharedVectorIndex =
             Arc::new(std::sync::RwLock::new(None));
         let state = Arc::new(std::sync::RwLock::new(state));
@@ -1100,6 +1202,9 @@ impl JournalWriter {
         &mut self,
     ) -> Result<Option<tokio::sync::OwnedRwLockWriteGuard<()>>, StoreError> {
         let guard = self.readers.quiesce().await;
+        if let Ok(state) = self.state_read() {
+            state.close_cold_backing_connection();
+        }
         if let Err(error) = close_shared_vector_index(&self.vector_index) {
             self.readers.revoke();
             drop(guard);
@@ -1140,6 +1245,9 @@ impl JournalWriter {
             _lock,
         } = self;
         readers.revoke();
+        if let Ok(guard) = state.read() {
+            guard.close_cold_backing_connection();
+        }
         let vector_closed = close_shared_vector_index(&vector_index);
         let closed = match sqlite.lock() {
             Ok(mut state) => state.close_connection(),
@@ -1570,6 +1678,7 @@ impl JournalWriter {
         };
         self._lock.validate_held()?;
         *state_guard = next_state;
+        state_guard.clear_cold_overlays();
         drop(state_guard);
         self.sync_vector_deletions_after_commit(
             &deleted_search_rows,
@@ -1713,6 +1822,7 @@ impl JournalWriter {
         self._lock.validate_held()?;
         self.next_seq = next_seq_after;
         state_guard.apply_incremental_batch_in_place(items)?;
+        state_guard.clear_cold_overlays();
         drop(state_guard);
         if !incremental.deleted_search_ids.is_empty() {
             self.sync_vector_deletions_after_commit(
@@ -2800,6 +2910,10 @@ impl JournalWriter {
         Ok(self.validate_live_state(true)?.frontier)
     }
 
+    pub fn runtime_scheduler_view(&self) -> Result<crate::RuntimeSchedulerView, StoreError> {
+        Ok(self.state_read()?.runtime_scheduler_view())
+    }
+
     pub async fn project(&self) -> Result<ProjectionSnapshot, StoreError> {
         self.load_live_snapshot(true)
     }
@@ -2808,7 +2922,7 @@ impl JournalWriter {
         let live = self.validate_live_state(indexes)?;
         let fast = self.state_read()?.has_no_deletions_or_purges();
         if fast {
-            let other_rows = self.lock_sqlite()?.non_source_object_rows()?;
+            let other_rows = self.lock_sqlite()?.hot_boot_object_rows()?;
             let guard = self.state_read()?;
             let facts = CurrentFacts::from_state_and_other_rows(live.frontier, other_rows, &guard)?;
             drop(guard);
@@ -2824,7 +2938,7 @@ impl JournalWriter {
     fn load_live_snapshot(&self, check_indexes: bool) -> Result<ProjectionSnapshot, StoreError> {
         let live = self.validate_live_state(check_indexes)?;
         let rows = self.lock_sqlite()?.object_rows()?;
-        if live.frontier > 0 && rows.is_empty() && !self.state_read()?.snapshot_rows()?.is_empty() {
+        if live.frontier > 0 && rows.is_empty() {
             return Err(StoreError::StoreCorrupt);
         }
         self._lock.validate_held()?;
@@ -2941,11 +3055,19 @@ impl JournalWriter {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn historical_cas_refs_intersect(
         &self,
         candidates: &std::collections::BTreeSet<String>,
     ) -> Result<std::collections::BTreeSet<String>, StoreError> {
-        crate::optimize::historical_cas_refs(&self.sqlite, self.frontier(), candidates).await
+        crate::optimize::historical_cas_refs(
+            &self.sqlite,
+            self.frontier(),
+            candidates,
+            &std::collections::BTreeMap::new(),
+            None,
+        )
+        .await
     }
 
     pub async fn sweep_gc(
@@ -2995,8 +3117,26 @@ impl JournalWriter {
         if runtime.data_dir().map_err(|_| StoreError::InvalidInput)? != self._lock.data_dir() {
             return Err(StoreError::InvalidInput);
         }
-        let mut refs = self.historical_cas_refs_intersect(candidates).await?;
-        refs.extend(self.project().await?.live_cas_refs_intersect(candidates)?);
+        let snapshot = self.project().await?;
+        let distilled = crate::optimize::distilled_hook_session_watermarks(&snapshot)?;
+        let hook_expiry_cutoff_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_micros()).ok())
+            .map(|now_us| now_us.saturating_sub(crate::optimize::HOOK_CAS_RETENTION_US));
+        let mut refs = crate::optimize::historical_cas_refs(
+            &self.sqlite,
+            self.frontier(),
+            candidates,
+            &distilled,
+            hook_expiry_cutoff_us,
+        )
+        .await?;
+        refs.extend(snapshot.live_cas_refs_intersect_with_hook_expiry(
+            candidates,
+            &distilled,
+            hook_expiry_cutoff_us,
+        )?);
         let mut authority = GcAuthority {
             references: refs,
             backup_root: None,
@@ -5326,6 +5466,279 @@ mod tests {
             current_facts.into_full_snapshot().unwrap(),
             replayed_objects
         );
+        // Satisfied PhysicalNormalization dirty row for obs_ids[0] was pruned from object_rows,
+        // while its raw audit event remains in journal_events.
+        let pruned_prefix = format!(
+            "runtime:dirty:{}:physical_normalization{}:{}",
+            "physical_normalization".len(),
+            obs_ids[0].to_string().len(),
+            obs_ids[0]
+        );
+        assert!(
+            !persisted_objects
+                .rows
+                .iter()
+                .any(|row| row.row_id.starts_with(&pruned_prefix))
+        );
         writer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v4_to_v5_auto_migration_fast_boot_and_tampered_digest_fallback() {
+        use crate::command::{
+            DirtyTarget, DirtyTargetKind, JournalEventDraft, JournalPayload, OutboxEntry,
+            SourceIngestWatermark,
+        };
+        use evertrace_domain::{
+            evidence::{
+                CaptureCompleteness, ContentTrust, EvidenceByteRange, EvidenceSourceKind,
+                HostCorrelationEvidence, IdentityStrength, ObservationRole, SourceArchiveMode,
+                SourceInstanceId, SourceObservation, SourceReceipt, SourceRecordIdentity,
+                SourceRevision, SourceRevisionMode, SourceRole, hex, payload_fingerprint,
+                source_observation_id, source_receipt_id,
+            },
+            ids::CommandId,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = private_store_root(&temp);
+        chmod_private(temp.path());
+        let mut writer = JournalWriter::open(&root).await.unwrap();
+        let instance = SourceInstanceId::parse("mig-test-01").unwrap();
+        let revision = SourceRevision::parse("rev-1").unwrap();
+        let record = SourceRecordIdentity::parse("line:1").unwrap();
+        let obs_id = source_observation_id(&instance, &revision, &record).unwrap();
+        let rec_id = source_receipt_id(&instance, &revision, &record).unwrap();
+        let text = "hello migration message";
+        let digest = hex(&payload_fingerprint(1, text.as_bytes(), None).unwrap());
+        let receipt = SourceReceipt {
+            source_receipt_id: rec_id,
+            source_observation_id: obs_id,
+            source_kind: EvidenceSourceKind::PiSessionJsonl,
+            identity_domain: "pi-session-jsonl-v1".into(),
+            source_instance_id: instance.clone(),
+            source_revision: revision.clone(),
+            source_revision_mode: SourceRevisionMode::Append,
+            previous_source_revision: None,
+            source_ref: "session:mig-session-1".into(),
+            source_session_ref: "mig-session-1".into(),
+            source_sequence: 1,
+            source_sequence_origin: Some(1),
+            close_watermark: None,
+            source_record_identity: record.clone(),
+            event_time_us: 1000,
+            event_time_provenance: None,
+            recorded_at_us: 1000,
+            identity_strength: IdentityStrength::StableSourceSequence,
+            capture_completeness: CaptureCompleteness::Complete,
+            observation_role: ObservationRole::Message,
+            cas_ref: digest.clone(),
+            protected_length: text.len() as u64,
+            original_length: text.len() as u64,
+            protected_secret_digest: None,
+            redaction_spans: Vec::new(),
+            protected_presentation: None,
+            archive_mode: SourceArchiveMode::Exact,
+            source_byte_range: None,
+            spool_byte_range: EvidenceByteRange { start: 0, end: 64 },
+            adapter_manifest_ref: "pi-session-import-v1".into(),
+            eligible_event_manifest_ref: "pi-session-import-events-v1".into(),
+            adapter_revision: 1,
+            parser_revision: 2,
+            canonicalization_revision: 1,
+            detector_revision: 1,
+            redaction_revision: 1,
+            protection_key_generation: 1,
+            repository_instance_id: None,
+            worktree_instance_id: None,
+            task_id: None,
+            lifecycle: None,
+            unsupported_record_classification: None,
+        };
+        let observation = SourceObservation {
+            source_observation_id: obs_id,
+            source_receipt_ref: rec_id,
+            source_instance_id: instance.clone(),
+            source_revision: revision.clone(),
+            source_record_identity: record,
+            source_role: SourceRole::Imported,
+            content_trust: ContentTrust::ImportedClaim,
+            identity_strength: IdentityStrength::StableSourceSequence,
+            capture_completeness: CaptureCompleteness::Complete,
+            observation_role: ObservationRole::Message,
+            payload_fingerprint: digest,
+            correlation: HostCorrelationEvidence {
+                occurrence_schema_version: 1,
+                adapter_revision: 1,
+                adapter_manifest_ref: "pi-session-import-v1".into(),
+                pairing_role: ObservationRole::Message,
+                admission: evertrace_domain::evidence::CorrelationAdmission::Unavailable,
+                host_instance_id: None,
+                host_trace_lineage_id: None,
+                host_lane_key: None,
+                canonical_event_family: None,
+                native_request_id: None,
+                physical_execution_ordinal: None,
+                partial_correlation_ref: None,
+                possible_duplicate_group_id: None,
+                field_provenance: Vec::new(),
+                strong_gate_receipt_ref: None,
+            },
+            source_local_evidence: None,
+            scope_effect_claims: Vec::new(),
+            adapter_revision: 1,
+            parser_revision: 2,
+            canonicalization_revision: 1,
+            detector_revision: 1,
+            redaction_revision: 1,
+        };
+        let surface =
+            crate::search::build_evidence_surface(&receipt, &observation, text.as_bytes(), true)
+                .unwrap()
+                .expect("surface expected");
+        let watermark = SourceIngestWatermark {
+            source_instance_id: instance.clone(),
+            source_revision: revision.clone(),
+            source_sequence: 1,
+            confirmed_prefix_digest: None,
+            earlier_prefix: None,
+        };
+        let physical_dirty = DirtyTarget {
+            target_kind: DirtyTargetKind::PhysicalNormalization,
+            target_id: obs_id.to_string(),
+            algorithm_revision: "capture-v1".into(),
+            source_watermark: 1,
+        };
+        let outbox = OutboxEntry {
+            outbox_id: "outbox:mig-1".into(),
+            dirty: physical_dirty.clone(),
+        };
+        let cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![
+                JournalEventDraft::runtime(
+                    1000,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::SourceReceiptRecorded(Box::new(receipt)),
+                ),
+                JournalEventDraft::runtime(
+                    1000,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::SourceObservationRecorded(Box::new(observation)),
+                ),
+                JournalEventDraft::runtime(
+                    1000,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::SourceIngestWatermark(watermark),
+                ),
+                JournalEventDraft::runtime(
+                    1000,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::EvidenceSurfaceRecorded(Box::new(surface)),
+                ),
+                JournalEventDraft::runtime(
+                    1000,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::EvidenceSurface,
+                        target_id: obs_id.to_string(),
+                        algorithm_revision: "surface-v1".into(),
+                        source_watermark: 1,
+                    }),
+                ),
+                JournalEventDraft::runtime(
+                    1000,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::DirtyTarget(physical_dirty),
+                ),
+                JournalEventDraft::runtime(
+                    1000,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::OutboxEnqueued(outbox),
+                ),
+            ],
+        )
+        .unwrap();
+        writer.commit(&cmd, 1000).await.unwrap();
+        let expected_objects = writer.full_projection().await.unwrap();
+        let frontier = writer.frontier();
+        writer.shutdown().await.unwrap();
+
+        // 1. Fast-boot matches --verify-journal byte-for-byte.
+        let fast = JournalWriter::open(&root).await.unwrap();
+        let fast_objects = fast.project().await.unwrap();
+        let fast_facts = fast.project_current(true).await.unwrap();
+        assert_eq!(fast_objects, expected_objects);
+        assert_eq!(fast_facts.into_full_snapshot().unwrap(), expected_objects);
+        assert_eq!(fast.frontier(), frontier);
+        fast.shutdown().await.unwrap();
+
+        let verified = JournalWriter::open_with_options(
+            &root,
+            StoreOpenOptions {
+                verify_journal: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified.project().await.unwrap(), expected_objects);
+
+        // 2. Tamper projection_digest and verify fail-closed auto-fallback repairs & reseals.
+        verified
+            .projection_handle()
+            .lock()
+            .unwrap()
+            .tamper_projection_digest_for_test([0xAB; 32])
+            .unwrap();
+        verified.shutdown().await.unwrap();
+
+        let repaired = JournalWriter::open(&root).await.unwrap();
+        assert_eq!(repaired.project().await.unwrap(), expected_objects);
+        repaired.shutdown().await.unwrap();
+
+        // 3. Downgrade physical schema to USER_VERSION = 4 (NULL session_id, v4 store_meta,
+        //    no v5 indexes) and verify automatic atomic in-place v4 -> v5 migration.
+        {
+            let db_path = crate::connection::sqlite_path(&root);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(concat!(
+                "BEGIN IMMEDIATE;\n",
+                "DROP INDEX object_rows_kind_session_idx;\n",
+                "DROP INDEX object_rows_kind_repo_idx;\n",
+                "UPDATE object_rows SET session_id = NULL WHERE object_kind = 'source_receipt';\n",
+                "DROP TABLE store_meta;\n",
+                "CREATE TABLE store_meta (\n",
+                "  id INTEGER PRIMARY KEY CHECK (id = 1),\n",
+                "  frontier BLOB NOT NULL CHECK (length(frontier) = 8),\n",
+                "  schema_version INTEGER NOT NULL\n",
+                ") WITHOUT ROWID;\n",
+                "COMMIT;",
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO store_meta (id, frontier, schema_version) VALUES (1, ?1, 4)",
+                rusqlite::params![frontier.to_be_bytes().as_slice()],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 4_i64).unwrap();
+        }
+        let migrated = JournalWriter::open(&root).await.unwrap();
+        assert_eq!(migrated.project().await.unwrap(), expected_objects);
+        let receipt_row = migrated
+            .projection_handle()
+            .lock()
+            .unwrap()
+            .object_row(&format!("object:evidence:source_receipt:{rec_id}"))
+            .unwrap()
+            .expect("source_receipt row");
+        assert_eq!(receipt_row.session_id.as_deref(), Some("mig-session-1"));
+        migrated.shutdown().await.unwrap();
     }
 }

@@ -453,7 +453,10 @@ fn make_l0_source_rows(
             worktree_id: None,
             task_id: None,
             workstream_id: None,
-            session_id: None,
+            session_id: match &payload {
+                JournalPayload::SourceReceiptRecorded(r) => Some(r.source_session_ref.clone()),
+                _ => None,
+            },
             payload_json: Some(payload.canonical_json().unwrap().into()),
             source_event_seq: seq,
             projection_generation: 1,

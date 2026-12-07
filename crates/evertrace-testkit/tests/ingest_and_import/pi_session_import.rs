@@ -14,7 +14,7 @@ use evertrace_domain::{
     config::{DreamingConfig, LlmConfig, SessionSegmentationConfig},
     evidence::{
         CaptureCompleteness, EventTimeProvenance, EvidenceSourceKind, ObservationRole,
-        ProtectedPresentation, SourceReceipt, UnsupportedRecordClassification,
+        SourceReceipt, UnsupportedRecordClassification,
     },
     ids::RequestId,
 };
@@ -727,15 +727,24 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
     let snapshot = handle.project().await.unwrap();
     let facts = CurrentFacts::try_from(snapshot.clone()).unwrap();
     let receipts = receipts_for_source(&snapshot, &source_key);
-    assert_eq!(receipts.len(), body_lines.len());
+    assert!(
+        receipts.iter().all(|r| r.archive_mode
+            == evertrace_domain::evidence::SourceArchiveMode::ExternalIndexed
+            && r.protected_presentation.is_none()),
+        "Pi session imports must use ExternalIndexed mode without inline protected_presentation"
+    );
+    // Contiguous StateProbe/Result lines (session+model_change, toolResult+bashExecution*2) are
+    // coalesced into compact indexed_noise_span markers (8 receipts vs 10 raw lines).
+    assert_eq!(receipts.len(), 8);
 
     // Thinking-only record is classified Reasoning with zero EvidenceSurface.
-    let thinking_receipt = &receipts[3];
+    let thinking_receipt = receipts
+        .iter()
+        .find(|r| {
+            r.unsupported_record_classification == Some(UnsupportedRecordClassification::Reasoning)
+        })
+        .expect("thinking-only Reasoning receipt");
     assert_eq!(thinking_receipt.observation_role, ObservationRole::Other);
-    assert_eq!(
-        thinking_receipt.unsupported_record_classification,
-        Some(UnsupportedRecordClassification::Reasoning)
-    );
     assert!(
         facts
             .evidence_surface(thinking_receipt.source_observation_id)
@@ -743,9 +752,12 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
     );
 
     // Mixed assistant record uses Unix-ms message.timestamp fallback cleanly.
-    let mixed_receipt = &receipts[4];
-    assert_eq!(mixed_receipt.observation_role, ObservationRole::Message);
-    assert_eq!(mixed_receipt.event_time_us, unix_ms * 1_000);
+    let mixed_receipt = receipts
+        .iter()
+        .find(|r| {
+            r.observation_role == ObservationRole::Message && r.event_time_us == unix_ms * 1_000
+        })
+        .expect("mixed assistant Message receipt");
     assert_eq!(
         mixed_receipt.event_time_provenance,
         Some(EventTimeProvenance::SourceTimestamp {
@@ -755,27 +767,18 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
         })
     );
 
-    // `!` bashExecution has EvidenceSurface; `!!` bashExecution is archived L0-only (zero surface).
-    let bash_in_receipt = &receipts[6];
-    let bash_out_receipt = &receipts[7];
-    assert_eq!(bash_in_receipt.observation_role, ObservationRole::Result);
-    assert_eq!(bash_out_receipt.observation_role, ObservationRole::Result);
+    // Tool outputs (toolResult / bashExecution) are coalesced into indexed_noise_span StateProbe
+    // markers with zero EvidenceSurface and zero CAS blobs written.
     assert!(
-        facts
-            .evidence_surface(bash_in_receipt.source_observation_id)
-            .is_some()
-    );
-    assert!(
-        facts
-            .evidence_surface(bash_out_receipt.source_observation_id)
-            .is_none()
+        receipts
+            .iter()
+            .all(|r| r.observation_role != ObservationRole::Result),
+        "tool Result lines must be coalesced into noise span markers"
     );
 
     // Check overall surface membership for D5 inclusions and exclusions, including mixed thinking stripping.
     let surfaces = surface_texts_for_source(&snapshot, &source_key);
     assert!(surfaces.iter().any(|t| t.contains("Checking files now")));
-    assert!(surfaces.iter().any(|t| t.contains("lib.rs")));
-    assert!(surfaces.iter().any(|t| t.contains("BANG_INCLUDED_OUTPUT")));
     assert!(surfaces.iter().any(|t| t.contains("BRANCH_ABANDONED_NOTE")));
     assert!(
         surfaces
@@ -795,31 +798,11 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
             "forbidden token `{forbidden}` leaked into EvidenceSurface"
         );
     }
-    if let Some(ProtectedPresentation::Inline { text } | ProtectedPresentation::Preview { text }) =
-        &mixed_receipt.protected_presentation
-    {
-        assert!(!text.contains("MIXED_THINKING_STRIPPED"));
-        assert!(!text.contains("MIXED_THINKING_SIG_STRIPPED"));
-        assert!(text.contains("Checking files now"));
-    }
-    let custom_receipt = receipts.last().expect("custom_message receipt");
-    if let Some(ProtectedPresentation::Inline { text } | ProtectedPresentation::Preview { text }) =
-        &custom_receipt.protected_presentation
-    {
-        assert!(!text.contains("CUSTOM_IMAGE_BASE64_STRIPPED"));
-        assert!(text.contains("CUSTOM_MESSAGE_PRESERVED"));
-    }
-    // Raw CAS L0 still preserves the exact original protected record bytes.
+    // ExternalIndexed mode writes zero blobs into data/cas/blobs/.
     let cas = CasStore::open_existing(temp.path().join("cas")).unwrap();
-    let raw_mixed = cas.read(&mixed_receipt.cas_ref.parse().unwrap()).unwrap();
     assert!(
-        String::from_utf8_lossy(&raw_mixed).contains("MIXED_THINKING_STRIPPED"),
-        "raw L0 CAS must retain original protected record"
-    );
-    let raw_custom = cas.read(&custom_receipt.cas_ref.parse().unwrap()).unwrap();
-    assert!(
-        String::from_utf8_lossy(&raw_custom).contains("CUSTOM_IMAGE_BASE64_STRIPPED"),
-        "raw L0 CAS must retain original custom_message image bytes"
+        cas.read(&mixed_receipt.cas_ref.parse().unwrap()).is_err(),
+        "ExternalIndexed session import must not copy raw records into data/cas/"
     );
 
     // Run BackgroundScheduler to verify automatic deterministic WorkEpisode segmentation on Pi.
@@ -2069,6 +2052,177 @@ async fn pi_corrupt_short_line_is_audited_and_subsequent_valid_records_remain_se
     );
 
     drop(worker);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_external_indexed_read_and_degradation() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+    let (_, project_dir) = setup_pi_agent_dir(temp.path(), &repo);
+    let sid = "019d0000-0000-7000-8000-00000000e301";
+    let secret = "api_key=sk_live_secret1234567890";
+    let lines = vec![
+        pi_header_line(sid, &repo, None),
+        serde_json::json!({
+            "type": "model_change",
+            "id": "mc1",
+            "timestamp": "2026-10-18T12:35:00.000Z",
+            "provider": "openai",
+            "modelId": "gpt-5"
+        })
+        .to_string(),
+        pi_user_line(
+            "u1",
+            Some("mc1"),
+            "2026-10-18T12:35:01.000Z",
+            &format!("deploy with token {secret} and verify checksum"),
+        ),
+        serde_json::json!({
+            "type": "message",
+            "id": "t1",
+            "parentId": "u1",
+            "timestamp": "2026-10-18T12:35:02.000Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "tc1",
+                "toolName": "bash",
+                "content": [{"type": "text", "text": "noisy tool output 1"}]
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "message",
+            "id": "t2",
+            "parentId": "t1",
+            "timestamp": "2026-10-18T12:35:03.000Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "tc2",
+                "toolName": "bash",
+                "content": [{"type": "text", "text": "noisy tool output 2"}]
+            }
+        })
+        .to_string(),
+        pi_assistant_text_line(
+            "a1",
+            Some("t2"),
+            "2026-10-18T12:35:04.000Z",
+            "Deployment succeeded cleanly.",
+        ),
+    ];
+    let transcript = write_pi_session(&project_dir, "2026-10-18T12-34-56-789Z", sid, &lines);
+    let observed =
+        observe_session_catalog_report(transcript.to_str(), sid, "pi-ext-read", None).unwrap();
+    let report = Arc::new(RwLock::new(Some(observed.clone())));
+
+    let writer = open_writer(&temp.path().join("data")).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    assert_eq!(catalog.refresh(&observed).await.unwrap(), 1);
+    let admin = SessionImportAdminService::new(handle.clone(), Arc::clone(&report), CONFIG);
+    admin
+        .handle(
+            RequestId::new_v7(),
+            sid,
+            SessionImportAdminAction::QueueImport,
+            10,
+        )
+        .await
+        .unwrap();
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    let source_key = format!("session-pi:{sid}");
+    run_import_to_completion(&worker, &source_key, 16).await;
+
+    // 1. Zero blobs written into data/cas/blobs/.
+    let blobs_dir = temp.path().join("cas").join("blobs");
+    let blob_count = fs::read_dir(&blobs_dir)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(
+        blob_count, 0,
+        "ExternalIndexed import must write 0 CAS blobs"
+    );
+
+    // 2. Coalescing: 2 StateProbes -> 1 span, u1 (Message), 2 toolResults -> 1 span, a1 (Message) = 4 receipts.
+    let snapshot = handle.project().await.unwrap();
+    let receipts = receipts_for_source(&snapshot, &source_key);
+    assert_eq!(receipts.len(), 4);
+    assert!(receipts.iter().all(|r| {
+        r.archive_mode == evertrace_domain::evidence::SourceArchiveMode::ExternalIndexed
+            && r.protected_presentation.is_none()
+    }));
+
+    // 3. On-demand external read live-redacts secret and returns Ready.
+    let secret_msg = &receipts[1];
+    assert_eq!(secret_msg.observation_role, ObservationRole::Message);
+    assert!(!secret_msg.redaction_spans.is_empty());
+    let query = evertrace_domain::query::ExactSourceTextQuery {
+        reference: evertrace_domain::query::HumanRevisionRef {
+            stable_key: secret_msg.source_receipt_id.to_string(),
+            revision_ref: secret_msg.source_receipt_id.to_string(),
+        },
+        field: evertrace_domain::query::SourceTextField::Protected,
+        range: Some(evertrace_domain::query::ExactUtf8Range {
+            offset: 0,
+            length: 4096,
+        }),
+        expected_data_identity: None,
+        expected_source: None,
+    };
+    let evertrace_domain::query::MetadataReadOutcome::Page(page) =
+        evertrace_engine::EngineService::read_exact_source(
+            handle.clone(),
+            Box::new(query.clone()),
+            CONFIG,
+            Arc::clone(&report),
+            temp.path().join("cas"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Page outcome");
+    };
+    assert_eq!(
+        page.content_state,
+        evertrace_domain::query::HumanContentState::Ready
+    );
+    let text = page.window.expect("source window").text;
+    assert!(text.contains("[REDACTED]"), "secret must be live-redacted");
+    assert!(!text.contains(secret), "raw secret must never be returned");
+    assert!(text.contains("verify checksum"));
+
+    // 4. Deleting the external .jsonl file degrades read_exact_source gracefully to Unavailable.
+    fs::remove_file(&transcript).unwrap();
+    let evertrace_domain::query::MetadataReadOutcome::Page(degraded) =
+        evertrace_engine::EngineService::read_exact_source(
+            handle.clone(),
+            Box::new(query),
+            CONFIG,
+            Arc::clone(&report),
+            temp.path().join("cas"),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected degraded Page outcome");
+    };
+    assert_eq!(
+        degraded.content_state,
+        evertrace_domain::query::HumanContentState::Unavailable
+    );
+    assert!(degraded.window.is_none());
+
+    drop(worker);
+    drop(admin);
     drop(catalog);
     drop(handle);
     task.await.unwrap().unwrap();

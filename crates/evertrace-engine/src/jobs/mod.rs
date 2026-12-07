@@ -27,7 +27,9 @@ pub use deterministic::{
     expired_leases, support_closure_result,
 };
 pub(crate) use executor::reconcile_repository_scope_purge_batch;
-pub use executor::{WriterActorError, WriterHandle, WriterTask, open_writer, spawn_writer};
+pub use executor::{
+    WriterActorError, WriterHandle, WriterTask, open_writer, open_writer_with_options, spawn_writer,
+};
 pub use import::{
     SessionImportBudget, SessionImportError, SessionImportProgress, SessionImportWorker,
 };

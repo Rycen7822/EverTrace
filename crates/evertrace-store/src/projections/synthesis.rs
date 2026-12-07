@@ -32,6 +32,7 @@ pub(super) struct SynthesisState {
 }
 
 pub(super) struct SynthesisAdmissionView<'a> {
+    pub(super) state: &'a super::StoreState,
     pub(super) episodes: &'a BTreeMap<evertrace_domain::ids::WorkEpisodeId, (WorkEpisode, u64)>,
     pub(super) proposals: &'a BTreeMap<
         evertrace_domain::ids::RevisionProposalId,
@@ -40,8 +41,6 @@ pub(super) struct SynthesisAdmissionView<'a> {
     pub(super) atoms: &'a BTreeMap<evertrace_domain::ids::AtomId, (Atom, u64)>,
     pub(super) procedures: &'a super::procedure::ProcedureState,
     pub(super) scenario_core: &'a super::scenario_core::ScenarioCoreState,
-    pub(super) refs: &'a std::collections::BTreeSet<String>,
-    pub(super) proposal_evidence_refs: &'a std::collections::BTreeSet<String>,
     pub(super) source_receipts: &'a SourceReceiptFacts,
     pub(super) source_observations: &'a SourceObservationFacts,
 }
@@ -459,12 +458,12 @@ impl SynthesisState {
         if runs.iter().any(|run| {
             run.selected_direct_refs
                 .iter()
-                .any(|reference| !view.refs.contains(reference))
+                .any(|reference| !view.state.has_synthesis_ref(reference))
         }) || digests.iter().any(|digest| {
             digest
                 .selected_direct_refs
                 .iter()
-                .any(|reference| !view.refs.contains(reference))
+                .any(|reference| !view.state.has_synthesis_ref(reference))
         }) {
             return Err(StoreError::StoreCorrupt);
         }
@@ -568,7 +567,7 @@ impl SynthesisState {
                 let expected_source_cohort = digest
                     .selected_direct_refs
                     .iter()
-                    .filter(|reference| view.proposal_evidence_refs.contains(*reference))
+                    .filter(|reference| view.state.has_proposal_evidence_ref(reference))
                     .cloned()
                     .collect::<Vec<_>>();
                 if candidates.iter().any(|candidate| {
@@ -989,25 +988,38 @@ impl SynthesisState {
         for (id, (value, seq)) in self.digests {
             rows.push(digest_row(id, value, seq)?);
         }
-        for (id, (value, seq)) in self.runs {
-            let scope = value.source_target.as_ref().map(|source| {
-                (
-                    None,
-                    Some(source.repository_id.to_string()),
-                    Some(source.worktree_id.to_string()),
-                )
-            });
-            rows.push(row(
-                format!("object:work:semantic_derivation_run:{id}"),
-                "semantic_derivation_run",
-                id.to_string(),
-                &JournalPayload::SemanticDerivationRunRecorded(Box::new(value)),
-                seq,
-                scope,
-            )?);
+        for (_, (value, seq)) in self.runs {
+            let payload = JournalPayload::SemanticDerivationRunRecorded(Box::new(value));
+            let JournalPayload::SemanticDerivationRunRecorded(ref run) = payload else {
+                unreachable!()
+            };
+            rows.push(run_row(run, &payload, seq)?);
         }
         Ok(rows)
     }
+}
+
+pub(super) fn run_row(
+    value: &SemanticDerivationRun,
+    payload: &JournalPayload,
+    seq: u64,
+) -> Result<ObjectRow, StoreError> {
+    let id = value.derivation_run_id;
+    let scope = value.source_target.as_ref().map(|source| {
+        (
+            None,
+            Some(source.repository_id.to_string()),
+            Some(source.worktree_id.to_string()),
+        )
+    });
+    row(
+        format!("object:work:semantic_derivation_run:{id}"),
+        "semantic_derivation_run",
+        id.to_string(),
+        payload,
+        seq,
+        scope,
+    )
 }
 
 fn candidate_matches(

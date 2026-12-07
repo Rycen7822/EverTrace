@@ -333,16 +333,31 @@ impl ProjectionSnapshot {
         &self,
         candidates: &BTreeSet<String>,
     ) -> Result<BTreeSet<String>, StoreError> {
-        self.collect_live_cas_refs(Some(candidates))
+        self.collect_live_cas_refs(Some(candidates), &BTreeMap::new(), None)
+    }
+
+    pub(crate) fn live_cas_refs_intersect_with_hook_expiry(
+        &self,
+        candidates: &BTreeSet<String>,
+        distilled_hook_watermarks: &BTreeMap<String, u64>,
+        hook_expiry_cutoff_us: Option<i64>,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        self.collect_live_cas_refs(
+            Some(candidates),
+            distilled_hook_watermarks,
+            hook_expiry_cutoff_us,
+        )
     }
 
     pub fn live_cas_refs(&self) -> Result<BTreeSet<String>, StoreError> {
-        self.collect_live_cas_refs(None)
+        self.collect_live_cas_refs(None, &BTreeMap::new(), None)
     }
 
     fn collect_live_cas_refs(
         &self,
         candidates: Option<&BTreeSet<String>>,
+        distilled_hook_watermarks: &BTreeMap<String, u64>,
+        hook_expiry_cutoff_us: Option<i64>,
     ) -> Result<BTreeSet<String>, StoreError> {
         let mut refs = BTreeSet::new();
         let mut retain = |value: String| {
@@ -369,7 +384,19 @@ impl ProjectionSnapshot {
                 serde_json::from_str(payload_json).map_err(|_| StoreError::StoreCorrupt)?;
             payload.validate().map_err(|_| StoreError::StoreCorrupt)?;
             match payload {
-                JournalPayload::SourceReceiptRecorded(value) => retain(value.cas_ref),
+                JournalPayload::SourceReceiptRecorded(value) => {
+                    if value.archive_mode
+                        != evertrace_domain::evidence::SourceArchiveMode::ExternalIndexed
+                        && !crate::optimize::is_expired_distilled_hook_receipt(
+                            &value,
+                            row.source_event_seq,
+                            distilled_hook_watermarks,
+                            hook_expiry_cutoff_us,
+                        )
+                    {
+                        retain(value.cas_ref);
+                    }
+                }
                 JournalPayload::CapabilityInventoryRecorded(value) => {
                     retain(value.snapshot_cas_ref);
                     for reference in value.dependency_cas_refs {
@@ -914,17 +941,17 @@ fn reconciliation_artifact_item(
         }
         if let Some(lifecycle) = &receipt.lifecycle {
             let key = (
-                &lifecycle.host_session_id,
-                &lifecycle.agent_id,
-                &lifecycle.host_lane_key,
-                source_incarnation_ref(receipt),
+                lifecycle.host_session_id.clone(),
+                lifecycle.agent_id.clone(),
+                lifecycle.host_lane_key.clone(),
+                source_incarnation_ref(&receipt),
             );
             if !seen_cohorts.insert(key) {
                 continue;
             }
         }
         let (_, has_current_lane_receipt, _) =
-            collect_capture_dependencies(snapshot, receipt, &mut dependencies)?;
+            collect_capture_dependencies(snapshot, &receipt, &mut dependencies)?;
         affected_cohort |= has_current_lane_receipt;
         dependencies.insert(source_receipt_dependency(
             snapshot,
@@ -1085,7 +1112,7 @@ fn source_observation_dependency(
     Ok(NamedCurrentDependency {
         row_id: format!("object:evidence:source_observation:{id}"),
         source_event_seq,
-        payload: JournalPayload::SourceObservationRecorded(Box::new((**value).clone())),
+        payload: JournalPayload::SourceObservationRecorded(Box::new((*value).clone())),
     })
 }
 
@@ -1097,7 +1124,7 @@ fn source_receipt_dependency(
     Ok(NamedCurrentDependency {
         row_id: format!("object:evidence:source_receipt:{id}"),
         source_event_seq,
-        payload: JournalPayload::SourceReceiptRecorded(Box::new((**value).clone())),
+        payload: JournalPayload::SourceReceiptRecorded(Box::new((*value).clone())),
     })
 }
 
@@ -1187,13 +1214,13 @@ fn validate_source_local_relations(
         }
     }
     let mut qualified = BTreeMap::<_, Vec<_>>::new();
-    for (proof_id, (proof, proof_seq)) in observations {
+    for (proof_id, (proof, proof_seq)) in observations.iter() {
         let (call, witness, supported) = match &proof.source_local_evidence {
             Some(SourceLocalEvidence::NativeCall(call)) => {
                 let Some(witness) = &call.namespace_witness else {
                     continue;
                 };
-                (call, witness, std::slice::from_ref(proof_id))
+                (call, witness, std::slice::from_ref(&proof_id))
             }
             Some(SourceLocalEvidence::NamespaceWitness {
                 witness,
@@ -1214,7 +1241,7 @@ fn validate_source_local_relations(
             qualified
                 .entry((witness.namespace.clone(), call.request_id.clone()))
                 .or_default()
-                .push((*id, *proof_id, (*observed_seq).max(*proof_seq)));
+                .push((*id, proof_id, observed_seq.max(proof_seq)));
         }
     }
     let mut keys = BTreeSet::new();
@@ -1235,7 +1262,8 @@ fn validate_source_local_relations(
             if qualified_seq > seq {
                 continue;
             }
-            match observations[id].0.observation_role {
+            let (obs, _) = observations.get(id).ok_or(error)?;
+            match obs.observation_role {
                 ObservationRole::Intent => {
                     expected_intents.insert(*id);
                 }
@@ -1272,7 +1300,7 @@ fn validate_source_local_relations(
             for id in ids {
                 let (observation, observed_seq) = observations.get(id).ok_or(error)?;
                 if observation.observation_role != role
-                    || observed_seq > seq
+                    || observed_seq > *seq
                     || observation.correlation.exact_key().is_some()
                 {
                     return Err(error);
@@ -1280,7 +1308,7 @@ fn validate_source_local_relations(
                 let mut supported = false;
                 for proof in &pairing.namespace_witness_refs {
                     let (proof_observation, proof_seq) = observations.get(proof).ok_or(error)?;
-                    if proof_seq > seq {
+                    if proof_seq > *seq {
                         return Err(error);
                     }
                     let (call, witness) = match proof_observation.source_local_evidence.as_ref() {
@@ -1300,7 +1328,7 @@ fn validate_source_local_relations(
                     {
                         return Err(error);
                     }
-                    tools.insert(call.tool_name.as_str());
+                    tools.insert(call.tool_name.clone());
                     supported = true;
                 }
                 if !supported {
@@ -1314,12 +1342,15 @@ fn validate_source_local_relations(
         if (pairing.state == SourceLocalPairingState::SourcePaired) != paired {
             return Err(error);
         }
-        let first = pairing
-            .result_observation_refs
-            .iter()
-            .min_by_key(|id| observations[id].1)
-            .ok_or(error)?;
-        if operation.operation_revision == 1 && occurrence.source_observation_refs[0] != *first {
+        let mut first: Option<(SourceObservationId, u64)> = None;
+        for id in &pairing.result_observation_refs {
+            let (_, obs_seq) = observations.get(id).ok_or(error)?;
+            if first.is_none_or(|(_, best_seq)| obs_seq < best_seq) {
+                first = Some((*id, obs_seq));
+            }
+        }
+        let first = first.map(|(id, _)| id).ok_or(error)?;
+        if operation.operation_revision == 1 && occurrence.source_observation_refs[0] != first {
             return Err(error);
         }
     }
@@ -1502,7 +1533,7 @@ fn collect_capture_dependencies(
             candidate.host_session_id == lifecycle.host_session_id
                 && candidate.agent_id == lifecycle.agent_id
                 && candidate.host_lane_key == lifecycle.host_lane_key
-                && source_incarnation_ref(value).as_ref() == Some(&incarnation_ref)
+                && source_incarnation_ref(&value).as_ref() == Some(&incarnation_ref)
         }) {
             cohort_observation_ids.insert(value.source_observation_id);
             if let Some(lifecycle) = &value.lifecycle {
@@ -1831,10 +1862,9 @@ fn json_field_fragment<T: serde::Serialize + ?Sized>(
     ))
 }
 
-pub(crate) type SourceReceiptFacts = BTreeMap<SourceReceiptId, (Arc<SourceReceipt>, u64)>;
-pub(crate) type SourceObservationFacts =
-    BTreeMap<SourceObservationId, (Arc<SourceObservation>, u64)>;
-pub(crate) type EvidenceSurfaceFacts = BTreeMap<SourceObservationId, (Arc<EvidenceSurface>, u64)>;
+pub(crate) type SourceReceiptFacts = crate::cold_facts::ColdFactMap<SourceReceipt>;
+pub(crate) type SourceObservationFacts = crate::cold_facts::ColdFactMap<SourceObservation>;
+pub(crate) type EvidenceSurfaceFacts = crate::cold_facts::ColdFactMap<EvidenceSurface>;
 
 /// The complete logical current objects view, with the three large source
 /// families kept in their validated typed representation.
@@ -1844,6 +1874,7 @@ pub struct CurrentFacts {
     source_receipts: Arc<SourceReceiptFacts>,
     source_observations: Arc<SourceObservationFacts>,
     evidence_surfaces: Arc<EvidenceSurfaceFacts>,
+    dirty: Arc<crate::cold_facts::ColdDirtyMap>,
 }
 
 impl CurrentFacts {
@@ -1869,20 +1900,22 @@ impl CurrentFacts {
                     lifecycle.host_session_id.clone(),
                     lifecycle.agent_id.clone(),
                     lifecycle.host_lane_key.clone(),
-                    source_incarnation_ref(receipt),
+                    source_incarnation_ref(&receipt),
                 ));
             }
         }
-        for (receipt, _) in self.source_receipts() {
-            if receipt.lifecycle.as_ref().is_some_and(|lifecycle| {
-                keys.contains(&(
-                    lifecycle.host_session_id.clone(),
-                    lifecycle.agent_id.clone(),
-                    lifecycle.host_lane_key.clone(),
-                    source_incarnation_ref(receipt),
-                ))
-            }) {
-                selected.insert(receipt.source_observation_id);
+        if !keys.is_empty() {
+            for (receipt, _) in self.source_receipts() {
+                if receipt.lifecycle.as_ref().is_some_and(|lifecycle| {
+                    keys.contains(&(
+                        lifecycle.host_session_id.clone(),
+                        lifecycle.agent_id.clone(),
+                        lifecycle.host_lane_key.clone(),
+                        source_incarnation_ref(&receipt),
+                    ))
+                }) {
+                    selected.insert(receipt.source_observation_id);
+                }
             }
         }
         let needles = selected.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -1915,10 +1948,15 @@ impl CurrentFacts {
                 .into_values()
                 .map(|dependency| (dependency.row_id.clone(), dependency)),
         );
-        Ok(self
-            .source_receipts()
-            .filter(move |(receipt, _)| selected.contains(&receipt.source_observation_id))
-            .map(|(receipt, _)| source_receipt_dependency(self, receipt.source_receipt_id))
+        let mut receipt_ids = BTreeSet::new();
+        for obs_id in &selected {
+            if let Some((obs, _)) = self.source_observation(*obs_id) {
+                receipt_ids.insert(obs.source_receipt_ref);
+            }
+        }
+        Ok(receipt_ids
+            .into_iter()
+            .map(|receipt_id| source_receipt_dependency(self, receipt_id))
             .chain(supports.into_values().map(Ok)))
     }
 
@@ -1941,28 +1979,20 @@ impl CurrentFacts {
             return Err(StoreError::InvalidInput);
         }
         let mut candidates = self
-            .other_data_rows()
-            .filter(|row| row.row_id.starts_with("runtime:dirty:"))
-            .collect::<Vec<_>>();
-        candidates.sort_by(|left, right| {
-            left.source_event_seq
-                .cmp(&right.source_event_seq)
-                .then_with(|| left.row_id.cmp(&right.row_id))
-        });
+            .dirty
+            .for_kind(crate::command::DirtyTargetKind::PhysicalNormalization);
+        candidates.extend(
+            self.dirty
+                .for_kind(crate::command::DirtyTargetKind::CaptureReconciliation),
+        );
+        candidates.sort_by(|left, right| left.2.cmp(&right.2).then_with(|| left.0.cmp(&right.0)));
         let mut items = Vec::new();
-        for row in candidates {
-            let payload = current_payload(row)?;
-            let JournalPayload::DirtyTarget(target) = &payload.payload else {
-                return Err(StoreError::StoreCorrupt);
+        for (key, target, seq) in candidates {
+            let payload = NamedCurrentDependency {
+                row_id: format!("runtime:dirty:{key}"),
+                payload: JournalPayload::DirtyTarget(target.clone()),
+                source_event_seq: seq,
             };
-            let target = target.clone();
-            if !matches!(
-                target.target_kind,
-                crate::command::DirtyTargetKind::PhysicalNormalization
-                    | crate::command::DirtyTargetKind::CaptureReconciliation
-            ) {
-                continue;
-            }
             if let Some(item) = reconciliation_item(self, payload, target, false)? {
                 items.push(item);
                 if items.len() == limit {
@@ -1999,28 +2029,28 @@ impl CurrentFacts {
         {
             return Err(StoreError::InvalidInput);
         }
-        let selected = observation_ids
-            .iter()
-            .map(ToString::to_string)
-            .collect::<BTreeSet<_>>();
         let mut items = Vec::new();
-        for row in self
-            .other_data_rows()
-            .filter(|row| row.row_id.starts_with("runtime:dirty:"))
-        {
-            let payload = current_payload(row)?;
-            let JournalPayload::DirtyTarget(target) = &payload.payload else {
-                return Err(StoreError::StoreCorrupt);
-            };
-            let target = target.clone();
-            if selected.contains(&target.target_id)
-                && (target.target_kind == crate::command::DirtyTargetKind::PhysicalNormalization
-                    || !live_physical
-                        && target.target_kind
-                            == crate::command::DirtyTargetKind::CaptureReconciliation)
-                && let Some(item) = reconciliation_item(self, payload, target, live_physical)?
-            {
-                items.push(item);
+        for obs_id in observation_ids {
+            let target_id = obs_id.to_string();
+            let mut entries = self.dirty.for_target_kind(
+                &target_id,
+                crate::command::DirtyTargetKind::PhysicalNormalization,
+            );
+            if !live_physical {
+                entries.extend(self.dirty.for_target_kind(
+                    &target_id,
+                    crate::command::DirtyTargetKind::CaptureReconciliation,
+                ));
+            }
+            for (key, target, seq) in entries {
+                let payload = NamedCurrentDependency {
+                    row_id: format!("runtime:dirty:{key}"),
+                    payload: JournalPayload::DirtyTarget(target.clone()),
+                    source_event_seq: seq,
+                };
+                if let Some(item) = reconciliation_item(self, payload, target, live_physical)? {
+                    items.push(item);
+                }
             }
         }
         items.sort_by(|left, right| {
@@ -2066,54 +2096,116 @@ impl CurrentFacts {
         &self.other_rows
     }
 
-    pub fn source_receipts(&self) -> impl Iterator<Item = (&Arc<SourceReceipt>, u64)> + '_ {
-        self.source_receipts
-            .values()
-            .map(|(value, seq)| (value, *seq))
+    pub fn source_receipts(&self) -> impl Iterator<Item = (Arc<SourceReceipt>, u64)> {
+        self.source_receipts.values()
     }
 
-    pub fn source_observations(&self) -> impl Iterator<Item = (&Arc<SourceObservation>, u64)> + '_ {
+    pub fn is_cold_backed(&self) -> bool {
+        self.source_receipts.is_backed()
+    }
+
+    pub fn source_receipts_version(&self) -> u64 {
+        self.source_receipts.version()
+    }
+
+    pub fn distinct_receipt_sessions(&self) -> Vec<String> {
+        self.source_receipts.distinct_sessions()
+    }
+
+    pub fn distinct_receipt_repository_ids(&self) -> BTreeSet<RepositoryId> {
+        self.source_receipts.distinct_repository_ids()
+    }
+
+    pub fn source_receipts_for_session(&self, session_id: &str) -> Vec<(Arc<SourceReceipt>, u64)> {
+        self.source_receipts
+            .for_session(session_id)
+            .into_iter()
+            .map(|(_, receipt, seq)| (receipt, seq))
+            .collect()
+    }
+
+    pub fn source_receipts_for_session_segmentation(
+        &self,
+        session_id: &str,
+    ) -> Vec<(Arc<SourceReceipt>, u64)> {
+        self.source_receipts.for_session_segmentation(session_id)
+    }
+
+    pub fn source_receipt_idle_summary(
+        &self,
+        wanted_observations: &BTreeSet<SourceObservationId>,
+    ) -> Result<crate::cold_facts::SourceReceiptIdleSummary, StoreError> {
+        self.source_receipts.idle_summary(wanted_observations)
+    }
+
+    pub fn source_task_watermarks(&self) -> BTreeMap<String, u64> {
+        let mut out = self.source_receipts.max_seq_by_task();
+        for (task_id, seq) in self.evidence_surfaces.max_seq_by_task() {
+            out.entry(task_id)
+                .and_modify(|cur| *cur = (*cur).max(seq))
+                .or_insert(seq);
+        }
+        out
+    }
+
+    pub fn dirty_for_target_kind(
+        &self,
+        target_id: &str,
+        kind: crate::command::DirtyTargetKind,
+    ) -> Vec<(DirtyTarget, u64)> {
+        self.dirty
+            .for_target_kind(target_id, kind)
+            .into_iter()
+            .map(|(_, target, seq)| (target, seq))
+            .collect()
+    }
+
+    pub fn dirty_for_kind(&self, kind: crate::command::DirtyTargetKind) -> Vec<(DirtyTarget, u64)> {
+        self.dirty
+            .for_kind(kind)
+            .into_iter()
+            .map(|(_, target, seq)| (target, seq))
+            .collect()
+    }
+
+    pub fn capture_dirty_after(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Vec<(String, DirtyTarget, bool)> {
+        self.dirty.capture_candidates_after(after, limit)
+    }
+
+    pub fn source_observations(&self) -> impl Iterator<Item = (Arc<SourceObservation>, u64)> {
         self.source_observations_after(None)
     }
 
     pub fn source_observations_after(
         &self,
         after: Option<SourceObservationId>,
-    ) -> impl Iterator<Item = (&Arc<SourceObservation>, u64)> + '_ {
-        use std::ops::Bound::{Excluded, Unbounded};
+    ) -> impl Iterator<Item = (Arc<SourceObservation>, u64)> {
         self.source_observations
-            .range((after.map_or(Unbounded, Excluded), Unbounded))
-            .map(|(_, (value, seq))| (value, *seq))
+            .iter_after(after)
+            .map(|(_, value)| value)
     }
 
-    pub fn evidence_surfaces(&self) -> impl Iterator<Item = (&Arc<EvidenceSurface>, u64)> + '_ {
-        self.evidence_surfaces
-            .values()
-            .map(|(value, seq)| (value, *seq))
+    pub fn evidence_surfaces(&self) -> impl Iterator<Item = (Arc<EvidenceSurface>, u64)> {
+        self.evidence_surfaces.values()
     }
 
-    pub fn source_receipt(&self, id: SourceReceiptId) -> Option<(&Arc<SourceReceipt>, u64)> {
-        self.source_receipts
-            .get(&id)
-            .map(|(value, seq)| (value, *seq))
+    pub fn source_receipt(&self, id: SourceReceiptId) -> Option<(Arc<SourceReceipt>, u64)> {
+        self.source_receipts.get(&id)
     }
 
     pub fn source_observation(
         &self,
         id: SourceObservationId,
-    ) -> Option<(&Arc<SourceObservation>, u64)> {
-        self.source_observations
-            .get(&id)
-            .map(|(value, seq)| (value, *seq))
+    ) -> Option<(Arc<SourceObservation>, u64)> {
+        self.source_observations.get(&id)
     }
 
-    pub fn evidence_surface(
-        &self,
-        id: SourceObservationId,
-    ) -> Option<(&Arc<EvidenceSurface>, u64)> {
-        self.evidence_surfaces
-            .get(&id)
-            .map(|(value, seq)| (value, *seq))
+    pub fn evidence_surface(&self, id: SourceObservationId) -> Option<(Arc<EvidenceSurface>, u64)> {
+        self.evidence_surfaces.get(&id)
     }
 
     pub fn selected_source_row(
@@ -2128,7 +2220,7 @@ impl CurrentFacts {
                     .map_err(|_| StoreError::InvalidInput)?;
                 self.source_receipts
                     .get(&id)
-                    .map(|(value, seq)| source_receipt_row(value, *seq))
+                    .map(|(value, seq)| source_receipt_row(value.as_ref(), seq))
                     .transpose()
             }
             "source_observation" => {
@@ -2137,7 +2229,7 @@ impl CurrentFacts {
                     .map_err(|_| StoreError::InvalidInput)?;
                 self.source_observations
                     .get(&id)
-                    .map(|(value, seq)| source_observation_row(value, *seq))
+                    .map(|(value, seq)| source_observation_row(value.as_ref(), seq))
                     .transpose()
             }
             "evidence_surface" => {
@@ -2146,14 +2238,22 @@ impl CurrentFacts {
                     .map_err(|_| StoreError::InvalidInput)?;
                 self.evidence_surfaces
                     .get(&id)
-                    .map(|(value, seq)| surface_row(id, value, *seq))
+                    .map(|(value, seq)| surface_row(id, value.as_ref(), seq))
                     .transpose()
             }
             _ => Err(StoreError::InvalidInput),
         }
     }
 
-    pub fn into_full_snapshot(self) -> Result<ProjectionSnapshot, StoreError> {
+    pub fn into_full_snapshot(mut self) -> Result<ProjectionSnapshot, StoreError> {
+        for (key, (target, seq)) in self.dirty.entries() {
+            self.other_rows.push(runtime_row(
+                format!("runtime:dirty:{key}"),
+                ObjectRowClass::Runtime,
+                &JournalPayload::DirtyTarget(target),
+                seq,
+            )?);
+        }
         SourceFactsRef {
             source_receipts: &self.source_receipts,
             source_observations: &self.source_observations,
@@ -2168,7 +2268,36 @@ impl CurrentFacts {
         let mut source_receipts = SourceReceiptFacts::new();
         let mut source_observations = SourceObservationFacts::new();
         let mut evidence_surfaces = EvidenceSurfaceFacts::new();
+        let mut dirty = crate::cold_facts::ColdDirtyMap::default();
         for row in rows {
+            if let Some(dirty_key) = row.row_id.strip_prefix("runtime:dirty:") {
+                let payload_json = row
+                    .payload_json
+                    .as_deref()
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let payload: JournalPayload =
+                    serde_json::from_str(payload_json).map_err(|_| StoreError::StoreCorrupt)?;
+                payload.validate().map_err(|_| StoreError::StoreCorrupt)?;
+                if !payload
+                    .matches_canonical_json(payload_json)
+                    .map_err(|_| StoreError::StoreCorrupt)?
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                let JournalPayload::DirtyTarget(value) = payload else {
+                    return Err(StoreError::StoreCorrupt);
+                };
+                if value.stable_key() != dirty_key {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                if dirty
+                    .insert(dirty_key.to_owned(), (value, row.source_event_seq))
+                    .is_some()
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                continue;
+            }
             let Some(kind) = row.object_kind.as_deref() else {
                 other_rows.push(row);
                 continue;
@@ -2254,6 +2383,7 @@ impl CurrentFacts {
             source_receipts: Arc::new(source_receipts),
             source_observations: Arc::new(source_observations),
             evidence_surfaces: Arc::new(evidence_surfaces),
+            dirty: Arc::new(dirty),
         };
         facts.validate_frontier()?;
         Ok(facts)
@@ -2276,6 +2406,7 @@ impl CurrentFacts {
             source_receipts: Arc::clone(&state.source_receipts),
             source_observations: Arc::clone(&state.source_observations),
             evidence_surfaces: Arc::clone(&state.evidence_surfaces),
+            dirty: Arc::clone(&state.dirty),
         };
         facts.validate_frontier()?;
         Ok(facts)
@@ -2286,18 +2417,12 @@ impl CurrentFacts {
             .other_rows
             .iter()
             .any(|row| row.source_event_seq > self.frontier)
-            || self
-                .source_receipts
-                .values()
-                .any(|(_, seq)| *seq > self.frontier)
+            || self.source_receipts.has_overlay_seq_above(self.frontier)
             || self
                 .source_observations
-                .values()
-                .any(|(_, seq)| *seq > self.frontier)
-            || self
-                .evidence_surfaces
-                .values()
-                .any(|(_, seq)| *seq > self.frontier)
+                .has_overlay_seq_above(self.frontier)
+            || self.evidence_surfaces.has_overlay_seq_above(self.frontier)
+            || self.dirty.has_overlay_seq_above(self.frontier)
         {
             return Err(StoreError::StoreCorrupt);
         }
@@ -2367,8 +2492,7 @@ pub(crate) struct StoreState {
     inventory: inventory::InventoryState,
     repository_closures: BTreeMap<RepositoryId, RepositoryClosureKeys>,
     session_imports: BTreeMap<String, crate::session_import::SessionImportCurrent>,
-    dirty: BTreeMap<String, (DirtyTarget, u64)>,
-    dirty_by_target: BTreeMap<String, BTreeSet<String>>,
+    dirty: Arc<crate::cold_facts::ColdDirtyMap>,
     outbox: BTreeMap<String, (OutboxEntry, u64)>,
     config: Option<(JournalPayload, u64)>,
     config_attempt: Option<(JournalPayload, u64)>,
@@ -2380,6 +2504,8 @@ pub(crate) struct StoreState {
     source_watermarks: BTreeMap<String, SourceWatermarks>,
     frontier: u64,
     source_ranges: BTreeMap<String, KnownSourceRange>,
+    source_ranges_lazy: OnceLock<BTreeMap<String, KnownSourceRange>>,
+    source_ranges_deferred: bool,
     source_observations: Arc<SourceObservationFacts>,
     source_receipts: Arc<SourceReceiptFacts>,
     evidence_surfaces: Arc<EvidenceSurfaceFacts>,
@@ -4071,9 +4197,7 @@ impl ObjectDeletionCandidateAdmissionView {
         let mut source_receipts = BTreeMap::new();
         for receipt_id in selected_receipts {
             if let Some((receipt, _)) = current.source_receipt(receipt_id)
-                && source_receipts
-                    .insert(receipt_id, Arc::clone(receipt))
-                    .is_some()
+                && source_receipts.insert(receipt_id, receipt).is_some()
             {
                 return Err(StoreError::StoreCorrupt);
             }
@@ -4084,9 +4208,7 @@ impl ObjectDeletionCandidateAdmissionView {
                 .parse::<SourceObservationId>()
                 .map_err(|_| StoreError::InvalidInput)?;
             if let Some((surface, _)) = current.evidence_surface(observation_id)
-                && surfaces
-                    .insert(observation_id, Arc::clone(surface))
-                    .is_some()
+                && surfaces.insert(observation_id, surface).is_some()
             {
                 return Err(StoreError::StoreCorrupt);
             }
@@ -4135,18 +4257,14 @@ impl ObjectDeletionCandidateAdmissionView {
         }
         let source_receipts = selected_receipts
             .into_iter()
-            .filter_map(|id| {
-                current
-                    .source_receipt(id)
-                    .map(|(receipt, _)| (id, Arc::clone(receipt)))
-            })
+            .filter_map(|id| current.source_receipt(id).map(|(receipt, _)| (id, receipt)))
             .collect::<BTreeMap<_, _>>();
         let surfaces = source_observation_receipts
             .keys()
             .filter_map(|id| {
                 current
                     .evidence_surface(*id)
-                    .map(|(surface, _)| (*id, Arc::clone(surface)))
+                    .map(|(surface, _)| (*id, surface))
             })
             .collect::<BTreeMap<_, _>>();
         Self::from_source_inputs(
@@ -4418,8 +4536,8 @@ impl CandidateSourceLookup<'_> {
                     return Ok(None);
                 };
                 let references = BTreeSet::from([crate::default_retrieval_suppression_ref_hash(
-                    surface,
-                    receipt,
+                    &surface,
+                    &receipt,
                     crate::DefaultRetrievalSuppressionGeneration::ContentSpanV2,
                 )?]);
                 Ok(Some(references))
@@ -4999,7 +5117,7 @@ impl StoreState {
             }
             PassiveSourceSelection::Session(session) => {
                 let mut recent = BTreeMap::new();
-                for (id, (receipt, seq)) in self.source_receipts.iter() {
+                for (id, receipt, seq) in self.source_receipts.for_session(session) {
                     if receipt.source_session_ref != *session
                         || !(receipt.source_kind.is_session_transcript()
                             || (receipt.source_kind.is_host_hook()
@@ -5008,12 +5126,12 @@ impl StoreState {
                         || self
                             .repository_closures
                             .values()
-                            .any(|closure| closure.references_source_receipt(receipt))
+                            .any(|closure| closure.references_source_receipt(&receipt))
                     {
                         continue;
                     }
                     recent.insert(
-                        (*seq, format!("object:evidence:source_receipt:{id}")),
+                        (seq, format!("object:evidence:source_receipt:{id}")),
                         id.to_string(),
                     );
                     if recent.len() > 32 {
@@ -5074,12 +5192,12 @@ impl StoreState {
             let selected = if let Ok(id) = reference.parse::<SourceReceiptId>() {
                 self.source_receipts
                     .get(&id)
-                    .map(|(v, seq)| source_receipt_row(v.as_ref(), *seq))
+                    .map(|(v, seq)| source_receipt_row(v.as_ref(), seq))
                     .transpose()?
             } else if let Ok(id) = reference.parse::<SourceObservationId>() {
                 self.source_observations
                     .get(&id)
-                    .map(|(v, seq)| source_observation_row(v.as_ref(), *seq))
+                    .map(|(v, seq)| source_observation_row(v.as_ref(), seq))
                     .transpose()?
             } else if let Ok(id) = reference.parse::<evertrace_domain::ids::SemanticDigestId>() {
                 self.synthesis
@@ -5130,10 +5248,8 @@ impl StoreState {
             };
             for id in ids {
                 if let Some((value, seq)) = self.source_observations.get(&id) {
-                    let rows = self.capture_product_rows(vec![source_observation_row(
-                        value.as_ref(),
-                        *seq,
-                    )?])?;
+                    let rows = self
+                        .capture_product_rows(vec![source_observation_row(value.as_ref(), seq)?])?;
                     paired.extend(rows.into_iter().map(|row| (row, id)));
                 }
             }
@@ -5676,14 +5792,14 @@ impl StoreState {
             if let Ok(id) = reference.parse::<SourceReceiptId>()
                 && let Some((value, seq)) = self.source_receipts.get(&id)
             {
-                rows.push(source_receipt_row(value.as_ref(), *seq)?);
+                rows.push(source_receipt_row(value.as_ref(), seq)?);
             }
             if let Ok(id) = reference.parse::<SourceObservationId>() {
                 if let Some((value, seq)) = self.source_observations.get(&id) {
-                    rows.push(source_observation_row(value.as_ref(), *seq)?);
+                    rows.push(source_observation_row(value.as_ref(), seq)?);
                 }
                 if let Some((value, seq)) = self.evidence_surfaces.get(&id) {
-                    rows.push(surface_row(id, value.as_ref(), *seq)?);
+                    rows.push(surface_row(id, value.as_ref(), seq)?);
                 }
             }
         }
@@ -5853,17 +5969,17 @@ impl StoreState {
             return self
                 .source_receipts
                 .get(&id)
-                .map(|(value, seq)| source_receipt_row(value, *seq))
+                .map(|(value, seq)| source_receipt_row(&value, seq))
                 .transpose()
                 .map(|row| row.into_iter().collect());
         }
         if let Ok(id) = reference.parse::<SourceObservationId>() {
             let mut rows = Vec::new();
             if let Some((value, seq)) = self.source_observations.get(&id) {
-                rows.push(source_observation_row(value, *seq)?);
+                rows.push(source_observation_row(&value, seq)?);
             }
             if let Some((value, seq)) = self.evidence_surfaces.get(&id) {
-                rows.push(surface_row(id, value, *seq)?);
+                rows.push(surface_row(id, &value, seq)?);
             }
             return Ok(rows);
         }
@@ -6813,7 +6929,7 @@ impl StoreState {
                 if std::time::Instant::now() >= deadline {
                     return Ok(None);
                 }
-                if *seq > row.source_event_seq {
+                if seq > row.source_event_seq {
                     continue;
                 }
                 let Some(source) = capture.source_revision_refs.iter().find(|source| {
@@ -7678,7 +7794,7 @@ impl StoreState {
                         && receipt.capture_completeness == CaptureCompleteness::Complete
                         && result_cas.contains(&receipt.cas_ref)
                         && !self
-                            .capture_product_rows(vec![source_receipt_row(receipt, *seq)?])?
+                            .capture_product_rows(vec![source_receipt_row(&receipt, seq)?])?
                             .is_empty()
                     {
                         receipt_refs.push(receipt.source_receipt_id);
@@ -8318,7 +8434,7 @@ impl StoreState {
                 && let Some((value, seq)) = self.source_observations.get(&id)
             {
                 selected.extend(
-                    self.capture_product_rows(vec![source_observation_row(value.as_ref(), *seq)?])?
+                    self.capture_product_rows(vec![source_observation_row(value.as_ref(), seq)?])?
                         .into_iter()
                         .map(|row| (row, id)),
                 );
@@ -8331,7 +8447,7 @@ impl StoreState {
                 && let Some((value, seq)) = self.source_receipts.get(&id)
             {
                 selected.extend(
-                    self.capture_product_rows(vec![source_receipt_row(value.as_ref(), *seq)?])?
+                    self.capture_product_rows(vec![source_receipt_row(value.as_ref(), seq)?])?
                         .into_iter()
                         .map(|row| (row, value.source_observation_id)),
                 );
@@ -8345,22 +8461,18 @@ impl StoreState {
                         .ok()
                         .filter(|id| id.to_string() == value)
                 });
-            let start = cursor_id.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-            for (id, (value, seq)) in self
-                .source_observations
-                .range((start, std::ops::Bound::Unbounded))
-            {
+            for (id, (value, seq)) in self.source_observations.iter_after(cursor_id) {
                 if after
                     .is_some_and(|cursor| format!("{observation_prefix}{id}").as_str() <= cursor)
                     || (self.scope_purges.events().next().is_some()
                         && self
                             .repository_closures
                             .values()
-                            .any(|closure| closure.references_source_observation(value)))
+                            .any(|closure| closure.references_source_observation(&value)))
                 {
                     continue;
                 }
-                selected.push((source_observation_row(value.as_ref(), *seq)?, *id));
+                selected.push((source_observation_row(value.as_ref(), seq)?, id));
                 if selected.len() > limit {
                     break;
                 }
@@ -8387,18 +8499,20 @@ impl StoreState {
             let receipt_id = if selected.object_kind.as_deref() == Some("source_receipt") {
                 selected.object_id.as_deref().and_then(|id| id.parse().ok())
             } else {
-                observation.map(|(value, _)| value.source_receipt_ref)
+                observation
+                    .as_ref()
+                    .map(|(value, _)| value.source_receipt_ref)
             };
             let receipt = receipt_id.and_then(|id| self.source_receipts.get(&id));
             let mut source_rows = Vec::new();
-            if let Some((value, seq)) = observation {
+            if let Some((value, seq)) = &observation {
                 source_rows.push(source_observation_row(value.as_ref(), *seq)?);
             }
-            if let Some((value, seq)) = receipt {
+            if let Some((value, seq)) = &receipt {
                 source_rows.push(source_receipt_row(value.as_ref(), *seq)?);
             }
             if let Some((value, seq)) = self.evidence_surfaces.get(&id) {
-                source_rows.push(surface_row(id, value.as_ref(), *seq)?);
+                source_rows.push(surface_row(id, value.as_ref(), seq)?);
             }
             let source_rows = self.capture_product_rows(source_rows)?;
             if !source_rows.iter().any(|row| row.row_id == selected.row_id) {
@@ -8754,7 +8868,7 @@ impl StoreState {
             watermark,
             previous_revision,
             recorded_prefix_end: self
-                .source_ranges
+                .source_ranges_ref()
                 .get(&source_ref)
                 .and_then(KnownSourceRange::last_sequence),
             repository,
@@ -8783,7 +8897,7 @@ impl StoreState {
     ) -> bool {
         session_import_revision_has_facts(
             &self.source_watermarks,
-            &self.source_ranges,
+            self.source_ranges_ref(),
             source,
             revision,
         )
@@ -8795,7 +8909,7 @@ impl StoreState {
         revision: &SourceRevision,
     ) -> Result<Vec<SourceObservationId>, StoreError> {
         let Some(range) = self
-            .source_ranges
+            .source_ranges_ref()
             .get(&source_revision_ref(source, revision))
         else {
             return Ok(Vec::new());
@@ -8837,7 +8951,7 @@ impl StoreState {
             let source_ref =
                 source_revision_ref(&expected.source_instance_id, &expected.source_revision);
             let recorded_prefix_end = self
-                .source_ranges
+                .source_ranges_ref()
                 .get(&source_ref)
                 .and_then(KnownSourceRange::last_sequence);
             if current != expected.watermark || recorded_prefix_end != expected.recorded_prefix_end
@@ -9053,7 +9167,7 @@ impl StoreState {
             .ok_or(StoreError::StoreCorrupt)?;
         let key = source_revision_ref(&receipt.source_instance_id, &receipt.source_revision);
         let known = self
-            .source_ranges
+            .source_ranges_ref()
             .get(&key)
             .ok_or(StoreError::StoreCorrupt)?;
         let mut roots = BTreeSet::from([anchor]);
@@ -9098,7 +9212,7 @@ impl StoreState {
             evertrace_domain::evidence::SourceInstanceId::parse(current.current.source_instance())
                 .map_err(|_| StoreError::StoreCorrupt)?;
         let known = self
-            .source_ranges
+            .source_ranges_ref()
             .get(&source_revision_ref(&instance, revision))
             .ok_or(StoreError::StoreCorrupt)?;
         let mut records = Vec::new();
@@ -9256,7 +9370,7 @@ impl SourceFactsRef<'_> {
             push_canonical_row(
                 &mut rows,
                 &mut payload_blocks,
-                evidence_object_row_fields(fields, *seq),
+                evidence_object_row_fields(fields, seq),
                 &payload,
                 &mut scratch,
             )?;
@@ -9271,7 +9385,7 @@ impl SourceFactsRef<'_> {
             push_canonical_row(
                 &mut rows,
                 &mut payload_blocks,
-                evidence_object_row_fields(fields, *seq),
+                evidence_object_row_fields(fields, seq),
                 &payload,
                 &mut scratch,
             )?;
@@ -9283,7 +9397,7 @@ impl SourceFactsRef<'_> {
         {
             check()?;
             let (row, payload) =
-                surface_row_parts(value.source_observation_revision_ref, value.as_ref(), *seq);
+                surface_row_parts(value.source_observation_revision_ref, value.as_ref(), seq);
             push_canonical_row(&mut rows, &mut payload_blocks, row, &payload, &mut scratch)?;
         }
         check()?;
@@ -11691,51 +11805,82 @@ fn add_source_reference(
 }
 
 impl StoreState {
-    fn synthesis_ref_set(&self) -> std::collections::BTreeSet<String> {
-        let mut refs = std::collections::BTreeSet::new();
-        macro_rules! extend_keys {
-            ($values:expr) => {
-                refs.extend($values.keys().map(ToString::to_string));
-            };
+    pub(super) fn has_synthesis_ref(&self, reference: &str) -> bool {
+        if self.checkpoints.contains_key(reference) {
+            return true;
         }
-        extend_keys!(self.source_observations);
-        extend_keys!(self.source_receipts);
-        extend_keys!(self.host_occurrences);
-        extend_keys!(self.operations);
-        extend_keys!(self.scope_effects);
-        extend_keys!(self.capture_receipt_revisions);
-        extend_keys!(self.tasks);
-        extend_keys!(self.workstreams);
-        extend_keys!(self.work_bindings);
-        extend_keys!(self.attempts);
-        extend_keys!(self.attempt_revisions);
-        extend_keys!(self.episodes);
-        extend_keys!(self.episode_revisions);
-        refs.extend(self.checkpoints.keys().cloned());
-        extend_keys!(self.result_evidence);
-        extend_keys!(self.result_evidence_revisions);
-        extend_keys!(self.work_artifacts);
-        extend_keys!(self.artifact_revisions);
-        extend_keys!(self.atoms);
-        extend_keys!(self.atom_revisions);
-        refs.extend(self.procedure.revision_refs().map(ToString::to_string));
-        refs
+        if let Ok(id) = reference.parse::<SourceObservationId>() {
+            return self.source_observations.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<SourceReceiptId>() {
+            return self.source_receipts.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<RevisionId>() {
+            return self.attempt_revisions.contains_key(&id)
+                || self.episode_revisions.contains_key(&id)
+                || self.result_evidence_revisions.contains_key(&id)
+                || self.artifact_revisions.contains_key(&id)
+                || self.atom_revisions.contains_key(&id)
+                || self.procedure.contains_revision(id);
+        }
+        if let Ok(id) = reference.parse::<HostOccurrenceId>() {
+            return self.host_occurrences.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<OperationId>() {
+            return self.operations.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<ScopeEffectId>() {
+            return self.scope_effects.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<evertrace_domain::ids::CaptureReceiptId>() {
+            return self.capture_receipt_revisions.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<TaskId>() {
+            return self.tasks.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<WorkstreamId>() {
+            return self.workstreams.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<WorkBindingRevisionId>() {
+            return self.work_bindings.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<AttemptId>() {
+            return self.attempts.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<WorkEpisodeId>() {
+            return self.episodes.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<ResultEvidenceId>() {
+            return self.result_evidence.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<WorkArtifactId>() {
+            return self.work_artifacts.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<AtomId>() {
+            return self.atoms.contains_key(&id);
+        }
+        false
     }
 
-    fn synthesis_proposal_evidence_ref_set(&self) -> std::collections::BTreeSet<String> {
-        let mut refs = std::collections::BTreeSet::new();
-        refs.extend(self.source_observations.keys().map(ToString::to_string));
-        refs.extend(self.source_receipts.keys().map(ToString::to_string));
-        refs.extend(self.result_evidence.keys().map(ToString::to_string));
-        refs.extend(
-            self.result_evidence_revisions
-                .keys()
-                .map(ToString::to_string),
-        );
-        refs.extend(self.work_artifacts.keys().map(ToString::to_string));
-        refs.extend(self.artifact_revisions.keys().map(ToString::to_string));
-        refs.extend(self.atom_revisions.keys().map(ToString::to_string));
-        refs
+    pub(super) fn has_proposal_evidence_ref(&self, reference: &str) -> bool {
+        if let Ok(id) = reference.parse::<SourceObservationId>() {
+            return self.source_observations.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<SourceReceiptId>() {
+            return self.source_receipts.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<RevisionId>() {
+            return self.result_evidence_revisions.contains_key(&id)
+                || self.artifact_revisions.contains_key(&id)
+                || self.atom_revisions.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<ResultEvidenceId>() {
+            return self.result_evidence.contains_key(&id);
+        }
+        if let Ok(id) = reference.parse::<WorkArtifactId>() {
+            return self.work_artifacts.contains_key(&id);
+        }
+        false
     }
 
     pub(crate) fn interrupted_recall_retrievals(
@@ -12281,6 +12426,7 @@ impl StoreState {
         }
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::InvalidInput)?;
+            next.pin_purged_closure_cold_facts(&closure);
             next.repository_closures.insert(repository_id, closure);
         }
         next.validate_relations(Some(first_seq))
@@ -12331,13 +12477,7 @@ impl StoreState {
         let mut items = Vec::new();
         for &observation_id in observation_ids {
             let target_id = observation_id.to_string();
-            let Some(keys) = self.dirty_by_target.get(&target_id) else {
-                continue;
-            };
-            for key in keys {
-                let Some((target, dirty_seq)) = self.dirty.get(key) else {
-                    continue;
-                };
+            for (key, target, dirty_seq) in self.dirty.for_target(&target_id) {
                 match target.target_kind {
                     crate::command::DirtyTargetKind::PhysicalNormalization => {
                         if self.normalization_watermarks.contains_key(&observation_id) {
@@ -12366,9 +12506,9 @@ impl StoreState {
                         let mut dependencies = DependencyCollector::default();
                         dependencies.insert(NamedCurrentDependency {
                             row_id: format!("object:evidence:source_observation:{observation_id}"),
-                            source_event_seq: *obs_seq,
+                            source_event_seq: obs_seq,
                             payload: JournalPayload::SourceObservationRecorded(Box::new(
-                                (**observation).clone(),
+                                (*observation).clone(),
                             )),
                         })?;
                         dependencies.insert(NamedCurrentDependency {
@@ -12376,9 +12516,9 @@ impl StoreState {
                                 "object:evidence:source_receipt:{}",
                                 receipt.source_receipt_id
                             ),
-                            source_event_seq: *receipt_seq,
+                            source_event_seq: receipt_seq,
                             payload: JournalPayload::SourceReceiptRecorded(Box::new(
-                                (**receipt).clone(),
+                                (*receipt).clone(),
                             )),
                         })?;
                         if let Some(occ_keys) = self.host_occurrences_by_obs.get(&observation_id) {
@@ -12410,7 +12550,7 @@ impl StoreState {
                             row_id: format!("runtime:dirty:{key}"),
                             target_kind: target.target_kind,
                             target_id: target.target_id.clone(),
-                            source_event_seq: *dirty_seq,
+                            source_event_seq: dirty_seq,
                             dependencies: dependencies.into_dependencies(),
                         });
                     }
@@ -12446,8 +12586,8 @@ impl StoreState {
                 let receipt = self
                     .source_receipts
                     .get(&obs.source_receipt_ref)
-                    .map(|(value, _)| Arc::clone(value));
-                (Some(Arc::clone(obs)), receipt)
+                    .map(|(value, _)| value);
+                (Some(obs), receipt)
             }
             None => (None, None),
         };
@@ -12458,6 +12598,201 @@ impl StoreState {
             observation,
             receipt,
         }))
+    }
+
+    pub(crate) fn deletion_current_view(&self) -> crate::purge::ObjectDeletionCurrentView {
+        self.deletions.current_view(self.frontier)
+    }
+
+    pub(crate) fn runtime_scheduler_view(&self) -> RuntimeSchedulerView {
+        RuntimeSchedulerView {
+            frontier: self.frontier,
+            dirty: self.dirty.values().into_iter().map(|(v, _)| v).collect(),
+            outbox: self.outbox.values().map(|(v, _)| v.clone()).collect(),
+            jobs: self.jobs.values().map(|(v, _)| v.clone()).collect(),
+        }
+    }
+
+    /// Resolves only the exact `row_id`s needed to authorize the ≤32 search candidates
+    /// (the candidate rows plus their referenced `source_observation`, `source_receipt`,
+    /// `session_import_current`, `task`, `worktree`, and `repository` rows), so WebUI
+    /// `/api/search` point-fetches ~20–120 rows instead of scanning all 339K `object_rows`.
+    pub(crate) fn web_search_candidate_row_ids(&self, references: &[String]) -> Vec<String> {
+        let mut row_ids = BTreeSet::<String>::new();
+        let mut obs_ids = BTreeSet::<SourceObservationId>::new();
+        let mut rec_ids = BTreeSet::<SourceReceiptId>::new();
+        let mut task_ids = BTreeSet::<TaskId>::new();
+
+        for current in self.session_imports.values() {
+            row_ids.insert(format!(
+                "{}{}",
+                crate::session_import::SESSION_IMPORT_ROW_PREFIX,
+                current.source_key()
+            ));
+        }
+        for id in self.repositories.keys() {
+            row_ids.insert(format!("{}{id}", crate::repository::REPOSITORY_ROW_PREFIX));
+        }
+        for id in self.worktrees.keys() {
+            row_ids.insert(format!("{}{id}", crate::repository::WORKTREE_ROW_PREFIX));
+        }
+
+        for reference in references {
+            if let Ok(obs_id) = reference.parse::<SourceObservationId>() {
+                if let Some((surface, _)) = self.evidence_surfaces.get(&obs_id) {
+                    row_ids.insert(format!("projection:evidence_surface:{obs_id}"));
+                    if let Some(tid) = surface.task_id {
+                        task_ids.insert(tid);
+                    }
+                }
+                obs_ids.insert(obs_id);
+                continue;
+            }
+            if let Ok(rec_id) = reference.parse::<SourceReceiptId>() {
+                rec_ids.insert(rec_id);
+                continue;
+            }
+            if let Ok(rev_id) = reference.parse::<RevisionId>() {
+                if let Some((atom, _)) = self.atom_revisions.get(&rev_id) {
+                    row_ids.insert(format!("object:atom:atom_revision:{rev_id}"));
+                    obs_ids.extend(atom.source_observation_refs.iter().copied());
+                    for r in &atom.evidence_refs {
+                        if let Ok(oid) = r.parse::<SourceObservationId>() {
+                            obs_ids.insert(oid);
+                        } else if let Ok(rid) = r.parse::<SourceReceiptId>() {
+                            rec_ids.insert(rid);
+                        }
+                    }
+                    if let evertrace_domain::semantic::AtomScope::Task { task_id } = atom.scope {
+                        task_ids.insert(task_id);
+                    }
+                    continue;
+                }
+                if let Some((proposal, _)) = self.proposal_revisions.get(&rev_id) {
+                    row_ids.insert(format!("{PROPOSAL_REVISION_PREFIX}{rev_id}"));
+                    for r in proposal
+                        .evidence_refs
+                        .iter()
+                        .chain(&proposal.source_cohort_refs)
+                    {
+                        if let Ok(oid) = r.parse::<SourceObservationId>() {
+                            obs_ids.insert(oid);
+                        } else if let Ok(rid) = r.parse::<SourceReceiptId>() {
+                            rec_ids.insert(rid);
+                        }
+                    }
+                    continue;
+                }
+                if let Some((episode, _)) = self.episode_revisions.get(&rev_id) {
+                    row_ids.insert(format!("object:work:work_episode:{rev_id}"));
+                    obs_ids.extend(episode.source_observation_refs.iter().copied());
+                    task_ids.insert(episode.task_id);
+                    continue;
+                }
+                if let Some(proc_rev) = self.procedure.current_revision_by_id(rev_id) {
+                    row_ids.insert(format!(
+                        "object:procedure:{}:{rev_id}",
+                        proc_rev.procedure_id
+                    ));
+                    continue;
+                }
+                if self.artifact_revisions.contains_key(&rev_id) {
+                    row_ids.insert(format!("object:work:work_artifact:{rev_id}"));
+                    continue;
+                }
+                if self.result_evidence_revisions.contains_key(&rev_id) {
+                    row_ids.insert(format!("object:work:result_evidence:{rev_id}"));
+                    continue;
+                }
+                if self.attempt_revisions.contains_key(&rev_id) {
+                    row_ids.insert(format!("object:work:attempt:{rev_id}"));
+                    continue;
+                }
+            }
+            if let Ok(digest_id) = reference.parse::<evertrace_domain::ids::SemanticDigestId>()
+                && let Some((digest, _)) = self.synthesis.digests.get(&digest_id)
+            {
+                row_ids.insert(format!("object:work:semantic_digest:{digest_id}"));
+                for r in &digest.selected_direct_refs {
+                    if let Ok(oid) = r.parse::<SourceObservationId>() {
+                        obs_ids.insert(oid);
+                    } else if let Ok(rid) = r.parse::<SourceReceiptId>() {
+                        rec_ids.insert(rid);
+                    }
+                }
+                if let Some(tid) = digest.task_id {
+                    task_ids.insert(tid);
+                }
+                continue;
+            }
+            if let Ok(ep_id) = reference.parse::<WorkEpisodeId>()
+                && let Some((episode, _)) = self.episodes.get(&ep_id)
+            {
+                row_ids.insert(format!("object:work:work_episode:{}", episode.revision_id));
+                obs_ids.extend(episode.source_observation_refs.iter().copied());
+                task_ids.insert(episode.task_id);
+                continue;
+            }
+            if let Ok(atom_id) = reference.parse::<AtomId>()
+                && let Some((atom, _)) = self.atoms.get(&atom_id)
+            {
+                row_ids.insert(format!("object:atom:atom_revision:{}", atom.revision_id));
+                obs_ids.extend(atom.source_observation_refs.iter().copied());
+                continue;
+            }
+            if let Ok(prop_id) = reference.parse::<RevisionProposalId>()
+                && let Some((proposal, _)) = self.proposals.get(&prop_id)
+            {
+                row_ids.insert(format!(
+                    "{PROPOSAL_REVISION_PREFIX}{}",
+                    proposal.proposal_revision_id
+                ));
+                for r in proposal
+                    .evidence_refs
+                    .iter()
+                    .chain(&proposal.source_cohort_refs)
+                {
+                    if let Ok(oid) = r.parse::<SourceObservationId>() {
+                        obs_ids.insert(oid);
+                    } else if let Ok(rid) = r.parse::<SourceReceiptId>() {
+                        rec_ids.insert(rid);
+                    }
+                }
+                continue;
+            }
+            if let Ok(task_id) = reference.parse::<TaskId>() {
+                task_ids.insert(task_id);
+                continue;
+            }
+            if reference.starts_with("projection:")
+                || reference.starts_with("object:")
+                || reference.starts_with("runtime:")
+            {
+                row_ids.insert(reference.clone());
+            } else {
+                row_ids.insert(format!("projection:wiki:{reference}"));
+                row_ids.insert(format!("object:work:work_checkpoint:{reference}"));
+            }
+        }
+
+        for obs_id in obs_ids {
+            row_ids.insert(format!("object:evidence:source_observation:{obs_id}"));
+            if let Some((obs, _)) = self.source_observations.get(&obs_id) {
+                rec_ids.insert(obs.source_receipt_ref);
+            }
+        }
+        for rec_id in rec_ids {
+            row_ids.insert(format!("object:evidence:source_receipt:{rec_id}"));
+            if let Some((rec, _)) = self.source_receipts.get(&rec_id)
+                && let Some(tid) = rec.task_id
+            {
+                task_ids.insert(tid);
+            }
+        }
+        for task_id in task_ids {
+            row_ids.insert(format!("object:work:task:{task_id}"));
+        }
+        row_ids.into_iter().collect()
     }
 
     pub(crate) fn can_commit_incrementally(
@@ -12472,9 +12807,11 @@ impl StoreState {
         command.events().iter().all(|event| match &event.payload {
             JournalPayload::DirtyTarget(_)
             | JournalPayload::OutboxEnqueued(_)
+            | JournalPayload::ConfigAudit(_)
             | JournalPayload::SourceIngestWatermark(_)
             | JournalPayload::EvidenceSurfaceRecorded(_)
-            | JournalPayload::NormalizationWatermark(_) => true,
+            | JournalPayload::NormalizationWatermark(_)
+            | JournalPayload::SemanticDerivationRunRecorded(_) => true,
             JournalPayload::JobState(_) | JournalPayload::JobLease(_) => allow_jobs,
             JournalPayload::SourceReceiptRecorded(receipt) => {
                 receipt.close_watermark.is_none() || self.source_close_reconciliations.is_empty()
@@ -12513,6 +12850,8 @@ impl StoreState {
         }
         let mut objects_by_id = BTreeMap::<String, ObjectRow>::new();
         let mut search_by_id = BTreeMap::<String, crate::SearchProjectionRow>::new();
+        let mut satisfied_dirty_ids = Vec::<String>::new();
+        let mut batch_dirty = BTreeMap::<(DirtyTargetKind, String), Vec<String>>::new();
         let mut batch_receipts = BTreeMap::<SourceReceiptId, &SourceReceipt>::new();
         let mut batch_observations = BTreeMap::<SourceObservationId, &SourceObservation>::new();
         let mut batch_surfaces = BTreeMap::<SourceObservationId, (&EvidenceSurface, u64)>::new();
@@ -12539,14 +12878,38 @@ impl StoreState {
                 last_seq = last_seq.max(row.seq);
                 match &event.payload {
                     JournalPayload::DirtyTarget(value) => {
-                        let key = value.stable_key();
-                        let obj = runtime_row(
-                            format!("runtime:dirty:{key}"),
-                            ObjectRowClass::Runtime,
-                            &event.payload,
-                            row.seq,
-                        )?;
-                        objects_by_id.insert(obj.row_id.clone(), obj);
+                        let already_satisfied = match value.target_kind {
+                            DirtyTargetKind::EvidenceSurface => value
+                                .target_id
+                                .parse::<SourceObservationId>()
+                                .is_ok_and(|id| {
+                                    batch_surfaces.contains_key(&id)
+                                        || self.evidence_surfaces.contains_key(&id)
+                                }),
+                            DirtyTargetKind::PhysicalNormalization => value
+                                .target_id
+                                .parse::<SourceObservationId>()
+                                .is_ok_and(|id| {
+                                    batch_norm_wm.contains_key(&id)
+                                        || self.normalization_watermarks.contains_key(&id)
+                                }),
+                            _ => false,
+                        };
+                        if !already_satisfied {
+                            let key = value.stable_key();
+                            let row_id = format!("runtime:dirty:{key}");
+                            let obj = runtime_row(
+                                row_id.clone(),
+                                ObjectRowClass::Runtime,
+                                &event.payload,
+                                row.seq,
+                            )?;
+                            batch_dirty
+                                .entry((value.target_kind, value.target_id.clone()))
+                                .or_default()
+                                .push(row_id.clone());
+                            objects_by_id.insert(row_id, obj);
+                        }
                     }
                     JournalPayload::OutboxEnqueued(value) => {
                         let existing = batch_outbox
@@ -12604,7 +12967,7 @@ impl StoreState {
                             source_revision_ref(&value.source_instance_id, &value.source_revision);
                         let (seq_origin, close_wm, last_seen) =
                             *batch_ranges.entry(source_ref.clone()).or_insert_with(|| {
-                                self.source_ranges.get(&source_ref).map_or(
+                                self.source_ranges_ref().get(&source_ref).map_or(
                                     (value.source_sequence_origin, value.close_watermark, None),
                                     |range| {
                                         (
@@ -12716,6 +13079,20 @@ impl StoreState {
                             return Err(StoreError::InvalidInput);
                         }
                         batch_surfaces.insert(id, (value.as_ref(), row.seq));
+                        let target_id = id.to_string();
+                        if let Some(in_batch) = batch_dirty
+                            .remove(&(DirtyTargetKind::EvidenceSurface, target_id.clone()))
+                        {
+                            for dirty_row_id in in_batch {
+                                objects_by_id.remove(&dirty_row_id);
+                            }
+                        }
+                        for (key, _, _) in self
+                            .dirty
+                            .for_target_kind(&target_id, DirtyTargetKind::EvidenceSurface)
+                        {
+                            satisfied_dirty_ids.push(format!("runtime:dirty:{key}"));
+                        }
                         let obj = surface_row(id, value.as_ref(), row.seq)?;
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
@@ -12783,6 +13160,20 @@ impl StoreState {
                             return Err(StoreError::InvalidInput);
                         }
                         batch_norm_wm.insert(id, value);
+                        let target_id = id.to_string();
+                        if let Some(in_batch) = batch_dirty
+                            .remove(&(DirtyTargetKind::PhysicalNormalization, target_id.clone()))
+                        {
+                            for dirty_row_id in in_batch {
+                                objects_by_id.remove(&dirty_row_id);
+                            }
+                        }
+                        for (key, _, _) in self
+                            .dirty
+                            .for_target_kind(&target_id, DirtyTargetKind::PhysicalNormalization)
+                        {
+                            satisfied_dirty_ids.push(format!("runtime:dirty:{key}"));
+                        }
                         let obj = runtime_row(
                             format!("runtime:watermark:normalization:{id}"),
                             ObjectRowClass::Runtime,
@@ -12820,6 +13211,30 @@ impl StoreState {
                         let obj = semantic_proposal_row(value.as_ref(), &event.payload, row.seq)?;
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
+                    JournalPayload::ConfigAudit(value) => {
+                        if value.is_applied() {
+                            let obj = runtime_row(
+                                "runtime:config:current".into(),
+                                ObjectRowClass::Runtime,
+                                &event.payload,
+                                row.seq,
+                            )?;
+                            objects_by_id.insert(obj.row_id.clone(), obj);
+                        }
+                        if value.reload.is_some() {
+                            let obj = runtime_row(
+                                "runtime:config:attempt".into(),
+                                ObjectRowClass::Runtime,
+                                &event.payload,
+                                row.seq,
+                            )?;
+                            objects_by_id.insert(obj.row_id.clone(), obj);
+                        }
+                    }
+                    JournalPayload::SemanticDerivationRunRecorded(value) => {
+                        let obj = synthesis::run_row(value.as_ref(), &event.payload, row.seq)?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
                     JournalPayload::AtomRecorded(value) => {
                         if value.scope == evertrace_domain::semantic::AtomScope::Global
                             || self
@@ -12839,15 +13254,18 @@ impl StoreState {
         }
 
         for observation in batch_observations.values() {
-            let receipt = batch_receipts
-                .get(&observation.source_receipt_ref)
-                .copied()
-                .or_else(|| {
-                    self.source_receipts
+            let receipt_owned;
+            let receipt: &SourceReceipt =
+                if let Some(found) = batch_receipts.get(&observation.source_receipt_ref).copied() {
+                    found
+                } else {
+                    receipt_owned = self
+                        .source_receipts
                         .get(&observation.source_receipt_ref)
-                        .map(|(v, _)| v.as_ref())
-                })
-                .ok_or(StoreError::InvalidInput)?;
+                        .map(|(v, _)| v)
+                        .ok_or(StoreError::InvalidInput)?;
+                    receipt_owned.as_ref()
+                };
             if receipt.source_observation_id != observation.source_observation_id
                 || receipt.source_instance_id != observation.source_instance_id
                 || receipt.source_revision != observation.source_revision
@@ -12857,26 +13275,34 @@ impl StoreState {
             }
         }
         for (&obs_id, &(surface, seq)) in &batch_surfaces {
-            let observation = batch_observations
-                .get(&obs_id)
-                .copied()
-                .or_else(|| {
-                    self.source_observations
+            let obs_owned;
+            let observation: &SourceObservation =
+                if let Some(found) = batch_observations.get(&obs_id).copied() {
+                    found
+                } else {
+                    obs_owned = self
+                        .source_observations
                         .get(&obs_id)
-                        .map(|(v, _)| v.as_ref())
-                })
-                .ok_or(StoreError::InvalidInput)?;
-            let receipt = batch_receipts
-                .get(&observation.source_receipt_ref)
-                .copied()
-                .or_else(|| {
-                    self.source_receipts
+                        .map(|(v, _)| v)
+                        .ok_or(StoreError::InvalidInput)?;
+                    obs_owned.as_ref()
+                };
+            let receipt_owned;
+            let receipt: &SourceReceipt =
+                if let Some(found) = batch_receipts.get(&observation.source_receipt_ref).copied() {
+                    found
+                } else {
+                    receipt_owned = self
+                        .source_receipts
                         .get(&observation.source_receipt_ref)
-                        .map(|(v, _)| v.as_ref())
-                })
-                .ok_or(StoreError::InvalidInput)?;
-            let search = crate::query::surface_row(surface, receipt, seq)?;
-            search_by_id.insert(search.row_id.clone(), search);
+                        .map(|(v, _)| v)
+                        .ok_or(StoreError::InvalidInput)?;
+                    receipt_owned.as_ref()
+                };
+            if crate::query::should_index_surface_for_search(receipt) {
+                let search = crate::query::surface_row(surface, receipt, seq)?;
+                search_by_id.insert(search.row_id.clone(), search);
+            }
         }
         for occurrence in batch_occurrences.values() {
             if occurrence.source_observation_refs.iter().any(|id| {
@@ -12892,7 +13318,7 @@ impl StoreState {
                 return Err(StoreError::InvalidInput);
             }
         }
-        let (deleted_object_ids, relations, relation_endpoint_bumps, deleted_search_ids) =
+        let (mut deleted_object_ids, relations, relation_endpoint_bumps, deleted_search_ids) =
             if !batch_proposals.is_empty() || !batch_atoms.is_empty() {
                 self.prepare_incremental_semantic_tail(
                     items,
@@ -12904,6 +13330,7 @@ impl StoreState {
             } else {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             };
+        deleted_object_ids.extend(satisfied_dirty_ids);
         Ok(PreparedIncrementalCommit {
             objects: objects_by_id.into_values().collect(),
             deleted_object_ids,
@@ -13229,8 +13656,35 @@ impl StoreState {
         &mut self,
         items: &[(&JournalCommand, &[JournalRow])],
     ) -> Result<(), StoreError> {
+        let cold_backed = self.source_receipts.is_backed();
         for (command, rows) in items {
             for (event, row) in command.events().iter().zip(*rows) {
+                self.frontier = self.frontier.max(row.seq);
+                if cold_backed {
+                    match &event.payload {
+                        JournalPayload::SourceReceiptRecorded(value) => {
+                            if !self.source_ranges_deferred {
+                                record_known_source(&mut self.source_ranges, value)?;
+                            } else if self.source_ranges_lazy.get().is_some() {
+                                record_known_source(self.ensure_source_ranges_mut()?, value)?;
+                            }
+                            Arc::make_mut(&mut self.source_receipts).bump_version();
+                            continue;
+                        }
+                        JournalPayload::SourceObservationRecorded(_) => {
+                            Arc::make_mut(&mut self.source_observations).bump_version();
+                            continue;
+                        }
+                        JournalPayload::EvidenceSurfaceRecorded(_) => {
+                            Arc::make_mut(&mut self.evidence_surfaces).bump_version();
+                            continue;
+                        }
+                        JournalPayload::DirtyTarget(_) => {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 self.apply_payload(
                     event.payload.clone(),
                     row.seq,
@@ -13367,35 +13821,15 @@ impl StoreState {
                 command.events().iter().map(|event| &event.payload),
             )
             .map_err(|_| StoreError::InvalidInput)?;
-        let synthesis_refs = if command.events().iter().any(|event| {
-            matches!(
-                event.payload,
-                JournalPayload::SemanticDerivationRunRecorded(_)
-                    | JournalPayload::SemanticDigestRecorded(_)
-            )
-        }) {
-            self.synthesis_ref_set()
-        } else {
-            Default::default()
-        };
-        let proposal_evidence_refs = if command.events().iter().any(|event| {
-            matches!(&event.payload, JournalPayload::SemanticDerivationRunRecorded(run)
-                if run.source_target.is_none() && run.status == evertrace_domain::semantic::DerivationRunStatus::Succeeded)
-        }) {
-            self.synthesis_proposal_evidence_ref_set()
-        } else {
-            Default::default()
-        };
         self.synthesis
             .validate_command(
                 synthesis::SynthesisAdmissionView {
+                    state: self,
                     episodes: &self.episodes,
                     proposals: &self.proposals,
                     atoms: &self.atoms,
                     procedures: &self.procedure,
                     scenario_core: &self.scenario_core,
-                    refs: &synthesis_refs,
-                    proposal_evidence_refs: &proposal_evidence_refs,
                     source_receipts: &self.source_receipts,
                     source_observations: &self.source_observations,
                 },
@@ -13496,16 +13930,45 @@ impl StoreState {
     }
 
     pub(crate) fn apply_row_batch(&self, rows: &[&JournalRow]) -> Result<Self, StoreError> {
-        self.clone().apply_row_batch_owned(rows)
+        self.clone().apply_row_batch_inner(rows, None)
+    }
+
+    pub(crate) fn apply_streaming_replay_command(
+        self,
+        rows: &[JournalRow],
+        parsed: Vec<(JournalPayload, u64, i64)>,
+    ) -> Result<Self, StoreError> {
+        let refs = rows.iter().collect::<Vec<_>>();
+        self.apply_row_batch_inner(&refs, Some(parsed))
+    }
+
+    pub(crate) fn finish_streaming_replay(self) -> Result<Self, StoreError> {
+        self.validate_relations(None)?;
+        Ok(self)
     }
 
     fn apply_row_batch_owned(self, rows: &[&JournalRow]) -> Result<Self, StoreError> {
+        self.apply_row_batch_inner(rows, None)
+    }
+
+    fn apply_row_batch_inner(
+        self,
+        rows: &[&JournalRow],
+        pre_parsed: Option<Vec<(JournalPayload, u64, i64)>>,
+    ) -> Result<Self, StoreError> {
         if crate::restore::ledger_command(rows)? {
             let mut next = self;
-            for row in rows {
-                match row.payload()? {
+            let payloads: Vec<(JournalPayload, u64)> = match pre_parsed {
+                Some(items) => items.into_iter().map(|(p, seq, _)| (p, seq)).collect(),
+                None => rows
+                    .iter()
+                    .map(|row| Ok((row.payload()?, row.seq)))
+                    .collect::<Result<Vec<_>, StoreError>>()?,
+            };
+            for (payload, seq) in payloads {
+                match payload {
                     JournalPayload::ObjectDeletionLedgerRecorded(value) => {
-                        next.deletions.import_restore(*value, row.seq)?;
+                        next.deletions.import_restore(*value, seq)?;
                         next.recall_conflicts.take();
                     }
                     JournalPayload::ScopePurgeProgressRecorded(value) => {
@@ -13518,13 +13981,14 @@ impl StoreState {
                                 true,
                             )?
                             .closure;
+                            next.pin_purged_closure_cold_facts(&closure);
                             next.repository_closures.insert(repository_id, closure);
                         }
-                        next.scope_purges.import_restore(*value, row.seq)?;
+                        next.scope_purges.import_restore(*value, seq)?;
                     }
                     _ => return Err(StoreError::StoreCorrupt),
                 }
-                next.frontier = next.frontier.max(row.seq);
+                next.frontier = next.frontier.max(seq);
             }
             return Ok(next);
         }
@@ -13533,14 +13997,20 @@ impl StoreState {
         )
         .map_err(|_| StoreError::StoreCorrupt)?;
         let (rows, suffix) = rows.split_at(body_len);
-        let parsed = rows
-            .iter()
-            .map(|row| {
-                let payload = row.payload()?;
-                payload.validate().map_err(|_| StoreError::StoreCorrupt)?;
-                Ok((payload, row.seq, row.occurred_at_us))
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
+        let parsed = match pre_parsed {
+            Some(mut items) => {
+                items.truncate(body_len);
+                items
+            }
+            None => rows
+                .iter()
+                .map(|row| {
+                    let payload = row.payload()?;
+                    payload.validate().map_err(|_| StoreError::StoreCorrupt)?;
+                    Ok((payload, row.seq, row.occurred_at_us))
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?,
+        };
         let retirements = if suffix.is_empty() {
             Vec::new()
         } else {
@@ -13638,34 +14108,14 @@ impl StoreState {
             global_review.then_some((&self.scenario_core, true)),
             parsed.iter().map(|(payload, _, _)| payload),
         )?;
-        let synthesis_refs = if parsed.iter().any(|(payload, _, _)| {
-            matches!(
-                payload,
-                JournalPayload::SemanticDerivationRunRecorded(_)
-                    | JournalPayload::SemanticDigestRecorded(_)
-            )
-        }) {
-            self.synthesis_ref_set()
-        } else {
-            Default::default()
-        };
-        let proposal_evidence_refs = if parsed.iter().any(|(payload, _, _)| {
-            matches!(payload, JournalPayload::SemanticDerivationRunRecorded(run)
-                if run.source_target.is_none() && run.status == evertrace_domain::semantic::DerivationRunStatus::Succeeded)
-        }) {
-            self.synthesis_proposal_evidence_ref_set()
-        } else {
-            Default::default()
-        };
         self.synthesis.validate_command(
             synthesis::SynthesisAdmissionView {
+                state: &self,
                 episodes: &self.episodes,
                 proposals: &self.proposals,
                 atoms: &self.atoms,
                 procedures: &self.procedure,
                 scenario_core: &self.scenario_core,
-                refs: &synthesis_refs,
-                proposal_evidence_refs: &proposal_evidence_refs,
                 source_receipts: &self.source_receipts,
                 source_observations: &self.source_observations,
             },
@@ -13683,9 +14133,25 @@ impl StoreState {
                 | JournalPayload::OutboxEnqueued(_)
                 | JournalPayload::JobState(_)
                 | JournalPayload::JobLease(_)
+                | JournalPayload::ConfigAudit(_)
                 | JournalPayload::SourceIngestWatermark(_)
                 | JournalPayload::EvidenceSurfaceRecorded(_)
-                | JournalPayload::NormalizationWatermark(_) => true,
+                | JournalPayload::NormalizationWatermark(_)
+                | JournalPayload::SemanticDerivationRunRecorded(_)
+                | JournalPayload::SemanticDigestRecorded(_)
+                | JournalPayload::WorkEpisodeRecorded(_) => true,
+                JournalPayload::RevisionProposalRecorded(proposal) => {
+                    proposal.core_conflict_declaration().is_none()
+                        && proposal.target_kind
+                            != evertrace_domain::semantic::ProposalTargetKind::CoreMembership
+                }
+                JournalPayload::AtomRecorded(atom) => {
+                    atom.scope != evertrace_domain::semantic::AtomScope::Global
+                        && self
+                            .scenario_core
+                            .atom_support_state(atom.revision_id)
+                            .is_none()
+                }
                 JournalPayload::SourceReceiptRecorded(receipt) => {
                     receipt.close_watermark.is_none()
                         || self.source_close_reconciliations.is_empty()
@@ -13707,6 +14173,9 @@ impl StoreState {
         let mut added_surfaces = Vec::new();
         let mut added_occurrences = Vec::new();
         let mut added_norm_watermarks = Vec::new();
+        let mut has_added_episodes = false;
+        let mut added_proposal_revs = Vec::new();
+        let mut added_atom_revs = Vec::new();
         if incremental_relations {
             for (payload, _, _) in &parsed {
                 match payload {
@@ -13721,6 +14190,15 @@ impl StoreState {
                     }
                     JournalPayload::NormalizationWatermark(wm) => {
                         added_norm_watermarks.push(wm.source_observation_id);
+                    }
+                    JournalPayload::WorkEpisodeRecorded(_) => {
+                        has_added_episodes = true;
+                    }
+                    JournalPayload::RevisionProposalRecorded(proposal) => {
+                        added_proposal_revs.push(proposal.proposal_revision_id);
+                    }
+                    JournalPayload::AtomRecorded(atom) => {
+                        added_atom_revs.push(atom.revision_id);
                     }
                     _ => {}
                 }
@@ -13739,6 +14217,7 @@ impl StoreState {
         }
         if let Some(closure) = pending_repository_closure {
             let repository_id = closure.repository_id.ok_or(StoreError::StoreCorrupt)?;
+            next.pin_purged_closure_cold_facts(&closure);
             next.repository_closures.insert(repository_id, closure);
         }
         if incremental_relations {
@@ -13781,6 +14260,67 @@ impl StoreState {
                 if !next.source_observations.contains_key(&id) {
                     return Err(StoreError::StoreCorrupt);
                 }
+            }
+            if has_added_episodes {
+                validate_episode_relations(
+                    &next.episodes,
+                    &next.episode_revisions,
+                    &next.checkpoints,
+                    &next.corrections,
+                    &next.tasks,
+                    &next.workstreams,
+                    &next.attempts,
+                    &next.attempt_revisions,
+                    &next.competing_groups,
+                    &next.work_bindings,
+                    &next.operation_bursts,
+                    &next.operation_burst_revisions,
+                    &next.operation_revisions,
+                    &next.host_occurrence_revisions,
+                    &next.source_observations,
+                    &next.scope_effects,
+                    &next.execution_lanes,
+                    &next.capture_receipt_revisions,
+                    &next.capture_gaps,
+                    &next.capture_outages,
+                    &next.worktree_snapshots,
+                    &next.worktree_transitions,
+                    &next.integration_events,
+                )?;
+            }
+            if !added_atom_revs.is_empty() || !added_proposal_revs.is_empty() {
+                let empty_deleted = BTreeSet::new();
+                let atoms_subset = added_atom_revs
+                    .iter()
+                    .filter_map(|rev| next.atom_revisions.get(rev).map(|(a, _)| a))
+                    .collect::<Vec<_>>();
+                let proposals_subset = added_proposal_revs
+                    .iter()
+                    .filter_map(|rev| next.proposal_revisions.get(rev).map(|(p, s)| (p, *s)))
+                    .collect::<Vec<_>>();
+                semantic::validate_relations_subset(
+                    &atoms_subset,
+                    &proposals_subset,
+                    &semantic::SemanticRelationInputs {
+                        admission_start: None,
+                        atom_revisions: &next.atom_revisions,
+                        deleted_revision_ids: &empty_deleted,
+                        proposal_revisions: &next.proposal_revisions,
+                        source_observations: &next.source_observations,
+                        source_receipts: &next.source_receipts,
+                        extra_source_observations: None,
+                        extra_source_receipts: None,
+                        tasks: &next.tasks,
+                        repositories: &next.repositories,
+                        worktrees: &next.worktrees,
+                        results: &next.result_evidence,
+                        artifacts: &next.work_artifacts,
+                        procedure: &next.procedure,
+                        scenario_core: &next.scenario_core,
+                        semantic_digests: &next.synthesis.digests,
+                        deletions: &next.deletions,
+                    },
+                )?;
             }
         } else {
             next.validate_relations(None)?;
@@ -14904,12 +15444,21 @@ impl StoreState {
     ) -> Result<(), StoreError> {
         match payload {
             JournalPayload::DirtyTarget(value) => {
-                let key = value.stable_key();
-                self.dirty_by_target
-                    .entry(value.target_id.clone())
-                    .or_default()
-                    .insert(key.clone());
-                self.dirty.insert(key, (value, seq));
+                let already_satisfied = match value.target_kind {
+                    DirtyTargetKind::EvidenceSurface => value
+                        .target_id
+                        .parse::<SourceObservationId>()
+                        .is_ok_and(|id| self.evidence_surfaces.contains_key(&id)),
+                    DirtyTargetKind::PhysicalNormalization => value
+                        .target_id
+                        .parse::<SourceObservationId>()
+                        .is_ok_and(|id| self.normalization_watermarks.contains_key(&id)),
+                    _ => false,
+                };
+                if !already_satisfied {
+                    let key = value.stable_key();
+                    Arc::make_mut(&mut self.dirty).insert(key, (value, seq));
+                }
             }
             JournalPayload::OutboxEnqueued(value) => {
                 if let Some((existing, _)) = self.outbox.get(&value.outbox_id)
@@ -14948,7 +15497,7 @@ impl StoreState {
                 );
             }
             JournalPayload::SourceReceiptRecorded(value) => {
-                record_known_source(&mut self.source_ranges, &value)?;
+                record_known_source(self.ensure_source_ranges_mut()?, &value)?;
                 if self.synthesis.rejects_late_source_receipt(&value) {
                     return Err(StoreError::StoreCorrupt);
                 }
@@ -14995,6 +15544,8 @@ impl StoreState {
                     return Err(StoreError::StoreCorrupt);
                 }
                 Arc::make_mut(&mut self.evidence_surfaces).insert(id, (Arc::new(*value), seq));
+                let _ = Arc::make_mut(&mut self.dirty)
+                    .remove_for_target_kind(&id.to_string(), DirtyTargetKind::EvidenceSurface);
             }
             JournalPayload::HostOccurrenceNormalized(value) => {
                 let value = *value;
@@ -15054,8 +15605,12 @@ impl StoreState {
                 {
                     return Err(StoreError::StoreCorrupt);
                 }
-                self.normalization_watermarks
-                    .insert(value.source_observation_id, (value, seq));
+                let obs_id = value.source_observation_id;
+                self.normalization_watermarks.insert(obs_id, (value, seq));
+                let _ = Arc::make_mut(&mut self.dirty).remove_for_target_kind(
+                    &obs_id.to_string(),
+                    DirtyTargetKind::PhysicalNormalization,
+                );
             }
             JournalPayload::ExecutionLaneRecorded(value) => {
                 let value = *value;
@@ -15250,7 +15805,7 @@ impl StoreState {
                         let source = session_import_source_instance(&value)?;
                         if session_import_revision_has_facts(
                             &self.source_watermarks,
-                            &self.source_ranges,
+                            self.source_ranges_ref(),
                             &source,
                             &metadata.source_revision,
                         ) {
@@ -15381,7 +15936,7 @@ impl StoreState {
             &self.capture_gaps,
             &self.capture_outages,
             &self.source_close_reconciliations,
-            &self.source_ranges,
+            self.source_ranges_ref(),
             &self.operations.keys().copied().collect(),
         )?;
         crate::repository::validate_repository_relations(
@@ -15692,7 +16247,7 @@ fn current_source_ranges(
 ) -> Result<BTreeMap<String, KnownSourceRange>, StoreError> {
     let mut ranges = BTreeMap::new();
     for (receipt, _) in receipts.values() {
-        record_known_source(&mut ranges, receipt)?;
+        record_known_source(&mut ranges, &receipt)?;
     }
     Ok(ranges)
 }
@@ -16359,7 +16914,7 @@ fn validate_source_ingest_watermark_transition(
     Ok(())
 }
 
-fn session_import_prefix_digest(
+pub(crate) fn session_import_prefix_digest(
     watermark: &SourceIngestWatermark,
     range: &evertrace_domain::evidence::EvidenceByteRange,
     previous: Option<String>,
@@ -17483,12 +18038,140 @@ impl StoreState {
         Ok(state)
     }
 
+    fn source_ranges_ref(&self) -> &BTreeMap<String, KnownSourceRange> {
+        if self.source_ranges_deferred {
+            self.source_ranges_lazy
+                .get_or_init(|| current_source_ranges(&self.source_receipts).unwrap_or_default())
+        } else {
+            &self.source_ranges
+        }
+    }
+
+    fn ensure_source_ranges_mut(
+        &mut self,
+    ) -> Result<&mut BTreeMap<String, KnownSourceRange>, StoreError> {
+        if self.source_ranges_deferred {
+            if let Some(loaded) = self.source_ranges_lazy.take() {
+                self.source_ranges = loaded;
+            } else {
+                self.source_ranges = current_source_ranges(&self.source_receipts)?;
+            }
+            self.source_ranges_deferred = false;
+        }
+        Ok(&mut self.source_ranges)
+    }
+
+    fn pin_purged_closure_cold_facts(&mut self, closure: &RepositoryClosureKeys) {
+        if self.source_observations.is_backed() {
+            let obs_to_pin = self
+                .source_observations
+                .iter()
+                .filter(|(_, (obs, _))| closure.references_source_observation(obs))
+                .collect::<Vec<_>>();
+            let map = Arc::make_mut(&mut self.source_observations);
+            for (id, value) in obs_to_pin {
+                map.insert(id, value);
+            }
+        }
+        if self.source_receipts.is_backed() {
+            let rec_to_pin = self
+                .source_receipts
+                .iter()
+                .filter(|(_, (rec, _))| closure.references_source_receipt(rec))
+                .collect::<Vec<_>>();
+            let map = Arc::make_mut(&mut self.source_receipts);
+            for (id, value) in rec_to_pin {
+                map.insert(id, value);
+            }
+        }
+    }
+
+    pub(crate) fn attach_cold_backing(&mut self, backing: Arc<crate::cold_facts::ColdBacking>) {
+        if self.repository_closures.is_empty() {
+            Arc::make_mut(&mut self.source_receipts).attach_backing(Arc::clone(&backing));
+            Arc::make_mut(&mut self.source_observations).attach_backing(Arc::clone(&backing));
+        } else {
+            let closures = &self.repository_closures;
+            Arc::make_mut(&mut self.source_receipts)
+                .attach_backing_retaining(Arc::clone(&backing), |id| {
+                    closures.values().any(|c| c.source_receipt_ids.contains(id))
+                });
+            Arc::make_mut(&mut self.source_observations).attach_backing_retaining(
+                Arc::clone(&backing),
+                |id| {
+                    closures
+                        .values()
+                        .any(|c| c.source_observation_ids.contains(id))
+                },
+            );
+        }
+        Arc::make_mut(&mut self.evidence_surfaces).attach_backing(Arc::clone(&backing));
+        Arc::make_mut(&mut self.dirty).attach_backing(backing);
+        self.source_ranges.clear();
+        self.source_ranges_lazy = OnceLock::new();
+        self.source_ranges_deferred = true;
+    }
+
+    pub(crate) fn clear_cold_overlays(&mut self) {
+        if self.repository_closures.is_empty() {
+            Arc::make_mut(&mut self.source_receipts).clear_overlay();
+            Arc::make_mut(&mut self.source_observations).clear_overlay();
+        } else {
+            let closures = &self.repository_closures;
+            let keep_rec: BTreeSet<_> = closures
+                .values()
+                .flat_map(|c| c.source_receipt_ids.iter().copied())
+                .collect();
+            let keep_obs: BTreeSet<_> = closures
+                .values()
+                .flat_map(|c| c.source_observation_ids.iter().copied())
+                .collect();
+            Arc::make_mut(&mut self.source_receipts).retain_overlay(|id| keep_rec.contains(id));
+            Arc::make_mut(&mut self.source_observations).retain_overlay(|id| keep_obs.contains(id));
+        }
+        Arc::make_mut(&mut self.evidence_surfaces).clear_overlay();
+        Arc::make_mut(&mut self.dirty).clear_overlay();
+    }
+
+    pub(crate) fn close_cold_backing_connection(&self) {
+        self.source_receipts.close_backing_connection();
+        self.source_observations.close_backing_connection();
+        self.evidence_surfaces.close_backing_connection();
+        self.dirty.close_backing_connection();
+    }
+
+    pub(crate) fn from_hot_boot_rows(
+        rows: &[ObjectRow],
+        checkpoint_frontier: u64,
+        backing: Arc<crate::cold_facts::ColdBacking>,
+    ) -> Result<Self, StoreError> {
+        let state =
+            Self::decode_current_rows_inner(rows, checkpoint_frontier, None, Some(backing), true)?;
+        if state.scope_purges.events().next().is_some() {
+            return Err(StoreError::StoreCorrupt);
+        }
+        Ok(state)
+    }
+
     fn decode_current_rows(
         rows: &[ObjectRow],
         checkpoint_frontier: u64,
         source_facts: Option<&SourceFactsRef<'_>>,
     ) -> Result<Self, StoreError> {
+        Self::decode_current_rows_inner(rows, checkpoint_frontier, source_facts, None, false)
+    }
+
+    fn decode_current_rows_inner(
+        rows: &[ObjectRow],
+        checkpoint_frontier: u64,
+        source_facts: Option<&SourceFactsRef<'_>>,
+        cold_backing: Option<Arc<crate::cold_facts::ColdBacking>>,
+        defer_source_ranges: bool,
+    ) -> Result<Self, StoreError> {
         let mut state = Self::default();
+        if let Some(backing) = cold_backing {
+            state.attach_cold_backing(backing);
+        }
         for row in rows {
             if row.source_event_seq > checkpoint_frontier
                 || row.projection_generation != PROJECTION_GENERATION
@@ -17556,7 +18239,11 @@ impl StoreState {
         }
         state.scope_purges.validate_restored()?;
         state.rebuild_revision_currents()?;
-        state.source_ranges = current_source_ranges(&state.source_receipts)?;
+        if defer_source_ranges {
+            state.source_ranges_deferred = true;
+        } else {
+            state.source_ranges = current_source_ranges(&state.source_receipts)?;
+        }
         state.frontier = checkpoint_frontier;
         Ok(state)
     }
@@ -17575,8 +18262,8 @@ impl StoreState {
                 .validate()
                 .map_err(|_| StoreError::StoreCorrupt)?;
             let fields = source_receipt_parts(value.as_ref()).0;
-            let row = evidence_object_row_fields(fields, *seq);
-            if self.restore_source_receipt(&row, Arc::clone(value))? {
+            let row = evidence_object_row_fields(fields, seq);
+            if self.restore_source_receipt(&row, value)? {
                 return Err(StoreError::StoreCorrupt);
             }
         }
@@ -17589,8 +18276,8 @@ impl StoreState {
                 .validate()
                 .map_err(|_| StoreError::StoreCorrupt)?;
             let fields = source_observation_parts(value.as_ref()).0;
-            let row = evidence_object_row_fields(fields, *seq);
-            if self.restore_source_observation(&row, Arc::clone(value))? {
+            let row = evidence_object_row_fields(fields, seq);
+            if self.restore_source_observation(&row, value)? {
                 return Err(StoreError::StoreCorrupt);
             }
         }
@@ -17603,8 +18290,8 @@ impl StoreState {
                 .validate()
                 .map_err(|_| StoreError::StoreCorrupt)?;
             let (row, _) =
-                surface_row_parts(value.source_observation_revision_ref, value.as_ref(), *seq);
-            if self.restore_evidence_surface(&row, Arc::clone(value))? {
+                surface_row_parts(value.source_observation_revision_ref, value.as_ref(), seq);
+            if self.restore_evidence_surface(&row, value)? {
                 return Err(StoreError::StoreCorrupt);
             }
         }
@@ -17617,15 +18304,7 @@ impl StoreState {
         value: Arc<SourceReceipt>,
     ) -> Result<bool, StoreError> {
         let id = value.source_receipt_id;
-        let fields = evidence_fields(
-            format!("object:evidence:source_receipt:{id}"),
-            "source_receipt",
-            id.to_string(),
-            id.to_string(),
-            value.repository_instance_id.map(|id| id.to_string()),
-            value.worktree_instance_id.map(|id| id.to_string()),
-            value.task_id.map(|id| id.to_string()),
-        );
+        let fields = source_receipt_parts(value.as_ref()).0;
         require_evidence_object_row(row, &fields)?;
         Ok(Arc::make_mut(&mut self.source_receipts)
             .insert(id, (value, row.source_event_seq))
@@ -17876,11 +18555,7 @@ impl StoreState {
                     ObjectRowClass::Runtime,
                     &format!("runtime:dirty:{key}"),
                 )?;
-                self.dirty_by_target
-                    .entry(value.target_id.clone())
-                    .or_default()
-                    .insert(key.clone());
-                self.dirty
+                Arc::make_mut(&mut self.dirty)
                     .insert(key, (value, row.source_event_seq))
                     .is_some()
             }
@@ -18610,19 +19285,19 @@ impl StoreState {
             expanded += 1;
             if let Ok(obs_id) = reference.parse::<SourceObservationId>() {
                 if let Some((obs, seq)) = self.source_observations.get(&obs_id) {
-                    let row = source_observation_row(obs, *seq)?;
+                    let row = source_observation_row(&obs, seq)?;
                     pending.insert(obs.source_receipt_ref.to_string());
                     insert_row(row);
                 }
                 if let Some((surface, seq)) = self.evidence_surfaces.get(&obs_id) {
-                    let row = surface_row(obs_id, surface, *seq)?;
+                    let row = surface_row(obs_id, &surface, seq)?;
                     insert_row(row);
                 }
                 continue;
             }
             if let Ok(rec_id) = reference.parse::<SourceReceiptId>() {
                 if let Some((rec, seq)) = self.source_receipts.get(&rec_id) {
-                    let row = source_receipt_row(rec, *seq)?;
+                    let row = source_receipt_row(&rec, seq)?;
                     pending.insert(rec.source_observation_id.to_string());
                     insert_row(row);
                 }
@@ -18694,21 +19369,21 @@ impl StoreState {
         Ok((objects, l0002))
     }
 
-    pub(crate) fn cached_source_receipt(&self, id: SourceReceiptId) -> Option<&Arc<SourceReceipt>> {
+    pub(crate) fn cached_source_receipt(&self, id: SourceReceiptId) -> Option<Arc<SourceReceipt>> {
         self.source_receipts.get(&id).map(|(value, _)| value)
     }
 
     pub(crate) fn cached_evidence_surface(
         &self,
         id: SourceObservationId,
-    ) -> Option<&Arc<EvidenceSurface>> {
+    ) -> Option<Arc<EvidenceSurface>> {
         self.evidence_surfaces.get(&id).map(|(value, _)| value)
     }
 
     pub(crate) fn cached_source_observation(
         &self,
         id: SourceObservationId,
-    ) -> Option<&Arc<SourceObservation>> {
+    ) -> Option<Arc<SourceObservation>> {
         self.source_observations.get(&id).map(|(value, _)| value)
     }
 
@@ -18907,7 +19582,7 @@ impl StoreState {
         rows.extend(self.synthesis.rows()?);
         let mut payload_blocks = crate::objects::RowPayloadBlockBuilder::default();
         let mut payload_scratch = Vec::new();
-        for (key, (value, seq)) in self.dirty {
+        for (key, (value, seq)) in self.dirty.entries() {
             rows.push(runtime_row(
                 format!("runtime:dirty:{key}"),
                 ObjectRowClass::Runtime,
@@ -18977,7 +19652,7 @@ impl StoreState {
                 push_canonical_row(
                     &mut rows,
                     &mut payload_blocks,
-                    evidence_object_row_fields(fields, *seq),
+                    evidence_object_row_fields(fields, seq),
                     &payload,
                     &mut payload_scratch,
                 )?;
@@ -18987,7 +19662,7 @@ impl StoreState {
                 push_canonical_row(
                     &mut rows,
                     &mut payload_blocks,
-                    evidence_object_row_fields(fields, *seq),
+                    evidence_object_row_fields(fields, seq),
                     &payload,
                     &mut payload_scratch,
                 )?;
@@ -19003,7 +19678,7 @@ impl StoreState {
         }
         if include_source_rows {
             for (id, (value, seq)) in self.evidence_surfaces.iter() {
-                let (row, payload) = surface_row_parts(*id, value.as_ref(), *seq);
+                let (row, payload) = surface_row_parts(id, value.as_ref(), seq);
                 push_canonical_row(
                     &mut rows,
                     &mut payload_blocks,
@@ -19361,7 +20036,7 @@ impl StoreState {
             })
             .map(|(outbox, _)| outbox.outbox_id.clone())
             .collect::<BTreeSet<_>>();
-        self.dirty.retain(|_, (dirty, _)| {
+        Arc::make_mut(&mut self.dirty).retain_matching(|dirty| {
             let owned = dirty
                 .target_id
                 .parse::<RevisionId>()
@@ -19399,6 +20074,7 @@ struct EvidenceRowFields {
     repository_id: Option<String>,
     worktree_id: Option<String>,
     task_id: Option<String>,
+    session_id: Option<String>,
 }
 
 fn evidence_fields(
@@ -19418,6 +20094,7 @@ fn evidence_fields(
         repository_id,
         worktree_id,
         task_id,
+        session_id: None,
     }
 }
 
@@ -19438,7 +20115,7 @@ fn require_evidence_object_row(
         || row.task_id != fields.task_id
         || row.project_id.is_some()
         || row.workstream_id.is_some()
-        || row.session_id.is_some()
+        || row.session_id != fields.session_id
     {
         return Err(StoreError::StoreCorrupt);
     }
@@ -19588,7 +20265,7 @@ fn push_canonical_row(
 
 fn source_receipt_parts(value: &SourceReceipt) -> (EvidenceRowFields, JournalPayloadRef<'_>) {
     let id = value.source_receipt_id;
-    let fields = evidence_fields(
+    let mut fields = evidence_fields(
         format!("object:evidence:source_receipt:{id}"),
         "source_receipt",
         id.to_string(),
@@ -19597,6 +20274,7 @@ fn source_receipt_parts(value: &SourceReceipt) -> (EvidenceRowFields, JournalPay
         value.worktree_instance_id.map(|id| id.to_string()),
         value.task_id.map(|id| id.to_string()),
     );
+    fields.session_id = Some(value.source_session_ref.clone());
     (fields, JournalPayloadRef::Receipt(value))
 }
 
@@ -19658,7 +20336,7 @@ fn evidence_object_row_fields(fields: EvidenceRowFields, source_event_seq: u64) 
         worktree_id: fields.worktree_id,
         task_id: fields.task_id,
         workstream_id: None,
-        session_id: None,
+        session_id: fields.session_id,
         payload_json: None,
         source_event_seq,
         projection_generation: PROJECTION_GENERATION,
@@ -22436,12 +23114,21 @@ mod tests {
         let base = StoreState::default()
             .apply_row_batch(&base_row_refs)
             .unwrap();
-        let base_receipt_fact =
-            Arc::clone(&base.source_receipts[&base_receipt.source_receipt_id].0);
-        let base_observation_fact =
-            Arc::clone(&base.source_observations[&base_observation.source_observation_id].0);
-        let base_surface_fact =
-            Arc::clone(&base.evidence_surfaces[&base_observation.source_observation_id].0);
+        let base_receipt_fact = base
+            .source_receipts
+            .get(&base_receipt.source_receipt_id)
+            .unwrap()
+            .0;
+        let base_observation_fact = base
+            .source_observations
+            .get(&base_observation.source_observation_id)
+            .unwrap()
+            .0;
+        let base_surface_fact = base
+            .evidence_surfaces
+            .get(&base_observation.source_observation_id)
+            .unwrap()
+            .0;
 
         let mut restored = StoreState::default();
         restored
@@ -22449,15 +23136,27 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(
             &base_receipt_fact,
-            &restored.source_receipts[&base_receipt.source_receipt_id].0
+            &restored
+                .source_receipts
+                .get(&base_receipt.source_receipt_id)
+                .unwrap()
+                .0
         ));
         assert!(Arc::ptr_eq(
             &base_observation_fact,
-            &restored.source_observations[&base_observation.source_observation_id].0
+            &restored
+                .source_observations
+                .get(&base_observation.source_observation_id)
+                .unwrap()
+                .0
         ));
         assert!(Arc::ptr_eq(
             &base_surface_fact,
-            &restored.evidence_surfaces[&base_observation.source_observation_id].0
+            &restored
+                .evidence_surfaces
+                .get(&base_observation.source_observation_id)
+                .unwrap()
+                .0
         ));
         drop(restored);
 
@@ -22476,45 +23175,75 @@ mod tests {
         let next = base.apply_row_batch(&next_row_refs).unwrap();
         assert!(Arc::ptr_eq(
             &base_receipt_fact,
-            &next.source_receipts[&base_receipt.source_receipt_id].0
+            &next
+                .source_receipts
+                .get(&base_receipt.source_receipt_id)
+                .unwrap()
+                .0
         ));
         assert!(Arc::ptr_eq(
             &base_observation_fact,
-            &next.source_observations[&base_observation.source_observation_id].0
+            &next
+                .source_observations
+                .get(&base_observation.source_observation_id)
+                .unwrap()
+                .0
         ));
         assert!(Arc::ptr_eq(
             &base_surface_fact,
-            &next.evidence_surfaces[&base_observation.source_observation_id].0
+            &next
+                .evidence_surfaces
+                .get(&base_observation.source_observation_id)
+                .unwrap()
+                .0
         ));
         assert_eq!(
-            next.source_receipts[&next_receipt.source_receipt_id]
+            next.source_receipts
+                .get(&next_receipt.source_receipt_id)
+                .unwrap()
                 .0
                 .as_ref(),
             &next_receipt
         );
         assert_eq!(
-            next.source_observations[&next_observation.source_observation_id]
+            next.source_observations
+                .get(&next_observation.source_observation_id)
+                .unwrap()
                 .0
                 .as_ref(),
             &next_observation
         );
         assert_eq!(
-            next.evidence_surfaces[&next_observation.source_observation_id]
+            next.evidence_surfaces
+                .get(&next_observation.source_observation_id)
+                .unwrap()
                 .0
                 .as_ref(),
             next_surface.as_ref().unwrap()
         );
         assert!(!Arc::ptr_eq(
             &base_receipt_fact,
-            &next.source_receipts[&next_receipt.source_receipt_id].0
+            &next
+                .source_receipts
+                .get(&next_receipt.source_receipt_id)
+                .unwrap()
+                .0
         ));
         assert!(!Arc::ptr_eq(
             &base_observation_fact,
-            &next.source_observations[&next_observation.source_observation_id].0
+            &next
+                .source_observations
+                .get(&next_observation.source_observation_id)
+                .unwrap()
+                .0
         ));
         assert!(!Arc::ptr_eq(
             &base_surface_fact,
-            &next.evidence_surfaces[&next_observation.source_observation_id].0
+            &next
+                .evidence_surfaces
+                .get(&next_observation.source_observation_id)
+                .unwrap()
+                .0
         ));
 
         let original = next;
@@ -22531,7 +23260,11 @@ mod tests {
         assert_eq!(original.source_observations.len(), 2);
         assert!(Arc::ptr_eq(
             &base_observation_fact,
-            &original.source_observations[&base_observation.source_observation_id].0
+            &original
+                .source_observations
+                .get(&base_observation.source_observation_id)
+                .unwrap()
+                .0
         ));
     }
 

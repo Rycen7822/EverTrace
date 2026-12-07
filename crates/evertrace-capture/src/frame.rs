@@ -257,6 +257,11 @@ impl CaptureRecordBody {
             {
                 return Err(SpoolFrameError::Invalid);
             }
+            SourceArchiveMode::ExternalIndexed
+                if self.protected_secret_digest.is_some() != !self.redaction_spans.is_empty() =>
+            {
+                return Err(SpoolFrameError::Invalid);
+            }
             _ => {}
         }
         if self

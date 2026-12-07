@@ -626,6 +626,42 @@ impl CasStore {
         Ok((window, utf8.valid && utf8.pending_len == 0))
     }
 
+    /// Exact protected source text verified from freshly redacted bytes read on demand
+    /// from an external session file (`SourceArchiveMode::ExternalIndexed`).
+    pub fn read_source_text_window_from_bytes(
+        receipt: &SourceReceipt,
+        observation: &SourceObservation,
+        protected_bytes: &[u8],
+        range: Range<u64>,
+    ) -> Result<(CasReadWindow, bool), CasError> {
+        let expected_digest = receipt.cas_ref.parse::<CasDigest>()?;
+        if CasDigest::for_protected_bytes(protected_bytes) != expected_digest {
+            return Err(CasError::StoreCorrupt);
+        }
+        let mut verifier = SourceArchiveVerifier::new(receipt, observation)?;
+        let mut utf8 = Utf8Check::default();
+        verifier.update(protected_bytes)?;
+        utf8.update(protected_bytes);
+        verifier.finish()?;
+        let total_bytes =
+            u64::try_from(protected_bytes.len()).map_err(|_| CasError::StoreCorrupt)?;
+        let start = range.start.min(total_bytes) as usize;
+        let end = range.end.min(total_bytes) as usize;
+        let bytes = if start < end {
+            protected_bytes[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok((
+            CasReadWindow {
+                bytes,
+                total_bytes,
+                encoded_bytes: total_bytes,
+            },
+            utf8.valid && utf8.pending_len == 0,
+        ))
+    }
+
     /// Verifies the same envelope/digest without retaining decoded bytes.
     /// This does not assert a format-independent bound on the decoder window.
     pub fn verify_envelope(&self, digest: &CasDigest) -> Result<u64, CasError> {
@@ -962,7 +998,10 @@ impl<'a> SourceArchiveVerifier<'a> {
             offset: 0,
             redactions: 0,
             marker_position: 0,
-            minimum_redactions: if receipt.archive_mode == SourceArchiveMode::Redacted {
+            minimum_redactions: if matches!(
+                receipt.archive_mode,
+                SourceArchiveMode::Redacted | SourceArchiveMode::ExternalIndexed
+            ) {
                 receipt.redaction_spans.len()
             } else {
                 0

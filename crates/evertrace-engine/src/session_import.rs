@@ -103,6 +103,87 @@ pub(crate) fn qualified_roots_for_kind(
         .collect()
 }
 
+pub(crate) enum ExternalSliceError {
+    Limit,
+    Unavailable,
+}
+
+/// Reads and re-protects an `ExternalIndexed` session transcript byte range on demand
+/// from one of the confined external source roots, verifying the protected CAS digest
+/// and revalidating file identity before returning.
+pub(crate) fn read_external_indexed_protected_bytes(
+    cas_dir: &Path,
+    roots: &[PathBuf],
+    relative: &Path,
+    receipt: &evertrace_domain::evidence::SourceReceipt,
+    max_bytes: Option<u64>,
+    deadline: Instant,
+    mut check: impl FnMut() -> Result<(), ExternalSliceError>,
+) -> Result<Vec<u8>, ExternalSliceError> {
+    let byte_range = receipt
+        .source_byte_range
+        .as_ref()
+        .ok_or(ExternalSliceError::Unavailable)?;
+    let raw_len = byte_range
+        .end
+        .checked_sub(byte_range.start)
+        .filter(|&len| len > 0 && len <= MAX_RECORD_BYTES as u64 + 1)
+        .ok_or(ExternalSliceError::Unavailable)?;
+    if max_bytes.is_some_and(|limit| raw_len > limit) {
+        return Err(ExternalSliceError::Limit);
+    }
+    let keys_dir = cas_dir
+        .parent()
+        .ok_or(ExternalSliceError::Unavailable)?
+        .join("keys");
+    let key = evertrace_capture::DeviceKeyStore::new(keys_dir)
+        .load()
+        .map_err(|_| ExternalSliceError::Unavailable)?;
+    let expected_digest = evertrace_capture::CasStore::parse_digest(&receipt.cas_ref)
+        .map_err(|_| ExternalSliceError::Unavailable)?;
+
+    for root_path in roots {
+        check()?;
+        let Ok(root) = ConfinedRoot::open_external_source(root_path) else {
+            continue;
+        };
+        let Ok(Some(identity)) = root.probe_regular_file(relative, deadline) else {
+            continue;
+        };
+        if identity.size < byte_range.end {
+            continue;
+        }
+        let Ok(chunk) = root.read_range(
+            relative,
+            identity,
+            byte_range.start,
+            raw_len as usize,
+            deadline,
+        ) else {
+            continue;
+        };
+        if chunk.bytes.len() as u64 != raw_len {
+            continue;
+        }
+        let raw_line = chunk.bytes.strip_suffix(b"\n").unwrap_or(&chunk.bytes);
+        let Ok(protected) = evertrace_capture::protect(raw_line, &key) else {
+            continue;
+        };
+        let bytes = protected.protected_bytes();
+        if max_bytes.is_some_and(|limit| bytes.len() as u64 > limit) {
+            return Err(ExternalSliceError::Limit);
+        }
+        if CasDigest::for_protected_bytes(bytes) != expected_digest {
+            continue;
+        }
+        root.revalidate_file(relative, identity)
+            .map_err(|_| ExternalSliceError::Unavailable)?;
+        check()?;
+        return Ok(bytes.to_vec());
+    }
+    Err(ExternalSliceError::Unavailable)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionCatalogBudget {
     pub max_entries: usize,

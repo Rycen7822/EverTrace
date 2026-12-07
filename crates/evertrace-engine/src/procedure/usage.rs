@@ -3110,24 +3110,18 @@ pub(crate) fn procedure_usage_candidates(
             current.insert(id, row);
         }
     }
-    for (task, seq) in snapshot
-        .source_receipts()
-        .map(|(receipt, seq)| (receipt.task_id, seq))
-        .chain(
-            snapshot
-                .evidence_surfaces()
-                .map(|(surface, seq)| (surface.task_id, seq)),
-        )
-    {
+    if current.is_empty() {
+        return Some(ProcedureUsageCandidates {
+            rows: Vec::new(),
+            context_watermarks,
+        });
+    }
+    for (task_id, seq) in snapshot.source_task_watermarks() {
         if std::time::Instant::now() >= deadline {
             return None;
         }
-        if let Some(task) = task {
-            let watermark = context_watermarks
-                .entry((task.to_string(), None))
-                .or_insert(0);
-            *watermark = (*watermark).max(seq);
-        }
+        let watermark = context_watermarks.entry((task_id, None)).or_insert(0);
+        *watermark = (*watermark).max(seq);
     }
     Some(ProcedureUsageCandidates {
         rows: current.into_values().collect(),

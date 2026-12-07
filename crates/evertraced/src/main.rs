@@ -34,7 +34,8 @@ use std::{
 
 use evertrace_engine::{
     BackgroundScheduler, EngineService, McpActionService, McpBindingAuthority, RecallCueService,
-    RecoveryActionService, RecoveryBarrierService, RuntimeMode, SessionImportWorker, open_writer,
+    RecoveryActionService, RecoveryBarrierService, RuntimeMode, SessionImportWorker,
+    open_writer_with_options,
     recall::spawn_recall_worker_with_config,
     session_import::{SessionCatalogService, SessionImportAdminService},
     spawn_writer,
@@ -117,7 +118,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let shutdown_signal = wait_for_signal()?;
     tokio::pin!(shutdown_signal);
-    let mut writer = open_writer(&data_dir).await?;
+    let mut writer = open_writer_with_options(
+        &data_dir,
+        evertrace_store::StoreOpenOptions {
+            verify_journal: args.verify_journal,
+        },
+    )
+    .await?;
     evertrace_engine::semantic::reconcile_support_on_startup(
         &mut writer,
         engine.effective_config().hash(),
@@ -309,20 +316,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         vitality: Some(Arc::clone(&vitality)),
     });
 
-    let recall_worker = Some(spawn_recall_worker_with_config(
-        writer_handle.as_ref().ok_or("writer unavailable")?.clone(),
-        runtime_snapshot.as_ref().clone(),
-        data_dir.clone(),
-        Some(Arc::clone(&config_reload)),
-        Some(Arc::clone(&current_session_catalog_report)),
-    ));
-    let background_scheduler_task = Some(tokio::spawn(
-        scheduler.run(session_import_wakeup_rx, session_import_shutdown_rx),
-    ));
-    let ingest_task = Some(tokio::spawn(ingestor.run(
-        Arc::clone(&dispatch_gate),
-        session_import_shutdown_tx.subscribe(),
-    )));
+    let (recall_worker, background_scheduler_task, ingest_task) = if args.browse_only {
+        tracing::info!(
+            target: "evertrace_lifecycle",
+            "browse-only mode enabled; background scheduler, ingest, and recall workers paused"
+        );
+        (None, None, None)
+    } else {
+        (
+            Some(spawn_recall_worker_with_config(
+                writer_handle.as_ref().ok_or("writer unavailable")?.clone(),
+                runtime_snapshot.as_ref().clone(),
+                data_dir.clone(),
+                Some(Arc::clone(&config_reload)),
+                Some(Arc::clone(&current_session_catalog_report)),
+            )),
+            Some(tokio::spawn(
+                scheduler.run(session_import_wakeup_rx, session_import_shutdown_rx),
+            )),
+            Some(tokio::spawn(ingestor.run(
+                Arc::clone(&dispatch_gate),
+                session_import_shutdown_tx.subscribe(),
+            ))),
+        )
+    };
     let server_task = Some(tokio::spawn(server.run_dispatch_with_context(
         shutdown_rx,
         move |context, request_id, command| {
@@ -333,6 +350,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut handles = RuntimeHandles {
         config_path,
         data_dir,
+        browse_only: args.browse_only,
         config_reload,
         runtime_snapshot,
         current_session_catalog_report,
@@ -391,6 +409,8 @@ async fn stop_writer(
 struct StartupArgs {
     config: Option<PathBuf>,
     maintenance: bool,
+    browse_only: bool,
+    verify_journal: bool,
 }
 
 impl StartupArgs {
@@ -398,6 +418,8 @@ impl StartupArgs {
         let mut values = env::args_os().skip(1);
         let mut config = None;
         let mut maintenance = false;
+        let mut browse_only = false;
+        let mut verify_journal = false;
         while let Some(value) = values.next() {
             if value == "--config" && config.is_none() {
                 config = Some(PathBuf::from(
@@ -405,13 +427,21 @@ impl StartupArgs {
                 ));
             } else if value == "--maintenance" && !maintenance {
                 maintenance = true;
+            } else if value == "--browse-only" && !browse_only {
+                browse_only = true;
+            } else if value == "--verify-journal" && !verify_journal {
+                verify_journal = true;
             } else {
-                return Err("usage: evertraced [--config PATH] [--maintenance]");
+                return Err(
+                    "usage: evertraced [--config PATH] [--maintenance] [--browse-only] [--verify-journal]",
+                );
             }
         }
         Ok(Self {
             config,
             maintenance,
+            browse_only,
+            verify_journal,
         })
     }
 }

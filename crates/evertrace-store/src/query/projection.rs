@@ -209,12 +209,7 @@ fn derive_l0002_projection_rows_inner(
                         if let Some(wt_id) = value.worktree_instance_id {
                             note_endpoint(&mut endpoint_seqs, wt_id.to_string(), seq);
                         }
-                        latest(
-                            &mut receipts,
-                            value.source_receipt_id,
-                            Arc::clone(value),
-                            seq,
-                        );
+                        latest(&mut receipts, value.source_receipt_id, value, seq);
                         continue;
                     }
                 }
@@ -238,7 +233,7 @@ fn derive_l0002_projection_rows_inner(
                         latest(
                             &mut surfaces,
                             value.source_observation_revision_ref,
-                            Arc::clone(value),
+                            value,
                             seq,
                         );
                         continue;
@@ -512,7 +507,9 @@ fn derive_l0002_projection_rows_inner(
         let receipt = receipts_by_observation
             .get(&observation_id)
             .ok_or(StoreError::StoreCorrupt)?;
-        search.insert(surface_row(&surface, receipt, seq)?);
+        if super::should_index_surface_for_search(receipt) {
+            search.insert(surface_row(&surface, receipt, seq)?);
+        }
     }
     Ok(L0002ProjectionSnapshot {
         frontier,

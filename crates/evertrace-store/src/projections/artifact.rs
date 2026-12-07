@@ -115,16 +115,16 @@ pub(crate) fn validate_relations(input: ArtifactRelationInputs<'_>) -> Result<()
     Ok(())
 }
 
-fn observation_receipt<'a>(
-    input: &'a ArtifactRelationInputs<'a>,
+fn observation_receipt(
+    input: &ArtifactRelationInputs<'_>,
     id: SourceObservationId,
-) -> Result<&'a SourceReceipt, StoreError> {
-    let observation = &input
+) -> Result<std::sync::Arc<SourceReceipt>, StoreError> {
+    let observation = input
         .source_observations
         .get(&id)
         .ok_or(StoreError::StoreCorrupt)?
         .0;
-    let receipt = &input
+    let receipt = input
         .source_receipts
         .get(&observation.source_receipt_ref)
         .ok_or(StoreError::StoreCorrupt)?

@@ -873,7 +873,8 @@ async fn protected_archive_export(
     let archived = imported.data_rows().find(|row| {
         row.object_kind.as_deref() == Some("source_receipt") && row.payload_json.as_deref().is_some_and(|json| {
             matches!(serde_json::from_str::<JournalPayload>(json), Ok(JournalPayload::SourceReceiptRecorded(receipt))
-                if evertrace_store::is_session_import_source(receipt.source_instance_id.as_str()))
+                if evertrace_store::is_session_import_source(receipt.source_instance_id.as_str())
+                    && receipt.observation_role == evertrace_domain::evidence::ObservationRole::Message)
         })
     }).unwrap();
     let selection = vec![evertrace_engine::HumanExportSelection {
@@ -885,6 +886,12 @@ async fn protected_archive_export(
     else {
         panic!("receipt")
     };
+    let live_export = import_service.export(selection.clone()).await;
+    assert_eq!(
+        live_export.status,
+        evertrace_engine::HumanExportStatus::Published,
+        "{live_export:?}"
+    );
     std::fs::remove_file(transcript).unwrap();
     let capture_frontier = imported.frontier;
     let mut data_identity = None;
@@ -1005,11 +1012,17 @@ async fn protected_archive_export(
         }
     }
     assert_eq!(checked_count, 16);
+    // Under ExternalIndexed mode, deleting the original external transcript degrades
+    // exact raw-source export gracefully while metadata remains readable.
     let archived_export = import_service.export(selection.clone()).await;
     assert_eq!(
         archived_export.status,
-        evertrace_engine::HumanExportStatus::Published,
+        evertrace_engine::HumanExportStatus::Failed,
         "{archived_export:?}"
+    );
+    assert_eq!(
+        archived_export.reason.as_deref(),
+        Some("protected_content_unavailable_or_corrupt")
     );
     let independent_task_id = TaskId::new_v7();
     let independent_task = Task {

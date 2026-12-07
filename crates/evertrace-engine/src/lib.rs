@@ -29,7 +29,7 @@ pub use jobs::{
     JobResultDisposition, RecoveryAction, SessionImportBudget, SessionImportError,
     SessionImportProgress, SessionImportWorker, SupportClosureAction, SynthesisPlanner,
     WriterActorError, WriterHandle, WriterTask, classify_job_result, expired_leases, open_writer,
-    spawn_writer, support_closure_result,
+    open_writer_with_options, spawn_writer, support_closure_result,
 };
 pub use maintenance::{
     BackgroundLane, BackgroundProgress, BackgroundScheduler, BackgroundSchedulerError,

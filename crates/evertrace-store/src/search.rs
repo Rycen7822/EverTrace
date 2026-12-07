@@ -1456,6 +1456,7 @@ pub fn build_evidence_surface(
     if !surface_eligible
         || receipt.unsupported_record_classification.is_some()
         || receipt.archive_mode == SourceArchiveMode::Redacted
+        || !receipt.redaction_spans.is_empty()
     {
         return Ok(None);
     }

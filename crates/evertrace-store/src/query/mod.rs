@@ -10,7 +10,8 @@ pub use derive::{
     scoped_procedure_usage_root, scoped_research_source,
 };
 pub(crate) use derive::{
-    exact_identifier_row_with_payload, surface_row, wiki_search_row_from_atoms,
+    exact_identifier_row_with_payload, should_index_surface_for_search, surface_row,
+    wiki_search_row_from_atoms,
 };
 pub(crate) use projection::derive_l0002_from_store_state;
 pub use projection::{L0002ProjectionSnapshot, derive_l0002_projections, object_projection_hash};

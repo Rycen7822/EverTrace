@@ -189,7 +189,7 @@ impl InventoryAdmission<'_> {
                             && fact
                                 .evidence_refs
                                 .contains(&format!("session:{}", receipt.source_session_ref))
-                            && fact_seq <= seq
+                            && fact_seq <= &seq
                             && fact.recorded_at_us
                                 <= receipt.event_time_us.min(receipt.recorded_at_us)
                     })

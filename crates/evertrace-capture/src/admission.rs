@@ -332,6 +332,7 @@ impl CaptureRuntime {
             &protected,
             cas_digest.clone(),
             pending.clone(),
+            false,
         )?;
         if let Some((_, routing_hint)) = isolated {
             let segment = self
@@ -550,7 +551,69 @@ pub fn prepare_direct_record(
         &protected,
         cas_digest,
         None,
+        false,
     )
+}
+
+/// Prepares an external-indexed session record without writing any blob into `data/cas/`.
+/// Returns the `SpoolRecord` (marked `SourceArchiveMode::ExternalIndexed`) together with the
+/// freshly redacted protected payload bytes for immediate in-memory surface extraction.
+pub fn prepare_external_indexed_record(
+    snapshot: &RuntimeSnapshot,
+    key: &DeviceKey,
+    input: CaptureRecordInput,
+    command_id: CommandId,
+) -> Result<(SpoolRecord, Vec<u8>), CaptureError> {
+    validate_input(&input)?;
+    let recorded_at_us = now_us()?;
+    let spool_record_id = input
+        .spool_record_id
+        .clone()
+        .unwrap_or_else(|| Uuid::now_v7().hyphenated().to_string());
+    let source_instance_id = SourceInstanceId::parse(&input.source_instance_id)
+        .map_err(|_| CaptureError::InvalidInput)?;
+    let source_revision =
+        SourceRevision::parse(&input.source_revision).map_err(|_| CaptureError::InvalidInput)?;
+    let (source_record_identity, identity_strength) = resolve_record_identity(
+        input.source_record_identity.as_deref(),
+        input.identity_strength,
+        &spool_record_id,
+    )?;
+    let observation_id = source_observation_id(
+        &source_instance_id,
+        &source_revision,
+        &source_record_identity,
+    )
+    .map_err(|_| CaptureError::InvalidInput)?;
+    let observation_hint = input
+        .source_observation_id_hint
+        .as_deref()
+        .map(SourceObservationId::from_str)
+        .transpose()
+        .map_err(|_| CaptureError::InvalidInput)?;
+    if observation_hint.is_some_and(|hint| hint != observation_id) {
+        return Err(CaptureError::InvalidInput);
+    }
+    let protected = protect(&input.raw_payload, key)?;
+    let cas_digest = crate::CasDigest::for_protected_bytes(protected.protected_bytes()).as_hex();
+    let record = build_spool_record(
+        snapshot.generation,
+        command_id,
+        recorded_at_us,
+        spool_record_id,
+        source_instance_id,
+        source_revision,
+        source_record_identity,
+        identity_strength,
+        observation_id,
+        observation_hint,
+        &input,
+        &protected,
+        cas_digest,
+        None,
+        true,
+    )?;
+    Ok((record, protected.protected_bytes().to_vec()))
 }
 
 fn resolve_record_identity(
@@ -593,10 +656,15 @@ fn build_spool_record(
     protected: &crate::ProtectedPayload,
     cas_digest: String,
     pending: Option<RecoveryPreflightCandidate>,
+    external_indexed: bool,
 ) -> Result<SpoolRecord, CaptureError> {
-    let archive_mode = match protected.archive_mode() {
-        crate::ArchiveMode::Exact => SourceArchiveMode::Exact,
-        crate::ArchiveMode::Redacted => SourceArchiveMode::Redacted,
+    let archive_mode = if external_indexed {
+        SourceArchiveMode::ExternalIndexed
+    } else {
+        match protected.archive_mode() {
+            crate::ArchiveMode::Exact => SourceArchiveMode::Exact,
+            crate::ArchiveMode::Redacted => SourceArchiveMode::Redacted,
+        }
     };
     let protected_secret_digest = protected.protected_secret_digest().map(|value| hex(&value));
     let redaction_spans = protected

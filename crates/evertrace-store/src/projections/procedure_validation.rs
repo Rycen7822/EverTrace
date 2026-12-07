@@ -568,8 +568,8 @@ impl ProcedureRelationInputs<'_> {
                     self.source_observations
                         .get(id)
                         .is_none_or(|(observation, seq)| {
-                            *seq <= exposure_watermark
-                                || *seq >= as_of_seq
+                            seq <= exposure_watermark
+                                || seq >= as_of_seq
                                 || history
                                     .first_returned_times
                                     .get(&usage.procedure_usage_id)
@@ -577,7 +577,7 @@ impl ProcedureRelationInputs<'_> {
                                         self.source_receipts
                                             .get(&observation.source_receipt_ref)
                                             .is_none_or(|(receipt, seq)| {
-                                                *seq >= as_of_seq
+                                                seq >= as_of_seq
                                                     || receipt.recorded_at_us <= *returned_at
                                             })
                                     })
@@ -717,10 +717,10 @@ impl ProcedureRelationInputs<'_> {
                         return false;
                     };
                     let receipt_id = &observation.source_receipt_ref;
-                    *observation_seq < as_of_seq
+                    observation_seq < as_of_seq
                         && self.source_receipts.get(receipt_id).is_some_and(
                             |(receipt, receipt_seq)| {
-                                *receipt_seq < as_of_seq
+                                receipt_seq < as_of_seq
                                     && receipt.source_observation_id == *id
                                     && result.raw_cas_refs.iter().any(|cas| {
                                         evertrace_domain::evidence::hex(&cas.as_digest())

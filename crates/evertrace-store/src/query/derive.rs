@@ -754,6 +754,14 @@ fn normalized_lifecycle(value: Option<&str>) -> &'static str {
     }
 }
 
+/// Session transcripts (`PiSessionJsonl` / `CodexSessionJsonl`) only index core human/assistant
+/// conversation messages (`ObservationRole::Message`) in `search_rows` / `search_fts`, avoiding
+/// tens of thousands of tool-output / state-probe search entries.
+pub(crate) fn should_index_surface_for_search(receipt: &SourceReceipt) -> bool {
+    !receipt.source_kind.is_session_transcript()
+        || receipt.observation_role == evertrace_domain::evidence::ObservationRole::Message
+}
+
 pub(crate) fn surface_row(
     surface: &EvidenceSurface,
     receipt: &SourceReceipt,

@@ -23,5 +23,11 @@
   {% if not content.next_cursor %} disabled{% endif %}>下一段</button>
 </div>
 <pre class="chunk-text"></pre>
-{% else %}<p class="state muted">正文当前不可用（{{ content.state }}）。</p>{% endif %}
+{% else %}<p class="state muted">
+  {%- if content.representation == 'source_text' -%}
+    原始会话文件已缺失或变更，无法加载原文，但不影响已提炼的记忆与摘要（{{ content.state }}）。
+  {%- else -%}
+    正文当前不可用（{{ content.state }}）。
+  {%- endif -%}
+</p>{% endif %}
 </section>

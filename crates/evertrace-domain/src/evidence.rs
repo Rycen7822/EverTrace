@@ -340,6 +340,7 @@ pub enum SourceRevisionMode {
 pub enum SourceArchiveMode {
     Exact,
     Redacted,
+    ExternalIndexed,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1652,6 +1653,11 @@ fn validate_redaction(
             return Err(EvidenceError::InvalidRedaction);
         }
         SourceArchiveMode::Redacted if protected_secret_digest.is_none() || spans.is_empty() => {
+            return Err(EvidenceError::InvalidRedaction);
+        }
+        SourceArchiveMode::ExternalIndexed
+            if protected_secret_digest.is_some() != !spans.is_empty() =>
+        {
             return Err(EvidenceError::InvalidRedaction);
         }
         _ => {}

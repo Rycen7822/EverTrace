@@ -4,7 +4,9 @@
 //! Authoritative journal storage and the native derived search projection.
 
 pub mod backup;
+pub(crate) mod cold_facts;
 pub mod command;
+pub mod compact;
 pub mod connection;
 pub mod fts;
 pub mod journal;
@@ -30,7 +32,9 @@ pub use backup::{
     QUIESCED_BACKUP_ALGORITHM_REVISION, QUIESCED_BACKUP_CREATE_JOB_KIND,
     QUIESCED_BACKUP_VERIFY_JOB_KIND, verify_backup,
 };
+pub use cold_facts::SourceReceiptIdleSummary;
 pub use command::*;
+pub use compact::{CompactSummary, compact_externalized_sessions};
 pub use connection::StoreReadHandle;
 pub use journal::{JOURNAL_TABLE, JournalRow};
 pub use objects::{OBJECTS_TABLE, ObjectRow, ObjectRowClass};
@@ -75,5 +79,5 @@ pub use vitality::{
 pub use writer::{
     ClosedJournalWriter, CommittedCommand, JournalWriter, MAX_COMMITTED_COMMAND_READ,
     NativeDiagnosticTable, NativeDiagnostics, NormalSearchCandidateRequest,
-    NormalSearchReadContext, SiblingWriterLock,
+    NormalSearchReadContext, SiblingWriterLock, StoreOpenOptions,
 };

@@ -1,7 +1,7 @@
 //! Bounded retention maintenance. A mark is process-local and never survives restart.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -9,10 +9,81 @@ use evertrace_capture::{CasStore, MaintenanceGuard, cas::CasGcCandidate};
 
 use crate::{JournalPayload, StoreError, sqlite_state::SqliteHandle};
 
+pub const HOOK_CAS_RETENTION_US: i64 = 7 * 24 * 60 * 60 * 1_000_000;
+
+pub(crate) fn is_expired_distilled_hook_receipt(
+    receipt: &evertrace_domain::evidence::SourceReceipt,
+    source_event_seq: u64,
+    distilled_hook_watermarks: &BTreeMap<String, u64>,
+    cutoff_us: Option<i64>,
+) -> bool {
+    let Some(cutoff_us) = cutoff_us else {
+        return false;
+    };
+    matches!(
+        receipt.source_kind,
+        evertrace_domain::evidence::EvidenceSourceKind::PiHook
+            | evertrace_domain::evidence::EvidenceSourceKind::CodexHook
+    ) && receipt.recorded_at_us < cutoff_us
+        && distilled_hook_watermarks
+            .get(&receipt.source_session_ref)
+            .is_some_and(|&wm| source_event_seq <= wm)
+}
+
+pub(crate) fn distilled_hook_session_watermarks(
+    snapshot: &crate::ProjectionSnapshot,
+) -> Result<BTreeMap<String, u64>, StoreError> {
+    let mut digested_episodes = BTreeSet::new();
+    let mut episodes = Vec::new();
+    for row in snapshot.data_rows() {
+        let Some(kind) = row.object_kind.as_deref() else {
+            continue;
+        };
+        if kind != "semantic_digest" && kind != "work_episode" {
+            continue;
+        }
+        let payload_json = row
+            .payload_json
+            .as_deref()
+            .ok_or(StoreError::StoreCorrupt)?;
+        let payload: JournalPayload =
+            serde_json::from_str(payload_json).map_err(|_| StoreError::StoreCorrupt)?;
+        match payload {
+            JournalPayload::SemanticDigestRecorded(digest)
+                if digest.status
+                    != evertrace_domain::semantic::SemanticDigestStatus::RejectedInvalid =>
+            {
+                if let Some(episode_id) = digest.episode_id {
+                    digested_episodes.insert(episode_id);
+                }
+            }
+            JournalPayload::WorkEpisodeRecorded(episode) => {
+                episodes.push(episode);
+            }
+            _ => {}
+        }
+    }
+    let mut watermarks = BTreeMap::<String, u64>::new();
+    for episode in episodes {
+        if !digested_episodes.contains(&episode.episode_id) {
+            continue;
+        }
+        for session_id in episode.session_ids {
+            watermarks
+                .entry(session_id)
+                .and_modify(|wm| *wm = (*wm).max(episode.source_watermark))
+                .or_insert(episode.source_watermark);
+        }
+    }
+    Ok(watermarks)
+}
+
 pub(crate) async fn historical_cas_refs(
     sqlite: &SqliteHandle,
     frontier: u64,
     candidates: &BTreeSet<String>,
+    distilled_hook_watermarks: &BTreeMap<String, u64>,
+    hook_expiry_cutoff_us: Option<i64>,
 ) -> Result<BTreeSet<String>, StoreError> {
     let mut retained = BTreeSet::new();
     let mut after = 0_u64;
@@ -65,7 +136,17 @@ pub(crate) async fn historical_cas_refs(
                 let mut refs = BTreeSet::new();
                 match payload {
                     JournalPayload::SourceReceiptRecorded(value) => {
-                        refs.insert(value.cas_ref);
+                        if value.archive_mode
+                            != evertrace_domain::evidence::SourceArchiveMode::ExternalIndexed
+                            && !is_expired_distilled_hook_receipt(
+                                &value,
+                                row.seq,
+                                distilled_hook_watermarks,
+                                hook_expiry_cutoff_us,
+                            )
+                        {
+                            refs.insert(value.cas_ref);
+                        }
                     }
                     JournalPayload::WorkArtifactRecorded(value) => {
                         if let Some(id) = value.revision.content_blob_ref {
@@ -857,9 +938,98 @@ mod tests {
             .overwrite_rows_for_test(&rows)
             .unwrap();
         assert!(
-            historical_cas_refs(&sqlite, frontier, &BTreeSet::new())
+            historical_cas_refs(&sqlite, frontier, &BTreeSet::new(), &BTreeMap::new(), None,)
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn distilled_hook_cas_blobs_expire_while_undistilled_remain_retained() {
+        use evertrace_domain::evidence::{
+            CaptureCompleteness, EvidenceByteRange, EvidenceSourceKind, IdentityStrength,
+            ObservationRole, SourceArchiveMode, SourceInstanceId, SourceReceipt, SourceRevision,
+            SourceRevisionMode, source_observation_id, source_receipt_id,
+        };
+        let mk_receipt = |kind: EvidenceSourceKind, session: &str, recorded_at_us: i64| {
+            let instance = SourceInstanceId::parse(format!("hook-{session}")).unwrap();
+            let rev = SourceRevision::parse("rev-1").unwrap();
+            let rec_id = evertrace_domain::evidence::SourceRecordIdentity::parse("rec-1").unwrap();
+            SourceReceipt {
+                source_receipt_id: source_receipt_id(&instance, &rev, &rec_id).unwrap(),
+                source_observation_id: source_observation_id(&instance, &rev, &rec_id).unwrap(),
+                source_instance_id: instance,
+                source_kind: kind,
+                identity_domain: "pi-hook-delivery-v1".into(),
+                source_ref: "hook".into(),
+                source_session_ref: session.into(),
+                source_revision: rev,
+                source_record_identity: rec_id,
+                identity_strength: IdentityStrength::StableNative,
+                source_sequence: 1,
+                source_sequence_origin: None,
+                task_id: None,
+                repository_instance_id: None,
+                worktree_instance_id: None,
+                source_byte_range: None,
+                spool_byte_range: EvidenceByteRange { start: 0, end: 10 },
+                source_revision_mode: SourceRevisionMode::Append,
+                previous_source_revision: None,
+                close_watermark: None,
+                observation_role: ObservationRole::Message,
+                unsupported_record_classification: None,
+                capture_completeness: CaptureCompleteness::Complete,
+                archive_mode: SourceArchiveMode::Exact,
+                cas_ref: "a".repeat(64),
+                protected_length: 10,
+                protected_presentation: None,
+                original_length: 10,
+                protected_secret_digest: None,
+                redaction_spans: Vec::new(),
+                adapter_revision: 1,
+                adapter_manifest_ref: "manifest".into(),
+                eligible_event_manifest_ref: "eligible".into(),
+                parser_revision: 1,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                protection_key_generation: 1,
+                event_time_us: recorded_at_us,
+                recorded_at_us,
+                event_time_provenance: None,
+                lifecycle: None,
+            }
+        };
+        let mut distilled = BTreeMap::new();
+        distilled.insert("sess-distilled".to_owned(), 100_u64);
+        let cutoff = Some(10_000_000_i64);
+
+        // Old PiHook covered by distilled watermark expires.
+        let old_pi = mk_receipt(EvidenceSourceKind::PiHook, "sess-distilled", 5_000_000);
+        assert!(is_expired_distilled_hook_receipt(
+            &old_pi, 80, &distilled, cutoff
+        ));
+        // Sequence past distilled watermark stays retained.
+        assert!(!is_expired_distilled_hook_receipt(
+            &old_pi, 101, &distilled, cutoff
+        ));
+        // Recent PiHook within grace window stays retained.
+        let recent_pi = mk_receipt(EvidenceSourceKind::PiHook, "sess-distilled", 15_000_000);
+        assert!(!is_expired_distilled_hook_receipt(
+            &recent_pi, 80, &distilled, cutoff
+        ));
+        // Undistilled session stays retained.
+        let undistilled = mk_receipt(EvidenceSourceKind::CodexHook, "sess-other", 1_000_000);
+        assert!(!is_expired_distilled_hook_receipt(
+            &undistilled,
+            50,
+            &distilled,
+            cutoff
+        ));
+        // Non-hook evidence (e.g. WebAcceptance / Other) never expires via hook rule.
+        let other = mk_receipt(EvidenceSourceKind::Other, "sess-distilled", 1_000_000);
+        assert!(!is_expired_distilled_hook_receipt(
+            &other, 50, &distilled, cutoff
+        ));
     }
 }

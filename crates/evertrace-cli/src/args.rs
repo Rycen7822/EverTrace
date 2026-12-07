@@ -21,6 +21,7 @@ pub enum Command {
         refresh_host: Option<RefreshHostSpec>,
     },
     Upgrade,
+    Compact,
     Install {
         host: Option<HostTarget>,
         host_executable: PathBuf,
@@ -194,6 +195,7 @@ impl Args {
                 host: parse_uninstall_host(&mut values)?,
             },
             b"--upgrade" => Command::Upgrade,
+            b"--compact" => Command::Compact,
             b"--backup" => match values.next().as_deref().and_then(|value| value.to_str()) {
                 Some("create") => Command::BackupCreate,
                 Some("verify") => Command::BackupVerify {
@@ -496,6 +498,8 @@ Modes:
   --uninstall [--host codex|pi|all]
   --upgrade
       Verify the existing native store offline.
+  --compact
+      Compact legacy session transcripts to external indexes and reclaim CAS/SQLite space offline.
   --backup create
   --backup verify BACKUP_JOB_ID
   --restore BACKUP_PATH
@@ -583,6 +587,8 @@ mod tests {
             }
         ));
         assert_eq!(parse(&["--upgrade"]).unwrap().command, Command::Upgrade);
+        assert_eq!(parse(&["--compact"]).unwrap().command, Command::Compact);
+        assert!(usage().contains("--compact"));
         assert!(parse(&["--upgrade", "--check", "/package"]).is_err());
         assert!(parse(&["--upgrade", "--live-host", "/host"]).is_err());
     }

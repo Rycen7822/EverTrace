@@ -54,6 +54,7 @@ pub(crate) struct DaemonServices {
 pub(crate) struct RuntimeHandles {
     pub config_path: PathBuf,
     pub data_dir: PathBuf,
+    pub browse_only: bool,
     pub config_reload: Arc<ConfigReloadService>,
     pub runtime_snapshot: Arc<evertrace_engine::RuntimeSnapshot>,
     pub current_session_catalog_report: Arc<RwLock<Option<evertrace_engine::CodexCapabilities>>>,
@@ -233,7 +234,7 @@ where
                     Ok(None) => { last_watch_failure = None; }
                 }
             }
-            result = handles.ingest_task.as_mut().expect("ingest task present") => {
+            result = async { handles.ingest_task.as_mut().expect("ingest task").await }, if handles.ingest_task.is_some() => {
                 let _ = handles.ingest_task.take();
                 return match result {
                     Ok(Ok(())) => Err("ordinary ingest stopped unexpectedly".into()),
@@ -256,14 +257,20 @@ where
                     Err(error) => Err(error.into()),
                 };
             }
-            result = handles.recall_worker.as_mut().expect("recall worker present") => {
+            result = async { handles.recall_worker.as_mut().expect("recall worker").await }, if handles.recall_worker.is_some() => {
                 let _ = handles.recall_worker.take();
                 return match result {
                     Ok(()) => Err("recall worker stopped unexpectedly".into()),
                     Err(error) => Err(error.into()),
                 };
             }
-            result = handles.background_scheduler_task.as_mut().expect("background scheduler present") => {
+            result = async {
+                handles
+                    .background_scheduler_task
+                    .as_mut()
+                    .expect("scheduler")
+                    .await
+            }, if handles.background_scheduler_task.is_some() => {
                 let _ = handles.background_scheduler_task.take();
                 return match result {
                     Ok(Ok(())) => Err("background scheduler stopped unexpectedly".into()),
@@ -301,13 +308,15 @@ where
                     request.complete_fatal();
                     return Err("writer unavailable after backup".into());
                 };
-                handles.recall_worker = Some(spawn_recall_worker_with_config(
-                    handle.clone(),
-                    handles.runtime_snapshot.as_ref().clone(),
-                    handles.data_dir.clone(),
-                    Some(Arc::clone(&handles.config_reload)),
-                    Some(Arc::clone(&handles.current_session_catalog_report)),
-                ));
+                if !handles.browse_only {
+                    handles.recall_worker = Some(spawn_recall_worker_with_config(
+                        handle.clone(),
+                        handles.runtime_snapshot.as_ref().clone(),
+                        handles.data_dir.clone(),
+                        Some(Arc::clone(&handles.config_reload)),
+                        Some(Arc::clone(&handles.current_session_catalog_report)),
+                    ));
+                }
                 if !handles.recovery_action_service.resume_after_quiesce() {
                     handles.maintenance_active.store(false, Ordering::Release);
                     drop(dispatch);

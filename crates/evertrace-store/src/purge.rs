@@ -675,7 +675,7 @@ pub(crate) fn derive_object_deletion_preview(
             .checked_add(1)
             .ok_or(StoreError::InvalidInput)?;
         suppression.insert(default_retrieval_suppression_ref_hash(
-            surface,
+            &surface,
             &receipt.0,
             DefaultRetrievalSuppressionGeneration::ContentSpanV2,
         )?);
@@ -802,6 +802,18 @@ impl ObjectDeletionState {
 
     pub(crate) const fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn current_view(&self, frontier: u64) -> ObjectDeletionCurrentView {
+        ObjectDeletionCurrentView {
+            frontier,
+            generation: self.generation,
+            events: self
+                .events
+                .iter()
+                .map(|(target, (event, _))| (*target, event.clone()))
+                .collect(),
+        }
     }
 
     pub(crate) fn apply(
@@ -1512,9 +1524,9 @@ mod tests {
             historical_source_derivation_refs(&revisions),
             vec!["current-source".to_owned(), "old-source".to_owned()]
         );
-        let empty_observations = BTreeMap::new();
-        let empty_receipts = BTreeMap::new();
-        let empty_surfaces = BTreeMap::new();
+        let empty_observations = crate::projections::SourceObservationFacts::new();
+        let empty_receipts = crate::projections::SourceReceiptFacts::new();
+        let empty_surfaces = crate::projections::EvidenceSurfaceFacts::new();
         let preview = derive_object_deletion_preview(
             target,
             revisions,

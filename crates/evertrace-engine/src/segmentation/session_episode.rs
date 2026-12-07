@@ -332,19 +332,18 @@ pub(crate) fn job_target_is_current(
     if session_import_gate(current, &job.target_revision)?.rejected {
         return Ok(false);
     }
-    let mut receipt_by_obs = BTreeMap::new();
-    let mut session_receipts = Vec::new();
-    for (receipt, seq) in current.source_receipts() {
-        if receipt.source_session_ref == job.target_revision && receipt.task_id.is_none() {
-            receipt_by_obs.insert(receipt.source_observation_id, receipt.as_ref());
-            session_receipts.push((receipt.as_ref(), seq));
-        }
-    }
+    let session_receipts = current.source_receipts_for_session_segmentation(&job.target_revision);
+    let receipt_by_obs = session_receipts
+        .iter()
+        .map(|(receipt, _)| (receipt.source_observation_id, receipt.as_ref()))
+        .collect::<BTreeMap<_, _>>();
     let (hwm_by_source, committed_obs) =
         session_hwms(current, &job.target_revision, &receipt_by_obs)?;
     let mut has_expected_first = false;
     let mut max_seq = 0_u64;
-    for (receipt, seq) in session_receipts {
+    for (receipt, seq) in &session_receipts {
+        let receipt = receipt.as_ref();
+        let seq = *seq;
         if receipt.unsupported_record_classification.is_some()
             || matches!(
                 receipt.observation_role,
@@ -396,22 +395,20 @@ fn covered_session_jobs(
     (active_sessions, deferred_llm_sessions, covered)
 }
 
-pub(crate) fn next_quiet_wake_delay(
-    current: &CurrentFacts,
+pub(crate) fn next_quiet_wake_delay_from_candidates(
+    candidates: &[SessionUncutBuffer],
     view: &RuntimeSchedulerView,
-    cas: Option<&CasStore>,
     config: &SessionSegmentationConfig,
     effective_config_hash: [u8; 32],
     now_us: i64,
-) -> Result<Option<Duration>, SessionEpisodeError> {
-    let candidates = session_candidates(current, cas, config)?;
+) -> Option<Duration> {
     if candidates.is_empty() {
-        return Ok(None);
+        return None;
     }
     let (active_sessions, deferred_llm_sessions, covered) =
         covered_session_jobs(view, effective_config_hash, now_us);
     let mut min_delay: Option<Duration> = None;
-    for buffer in &candidates {
+    for buffer in candidates {
         if active_sessions.contains(&buffer.session_id)
             || deferred_llm_sessions.contains(&buffer.session_id)
             || buffer.is_final
@@ -450,7 +447,26 @@ pub(crate) fn next_quiet_wake_delay(
             min_delay = Some(min_delay.map_or(delay, |prev| prev.min(delay)));
         }
     }
-    Ok(min_delay)
+    min_delay
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn next_quiet_wake_delay(
+    current: &CurrentFacts,
+    view: &RuntimeSchedulerView,
+    cas: Option<&CasStore>,
+    config: &SessionSegmentationConfig,
+    effective_config_hash: [u8; 32],
+    now_us: i64,
+) -> Result<Option<Duration>, SessionEpisodeError> {
+    let candidates = session_candidates(current, cas, config)?;
+    Ok(next_quiet_wake_delay_from_candidates(
+        &candidates,
+        view,
+        config,
+        effective_config_hash,
+        now_us,
+    ))
 }
 
 fn select_trigger_for_buffer(
@@ -515,11 +531,11 @@ fn build_segmentation_job(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn plan_jobs(
+pub(crate) async fn plan_jobs_from_candidates(
     writer: &WriterHandle,
     current: &CurrentFacts,
     view: &RuntimeSchedulerView,
-    cas: Option<&CasStore>,
+    candidates: &[SessionUncutBuffer],
     report: Option<&CodexCapabilities>,
     synthesis: &SynthesisPlanner,
     config: &SessionSegmentationConfig,
@@ -528,11 +544,7 @@ pub(crate) async fn plan_jobs(
     now_us: i64,
     limit: usize,
 ) -> Result<Vec<DurableJob>, SessionEpisodeError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let candidates = session_candidates(current, cas, config)?;
-    if candidates.is_empty() {
+    if limit == 0 || candidates.is_empty() {
         return Ok(Vec::new());
     }
     let llm_available = synthesis.llm.enabled && synthesis.provider.is_some();
@@ -555,7 +567,7 @@ pub(crate) async fn plan_jobs(
         if active_sessions.contains(&buffer.session_id) {
             continue;
         }
-        let forced_fallback = buffer_forces_deterministic_fallback(&buffer, config);
+        let forced_fallback = buffer_forces_deterministic_fallback(buffer, config);
         if deferred_llm_sessions.contains(&buffer.session_id) && !forced_fallback {
             continue;
         }
@@ -564,7 +576,7 @@ pub(crate) async fn plan_jobs(
         };
         let max_journal_seq = buffer.max_journal_seq();
         let generation = max_journal_seq.max(1);
-        let Some(trigger) = select_trigger_for_buffer(&buffer, config, now_us, &covered) else {
+        let Some(trigger) = select_trigger_for_buffer(buffer, config, now_us, &covered) else {
             continue;
         };
         let idempotency_key = job_idempotency_key(&buffer.session_id, first_obs, trigger);
@@ -615,7 +627,7 @@ pub(crate) async fn plan_jobs(
         active_sessions.insert(buffer.session_id.clone());
         planned.push(build_segmentation_job(
             idempotency_key,
-            buffer.session_id,
+            buffer.session_id.clone(),
             max_journal_seq,
             generation,
             use_llm.then(|| synthesis.llm.model.clone()),
@@ -629,17 +641,17 @@ pub(crate) async fn plan_jobs(
     Ok(planned)
 }
 
-struct SessionScanCache<'a> {
+struct SessionScanCache {
     import_view: SessionImportCurrentView,
     scheduler_view: RuntimeSchedulerView,
     episodes: BTreeMap<WorkEpisodeId, WorkEpisode>,
     bindings: evertrace_store::WorkBindingCurrentView,
     operations: BTreeMap<evertrace_domain::ids::OperationId, evertrace_domain::evidence::Operation>,
-    receipts_by_session: BTreeMap<String, Vec<(&'a SourceReceipt, u64)>>,
+    receipts_by_session: BTreeMap<String, Vec<(std::sync::Arc<SourceReceipt>, u64)>>,
 }
 
-impl<'a> SessionScanCache<'a> {
-    fn from_current(current: &'a CurrentFacts) -> Result<Self, SessionEpisodeError> {
+impl SessionScanCache {
+    fn from_current(current: &CurrentFacts) -> Result<Self, SessionEpisodeError> {
         let import_view =
             SessionImportCurrentView::from_rows(current.frontier(), current.other_rows())
                 .map_err(|_| SessionEpisodeError::Store)?;
@@ -657,14 +669,15 @@ impl<'a> SessionScanCache<'a> {
         } else {
             current_operations(current)?
         };
-        let mut receipts_by_session: BTreeMap<String, Vec<(&'a SourceReceipt, u64)>> =
+        let mut receipts_by_session: BTreeMap<String, Vec<(std::sync::Arc<SourceReceipt>, u64)>> =
             BTreeMap::new();
-        for (receipt, seq) in current.source_receipts() {
-            if receipt.task_id.is_none() && !receipt.source_session_ref.trim().is_empty() {
-                receipts_by_session
-                    .entry(receipt.source_session_ref.clone())
-                    .or_default()
-                    .push((receipt.as_ref(), seq));
+        for session_id in current.distinct_receipt_sessions() {
+            if session_import_gate_from_views(&import_view, &scheduler_view, &session_id).rejected {
+                continue;
+            }
+            let session_receipts = current.source_receipts_for_session_segmentation(&session_id);
+            if !session_receipts.is_empty() {
+                receipts_by_session.insert(session_id, session_receipts);
             }
         }
         Ok(Self {
@@ -731,17 +744,15 @@ pub(crate) fn derive_session_buffer(
     if import_state.rejected {
         return Ok(None);
     }
-    let session_receipts = current
-        .source_receipts()
-        .filter(|(receipt, _)| {
-            receipt.source_session_ref == session_id && receipt.task_id.is_none()
-        })
-        .map(|(receipt, seq)| (receipt.as_ref(), seq))
-        .collect::<Vec<_>>();
+    let session_receipts = current.source_receipts_for_session_segmentation(session_id);
     if session_receipts.is_empty() {
         return Ok(None);
     }
-    let receipt_by_obs = session_receipts
+    let session_receipt_refs = session_receipts
+        .iter()
+        .map(|(receipt, seq)| (receipt.as_ref(), *seq))
+        .collect::<Vec<_>>();
+    let receipt_by_obs = session_receipt_refs
         .iter()
         .map(|&(receipt, _)| (receipt.source_observation_id, receipt))
         .collect::<BTreeMap<_, _>>();
@@ -750,7 +761,7 @@ pub(crate) fn derive_session_buffer(
         current,
         cas,
         session_id,
-        &session_receipts,
+        &session_receipt_refs,
         import_state.imported_and_idle,
         &hwm_by_source,
         &committed_obs,
@@ -762,8 +773,8 @@ fn derive_session_buffer_with_cache(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
     session_id: &str,
-    session_receipts: &[(&SourceReceipt, u64)],
-    cache: &SessionScanCache<'_>,
+    session_receipts: &[(std::sync::Arc<SourceReceipt>, u64)],
+    cache: &SessionScanCache,
     config: &SessionSegmentationConfig,
 ) -> Result<Option<SessionUncutBuffer>, SessionEpisodeError> {
     if session_id.trim().is_empty() || session_receipts.is_empty() {
@@ -773,7 +784,11 @@ fn derive_session_buffer_with_cache(
     if import_state.rejected {
         return Ok(None);
     }
-    let receipt_by_obs = session_receipts
+    let session_receipt_refs = session_receipts
+        .iter()
+        .map(|(receipt, seq)| (receipt.as_ref(), *seq))
+        .collect::<Vec<_>>();
+    let receipt_by_obs = session_receipt_refs
         .iter()
         .map(|&(receipt, _)| (receipt.source_observation_id, receipt))
         .collect::<BTreeMap<_, _>>();
@@ -782,7 +797,7 @@ fn derive_session_buffer_with_cache(
         current,
         cas,
         session_id,
-        session_receipts,
+        &session_receipt_refs,
         import_state.imported_and_idle,
         &hwm_by_source,
         &committed_obs,
@@ -1954,7 +1969,7 @@ fn parse_receipt_content(
         return parse_pi_receipt_content(current, cas, receipt, need_tool_text);
     }
     let surface = current.evidence_surface(receipt.source_observation_id);
-    let surface_role = surface.map(|(s, _)| s.source_role);
+    let surface_role = surface.as_ref().map(|(s, _)| s.source_role);
     match receipt.observation_role {
         ObservationRole::Message => {
             let raw = read_receipt_text(current, cas, receipt)?;
@@ -2578,7 +2593,7 @@ mod tests {
             worktree_id: wt.map(|id| id.to_string()),
             task_id: None,
             workstream_id: None,
-            session_id: None,
+            session_id: Some(receipt.source_session_ref.clone()),
             payload_json: Some(
                 JournalPayload::SourceReceiptRecorded(Box::new(receipt))
                     .canonical_json()

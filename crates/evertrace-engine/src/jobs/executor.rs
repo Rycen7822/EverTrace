@@ -1,12 +1,12 @@
 use evertrace_domain::{ids::ProcedureNegativeEvidenceId, revision::RevisionId};
 use evertrace_store::{
     BackupError, BackupSummary, CommitOutcome, CommittedCommand, DurableJob, JobStatus,
-    JournalCommand, JournalWriter, ObjectDeletionCurrentView, ProjectionSnapshot,
-    RecallCurrentContext, ReconciliationArtifactDescriptor, ReconciliationArtifactFrontier,
-    ReconciliationFrontier, RuntimeSchedulerView, ScopePurgeCurrentView,
-    SessionCatalogCurrentContext, SessionImportContext, SessionImportPrefixPage,
-    SessionImportPrefixRequest, SessionImportSelection, SourceObservationGuard,
-    SourceObservationRepositorySelector, StoreError,
+    JournalCommand, JournalWriter, ProjectionSnapshot, RecallCurrentContext,
+    ReconciliationArtifactDescriptor, ReconciliationArtifactFrontier, ReconciliationFrontier,
+    RuntimeSchedulerView, ScopePurgeCurrentView, SessionCatalogCurrentContext,
+    SessionImportContext, SessionImportPrefixPage, SessionImportPrefixRequest,
+    SessionImportSelection, SourceObservationGuard, SourceObservationRepositorySelector,
+    StoreError,
     projections::{CompetingSelectionCurrentView, MarkNewAttemptCurrentView, NegativeReviewFacts},
 };
 use std::{
@@ -156,12 +156,12 @@ impl WriterHandle {
         reserve_deadline: Option<std::time::Instant>,
     ) -> Result<Option<super::llm_budget::DeepSearchLlmReservation>, WriterActorError> {
         let _gate = self.lock_llm_admission().await;
-        let current_snap = self.project().await?;
+        let current_snap = self.project_current(false).await?;
         let scheduler_view =
-            RuntimeSchedulerView::from_rows(current_snap.frontier, &current_snap.rows)
+            RuntimeSchedulerView::from_rows(current_snap.frontier(), current_snap.other_rows())
                 .map_err(map_store_error)?;
         let persisted = self
-            .persisted_llm_daily_usage(at, current_snap.frontier, &scheduler_view.jobs)
+            .persisted_llm_daily_usage(at, current_snap.frontier(), &scheduler_view.jobs)
             .await?;
         if let Some(deadline) = reserve_deadline {
             let Some(remaining) = deadline
@@ -1110,6 +1110,13 @@ pub async fn open_writer(data_dir: &Path) -> Result<JournalWriter, StoreError> {
     JournalWriter::open(data_dir).await
 }
 
+pub async fn open_writer_with_options(
+    data_dir: &Path,
+    options: evertrace_store::StoreOpenOptions,
+) -> Result<JournalWriter, StoreError> {
+    JournalWriter::open_with_options(data_dir, options).await
+}
+
 pub fn spawn_writer(
     writer: JournalWriter,
     capacity: usize,
@@ -1626,9 +1633,11 @@ async fn reconcile_object_deletions(
 ) -> Result<Option<u64>, WriterActorError> {
     let mut completed_frontier = None;
     loop {
-        let snapshot = writer.project().await.map_err(map_store_error)?;
-        let ledger =
-            ObjectDeletionCurrentView::from_snapshot(&snapshot).map_err(map_store_error)?;
+        let (frontier, ledger) = writer
+            .read_handle()
+            .deletion_current_view()
+            .await
+            .map_err(map_store_error)?;
         let Some(pending) = ledger
             .events
             .values()
@@ -1637,7 +1646,7 @@ async fn reconcile_object_deletions(
         else {
             return Ok(completed_frontier);
         };
-        let runtime = RuntimeSchedulerView::from_snapshot(&snapshot).map_err(map_store_error)?;
+        let runtime = writer.runtime_scheduler_view().map_err(map_store_error)?;
         let job = runtime
             .jobs
             .iter()
@@ -1658,7 +1667,7 @@ async fn reconcile_object_deletions(
         )
         .map_err(map_store_error)?;
         let outcome = writer
-            .commit_if_frontier(&command, occurred_at_us, snapshot.frontier)
+            .commit_if_frontier(&command, occurred_at_us, frontier)
             .await
             .map_err(map_store_error)?;
         completed_frontier = Some(outcome.last_seq);

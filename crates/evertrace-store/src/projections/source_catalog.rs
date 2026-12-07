@@ -367,7 +367,7 @@ impl StoreState {
                 let source = current.source_instance();
                 let prefix = format!("{source}@");
                 'source_records: for (_, ranges) in self
-                    .source_ranges
+                    .source_ranges_ref()
                     .range(prefix.clone()..)
                     .take_while(|(key, _)| key.starts_with(&prefix))
                 {
@@ -375,7 +375,7 @@ impl StoreState {
                         if !check()? {
                             return Ok(O::TooLarge);
                         }
-                        let receipt = &self
+                        let receipt = self
                             .source_receipts
                             .get(id)
                             .ok_or(StoreError::StoreCorrupt)?
@@ -405,7 +405,7 @@ impl StoreState {
                             .get(&receipt.source_observation_id)
                             .ok_or(StoreError::StoreCorrupt)?;
                         if self.source_product_visible(
-                            source_observation_row(observation, *seq)?,
+                            source_observation_row(&observation, seq)?,
                             &deletions,
                         )? {
                             retained = true;

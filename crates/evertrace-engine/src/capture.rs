@@ -189,10 +189,46 @@ pub(crate) fn verify_capture_record_presented(
     )
 }
 
+pub(crate) fn verify_capture_external_record_presented(
+    record: &evertrace_capture::SpoolRecord,
+    protected_bytes: &[u8],
+    presentation: Option<&evertrace_domain::config::CaptureConfig>,
+) -> Result<VerifiedCapture, IngestError> {
+    verify_capture_record_inner(
+        record,
+        EvidenceByteRange {
+            start: 0,
+            end: (record.record_body.len() as u64).max(1),
+        },
+        Some(protected_bytes),
+        None,
+        &mut (u64::MAX, u64::MAX),
+        presentation,
+    )
+}
+
 fn verify_capture_record_with_range(
     record: &evertrace_capture::SpoolRecord,
     spool_byte_range: EvidenceByteRange,
     cas: &CasStore,
+    remaining: &mut (u64, u64),
+    presentation: Option<&evertrace_domain::config::CaptureConfig>,
+) -> Result<VerifiedCapture, IngestError> {
+    verify_capture_record_inner(
+        record,
+        spool_byte_range,
+        None,
+        Some(cas),
+        remaining,
+        presentation,
+    )
+}
+
+fn verify_capture_record_inner(
+    record: &evertrace_capture::SpoolRecord,
+    spool_byte_range: EvidenceByteRange,
+    in_memory_protected: Option<&[u8]>,
+    cas: Option<&CasStore>,
     remaining: &mut (u64, u64),
     presentation: Option<&evertrace_domain::config::CaptureConfig>,
 ) -> Result<VerifiedCapture, IngestError> {
@@ -202,17 +238,29 @@ fn verify_capture_record_with_range(
             _ => IngestError::InvalidRecord,
         })?;
     let cas_digest = CasDigest::from_str(&body.cas_ref).map_err(|_| IngestError::Cas)?;
-    let (protected, compressed) = cas
-        .read_bounded(&cas_digest, remaining.0, remaining.1)
-        .map_err(|_| IngestError::Cas)?;
-    remaining.0 = remaining
-        .0
-        .checked_sub(compressed)
-        .ok_or(IngestError::Cas)?;
-    remaining.1 = remaining
-        .1
-        .checked_sub(protected.len() as u64)
-        .ok_or(IngestError::Cas)?;
+    let protected: std::borrow::Cow<'_, [u8]> =
+        if body.archive_mode == SourceArchiveMode::ExternalIndexed {
+            let bytes = in_memory_protected.ok_or(IngestError::Cas)?;
+            remaining.1 = remaining
+                .1
+                .checked_sub(bytes.len() as u64)
+                .ok_or(IngestError::Cas)?;
+            std::borrow::Cow::Borrowed(bytes)
+        } else {
+            let cas = cas.ok_or(IngestError::Cas)?;
+            let (bytes, compressed) = cas
+                .read_bounded(&cas_digest, remaining.0, remaining.1)
+                .map_err(|_| IngestError::Cas)?;
+            remaining.0 = remaining
+                .0
+                .checked_sub(compressed)
+                .ok_or(IngestError::Cas)?;
+            remaining.1 = remaining
+                .1
+                .checked_sub(bytes.len() as u64)
+                .ok_or(IngestError::Cas)?;
+            std::borrow::Cow::Owned(bytes)
+        };
     if u64::try_from(protected.len()).map_err(|_| IngestError::InvalidRecord)?
         != body.protected_length
         || CasDigest::for_protected_bytes(&protected) != cas_digest
@@ -220,12 +268,14 @@ fn verify_capture_record_with_range(
             body.detector_revision,
             body.redaction_revision,
         )
-        || (body.archive_mode == SourceArchiveMode::Redacted
-            && protected
-                .windows(b"[REDACTED]".len())
-                .filter(|window| *window == b"[REDACTED]")
-                .count()
-                < body.redaction_spans.len())
+        || (matches!(
+            body.archive_mode,
+            SourceArchiveMode::Redacted | SourceArchiveMode::ExternalIndexed
+        ) && protected
+            .windows(b"[REDACTED]".len())
+            .filter(|window| *window == b"[REDACTED]")
+            .count()
+            < body.redaction_spans.len())
     {
         return Err(IngestError::CasMismatch);
     }
@@ -269,7 +319,9 @@ fn verify_capture_record_with_range(
         };
     let display_bytes = pi_filtered.as_deref().unwrap_or(&protected);
     let receipt = SourceReceipt {
-        protected_presentation: if pi_filtered.is_some() {
+        protected_presentation: if body.archive_mode == SourceArchiveMode::ExternalIndexed
+            || pi_filtered.is_some()
+        {
             None
         } else {
             presentation.map(|config| protected_presentation(&protected, config))

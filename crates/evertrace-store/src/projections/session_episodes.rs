@@ -178,8 +178,13 @@ impl StoreState {
             }
         }
 
-        let mut visible_session_receipts: Vec<&SourceReceipt> = Vec::new();
-        for (idx, (receipt, receipt_seq)) in self.source_receipts.values().enumerate() {
+        let mut visible_session_receipts: Vec<Arc<SourceReceipt>> = Vec::new();
+        for (idx, (_, receipt, receipt_seq)) in self
+            .source_receipts
+            .for_session(session_id)
+            .into_iter()
+            .enumerate()
+        {
             if idx % 256 == 0 {
                 check()?;
                 if std::time::Instant::now() >= deadline {
@@ -202,7 +207,7 @@ impl StoreState {
                 continue;
             };
             if has_visibility_filters
-                && !row_visible(source_observation_row(observation, *obs_seq)?)?
+                && !row_visible(source_observation_row(&observation, obs_seq)?)?
             {
                 continue;
             }
@@ -226,17 +231,17 @@ impl StoreState {
                 receipt.worktree_instance_id,
             );
             ref_rows.entry(scope_key).or_insert_with(|| {
-                evidence_object_row_fields(source_receipt_parts(receipt.as_ref()).0, *receipt_seq)
+                evidence_object_row_fields(source_receipt_parts(receipt.as_ref()).0, receipt_seq)
             });
-            visible_session_receipts.push(receipt.as_ref());
+            visible_session_receipts.push(receipt);
         }
 
-        let resolve_obs_receipt = |obs_id: SourceObservationId| -> Option<&SourceReceipt> {
+        let resolve_obs_receipt = |obs_id: SourceObservationId| -> Option<Arc<SourceReceipt>> {
             let (obs, _) = self.source_observations.get(&obs_id)?;
             self.source_receipts
                 .get(&obs.source_receipt_ref)
                 .filter(|(r, _)| r.source_observation_id == obs_id)
-                .map(|(r, _)| r.as_ref())
+                .map(|(r, _)| r)
         };
 
         let mut matching_episodes: Vec<&WorkEpisode> = Vec::new();
@@ -246,7 +251,7 @@ impl StoreState {
             BTreeMap::new();
         let mut committed_obs: std::collections::HashSet<SourceObservationId> =
             std::collections::HashSet::new();
-        let mut hwm_by_source: BTreeMap<(&str, &SourceRevision), u64> = BTreeMap::new();
+        let mut hwm_by_source: BTreeMap<(String, SourceRevision), u64> = BTreeMap::new();
         let mut has_any_session_episode = false;
 
         for (episode, seq) in self.episodes.values() {
@@ -286,7 +291,7 @@ impl StoreState {
                     }
                 }
             }
-            let mut ep_source_instances: BTreeSet<&str> = BTreeSet::new();
+            let mut ep_source_instances: BTreeSet<String> = BTreeSet::new();
             let mut ep_blocked_or_missing = false;
             let mut ep_started_us: Option<i64> = None;
             let mut ep_ended_us: Option<i64> = None;
@@ -296,7 +301,7 @@ impl StoreState {
                     ep_blocked_or_missing = true;
                     continue;
                 };
-                ep_source_instances.insert(receipt.source_instance_id.as_str());
+                ep_source_instances.insert(receipt.source_instance_id.as_str().to_owned());
                 let ts = if receipt.event_time_us > 0 {
                     receipt.event_time_us
                 } else {
@@ -307,8 +312,8 @@ impl StoreState {
                     ep_ended_us = Some(ep_ended_us.map_or(ts, |cur| cur.max(ts)));
                 }
                 let key = (
-                    receipt.source_instance_id.as_str(),
-                    &receipt.source_revision,
+                    receipt.source_instance_id.as_str().to_owned(),
+                    receipt.source_revision.clone(),
                 );
                 hwm_by_source
                     .entry(key)
@@ -330,8 +335,8 @@ impl StoreState {
             }
             has_session_presence = true;
             for sid_str in ep_source_instances {
-                if !context.source_instances.contains(sid_str) {
-                    context.source_instances.insert(sid_str.to_owned());
+                if !context.source_instances.contains(&sid_str) {
+                    context.source_instances.insert(sid_str);
                 }
             }
             if let Some(repo_id) = episode.repository_instance_id {
@@ -516,8 +521,8 @@ impl StoreState {
                 || committed_obs.contains(&receipt.source_observation_id)
                 || hwm_by_source
                     .get(&(
-                        receipt.source_instance_id.as_str(),
-                        &receipt.source_revision,
+                        receipt.source_instance_id.as_str().to_owned(),
+                        receipt.source_revision.clone(),
                     ))
                     .is_some_and(|&hwm| receipt.source_sequence <= hwm)
                 || obs_suppressed(receipt.source_observation_id)?

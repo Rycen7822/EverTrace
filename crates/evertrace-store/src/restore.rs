@@ -569,7 +569,9 @@ fn current_store_format(data_dir: &Path) -> Result<CurrentStoreFormat, RestoreEr
         return Ok(CurrentStoreFormat::Empty);
     }
     match crate::sqlite_state::inspect_sqlite_user_version(&canonical)? {
-        Some(crate::sqlite_state::USER_VERSION) => Ok(CurrentStoreFormat::Current),
+        Some(crate::sqlite_state::USER_VERSION | crate::sqlite_state::PREVIOUS_USER_VERSION) => {
+            Ok(CurrentStoreFormat::Current)
+        }
         _ => Err(StoreError::StoreCorrupt.into()),
     }
 }

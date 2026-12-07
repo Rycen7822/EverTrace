@@ -445,7 +445,7 @@ fn restore_job_is_current(
 
 fn job_target_is_current(
     snapshot: &CurrentFacts,
-    view: &RuntimeSchedulerView,
+    _view: &RuntimeSchedulerView,
     job: &DurableJob,
     config_hash: [u8; 32],
     cas: Option<&evertrace_capture::CasStore>,
@@ -462,14 +462,17 @@ fn job_target_is_current(
                 && job.target_generation == 1
                 && job.idempotency_key == format!("{}:{}", job.kind, job.job_id)
         }
-        "objects_projection" => view.dirty.iter().any(|dirty| {
-            dirty.target_kind == DirtyTargetKind::ObjectsProjection
-                && dirty.stable_key() == job.idempotency_key
-                && dirty.target_id == job.target_revision
-                && dirty.source_watermark == job.target_watermark
-                && job.target_generation == dirty.source_watermark.max(1)
-                && dirty.algorithm_revision == job.algorithm_revision
-        }),
+        "objects_projection" => snapshot
+            .dirty_for_target_kind(&job.target_revision, DirtyTargetKind::ObjectsProjection)
+            .into_iter()
+            .any(|(dirty, _)| {
+                dirty.target_kind == DirtyTargetKind::ObjectsProjection
+                    && dirty.stable_key() == job.idempotency_key
+                    && dirty.target_id == job.target_revision
+                    && dirty.source_watermark == job.target_watermark
+                    && job.target_generation == dirty.source_watermark.max(1)
+                    && dirty.algorithm_revision == job.algorithm_revision
+            }),
         "physical_normalization" | "capture_reconciliation" => {
             if !capture_job_is_current(job, config_hash) {
                 return Ok(false);
@@ -478,17 +481,30 @@ fn job_target_is_current(
                 .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
             let frontier = snapshot.reconciliation_frontier_for_observations(&[id])?;
             if frontier.items.is_empty() {
-                return Ok(view.dirty.iter().any(|dirty| {
-                    dirty.target_id == job.target_revision
-                        && dirty.target_kind.as_str() == job.kind
-                        && job.idempotency_key == format!("{}:{}", job.kind, dirty.target_id)
-                        && snapshot
-                            .other_row(&format!("runtime:dirty:{}", dirty.stable_key()))
-                            .is_some_and(|row| {
-                                row.source_event_seq == job.target_watermark
-                                    && job.target_generation == row.source_event_seq.max(1)
-                            })
-                }));
+                if job.kind == "physical_normalization"
+                    && job.idempotency_key == format!("{}:{}", job.kind, job.target_revision)
+                    && job.target_generation == job.target_watermark.max(1)
+                    && snapshot
+                        .other_row(&format!("runtime:watermark:normalization:{id}"))
+                        .is_some_and(|row| job.target_watermark <= row.source_event_seq)
+                {
+                    return Ok(true);
+                }
+                let expected_kind = if job.kind == "physical_normalization" {
+                    DirtyTargetKind::PhysicalNormalization
+                } else {
+                    DirtyTargetKind::CaptureReconciliation
+                };
+                return Ok(snapshot
+                    .dirty_for_target_kind(&job.target_revision, expected_kind)
+                    .into_iter()
+                    .any(|(dirty, seq)| {
+                        dirty.target_id == job.target_revision
+                            && dirty.target_kind.as_str() == job.kind
+                            && job.idempotency_key == format!("{}:{}", job.kind, dirty.target_id)
+                            && seq == job.target_watermark
+                            && job.target_generation == seq.max(1)
+                    }));
             }
             frontier.items.iter().any(|item| {
                 item.target_id == job.target_revision
@@ -742,6 +758,7 @@ impl CaptureScan {
         self.rescan_pending |= self.after.is_some();
     }
 
+    #[cfg(test)]
     fn page(&mut self, candidates: impl Iterator<Item = String>) -> (Vec<String>, bool) {
         if self.after.is_none() {
             self.rescan_pending = false;
@@ -761,6 +778,20 @@ impl CaptureScan {
     }
 }
 
+const CAPTURE_UNADMITTABLE_BUDGET: usize = 256;
+
+type SessionCandidateKey = (
+    u64,
+    Vec<(String, u64)>,
+    Vec<(JobId, u8, u64)>,
+    evertrace_domain::config::SessionSegmentationConfig,
+);
+
+struct CachedSessionCandidates {
+    key: SessionCandidateKey,
+    candidates: Arc<Vec<crate::segmentation::session_episode::SessionUncutBuffer>>,
+}
+
 #[derive(Clone)]
 pub struct BackgroundScheduler {
     writer: WriterHandle,
@@ -775,6 +806,8 @@ pub struct BackgroundScheduler {
     embedding: evertrace_domain::config::EmbeddingConfig,
     embedding_backfill: crate::jobs::embedding_backfill::EmbeddingBackfillCoordinator,
     capture_cursor: Arc<tokio::sync::Mutex<CaptureScan>>,
+    idle: Arc<tokio::sync::Mutex<SynthesisIdle>>,
+    session_candidates_cache: Arc<tokio::sync::Mutex<Option<CachedSessionCandidates>>>,
     segmentation_after: Arc<tokio::sync::Mutex<u64>>,
     artifact_scan: Arc<tokio::sync::Mutex<(tokio::time::Instant, u64, bool)>>,
     dispatch: Option<Arc<RwLock<()>>>,
@@ -814,6 +847,8 @@ impl BackgroundScheduler {
             embedding_backfill:
                 crate::jobs::embedding_backfill::EmbeddingBackfillCoordinator::default(),
             capture_cursor: Arc::new(tokio::sync::Mutex::new(CaptureScan::default())),
+            idle: Arc::new(tokio::sync::Mutex::new(SynthesisIdle::default())),
+            session_candidates_cache: Arc::new(tokio::sync::Mutex::new(None)),
             segmentation_after: Arc::default(),
             artifact_scan: Arc::new(tokio::sync::Mutex::new((
                 tokio::time::Instant::now(),
@@ -973,14 +1008,15 @@ impl BackgroundScheduler {
             }
         }
 
-        let mut snapshot = self
-            .writer
-            .project_current(true)
-            .await
-            .map_err(map_writer)?;
+        let mut snapshot = Arc::new(
+            self.writer
+                .project_current(true)
+                .await
+                .map_err(map_writer)?,
+        );
         let mut view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
             .map_err(|_| BackgroundSchedulerError::Store)?;
-        let mut idle = SynthesisIdle::default();
+        let mut idle = self.idle.lock().await;
         let pre_plan = self
             .run_pre_plan_work(optional_allowed, &mut snapshot, &mut view, &mut idle)
             .await?;
@@ -1018,15 +1054,16 @@ impl BackgroundScheduler {
                 retryable |= outcome.proposal_commit_stale;
                 if outcome.expired_proposals > 0 {
                     completed += 1;
-                    snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
+                    snapshot = Arc::new(
+                        self.writer
+                            .project_current(true)
+                            .await
+                            .map_err(map_writer)?,
+                    );
                     view =
                         RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
                             .map_err(|_| BackgroundSchedulerError::Store)?;
-                    idle.refresh(&snapshot, &view)?;
+                    idle.refresh_async(&snapshot, &view).await?;
                 }
             }
         }
@@ -1037,7 +1074,7 @@ impl BackgroundScheduler {
         if optional_allowed {
             self.plan_promotion_jobs(&snapshot, &mut view, &mut batch, now)?;
         }
-        self.plan_projection_jobs(&mut view, &mut batch, now);
+        self.plan_projection_jobs(&snapshot, &mut view, &mut batch, now);
         let capture_incomplete = self
             .plan_capture_jobs(&snapshot, &mut view, report.as_ref(), &mut batch, now)
             .await?;
@@ -1080,15 +1117,16 @@ impl BackgroundScheduler {
                     if counts_as_completed {
                         completed += usize::from(!outcome.replayed);
                     }
-                    snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
+                    snapshot = Arc::new(
+                        self.writer
+                            .project_current(true)
+                            .await
+                            .map_err(map_writer)?,
+                    );
                     view =
                         RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
                             .map_err(|_| BackgroundSchedulerError::Store)?;
-                    idle.refresh(&snapshot, &view)?;
+                    idle.refresh_async(&snapshot, &view).await?;
                 }
                 Err(WriterActorError::StaleFrontier) => {
                     if had_capture {
@@ -1111,7 +1149,7 @@ impl BackgroundScheduler {
 
         let select_cas =
             evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone()).ok();
-        let selected = idle.select(
+        let mut selected = idle.select(
             &snapshot,
             &view,
             capture_state,
@@ -1121,6 +1159,13 @@ impl BackgroundScheduler {
             &self.segmentation,
             selection_time,
         )?;
+        let llm_cooldown = crate::provider::llm_transport_cooldown_remaining(&self.synthesis.llm);
+        if llm_cooldown.is_some() {
+            selected.retain(|item| {
+                item.lane != BackgroundLane::Synthesis
+                    || crate::jobs::deep_dream::is_manual_job(&item.job)
+            });
+        }
         let paused_optional_pending = view.jobs.iter().any(|job| {
             matches!(job.state, JobStatus::Queued | JobStatus::Leased)
                 && matches!(
@@ -1150,12 +1195,15 @@ impl BackgroundScheduler {
             let dreaming = self.dreaming_for_wake().await?;
             let wake_at = tokio::time::Instant::now();
             let wake_now = now_us()?;
-            Some(
-                self.next_wake_from_current(
+            let mut wake = self
+                .next_wake_from_current(
                     &snapshot, &view, &idle, &dreaming, retryable, wake_at, wake_now,
                 )
-                .await?,
-            )
+                .await?;
+            if let Some(cooldown) = llm_cooldown {
+                wake = wake.max(wake_at + cooldown);
+            }
+            Some(wake)
         } else {
             None
         };
@@ -1201,14 +1249,15 @@ impl BackgroundScheduler {
 
     async fn refresh_snapshot_and_view(
         &self,
-        snapshot: &mut CurrentFacts,
+        snapshot: &mut Arc<CurrentFacts>,
         view: &mut RuntimeSchedulerView,
     ) -> Result<(), BackgroundSchedulerError> {
-        *snapshot = self
-            .writer
-            .project_current(true)
-            .await
-            .map_err(map_writer)?;
+        *snapshot = Arc::new(
+            self.writer
+                .project_current(true)
+                .await
+                .map_err(map_writer)?,
+        );
         *view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
             .map_err(|_| BackgroundSchedulerError::Store)?;
         Ok(())
@@ -1217,7 +1266,7 @@ impl BackgroundScheduler {
     async fn run_pre_plan_work(
         &self,
         optional_allowed: bool,
-        snapshot: &mut CurrentFacts,
+        snapshot: &mut Arc<CurrentFacts>,
         view: &mut RuntimeSchedulerView,
         idle: &mut SynthesisIdle,
     ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
@@ -1228,11 +1277,12 @@ impl BackgroundScheduler {
         if optional_allowed && let Some(inventory) = &self.inventory {
             match inventory.enqueue_observed(snapshot).await {
                 Ok(true) => {
-                    *snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
+                    *snapshot = Arc::new(
+                        self.writer
+                            .project_current(true)
+                            .await
+                            .map_err(map_writer)?,
+                    );
                     snapshot_mutated = true;
                 }
                 Ok(false) => {}
@@ -1261,11 +1311,12 @@ impl BackgroundScheduler {
                 retryable |= segmentation.retryable;
                 completed += segmentation.completed;
                 if segmentation.completed != 0 {
-                    *snapshot = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(map_writer)?;
+                    *snapshot = Arc::new(
+                        self.writer
+                            .project_current(true)
+                            .await
+                            .map_err(map_writer)?,
+                    );
                     snapshot_mutated = true;
                 } else {
                     break;
@@ -1276,11 +1327,12 @@ impl BackgroundScheduler {
             retryable |= scenarios.retryable;
             completed += scenarios.completed;
             if scenarios.completed != 0 {
-                *snapshot = self
-                    .writer
-                    .project_current(true)
-                    .await
-                    .map_err(map_writer)?;
+                *snapshot = Arc::new(
+                    self.writer
+                        .project_current(true)
+                        .await
+                        .map_err(map_writer)?,
+                );
                 snapshot_mutated = true;
             }
         }
@@ -1294,7 +1346,7 @@ impl BackgroundScheduler {
         if optional_allowed && self.enqueue_procedure_consumers(snapshot, view).await? {
             self.refresh_snapshot_and_view(snapshot, view).await?;
         }
-        idle.refresh(snapshot, view)?;
+        idle.refresh_async(snapshot, view).await?;
         if optional_allowed && self.dreaming.idle_enabled {
             let ready = idle.ready_episode_ids(&self.dreaming, now_us()?).collect();
             let checkpoint = crate::segmentation::advance_idle_checkpoints(
@@ -1308,7 +1360,7 @@ impl BackgroundScheduler {
             completed += checkpoint.completed;
             if checkpoint.completed != 0 {
                 self.refresh_snapshot_and_view(snapshot, view).await?;
-                idle.refresh(snapshot, view)?;
+                idle.refresh_async(snapshot, view).await?;
             }
         }
         Ok(BackgroundProgress {
@@ -1469,6 +1521,7 @@ impl BackgroundScheduler {
 
     fn plan_projection_jobs(
         &self,
+        snapshot: &CurrentFacts,
         view: &mut RuntimeSchedulerView,
         batch: &mut JobPlanBatch,
         now: i64,
@@ -1479,10 +1532,10 @@ impl BackgroundScheduler {
             .filter(|job| job.kind == "objects_projection")
             .map(|job| (job.idempotency_key.clone(), job.target_watermark))
             .collect::<BTreeSet<_>>();
-        let jobs = view
-            .dirty
-            .iter()
-            .filter(|dirty| dirty.target_kind == DirtyTargetKind::ObjectsProjection)
+        let jobs = snapshot
+            .dirty_for_kind(DirtyTargetKind::ObjectsProjection)
+            .into_iter()
+            .map(|(dirty, _)| dirty)
             .filter(|dirty| {
                 !covered_projections.contains(&(dirty.stable_key(), dirty.source_watermark))
             })
@@ -1526,54 +1579,58 @@ impl BackgroundScheduler {
         batch: &mut JobPlanBatch,
         now: i64,
     ) -> Result<bool, BackgroundSchedulerError> {
-        let mut capture_candidates = BTreeMap::new();
-        for dirty in view.dirty.iter().filter(|dirty| {
-            matches!(
-                dirty.target_kind,
-                DirtyTargetKind::PhysicalNormalization | DirtyTargetKind::CaptureReconciliation
-            )
-        }) {
-            let replace = dirty.target_kind == DirtyTargetKind::CaptureReconciliation
-                && capture_candidates.get(&dirty.target_id).is_some_and(
-                    |current: &evertrace_store::DirtyTarget| {
-                        current.target_kind == DirtyTargetKind::PhysicalNormalization
-                    },
-                );
-            if replace || !capture_candidates.contains_key(&dirty.target_id) {
-                capture_candidates.insert(dirty.target_id.clone(), dirty.clone());
-            }
-        }
-        let capture_candidates = {
+        let (probed, capture_page_incomplete) = {
             let current_manifest = report
                 .filter(|report| report.validate().is_ok())
                 .map(|report| report.adapter_manifest_id.as_str());
-            let physical_targets = view
-                .dirty
-                .iter()
-                .filter(|dirty| dirty.target_kind == DirtyTargetKind::PhysicalNormalization)
-                .map(|dirty| dirty.target_id.as_str())
-                .collect::<BTreeSet<_>>();
-            let active_capture_targets = view
-                .jobs
-                .iter()
-                .filter(|job| {
-                    is_capture_job(job)
-                        && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
-                })
-                .map(|job| job.target_revision.as_str())
-                .collect::<BTreeSet<_>>();
-            capture_candidates
-                .into_values()
-                .filter(|dirty| {
-                    !capture_target_covered(view, dirty, self.runtime.effective_config_hash)
-                })
-                .map(|dirty| {
-                    let observation_id = SourceObservationId::from_str(&dirty.target_id)
-                        .map_err(|_| BackgroundSchedulerError::Store)?;
-                    if active_capture_targets.contains(dirty.target_id.as_str()) {
-                        return Ok(Some(dirty.target_id));
+            let mut capture_jobs_by_target = BTreeMap::<&str, Vec<&DurableJob>>::new();
+            let mut active_capture_targets = BTreeSet::new();
+            for job in &view.jobs {
+                if is_capture_job(job) {
+                    capture_jobs_by_target
+                        .entry(job.target_revision.as_str())
+                        .or_default()
+                        .push(job);
+                    if matches!(job.state, JobStatus::Queued | JobStatus::Leased) {
+                        active_capture_targets.insert(job.target_revision.as_str());
                     }
-                    let physical = physical_targets.contains(dirty.target_id.as_str());
+                }
+            }
+            let mut cursor = self.capture_cursor.lock().await;
+            if cursor.after.is_none() {
+                cursor.rescan_pending = false;
+            }
+            let mut scan_after = cursor.after.clone();
+            let mut page = Vec::with_capacity(CAPTURE_PROBE_LIMIT + 1);
+            let mut unadmittable_inspected = 0_usize;
+            let mut last_inspected: Option<String> = None;
+            let mut budget_hit = false;
+            const CAPTURE_DB_BATCH: usize = 64;
+            'scan: loop {
+                let batch_items =
+                    snapshot.capture_dirty_after(scan_after.as_deref(), CAPTURE_DB_BATCH);
+                let batch_len = batch_items.len();
+                if batch_len == 0 {
+                    break;
+                }
+                for (target_id, dirty, physical) in batch_items {
+                    scan_after = Some(target_id.clone());
+                    if capture_target_covered_indexed(
+                        &capture_jobs_by_target,
+                        &dirty,
+                        self.runtime.effective_config_hash,
+                    ) {
+                        continue;
+                    }
+                    let observation_id = SourceObservationId::from_str(&target_id)
+                        .map_err(|_| BackgroundSchedulerError::Store)?;
+                    if active_capture_targets.contains(target_id.as_str()) {
+                        page.push(target_id);
+                        if page.len() > CAPTURE_PROBE_LIMIT {
+                            break 'scan;
+                        }
+                        continue;
+                    }
                     let (observation, _) = snapshot
                         .source_observation(observation_id)
                         .ok_or(BackgroundSchedulerError::Store)?;
@@ -1586,32 +1643,48 @@ impl BackgroundScheduler {
                     receipt
                         .validate()
                         .map_err(|_| BackgroundSchedulerError::Store)?;
-                    let weak_import = is_verified_importer_weak_normalization(
-                        snapshot,
-                        dirty.target_kind,
-                        &dirty.target_id,
-                    );
+                    let weak_import = dirty.target_kind == DirtyTargetKind::PhysicalNormalization
+                        && is_verified_importer_weak_normalization_pair(&observation, &receipt);
                     let manifest = receipt.adapter_manifest_ref.as_str();
                     let native_physical = physical
                         && native_generation_manifest(manifest, self.runtime.generation).is_some();
-                    if current_manifest.is_none() && !native_physical && !weak_import {
-                        return Ok(None);
+                    let admitted = !(current_manifest.is_none()
+                        && !native_physical
+                        && !weak_import)
+                        && (weak_import || current_manifest == Some(manifest) || native_physical);
+                    if admitted {
+                        page.push(target_id);
+                        if page.len() > CAPTURE_PROBE_LIMIT {
+                            break 'scan;
+                        }
+                    } else {
+                        unadmittable_inspected += 1;
+                        last_inspected = Some(target_id);
+                        if unadmittable_inspected >= CAPTURE_UNADMITTABLE_BUDGET {
+                            budget_hit = true;
+                            break 'scan;
+                        }
                     }
-                    Ok(
-                        (weak_import || current_manifest == Some(manifest) || native_physical)
-                            .then_some(dirty.target_id),
-                    )
-                })
-                .collect::<Result<Vec<_>, BackgroundSchedulerError>>()?
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
+                }
+                if batch_len < CAPTURE_DB_BATCH {
+                    break;
+                }
+            }
+            let more = page.len() > CAPTURE_PROBE_LIMIT;
+            page.truncate(CAPTURE_PROBE_LIMIT);
+            cursor.after = if more {
+                page.last().cloned()
+            } else if budget_hit {
+                last_inspected
+            } else {
+                None
+            };
+            let retryable = more || budget_hit || cursor.rescan_pending;
+            if !more && !budget_hit {
+                cursor.rescan_pending = false;
+            }
+            (page, retryable)
         };
-        let (probed, capture_page_incomplete) = self
-            .capture_cursor
-            .lock()
-            .await
-            .page(capture_candidates.into_iter());
         let probed = probed
             .iter()
             .map(|target| {
@@ -1755,10 +1828,86 @@ impl BackgroundScheduler {
         Ok(capture_page_incomplete)
     }
 
+    async fn cached_session_candidates(
+        &self,
+        snapshot: &Arc<CurrentFacts>,
+        view: &RuntimeSchedulerView,
+        config: &evertrace_domain::config::SessionSegmentationConfig,
+    ) -> Result<
+        Arc<Vec<crate::segmentation::session_episode::SessionUncutBuffer>>,
+        BackgroundSchedulerError,
+    > {
+        let seg_rows = snapshot
+            .other_data_rows()
+            .filter(|row| {
+                matches!(
+                    row.object_kind.as_deref(),
+                    Some(
+                        "session_import_current"
+                            | "work_episode"
+                            | "work_binding"
+                            | "operation"
+                            | "task"
+                            | "workstream"
+                            | "repository"
+                            | "worktree"
+                            | "worktree_snapshot"
+                            | "object_deletion"
+                            | "scope_purge"
+                    )
+                )
+            })
+            .map(|row| (row.row_id.clone(), row.source_event_seq))
+            .collect::<Vec<_>>();
+        let import_jobs = view
+            .jobs
+            .iter()
+            .filter(|job| job.kind == "session_import_v1")
+            .map(|job| (job.job_id, job_status_tag(job.state), job.target_watermark))
+            .collect::<Vec<_>>();
+        let key: SessionCandidateKey = (
+            snapshot.source_receipts_version(),
+            seg_rows,
+            import_jobs,
+            config.clone(),
+        );
+        {
+            let guard = self.session_candidates_cache.lock().await;
+            if let Some(cached) = guard.as_ref()
+                && cached.key == key
+            {
+                return Ok(Arc::clone(&cached.candidates));
+            }
+        }
+        let cas_dir = self.runtime.cas_dir.clone();
+        let candidates = if snapshot.is_cold_backed() {
+            let snap = Arc::clone(snapshot);
+            let cfg = config.clone();
+            tokio::task::spawn_blocking(move || {
+                let cas = evertrace_capture::CasStore::open_existing(cas_dir).ok();
+                crate::segmentation::session_episode::session_candidates(&snap, cas.as_ref(), &cfg)
+            })
+            .await
+            .map_err(|_| BackgroundSchedulerError::Store)?
+            .map_err(|_| BackgroundSchedulerError::Store)?
+        } else {
+            let cas = evertrace_capture::CasStore::open_existing(cas_dir).ok();
+            crate::segmentation::session_episode::session_candidates(snapshot, cas.as_ref(), config)
+                .map_err(|_| BackgroundSchedulerError::Store)?
+        };
+        let candidates = Arc::new(candidates);
+        let mut guard = self.session_candidates_cache.lock().await;
+        *guard = Some(CachedSessionCandidates {
+            key,
+            candidates: Arc::clone(&candidates),
+        });
+        Ok(candidates)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn plan_session_segmentation_jobs(
         &self,
-        snapshot: &CurrentFacts,
+        snapshot: &Arc<CurrentFacts>,
         view: &mut RuntimeSchedulerView,
         report: Option<&CodexCapabilities>,
         max_synthesis_wall_time: Duration,
@@ -1768,12 +1917,14 @@ impl BackgroundScheduler {
         if !self.dreaming.idle_enabled || self.dreaming.max_llm_tasks_per_run == 0 {
             return Ok(());
         }
-        let cas = evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone()).ok();
-        let planned = crate::segmentation::session_episode::plan_jobs(
+        let candidates = self
+            .cached_session_candidates(snapshot, view, &self.segmentation)
+            .await?;
+        let planned = crate::segmentation::session_episode::plan_jobs_from_candidates(
             &self.writer,
             snapshot,
             view,
-            cas.as_ref(),
+            &candidates,
             report,
             &self.synthesis,
             &self.segmentation,
@@ -3741,18 +3892,19 @@ impl BackgroundScheduler {
         &self,
         retryable: bool,
     ) -> Result<tokio::time::Instant, BackgroundSchedulerError> {
-        let snapshot = self
-            .writer
-            .project_current(false)
-            .await
-            .map_err(map_writer)?;
+        let snapshot = Arc::new(
+            self.writer
+                .project_current(false)
+                .await
+                .map_err(map_writer)?,
+        );
         let view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
             .map_err(|_| BackgroundSchedulerError::Store)?;
         let dreaming = self.dreaming_for_wake().await?;
         let wake_at = tokio::time::Instant::now();
         let wake_now = now_us()?;
-        let mut idle = SynthesisIdle::default();
-        idle.refresh(&snapshot, &view)?;
+        let mut idle = self.idle.lock().await;
+        idle.refresh_async(&snapshot, &view).await?;
         self.next_wake_from_current(
             &snapshot, &view, &idle, &dreaming, retryable, wake_at, wake_now,
         )
@@ -3799,7 +3951,7 @@ impl BackgroundScheduler {
     #[allow(clippy::too_many_arguments)]
     async fn next_wake_from_current(
         &self,
-        snapshot: &CurrentFacts,
+        snapshot: &Arc<CurrentFacts>,
         view: &RuntimeSchedulerView,
         idle: &SynthesisIdle,
         dreaming: &DreamingConfig,
@@ -3813,16 +3965,16 @@ impl BackgroundScheduler {
         };
         let session_wake_at = if dreaming.idle_enabled && dreaming.max_llm_tasks_per_run != 0 {
             let (segmentation, config_hash) = self.segmentation_for_wake().await?;
-            let cas = evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone()).ok();
-            crate::segmentation::session_episode::next_quiet_wake_delay(
-                snapshot,
+            let candidates = self
+                .cached_session_candidates(snapshot, view, &segmentation)
+                .await?;
+            crate::segmentation::session_episode::next_quiet_wake_delay_from_candidates(
+                &candidates,
                 view,
-                cas.as_ref(),
                 &segmentation,
                 config_hash,
                 now,
             )
-            .map_err(|_| BackgroundSchedulerError::Store)?
             .map(|delay| wake_at + delay)
         } else {
             None
@@ -4266,7 +4418,7 @@ impl BackgroundScheduler {
         };
         let is_weak = match (state.observation.as_deref(), state.receipt.as_deref()) {
             (Some(observation), Some(receipt)) => {
-                is_verified_importer_weak_normalization_pair(observation, receipt)
+                is_verified_importer_weak_normalization_pair(&observation, &receipt)
             }
             _ => false,
         };
@@ -5138,11 +5290,12 @@ impl BackgroundScheduler {
         } else {
             None
         };
-        let snapshot = self
-            .writer
-            .project_current(false)
-            .await
-            .map_err(map_writer)?;
+        let snapshot = Arc::new(
+            self.writer
+                .project_current(false)
+                .await
+                .map_err(map_writer)?,
+        );
         let view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
             .map_err(|_| BackgroundSchedulerError::Store)?;
         let Some(current) = view.jobs.iter().find(|job| job.job_id == selected.job_id) else {
@@ -5202,10 +5355,15 @@ impl BackgroundScheduler {
                 | crate::jobs::procedure_distillation::KIND
                 | crate::segmentation::refinement::KIND
         ) {
-            let mut fresh = SynthesisIdle::default();
-            let idle = idle.unwrap_or(&mut fresh);
-            idle.refresh(&snapshot, &view)?;
-            if !idle.job_ready(&snapshot, current, &self.dreaming, now_us()?) {
+            let ready = if let Some(idle) = idle {
+                idle.refresh_async(&snapshot, &view).await?;
+                idle.job_ready(&snapshot, current, &self.dreaming, now_us()?)
+            } else {
+                let mut guard = self.idle.lock().await;
+                guard.refresh_async(&snapshot, &view).await?;
+                guard.job_ready(&snapshot, current, &self.dreaming, now_us()?)
+            };
+            if !ready {
                 return Ok(None);
             }
         } else if current.kind == crate::segmentation::session_episode::KIND
@@ -5434,18 +5592,30 @@ fn capture_job_is_current(job: &DurableJob, effective_config_hash: [u8; 32]) -> 
         && job.budget == capture_job_budget()
 }
 
-fn capture_target_covered(
-    view: &RuntimeSchedulerView,
+fn job_status_tag(state: JobStatus) -> u8 {
+    match state {
+        JobStatus::Queued => 0,
+        JobStatus::Leased => 1,
+        JobStatus::Succeeded => 2,
+        JobStatus::Failed => 3,
+    }
+}
+
+fn capture_target_covered_indexed(
+    jobs_by_target: &BTreeMap<&str, Vec<&DurableJob>>,
     dirty: &evertrace_store::DirtyTarget,
     effective_config_hash: [u8; 32],
 ) -> bool {
+    let Some(target_jobs) = jobs_by_target.get(dirty.target_id.as_str()) else {
+        return false;
+    };
     let kind = match dirty.target_kind {
         DirtyTargetKind::PhysicalNormalization => "physical_normalization",
         DirtyTargetKind::CaptureReconciliation => "capture_reconciliation",
         _ => return false,
     };
     let idempotency_key = format!("{kind}:{}", dirty.target_id);
-    let matching = |job: &DurableJob| {
+    let matching = |job: &&DurableJob| {
         job.kind == kind
             && job.idempotency_key == idempotency_key
             && job.target_revision == dirty.target_id
@@ -5453,15 +5623,13 @@ fn capture_target_covered(
             && job.target_generation == dirty.source_watermark.max(1)
             && capture_job_is_current(job, effective_config_hash)
     };
-    if view.jobs.iter().any(|job| {
-        is_capture_job(job)
-            && job.target_revision == dirty.target_id
-            && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
-            && !matching(job)
-    }) {
+    if target_jobs
+        .iter()
+        .any(|job| matches!(job.state, JobStatus::Queued | JobStatus::Leased) && !matching(job))
+    {
         return false;
     }
-    view.jobs
+    target_jobs
         .iter()
         .any(|job| matching(job) && !capture_stale_retry(job))
 }
@@ -5498,7 +5666,7 @@ fn is_verified_importer_weak_normalization(
     let Some((receipt, _)) = current.source_receipt(observation.source_receipt_ref) else {
         return false;
     };
-    is_verified_importer_weak_normalization_pair(observation, receipt)
+    is_verified_importer_weak_normalization_pair(&observation, &receipt)
 }
 
 fn is_verified_importer_weak_normalization_pair(
@@ -6052,6 +6220,8 @@ fn proven_support_roots(
 
 #[derive(Default)]
 struct SynthesisIdle {
+    last_frontier: Option<u64>,
+    last_receipts_version: Option<u64>,
     receipts: BTreeMap<String, (u64, Option<String>, Option<String>)>,
     attribution_rows: BTreeMap<String, u64>,
     episode_rows: BTreeMap<String, u64>,
@@ -6079,11 +6249,10 @@ struct SynthesisIdle {
 }
 
 impl SynthesisIdle {
-    fn refresh(
+    fn update_attribution_and_episodes(
         &mut self,
         snapshot: &CurrentFacts,
-        _runtime: &RuntimeSchedulerView,
-    ) -> Result<(), BackgroundSchedulerError> {
+    ) -> Result<bool, BackgroundSchedulerError> {
         let attribution_rows = snapshot
             .other_data_rows()
             .filter(|row| {
@@ -6113,26 +6282,7 @@ impl SynthesisIdle {
             self.episodes = episodes;
             self.episode_rows = episode_rows;
         }
-        let receipt_rows = snapshot
-            .source_receipts()
-            .map(|(receipt, seq)| {
-                (
-                    format!(
-                        "object:evidence:source_receipt:{}",
-                        receipt.source_receipt_id
-                    ),
-                    (
-                        seq,
-                        receipt.repository_instance_id.map(|id| id.to_string()),
-                        receipt.worktree_instance_id.map(|id| id.to_string()),
-                    ),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let mut rebuild = self
-            .receipts
-            .iter()
-            .any(|(id, seq)| receipt_rows.get(id) != Some(seq));
+        let mut observations_changed = false;
         if episode_attribution_changed || attribution_rows != self.attribution_rows {
             let mut observations = BTreeMap::<_, std::collections::BTreeSet<_>>::new();
             let bindings = evertrace_store::WorkBindingCurrentView::from_rows(
@@ -6202,10 +6352,65 @@ impl SynthesisIdle {
                         .insert(episode.episode_id);
                 }
             }
-            rebuild |= observations != self.observations;
+            observations_changed = observations != self.observations;
             self.observations = observations;
             self.attribution_rows = attribution_rows;
         }
+        Ok(observations_changed)
+    }
+
+    fn apply_idle_summary(
+        &mut self,
+        summary: evertrace_store::SourceReceiptIdleSummary,
+        receipts_version: u64,
+        frontier: u64,
+    ) {
+        self.receipts.clear();
+        self.scoped = summary.scoped;
+        self.repositories = summary.repositories;
+        self.worktrees = summary.worktrees;
+        self.source_scopes = summary.source_scopes;
+        self.local.clear();
+        for (obs_id, recorded_at_us) in summary.local_obs_times {
+            if let Some(episodes) = self.observations.get(&obs_id) {
+                for episode in episodes {
+                    self.local
+                        .entry(*episode)
+                        .and_modify(|time| *time = (*time).max(recorded_at_us))
+                        .or_insert(recorded_at_us);
+                }
+            }
+        }
+        self.last_receipts_version = Some(receipts_version);
+        self.last_frontier = Some(frontier);
+    }
+
+    fn refresh_receipts_in_memory(
+        &mut self,
+        snapshot: &CurrentFacts,
+        observations_changed: bool,
+    ) -> Result<(), BackgroundSchedulerError> {
+        let receipt_rows = snapshot
+            .source_receipts()
+            .map(|(receipt, seq)| {
+                (
+                    format!(
+                        "object:evidence:source_receipt:{}",
+                        receipt.source_receipt_id
+                    ),
+                    (
+                        seq,
+                        receipt.repository_instance_id.map(|id| id.to_string()),
+                        receipt.worktree_instance_id.map(|id| id.to_string()),
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let rebuild = observations_changed
+            || self
+                .receipts
+                .iter()
+                .any(|(id, seq)| receipt_rows.get(id) != Some(seq));
         if rebuild {
             self.receipts.clear();
             self.scoped.clear();
@@ -6248,6 +6453,66 @@ impl SynthesisIdle {
             );
             self.receipts.insert(row_id, stamp);
         }
+        Ok(())
+    }
+
+    fn prepare_cold_idle_refresh(
+        &mut self,
+        snapshot: &CurrentFacts,
+    ) -> Result<Option<(u64, BTreeSet<SourceObservationId>)>, BackgroundSchedulerError> {
+        if snapshot.is_cold_backed()
+            && self.last_frontier == Some(snapshot.frontier())
+            && snapshot.frontier() > 0
+        {
+            return Ok(None);
+        }
+        let observations_changed = self.update_attribution_and_episodes(snapshot)?;
+        if !snapshot.is_cold_backed() {
+            self.refresh_receipts_in_memory(snapshot, observations_changed)?;
+            return Ok(None);
+        }
+        let version = snapshot.source_receipts_version();
+        if !observations_changed && self.last_receipts_version == Some(version) {
+            self.last_frontier = Some(snapshot.frontier());
+            return Ok(None);
+        }
+        Ok(Some((
+            version,
+            self.observations.keys().copied().collect::<BTreeSet<_>>(),
+        )))
+    }
+
+    async fn refresh_async(
+        &mut self,
+        snapshot: &Arc<CurrentFacts>,
+        _runtime: &RuntimeSchedulerView,
+    ) -> Result<(), BackgroundSchedulerError> {
+        let Some((version, wanted)) = self.prepare_cold_idle_refresh(snapshot)? else {
+            return Ok(());
+        };
+        let snap = Arc::clone(snapshot);
+        let summary =
+            tokio::task::spawn_blocking(move || snap.source_receipt_idle_summary(&wanted))
+                .await
+                .map_err(|_| BackgroundSchedulerError::Store)?
+                .map_err(|_| BackgroundSchedulerError::Store)?;
+        self.apply_idle_summary(summary, version, snapshot.frontier());
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn refresh(
+        &mut self,
+        snapshot: &CurrentFacts,
+        _runtime: &RuntimeSchedulerView,
+    ) -> Result<(), BackgroundSchedulerError> {
+        let Some((version, wanted)) = self.prepare_cold_idle_refresh(snapshot)? else {
+            return Ok(());
+        };
+        let summary = snapshot
+            .source_receipt_idle_summary(&wanted)
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+        self.apply_idle_summary(summary, version, snapshot.frontier());
         Ok(())
     }
 
@@ -6560,7 +6825,7 @@ mod idle_tests {
             worktree_id: receipt.worktree_instance_id.map(|value| value.to_string()),
             task_id: receipt.task_id.map(|value| value.to_string()),
             workstream_id: None,
-            session_id: None,
+            session_id: Some(receipt.source_session_ref.clone()),
             payload_json: Some(
                 JournalPayload::SourceReceiptRecorded(Box::new(receipt.clone()))
                     .canonical_json()?

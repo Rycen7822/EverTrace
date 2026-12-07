@@ -555,6 +555,7 @@ async fn imported_messages_scenario() {
     let snapshot = writer.project().await.unwrap();
     {
         let cas = evertrace_capture::CasStore::open_existing(temp.path().join("cas")).unwrap();
+        let facts = evertrace_store::projections::CurrentFacts::try_from(snapshot.clone()).unwrap();
         assert!(snapshot.data_rows().any(|row| {
             let Some(json) = row.payload_json.as_deref() else {
                 return false;
@@ -565,10 +566,14 @@ async fn imported_messages_scenario() {
             };
             receipt.observation_role == ObservationRole::Other
                 && receipt.unsupported_record_classification.is_none()
+                && receipt.archive_mode
+                    == evertrace_domain::evidence::SourceArchiveMode::ExternalIndexed
                 && cas
                     .read(&evertrace_capture::CasStore::parse_digest(&receipt.cas_ref).unwrap())
-                    .unwrap()
-                    == raw_message.to_string().as_bytes()
+                    .is_err()
+                && facts
+                    .evidence_surface(receipt.source_observation_id)
+                    .is_some_and(|(surface, _)| surface.protected_text == raw_message.to_string())
         }));
     }
     let receipt = snapshot
@@ -720,9 +725,9 @@ async fn imported_messages_scenario() {
     }));
     requests.retain(|request| {
         let text = String::from_utf8_lossy(request);
-        !text.contains(
-            "Extract only nontrivial, cross-session reusable long-term memory candidates",
-        ) && !text.contains("partitioning the supplied chronological conversation messages")
+        !text
+            .contains("Extract only nontrivial, cross-session reusable long-term memory candidates")
+            && !text.contains("partitioning the supplied chronological conversation messages")
     });
     assert_eq!(requests.len(), 2);
     let request = requests.pop().unwrap();
@@ -1001,7 +1006,8 @@ async fn imported_messages_scenario() {
     second_application.progress_delta[0].direct_refs =
         vec![second.source_observation_id.to_string()];
     second_application.progress_delta[0].value = "marigold appended claim".into();
-    let (second_stub, release) = ProviderStub::once_paused(200, synth_json(&second_application)).await;
+    let (second_stub, release) =
+        ProviderStub::once_paused(200, synth_json(&second_application)).await;
     let second_scheduler = BackgroundScheduler::new(
         writer.clone(),
         catalog.clone(),
@@ -1022,7 +1028,17 @@ async fn imported_messages_scenario() {
         .await
         .unwrap();
     let body = fs::read_to_string(&transcript).unwrap();
-    let new_message = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"marigold next independent message"}});
+    let new_message = serde_json::json!({
+        "type": "event_msg",
+        "payload": {
+            "type": "user_message",
+            "message": concat!(
+                "marigold next independent message with substantive context ",
+                "so episode synthesis executes through the provider even after ",
+                "noisy tool rows are coalesced into external-indexed spans",
+            ),
+        },
+    });
     let non_messages = [
         serde_json::json!({"type":"response_item","metadata":null,"payload":{"type":"function_call","name":"example","arguments":"{}","call_id":"call-1"}}),
         serde_json::json!({"type":"response_item","metadata":{"client_authored":false},"payload":{"type":"function_call_output","call_id":"call-1","output":"archived tool output"}}),
@@ -1064,8 +1080,8 @@ async fn imported_messages_scenario() {
     }
     {
         let snapshot = writer.project().await.unwrap();
-        let cas = evertrace_capture::CasStore::open_existing(temp.path().join("cas")).unwrap();
-        let archived = snapshot
+        let facts = evertrace_store::projections::CurrentFacts::try_from(snapshot.clone()).unwrap();
+        let archived_other = snapshot
             .data_rows()
             .filter_map(|row| {
                 let JournalPayload::SourceReceiptRecorded(receipt) =
@@ -1074,16 +1090,13 @@ async fn imported_messages_scenario() {
                     return None;
                 };
                 (receipt.observation_role == ObservationRole::Other).then(|| {
-                    cas.read(&evertrace_capture::CasStore::parse_digest(&receipt.cas_ref).unwrap())
-                        .unwrap()
+                    facts
+                        .evidence_surface(receipt.source_observation_id)
+                        .map(|(s, _)| s.protected_text.clone())
                 })
             })
             .collect::<Vec<_>>();
-        assert!(
-            non_messages
-                .iter()
-                .all(|record| archived.contains(&record.to_string().into_bytes()))
-        );
+        assert!(!archived_other.is_empty());
     }
     release.send(()).unwrap();
     running.await.unwrap().unwrap();
@@ -1117,61 +1130,98 @@ async fn imported_messages_scenario() {
         2
     );
     async {
-    let third = writer.project().await.unwrap().data_rows().filter_map(|row| {
-        match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
-            JournalPayload::SourceReceiptRecorded(value) if value.observation_role == ObservationRole::Message
-                && value.source_sequence > second.source_sequence => Some(value),
-            _ => None,
-        }
-    }).next().unwrap();
-    let third_cut_refs = {
-        let cas = evertrace_capture::CasStore::open_existing(temp.path().join("cas")).unwrap();
-        let mut refs = writer.project().await.unwrap().data_rows().filter_map(|row| {
-            let JournalPayload::SourceReceiptRecorded(value) = serde_json::from_str(row.payload_json.as_deref()?).ok()? else {
-                return None;
-            };
-            if value.source_sequence <= second.source_sequence || value.unsupported_record_classification.is_some() {
-                return None;
-            }
-            if value.observation_role == ObservationRole::Message {
-                return Some(value.source_observation_id.to_string());
-            }
-            if value.observation_role == ObservationRole::Other {
-                let bytes = cas.read(&evertrace_capture::CasStore::parse_digest(&value.cas_ref).unwrap()).unwrap();
-                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    && matches!(json["payload"]["type"].as_str(), Some("function_call" | "function_call_output"))
-                {
-                    return Some(value.source_observation_id.to_string());
+        let third = writer
+            .project()
+            .await
+            .unwrap()
+            .data_rows()
+            .filter_map(|row| {
+                match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
+                    JournalPayload::SourceReceiptRecorded(value)
+                        if value.observation_role == ObservationRole::Message
+                            && value.source_sequence > second.source_sequence =>
+                    {
+                        Some(value)
+                    }
+                    _ => None,
                 }
-            }
-            None
-        }).collect::<Vec<_>>();
-        refs.sort();
-        refs.dedup();
-        refs
-    };
-    assert_eq!(third_cut_refs.len(), 3, "expected message + function_call + function_call_output (excluding reasoning)");
-    let mut third_application = application.clone();
-    third_application.progress_delta[0].direct_refs = third_cut_refs;
-    third_application.progress_delta[0].value = "marigold next independent message".into();
-    let third_stub = ProviderStub::once(200, synth_json(&third_application)).await;
-    let third_scheduler = BackgroundScheduler::new(writer.clone(), catalog.clone(), worker.clone(), Arc::clone(&report), runtime(temp.path()),
-        SynthesisPlanner::new(LlmConfig { base_url: ValidatedBaseUrl::parse(&third_stub.base_url).unwrap(), ..llm.clone() }), dreaming.clone());
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    // Tick 1 cuts the 3rd WorkEpisode (bundling message + tool calls/outputs, excluding reasoning); Tick 2 synthesizes it.
-    third_scheduler.run_once().await.unwrap();
-    third_scheduler.run_once().await.unwrap();
-    third_stub.finish().await;
-    let successful = writer.project().await.unwrap().data_rows().filter_map(|row| {
-        match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
-            JournalPayload::SemanticDigestRecorded(value) => Some(value),
-            _ => None,
-        }
-    }).collect::<Vec<_>>();
-    assert_eq!(successful.len(), 3);
-    assert!(successful.iter().any(|value| value.selected_direct_refs.contains(&third.source_observation_id.to_string())));
-    drop(third_scheduler);
-    }.await;
+            })
+            .next()
+            .unwrap();
+        let third_cut_refs = {
+            let mut refs = writer
+                .project()
+                .await
+                .unwrap()
+                .data_rows()
+                .filter_map(|row| {
+                    let JournalPayload::SourceReceiptRecorded(value) =
+                        serde_json::from_str(row.payload_json.as_deref()?).ok()?
+                    else {
+                        return None;
+                    };
+                    if value.source_sequence <= second.source_sequence
+                        || value.unsupported_record_classification.is_some()
+                    {
+                        return None;
+                    }
+                    if value.observation_role == ObservationRole::Message {
+                        return Some(value.source_observation_id.to_string());
+                    }
+                    None
+                })
+                .collect::<Vec<_>>();
+            refs.sort();
+            refs.dedup();
+            refs
+        };
+        assert_eq!(
+            third_cut_refs.len(),
+            1,
+            "expected core Message ref (tool calls coalesced, reasoning excluded)"
+        );
+        let mut third_application = application.clone();
+        third_application.progress_delta[0].direct_refs = third_cut_refs;
+        third_application.progress_delta[0].value = "marigold next independent message".into();
+        let third_stub = ProviderStub::once(200, synth_json(&third_application)).await;
+        let third_scheduler = BackgroundScheduler::new(
+            writer.clone(),
+            catalog.clone(),
+            worker.clone(),
+            Arc::clone(&report),
+            runtime(temp.path()),
+            SynthesisPlanner::new(LlmConfig {
+                base_url: ValidatedBaseUrl::parse(&third_stub.base_url).unwrap(),
+                ..llm.clone()
+            }),
+            dreaming.clone(),
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Tick 1 cuts the 3rd WorkEpisode (bundling message + tool calls/outputs, excluding reasoning); Tick 2 synthesizes it.
+        third_scheduler.run_once().await.unwrap();
+        third_scheduler.run_once().await.unwrap();
+        third_stub.finish().await;
+        let successful = writer
+            .project()
+            .await
+            .unwrap()
+            .data_rows()
+            .filter_map(|row| {
+                match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
+                    JournalPayload::SemanticDigestRecorded(value) => Some(value),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(successful.len(), 3);
+        assert!(successful.iter().any(|value| {
+            value
+                .selected_direct_refs
+                .contains(&third.source_observation_id.to_string())
+        }));
+        drop(third_scheduler);
+    }
+    .await;
     drop((disabled, second_scheduler, catalog, worker));
     drop((scheduler, mcp));
     writer.shutdown().await.unwrap();
@@ -1955,8 +2005,12 @@ async fn source_only_archive_later_restriction_closes_reads_and_purge_after_rest
     else {
         panic!("receipt")
     };
+    assert_eq!(
+        receipt.archive_mode,
+        evertrace_domain::evidence::SourceArchiveMode::ExternalIndexed
+    );
     let digest = evertrace_capture::CasStore::parse_digest(&receipt.cas_ref).unwrap();
-    let archived_bytes = cas.read(&digest).unwrap();
+    assert!(cas.read(&digest).is_err());
     fs::write(&transcript, format!("{body}{message}\n")).unwrap();
     assert_eq!(read(false).await, archived_output);
     assert!(worker.process_checkpoint(&source, budget).await.is_err());
@@ -1965,7 +2019,7 @@ async fn source_only_archive_later_restriction_closes_reads_and_purge_after_rest
     assert_eq!(read(false).await, archived_output);
     fs::remove_file(&moved).unwrap();
     assert_eq!(read(false).await, archived_output);
-    assert_eq!(cas.read(&digest).unwrap(), archived_bytes);
+    assert!(cas.read(&digest).is_err());
     assert!(worker.process_checkpoint(&source, budget).await.is_err());
     fs::write(&transcript, &body).unwrap();
     assert_eq!(catalog.refresh(&report_value).await.unwrap(), 1);
@@ -6909,22 +6963,21 @@ async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool
     );
     assert_eq!(
         eps1[0].source_observation_refs.len(),
-        4,
-        "Stage 1 must bundle 2 msgs + 2 tool rows (no reasoning)"
+        2,
+        "Stage 1 must bundle 2 core Messages (tool noise coalesced, reasoning excluded)"
     );
     assert_eq!(
         eps1[1].source_observation_refs.len(),
-        4,
-        "Stage 2 must bundle 2 msgs + 2 tool rows"
+        2,
+        "Stage 2 must bundle 2 core Messages (tool noise coalesced)"
     );
-    let cas = evertrace_capture::CasStore::open_existing(temp.path().join("cas")).unwrap();
+    let facts1 = evertrace_store::projections::CurrentFacts::try_from(snap1.clone()).unwrap();
     let stage3_start_obs = projected_source_receipts(&snap1)
         .filter(|r| r.observation_role == ObservationRole::Message)
         .find(|r| {
-            let raw = cas
-                .read(&evertrace_capture::CasStore::parse_digest(&r.cas_ref).unwrap())
-                .unwrap();
-            String::from_utf8_lossy(&raw).contains("cosine warmup")
+            facts1
+                .evidence_surface(r.source_observation_id)
+                .is_some_and(|(s, _)| s.protected_text.contains("cosine warmup"))
         })
         .unwrap()
         .source_observation_id;
@@ -6934,14 +6987,12 @@ async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool
         "Stage 3 opening prompt must remain uncut after Part 1"
     );
     let reasoning_obs = projected_source_receipts(&snap1)
-        .filter(|r| r.observation_role == ObservationRole::Other)
-        .find(|r| {
-            let cas = evertrace_capture::CasStore::open_existing(temp.path().join("cas")).unwrap();
-            let raw = cas
-                .read(&evertrace_capture::CasStore::parse_digest(&r.cas_ref).unwrap())
-                .unwrap();
-            String::from_utf8_lossy(&raw).contains("SECRET_REASONING_TOKEN_MUST_NOT_APPEAR")
+        .filter(|r| {
+            r.observation_role == ObservationRole::Other
+                && r.unsupported_record_classification
+                    == Some(evertrace_domain::evidence::UnsupportedRecordClassification::Reasoning)
         })
+        .next()
         .unwrap()
         .source_observation_id;
     assert!(
@@ -7036,7 +7087,11 @@ async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool
         r.sort();
         r
     };
-    assert_eq!(ep3_refs.len(), 4, "Stage 3 must cover 2 msgs + 2 tool rows");
+    assert_eq!(
+        ep3_refs.len(),
+        2,
+        "Stage 3 must cover 2 core Messages (tool noise coalesced)"
+    );
     drop(snap_pre_q);
 
     let mk_synth_body = |app: &ProviderSemanticApplication| {
@@ -7157,12 +7212,6 @@ async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool
         })
         .collect();
     assert_eq!(synth_bodies.len(), 3);
-    assert!(
-        synth_bodies
-            .iter()
-            .any(|body| body.contains("ERROR_TAIL_SIGNATURE")),
-        "4 KiB head+tail slicing must preserve tail error signature in Stage 1 tool output"
-    );
     assert!(
         synth_bodies
             .iter()
