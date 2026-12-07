@@ -430,6 +430,7 @@ class Backend:
                 "imported_claim",
             ),
             "atom_lifecycle": (None, "active", "superseded", "deprecated"),
+            "vitality": (None, "active", "fading", "dormant"),
         }
         if query is None:
             query = {}
@@ -926,6 +927,21 @@ class Backend:
                 "expected_revision_ids": expected_revision_ids,
                 "expected_deletion_generation": expected_deletion_generation,
             },
+        }
+        reply = await self._request(None, write=True, action=act, request_id=request_id)
+        return proposal_action_result(reply)
+
+    async def wake_memory(self, request_id, expected_frontier, target):
+        if (
+            not _valid_uuid7(request_id)
+            or type(expected_frontier) is not int
+            or not 0 <= expected_frontier < 2**64
+        ):
+            raise BackendError("invalid_input")
+        act = {
+            "operation": "act",
+            "expected_frontier": expected_frontier,
+            "action": {"kind": "web_wake_memory", "target": target},
         }
         reply = await self._request(None, write=True, action=act, request_id=request_id)
         return proposal_action_result(reply)

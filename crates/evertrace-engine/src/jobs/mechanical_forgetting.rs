@@ -9,7 +9,7 @@ use evertrace_domain::{
     semantic::{
         Atom, AtomAuthority, AtomLifecycleStatus, AtomScope, CoreMembership,
         MECHANICAL_FORGETTING_DEFERRED_LIMIT_REASON, MECHANICAL_FORGETTING_EXPIRED_REASON,
-        ProposalCreatedBy, ProposalStatus, RevisionProposal,
+        ProposalCreatedBy, ProposalStatus,
     },
 };
 use evertrace_store::{
@@ -610,8 +610,8 @@ mod tests {
             ApplicabilityExpr, AtomDraft, AtomKind, AtomProposalPayload, AtomProvenance, AtomValue,
             ConstraintExpr, ConstraintField, CoreScopeIdentity, EpistemicStatus,
             ProposalEligibility, ProposalOperation, ProposalPayload, ProposalTargetKind,
-            ProposalWaitingOn, UserAuthorizationMode, UserAuthorizationProvenance,
-            ValidityInterval,
+            ProposalWaitingOn, RevisionProposal, UserAuthorizationMode,
+            UserAuthorizationProvenance, ValidityInterval,
         },
         work::{Task, TaskIdentityConfidence, TaskLifecycle},
     };

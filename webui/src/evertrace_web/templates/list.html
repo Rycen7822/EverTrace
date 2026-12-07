@@ -21,7 +21,7 @@
 } %}
 {% for item in items %}
 {% set preview = item.get('reading_preview') %}
-<button class="memory-item{% if item.proposal and item.proposal.status == 'accepted' %} memory-item-muted{% endif %}"
+<button class="memory-item{% if (item.proposal and item.proposal.status == 'accepted') or item.get('vitality_state') in ('fading', 'dormant') %} memory-item-muted{% endif %}"
   data-key="{{ item.stable_key }}" data-revision="{{ item.revision_ref or '' }}"
   data-kind="{{ item.object_kind }}" data-object="{{ item.object_ref or '' }}"
   {% if surface is defined %}data-surface="{{ surface }}"{% endif %}>
@@ -49,6 +49,9 @@
     <span class="badge">{{ item.publication_state|zh_enum }}</span>
     {% elif item.epistemic and item.epistemic not in ('not_applicable', 'derived') %}
     <span class="badge">{{ item.epistemic|zh_enum }}</span>
+    {% endif %}
+    {% if item.get('vitality_state') in ('fading', 'dormant') %}
+    <span class="badge" title="{{ (item.get('vitality_reason') or item.vitality_state)|zh_enum }}">{{ item.vitality_state|zh_enum }}</span>
     {% endif %}
   </div>
   <h3>{% if preview and preview.state == 'ready' and preview.title %}{{ preview.title|wbr_snake }}{% else %}

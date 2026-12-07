@@ -40,7 +40,7 @@ from .system import read_system_overview, submit_host_check, submit_repository_a
 from .configuration import precheck_toml_draft, submit_config_reload, submit_config_write
 from .maintenance import (
     read_forget_preview, read_purge_preview, submit_forget_object,
-    submit_maintenance_job, submit_purge_repository,
+    submit_maintenance_job, submit_purge_repository, submit_wake_memory,
 )
 from .exports import open_export_download, submit_export
 
@@ -277,6 +277,7 @@ class App:
             "/api/session-import-admin": "POST",
             "/api/repository-access": "POST",
             "/api/forget-object": "POST",
+            "/api/wake-memory": "POST",
             "/api/purge-repository": "POST",
             "/api/maintenance-job": "POST",
             "/api/config-precheck": "POST",
@@ -458,6 +459,10 @@ class App:
             elif path == "/api/forget-object":
                 data = await _run_uncertain_on_transport(
                     submit_forget_object(self.backend, payload), payload.get("request_id")
+                )
+            elif path == "/api/wake-memory":
+                data = await _run_uncertain_on_transport(
+                    submit_wake_memory(self.backend, payload), payload.get("request_id")
                 )
             elif path == "/api/purge-repository":
                 data = await _run_uncertain_on_transport(
@@ -1244,7 +1249,12 @@ def _memory_layer(object_kind, target_kind=None):
 
 
 _ENUM_LABELS = {
-    "active": "活跃", "active_probationary": "试用中", "active_stable": "已稳定",
+    "active": "活跃", "fading": "变淡", "dormant": "已休眠",
+    "idle_expired": "长期未用休眠", "scope_closed": "任务/工作树已结束",
+    "probationary_idle": "试用期长期未用", "probationary_no_positive": "试用期多次未见正向结果",
+    "dream_mechanical_expired": "提案超时自动关闭",
+    "dream_mechanical_deferred_limit": "提案多次延后自动关闭",
+    "active_probationary": "试用中", "active_stable": "已稳定",
     "review_hold": "待复核", "suspended": "已停用", "rolled_back": "已回滚",
     "superseded": "已被替代", "deprecated": "已弃用", "immutable": "已定稿",
     "derived": "自动摘要", "not_applicable": "不适用", "unverified": "未验证",

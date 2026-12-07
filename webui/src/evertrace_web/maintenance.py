@@ -57,6 +57,18 @@ async def submit_forget_object(backend, payload):
     return {"request_id": request_id, **result}
 
 
+async def submit_wake_memory(backend, payload):
+    if set(payload) != {"request_id", "frontier", "target"}:
+        raise BackendError("invalid_input")
+    request_id = payload["request_id"]
+    frontier = parse_frontier(payload["frontier"], positive=False)
+    target = normalize_forget_target(payload["target"])
+    if not _valid_uuid7(request_id) or target["kind"] not in ("atom", "procedure"):
+        raise BackendError("invalid_input")
+    result = await backend.wake_memory(request_id, frontier, target)
+    return {"request_id": request_id, **result}
+
+
 async def read_purge_preview(backend, payload):
     if set(payload) != {"kind", "repository_id", "repository_revision"}:
         raise BackendError("invalid_input")

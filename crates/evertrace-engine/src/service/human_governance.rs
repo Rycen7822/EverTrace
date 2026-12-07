@@ -150,6 +150,68 @@ impl HumanGovernanceService {
         self
     }
 
+    pub async fn submit_web_wake_memory(
+        &self,
+        vitality: &evertrace_store::VitalityStore,
+        kind: evertrace_store::VitalityObjectKind,
+        object_id: String,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        let snapshot = self
+            .writer
+            .project_current(true)
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let deletions = ObjectDeletionCurrentView::from_rows(0, snapshot.other_rows().iter())
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let is_deleted = match kind {
+            evertrace_store::VitalityObjectKind::Atom => {
+                object_id.parse::<AtomId>().ok().is_some_and(|atom_id| {
+                    deletions
+                        .events
+                        .contains_key(&ObjectDeletionTarget::Atom { atom_id })
+                })
+            }
+            evertrace_store::VitalityObjectKind::Procedure => object_id
+                .parse::<ProcedureId>()
+                .ok()
+                .is_some_and(|procedure_id| {
+                    deletions
+                        .events
+                        .contains_key(&ObjectDeletionTarget::Procedure { procedure_id })
+                }),
+        };
+        if is_deleted {
+            return Ok(HumanActionOutcome::Unavailable {
+                reason: "memory_forgotten",
+            });
+        }
+        let expected_kind = match kind {
+            evertrace_store::VitalityObjectKind::Atom => "atom_revision",
+            evertrace_store::VitalityObjectKind::Procedure => "procedure_revision",
+        };
+        let current_revision_ref = snapshot
+            .other_data_rows()
+            .filter(|row| {
+                row.object_kind.as_deref() == Some(expected_kind)
+                    && row.object_id.as_deref() == Some(object_id.as_str())
+            })
+            .max_by_key(|row| row.source_event_seq)
+            .and_then(|row| row.current_revision_id.clone());
+        let Some(current_revision_ref) = current_revision_ref else {
+            return Ok(HumanActionOutcome::Unavailable {
+                reason: "memory_not_found",
+            });
+        };
+        let now_us = now_us()?;
+        vitality
+            .wake_manual(kind, object_id.clone(), now_us)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        Ok(HumanActionOutcome::Applied {
+            current_revision_ref,
+            audit_event_ref: format!("vitality:wake:{object_id}:{now_us}"),
+        })
+    }
+
     pub fn with_session_report(
         mut self,
         report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,

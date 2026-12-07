@@ -2030,6 +2030,191 @@ impl EngineService {
         Ok(O::Page(Box::new(page)))
     }
 
+    pub fn overlay_vitality_on_record_json(
+        record: &mut serde_json::Value,
+        vitality: &evertrace_store::VitalityStore,
+    ) {
+        let Some(obj) = record.as_object_mut() else {
+            return;
+        };
+        let kind = match obj.get("object_kind").and_then(serde_json::Value::as_str) {
+            Some("atom_revision") => evertrace_store::VitalityObjectKind::Atom,
+            Some("procedure_revision") => evertrace_store::VitalityObjectKind::Procedure,
+            _ => return,
+        };
+        let Some(object_id) = obj.get("object_id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let (state, reason, strong_uses, dormant_at, fade_pct) =
+            match vitality.entry(kind, object_id) {
+                Some(entry) => (
+                    entry.state.as_str(),
+                    entry.dormant_reason.map(|r| r.as_str()),
+                    entry.strong_use_count,
+                    entry.dormant_at_us,
+                    entry.fade_penalty_pct(),
+                ),
+                None => ("active", None, 0, None, 0),
+            };
+        obj.insert("vitality_state".into(), serde_json::json!(state));
+        if let Some(reason) = reason {
+            obj.insert("vitality_reason".into(), serde_json::json!(reason));
+        }
+        obj.insert(
+            "vitality_strong_uses".into(),
+            serde_json::json!(strong_uses),
+        );
+        if let Some(ts) = dormant_at {
+            obj.insert("vitality_dormant_at_us".into(), serde_json::json!(ts));
+        }
+        if fade_pct > 0 {
+            obj.insert("vitality_fade_pct".into(), serde_json::json!(fade_pct));
+        }
+    }
+
+    pub async fn read_metadata_batch_with_vitality(
+        writer: crate::WriterHandle,
+        query: Box<evertrace_domain::query::MetadataBatchQuery>,
+        effective_config_hash: [u8; 32],
+        llm: &evertrace_domain::config::LlmConfig,
+        report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
+        vitality: Option<&evertrace_store::VitalityStore>,
+    ) -> Result<
+        evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ObjectReadBatch>,
+        crate::WriterActorError,
+    > {
+        use evertrace_domain::query::{
+            MemoryVitalityState, MetadataBatchQuery, MetadataReadOutcome as O,
+            MetadataReadPage as P, MetadataReadQuery as Q,
+        };
+        let Some(vitality) = vitality else {
+            return Self::read_metadata_batch(writer, query, effective_config_hash, llm, report)
+                .await;
+        };
+        let has_vitality_filter = query
+            .items
+            .iter()
+            .any(|item| matches!(item, Q::Memories { query, .. } if query.vitality.is_some()));
+        if !has_vitality_filter {
+            let mut outcome =
+                Self::read_metadata_batch(writer, query, effective_config_hash, llm, report)
+                    .await?;
+            if let O::Page(batch) = &mut outcome {
+                for page in &mut batch.items {
+                    if let P::Memories { page } = page {
+                        for record in &mut page.records {
+                            Self::overlay_vitality_on_record_json(record, vitality);
+                        }
+                    }
+                }
+            }
+            return Ok(outcome);
+        }
+
+        // Single-item filtered Memories browse (WebUI filter path): scan bounded store pages
+        // using existing cursors so sidecar filtering returns full pages without altering core store SQL.
+        if query.items.len() != 1 {
+            return Err(crate::WriterActorError::InvalidInput);
+        }
+        let Q::Memories {
+            query: browse_query,
+            after,
+            limit,
+        } = &query.items[0]
+        else {
+            return Err(crate::WriterActorError::InvalidInput);
+        };
+        let requested_vitality = browse_query.vitality.unwrap_or(MemoryVitalityState::Active);
+        let target_limit = usize::from(*limit);
+        let mut collected = Vec::with_capacity(target_limit);
+        let mut cursor = after.clone();
+        let mut expected_frontier = query.expected_frontier;
+        let mut expected_identity = query.expected_data_identity;
+        let mut final_state = None;
+        let mut last_page_meta: Option<(bool, u64, Option<String>)> = None;
+
+        for _ in 0..8 {
+            let mut inner_query = (**browse_query).clone();
+            inner_query.vitality = None;
+            let batch_q = Box::new(MetadataBatchQuery {
+                expected_frontier,
+                expected_data_identity: expected_identity,
+                items: vec![Q::Memories {
+                    query: Box::new(inner_query),
+                    after: cursor.clone(),
+                    limit: 64,
+                }],
+            });
+            let page = match Self::read_metadata_batch(
+                writer.clone(),
+                batch_q,
+                effective_config_hash,
+                llm,
+                report.clone(),
+            )
+            .await?
+            {
+                O::Page(batch) => {
+                    expected_frontier = Some(batch.state.frontier);
+                    expected_identity = Some(batch.state.data_identity);
+                    final_state = Some(batch.state);
+                    match batch.items.into_iter().next() {
+                        Some(P::Memories { page }) => *page,
+                        _ => return Err(crate::WriterActorError::StoreCorrupt),
+                    }
+                }
+                O::Conflict(f) => return Ok(O::Conflict(f)),
+                O::TooLarge => return Ok(O::TooLarge),
+            };
+            let next = page.next_cursor.clone();
+            last_page_meta = Some((
+                page.scope_available,
+                page.unresolved_scope_count,
+                next.clone(),
+            ));
+            for mut record in page.records {
+                Self::overlay_vitality_on_record_json(&mut record, vitality);
+                let state_str = record
+                    .get("vitality_state")
+                    .and_then(serde_json::Value::as_str);
+                if state_str == Some(requested_vitality.as_str()) {
+                    collected.push(record);
+                    if collected.len() >= target_limit {
+                        break;
+                    }
+                }
+            }
+            if collected.len() >= target_limit || next.is_none() {
+                cursor = next;
+                break;
+            }
+            cursor = next;
+        }
+
+        let Some(state) = final_state else {
+            return Err(crate::WriterActorError::StoreCorrupt);
+        };
+        let (scope_available, unresolved_scope_count, _) =
+            last_page_meta.unwrap_or((true, 0, None));
+        Ok(O::Page(Box::new(
+            evertrace_domain::query::ObjectReadBatch {
+                state,
+                items: vec![P::Memories {
+                    page: Box::new(evertrace_domain::query::MemoryMetadataPage {
+                        query: browse_query.clone(),
+                        records: collected,
+                        total_count: None,
+                        matching_count: None,
+                        scope_available,
+                        counts_complete: false,
+                        unresolved_scope_count,
+                        next_cursor: cursor,
+                    }),
+                }],
+            },
+        )))
+    }
+
     pub async fn read_metadata_batch(
         writer: crate::WriterHandle,
         query: Box<evertrace_domain::query::MetadataBatchQuery>,

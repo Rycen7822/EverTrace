@@ -21,6 +21,7 @@ const state = {
     epistemic_status: null,
     authority: null,
     atom_lifecycle: null,
+    vitality: null,
     time_range: null,
   },
   after: null,
@@ -2243,7 +2244,7 @@ $("detail-body").onclick = (event) => {
     [data-revision-key], [data-sources-open], [data-sources-next], [data-link-key], [data-proposal-confirm], [data-proposal-accept],
     [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-procedure-usage-page],
     [data-nav-back], [data-submit-atom-correction], [data-submit-procedure-suspend], [data-negative-decision],
-    [data-export-add], [data-forget-preview], [data-forget-confirm]`,
+    [data-export-add], [data-forget-preview], [data-forget-confirm], [data-wake-memory]`,
   );
   if (!button || button.disabled) {
     const card = event.target.closest("[data-card-link-key]");
@@ -2353,6 +2354,30 @@ $("detail-body").onclick = (event) => {
     button.textContent = label;
     notice(`已加入导出列表（共 ${state.exportSelections.length} 项），可在系统页生成导出。`);
     setTimeout(() => { if (button.isConnected && button.textContent === label) button.textContent = "加入导出"; }, 1800);
+    return;
+  }
+  if (button.hasAttribute("data-wake-memory")) {
+    const kind = button.dataset.wakeKind;
+    const id = button.dataset.wakeId;
+    const keyField = kind === "atom" ? "atom_id" : "procedure_id";
+    button.disabled = true;
+    const reqId = uuidv7();
+    void apiStatus("wake-memory", {
+      request_id: reqId,
+      frontier: String(state.frontier ?? 0),
+      target: { kind, [keyField]: id },
+    }).then(({ ok, data }) => {
+      if (ok && data.status === "applied") {
+        notice("已唤醒恢复为活跃记忆。");
+        refresh();
+      } else {
+        notice(`唤醒未执行（${data.reason || data.error || data.status || "unavailable"}）。`);
+        button.disabled = false;
+      }
+    }).catch((error) => {
+      notice(`唤醒失败：${error.message || "请求异常"}`);
+      button.disabled = false;
+    });
     return;
   }
   if (button.hasAttribute("data-forget-preview")) {
@@ -2676,6 +2701,7 @@ function changeQuery() {
     epistemic_status: $("epistemic-filter").value || null,
     authority: $("authority-filter").value || null,
     atom_lifecycle: $("lifecycle-filter").value || null,
+    vitality: $("vitality-filter").value || null,
     time_range: state.query.time_range,
   };
   refresh();
@@ -2756,6 +2782,7 @@ $("time-clear").onclick = () => {
 for (const id of [
   "reading-kind",
   "browse-order",
+  "vitality-filter",
   "epistemic-filter",
   "authority-filter",
   "lifecycle-filter",

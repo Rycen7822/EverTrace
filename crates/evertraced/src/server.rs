@@ -48,6 +48,7 @@ pub(crate) struct DaemonServices {
     pub session_import_wakeup: watch::Sender<u64>,
     pub maintenance_active: Arc<AtomicBool>,
     pub dispatch_gate: Arc<RwLock<()>>,
+    pub vitality: Option<Arc<evertrace_store::VitalityStore>>,
 }
 
 pub(crate) struct RuntimeHandles {
@@ -68,6 +69,7 @@ pub(crate) struct RuntimeHandles {
     pub recall_worker: Option<JoinHandle<()>>,
     pub background_scheduler_task:
         Option<JoinHandle<Result<(), evertrace_engine::BackgroundSchedulerError>>>,
+    pub vitality: Option<Arc<evertrace_store::VitalityStore>>,
 }
 
 pub(crate) async fn handle_command(

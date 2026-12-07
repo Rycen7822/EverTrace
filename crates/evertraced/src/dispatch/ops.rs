@@ -801,6 +801,7 @@ mod deep_dream_tests {
                 session_import_wakeup: wakeup_tx,
                 maintenance_active: Arc::new(AtomicBool::new(false)),
                 dispatch_gate: Arc::new(RwLock::new(())),
+                vitality: None,
             });
             Self {
                 _dir: dir,

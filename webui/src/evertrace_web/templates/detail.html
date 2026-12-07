@@ -22,7 +22,13 @@
       and not (field == 'epistemic' and item[field] == 'not_applicable')
       and not (item.object_kind == 'semantic_digest' and field == 'lifecycle' and item[field] == 'immutable') -%}
       <span class="badge">{{ label }}：{{ item[field]|zh_enum }}</span> {% endfor %}
+    {% if item.get('vitality_state') in ('fading', 'dormant') %}
+      <span class="badge">活跃度：{{ item.vitality_state|zh_enum }}{% if item.get('vitality_fade_pct') and item.vitality_state == 'fading' %} (-{{ item.vitality_fade_pct }}%){% endif %}</span>
+    {% endif %}
   </div>
+  {% if item.get('vitality_state') == 'dormant' %}
+  <p class="reading-note">该记忆当前已进入休眠冷池（{{ (item.get('vitality_reason') or 'idle_expired')|zh_enum }}），默认检索已排除，可随时点击下方「唤醒恢复」。</p>
+  {% endif %}
   <p class="muted" title="{{ item.revision_ref or item.object_ref }}">
     {{ item.object_kind|zh_enum }} · {{ (item.revision_ref or item.object_ref)|short_ref }}
   </p>
@@ -122,6 +128,11 @@
   {% if suspend_request_id and item.object_kind == 'procedure_revision' and detail.state == 'ready' %}
   <button type="button" class="button button-danger" data-submit-procedure-suspend data-revision="{{ item.revision_ref }}"
     data-frontier="{{ suspend_frontier }}" data-request-id="{{ suspend_request_id }}">停用此方法</button>
+  {% endif %}
+  {% if item.get('vitality_state') == 'dormant' and item.object_kind in ('atom_revision', 'procedure_revision') and item.object_ref %}
+  <button class="button" type="button" data-wake-memory
+    data-wake-kind="{{ 'atom' if item.object_kind == 'atom_revision' else 'procedure' }}"
+    data-wake-id="{{ item.object_ref }}">唤醒恢复</button>
   {% endif %}
   {% if item.object_kind in ('atom_revision', 'procedure_revision', 'core_membership') and item.object_ref %}
   <button class="button button-danger" type="button" data-forget-preview

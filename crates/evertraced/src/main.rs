@@ -166,6 +166,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let (session_import_shutdown_tx, session_import_shutdown_rx) = watch::channel(false);
         let (backup_request_tx, backup_request_rx) = mpsc::channel(1);
         let dispatch_gate = Arc::new(RwLock::new(()));
+        let vitality = Arc::new(evertrace_store::VitalityStore::open(
+            &data_dir,
+            evertrace_store::store_file_identity(&data_dir)?,
+            handle.sync_frontier().await?,
+        )?);
         let scheduler = BackgroundScheduler::new(
             handle.clone(),
             session_catalog.clone(),
@@ -184,7 +189,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ))
         .with_segmentation(engine.effective_config().config().segmentation.clone())
         .with_embedding(engine.effective_config().config().embedding.clone())
-        .with_config(Arc::clone(&config_reload));
+        .with_config(Arc::clone(&config_reload))
+        .with_vitality(Arc::clone(&vitality));
         let mcp_service = McpActionService::open(
             mcp_bindings.clone(),
             &data_dir,
@@ -192,7 +198,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             runtime_snapshot.clone(),
         )
         .await?
-        .with_session_report(Arc::clone(&current_session_catalog_report));
+        .with_session_report(Arc::clone(&current_session_catalog_report))
+        .with_vitality(Arc::clone(&vitality));
         let recovery_service =
             RecoveryBarrierService::new(runtime_snapshot.clone(), handle.clone());
         let recall_cue_service = RecallCueService::new(
@@ -241,6 +248,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             recovery_action_service,
             server,
             ingestor,
+            vitality,
         ))
     }
     .await;
@@ -266,6 +274,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         recovery_action_service,
         server,
         ingestor,
+        vitality,
     ) = match startup {
         Ok(values) => values,
         Err(error) => {
@@ -297,6 +306,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         session_import_wakeup: session_import_wakeup_tx.clone(),
         maintenance_active: Arc::clone(&maintenance_active),
         dispatch_gate: Arc::clone(&dispatch_gate),
+        vitality: Some(Arc::clone(&vitality)),
     });
 
     let recall_worker = Some(spawn_recall_worker_with_config(
@@ -337,6 +347,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         writer_task,
         recall_worker,
         background_scheduler_task,
+        vitality: Some(vitality),
     };
     let outcome = run_event_loop(&mut handles, &mut shutdown_signal).await;
 
@@ -356,6 +367,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = handle.await;
     }
     handles.recovery_action_service.shutdown_and_drain().await;
+    if let Some(vitality) = handles.vitality.take() {
+        vitality.shutdown();
+    }
     let writer_outcome = stop_writer(&mut handles.writer_handle, &mut handles.writer_task).await;
     outcome?;
     writer_outcome?;

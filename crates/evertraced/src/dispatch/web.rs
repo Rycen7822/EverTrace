@@ -130,7 +130,14 @@ async fn try_kernel_read(
             )
             .await?
             {
-                MetadataReadOutcome::Page(page) => HumanGovernanceResponse::RecordWindow { page },
+                MetadataReadOutcome::Page(mut page) => {
+                    if let Some(vitality) = req.services.vitality.as_deref()
+                        && let Some(metadata) = page.metadata.as_mut()
+                    {
+                        EngineService::overlay_vitality_on_record_json(metadata, vitality);
+                    }
+                    HumanGovernanceResponse::RecordWindow { page }
+                }
                 MetadataReadOutcome::Conflict(current_frontier) => {
                     HumanGovernanceResponse::Conflict {
                         current_frontier,
@@ -159,12 +166,13 @@ async fn try_kernel_read(
             },
         },
         HumanReadRequest::ReadBatch { query } => {
-            let outcome = EngineService::read_metadata_batch(
+            let outcome = EngineService::read_metadata_batch_with_vitality(
                 writer.clone(),
                 query.clone(),
                 config_hash,
                 &req.config_snapshot.config().llm,
                 Arc::clone(retained_read_report),
+                req.services.vitality.as_deref(),
             )
             .await
             .map_err(|error| match error {
@@ -493,13 +501,29 @@ async fn handle_act(
             .await
         }
         HumanActionRequest::WebCorrectAtom { intent } => {
-            Box::pin(service.acceptance().submit_web_authoring(
+            let atom_id = intent.atom_id.to_string();
+            let outcome = Box::pin(service.acceptance().submit_web_authoring(
                 service,
                 request_id,
                 expected_frontier,
                 HumanAtomAuthoring::Correct(*intent),
             ))
-            .await
+            .await;
+            if let Ok(evertrace_engine::HumanActionOutcome::Applied { .. }) = &outcome
+                && let Some(vitality) = req.services.vitality.as_deref()
+                && let Ok(elapsed) =
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                && let Ok(now_us) = i64::try_from(elapsed.as_micros())
+            {
+                vitality.record_strong_use(
+                    evertrace_store::VitalityObjectKind::Atom,
+                    atom_id,
+                    true,
+                    true,
+                    now_us,
+                );
+            }
+            outcome
         }
         HumanActionRequest::WebAccept {
             review,
@@ -575,7 +599,24 @@ async fn handle_act(
             )
             .await
         }
-        HumanActionRequest::WebWakeMemory { .. } => return Err(ErrorCode::Internal),
+        HumanActionRequest::WebWakeMemory { target } => {
+            let Some(vitality) = req.services.vitality.as_deref() else {
+                return Err(ErrorCode::Internal);
+            };
+            let (kind, object_id) = match target {
+                evertrace_protocol::dto::VitalityWakeTarget::Atom { atom_id } => (
+                    evertrace_store::VitalityObjectKind::Atom,
+                    atom_id.to_string(),
+                ),
+                evertrace_protocol::dto::VitalityWakeTarget::Procedure { procedure_id } => (
+                    evertrace_store::VitalityObjectKind::Procedure,
+                    procedure_id.to_string(),
+                ),
+            };
+            service
+                .submit_web_wake_memory(vitality, kind, object_id)
+                .await
+        }
         HumanActionRequest::WebSupportReplace {
             expected_validation_revision_id,
             support_revisions,
