@@ -5,7 +5,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use evertrace_domain::{
     config::DreamingConfig,
-    ids::{CommandId, RepositoryId, SemanticDigestId, SourceObservationId, SourceReceiptId},
+    ids::{
+        CommandId, RepositoryId, RevisionProposalId, SemanticDigestId, SourceObservationId,
+        SourceReceiptId,
+    },
     procedure::{ProcedureDraft, ProcedurePublicationState, ProcedureRevision},
     revision::RevisionId,
     semantic::{
@@ -61,6 +64,7 @@ pub fn is_manual_job(job: &DurableJob) -> bool {
 
 pub(crate) struct DeepDreamExecutionOutcome {
     pub command: JournalCommand,
+    pub ignored_proposals: Vec<(RevisionProposalId, RevisionId)>,
 }
 
 fn current_time_us() -> Result<i64, SemanticServiceError> {
@@ -133,6 +137,7 @@ pub(crate) async fn execute<F, Fut>(
     job: &DurableJob,
     remaining_calls: u32,
     spent_usage: &Mutex<DerivationQuotaUsage>,
+    dormant_ids: Option<&BTreeSet<String>>,
     admission: F,
 ) -> Result<DeepDreamExecutionOutcome, SemanticServiceError>
 where
@@ -200,6 +205,7 @@ where
         repo_id,
         last_run_seq,
         remaining_after_stage1,
+        dormant_ids,
     );
 
     let mut all_prompt_obs_refs: BTreeSet<String> = BTreeSet::new();
@@ -269,6 +275,7 @@ where
     let mut events = Vec::new();
     let mut applied = 0_usize;
     let mut accepted_atoms_in_run: Vec<Atom> = Vec::new();
+    let mut ignored_proposals: Vec<(RevisionProposalId, RevisionId)> = Vec::new();
 
     for (cluster, output) in stage1_results {
         let (mut cluster_events, count) = cleanup::apply_cleanup_decisions(
@@ -286,6 +293,7 @@ where
             &cluster,
             output,
             &mut accepted_atoms_in_run,
+            &mut ignored_proposals,
         )?;
         events.append(&mut cluster_events);
         applied = applied.saturating_add(count);
@@ -336,7 +344,10 @@ where
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
         guard.wall_time_us = guard.wall_time_us.max(elapsed_us);
     }
-    Ok(DeepDreamExecutionOutcome { command })
+    Ok(DeepDreamExecutionOutcome {
+        command,
+        ignored_proposals,
+    })
 }
 
 pub(super) fn group_indices<T>(

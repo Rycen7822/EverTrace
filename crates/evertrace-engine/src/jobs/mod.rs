@@ -6,6 +6,7 @@ mod executor;
 mod import;
 mod inventory;
 pub(crate) mod llm_budget;
+pub mod mechanical_forgetting;
 pub(crate) mod procedure_distillation;
 pub(crate) mod synthesis;
 

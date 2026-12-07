@@ -612,6 +612,41 @@ impl ProcedureUsageCurrentView {
         }) && !self.has_active_harm(revision)
     }
 
+    /// Returns `(revision, last_exec_us, executed_count, positive_count)` for every
+    /// current `ActiveProbationary` procedure revision.
+    pub(crate) fn probationary_usage_summaries(&self) -> Vec<(ProcedureRevision, i64, u32, u32)> {
+        let mut out = Vec::new();
+        for revision_id in self.current_procedures.values() {
+            let Some(revision) = self.procedures.get(revision_id) else {
+                continue;
+            };
+            let is_probationary = self.publications.get(revision_id).is_some_and(|(ev, _)| {
+                ev.to_state == ProcedurePublicationState::ActiveProbationary
+            });
+            if !is_probationary {
+                continue;
+            }
+            let mut last_exec_us = 0_i64;
+            let mut executed = 0_u32;
+            let mut positive = 0_u32;
+            for usage in self.usages.values() {
+                if usage.procedure_revision_id != *revision_id {
+                    continue;
+                }
+                if usage.stage >= evertrace_domain::procedure::ProcedureUsageStage::Action {
+                    executed = executed.saturating_add(1);
+                    last_exec_us = last_exec_us.max(usage.created_at_us);
+                }
+                if usage.outcome_supported == evertrace_domain::procedure::ProcedureTruth::True {
+                    positive = positive.saturating_add(1);
+                    last_exec_us = last_exec_us.max(usage.created_at_us);
+                }
+            }
+            out.push((revision.clone(), last_exec_us, executed, positive));
+        }
+        out
+    }
+
     fn has_active_harm(&self, revision: RevisionId) -> bool {
         self.negatives.values().any(|negative| {
             negative.procedure_revision_id == revision

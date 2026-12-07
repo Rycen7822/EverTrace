@@ -173,6 +173,7 @@ pub(super) fn prepare_active_calls(
     repo_id: RepositoryId,
     last_run_seq: u64,
     remaining_budget: usize,
+    dormant_ids: Option<&BTreeSet<String>>,
 ) -> Vec<PreparedActiveCall> {
     if remaining_budget == 0 {
         return Vec::new();
@@ -211,6 +212,7 @@ pub(super) fn prepare_active_calls(
         .filter(|atom| {
             atom.lifecycle_status == AtomLifecycleStatus::Active
                 && atom_scope_repo(&atom.scope) == Some(repo_id)
+                && !dormant_ids.is_some_and(|ids| ids.contains(&atom.atom_id.to_string()))
                 && !view
                     .proposals
                     .values()
@@ -227,10 +229,11 @@ pub(super) fn prepare_active_calls(
     let mut active_proc_list: Vec<(ProcedureRevision, u64, BTreeSet<String>)> = active_procs
         .values()
         .filter(|active| {
-            !view
-                .proposals
-                .values()
-                .any(|p| proposal_already_open_for_procedure(p, &active.revision))
+            !dormant_ids.is_some_and(|ids| ids.contains(&active.revision.procedure_id.to_string()))
+                && !view
+                    .proposals
+                    .values()
+                    .any(|p| proposal_already_open_for_procedure(p, &active.revision))
         })
         .map(|active| {
             let feats = feature_set(&procedure_search_text(&active.revision.draft));

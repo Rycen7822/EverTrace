@@ -942,6 +942,7 @@ pub(super) fn apply_cleanup_decisions(
     cluster: &PendingCluster,
     output: DeepDreamCleanupOutput,
     accepted_atoms_in_run: &mut Vec<Atom>,
+    ignored_proposals: &mut Vec<(RevisionProposalId, RevisionId)>,
 ) -> Result<(Vec<JournalEventDraft>, usize), SemanticServiceError> {
     let mut batch = CleanupBatch {
         ctx,
@@ -981,6 +982,7 @@ pub(super) fn apply_cleanup_decisions(
                     batch.events.append(&mut accept_events);
                     true
                 } else {
+                    ignored_proposals.push((live.proposal_id, live.proposal_revision_id));
                     false
                 }
             }

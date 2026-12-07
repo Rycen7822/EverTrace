@@ -443,6 +443,14 @@ fn prepare_drafts(
     prepared
 }
 
+pub(crate) struct AssetExtractionOutcome {
+    pub command: JournalCommand,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub wall_time_us: u64,
+    pub corroborated_atoms: Vec<evertrace_domain::ids::AtomId>,
+}
+
 pub(crate) async fn execute<F, Fut>(
     writer: &crate::WriterHandle,
     planner: &SynthesisPlanner,
@@ -450,7 +458,7 @@ pub(crate) async fn execute<F, Fut>(
     job: &DurableJob,
     occurred_at_us: i64,
     admission: F,
-) -> Result<(JournalCommand, u64, u64, u64), crate::semantic::SemanticServiceError>
+) -> Result<AssetExtractionOutcome, crate::semantic::SemanticServiceError>
 where
     F: Fn(Vec<String>) -> Fut + Sync,
     Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
@@ -580,8 +588,8 @@ where
         .await
         .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
 
-    let (mut events, created_proposals) = if prepared_drafts.is_empty() {
-        (Vec::new(), 0)
+    let (mut events, created_proposals, corroborated_atoms) = if prepared_drafts.is_empty() {
+        (Vec::new(), 0, Vec::new())
     } else {
         let fresh = writer
             .project_current(true)
@@ -635,12 +643,13 @@ where
 
     let command = JournalCommand::new(CommandId::new_v7(), events)
         .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
-    Ok((
+    Ok(AssetExtractionOutcome {
         command,
-        total_input_tokens,
-        total_output_tokens,
-        total_wall_time_us,
-    ))
+        input_tokens: total_input_tokens,
+        output_tokens: total_output_tokens,
+        wall_time_us: total_wall_time_us,
+        corroborated_atoms,
+    })
 }
 
 #[cfg(test)]
@@ -966,7 +975,7 @@ mod tests {
             algorithm_revision: KIND,
             evidence_digests: vec![SemanticDigestId::new_v7().to_string()],
         };
-        let (blocked_events, blocked_count) = apply_reconcile_plan(
+        let (blocked_events, blocked_count, _) = apply_reconcile_plan(
             &blocked_ctx,
             vec![refined_draft.clone()],
             &offered,
@@ -987,7 +996,7 @@ mod tests {
             algorithm_revision: KIND,
             evidence_digests: vec![new_digest.to_string()],
         };
-        let (events, count) =
+        let (events, count, _) =
             apply_reconcile_plan(&ctx, vec![refined_draft], &offered, &ops, false, 6_000);
         assert_eq!(count, 1);
         assert_eq!(events.len(), 1);

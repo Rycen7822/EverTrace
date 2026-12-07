@@ -43,6 +43,47 @@ pub enum SearchError {
     Corrupt,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VitalitySearchMode {
+    ExcludeDormant,
+    OnlyDormant,
+}
+
+#[derive(Clone, Debug)]
+pub struct VitalitySearchOverlay {
+    pub mode: VitalitySearchMode,
+    pub overlay: evertrace_store::VitalityOverlay,
+}
+
+impl VitalitySearchOverlay {
+    fn row_object_id(row: &SearchProjectionRow) -> Option<&str> {
+        matches!(
+            row.object_kind.as_deref(),
+            Some("atom_revision" | "procedure_revision")
+        )
+        .then_some(row.source_ref.as_deref())
+        .flatten()
+    }
+
+    fn allows(&self, row: &SearchProjectionRow) -> bool {
+        let is_dormant =
+            Self::row_object_id(row).is_some_and(|id| self.overlay.dormant_ids.contains(id));
+        match self.mode {
+            VitalitySearchMode::ExcludeDormant => !is_dormant,
+            VitalitySearchMode::OnlyDormant => is_dormant,
+        }
+    }
+
+    fn fade_multiplier(&self, row: &SearchProjectionRow) -> f32 {
+        if self.mode == VitalitySearchMode::OnlyDormant {
+            return 1.0;
+        }
+        Self::row_object_id(row)
+            .and_then(|id| self.overlay.fade_bps.get(id).copied())
+            .map_or(1.0, |bps| f32::from(bps.min(10_000)) / 10_000.0)
+    }
+}
+
 #[derive(Clone)]
 pub struct ProductionSearch {
     index: SearchIndex,
@@ -54,6 +95,7 @@ pub struct ProductionSearch {
     global_only: bool,
     active_rule_revisions: BTreeSet<String>,
     validated_frontier: Option<u64>,
+    vitality: Option<VitalitySearchOverlay>,
 }
 
 impl ProductionSearch {
@@ -68,7 +110,13 @@ impl ProductionSearch {
             global_only: false,
             active_rule_revisions: BTreeSet::new(),
             validated_frontier: None,
+            vitality: None,
         }
+    }
+
+    pub fn with_vitality_overlay(mut self, vitality: VitalitySearchOverlay) -> Self {
+        self.vitality = Some(vitality);
+        self
     }
 
     pub fn with_procedure_revisions(mut self, revisions: BTreeSet<String>) -> Self {
@@ -370,12 +418,19 @@ impl ProductionSearch {
             }
         }
 
+        if let Some(overlay) = &self.vitality {
+            exact_rows.retain(|row| overlay.allows(row));
+            fts_rows.retain(|row| overlay.allows(row));
+            extra_vector_rows.retain(|row| overlay.allows(row));
+        }
+
         let mut merged = merge_and_rank(
             exact_rows,
             fts_rows,
             extra_vector_rows,
             &vector_ranks,
             &atom_obs,
+            self.vitality.as_ref(),
         );
 
         if !context.query_facets.relation_requirements.is_empty()
@@ -418,6 +473,11 @@ impl ProductionSearch {
                         .filter_map(|(row, _)| row.candidate_id.clone())
                         .collect::<BTreeSet<_>>();
                     for row in rel_rows {
+                        if let Some(overlay) = &self.vitality
+                            && !overlay.allows(&row)
+                        {
+                            continue;
+                        }
                         let Some(id) = row.candidate_id.as_ref() else {
                             continue;
                         };
@@ -665,6 +725,7 @@ fn merge_and_rank(
     extra_vector_rows: Vec<SearchProjectionRow>,
     vector_ranks: &BTreeMap<String, usize>,
     atom_obs: &BTreeMap<String, BTreeSet<String>>,
+    vitality: Option<&VitalitySearchOverlay>,
 ) -> Vec<(SearchProjectionRow, BTreeSet<String>)> {
     struct Entry {
         row: SearchProjectionRow,
@@ -861,6 +922,16 @@ fn merge_and_rank(
         }
     }
 
+    let fade_multipliers = ranked
+        .iter()
+        .map(|entry| {
+            if entry.is_exact {
+                1.0
+            } else {
+                vitality.map_or(1.0, |v| v.fade_multiplier(&entry.row))
+            }
+        })
+        .collect::<Vec<_>>();
     let mut order = (0..ranked.len()).collect::<Vec<_>>();
     order.sort_by(|&a, &b| {
         ranked[b]
@@ -868,8 +939,8 @@ fn merge_and_rank(
             .cmp(&ranked[a].is_exact)
             .then_with(|| ranked[a].exact_rank.cmp(&ranked[b].exact_rank))
             .then_with(|| {
-                let score_a = base_scores[a] + boosts[a];
-                let score_b = base_scores[b] + boosts[b];
+                let score_a = (base_scores[a] + boosts[a]) * fade_multipliers[a];
+                let score_b = (base_scores[b] + boosts[b]) * fade_multipliers[b];
                 score_b
                     .partial_cmp(&score_a)
                     .unwrap_or(std::cmp::Ordering::Equal)
@@ -1290,6 +1361,7 @@ mod tests {
             Vec::new(),
             &BTreeMap::new(),
             &atom_obs,
+            None,
         );
         let ids = ranked
             .iter()
@@ -1326,11 +1398,57 @@ mod tests {
             vec![vec_only],
             &vector_ranks,
             &BTreeMap::new(),
+            None,
         );
         assert_eq!(ranked[0].0.candidate_id.as_deref(), Some("rev-dual"));
         assert!(ranked[0].1.contains("fts"));
         assert!(ranked[0].1.contains("vector"));
         assert_eq!(ranked.len(), 3);
+    }
+
+    #[test]
+    fn merge_and_rank_applies_bounded_fade_multiplier_without_penalizing_exact_hits() {
+        let mut exact = projection_row("rev-exact", "atom_revision", "exact hit", None);
+        exact.source_ref = Some("atom-exact".into());
+        let mut fading_top =
+            projection_row("rev-fading", "atom_revision", "best semantic match", None);
+        fading_top.source_ref = Some("atom-fading".into());
+        let mut fresh_second = projection_row("rev-fresh", "atom_revision", "newer match", None);
+        fresh_second.source_ref = Some("atom-fresh".into());
+        let mut fresh_weak = projection_row("rev-weak", "atom_revision", "distant match", None);
+        fresh_weak.source_ref = Some("atom-weak".into());
+
+        let mut fade_bps = BTreeMap::new();
+        fade_bps.insert("atom-exact".into(), 7_000);
+        fade_bps.insert("atom-fading".into(), 7_000); // 30% max penalty
+        let overlay = VitalitySearchOverlay {
+            mode: VitalitySearchMode::ExcludeDormant,
+            overlay: evertrace_store::VitalityOverlay {
+                dormant_ids: BTreeSet::new(),
+                fade_bps,
+            },
+        };
+        // fading_top has both FTS rank 0 + vector rank 0 (~0.0328); with 0.7x = ~0.0230,
+        // which still beats fresh_weak (FTS rank 2 only, ~0.0159), while losing to dual-matched fresh_second!
+        let mut vector_ranks = BTreeMap::new();
+        vector_ranks.insert(fading_top.row_id.clone(), 0);
+        vector_ranks.insert(fresh_second.row_id.clone(), 1);
+        let ranked = merge_and_rank(
+            vec![exact],
+            vec![fading_top, fresh_second, fresh_weak],
+            Vec::new(),
+            &vector_ranks,
+            &BTreeMap::new(),
+            Some(&overlay),
+        );
+        let ids: Vec<_> = ranked
+            .iter()
+            .filter_map(|(r, _)| r.candidate_id.as_deref())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["rev-exact", "rev-fresh", "rev-fading", "rev-weak"]
+        );
     }
 
     #[tokio::test]

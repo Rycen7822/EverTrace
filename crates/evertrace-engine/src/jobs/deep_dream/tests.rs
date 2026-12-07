@@ -785,8 +785,15 @@ fn cleanup_enforces_merge_refine_reject_defer_and_normative_downgrade_guard() {
         }],
     };
     let mut accepted = Vec::new();
-    let (bad_events, bad_count) =
-        cleanup::apply_cleanup_decisions(&ctx, &clusters[0], bad_merge, &mut accepted).unwrap();
+    let mut ignored = Vec::new();
+    let (bad_events, bad_count) = cleanup::apply_cleanup_decisions(
+        &ctx,
+        &clusters[0],
+        bad_merge,
+        &mut accepted,
+        &mut ignored,
+    )
+    .unwrap();
     assert_eq!(bad_count, 0);
     assert!(bad_events.is_empty());
 
@@ -836,7 +843,8 @@ fn cleanup_enforces_merge_refine_reject_defer_and_normative_downgrade_guard() {
         ],
     };
     let (events, count) =
-        cleanup::apply_cleanup_decisions(&ctx, &clusters[0], good, &mut accepted).unwrap();
+        cleanup::apply_cleanup_decisions(&ctx, &clusters[0], good, &mut accepted, &mut ignored)
+            .unwrap();
     assert_eq!(count, 3);
     assert!(
         accepted.is_empty(),

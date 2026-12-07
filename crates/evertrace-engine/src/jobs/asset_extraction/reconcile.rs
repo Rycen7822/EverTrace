@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use evertrace_domain::{
-    ids::{CommandId, RepositoryId, RevisionProposalId, WorktreeId},
+    ids::{AtomId, CommandId, RepositoryId, RevisionProposalId, WorktreeId},
     procedure::{ProcedureRevision, ProcedureScope},
     revision::RevisionId,
     semantic::{
@@ -715,7 +715,7 @@ pub(super) fn apply_reconcile_plan(
     ops: &[AssetReconcileOp],
     reconcile_failed: bool,
     episode_time_us: i64,
-) -> (Vec<JournalEventDraft>, usize) {
+) -> (Vec<JournalEventDraft>, usize, Vec<AtomId>) {
     let mut op_by_idx: BTreeMap<usize, &AssetReconcileOp> = BTreeMap::new();
     for op in ops {
         op_by_idx.entry(op.draft_idx).or_insert(op);
@@ -723,6 +723,7 @@ pub(super) fn apply_reconcile_plan(
 
     let mut events = Vec::new();
     let mut applied_count = 0_usize;
+    let mut corroborated_atoms = Vec::new();
     let mut used_targets: BTreeSet<String> = BTreeSet::new();
     let mut emitted_features: Vec<(&'static str, BTreeSet<String>)> = Vec::new();
 
@@ -755,17 +756,24 @@ pub(super) fn apply_reconcile_plan(
                 if let Some(tid) = target_id
                     && !used_targets.contains(tid)
                     && let Some((_, cand, _)) = cands.iter().find(|(id, _, _)| id == tid)
-                    && let CandidateTarget::PendingProposal(existing) = &cand.target
-                    && ctx.emit_pending_successor(
-                        &mut events,
-                        existing.proposal_id,
-                        None,
-                        &ctx.evidence_digests,
-                        &[],
-                    )
                 {
-                    used_targets.insert(tid.to_owned());
-                    applied_count += 1;
+                    match &cand.target {
+                        CandidateTarget::PendingProposal(existing) => {
+                            if ctx.emit_pending_successor(
+                                &mut events,
+                                existing.proposal_id,
+                                None,
+                                &ctx.evidence_digests,
+                                &[],
+                            ) {
+                                used_targets.insert(tid.to_owned());
+                                applied_count += 1;
+                            }
+                        }
+                        CandidateTarget::ActiveAtom(atom) => {
+                            corroborated_atoms.push(atom.atom_id);
+                        }
+                    }
                 }
             }
             AssetReconcileAction::Update => {
@@ -786,6 +794,9 @@ pub(super) fn apply_reconcile_plan(
                     );
                     continue;
                 }
+                if let CandidateTarget::ActiveAtom(atom) = &cand.target {
+                    corroborated_atoms.push(atom.atom_id);
+                }
                 let updated = apply_update(ctx, &mut events, &cand.target, draft);
                 if updated {
                     used_targets.insert(tid.to_owned());
@@ -802,7 +813,7 @@ pub(super) fn apply_reconcile_plan(
         }
     }
 
-    (events, applied_count)
+    (events, applied_count, corroborated_atoms)
 }
 
 fn apply_update(

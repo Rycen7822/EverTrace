@@ -786,6 +786,7 @@ pub struct BackgroundScheduler {
     import_settings: evertrace_domain::config::SessionImportConfig,
     stable_min_outcome_supported: u32,
     core_automatic_enabled: bool,
+    vitality: Option<Arc<evertrace_store::VitalityStore>>,
 }
 
 impl BackgroundScheduler {
@@ -829,7 +830,13 @@ impl BackgroundScheduler {
             core_automatic_enabled: false,
             stable_min_outcome_supported: evertrace_domain::config::ProcedureConfig::default()
                 .stable_min_outcome_supported,
+            vitality: None,
         }
+    }
+
+    pub fn with_vitality(mut self, vitality: Arc<evertrace_store::VitalityStore>) -> Self {
+        self.vitality = Some(vitality);
+        self
     }
 
     pub fn with_inventory(mut self, inventory: crate::jobs::InventoryWorker) -> Self {
@@ -987,6 +994,42 @@ impl BackgroundScheduler {
             .map_err(|_| BackgroundSchedulerError::Store)?;
         let report = self.report.read().await.clone();
         let now = now_us()?;
+        if self.dreaming.forgetting_enabled
+            && let Some(vitality) = &self.vitality
+        {
+            let interval_us = i64::try_from(
+                self.dreaming
+                    .forgetting_sweep_interval
+                    .seconds()
+                    .saturating_mul(1_000_000),
+            )
+            .unwrap_or(i64::MAX);
+            if now.saturating_sub(vitality.last_sweep_at_us()) >= interval_us {
+                let outcome = crate::jobs::mechanical_forgetting::run_mechanical_forgetting(
+                    &self.writer,
+                    &snapshot,
+                    &self.dreaming,
+                    vitality,
+                    self.runtime.effective_config_hash,
+                    now,
+                )
+                .await
+                .map_err(|_| BackgroundSchedulerError::Store)?;
+                retryable |= outcome.proposal_commit_stale;
+                if outcome.expired_proposals > 0 {
+                    completed += 1;
+                    snapshot = self
+                        .writer
+                        .project_current(true)
+                        .await
+                        .map_err(map_writer)?;
+                    view =
+                        RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
+                            .map_err(|_| BackgroundSchedulerError::Store)?;
+                    idle.refresh(&snapshot, &view)?;
+                }
+            }
+        }
         let mut batch = JobPlanBatch::default();
 
         self.plan_expired_leases(&snapshot, &mut view, &mut batch, now)?;
@@ -2146,7 +2189,10 @@ impl BackgroundScheduler {
             ),
             AssetExtraction(
                 Result<
-                    Result<(JournalCommand, u64, u64, u64), crate::semantic::SemanticServiceError>,
+                    Result<
+                        crate::jobs::asset_extraction::AssetExtractionOutcome,
+                        crate::semantic::SemanticServiceError,
+                    >,
                     tokio::time::error::Elapsed,
                 >,
             ),
@@ -2959,6 +3005,7 @@ impl BackgroundScheduler {
         let job_for_exec = job.clone();
         let spent_usage =
             std::sync::Mutex::new(evertrace_domain::semantic::DerivationQuotaUsage::default());
+        let dormant_ids = self.vitality.as_ref().map(|v| v.overlay().dormant_ids);
         let execution = tokio::time::timeout(
             timeout_budget,
             crate::jobs::deep_dream::execute(
@@ -2969,6 +3016,7 @@ impl BackgroundScheduler {
                 &job_for_exec,
                 remaining_calls,
                 &spent_usage,
+                dormant_ids.as_ref(),
                 |refs| {
                     let check_job = job_for_exec.clone();
                     async move {
@@ -3037,7 +3085,22 @@ impl BackgroundScheduler {
                     .await;
             }
         };
-        self.commit_source_synthesis(&job, outcome.command).await
+        let ignored_proposals = outcome.ignored_proposals;
+        let progress = self.commit_source_synthesis(&job, outcome.command).await?;
+        if progress.completed > 0
+            && !ignored_proposals.is_empty()
+            && let Some(vitality) = &self.vitality
+            && let Ok(now) = now_us()
+        {
+            for (proposal_id, revision_id) in ignored_proposals {
+                let _ = vitality.increment_proposal_ignore(
+                    proposal_id.to_string(),
+                    revision_id.to_string(),
+                    now,
+                );
+            }
+        }
+        Ok(progress)
     }
 
     async fn check_job_refs_admitted(
@@ -3121,6 +3184,17 @@ impl BackgroundScheduler {
             ),
         )
         .await;
+        let execution = execution.map(|res| {
+            res.map(|(command, input_tokens, output_tokens, wall_time_us)| {
+                crate::jobs::asset_extraction::AssetExtractionOutcome {
+                    command,
+                    input_tokens,
+                    output_tokens,
+                    wall_time_us,
+                    corroborated_atoms: Vec::new(),
+                }
+            })
+        });
         self.commit_asset_extraction_execution(&job, execution)
             .await
     }
@@ -3129,11 +3203,20 @@ impl BackgroundScheduler {
         &self,
         job: &DurableJob,
         result: Result<
-            Result<(JournalCommand, u64, u64, u64), crate::semantic::SemanticServiceError>,
+            Result<
+                crate::jobs::asset_extraction::AssetExtractionOutcome,
+                crate::semantic::SemanticServiceError,
+            >,
             tokio::time::error::Elapsed,
         >,
     ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
-        let (command, input_tokens, output_tokens, wall_time_us) = match result {
+        let crate::jobs::asset_extraction::AssetExtractionOutcome {
+            command,
+            input_tokens,
+            output_tokens,
+            wall_time_us,
+            corroborated_atoms,
+        } = match result {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(crate::semantic::SemanticServiceError::Store(_))) => {
                 return Err(BackgroundSchedulerError::Store);
@@ -3181,7 +3264,18 @@ impl BackgroundScheduler {
         if let Ok(now) = now_us() {
             self.writer.record_extra_llm_usage(now, excess);
         }
-        self.commit_source_synthesis(job, command).await
+        let progress = self.commit_source_synthesis(job, command).await?;
+        if progress.completed > 0
+            && !corroborated_atoms.is_empty()
+            && let Some(vitality) = &self.vitality
+            && let Ok(now) = now_us()
+        {
+            let keys = corroborated_atoms
+                .into_iter()
+                .map(|id| (evertrace_store::VitalityObjectKind::Atom, id.to_string()));
+            let _ = vitality.record_corroboration(keys, now);
+        }
+        Ok(progress)
     }
 
     async fn commit_source_synthesis(
@@ -3733,7 +3827,7 @@ impl BackgroundScheduler {
         } else {
             None
         };
-        Ok(Self::next_wake_at_from_current(
+        let mut next = Self::next_wake_at_from_current(
             view,
             idle,
             dreaming,
@@ -3742,7 +3836,22 @@ impl BackgroundScheduler {
             now,
             artifact_wake_at,
             session_wake_at,
-        ))
+        );
+        if dreaming.forgetting_enabled
+            && let Some(vitality) = &self.vitality
+        {
+            let interval_us = i64::try_from(
+                dreaming
+                    .forgetting_sweep_interval
+                    .seconds()
+                    .saturating_mul(1_000_000),
+            )
+            .unwrap_or(i64::MAX);
+            let due_us = vitality.last_sweep_at_us().saturating_add(interval_us);
+            let remaining_us = u64::try_from(due_us.saturating_sub(now)).unwrap_or(0);
+            next = next.min(wake_at + Duration::from_micros(remaining_us));
+        }
+        Ok(next)
     }
 
     #[allow(clippy::too_many_arguments)]

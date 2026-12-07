@@ -682,12 +682,22 @@ impl McpActionService {
         context.budget.latency_us_remaining = u64::try_from(remaining_after_embed.as_micros())
             .unwrap_or(u64::MAX)
             .max(1);
-        let search = ProductionSearch::new(self.search_index.clone())
+        let vitality_overlay = self.vitality.as_ref().map(|store| store.overlay());
+        let mut search = ProductionSearch::new(self.search_index.clone())
             .with_validated_frontier(scope.context.frontier)
             .with_raw_sources(true)
             .with_procedure_revisions(procedures)
             .with_method_proposal_revisions(methods)
             .with_active_rule_revisions(active_rules);
+        if let Some(overlay) = vitality_overlay
+            .as_ref()
+            .filter(|o| !o.dormant_ids.is_empty() || !o.fade_bps.is_empty())
+        {
+            search = search.with_vitality_overlay(crate::search::query::VitalitySearchOverlay {
+                mode: crate::search::query::VitalitySearchMode::ExcludeDormant,
+                overlay: overlay.clone(),
+            });
+        }
         let mut found = search
             .search_with_embedding(
                 context.clone(),
@@ -878,11 +888,107 @@ impl McpActionService {
             }
         }
 
+        // Zero-hit dormant fallback: only check cold pool when active search returned 0 items.
+        let mut dormant_fallback = false;
+        if items.is_empty()
+            && let Some(overlay) = vitality_overlay
+                .as_ref()
+                .filter(|o| !o.dormant_ids.is_empty())
+            && std::time::Instant::now() < scope.deadline
+        {
+            let remaining = scope
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            let mut fallback_ctx = context.clone();
+            fallback_ctx.budget.latency_us_remaining = u64::try_from(remaining.as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            let fallback_search = search
+                .clone()
+                .with_raw_sources(false)
+                .with_vitality_overlay(crate::search::query::VitalitySearchOverlay {
+                    mode: crate::search::query::VitalitySearchMode::OnlyDormant,
+                    overlay: overlay.clone(),
+                });
+            if let Ok(fallback_found) = fallback_search
+                .search_with_embedding(
+                    fallback_ctx,
+                    query_embedding
+                        .as_deref()
+                        .map(|vec| (embedding_cfg.model.as_str(), vec)),
+                )
+                .await
+                && !fallback_found.candidates.is_empty()
+            {
+                let object_snapshot = self
+                    .writer
+                    .project_objects()
+                    .await
+                    .map_err(|_| McpServiceError::Store)?;
+                let mut fb_omitted = BTreeSet::new();
+                let mut fb_blocked = BTreeSet::new();
+                let mut authorized = self
+                    .authorize_search_candidates(
+                        repository_report,
+                        &object_snapshot.rows,
+                        scope.anchor.repository_id,
+                        scope.deadline,
+                        fallback_found.candidates,
+                        &mut fb_omitted,
+                        &mut fb_blocked,
+                    )
+                    .await?;
+                let fb_keep = usize::try_from(final_limit).unwrap_or(3).min(3);
+                authorized.truncate(fb_keep);
+                for candidate in &authorized {
+                    if let Some(mut item) = classify_search_candidate_rows(
+                        &object_snapshot.rows,
+                        &label,
+                        candidate,
+                        now,
+                    ) {
+                        item.applicability = Some("dormant_fallback".into());
+                        items.push(item);
+                    }
+                }
+                if !items.is_empty() {
+                    found.candidates = authorized;
+                    dormant_fallback = true;
+                }
+            }
+        }
+
+        if !dormant_fallback && let Some(vitality) = &self.vitality {
+            let max_streak = self.operation_config.as_deref().map_or_else(
+                || {
+                    evertrace_domain::config::DreamingConfig::default()
+                        .forgetting_weak_refresh_max_streak
+                },
+                |cfg| cfg.config().dreaming.forgetting_weak_refresh_max_streak,
+            );
+            let weak_keys = items
+                .iter()
+                .take(3)
+                .filter_map(|item| {
+                    let kind = match item.kind.as_str() {
+                        "atom_revision" => evertrace_store::VitalityObjectKind::Atom,
+                        "procedure_revision" => evertrace_store::VitalityObjectKind::Procedure,
+                        _ => return None,
+                    };
+                    item.object_ref.clone().map(|id| (kind, id))
+                })
+                .collect::<Vec<_>>();
+            if !weak_keys.is_empty() {
+                vitality.record_weak_hits(weak_keys, max_streak, now);
+            }
+        }
+
         let cwd_only = scope.binding.mechanism == McpScopeMechanism::CwdOnly;
         Ok(Self::search_result_from_review(
             request_id,
             label,
             cwd_only,
+            dormant_fallback,
             found,
             items,
             classification_omitted,
@@ -890,10 +996,12 @@ impl McpActionService {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_result_from_review(
         request_id: RequestId,
         label: String,
         cwd_only: bool,
+        dormant_fallback: bool,
         mut found: evertrace_domain::query::SearchResult,
         items: Vec<McpServiceItem>,
         classification_omitted: BTreeSet<String>,
@@ -998,6 +1106,9 @@ impl McpActionService {
                 let mut warnings = found.degraded_reasons.into_iter().collect::<Vec<_>>();
                 if cwd_only {
                     warnings.push("cwd_only_scope".into());
+                }
+                if dormant_fallback {
+                    warnings.push("dormant_fallback_results".into());
                 }
                 warnings
             },
@@ -1427,18 +1538,27 @@ impl McpActionService {
         if retained_forgotten_source {
             warnings.push("source_retained_object_forgotten".into());
         }
+        let now = unix_time_us_for_mcp();
+        if !retained_forgotten_source
+            && let Some(vitality) = &self.vitality
+            && let Some(object_id) = row.object_id.as_deref()
+        {
+            let kind = match row.object_kind.as_deref() {
+                Some("atom_revision") => Some(evertrace_store::VitalityObjectKind::Atom),
+                Some("procedure_revision") => Some(evertrace_store::VitalityObjectKind::Procedure),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                vitality.record_strong_use(kind, object_id.to_owned(), true, true, now);
+            }
+        }
         Ok(McpServiceResult {
             request_id,
             status: McpServiceStatus::Ok,
             scope: scope_label(&scope),
             freshness: "current".into(),
             completeness: "complete".into(),
-            items: vec![classify_object_row(
-                row,
-                payload,
-                is_current,
-                unix_time_us_for_mcp(),
-            )],
+            items: vec![classify_object_row(row, payload, is_current, now)],
             warnings,
             truncated: payload_omitted,
             next_refs: Vec::new(),

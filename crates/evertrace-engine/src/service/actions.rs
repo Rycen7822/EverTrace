@@ -164,6 +164,7 @@ pub struct McpActionService {
     native_peer: Option<(crate::repository::NativeHostPeer, std::sync::Weak<()>)>,
     session_report:
         Option<std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>>,
+    vitality: Option<std::sync::Arc<evertrace_store::VitalityStore>>,
 }
 
 impl McpActionService {
@@ -183,6 +184,14 @@ impl McpActionService {
         report: std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>>,
     ) -> Self {
         self.session_report = Some(report);
+        self
+    }
+
+    pub fn with_vitality(
+        mut self,
+        vitality: std::sync::Arc<evertrace_store::VitalityStore>,
+    ) -> Self {
+        self.vitality = Some(vitality);
         self
     }
     /// Called only with the final response revision set retained by the UDS connection.
@@ -247,6 +256,7 @@ impl McpActionService {
             operation_config: None,
             native_peer: None,
             session_report: None,
+            vitality: None,
         }
     }
 
