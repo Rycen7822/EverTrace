@@ -253,6 +253,7 @@ pub const SESSION_SEGMENTATION_JOB_KIND: &str = "session_episode_segmentation_v1
 pub const ASSET_EXTRACTION_JOB_KIND: &str = "asset_extraction_v1";
 pub const PROCEDURE_DISTILLATION_JOB_KIND: &str = "procedure_distillation_v1";
 pub const DEEP_DREAM_JOB_KIND: &str = "deep_dream_v1";
+pub const MECHANICAL_FORGETTING_JOB_KIND: &str = "mechanical_forgetting_v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

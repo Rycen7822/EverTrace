@@ -709,6 +709,7 @@ pub(crate) fn validate_command_boundary<'a>(
         &events,
         error,
     )?;
+    validate_mechanical_forgetting_command(current_proposals, &events, error)?;
     if events
         .iter()
         .any(|(_, _, _, revision)| *revision == super::STARTUP_PROCEDURE_SUPPORT_HOLD_REVISION)
@@ -2081,6 +2082,57 @@ fn validate_accepted_edit_boundary(
         return Err(error);
     }
     Ok(Some(original_id))
+}
+
+fn validate_mechanical_forgetting_command(
+    current_proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
+    events: &[(&JournalPayload, i64, [u8; 32], &str)],
+    error: StoreError,
+) -> Result<(), StoreError> {
+    let touches_mechanical = events.iter().any(|(payload, _, _, revision)| {
+        *revision == crate::MECHANICAL_FORGETTING_JOB_KIND
+            || matches!(
+                payload,
+                JournalPayload::RevisionProposalRecorded(proposal)
+                    if proposal.review_reason.as_deref().is_some_and(|reason| {
+                        reason.starts_with(
+                            evertrace_domain::semantic::MECHANICAL_FORGETTING_REASON_PREFIX,
+                        )
+                    })
+            )
+    });
+    if !touches_mechanical {
+        return Ok(());
+    }
+    for (payload, _, _, revision) in events {
+        if *revision != crate::MECHANICAL_FORGETTING_JOB_KIND {
+            return Err(error);
+        }
+        let JournalPayload::RevisionProposalRecorded(proposal) = payload else {
+            return Err(error);
+        };
+        let Some((prior, _)) = current_proposals.get(&proposal.proposal_id) else {
+            return Err(error);
+        };
+        if prior.created_by != ProposalCreatedBy::Agent
+            || proposal.created_by != ProposalCreatedBy::Agent
+            || !matches!(
+                prior.status,
+                ProposalStatus::Pending | ProposalStatus::Deferred
+            )
+            || proposal.status != ProposalStatus::Rejected
+            || proposal.acceptance.is_some()
+            || !proposal.waiting_on.is_empty()
+            || !proposal
+                .review_reason
+                .as_deref()
+                .is_some_and(evertrace_domain::semantic::is_mechanical_forgetting_reason)
+            || prior.validate_successor(proposal).is_err()
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn validate_deep_dream_descriptive_command(

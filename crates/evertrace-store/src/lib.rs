@@ -21,6 +21,7 @@ pub mod search;
 pub mod session_import;
 pub(crate) mod sqlite_state;
 pub mod vector_index;
+pub mod vitality;
 
 pub mod writer;
 
@@ -67,6 +68,10 @@ pub use search::{
     SearchSnapshot,
 };
 pub use session_import::*;
+pub use vitality::{
+    DormantReason, VitalityEntry, VitalityKey, VitalityObjectKind, VitalityOverlay, VitalityStore,
+    VitalitySweepStats, store_file_identity, vitality_db_path,
+};
 pub use writer::{
     ClosedJournalWriter, CommittedCommand, JournalWriter, MAX_COMMITTED_COMMAND_READ,
     NativeDiagnosticTable, NativeDiagnostics, NormalSearchCandidateRequest,
