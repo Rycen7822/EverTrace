@@ -10,7 +10,7 @@ evertrace-capture = { path = "../evertrace-capture" }
 evertrace-codex = { path = "../evertrace-codex" }
 evertrace-domain = { path = "../evertrace-domain" }
 evertrace-pi.workspace = true
-evertrace-protocol = { path = "../evertrace-protocol", default-features = false }
+evertrace-protocol = { path = "../evertrace-protocol" }
 evertrace-store = { path = "../evertrace-store" }
 reqwest.workspace = true
 rustix = { workspace = true, features = ["process"] }

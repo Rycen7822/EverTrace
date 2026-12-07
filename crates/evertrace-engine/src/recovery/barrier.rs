@@ -84,17 +84,21 @@ impl ParsedRecoveryCommand {
 }
 
 fn parse_pi_barrier_payload(raw: &str, observed_cwd: &str) -> Option<ParsedRecoveryCommand> {
-    if let Some((command, cwd)) = evertrace_pi::recovery::parse_pi_bash_payload(raw) {
-        return Some(ParsedRecoveryCommand::PiBash {
-            command,
-            cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
-        });
+    match evertrace_pi::recovery::parse_pi_pretool_payload(raw)? {
+        evertrace_pi::recovery::PiPretoolPayload::Bash { command, cwd } => {
+            Some(ParsedRecoveryCommand::PiBash {
+                command,
+                cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
+            })
+        }
+        evertrace_pi::recovery::PiPretoolPayload::CustomTool { tool_name, cwd } => {
+            Some(ParsedRecoveryCommand::PiCustomTool {
+                tool_name,
+                cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
+            })
+        }
+        evertrace_pi::recovery::PiPretoolPayload::ReadOnly => None,
     }
-    let (tool_name, cwd) = evertrace_pi::recovery::parse_pi_custom_tool_payload(raw)?;
-    Some(ParsedRecoveryCommand::PiCustomTool {
-        tool_name,
-        cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
-    })
 }
 
 fn classify_recovery_command(
@@ -671,43 +675,31 @@ impl RecoveryBarrierService {
         &self,
         pending: &RecoveryCaptureRequest,
     ) -> Result<RecoveryTerminalAck, RecoveryError> {
-        let projected = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| RecoveryError::Store)?;
-        let current = RecoveryCurrentView::from_snapshot(&projected)?;
-        if let Some(terminal) = current.terminal_request(pending.recovery_capture_request_id) {
-            return ack(terminal, pending.request_revision_id);
-        }
-        let failed = RecoveryCaptureRequest {
-            request_revision_id: evertrace_domain::revision::RevisionId::new_v7(),
-            parent_request_revision_id: Some(pending.request_revision_id),
-            request_status: RecoveryRequestStatus::Failed,
-            reason_codes: vec![RecoveryReasonCode::DaemonCaptureFailed],
-            finished_at_us: Some(terminal_finished_at(pending.started_at_us)),
-            ..pending.clone()
-        };
-        let command = terminal_capture_command(CommandId::new_v7(), &current, failed, None, None)?;
-        self.writer
-            .commit_if_frontier(command, current_time_us(), current.frontier)
-            .await
-            .map_err(|_| RecoveryError::Store)?;
-        let fresh = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| RecoveryError::Store)?;
-        let fresh = RecoveryCurrentView::from_snapshot(&fresh)?;
-        let terminal = fresh
-            .terminal_request(pending.recovery_capture_request_id)
-            .ok_or(RecoveryError::Store)?;
-        ack(terminal, pending.request_revision_id)
+        self.commit_terminal_error(
+            pending,
+            RecoveryRequestStatus::Failed,
+            RecoveryReasonCode::DaemonCaptureFailed,
+        )
+        .await
     }
 
     async fn commit_timed_out(
         &self,
         pending: &RecoveryCaptureRequest,
+    ) -> Result<RecoveryTerminalAck, RecoveryError> {
+        self.commit_terminal_error(
+            pending,
+            RecoveryRequestStatus::TimedOut,
+            RecoveryReasonCode::DeadlineExhausted,
+        )
+        .await
+    }
+
+    async fn commit_terminal_error(
+        &self,
+        pending: &RecoveryCaptureRequest,
+        request_status: RecoveryRequestStatus,
+        reason_code: RecoveryReasonCode,
     ) -> Result<RecoveryTerminalAck, RecoveryError> {
         let projected = self
             .writer
@@ -718,16 +710,16 @@ impl RecoveryBarrierService {
         if let Some(terminal) = current.terminal_request(pending.recovery_capture_request_id) {
             return ack(terminal, pending.request_revision_id);
         }
-        let timed_out = RecoveryCaptureRequest {
+        let terminal_request = RecoveryCaptureRequest {
             request_revision_id: evertrace_domain::revision::RevisionId::new_v7(),
             parent_request_revision_id: Some(pending.request_revision_id),
-            request_status: RecoveryRequestStatus::TimedOut,
-            reason_codes: vec![RecoveryReasonCode::DeadlineExhausted],
+            request_status,
+            reason_codes: vec![reason_code],
             finished_at_us: Some(terminal_finished_at(pending.started_at_us)),
             ..pending.clone()
         };
         let command =
-            terminal_capture_command(CommandId::new_v7(), &current, timed_out, None, None)?;
+            terminal_capture_command(CommandId::new_v7(), &current, terminal_request, None, None)?;
         self.writer
             .commit_if_frontier(command, current_time_us(), current.frontier)
             .await

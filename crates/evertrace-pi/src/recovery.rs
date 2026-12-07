@@ -199,6 +199,15 @@ pub fn classify_pi_bash_pretool_candidate(
     let Some((command, envelope_cwd)) = parse_pi_bash_payload(payload) else {
         return unknown(fp, "untyped_or_complex_host_payload");
     };
+    classify_pi_bash_parsed(fp, command, envelope_cwd, observed_cwd)
+}
+
+fn classify_pi_bash_parsed(
+    fp: String,
+    command: String,
+    envelope_cwd: Option<String>,
+    observed_cwd: &Path,
+) -> DestructiveClassification {
     if let Some(cwd) = envelope_cwd
         && Path::new(&cwd) != observed_cwd
     {
@@ -257,33 +266,53 @@ pub fn classify_pi_bash_pretool_candidate(
     classify_segments(chain_fp, segments, &input)
 }
 
-/// Returns `true` when `payload` is a Pi `PreToolUse` envelope for the `bash` tool.
-pub fn is_pi_bash_pretool_payload(payload: &str) -> bool {
-    serde_json::from_str::<Value>(payload)
-        .ok()
-        .and_then(|value| {
-            value
-                .as_object()
-                .and_then(|obj| obj.get("tool_name"))
-                .and_then(Value::as_str)
-                .map(|name| name == "bash")
-        })
-        .unwrap_or(false)
+/// Parsed Pi `PreToolUse` payload classification from one JSON parse.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PiPretoolPayload {
+    Bash {
+        command: String,
+        cwd: Option<String>,
+    },
+    CustomTool {
+        tool_name: String,
+        cwd: Option<String>,
+    },
+    ReadOnly,
 }
 
-/// Extracts `(tool_name, optional_cwd)` for a non-`bash`, non-read-only Pi `PreToolUse` tool call.
-pub fn parse_pi_custom_tool_payload(payload: &str) -> Option<(String, Option<String>)> {
+/// Parses either a full Pi `NativeToolUse` JSON envelope or a raw `{ "command": "..." }`
+/// payload in a single JSON pass.
+pub fn parse_pi_pretool_payload(payload: &str) -> Option<PiPretoolPayload> {
     let parsed: Value = serde_json::from_str(payload).ok()?;
     let object = parsed.as_object()?;
-    let tool_name = object.get("tool_name").and_then(Value::as_str)?;
-    if tool_name.is_empty() || tool_name == "bash" || is_pi_read_only_tool(tool_name) {
-        return None;
+    if let Some(tool_name) = object.get("tool_name") {
+        let tool_name = tool_name.as_str()?;
+        if tool_name.is_empty() {
+            return None;
+        }
+        if is_pi_read_only_tool(tool_name) {
+            return Some(PiPretoolPayload::ReadOnly);
+        }
+        let cwd = object
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if tool_name == "bash" {
+            let command = object
+                .get("tool_input")
+                .and_then(Value::as_object)
+                .and_then(|input| input.get("command"))
+                .and_then(Value::as_str)?
+                .to_owned();
+            return Some(PiPretoolPayload::Bash { command, cwd });
+        }
+        return Some(PiPretoolPayload::CustomTool {
+            tool_name: tool_name.to_owned(),
+            cwd,
+        });
     }
-    let cwd = object
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    Some((tool_name.to_owned(), cwd))
+    let command = object.get("command").and_then(Value::as_str)?.to_owned();
+    Some(PiPretoolPayload::Bash { command, cwd: None })
 }
 
 /// Authoritative daemon-side classification for a non-read-only Pi custom/mutation tool.
@@ -319,22 +348,25 @@ pub fn classify_pi_pretool_candidate(
     payload: &str,
     observed_cwd: &Path,
 ) -> DestructiveClassification {
-    if is_pi_bash_pretool_payload(payload) {
-        return classify_pi_bash_pretool_candidate(payload, observed_cwd);
-    }
     let fp = payload_fingerprint(payload);
-    let Some((tool_name, envelope_cwd)) = parse_pi_custom_tool_payload(payload) else {
-        return unsupported(fp, "read_only_tool");
-    };
-    if let Some(cwd) = envelope_cwd
-        && Path::new(&cwd) != observed_cwd
-    {
-        return unknown(fp, "host_cwd_mismatch");
+    match parse_pi_pretool_payload(payload) {
+        Some(PiPretoolPayload::Bash { command, cwd }) => {
+            classify_pi_bash_parsed(fp, command, cwd, observed_cwd)
+        }
+        Some(PiPretoolPayload::CustomTool { tool_name, cwd }) => {
+            if let Some(cwd) = cwd
+                && Path::new(&cwd) != observed_cwd
+            {
+                return unknown(fp, "host_cwd_mismatch");
+            }
+            let Some(norm_cwd) = normalize_absolute(observed_cwd) else {
+                return unknown(fp, "ambiguous_worktree");
+            };
+            classify_pi_custom_tool(&tool_name, &norm_cwd, Path::new("/"))
+        }
+        Some(PiPretoolPayload::ReadOnly) => unsupported(fp, "read_only_tool"),
+        None => unknown(fp, "untyped_or_complex_host_payload"),
     }
-    let Some(norm_cwd) = normalize_absolute(observed_cwd) else {
-        return unknown(fp, "ambiguous_worktree");
-    };
-    classify_pi_custom_tool(&tool_name, &norm_cwd, Path::new("/"))
 }
 
 /// Validates that a Pi `bash` `PreToolUse` payload carries a string `command` within
@@ -352,25 +384,10 @@ pub fn check_pi_bash_command_budget(payload: &str) -> PiBashInputCheck {
 /// Extracts `(command, optional_cwd)` from either a Pi `NativeToolUse` envelope
 /// (`tool_name == "bash"` with `tool_input.command`) or a raw `{ "command": "..." }` payload.
 pub fn parse_pi_bash_payload(payload: &str) -> Option<(String, Option<String>)> {
-    let parsed: Value = serde_json::from_str(payload).ok()?;
-    let object = parsed.as_object()?;
-    if let Some(tool_name) = object.get("tool_name") {
-        if tool_name.as_str() != Some("bash") {
-            return None;
-        }
-        let cmd = object
-            .get("tool_input")
-            .and_then(Value::as_object)
-            .and_then(|input| input.get("command"))
-            .and_then(Value::as_str)?;
-        let cwd = object
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        return Some((cmd.to_owned(), cwd));
+    match parse_pi_pretool_payload(payload)? {
+        PiPretoolPayload::Bash { command, cwd } => Some((command, cwd)),
+        PiPretoolPayload::CustomTool { .. } | PiPretoolPayload::ReadOnly => None,
     }
-    let cmd = object.get("command").and_then(Value::as_str)?;
-    Some((cmd.to_owned(), None))
 }
 
 fn classify_segment(

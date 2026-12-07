@@ -50,6 +50,33 @@ pub(crate) struct NormalizedSessionHeader {
     pub has_parent_session: bool,
 }
 
+pub(crate) fn is_active_prospective_session(
+    current: &SessionImportCurrent,
+    ready_root_kinds: &[SessionCatalogRootKind],
+) -> bool {
+    session_root_kind_for_format(&current.metadata.source_format)
+        .is_some_and(|kind| ready_root_kinds.contains(&kind))
+        && current.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
+        && current.access_decision != Some(SessionAccessDecision::Revoked)
+        && current
+            .metadata
+            .prospective_origin
+            .as_ref()
+            .is_some_and(|origin| {
+                !origin.closed
+                    && matches!(
+                        current.body_state,
+                        SessionBodyState::Queued
+                            | SessionBodyState::Importing
+                            | SessionBodyState::NotImported
+                            | SessionBodyState::Imported
+                            | SessionBodyState::Partial
+                            | SessionBodyState::Failed
+                            | SessionBodyState::SourceReplaced
+                    )
+            })
+}
+
 pub(crate) fn session_root_kind_for_format(format: &str) -> Option<SessionCatalogRootKind> {
     match format {
         SOURCE_FORMAT => Some(SessionCatalogRootKind::CodexSessions),
@@ -1460,30 +1487,12 @@ impl SessionCatalogService {
         if pages.is_empty() {
             return Err(SessionImportServiceError::Unavailable);
         }
-        let eligible = catalog.sessions.sessions.iter().filter(|(_, current)| {
-            session_root_kind_for_format(&current.metadata.source_format)
-                .is_some_and(|kind| pages.iter().any(|(page_kind, _, _)| *page_kind == kind))
-                && current.metadata.workspace_resolution_kind
-                    != WorkspaceResolutionKind::Unavailable
-                && current
-                    .metadata
-                    .prospective_origin
-                    .as_ref()
-                    .is_some_and(|origin| {
-                        !origin.closed
-                            && matches!(
-                                current.body_state,
-                                SessionBodyState::Queued
-                                    | SessionBodyState::Importing
-                                    | SessionBodyState::NotImported
-                                    | SessionBodyState::Imported
-                                    | SessionBodyState::Partial
-                                    | SessionBodyState::Failed
-                                    | SessionBodyState::SourceReplaced
-                            )
-                            && current.access_decision != Some(SessionAccessDecision::Revoked)
-                    })
-        });
+        let ready_kinds = pages.iter().map(|(kind, _, _)| *kind).collect::<Vec<_>>();
+        let eligible = catalog
+            .sessions
+            .sessions
+            .iter()
+            .filter(|(_, current)| is_active_prospective_session(current, &ready_kinds));
         let live_after = cursor.live_after.clone();
         let selected = eligible
             .clone()

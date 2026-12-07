@@ -1645,18 +1645,16 @@ impl BackgroundScheduler {
                     receipt
                         .validate()
                         .map_err(|_| BackgroundSchedulerError::Store)?;
-                    if dirty.target_kind == DirtyTargetKind::PhysicalNormalization
+                    let weak_import = dirty.target_kind == DirtyTargetKind::PhysicalNormalization
                         && evertrace_store::is_weak_session_import_observation(
                             &observation,
                             &receipt,
-                        )
-                    {
-                        continue;
-                    }
+                        );
                     let manifest = receipt.adapter_manifest_ref.as_str();
                     let native_physical = physical
                         && native_generation_manifest(manifest, self.runtime.generation).is_some();
-                    let admitted = !(current_manifest.is_none() && !native_physical)
+                    let admitted = !weak_import
+                        && !(current_manifest.is_none() && !native_physical)
                         && (current_manifest == Some(manifest) || native_physical);
                     if admitted {
                         page.push(target_id);
@@ -1731,25 +1729,16 @@ impl BackgroundScheduler {
                         && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
                 })
                 .collect::<Vec<_>>();
-            let weak_import = is_verified_importer_weak_normalization(
-                snapshot,
-                item.target_kind,
-                &item.target_id,
-            );
-            let current_active = if weak_import {
-                0
-            } else {
-                active
-                    .iter()
-                    .filter(|existing| {
-                        existing.kind == kind
-                            && existing.idempotency_key == idempotency_key
-                            && existing.target_watermark == item.source_event_seq
-                            && existing.target_generation == item.source_event_seq.max(1)
-                            && capture_job_is_current(existing, self.runtime.effective_config_hash)
-                    })
-                    .count()
-            };
+            let current_active = active
+                .iter()
+                .filter(|existing| {
+                    existing.kind == kind
+                        && existing.idempotency_key == idempotency_key
+                        && existing.target_watermark == item.source_event_seq
+                        && existing.target_generation == item.source_event_seq.max(1)
+                        && capture_job_is_current(existing, self.runtime.effective_config_hash)
+                })
+                .count();
             if current_active > 1 {
                 return Err(BackgroundSchedulerError::Store);
             }
@@ -1758,8 +1747,7 @@ impl BackgroundScheduler {
                     && existing.idempotency_key == idempotency_key
                     && existing.target_watermark == item.source_event_seq
                     && existing.target_generation == item.source_event_seq.max(1);
-                if !weak_import
-                    && exact_tuple
+                if exact_tuple
                     && capture_job_is_current(existing, self.runtime.effective_config_hash)
                 {
                     continue;
@@ -1770,7 +1758,7 @@ impl BackgroundScheduler {
                 failed.backoff_until_us = None;
                 failed.terminal = Some(Box::new(JobTerminalAudit {
                     outcome: JobTerminalOutcome::Failed,
-                    reason: if weak_import || exact_tuple {
+                    reason: if exact_tuple {
                         JobTerminalReason::Unsupported
                     } else {
                         JobTerminalReason::StaleGeneration
@@ -1779,7 +1767,7 @@ impl BackgroundScheduler {
                 }));
                 capture_jobs.push(failed);
             }
-            if weak_import || current_active == 1 {
+            if current_active == 1 {
                 continue;
             }
             let matching = |job: &DurableJob| {
@@ -4026,13 +4014,21 @@ impl BackgroundScheduler {
             let remaining_us = u64::try_from(due_us.saturating_sub(now)).unwrap_or(0);
             next = next.min(wake_at + Duration::from_micros(remaining_us));
         }
-        let has_ready_catalog = self.report.read().await.as_ref().is_some_and(|report| {
-            report
-                .session_catalog_roots()
-                .iter()
-                .any(|root| root.state == evertrace_codex::SessionCatalogRootState::Ready)
-        });
-        if has_ready_catalog && has_active_session_for_poll(snapshot)? {
+        let ready_roots = self
+            .report
+            .read()
+            .await
+            .as_ref()
+            .map(|report| {
+                report
+                    .session_catalog_roots()
+                    .iter()
+                    .filter(|root| root.state == evertrace_codex::SessionCatalogRootState::Ready)
+                    .map(|root| root.root_kind)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !ready_roots.is_empty() && has_active_session_for_poll(snapshot, &ready_roots)? {
             next = next.min(wake_at + ACTIVE_SESSION_POLL_INTERVAL);
         }
         Ok(next)
@@ -4321,20 +4317,6 @@ impl BackgroundScheduler {
                 )
                 .await;
         }
-        if is_verified_importer_weak_normalization(
-            &claimed.current,
-            item.target_kind,
-            &item.target_id,
-        ) {
-            return self
-                .finish_job(
-                    &claimed.job,
-                    claimed.current.frontier(),
-                    JobTerminalOutcome::Failed,
-                    JobTerminalReason::Unsupported,
-                )
-                .await;
-        }
         let adapter_manifests =
             resolve_capture_manifests(item, report_guard.as_ref(), &self.runtime)
                 .ok_or(BackgroundSchedulerError::Store)?;
@@ -4462,41 +4444,15 @@ impl BackgroundScheduler {
             _ => false,
         };
         if is_weak {
-            let mut failed = current.clone();
-            failed.state = JobStatus::Failed;
-            failed.lease_until_us = None;
-            failed.backoff_until_us = None;
-            failed.terminal = Some(Box::new(JobTerminalAudit {
-                outcome: JobTerminalOutcome::Failed,
-                reason: JobTerminalReason::Unsupported,
-                result_ref: Some(failed.target_revision.clone()),
-            }));
-            let occurred_at_us = now_us()?;
-            let command = JournalCommand::new(
-                CommandId::new_v7(),
-                vec![JournalEventDraft::runtime(
-                    occurred_at_us,
-                    failed.config_hash,
-                    failed.algorithm_revision.clone(),
-                    JournalPayload::JobState(failed),
-                )],
-            )
-            .map_err(|_| BackgroundSchedulerError::Store)?;
-            return match self
-                .writer
-                .commit_if_frontier(command, occurred_at_us, state.frontier)
+            return self
+                .commit_terminal_job(
+                    current,
+                    state.frontier,
+                    JobTerminalOutcome::Failed,
+                    JobTerminalReason::Unsupported,
+                )
                 .await
-            {
-                Ok(outcome) => Ok(Some(BackgroundProgress {
-                    completed: usize::from(!outcome.replayed),
-                    retryable: false,
-                })),
-                Err(WriterActorError::StaleFrontier) => Ok(Some(BackgroundProgress {
-                    completed: 0,
-                    retryable: true,
-                })),
-                Err(error) => Err(map_writer(error)),
-            };
+                .map(Some);
         }
         let Some(adapter_manifests) =
             resolve_capture_manifests(item, report_guard.as_ref(), &self.runtime)
@@ -5295,6 +5251,17 @@ impl BackgroundScheduler {
         if job.state != JobStatus::Leased || job.terminal.is_some() {
             return Err(BackgroundSchedulerError::Store);
         }
+        self.commit_terminal_job(job, frontier, outcome, reason)
+            .await
+    }
+
+    async fn commit_terminal_job(
+        &self,
+        job: &DurableJob,
+        frontier: u64,
+        outcome: JobTerminalOutcome,
+        reason: JobTerminalReason,
+    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
         let occurred_at_us = now_us()?;
         let mut terminal = job.clone();
         terminal.state = match outcome {
@@ -5589,37 +5556,14 @@ impl BackgroundScheduler {
         job: &DurableJob,
         frontier: u64,
     ) -> Result<(), BackgroundSchedulerError> {
-        let mut failed = job.clone();
-        failed.state = JobStatus::Failed;
-        failed.lease_until_us = None;
-        failed.terminal = Some(Box::new(JobTerminalAudit {
-            outcome: JobTerminalOutcome::Failed,
-            reason: JobTerminalReason::StaleGeneration,
-            result_ref: Some(job.target_revision.clone()),
-        }));
-        let occurred_at_us = now_us()?;
-        let command = JournalCommand::new(
-            CommandId::new_v7(),
-            vec![JournalEventDraft {
-                occurred_at_us,
-                source_kind: SourceKind::System,
-                scope: EventScope::default(),
-                causation_id: None,
-                correlation_id: None,
-                effective_config_hash: job.config_hash,
-                algorithm_revision: job.algorithm_revision.clone(),
-                payload: JournalPayload::JobState(failed),
-            }],
+        self.commit_terminal_job(
+            job,
+            frontier,
+            JobTerminalOutcome::Failed,
+            JobTerminalReason::StaleGeneration,
         )
-        .map_err(|_| BackgroundSchedulerError::Store)?;
-        match self
-            .writer
-            .commit_if_frontier(command, occurred_at_us, frontier)
-            .await
-        {
-            Ok(_) | Err(WriterActorError::StaleFrontier) => Ok(()),
-            Err(error) => Err(map_writer(error)),
-        }
+        .await
+        .map(drop)
     }
 }
 
@@ -5715,24 +5659,18 @@ fn is_capture_job(job: &DurableJob) -> bool {
     )
 }
 
-fn is_verified_importer_weak_normalization(
-    current: &CurrentFacts,
-    target_kind: DirtyTargetKind,
-    target_id: &str,
-) -> bool {
-    if target_kind != DirtyTargetKind::PhysicalNormalization {
-        return false;
-    }
-    let Ok(observation_id) = SourceObservationId::from_str(target_id) else {
-        return false;
-    };
-    let Some((observation, _)) = current.source_observation(observation_id) else {
-        return false;
-    };
-    let Some((receipt, _)) = current.source_receipt(observation.source_receipt_ref) else {
-        return false;
-    };
-    evertrace_store::is_weak_session_import_observation(&observation, &receipt)
+fn has_active_session_for_poll(
+    snapshot: &CurrentFacts,
+    ready_root_kinds: &[evertrace_codex::SessionCatalogRootKind],
+) -> Result<bool, BackgroundSchedulerError> {
+    let sessions = evertrace_store::session_import::SessionImportCurrentView::from_rows(
+        snapshot.frontier(),
+        snapshot.other_rows(),
+    )
+    .map_err(|_| BackgroundSchedulerError::Store)?;
+    Ok(sessions.sessions.values().any(|current| {
+        crate::session_import::is_active_prospective_session(current, ready_root_kinds)
+    }))
 }
 
 fn native_generation_manifest(manifest_id: &str, max_generation: u64) -> Option<CodexCapabilities> {
@@ -7668,7 +7606,7 @@ mod idle_tests {
                 source_instance_id: Some("session-pi:sess-1".into()),
                 metadata: SessionMetadata {
                     source_path: "/tmp/sessions/sess-1.jsonl".into(),
-                    source_format: "pi_jsonl_v1".into(),
+                    source_format: crate::session_import::PI_SOURCE_FORMAT.into(),
                     started_at_us: Some(1),
                     ended_at_us: None,
                     host: Some("pi".into()),
@@ -7713,75 +7651,65 @@ mod idle_tests {
             ..open.clone()
         };
 
+        let pi_roots = [evertrace_codex::SessionCatalogRootKind::PiSessions];
+        let codex_roots = [evertrace_codex::SessionCatalogRootKind::CodexSessions];
+        let open_facts = make_facts(
+            Some(open.clone()),
+            WorkspaceResolutionKind::Repository,
+            SessionBodyState::Imported,
+            None,
+        );
+        assert!(has_active_session_for_poll(&open_facts, &pi_roots).unwrap());
+        assert!(!has_active_session_for_poll(&open_facts, &codex_roots).unwrap());
         assert!(
-            has_active_session_for_poll(&make_facts(
-                Some(open.clone()),
-                WorkspaceResolutionKind::Repository,
-                SessionBodyState::Imported,
-                None,
-            ))
+            !has_active_session_for_poll(
+                &make_facts(
+                    Some(closed),
+                    WorkspaceResolutionKind::Repository,
+                    SessionBodyState::Imported,
+                    None,
+                ),
+                &pi_roots,
+            )
             .unwrap()
         );
         assert!(
-            !has_active_session_for_poll(&make_facts(
-                Some(closed),
-                WorkspaceResolutionKind::Repository,
-                SessionBodyState::Imported,
-                None,
-            ))
+            !has_active_session_for_poll(
+                &make_facts(
+                    Some(open.clone()),
+                    WorkspaceResolutionKind::NonRepository,
+                    SessionBodyState::Imported,
+                    Some(SessionAccessDecision::Revoked),
+                ),
+                &pi_roots,
+            )
             .unwrap()
         );
         assert!(
-            !has_active_session_for_poll(&make_facts(
-                Some(open.clone()),
-                WorkspaceResolutionKind::NonRepository,
-                SessionBodyState::Imported,
-                Some(SessionAccessDecision::Revoked),
-            ))
+            !has_active_session_for_poll(
+                &make_facts(
+                    Some(open),
+                    WorkspaceResolutionKind::Repository,
+                    SessionBodyState::BlockedUntrusted,
+                    None,
+                ),
+                &pi_roots,
+            )
             .unwrap()
         );
         assert!(
-            !has_active_session_for_poll(&make_facts(
-                Some(open),
-                WorkspaceResolutionKind::Repository,
-                SessionBodyState::BlockedUntrusted,
-                None,
-            ))
-            .unwrap()
-        );
-        assert!(
-            !has_active_session_for_poll(&make_facts(
-                None,
-                WorkspaceResolutionKind::Repository,
-                SessionBodyState::Imported,
-                None,
-            ))
+            !has_active_session_for_poll(
+                &make_facts(
+                    None,
+                    WorkspaceResolutionKind::Repository,
+                    SessionBodyState::Imported,
+                    None,
+                ),
+                &pi_roots,
+            )
             .unwrap()
         );
     }
-}
-
-fn has_active_session_for_poll(snapshot: &CurrentFacts) -> Result<bool, BackgroundSchedulerError> {
-    use evertrace_store::session_import::{
-        SessionAccessDecision, SessionBodyState, SessionImportCurrentView, WorkspaceResolutionKind,
-    };
-    let sessions = SessionImportCurrentView::from_rows(snapshot.frontier(), snapshot.other_rows())
-        .map_err(|_| BackgroundSchedulerError::Store)?;
-    Ok(sessions.sessions.values().any(|current| {
-        current.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
-            && current.access_decision != Some(SessionAccessDecision::Revoked)
-            && !matches!(
-                current.body_state,
-                SessionBodyState::BlockedUntrusted
-                    | SessionBodyState::BlockedUnapproved
-                    | SessionBodyState::BlockedScopeUnresolved
-            )
-            && current
-                .metadata
-                .prospective_origin
-                .as_ref()
-                .is_some_and(|origin| !origin.closed)
-    }))
 }
 
 fn is_synthesis_llm_job_kind(kind: &str) -> bool {

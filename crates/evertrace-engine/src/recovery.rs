@@ -733,58 +733,26 @@ impl HostCanaryService {
         timeout: std::time::Duration,
         extra_dir: &mut Option<(std::path::PathBuf, (u64, u64))>,
     ) -> Result<bool, HostCanaryStatus> {
-        use evertrace_protocol::{
-            command::Command as ProtocolCommand,
-            response::{Response, SessionSourceObservedResponse},
-        };
-        use std::time::Instant;
-
-        let deadline = Instant::now() + timeout;
+        let deadline = std::time::Instant::now() + timeout;
         let (smoke_data, listener) = prepare_smoke_uds("et-cx-smoke", nonce, extra_dir)?;
         let (snapshot_path, limits) =
             self.prepare_smoke_snapshot(&smoke_data, identity.generation)?;
-        let session_id = format!("smoke-{nonce}");
-        let transcript = smoke_data
-            .join(format!("rollout-smoke-{nonce}.jsonl"))
-            .to_string_lossy()
-            .into_owned();
-        let Ok(payload) = serde_json::to_vec(&evertrace_codex::binding::NativeToolUse {
-            host_kind: evertrace_codex::binding::NativeHostKind::Codex,
-            cwd: directory.to_string_lossy().into_owned(),
-            hook_event_name: evertrace_codex::binding::NativeToolUseEvent::PostToolUse,
-            model: "smoke".into(),
-            permission_mode: evertrace_codex::binding::NativePermissionMode::Default,
-            session_id: session_id.clone(),
-            tool_input: serde_json::json!({ "command": "true" }),
-            tool_response: Some(serde_json::json!({ "exit_code": 0 })),
-            tool_name: "Bash".into(),
-            tool_use_id: format!("smoke-tool-{nonce}"),
-            transcript_path: Some(transcript.clone()),
-            turn_id: format!("smoke-turn-{nonce}"),
-            agent_id: None,
-            agent_type: None,
-        }) else {
-            return Err(HostCanaryStatus::Unavailable);
-        };
-        let (observed, _, ok) = run_hook_with_smoke_rpc(
+        run_observe_source_smoke(
             &identity.hook,
             &snapshot_path,
-            &payload,
+            &smoke_data,
+            directory,
+            evertrace_codex::binding::NativeHostKind::Codex,
+            &format!("smoke-{nonce}"),
+            &format!("rollout-smoke-{nonce}.jsonl"),
+            &format!("smoke-turn-{nonce}"),
+            &format!("smoke-tool-{nonce}"),
+            "Bash",
             &listener,
+            limits,
             deadline,
-            |command| match command {
-                ProtocolCommand::ObserveSessionSource(obs)
-                    if obs.session_id == session_id && obs.transcript_path == transcript =>
-                {
-                    Some(Response::SessionSourceObserved(
-                        SessionSourceObservedResponse { changed: true },
-                    ))
-                }
-                _ => None,
-            },
         )
-        .await?;
-        Ok(ok && observed && verify_smoke_spool_empty(&smoke_data, limits))
+        .await
     }
 
     async fn run_pi_local_smoke(
@@ -802,7 +770,7 @@ impl HostCanaryService {
         use evertrace_protocol::{
             command::Command as ProtocolCommand,
             mcp::{McpAction, McpToolInput},
-            response::{McpBindingIssuedResponse, Response, SessionSourceObservedResponse},
+            response::{McpBindingIssuedResponse, Response},
         };
         use std::time::Instant;
 
@@ -906,48 +874,22 @@ impl HostCanaryService {
                 });
 
         // Step 2: PostToolUse(host_kind = Pi) verifies lightweight ObserveSessionSource RPC with zero spool write.
-        let transcript = smoke_data
-            .join(format!("pi-smoke-{nonce}.jsonl"))
-            .to_string_lossy()
-            .into_owned();
-        let Ok(posttool_payload) = serde_json::to_vec(&NativeToolUse {
-            host_kind: NativeHostKind::Pi,
-            cwd: directory.to_string_lossy().into_owned(),
-            hook_event_name: NativeToolUseEvent::PostToolUse,
-            model: "pi-smoke".into(),
-            permission_mode: NativePermissionMode::Default,
-            session_id: session_id.clone(),
-            tool_input: serde_json::json!({}),
-            tool_response: Some(serde_json::json!({})),
-            tool_name: "bash".into(),
-            tool_use_id: "call_1/1".into(),
-            transcript_path: Some(transcript.clone()),
-            turn_id: format!("pi-smoke-turn-{nonce}"),
-            agent_id: None,
-            agent_type: None,
-        }) else {
-            return Err(HostCanaryStatus::Unavailable);
-        };
-        let (observe_rpc_seen, _, post_ok) = run_hook_with_smoke_rpc(
+        let observe_verified = run_observe_source_smoke(
             &identity.hook,
             &snapshot_path,
-            &posttool_payload,
+            &smoke_data,
+            directory,
+            NativeHostKind::Pi,
+            &session_id,
+            &format!("pi-smoke-{nonce}.jsonl"),
+            &format!("pi-smoke-turn-{nonce}"),
+            "call_1/1",
+            "bash",
             &listener,
+            limits,
             deadline,
-            |command| match command {
-                ProtocolCommand::ObserveSessionSource(obs)
-                    if obs.session_id == session_id && obs.transcript_path == transcript =>
-                {
-                    Some(Response::SessionSourceObserved(
-                        SessionSourceObservedResponse { changed: true },
-                    ))
-                }
-                _ => None,
-            },
         )
         .await?;
-        let observe_verified =
-            post_ok && observe_rpc_seen && verify_smoke_spool_empty(&smoke_data, limits);
         let native_delivery_observed = native_binding_rpc_seen && observe_verified;
         Ok((
             native_delivery_observed,
@@ -1038,6 +980,71 @@ fn prepare_smoke_uds(
     Ok((smoke_data, listener))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_observe_source_smoke(
+    hook: &std::path::Path,
+    snapshot_path: &std::path::Path,
+    smoke_data: &std::path::Path,
+    directory: &std::path::Path,
+    host_kind: evertrace_codex::binding::NativeHostKind,
+    session_id: &str,
+    transcript_name: &str,
+    turn_id: &str,
+    tool_use_id: &str,
+    tool_name: &str,
+    listener: &tokio::net::UnixListener,
+    limits: evertrace_capture::SpoolLimits,
+    deadline: std::time::Instant,
+) -> Result<bool, HostCanaryStatus> {
+    use evertrace_codex::binding::{NativePermissionMode, NativeToolUse, NativeToolUseEvent};
+    use evertrace_protocol::{
+        command::Command as ProtocolCommand,
+        response::{Response, SessionSourceObservedResponse},
+    };
+
+    let transcript = smoke_data
+        .join(transcript_name)
+        .to_string_lossy()
+        .into_owned();
+    let Ok(payload) = serde_json::to_vec(&NativeToolUse {
+        host_kind,
+        cwd: directory.to_string_lossy().into_owned(),
+        hook_event_name: NativeToolUseEvent::PostToolUse,
+        model: "smoke".into(),
+        permission_mode: NativePermissionMode::Default,
+        session_id: session_id.to_owned(),
+        tool_input: serde_json::json!({}),
+        tool_response: Some(serde_json::json!({})),
+        tool_name: tool_name.to_owned(),
+        tool_use_id: tool_use_id.to_owned(),
+        transcript_path: Some(transcript.clone()),
+        turn_id: turn_id.to_owned(),
+        agent_id: None,
+        agent_type: None,
+    }) else {
+        return Err(HostCanaryStatus::Unavailable);
+    };
+    let (observed, _, ok) = run_hook_with_smoke_rpc(
+        hook,
+        snapshot_path,
+        &payload,
+        listener,
+        deadline,
+        |command| match command {
+            ProtocolCommand::ObserveSessionSource(obs)
+                if obs.session_id == session_id && obs.transcript_path == transcript =>
+            {
+                Some(Response::SessionSourceObserved(
+                    SessionSourceObservedResponse { changed: true },
+                ))
+            }
+            _ => None,
+        },
+    )
+    .await?;
+    Ok(ok && observed && verify_smoke_spool_empty(smoke_data, limits))
+}
+
 async fn run_hook_with_smoke_rpc<F>(
     hook: &std::path::Path,
     snapshot_path: &std::path::Path,
@@ -1054,7 +1061,7 @@ where
     use evertrace_protocol::{
         dto::{ClientKind, MAX_FRAME_SIZE, PROTOCOL_VERSION},
         envelope::{ClientEnvelope, ServerEnvelope},
-        frame::{read_frame_sync, write_frame_sync},
+        frame::{read_frame, write_frame},
         handshake::HandshakeAck,
         response::ResponseEnvelope,
     };
@@ -1078,94 +1085,80 @@ where
     let mut owned = SmokeChildGuard(Some(child));
     let mut rpc_seen = false;
     let status = loop {
-        if !rpc_seen {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
-                        break None;
-                    };
-                    let Ok(mut std_stream) = stream.into_std() else {
-                        break None;
-                    };
-                    let _ = std_stream.set_nonblocking(false);
-                    let rem = deadline
-                        .saturating_duration_since(Instant::now())
-                        .max(Duration::from_millis(10));
-                    let _ = std_stream.set_read_timeout(Some(rem));
-                    let _ = std_stream.set_write_timeout(Some(rem));
-                    let Ok(ClientEnvelope::Handshake(handshake)) =
-                        read_frame_sync(&mut std_stream, MAX_FRAME_SIZE)
-                    else {
-                        break None;
-                    };
-                    if handshake.client_kind != ClientKind::Hook
-                        || write_frame_sync(
-                            &mut std_stream,
-                            &ServerEnvelope::HandshakeAck(HandshakeAck {
-                                protocol_version: PROTOCOL_VERSION,
-                                build_id: "canary-smoke".into(),
-                                max_frame: MAX_FRAME_SIZE as u32,
-                            }),
-                            MAX_FRAME_SIZE,
-                        )
-                        .is_err()
-                    {
-                        break None;
-                    }
-                    let Ok(ClientEnvelope::Command(command)) =
-                        read_frame_sync(&mut std_stream, MAX_FRAME_SIZE)
-                    else {
-                        break None;
-                    };
-                    let Some(response) = handle(command.command) else {
-                        break None;
-                    };
-                    let _ = write_frame_sync(
-                        &mut std_stream,
-                        &ServerEnvelope::Response(ResponseEnvelope {
-                            request_id: command.request_id,
-                            response,
+        tokio::select! {
+            accepted = listener.accept(), if !rpc_seen => {
+                let Ok((mut stream, _)) = accepted else {
+                    break None;
+                };
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(10));
+                let Ok(ClientEnvelope::Handshake(handshake)) =
+                    read_frame(&mut stream, MAX_FRAME_SIZE, rem).await
+                else {
+                    break None;
+                };
+                if handshake.client_kind != ClientKind::Hook
+                    || write_frame(
+                        &mut stream,
+                        &ServerEnvelope::HandshakeAck(HandshakeAck {
+                            protocol_version: PROTOCOL_VERSION,
+                            build_id: "canary-smoke".into(),
+                            max_frame: MAX_FRAME_SIZE as u32,
                         }),
                         MAX_FRAME_SIZE,
-                    );
-                    rpc_seen = true;
+                        rem,
+                    )
+                    .await
+                    .is_err()
+                {
+                    break None;
                 }
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                    match owned
-                        .0
-                        .as_mut()
-                        .expect("child present")
-                        .try_wait()
-                        .map_err(|_| HostCanaryStatus::Unavailable)?
-                    {
-                        Some(status) => break Some(status),
-                        None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
-                        None => {}
-                    }
-                }
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(10));
+                let Ok(ClientEnvelope::Command(command)) =
+                    read_frame(&mut stream, MAX_FRAME_SIZE, rem).await
+                else {
+                    break None;
+                };
+                let Some(response) = handle(command.command) else {
+                    break None;
+                };
+                let _ = write_frame(
+                    &mut stream,
+                    &ServerEnvelope::Response(ResponseEnvelope {
+                        request_id: command.request_id,
+                        response,
+                    }),
+                    MAX_FRAME_SIZE,
+                    rem,
+                )
+                .await;
+                rpc_seen = true;
             }
-        } else {
-            match owned
-                .0
-                .as_mut()
-                .expect("child present")
-                .try_wait()
-                .map_err(|_| HostCanaryStatus::Unavailable)?
-            {
-                Some(status) => break Some(status),
-                None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
-                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                match owned
+                    .0
+                    .as_mut()
+                    .expect("child present")
+                    .try_wait()
+                    .map_err(|_| HostCanaryStatus::Unavailable)?
+                {
+                    Some(status) => break Some(status),
+                    None if Instant::now() >= deadline => return Err(HostCanaryStatus::TimedOut),
+                    None => {}
+                }
             }
         }
     };
     let mut stdout_bytes = Vec::new();
     if let Some(mut child) = owned.0.take() {
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = stdout.read_to_end(&mut stdout_bytes);
-        }
         if status.is_none() {
             let _ = child.kill();
             let _ = child.wait();
+        } else if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_end(&mut stdout_bytes);
         }
     }
     Ok((rpc_seen, stdout_bytes, status.is_some_and(|s| s.success())))

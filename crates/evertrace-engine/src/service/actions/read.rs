@@ -1367,64 +1367,29 @@ impl McpActionService {
     pub(super) async fn get(
         &self,
         request_id: RequestId,
-        scope: McpRequestScope,
+        mut scope: McpRequestScope,
         identifier: String,
     ) -> Result<McpServiceResult, McpServiceError> {
-        let selected = select_object_row(&scope.snapshot, &identifier);
-        let Some((row, is_current)) = (match selected {
-            Ok(value) => value,
-            Err(_) => {
-                return Ok(empty_result(
-                    request_id,
-                    McpServiceStatus::InvalidInput,
-                    &scope_label(&scope),
-                    "unknown",
-                    ["ambiguous_identifier"],
-                ));
-            }
-        }) else {
-            return Ok(empty_result(
-                request_id,
-                McpServiceStatus::NotFound,
-                &scope_label(&scope),
-                "current",
-                [],
-            ));
-        };
         let report = match &self.session_report {
             Some(report) => report.read().await.clone(),
             None => None,
         };
-        let repository_report = scope
-            .binding
-            .repository_report
-            .as_deref()
-            .or(report.as_ref());
         let deadline = std::time::Instant::now() + std::time::Duration::from_micros(750_000);
-        if row.object_kind.as_deref() == Some("revision_proposal_revision") {
-            let selected = row.current_revision_id.iter().cloned().collect();
-            let fresh = self
-                .writer
-                .project()
-                .await
-                .map_err(|_| McpServiceError::Store)?;
-            let methods = crate::procedure::readable_revisions(
-                &self.writer,
-                &fresh,
-                repository_report,
-                self.runtime_snapshot.effective_config_hash,
-                (scope.anchor.repository_id, scope.anchor.worktree_id),
-                Some(&selected),
-                deadline,
-            )
-            .await
-            .map_err(|_| McpServiceError::Store)?;
-            if !is_current
-                || !row
-                    .current_revision_id
-                    .as_ref()
-                    .is_some_and(|id| methods.contains(id))
-            {
+        let mut attempt = 0_u8;
+        let (row, is_current) = loop {
+            let selected = select_object_row(&scope.snapshot, &identifier);
+            let Some((row, is_current)) = (match selected {
+                Ok(value) => value,
+                Err(_) => {
+                    return Ok(empty_result(
+                        request_id,
+                        McpServiceStatus::InvalidInput,
+                        &scope_label(&scope),
+                        "unknown",
+                        ["ambiguous_identifier"],
+                    ));
+                }
+            }) else {
                 return Ok(empty_result(
                     request_id,
                     McpServiceStatus::NotFound,
@@ -1432,62 +1397,111 @@ impl McpActionService {
                     "current",
                     [],
                 ));
-            }
-        }
-        let restricted = !self
-            .blocked_read_rows(
-                repository_report,
-                &scope.snapshot,
-                &[row],
-                scope.anchor.repository_id,
-            )
-            .await?
-            .is_empty();
-        let read_access = SearchReadAccess {
-            writer: &self.writer,
-            authority: crate::repository::RepositoryReadAuthority::observed(repository_report),
-            selected_task: None,
-            frontier: scope.snapshot.frontier,
-            config_hash: self.runtime_snapshot.effective_config_hash,
-            deadline,
-        };
-        let field_restricted = if restricted {
-            true
-        } else if let Some(
-            kind @ ("atom_revision"
-            | "procedure_revision"
-            | "revision_proposal_revision"
-            | "semantic_digest"),
-        ) = row.object_kind.as_deref()
-        {
-            let revision = row
-                .current_revision_id
+            };
+            let repository_report = scope
+                .binding
+                .repository_report
                 .as_deref()
-                .ok_or(McpServiceError::Store)?;
-            let key = row.object_id.as_deref().ok_or(McpServiceError::Store)?;
-            match kind {
-                "atom_revision" => read_access.check_revision(revision).await.is_err(),
-                "procedure_revision" if !is_current => read_access
-                    .check_procedure_revision(key, revision)
+                .or(report.as_ref());
+            if row.object_kind.as_deref() == Some("revision_proposal_revision") {
+                let selected = row.current_revision_id.iter().cloned().collect();
+                let fresh = self
+                    .writer
+                    .project()
                     .await
-                    .is_err(),
-                _ => read_access
-                    .check_current(key, revision, kind)
-                    .await
-                    .is_err(),
+                    .map_err(|_| McpServiceError::Store)?;
+                let methods = crate::procedure::readable_revisions(
+                    &self.writer,
+                    &fresh,
+                    repository_report,
+                    self.runtime_snapshot.effective_config_hash,
+                    (scope.anchor.repository_id, scope.anchor.worktree_id),
+                    Some(&selected),
+                    deadline,
+                )
+                .await
+                .map_err(|_| McpServiceError::Store)?;
+                if !is_current
+                    || !row
+                        .current_revision_id
+                        .as_ref()
+                        .is_some_and(|id| methods.contains(id))
+                {
+                    return Ok(empty_result(
+                        request_id,
+                        McpServiceStatus::NotFound,
+                        &scope_label(&scope),
+                        "current",
+                        [],
+                    ));
+                }
             }
-        } else {
-            false
+            let restricted = !self
+                .blocked_read_rows(
+                    repository_report,
+                    &scope.snapshot,
+                    &[row],
+                    scope.anchor.repository_id,
+                )
+                .await?
+                .is_empty();
+            let read_access = SearchReadAccess {
+                writer: &self.writer,
+                authority: crate::repository::RepositoryReadAuthority::observed(repository_report),
+                selected_task: None,
+                frontier: scope.snapshot.frontier,
+                config_hash: self.runtime_snapshot.effective_config_hash,
+                deadline,
+            };
+            let field_check = if restricted {
+                Err(evertrace_domain::error::ErrorCode::Untrusted)
+            } else if let Some(
+                kind @ ("atom_revision"
+                | "procedure_revision"
+                | "revision_proposal_revision"
+                | "semantic_digest"),
+            ) = row.object_kind.as_deref()
+            {
+                let revision = row
+                    .current_revision_id
+                    .as_deref()
+                    .ok_or(McpServiceError::Store)?;
+                let key = row.object_id.as_deref().ok_or(McpServiceError::Store)?;
+                match kind {
+                    "atom_revision" => read_access.check_revision(revision).await,
+                    "procedure_revision" if !is_current => {
+                        read_access.check_procedure_revision(key, revision).await
+                    }
+                    _ => read_access.check_current(key, revision, kind).await,
+                }
+            } else {
+                Ok(())
+            };
+            if matches!(
+                field_check,
+                Err(evertrace_domain::error::ErrorCode::Conflict)
+            ) && attempt < 2
+                && std::time::Instant::now() < deadline
+            {
+                attempt += 1;
+                scope.snapshot = self
+                    .writer
+                    .project()
+                    .await
+                    .map_err(|_| McpServiceError::Store)?;
+                continue;
+            }
+            if field_check.is_err() {
+                return Ok(empty_result(
+                    request_id,
+                    McpServiceStatus::NotFound,
+                    &scope_label(&scope),
+                    "current",
+                    ["source_read_restricted"],
+                ));
+            }
+            break (row.clone(), is_current);
         };
-        if field_restricted {
-            return Ok(empty_result(
-                request_id,
-                McpServiceStatus::NotFound,
-                &scope_label(&scope),
-                "current",
-                ["source_read_restricted"],
-            ));
-        }
         let mut payload_omitted = false;
         let payload = if row.object_kind.as_deref() == Some("source_receipt") {
             let receipt = match row
@@ -1530,7 +1544,7 @@ impl McpActionService {
             payload_omitted = raw.is_none();
             raw
         };
-        let retained_forgotten_source = retained_forgotten_source(&scope.snapshot, row)?;
+        let retained_forgotten_source = retained_forgotten_source(&scope.snapshot, &row)?;
         let mut warnings = payload_omitted
             .then_some("payload_available_by_local_object_ref".into())
             .into_iter()
@@ -1558,7 +1572,7 @@ impl McpActionService {
             scope: scope_label(&scope),
             freshness: "current".into(),
             completeness: "complete".into(),
-            items: vec![classify_object_row(row, payload, is_current, now)],
+            items: vec![classify_object_row(&row, payload, is_current, now)],
             warnings,
             truncated: payload_omitted,
             next_refs: Vec::new(),

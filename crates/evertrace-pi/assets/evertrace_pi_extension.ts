@@ -38,22 +38,22 @@ function boundJsonValue(value: unknown, maxBytes: number): unknown {
   } catch { return { _truncated: true }; }
 }
 function readRecoveryPolicy(): { active: boolean; timeoutMs: number } {
-  const fallback = { active: false, timeoutMs: 2_000 };
+  const inactive = { active: false, timeoutMs: 0 };
   try {
     const buf = readFileSync(EVERTRACE_RUNTIME_SNAPSHOT);
-    if (buf.length < 72 || buf.subarray(0, 8).toString("ascii") !== "ETRUN001" || buf.readUInt16BE(8) !== 4) return fallback;
+    if (buf.length < 72 || buf.subarray(0, 8).toString("ascii") !== "ETRUN001" || buf.readUInt16BE(8) !== 4) return inactive;
     let off = 18;
-    for (let i = 0; i < 3; i += 1) { if (off + 2 > buf.length) return fallback; off += 2 + buf.readUInt16BE(off); }
+    for (let i = 0; i < 3; i += 1) { if (off + 2 > buf.length) return inactive; off += 2 + buf.readUInt16BE(off); }
     off += 54;
-    if (off + 3 > buf.length) return fallback;
+    if (off + 3 > buf.length) return inactive;
     const gate = buf[off++], manifestLen = buf.readUInt16BE(off);
     off += 2 + manifestLen;
-    if (off + 6 > buf.length) return fallback;
+    if (off + 6 > buf.length) return inactive;
     off += 4 + 2 + buf.readUInt16BE(off + 4);
-    if (off + 4 > buf.length) return fallback;
+    if (off + 4 > buf.length) return inactive;
     const ms = buf.readUInt32BE(off);
     return { active: gate === 2 && manifestLen > 0, timeoutMs: ms > 0 && ms <= 120_000 ? ms : 15_000 };
-  } catch { return fallback; }
+  } catch { return inactive; }
 }
 function invokeHook(payload: unknown, timeoutMs: number): HookResult {
   try {
@@ -69,18 +69,18 @@ function invokeHook(payload: unknown, timeoutMs: number): HookResult {
       ? { ok, out: parsed as Record<string, unknown> } : { ok: false, out: null };
   } catch { return { ok: false, out: null }; }
 }
-function extractBlockDecision(out: Record<string, unknown> | null): { block: true; reason: string } | null {
-  if (!out) return null;
-  const pick = (...vals: unknown[]): string =>
-    vals.find((v): v is string => typeof v === "string" && v.length > 0) ?? "Blocked by EverTrace recovery barrier";
-  const specific = out.hookSpecificOutput;
+function recoveryDecision(res: HookResult): { block: true; reason: string } | null {
+  const specific = res.out?.hookSpecificOutput;
   if (specific && typeof specific === "object" && !Array.isArray(specific)) {
     const rec = specific as Record<string, unknown>;
-    if (rec.permissionDecision === "deny") return { block: true, reason: pick(rec.permissionDecisionReason, out.reason) };
+    if (rec.permissionDecision === "deny") {
+      const reason = typeof rec.permissionDecisionReason === "string" && rec.permissionDecisionReason
+        ? rec.permissionDecisionReason : "Blocked by EverTrace recovery barrier";
+      return { block: true, reason };
+    }
+    if (res.ok && rec.permissionDecision === "allow") return null;
   }
-  if (out.decision === "block") return { block: true, reason: pick(out.reason) };
-  if (out.continue === false) return { block: true, reason: pick(out.stopReason, out.reason) };
-  return null;
+  return { block: true, reason: "Blocked by EverTrace recovery barrier: hook preflight did not confirm allow" };
 }
 function readContext(ctx: PiContext): SessionInfo | null {
   const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
@@ -115,14 +115,14 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
     const source = typeof event.reason === "string" && VALID_START_REASONS.has(event.reason) ? event.reason : "startup";
     const info = readContext(ctx);
     pendingFresh = Boolean(info?.sessionFile && (source === "startup" || source === "new") && !existsSync(info.sessionFile));
-    if (info) invokeHook({ ...baseEvent(info, "SessionStart"), source }, 500);
+    if (info?.sessionFile) invokeHook({ ...baseEvent(info, "SessionStart"), source }, 500);
   });
   // D4: Zero Recall Cue injection — lightweight session notification only; always returns undefined.
   pi.on("before_agent_start", (event, ctx) => {
     if (event.messageType !== "user") return undefined;
     turnId = nextTurnId(0); turnIdFromPrompt = true;
     const info = readContext(ctx);
-    if (info) invokeHook({ ...baseEvent(info, "UserPromptSubmit"), turn_id: turnId, prompt: "" }, 500);
+    if (info?.sessionFile) invokeHook({ ...baseEvent(info, "UserPromptSubmit"), turn_id: turnId, prompt: "" }, 500);
     return undefined;
   });
   pi.on("message_start", (_event, ctx) => confirmFresh(ctx));
@@ -135,13 +135,14 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
     confirmFresh(ctx);
     const info = readContext(ctx), toolName = typeof event.toolName === "string" ? event.toolName : "";
     const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : "";
-    if (!info || !toolName || !toolCallId) return undefined;
-    const envelope = { ...baseEvent(info, "PreToolUse"), turn_id: ensureTurnId(), tool_name: toolName, tool_use_id: toolCallId };
     if (toolName === EVERTRACE_TOOL) {
+      if (!info || !toolCallId) return undefined;
+      const envelope = { ...baseEvent(info, "PreToolUse"), turn_id: ensureTurnId(), tool_name: toolName, tool_use_id: toolCallId };
       const { out } = invokeHook({ ...envelope, tool_input: event.input ?? {} }, 2000);
       const specific = out?.hookSpecificOutput as Record<string, unknown> | undefined;
       const bound = (specific?.updatedInput as Record<string, unknown> | undefined)?.workspace;
-      if (typeof bound === "string" && bound.startsWith("@bound:v1:") && event.input && typeof event.input === "object") {
+      if (typeof bound === "string" && bound.startsWith("@bound:v1:")
+        && event.input && typeof event.input === "object" && !Array.isArray(event.input)) {
         (event.input as Record<string, unknown>).workspace = bound;
       }
       return undefined;
@@ -149,6 +150,10 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
     if (READ_ONLY_TOOLS.has(toolName)) return undefined;
     const policy = readRecoveryPolicy();
     if (!policy.active) return undefined;
+    if (!info || !toolName || !toolCallId) {
+      return { block: true, reason: "Blocked by EverTrace recovery barrier: missing session or tool call context" };
+    }
+    const envelope = { ...baseEvent(info, "PreToolUse"), turn_id: ensureTurnId(), tool_name: toolName, tool_use_id: toolCallId };
     const timeoutMs = Math.min(125_000, Math.max(2_000, policy.timeoutMs + 2_000));
     let payload: unknown;
     if (toolName === "bash") {
@@ -161,18 +166,12 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
     } else {
       payload = { ...envelope, tool_input: boundJsonValue(event.input, MAX_TOOL_INPUT_BYTES) };
     }
-    const res = invokeHook(payload, timeoutMs), decision = extractBlockDecision(res.out);
-    if (decision) return decision;
-    const specific = res.out?.hookSpecificOutput as Record<string, unknown> | undefined;
-    if (!res.ok || specific?.permissionDecision !== "allow") {
-      return { block: true, reason: "Blocked by EverTrace recovery barrier: hook preflight did not confirm allow" };
-    }
-    return undefined;
+    return recoveryDecision(invokeHook(payload, timeoutMs)) ?? undefined;
   });
   pi.on("tool_result", (event, ctx) => {
     const toolName = typeof event.toolName === "string" ? event.toolName : "";
     const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : "";
-    if (!toolName || !toolCallId || toolName === EVERTRACE_TOOL) return undefined;
+    if (!toolName || !toolCallId || toolName === EVERTRACE_TOOL || READ_ONLY_TOOLS.has(toolName)) return undefined;
     const info = readContext(ctx);
     if (!info?.sessionFile) return undefined;
     invokeHook({
@@ -183,7 +182,7 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
   });
   const sendStop = (reason: string, ctx: PiContext): void => {
     const info = readContext(ctx);
-    if (info) invokeHook({ ...baseEvent(info, "Stop"), ...(turnId ? { turn_id: turnId } : {}), reason }, 500);
+    if (info?.sessionFile) invokeHook({ ...baseEvent(info, "Stop"), ...(turnId ? { turn_id: turnId } : {}), reason }, 500);
   };
   pi.on("agent_end", (_event, ctx) => sendStop("agent_end", ctx));
   pi.on("session_shutdown", (event, ctx) => {

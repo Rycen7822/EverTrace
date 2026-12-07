@@ -71,7 +71,7 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
     let session_start = NativeSessionStart::from_json(bytes).ok();
     let stop = NativeStop::from_json(bytes).ok();
     match (capture_input, native_input, submission, session_start, stop) {
-        (Some(input), None, None, None, None) => capture(snapshot, input, None, started),
+        (Some(input), None, None, None, None) => capture(snapshot, input, None, None, started),
         (None, Some(native), None, None, None)
             if native.hook_event_name == NativeToolUseEvent::PreToolUse
                 && native.targets_evertrace() =>
@@ -86,6 +86,7 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
                         && snapshot.recovery_gate == RecoveryGateMode::Active =>
                 {
                     if evertrace_pi::recovery::is_pi_read_only_tool(&native.tool_name) {
+                        let _ = emit_pi_recovery_allow(io::stdout().lock());
                         return Ok(());
                     }
                     let is_bash = native.tool_name == "bash";
@@ -163,9 +164,17 @@ fn notify_session_source(
         agent_id,
         fresh_session_cwd,
     };
-    if !request.validate() {
-        return Ok(());
+    if request.validate() {
+        send_session_source_observation(snapshot, started, request);
     }
+    Ok(())
+}
+
+fn send_session_source_observation(
+    snapshot: &RuntimeSnapshot,
+    started: Instant,
+    request: evertrace_protocol::command::ObserveSessionSourceCommand,
+) {
     let timeout = CHILD_TIMEOUT.saturating_sub(started.elapsed());
     if timeout >= Duration::from_millis(1) {
         let _ = request_session_source_observation_sync(
@@ -175,7 +184,26 @@ fn notify_session_source(
             timeout,
         );
     }
-    Ok(())
+}
+
+fn check_pi_bash_budget_or_block(payload: &str) -> bool {
+    match evertrace_pi::recovery::check_pi_bash_command_budget(payload) {
+        evertrace_pi::recovery::PiBashInputCheck::Classifiable => true,
+        evertrace_pi::recovery::PiBashInputCheck::MissingOrTruncated => {
+            let _ = emit_pi_recovery_block(
+                io::stdout().lock(),
+                "Blocked by EverTrace recovery barrier: bash command missing or truncated",
+            );
+            false
+        }
+        evertrace_pi::recovery::PiBashInputCheck::ExceedsClassifierBudget => {
+            let _ = emit_pi_recovery_block(
+                io::stdout().lock(),
+                "Blocked by EverTrace recovery barrier: bash command exceeds classifier budget",
+            );
+            false
+        }
+    }
 }
 
 fn pi_recovery_pretool(
@@ -185,30 +213,20 @@ fn pi_recovery_pretool(
     is_bash: bool,
     started: Instant,
 ) -> Result<(), ()> {
-    if is_bash {
-        match evertrace_pi::recovery::check_pi_bash_command_budget(&normalized.payload) {
-            evertrace_pi::recovery::PiBashInputCheck::Classifiable => {}
-            evertrace_pi::recovery::PiBashInputCheck::MissingOrTruncated => {
-                let _ = emit_pi_recovery_block(
-                    io::stdout().lock(),
-                    "Blocked by EverTrace recovery barrier: bash command missing or truncated",
-                );
-                return Ok(());
-            }
-            evertrace_pi::recovery::PiBashInputCheck::ExceedsClassifierBudget => {
-                let _ = emit_pi_recovery_block(
-                    io::stdout().lock(),
-                    "Blocked by EverTrace recovery barrier: bash command exceeds classifier budget",
-                );
-                return Ok(());
-            }
-        }
-    }
-    if !recovery_candidate_matches_at(&snapshot, &normalized, &native_cwd) {
-        let _ = emit_pi_recovery_allow(io::stdout().lock());
+    if is_bash && !check_pi_bash_budget_or_block(&normalized.payload) {
         return Ok(());
     }
-    capture(snapshot, normalized, Some(native_cwd), started)
+    let Some(preflight) = recovery_preflight(&snapshot, &normalized, Some(&native_cwd)) else {
+        let _ = emit_pi_recovery_allow(io::stdout().lock());
+        return Ok(());
+    };
+    capture(
+        snapshot,
+        normalized,
+        Some(native_cwd),
+        Some(Some(preflight)),
+        started,
+    )
 }
 
 fn read_input() -> Result<Vec<u8>, ()> {
@@ -293,8 +311,24 @@ fn capture(
     snapshot: RuntimeSnapshot,
     input: CaptureHookInput,
     native_cwd: Option<std::path::PathBuf>,
+    precomputed_preflight: Option<Option<RecoveryPreflightCandidate>>,
     started: Instant,
 ) -> Result<(), ()> {
+    let cue_host_kind = host_kind_for_source(input.source_kind);
+    let is_pi_recovery_pretool =
+        cue_host_kind == NativeHostKind::Pi && input.event_kind == HookEventKind::PreToolUse;
+    let gate = snapshot.recovery_gate;
+    if precomputed_preflight.is_none()
+        && is_pi_recovery_pretool
+        && gate == RecoveryGateMode::Active
+        && matches!(
+            evertrace_pi::recovery::parse_pi_pretool_payload(&input.payload),
+            Some(evertrace_pi::recovery::PiPretoolPayload::Bash { .. })
+        )
+        && !check_pi_bash_budget_or_block(&input.payload)
+    {
+        return Ok(());
+    }
     let source_observation = source_observation_request(&input);
     // External metadata is frozen before opening/locking the capture spool.
     let source_local_evidence = input.native_source_call().map(|mut call| {
@@ -305,32 +339,8 @@ fn capture(
         );
         evertrace_domain::evidence::SourceLocalEvidence::NativeCall(call)
     });
-    let cue_host_kind = host_kind_for_source(input.source_kind);
-    let is_pi_recovery_pretool =
-        cue_host_kind == NativeHostKind::Pi && input.event_kind == HookEventKind::PreToolUse;
-    let is_pi_bash = is_pi_recovery_pretool
-        && evertrace_pi::recovery::is_pi_bash_pretool_payload(&input.payload);
-    let gate = snapshot.recovery_gate;
-    if is_pi_bash && gate == RecoveryGateMode::Active {
-        match evertrace_pi::recovery::check_pi_bash_command_budget(&input.payload) {
-            evertrace_pi::recovery::PiBashInputCheck::Classifiable => {}
-            evertrace_pi::recovery::PiBashInputCheck::MissingOrTruncated => {
-                let _ = emit_pi_recovery_block(
-                    io::stdout().lock(),
-                    "Blocked by EverTrace recovery barrier: bash command missing or truncated",
-                );
-                return Ok(());
-            }
-            evertrace_pi::recovery::PiBashInputCheck::ExceedsClassifierBudget => {
-                let _ = emit_pi_recovery_block(
-                    io::stdout().lock(),
-                    "Blocked by EverTrace recovery barrier: bash command exceeds classifier budget",
-                );
-                return Ok(());
-            }
-        }
-    }
-    let preflight = recovery_preflight(&snapshot, &input, native_cwd.as_deref());
+    let preflight = precomputed_preflight
+        .unwrap_or_else(|| recovery_preflight(&snapshot, &input, native_cwd.as_deref()));
     let mut runtime = match CaptureRuntime::open_for_admission(snapshot.clone()) {
         Ok(runtime) => runtime,
         Err(_) => {
@@ -410,8 +420,8 @@ fn capture(
         event_time_provenance: None,
         raw_payload: input.payload.into_bytes(),
     };
-    let recovery_gap_record = (gate == RecoveryGateMode::Active).then(|| record.clone());
     let preflight_requested = preflight.is_some();
+    let recovery_gap_record = preflight_requested.then(|| record.clone());
     let outcome = match preflight {
         Some(intent) => runtime.capture_with_recovery_preflight(record, intent),
         None => runtime.capture(record),
@@ -471,7 +481,14 @@ fn capture(
         }
         if cue_host_kind == NativeHostKind::Pi {
             let block_reason = match barrier_result {
-                Some(Ok(ref ack)) if ack.status == RecoveryRequestStatus::Complete => None,
+                Some(Ok(ref ack))
+                    if matches!(
+                        ack.status,
+                        RecoveryRequestStatus::Complete | RecoveryRequestStatus::Skipped
+                    ) =>
+                {
+                    None
+                }
                 Some(Err(SyncProtocolError::NotAdmitted)) => None,
                 Some(Ok(_)) => Some(
                     "Blocked by EverTrace recovery barrier: recovery snapshot did not complete",
@@ -493,15 +510,7 @@ fn capture(
         return Ok(());
     }
     if durable && let Some(request) = source_observation {
-        let timeout = CHILD_TIMEOUT.saturating_sub(started.elapsed());
-        if timeout >= Duration::from_millis(1) {
-            let _ = request_session_source_observation_sync(
-                &snapshot.recovery_socket_path,
-                env!("CARGO_PKG_VERSION"),
-                request,
-                timeout,
-            );
-        }
+        send_session_source_observation(&snapshot, started, request);
     }
     if is_pi_recovery_pretool && gate == RecoveryGateMode::Active {
         let _ = emit_pi_recovery_allow(io::stdout().lock());
@@ -600,16 +609,6 @@ fn source_observation_request(
         fresh_session_cwd,
     };
     request.validate().then_some(request)
-}
-
-#[cfg(test)]
-fn recall_cue_enabled(
-    gate: RecallCueGateMode,
-    configured_manifest: Option<&str>,
-    input_manifest: &str,
-    cue_boundary: bool,
-) -> bool {
-    gate == RecallCueGateMode::Active && cue_boundary && configured_manifest == Some(input_manifest)
 }
 
 fn emit_recall_context(
@@ -951,24 +950,6 @@ mod budget_proof {
             )
         );
         assert!(!output.contains("recall_need"));
-        assert!(recall_cue_enabled(
-            RecallCueGateMode::Active,
-            Some("manifest:a"),
-            "manifest:a",
-            true,
-        ));
-        assert!(!recall_cue_enabled(
-            RecallCueGateMode::Active,
-            Some("manifest:a"),
-            "manifest:b",
-            true,
-        ));
-        assert!(!recall_cue_enabled(
-            RecallCueGateMode::Disabled,
-            Some("manifest:a"),
-            "manifest:a",
-            true,
-        ));
         let mut snapshot = RuntimeSnapshot::for_data_dir(
             Path::new("/tmp/evertrace-hook-cue-test"),
             3,
@@ -1046,6 +1027,29 @@ mod budget_proof {
                 NativeHostKind::Codex,
                 "session:a",
                 Some("lane:b"),
+                "manifest:a",
+                true
+            )
+            .is_none()
+        );
+        assert!(
+            select_recall_cue(
+                &snapshot,
+                NativeHostKind::Codex,
+                "session:a",
+                Some("lane:a"),
+                "manifest:b",
+                true
+            )
+            .is_none()
+        );
+        snapshot.recall_cue_gate = RecallCueGateMode::Disabled;
+        assert!(
+            select_recall_cue(
+                &snapshot,
+                NativeHostKind::Codex,
+                "session:a",
+                Some("lane:a"),
                 "manifest:a",
                 true
             )

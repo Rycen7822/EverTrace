@@ -1065,7 +1065,8 @@ async fn mcp_output_budgets_are_consumed_by_the_running_daemon() {
                     result["status"].as_str(),
                     Some("ok" | "partial" | "degraded_index")
                 ),
-                "{result}"
+                "index={index} message={}",
+                messages[index]
             );
             let bytes = serde_json::to_vec(result).unwrap().len();
             assert!(bytes <= hard);

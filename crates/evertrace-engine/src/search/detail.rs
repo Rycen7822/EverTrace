@@ -212,15 +212,16 @@ impl SearchReadAccess<'_> {
             else {
                 return Err(ErrorCode::ResourceExhausted);
             };
-            if context.state.frontier != self.frontier
-                || context.selected.as_ref().is_none_or(|row| {
-                    row.current_revision_id.is_none()
-                        || revision.is_some_and(|expected| {
-                            row.current_revision_id.as_deref() != Some(expected)
-                        })
-                        || kind.is_some_and(|k| row.object_kind.as_deref() != Some(k))
-                })
-            {
+            if context.state.frontier != self.frontier {
+                return Err(ErrorCode::Conflict);
+            }
+            if context.selected.as_ref().is_none_or(|row| {
+                row.current_revision_id.is_none()
+                    || revision.is_some_and(|expected| {
+                        row.current_revision_id.as_deref() != Some(expected)
+                    })
+                    || kind.is_some_and(|k| row.object_kind.as_deref() != Some(k))
+            }) {
                 return Err(ErrorCode::StoreCorrupt);
             }
             if context.source_suppressed {

@@ -64,12 +64,18 @@ struct ReferenceClosure {
     receipts: HashSet<SourceReceiptId>,
     occurrences: HashSet<HostOccurrenceId>,
     protected_sources: HashSet<SourceInstanceId>,
+    protected_jobs: HashSet<JobId>,
 }
 
 struct LegacyHookCaptureInfo {
     receipt_id: SourceReceiptId,
     obs_id: SourceObservationId,
     source_instance_id: SourceInstanceId,
+}
+
+enum CaptureCommandKind {
+    Session,
+    LegacyHook(LegacyHookCaptureInfo),
 }
 
 struct NormalizationCmdInfo {
@@ -259,7 +265,7 @@ fn collect_references(sqlite: &SqliteState) -> Result<ReferenceClosure, StoreErr
     sqlite.for_each_journal_command(|batch| {
         closure.before_events = closure.before_events.saturating_add(batch.len() as u64);
         let parsed = validate_and_parse_command(batch)?;
-        if is_pure_session_capture(&parsed) || extract_legacy_hook_capture(&parsed).is_some() {
+        if classify_capture_command(&parsed).is_some() {
             return Ok(());
         }
         if let Some(norm) = classify_normalization(&parsed) {
@@ -271,6 +277,7 @@ fn collect_references(sqlite: &SqliteState) -> Result<ReferenceClosure, StoreErr
             norm_commands.push(norm);
             return Ok(());
         }
+        let job_only = is_job_only_command(&parsed);
         for (row, (payload, _, _)) in batch.iter().zip(&parsed) {
             match payload {
                 JournalPayload::SourceCloseReconciliation(value) => {
@@ -283,10 +290,18 @@ fn collect_references(sqlite: &SqliteState) -> Result<ReferenceClosure, StoreErr
                         .protected_sources
                         .insert(value.source_instance_id.clone());
                 }
-                JournalPayload::JobState(job) if job.kind == "physical_normalization" => {
+                JournalPayload::JobState(job)
+                    if job_only && job.kind == "physical_normalization" =>
+                {
                     continue;
                 }
-                JournalPayload::JobLease(_) => continue,
+                JournalPayload::JobLease(_) if job_only => continue,
+                JournalPayload::JobState(job) if !job_only => {
+                    closure.protected_jobs.insert(job.job_id);
+                }
+                JournalPayload::JobLease(lease) if !job_only => {
+                    closure.protected_jobs.insert(lease.job_id);
+                }
                 _ => {}
             }
             scan_row_ids(&row.payload_json, &mut closure);
@@ -342,7 +357,9 @@ fn scan_digest_ids<T: FromStr + Eq + std::hash::Hash>(
     }
 }
 
-fn is_pure_session_capture(parsed: &[(JournalPayload, u64, i64)]) -> bool {
+fn classify_capture_command(parsed: &[(JournalPayload, u64, i64)]) -> Option<CaptureCommandKind> {
+    let mut receipt: Option<&SourceReceipt> = None;
+    let mut obs: Option<&SourceObservation> = None;
     let mut receipts = 0usize;
     let mut observations = 0usize;
     let mut watermarks = 0usize;
@@ -350,18 +367,17 @@ fn is_pure_session_capture(parsed: &[(JournalPayload, u64, i64)]) -> bool {
     let mut surface_dirty = 0usize;
     let mut norm_dirty = 0usize;
     let mut revisions = 0usize;
-    let mut session_receipt = false;
 
     for (payload, _, _) in parsed {
         match payload {
             JournalPayload::SourceReceiptRecorded(value) => {
                 receipts += 1;
-                session_receipt = value.source_kind.is_session_transcript()
-                    && crate::session_import::is_session_import_source(
-                        value.source_instance_id.as_str(),
-                    );
+                receipt = Some(value);
             }
-            JournalPayload::SourceObservationRecorded(_) => observations += 1,
+            JournalPayload::SourceObservationRecorded(value) => {
+                observations += 1;
+                obs = Some(value);
+            }
             JournalPayload::SourceIngestWatermark(_) => watermarks += 1,
             JournalPayload::EvidenceSurfaceRecorded(_) => surfaces += 1,
             JournalPayload::DirtyTarget(d) if d.target_kind == DirtyTargetKind::EvidenceSurface => {
@@ -373,83 +389,43 @@ fn is_pure_session_capture(parsed: &[(JournalPayload, u64, i64)]) -> bool {
                 norm_dirty += 1;
             }
             JournalPayload::SourceRevisionRecorded(_) => revisions += 1,
-            _ => return false,
-        }
-    }
-    session_receipt
-        && receipts == 1
-        && observations == 1
-        && watermarks == 1
-        && surface_dirty == 1
-        && norm_dirty <= 1
-        && surfaces <= 1
-        && revisions <= 1
-}
-
-fn extract_legacy_hook_capture(
-    parsed: &[(JournalPayload, u64, i64)],
-) -> Option<LegacyHookCaptureInfo> {
-    let mut receipt_info = None;
-    let mut obs_id = None;
-    let mut receipts = 0usize;
-    let mut observations = 0usize;
-    let mut watermarks = 0usize;
-    let mut surfaces = 0usize;
-    let mut surface_dirty = 0usize;
-    let mut norm_dirty = 0usize;
-    let mut recon_dirty = 0usize;
-
-    for (payload, _, _) in parsed {
-        match payload {
-            JournalPayload::SourceReceiptRecorded(value) => {
-                receipts += 1;
-                if matches!(
-                    value.source_kind,
-                    EvidenceSourceKind::PiHook | EvidenceSourceKind::CodexHook
-                ) && value.source_revision_mode == SourceRevisionMode::Append
-                    && value.close_watermark.is_none()
-                    && value.lifecycle.is_none()
-                {
-                    receipt_info =
-                        Some((value.source_receipt_id, value.source_instance_id.clone()));
-                }
-            }
-            JournalPayload::SourceObservationRecorded(value) => {
-                observations += 1;
-                obs_id = Some(value.source_observation_id);
-            }
-            JournalPayload::SourceIngestWatermark(_) => watermarks += 1,
-            JournalPayload::EvidenceSurfaceRecorded(_) => surfaces += 1,
-            JournalPayload::DirtyTarget(d) if d.target_kind == DirtyTargetKind::EvidenceSurface => {
-                surface_dirty += 1;
-            }
-            JournalPayload::DirtyTarget(d)
-                if d.target_kind == DirtyTargetKind::PhysicalNormalization =>
-            {
-                norm_dirty += 1;
-            }
-            JournalPayload::DirtyTarget(d)
-                if d.target_kind == DirtyTargetKind::CaptureReconciliation =>
-            {
-                recon_dirty += 1;
-            }
             _ => return None,
         }
     }
-    let (receipt_id, source_instance_id) = receipt_info?;
-    let obs_id = obs_id?;
-    (receipts == 1
-        && observations == 1
-        && watermarks == 1
-        && surface_dirty == 1
-        && norm_dirty <= 1
-        && recon_dirty <= 1
-        && surfaces <= 1)
-        .then_some(LegacyHookCaptureInfo {
-            receipt_id,
-            obs_id,
-            source_instance_id,
-        })
+    if receipts != 1
+        || observations != 1
+        || watermarks != 1
+        || surface_dirty != 1
+        || norm_dirty > 1
+        || surfaces > 1
+        || revisions > 1
+    {
+        return None;
+    }
+    let receipt = receipt?;
+    let obs = obs?;
+    if receipt.source_kind.is_session_transcript()
+        && crate::session_import::is_session_import_source(receipt.source_instance_id.as_str())
+    {
+        return Some(CaptureCommandKind::Session);
+    }
+    if revisions == 0
+        && matches!(
+            receipt.source_kind,
+            EvidenceSourceKind::PiHook | EvidenceSourceKind::CodexHook
+        )
+        && receipt.source_revision_mode == SourceRevisionMode::Append
+        && receipt.close_watermark.is_none()
+        && receipt.lifecycle.is_none()
+        && obs.source_local_evidence.is_none()
+    {
+        return Some(CaptureCommandKind::LegacyHook(LegacyHookCaptureInfo {
+            receipt_id: receipt.source_receipt_id,
+            obs_id: obs.source_observation_id,
+            source_instance_id: receipt.source_instance_id.clone(),
+        }));
+    }
+    None
 }
 
 fn is_job_only_command(parsed: &[(JournalPayload, u64, i64)]) -> bool {
@@ -462,10 +438,7 @@ fn is_job_only_command(parsed: &[(JournalPayload, u64, i64)]) -> bool {
 fn extract_session_capture(
     batch: &[JournalRow],
     parsed: &[(JournalPayload, u64, i64)],
-) -> Result<Option<SessionCaptureCmd>, StoreError> {
-    if !is_pure_session_capture(parsed) {
-        return Ok(None);
-    }
+) -> Result<SessionCaptureCmd, StoreError> {
     let mut receipt = None;
     let mut receipt_draft = None;
     let mut observation = None;
@@ -506,11 +479,11 @@ fn extract_session_capture(
             JournalPayload::SourceRevisionRecorded(_) => {
                 revision_draft = Some(draft);
             }
-            _ => return Ok(None),
+            _ => return Err(StoreError::StoreCorrupt),
         }
     }
 
-    Ok(Some(SessionCaptureCmd {
+    Ok(SessionCaptureCmd {
         command_id: batch[0].command_id,
         first_seq: batch[0].seq,
         ingested_at_us: batch[0].ingested_at_us,
@@ -525,7 +498,7 @@ fn extract_session_capture(
         surface_dirty_draft: surface_dirty_draft.ok_or(StoreError::StoreCorrupt)?,
         norm_dirty_draft,
         revision_draft,
-    }))
+    })
 }
 
 fn classify_normalization(parsed: &[(JournalPayload, u64, i64)]) -> Option<NormalizationCmdInfo> {
@@ -624,64 +597,71 @@ fn process_command(
 ) -> Result<(), StoreError> {
     let parsed = validate_and_parse_command(batch)?;
 
-    if let Some(cap) = extract_session_capture(batch, &parsed)? {
-        if is_coalescable_capture(&cap, refs) {
-            let range = cap
-                .receipt
-                .source_byte_range
-                .as_ref()
-                .ok_or(StoreError::StoreCorrupt)?;
-            let branch = watermark_branch(&cap.watermark, range)?;
-            if let Some(span) = pass.pending_noise.as_mut()
-                && can_merge_noise(span, &cap, branch, range)
-            {
-                span.end = range.end;
-                span.entries += 1;
-                span.stripped_surfaces += u64::from(cap.surface_draft.is_some());
+    match classify_capture_command(&parsed) {
+        Some(CaptureCommandKind::Session) => {
+            let cap = extract_session_capture(batch, &parsed)?;
+            if is_coalescable_capture(&cap, refs) {
+                let range = cap
+                    .receipt
+                    .source_byte_range
+                    .as_ref()
+                    .ok_or(StoreError::StoreCorrupt)?;
+                let branch = watermark_branch(&cap.watermark, range)?;
+                if let Some(span) = pass.pending_noise.as_mut()
+                    && can_merge_noise(span, &cap, branch, range)
+                {
+                    span.end = range.end;
+                    span.entries += 1;
+                    span.stripped_surfaces += u64::from(cap.surface_draft.is_some());
+                    return Ok(());
+                }
+                flush_pending_noise(pass)?;
+                let already_compacted = cap.receipt.archive_mode
+                    == SourceArchiveMode::ExternalIndexed
+                    && cap.receipt.protected_presentation.is_none()
+                    && cap.surface_draft.is_none()
+                    && cap.receipt.observation_role == ObservationRole::StateProbe;
+                pass.pending_noise = Some(PendingNoiseSpan {
+                    command_id: cap.command_id,
+                    first_seq: cap.first_seq,
+                    ingested_at_us: cap.ingested_at_us,
+                    first_scope: cap.first_scope,
+                    branch,
+                    start: range.start,
+                    end: range.end,
+                    entries: 1,
+                    stripped_surfaces: u64::from(cap.surface_draft.is_some()),
+                    already_compacted_external_state_probe: already_compacted,
+                    first_receipt: cap.receipt,
+                    first_receipt_draft: cap.receipt_draft,
+                    first_obs: cap.observation,
+                    first_obs_draft: cap.observation_draft,
+                    first_watermark: cap.watermark,
+                    first_watermark_draft: cap.watermark_draft,
+                    first_surface_dirty_draft: cap.surface_dirty_draft,
+                    first_norm_dirty_draft: cap.norm_dirty_draft,
+                });
                 return Ok(());
             }
-            flush_pending_noise(pass)?;
-            let already_compacted = cap.receipt.archive_mode == SourceArchiveMode::ExternalIndexed
-                && cap.receipt.protected_presentation.is_none()
-                && cap.surface_draft.is_none()
-                && cap.receipt.observation_role == ObservationRole::StateProbe;
-            pass.pending_noise = Some(PendingNoiseSpan {
-                command_id: cap.command_id,
-                first_seq: cap.first_seq,
-                ingested_at_us: cap.ingested_at_us,
-                first_scope: cap.first_scope,
-                branch,
-                start: range.start,
-                end: range.end,
-                entries: 1,
-                stripped_surfaces: u64::from(cap.surface_draft.is_some()),
-                already_compacted_external_state_probe: already_compacted,
-                first_receipt: cap.receipt,
-                first_receipt_draft: cap.receipt_draft,
-                first_obs: cap.observation,
-                first_obs_draft: cap.observation_draft,
-                first_watermark: cap.watermark,
-                first_watermark_draft: cap.watermark_draft,
-                first_surface_dirty_draft: cap.surface_dirty_draft,
-                first_norm_dirty_draft: cap.norm_dirty_draft,
-            });
-            return Ok(());
-        }
 
-        flush_pending_noise(pass)?;
-        return emit_kept_session_capture(batch, cap, pass);
+            flush_pending_noise(pass)?;
+            return emit_kept_session_capture(batch, cap, pass);
+        }
+        Some(CaptureCommandKind::LegacyHook(hook)) => {
+            flush_pending_noise(pass)?;
+            if !refs.observations.contains(&hook.obs_id)
+                && !refs.receipts.contains(&hook.receipt_id)
+                && !refs.protected_sources.contains(&hook.source_instance_id)
+            {
+                pass.summary.dropped_legacy_hook_receipts += 1;
+                return Ok(());
+            }
+            return emit_command(pass, batch.to_vec());
+        }
+        None => {}
     }
 
     flush_pending_noise(pass)?;
-
-    if let Some(hook) = extract_legacy_hook_capture(&parsed)
-        && !refs.observations.contains(&hook.obs_id)
-        && !refs.receipts.contains(&hook.receipt_id)
-        && !refs.protected_sources.contains(&hook.source_instance_id)
-    {
-        pass.summary.dropped_legacy_hook_receipts += 1;
-        return Ok(());
-    }
 
     if let Some(norm) = classify_normalization(&parsed)
         && !norm.has_op_or_effect
@@ -700,7 +680,10 @@ fn process_command(
         let mut dropped_any = false;
         for (row, (payload, _, _)) in batch.iter().zip(&parsed) {
             match payload {
-                JournalPayload::JobState(job) if job.kind == "physical_normalization" => {
+                JournalPayload::JobState(job)
+                    if job.kind == "physical_normalization"
+                        && !refs.protected_jobs.contains(&job.job_id) =>
+                {
                     let already_dropped = pass.dropped_job_ids.contains(&job.job_id);
                     let target_orphan_or_weak = already_dropped
                         || SourceObservationId::from_str(&job.target_revision).is_ok_and(
@@ -1970,11 +1953,26 @@ mod tests {
                 .iter()
                 .any(|row| row.row_id == expected_surface_row_id)
         );
+        let msg_norm_dirty_row_id = format!(
+            "runtime:dirty:{}",
+            DirtyTarget {
+                target_kind: DirtyTargetKind::PhysicalNormalization,
+                target_id: msg_obs.to_string(),
+                algorithm_revision: "physical-norm-v1".into(),
+                source_watermark: 620,
+            }
+            .stable_key()
+        );
         assert!(
             !obj_rows
                 .iter()
-                .any(|row| row.row_id == format!("runtime:dirty:physical_normalization:{msg_obs}"))
+                .any(|row| row.row_id == msg_norm_dirty_row_id)
         );
+        assert!(!obj_rows.iter().any(|row| {
+            row.row_id.starts_with("runtime:dirty:")
+                && row.row_id.contains("physical_normalization")
+                && row.row_id.contains(&msg_obs.to_string())
+        }));
         assert!(
             obj_rows
                 .iter()
