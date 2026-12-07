@@ -22,7 +22,7 @@ fn causal_seq(endpoint_seqs: &BTreeMap<String, u64>, source: &str, target: &str)
         .unwrap_or(0)
 }
 
-pub(super) fn index_typed_ids<T: serde::Serialize + ?Sized>(
+pub(crate) fn index_typed_ids<T: serde::Serialize + ?Sized>(
     payload: &T,
     source_event_seq: u64,
     endpoint_seqs: &mut BTreeMap<String, u64>,
@@ -173,7 +173,7 @@ pub(super) fn add_artifact(
     }
 }
 
-pub(super) fn add_semantic(
+pub(crate) fn add_semantic(
     out: &mut BTreeSet<RelationProjectionRow>,
     rows: Vec<crate::relations::SemanticRelationRow>,
     endpoint_seqs: &BTreeMap<String, u64>,

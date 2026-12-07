@@ -13,8 +13,7 @@ use evertrace_domain::{
 use crate::{
     JournalPayload, ObjectRow, ProjectionSnapshot, StoreError,
     projections::{
-        StoreState, l3_core_projection, recall_need, recall_trigger_contract,
-        synthesis::wiki_render_identity, wiki_projection,
+        StoreState, l3_core_projection, recall_need, recall_trigger_contract, wiki_projection,
     },
     relations::{
         RelationProjectionRow, build_artifact_relation_rows, build_attempt_relation_rows,
@@ -26,7 +25,7 @@ use crate::{
     search::SearchProjectionRow,
 };
 
-use super::derive::{exact_identifier_row_with_payload, surface_row, wiki_search_row};
+use super::derive::{exact_identifier_row_with_payload, surface_row, wiki_search_row_from_atoms};
 use super::relation_assembly::{
     add_artifact, add_attempt, add_episode, add_physical, add_semantic, add_work_binding,
     add_work_identity, index_typed_ids,
@@ -420,33 +419,7 @@ fn derive_l0002_projection_rows_inner(
                 Ok(atom)
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
-        let (rendered_blob_ref, contradictions) =
-            wiki_render_identity(&wiki.topic, &source_atoms, &wiki.source_episode_ids)?;
-        if rendered_blob_ref != wiki.rendered_blob_ref {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let source_text = source_atoms
-            .iter()
-            .flat_map(|atom| {
-                let mut text = vec![
-                    atom.value.subject.clone(),
-                    atom.value.predicate.clone(),
-                    atom.value.text.clone(),
-                ];
-                text.extend(atom.value.object.clone());
-                text.extend(
-                    atom.value
-                        .qualifiers
-                        .iter()
-                        .flat_map(|qualifier| [qualifier.name.clone(), qualifier.value.clone()]),
-                );
-                text
-            })
-            .collect::<Vec<_>>();
-        if source_text.is_empty() {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let candidate = wiki_search_row(&wiki, &source_text, &contradictions, row.source_event_seq);
+        let candidate = wiki_search_row_from_atoms(&wiki, &source_atoms, row.source_event_seq)?;
         exact_rows.insert(candidate.row_id.clone(), candidate);
         endpoint_seqs.insert(wiki.page_id.to_string(), row.source_event_seq);
     }

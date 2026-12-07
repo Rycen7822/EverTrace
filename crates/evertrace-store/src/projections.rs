@@ -2445,7 +2445,11 @@ pub(crate) struct StoreState {
 
 pub(crate) struct PreparedIncrementalCommit {
     pub(crate) objects: Vec<ObjectRow>,
+    pub(crate) deleted_object_ids: Vec<String>,
+    pub(crate) relations: Vec<crate::relations::RelationProjectionRow>,
+    pub(crate) relation_endpoint_bumps: Vec<(String, u64)>,
     pub(crate) search: Vec<crate::SearchProjectionRow>,
+    pub(crate) deleted_search_ids: Vec<String>,
     pub(crate) frontier: u64,
 }
 
@@ -12484,6 +12488,18 @@ impl StoreState {
                 event.event,
                 crate::SessionImportEventKind::MetadataObserved { .. }
             ),
+            JournalPayload::RevisionProposalRecorded(proposal) => {
+                proposal.core_conflict_declaration().is_none()
+                    && proposal.target_kind
+                        != evertrace_domain::semantic::ProposalTargetKind::CoreMembership
+            }
+            JournalPayload::AtomRecorded(atom) => {
+                atom.scope != evertrace_domain::semantic::AtomScope::Global
+                    && self
+                        .scenario_core
+                        .atom_support_state(atom.revision_id)
+                        .is_none()
+            }
             _ => false,
         })
     }
@@ -12509,6 +12525,8 @@ impl StoreState {
         let mut batch_norm_wm = BTreeMap::<SourceObservationId, &NormalizationWatermark>::new();
         let mut batch_session_imports =
             BTreeMap::<String, crate::session_import::SessionImportCurrent>::new();
+        let mut batch_proposals = Vec::<(&RevisionProposal, &JournalPayload, u64)>::new();
+        let mut batch_atoms = Vec::<(&Atom, &JournalPayload, u64)>::new();
         let mut last_seq = self.frontier;
 
         for (command, rows) in items {
@@ -12791,6 +12809,30 @@ impl StoreState {
                         batch_session_imports.insert(source_key, next);
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
+                    JournalPayload::RevisionProposalRecorded(value) => {
+                        if value.core_conflict_declaration().is_some()
+                            || value.target_kind
+                                == evertrace_domain::semantic::ProposalTargetKind::CoreMembership
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        batch_proposals.push((value.as_ref(), &event.payload, row.seq));
+                        let obj = semantic_proposal_row(value.as_ref(), &event.payload, row.seq)?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::AtomRecorded(value) => {
+                        if value.scope == evertrace_domain::semantic::AtomScope::Global
+                            || self
+                                .scenario_core
+                                .atom_support_state(value.revision_id)
+                                .is_some()
+                        {
+                            return Err(StoreError::InvalidInput);
+                        }
+                        batch_atoms.push((value.as_ref(), &event.payload, row.seq));
+                        let obj = semantic_atom_row(value.as_ref(), &event.payload, row.seq)?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
                     _ => return Err(StoreError::InvalidInput),
                 }
             }
@@ -12850,11 +12892,337 @@ impl StoreState {
                 return Err(StoreError::InvalidInput);
             }
         }
+        let (deleted_object_ids, relations, relation_endpoint_bumps, deleted_search_ids) =
+            if !batch_proposals.is_empty() || !batch_atoms.is_empty() {
+                self.prepare_incremental_semantic_tail(
+                    items,
+                    &batch_proposals,
+                    &batch_atoms,
+                    &mut objects_by_id,
+                    &mut search_by_id,
+                )?
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
         Ok(PreparedIncrementalCommit {
             objects: objects_by_id.into_values().collect(),
+            deleted_object_ids,
+            relations,
+            relation_endpoint_bumps,
             search: search_by_id.into_values().collect(),
+            deleted_search_ids,
             frontier: last_seq,
         })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_incremental_semantic_tail(
+        &self,
+        items: &[(&JournalCommand, &[JournalRow])],
+        batch_proposals: &[(&RevisionProposal, &JournalPayload, u64)],
+        batch_atoms: &[(&Atom, &JournalPayload, u64)],
+        objects_by_id: &mut BTreeMap<String, ObjectRow>,
+        search_by_id: &mut BTreeMap<String, crate::SearchProjectionRow>,
+    ) -> Result<
+        (
+            Vec<String>,
+            Vec<crate::relations::RelationProjectionRow>,
+            Vec<(String, u64)>,
+            Vec<String>,
+        ),
+        StoreError,
+    > {
+        let mut deleted_object_ids = Vec::new();
+        let mut relations = Vec::new();
+        let mut deleted_search_ids = Vec::new();
+        let first_seq = items
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|row| row.seq))
+            .min()
+            .unwrap_or(self.frontier);
+        let mut tmp_atoms = self.atoms.clone();
+        let mut tmp_atom_revisions = self.atom_revisions.clone();
+        let mut tmp_proposals = self.proposals.clone();
+        let mut tmp_proposal_revisions = self.proposal_revisions.clone();
+        let mut extra_receipts = SourceReceiptFacts::new();
+        let mut extra_observations = SourceObservationFacts::new();
+        let mut endpoint_seqs = BTreeMap::<String, u64>::new();
+        for (command, rows) in items {
+            for (event, row) in command.events().iter().zip(*rows) {
+                match &event.payload {
+                    JournalPayload::SourceReceiptRecorded(value) => {
+                        extra_receipts.insert(
+                            value.source_receipt_id,
+                            (Arc::new(value.as_ref().clone()), row.seq),
+                        );
+                    }
+                    JournalPayload::SourceObservationRecorded(value) => {
+                        extra_observations.insert(
+                            value.source_observation_id,
+                            (Arc::new(value.as_ref().clone()), row.seq),
+                        );
+                    }
+                    JournalPayload::RevisionProposalRecorded(value) => {
+                        semantic::record_proposal(
+                            &mut tmp_proposals,
+                            &mut tmp_proposal_revisions,
+                            value.as_ref().clone(),
+                            row.seq,
+                            StoreError::InvalidInput,
+                        )?;
+                    }
+                    JournalPayload::AtomRecorded(value) => {
+                        semantic::record_atom_event(
+                            &mut tmp_atoms,
+                            &mut tmp_atom_revisions,
+                            &self.deletions,
+                            value.as_ref().clone(),
+                            row.seq,
+                            StoreError::InvalidInput,
+                        )?;
+                    }
+                    _ => {}
+                }
+                crate::query::index_typed_ids(&event.payload, row.seq, &mut endpoint_seqs)?;
+            }
+        }
+        for row in objects_by_id.values() {
+            for endpoint in [row.object_id.as_ref(), row.current_revision_id.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                endpoint_seqs
+                    .entry(endpoint.clone())
+                    .and_modify(|current| *current = (*current).max(row.source_event_seq))
+                    .or_insert(row.source_event_seq);
+            }
+        }
+        self.inventory
+            .validate_procedure_refs(batch_proposals.iter().map(|(proposal, _, _)| *proposal))
+            .map_err(|_| StoreError::InvalidInput)?;
+        self.scenario_core
+            .validate(
+                &tmp_atom_revisions,
+                &tmp_proposal_revisions,
+                &self.procedure,
+            )
+            .map_err(|_| StoreError::InvalidInput)?;
+        let empty_deleted = BTreeSet::new();
+        let semantic_inputs = semantic::SemanticRelationInputs {
+            admission_start: Some(first_seq),
+            atom_revisions: &tmp_atom_revisions,
+            deleted_revision_ids: &empty_deleted,
+            proposal_revisions: &tmp_proposal_revisions,
+            source_observations: &self.source_observations,
+            source_receipts: &self.source_receipts,
+            extra_source_observations: (!extra_observations.is_empty())
+                .then_some(&extra_observations),
+            extra_source_receipts: (!extra_receipts.is_empty()).then_some(&extra_receipts),
+            tasks: &self.tasks,
+            repositories: &self.repositories,
+            worktrees: &self.worktrees,
+            results: &self.result_evidence,
+            artifacts: &self.work_artifacts,
+            procedure: &self.procedure,
+            scenario_core: &self.scenario_core,
+            semantic_digests: self.synthesis.digests(),
+            deletions: &self.deletions,
+        };
+        let subset_atoms = batch_atoms
+            .iter()
+            .map(|(atom, _, _)| *atom)
+            .collect::<Vec<_>>();
+        let subset_proposals = batch_proposals
+            .iter()
+            .map(|(proposal, _, seq)| (*proposal, *seq))
+            .collect::<Vec<_>>();
+        semantic::validate_relations_subset(&subset_atoms, &subset_proposals, &semantic_inputs)
+            .map_err(|_| StoreError::InvalidInput)?;
+
+        for &(proposal, payload, seq) in batch_proposals {
+            let row = objects_by_id
+                .get(&format!(
+                    "{PROPOSAL_REVISION_PREFIX}{}",
+                    proposal.proposal_revision_id
+                ))
+                .ok_or(StoreError::StoreCorrupt)?;
+            let is_current = tmp_proposals
+                .get(&proposal.proposal_id)
+                .is_some_and(|(curr, _)| {
+                    curr.proposal_revision_id == proposal.proposal_revision_id
+                });
+            if let Some(search) =
+                crate::query::exact_identifier_row_with_payload(row, payload, seq, is_current)?
+            {
+                search_by_id.insert(search.row_id.clone(), search);
+            }
+            if let Some(parent_id) = proposal.parent_proposal_revision_id
+                && let Some((parent, parent_seq)) = self.proposal_revisions.get(&parent_id)
+            {
+                let parent_payload =
+                    JournalPayload::RevisionProposalRecorded(Box::new(parent.clone()));
+                let parent_row = semantic_proposal_row(parent, &parent_payload, *parent_seq)?;
+                if let Some(search) = crate::query::exact_identifier_row_with_payload(
+                    &parent_row,
+                    &parent_payload,
+                    *parent_seq,
+                    false,
+                )? {
+                    search_by_id.insert(search.row_id.clone(), search);
+                }
+            }
+        }
+        for &(atom, payload, seq) in batch_atoms {
+            let row = objects_by_id
+                .get(&format!("object:atom:atom_revision:{}", atom.revision_id))
+                .ok_or(StoreError::StoreCorrupt)?;
+            let is_current = tmp_atoms
+                .get(&atom.atom_id)
+                .is_some_and(|(curr, _)| curr.revision_id == atom.revision_id);
+            if let Some(search) =
+                crate::query::exact_identifier_row_with_payload(row, payload, seq, is_current)?
+            {
+                search_by_id.insert(search.row_id.clone(), search);
+            }
+            if let Some(parent_id) = atom.parent_revision_id
+                && let Some((parent, parent_seq)) = self.atom_revisions.get(&parent_id)
+            {
+                let parent_payload = JournalPayload::AtomRecorded(Box::new(parent.clone()));
+                let parent_row = semantic_atom_row(parent, &parent_payload, *parent_seq)?;
+                if let Some(search) = crate::query::exact_identifier_row_with_payload(
+                    &parent_row,
+                    &parent_payload,
+                    *parent_seq,
+                    false,
+                )? {
+                    search_by_id.insert(search.row_id.clone(), search);
+                }
+            }
+        }
+        if !batch_atoms.is_empty() {
+            let mut semantic_edges = BTreeSet::new();
+            for &(atom, _, _) in batch_atoms {
+                for (kind, refs) in [
+                    (
+                        crate::relations::SemanticRelationKind::AtomSupersedes,
+                        atom.supersedes_revision_refs.as_slice(),
+                    ),
+                    (
+                        crate::relations::SemanticRelationKind::AtomSupports,
+                        atom.supports_revision_refs.as_slice(),
+                    ),
+                    (
+                        crate::relations::SemanticRelationKind::AtomContradicts,
+                        atom.contradicts_revision_refs.as_slice(),
+                    ),
+                ] {
+                    for &target in refs {
+                        if tmp_atom_revisions.contains_key(&target) {
+                            semantic_edges.insert(crate::relations::SemanticRelationRow {
+                                kind,
+                                source_id: atom.revision_id.to_string(),
+                                target_id: target.to_string(),
+                            });
+                        }
+                    }
+                }
+                for observation in &atom.source_observation_refs {
+                    semantic_edges.insert(crate::relations::SemanticRelationRow {
+                        kind: crate::relations::SemanticRelationKind::AtomFromSourceObservation,
+                        source_id: atom.revision_id.to_string(),
+                        target_id: observation.to_string(),
+                    });
+                }
+            }
+            let mut built = BTreeSet::new();
+            crate::query::add_semantic(
+                &mut built,
+                semantic_edges.into_iter().collect(),
+                &endpoint_seqs,
+            );
+            relations.extend(built);
+        }
+
+        let before_derived =
+            self.semantic_derived_rows(&self.atoms, &self.atom_revisions, &self.proposals)?;
+        let after_derived =
+            self.semantic_derived_rows(&tmp_atoms, &tmp_atom_revisions, &tmp_proposals)?;
+        for (row_id, row) in &before_derived {
+            if !after_derived.contains_key(row_id) {
+                deleted_object_ids.push(row_id.clone());
+                if let Some(wiki) = wiki_projection(row)? {
+                    deleted_search_ids.push(format!("search:object:wiki:{}", wiki.page_id));
+                }
+            }
+        }
+        for (row_id, row) in after_derived {
+            if before_derived.get(&row_id) != Some(&row) {
+                if let Some(wiki) = wiki_projection(&row)? {
+                    let source_atoms = wiki
+                        .source_atom_ids
+                        .iter()
+                        .map(|atom_id| {
+                            tmp_atoms
+                                .get(atom_id)
+                                .map(|(atom, _)| atom)
+                                .ok_or(StoreError::StoreCorrupt)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let search = crate::query::wiki_search_row_from_atoms(
+                        &wiki,
+                        &source_atoms,
+                        row.source_event_seq,
+                    )?;
+                    search_by_id.insert(search.row_id.clone(), search);
+                }
+                objects_by_id.insert(row_id, row);
+            }
+        }
+        Ok((
+            deleted_object_ids,
+            relations,
+            endpoint_seqs.into_iter().collect(),
+            deleted_search_ids,
+        ))
+    }
+
+    fn semantic_derived_rows(
+        &self,
+        atoms: &BTreeMap<AtomId, (Atom, u64)>,
+        atom_revisions: &BTreeMap<RevisionId, (Atom, u64)>,
+        proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
+    ) -> Result<BTreeMap<String, ObjectRow>, StoreError> {
+        let mut conflicted = scenario_core::conflicted_revisions(
+            atom_revisions,
+            proposals.values().map(|(proposal, _)| proposal),
+            |_| true,
+        );
+        self.scenario_core
+            .block_conflicted_dependents(&mut conflicted);
+        let mut out = BTreeMap::new();
+        for row in recall_projection::rows(atoms, |atom, seq| {
+            self.scenario_core
+                .compile_recall_atom(atom, seq, &conflicted)
+        })? {
+            out.insert(row.row_id.clone(), row);
+        }
+        for row in synthesis::wiki_rows(
+            atoms,
+            proposals,
+            &self.episodes,
+            &self.synthesis,
+            &self.scenario_core,
+            std::iter::empty(),
+        )? {
+            out.insert(row.row_id.clone(), row);
+        }
+        for row in self
+            .scenario_core
+            .rows(atom_revisions, &conflicted, PROJECTION_GENERATION)?
+        {
+            out.insert(row.row_id.clone(), row);
+        }
+        Ok(out)
     }
 
     pub(crate) fn apply_incremental_batch_in_place(
@@ -15116,6 +15484,8 @@ impl StoreState {
             proposal_revisions: &self.proposal_revisions,
             source_observations: &self.source_observations,
             source_receipts: &self.source_receipts,
+            extra_source_observations: None,
+            extra_source_receipts: None,
             tasks: &self.tasks,
             repositories: &self.repositories,
             worktrees: &self.worktrees,

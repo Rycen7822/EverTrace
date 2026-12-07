@@ -47,7 +47,49 @@ pub fn default_retrieval_suppression_ref_hash(
     .map_err(|_| StoreError::StoreCorrupt)
 }
 
-pub(super) fn wiki_search_row(
+pub(crate) fn wiki_search_row_from_atoms(
+    projection: &WikiProjection,
+    source_atoms: &[&evertrace_domain::semantic::Atom],
+    source_event_seq: u64,
+) -> Result<SearchProjectionRow, StoreError> {
+    let (rendered_blob_ref, contradictions) = crate::projections::synthesis::wiki_render_identity(
+        &projection.topic,
+        source_atoms,
+        &projection.source_episode_ids,
+    )?;
+    if rendered_blob_ref != projection.rendered_blob_ref {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let source_text = source_atoms
+        .iter()
+        .flat_map(|atom| {
+            let mut text = vec![
+                atom.value.subject.clone(),
+                atom.value.predicate.clone(),
+                atom.value.text.clone(),
+            ];
+            text.extend(atom.value.object.clone());
+            text.extend(
+                atom.value
+                    .qualifiers
+                    .iter()
+                    .flat_map(|qualifier| [qualifier.name.clone(), qualifier.value.clone()]),
+            );
+            text
+        })
+        .collect::<Vec<_>>();
+    if source_text.is_empty() {
+        return Err(StoreError::StoreCorrupt);
+    }
+    Ok(wiki_search_row(
+        projection,
+        &source_text,
+        &contradictions,
+        source_event_seq,
+    ))
+}
+
+fn wiki_search_row(
     projection: &WikiProjection,
     source_text: &[String],
     contradictions: &[[RevisionId; 2]],
@@ -96,7 +138,7 @@ pub(super) fn wiki_search_row(
     }
 }
 
-pub(super) fn exact_identifier_row_with_payload(
+pub(crate) fn exact_identifier_row_with_payload(
     row: &crate::ObjectRow,
     payload: &JournalPayload,
     source_event_seq: u64,

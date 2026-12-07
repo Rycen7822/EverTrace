@@ -405,6 +405,8 @@ pub(crate) struct SemanticRelationInputs<'a> {
     pub proposal_revisions: &'a BTreeMap<RevisionId, (RevisionProposal, u64)>,
     pub source_observations: &'a SourceObservationFacts,
     pub source_receipts: &'a SourceReceiptFacts,
+    pub extra_source_observations: Option<&'a SourceObservationFacts>,
+    pub extra_source_receipts: Option<&'a SourceReceiptFacts>,
     pub tasks: &'a BTreeMap<TaskId, (Task, u64)>,
     pub repositories: &'a BTreeMap<RepositoryId, (RepositoryInstance, u64)>,
     pub worktrees: &'a BTreeMap<WorktreeId, (WorktreeInstance, u64)>,
@@ -417,27 +419,69 @@ pub(crate) struct SemanticRelationInputs<'a> {
     pub deletions: &'a ObjectDeletionState,
 }
 
+impl<'a> SemanticRelationInputs<'a> {
+    fn source_observation(
+        &self,
+        id: &SourceObservationId,
+    ) -> Option<&'a (std::sync::Arc<SourceObservation>, u64)> {
+        self.extra_source_observations
+            .and_then(|extra| extra.get(id))
+            .or_else(|| self.source_observations.get(id))
+    }
+
+    fn source_receipt(
+        &self,
+        id: &SourceReceiptId,
+    ) -> Option<&'a (std::sync::Arc<SourceReceipt>, u64)> {
+        self.extra_source_receipts
+            .and_then(|extra| extra.get(id))
+            .or_else(|| self.source_receipts.get(id))
+    }
+}
+
 pub(crate) fn validate_relations(input: SemanticRelationInputs<'_>) -> Result<(), StoreError> {
     for (atom, _) in input.atom_revisions.values() {
         validate_atom_relations(atom, &input)?;
     }
     for (proposal, seq) in input.proposal_revisions.values() {
-        if proposal.target_kind == ProposalTargetKind::CoreMembership
-            && proposal.eligibility == ProposalEligibility::AutoEligibleFull
-            && proposal.status == ProposalStatus::Accepted
-            && !proposal.acceptance.as_ref().is_some_and(|audit| {
-                matches!(
-                    audit.authority_basis,
-                    ProposalAcceptanceAuthority::CoreAutomatic { .. }
-                )
-            })
-            && input.admission_start.is_some_and(|start| *seq >= start)
-        {
-            return Err(StoreError::StoreCorrupt);
-        }
-        validate_proposal_relations(proposal, &input)?;
+        validate_proposal_entry(proposal, *seq, &input)?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_relations_subset(
+    atoms: &[&Atom],
+    proposals: &[(&RevisionProposal, u64)],
+    input: &SemanticRelationInputs<'_>,
+) -> Result<(), StoreError> {
+    for atom in atoms {
+        validate_atom_relations(atom, input)?;
+    }
+    for (proposal, seq) in proposals {
+        validate_proposal_entry(proposal, *seq, input)?;
+    }
+    Ok(())
+}
+
+fn validate_proposal_entry(
+    proposal: &RevisionProposal,
+    seq: u64,
+    input: &SemanticRelationInputs<'_>,
+) -> Result<(), StoreError> {
+    if proposal.target_kind == ProposalTargetKind::CoreMembership
+        && proposal.eligibility == ProposalEligibility::AutoEligibleFull
+        && proposal.status == ProposalStatus::Accepted
+        && !proposal.acceptance.as_ref().is_some_and(|audit| {
+            matches!(
+                audit.authority_basis,
+                ProposalAcceptanceAuthority::CoreAutomatic { .. }
+            )
+        })
+        && input.admission_start.is_some_and(|start| seq >= start)
+    {
+        return Err(StoreError::StoreCorrupt);
+    }
+    validate_proposal_relations(proposal, input)
 }
 
 type AuthoringScopes<'a> = (
@@ -2401,13 +2445,12 @@ fn validate_atom_relations(
     validate_scope(&atom.scope, input)?;
     for observation_id in &atom.source_observation_refs {
         let observation = &input
-            .source_observations
-            .get(observation_id)
+            .source_observation(observation_id)
             .ok_or(StoreError::StoreCorrupt)?
             .0;
-        if !input
-            .source_receipts
-            .contains_key(&observation.source_receipt_ref)
+        if input
+            .source_receipt(&observation.source_receipt_ref)
+            .is_none()
         {
             return Err(StoreError::StoreCorrupt);
         }
@@ -2471,13 +2514,11 @@ fn validate_atom_relations(
     }
     if let Some(user) = &atom.user_authorization_provenance {
         let observation = &input
-            .source_observations
-            .get(&user.user_source_observation_ref)
+            .source_observation(&user.user_source_observation_ref)
             .ok_or(StoreError::StoreCorrupt)?
             .0;
         let receipt = &input
-            .source_receipts
-            .get(&observation.source_receipt_ref)
+            .source_receipt(&observation.source_receipt_ref)
             .ok_or(StoreError::StoreCorrupt)?
             .0;
         if observation.source_role != SourceRole::User
@@ -2545,11 +2586,10 @@ fn validate_atom_relations(
             .ok_or(StoreError::StoreCorrupt)?;
         let host_scope = policy.host_resolved_scope.as_atom_scope();
         let verified = atom.source_observation_refs.iter().any(|id| {
-            let Some((observation, _)) = input.source_observations.get(id) else {
+            let Some((observation, _)) = input.source_observation(id) else {
                 return false;
             };
-            let Some((receipt, _)) = input.source_receipts.get(&observation.source_receipt_ref)
-            else {
+            let Some((receipt, _)) = input.source_receipt(&observation.source_receipt_ref) else {
                 return false;
             };
             matches!(observation.source_role, SourceRole::Host | SourceRole::Tool)
@@ -3096,12 +3136,10 @@ fn validate_proposal_relations(
                         return Err(StoreError::StoreCorrupt);
                     }
                     let (observation, _) = input
-                        .source_observations
-                        .get(user_source_observation_ref)
+                        .source_observation(user_source_observation_ref)
                         .ok_or(StoreError::StoreCorrupt)?;
                     let (receipt, _) = input
-                        .source_receipts
-                        .get(&observation.source_receipt_ref)
+                        .source_receipt(&observation.source_receipt_ref)
                         .ok_or(StoreError::StoreCorrupt)?;
                     if !matches!(observation.source_role, SourceRole::Host | SourceRole::Tool)
                         || observation.content_trust != ContentTrust::Observed
@@ -3503,12 +3541,10 @@ fn validate_deep_dream_atom_acceptance(
             distinct_digests.insert(digest_id);
         } else if let Ok(obs_id) = reference.parse::<SourceObservationId>() {
             let (obs, _) = input
-                .source_observations
-                .get(&obs_id)
+                .source_observation(&obs_id)
                 .ok_or(StoreError::StoreCorrupt)?;
             let (receipt, _) = input
-                .source_receipts
-                .get(&obs.source_receipt_ref)
+                .source_receipt(&obs.source_receipt_ref)
                 .ok_or(StoreError::StoreCorrupt)?;
             if receipt.repository_instance_id != Some(target_repo) {
                 return Err(StoreError::StoreCorrupt);
@@ -3542,8 +3578,7 @@ fn validate_acceptance_sources<'a>(
         .parse::<SourceObservationId>()
         .map_err(|_| StoreError::StoreCorrupt)?;
     let observation = &input
-        .source_observations
-        .get(&observation_id)
+        .source_observation(&observation_id)
         .ok_or(StoreError::StoreCorrupt)?
         .0;
     if observation.source_role != SourceRole::User
@@ -3555,8 +3590,7 @@ fn validate_acceptance_sources<'a>(
     }
     let reviewed = validate_reviewed_proposal_parent(proposal, acceptance, input)?;
     let receipt = &input
-        .source_receipts
-        .get(&observation.source_receipt_ref)
+        .source_receipt(&observation.source_receipt_ref)
         .ok_or(StoreError::StoreCorrupt)?
         .0;
     if receipt.observation_role != ObservationRole::Message
@@ -3608,12 +3642,11 @@ fn validate_web_capture(
         let source = source
             .parse::<SourceObservationId>()
             .map_err(|_| StoreError::StoreCorrupt)?;
-        let Some((author, _)) = input.source_observations.get(&source) else {
+        let Some((author, _)) = input.source_observation(&source) else {
             return Err(StoreError::StoreCorrupt);
         };
         if input
-            .source_receipts
-            .get(&author.source_receipt_ref)
+            .source_receipt(&author.source_receipt_ref)
             .is_none_or(|(receipt, _)| {
                 receipt.eligible_event_manifest_ref != HUMAN_CREATION_MANIFEST
                     || receipt.source_ref != original.proposal_id.to_string()
@@ -3747,10 +3780,10 @@ fn validate_scope(scope: &AtomScope, input: &SemanticRelationInputs<'_>) -> Resu
 fn evidence_exists(reference: &str, input: &SemanticRelationInputs<'_>) -> bool {
     reference
         .parse::<SourceReceiptId>()
-        .is_ok_and(|id| input.source_receipts.contains_key(&id))
+        .is_ok_and(|id| input.source_receipt(&id).is_some())
         || reference
             .parse::<SourceObservationId>()
-            .is_ok_and(|id| input.source_observations.contains_key(&id))
+            .is_ok_and(|id| input.source_observation(&id).is_some())
         || reference
             .parse::<ResultEvidenceId>()
             .is_ok_and(|id| input.results.contains_key(&id))
@@ -3807,10 +3840,9 @@ fn valid_procedure_negative_reference(
 
 fn objective_evidence_exists(reference: &str, input: &SemanticRelationInputs<'_>) -> bool {
     reference.parse::<SourceReceiptId>().is_ok_and(|id| {
-        input.source_receipts.get(&id).is_some_and(|(receipt, _)| {
+        input.source_receipt(&id).is_some_and(|(receipt, _)| {
             input
-                .source_observations
-                .get(&receipt.source_observation_id)
+                .source_observation(&receipt.source_observation_id)
                 .is_some_and(|(observation, _)| {
                     matches!(observation.source_role, SourceRole::Tool | SourceRole::Host)
                         && observation.content_trust == ContentTrust::Observed
@@ -3818,8 +3850,7 @@ fn objective_evidence_exists(reference: &str, input: &SemanticRelationInputs<'_>
         })
     }) || reference.parse::<SourceObservationId>().is_ok_and(|id| {
         input
-            .source_observations
-            .get(&id)
+            .source_observation(&id)
             .is_some_and(|(observation, _)| {
                 matches!(observation.source_role, SourceRole::Tool | SourceRole::Host)
                     && observation.content_trust == ContentTrust::Observed

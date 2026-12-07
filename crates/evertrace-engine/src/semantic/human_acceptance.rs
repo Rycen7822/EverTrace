@@ -463,6 +463,28 @@ impl HumanAcceptanceService {
         Ok(accepted.events().to_vec())
     }
 
+    async fn proposal_snapshot(
+        &self,
+        id: RevisionProposalId,
+        revision: RevisionId,
+        frontier: u64,
+    ) -> Result<ProjectionSnapshot, HumanGovernanceError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        match self
+            .writer
+            .proposal_review_snapshot(id, revision, frontier, deadline)
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?
+        {
+            Some(snapshot) => Ok(snapshot),
+            None => self
+                .writer
+                .project_objects()
+                .await
+                .map_err(|_| HumanGovernanceError::Store),
+        }
+    }
+
     pub async fn accept_reviewed_web(
         &self,
         service: &crate::HumanGovernanceService,
@@ -504,16 +526,20 @@ impl HumanAcceptanceService {
 
         const MAX_FRONTIER_RETRIES: usize = 3;
         for attempt in 0..MAX_FRONTIER_RETRIES {
-            let snapshot = self
-                .writer
-                .project_objects()
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?;
+            let snapshot = self.proposal_snapshot(id, revision, frontier).await?;
             let commit_frontier = snapshot.frontier;
             let view = SemanticCurrentView::from_snapshot(&snapshot)
                 .map_err(|_| HumanGovernanceError::Store)?;
+            let proposal_seq = snapshot
+                .data_rows()
+                .find(|row| {
+                    row.object_kind.as_deref() == Some("revision_proposal_revision")
+                        && row.current_revision_id.as_deref() == Some(&revision.to_string())
+                })
+                .map(|row| row.source_event_seq);
             let Some(proposal) = view.proposals.get(&id).filter(|proposal| {
-                commit_frontier >= frontier && proposal.proposal_revision_id == revision
+                proposal_seq.is_some_and(|seq| (seq..=commit_frontier).contains(&frontier))
+                    && proposal.proposal_revision_id == revision
             }) else {
                 return Ok(conflict());
             };
@@ -700,10 +726,12 @@ impl HumanAcceptanceService {
         const MAX_FRONTIER_RETRIES: usize = 3;
         for attempt in 0..MAX_FRONTIER_RETRIES {
             let snapshot = self
-                .writer
-                .project_objects()
-                .await
-                .map_err(|_| HumanGovernanceError::Store)?;
+                .proposal_snapshot(
+                    reviewed.proposal_id,
+                    reviewed.proposal_revision_id,
+                    frontier,
+                )
+                .await?;
             let commit_frontier = snapshot.frontier;
             let view = SemanticCurrentView::from_snapshot(&snapshot)
                 .map_err(|_| HumanGovernanceError::Store)?;

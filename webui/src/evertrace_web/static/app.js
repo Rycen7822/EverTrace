@@ -175,6 +175,7 @@ function closed(text, broadcast = false) {
   clearDirectory();
   if ($("scope-dialog").open) $("scope-dialog").close();
   if ($("atom-create-dialog").open) $("atom-create-dialog").close();
+  closeConfirmDialog();
   $("atom-create-body").replaceChildren();
   state.selected = null;
   state.content = null;
@@ -682,7 +683,53 @@ async function resolveAcceptance(receipt) {
     }
   }
 }
-function actOnProposal(button) {
+let confirmResolver = null;
+function closeConfirmDialog(accepted = false) {
+  const dialog = $("confirm-dialog");
+  const resolve = confirmResolver;
+  confirmResolver = null;
+  if (dialog?.open) dialog.close();
+  if (resolve) resolve(Boolean(accepted));
+}
+function confirmAction({ title = "确认操作", message, confirmLabel = "确认", tone = "primary" }) {
+  const dialog = $("confirm-dialog");
+  if (!dialog) return Promise.resolve(false);
+  if (confirmResolver) closeConfirmDialog(false);
+  $("confirm-title").textContent = title;
+  $("confirm-message").textContent = message;
+  const ok = $("confirm-ok");
+  ok.textContent = confirmLabel;
+  ok.className = tone === "danger"
+    ? "button button-danger-solid"
+    : tone === "primary"
+      ? "button button-primary"
+      : "button";
+  return new Promise((resolve) => {
+    confirmResolver = resolve;
+    dialog.showModal();
+    (tone === "danger" ? $("confirm-cancel") : ok).focus();
+  });
+}
+$("confirm-ok").onclick = () => closeConfirmDialog(true);
+$("confirm-cancel").onclick = () => closeConfirmDialog(false);
+$("confirm-close").onclick = () => closeConfirmDialog(false);
+$("confirm-dialog").onclose = () => closeConfirmDialog(false);
+$("confirm-dialog").onclick = (event) => {
+  if (event.target === $("confirm-dialog")) closeConfirmDialog(false);
+};
+const proposalConfirmMeta = {
+  merge: ["确认接受提案", "合并并接受", "primary"],
+  edit: ["确认接受提案", "编辑并接受", "primary"],
+  declare_core_conflict: ["确认登记冲突", "登记冲突", "primary"],
+  resolve_core_conflict: ["确认裁决冲突", "确认裁决", "primary"],
+  withdraw_core: ["确认撤回授权", "确认撤回", "danger"],
+  replace_core: ["确认替换 Core 规则", "确认替换", "primary"],
+  create_global: ["确认授权 Global 记忆", "确认授权", "primary"],
+  deprecate: ["确认弃用记录", "确认弃用", "danger"],
+  support_replace: ["确认替换支持合同", "确认替换", "primary"],
+  reauthorize: ["确认再授权提案", "确认再授权", "primary"],
+};
+async function actOnProposal(button) {
   const { proposalId, revision, frontier, reviewDigest, requestId, proposalDisposition } = button.dataset;
   if (document.hidden || !state.active || proposalId !== state.selected?.object || revision !== state.selected?.revision) return;
   if (
@@ -694,6 +741,7 @@ function actOnProposal(button) {
   }
   const input = { request_id: requestId, proposal_id: proposalId, revision, frontier, review_digest: reviewDigest };
   const action = button.dataset.proposalAccept;
+  let [title, confirmLabel, tone] = proposalConfirmMeta[action] || ["确认接受提案", "确认接受", "primary"];
   let prompt = ({ merge: "合并并接受", edit: "编辑并接受" }[action] || "接受")
     + "刚才显示的提案修订 " + revision + "？";
   if (action === "declare_core_conflict") {
@@ -737,45 +785,66 @@ function actOnProposal(button) {
       wait.focus();
       return;
     }
+    [title, confirmLabel, tone] = ["确认延期提案", "确认延期", "primary"];
     input.decision = { kind: "defer", waiting_on: wait.value };
     prompt = "延期提案修订 " + revision + "，等待「" + wait.selectedOptions[0].textContent + "」？";
   } else if (proposalDisposition === "reject") {
+    [title, confirmLabel, tone] = ["确认拒绝提案", "确认拒绝", "danger"];
     input.decision = { kind: "reject" };
     prompt = "拒绝刚才显示的提案修订 " + revision + "？相同内容与证据不会重新提交审核。";
   }
-  if (!window.confirm(prompt)) return;
+  if (!(await confirmAction({ title, message: prompt, confirmLabel, tone }))) return;
+  if (document.hidden || !state.active || proposalId !== state.selected?.object || revision !== state.selected?.revision) return;
+  if (state.acceptance?.status === "pending") return;
   sendProposalAction({ input, reauthorize });
 }
-function submitAtomCorrection(button) {
+async function submitAtomCorrection(button) {
   const { atomId, revision, frontier, requestId } = button.dataset;
   if (document.hidden || !state.active || atomId !== state.selected?.object || revision !== state.selected?.revision) return;
   if (["pending", "unknown"].includes(state.acceptance?.status)) return;
   const content = readAtomEdit(button.closest("[data-atom-correction]"));
-  if (!content || !window.confirm("为所选修订提交修正提案？当前记忆不会改写。")) return;
+  if (!content) return;
+  const ok = await confirmAction({
+    title: "提交修正提案",
+    message: "为所选修订提交修正提案？当前记忆不会改写。",
+    confirmLabel: "确认提交",
+  });
+  if (!ok || document.hidden || !state.active || atomId !== state.selected?.object || revision !== state.selected?.revision) return;
+  if (["pending", "unknown"].includes(state.acceptance?.status)) return;
   sendProposalAction({
     authoring: "correction", input: { request_id: requestId, atom_id: atomId, base_revision_id: revision, frontier, content },
   });
 }
-function submitProcedureSuspend(button) {
+async function submitProcedureSuspend(button) {
   const { revision, frontier, requestId } = button.dataset;
   if (!state.active || document.hidden || state.selected?.kind !== "procedure_revision" || state.selected.revision !== revision
       || ["pending", "unknown"].includes(state.acceptance?.status)) return;
-  if (!window.confirm(`停用方法修订 ${revision}？它将退出普通路由。正文、支持合同与历史保留。`)) return;
+  const ok = await confirmAction({
+    title: "停用方法修订",
+    message: `停用方法修订 ${revision}？它将退出普通路由。正文、支持合同与历史保留。`,
+    confirmLabel: "确认停用",
+    tone: "danger",
+  });
+  if (!ok || !state.active || document.hidden || state.selected?.kind !== "procedure_revision" || state.selected.revision !== revision
+      || ["pending", "unknown"].includes(state.acceptance?.status)) return;
   sendProposalAction({ procedureSuspend: true, input: { request_id: requestId, revision, frontier } });
 }
-function reviewNegative(button) {
+async function reviewNegative(button) {
   const { negativeEvidenceId, reviewRevision, frontier, requestId, negativeDecision: decision } = button.dataset;
   const selectedKind = state.selected?.kind;
   const allowed = selectedKind === "procedure_revision"
     || (selectedKind === "procedure_negative_evidence" && state.selected.object === negativeEvidenceId);
   if (!state.active || document.hidden || !allowed || ["pending", "unknown"].includes(state.acceptance?.status)) return;
   const prompts = {
-    resolve_as_ineffective: "确认这次使用未达到预期效果并保留原记录？",
-    dismiss_attribution: "驳回这条归因并保留原观察？",
-    confirm_harm: "确认伤害并停用该方法修订？",
-    request_revision: "为这条负面证据提交修订提案？不会直接改变方法或复核状态。",
+    resolve_as_ineffective: ["确认复核结论", "确认这次使用未达到预期效果并保留原记录？", "确认提交", "primary"],
+    dismiss_attribution: ["驳回归因", "驳回这条归因并保留原观察？", "确认驳回", "primary"],
+    confirm_harm: ["确认伤害并停用", "确认伤害并停用该方法修订？", "确认停用", "danger"],
+    request_revision: ["提交修订提案", "为这条负面证据提交修订提案？不会直接改变方法或复核状态。", "确认提交", "primary"],
   };
-  if (!Object.hasOwn(prompts, decision) || !window.confirm(prompts[decision])) return;
+  if (!Object.hasOwn(prompts, decision)) return;
+  const [title, message, confirmLabel, tone] = prompts[decision];
+  if (!(await confirmAction({ title, message, confirmLabel, tone }))) return;
+  if (!state.active || document.hidden || ["pending", "unknown"].includes(state.acceptance?.status)) return;
   const input = { request_id: requestId, negative_evidence_id: negativeEvidenceId, review_revision: reviewRevision, frontier };
   if (decision !== "request_revision") input.decision = decision;
   sendProposalAction({ operation: decision === "request_revision" ? "negative-revision" : "negative-review", input });
@@ -809,7 +878,7 @@ $("atom-create-open").onclick = async () => {
 };
 $("atom-create-close").onclick = () => $("atom-create-dialog").close();
 $("atom-create-dialog").onclose = () => $("atom-create-body").replaceChildren();
-$("atom-create-body").onsubmit = (event) => {
+$("atom-create-body").onsubmit = async (event) => {
   event.preventDefault();
   const form = event.target;
   if (form.id !== "atom-creation-form" || !state.active || document.hidden || !$("atom-create-dialog").open) return;
@@ -819,7 +888,14 @@ $("atom-create-body").onsubmit = (event) => {
   if (!scope || scope.kind !== formScope.kind || (scope.task_id || scope.repository_instance_id)
     !== (formScope.task_id || formScope.repository_instance_id)) return;
   const content = readAtomEdit(form.querySelector("[data-creation-content]"));
-  if (!content || !window.confirm("在所选范围内提交新建提案？此操作不会发布记忆。")) return;
+  if (!content) return;
+  const ok = await confirmAction({
+    title: "提交新建提案",
+    message: "在所选范围内提交新建提案？此操作不会发布记忆。",
+    confirmLabel: "确认提交",
+  });
+  if (!ok || !state.active || document.hidden || !$("atom-create-dialog").open) return;
+  if (["pending", "unknown"].includes(state.acceptance?.status)) return;
   const input = { request_id: form.dataset.requestId, frontier: form.dataset.frontier, scope, kind: form.elements.kind.value, content };
   $("atom-create-dialog").close();
   sendProposalAction({ authoring: "creation", input });
@@ -2038,7 +2114,7 @@ $("search-form").oninput = () => {
 
 async function refresh(restore = null, options = {}) {
   const background = Boolean(options?.background);
-  if (!state.active || document.hidden || $("atom-create-dialog").open) return;
+  if (!state.active || document.hidden || $("atom-create-dialog").open || $("confirm-dialog").open) return;
   if (background && state.acceptance?.status === "pending") return;
   if ($("scope-dialog").open) {
     await loadDirectory(true);
@@ -2210,6 +2286,7 @@ async function refresh(restore = null, options = {}) {
   }
 }
 function route(name) {
+  closeConfirmDialog(false);
   archive = null;
   episodePager = null;
   search = null;
@@ -2483,11 +2560,18 @@ $("detail-body").onclick = (event) => {
     const revs = JSON.parse(button.dataset.revisions);
     const generation = Number(button.dataset.generation);
     const panel = $("detail-body").querySelector("[data-forget-panel]");
-    if (!window.confirm(`确认提交遗忘？请求 ID=${reqId}，原证将保留供审计。`)) return;
-    void apiStatus("forget-object", {
-      request_id: reqId, frontier, target, expected_revision_ids: revs, expected_deletion_generation: generation,
-    }).then(({ data }) => {
-      if (panel) panel.textContent = `遗忘结果=${data.status} · request_id=${reqId} · ref=${data.current_revision_ref || "-"}`;
+    void confirmAction({
+      title: "确认提交遗忘",
+      message: `确认提交遗忘？请求 ID=${reqId}，原证将保留供审计。`,
+      confirmLabel: "确认遗忘",
+      tone: "danger",
+    }).then((ok) => {
+      if (!ok || !state.active || document.hidden) return;
+      return apiStatus("forget-object", {
+        request_id: reqId, frontier, target, expected_revision_ids: revs, expected_deletion_generation: generation,
+      }).then(({ data }) => {
+        if (panel) panel.textContent = `遗忘结果=${data.status} · request_id=${reqId} · ref=${data.current_revision_ref || "-"}`;
+      });
     });
     return;
   }
@@ -2521,12 +2605,20 @@ $("memory-items").onclick = (event) => {
     const reqId = genUuidV7();
     const sessionId = sessionAction.dataset.sessionId;
     const action = sessionAction.dataset.sessionImport;
-    if (!window.confirm(`确认对 Session ${sessionId} 执行 ${action}？这会作用于该 Session 下所有可准入来源。`)) return;
-    void apiStatus("session-import-admin", { request_id: reqId, session_id: sessionId, action }).then(({ ok, data }) => {
-      notice(ok
-        ? `Session 操作完成：status=${data.status} · request_id=${reqId}`
-        : `Session 操作失败：${data.error || "error"} · request_id=${reqId}`);
-      refresh();
+    const label = action === "revoke_access" ? "撤回访问权限" : "加入导入队列";
+    void confirmAction({
+      title: "确认 Session 操作",
+      message: `确认对 Session ${sessionId} 执行「${label}」？这会作用于该 Session 下所有可准入来源。`,
+      confirmLabel: "确认执行",
+      tone: action === "revoke_access" ? "danger" : "primary",
+    }).then((ok) => {
+      if (!ok || !state.active || document.hidden) return;
+      return apiStatus("session-import-admin", { request_id: reqId, session_id: sessionId, action }).then(({ ok: done, data }) => {
+        notice(done
+          ? `Session 操作完成：status=${data.status} · request_id=${reqId}`
+          : `Session 操作失败：${data.error || "error"} · request_id=${reqId}`);
+        refresh();
+      });
     });
     return;
   }

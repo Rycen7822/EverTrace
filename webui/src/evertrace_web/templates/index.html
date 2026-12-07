@@ -313,6 +313,22 @@
       </header>
       <div id="atom-create-body"></div>
     </dialog>
+    <dialog
+      id="confirm-dialog"
+      class="action-dialog modal-dialog confirm-dialog"
+      aria-labelledby="confirm-title"
+      aria-describedby="confirm-message"
+    >
+      <header>
+        <h2 id="confirm-title">确认操作</h2>
+        <button id="confirm-close" class="button button-sm" type="button">关闭</button>
+      </header>
+      <p id="confirm-message" class="confirm-message"></p>
+      <footer class="confirm-actions">
+        <button id="confirm-cancel" class="button" type="button">取消</button
+        ><button id="confirm-ok" class="button button-primary" type="button">确认</button>
+      </footer>
+    </dialog>
     <script type="module" src="/app.js"></script>
   </body>
 </html>

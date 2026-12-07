@@ -2,7 +2,6 @@ mod derive;
 mod projection;
 mod relation_assembly;
 
-pub(crate) use derive::surface_row;
 pub use derive::{
     DefaultRetrievalSuppressionGeneration, canonical_lineage_source, canonical_physical_source,
     canonical_procedure_negative_source, canonical_procedure_usage_source,
@@ -10,5 +9,9 @@ pub use derive::{
     canonical_work_episode_source, default_retrieval_suppression_ref_hash,
     scoped_procedure_usage_root, scoped_research_source,
 };
+pub(crate) use derive::{
+    exact_identifier_row_with_payload, surface_row, wiki_search_row_from_atoms,
+};
 pub(crate) use projection::derive_l0002_from_store_state;
 pub use projection::{L0002ProjectionSnapshot, derive_l0002_projections, object_projection_hash};
+pub(crate) use relation_assembly::{add_semantic, index_typed_ids};

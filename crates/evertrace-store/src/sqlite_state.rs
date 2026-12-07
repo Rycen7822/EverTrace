@@ -280,7 +280,11 @@ pub(crate) struct AtomicProjectionDelta<'a> {
 
 pub(crate) struct IncrementalProjectionDelta<'a> {
     pub(crate) objects: &'a [ObjectRow],
+    pub(crate) deleted_object_ids: &'a [String],
+    pub(crate) relations: &'a [RelationProjectionRow],
+    pub(crate) relation_endpoint_bumps: &'a [(String, u64)],
     pub(crate) search: &'a [SearchProjectionRow],
+    pub(crate) deleted_search_ids: &'a [String],
     pub(crate) frontier: u64,
 }
 
@@ -727,15 +731,30 @@ impl SqliteState {
         })
     }
 
-    pub(crate) fn commit_incremental_delta(
+    pub(crate) fn commit_incremental_delta_with_before_commit<F>(
         &mut self,
         journal_rows: &[JournalRow],
         delta: &IncrementalProjectionDelta<'_>,
-    ) -> Result<(), StoreError> {
+        before_commit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnOnce(&[String]) -> Result<(), StoreError>,
+    {
         self.ensure_usable()?;
         for row in delta.objects {
             row.validate()?;
             if row.source_event_seq > delta.frontier {
+                return Err(StoreError::StoreCorrupt);
+            }
+        }
+        for row in delta.relations {
+            row.validate()?;
+            if row.source_event_seq > delta.frontier {
+                return Err(StoreError::StoreCorrupt);
+            }
+        }
+        for (_, seq) in delta.relation_endpoint_bumps {
+            if *seq > delta.frontier {
                 return Err(StoreError::StoreCorrupt);
             }
         }
@@ -746,12 +765,34 @@ impl SqliteState {
             }
         }
         self.commit_delta_tx(journal_rows, delta.frontier, |connection| {
+            for row_id in delta.deleted_object_ids {
+                connection
+                    .execute("DELETE FROM object_rows WHERE row_id = ?1", params![row_id])
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+            }
             for row in delta.objects {
                 upsert_object_row(connection, row)?;
+            }
+            for row in delta.relations {
+                upsert_relation_row(connection, row)?;
+            }
+            for (endpoint, seq) in delta.relation_endpoint_bumps {
+                let seq_bytes = seq.to_be_bytes();
+                connection
+                    .execute(
+                        "UPDATE relation_rows SET source_event_seq = ?1 \
+                         WHERE (source_id = ?2 OR target_id = ?2) AND source_event_seq < ?1",
+                        params![seq_bytes.as_slice(), endpoint],
+                    )
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+            }
+            for row_id in delta.deleted_search_ids {
+                delete_search_row(connection, row_id)?;
             }
             for row in delta.search {
                 upsert_search_row(connection, row)?;
             }
+            before_commit(delta.deleted_search_ids)?;
             Ok(())
         })
     }

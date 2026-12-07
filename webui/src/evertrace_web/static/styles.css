@@ -1000,6 +1000,9 @@ dialog::backdrop { background: rgba(28, 25, 23, 0.36); }
 }
 .modal-dialog header { justify-content: space-between; }
 .modal-dialog header h2 { font-size: var(--text-title); line-height: 1.35; }
+.confirm-dialog { width: min(460px, calc(100% - 32px)); }
+.confirm-message { margin: 0; font-size: var(--text-ui); line-height: 1.6; color: var(--text); overflow-wrap: anywhere; }
+.confirm-actions { justify-content: flex-end; margin-top: 6px; }
 .scope-search input { flex: 1; min-width: 120px; padding: 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
 .scope-items { min-height: 0; overflow: auto; border-top: 1px solid var(--line); padding: 4px 0 16px; }
 .scope-entry { display: grid; gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--line); }

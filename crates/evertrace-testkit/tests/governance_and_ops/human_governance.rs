@@ -610,6 +610,15 @@ async fn mark_new_attempt_creates_one_unknown_child_and_replays_after_reopen() {
     handle.shutdown().await.unwrap();
     writer_task.await.unwrap().unwrap();
     let reopened = open_writer(&store).await.unwrap();
+    let persisted_objects = reopened.project().await.unwrap();
+    let replayed_objects = reopened.full_projection().await.unwrap();
+    assert_eq!(persisted_objects, replayed_objects);
+    let expected_l0002 = evertrace_store::derive_l0002_projections(&replayed_objects).unwrap();
+    assert_eq!(
+        reopened.relation_rows().await.unwrap(),
+        expected_l0002.relations
+    );
+    assert_eq!(reopened.search_rows().await.unwrap(), expected_l0002.search);
     let (reopened_handle, reopened_task) = spawn_writer(reopened, 8).unwrap();
     let reopened_service = HumanGovernanceService::new(reopened_handle.clone(), CONFIG);
     assert_eq!(
@@ -1673,6 +1682,15 @@ async fn web_accept_edit_and_dispose_use_one_real_command_for_atom_procedure_and
     handle.shutdown().await.unwrap();
     writer_task.await.unwrap().unwrap();
     let reopened = open_writer(&store).await.unwrap();
+    let persisted_objects = reopened.project().await.unwrap();
+    let replayed_objects = reopened.full_projection().await.unwrap();
+    assert_eq!(persisted_objects, replayed_objects);
+    let expected_l0002 = evertrace_store::derive_l0002_projections(&replayed_objects).unwrap();
+    assert_eq!(
+        reopened.relation_rows().await.unwrap(),
+        expected_l0002.relations
+    );
+    assert_eq!(reopened.search_rows().await.unwrap(), expected_l0002.search);
     let (reopened_handle, reopened_task) = spawn_writer(reopened, 8).unwrap();
     let reopened_service = HumanGovernanceService::with_acceptance(
         reopened_handle.clone(),

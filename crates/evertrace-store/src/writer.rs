@@ -1684,15 +1684,28 @@ impl JournalWriter {
         next_seq_after: u64,
     ) -> Result<(), StoreError> {
         let incremental = self.state_read()?.prepare_incremental_batch(items)?;
+        let zvec_path = self.zvec_path();
         let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
         let commit_epoch = {
             let mut sqlite = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            sqlite.commit_incremental_delta(
+            sqlite.commit_incremental_delta_with_before_commit(
                 all_rows,
                 &IncrementalProjectionDelta {
                     objects: &incremental.objects,
+                    deleted_object_ids: &incremental.deleted_object_ids,
+                    relations: &incremental.relations,
+                    relation_endpoint_bumps: &incremental.relation_endpoint_bumps,
                     search: &incremental.search,
+                    deleted_search_ids: &incremental.deleted_search_ids,
                     frontier: incremental.frontier,
+                },
+                |deleted_search_rows| {
+                    crate::vector_index::mark_pending_cleanup_if_needed(
+                        &zvec_path,
+                        deleted_search_rows,
+                        &[],
+                        false,
+                    )
                 },
             )?;
             sqlite.commit_epoch()
@@ -1701,6 +1714,14 @@ impl JournalWriter {
         self.next_seq = next_seq_after;
         state_guard.apply_incremental_batch_in_place(items)?;
         drop(state_guard);
+        if !incremental.deleted_search_ids.is_empty() {
+            self.sync_vector_deletions_after_commit(
+                &incremental.deleted_search_ids,
+                &[],
+                &incremental.search,
+                false,
+            )?;
+        }
         self.readers.note_commit_epoch(commit_epoch);
         Ok(())
     }
