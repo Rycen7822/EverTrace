@@ -185,6 +185,16 @@ impl WriterHandle {
             .map_err(map_store_error)
     }
 
+    pub async fn repository_access_snapshot(
+        &self,
+    ) -> Result<evertrace_store::ProjectionSnapshot, WriterActorError> {
+        self.readers()
+            .await?
+            .repository_access_snapshot()
+            .await
+            .map_err(map_store_error)
+    }
+
     pub async fn mark_gc(
         &self,
         runtime: evertrace_capture::RuntimeSnapshot,

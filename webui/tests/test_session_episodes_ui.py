@@ -1248,7 +1248,8 @@ class SessionEpisodesUiTests(unittest.TestCase):
         from evertrace_web.content import read_record_detail
 
         small_payload = json.dumps({"ok": True, "text": "hello"}).encode("utf-8")
-        large_payload = json.dumps({"ok": True, "text": "x" * 10000}).encode("utf-8")
+        medium_payload = json.dumps({"ok": True, "text": "m" * 10000}).encode("utf-8")
+        large_payload = json.dumps({"ok": True, "text": "x" * 70000}).encode("utf-8")
 
         class WindowBackend:
             def __init__(self, raw):
@@ -1296,13 +1297,59 @@ class SessionEpisodesUiTests(unittest.TestCase):
         self.assertEqual(len(small_backend.calls), 1)
         self.assertEqual(small_res["items"][0]["semantic_detail"]["content"]["value"], {"ok": True, "text": "hello"})
 
+        medium_backend = WindowBackend(medium_payload)
+        medium_res = asyncio.run(
+            read_record_detail(medium_backend, "row:1", 5, "rev:1", "revision_proposal_revision")
+        )
+        self.assertEqual(len(medium_backend.calls), 1)
+        self.assertEqual(len(medium_res["items"][0]["semantic_detail"]["content"]["value"]["text"]), 10000)
+
         large_backend = WindowBackend(large_payload)
         large_res = asyncio.run(
             read_record_detail(large_backend, "row:1", 5, "rev:1", "revision_proposal_revision")
         )
         self.assertEqual(len(large_backend.calls), 3)
         self.assertEqual(large_backend.calls[-1], (None, None))
-        self.assertEqual(len(large_res["items"][0]["semantic_detail"]["content"]["value"]["text"]), 10000)
+        self.assertEqual(len(large_res["items"][0]["semantic_detail"]["content"]["value"]["text"]), 70000)
+
+    def test_template_cache_capacity_and_review_preview_cache_invalidation(self):
+        from evertrace_web.memories import clear_fields_cache
+        from evertrace_web.server import App
+
+        class FakeBackend:
+            def __init__(self):
+                self.cache_epoch = 0
+                self.calls = 0
+
+            async def read_exact(self, revision):
+                self.calls += 1
+                return {
+                    "kind": "stored_fields",
+                    "page": {
+                        "state": {"frontier": 10, "data_identity": DATA_IDENTITY, "effective_config_hash": CONFIG_HASH},
+                        "selection": {
+                            "object_kind": "revision_proposal_revision",
+                            "object_ref": "proposal:1",
+                            "revision_ref": revision,
+                            "source_event_seq": 10,
+                        },
+                        "content_state": "ready",
+                        "fields": {"payload": {"kind": "atom", "value": {"draft": {"value": {"subject": "S", "text": "T"}}}}},
+                        "fields_complete": True,
+                    },
+                }
+
+        clear_fields_cache()
+        backend = FakeBackend()
+        app = App(backend, "127.0.0.1:18499")
+        self.assertGreaterEqual(app.templates.cache.capacity, 64)
+        rows = [{"object_kind": "revision_proposal_revision", "current_revision_id": "rev-1"}]
+        asyncio.run(app._enrich_observation_previews(rows))
+        asyncio.run(app._enrich_observation_previews(rows))
+        self.assertEqual(backend.calls, 1)
+        backend.cache_epoch += 1
+        asyncio.run(app._enrich_observation_previews(rows))
+        self.assertEqual(backend.calls, 2)
 
 
 if __name__ == "__main__":

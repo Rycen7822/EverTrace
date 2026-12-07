@@ -1387,6 +1387,13 @@ impl ScenarioCoreState {
         }
     }
 
+    pub(super) fn object_row_count(&self) -> usize {
+        self.scenario_revisions.len()
+            + self.membership_revisions.len()
+            + self.contracts.len()
+            + self.validations.len()
+    }
+
     pub(super) fn rows(
         &self,
         atoms: &BTreeMap<RevisionId, (Atom, u64)>,

@@ -2008,6 +2008,14 @@ impl ProcedureState {
         })
     }
 
+    pub(super) fn object_row_count(&self) -> usize {
+        self.revisions.len()
+            + self.events.len()
+            + self.usage_revisions.len()
+            + self.negative_evidence.len()
+            + self.negative_reviews.len()
+    }
+
     pub(super) fn rows(
         &self,
         generation: u64,

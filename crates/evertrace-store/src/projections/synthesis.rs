@@ -958,6 +958,32 @@ impl SynthesisState {
         Ok(())
     }
 
+    pub(super) fn object_row_count(&self) -> usize {
+        self.digests.len() + self.runs.len()
+    }
+
+    pub(super) fn derivation_run_rows(&self) -> Result<Vec<ObjectRow>, StoreError> {
+        let mut rows = Vec::with_capacity(self.runs.len());
+        for (id, (value, seq)) in &self.runs {
+            let scope = value.source_target.as_ref().map(|source| {
+                (
+                    None,
+                    Some(source.repository_id.to_string()),
+                    Some(source.worktree_id.to_string()),
+                )
+            });
+            rows.push(row(
+                format!("object:work:semantic_derivation_run:{id}"),
+                "semantic_derivation_run",
+                id.to_string(),
+                &JournalPayload::SemanticDerivationRunRecorded(Box::new(value.clone())),
+                *seq,
+                scope,
+            )?);
+        }
+        Ok(rows)
+    }
+
     pub(super) fn rows(self) -> Result<Vec<ObjectRow>, StoreError> {
         let mut rows = Vec::with_capacity(self.digests.len() + self.runs.len());
         for (id, (value, seq)) in self.digests {

@@ -331,7 +331,7 @@ impl HumanGovernanceService {
         }
         let snapshot = self
             .writer
-            .project()
+            .repository_access_snapshot()
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
         let repositories =

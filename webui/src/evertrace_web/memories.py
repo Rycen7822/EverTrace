@@ -8,22 +8,28 @@ import time
 from .backend import BackendError, _decode
 
 _FIELDS_CACHE_MAX = 512
+_FIELDS_CACHE_TTL = 30.0
 _FIELDS_CACHE = OrderedDict()
 _CARD_CONCURRENCY = 4
 
 
-def _fields_cache_key(backend, revision, boundary):
-    ident = boundary.get("data_identity")
-    if not isinstance(ident, dict):
-        return None
-    return (
-        id(backend),
-        ident.get("database_device"),
-        ident.get("database_inode"),
-        ident.get("incarnation"),
-        boundary.get("frontier"),
-        revision,
-    )
+def clear_fields_cache():
+    _FIELDS_CACHE.clear()
+
+
+def _fields_cache_key(backend, revision, boundary=None):
+    ident = boundary.get("data_identity") if isinstance(boundary, dict) else None
+    epoch = getattr(backend, "cache_epoch", 0)
+    if isinstance(ident, dict):
+        return (
+            id(backend),
+            epoch,
+            ident.get("database_device"),
+            ident.get("database_inode"),
+            ident.get("incarnation"),
+            revision,
+        )
+    return (id(backend), epoch, None, None, None, revision)
 
 
 def _text(value, limit):
@@ -148,22 +154,33 @@ def _scope(row, stored):
     return " · ".join(row[key] for key in ("task_id", "repository_id", "worktree_id", "workstream_id") if row.get(key)) or None
 
 
-async def _fields(backend, revision, boundary):
+async def read_cached_exact_fields(backend, revision, boundary=None):
     key = _fields_cache_key(backend, revision, boundary)
-    if key is not None and key in _FIELDS_CACHE:
-        _FIELDS_CACHE.move_to_end(key)
-        return _FIELDS_CACHE[key]
+    now = time.monotonic()
+    cached = _FIELDS_CACHE.get(key)
+    if cached is not None:
+        stored_at, page = cached
+        if (now - stored_at) < _FIELDS_CACHE_TTL:
+            _FIELDS_CACHE.move_to_end(key)
+            return page
+        _FIELDS_CACHE.pop(key, None)
     page = (await backend.read_exact(revision))["page"]
-    if page["state"]["data_identity"] != boundary["data_identity"]:
-        return None
-    selected = page.get("selection")
-    if selected is not None and (selected["revision_ref"] != revision or selected["source_event_seq"] > boundary["frontier"]):
-        return None
-    if key is not None and page["state"].get("frontier") == boundary.get("frontier"):
-        _FIELDS_CACHE[key] = page
+    if boundary is not None:
+        if page["state"]["data_identity"] != boundary["data_identity"]:
+            return None
+        selected = page.get("selection")
+        if selected is not None and (
+            selected["revision_ref"] != revision or selected["source_event_seq"] > boundary["frontier"]
+        ):
+            return None
+    if page.get("content_state") == "ready":
+        _FIELDS_CACHE[key] = (now, page)
         if len(_FIELDS_CACHE) > _FIELDS_CACHE_MAX:
             _FIELDS_CACHE.popitem(last=False)
     return page
+
+
+_fields = read_cached_exact_fields
 
 
 def _metadata_card(row):

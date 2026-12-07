@@ -31,7 +31,10 @@ from .sources import (
     read_source_catalog, read_source_detail, read_source_links,
 )
 from .scopes import read_scopes
-from .memories import _body as _memory_preview_body, _readable_label, read_memories, read_overview
+from .memories import (
+    _body as _memory_preview_body, _readable_label, clear_fields_cache,
+    read_cached_exact_fields, read_memories, read_overview,
+)
 from .search import (
     CONTEXT_FIELD_HINTS, CONTEXT_FIELDS, CURSOR_BYTES,
     DEFAULTS as SEARCH_DEFAULTS, OPTIONS as SEARCH_OPTIONS, read_search,
@@ -95,7 +98,7 @@ class App:
             loader=FileSystemLoader(str(ROOT / "templates")),
             autoescape=select_autoescape(("html",)),
             undefined=StrictUndefined,
-            cache_size=8,
+            cache_size=64,
             auto_reload=False,
         )
         self.templates.filters["pretty"] = lambda value: orjson.dumps(
@@ -125,6 +128,7 @@ class App:
         now = time.monotonic()
         if now - current["started"] >= 8 * 3600 or now - current["seen"] >= 15 * 60:
             self.session = None
+            clear_fields_cache()
             return False
         cookies = [
             part.strip().partition("=")[2]
@@ -138,13 +142,16 @@ class App:
         return True
 
     async def _enrich_observation_previews(self, records):
+        sem = asyncio.Semaphore(4)
+
         async def enrich_one(row):
             item = dict(row)
             if row.get("object_kind") != "revision_proposal_revision" or not row.get("current_revision_id"):
                 return item
             try:
-                page = (await self.backend.read_exact(row["current_revision_id"]))["page"]
-                if page.get("content_state") == "ready" and isinstance(page.get("fields"), dict):
+                async with sem:
+                    page = await read_cached_exact_fields(self.backend, row["current_revision_id"])
+                if page and page.get("content_state") == "ready" and isinstance(page.get("fields"), dict):
                     preview, _ = _memory_preview_body(
                         "revision_proposal_revision", page["fields"], not page.get("fields_complete", True)
                     )
@@ -351,6 +358,7 @@ class App:
             if payload:
                 return JSONResponse({"error": "invalid_body"}, status_code=400)
             self.session = None
+            clear_fields_cache()
             response = JSONResponse({"closed": True})
             response.delete_cookie(self.cookie, httponly=True, samesite="strict", path="/")
             return response

@@ -69,10 +69,12 @@ pub(super) fn compile(
         } else {
             Unavailable
         },
-        native
-            .objects
-            .as_ref()
-            .map(|snapshot| snapshot.data_rows().count() as u64),
+        native.objects_data_row_count.or_else(|| {
+            native
+                .objects
+                .as_ref()
+                .map(|snapshot| snapshot.data_rows().count() as u64)
+        }),
         None,
     );
     add("relations_content", NotChecked, None, None);

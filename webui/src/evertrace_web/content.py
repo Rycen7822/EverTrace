@@ -7,6 +7,7 @@ from .backend import _decode
 
 _ALGORITHM = "exact_source_utf8_v1"
 _LIMIT = 8192
+_DETAIL_LIMIT = 65535
 _CURSOR_KEYS = {"algorithm", "reference", "revision", "data_identity", "source", "offset", "backwards"}
 
 
@@ -129,7 +130,7 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
     if object_kind not in DETAIL_KINDS:
         raise BackendError("invalid_input")
     reply = await backend.read_record_window(
-        reference, revision, {"kind": "json"}, {"offset": 0, "length": _LIMIT}, data_identity=data_identity,
+        reference, revision, {"kind": "json"}, {"offset": 0, "length": _DETAIL_LIMIT}, data_identity=data_identity,
     )
     if reply["kind"] == "conflict":
         return reply
@@ -164,11 +165,15 @@ async def read_record_detail(backend, reference, frontier, revision, object_kind
                 needs_recheck = True
                 try:
                     async with asyncio.timeout(10) as budget:
-                        while len(encoded) < total:
-                            reply = await backend.read_record_window(
+                        offsets = list(range(len(encoded), total, _DETAIL_LIMIT))
+                        replies = await asyncio.gather(*(
+                            backend.read_record_window(
                                 reference, revision, {"kind": "json"},
-                                {"offset": len(encoded), "length": _LIMIT}, identity, selection,
+                                {"offset": offset, "length": _DETAIL_LIMIT}, identity, selection,
                             )
+                            for offset in offsets
+                        ))
+                        for reply in replies:
                             if reply["kind"] == "conflict":
                                 return reply
                             page = reply["page"]

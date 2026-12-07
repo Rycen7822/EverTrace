@@ -636,6 +636,10 @@ impl InventoryState {
         self.record(value, row.source_event_seq)
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.completed.len()
+    }
+
     pub(super) fn rows(self) -> Result<Vec<ObjectRow>, StoreError> {
         self.completed
             .into_values()

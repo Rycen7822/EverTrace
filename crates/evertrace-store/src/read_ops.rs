@@ -41,11 +41,11 @@ use crate::{
         SourceArchiveMetadataContext, StoreState, StoredFieldsContext, SupportRead,
     },
     sqlite_state::{
-        JournalTimeReader, read_admission_command_end, read_checkpoint_tool_revisions,
-        read_committed_rows, read_compiled_object_page, read_historical_revision,
-        read_non_source_object_rows, read_object_row, read_object_rows, read_persisted_frontier,
-        read_rows_until, read_search_fts_matches_rows, read_store_meta_frontier,
-        read_with_memory_journal_times, search_fts_present_ro,
+        JournalTimeReader, has_malformed_object_row_id, read_admission_command_end,
+        read_checkpoint_tool_revisions, read_committed_rows, read_compiled_object_page,
+        read_historical_revision, read_non_source_object_rows, read_object_row, read_object_rows,
+        read_persisted_frontier, read_rows_until, read_search_fts_matches_rows,
+        read_store_meta_frontier, read_with_memory_journal_times, search_fts_present_ro,
     },
     writer::{
         decode_committed_command, normal_search_dedup_rows, normal_search_expand_dependencies,
@@ -223,11 +223,35 @@ fn stored_fields_at_state_wal(
 
 impl StoreReadHandle {
     pub async fn read_diagnostics(&self) -> Result<NativeDiagnostics, StoreError> {
-        self.read_live_wal(|_state, connection, cancel, _| {
+        self.read_live_wal(|state, connection, cancel, _| {
             cancel.check()?;
             let journal_checkpoint = read_persisted_frontier(connection).ok();
             let meta_frontier = read_store_meta_frontier(connection).ok();
-            let validated_objects = read_object_rows(connection);
+            let fallback_objects = |frontier| {
+                let rows = read_object_rows(connection).ok();
+                let count = rows.as_ref().map(|rows| {
+                    rows.iter()
+                        .filter(|row| row.row_class == Some(crate::ObjectRowClass::Object))
+                        .count() as u64
+                });
+                (
+                    rows.map(|rows| ProjectionSnapshot { frontier, rows }),
+                    count,
+                )
+            };
+            let (objects, objects_data_row_count) = match meta_frontier {
+                Some(frontier)
+                    if frontier == state.committed_frontier()
+                        && has_malformed_object_row_id(connection).ok() == Some(false) =>
+                {
+                    match state.diagnostic_snapshot(frontier) {
+                        Ok(Some((count, snapshot))) => (Some(snapshot), Some(count)),
+                        _ => fallback_objects(frontier),
+                    }
+                }
+                Some(frontier) => fallback_objects(frontier),
+                None => (None, None),
+            };
             let fts_index_present = search_fts_present_ro(connection).ok();
             let search_fts_ok = read_search_fts_matches_rows(connection).ok();
             let search_checkpoint = match search_fts_ok {
@@ -256,18 +280,24 @@ impl StoreReadHandle {
                     checkpoint: search_checkpoint,
                 },
             ];
-            let objects = meta_frontier.and_then(|frontier| {
-                validated_objects
-                    .ok()
-                    .map(|rows| ProjectionSnapshot { frontier, rows })
-            });
             Ok(NativeDiagnostics {
                 tables,
                 fts_index_present,
                 objects,
+                objects_data_row_count,
             })
         })
         .await
+    }
+
+    pub async fn repository_access_snapshot(&self) -> Result<ProjectionSnapshot, StoreError> {
+        let fast = self
+            .read_live_state(|state, _| state.repository_access_snapshot())
+            .await?;
+        match fast {
+            Some(snapshot) => Ok(snapshot),
+            None => self.project().await,
+        }
     }
 
     pub async fn queued_gc_jobs(&self) -> Result<Vec<DurableJob>, StoreError> {

@@ -1,5 +1,7 @@
 """System diagnostics, session/repository admission, and registered host check controllers."""
 
+import asyncio
+
 from .backend import (
     REGISTERED_HOST_IDS,
     BackendError,
@@ -88,17 +90,25 @@ def _build_system_summary(checks):
 
 
 async def read_system_overview(backend, templates):
-    diag_reply = await backend.diagnostics()
+    async def _safe_repos():
+        try:
+            return await backend.repository_access_overview(limit=64)
+        except BackendError:
+            return None
+
+    async def _safe_config():
+        try:
+            return await backend.config_read()
+        except BackendError:
+            return None
+
+    diag_reply, repo_overview, config_doc = await asyncio.gather(
+        backend.diagnostics(), _safe_repos(), _safe_config()
+    )
     diagnostics = diag_reply["diagnostics"]
     registered_hosts = diag_reply["registered_hosts"]
-    try:
-        repo_overview = await backend.repository_access_overview(limit=64)
-    except BackendError:
+    if repo_overview is None:
         repo_overview = {"frontier": diag_reply["frontier"], "items": [], "next_cursor": None}
-    try:
-        config_doc = await backend.config_read()
-    except BackendError:
-        config_doc = None
     checks = [
         {
             **check,

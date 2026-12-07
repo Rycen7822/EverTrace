@@ -1715,7 +1715,11 @@ pub struct ExactUtf8Range {
 
 impl ExactUtf8Range {
     pub fn validate(&self) -> bool {
-        (4..=HUMAN_CONTENT_LIMIT).contains(&self.length)
+        self.validate_with_limit(HUMAN_CONTENT_LIMIT)
+    }
+
+    pub fn validate_with_limit(&self, limit: u16) -> bool {
+        (4..=limit).contains(&self.length)
             && self
                 .offset
                 .checked_add(u64::from(self.length) + 1)
@@ -1803,12 +1807,20 @@ impl ExactRecordQuery {
                     || key.parse::<crate::ids::SourceReceiptId>().is_ok()
             }
         };
+        let range_limit = if matches!(self.field, Some(ExactRecordField::Json)) {
+            HUMAN_RECORD_DETAIL_LIMIT
+        } else {
+            HUMAN_CONTENT_LIMIT
+        };
         identity
             && !reference.stable_key.is_empty()
             && reference.stable_key.len() <= 512
             && !reference.stable_key.chars().any(char::is_control)
             && self.field.is_some() == self.range.is_some()
-            && self.range.as_ref().is_none_or(ExactUtf8Range::validate)
+            && self
+                .range
+                .as_ref()
+                .is_none_or(|range| range.validate_with_limit(range_limit))
             && self.expected_selection.as_ref().is_none_or(|selected| {
                 [
                     &selected.object_ref,
@@ -1989,7 +2001,7 @@ impl ExactRecordWindow {
                         window.start <= window.end
                             && window.end <= window.total_bytes
                             && window.end - window.start == window.text.len() as u64
-                            && window.text.len() <= usize::from(HUMAN_CONTENT_LIMIT)
+                            && window.text.len() <= usize::from(HUMAN_RECORD_DETAIL_LIMIT)
                     })
             } else {
                 self.info.is_none() && self.window.is_none()
@@ -3765,6 +3777,37 @@ pub enum HumanRevisionKind {
 }
 
 pub const HUMAN_CONTENT_LIMIT: u16 = 8192;
+pub const HUMAN_RECORD_DETAIL_LIMIT: u16 = u16::MAX;
+
+#[cfg(test)]
+mod window_limit_tests {
+    use super::*;
+
+    #[test]
+    fn json_detail_window_allows_64k_while_text_and_source_stay_8k() {
+        let rev = crate::revision::RevisionId::new_v7().to_string();
+        let make_query = |field: ExactRecordField, length: u16| ExactRecordQuery {
+            reference: ExactRecordRef {
+                stable_key: rev.clone(),
+                revision_ref: Some(rev.clone()),
+            },
+            field: Some(field),
+            range: Some(ExactUtf8Range { offset: 0, length }),
+            expected_data_identity: None,
+            expected_selection: None,
+        };
+        assert!(make_query(ExactRecordField::Json, HUMAN_RECORD_DETAIL_LIMIT).validate());
+        assert!(make_query(ExactRecordField::Text, HUMAN_CONTENT_LIMIT).validate());
+        assert!(!make_query(ExactRecordField::Text, HUMAN_CONTENT_LIMIT + 1).validate());
+        assert!(
+            !ExactUtf8Range {
+                offset: 0,
+                length: HUMAN_CONTENT_LIMIT + 1,
+            }
+            .validate()
+        );
+    }
+}
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 pub enum QueryError {

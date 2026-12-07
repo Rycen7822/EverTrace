@@ -2384,6 +2384,26 @@ pub(crate) fn read_object_rows(connection: &Connection) -> Result<Vec<ObjectRow>
     read_object_rows_query(connection, SELECT_OBJECT_ROWS, || Ok(()))
 }
 
+/// O(log N) PK range probes verifying no object_rows key falls outside the three valid prefixes.
+pub(crate) fn has_malformed_object_row_id(connection: &Connection) -> Result<bool, StoreError> {
+    const CHECKS: [&str; 4] = [
+        "SELECT 1 FROM object_rows WHERE row_id < 'object:' LIMIT 1",
+        "SELECT 1 FROM object_rows WHERE row_id >= 'object;' AND row_id < 'projection:' LIMIT 1",
+        "SELECT 1 FROM object_rows WHERE row_id >= 'projection;' AND row_id < 'runtime:' LIMIT 1",
+        "SELECT 1 FROM object_rows WHERE row_id >= 'runtime;' LIMIT 1",
+    ];
+    for sql in CHECKS {
+        let found: Option<i64> = connection
+            .query_row(sql, [], |row| row.get(0))
+            .optional()
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        if found.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn read_non_source_object_rows(
     connection: &Connection,
 ) -> Result<Vec<ObjectRow>, StoreError> {

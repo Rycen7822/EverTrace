@@ -18342,6 +18342,127 @@ impl StoreState {
         self.source_observations.get(&id).map(|(value, _)| value)
     }
 
+    pub(crate) fn data_row_count(&self) -> u64 {
+        let current_capture_revs = self
+            .capture_receipts
+            .values()
+            .map(|(value, _)| value.capture_receipt_revision_id)
+            .collect::<BTreeSet<_>>();
+        let extra_capture_revs = self
+            .capture_receipt_revisions
+            .keys()
+            .filter(|id| !current_capture_revs.contains(id))
+            .count();
+        let total = self.procedure.object_row_count()
+            + self.scenario_core.object_row_count()
+            + self.synthesis.object_row_count()
+            + self.source_revisions.len()
+            + self.source_receipts.len()
+            + self.source_observations.len()
+            + self.host_occurrence_revisions.len()
+            + self.operation_revisions.len()
+            + self.scope_effects.len()
+            + self.execution_lanes.len()
+            + self.capture_receipts.len()
+            + extra_capture_revs
+            + self.capture_gaps.len()
+            + self.capture_outages.len()
+            + self.repositories.len()
+            + self.inventory.len()
+            + self.worktrees.len()
+            + self.worktree_snapshots.len()
+            + self.worktree_transitions.len()
+            + self.integration_events.len()
+            + self.tasks.len()
+            + self.workstreams.len()
+            + self.work_bindings.len()
+            + self.attempt_revisions.len()
+            + self.competing_group_revisions.len()
+            + self.operation_burst_revisions.len()
+            + self.episode_revisions.len()
+            + self.checkpoints.len()
+            + self.corrections.len()
+            + self.recovery_request_revisions.len()
+            + self.recovery_bundles.len()
+            + self.recovery_application_revisions.len()
+            + self.result_evidence_revisions.len()
+            + self.artifact_revisions.len()
+            + self.atom_revisions.len()
+            + self.proposal_revisions.len();
+        total as u64
+    }
+
+    pub(crate) fn diagnostic_snapshot(
+        &self,
+        frontier: u64,
+    ) -> Result<Option<(u64, ProjectionSnapshot)>, StoreError> {
+        if !self.has_no_deletions_or_purges() {
+            return Ok(None);
+        }
+        let mut rows = Vec::with_capacity(self.jobs.len() + self.synthesis.object_row_count());
+        for (id, (value, seq)) in &self.jobs {
+            rows.push(runtime_row(
+                format!("runtime:job:{id}"),
+                ObjectRowClass::Runtime,
+                &JournalPayload::JobState(value.clone()),
+                *seq,
+            )?);
+        }
+        rows.extend(self.synthesis.derivation_run_rows()?);
+        rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
+        Ok(Some((
+            self.data_row_count(),
+            ProjectionSnapshot { frontier, rows },
+        )))
+    }
+
+    pub(crate) fn repository_access_snapshot(
+        &self,
+    ) -> Result<Option<ProjectionSnapshot>, StoreError> {
+        if !self.has_no_deletions_or_purges() {
+            return Ok(None);
+        }
+        let mut rows = Vec::with_capacity(
+            self.repositories.len() + self.worktrees.len() + self.inventory.len(),
+        );
+        for (id, (value, seq)) in &self.repositories {
+            rows.push(physical_object_row(
+                ObjectFamily::Work,
+                "repository",
+                id.to_string(),
+                format!("{}@{}", id, value.repository_revision),
+                &JournalPayload::RepositoryInstanceRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for (id, (value, seq)) in &self.worktrees {
+            rows.push(physical_object_row(
+                ObjectFamily::Work,
+                "worktree",
+                id.to_string(),
+                format!("{}@{}", id, value.worktree_revision),
+                &JournalPayload::WorktreeInstanceRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        rows.extend(self.inventory.clone().rows()?);
+        for (id, (value, seq)) in &self.jobs {
+            if value.kind == inventory::INVENTORY_JOB_KIND {
+                rows.push(runtime_row(
+                    format!("runtime:job:{id}"),
+                    ObjectRowClass::Runtime,
+                    &JournalPayload::JobState(value.clone()),
+                    *seq,
+                )?);
+            }
+        }
+        rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
+        Ok(Some(ProjectionSnapshot {
+            frontier: self.frontier,
+            rows,
+        }))
+    }
+
     pub(crate) fn has_failed_job(&self) -> bool {
         if self.deletions.events().next().is_none() && self.scope_purges.events().next().is_none() {
             return self

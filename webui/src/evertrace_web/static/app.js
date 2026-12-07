@@ -34,6 +34,7 @@ const state = {
   links: null,
   acceptance: null,
   controller: null,
+  renderedSelectionKey: null,
   exportSelections: [],
   configDirty: false,
   lastExport: null,
@@ -42,6 +43,10 @@ let restoreSourceControls = false;
 let deepDreamInFlight = false;
 let archive = null;
 let episodePager = null;
+let episodeController = null;
+let episodeSeq = 0;
+let lastSystemOverviewAt = 0;
+const SYSTEM_OVERVIEW_MIN_INTERVAL_MS = 30000;
 let search = null;
 let sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false };
 const directory = {
@@ -67,6 +72,7 @@ function setLoading(el, on) {
   if (el) el.classList.toggle("is-loading", Boolean(on));
 }
 function clear() {
+  state.renderedSelectionKey = null;
   $("source-picked").textContent = "";
   $("time-applied").textContent = "";
   setLoading($("memory-items"), false);
@@ -97,6 +103,10 @@ function cancel() {
   state.controller = null;
   overviewController?.abort();
   overviewController = null;
+  episodeController?.abort();
+  episodeController = null;
+  setLoading($("memory-items"), false);
+  setLoading($("detail-body"), false);
 }
 function notice(text, action = null) {
   const el = $("notice");
@@ -448,7 +458,12 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
   }
   navigationControls();
   $("detail-ref").textContent = item.surface && !result.selection ? "" : result.selection?.revision || item.revision || item.key;
-  if (item.surface && !result.selection) state.selected = null;
+  if (item.surface && !result.selection) {
+    state.selected = null;
+    state.renderedSelectionKey = null;
+  } else {
+    state.renderedSelectionKey = state.selected?.key || item.key;
+  }
   markSelectedItem();
 }
 async function showProcedureUsagePage(button) {
@@ -1051,8 +1066,11 @@ async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScrol
   const startIndex = descending
     ? Math.max(1, (episodePager.totalCount || 1) - before)
     : before + 1;
+  episodeController?.abort();
   const controller = new AbortController();
-  const prevController = state.controller;
+  episodeController = controller;
+  const seq = ++episodeSeq;
+  episodePager.pendingPage = targetPage;
   const list = section.querySelector("[data-session-episodes-list]");
   setLoading(list, true);
   try {
@@ -1072,11 +1090,13 @@ async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScrol
     );
     if (
       state.route !== "sources"
-      || state.controller !== prevController
+      || episodeController !== controller
+      || seq !== episodeSeq
       || !section.isConnected
       || document.hidden
     ) return;
     if (page.conflict) {
+      episodePager.pendingPage = null;
       notice("会话片段水位已变化；请刷新后重新读取。");
       refresh();
       return;
@@ -1086,6 +1106,7 @@ async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScrol
       ? Number(page.count)
       : (list ? list.querySelectorAll("[data-episode-id], [data-digest-id]").length : 0);
     episodePager.page = targetPage;
+    episodePager.pendingPage = null;
     episodePager.limit = limit;
     episodePager.descending = descending;
     episodePager.nextCursor = page.next_cursor || null;
@@ -1105,9 +1126,14 @@ async function loadSessionEpisodesPage(targetPage, newLimit = null, restoreScrol
     if (restoreScroll !== null) body.scrollTop = restoreScroll;
     else body.scrollTop = Math.max(0, section.offsetTop - 12);
   } catch (error) {
-    if (error.name !== "AbortError" && section.isConnected) notice("读取片段页面失败，请稍后重试。");
+    if (error.name !== "AbortError" && episodeController === controller && section.isConnected) {
+      notice("读取片段页面失败，请稍后重试。");
+    }
   } finally {
-    setLoading(list, false);
+    if (episodeController === controller) {
+      episodeController = null;
+      setLoading(list, false);
+    }
   }
 }
 async function readRevisions(item, after, frontier, controller, scroll = 0) {
@@ -1586,6 +1612,7 @@ async function loadSystemOverview(force = false) {
   const container = $("system-overview");
   if (!force && (state.configDirty || isEditingSystemOverview(container))) return;
   if (!force && overviewController) return;
+  if (!force && container.querySelector(".system-deck") && Date.now() - lastSystemOverviewAt < SYSTEM_OVERVIEW_MIN_INTERVAL_MS) return;
   if (force) {
     overviewController?.abort();
     overviewController = null;
@@ -1596,6 +1623,7 @@ async function loadSystemOverview(force = false) {
     const res = await api("read", { kind: "system_diagnostics" }, controller.signal);
     if (overviewController !== controller || !state.active || document.hidden || state.route !== "system") return;
     if (!force && (state.configDirty || isEditingSystemOverview(container))) return;
+    lastSystemOverviewAt = Date.now();
     const saved = [
       "repo-access-status", "config-feedback", "maintenance-feedback",
     ].map((id) => [id, $(id)?.textContent || ""]);
@@ -1654,11 +1682,11 @@ async function loadSystemOverview(force = false) {
     if (overviewController === controller) overviewController = null;
   }
 }
-async function readObservations(controller, health, { background = false, retried = false } = {}) {
+async function readObservations(controller, { background = false, retried = false } = {}) {
   const system = state.route === "system";
   const view = $("review-view").value;
   const automatic = !system && view === "automatic";
-  const page = await api(
+  const pageReq = api(
     "read",
     {
       kind: system ? "jobs" : "inbox",
@@ -1668,10 +1696,13 @@ async function readObservations(controller, health, { background = false, retrie
     },
     controller.signal,
   );
+  const [page, health] = system
+    ? await Promise.all([pageReq, api("status", undefined, controller.signal)])
+    : [await pageReq, null];
   if (state.controller !== controller || document.hidden) return;
   const listScroll = $("memory-items").scrollTop,
     detailScroll = $("detail-body").scrollTop;
-  if (system) {
+  if (system && health) {
     const hash = String(health.config_hash || "");
     $("system-status").textContent = "daemon：" + health.mode + " · 配置摘要：" + (hash.slice(0, 12) || "无");
     $("system-status").title = hash ? "完整配置指纹：" + hash : "";
@@ -1679,7 +1710,7 @@ async function readObservations(controller, health, { background = false, retrie
   }
   if (page.conflict) {
     if (!state.after && !retried) {
-      return readObservations(controller, health, { background, retried: true });
+      return readObservations(controller, { background, retried: true });
     }
     if (background) {
       notice("列表水位已更新；点击「返回首页」或「刷新」读取最新列表。");
@@ -1715,7 +1746,16 @@ async function readObservations(controller, health, { background = false, retrie
       selected.path?.length ||
       [...$("memory-items").querySelectorAll(".memory-item")].some((row) => row.dataset.key === selected.key))
   ) {
-    if (!(background && !system && prevFrontier !== null && String(page.frontier) === String(prevFrontier) && !listChanged)) {
+    if (
+      !(
+        background &&
+        !system &&
+        prevFrontier !== null &&
+        String(page.frontier) === String(prevFrontier) &&
+        !listChanged &&
+        state.renderedSelectionKey === selected.key
+      )
+    ) {
       await readSelection(selected, controller, detailScroll);
     }
   } else {
@@ -1878,7 +1918,15 @@ async function readOverview(controller, { background = false, retried = false } 
   const visible = selected && [...$("memory-items").querySelectorAll(".memory-item")]
     .some((row) => row.dataset.key === selected.key);
   if (selected && (selected.direct || selected.path?.length || visible)) {
-    if (!(background && prevFrontier !== null && String(page.frontier) === String(prevFrontier) && !listChanged)) {
+    if (
+      !(
+        background &&
+        prevFrontier !== null &&
+        String(page.frontier) === String(prevFrontier) &&
+        !listChanged &&
+        state.renderedSelectionKey === selected.key
+      )
+    ) {
       await readSelection(selected, controller, detailScroll);
     }
   } else {
@@ -1996,14 +2044,14 @@ async function refresh(restore = null, options = {}) {
     await loadDirectory(true);
     return;
   }
-  if (state.controller) return;
+  if (state.controller) {
+    if (background) return;
+    cancel();
+  }
   const controller = new AbortController();
   state.controller = controller;
   let failed = false;
   try {
-    const health = await api("status", undefined, controller.signal);
-    if (state.controller !== controller || document.hidden) return;
-    $("connection-status").textContent = "本地服务运行中";
     if (state.route === "search") {
       await readSearch(controller, restore);
       return;
@@ -2015,7 +2063,7 @@ async function refresh(restore = null, options = {}) {
       return;
     }
     if (state.route === "system" || state.route === "review") {
-      await readObservations(controller, health, { background });
+      await readObservations(controller, { background });
       return;
     }
     if (state.route === "sources") {
@@ -2104,7 +2152,12 @@ async function refresh(restore = null, options = {}) {
         !state.content &&
         !state.links &&
         IMMUTABLE_EXPLORER_KINDS.has(state.selected?.kind);
-      const sameFrontier = background && prevFrontier !== null && String(page.frontier) === String(prevFrontier) && !listChanged;
+      const sameFrontier =
+        background &&
+        prevFrontier !== null &&
+        String(page.frontier) === String(prevFrontier) &&
+        !listChanged &&
+        state.renderedSelectionKey === state.selected?.key;
       if (!sameFrontier && !sameImmutableSelection) {
         await readSelection(state.selected, controller, detailScroll);
       }
@@ -2147,6 +2200,7 @@ async function refresh(restore = null, options = {}) {
   } finally {
     if (!failed && !controller.signal.aborted && state.controller === controller) {
       backgroundFailures = 0;
+      if (!document.hidden) $("connection-status").textContent = "本地服务运行中";
     }
     if (state.controller === controller) {
       state.controller = null;
@@ -2389,9 +2443,11 @@ $("detail-body").onclick = (event) => {
       atom: "atom_id", procedure: "procedure_id", core_membership: "core_membership_id",
     }[kind];
     const target = { kind, [keyField]: id };
+    const expectedSelectedKey = state.selected?.key;
     panel.className = "danger-confirm-box";
     panel.textContent = "正在计算遗忘影响预览…";
     void apiStatus("read", { kind: "forget_preview", target }).then(({ ok, data }) => {
+      if (!panel.isConnected || state.selected?.key !== expectedSelectedKey) return;
       if (!ok) { panel.textContent = `预览不可用 (${data.error || "error"})`; return; }
       if (data.status !== "available" || !data.preview) {
         panel.textContent = `不可提交遗忘：状态 ${data.status}（${data.current_revision_ref || "无"}）`;
@@ -3092,6 +3148,9 @@ document.addEventListener("visibilitychange", () => {
     directory.controller = null;
   } else if (state.active) {
     if (!poller) poller = setInterval(() => refresh(null, { background: true }), POLL_INTERVAL_MS);
+    if (state.route === "sources" && episodePager?.pendingPage) {
+      void loadSessionEpisodesPage(episodePager.pendingPage);
+    }
     refresh(null, { background: true });
   }
 });

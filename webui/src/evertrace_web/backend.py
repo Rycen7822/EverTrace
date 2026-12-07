@@ -98,6 +98,8 @@ def normalize_time_range(value):
 
 MAX_FRAME = 1_048_576
 HEALTH_CACHE_TTL = 2.0
+GRACEFUL_DRAIN_SECONDS = 0.12
+RECORD_DETAIL_LIMIT = 65535
 REGISTERED_HOST_IDS = frozenset({"codex_installed", "pi_installed"})
 _NON_RETRYABLE_CODES = frozenset({
     "version_mismatch",
@@ -312,49 +314,67 @@ def normalize_archive_query(query):
 
 
 class _Channel:
-    __slots__ = ("lock", "reader", "writer", "max_frame", "health_cache", "health_at")
+    __slots__ = ("reader", "writer", "max_frame")
 
     def __init__(self):
-        self.lock = asyncio.Lock()
         self.reader = None
         self.writer = None
         self.max_frame = MAX_FRAME
-        self.health_cache = None
-        self.health_at = 0.0
 
     def close(self):
         writer = self.writer
         self.reader = None
         self.writer = None
         self.max_frame = MAX_FRAME
-        self.health_cache = None
-        self.health_at = 0.0
         if writer is not None:
             writer.transport.abort()
 
 
 class Backend:
-    _READ_POOL_SIZE = 4
+    _READ_POOL_SIZE = 6
 
     def __init__(self, socket_path, config_hash, build_id=None):
         self.path = Path(socket_path)
         self.config_hash = config_hash
         self.build_id = _default_build_id() if build_id is None else build_id
         self._channels = [_Channel() for _ in range(self._READ_POOL_SIZE)]
-        self._next_channel = 0
+        self._pool_loop = None
+        self._idle_queue = None
+        self._write_lock = None
+        self._drain_tasks = set()
+        self._health_cache = None
+        self._health_at = 0.0
+        self.cache_epoch = 0
+
+    def _ensure_pool(self):
+        loop = asyncio.get_running_loop()
+        if self._pool_loop is not loop:
+            self._close()
+            self._pool_loop = loop
+            self._idle_queue = asyncio.Queue()
+            for channel in self._channels:
+                self._idle_queue.put_nowait(channel)
+            self._write_lock = asyncio.Lock()
 
     @property
     def confirmation_available(self):
         return True
 
     def _invalidate_health(self):
-        for channel in self._channels:
-            channel.health_cache = None
-            channel.health_at = 0.0
+        self._health_cache = None
+        self._health_at = 0.0
+        self.cache_epoch += 1
 
     def _close(self):
+        for task in list(self._drain_tasks):
+            task.cancel()
+        self._drain_tasks.clear()
+        self._invalidate_health()
         for channel in self._channels:
             channel.close()
+        self._pool_loop = None
+        self._idle_queue = None
+        self._write_lock = None
 
     def close(self):
         self._close()
@@ -513,9 +533,10 @@ class Backend:
             if set(field) != keys or "index" in keys and (type(field["index"]) is not int or not 0 <= field["index"] < 2**32):
                 raise BackendError("invalid_input")
             field = {key: field[key] for key in ("kind", "index") if key in field}
+            max_length = RECORD_DETAIL_LIMIT if field["kind"] == "json" else 8192
             if (not isinstance(byte_range, dict) or set(byte_range) != {"offset", "length"}
-                or type(byte_range["offset"]) is not int or not 0 <= byte_range["offset"] < 2**64 - 8193
-                or type(byte_range["length"]) is not int or not 4 <= byte_range["length"] <= 8192):
+                or type(byte_range["offset"]) is not int or not 0 <= byte_range["offset"] < 2**64 - (max_length + 1)
+                or type(byte_range["length"]) is not int or not 4 <= byte_range["length"] <= max_length):
                 raise BackendError("invalid_input")
             byte_range = {key: byte_range[key] for key in ("offset", "length")}
         _, data_identity = _read_boundary(None, data_identity)
@@ -1137,18 +1158,13 @@ class Backend:
             raise BackendError("invalid_frame")
         return _decode(await reader.readexactly(size))
 
-    def _select_channel(self, *, write):
-        if write:
-            return self._channels[0]
-        for channel in self._channels:
-            if not channel.lock.locked() and channel.writer is not None and not channel.writer.is_closing():
-                return channel
-        for channel in self._channels:
-            if not channel.lock.locked():
-                return channel
-        channel = self._channels[self._next_channel % len(self._channels)]
-        self._next_channel = (self._next_channel + 1) % len(self._channels)
-        return channel
+    async def _acquire_channel(self):
+        self._ensure_pool()
+        return await self._idle_queue.get()
+
+    def _release_channel(self, channel):
+        if self._idle_queue is not None:
+            self._idle_queue.put_nowait(channel)
 
     async def _ensure_connected(self, channel):
         if channel.writer is not None and channel.reader is not None:
@@ -1189,8 +1205,6 @@ class Backend:
             channel.reader = reader
             channel.writer = writer
             channel.max_frame = body["max_frame"]
-            channel.health_cache = None
-            channel.health_at = 0.0
             return False
         except BaseException:
             writer.transport.abort()
@@ -1222,13 +1236,13 @@ class Backend:
         if (
             not force
             and raw_command != "config_reload"
-            and channel.health_cache is not None
-            and (now - channel.health_at) < HEALTH_CACHE_TTL
+            and self._health_cache is not None
+            and (now - self._health_at) < HEALTH_CACHE_TTL
         ):
-            return channel.health_cache
+            return self._health_cache
         health = (await self._call(channel, "health"))["health"]
-        channel.health_cache = health
-        channel.health_at = time.monotonic()
+        self._health_cache = health
+        self._health_at = time.monotonic()
         return health
 
     def _validate_health(self, health, raw_command=None):
@@ -1270,30 +1284,69 @@ class Backend:
                 channel.close()
                 raise
 
+    def _schedule_graceful_drain(self, channel, inflight_task):
+        async def _drain():
+            try:
+                await asyncio.wait_for(inflight_task, GRACEFUL_DRAIN_SECONDS)
+            except BaseException:
+                inflight_task.cancel()
+                channel.close()
+                try:
+                    await inflight_task
+                except BaseException:
+                    pass
+            finally:
+                self._release_channel(channel)
+
+        drain_task = asyncio.create_task(_drain())
+        self._drain_tasks.add(drain_task)
+        drain_task.add_done_callback(self._drain_tasks.discard)
+
     async def _request(self, read, *, write=False, action=None, request_id=None, raw_command=None, timeout=8.5):
         pure_health = read is None and action is None and raw_command is None
+        self._ensure_pool()
 
-        async def run_once():
-            channel = self._select_channel(write=write)
-            async with channel.lock:
+        async def run_on_channel():
+            channel = await self._acquire_channel()
+            requeue = True
+            try:
                 health = await self._checked_health(channel, force_fresh=pure_health or write, raw_command=raw_command)
                 if pure_health:
                     return health
                 self._validate_health(health, raw_command=raw_command)
-                try:
+                if write or raw_command is not None:
                     result = await self._dispatch(
                         channel, read, action=action, request_id=request_id, raw_command=raw_command,
                     )
                     if write:
                         self._invalidate_health()
                     return result
-                except BackendError as error:
-                    if not error.keep_channel:
-                        channel.close()
+                inflight = asyncio.create_task(
+                    self._dispatch(channel, read, action=action, request_id=request_id, raw_command=raw_command)
+                )
+                try:
+                    return await asyncio.shield(inflight)
+                except asyncio.CancelledError:
+                    requeue = False
+                    self._schedule_graceful_drain(channel, inflight)
                     raise
-                except BaseException:
+            except BackendError as error:
+                if not error.keep_channel:
                     channel.close()
-                    raise
+                raise
+            except BaseException:
+                if requeue:
+                    channel.close()
+                raise
+            finally:
+                if requeue:
+                    self._release_channel(channel)
+
+        async def run_once():
+            if write:
+                async with self._write_lock:
+                    return await run_on_channel()
+            return await run_on_channel()
 
         async def run_with_retry():
             max_attempts = 1 if write else 2

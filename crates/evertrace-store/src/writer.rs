@@ -33,6 +33,7 @@ pub struct NativeDiagnostics {
     pub tables: [NativeDiagnosticTable; 4],
     pub fts_index_present: Option<bool>,
     pub objects: Option<ProjectionSnapshot>,
+    pub objects_data_row_count: Option<u64>,
 }
 
 pub struct NativeDiagnosticTable {
@@ -1056,10 +1057,14 @@ impl JournalWriter {
                 .ok()
                 .map(|rows| ProjectionSnapshot { frontier, rows })
         });
+        let objects_data_row_count = objects
+            .as_ref()
+            .map(|snapshot| snapshot.data_rows().count() as u64);
         NativeDiagnostics {
             tables,
             fts_index_present,
             objects,
+            objects_data_row_count,
         }
     }
 

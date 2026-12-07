@@ -58,10 +58,14 @@ const DEFAULT_CONNECTION_LIMIT: usize = 32;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[cfg(feature = "runtime")]
+const DEFAULT_WEB_READ_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[cfg(feature = "runtime")]
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
     pub build_id: String,
     pub frame_timeout: Duration,
+    pub web_read_timeout: Duration,
     pub connection_limit: usize,
 }
 
@@ -71,6 +75,7 @@ impl ServerOptions {
         Self {
             build_id: build_id.into(),
             frame_timeout: Duration::from_secs(2),
+            web_read_timeout: DEFAULT_WEB_READ_TIMEOUT,
             connection_limit: DEFAULT_CONNECTION_LIMIT,
         }
     }
@@ -446,7 +451,7 @@ where
                         drop(operation);
                         return Ok(());
                     }
-                    _ = tokio::time::sleep(options.frame_timeout) => {
+                    _ = tokio::time::sleep(options.web_read_timeout) => {
                         drop(operation);
                         send_wire_error(
                             &mut stream,
