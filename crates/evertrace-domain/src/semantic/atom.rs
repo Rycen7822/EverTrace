@@ -228,6 +228,33 @@ impl AtomScope {
             _ => None,
         }
     }
+
+    pub const fn is_local(&self) -> bool {
+        !matches!(self, Self::Global)
+    }
+
+    pub fn matches_acceptance_receipt(
+        &self,
+        task_id: Option<TaskId>,
+        repository_id: Option<RepositoryId>,
+        worktree_id: Option<WorktreeId>,
+        ceiling: &Self,
+    ) -> bool {
+        match self {
+            Self::Task { task_id: expected } => task_id == Some(*expected),
+            Self::Worktree {
+                repository_instance_id,
+                worktree_instance_id,
+            } => {
+                repository_id == Some(*repository_instance_id)
+                    && worktree_id == Some(*worktree_instance_id)
+            }
+            Self::Repository {
+                repository_instance_id,
+            } => repository_id == Some(*repository_instance_id),
+            Self::Global => matches!(ceiling, Self::Global),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -750,11 +777,7 @@ impl Atom {
                     }
                     UserAuthorizationMode::WebAcceptance => {
                         if user.authorized_scope_ceiling != self.scope
-                            || match &self.scope {
-                                AtomScope::Task { .. } | AtomScope::Repository { .. } => false,
-                                AtomScope::Global => self.supports_revision_refs.is_empty(),
-                                _ => true,
-                            }
+                            || (!self.scope.is_local() && self.supports_revision_refs.is_empty())
                         {
                             return Err(SemanticError::InvalidAtom);
                         }

@@ -475,10 +475,7 @@ pub fn web_atom_support_predecessor(atom: &Atom, base: Option<&Atom>) -> Option<
     atom.parent_revision_id.filter(|parent| {
         base.is_some_and(|base| {
             base.atom_id == atom.atom_id && base.revision_id == *parent && base.scope == atom.scope
-        }) && matches!(
-            atom.scope,
-            AtomScope::Task { .. } | AtomScope::Repository { .. }
-        )
+        }) && atom.scope.is_local()
     })
 }
 
@@ -1015,10 +1012,8 @@ pub(crate) fn validate_command_boundary<'a>(
         if matches!(
             acceptance.authority_basis,
             ProposalAcceptanceAuthority::WebAcceptance { .. }
-        ) && matches!(
-            accepted_atom.scope,
-            AtomScope::Task { .. } | AtomScope::Repository { .. }
-        ) && withdrawal_atom != Some(accepted_atom_revision_id)
+        ) && accepted_atom.scope.is_local()
+            && withdrawal_atom != Some(accepted_atom_revision_id)
         {
             let base = current_atoms.get(&accepted_atom_id).map(|(value, _)| value);
             let predecessor = web_atom_support_predecessor(accepted_atom, base);
@@ -2521,14 +2516,13 @@ fn validate_atom_relations(
                 if receipt.eligible_event_manifest_ref != WEB_ACCEPTANCE_EVENT_MANIFEST_REF {
                     return Err(StoreError::StoreCorrupt);
                 }
-                match &atom.scope {
-                    AtomScope::Task { task_id } if receipt.task_id == Some(*task_id) => {}
-                    AtomScope::Repository {
-                        repository_instance_id,
-                    } if receipt.repository_instance_id == Some(*repository_instance_id) => {}
-                    AtomScope::Global
-                        if matches!(user.authorized_scope_ceiling, AtomScope::Global) => {}
-                    _ => return Err(StoreError::StoreCorrupt),
+                if !atom.scope.matches_acceptance_receipt(
+                    receipt.task_id,
+                    receipt.repository_instance_id,
+                    receipt.worktree_instance_id,
+                    &user.authorized_scope_ceiling,
+                ) {
+                    return Err(StoreError::StoreCorrupt);
                 }
             }
             UserAuthorizationMode::UserStatement => {
@@ -3169,12 +3163,6 @@ fn validate_proposal_relations(
             .get(&accepted_atom_revision_id)
             .ok_or(StoreError::StoreCorrupt)?
             .0;
-        if !matches!(
-            atom.scope,
-            AtomScope::Task { .. } | AtomScope::Repository { .. } | AtomScope::Global
-        ) {
-            return Err(StoreError::StoreCorrupt);
-        }
         let acceptance_receipt = sources.receipt;
         match &acceptance.authority_basis {
             ProposalAcceptanceAuthority::CurrentTaskExactMessage {
@@ -3254,10 +3242,7 @@ fn validate_proposal_relations(
                 let accepted_support_global = proposal.operation == ProposalOperation::Replace
                     && base.scope == AtomScope::Global
                     && support_validation_ref.is_some();
-                if !(matches!(
-                    base.scope,
-                    AtomScope::Task { .. } | AtomScope::Repository { .. }
-                ) || accepted_support_global)
+                if !(base.scope.is_local() || accepted_support_global)
                     || atom.parent_revision_id != Some(base.revision_id)
                     || atom.atom_id != base.atom_id
                     || proposal.operation == ProposalOperation::Replace && atom.kind != base.kind
@@ -3310,10 +3295,7 @@ fn validate_proposal_relations(
                     .0;
                 let accepted_support_global =
                     base.scope == AtomScope::Global && support_validation_ref.is_some();
-                if !(matches!(
-                    base.scope,
-                    AtomScope::Task { .. } | AtomScope::Repository { .. }
-                ) || accepted_support_global)
+                if !(base.scope.is_local() || accepted_support_global)
                     || atom.parent_revision_id != Some(base.revision_id)
                     || atom.atom_id != base.atom_id
                     || atom.lifecycle_status != AtomLifecycleStatus::Deprecated
@@ -3324,11 +3306,7 @@ fn validate_proposal_relations(
                 if matches!(
                     &acceptance.authority_basis,
                     ProposalAcceptanceAuthority::WebAcceptance { .. }
-                ) && (!(accepted_support_global
-                    || matches!(
-                        base.scope,
-                        AtomScope::Task { .. } | AtomScope::Repository { .. }
-                    ))
+                ) && (!(accepted_support_global || base.scope.is_local())
                     || *atom
                         != base.deprecation_successor(
                             atom.revision_id,
@@ -3669,13 +3647,7 @@ fn validate_accepted_authority(
             ProposalAcceptanceAuthority::WebAcceptance {
                 authorized_scope_ceiling,
                 ..
-            } if matches!(
-                atom.scope,
-                AtomScope::Task { .. } | AtomScope::Repository { .. }
-            ) && *authorized_scope_ceiling == atom.scope =>
-            {
-                Ok(())
-            }
+            } if atom.scope.is_local() && *authorized_scope_ceiling == atom.scope => Ok(()),
             _ => Err(StoreError::StoreCorrupt),
         };
     }

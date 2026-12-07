@@ -971,7 +971,8 @@ class App:
                     if surface == "explorer" and payload["object_kind"] == "atom_revision" and result.get("items"):
                         item = result["items"][0]
                         atom = (item["semantic_detail"].get("content") or {}).get("value")
-                        if (atom and atom["lifecycle_status"] == "active" and atom["scope"]["kind"] in ("task", "repository")):
+                        if (atom and atom["lifecycle_status"] == "active"
+                            and atom["scope"]["kind"] in ("task", "worktree", "repository")):
                             body_frontier, identity = result["read_boundary"]
                             alias = await self.backend.read_record_window(item["object_ref"], None, data_identity=identity)
                             page = alias.get("page", {})

@@ -236,13 +236,13 @@ fn authority_fields(
             if !authorized_scope_ceiling.contains(&draft.scope) {
                 return Err(SemanticServiceError::InvalidInput);
             }
-            match &draft.scope {
-                AtomScope::Task { task_id } if receipt.task_id == Some(*task_id) => {}
-                AtomScope::Repository {
-                    repository_instance_id,
-                } if receipt.repository_instance_id == Some(*repository_instance_id) => {}
-                AtomScope::Global if matches!(authorized_scope_ceiling, AtomScope::Global) => {}
-                _ => return Err(SemanticServiceError::InvalidInput),
+            if !draft.scope.matches_acceptance_receipt(
+                receipt.task_id,
+                receipt.repository_instance_id,
+                receipt.worktree_instance_id,
+                authorized_scope_ceiling,
+            ) {
+                return Err(SemanticServiceError::InvalidInput);
             }
             Ok((
                 AtomAuthority::UserExplicit,

@@ -377,15 +377,11 @@ fn prepare_drafts(
     digest_id: SemanticDigestId,
     occurred_at_us: i64,
 ) -> Vec<PreparedDraft> {
-    let atom_scope = match (episode.repository_instance_id, episode.worktree_instance_id) {
-        (Some(repository_instance_id), Some(worktree_instance_id)) => AtomScope::Worktree {
-            repository_instance_id,
-            worktree_instance_id,
-        },
-        (Some(repository_instance_id), None) => AtomScope::Repository {
+    let atom_scope = match episode.repository_instance_id {
+        Some(repository_instance_id) => AtomScope::Repository {
             repository_instance_id,
         },
-        _ => AtomScope::Task {
+        None => AtomScope::Task {
             task_id: episode.task_id,
         },
     };

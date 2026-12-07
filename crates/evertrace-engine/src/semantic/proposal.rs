@@ -611,10 +611,7 @@ impl RevisionProposalService {
                 )
         });
         if current_atom.is_some_and(|atom| {
-            !matches!(
-                atom.scope,
-                AtomScope::Task { .. } | AtomScope::Repository { .. }
-            ) && !(atom.scope == AtomScope::Global && support_linked_global)
+            !atom.scope.is_local() && !(atom.scope == AtomScope::Global && support_linked_global)
         }) {
             return Err(SemanticServiceError::UnsupportedTarget);
         }
@@ -662,19 +659,14 @@ impl RevisionProposalService {
         } if intent.is_plain_global_creation(current));
         let global_manual =
             global_web_reauthorization || global_web_support_change || global_web_creation;
-        if !matches!(
-            requested_scope,
-            AtomScope::Task { .. } | AtomScope::Repository { .. }
-        ) && !(matches!(requested_scope, AtomScope::Global) && global_manual)
+        if !requested_scope.is_local()
+            && !(matches!(requested_scope, AtomScope::Global) && global_manual)
         {
             return Err(SemanticServiceError::UnsupportedTarget);
         }
         if current.operation == ProposalOperation::Deprecate
             && !global_web_support_change
-            && !matches!(
-                requested_scope,
-                AtomScope::Task { .. } | AtomScope::Repository { .. }
-            )
+            && !requested_scope.is_local()
         {
             return Err(SemanticServiceError::UnsupportedTarget);
         }
@@ -708,11 +700,7 @@ impl RevisionProposalService {
                 )?
             }
         };
-        if !matches!(
-            atom.scope,
-            AtomScope::Task { .. } | AtomScope::Repository { .. }
-        ) && !(matches!(atom.scope, AtomScope::Global) && global_manual)
-        {
+        if !atom.scope.is_local() && !(matches!(atom.scope, AtomScope::Global) && global_manual) {
             return Err(SemanticServiceError::UnsupportedTarget);
         }
 

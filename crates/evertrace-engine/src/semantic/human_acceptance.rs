@@ -238,11 +238,7 @@ impl HumanAcceptanceService {
                 continue;
             }
             if intent.keep_core_atom.is_none()
-                && (reviewed.core_member_base().is_some()
-                    || !matches!(
-                        atom.scope,
-                        AtomScope::Task { .. } | AtomScope::Repository { .. }
-                    ))
+                && (reviewed.core_member_base().is_some() || !atom.scope.is_local())
             {
                 continue;
             }

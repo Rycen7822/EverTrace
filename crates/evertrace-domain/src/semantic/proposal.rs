@@ -116,11 +116,7 @@ impl WebAtomEdit {
             | (ProposalOperation::Reclassify, AtomProposalPayload::Reclassify { draft }) => draft,
             _ => return None,
         };
-        matches!(
-            draft.scope,
-            AtomScope::Task { .. } | AtomScope::Repository { .. }
-        )
-        .then_some(draft)
+        draft.scope.is_local().then_some(draft)
     }
 
     pub fn available(proposal: &RevisionProposal) -> bool {
@@ -236,11 +232,7 @@ pub struct HumanAtomCorrection {
 
 impl HumanAtomCorrection {
     pub fn eligible_base(base: &Atom) -> bool {
-        base.lifecycle_status == AtomLifecycleStatus::Active
-            && matches!(
-                base.scope,
-                AtomScope::Task { .. } | AtomScope::Repository { .. }
-            )
+        base.lifecycle_status == AtomLifecycleStatus::Active && base.scope.is_local()
     }
 
     pub fn replacement_value(&self, base: &Atom) -> Option<AtomValue> {
@@ -573,7 +565,7 @@ impl HumanAtomAuthoring {
         let (instance, record, manifest) = self.capture_identity();
         receipt.task_id == scope.task_id()
             && receipt.repository_instance_id == scope.repository_id()
-            && receipt.worktree_instance_id.is_none()
+            && receipt.worktree_instance_id == scope.worktree_id()
             && self
                 .canonical(proposal_id, revision)
                 .is_some_and(|canonical| {
@@ -665,20 +657,16 @@ impl WebAcceptanceIntent {
                 AtomProposalPayload::Create { draft }
                     if proposal.operation == ProposalOperation::Create
                         && proposal.eligibility == ProposalEligibility::ManualRequired
-                        && (matches!(
-                            draft.scope,
-                            AtomScope::Task { .. } | AtomScope::Repository { .. }
-                        ) || proposal.web_global_creation_draft().is_some()) =>
+                        && (draft.scope.is_local()
+                            || proposal.web_global_creation_draft().is_some()) =>
                 {
                     Some(draft.scope.clone())
                 }
                 AtomProposalPayload::Replace { draft }
                     if proposal.operation == ProposalOperation::Replace
                         && proposal.eligibility == ProposalEligibility::ManualRequired
-                        && (matches!(
-                            draft.scope,
-                            AtomScope::Task { .. } | AtomScope::Repository { .. }
-                        ) || proposal.atom_support_replacement().is_some()) =>
+                        && (draft.scope.is_local()
+                            || proposal.atom_support_replacement().is_some()) =>
                 {
                     Some(draft.scope.clone())
                 }
@@ -688,11 +676,7 @@ impl WebAcceptanceIntent {
                     Some(AtomScope::Global)
                 }
                 AtomProposalPayload::Merge { draft, .. }
-                    if proposal.operation == ProposalOperation::Merge
-                        && matches!(
-                            draft.scope,
-                            AtomScope::Task { .. } | AtomScope::Repository { .. }
-                        ) =>
+                    if proposal.operation == ProposalOperation::Merge && draft.scope.is_local() =>
                 {
                     Some(draft.scope.clone())
                 }
@@ -806,7 +790,7 @@ impl WebAcceptanceIntent {
             || !proposal.status.is_open()
             || proposal.eligibility != ProposalEligibility::ManualRequired
             || proposal.operation != ProposalOperation::Deprecate
-            || !matches!(scope, AtomScope::Task { .. } | AtomScope::Repository { .. })
+            || !scope.is_local()
             || !matches!(
                 &proposal.payload,
                 ProposalPayload::Atom(payload)
@@ -907,14 +891,12 @@ impl WebAcceptanceIntent {
                 let AtomProposalPayload::Create { draft } = payload.as_ref() else {
                     return None;
                 };
-                match &draft.scope {
-                    AtomScope::Task { .. } | AtomScope::Repository { .. } => {
-                        Some(draft.scope.clone())
-                    }
-                    AtomScope::Global if !draft.supports_revision_refs.is_empty() => {
-                        Some(AtomScope::Global)
-                    }
-                    _ => None,
+                if draft.scope.is_local() {
+                    Some(draft.scope.clone())
+                } else if !draft.supports_revision_refs.is_empty() {
+                    Some(AtomScope::Global)
+                } else {
+                    None
                 }
             }
             (ObjectDeletionTarget::Procedure { .. }, ProposalPayload::Procedure(_))
@@ -1275,16 +1257,9 @@ impl WebAcceptanceIntent {
         observation: &SourceObservation,
     ) -> bool {
         self.reviewed_scope(source).is_some_and(|scope| {
-            let worktree = match scope {
-                AtomScope::Worktree {
-                    worktree_instance_id,
-                    ..
-                } => Some(worktree_instance_id),
-                _ => None,
-            };
             receipt.task_id == scope.task_id()
                 && receipt.repository_instance_id == scope.repository_id()
-                && receipt.worktree_instance_id == worktree
+                && receipt.worktree_instance_id == scope.worktree_id()
         }) && self.canonical(source).is_some_and(|canonical| {
             human_capture_matches(
                 (source.proposal_id, source.proposal_revision_id),

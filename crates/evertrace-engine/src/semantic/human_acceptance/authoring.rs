@@ -77,7 +77,7 @@ impl HumanAcceptanceService {
         let capture_scope = AcceptanceCaptureScope {
             task_id: scope.task_id(),
             repository_id: scope.repository_id(),
-            worktree_id: None,
+            worktree_id: scope.worktree_id(),
         };
         let input = human_capture_input(
             (id, revision),

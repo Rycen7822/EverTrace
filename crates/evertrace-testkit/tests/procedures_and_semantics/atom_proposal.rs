@@ -346,7 +346,7 @@ fn web_acceptance_source(
     receipt.source_sequence_origin = Some(1);
     receipt.task_id = reviewed_scope.task_id();
     receipt.repository_instance_id = reviewed_scope.repository_id();
-    receipt.worktree_instance_id = None;
+    receipt.worktree_instance_id = reviewed_scope.worktree_id();
     receipt.close_watermark = None;
     receipt.adapter_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
     receipt.eligible_event_manifest_ref = WEB_ACCEPTANCE_EVENT_MANIFEST_REF.into();
@@ -2536,8 +2536,8 @@ fn web_acceptance_is_bound_to_one_current_proposal_revision() {
     );
 }
 
-#[test]
-fn worktree_and_global_atom_proposals_remain_manual_but_unacceptable_in_s18() {
+#[tokio::test]
+async fn worktree_atom_proposals_are_web_acceptable_while_unsupported_global_remains_blocked() {
     let temp = TempDir::new().unwrap();
     let scope = scope_fixture(temp.path());
     let (receipt, observation) = user_source(
@@ -2547,50 +2547,117 @@ fn worktree_and_global_atom_proposals_remain_manual_but_unacceptable_in_s18() {
         scope.repository.repository_id,
         scope.worktree.worktree_instance_id,
     );
+    let wt_scope = AtomScope::Worktree {
+        repository_instance_id: scope.repository.repository_id,
+        worktree_instance_id: scope.worktree.worktree_instance_id,
+    };
     let mut worktree_draft = draft(
-        AtomScope::Worktree {
-            repository_instance_id: scope.repository.repository_id,
-            worktree_instance_id: scope.worktree.worktree_instance_id,
-        },
+        wt_scope.clone(),
         AtomKind::Fact,
-        EpistemicStatus::Supported,
+        EpistemicStatus::Unverified,
         &observation,
         &receipt,
     );
-    worktree_draft.provenance = vec![AtomProvenance::ObservedExec];
+    worktree_draft.provenance = vec![AtomProvenance::LlmDerived];
     let mut global_draft = worktree_draft.clone();
     global_draft.scope = AtomScope::Global;
     global_draft.applicability_expr = ApplicabilityExpr::Constraint(ConstraintExpr::Exists {
         field: ConstraintField::AgentKind,
     });
 
+    let store_root = temp.path().join("store");
+    let mut writer = initialized_writer(&store_root, &scope, &receipt, &observation).await;
     let service = RevisionProposalService;
-    for (index, candidate) in [worktree_draft, global_draft].into_iter().enumerate() {
-        let request = SubmitProposalRequest {
-            target_kind: ProposalTargetKind::Atom,
-            target_id: None,
-            base_revision_id: None,
-            operation: ProposalOperation::Create,
-            payload: ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
-                draft: candidate,
-            })),
-            evidence_refs: vec![receipt.source_receipt_id.to_string()],
-            source_cohort_refs: vec![receipt.source_receipt_id.to_string()],
-            eligibility: ProposalEligibility::ManualRequired,
-            created_by: ProposalCreatedBy::Agent,
-        };
-        let ProposalResolution::Revision { value, .. } = service
-            .submit(
-                &SemanticCurrentView::default(),
-                command_context(10 + index as i64),
-                request,
-            )
-            .unwrap()
-        else {
-            panic!("S18 must preserve the proposal for later owners");
-        };
-        assert!(WebAcceptanceIntent::for_review(&value, 1, None).is_none());
-    }
+
+    // 1. Worktree-scoped atom proposal can be reviewed, edited, and Web-accepted into the store.
+    let wt_request = SubmitProposalRequest {
+        target_kind: ProposalTargetKind::Atom,
+        target_id: None,
+        base_revision_id: None,
+        operation: ProposalOperation::Create,
+        payload: ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
+            draft: worktree_draft,
+        })),
+        evidence_refs: vec![receipt.source_receipt_id.to_string()],
+        source_cohort_refs: vec![receipt.source_receipt_id.to_string()],
+        eligibility: ProposalEligibility::ManualRequired,
+        created_by: ProposalCreatedBy::Agent,
+    };
+    let snap = writer.project().await.unwrap();
+    let view = SemanticCurrentView::from_snapshot(&snap).unwrap();
+    let ProposalResolution::Revision {
+        value: wt_proposal,
+        command: submit_cmd,
+    } = service
+        .submit(&view, command_context(10), wt_request)
+        .unwrap()
+    else {
+        panic!("worktree manual proposal must be preserved");
+    };
+    writer.commit(&submit_cmd, 10).await.unwrap();
+    assert!(evertrace_domain::semantic::WebAtomEdit::available(
+        &wt_proposal
+    ));
+
+    let snap = writer.project().await.unwrap();
+    let view = SemanticCurrentView::from_snapshot(&snap).unwrap();
+    let intent = WebAcceptanceIntent::for_review(&wt_proposal, snap.frontier, None)
+        .expect("worktree proposal must be web-acceptable");
+    let (acc_receipt, acc_obs) = web_acceptance_source(&wt_proposal, &intent, &scope);
+    let accepted = service
+        .accept(
+            &view,
+            command_context(11),
+            wt_proposal.proposal_id,
+            AtomAcceptanceContext::Web {
+                observation: Box::new(acc_obs.clone()),
+                receipt: Box::new(acc_receipt.clone()),
+                authorized_scope_ceiling: wt_scope.clone(),
+                intent,
+            },
+        )
+        .unwrap();
+    let atomic_accept = atomic_web_accept_command(11, acc_receipt, acc_obs, &accepted.command);
+    writer.commit(&atomic_accept, 11).await.unwrap();
+
+    let after = SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
+    assert_eq!(
+        after.proposals[&wt_proposal.proposal_id].status,
+        ProposalStatus::Accepted
+    );
+    let created = after
+        .atoms
+        .values()
+        .find(|a| a.accepted_proposal_id == Some(wt_proposal.proposal_id))
+        .expect("accepted worktree atom must exist");
+    assert_eq!(created.scope, wt_scope);
+    assert_eq!(created.authority, AtomAuthority::UserExplicit);
+    assert!(evertrace_domain::semantic::HumanAtomCorrection::eligible_base(created));
+
+    // 2. Unsupported Global atom proposal remains blocked from plain Web acceptance.
+    let global_request = SubmitProposalRequest {
+        target_kind: ProposalTargetKind::Atom,
+        target_id: None,
+        base_revision_id: None,
+        operation: ProposalOperation::Create,
+        payload: ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
+            draft: global_draft,
+        })),
+        evidence_refs: vec![receipt.source_receipt_id.to_string()],
+        source_cohort_refs: vec![receipt.source_receipt_id.to_string()],
+        eligibility: ProposalEligibility::ManualRequired,
+        created_by: ProposalCreatedBy::Agent,
+    };
+    let ProposalResolution::Revision {
+        value: global_proposal,
+        ..
+    } = service
+        .submit(&after, command_context(12), global_request)
+        .unwrap()
+    else {
+        panic!("manual proposal must be preserved");
+    };
+    assert!(WebAcceptanceIntent::for_review(&global_proposal, 1, None).is_none());
 }
 
 #[test]
