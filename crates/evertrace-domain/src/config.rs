@@ -248,6 +248,20 @@ pub struct DreamingConfig {
     pub deep_min_delta: u32,
     pub deep_max_clusters_per_run: u8,
     pub deep_auto_accept_descriptive: bool,
+    pub forgetting_enabled: bool,
+    pub forgetting_sweep_interval: DurationValue,
+    pub forgetting_proposal_expire_after: DurationValue,
+    pub forgetting_proposal_max_defers: u8,
+    pub forgetting_ephemeral_dormant_after: DurationValue,
+    pub forgetting_probationary_dormant_after: DurationValue,
+    pub forgetting_probationary_min_usages_no_positive: u8,
+    pub forgetting_atom_fade_after: DurationValue,
+    pub forgetting_fade_max_penalty_pct: u8,
+    pub forgetting_atom_dormant_after: DurationValue,
+    pub forgetting_atom_extended_dormant_after: DurationValue,
+    pub forgetting_atom_extension_min_strong_uses: u32,
+    pub forgetting_weak_refresh_bonus: DurationValue,
+    pub forgetting_weak_refresh_max_streak: u8,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -372,6 +386,20 @@ impl Default for DreamingConfig {
             deep_min_delta: 5,
             deep_max_clusters_per_run: 6,
             deep_auto_accept_descriptive: true,
+            forgetting_enabled: true,
+            forgetting_sweep_interval: duration("6h"),
+            forgetting_proposal_expire_after: duration("7d"),
+            forgetting_proposal_max_defers: 2,
+            forgetting_ephemeral_dormant_after: duration("3d"),
+            forgetting_probationary_dormant_after: duration("14d"),
+            forgetting_probationary_min_usages_no_positive: 3,
+            forgetting_atom_fade_after: duration("7d"),
+            forgetting_fade_max_penalty_pct: 30,
+            forgetting_atom_dormant_after: duration("30d"),
+            forgetting_atom_extended_dormant_after: duration("60d"),
+            forgetting_atom_extension_min_strong_uses: 3,
+            forgetting_weak_refresh_bonus: duration("3d"),
+            forgetting_weak_refresh_max_streak: 3,
         }
     }
 }
@@ -607,6 +635,7 @@ fn validate(config: &ConfigFile) -> Result<(), ConfigError> {
         32,
         "dreaming.deep_max_clusters_per_run",
     )?;
+    validate_forgetting_config(&config.dreaming)?;
     if !(3..=256).contains(&config.procedure.stable_min_outcome_supported) {
         return Err(ConfigError::OutOfRange(
             "procedure.stable_min_outcome_supported",
@@ -778,6 +807,102 @@ fn validate(config: &ConfigFile) -> Result<(), ConfigError> {
         86_400,
         "llm.daily_wall_time_budget",
     )?;
+    Ok(())
+}
+
+fn validate_forgetting_config(dreaming: &DreamingConfig) -> Result<(), ConfigError> {
+    range_duration(
+        dreaming.forgetting_sweep_interval,
+        60,
+        2_592_000,
+        "dreaming.forgetting_sweep_interval",
+    )?;
+    range_duration(
+        dreaming.forgetting_proposal_expire_after,
+        3_600,
+        31_536_000,
+        "dreaming.forgetting_proposal_expire_after",
+    )?;
+    range_u64(
+        u64::from(dreaming.forgetting_proposal_max_defers),
+        1,
+        32,
+        "dreaming.forgetting_proposal_max_defers",
+    )?;
+    range_duration(
+        dreaming.forgetting_ephemeral_dormant_after,
+        3_600,
+        31_536_000,
+        "dreaming.forgetting_ephemeral_dormant_after",
+    )?;
+    range_duration(
+        dreaming.forgetting_probationary_dormant_after,
+        3_600,
+        31_536_000,
+        "dreaming.forgetting_probationary_dormant_after",
+    )?;
+    range_u64(
+        u64::from(dreaming.forgetting_probationary_min_usages_no_positive),
+        1,
+        64,
+        "dreaming.forgetting_probationary_min_usages_no_positive",
+    )?;
+    range_duration(
+        dreaming.forgetting_atom_fade_after,
+        3_600,
+        31_536_000,
+        "dreaming.forgetting_atom_fade_after",
+    )?;
+    range_u64(
+        u64::from(dreaming.forgetting_fade_max_penalty_pct),
+        0,
+        50,
+        "dreaming.forgetting_fade_max_penalty_pct",
+    )?;
+    range_duration(
+        dreaming.forgetting_atom_dormant_after,
+        3_600,
+        31_536_000,
+        "dreaming.forgetting_atom_dormant_after",
+    )?;
+    range_duration(
+        dreaming.forgetting_atom_extended_dormant_after,
+        3_600,
+        31_536_000,
+        "dreaming.forgetting_atom_extended_dormant_after",
+    )?;
+    range_u64(
+        u64::from(dreaming.forgetting_atom_extension_min_strong_uses),
+        1,
+        1_000,
+        "dreaming.forgetting_atom_extension_min_strong_uses",
+    )?;
+    range_duration(
+        dreaming.forgetting_weak_refresh_bonus,
+        60,
+        2_592_000,
+        "dreaming.forgetting_weak_refresh_bonus",
+    )?;
+    range_u64(
+        u64::from(dreaming.forgetting_weak_refresh_max_streak),
+        0,
+        32,
+        "dreaming.forgetting_weak_refresh_max_streak",
+    )?;
+    if dreaming.forgetting_atom_fade_after.seconds()
+        >= dreaming.forgetting_atom_dormant_after.seconds()
+    {
+        return Err(ConfigError::OutOfRange(
+            "dreaming.forgetting_atom_fade_after",
+        ));
+    }
+    if dreaming.forgetting_atom_dormant_after.seconds()
+        > dreaming.forgetting_atom_extended_dormant_after.seconds()
+    {
+        return Err(ConfigError::OutOfRange(
+            "dreaming.forgetting_atom_extended_dormant_after",
+        ));
+    }
     Ok(())
 }
 
@@ -1054,6 +1179,54 @@ mod tests {
             assert!(
                 EffectiveConfig::parse_toml(invalid).is_err(),
                 "expected invalid deep dream config: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn mechanical_forgetting_config_defaults_and_bounds() {
+        let default_cfg = EffectiveConfig::default();
+        let dreaming = &default_cfg.config().dreaming;
+        assert!(dreaming.forgetting_enabled);
+        assert_eq!(dreaming.forgetting_sweep_interval.seconds(), 6 * 3_600);
+        assert_eq!(
+            dreaming.forgetting_proposal_expire_after.seconds(),
+            7 * 86_400
+        );
+        assert_eq!(dreaming.forgetting_proposal_max_defers, 2);
+        assert_eq!(
+            dreaming.forgetting_ephemeral_dormant_after.seconds(),
+            3 * 86_400
+        );
+        assert_eq!(
+            dreaming.forgetting_probationary_dormant_after.seconds(),
+            14 * 86_400
+        );
+        assert_eq!(dreaming.forgetting_probationary_min_usages_no_positive, 3);
+        assert_eq!(dreaming.forgetting_atom_fade_after.seconds(), 7 * 86_400);
+        assert_eq!(dreaming.forgetting_fade_max_penalty_pct, 30);
+        assert_eq!(
+            dreaming.forgetting_atom_dormant_after.seconds(),
+            30 * 86_400
+        );
+        assert_eq!(
+            dreaming.forgetting_atom_extended_dormant_after.seconds(),
+            60 * 86_400
+        );
+        assert_eq!(dreaming.forgetting_atom_extension_min_strong_uses, 3);
+        assert_eq!(dreaming.forgetting_weak_refresh_bonus.seconds(), 3 * 86_400);
+        assert_eq!(dreaming.forgetting_weak_refresh_max_streak, 3);
+
+        for invalid in [
+            "config_version = 1\n[dreaming]\nforgetting_fade_max_penalty_pct = 51\n",
+            "config_version = 1\n[dreaming]\nforgetting_atom_fade_after = \"30d\"\nforgetting_atom_dormant_after = \"30d\"\n",
+            "config_version = 1\n[dreaming]\nforgetting_atom_dormant_after = \"61d\"\nforgetting_atom_extended_dormant_after = \"60d\"\n",
+            "config_version = 1\n[dreaming]\nforgetting_proposal_max_defers = 0\n",
+            "config_version = 1\n[dreaming]\nforgetting_probationary_min_usages_no_positive = 0\n",
+        ] {
+            assert!(
+                EffectiveConfig::parse_toml(invalid).is_err(),
+                "expected invalid mechanical forgetting config: {invalid}"
             );
         }
     }

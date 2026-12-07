@@ -575,6 +575,7 @@ async fn handle_act(
             )
             .await
         }
+        HumanActionRequest::WebWakeMemory { .. } => return Err(ErrorCode::Internal),
         HumanActionRequest::WebSupportReplace {
             expected_validation_revision_id,
             support_revisions,

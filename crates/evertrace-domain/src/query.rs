@@ -3230,6 +3230,24 @@ impl MemoryTimeRange {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryVitalityState {
+    Active,
+    Fading,
+    Dormant,
+}
+
+impl MemoryVitalityState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Fading => "fading",
+            Self::Dormant => "dormant",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryBrowseQuery {
@@ -3240,6 +3258,8 @@ pub struct MemoryBrowseQuery {
     pub epistemic_status: Option<crate::semantic::EpistemicStatus>,
     pub authority: Option<crate::semantic::AtomAuthority>,
     pub atom_lifecycle: Option<crate::semantic::AtomLifecycleStatus>,
+    #[serde(default)]
+    pub vitality: Option<MemoryVitalityState>,
     #[serde(default)]
     pub time_range: Option<MemoryTimeRange>,
 }
@@ -3629,6 +3649,7 @@ impl MemoryOverviewQuery {
             epistemic_status: None,
             authority: None,
             atom_lifecycle: None,
+            vitality: None,
             time_range: self.time_range.clone(),
         }
     }
@@ -3648,6 +3669,16 @@ impl MemoryBrowseQuery {
         ) && (self.epistemic_status.is_some()
             || self.authority.is_some()
             || self.atom_lifecycle.is_some())
+        {
+            return Err(QueryError::Invalid);
+        }
+        if self.vitality.is_some()
+            && !matches!(
+                self.kind,
+                MemoryReadingKind::All
+                    | MemoryReadingKind::FactsAndConstraints
+                    | MemoryReadingKind::Methods
+            )
         {
             return Err(QueryError::Invalid);
         }

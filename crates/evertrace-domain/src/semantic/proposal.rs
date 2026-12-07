@@ -1337,6 +1337,17 @@ fn human_capture_matches(
             .is_ok_and(|expected| observation.payload_fingerprint == hex(&expected))
 }
 
+pub const MECHANICAL_FORGETTING_REASON_PREFIX: &str = "dream_mechanical_";
+pub const MECHANICAL_FORGETTING_EXPIRED_REASON: &str = "dream_mechanical_expired";
+pub const MECHANICAL_FORGETTING_DEFERRED_LIMIT_REASON: &str = "dream_mechanical_deferred_limit";
+
+pub fn is_mechanical_forgetting_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        MECHANICAL_FORGETTING_EXPIRED_REASON | MECHANICAL_FORGETTING_DEFERRED_LIMIT_REASON
+    )
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalTargetKind {
@@ -2558,10 +2569,10 @@ impl RevisionProposal {
         }
         next.validate()?;
         if self.created_by == ProposalCreatedBy::User
-            && next
-                .review_reason
-                .as_deref()
-                .is_some_and(|reason| reason.starts_with("deep_dream_"))
+            && next.review_reason.as_deref().is_some_and(|reason| {
+                reason.starts_with("deep_dream_")
+                    || reason.starts_with(MECHANICAL_FORGETTING_REASON_PREFIX)
+            })
         {
             return Err(SemanticError::InvalidProposalSuccessor);
         }
@@ -2578,6 +2589,9 @@ impl RevisionProposal {
             ProposalStatus::Accepted | ProposalStatus::Rejected | ProposalStatus::Superseded
         ) {
             return Err(SemanticError::InvalidProposalSuccessor);
+        }
+        if self.is_mechanical_expiry_reject(next) {
+            return Ok(());
         }
         if self.status == ProposalStatus::Deferred {
             let condition_changed = self.waiting_on != next.waiting_on
@@ -2653,6 +2667,30 @@ impl RevisionProposal {
             }
         }
         Ok(())
+    }
+
+    fn is_mechanical_expiry_reject(&self, next: &Self) -> bool {
+        self.created_by == ProposalCreatedBy::Agent
+            && next.created_by == ProposalCreatedBy::Agent
+            && matches!(
+                self.status,
+                ProposalStatus::Pending | ProposalStatus::Deferred
+            )
+            && next.status == ProposalStatus::Rejected
+            && next.acceptance.is_none()
+            && next.waiting_on.is_empty()
+            && next
+                .review_reason
+                .as_deref()
+                .is_some_and(is_mechanical_forgetting_reason)
+            && self.base_revision_id == next.base_revision_id
+            && self.operation == next.operation
+            && self.payload == next.payload
+            && self.source_cohort_refs == next.source_cohort_refs
+            && self.source_cohort_hash == next.source_cohort_hash
+            && self.fingerprint == next.fingerprint
+            && self.eligibility == next.eligibility
+            && contains_all(&next.evidence_refs, &self.evidence_refs)
     }
 
     /// A bounded background review preserves the Inbox identity and cannot
@@ -3146,12 +3184,60 @@ mod asset_reconcile_tests {
         proc_rejected.reviewed_at_us = Some(2_000);
         assert!(proc_before.validate_successor(&proc_rejected).is_ok());
 
+        // Mechanical forgetting can close Agent Pending or Deferred proposals as Rejected.
+        let mut proc_deferred = proc_before.clone();
+        proc_deferred.proposal_revision_id = RevisionId::new_v7();
+        proc_deferred.parent_proposal_revision_id = Some(proc_before.proposal_revision_id);
+        proc_deferred.status = ProposalStatus::Deferred;
+        proc_deferred.waiting_on = vec![ProposalWaitingOn::NewEvidence];
+        proc_deferred.review_reason = Some("deep_dream_v1".into());
+        proc_deferred.reviewed_at_us = Some(2_000);
+        assert!(proc_before.validate_successor(&proc_deferred).is_ok());
+
+        for (base, reason) in [
+            (&proc_before, MECHANICAL_FORGETTING_EXPIRED_REASON),
+            (&proc_deferred, MECHANICAL_FORGETTING_EXPIRED_REASON),
+            (&proc_deferred, MECHANICAL_FORGETTING_DEFERRED_LIMIT_REASON),
+        ] {
+            let mut expired = base.clone();
+            expired.proposal_revision_id = RevisionId::new_v7();
+            expired.parent_proposal_revision_id = Some(base.proposal_revision_id);
+            expired.status = ProposalStatus::Rejected;
+            expired.waiting_on.clear();
+            expired.review_reason = Some(reason.into());
+            expired.reviewed_at_us = Some(3_000);
+            assert!(base.validate_successor(&expired).is_ok());
+        }
+
+        // Mechanical forgetting cannot expire Deferred with an unapproved reason.
+        let mut bad_reason = proc_deferred.clone();
+        bad_reason.proposal_revision_id = RevisionId::new_v7();
+        bad_reason.parent_proposal_revision_id = Some(proc_deferred.proposal_revision_id);
+        bad_reason.status = ProposalStatus::Rejected;
+        bad_reason.waiting_on.clear();
+        bad_reason.review_reason = Some("dream_mechanical_other".into());
+        bad_reason.reviewed_at_us = Some(3_000);
+        assert_eq!(
+            proc_deferred.validate_successor(&bad_reason),
+            Err(SemanticError::InvalidProposalSuccessor)
+        );
+
         // Deep Dream must never reject, defer, or supersede User-created proposals.
         let mut user_prop = proc_before.clone();
         user_prop.created_by = ProposalCreatedBy::User;
         for (status, waiting_on, reason) in [
             (ProposalStatus::Rejected, Vec::new(), "deep_dream_v1"),
             (ProposalStatus::Rejected, Vec::new(), "deep_dream_v1:stale"),
+            (
+                ProposalStatus::Rejected,
+                Vec::new(),
+                MECHANICAL_FORGETTING_EXPIRED_REASON,
+            ),
+            (
+                ProposalStatus::Rejected,
+                Vec::new(),
+                MECHANICAL_FORGETTING_DEFERRED_LIMIT_REASON,
+            ),
             (
                 ProposalStatus::Deferred,
                 vec![ProposalWaitingOn::NewEvidence],

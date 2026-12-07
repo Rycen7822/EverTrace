@@ -50,6 +50,7 @@ pub async fn read_memories_batch_kind(
                     epistemic_status: None,
                     authority: None,
                     atom_lifecycle: None,
+                    vitality: None,
                     time_range: None,
                 }),
                 after: None,

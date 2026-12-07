@@ -163,6 +163,17 @@ pub enum RepositoryAccessAction {
     Rescan,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VitalityWakeTarget {
+    Atom {
+        atom_id: evertrace_domain::ids::AtomId,
+    },
+    Procedure {
+        procedure_id: evertrace_domain::ids::ProcedureId,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HumanActionRequest {
@@ -206,6 +217,9 @@ pub enum HumanActionRequest {
     },
     WebProcedureSuspend {
         expected_revision_id: RevisionId,
+    },
+    WebWakeMemory {
+        target: VitalityWakeTarget,
     },
     WebMarkNewAttempt {
         expected_attempt_revision_id: RevisionId,
@@ -885,6 +899,7 @@ impl HumanGovernanceRequest {
                 Self::Act {
                     action: HumanActionRequest::RepositoryAccess { .. }
                         | HumanActionRequest::ForgetObject { .. }
+                        | HumanActionRequest::WebWakeMemory { .. }
                         | HumanActionRequest::PurgeRepository { .. }
                         | HumanActionRequest::CreateBackup
                         | HumanActionRequest::VerifyBackup { .. }
@@ -1034,6 +1049,7 @@ impl HumanActionRequest {
             Self::WebProposalDisposition { review, .. } => valid_hex(&review.expected_digest),
             Self::WebNegativeRevision { .. }
             | Self::WebProcedureSuspend { .. }
+            | Self::WebWakeMemory { .. }
             | Self::WebMarkNewAttempt { .. }
             | Self::WebResolveCompeting { .. } => true,
             Self::WebNegativeReview { decision, .. } => {
