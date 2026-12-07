@@ -71,21 +71,28 @@ struct CaptureAndCommitContext<'a> {
 enum ParsedRecoveryCommand {
     Codex(evertrace_codex::recovery::CodexLocalCommandPayload),
     PiBash { command: String, cwd: String },
+    PiCustomTool { tool_name: String, cwd: String },
 }
 
 impl ParsedRecoveryCommand {
     fn cwd(&self) -> &str {
         match self {
             Self::Codex(command) => &command.cwd,
-            Self::PiBash { cwd, .. } => cwd,
+            Self::PiBash { cwd, .. } | Self::PiCustomTool { cwd, .. } => cwd,
         }
     }
 }
 
-fn parse_pi_bash_barrier_payload(raw: &str, observed_cwd: &str) -> Option<ParsedRecoveryCommand> {
-    let (command, cwd) = evertrace_pi::recovery::parse_pi_bash_payload(raw)?;
-    Some(ParsedRecoveryCommand::PiBash {
-        command,
+fn parse_pi_barrier_payload(raw: &str, observed_cwd: &str) -> Option<ParsedRecoveryCommand> {
+    if let Some((command, cwd)) = evertrace_pi::recovery::parse_pi_bash_payload(raw) {
+        return Some(ParsedRecoveryCommand::PiBash {
+            command,
+            cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
+        });
+    }
+    let (tool_name, cwd) = evertrace_pi::recovery::parse_pi_custom_tool_payload(raw)?;
+    Some(ParsedRecoveryCommand::PiCustomTool {
+        tool_name,
         cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
     })
 }
@@ -118,6 +125,13 @@ fn classify_recovery_command(
                     known_worktree_roots,
                     protected_paths,
                 },
+            )
+        }
+        ParsedRecoveryCommand::PiCustomTool { tool_name, cwd } => {
+            evertrace_pi::recovery::classify_pi_custom_tool(
+                tool_name,
+                std::path::Path::new(cwd),
+                &worktree_root,
             )
         }
     }
@@ -391,7 +405,7 @@ impl RecoveryBarrierService {
                 )
             }
             evertrace_domain::evidence::EvidenceSourceKind::PiHook => {
-                parse_pi_bash_barrier_payload(raw, &candidate.observed_cwd)
+                parse_pi_barrier_payload(raw, &candidate.observed_cwd)
                     .ok_or(RecoveryError::NotAdmitted)?
             }
             _ => return Err(RecoveryError::NotAdmitted),

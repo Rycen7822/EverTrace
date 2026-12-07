@@ -2949,6 +2949,90 @@ async fn pi_bash_recovery_barrier_captures_single_and_chained_and_rejects_comple
         .unwrap_err();
     assert_eq!(trunc_err, evertrace_engine::RecoveryError::Probe);
 
+    // 6. Non-read-only Pi custom tool captures a Complete recovery bundle; read-only `read` is NotAdmitted.
+    let (req_custom, mut input_custom) = make_pi_input(8_u64, "", false);
+    input_custom.raw_payload = serde_json::to_vec(&serde_json::json!({
+        "host_kind": "pi",
+        "cwd": worktree.to_string_lossy(),
+        "hook_event_name": "PreToolUse",
+        "model": "claude-sonnet-4-5",
+        "permission_mode": "default",
+        "session_id": "pi-recovery-session",
+        "tool_name": "deploy_patch",
+        "tool_use_id": "call_8",
+        "tool_input": { "path": "sub/tracked.txt" },
+        "transcript_path": null,
+        "turn_id": "turn-1",
+    }))
+    .unwrap();
+    let mut rt = CaptureRuntime::open(snapshot.clone()).unwrap();
+    let CaptureOutcome::Durable {
+        spool_record_id: spool_custom,
+        recovery_preflight: Some(loc_custom),
+        ..
+    } = rt
+        .capture_with_recovery_preflight(input_custom, preflight(&req_custom, &worktree))
+        .unwrap()
+    else {
+        panic!("expected durable preflight for custom Pi tool");
+    };
+    drop(rt);
+    let ack_custom = barrier
+        .handle(evertrace_engine::RecoveryBarrierLocator {
+            spool_record_id: spool_custom,
+            recovery_capture_request_id: loc_custom.request_id,
+            pending_revision_id: loc_custom.pending_revision_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack_custom.status, RecoveryRequestStatus::Complete);
+    let current_custom =
+        RecoveryCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+    assert_eq!(
+        current_custom
+            .terminal_request(loc_custom.request_id)
+            .unwrap()
+            .destructive_class,
+        DestructiveClass::UnclassifiedToolMutation
+    );
+
+    let (req_ro, mut input_ro) = make_pi_input(9_u64, "", false);
+    input_ro.raw_payload = serde_json::to_vec(&serde_json::json!({
+        "host_kind": "pi",
+        "cwd": worktree.to_string_lossy(),
+        "hook_event_name": "PreToolUse",
+        "model": "claude-sonnet-4-5",
+        "permission_mode": "default",
+        "session_id": "pi-recovery-session",
+        "tool_name": "read",
+        "tool_use_id": "call_9",
+        "tool_input": { "path": "sub/tracked.txt" },
+        "transcript_path": null,
+        "turn_id": "turn-1",
+    }))
+    .unwrap();
+    let mut rt = CaptureRuntime::open(snapshot.clone()).unwrap();
+    let CaptureOutcome::Durable {
+        spool_record_id: spool_ro,
+        recovery_preflight: Some(loc_ro),
+        ..
+    } = rt
+        .capture_with_recovery_preflight(input_ro, preflight(&req_ro, &worktree))
+        .unwrap()
+    else {
+        panic!("expected durable preflight for read-only Pi tool");
+    };
+    drop(rt);
+    let ro_err = barrier
+        .handle(evertrace_engine::RecoveryBarrierLocator {
+            spool_record_id: spool_ro,
+            recovery_capture_request_id: loc_ro.request_id,
+            pending_revision_id: loc_ro.pending_revision_id,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(ro_err, evertrace_engine::RecoveryError::NotAdmitted);
+
     drop(tiny_barrier);
     drop(barrier);
     drop(handle);

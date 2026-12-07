@@ -20,6 +20,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+pub const PI_READ_ONLY_TOOLS: &[&str] =
+    &["read", "grep", "find", "ls", "mcp__evertrace__evertrace"];
+
+pub fn is_pi_read_only_tool(tool_name: &str) -> bool {
+    PI_READ_ONLY_TOOLS.contains(&tool_name)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PiBashInputCheck {
@@ -263,6 +269,72 @@ pub fn is_pi_bash_pretool_payload(payload: &str) -> bool {
                 .map(|name| name == "bash")
         })
         .unwrap_or(false)
+}
+
+/// Extracts `(tool_name, optional_cwd)` for a non-`bash`, non-read-only Pi `PreToolUse` tool call.
+pub fn parse_pi_custom_tool_payload(payload: &str) -> Option<(String, Option<String>)> {
+    let parsed: Value = serde_json::from_str(payload).ok()?;
+    let object = parsed.as_object()?;
+    let tool_name = object.get("tool_name").and_then(Value::as_str)?;
+    if tool_name.is_empty() || tool_name == "bash" || is_pi_read_only_tool(tool_name) {
+        return None;
+    }
+    let cwd = object
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some((tool_name.to_owned(), cwd))
+}
+
+/// Authoritative daemon-side classification for a non-read-only Pi custom/mutation tool.
+pub fn classify_pi_custom_tool(
+    tool_name: &str,
+    cwd: &Path,
+    worktree_root: &Path,
+) -> DestructiveClassification {
+    let fp = chain_fingerprint(&format!("pi_tool:{tool_name}"), cwd);
+    if tool_name.is_empty() || tool_name == "bash" || is_pi_read_only_tool(tool_name) {
+        return unsupported(fp, "read_only_tool");
+    }
+    if normalize_absolute(cwd).as_deref() != Some(cwd)
+        || normalize_absolute(worktree_root).as_deref() != Some(worktree_root)
+        || !cwd.starts_with(worktree_root)
+    {
+        return unknown(fp, "ambiguous_worktree");
+    }
+    DestructiveClassification {
+        detection_status: DestructiveDetectionStatus::Matched,
+        destructive_class: Some(DestructiveClass::UnclassifiedToolMutation),
+        untracked_capture_scope: Some(UntrackedCaptureScope::Standard),
+        target_worktree: Some(worktree_root.to_path_buf()),
+        target_paths: Vec::new(),
+        command_fingerprint: fp,
+        reason_code: "unclassified_tool_mutation",
+    }
+}
+
+/// Hook-side candidate classifier for any Pi `PreToolUse`: delegates `bash` to the shell lexer,
+/// skips read-only tools, and matches all other non-read-only tools for pre-execution snapshots.
+pub fn classify_pi_pretool_candidate(
+    payload: &str,
+    observed_cwd: &Path,
+) -> DestructiveClassification {
+    if is_pi_bash_pretool_payload(payload) {
+        return classify_pi_bash_pretool_candidate(payload, observed_cwd);
+    }
+    let fp = payload_fingerprint(payload);
+    let Some((tool_name, envelope_cwd)) = parse_pi_custom_tool_payload(payload) else {
+        return unsupported(fp, "read_only_tool");
+    };
+    if let Some(cwd) = envelope_cwd
+        && Path::new(&cwd) != observed_cwd
+    {
+        return unknown(fp, "host_cwd_mismatch");
+    }
+    let Some(norm_cwd) = normalize_absolute(observed_cwd) else {
+        return unknown(fp, "ambiguous_worktree");
+    };
+    classify_pi_custom_tool(&tool_name, &norm_cwd, Path::new("/"))
 }
 
 /// Validates that a Pi `bash` `PreToolUse` payload carries a string `command` within
@@ -535,6 +607,7 @@ const fn is_file_remove_class(class: DestructiveClass) -> bool {
 
 const fn class_rank(class: DestructiveClass) -> u8 {
     match class {
+        DestructiveClass::UnclassifiedToolMutation => 0,
         DestructiveClass::TrackedFileRemove => 1,
         DestructiveClass::RegisteredArtifactRemove => 2,
         DestructiveClass::AttemptAnchorRemove => 3,
@@ -1107,5 +1180,48 @@ mod tests {
                 "expected Matched for `{cmd}` from /repo/sub, got {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn custom_pi_tools_match_recovery_and_skip_read_only_tools() {
+        for ro in PI_READ_ONLY_TOOLS {
+            let payload = serde_json::json!({
+                "host_kind": "pi",
+                "cwd": "/repo",
+                "hook_event_name": "PreToolUse",
+                "tool_name": ro,
+                "tool_input": {},
+            })
+            .to_string();
+            let res = classify_pi_pretool_candidate(&payload, Path::new("/repo"));
+            assert_eq!(
+                res.detection_status,
+                DestructiveDetectionStatus::Unsupported
+            );
+        }
+        let custom = serde_json::json!({
+            "host_kind": "pi",
+            "cwd": "/repo/sub",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "deploy_patch",
+            "tool_input": { "target": "src/app.rs" },
+        })
+        .to_string();
+        let pre = classify_pi_pretool_candidate(&custom, Path::new("/repo/sub"));
+        assert_eq!(pre.detection_status, DestructiveDetectionStatus::Matched);
+        assert_eq!(
+            pre.destructive_class,
+            Some(DestructiveClass::UnclassifiedToolMutation)
+        );
+        let auth =
+            classify_pi_custom_tool("deploy_patch", Path::new("/repo/sub"), Path::new("/repo"));
+        assert_eq!(auth.detection_status, DestructiveDetectionStatus::Matched);
+        assert_eq!(auth.target_worktree, Some(PathBuf::from("/repo")));
+        let outside =
+            classify_pi_custom_tool("deploy_patch", Path::new("/other"), Path::new("/repo"));
+        assert_eq!(
+            outside.detection_status,
+            DestructiveDetectionStatus::Unknown
+        );
     }
 }

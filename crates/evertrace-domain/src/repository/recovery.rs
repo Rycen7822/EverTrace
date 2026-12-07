@@ -28,6 +28,7 @@ pub enum DestructiveClass {
     TrackedFileRemove,
     AttemptAnchorRemove,
     RegisteredArtifactRemove,
+    UnclassifiedToolMutation,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
