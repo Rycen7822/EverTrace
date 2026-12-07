@@ -12,6 +12,7 @@ pub mod fts;
 pub mod journal;
 pub mod objects;
 pub mod optimize;
+pub(crate) mod payload_codec;
 pub mod projections;
 pub mod purge;
 pub mod query;

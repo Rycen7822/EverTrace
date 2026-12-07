@@ -5484,7 +5484,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v4_to_v5_auto_migration_fast_boot_and_tampered_digest_fallback() {
+    async fn v4_and_v5_to_v6_auto_migration_fast_boot_and_tampered_digest_fallback() {
         use crate::command::{
             DirtyTarget, DirtyTargetKind, JournalEventDraft, JournalPayload, OutboxEntry,
             SourceIngestWatermark,
@@ -5703,16 +5703,184 @@ mod tests {
         assert_eq!(repaired.project().await.unwrap(), expected_objects);
         repaired.shutdown().await.unwrap();
 
-        // 3. Downgrade physical schema to USER_VERSION = 4 (NULL session_id, v4 store_meta,
-        //    no v5 indexes) and verify automatic atomic in-place v4 -> v5 migration.
+        // 3. Verify newly written v6 payloads are stored as zstd BLOBs on ROWID tables.
         {
             let db_path = crate::connection::sqlite_path(&root);
             let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let blob_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM object_rows WHERE typeof(payload_json) = 'blob'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                blob_count > 0,
+                "expected zstd-compressed BLOB payloads in v6"
+            );
+        }
+
+        // 4. Downgrade physical schema to USER_VERSION = 5 (WITHOUT ROWID + plain TEXT payloads)
+        //    and verify automatic atomic in-place v5 -> v6 migration preserves sealed fast-boot.
+        {
+            let db_path = crate::connection::sqlite_path(&root);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            crate::payload_codec::register_payload_functions(&conn).unwrap();
             conn.execute_batch(concat!(
                 "BEGIN IMMEDIATE;\n",
-                "DROP INDEX object_rows_kind_session_idx;\n",
-                "DROP INDEX object_rows_kind_repo_idx;\n",
-                "UPDATE object_rows SET session_id = NULL WHERE object_kind = 'source_receipt';\n",
+                "ALTER TABLE journal_events RENAME TO journal_events_v6;\n",
+                "CREATE TABLE journal_events (\n",
+                "  seq BLOB NOT NULL PRIMARY KEY CHECK (length(seq) = 8),\n",
+                "  event_id TEXT NOT NULL UNIQUE,\n",
+                "  command_id TEXT NOT NULL,\n",
+                "  command_hash BLOB NOT NULL CHECK (length(command_hash) = 32),\n",
+                "  ordinal INTEGER NOT NULL,\n",
+                "  command_event_count INTEGER NOT NULL,\n",
+                "  event_type TEXT NOT NULL,\n",
+                "  record_class TEXT NOT NULL,\n",
+                "  project_id TEXT,\n",
+                "  repository_id TEXT,\n",
+                "  worktree_id TEXT,\n",
+                "  task_id TEXT,\n",
+                "  workstream_id TEXT,\n",
+                "  session_id TEXT,\n",
+                "  execution_lane_id TEXT,\n",
+                "  occurred_at_us INTEGER NOT NULL,\n",
+                "  ingested_at_us INTEGER NOT NULL,\n",
+                "  source_kind TEXT NOT NULL,\n",
+                "  payload_schema INTEGER NOT NULL,\n",
+                "  payload_json TEXT NOT NULL,\n",
+                "  content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),\n",
+                "  causation_id TEXT,\n",
+                "  correlation_id TEXT,\n",
+                "  effective_config_hash BLOB NOT NULL CHECK (length(effective_config_hash) = 32),\n",
+                "  algorithm_revision TEXT NOT NULL,\n",
+                "  UNIQUE (command_id, ordinal)\n",
+                ") WITHOUT ROWID;\n",
+                "INSERT INTO journal_events SELECT seq, event_id, command_id, command_hash, ordinal, ",
+                "command_event_count, event_type, record_class, project_id, repository_id, worktree_id, ",
+                "task_id, workstream_id, session_id, execution_lane_id, occurred_at_us, ingested_at_us, ",
+                "source_kind, payload_schema, ev_json(payload_json), content_hash, causation_id, ",
+                "correlation_id, effective_config_hash, algorithm_revision FROM journal_events_v6;\n",
+                "DROP TABLE journal_events_v6;\n",
+                "ALTER TABLE object_rows RENAME TO object_rows_v6;\n",
+                "CREATE TABLE object_rows (\n",
+                "  row_id TEXT NOT NULL PRIMARY KEY,\n",
+                "  row_class TEXT NOT NULL CHECK (row_class IN ('object', 'runtime', 'projection')),\n",
+                "  object_family TEXT,\n",
+                "  object_kind TEXT,\n",
+                "  object_id TEXT,\n",
+                "  current_revision_id TEXT,\n",
+                "  lifecycle TEXT,\n",
+                "  epistemic TEXT,\n",
+                "  authority TEXT,\n",
+                "  publication_state TEXT,\n",
+                "  support_state TEXT,\n",
+                "  project_id TEXT,\n",
+                "  repository_id TEXT,\n",
+                "  worktree_id TEXT,\n",
+                "  task_id TEXT,\n",
+                "  workstream_id TEXT,\n",
+                "  session_id TEXT,\n",
+                "  payload_json TEXT NOT NULL,\n",
+                "  source_event_seq BLOB NOT NULL CHECK (length(source_event_seq) = 8),\n",
+                "  projection_generation BLOB NOT NULL CHECK (length(projection_generation) = 8),\n",
+                "  CHECK (row_class <> 'object' OR (object_family IS NOT NULL AND object_id IS NOT NULL)),\n",
+                "  CHECK (row_class = 'object' OR (object_family IS NULL AND object_id IS NULL))\n",
+                ") WITHOUT ROWID;\n",
+                "INSERT INTO object_rows SELECT row_id, row_class, object_family, object_kind, object_id, ",
+                "current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, ",
+                "project_id, repository_id, worktree_id, task_id, workstream_id, session_id, ",
+                "ev_json(payload_json), source_event_seq, projection_generation FROM object_rows_v6;\n",
+                "DROP TABLE object_rows_v6;\n",
+                "CREATE INDEX object_rows_kind_session_idx ON object_rows (object_kind, session_id) ",
+                "WHERE session_id IS NOT NULL;\n",
+                "CREATE INDEX object_rows_kind_repo_idx ON object_rows (object_kind, repository_id) ",
+                "WHERE object_kind IN ('source_receipt', 'evidence_surface');\n",
+                "UPDATE store_meta SET schema_version = 5 WHERE id = 1;\n",
+                "COMMIT;",
+            ))
+            .unwrap();
+            conn.pragma_update(None, "user_version", 5_i64).unwrap();
+        }
+        let migrated_v5 = JournalWriter::open(&root).await.unwrap();
+        assert_eq!(migrated_v5.project().await.unwrap(), expected_objects);
+        migrated_v5.shutdown().await.unwrap();
+
+        // 5. Downgrade physical schema all the way to USER_VERSION = 4 (WITHOUT ROWID, NULL
+        //    session_id, v4 store_meta, no partial indexes, plain TEXT) and verify v4 -> v6.
+        {
+            let db_path = crate::connection::sqlite_path(&root);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            crate::payload_codec::register_payload_functions(&conn).unwrap();
+            conn.execute_batch(concat!(
+                "BEGIN IMMEDIATE;\n",
+                "ALTER TABLE journal_events RENAME TO journal_events_v6;\n",
+                "CREATE TABLE journal_events (\n",
+                "  seq BLOB NOT NULL PRIMARY KEY CHECK (length(seq) = 8),\n",
+                "  event_id TEXT NOT NULL UNIQUE,\n",
+                "  command_id TEXT NOT NULL,\n",
+                "  command_hash BLOB NOT NULL CHECK (length(command_hash) = 32),\n",
+                "  ordinal INTEGER NOT NULL,\n",
+                "  command_event_count INTEGER NOT NULL,\n",
+                "  event_type TEXT NOT NULL,\n",
+                "  record_class TEXT NOT NULL,\n",
+                "  project_id TEXT,\n",
+                "  repository_id TEXT,\n",
+                "  worktree_id TEXT,\n",
+                "  task_id TEXT,\n",
+                "  workstream_id TEXT,\n",
+                "  session_id TEXT,\n",
+                "  execution_lane_id TEXT,\n",
+                "  occurred_at_us INTEGER NOT NULL,\n",
+                "  ingested_at_us INTEGER NOT NULL,\n",
+                "  source_kind TEXT NOT NULL,\n",
+                "  payload_schema INTEGER NOT NULL,\n",
+                "  payload_json TEXT NOT NULL,\n",
+                "  content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),\n",
+                "  causation_id TEXT,\n",
+                "  correlation_id TEXT,\n",
+                "  effective_config_hash BLOB NOT NULL CHECK (length(effective_config_hash) = 32),\n",
+                "  algorithm_revision TEXT NOT NULL,\n",
+                "  UNIQUE (command_id, ordinal)\n",
+                ") WITHOUT ROWID;\n",
+                "INSERT INTO journal_events SELECT seq, event_id, command_id, command_hash, ordinal, ",
+                "command_event_count, event_type, record_class, project_id, repository_id, worktree_id, ",
+                "task_id, workstream_id, session_id, execution_lane_id, occurred_at_us, ingested_at_us, ",
+                "source_kind, payload_schema, ev_json(payload_json), content_hash, causation_id, ",
+                "correlation_id, effective_config_hash, algorithm_revision FROM journal_events_v6;\n",
+                "DROP TABLE journal_events_v6;\n",
+                "ALTER TABLE object_rows RENAME TO object_rows_v6;\n",
+                "CREATE TABLE object_rows (\n",
+                "  row_id TEXT NOT NULL PRIMARY KEY,\n",
+                "  row_class TEXT NOT NULL CHECK (row_class IN ('object', 'runtime', 'projection')),\n",
+                "  object_family TEXT,\n",
+                "  object_kind TEXT,\n",
+                "  object_id TEXT,\n",
+                "  current_revision_id TEXT,\n",
+                "  lifecycle TEXT,\n",
+                "  epistemic TEXT,\n",
+                "  authority TEXT,\n",
+                "  publication_state TEXT,\n",
+                "  support_state TEXT,\n",
+                "  project_id TEXT,\n",
+                "  repository_id TEXT,\n",
+                "  worktree_id TEXT,\n",
+                "  task_id TEXT,\n",
+                "  workstream_id TEXT,\n",
+                "  session_id TEXT,\n",
+                "  payload_json TEXT NOT NULL,\n",
+                "  source_event_seq BLOB NOT NULL CHECK (length(source_event_seq) = 8),\n",
+                "  projection_generation BLOB NOT NULL CHECK (length(projection_generation) = 8),\n",
+                "  CHECK (row_class <> 'object' OR (object_family IS NOT NULL AND object_id IS NOT NULL)),\n",
+                "  CHECK (row_class = 'object' OR (object_family IS NULL AND object_id IS NULL))\n",
+                ") WITHOUT ROWID;\n",
+                "INSERT INTO object_rows SELECT row_id, row_class, object_family, object_kind, object_id, ",
+                "current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, ",
+                "project_id, repository_id, worktree_id, task_id, workstream_id, ",
+                "CASE WHEN object_kind = 'source_receipt' THEN NULL ELSE session_id END, ",
+                "ev_json(payload_json), source_event_seq, projection_generation FROM object_rows_v6;\n",
+                "DROP TABLE object_rows_v6;\n",
                 "DROP TABLE store_meta;\n",
                 "CREATE TABLE store_meta (\n",
                 "  id INTEGER PRIMARY KEY CHECK (id = 1),\n",

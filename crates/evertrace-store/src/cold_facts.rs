@@ -15,7 +15,10 @@ use evertrace_domain::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 
-use crate::command::{DirtyTarget, DirtyTargetKind, StoreError};
+use crate::{
+    command::{DirtyTarget, DirtyTargetKind, StoreError},
+    payload_codec::{decode_payload_value, register_payload_functions},
+};
 
 const COLD_READ_BUSY_TIMEOUT: Duration = Duration::from_millis(2000);
 const COLD_SCAN_CHUNK_SIZE: i64 = 256;
@@ -80,6 +83,7 @@ impl ColdBacking {
                 "PRAGMA query_only = ON; PRAGMA cache_size = -4096; PRAGMA mmap_size = 0;",
             )
             .map_err(|_| StoreError::Io)?;
+            register_payload_functions(&conn)?;
             *guard = Some(conn);
         }
         let conn = guard.as_ref().ok_or(StoreError::Io)?;
@@ -300,7 +304,13 @@ where
                     .query_row(
                         "SELECT payload_json, source_event_seq FROM object_rows WHERE row_id = ?1",
                         params![row_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| {
+                            let json = decode_payload_value(
+                                row.get_ref(0).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                            )
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                            Ok((json, row.get(1)?))
+                        },
                     )
                     .optional()
                     .map_err(|_| StoreError::StoreCorrupt)?;
@@ -531,7 +541,9 @@ impl ColdFactMap<SourceReceipt> {
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
                     let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-                    let json: String = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                    let json = decode_payload_value(
+                        row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
+                    )?;
                     let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
                     if let Some(id) = SourceReceipt::parse_row_id(&row_id) {
                         let receipt = SourceReceipt::decode_payload(&json)?;
@@ -647,17 +659,24 @@ impl ColdFactMap<SourceReceipt> {
         };
         let mut merged = BTreeMap::<SourceReceiptId, (Arc<SourceReceipt>, u64)>::new();
         if let Some(backing) = &self.backing {
+            #[derive(Deserialize)]
+            struct SegProbeValue {
+                observation_role: ObservationRole,
+                #[serde(default)]
+                close_watermark: Option<serde_json::Value>,
+                #[serde(default)]
+                lifecycle: Option<serde_json::Value>,
+            }
+            #[derive(Deserialize)]
+            struct SegProbeEnvelope {
+                value: SegProbeValue,
+            }
             let _ = backing.with_conn(|conn| {
                 let mut stmt = conn
                     .prepare(
                         "SELECT row_id, payload_json, source_event_seq FROM object_rows \
                          WHERE object_kind = 'source_receipt' AND session_id = ?1 \
                            AND task_id IS NULL \
-                           AND NOT (\
-                             json_extract(payload_json, '$.value.observation_role') = 'state_probe' \
-                             AND json_extract(payload_json, '$.value.close_watermark') IS NULL \
-                             AND json_extract(payload_json, '$.value.lifecycle') IS NULL\
-                           ) \
                          ORDER BY row_id",
                     )
                     .map_err(|_| StoreError::StoreCorrupt)?;
@@ -666,7 +685,17 @@ impl ColdFactMap<SourceReceipt> {
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
                     let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-                    let json: String = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                    let json = decode_payload_value(
+                        row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
+                    )?;
+                    let probe: SegProbeEnvelope =
+                        serde_json::from_str(&json).map_err(|_| StoreError::StoreCorrupt)?;
+                    if probe.value.observation_role == ObservationRole::StateProbe
+                        && probe.value.close_watermark.is_none()
+                        && probe.value.lifecycle.is_none()
+                    {
+                        continue;
+                    }
                     let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
                     if let Some(id) = SourceReceipt::parse_row_id(&row_id) {
                         let receipt = SourceReceipt::decode_payload(&json)?;
@@ -765,102 +794,65 @@ impl ColdFactMap<SourceReceipt> {
             return Ok(summary);
         }
 
-        let backing = self.backing.as_ref().ok_or(StoreError::StoreCorrupt)?;
-        if wanted_observations.is_empty() {
-            backing.with_conn(|conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT repository_id, worktree_id, \
-                         MAX(json_extract(payload_json, '$.value.recorded_at_us')), \
-                         MAX(CASE WHEN json_extract(payload_json, '$.value.source_kind') \
-                           IN ('codex_session_jsonl', 'pi_session_jsonl') \
-                           AND json_extract(payload_json, '$.value.observation_role') = 'message' \
-                           THEN 1 ELSE 0 END) \
-                         FROM object_rows \
-                         WHERE row_id >= ?1 AND row_id < ?2 \
-                         GROUP BY repository_id, worktree_id",
-                    )
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                let mut rows = stmt
-                    .query(params![
-                        SourceReceipt::ROW_ID_PREFIX,
-                        SourceReceipt::ROW_ID_END
-                    ])
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
-                    let repo_str: Option<String> =
-                        row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-                    let wt_str: Option<String> =
-                        row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
-                    let recorded_at_us: i64 = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
-                    let is_msg: i64 = row.get(3).map_err(|_| StoreError::StoreCorrupt)?;
-                    let repo = repo_str
-                        .as_deref()
-                        .map(RepositoryId::from_str)
-                        .transpose()
-                        .map_err(|_| StoreError::StoreCorrupt)?;
-                    let wt = wt_str
-                        .as_deref()
-                        .map(WorktreeId::from_str)
-                        .transpose()
-                        .map_err(|_| StoreError::StoreCorrupt)?;
-                    record_item(&mut summary, repo, wt, None, recorded_at_us, is_msg != 0);
-                }
-                Ok(())
-            })?;
-        } else {
-            let wanted_strings = wanted_observations
-                .iter()
-                .map(ToString::to_string)
-                .collect::<HashSet<_>>();
-            backing.with_conn(|conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT repository_id, worktree_id, \
-                         json_extract(payload_json, '$.value.source_observation_id'), \
-                         json_extract(payload_json, '$.value.recorded_at_us'), \
-                         json_extract(payload_json, '$.value.source_kind'), \
-                         json_extract(payload_json, '$.value.observation_role') \
-                         FROM object_rows \
-                         WHERE row_id >= ?1 AND row_id < ?2",
-                    )
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                let mut rows = stmt
-                    .query(params![
-                        SourceReceipt::ROW_ID_PREFIX,
-                        SourceReceipt::ROW_ID_END
-                    ])
-                    .map_err(|_| StoreError::StoreCorrupt)?;
-                let mut cached_repo: (Option<String>, Option<RepositoryId>) = (None, None);
-                let mut cached_wt: (Option<String>, Option<WorktreeId>) = (None, None);
-                while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
-                    let repo_str: Option<String> =
-                        row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-                    let wt_str: Option<String> =
-                        row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
-                    let obs_str: String = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
-                    let recorded_at_us: i64 = row.get(3).map_err(|_| StoreError::StoreCorrupt)?;
-                    let source_kind: String = row.get(4).map_err(|_| StoreError::StoreCorrupt)?;
-                    let obs_role: String = row.get(5).map_err(|_| StoreError::StoreCorrupt)?;
-                    let repo = parse_cached_opt_id(&mut cached_repo, repo_str)?;
-                    let wt = parse_cached_opt_id(&mut cached_wt, wt_str)?;
-                    let obs = if wanted_strings.contains(&obs_str) {
-                        Some(
-                            SourceObservationId::from_str(&obs_str)
-                                .map_err(|_| StoreError::StoreCorrupt)?,
-                        )
-                    } else {
-                        None
-                    };
-                    let is_msg = matches!(
-                        source_kind.as_str(),
-                        "codex_session_jsonl" | "pi_session_jsonl"
-                    ) && obs_role == "message";
-                    record_item(&mut summary, repo, wt, obs, recorded_at_us, is_msg);
-                }
-                Ok(())
-            })?;
+        #[derive(Deserialize)]
+        struct ReceiptIdleFields {
+            source_observation_id: String,
+            recorded_at_us: i64,
+            source_kind: String,
+            observation_role: String,
         }
+        #[derive(Deserialize)]
+        struct ReceiptIdleEnvelope {
+            value: ReceiptIdleFields,
+        }
+        let backing = self.backing.as_ref().ok_or(StoreError::StoreCorrupt)?;
+        let wanted_strings = wanted_observations
+            .iter()
+            .map(ToString::to_string)
+            .collect::<HashSet<_>>();
+        backing.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT repository_id, worktree_id, payload_json FROM object_rows \
+                     WHERE row_id >= ?1 AND row_id < ?2",
+                )
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let mut rows = stmt
+                .query(params![
+                    SourceReceipt::ROW_ID_PREFIX,
+                    SourceReceipt::ROW_ID_END
+                ])
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let mut cached_repo: (Option<String>, Option<RepositoryId>) = (None, None);
+            let mut cached_wt: (Option<String>, Option<WorktreeId>) = (None, None);
+            while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+                let repo_str: Option<String> = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+                let wt_str: Option<String> = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                let json =
+                    decode_payload_value(row.get_ref(2).map_err(|_| StoreError::StoreCorrupt)?)?;
+                let fields = serde_json::from_str::<ReceiptIdleEnvelope>(&json)
+                    .map_err(|_| StoreError::StoreCorrupt)?
+                    .value;
+                let repo = parse_cached_opt_id(&mut cached_repo, repo_str)?;
+                let wt = parse_cached_opt_id(&mut cached_wt, wt_str)?;
+                let obs = if !wanted_strings.is_empty()
+                    && wanted_strings.contains(&fields.source_observation_id)
+                {
+                    Some(
+                        SourceObservationId::from_str(&fields.source_observation_id)
+                            .map_err(|_| StoreError::StoreCorrupt)?,
+                    )
+                } else {
+                    None
+                };
+                let is_msg = matches!(
+                    fields.source_kind.as_str(),
+                    "codex_session_jsonl" | "pi_session_jsonl"
+                ) && fields.observation_role == "message";
+                record_item(&mut summary, repo, wt, obs, fields.recorded_at_us, is_msg);
+            }
+            Ok(())
+        })?;
 
         for (receipt, _) in self.overlay.values().flatten() {
             record_receipt(&mut summary, receipt)?;
@@ -927,7 +919,8 @@ where
                 .map_err(|_| StoreError::StoreCorrupt)?;
             while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
                 let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-                let json: String = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                let json =
+                    decode_payload_value(row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?)?;
                 let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
                 let key = V::parse_row_id(&row_id).ok_or(StoreError::StoreCorrupt)?;
                 let val = V::decode_payload(&json)?;
@@ -1091,7 +1084,9 @@ impl ColdDirtyMap {
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
                     let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-                    let json: String = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                    let json = decode_payload_value(
+                        row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
+                    )?;
                     let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
                     if let Some(key) = row_id.strip_prefix(DIRTY_ROW_PREFIX) {
                         let target = decode_dirty_payload(&json)?;
@@ -1202,7 +1197,8 @@ impl ColdDirtyMap {
             while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
                 count += 1;
                 let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-                let json: String = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                let json =
+                    decode_payload_value(row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?)?;
                 last_row = Some(row_id.clone());
                 let Some(key) = row_id.strip_prefix(DIRTY_ROW_PREFIX) else {
                     continue;
@@ -1369,7 +1365,9 @@ impl ColdDirtyMap {
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
                     let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-                    let json: String = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                    let json = decode_payload_value(
+                        row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
+                    )?;
                     let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
                     if let Some(key) = row_id.strip_prefix(DIRTY_ROW_PREFIX) {
                         let target = decode_dirty_payload(&json)?;

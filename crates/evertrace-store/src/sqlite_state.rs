@@ -18,6 +18,10 @@ use crate::{
     command::{ObjectFamily, RecordClass, SourceKind, StoreError},
     journal::{JournalRow, validate_journal_rows},
     objects::{ObjectRow, ObjectRowClass},
+    payload_codec::{
+        decode_optional_payload_value, decode_payload_value, encode_payload_json,
+        register_payload_functions,
+    },
     relations::RelationProjectionRow,
     search::{RelationDirection, RelationNeighbourhood, SearchProjectionRow},
 };
@@ -27,8 +31,9 @@ const WAL_FILE_SUFFIX: &str = "-wal";
 const SHM_FILE_SUFFIX: &str = "-shm";
 /// "EVSJ" identifies this physical format in the SQLite header.
 const APPLICATION_ID: i64 = 0x4556_534A;
-pub(crate) const USER_VERSION: i64 = 5;
-pub(crate) const PREVIOUS_USER_VERSION: i64 = 4;
+pub(crate) const USER_VERSION: i64 = 6;
+pub(crate) const PREVIOUS_USER_VERSION_V5: i64 = 5;
+pub(crate) const PREVIOUS_USER_VERSION_V4: i64 = 4;
 pub(crate) const EMPTY_DIGEST: [u8; 32] = [0_u8; 32];
 /// One writer owns this connection. Unexpected contention must not consume
 /// the product's shared two-second request deadline in a hidden SQLite wait.
@@ -58,7 +63,40 @@ CREATE TABLE store_meta (
 /// One real table carrying the existing `JournalRow` fields verbatim. `seq`
 /// is a fixed 8-byte big-endian BLOB so SQL ordering and ranges preserve the
 /// full u64 domain (including values above i64::MAX) and permitted gaps.
+/// Standard ROWID table (not WITHOUT ROWID) so multi-kilobyte rows fit inline on
+/// 4 KiB leaf pages instead of spilling into half-empty overflow pages; `payload_json`
+/// stores transparently zstd-compressed BLOBs or plain UTF-8 TEXT.
 const CREATE_JOURNAL_TABLE: &str = "\
+CREATE TABLE journal_events (
+  seq BLOB NOT NULL PRIMARY KEY CHECK (length(seq) = 8),
+  event_id TEXT NOT NULL UNIQUE,
+  command_id TEXT NOT NULL,
+  command_hash BLOB NOT NULL CHECK (length(command_hash) = 32),
+  ordinal INTEGER NOT NULL,
+  command_event_count INTEGER NOT NULL,
+  event_type TEXT NOT NULL,
+  record_class TEXT NOT NULL,
+  project_id TEXT,
+  repository_id TEXT,
+  worktree_id TEXT,
+  task_id TEXT,
+  workstream_id TEXT,
+  session_id TEXT,
+  execution_lane_id TEXT,
+  occurred_at_us INTEGER NOT NULL,
+  ingested_at_us INTEGER NOT NULL,
+  source_kind TEXT NOT NULL,
+  payload_schema INTEGER NOT NULL,
+  payload_json BLOB NOT NULL,
+  content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),
+  causation_id TEXT,
+  correlation_id TEXT,
+  effective_config_hash BLOB NOT NULL CHECK (length(effective_config_hash) = 32),
+  algorithm_revision TEXT NOT NULL,
+  UNIQUE (command_id, ordinal)
+)";
+
+const CREATE_JOURNAL_TABLE_LEGACY: &str = "\
 CREATE TABLE journal_events (
   seq BLOB NOT NULL PRIMARY KEY CHECK (length(seq) = 8),
   event_id TEXT NOT NULL UNIQUE,
@@ -89,6 +127,32 @@ CREATE TABLE journal_events (
 ) WITHOUT ROWID";
 
 const CREATE_OBJECTS_TABLE: &str = "\
+CREATE TABLE object_rows (
+  row_id TEXT NOT NULL PRIMARY KEY,
+  row_class TEXT NOT NULL CHECK (row_class IN ('object', 'runtime', 'projection')),
+  object_family TEXT,
+  object_kind TEXT,
+  object_id TEXT,
+  current_revision_id TEXT,
+  lifecycle TEXT,
+  epistemic TEXT,
+  authority TEXT,
+  publication_state TEXT,
+  support_state TEXT,
+  project_id TEXT,
+  repository_id TEXT,
+  worktree_id TEXT,
+  task_id TEXT,
+  workstream_id TEXT,
+  session_id TEXT,
+  payload_json BLOB NOT NULL,
+  source_event_seq BLOB NOT NULL CHECK (length(source_event_seq) = 8),
+  projection_generation BLOB NOT NULL CHECK (length(projection_generation) = 8),
+  CHECK (row_class <> 'object' OR (object_family IS NOT NULL AND object_id IS NOT NULL)),
+  CHECK (row_class = 'object' OR (object_family IS NULL AND object_id IS NULL))
+)";
+
+const CREATE_OBJECTS_TABLE_LEGACY: &str = "\
 CREATE TABLE object_rows (
   row_id TEXT NOT NULL PRIMARY KEY,
   row_class TEXT NOT NULL CHECK (row_class IN ('object', 'runtime', 'projection')),
@@ -482,7 +546,8 @@ impl SqliteState {
         connection
             .busy_timeout(BUSY_TIMEOUT)
             .map_err(|_| StoreError::Io)?;
-        let mut migrated_from_v4 = false;
+        register_payload_functions(&connection)?;
+        let mut migrate_from: Option<i64> = None;
         if !fresh_file {
             let application_id: i64 = connection
                 .pragma_query_value(None, "application_id", |row| row.get(0))
@@ -501,8 +566,13 @@ impl SqliteState {
                     return Err(StoreError::StoreCorrupt);
                 }
                 fresh_file = true;
-            } else if application_id == APPLICATION_ID && user_version == PREVIOUS_USER_VERSION {
-                migrated_from_v4 = true;
+            } else if application_id == APPLICATION_ID
+                && matches!(
+                    user_version,
+                    PREVIOUS_USER_VERSION_V4 | PREVIOUS_USER_VERSION_V5
+                )
+            {
+                migrate_from = Some(user_version);
             } else if application_id != APPLICATION_ID || user_version != USER_VERSION {
                 return Err(StoreError::StoreCorrupt);
             }
@@ -590,8 +660,8 @@ impl SqliteState {
                 .execute(CREATE_OBJECTS_KIND_REPO_INDEX, [])
                 .map_err(|_| StoreError::Io)?;
             transaction.commit().map_err(|_| StoreError::Io)?;
-        } else if migrated_from_v4 {
-            migrate_v4_to_v5(&connection)?;
+        } else if let Some(from_version) = migrate_from {
+            migrate_to_v6(&connection, from_version)?;
             validate_physical_schema(&connection)?;
         } else {
             validate_physical_schema(&connection)?;
@@ -663,7 +733,7 @@ impl SqliteState {
             has_object_rows,
             has_relation_rows,
             has_search_rows,
-            migrated_from_v4,
+            migrated_from_v4: migrate_from == Some(PREVIOUS_USER_VERSION_V4),
         };
         Ok((state, startup))
     }
@@ -847,7 +917,7 @@ impl SqliteState {
         self.with_connection(|connection| {
             let mut statement = connection
                 .prepare(
-                    "SELECT json_extract(payload_json, '$.value.source_observation_id')
+                    "SELECT json_extract(ev_json(payload_json), '$.value.source_observation_id')
                  FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
                      WHERE seq=?1 AND event_type='source_revision_recorded_v1')
                      AND event_type='source_observation_recorded_v1' ORDER BY ordinal LIMIT 2",
@@ -1061,7 +1131,7 @@ impl SqliteState {
                         row.ingested_at_us,
                         row.source_kind.as_str(),
                         row.payload_schema,
-                        row.payload_json,
+                        encode_payload_json(&row.payload_json),
                         row.content_hash.as_slice(),
                         row.causation_id,
                         row.correlation_id,
@@ -1333,7 +1403,7 @@ impl SqliteState {
                             row.ingested_at_us,
                             row.source_kind.as_str(),
                             row.payload_schema,
-                            row.payload_json,
+                            encode_payload_json(&row.payload_json),
                             row.content_hash.as_slice(),
                             row.causation_id,
                             row.correlation_id,
@@ -1484,7 +1554,7 @@ impl SqliteState {
                         row.ingested_at_us,
                         row.source_kind.as_str(),
                         row.payload_schema,
-                        row.payload_json,
+                        encode_payload_json(&row.payload_json),
                         row.content_hash.as_slice(),
                         row.causation_id,
                         row.correlation_id,
@@ -1937,7 +2007,7 @@ fn upsert_object_row(transaction: &Connection, row: &ObjectRow) -> Result<(), St
                 row.task_id,
                 row.workstream_id,
                 row.session_id,
-                row.payload_json.as_deref(),
+                row.payload_json.as_deref().map(encode_payload_json),
                 row.source_event_seq.to_be_bytes().as_slice(),
                 row.projection_generation.to_be_bytes().as_slice(),
             ],
@@ -2139,6 +2209,7 @@ fn open_immutable_connection(
     connection
         .busy_timeout(BUSY_TIMEOUT)
         .map_err(|_| StoreError::Io)?;
+    register_payload_functions(&connection)?;
     Ok(connection)
 }
 
@@ -2554,12 +2625,13 @@ pub(crate) fn read_recall_ledger_page(
 ) -> Result<Option<RecallLedgerPage>, StoreError> {
     use evertrace_domain::recall::RecallLedgerEvent as Event;
     let selected = "event_type = 'recall_ledger_recorded_v1' AND COALESCE(\
-        json_extract(payload_json, '$.value.need.recall_need_id'), \
-        json_extract(payload_json, '$.value.attempt.recall_need_id'), \
-        json_extract(payload_json, '$.value.outcome.recall_need_id')) = ?3";
+        json_extract(ev_json(payload_json), '$.value.need.recall_need_id'), \
+        json_extract(ev_json(payload_json), '$.value.attempt.recall_need_id'), \
+        json_extract(ev_json(payload_json), '$.value.outcome.recall_need_id')) = ?3";
     let sql = format!(
-        "SELECT seq, CASE WHEN {selected} THEN length(CAST(payload_json AS BLOB)) END, \
-         CASE WHEN {selected} THEN substr(payload_json, 1, 65537) END, occurred_at_us, algorithm_revision \
+        "SELECT seq, CASE WHEN {selected} THEN ev_json_len(payload_json) END, \
+         CASE WHEN {selected} THEN substr(ev_json(payload_json), 1, 65537) END, \
+         occurred_at_us, algorithm_revision \
          FROM journal_events WHERE seq > ?1 AND seq <= ?2 ORDER BY seq LIMIT 256"
     );
     let mut statement = connection.prepare(&sql).map_err(|_| StoreError::Io)?;
@@ -2806,8 +2878,8 @@ pub(crate) fn read_checkpoint_tool_revisions(
 ) -> Result<Vec<evertrace_domain::revision::RevisionId>, StoreError> {
     let mut statement = connection
         .prepare(
-            "SELECT CASE WHEN length(CAST(payload_json AS BLOB)) <= 65536
-                    THEN json_extract(payload_json, '$.value.revision.revision_id') END
+            "SELECT CASE WHEN ev_json_len(payload_json) <= 65536
+                    THEN json_extract(ev_json(payload_json), '$.value.revision.revision_id') END
              FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
                  WHERE seq=?1 AND event_type='work_checkpoint_recorded_v1')
                AND event_type='work_artifact_recorded_v1' AND algorithm_revision='tool_request_v1'
@@ -2950,19 +3022,19 @@ pub(crate) fn read_historical_revision(
         };
         let mut statement = connection
             .prepare(
-                "SELECT seq, length(CAST(payload_json AS BLOB)), content_hash FROM journal_events \
+                "SELECT seq, ev_json_len(payload_json), content_hash FROM journal_events \
                  WHERE seq <= ?2 AND event_type IN (?5,?6) AND \
-                 CASE WHEN length(CAST(payload_json AS BLOB)) > ?3 THEN 1 ELSE \
+                 CASE WHEN ev_json_len(payload_json) > ?3 THEN 1 ELSE \
                    CASE WHEN event_type='worktree_instance_recorded_v1' THEN \
-                     json_extract(payload_json,'$.value.worktree_instance_id') || '@' || \
-                     json_extract(payload_json,'$.value.worktree_revision') \
+                     json_extract(ev_json(payload_json),'$.value.worktree_instance_id') || '@' || \
+                     json_extract(ev_json(payload_json),'$.value.worktree_revision') \
                    WHEN event_type='worktree_transition_recorded_v1' THEN \
-                     json_extract(payload_json,'$.value.worktree_transition_id') || '@' || \
-                     json_extract(payload_json,'$.value.transition_revision') \
+                     json_extract(ev_json(payload_json),'$.value.worktree_transition_id') || '@' || \
+                     json_extract(ev_json(payload_json),'$.value.transition_revision') \
                    WHEN event_type='recall_ledger_recorded_v1' THEN \
-                     CASE WHEN json_extract(payload_json,'$.value.need.recall_need_id') = ?7 \
-                     THEN json_extract(payload_json,'$.value.need.revision_id') END \
-                   ELSE json_extract(payload_json,'$.value.revision_id') END = ?1 \
+                     CASE WHEN json_extract(ev_json(payload_json),'$.value.need.recall_need_id') = ?7 \
+                     THEN json_extract(ev_json(payload_json),'$.value.need.revision_id') END \
+                   ELSE json_extract(ev_json(payload_json),'$.value.revision_id') END = ?1 \
                  END ORDER BY seq LIMIT ?4",
             )
             .map_err(|_| StoreError::StoreCorrupt)?;
@@ -3191,9 +3263,9 @@ pub(crate) fn read_automatic_acceptance_refs(
         if raw == rusqlite::types::ValueRef::Null {
             continue;
         }
+        let raw_json = decode_payload_value(raw)?;
         let JournalPayload::RevisionProposalRecorded(proposal) =
-            serde_json::from_str(raw.as_str().map_err(|_| StoreError::StoreCorrupt)?)
-                .map_err(|_| StoreError::StoreCorrupt)?
+            serde_json::from_str(&raw_json).map_err(|_| StoreError::StoreCorrupt)?
         else {
             return Err(StoreError::StoreCorrupt);
         };
@@ -3728,7 +3800,7 @@ pub(crate) fn read_stronger_rule_peers(
         AND object_kind = 'atom_revision' AND lifecycle = 'active' AND authority IN ('user_explicit', 'project_policy') \
         AND (task_id IS NULL OR task_id = ?1) AND (repository_id IS NULL OR repository_id = ?2) \
         AND (worktree_id IS NULL OR worktree_id = ?3) \
-        AND json_extract(payload_json, '$.value.value.subject') IN (SELECT value FROM json_each(?4)) \
+        AND json_extract(ev_json(payload_json), '$.value.value.subject') IN (SELECT value FROM json_each(?4)) \
         ORDER BY row_id LIMIT 257";
     let subjects = keys
         .keys()
@@ -3750,13 +3822,9 @@ pub(crate) fn read_stronger_rule_peers(
             return Ok(None);
         }
         let id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-        let raw = row
-            .get_ref(1)
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .as_str()
-            .map_err(|_| StoreError::StoreCorrupt)?;
+        let raw = decode_payload_value(row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?)?;
         let crate::JournalPayload::AtomRecorded(atom) =
-            serde_json::from_str(raw).map_err(|_| StoreError::StoreCorrupt)?
+            serde_json::from_str(&raw).map_err(|_| StoreError::StoreCorrupt)?
         else {
             return Err(StoreError::StoreCorrupt);
         };
@@ -3797,13 +3865,9 @@ fn predecessor_edges_missing(
         .map_err(|_| StoreError::StoreCorrupt)?;
     while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
         let source: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-        let raw = row
-            .get_ref(1)
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .as_str()
-            .map_err(|_| StoreError::StoreCorrupt)?;
+        let raw = decode_payload_value(row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?)?;
         let crate::JournalPayload::AtomRecorded(atom) =
-            serde_json::from_str(raw).map_err(|_| StoreError::StoreCorrupt)?
+            serde_json::from_str(&raw).map_err(|_| StoreError::StoreCorrupt)?
         else {
             return Err(StoreError::StoreCorrupt);
         };
@@ -3880,7 +3944,7 @@ fn journal_row_from_sql(row: &Row<'_>) -> Result<JournalRow, StoreError> {
         ingested_at_us: sql_value(row, 16)?,
         source_kind: SourceKind::parse(&source_kind)?,
         payload_schema: smallint(row, 18)?,
-        payload_json: sql_value(row, 19)?,
+        payload_json: decode_payload_value(row.get_ref(19).map_err(|_| StoreError::StoreCorrupt)?)?,
         content_hash: fixed_hash(row, 20)?,
         causation_id: optional_text(row, 21)?,
         correlation_id: optional_text(row, 22)?,
@@ -3918,7 +3982,10 @@ fn object_row_from_sql(row: &Row<'_>) -> Result<ObjectRow, StoreError> {
         task_id: optional_text(row, 14)?,
         workstream_id: optional_text(row, 15)?,
         session_id: optional_text(row, 16)?,
-        payload_json: optional_text(row, 17)?.map(crate::objects::RowPayload::from),
+        payload_json: decode_optional_payload_value(
+            row.get_ref(17).map_err(|_| StoreError::StoreCorrupt)?,
+        )?
+        .map(crate::objects::RowPayload::from),
         source_event_seq: seq_from_blob(&sql_value::<Vec<u8>>(row, 18)?)?,
         projection_generation: seq_from_blob(&sql_value::<Vec<u8>>(row, 19)?)?,
     })
@@ -4027,11 +4094,19 @@ fn validate_file_metadata(metadata: &fs::Metadata) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn validate_physical_schema_v4(connection: &Connection) -> Result<(), StoreError> {
-    for (object_type, name, expected) in [
-        ("table", "store_meta", CREATE_STORE_META_TABLE_V4),
-        ("table", "journal_events", CREATE_JOURNAL_TABLE),
-        ("table", "object_rows", CREATE_OBJECTS_TABLE),
+fn validate_physical_schema_legacy(
+    connection: &Connection,
+    version: i64,
+) -> Result<(), StoreError> {
+    let store_meta_ddl = if version == PREVIOUS_USER_VERSION_V4 {
+        CREATE_STORE_META_TABLE_V4
+    } else {
+        CREATE_STORE_META_TABLE
+    };
+    let mut expected_items: Vec<(&str, &str, &str)> = vec![
+        ("table", "store_meta", store_meta_ddl),
+        ("table", "journal_events", CREATE_JOURNAL_TABLE_LEGACY),
+        ("table", "object_rows", CREATE_OBJECTS_TABLE_LEGACY),
         ("table", "relation_rows", CREATE_RELATIONS_TABLE),
         ("table", "search_rows", CREATE_SEARCH_TABLE),
         ("table", "search_fts", CREATE_SEARCH_FTS_TABLE),
@@ -4050,7 +4125,20 @@ fn validate_physical_schema_v4(connection: &Connection) -> Result<(), StoreError
             "search_rows_object_scope_idx",
             CREATE_SEARCH_OBJECT_SCOPE_INDEX,
         ),
-    ] {
+    ];
+    if version == PREVIOUS_USER_VERSION_V5 {
+        expected_items.push((
+            "index",
+            "object_rows_kind_session_idx",
+            CREATE_OBJECTS_KIND_SESSION_INDEX,
+        ));
+        expected_items.push((
+            "index",
+            "object_rows_kind_repo_idx",
+            CREATE_OBJECTS_KIND_REPO_INDEX,
+        ));
+    }
+    for (object_type, name, expected) in expected_items {
         let schema: String = connection
             .query_row(
                 "SELECT sql FROM sqlite_schema WHERE type = ?1 AND name = ?2",
@@ -4062,16 +4150,21 @@ fn validate_physical_schema_v4(connection: &Connection) -> Result<(), StoreError
             return Err(StoreError::StoreCorrupt);
         }
     }
+    let unexpected_sql = if version == PREVIOUS_USER_VERSION_V4 {
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT IN (\
+         'store_meta', 'journal_events', 'object_rows', 'relation_rows', 'search_rows', 'search_fts', \
+         'search_fts_data', 'search_fts_idx', 'search_fts_content', 'search_fts_docsize', \
+         'search_fts_config', 'search_rows_candidate_id_idx', 'search_rows_source_ref_idx', \
+         'search_rows_object_scope_idx'))"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT IN (\
+         'store_meta', 'journal_events', 'object_rows', 'relation_rows', 'search_rows', 'search_fts', \
+         'search_fts_data', 'search_fts_idx', 'search_fts_content', 'search_fts_docsize', \
+         'search_fts_config', 'search_rows_candidate_id_idx', 'search_rows_source_ref_idx', \
+         'search_rows_object_scope_idx', 'object_rows_kind_session_idx', 'object_rows_kind_repo_idx'))"
+    };
     let unexpected: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT IN (\
-             'store_meta', 'journal_events', 'object_rows', 'relation_rows', 'search_rows', 'search_fts', \
-             'search_fts_data', 'search_fts_idx', 'search_fts_content', 'search_fts_docsize', \
-             'search_fts_config', 'search_rows_candidate_id_idx', 'search_rows_source_ref_idx', \
-             'search_rows_object_scope_idx'))",
-            [],
-            |row| row.get(0),
-        )
+        .query_row(unexpected_sql, [], |row| row.get(0))
         .map_err(|_| StoreError::StoreCorrupt)?;
     if unexpected {
         return Err(StoreError::StoreCorrupt);
@@ -4079,53 +4172,137 @@ fn validate_physical_schema_v4(connection: &Connection) -> Result<(), StoreError
     Ok(())
 }
 
-/// Atomic in-place `USER_VERSION = 4 -> 5` migration: upgrades `store_meta` (leaving
-/// `projection_digest` zeroed so first v5 boot performs one verified streaming pass and
-/// seals the digest), backfills `object_rows.session_id` on `source_receipt` rows, and
-/// adds the compact cold-lookup partial indexes. Never modifies `journal_events`.
-fn migrate_v4_to_v5(connection: &Connection) -> Result<(), StoreError> {
-    validate_physical_schema_v4(connection)?;
-    let (frontier_blob, schema_version): (Vec<u8>, i64) = connection
-        .query_row(
-            "SELECT frontier, schema_version FROM store_meta WHERE id = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    if schema_version != PREVIOUS_USER_VERSION {
-        return Err(StoreError::StoreCorrupt);
-    }
+/// Atomic in-place `USER_VERSION = 4|5 -> 6` migration:
+/// - Converts `journal_events` and `object_rows` from `WITHOUT ROWID` to standard ROWID tables
+///   (eliminating 4 KiB overflow-page slack).
+/// - Compresses all `payload_json` cells via `ev_json_encode` (schema-dict zstd v1).
+/// - When migrating from v4, upgrades `store_meta` (zeroed digest so first boot seals it),
+///   backfills `object_rows.session_id` on `source_receipt`, and creates cold partial indexes.
+/// - Reclaims freed pages with `VACUUM; PRAGMA wal_checkpoint(TRUNCATE);` immediately after commit.
+fn migrate_to_v6(connection: &Connection, from_version: i64) -> Result<(), StoreError> {
+    validate_physical_schema_legacy(connection, from_version)?;
+    let (frontier_blob, digest_blob, tip_blob): (Vec<u8>, Vec<u8>, Vec<u8>) =
+        if from_version == PREVIOUS_USER_VERSION_V4 {
+            let (frontier_blob, schema_version): (Vec<u8>, i64) = connection
+                .query_row(
+                    "SELECT frontier, schema_version FROM store_meta WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            if schema_version != PREVIOUS_USER_VERSION_V4 {
+                return Err(StoreError::StoreCorrupt);
+            }
+            (frontier_blob, EMPTY_DIGEST.to_vec(), EMPTY_DIGEST.to_vec())
+        } else {
+            let (frontier_blob, schema_version, digest, tip): (Vec<u8>, i64, Vec<u8>, Vec<u8>) =
+                connection
+                    .query_row(
+                        "SELECT frontier, schema_version, projection_digest, last_event_hash \
+                         FROM store_meta WHERE id = 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+            if schema_version != PREVIOUS_USER_VERSION_V5 {
+                return Err(StoreError::StoreCorrupt);
+            }
+            let _ = hash_from_blob(&digest)?;
+            let _ = hash_from_blob(&tip)?;
+            (frontier_blob, digest, tip)
+        };
     let _ = seq_from_blob(&frontier_blob)?;
+
     let transaction = connection
         .unchecked_transaction()
         .map_err(|_| StoreError::Io)?;
-    transaction
-        .execute("DROP TABLE store_meta", [])
-        .map_err(|_| StoreError::Io)?;
-    transaction
-        .execute(CREATE_STORE_META_TABLE, [])
-        .map_err(|_| StoreError::Io)?;
+    if from_version == PREVIOUS_USER_VERSION_V4 {
+        transaction
+            .execute("DROP TABLE store_meta", [])
+            .map_err(|_| StoreError::Io)?;
+        transaction
+            .execute(CREATE_STORE_META_TABLE, [])
+            .map_err(|_| StoreError::Io)?;
+        transaction
+            .execute(
+                "INSERT INTO store_meta \
+                 (id, frontier, schema_version, projection_digest, last_event_hash) \
+                 VALUES (1, ?1, ?2, ?3, ?4)",
+                params![
+                    frontier_blob.as_slice(),
+                    USER_VERSION,
+                    digest_blob.as_slice(),
+                    tip_blob.as_slice(),
+                ],
+            )
+            .map_err(|_| StoreError::Io)?;
+    } else {
+        transaction
+            .execute(
+                "UPDATE store_meta SET schema_version = ?1 WHERE id = 1",
+                params![USER_VERSION],
+            )
+            .map_err(|_| StoreError::Io)?;
+    }
+
     transaction
         .execute(
-            "INSERT INTO store_meta (id, frontier, schema_version, projection_digest, last_event_hash) \
-             VALUES (1, ?1, ?2, ?3, ?4)",
-            params![
-                frontier_blob.as_slice(),
-                USER_VERSION,
-                EMPTY_DIGEST.as_slice(),
-                EMPTY_DIGEST.as_slice(),
-            ],
-        )
-        .map_err(|_| StoreError::Io)?;
-    transaction
-        .execute(
-            "UPDATE object_rows \
-             SET session_id = json_extract(payload_json, '$.value.source_session_ref') \
-             WHERE row_id >= 'object:evidence:source_receipt:' \
-             AND row_id < 'object:evidence:source_receipt;' \
-             AND session_id IS NULL",
+            "ALTER TABLE journal_events RENAME TO journal_events_legacy",
             [],
         )
+        .map_err(|_| StoreError::Io)?;
+    transaction
+        .execute(CREATE_JOURNAL_TABLE, [])
+        .map_err(|_| StoreError::Io)?;
+    transaction
+        .execute(
+            "INSERT INTO journal_events (\
+               seq, event_id, command_id, command_hash, ordinal, command_event_count, \
+               event_type, record_class, project_id, repository_id, worktree_id, task_id, \
+               workstream_id, session_id, execution_lane_id, occurred_at_us, ingested_at_us, \
+               source_kind, payload_schema, payload_json, content_hash, causation_id, \
+               correlation_id, effective_config_hash, algorithm_revision\
+             ) SELECT \
+               seq, event_id, command_id, command_hash, ordinal, command_event_count, \
+               event_type, record_class, project_id, repository_id, worktree_id, task_id, \
+               workstream_id, session_id, execution_lane_id, occurred_at_us, ingested_at_us, \
+               source_kind, payload_schema, ev_json_encode(payload_json), content_hash, \
+               causation_id, correlation_id, effective_config_hash, algorithm_revision \
+             FROM journal_events_legacy ORDER BY seq",
+            [],
+        )
+        .map_err(|_| StoreError::Io)?;
+    transaction
+        .execute("DROP TABLE journal_events_legacy", [])
+        .map_err(|_| StoreError::Io)?;
+
+    transaction
+        .execute("ALTER TABLE object_rows RENAME TO object_rows_legacy", [])
+        .map_err(|_| StoreError::Io)?;
+    transaction
+        .execute(CREATE_OBJECTS_TABLE, [])
+        .map_err(|_| StoreError::Io)?;
+    transaction
+        .execute(
+            "INSERT INTO object_rows (\
+               row_id, row_class, object_family, object_kind, object_id, current_revision_id, \
+               lifecycle, epistemic, authority, publication_state, support_state, project_id, \
+               repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, \
+               source_event_seq, projection_generation\
+             ) SELECT \
+               row_id, row_class, object_family, object_kind, object_id, current_revision_id, \
+               lifecycle, epistemic, authority, publication_state, support_state, project_id, \
+               repository_id, worktree_id, task_id, workstream_id, \
+               CASE WHEN object_kind = 'source_receipt' AND session_id IS NULL \
+                 THEN json_extract(ev_json(payload_json), '$.value.source_session_ref') \
+                 ELSE session_id END, \
+               ev_json_encode(payload_json), source_event_seq, projection_generation \
+             FROM object_rows_legacy ORDER BY row_id",
+            [],
+        )
+        .map_err(|_| StoreError::Io)?;
+    transaction
+        .execute("DROP TABLE object_rows_legacy", [])
         .map_err(|_| StoreError::Io)?;
     transaction
         .execute(CREATE_OBJECTS_KIND_SESSION_INDEX, [])
@@ -4133,10 +4310,15 @@ fn migrate_v4_to_v5(connection: &Connection) -> Result<(), StoreError> {
     transaction
         .execute(CREATE_OBJECTS_KIND_REPO_INDEX, [])
         .map_err(|_| StoreError::Io)?;
+
     transaction
         .pragma_update(None, "user_version", USER_VERSION)
         .map_err(|_| StoreError::Io)?;
     transaction.commit().map_err(|_| StoreError::Io)?;
+
+    connection
+        .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|_| StoreError::Io)?;
     Ok(())
 }
 
