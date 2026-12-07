@@ -101,6 +101,8 @@ const TOTAL_LIMIT: usize = 32;
 pub(crate) const PER_LANE_LIMIT: usize = 8;
 const CAPTURE_PROBE_LIMIT: usize = TOTAL_LIMIT + PER_LANE_LIMIT;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+const OBSERVATION_DEBOUNCE_RECHECK: Duration = Duration::from_secs(1);
+const ACTIVE_SESSION_POLL_INTERVAL: Duration = Duration::from_secs(20);
 const PROCEDURE_PROMOTION_JOB_KIND: &str = "procedure_cohort_promotion_v1";
 
 fn procedure_promotion_budget() -> JobBudget {
@@ -3826,6 +3828,7 @@ impl BackgroundScheduler {
     ) -> Result<(), BackgroundSchedulerError> {
         let mut durable = self.writer.subscribe_background_frontier();
         let mut run_at = tokio::time::Instant::now();
+        let mut pending_debounce_at: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -3838,7 +3841,9 @@ impl BackgroundScheduler {
                         return Ok(());
                     }
                     self.capture_cursor.lock().await.notified();
-                    run_at = tokio::time::Instant::now();
+                    let now = tokio::time::Instant::now();
+                    run_at = now;
+                    pending_debounce_at = Some(now + OBSERVATION_DEBOUNCE_RECHECK);
                 }
                 changed = durable.changed() => {
                     if changed.is_err() {
@@ -3848,6 +3853,10 @@ impl BackgroundScheduler {
                     run_at = tokio::time::Instant::now();
                 }
                 _ = tokio::time::sleep_until(run_at) => {
+                    let started_at = tokio::time::Instant::now();
+                    if pending_debounce_at.is_some_and(|due| started_at >= due) {
+                        pending_debounce_at = None;
+                    }
                     let outcome = tokio::select! {
                         result = self.run_once_with_wake() => result?,
                         _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
@@ -3864,7 +3873,9 @@ impl BackgroundScheduler {
                                 return Ok(());
                             }
                             self.capture_cursor.lock().await.notified();
-                            tokio::time::Instant::now()
+                            let now = tokio::time::Instant::now();
+                            pending_debounce_at = Some(now + OBSERVATION_DEBOUNCE_RECHECK);
+                            now
                         }
                         changed = durable.changed() => {
                             if changed.is_err() {
@@ -3881,7 +3892,10 @@ impl BackgroundScheduler {
                             }
                         } => result?,
                     };
-                    run_at = next_run_at;
+                    run_at = match pending_debounce_at {
+                        Some(debounce_at) => next_run_at.min(debounce_at),
+                        None => next_run_at,
+                    };
                     tokio::task::yield_now().await;
                 }
             }
@@ -4002,6 +4016,15 @@ impl BackgroundScheduler {
             let due_us = vitality.last_sweep_at_us().saturating_add(interval_us);
             let remaining_us = u64::try_from(due_us.saturating_sub(now)).unwrap_or(0);
             next = next.min(wake_at + Duration::from_micros(remaining_us));
+        }
+        let has_ready_catalog = self.report.read().await.as_ref().is_some_and(|report| {
+            report
+                .session_catalog_roots()
+                .iter()
+                .any(|root| root.state == evertrace_codex::SessionCatalogRootState::Ready)
+        });
+        if has_ready_catalog && has_active_session_for_poll(snapshot)? {
+            next = next.min(wake_at + ACTIVE_SESSION_POLL_INTERVAL);
         }
         Ok(next)
     }
@@ -7649,6 +7672,140 @@ mod idle_tests {
             format!("{}{repo}:req-1", crate::jobs::deep_dream::MANUAL_KEY_PREFIX);
         assert!(idle.job_ready(&facts, &scheduled, &disabled, 10_000_001));
     }
+
+    #[test]
+    fn active_session_poll_detects_open_prospective_sessions_only() {
+        use evertrace_domain::evidence::SourceRevision;
+        use evertrace_store::session_import::{
+            MetadataState, ProspectiveSourceOrigin, SessionAccessDecision, SessionBodyState,
+            SessionImportCurrent, SessionMetadata, WorkspaceResolutionKind, current_row,
+        };
+
+        let make_facts = |origin: Option<ProspectiveSourceOrigin>,
+                          workspace_kind: WorkspaceResolutionKind,
+                          body_state: SessionBodyState,
+                          access_decision: Option<SessionAccessDecision>| {
+            let repo = RepositoryId::new_v7();
+            let is_repo = workspace_kind == WorkspaceResolutionKind::Repository;
+            let current = SessionImportCurrent {
+                session_id: "sess-1".into(),
+                source_instance_id: Some("session-pi:sess-1".into()),
+                metadata: SessionMetadata {
+                    source_path: "/tmp/sessions/sess-1.jsonl".into(),
+                    source_format: "pi_jsonl_v1".into(),
+                    started_at_us: Some(1),
+                    ended_at_us: None,
+                    host: Some("pi".into()),
+                    model_profile: None,
+                    workspace_hint: Some("/tmp/repo".into()),
+                    repository_hint: None,
+                    worktree_hint: None,
+                    workspace_resolution_kind: workspace_kind,
+                    resolved_repository_instance_id: is_repo.then_some(repo),
+                    resolved_worktree_instance_id: is_repo.then(WorktreeId::new_v7),
+                    repository_read_restrictions: Some(if is_repo { vec![repo] } else { vec![] }),
+                    prospective_origin: origin,
+                    file_size: 128,
+                    file_mtime_us: 1,
+                    source_fingerprint: evertrace_capture::CasDigest::for_protected_bytes(b"fp-1")
+                        .to_string(),
+                    source_revision: SourceRevision::parse("rev-1").unwrap(),
+                    parser_version: 1,
+                    metadata_state: MetadataState::Indexed,
+                },
+                access_decision,
+                body_state,
+                revision: 1,
+                source_event_seq: 1,
+            };
+            let row = current_row(&current, 1).unwrap();
+            CurrentFacts::try_from(evertrace_store::ProjectionSnapshot {
+                frontier: 1,
+                rows: vec![row],
+            })
+            .unwrap()
+        };
+
+        let open = ProspectiveSourceOrigin {
+            snapshot_ref: WorktreeSnapshotId::new_v7(),
+            observed_end: 0,
+            record_start: Some(0),
+            closed: false,
+        };
+        let closed = ProspectiveSourceOrigin {
+            closed: true,
+            ..open.clone()
+        };
+
+        assert!(
+            has_active_session_for_poll(&make_facts(
+                Some(open.clone()),
+                WorkspaceResolutionKind::Repository,
+                SessionBodyState::Imported,
+                None,
+            ))
+            .unwrap()
+        );
+        assert!(
+            !has_active_session_for_poll(&make_facts(
+                Some(closed),
+                WorkspaceResolutionKind::Repository,
+                SessionBodyState::Imported,
+                None,
+            ))
+            .unwrap()
+        );
+        assert!(
+            !has_active_session_for_poll(&make_facts(
+                Some(open.clone()),
+                WorkspaceResolutionKind::NonRepository,
+                SessionBodyState::Imported,
+                Some(SessionAccessDecision::Revoked),
+            ))
+            .unwrap()
+        );
+        assert!(
+            !has_active_session_for_poll(&make_facts(
+                Some(open),
+                WorkspaceResolutionKind::Repository,
+                SessionBodyState::BlockedUntrusted,
+                None,
+            ))
+            .unwrap()
+        );
+        assert!(
+            !has_active_session_for_poll(&make_facts(
+                None,
+                WorkspaceResolutionKind::Repository,
+                SessionBodyState::Imported,
+                None,
+            ))
+            .unwrap()
+        );
+    }
+}
+
+fn has_active_session_for_poll(snapshot: &CurrentFacts) -> Result<bool, BackgroundSchedulerError> {
+    use evertrace_store::session_import::{
+        SessionAccessDecision, SessionBodyState, SessionImportCurrentView, WorkspaceResolutionKind,
+    };
+    let sessions = SessionImportCurrentView::from_rows(snapshot.frontier(), snapshot.other_rows())
+        .map_err(|_| BackgroundSchedulerError::Store)?;
+    Ok(sessions.sessions.values().any(|current| {
+        current.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
+            && current.access_decision != Some(SessionAccessDecision::Revoked)
+            && !matches!(
+                current.body_state,
+                SessionBodyState::BlockedUntrusted
+                    | SessionBodyState::BlockedUnapproved
+                    | SessionBodyState::BlockedScopeUnresolved
+            )
+            && current
+                .metadata
+                .prospective_origin
+                .as_ref()
+                .is_some_and(|origin| !origin.closed)
+    }))
 }
 
 fn is_synthesis_llm_job_kind(kind: &str) -> bool {
