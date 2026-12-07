@@ -17,6 +17,7 @@ pub(super) fn compile(
     runtime: Option<&RuntimeSnapshot>,
     native: &NativeDiagnostics,
     host: Option<crate::HostCanaryDiagnostic>,
+    scheduler_paused: bool,
 ) -> HumanDiagnostics {
     use HumanDiagnosticState::*;
     let observed_at_us = SystemTime::now()
@@ -111,28 +112,44 @@ pub(super) fn compile(
     }
     add("spool_frames", NotChecked, None, None);
     add("cas_content", NotChecked, None, None);
+    add(
+        "background_scheduler",
+        if scheduler_paused { Disabled } else { Checked },
+        None,
+        None,
+    );
     let jobs = native
         .objects
         .as_ref()
         .and_then(|snapshot| RuntimeSchedulerView::from_snapshot(snapshot).ok());
-    for (name, state) in [
-        ("jobs_queued", JobStatus::Queued),
-        ("jobs_leased", JobStatus::Leased),
-        ("jobs_failed_history", JobStatus::Failed),
+    let job_counts = jobs
+        .as_ref()
+        .map(|view| summarize_job_counts(&view.jobs, observed_at_us, scheduler_paused));
+    for (name, present_state, count) in [
+        ("jobs_queued", Checked, job_counts.map(|c| c.queued)),
+        (
+            "jobs_queued_primary",
+            Checked,
+            job_counts.map(|c| c.queued_primary),
+        ),
+        (
+            "jobs_queued_normalization",
+            Checked,
+            job_counts.map(|c| c.queued_normalization),
+        ),
+        ("jobs_leased", Checked, job_counts.map(|c| c.leased_active)),
+        (
+            "jobs_failed_history",
+            Historical,
+            job_counts.map(|c| c.failed_history),
+        ),
     ] {
-        add(
-            name,
-            if jobs.is_none() {
-                Unavailable
-            } else if state == JobStatus::Failed {
-                Historical
-            } else {
-                Checked
-            },
-            jobs.as_ref()
-                .map(|view| view.jobs.iter().filter(|job| job.state == state).count() as u64),
-            None,
-        );
+        let state = if count.is_some() {
+            present_state
+        } else {
+            Unavailable
+        };
+        add(name, state, count, None);
     }
     for (name, kind) in [
         (
@@ -355,6 +372,52 @@ fn directory_metadata(path: &Path, deadline: Instant) -> Option<u64> {
     Some(entries.len() as u64)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct JobDiagnosticCounts {
+    queued: u64,
+    queued_primary: u64,
+    queued_normalization: u64,
+    leased_active: u64,
+    failed_history: u64,
+}
+
+fn summarize_job_counts(
+    jobs: &[evertrace_store::DurableJob],
+    observed_at_us: i64,
+    scheduler_paused: bool,
+) -> JobDiagnosticCounts {
+    let mut counts = JobDiagnosticCounts {
+        queued: 0,
+        queued_primary: 0,
+        queued_normalization: 0,
+        leased_active: 0,
+        failed_history: 0,
+    };
+    for job in jobs {
+        match job.state {
+            JobStatus::Queued => {
+                counts.queued += 1;
+                if job.kind == "physical_normalization" {
+                    counts.queued_normalization += 1;
+                } else {
+                    counts.queued_primary += 1;
+                }
+            }
+            JobStatus::Leased => {
+                let lease_live = job
+                    .lease_until_us
+                    .is_none_or(|until| until > observed_at_us);
+                if !scheduler_paused && lease_live {
+                    counts.leased_active += 1;
+                }
+            }
+            JobStatus::Failed => counts.failed_history += 1,
+            JobStatus::Succeeded => {}
+        }
+    }
+    counts
+}
+
 fn quota_state(
     enabled: bool,
     used: Option<u64>,
@@ -417,5 +480,70 @@ mod tests {
         assert_eq!(quota_state(true, Some(5), 5, false), Exhausted);
         assert_eq!(quota_state(true, Some(4), 5, false), Checked);
         assert_eq!(quota_state(true, Some(6), 5, true), Checked);
+    }
+
+    #[test]
+    fn job_counts_split_normalization_and_exclude_expired_or_paused_leases() {
+        use evertrace_domain::ids::JobId;
+        use evertrace_store::{DurableJob, JobBudget};
+        let mk = |kind: &str, state: JobStatus, lease_until_us: Option<i64>| DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: format!("{kind}-k"),
+            target_revision: "rev".into(),
+            target_watermark: 1,
+            target_generation: 1,
+            kind: kind.into(),
+            algorithm_revision: "v1".into(),
+            model_id: None,
+            priority: 0,
+            state,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [0; 32],
+            budget: JobBudget {
+                max_items: 1,
+                max_bytes: Some(1),
+                max_input_tokens: None,
+                max_output_tokens: None,
+                max_calls: None,
+                max_wall_time_ms: 1000,
+            },
+            terminal: None,
+            lease_until_us,
+        };
+        let now = 1_000_000_i64;
+        let jobs = vec![
+            mk("semantic_synthesis_v1", JobStatus::Queued, None),
+            mk("physical_normalization", JobStatus::Queued, None),
+            mk("physical_normalization", JobStatus::Queued, None),
+            mk("physical_normalization", JobStatus::Leased, Some(now - 1)),
+            mk(
+                "semantic_synthesis_v1",
+                JobStatus::Leased,
+                Some(now + 10_000),
+            ),
+            mk("semantic_synthesis_v1", JobStatus::Failed, None),
+        ];
+
+        assert_eq!(
+            summarize_job_counts(&jobs, now, false),
+            JobDiagnosticCounts {
+                queued: 3,
+                queued_primary: 1,
+                queued_normalization: 2,
+                leased_active: 1,
+                failed_history: 1,
+            }
+        );
+        assert_eq!(
+            summarize_job_counts(&jobs, now, true),
+            JobDiagnosticCounts {
+                queued: 3,
+                queued_primary: 1,
+                queued_normalization: 2,
+                leased_active: 0,
+                failed_history: 1,
+            }
+        );
     }
 }

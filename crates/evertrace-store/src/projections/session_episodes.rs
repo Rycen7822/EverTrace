@@ -178,13 +178,31 @@ impl StoreState {
             }
         }
 
-        let mut visible_session_receipts: Vec<Arc<SourceReceipt>> = Vec::new();
-        for (idx, (_, receipt, receipt_seq)) in self
+        let Some(session_receipts) = self
             .source_receipts
-            .for_session(session_id)
-            .into_iter()
-            .enumerate()
-        {
+            .for_session_episode_summary(session_id, cancelled, deadline)?
+        else {
+            return Ok(O::TooLarge);
+        };
+        let existing_obs = if !has_visibility_filters {
+            let Some(keys) = self.source_observations.existing_keys(
+                session_receipts.iter().map(|r| r.source_observation_id),
+                cancelled,
+                deadline,
+            )?
+            else {
+                return Ok(O::TooLarge);
+            };
+            keys
+        } else {
+            std::collections::HashSet::new()
+        };
+        let mut receipts_by_obs: std::collections::HashMap<SourceObservationId, usize> =
+            std::collections::HashMap::with_capacity(session_receipts.len());
+        let mut receipts_by_id: std::collections::HashMap<SourceReceiptId, usize> =
+            std::collections::HashMap::with_capacity(session_receipts.len());
+        let mut visible_session_receipts: Vec<usize> = Vec::new();
+        for (idx, receipt) in session_receipts.iter().enumerate() {
             if idx % 256 == 0 {
                 check()?;
                 if std::time::Instant::now() >= deadline {
@@ -198,15 +216,24 @@ impl StoreState {
             if !known_session_sources.contains(sid_str) {
                 known_session_sources.insert(sid_str.to_owned());
             }
+            let loaded_obs = if has_visibility_filters {
+                let Some(pair) = self.source_observations.get(&receipt.source_observation_id)
+                else {
+                    continue;
+                };
+                Some(pair)
+            } else {
+                if !existing_obs.contains(&receipt.source_observation_id) {
+                    continue;
+                }
+                None
+            };
+            receipts_by_obs.insert(receipt.source_observation_id, idx);
+            receipts_by_id.insert(receipt.source_receipt_id, idx);
             if source_instance_id.is_some_and(|sid| sid_str != sid) {
                 continue;
             }
-            let Some((observation, obs_seq)) =
-                self.source_observations.get(&receipt.source_observation_id)
-            else {
-                continue;
-            };
-            if has_visibility_filters
+            if let Some((observation, obs_seq)) = loaded_obs
                 && !row_visible(source_observation_row(&observation, obs_seq)?)?
             {
                 continue;
@@ -231,17 +258,34 @@ impl StoreState {
                 receipt.worktree_instance_id,
             );
             ref_rows.entry(scope_key).or_insert_with(|| {
-                evidence_object_row_fields(source_receipt_parts(receipt.as_ref()).0, receipt_seq)
+                source_receipt_reference_row(
+                    receipt.source_receipt_id,
+                    receipt.repository_instance_id,
+                    receipt.worktree_instance_id,
+                    receipt.task_id,
+                    Some(receipt.source_session_ref.clone()),
+                    receipt.seq,
+                )
             });
-            visible_session_receipts.push(receipt);
+            visible_session_receipts.push(idx);
         }
 
-        let resolve_obs_receipt = |obs_id: SourceObservationId| -> Option<Arc<SourceReceipt>> {
+        let resolve_obs_receipt = |obs_id: SourceObservationId| -> Option<
+            std::borrow::Cow<'_, crate::cold_facts::SessionReceiptSummary>,
+        > {
+            if let Some(&idx) = receipts_by_obs.get(&obs_id) {
+                return Some(std::borrow::Cow::Borrowed(&session_receipts[idx]));
+            }
             let (obs, _) = self.source_observations.get(&obs_id)?;
             self.source_receipts
                 .get(&obs.source_receipt_ref)
                 .filter(|(r, _)| r.source_observation_id == obs_id)
-                .map(|(r, _)| r)
+                .map(|(r, seq)| {
+                    std::borrow::Cow::Owned(crate::cold_facts::SessionReceiptSummary::from_receipt(
+                        r.as_ref(),
+                        seq,
+                    ))
+                })
         };
 
         let mut matching_episodes: Vec<&WorkEpisode> = Vec::new();
@@ -384,17 +428,25 @@ impl StoreState {
                         }
                         sources.insert(receipt.source_instance_id.as_str().to_owned());
                     } else if let Ok(rec_id) = reference.parse::<SourceReceiptId>() {
-                        let Some((receipt, _)) = self.source_receipts.get(&rec_id) else {
-                            return Ok(None);
-                        };
-                        if !self
-                            .source_observations
-                            .contains_key(&receipt.source_observation_id)
-                            || obs_suppressed(receipt.source_observation_id)?
-                        {
-                            return Ok(None);
+                        if let Some(&idx) = receipts_by_id.get(&rec_id) {
+                            let receipt = &session_receipts[idx];
+                            if obs_suppressed(receipt.source_observation_id)? {
+                                return Ok(None);
+                            }
+                            sources.insert(receipt.source_instance_id.as_str().to_owned());
+                        } else {
+                            let Some((receipt, _)) = self.source_receipts.get(&rec_id) else {
+                                return Ok(None);
+                            };
+                            if !self
+                                .source_observations
+                                .contains_key(&receipt.source_observation_id)
+                                || obs_suppressed(receipt.source_observation_id)?
+                            {
+                                return Ok(None);
+                            }
+                            sources.insert(receipt.source_instance_id.as_str().to_owned());
                         }
-                        sources.insert(receipt.source_instance_id.as_str().to_owned());
                     }
                 }
                 Ok(Some(sources))
@@ -513,9 +565,11 @@ impl StoreState {
         }
 
         let mut pending_uncut_count = 0_u32;
-        for receipt in &visible_session_receipts {
+        let mut other_uncut_obs = Vec::new();
+        for &idx in &visible_session_receipts {
+            let receipt = &session_receipts[idx];
             if receipt.task_id.is_some()
-                || receipt.unsupported_record_classification.is_some()
+                || receipt.has_unsupported_classification
                 || receipt.repository_instance_id.is_none()
                 || receipt.worktree_instance_id.is_none()
                 || committed_obs.contains(&receipt.source_observation_id)
@@ -529,18 +583,32 @@ impl StoreState {
             {
                 continue;
             }
-            let eligible = match receipt.observation_role {
+            match receipt.observation_role {
                 ObservationRole::Message
                 | ObservationRole::Intent
                 | ObservationRole::Result
-                | ObservationRole::Artifact => true,
-                ObservationRole::Other => self
-                    .evidence_surfaces
-                    .contains_key(&receipt.source_observation_id),
-                ObservationRole::StateProbe | ObservationRole::Lifecycle => false,
+                | ObservationRole::Artifact => {
+                    pending_uncut_count = pending_uncut_count.saturating_add(1);
+                }
+                ObservationRole::Other => {
+                    other_uncut_obs.push(receipt.source_observation_id);
+                }
+                ObservationRole::StateProbe | ObservationRole::Lifecycle => {}
+            }
+        }
+        if !other_uncut_obs.is_empty() {
+            let Some(surfaces) = self.evidence_surfaces.existing_keys(
+                other_uncut_obs.iter().copied(),
+                cancelled,
+                deadline,
+            )?
+            else {
+                return Ok(O::TooLarge);
             };
-            if eligible {
-                pending_uncut_count = pending_uncut_count.saturating_add(1);
+            for obs_id in other_uncut_obs {
+                if surfaces.contains(&obs_id) {
+                    pending_uncut_count = pending_uncut_count.saturating_add(1);
+                }
             }
         }
 

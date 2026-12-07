@@ -784,6 +784,7 @@ mod deep_dream_tests {
             let services = Arc::new(DaemonServices {
                 config_path,
                 data_dir,
+                browse_only: false,
                 engine,
                 config_reload,
                 shutdown,

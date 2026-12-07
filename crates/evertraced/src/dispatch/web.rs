@@ -403,7 +403,11 @@ async fn handle_read(
         }
         HumanReadRequest::Diagnostics => {
             let (frontier, diagnostics) = service
-                .diagnostics(&req.config_snapshot, req.host_canary.current())
+                .diagnostics(
+                    &req.config_snapshot,
+                    req.host_canary.current(),
+                    req.services.browse_only,
+                )
                 .await
                 .map_err(map_human_error)?;
             HumanGovernanceResponse::Diagnostics {

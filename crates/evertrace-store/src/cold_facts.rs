@@ -1,18 +1,25 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs,
+    hash::Hash,
     os::unix::fs::MetadataExt as _,
     path::PathBuf,
     str::FromStr,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use evertrace_domain::{
-    evidence::{EvidenceSurface, ObservationRole, SourceObservation, SourceReceipt},
+    evidence::{
+        EvidenceSurface, ObservationRole, SourceInstanceId, SourceObservation, SourceReceipt,
+        SourceRevision,
+    },
     ids::{RepositoryId, SourceObservationId, SourceReceiptId, TaskId, WorktreeId},
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::Deserialize;
 
 use crate::{
@@ -22,6 +29,7 @@ use crate::{
 
 const COLD_READ_BUSY_TIMEOUT: Duration = Duration::from_millis(2000);
 const COLD_SCAN_CHUNK_SIZE: i64 = 256;
+const COLD_IN_CHUNK_SIZE: usize = 500;
 const DIRTY_ROW_PREFIX: &str = "runtime:dirty:";
 const DIRTY_ROW_END: &str = "runtime:dirty;";
 
@@ -486,6 +494,51 @@ where
         out
     }
 
+    /// Batched existence check over primary-key `row_id`s (merged with overlay) without reading
+    /// or decompressing `payload_json`. Returns `Ok(None)` when `deadline` is exceeded.
+    pub(crate) fn existing_keys(
+        &self,
+        keys: impl IntoIterator<Item = V::Key>,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Option<HashSet<V::Key>>, StoreError>
+    where
+        V::Key: Hash,
+    {
+        let mut found = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        for key in keys {
+            if !seen.insert(key) {
+                continue;
+            }
+            match self.overlay.get(&key) {
+                Some(Some(_)) => {
+                    found.insert(key);
+                }
+                Some(None) => {}
+                None => pending.push(V::row_id(key)),
+            }
+        }
+        if pending.is_empty() {
+            return Ok(Some(found));
+        }
+        let Some(backing) = &self.backing else {
+            return Ok(Some(found));
+        };
+        pending.sort_unstable();
+        let completed = backing.with_conn(|conn| {
+            query_object_rows_in_chunks(conn, "row_id", &pending, cancelled, deadline, |row| {
+                let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+                if let Some(id) = V::parse_row_id(&row_id) {
+                    found.insert(id);
+                }
+                Ok(true)
+            })
+        })?;
+        Ok(completed.then_some(found))
+    }
+
     #[cfg(test)]
     pub(crate) fn get_mut(&mut self, key: &V::Key) -> Option<&mut (Arc<V>, u64)> {
         if !self.overlay.contains_key(key)
@@ -520,6 +573,64 @@ where
     }
 }
 
+/// Slim metadata view of a `SourceReceipt` used by session-episode timeline reads without
+/// allocating unused fields (redaction spans, CAS refs, manifest strings, etc.).
+#[derive(Clone, Debug)]
+pub(crate) struct SessionReceiptSummary {
+    pub(crate) source_receipt_id: SourceReceiptId,
+    pub(crate) source_observation_id: SourceObservationId,
+    pub(crate) source_instance_id: SourceInstanceId,
+    pub(crate) source_session_ref: String,
+    pub(crate) source_revision: SourceRevision,
+    pub(crate) source_sequence: u64,
+    pub(crate) observation_role: ObservationRole,
+    pub(crate) has_unsupported_classification: bool,
+    pub(crate) task_id: Option<TaskId>,
+    pub(crate) repository_instance_id: Option<RepositoryId>,
+    pub(crate) worktree_instance_id: Option<WorktreeId>,
+    pub(crate) event_time_us: i64,
+    pub(crate) recorded_at_us: i64,
+    pub(crate) seq: u64,
+}
+
+impl SessionReceiptSummary {
+    pub(crate) fn from_receipt(receipt: &SourceReceipt, seq: u64) -> Self {
+        Self {
+            source_receipt_id: receipt.source_receipt_id,
+            source_observation_id: receipt.source_observation_id,
+            source_instance_id: receipt.source_instance_id.clone(),
+            source_session_ref: receipt.source_session_ref.clone(),
+            source_revision: receipt.source_revision.clone(),
+            source_sequence: receipt.source_sequence,
+            observation_role: receipt.observation_role,
+            has_unsupported_classification: receipt.unsupported_record_classification.is_some(),
+            task_id: receipt.task_id,
+            repository_instance_id: receipt.repository_instance_id,
+            worktree_instance_id: receipt.worktree_instance_id,
+            event_time_us: receipt.event_time_us,
+            recorded_at_us: receipt.recorded_at_us,
+            seq,
+        }
+    }
+}
+
+pub(crate) struct ReceiptScopeEntry {
+    pub(crate) repository_id: Option<RepositoryId>,
+    pub(crate) task_id: Option<TaskId>,
+    pub(crate) worktree_id: Option<WorktreeId>,
+    pub(crate) receipt_id: SourceReceiptId,
+    pub(crate) session_id: Option<String>,
+    pub(crate) seq: u64,
+}
+
+pub(crate) enum DistinctReceiptScopes {
+    Ready {
+        matched_count: u64,
+        scopes: Vec<ReceiptScopeEntry>,
+    },
+    TooLarge,
+}
+
 impl ColdFactMap<SourceReceipt> {
     /// Indexed lookup of all `source_receipt` rows belonging to `session_id` using
     /// `object_rows_kind_session_idx`, merged with uncommitted overlay entries.
@@ -533,7 +644,7 @@ impl ColdFactMap<SourceReceipt> {
                 let mut stmt = conn
                     .prepare(
                         "SELECT row_id, payload_json, source_event_seq FROM object_rows \
-                         WHERE object_kind = 'source_receipt' AND session_id = ?1 ORDER BY row_id",
+                         WHERE object_kind = 'source_receipt' AND session_id = ?1",
                     )
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 let mut rows = stmt
@@ -568,6 +679,235 @@ impl ColdFactMap<SourceReceipt> {
             .into_iter()
             .map(|(id, (receipt, seq))| (id, receipt, seq))
             .collect()
+    }
+
+    /// Slim indexed lookup of all `source_receipt` rows for `session_id` tailored to
+    /// `session_episodes_metadata` (skips full `SourceReceipt` deserialization and SQL `ORDER BY`).
+    pub(crate) fn for_session_episode_summary(
+        &self,
+        session_id: &str,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<Option<Vec<SessionReceiptSummary>>, StoreError> {
+        #[derive(Deserialize)]
+        struct RawSummary {
+            source_receipt_id: SourceReceiptId,
+            source_observation_id: SourceObservationId,
+            source_instance_id: SourceInstanceId,
+            source_session_ref: String,
+            source_revision: SourceRevision,
+            source_sequence: u64,
+            observation_role: ObservationRole,
+            #[serde(default)]
+            unsupported_record_classification: Option<serde::de::IgnoredAny>,
+            #[serde(default)]
+            task_id: Option<TaskId>,
+            #[serde(default)]
+            repository_instance_id: Option<RepositoryId>,
+            #[serde(default)]
+            worktree_instance_id: Option<WorktreeId>,
+            event_time_us: i64,
+            recorded_at_us: i64,
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            kind: String,
+            value: RawSummary,
+        }
+
+        let mut merged = BTreeMap::<SourceReceiptId, SessionReceiptSummary>::new();
+        if let Some(backing) = &self.backing {
+            let mut timed_out = false;
+            backing.with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT row_id, payload_json, source_event_seq FROM object_rows \
+                         WHERE object_kind = 'source_receipt' AND session_id = ?1",
+                    )
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let mut rows = stmt
+                    .query(params![session_id])
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let mut idx = 0_usize;
+                while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+                    if idx % 256 == 0 {
+                        if cancelled.load(Ordering::SeqCst) {
+                            return Err(StoreError::Io);
+                        }
+                        if Instant::now() >= deadline {
+                            timed_out = true;
+                            return Ok(());
+                        }
+                    }
+                    idx += 1;
+                    let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+                    let json = decode_payload_value(
+                        row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
+                    )?;
+                    let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
+                    let Some(id) = SourceReceipt::parse_row_id(&row_id) else {
+                        continue;
+                    };
+                    let parsed: Envelope =
+                        serde_json::from_str(&json).map_err(|_| StoreError::StoreCorrupt)?;
+                    if parsed.kind != SourceReceipt::PAYLOAD_KIND {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    let v = parsed.value;
+                    let seq = seq_from_blob(&seq_blob)?;
+                    merged.insert(
+                        id,
+                        SessionReceiptSummary {
+                            source_receipt_id: v.source_receipt_id,
+                            source_observation_id: v.source_observation_id,
+                            source_instance_id: v.source_instance_id,
+                            source_session_ref: v.source_session_ref,
+                            source_revision: v.source_revision,
+                            source_sequence: v.source_sequence,
+                            observation_role: v.observation_role,
+                            has_unsupported_classification: v
+                                .unsupported_record_classification
+                                .is_some(),
+                            task_id: v.task_id,
+                            repository_instance_id: v.repository_instance_id,
+                            worktree_instance_id: v.worktree_instance_id,
+                            event_time_us: v.event_time_us,
+                            recorded_at_us: v.recorded_at_us,
+                            seq,
+                        },
+                    );
+                }
+                Ok(())
+            })?;
+            if timed_out {
+                return Ok(None);
+            }
+        }
+        for (id, entry) in &self.overlay {
+            match entry {
+                Some((receipt, seq)) if receipt.source_session_ref == session_id => {
+                    merged.insert(*id, SessionReceiptSummary::from_receipt(receipt, *seq));
+                }
+                _ => {
+                    merged.remove(id);
+                }
+            }
+        }
+        Ok(Some(merged.into_values().collect()))
+    }
+
+    /// Collects exact distinct `(repository_id, task_id, worktree_id)` scopes and matched row
+    /// count for a slice of `SourceReceiptId`s using scalar columns only (no `payload_json` reads).
+    pub(crate) fn distinct_scopes_for_ids(
+        &self,
+        ids: &[SourceReceiptId],
+        max_scopes: usize,
+        cancelled: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<DistinctReceiptScopes, StoreError> {
+        type RawScopeKey = (Option<String>, Option<String>, Option<String>);
+        let mut matched_count = 0_u64;
+        let mut raw_scopes: BTreeMap<RawScopeKey, (SourceReceiptId, Option<String>, u64)> =
+            BTreeMap::new();
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut pending = Vec::new();
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.overlay.get(&id) {
+                Some(Some((receipt, seq))) => {
+                    matched_count = matched_count
+                        .checked_add(1)
+                        .ok_or(StoreError::StoreCorrupt)?;
+                    let key = (
+                        receipt.repository_instance_id.map(|v| v.to_string()),
+                        receipt.task_id.map(|v| v.to_string()),
+                        receipt.worktree_instance_id.map(|v| v.to_string()),
+                    );
+                    raw_scopes
+                        .entry(key)
+                        .or_insert_with(|| (id, Some(receipt.source_session_ref.clone()), *seq));
+                    if raw_scopes.len() >= max_scopes {
+                        return Ok(DistinctReceiptScopes::TooLarge);
+                    }
+                }
+                Some(None) => {}
+                None => pending.push(SourceReceipt::row_id(id)),
+            }
+        }
+        if !pending.is_empty()
+            && let Some(backing) = &self.backing
+        {
+            pending.sort_unstable();
+            let completed = backing.with_conn(|conn| {
+                query_object_rows_in_chunks(
+                    conn,
+                    "row_id, repository_id, task_id, worktree_id, session_id, source_event_seq",
+                    &pending,
+                    cancelled,
+                    deadline,
+                    |row| {
+                        let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+                        let Some(id) = SourceReceipt::parse_row_id(&row_id) else {
+                            return Err(StoreError::StoreCorrupt);
+                        };
+                        matched_count = matched_count
+                            .checked_add(1)
+                            .ok_or(StoreError::StoreCorrupt)?;
+                        let repo: Option<String> =
+                            row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                        let task: Option<String> =
+                            row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
+                        let wt: Option<String> =
+                            row.get(3).map_err(|_| StoreError::StoreCorrupt)?;
+                        let key = (repo, task, wt);
+                        if !raw_scopes.contains_key(&key) {
+                            let session_id: Option<String> =
+                                row.get(4).map_err(|_| StoreError::StoreCorrupt)?;
+                            let seq_blob: Vec<u8> =
+                                row.get(5).map_err(|_| StoreError::StoreCorrupt)?;
+                            let seq = seq_from_blob(&seq_blob)?;
+                            raw_scopes.insert(key, (id, session_id, seq));
+                            if raw_scopes.len() >= max_scopes {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    },
+                )
+            })?;
+            if !completed {
+                return Ok(DistinctReceiptScopes::TooLarge);
+            }
+        }
+        let mut scopes = Vec::with_capacity(raw_scopes.len());
+        for ((repo, task, wt), (receipt_id, session_id, seq)) in raw_scopes {
+            scopes.push(ReceiptScopeEntry {
+                repository_id: repo
+                    .as_deref()
+                    .map(RepositoryId::from_str)
+                    .transpose()
+                    .map_err(|_| StoreError::StoreCorrupt)?,
+                task_id: task
+                    .as_deref()
+                    .map(TaskId::from_str)
+                    .transpose()
+                    .map_err(|_| StoreError::StoreCorrupt)?,
+                worktree_id: wt
+                    .as_deref()
+                    .map(WorktreeId::from_str)
+                    .transpose()
+                    .map_err(|_| StoreError::StoreCorrupt)?,
+                receipt_id,
+                session_id,
+                seq,
+            });
+        }
+        Ok(DistinctReceiptScopes::Ready {
+            matched_count,
+            scopes,
+        })
     }
 
     /// Indexed distinct non-empty session IDs present among `source_receipt` rows.
@@ -676,8 +1016,7 @@ impl ColdFactMap<SourceReceipt> {
                     .prepare(
                         "SELECT row_id, payload_json, source_event_seq FROM object_rows \
                          WHERE object_kind = 'source_receipt' AND session_id = ?1 \
-                           AND task_id IS NULL \
-                         ORDER BY row_id",
+                           AND task_id IS NULL",
                     )
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 let mut rows = stmt
@@ -859,6 +1198,72 @@ impl ColdFactMap<SourceReceipt> {
         }
         Ok(summary)
     }
+}
+
+fn in_placeholders(count: usize) -> String {
+    let mut out = String::with_capacity(count.saturating_mul(2));
+    for idx in 0..count {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('?');
+    }
+    out
+}
+
+/// Executes `SELECT {select_cols} FROM object_rows WHERE row_id IN (...)` in bounded
+/// chunks while honoring `cancelled` and `deadline`. `on_row` returns `Ok(false)` to
+/// stop early (treated the same as a deadline/limit stop, returning `Ok(false)`).
+fn query_object_rows_in_chunks<F>(
+    conn: &Connection,
+    select_cols: &str,
+    pending: &[String],
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    mut on_row: F,
+) -> Result<bool, StoreError>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> Result<bool, StoreError>,
+{
+    let full_sql = format!(
+        "SELECT {select_cols} FROM object_rows WHERE row_id IN ({})",
+        in_placeholders(COLD_IN_CHUNK_SIZE)
+    );
+    let mut full_stmt = None;
+    for chunk in pending.chunks(COLD_IN_CHUNK_SIZE) {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(StoreError::Io);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        let mut tail_stmt;
+        let stmt = if chunk.len() == COLD_IN_CHUNK_SIZE {
+            if full_stmt.is_none() {
+                full_stmt = Some(
+                    conn.prepare(&full_sql)
+                        .map_err(|_| StoreError::StoreCorrupt)?,
+                );
+            }
+            full_stmt.as_mut().expect("prepared above")
+        } else {
+            let sql = format!(
+                "SELECT {select_cols} FROM object_rows WHERE row_id IN ({})",
+                in_placeholders(chunk.len())
+            );
+            tail_stmt = conn.prepare(&sql).map_err(|_| StoreError::StoreCorrupt)?;
+            &mut tail_stmt
+        };
+        let mut rows = stmt
+            .query(params_from_iter(chunk.iter()))
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+            if !on_row(row)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn parse_cached_opt_id<T: FromStr + Copy>(

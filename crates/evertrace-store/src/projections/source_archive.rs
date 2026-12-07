@@ -190,82 +190,188 @@ impl StoreState {
                     )
                     .map(|rows| !rows.is_empty())
                 };
-                let mut scanned = 0_usize;
-                for (sequence, ids) in known.receipt_ids.range(bounds) {
-                    for id in ids {
-                        if scanned % 256 == 0 {
+                let load_verified_pair = |sequence: u64,
+                                          id: &SourceReceiptId|
+                 -> Result<
+                    (
+                        std::sync::Arc<SourceReceipt>,
+                        u64,
+                        std::sync::Arc<SourceObservation>,
+                        u64,
+                    ),
+                    StoreError,
+                > {
+                    let (receipt, receipt_seq) = self
+                        .source_receipts
+                        .get(id)
+                        .ok_or(StoreError::StoreCorrupt)?;
+                    let (observation, obs_seq) = self
+                        .source_observations
+                        .get(&receipt.source_observation_id)
+                        .ok_or(StoreError::StoreCorrupt)?;
+                    if receipt.source_instance_id.as_str() != source_instance_id
+                        || &receipt.source_revision != source_revision
+                        || receipt.source_sequence != sequence
+                        || observation.source_receipt_ref != *id
+                        || observation.source_instance_id != receipt.source_instance_id
+                        || observation.source_revision != receipt.source_revision
+                    {
+                        return Err(StoreError::StoreCorrupt);
+                    }
+                    Ok((receipt, receipt_seq, observation, obs_seq))
+                };
+                let build_metadata = |receipt: &SourceReceipt,
+                                      observation: &SourceObservation|
+                 -> Result<SourceRecordMetadata, StoreError> {
+                    let suppressed = if has_deletions {
+                        source_suppressed(
+                            self.deletions.events(),
+                            lookup
+                                .suppression_refs(receipt.source_observation_id)?
+                                .as_ref(),
+                        )
+                    } else {
+                        false
+                    };
+                    SourceRecordMetadata::from_records(receipt, observation, suppressed)
+                        .ok_or(StoreError::StoreCorrupt)
+                };
+                if !has_visibility_filters {
+                    let mut range_ids = Vec::new();
+                    for (step, (_, ids)) in known.receipt_ids.range(bounds).enumerate() {
+                        if step % 4096 == 0 {
                             check()?;
                             if std::time::Instant::now() >= deadline {
                                 return Ok(O::TooLarge);
                             }
                         }
-                        scanned += 1;
-                        let (receipt, receipt_seq) = self
-                            .source_receipts
-                            .get(id)
-                            .ok_or(StoreError::StoreCorrupt)?;
-                        let (observation, seq) = self
-                            .source_observations
-                            .get(&receipt.source_observation_id)
-                            .ok_or(StoreError::StoreCorrupt)?;
-                        if receipt.source_instance_id.as_str() != source_instance_id
-                            || &receipt.source_revision != source_revision
-                            || receipt.source_sequence != *sequence
-                            || observation.source_receipt_ref != *id
-                            || observation.source_instance_id != receipt.source_instance_id
-                            || observation.source_revision != receipt.source_revision
-                        {
-                            return Err(StoreError::StoreCorrupt);
+                        range_ids.extend(ids.iter().copied());
+                    }
+                    match self.source_receipts.distinct_scopes_for_ids(
+                        &range_ids,
+                        READ_DEPENDENCY_LIMIT,
+                        cancelled,
+                        deadline,
+                    )? {
+                        crate::cold_facts::DistinctReceiptScopes::TooLarge => {
+                            return Ok(O::TooLarge);
                         }
-                        if has_visibility_filters && !visible(&observation, seq)? {
-                            continue;
-                        }
-                        count = count.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
-                        let scope_key = (
-                            receipt.repository_instance_id,
-                            receipt.task_id,
-                            receipt.worktree_instance_id,
-                        );
-                        if let std::collections::btree_map::Entry::Vacant(slot) =
-                            scopes.entry(scope_key)
-                        {
-                            let reference = evidence_object_row_fields(
-                                source_receipt_parts(receipt.as_ref()).0,
-                                receipt_seq,
-                            );
-                            slot.insert(reference);
-                            if scopes.len() >= READ_DEPENDENCY_LIMIT {
-                                return Ok(O::TooLarge);
+                        crate::cold_facts::DistinctReceiptScopes::Ready {
+                            matched_count,
+                            scopes: found_scopes,
+                        } => {
+                            if matched_count != range_ids.len() as u64 {
+                                return Err(StoreError::StoreCorrupt);
+                            }
+                            count = matched_count;
+                            for entry in found_scopes {
+                                let scope_key =
+                                    (entry.repository_id, entry.task_id, entry.worktree_id);
+                                scopes.insert(
+                                    scope_key,
+                                    source_receipt_reference_row(
+                                        entry.receipt_id,
+                                        entry.repository_id,
+                                        entry.worktree_id,
+                                        entry.task_id,
+                                        entry.session_id,
+                                        entry.seq,
+                                    ),
+                                );
                             }
                         }
-                        let is_after = match after {
-                            Some(SourceArchivePosition::Record {
-                                sequence: previous,
-                                receipt,
-                            }) => (sequence, id) > (previous, receipt),
-                            _ => true,
-                        };
-                        if !is_after || records.len() > usize::from(limit) {
-                            continue;
+                    }
+                    let page_start = match (from_sequence, after) {
+                        (
+                            Some(from),
+                            Some(SourceArchivePosition::Record { sequence: prev, .. }),
+                        ) => Included((*from).max(*prev)),
+                        (None, Some(SourceArchivePosition::Record { sequence: prev, .. })) => {
+                            Included(*prev)
                         }
-                        let suppressed = if has_deletions {
-                            source_suppressed(
-                                self.deletions.events(),
-                                lookup
-                                    .suppression_refs(receipt.source_observation_id)?
-                                    .as_ref(),
-                            )
-                        } else {
-                            false
-                        };
-                        records.push(
-                            SourceRecordMetadata::from_records(
-                                receipt.as_ref(),
-                                observation.as_ref(),
-                                suppressed,
-                            )
-                            .ok_or(StoreError::StoreCorrupt)?,
-                        );
+                        (Some(from), _) => Included(*from),
+                        (None, _) => Unbounded,
+                    };
+                    let page_end = until_sequence.map_or(Unbounded, Excluded);
+                    let range_valid = match (page_start, page_end) {
+                        (Included(s), Excluded(u)) => s < u,
+                        _ => true,
+                    };
+                    if range_valid {
+                        'page: for (sequence, ids) in
+                            known.receipt_ids.range((page_start, page_end))
+                        {
+                            for id in ids {
+                                check()?;
+                                if std::time::Instant::now() >= deadline {
+                                    return Ok(O::TooLarge);
+                                }
+                                let is_after = match after {
+                                    Some(SourceArchivePosition::Record {
+                                        sequence: previous,
+                                        receipt,
+                                    }) => (sequence, id) > (previous, receipt),
+                                    _ => true,
+                                };
+                                if !is_after {
+                                    continue;
+                                }
+                                let (receipt, _, observation, _) =
+                                    load_verified_pair(*sequence, id)?;
+                                records
+                                    .push(build_metadata(receipt.as_ref(), observation.as_ref())?);
+                                if records.len() > usize::from(limit) {
+                                    break 'page;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut scanned = 0_usize;
+                    for (sequence, ids) in known.receipt_ids.range(bounds) {
+                        for id in ids {
+                            if scanned % 256 == 0 {
+                                check()?;
+                                if std::time::Instant::now() >= deadline {
+                                    return Ok(O::TooLarge);
+                                }
+                            }
+                            scanned += 1;
+                            let (receipt, receipt_seq, observation, seq) =
+                                load_verified_pair(*sequence, id)?;
+                            if !visible(&observation, seq)? {
+                                continue;
+                            }
+                            count = count.checked_add(1).ok_or(StoreError::StoreCorrupt)?;
+                            let scope_key = (
+                                receipt.repository_instance_id,
+                                receipt.task_id,
+                                receipt.worktree_instance_id,
+                            );
+                            if let std::collections::btree_map::Entry::Vacant(slot) =
+                                scopes.entry(scope_key)
+                            {
+                                let reference = evidence_object_row_fields(
+                                    source_receipt_parts(receipt.as_ref()).0,
+                                    receipt_seq,
+                                );
+                                slot.insert(reference);
+                                if scopes.len() >= READ_DEPENDENCY_LIMIT {
+                                    return Ok(O::TooLarge);
+                                }
+                            }
+                            let is_after = match after {
+                                Some(SourceArchivePosition::Record {
+                                    sequence: previous,
+                                    receipt,
+                                }) => (sequence, id) > (previous, receipt),
+                                _ => true,
+                            };
+                            if !is_after || records.len() > usize::from(limit) {
+                                continue;
+                            }
+                            records.push(build_metadata(receipt.as_ref(), observation.as_ref())?);
+                        }
                     }
                 }
                 if records.len() > usize::from(limit) {

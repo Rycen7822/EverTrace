@@ -296,6 +296,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let services = Arc::new(DaemonServices {
         config_path: absolute_config_path,
         data_dir: data_dir.clone(),
+        browse_only: args.browse_only,
         engine: Arc::clone(&engine),
         config_reload: Arc::clone(&config_reload),
         shutdown: shutdown_tx.clone(),

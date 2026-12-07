@@ -297,6 +297,7 @@ impl HumanGovernanceService {
         &self,
         config: &evertrace_domain::config::EffectiveConfig,
         host: Option<crate::HostCanaryDiagnostic>,
+        scheduler_paused: bool,
     ) -> Result<(u64, HumanDiagnostics), HumanGovernanceError> {
         let native = self
             .writer
@@ -307,16 +308,13 @@ impl HumanGovernanceService {
             .checkpoint
             .or(native.tables[1].checkpoint)
             .ok_or(HumanGovernanceError::Store)?;
-        let mut diagnostic =
-            diagnostics::compile(config, self.runtime_snapshot.as_ref(), &native, host);
-        if native.objects.is_none()
-            && let Some(check) = diagnostic
-                .checks
-                .iter_mut()
-                .find(|check| check.name == "objects_rows")
-        {
-            check.state = HumanDiagnosticState::Unavailable;
-        }
+        let diagnostic = diagnostics::compile(
+            config,
+            self.runtime_snapshot.as_ref(),
+            &native,
+            host,
+            scheduler_paused,
+        );
         Ok((observed_frontier, diagnostic))
     }
 

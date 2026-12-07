@@ -20263,6 +20263,27 @@ fn push_canonical_row(
     Ok(())
 }
 
+pub(super) fn source_receipt_reference_row(
+    id: SourceReceiptId,
+    repository_id: Option<RepositoryId>,
+    worktree_id: Option<WorktreeId>,
+    task_id: Option<TaskId>,
+    session_id: Option<String>,
+    seq: u64,
+) -> ObjectRow {
+    let mut fields = evidence_fields(
+        format!("object:evidence:source_receipt:{id}"),
+        "source_receipt",
+        id.to_string(),
+        id.to_string(),
+        repository_id.map(|v| v.to_string()),
+        worktree_id.map(|v| v.to_string()),
+        task_id.map(|v| v.to_string()),
+    );
+    fields.session_id = session_id;
+    evidence_object_row_fields(fields, seq)
+}
+
 fn source_receipt_parts(value: &SourceReceipt) -> (EvidenceRowFields, JournalPayloadRef<'_>) {
     let id = value.source_receipt_id;
     let mut fields = evidence_fields(
