@@ -1775,6 +1775,14 @@ enum FlowTokenState {
 struct FlowFrame {
     close: u8,
     state: FlowTokenState,
+    explicit_key: bool,
+}
+
+fn is_yaml_flow_sep(next_byte: Option<u8>) -> bool {
+    matches!(
+        next_byte,
+        None | Some(b' ' | b'\t' | b',' | b']' | b'}' | b'#')
+    )
 }
 
 fn validate_yaml_flow_collection(
@@ -1870,6 +1878,7 @@ fn validate_yaml_flow_collection(
                     stack.push(FlowFrame {
                         close,
                         state: FlowTokenState::ExpectItem,
+                        explicit_key: false,
                     });
                 }
                 b']' | b'}' => {
@@ -1893,20 +1902,38 @@ fn validate_yaml_flow_collection(
                 b',' => {
                     let top = stack.last_mut().ok_or(Unsupported)?;
                     match top.state {
+                        FlowTokenState::ExpectItem if top.explicit_key => {
+                            top.explicit_key = false;
+                        }
                         FlowTokenState::ExpectItem => return Err(Unsupported),
                         FlowTokenState::InPlain { .. }
                         | FlowTokenState::AfterAtom { .. }
                         | FlowTokenState::ExpectValue => {
                             top.state = FlowTokenState::ExpectItem;
+                            top.explicit_key = false;
                         }
                     }
                 }
-                b':' => {
-                    let next_byte = bytes.get(pos + 1).copied();
-                    let is_sep = next_byte.is_none()
-                        || matches!(next_byte, Some(b' ' | b'\t' | b',' | b']' | b'}' | b'#'));
+                b'?' if is_yaml_flow_sep(bytes.get(pos + 1).copied()) => {
                     let top = stack.last_mut().ok_or(Unsupported)?;
                     match top.state {
+                        FlowTokenState::ExpectItem if !top.explicit_key => {
+                            top.explicit_key = true;
+                        }
+                        FlowTokenState::ExpectItem
+                        | FlowTokenState::ExpectValue
+                        | FlowTokenState::AfterAtom { .. } => return Err(Unsupported),
+                        FlowTokenState::InPlain { .. } => {}
+                    }
+                }
+                b':' => {
+                    let is_sep = is_yaml_flow_sep(bytes.get(pos + 1).copied());
+                    let top = stack.last_mut().ok_or(Unsupported)?;
+                    match top.state {
+                        FlowTokenState::ExpectItem if is_sep && top.explicit_key => {
+                            top.state = FlowTokenState::ExpectValue;
+                            top.explicit_key = false;
+                        }
                         FlowTokenState::ExpectItem | FlowTokenState::ExpectValue => {
                             return Err(Unsupported);
                         }
@@ -1915,16 +1942,18 @@ fn validate_yaml_flow_collection(
                                 return Err(Unsupported);
                             }
                             top.state = FlowTokenState::ExpectValue;
+                            top.explicit_key = false;
                         }
                         FlowTokenState::InPlain {
                             seen_colon_pair,
                             multiline,
                         } => {
                             if is_sep {
-                                if seen_colon_pair || multiline {
+                                if seen_colon_pair || (multiline && !top.explicit_key) {
                                     return Err(Unsupported);
                                 }
                                 top.state = FlowTokenState::ExpectValue;
+                                top.explicit_key = false;
                             }
                         }
                     }
@@ -2822,6 +2851,15 @@ mod tests {
             b"---\ndescription: ok\nmetadata: {a: [1, 2], b: {c: 3}}\n---\n",
             b"---\ndescription: ok\nmetadata: [1, # hi\n  2]\n---\n",
             b"---\ndescription: ok\nmetadata: [1\n  2]\n---\n",
+            b"---\ndescription: ok\nmetadata: {? one\n  two\n  : three}\n---\n",
+            b"---\ndescription: ok\nmetadata: {?\n  one\n  two\n  : three}\n---\n",
+            b"---\ndescription: ok\nmetadata: {? [a,\n  b]\n  : c}\n---\n",
+            b"---\ndescription: ok\nmetadata: {? one, a: 2}\n---\n",
+            b"---\ndescription: ok\nmetadata: {?}\n---\n",
+            b"---\ndescription: ok\nmetadata: {?, a: 1}\n---\n",
+            b"---\ndescription: ok\nmetadata: {? : three}\n---\n",
+            b"---\ndescription: ok\nmetadata: {a: ?foo}\n---\n",
+            b"---\ndescription: ok\nmetadata: {a: why? yes}\n---\n",
         ] {
             assert!(
                 authored_agy_skill_fields(valid_flow, "fb").is_ok(),
@@ -2847,6 +2885,12 @@ mod tests {
             b"---\ndescription: ok\nmetadata: [a, b]\n  unexpected: x\n---\n",
             b"---\ndescription: ok\nmetadata: [1 # hi\n  2]\n---\n",
             b"---\ndescription: ok\nmetadata: [1\n  2: 3]\n---\n",
+            b"---\ndescription: ok\nmetadata: {? one\n  two\n  : three, a\n  b: c}\n---\n",
+            b"---\ndescription: ok\nmetadata: {? one : two : three}\n---\n",
+            b"---\ndescription: ok\nmetadata: {a: ? b}\n---\n",
+            b"---\ndescription: ok\nmetadata: {a: ?}\n---\n",
+            b"---\ndescription: ok\nmetadata: {? ? a: b}\n---\n",
+            b"---\ndescription: ok\nmetadata: {one\n  two: three}\n---\n",
         ] {
             assert_eq!(
                 authored_agy_skill_fields(invalid_flow, "fb"),

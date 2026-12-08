@@ -664,7 +664,7 @@ impl RecoveryBarrierService {
             }
         }
         if deadline.expired() {
-            return Err(RecoveryError::NotAdmitted);
+            return Err(RecoveryError::Deadline);
         }
         let known_worktree_roots = repository_view
             .worktrees
@@ -1565,5 +1565,248 @@ mod tests {
             outside_cls.detection_status,
             DestructiveDetectionStatus::Unknown
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_deadline_after_spool_capture_returns_deadline_error() {
+        use evertrace_capture::{
+            CaptureRecordInput, CasStore, DeviceKeyStore, DurableSpool, RecoveryGateMode,
+            RecoveryPreflightCandidate, RecoverySnapshotSettings, RuntimeSnapshot, SpoolLimits,
+            decode_record_body, encode_record_body, prepare_direct_record,
+        };
+        use evertrace_domain::{
+            evidence::{
+                CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceSourceKind,
+                HostCorrelationEvidence, IdentityStrength, ObservationRole, SourceRevisionMode,
+                SourceRole,
+            },
+            ids::{CommandId, RecoveryCaptureRequestId, RepositoryId, WorktreeId},
+            repository::{
+                FilesystemIdentity, GitObjectFormat, GitRegistrationState, PathObservation,
+                RepositoryInstance, WorktreeInstance, WorktreeKind, WorktreeLifecycle,
+            },
+            revision::RevisionId,
+        };
+        use evertrace_store::{
+            EventScope, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter,
+            SourceKind,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-barrier-deadline-{}",
+            RevisionId::new_v7()
+        ));
+        let data = root.join("data");
+        let worktree = root.join("worktree");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&worktree, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let snapshot = RuntimeSnapshot::for_data_dir(
+            &data,
+            1,
+            SpoolLimits {
+                high_watermark_bytes: 1 << 20,
+                low_watermark_bytes: 1,
+                max_main_files: 4,
+                emergency_slots: 1,
+            },
+            RecoverySnapshotSettings {
+                gate: RecoveryGateMode::Active,
+                preflight_timeout_ms: 10_000,
+                effective_config_hash: [7; 32],
+                adapter_manifest_id: Some("adapter-s16".into()),
+                classifier_revision: evertrace_codex::recovery::RECOVERY_CLASSIFIER_REVISION,
+                max_bundle_bytes: 4 << 20,
+                max_untracked_file_bytes: 1 << 20,
+                max_untracked_total_bytes: 2 << 20,
+                recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
+                recall_cue_adapter_manifest_id: None,
+            },
+        )
+        .unwrap();
+
+        let repo_id = RepositoryId::new_v7();
+        let wt_id = WorktreeId::new_v7();
+        let request_id = RecoveryCaptureRequestId::new_v7();
+        let pending_revision_id = RevisionId::new_v7();
+        let worktree_str = worktree.to_string_lossy().into_owned();
+        let spool_record_id = "expired-barrier-record".to_owned();
+
+        let key = DeviceKeyStore::new(snapshot.device_key_dir.clone())
+            .load_or_create()
+            .unwrap();
+        let cas = CasStore::open(snapshot.cas_dir.clone()).unwrap();
+        let input = CaptureRecordInput {
+            source_local_evidence: None,
+            spool_record_id: Some(spool_record_id.clone()),
+            source_observation_id_hint: None,
+            source_instance_id: "source-s16".into(),
+            source_revision: "revision-1".into(),
+            source_record_identity: Some("pretool-deadline-1".into()),
+            identity_strength: Some(IdentityStrength::StableNative),
+            source_kind: EvidenceSourceKind::CodexHook,
+            identity_domain: "codex-hook-v1".into(),
+            source_ref: "source-s16".into(),
+            session_ref: "session-s16".into(),
+            turn_ref: Some("turn-s16".into()),
+            tool_ref: Some("tool-s16".into()),
+            source_sequence: 1,
+            source_sequence_origin: None,
+            task_id: None,
+            repository_instance_id: Some(repo_id.to_string()),
+            worktree_instance_id: Some(wt_id.to_string()),
+            source_byte_range: None,
+            source_revision_mode: SourceRevisionMode::Append,
+            previous_source_revision: None,
+            close_watermark: None,
+            observation_role: ObservationRole::Intent,
+            correlation: HostCorrelationEvidence {
+                occurrence_schema_version: 1,
+                host_instance_id: None,
+                host_trace_lineage_id: None,
+                host_lane_key: None,
+                canonical_event_family: None,
+                native_request_id: None,
+                physical_execution_ordinal: None,
+                pairing_role: ObservationRole::Intent,
+                field_provenance: Vec::new(),
+                adapter_manifest_ref: "adapter-s16".into(),
+                adapter_revision: 1,
+                strong_gate_receipt_ref: None,
+                admission: CorrelationAdmission::Unavailable,
+                partial_correlation_ref: None,
+                possible_duplicate_group_id: None,
+            },
+            scope_effect_claims: Vec::new(),
+            lifecycle: None,
+            unsupported_record_classification: None,
+            source_role: SourceRole::Tool,
+            content_trust: ContentTrust::Observed,
+            capture_completeness: CaptureCompleteness::Partial,
+            surface_eligible: true,
+            adapter_revision: 1,
+            adapter_manifest_ref: "adapter-s16".into(),
+            eligible_event_manifest_ref: "eligible-s16".into(),
+            parser_revision: 1,
+            canonicalization_revision: 1,
+            event_time_us: Some(10),
+            event_time_provenance: None,
+            raw_payload: serde_json::to_vec(&serde_json::json!({
+                "program": "git",
+                "args": ["reset", "--hard"],
+                "cwd": worktree_str,
+            }))
+            .unwrap(),
+        };
+        let mut spool_record =
+            prepare_direct_record(&snapshot, &cas, &key, input, CommandId::new_v7()).unwrap();
+        let mut body = decode_record_body(&spool_record.record_body).unwrap();
+        body.recorded_at_us = current_time_us().saturating_sub(60_000_000).max(10);
+        body.event_time_us = 10;
+        body.recovery_preflight = Some(RecoveryPreflightCandidate {
+            pending_command_id: CommandId::new_v7(),
+            recovery_capture_request_id: request_id,
+            pending_revision_id,
+            observed_cwd: worktree_str.clone(),
+            classifier_revision: evertrace_codex::recovery::RECOVERY_CLASSIFIER_REVISION,
+            adapter_manifest_id: "adapter-s16".into(),
+        });
+        spool_record.record_body = encode_record_body(&body).unwrap();
+        let (mut spool, _) =
+            DurableSpool::open(snapshot.spool_dir.clone(), snapshot.spool_limits().unwrap())
+                .unwrap();
+        spool.append(&spool_record).unwrap();
+        drop(spool);
+
+        let obs = |value: &str, evidence: &str| PathObservation {
+            path: value.into(),
+            first_observed_at_us: 1,
+            last_observed_at_us: 1,
+            evidence_refs: vec![evidence.into()],
+        };
+        let repository = RepositoryInstance {
+            user_disabled: false,
+            capability_state: None,
+            repository_id: repo_id,
+            repository_revision: 1,
+            predecessor_revision: None,
+            current_path: worktree_str.clone(),
+            path_history: vec![obs(&worktree_str, "repo-path")],
+            git_common_dir_path: Some(format!("{worktree_str}/.git")),
+            common_dir_filesystem: Some(FilesystemIdentity {
+                device: 1,
+                inode: 1,
+            }),
+            object_format: Some(GitObjectFormat::Sha1),
+            remote_fingerprints: Vec::new(),
+            derived_from: None,
+            identity_evidence_refs: vec!["repo-identity".into()],
+            recorded_at_us: 1,
+        };
+        let worktree_instance = WorktreeInstance {
+            worktree_instance_id: wt_id,
+            worktree_revision: 1,
+            predecessor_revision: None,
+            repository_instance_id: repo_id,
+            kind: WorktreeKind::Main,
+            lifecycle: WorktreeLifecycle::Active,
+            current_path: Some(worktree_str.clone()),
+            path_history: vec![obs(&worktree_str, "worktree-path")],
+            git_admin_path_history: vec![obs(&format!("{worktree_str}/.git"), "worktree-admin")],
+            git_registration_state: GitRegistrationState::Registered,
+            current_snapshot_id: None,
+            created_event_ref: "worktree-created".into(),
+            terminal_event_ref: None,
+            recreated_from_worktree_instance_id: None,
+            recorded_at_us: 1,
+        };
+        let event = |payload| JournalEventDraft {
+            occurred_at_us: 1,
+            source_kind: SourceKind::System,
+            scope: EventScope {
+                repository_id: Some(repo_id.to_string()),
+                worktree_id: Some(wt_id.to_string()),
+                ..EventScope::default()
+            },
+            causation_id: None,
+            correlation_id: None,
+            effective_config_hash: [7; 32],
+            algorithm_revision: "s16-deadline-test".into(),
+            payload,
+        };
+        let seed_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![
+                event(JournalPayload::RepositoryInstanceRecorded(Box::new(
+                    repository,
+                ))),
+                event(JournalPayload::WorktreeInstanceRecorded(Box::new(
+                    worktree_instance,
+                ))),
+            ],
+        )
+        .unwrap();
+
+        let mut writer = JournalWriter::open(&data).await.unwrap();
+        writer.commit(&seed_cmd, 1).await.unwrap();
+        let (handle, task) = crate::spawn_writer(writer, 8).unwrap();
+        let service = RecoveryBarrierService::new(snapshot, handle.clone());
+
+        let result = service
+            .handle(RecoveryBarrierLocator {
+                spool_record_id,
+                recovery_capture_request_id: request_id,
+                pending_revision_id,
+            })
+            .await;
+        assert_eq!(result, Err(RecoveryError::Deadline));
+
+        handle.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2228,3 +2228,204 @@ async fn agy_live_append_over_16_mib_waits_for_newline_then_imports_and_segments
     drop(handle);
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_child_without_prospective_origin_skips_auto_queue_and_allows_manual_requeue() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo-child-requeue");
+    init_git_repo(&repo);
+
+    let gemini = temp.path().join(".gemini");
+    let config_dir = gemini.join("config");
+    let cli_dir = gemini.join("antigravity-cli");
+    let cli_brain = cli_dir.join("brain");
+    for dir in [&gemini, &config_dir, &cli_dir] {
+        mkdir_mode(dir, 0o700);
+    }
+    mkdir_mode(&cli_brain, 0o755);
+    let settings = cli_dir.join("settings.json");
+    fs::write(
+        &settings,
+        serde_json::to_vec(&serde_json::json!({
+            "trustedWorkspaces": [repo.to_string_lossy()]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let parent_sid = "f1f42da6-2578-4c43-856c-b2f85c301c01";
+    let child_sid = "f2f42da6-2578-4c43-856c-b2f85c301c02";
+    let child_key = format!("session-agy:{child_sid}");
+    let parent_tx = write_agy_transcript(
+        &cli_brain,
+        parent_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T14:00:00Z",
+            "<USER_REQUEST>\nCHILD_REQUEUE_PARENT\n</USER_REQUEST>",
+            false,
+        )],
+    );
+    let child_tx = write_agy_transcript(
+        &cli_brain,
+        child_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T14:00:10Z",
+            "<USER_REQUEST>\nCHILD_INIT_STEP_0\n</USER_REQUEST>",
+            false,
+        )],
+    );
+    let _db = write_wal_summaries_db(
+        &cli_dir,
+        &[
+            SummaryRow {
+                conv_id: parent_sid,
+                workspace_uris: &[file_uri(&repo)],
+                project_id: "",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Parent AGY",
+            },
+            SummaryRow {
+                conv_id: child_sid,
+                workspace_uris: &[file_uri(&repo)],
+                project_id: "",
+                parent_id: parent_sid,
+                nesting_depth: 1,
+                agent_name: "worker",
+                title: "Child AGY",
+            },
+        ],
+    );
+
+    let data = temp.path().join("data");
+    let writer = open_writer(&data).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    let mut observed =
+        observe_session_catalog_report(parent_tx.to_str(), parent_sid, "agy-child-obs", None)
+            .unwrap();
+    observed
+        .merge_verified_agy_config_root(&config_dir)
+        .unwrap();
+    assert_eq!(catalog.refresh(&observed).await.unwrap(), 2);
+
+    let report = Arc::new(RwLock::new(Some(observed.clone())));
+    let admin = SessionImportAdminService::new(handle.clone(), Arc::clone(&report), CONFIG);
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    let budget = SessionImportBudget {
+        max_bytes: 256 * 1024,
+        max_records: 16,
+        max_work_time: Duration::from_millis(500),
+    };
+
+    let init_snap = handle.project().await.unwrap();
+    let init_view = SessionImportCurrentView::from_snapshot(&init_snap).unwrap();
+    let child_init = &init_view.sessions[child_key.as_str()];
+    assert!(child_init.metadata.prospective_origin.is_none());
+    assert_eq!(child_init.body_state, SessionBodyState::NotImported);
+
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                child_sid,
+                SessionImportAdminAction::QueueImport,
+                200,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+    run_import_to_completion(&worker, &child_key, 16).await;
+
+    let snap_imp1 = handle.project().await.unwrap();
+    let view_imp1 = SessionImportCurrentView::from_snapshot(&snap_imp1).unwrap();
+    let imported_1 = &view_imp1.sessions[child_key.as_str()];
+    assert_eq!(imported_1.body_state, SessionBodyState::Imported);
+    assert!(imported_1.metadata.prospective_origin.is_none());
+    let durable_size_1 = fs::metadata(&child_tx).unwrap().len();
+    assert_eq!(imported_1.metadata.file_size, durable_size_1);
+    assert_eq!(receipts_for_source(&snap_imp1, &child_key).len(), 1);
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                child_sid,
+                SessionImportAdminAction::QueueImport,
+                201,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::NoDelta
+    );
+
+    // Appending a new line updates file_size on refresh without auto-queueing the AGY child.
+    append_lines(
+        &child_tx,
+        &[agy_planner_line(
+            1,
+            "2026-12-08T14:00:20Z",
+            Some("CHILD_APPEND_STEP_1"),
+            None,
+            None,
+        )],
+    );
+    let delta_bytes = (fs::metadata(&child_tx).unwrap().len() - durable_size_1) as usize;
+    assert!(delta_bytes > 0);
+    assert!(catalog.refresh(&observed).await.unwrap() >= 1);
+
+    let snap_after_append = handle.project().await.unwrap();
+    let view_after_append = SessionImportCurrentView::from_snapshot(&snap_after_append).unwrap();
+    let after_append = &view_after_append.sessions[child_key.as_str()];
+    assert_eq!(after_append.body_state, SessionBodyState::Imported);
+    assert!(after_append.metadata.prospective_origin.is_none());
+    assert!(after_append.metadata.file_size > durable_size_1);
+    assert_eq!(
+        worker.process_queued_once(4, budget).await.unwrap(),
+        (0, false)
+    );
+
+    // Manual QueueImport requeues and imports only the newly appended bytes.
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                child_sid,
+                SessionImportAdminAction::QueueImport,
+                202,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+    let progress = worker.process_checkpoint(&child_key, budget).await.unwrap();
+    assert!(progress.completed);
+    assert_eq!(progress.records, 1);
+    assert_eq!(progress.bytes, delta_bytes);
+
+    let snap_imp2 = handle.project().await.unwrap();
+    let view_imp2 = SessionImportCurrentView::from_snapshot(&snap_imp2).unwrap();
+    assert_eq!(
+        view_imp2.sessions[child_key.as_str()].body_state,
+        SessionBodyState::Imported
+    );
+    assert_eq!(receipts_for_source(&snap_imp2, &child_key).len(), 2);
+    let surfaces2 = surface_texts_for_source(&snap_imp2, &child_key);
+    assert!(surfaces2.iter().any(|t| t.contains("CHILD_INIT_STEP_0")));
+    assert!(surfaces2.iter().any(|t| t.contains("CHILD_APPEND_STEP_1")));
+
+    drop(worker);
+    drop(admin);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}

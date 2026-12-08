@@ -1019,7 +1019,7 @@ fn scan_reason(error: InventoryScanError) -> JobTerminalReason {
 
 struct FileProof {
     path: PathBuf,
-    root: ConfinedRoot,
+    root: Arc<ConfinedRoot>,
     relative: PathBuf,
     identity: Option<ConfinedFileIdentity>,
 }
@@ -1046,7 +1046,7 @@ enum DirectoryScanMode {
 }
 
 struct DirectoryScan {
-    root: ConfinedRoot,
+    root: Arc<ConfinedRoot>,
     path: PathBuf,
     entries: fs::ReadDir,
     scope: InventorySourceScope,
@@ -1056,14 +1056,13 @@ struct DirectoryScan {
 }
 
 impl DirectoryScan {
-    fn open(
+    fn open_with_root(
+        root: Arc<ConfinedRoot>,
         path: PathBuf,
         scope: InventorySourceScope,
         depth: usize,
         mode: DirectoryScanMode,
     ) -> Result<Self, InventoryScanError> {
-        let root = ConfinedRoot::open_external_source(&path)
-            .map_err(|_| InventoryScanError::Unavailable)?;
         let identity = file_identity(root.identity());
         let entries = fs::read_dir(
             root.proc_cwd_path()
@@ -1079,6 +1078,20 @@ impl DirectoryScan {
             identity,
             mode,
         })
+    }
+
+    #[cfg(test)]
+    fn open(
+        path: PathBuf,
+        scope: InventorySourceScope,
+        depth: usize,
+        mode: DirectoryScanMode,
+    ) -> Result<Self, InventoryScanError> {
+        let root = Arc::new(
+            ConfinedRoot::open_external_source(&path)
+                .map_err(|_| InventoryScanError::Unavailable)?,
+        );
+        Self::open_with_root(root, path, scope, depth, mode)
     }
 
     fn classify(&self, entry: fs::DirEntry) -> Result<Option<ScanItem>, InventoryScanError> {
@@ -1275,7 +1288,7 @@ impl DirectoryScan {
 
 struct DirectoryProof {
     path: PathBuf,
-    root: ConfinedRoot,
+    root: Arc<ConfinedRoot>,
     identity: InventoryPathIdentity,
 }
 
@@ -1361,6 +1374,7 @@ pub(crate) struct InventoryScan {
     directory_proofs: Vec<DirectoryProof>,
     marker_proofs: Vec<InventoryPathState>,
     file_proofs: Vec<FileProof>,
+    pinned_roots: BTreeMap<PathBuf, Arc<ConfinedRoot>>,
     verified_proofs: usize,
     verified_entries: BTreeMap<String, InventoryPathState>,
     remaining_items: u32,
@@ -1420,6 +1434,10 @@ impl InventoryScan {
         remaining_bytes: u64,
         remaining_instruction_bytes: u64,
     ) -> Self {
+        let mut pinned_roots = BTreeMap::new();
+        if let Some(parent) = initial_proof.path.parent() {
+            pinned_roots.insert(parent.to_owned(), Arc::clone(&initial_proof.root));
+        }
         let mut scan = Self {
             host,
             snapshot: CapabilityInventorySnapshot {
@@ -1433,6 +1451,7 @@ impl InventoryScan {
             directory_proofs: Vec::new(),
             marker_proofs: Vec::new(),
             file_proofs: vec![initial_proof],
+            pinned_roots,
             verified_proofs: 0,
             verified_entries: BTreeMap::new(),
             remaining_items: budget.max_items - 1,
@@ -1452,8 +1471,10 @@ impl InventoryScan {
         budget: &JobBudget,
         deadline: Instant,
     ) -> Result<Self, InventoryScanError> {
-        let root = ConfinedRoot::open_external_source(&host.config_root)
-            .map_err(|_| InventoryScanError::Unavailable)?;
+        let root = Arc::new(
+            ConfinedRoot::open_external_source(&host.config_root)
+                .map_err(|_| InventoryScanError::Unavailable)?,
+        );
         let config = root
             .read(
                 Path::new("config.toml"),
@@ -1510,8 +1531,10 @@ impl InventoryScan {
         if !pi_flags.selections_observed {
             return Err(InventoryScanError::Unavailable);
         }
-        let config_root = ConfinedRoot::open_external_source(&host.config_root)
-            .map_err(|_| InventoryScanError::Unavailable)?;
+        let config_root = Arc::new(
+            ConfinedRoot::open_external_source(&host.config_root)
+                .map_err(|_| InventoryScanError::Unavailable)?,
+        );
         let mcp_identity = config_root
             .probe_regular_file(Path::new("mcp.json"), deadline)
             .map_err(|_| InventoryScanError::Unavailable)?
@@ -1646,8 +1669,10 @@ impl InventoryScan {
             .config_root
             .join("plugins")
             .join(evertrace_agy::AGY_PLUGIN_NAME);
-        let plugin_root = ConfinedRoot::open_external_source(&plugin_dir)
-            .map_err(|_| InventoryScanError::Unavailable)?;
+        let plugin_root = Arc::new(
+            ConfinedRoot::open_external_source(&plugin_dir)
+                .map_err(|_| InventoryScanError::Unavailable)?,
+        );
         let mcp_identity = plugin_root
             .probe_regular_file(Path::new("mcp_config.json"), deadline)
             .map_err(|_| InventoryScanError::Unavailable)?
@@ -1747,10 +1772,7 @@ impl InventoryScan {
             {
                 continue;
             }
-            let scope = scan
-                .agy_dir_scopes
-                .get(&descriptor.root)
-                .cloned()
+            let scope = resolve_agy_dir_scope(&scan.agy_dir_scopes, &descriptor.root)
                 .unwrap_or(descriptor.scope);
             if let Some(existing) = root_items.iter_mut().find(|(r, ak, rk, _)| {
                 *r == descriptor.root
@@ -1794,12 +1816,33 @@ impl InventoryScan {
         Ok(())
     }
 
+    fn pinned_root(&mut self, dir: &Path) -> Result<Arc<ConfinedRoot>, InventoryScanError> {
+        if let Some(root) = self.pinned_roots.get(dir) {
+            return Ok(Arc::clone(root));
+        }
+        let root = Arc::new(
+            ConfinedRoot::open_external_source(dir).map_err(|_| InventoryScanError::Unavailable)?,
+        );
+        self.pinned_roots.insert(dir.to_owned(), Arc::clone(&root));
+        Ok(root)
+    }
+
+    fn confined_parent(
+        &mut self,
+        path: &Path,
+    ) -> Result<(Arc<ConfinedRoot>, PathBuf), InventoryScanError> {
+        let (parent, relative) = existing_parent_dir(path)?;
+        let parent = parent.to_owned();
+        let root = self.pinned_root(&parent)?;
+        Ok((root, relative))
+    }
+
     fn probe_optional_file(
         &mut self,
         path: &Path,
         deadline: Instant,
     ) -> Result<Option<ConfinedFileIdentity>, InventoryScanError> {
-        let (root, relative) = confined_parent(path)?;
+        let (root, relative) = self.confined_parent(path)?;
         let identity = root
             .probe_regular_file(&relative, deadline)
             .map_err(|_| InventoryScanError::Unavailable)?;
@@ -1826,8 +1869,7 @@ impl InventoryScan {
             }
             Err(_) => Err(InventoryScanError::Unavailable),
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                let root = ConfinedRoot::open_external_source(path)
-                    .map_err(|_| InventoryScanError::Unavailable)?;
+                let root = self.pinned_root(path)?;
                 let identity = file_identity(root.identity());
                 let proof = DirectoryProof {
                     path: path.to_owned(),
@@ -1949,8 +1991,7 @@ impl InventoryScan {
             .join("plugins/cache")
             .join(marketplace)
             .join(name);
-        let root = ConfinedRoot::open_external_source(&versions)
-            .map_err(|_| InventoryScanError::Unavailable)?;
+        let root = self.pinned_root(&versions)?;
         let identity = file_identity(root.identity());
         // The fixed Host's explicit local installation wins regardless
         // of how many obsolete version directories are in the cache.
@@ -2090,7 +2131,7 @@ impl InventoryScan {
         prefix_limit: Option<u64>,
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, InventoryScanError> {
-        let (root, relative) = confined_parent(path)?;
+        let (root, relative) = self.confined_parent(path)?;
         let identity = root
             .probe_regular_file(&relative, deadline)
             .map_err(|_| InventoryScanError::Unavailable)?;
@@ -2191,9 +2232,11 @@ impl InventoryScan {
                             if self.is_excluded_agy_dir(path) {
                                 continue;
                             }
-                            if let Some(plugin_scope) = self.agy_dir_scopes.get(path) {
+                            if let Some(plugin_scope) =
+                                resolve_agy_dir_scope(&self.agy_dir_scopes, path)
+                            {
                                 *scope = plugin_scope.clone();
-                                self.add_source(path.clone(), plugin_scope.clone());
+                                self.add_source(path.clone(), plugin_scope);
                             }
                         }
                         self.work.push_back(item);
@@ -2232,9 +2275,11 @@ impl InventoryScan {
                         if self.is_excluded_agy_dir(&path) {
                             continue;
                         }
-                        if let Some(plugin_scope) = self.agy_dir_scopes.get(&path) {
+                        if let Some(plugin_scope) =
+                            resolve_agy_dir_scope(&self.agy_dir_scopes, &path)
+                        {
                             scope = plugin_scope.clone();
-                            self.add_source(path.clone(), plugin_scope.clone());
+                            self.add_source(path.clone(), plugin_scope);
                         }
                     }
                     match fs::symlink_metadata(&path) {
@@ -2245,8 +2290,10 @@ impl InventoryScan {
                         }
                         Err(_) => return Err(InventoryScanError::Unavailable),
                         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                            self.directories
-                                .push(DirectoryScan::open(path, scope, depth, mode)?);
+                            let root = self.pinned_root(&path)?;
+                            self.directories.push(DirectoryScan::open_with_root(
+                                root, path, scope, depth, mode,
+                            )?);
                         }
                         Ok(_) => return Err(InventoryScanError::Unavailable),
                     }
@@ -2344,8 +2391,10 @@ impl InventoryScan {
                             base_dir,
                             agent_dir: self.host.config_root.clone(),
                         };
-                        self.directories
-                            .push(DirectoryScan::open(path, scope, depth, mode)?);
+                        let root = self.pinned_root(&path)?;
+                        self.directories.push(DirectoryScan::open_with_root(
+                            root, path, scope, depth, mode,
+                        )?);
                     }
                     Ok(metadata)
                         if depth == 0
@@ -2876,7 +2925,15 @@ fn read_limits(bytes: u64, deadline: Instant) -> ConfinedReadLimits {
     }
 }
 
-fn confined_parent(path: &Path) -> Result<(ConfinedRoot, PathBuf), InventoryScanError> {
+fn resolve_agy_dir_scope(
+    agy_dir_scopes: &BTreeMap<PathBuf, InventorySourceScope>,
+    path: &Path,
+) -> Option<InventorySourceScope> {
+    path.ancestors()
+        .find_map(|dir| agy_dir_scopes.get(dir).cloned())
+}
+
+fn existing_parent_dir(path: &Path) -> Result<(&Path, PathBuf), InventoryScanError> {
     let mut parent = path.parent().ok_or(InventoryScanError::Unavailable)?;
     loop {
         match fs::symlink_metadata(parent) {
@@ -2887,12 +2944,17 @@ fn confined_parent(path: &Path) -> Result<(ConfinedRoot, PathBuf), InventoryScan
             _ => return Err(InventoryScanError::Unavailable),
         }
     }
-    let root =
-        ConfinedRoot::open_external_source(parent).map_err(|_| InventoryScanError::Unavailable)?;
     let relative = path
         .strip_prefix(parent)
         .map_err(|_| InventoryScanError::Unavailable)?
         .to_owned();
+    Ok((parent, relative))
+}
+
+fn confined_parent(path: &Path) -> Result<(ConfinedRoot, PathBuf), InventoryScanError> {
+    let (parent, relative) = existing_parent_dir(path)?;
+    let root =
+        ConfinedRoot::open_external_source(parent).map_err(|_| InventoryScanError::Unavailable)?;
     Ok((root, relative))
 }
 
@@ -4362,6 +4424,306 @@ mod tests {
             verify_result = scan2.verify_complete(Instant::now() + QUANTUM);
         }
         assert!(matches!(verify_result, Err(InventoryScanError::Changed)));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn agy_alt_plugin_absence_proofs_share_pinned_root_descriptor() {
+        use evertrace_domain::{
+            ids::{RepositoryId, WorktreeId},
+            inventory::CapabilityInventoryProfile,
+        };
+
+        fn mkdir_700(base: &Path, rel: &str) -> PathBuf {
+            let mut current = base.to_path_buf();
+            for component in Path::new(rel).components() {
+                current.push(component);
+                fs::create_dir_all(&current).unwrap();
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            current
+        }
+
+        fn write_600(path: &Path, content: &str) {
+            fs::write(path, content).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let raw_root = std::env::temp_dir().join(format!(
+            "evertrace-agy-shared-root-proofs-{}",
+            JobId::new_v7()
+        ));
+        fs::create_dir_all(&raw_root).unwrap();
+        fs::set_permissions(&raw_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = fs::canonicalize(&raw_root).unwrap();
+
+        let home = mkdir_700(&root, "home");
+        let config_root = mkdir_700(&home, ".gemini/config");
+        let self_plugin = mkdir_700(&config_root, "plugins/evertrace");
+        write_600(&self_plugin.join("mcp_config.json"), r#"{"mcpServers":{}}"#);
+
+        let worktree = mkdir_700(&root, "repo");
+        let keys_dir = mkdir_700(&root, "keys");
+        let key = DeviceKeyStore::new(keys_dir).load_or_create().unwrap();
+
+        let selected_dir = mkdir_700(&worktree, "nested/sub/skills");
+        let skill_dir = mkdir_700(&selected_dir, "my-skill");
+        write_600(
+            &skill_dir.join("SKILL.md"),
+            "---\nname: my-skill\ndescription: nested skill\n---\n",
+        );
+        mkdir_700(&worktree, ".agents");
+        write_600(
+            &worktree.join(".agents/skills.json"),
+            r#"{"entries":[{"path":"nested/sub/skills"}]}"#,
+        );
+
+        let connection = Arc::new(());
+        let host = Arc::new(
+            crate::repository::NativeHostContext::for_test_agy(
+                Arc::downgrade(&connection),
+                home.clone(),
+                config_root.clone(),
+                worktree.clone(),
+                true,
+            )
+            .unwrap(),
+        );
+        let report = Arc::new(
+            CodexCapabilities::unobserved("agy-shared-root-test")
+                .with_inventory_host(evertrace_codex::inventory::InventoryHostObservation {
+                    host_kind: NativeHostKind::Agy,
+                    home: home.clone(),
+                    config_root: config_root.clone(),
+                    cwd: worktree.clone(),
+                    profile: None,
+                    selections_observed: true,
+                })
+                .unwrap(),
+        );
+        let context = InventoryContext {
+            repository_id: RepositoryId::new_v7(),
+            worktree_id: WorktreeId::new_v7(),
+            cwd: worktree.to_string_lossy().into_owned(),
+            adapter_manifest_id: "a".repeat(64),
+            profile: CapabilityInventoryProfile::NativeFiniteAssetsV1,
+            host_home: home.to_string_lossy().into_owned(),
+            host_config_root: config_root.to_string_lossy().into_owned(),
+            host_profile: None,
+        };
+
+        let mut scan = InventoryScan::new(
+            context,
+            Arc::clone(&host),
+            Arc::clone(&report),
+            &worktree,
+            &inventory_budget(),
+        )
+        .unwrap();
+
+        let nested_dir = worktree.join("nested");
+        let nested_ag = scan
+            .file_proofs
+            .iter()
+            .find(|proof| proof.path == nested_dir.join(".antigravity-plugin"))
+            .unwrap();
+        let nested_gem = scan
+            .file_proofs
+            .iter()
+            .find(|proof| proof.path == nested_dir.join(".gemini-plugin"))
+            .unwrap();
+        assert!(nested_ag.identity.is_none() && nested_gem.identity.is_none());
+        assert!(Arc::ptr_eq(&nested_ag.root, &nested_gem.root));
+
+        let selected_dir_proof = scan
+            .directory_proofs
+            .iter()
+            .find(|proof| proof.path == selected_dir)
+            .unwrap();
+        let selected_ag = scan
+            .file_proofs
+            .iter()
+            .find(|proof| proof.path == selected_dir.join(".antigravity-plugin"))
+            .unwrap();
+        let selected_gem = scan
+            .file_proofs
+            .iter()
+            .find(|proof| proof.path == selected_dir.join(".gemini-plugin"))
+            .unwrap();
+        assert!(selected_ag.identity.is_none() && selected_gem.identity.is_none());
+        assert!(Arc::ptr_eq(&selected_dir_proof.root, &selected_ag.root));
+        assert!(Arc::ptr_eq(&selected_ag.root, &selected_gem.root));
+
+        while !scan.advance(&key).unwrap() {}
+        while !scan.verify_complete(Instant::now() + QUANTUM).unwrap() {}
+        assert!(inventory_snapshot_current(
+            &scan.snapshot,
+            Instant::now() + QUANTUM
+        ));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn agy_plugin_above_default_skills_root_resolves_scope_and_keeps_scan_modes_distinct() {
+        use evertrace_domain::{
+            ids::{RepositoryId, WorktreeId},
+            inventory::CapabilityInventoryProfile,
+        };
+
+        fn mkdir_700(base: &Path, rel: &str) -> PathBuf {
+            let mut current = base.to_path_buf();
+            for component in Path::new(rel).components() {
+                current.push(component);
+                fs::create_dir_all(&current).unwrap();
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            current
+        }
+
+        fn write_600(path: &Path, content: &str) {
+            fs::write(path, content).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let raw_root = std::env::temp_dir().join(format!(
+            "evertrace-agy-ancestor-plugin-scope-{}",
+            JobId::new_v7()
+        ));
+        fs::create_dir_all(&raw_root).unwrap();
+        fs::set_permissions(&raw_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = fs::canonicalize(&raw_root).unwrap();
+
+        let home = mkdir_700(&root, "home");
+        let config_root = mkdir_700(&home, ".gemini/config");
+        let self_plugin = mkdir_700(&config_root, "plugins/evertrace");
+        write_600(&self_plugin.join("mcp_config.json"), r#"{"mcpServers":{}}"#);
+
+        let worktree = mkdir_700(&root, "repo");
+        let keys_dir = mkdir_700(&root, "keys");
+        let key = DeviceKeyStore::new(keys_dir).load_or_create().unwrap();
+
+        let agents_dir = mkdir_700(&worktree, ".agents");
+        write_600(
+            &agents_dir.join("plugin.json"),
+            r#"{"name":"agents-plugin"}"#,
+        );
+        write_600(
+            &agents_dir.join("skills.json"),
+            r#"{"entries":[{"path":".agents"}]}"#,
+        );
+
+        let review_skill = mkdir_700(&agents_dir, "skills/review").join("SKILL.md");
+        write_600(
+            &review_skill,
+            "---\nname: review\ndescription: top-level review skill\n---\n",
+        );
+        let nested_skill = mkdir_700(&agents_dir, "skills/nested/sub").join("SKILL.md");
+        write_600(
+            &nested_skill,
+            "---\nname: nested-sub\ndescription: recursive manifest skill\n---\n",
+        );
+        let inner_plugin = mkdir_700(&agents_dir, "skills/inner-plug");
+        write_600(
+            &inner_plugin.join("plugin.json"),
+            r#"{"name":"inner-plug"}"#,
+        );
+        let inner_skill = mkdir_700(&inner_plugin, "skills/inner-skill").join("SKILL.md");
+        write_600(
+            &inner_skill,
+            "---\nname: inner-skill\ndescription: nested plugin overrides outer\n---\n",
+        );
+
+        let connection = Arc::new(());
+        let host = Arc::new(
+            crate::repository::NativeHostContext::for_test_agy(
+                Arc::downgrade(&connection),
+                home.clone(),
+                config_root.clone(),
+                worktree.clone(),
+                true,
+            )
+            .unwrap(),
+        );
+        let report = Arc::new(
+            CodexCapabilities::unobserved("agy-ancestor-plugin-scope-test")
+                .with_inventory_host(evertrace_codex::inventory::InventoryHostObservation {
+                    host_kind: NativeHostKind::Agy,
+                    home: home.clone(),
+                    config_root: config_root.clone(),
+                    cwd: worktree.clone(),
+                    profile: None,
+                    selections_observed: true,
+                })
+                .unwrap(),
+        );
+        let context = InventoryContext {
+            repository_id: RepositoryId::new_v7(),
+            worktree_id: WorktreeId::new_v7(),
+            cwd: worktree.to_string_lossy().into_owned(),
+            adapter_manifest_id: "a".repeat(64),
+            profile: CapabilityInventoryProfile::NativeFiniteAssetsV1,
+            host_home: home.to_string_lossy().into_owned(),
+            host_config_root: config_root.to_string_lossy().into_owned(),
+            host_profile: None,
+        };
+
+        let mut scan = InventoryScan::new(
+            context,
+            Arc::clone(&host),
+            Arc::clone(&report),
+            &worktree,
+            &inventory_budget(),
+        )
+        .unwrap();
+        while !scan.advance(&key).unwrap() {}
+        while !scan.verify_complete(Instant::now() + QUANTUM).unwrap() {}
+        assert!(inventory_snapshot_current(
+            &scan.snapshot,
+            Instant::now() + QUANTUM
+        ));
+
+        let sigs_for = |path: &Path| -> Vec<_> {
+            scan.snapshot
+                .signatures
+                .iter()
+                .filter(|sig| Path::new(&sig.source_path) == path)
+                .collect()
+        };
+
+        let review_sigs = sigs_for(&review_skill);
+        assert_eq!(review_sigs.len(), 1);
+        assert_eq!(
+            review_sigs[0].scope,
+            InventorySourceScope::Plugin {
+                plugin_id: ".agents".into(),
+            }
+        );
+
+        let nested_sigs = sigs_for(&nested_skill);
+        assert_eq!(nested_sigs.len(), 1);
+        assert_eq!(
+            nested_sigs[0].scope,
+            InventorySourceScope::Plugin {
+                plugin_id: ".agents".into(),
+            }
+        );
+
+        let inner_sigs = sigs_for(&inner_skill);
+        assert_eq!(inner_sigs.len(), 1);
+        assert_eq!(
+            inner_sigs[0].scope,
+            InventorySourceScope::Plugin {
+                plugin_id: "inner-plug".into(),
+            }
+        );
+
+        let skills_root = agents_dir.join("skills");
+        assert!(!scan.snapshot.sources.iter().any(|src| {
+            src.scope == InventorySourceScope::Repository
+                && src.root.as_deref() == Some(skills_root.to_string_lossy().as_ref())
+        }));
 
         fs::remove_dir_all(&root).unwrap();
     }

@@ -1931,7 +1931,7 @@ async fn untracked_capture_is_confined_secret_safe_and_clean_is_skipped() {
 }
 
 #[tokio::test]
-async fn expired_preflight_is_not_admitted_and_creates_no_logical_request() {
+async fn expired_preflight_returns_deadline_and_creates_no_logical_request() {
     let root = TempDir::new().unwrap();
     std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o700)).unwrap();
     DeviceKeyStore::new(root.path().join("keys"))
@@ -2003,7 +2003,7 @@ async fn expired_preflight_is_not_admitted_and_creates_no_logical_request() {
             pending_revision_id: locator.pending_revision_id,
         })
         .await;
-    assert_eq!(result, Err(evertrace_engine::RecoveryError::NotAdmitted));
+    assert_eq!(result, Err(evertrace_engine::RecoveryError::Deadline));
     let current = RecoveryCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
     assert!(current.state.requests.is_empty());
     assert!(current.state.bundles.is_empty());

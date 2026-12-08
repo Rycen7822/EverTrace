@@ -816,13 +816,11 @@ async fn stdio_mcp_batch_allows_more_than_64_non_search_calls_and_bounds_searche
             serde_json::Value::Array(non_search_batch),
             serde_json::Value::Array(search_batch)
         );
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(payload.as_bytes()));
+        let output = child.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        output
     })
     .await
     .unwrap();
