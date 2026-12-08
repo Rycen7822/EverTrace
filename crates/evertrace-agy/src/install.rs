@@ -123,26 +123,29 @@ fn verify_managed_mcp_command(command: &Path) -> Result<(), InstallError> {
 
 /// Returns true when the managed AGY plugin has active service-using wiring:
 /// either a valid `mcp_config.json` wired to `config` with a verified EverTrace MCP binary,
-/// or a valid `hooks.json` wired to `data_root` with a verified `evertrace-hook` binary.
+/// or a `hooks.json` with any recognized event wired to `data_root` and a verified
+/// `evertrace-hook` binary.
 pub fn has_service_managed_wiring(data_root: &Path, config: &Path, host_config: &Path) -> bool {
     let Ok(layout) = managed_plugin_layout(host_config) else {
         return false;
     };
     let has_mcp = InstallFile::read(&layout.mcp_config)
         .ok()
-        .and_then(|file| file.original_bytes().map(<[u8]>::to_vec))
-        .and_then(|bytes| parse_managed_mcp_config(&bytes, Some(config), Some(host_config)).ok())
-        .is_some_and(|(cli, _)| verify_managed_mcp_command(&cli).is_ok());
+        .is_some_and(|file| {
+            file.original_bytes()
+                .and_then(|bytes| {
+                    parse_managed_mcp_config(bytes, Some(config), Some(host_config)).ok()
+                })
+                .is_some_and(|(cli, _)| verify_managed_mcp_command(&cli).is_ok())
+        });
     if has_mcp {
         return true;
     }
     InstallFile::read(&layout.hooks_json)
         .ok()
-        .and_then(|file| file.original_bytes().map(<[u8]>::to_vec))
-        .and_then(|bytes| parse_managed_hooks_json(&bytes, data_root).ok())
-        .is_some_and(|hook| {
-            hook.file_name().and_then(OsStr::to_str) == Some("evertrace-hook")
-                && package_metadata(&hook).is_ok()
+        .is_some_and(|file| {
+            file.original_bytes()
+                .is_some_and(|bytes| has_any_managed_hook_binary(bytes, data_root))
         })
 }
 
@@ -598,6 +601,86 @@ fn verify_owned_mcp_config(bytes: &[u8], paths: &ManagedInstallPaths) -> Result<
     Ok(())
 }
 
+fn is_verified_evertrace_hook(hook: &Path) -> bool {
+    hook.file_name().and_then(OsStr::to_str) == Some("evertrace-hook")
+        && package_metadata(hook).is_ok()
+}
+
+fn managed_event_hooks(
+    event: &str,
+    value: &Value,
+    data_root: &Path,
+    strict: bool,
+) -> Result<Vec<PathBuf>, InstallError> {
+    let arr = value.as_array().ok_or(InstallError::InvalidType)?;
+    if strict && arr.len() != 1 {
+        return Err(InstallError::InvalidType);
+    }
+    let mut out = Vec::new();
+    if event == "PreToolUse" {
+        for item in arr {
+            let Some(entry) = item.as_object() else {
+                if strict {
+                    return Err(InstallError::InvalidType);
+                }
+                continue;
+            };
+            if strict
+                && (entry.len() != 2
+                    || entry.get("matcher").and_then(Value::as_str)
+                        != Some(AGY_PRE_TOOL_USE_MATCHER))
+            {
+                return Err(InstallError::InvalidType);
+            }
+            let Some(hooks) = entry.get("hooks").and_then(Value::as_array) else {
+                if strict {
+                    return Err(InstallError::InvalidType);
+                }
+                continue;
+            };
+            if strict && hooks.len() != 1 {
+                return Err(InstallError::InvalidType);
+            }
+            for hook in hooks {
+                match parse_hook_handler(hook, data_root) {
+                    Ok(exe) => out.push(exe),
+                    Err(err) if strict => return Err(err),
+                    Err(_) => {}
+                }
+            }
+        }
+    } else {
+        for hook in arr {
+            match parse_hook_handler(hook, data_root) {
+                Ok(exe) => out.push(exe),
+                Err(err) if strict => return Err(err),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn has_any_managed_hook_binary(bytes: &[u8], data_root: &Path) -> bool {
+    let Ok(parsed) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let Some(group) = parsed
+        .as_object()
+        .and_then(|root| root.get(AGY_MANAGED_HOOK_KEY))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    FLAT_HOOK_EVENTS
+        .into_iter()
+        .chain(["PreToolUse"])
+        .filter_map(|event| group.get(event).map(|value| (event, value)))
+        .filter_map(|(event, value)| managed_event_hooks(event, value, data_root, false).ok())
+        .flatten()
+        .any(|hook| is_verified_evertrace_hook(&hook))
+}
+
 fn parse_managed_hooks_json(bytes: &[u8], data_root: &Path) -> Result<PathBuf, InstallError> {
     let parsed: Value = serde_json::from_slice(bytes).map_err(|_| InstallError::InvalidType)?;
     let root = parsed.as_object().ok_or(InstallError::InvalidType)?;
@@ -613,47 +696,19 @@ fn parse_managed_hooks_json(bytes: &[u8], data_root: &Path) -> Result<PathBuf, I
     }
 
     let mut hook_exe: Option<PathBuf> = None;
-    for event in FLAT_HOOK_EVENTS {
-        let arr = group
-            .get(event)
-            .and_then(Value::as_array)
-            .ok_or(InstallError::InvalidType)?;
-        if arr.len() != 1 {
+    for event in FLAT_HOOK_EVENTS.into_iter().chain(["PreToolUse"]) {
+        let value = group.get(event).ok_or(InstallError::InvalidType)?;
+        let exes = managed_event_hooks(event, value, data_root, true)?;
+        let [parsed_exe] = exes.as_slice() else {
             return Err(InstallError::InvalidType);
-        }
-        let parsed_exe = parse_hook_handler(&arr[0], data_root)?;
+        };
         match &hook_exe {
-            Some(prev) if *prev != parsed_exe => return Err(InstallError::InvalidType),
-            None => hook_exe = Some(parsed_exe),
+            Some(prev) if prev != parsed_exe => return Err(InstallError::InvalidType),
+            None => hook_exe = Some(parsed_exe.clone()),
             Some(_) => {}
         }
     }
-
-    let pre_tool = group
-        .get("PreToolUse")
-        .and_then(Value::as_array)
-        .ok_or(InstallError::InvalidType)?;
-    if pre_tool.len() != 1 {
-        return Err(InstallError::InvalidType);
-    }
-    let pre_entry = pre_tool[0].as_object().ok_or(InstallError::InvalidType)?;
-    if pre_entry.len() != 2
-        || pre_entry.get("matcher").and_then(Value::as_str) != Some(AGY_PRE_TOOL_USE_MATCHER)
-    {
-        return Err(InstallError::InvalidType);
-    }
-    let pre_hooks = pre_entry
-        .get("hooks")
-        .and_then(Value::as_array)
-        .ok_or(InstallError::InvalidType)?;
-    if pre_hooks.len() != 1 {
-        return Err(InstallError::InvalidType);
-    }
-    let pre_exe = parse_hook_handler(&pre_hooks[0], data_root)?;
-    match hook_exe {
-        Some(prev) if prev == pre_exe => Ok(prev),
-        _ => Err(InstallError::InvalidType),
-    }
+    hook_exe.ok_or(InstallError::InvalidType)
 }
 
 fn parse_hook_handler(value: &Value, data_root: &Path) -> Result<PathBuf, InstallError> {
@@ -1123,5 +1178,90 @@ mod tests {
         assert!(
             installed_wiring_targets(&paths.data_root, &paths.config, &paths.host_config).is_err()
         );
+    }
+
+    #[test]
+    fn partial_hooks_json_detected_for_service_wiring_while_strict_validation_rejects_it() {
+        let (dir, paths) = make_fixture(false);
+        let plugin_dir = managed_plugin_dir(&paths.host_config).unwrap();
+        mkdir_700(&plugin_dir);
+
+        let command = format_hook_command(&paths.hook, &paths.data_root).unwrap();
+        let stop_only = render_json_pretty(&json!({
+            AGY_MANAGED_HOOK_KEY: {
+                "Stop": [{
+                    "type": "command",
+                    "command": command,
+                    "timeout": HOOK_TIMEOUT_SECS,
+                }]
+            }
+        }))
+        .unwrap();
+        let hooks_path = plugin_dir.join("hooks.json");
+        fs::write(&hooks_path, &stop_only).unwrap();
+        fs::set_permissions(&hooks_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Missing mcp_config.json and only Stop event present: service wiring is active,
+        // while strict installed_wiring_targets / verify_owned_hooks_json still reject it.
+        assert!(has_service_managed_wiring(
+            &paths.data_root,
+            &paths.config,
+            &paths.host_config
+        ));
+        assert_eq!(
+            installed_wiring_targets(&paths.data_root, &paths.config, &paths.host_config),
+            Err(InstallError::InvalidType)
+        );
+        assert_eq!(
+            verify_owned_hooks_json(&stop_only, &paths),
+            Err(InstallError::InvalidType)
+        );
+        assert_eq!(
+            uninstall_offline(&paths, b"config_version = 1\n", false)
+                .unwrap_err()
+                .cause,
+            InstallError::InvalidType
+        );
+
+        // PreToolUse-only partial hooks.json is also detected when pointing to evertrace-hook.
+        let pre_tool_only = render_json_pretty(&json!({
+            AGY_MANAGED_HOOK_KEY: {
+                "PreToolUse": [{
+                    "matcher": AGY_PRE_TOOL_USE_MATCHER,
+                    "hooks": [{
+                        "type": "command",
+                        "command": command,
+                        "timeout": HOOK_TIMEOUT_SECS,
+                    }]
+                }]
+            }
+        }))
+        .unwrap();
+        fs::write(&hooks_path, &pre_tool_only).unwrap();
+        assert!(has_service_managed_wiring(
+            &paths.data_root,
+            &paths.config,
+            &paths.host_config
+        ));
+
+        // Non-evertrace hook binary or different data_root is NOT reported as active wiring.
+        let other_root = dir.path().join("other-data");
+        let other_cmd = format_hook_command(&paths.hook, &other_root).unwrap();
+        let wrong_root = render_json_pretty(&json!({
+            AGY_MANAGED_HOOK_KEY: {
+                "Stop": [{
+                    "type": "command",
+                    "command": other_cmd,
+                    "timeout": HOOK_TIMEOUT_SECS,
+                }]
+            }
+        }))
+        .unwrap();
+        fs::write(&hooks_path, &wrong_root).unwrap();
+        assert!(!has_service_managed_wiring(
+            &paths.data_root,
+            &paths.config,
+            &paths.host_config
+        ));
     }
 }

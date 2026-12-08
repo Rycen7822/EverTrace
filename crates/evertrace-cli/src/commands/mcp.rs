@@ -11,6 +11,7 @@ use evertrace_protocol::{
     LocalClient,
     command::{Command, McpCallCommand},
     dto::ClientKind,
+    error::ProtocolError,
     mcp::{
         MCP_PROTOCOL_VERSION, MCP_STATIC_INSTRUCTIONS, MCP_TOOL_NAME, McpToolInput, tool_definition,
     },
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 use crate::config_input as config;
 
 const MCP_FRAME_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_MCP_BATCH_ITEMS: usize = 256;
 const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &[
     MCP_PROTOCOL_VERSION,
     "2025-06-18",
@@ -84,20 +86,21 @@ pub async fn run(
             stdout.write_all(b"\n")?;
             stdout.flush()?;
             for request_id in returned {
-                let confirmed = match client.as_mut() {
-                    Some(connection) => matches!(
-                        connection
-                            .request(RequestId::new_v7(), Command::McpReturned { request_id })
-                            .await,
-                        Ok(Response::McpReturned)
-                    ),
-                    None => false,
-                };
-                // Output is already delivered. An unconfirmed receipt never
-                // retransmits it or turns that successful write into an error.
-                if !confirmed {
-                    client = None;
+                let Some(connection) = client.as_mut() else {
                     break;
+                };
+                match connection
+                    .request(RequestId::new_v7(), Command::McpReturned { request_id })
+                    .await
+                {
+                    // A matched wire error leaves the UDS stream synchronized.
+                    Ok(Response::McpReturned) | Err(ProtocolError::Wire(_)) => {}
+                    // Output is already delivered. An unconfirmed receipt never
+                    // retransmits it or turns that successful write into an error.
+                    Ok(_) | Err(_) => {
+                        client = None;
+                        break;
+                    }
                 }
             }
         }
@@ -119,11 +122,17 @@ async fn dispatch_line(
     };
     match payload {
         Value::Array(items) => {
-            if items.is_empty() || items.len() > evertrace_protocol::MAX_PENDING_MCP_RETURNS {
+            if items.is_empty() {
                 return Some(error_response(Value::Null, -32600, "invalid request"));
             }
-            let mut responses = Vec::with_capacity(items.len());
-            for item in &items {
+            let mut responses = Vec::with_capacity(items.len().min(MAX_MCP_BATCH_ITEMS));
+            for (index, item) in items.iter().enumerate() {
+                if index >= MAX_MCP_BATCH_ITEMS {
+                    if let Some(error) = batch_overflow_error(item) {
+                        responses.push(error);
+                    }
+                    continue;
+                }
                 if let Some(response) =
                     dispatch_single(item, socket, client_cwd, lifecycle, client, returned).await
                 {
@@ -226,6 +235,14 @@ async fn dispatch_single(
                     Ok(input) if input.validate() => input,
                     _ => return Some(error_response(id, -32602, "invalid arguments")),
                 };
+            let search = input.action == evertrace_protocol::mcp::McpAction::Search;
+            if search && returned.len() >= evertrace_protocol::MAX_PENDING_MCP_RETURNS {
+                return Some(error_response(
+                    id,
+                    -32600,
+                    "pending mcp return limit exceeded",
+                ));
+            }
             if client.is_none() {
                 match LocalClient::connect(
                     socket,
@@ -240,7 +257,6 @@ async fn dispatch_single(
                 }
             }
             let request_id = RequestId::new_v7();
-            let search = input.action == evertrace_protocol::mcp::McpAction::Search;
             let response = client
                 .as_mut()
                 .expect("client was initialized")
@@ -254,6 +270,9 @@ async fn dispatch_single(
                 .await;
             let Response::McpResult(envelope) = (match response {
                 Ok(response) => response,
+                Err(ProtocolError::Wire(_)) => {
+                    return Some(error_response(id, -32603, "daemon request failed"));
+                }
                 Err(_) => {
                     *client = None;
                     returned.clear();
@@ -281,6 +300,21 @@ async fn dispatch_single(
         }
         _ => Some(error_response(id, -32601, "method not found")),
     }
+}
+
+fn batch_overflow_error(request: &Value) -> Option<Value> {
+    if !request.is_object() {
+        return Some(error_response(Value::Null, -32600, "invalid request"));
+    }
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    if request.get("jsonrpc") != Some(&Value::String("2.0".into()))
+        || request.get("method").and_then(Value::as_str).is_none()
+    {
+        return Some(error_response(id, -32600, "invalid request"));
+    }
+    request
+        .get("id")
+        .map(|id| error_response(id.clone(), -32600, "batch limit exceeded"))
 }
 
 fn success_response(id: Value, result: Value) -> Value {
@@ -314,5 +348,52 @@ mod tests {
             negotiate_protocol_version("1900-01-01"),
             MCP_PROTOCOL_VERSION
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_line_handles_empty_and_large_batches() {
+        let socket = PathBuf::from("/tmp/unused-evertrace-mcp-test.sock");
+        let mut lifecycle = Lifecycle::Ready;
+        let mut client = None;
+        let mut returned = Vec::new();
+        let empty = dispatch_line(
+            "[]",
+            &socket,
+            "/tmp",
+            &mut lifecycle,
+            &mut client,
+            &mut returned,
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty["id"], Value::Null);
+        assert_eq!(empty["error"]["code"], -32600);
+
+        let mut items: Vec<Value> = (0..MAX_MCP_BATCH_ITEMS + 2)
+            .map(|idx| json!({"jsonrpc": "2.0", "id": idx, "method": "ping"}))
+            .collect();
+        items.push(json!({"jsonrpc": "2.0", "method": "notifications/ping"}));
+        let line = serde_json::to_string(&items).unwrap();
+        let response = dispatch_line(
+            &line,
+            &socket,
+            "/tmp",
+            &mut lifecycle,
+            &mut client,
+            &mut returned,
+        )
+        .await
+        .unwrap();
+        let array = response.as_array().unwrap();
+        assert_eq!(array.len(), MAX_MCP_BATCH_ITEMS + 2);
+        assert!(
+            array[..MAX_MCP_BATCH_ITEMS]
+                .iter()
+                .all(|v| v["result"] == json!({}))
+        );
+        for (offset, entry) in array[MAX_MCP_BATCH_ITEMS..].iter().enumerate() {
+            assert_eq!(entry["id"], MAX_MCP_BATCH_ITEMS + offset);
+            assert_eq!(entry["error"]["code"], -32600);
+        }
     }
 }

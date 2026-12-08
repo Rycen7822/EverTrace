@@ -324,6 +324,9 @@ impl ObservationCommitSeam {
 
 const MAX_PENDING_FRESH_SESSIONS: usize = 64;
 const PENDING_FRESH_TTL: Duration = Duration::from_secs(600);
+const MAX_LIVE_TAIL_PROBES: usize = 64;
+const TAIL_SCAN_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_NON_AGY_TAIL_SCAN_BYTES: usize = 16 * 1024 * 1024 + 1;
 
 #[derive(Clone, Debug)]
 struct PendingFreshSession {
@@ -332,11 +335,26 @@ struct PendingFreshSession {
     registered_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum TailProbeKind {
+    ProspectiveStart,
+    LiveAppend,
+}
+
+#[derive(Clone, Debug)]
+struct LiveTailProbe {
+    source_revision: SourceRevision,
+    start: u64,
+    scanned_to: u64,
+    touched_at: Instant,
+}
+
 #[derive(Clone, Default)]
 struct CatalogCursor {
     roots: BTreeMap<(SessionCatalogRootKind, PathBuf), RootCatalogCursor>,
     live_after: Option<String>,
     pending_fresh: BTreeMap<(SessionCatalogRootKind, String, String), PendingFreshSession>,
+    live_tail_probes: BTreeMap<(String, TailProbeKind), LiveTailProbe>,
 }
 
 impl CatalogCursor {
@@ -481,6 +499,67 @@ impl CatalogCursor {
         for cursor in self.roots.values_mut() {
             cursor.invalidate();
         }
+        self.live_tail_probes.clear();
+    }
+
+    fn take_valid_tail_probe(
+        &mut self,
+        source_key: &str,
+        kind: TailProbeKind,
+        source_revision: &SourceRevision,
+        start: u64,
+        file_size: u64,
+    ) -> Option<u64> {
+        let key = (source_key.to_owned(), kind);
+        let valid_scanned_to = self.live_tail_probes.get(&key).and_then(|probe| {
+            (probe.source_revision == *source_revision
+                && probe.start == start
+                && file_size >= probe.scanned_to)
+                .then_some(probe.scanned_to)
+        });
+        if valid_scanned_to.is_none() {
+            self.live_tail_probes.remove(&key);
+        }
+        valid_scanned_to
+    }
+
+    fn set_tail_probe(
+        &mut self,
+        source_key: &str,
+        kind: TailProbeKind,
+        source_revision: &SourceRevision,
+        start: u64,
+        scanned_to: u64,
+    ) {
+        let key = (source_key.to_owned(), kind);
+        if !self.live_tail_probes.contains_key(&key)
+            && self.live_tail_probes.len() >= MAX_LIVE_TAIL_PROBES
+            && let Some(oldest_key) = self
+                .live_tail_probes
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.live_tail_probes.remove(&oldest_key);
+        }
+        self.live_tail_probes.insert(
+            key,
+            LiveTailProbe {
+                source_revision: source_revision.clone(),
+                start,
+                scanned_to,
+                touched_at: Instant::now(),
+            },
+        );
+    }
+
+    fn clear_tail_probe(&mut self, source_key: &str, kind: TailProbeKind) {
+        self.live_tail_probes.remove(&(source_key.to_owned(), kind));
+    }
+
+    fn clear_source_tail_probes(&mut self, source_key: &str) {
+        self.clear_tail_probe(source_key, TailProbeKind::ProspectiveStart);
+        self.clear_tail_probe(source_key, TailProbeKind::LiveAppend);
     }
 }
 
@@ -1109,7 +1188,14 @@ impl SessionCatalogService {
         } else {
             (
                 identity.size,
-                prospective_record_start(&page.root, &relative, identity, identity.size, deadline)?,
+                prospective_record_start(
+                    &page.root,
+                    &relative,
+                    &metadata.source_format,
+                    identity,
+                    identity.size,
+                    deadline,
+                )?,
             )
         };
         metadata.prospective_origin = Some(ProspectiveSourceOrigin {
@@ -1485,51 +1571,25 @@ impl SessionCatalogService {
                 .ok_or(SessionImportServiceError::Unavailable)?;
             let old = current.sessions.get(&source_key);
             let mut agy_authority_ok = true;
-            if let Some(old) = old
-                && old.metadata.source_revision == item.metadata.source_revision
-            {
-                let mut close_prospective = false;
-                if item.metadata.source_format == AGY_SOURCE_FORMAT {
-                    let Ok(outcome) = reconcile_same_revision_agy_metadata(
+            if let Some(old) = old {
+                if old.metadata.source_revision == item.metadata.source_revision {
+                    let Ok(authority_ok) = reconcile_same_revision_item(
+                        &page.root,
+                        &source_key,
                         old,
                         &mut item,
                         &repositories,
                         report,
+                        false,
+                        &mut next_cursor,
                         preflight_deadline,
                     ) else {
                         any_unavailable = true;
                         continue;
                     };
-                    agy_authority_ok = outcome.authority_ok;
-                    close_prospective = outcome.close_prospective;
-                } else if item.metadata.workspace_resolution_kind
-                    != WorkspaceResolutionKind::Unavailable
-                    && old.metadata.workspace_resolution_kind
-                        != WorkspaceResolutionKind::Unavailable
-                    && workspace_resolution_inputs_agree(&old.metadata, &item.metadata)
-                {
-                    item.metadata.workspace_resolution_kind =
-                        old.metadata.workspace_resolution_kind;
-                    item.metadata.resolved_repository_instance_id =
-                        old.metadata.resolved_repository_instance_id;
-                    item.metadata.resolved_worktree_instance_id =
-                        old.metadata.resolved_worktree_instance_id;
-                }
-                item.metadata.prospective_origin = old.metadata.prospective_origin.clone();
-                if close_prospective && let Some(origin) = item.metadata.prospective_origin.as_mut()
-                {
-                    origin.closed = true;
-                }
-                if !close_prospective
-                    && fill_prospective_record_start(
-                        &page.root,
-                        &mut item.metadata,
-                        preflight_deadline,
-                    )
-                    .is_err()
-                {
-                    any_unavailable = true;
-                    continue;
+                    agy_authority_ok = authority_ok;
+                } else {
+                    next_cursor.clear_source_tail_probes(&source_key);
                 }
             }
             let location = workspace_location(&item.metadata, preflight_deadline)
@@ -1570,12 +1630,14 @@ impl SessionCatalogService {
                         old,
                         &item.metadata,
                         existing_context.as_ref(),
+                        &mut next_cursor,
                         preflight_deadline,
                     )
                 });
             if old.is_some_and(|old| old.metadata == item.metadata) && !queue_live {
                 continue;
             }
+            let before_payloads = payloads.len();
             metadata_events_internal(
                 old,
                 item.session_id,
@@ -1588,6 +1650,9 @@ impl SessionCatalogService {
                 queue_live,
                 &mut payloads,
             )?;
+            if payloads_replaced_source(&payloads[before_payloads..]) {
+                next_cursor.clear_source_tail_probes(&source_key);
+            }
         }
         if payloads.is_empty() {
             *cursor = next_cursor;
@@ -1761,41 +1826,22 @@ impl SessionCatalogService {
             let same_revision = old.metadata.source_revision == item.metadata.source_revision;
             let mut agy_authority_ok = true;
             if same_revision {
-                let mut close_prospective = false;
-                if item.metadata.source_format == AGY_SOURCE_FORMAT {
-                    let Ok(outcome) = reconcile_same_revision_agy_metadata(
-                        &old,
-                        &mut item,
-                        &catalog.repositories,
-                        report,
-                        deadline,
-                    ) else {
-                        continue;
-                    };
-                    agy_authority_ok = outcome.authority_ok;
-                    close_prospective = outcome.close_prospective;
-                } else {
-                    item.metadata.workspace_resolution_kind =
-                        old.metadata.workspace_resolution_kind;
-                    item.metadata.resolved_repository_instance_id =
-                        old.metadata.resolved_repository_instance_id;
-                    item.metadata.resolved_worktree_instance_id =
-                        old.metadata.resolved_worktree_instance_id;
-                    item.metadata.repository_read_restrictions =
-                        old.metadata.repository_read_restrictions.clone();
-                }
-                item.metadata.prospective_origin = old.metadata.prospective_origin.clone();
-                if close_prospective && let Some(origin) = item.metadata.prospective_origin.as_mut()
-                {
-                    origin.closed = true;
-                }
-                if !close_prospective
-                    && fill_prospective_record_start(&page.root, &mut item.metadata, deadline)
-                        .is_err()
-                {
+                let Ok(authority_ok) = reconcile_same_revision_item(
+                    &page.root,
+                    &source_key,
+                    &old,
+                    &mut item,
+                    &catalog.repositories,
+                    report,
+                    true,
+                    &mut cursor,
+                    deadline,
+                ) else {
                     continue;
-                }
+                };
+                agy_authority_ok = authority_ok;
             } else {
+                cursor.clear_source_tail_probes(&source_key);
                 let location = workspace_location(&item.metadata, deadline).ok().flatten();
                 retain_read_restrictions(
                     &mut item.metadata,
@@ -1811,11 +1857,13 @@ impl SessionCatalogService {
                     &old,
                     &item.metadata,
                     Some(&context),
+                    &mut cursor,
                     deadline,
                 );
             if old.metadata == item.metadata && !queue_live {
                 continue;
             }
+            let before_payloads = page_payloads[page_idx].len();
             metadata_events_internal(
                 Some(&old),
                 item.session_id,
@@ -1825,6 +1873,9 @@ impl SessionCatalogService {
                 queue_live,
                 &mut page_payloads[page_idx],
             )?;
+            if payloads_replaced_source(&page_payloads[page_idx][before_payloads..]) {
+                cursor.clear_source_tail_probes(&source_key);
+            }
         }
         let mut payloads = Vec::new();
         let mut any_revalidated_root = false;
@@ -2002,12 +2053,14 @@ impl SessionImportAdminService {
         let sources = sessions.sessions.values().filter(|current| {
             current.session_id == session_id
                 && match action {
-                    SessionImportAdminAction::QueueImport => !matches!(
-                        current.body_state,
-                        SessionBodyState::Queued
-                            | SessionBodyState::Importing
-                            | SessionBodyState::Imported
-                    ),
+                    SessionImportAdminAction::QueueImport => {
+                        !matches!(
+                            current.body_state,
+                            SessionBodyState::Queued
+                                | SessionBodyState::Importing
+                                | SessionBodyState::Imported
+                        ) || closed_agy_requeue_eligible(current)
+                    }
                     SessionImportAdminAction::RevokeAccess => {
                         current.access_decision != Some(SessionAccessDecision::Revoked)
                     }
@@ -2034,20 +2087,42 @@ impl SessionImportAdminService {
                 SessionImportAdminAction::QueueImport => {
                     if matches!(
                         current.body_state,
-                        SessionBodyState::Queued
-                            | SessionBodyState::Importing
-                            | SessionBodyState::Imported
-                    ) || self
+                        SessionBodyState::Queued | SessionBodyState::Importing
+                    ) || (current.body_state == SessionBodyState::Imported
+                        && !closed_agy_requeue_eligible(current))
+                    {
+                        continue;
+                    }
+                    let existing_context = self
                         .writer
                         .session_import_context(&current.source_key())
                         .await
-                        .map_err(map_writer)?
-                        .and_then(|context| context.job)
+                        .map_err(map_writer)?;
+                    if existing_context
+                        .as_ref()
+                        .and_then(|context| context.job.as_ref())
                         .is_some_and(|job| {
                             matches!(job.state, JobStatus::Queued | JobStatus::Leased)
                         })
                     {
                         continue;
+                    }
+                    if current.body_state == SessionBodyState::Imported {
+                        let fence = current
+                            .metadata
+                            .prospective_origin
+                            .as_ref()
+                            .and_then(|origin| origin.record_start)
+                            .unwrap_or(0);
+                        let durable_end = existing_context
+                            .as_ref()
+                            .and_then(|context| context.watermark.as_ref())
+                            .filter(|wm| wm.source_revision == current.metadata.source_revision)
+                            .filter(|wm| wm.confirmed_prefix_digest.is_some())
+                            .map_or(fence, |wm| wm.source_sequence.max(fence));
+                        if current.metadata.file_size <= durable_end {
+                            continue;
+                        }
                     }
                     let mut prepared_current = current.clone();
                     let location = workspace_location(&current.metadata, deadline)
@@ -2069,6 +2144,14 @@ impl SessionImportAdminService {
                         &repositories,
                         location.as_ref(),
                     )?;
+                    if current.body_state == SessionBodyState::Imported
+                        && (prepared_current.metadata.workspace_resolution_kind
+                            != WorkspaceResolutionKind::Repository
+                            || prepared_current.metadata.metadata_state != MetadataState::Indexed)
+                    {
+                        unavailable += 1;
+                        continue;
+                    }
                     if prepared_current.metadata.source_format == AGY_SOURCE_FORMAT
                         && prepared_current.metadata.workspace_resolution_kind
                             != WorkspaceResolutionKind::Repository
@@ -2077,7 +2160,14 @@ impl SessionImportAdminService {
                                 .metadata
                                 .read_restrictions()
                                 .next()
-                                .is_none())
+                                .is_none()
+                            || prepared_current
+                                .metadata
+                                .prospective_origin
+                                .as_ref()
+                                .is_some_and(|origin| {
+                                    origin.closed && origin.record_start == Some(0)
+                                }))
                     {
                         unavailable += 1;
                         continue;
@@ -2572,7 +2662,31 @@ impl CatalogPage {
     }
 }
 
-fn prospective_record_start(
+fn closed_agy_requeue_eligible(current: &SessionImportCurrent) -> bool {
+    current.body_state == SessionBodyState::Imported
+        && current.metadata.source_format == AGY_SOURCE_FORMAT
+        && current
+            .metadata
+            .prospective_origin
+            .as_ref()
+            .is_some_and(|origin| origin.closed && origin.record_start.is_some())
+}
+
+enum NewlineScan {
+    Found { newline_end: u64 },
+    Pending { scanned_to: u64 },
+}
+
+fn tail_scan_cap(source_format: &str, start: u64, scan_from: u64) -> Option<usize> {
+    if source_format == AGY_SOURCE_FORMAT {
+        None
+    } else {
+        let already = usize::try_from(scan_from.saturating_sub(start)).unwrap_or(usize::MAX);
+        Some(MAX_NON_AGY_TAIL_SCAN_BYTES.saturating_sub(already))
+    }
+}
+
+fn check_observed_boundary(
     root: &ConfinedRoot,
     relative: &str,
     identity: ConfinedFileIdentity,
@@ -2588,26 +2702,34 @@ fn prospective_record_start(
     let previous = root
         .read_range(Path::new(relative), identity, observed_end - 1, 1, deadline)
         .map_err(|_| SessionImportServiceError::Unavailable)?;
-    if previous.bytes.as_slice() == b"\n" {
-        return Ok(Some(observed_end));
+    Ok((previous.bytes.as_slice() == b"\n").then_some(observed_end))
+}
+
+fn scan_for_newline(
+    root: &ConfinedRoot,
+    relative: &str,
+    identity: ConfinedFileIdentity,
+    scan_from: u64,
+    max_scan_bytes: Option<usize>,
+    deadline: Instant,
+) -> Result<NewlineScan, SessionImportServiceError> {
+    let mut offset = scan_from.min(identity.size);
+    let mut remaining = usize::try_from(identity.size.saturating_sub(offset)).unwrap_or(usize::MAX);
+    if let Some(cap) = max_scan_bytes {
+        remaining = remaining.min(cap);
     }
-    let mut offset = observed_end;
-    let mut remaining = usize::try_from(identity.size.saturating_sub(observed_end))
-        .unwrap_or(usize::MAX)
-        .min(16 * 1024 * 1024 + 1);
     while remaining > 0 && Instant::now() < deadline {
-        let count = remaining.min(16 * 1024);
+        let count = remaining.min(TAIL_SCAN_CHUNK_BYTES);
         let chunk = root
             .read_range(Path::new(relative), identity, offset, count, deadline)
             .map_err(|_| SessionImportServiceError::Unavailable)?;
         if let Some(index) = chunk.bytes.iter().position(|byte| *byte == b'\n') {
-            return Ok(Some(
-                offset
-                    .checked_add(
-                        u64::try_from(index + 1).map_err(|_| SessionImportServiceError::Corrupt)?,
-                    )
-                    .ok_or(SessionImportServiceError::Corrupt)?,
-            ));
+            let newline_end = offset
+                .checked_add(
+                    u64::try_from(index + 1).map_err(|_| SessionImportServiceError::Corrupt)?,
+                )
+                .ok_or(SessionImportServiceError::Corrupt)?;
+            return Ok(NewlineScan::Found { newline_end });
         }
         if chunk.bytes.is_empty() {
             break;
@@ -2616,36 +2738,74 @@ fn prospective_record_start(
         offset = chunk.next_offset;
         remaining = remaining.saturating_sub(consumed);
     }
-    Ok(None)
+    Ok(NewlineScan::Pending { scanned_to: offset })
+}
+
+fn prospective_record_start(
+    root: &ConfinedRoot,
+    relative: &str,
+    source_format: &str,
+    identity: ConfinedFileIdentity,
+    observed_end: u64,
+    deadline: Instant,
+) -> Result<Option<u64>, SessionImportServiceError> {
+    if let Some(boundary) =
+        check_observed_boundary(root, relative, identity, observed_end, deadline)?
+    {
+        return Ok(Some(boundary));
+    }
+    let cap = tail_scan_cap(source_format, observed_end, observed_end);
+    match scan_for_newline(root, relative, identity, observed_end, cap, deadline)? {
+        NewlineScan::Found { newline_end } => Ok(Some(newline_end)),
+        NewlineScan::Pending { .. } => Ok(None),
+    }
 }
 
 fn has_complete_record_after(
     root: &ConfinedRoot,
-    relative: &str,
+    source_key: &str,
+    metadata: &SessionMetadata,
     identity: ConfinedFileIdentity,
     start: u64,
+    cursor: &mut CatalogCursor,
     deadline: Instant,
 ) -> bool {
-    let mut offset = start;
-    let mut remaining = usize::try_from(identity.size.saturating_sub(start))
-        .unwrap_or(usize::MAX)
-        .min(16 * 1024 * 1024 + 1);
-    while remaining > 0 && Instant::now() < deadline {
-        let count = remaining.min(16 * 1024);
-        let Ok(chunk) = root.read_range(Path::new(relative), identity, offset, count, deadline)
-        else {
-            return false;
-        };
-        if chunk.bytes.contains(&b'\n') {
-            return true;
+    let scan_from = cursor
+        .take_valid_tail_probe(
+            source_key,
+            TailProbeKind::LiveAppend,
+            &metadata.source_revision,
+            start,
+            identity.size,
+        )
+        .unwrap_or(start);
+    let cap = tail_scan_cap(&metadata.source_format, start, scan_from);
+    let Ok(scan) = scan_for_newline(
+        root,
+        &metadata.source_path,
+        identity,
+        scan_from,
+        cap,
+        deadline,
+    ) else {
+        return false;
+    };
+    match scan {
+        NewlineScan::Found { .. } => {
+            cursor.clear_tail_probe(source_key, TailProbeKind::LiveAppend);
+            true
         }
-        if chunk.bytes.is_empty() {
-            return false;
+        NewlineScan::Pending { scanned_to } => {
+            cursor.set_tail_probe(
+                source_key,
+                TailProbeKind::LiveAppend,
+                &metadata.source_revision,
+                start,
+                scanned_to,
+            );
+            false
         }
-        remaining = remaining.saturating_sub(chunk.bytes.len());
-        offset = chunk.next_offset;
     }
-    false
 }
 
 fn is_single_step_zero_agy_transcript(
@@ -3945,6 +4105,7 @@ pub(crate) async fn preflight_import_context(
         if let Some(fence) = prospective_record_start(
             &source_root,
             current.metadata.source_path.as_str(),
+            &current.metadata.source_format,
             identity,
             origin.observed_end,
             deadline,
@@ -5581,9 +5742,75 @@ fn command(
     .map_err(|_| SessionImportServiceError::Corrupt)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reconcile_same_revision_item(
+    root: &ConfinedRoot,
+    source_key: &str,
+    old: &SessionImportCurrent,
+    item: &mut CatalogedSession,
+    repositories: &RepositoryCurrentView,
+    report: &CodexCapabilities,
+    active_live_only: bool,
+    cursor: &mut CatalogCursor,
+    deadline: Instant,
+) -> Result<bool, ()> {
+    let mut agy_authority_ok = true;
+    let mut close_prospective = false;
+    if item.metadata.source_format == AGY_SOURCE_FORMAT {
+        let outcome =
+            reconcile_same_revision_agy_metadata(old, item, repositories, report, deadline)
+                .map_err(|_| ())?;
+        agy_authority_ok = outcome.authority_ok;
+        close_prospective = outcome.close_prospective;
+    } else if active_live_only {
+        item.metadata.workspace_resolution_kind = old.metadata.workspace_resolution_kind;
+        item.metadata.resolved_repository_instance_id =
+            old.metadata.resolved_repository_instance_id;
+        item.metadata.resolved_worktree_instance_id = old.metadata.resolved_worktree_instance_id;
+        item.metadata.repository_read_restrictions =
+            old.metadata.repository_read_restrictions.clone();
+    } else if item.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
+        && old.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
+        && workspace_resolution_inputs_agree(&old.metadata, &item.metadata)
+    {
+        item.metadata.workspace_resolution_kind = old.metadata.workspace_resolution_kind;
+        item.metadata.resolved_repository_instance_id =
+            old.metadata.resolved_repository_instance_id;
+        item.metadata.resolved_worktree_instance_id = old.metadata.resolved_worktree_instance_id;
+    }
+    item.metadata.prospective_origin = old.metadata.prospective_origin.clone();
+    if close_prospective && let Some(origin) = item.metadata.prospective_origin.as_mut() {
+        origin.closed = true;
+    }
+    if close_prospective {
+        cursor.clear_source_tail_probes(source_key);
+    } else {
+        fill_prospective_record_start(root, source_key, &mut item.metadata, cursor, deadline)?;
+    }
+    Ok(agy_authority_ok)
+}
+
+fn payloads_replaced_source(payloads: &[JournalPayload]) -> bool {
+    payloads.iter().any(|payload| {
+        matches!(
+            payload,
+            JournalPayload::SessionImportEventRecorded(event)
+                if matches!(
+                    event.event,
+                    SessionImportEventKind::BodyStateAdvanced {
+                        body_state: SessionBodyState::SourceReplaced,
+                        ..
+                    }
+                )
+        )
+    })
+}
+
 fn fill_prospective_record_start(
     root: &ConfinedRoot,
+    source_key: &str,
     metadata: &mut SessionMetadata,
+    cursor: &mut CatalogCursor,
     deadline: Instant,
 ) -> Result<(), ()> {
     let Some(origin) = metadata.prospective_origin.as_mut() else {
@@ -5597,14 +5824,53 @@ fn fill_prospective_record_start(
         .ok()
         .flatten()
         .ok_or(())?;
-    origin.record_start = prospective_record_start(
+    if let Some(boundary) = check_observed_boundary(
         root,
         &metadata.source_path,
         identity,
         origin.observed_end,
         deadline,
     )
-    .map_err(|_| ())?;
+    .map_err(|_| ())?
+    {
+        cursor.clear_tail_probe(source_key, TailProbeKind::ProspectiveStart);
+        origin.record_start = Some(boundary);
+        return Ok(());
+    }
+    let scan_from = cursor
+        .take_valid_tail_probe(
+            source_key,
+            TailProbeKind::ProspectiveStart,
+            &metadata.source_revision,
+            origin.observed_end,
+            identity.size,
+        )
+        .unwrap_or(origin.observed_end);
+    let cap = tail_scan_cap(&metadata.source_format, origin.observed_end, scan_from);
+    match scan_for_newline(
+        root,
+        &metadata.source_path,
+        identity,
+        scan_from,
+        cap,
+        deadline,
+    )
+    .map_err(|_| ())?
+    {
+        NewlineScan::Found { newline_end } => {
+            cursor.clear_tail_probe(source_key, TailProbeKind::ProspectiveStart);
+            origin.record_start = Some(newline_end);
+        }
+        NewlineScan::Pending { scanned_to } => {
+            cursor.set_tail_probe(
+                source_key,
+                TailProbeKind::ProspectiveStart,
+                &metadata.source_revision,
+                origin.observed_end,
+                scanned_to,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -5613,6 +5879,7 @@ fn should_queue_live_append(
     old: &SessionImportCurrent,
     metadata: &SessionMetadata,
     existing_context: Option<&evertrace_store::SessionImportContext>,
+    cursor: &mut CatalogCursor,
     deadline: Instant,
 ) -> bool {
     let has_active_job = existing_context
@@ -5623,7 +5890,15 @@ fn should_queue_live_append(
     }
     let watermark = existing_context.and_then(|ctx| ctx.watermark.as_ref());
     let initial_ready = watermark.is_none() && is_initial_prospective_ready(old, metadata);
-    has_complete_live_append(root, old, metadata, watermark, initial_ready, deadline)
+    has_complete_live_append(
+        root,
+        old,
+        metadata,
+        watermark,
+        initial_ready,
+        cursor,
+        deadline,
+    )
 }
 
 fn has_complete_live_append(
@@ -5632,12 +5907,16 @@ fn has_complete_live_append(
     metadata: &SessionMetadata,
     watermark: Option<&evertrace_store::SourceIngestWatermark>,
     initial_ready: bool,
+    cursor: &mut CatalogCursor,
     deadline: Instant,
 ) -> bool {
+    let source_key = old.source_key();
     let Some(origin) = old.metadata.prospective_origin.as_ref() else {
+        cursor.clear_source_tail_probes(&source_key);
         return false;
     };
     if origin.closed || metadata.source_revision != old.metadata.source_revision {
+        cursor.clear_source_tail_probes(&source_key);
         return false;
     }
     let Some(start) = metadata
@@ -5673,7 +5952,15 @@ fn has_complete_live_append(
         return false;
     };
     metadata.file_size == identity.size
-        && has_complete_record_after(root, &metadata.source_path, identity, after, deadline)
+        && has_complete_record_after(
+            root,
+            &source_key,
+            metadata,
+            identity,
+            after,
+            cursor,
+            deadline,
+        )
 }
 
 fn distinct_updated_sessions(payloads: &[JournalPayload]) -> usize {
@@ -8570,9 +8857,91 @@ mod tests {
             AgyRootCheckResult::ReadError
         );
 
-        // PRRT_kwDOT4hF0M7BPG6C: source_ingest_read_allowed blocks AGY sessions that are Partial
-        // (even with a known trusted repo restriction and Approved access) or have empty restrictions.
-        let repo_id = evertrace_domain::ids::RepositoryId::new_v7();
+        // PRRT_kwDOT4hF0M7BPG6C: source_ingest_read_allowed passes for a real Indexed AGY
+        // session with a trusted repository restriction, and blocks Partial or empty restrictions.
+        use evertrace_domain::{
+            ids::{RepositoryId, WorktreeId},
+            repository::{
+                GitObjectFormat, GitRegistrationState, PathObservation, RepositoryInstance,
+                WorktreeInstance, WorktreeKind, WorktreeLifecycle,
+            },
+        };
+        let repo_ws = root.join("repo-trust");
+        std::fs::create_dir_all(&repo_ws).unwrap();
+        fixture_git(&repo_ws, &["init", "-q", "-b", "main"]);
+        fixture_git(&repo_ws, &["commit", "--allow-empty", "-qm", "init"]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let location = crate::repository::workspace_git_location(&repo_ws, deadline)
+            .unwrap()
+            .unwrap();
+        let config_dir = root.join(".gemini/config");
+        let cli_dir = root.join(".gemini/antigravity-cli");
+        for d in [&config_dir, &cli_dir] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let settings_path = cli_dir.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            serde_json::to_vec(&serde_json::json!({
+                "trustedWorkspaces": [location.worktree_path.to_string_lossy()]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut trust_report = report.clone();
+        trust_report
+            .merge_verified_agy_config_root(&config_dir)
+            .unwrap();
+        let first_rel = format!("{first_id}/.system_generated/logs/transcript.jsonl");
+        let first_identity = ConfinedRoot::open_external_source(&brain)
+            .unwrap()
+            .probe_regular_file(Path::new(&first_rel), deadline)
+            .unwrap()
+            .unwrap();
+        let repo_id = RepositoryId::new_v7();
+        let wt_id = WorktreeId::new_v7();
+        let ws_str = location.worktree_path.to_string_lossy().into_owned();
+        let obs_path = |p: String| PathObservation {
+            path: p,
+            first_observed_at_us: 1,
+            last_observed_at_us: 1,
+            evidence_refs: vec!["agy:test".into()],
+        };
+        let repo_inst = RepositoryInstance {
+            repository_id: repo_id,
+            repository_revision: 1,
+            predecessor_revision: None,
+            current_path: ws_str.clone(),
+            path_history: vec![obs_path(ws_str.clone())],
+            git_common_dir_path: Some(location.common_dir.to_string_lossy().into_owned()),
+            common_dir_filesystem: Some(location.common_dir_filesystem),
+            object_format: Some(GitObjectFormat::Sha1),
+            remote_fingerprints: Vec::new(),
+            derived_from: None,
+            identity_evidence_refs: vec!["agy:test".into()],
+            recorded_at_us: 1,
+            user_disabled: false,
+            capability_state: None,
+        };
+        let wt_inst = WorktreeInstance {
+            worktree_instance_id: wt_id,
+            worktree_revision: 1,
+            predecessor_revision: None,
+            repository_instance_id: repo_id,
+            kind: WorktreeKind::Main,
+            lifecycle: WorktreeLifecycle::Active,
+            current_path: Some(ws_str.clone()),
+            path_history: vec![obs_path(ws_str.clone())],
+            git_admin_path_history: vec![obs_path(location.git_dir.to_string_lossy().into_owned())],
+            git_registration_state: GitRegistrationState::Registered,
+            current_snapshot_id: None,
+            created_event_ref: "agy:test".into(),
+            terminal_event_ref: None,
+            recreated_from_worktree_instance_id: None,
+            recorded_at_us: 1,
+        };
         let make_agy_ctx = |metadata_state: MetadataState, restrictions: Option<Vec<_>>| {
             evertrace_store::SessionImportContext {
                 frontier: 1,
@@ -8584,13 +8953,13 @@ mod tests {
                     access_decision: Some(SessionAccessDecision::Approved),
                     source_event_seq: 1,
                     metadata: SessionMetadata {
-                        source_path: format!("{first_id}/.system_generated/logs/transcript.jsonl"),
+                        source_path: first_rel.clone(),
                         source_format: AGY_SOURCE_FORMAT.into(),
                         started_at_us: Some(1_765_184_400_000_000),
                         ended_at_us: None,
                         host: Some("agy".into()),
                         model_profile: None,
-                        workspace_hint: None,
+                        workspace_hint: Some(ws_str.clone()),
                         repository_hint: None,
                         worktree_hint: None,
                         workspace_resolution_kind: WorkspaceResolutionKind::Ambiguous,
@@ -8598,10 +8967,10 @@ mod tests {
                         resolved_worktree_instance_id: None,
                         repository_read_restrictions: restrictions,
                         prospective_origin: None,
-                        file_size: 100,
-                        file_mtime_us: 1_765_184_400_000_000,
-                        source_fingerprint: "fp-1".into(),
-                        source_revision: SourceRevision::parse("rev-1").unwrap(),
+                        file_size: first_identity.size,
+                        file_mtime_us: identity_mtime_us(first_identity).unwrap(),
+                        source_fingerprint: session_source_fingerprint(first_identity).to_string(),
+                        source_revision: session_source_revision(first_identity).unwrap(),
                         parser_version: 1,
                         metadata_state,
                     },
@@ -8612,24 +8981,263 @@ mod tests {
                 repository: None,
                 worktree: None,
                 job: None,
-                read_repositories: Vec::new(),
-                read_worktrees: Vec::new(),
+                read_repositories: vec![repo_inst.clone()],
+                read_worktrees: vec![wt_inst.clone()],
                 read_snapshots: Vec::new(),
                 incomplete_repository_history: Vec::new(),
                 repository_purged: false,
             }
         };
-        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(source_ingest_read_allowed(
+            &trust_report,
+            &make_agy_ctx(MetadataState::Indexed, Some(vec![repo_id])),
+            deadline,
+        ));
         assert!(!source_ingest_read_allowed(
-            &report,
+            &trust_report,
             &make_agy_ctx(MetadataState::Partial, Some(vec![repo_id])),
             deadline,
         ));
         assert!(!source_ingest_read_allowed(
-            &report,
+            &trust_report,
             &make_agy_ctx(MetadataState::Indexed, Some(Vec::new())),
             deadline,
         ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_tail_probes_resume_over_16_mib_and_respect_invalidation_and_cap() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-live-tail-probes-{}",
+            evertrace_domain::ids::JobId::new_v7()
+        ));
+        let brain = root.join(".gemini/antigravity/brain");
+        let sid = "33333333-2578-4c43-856c-b2f85c301c23";
+        let logs = brain.join(sid).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        for dir in [
+            &root,
+            &root.join(".gemini"),
+            &root.join(".gemini/antigravity"),
+            &brain,
+        ] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::set_permissions(brain.join(sid), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            brain.join(sid).join(".system_generated"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tx = logs.join("transcript.jsonl");
+        let head = concat!(
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",",
+            "\"status\":\"DONE\",\"created_at\":\"2026-12-08T09:00:00Z\",\"content\":\"hi\"}\n"
+        );
+        std::fs::write(&tx, head).unwrap();
+        std::fs::set_permissions(&tx, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let rel = format!("{sid}/.system_generated/logs/transcript.jsonl");
+        let confined = ConfinedRoot::open_external_source(&brain).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let init_id = confined
+            .probe_regular_file(Path::new(&rel), deadline)
+            .unwrap()
+            .unwrap();
+        let rev = session_source_revision(init_id).unwrap();
+
+        // Append >16 MiB without trailing newline.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tx).unwrap();
+        f.write_all(&vec![b'a'; 16 * 1024 * 1024 + 4096]).unwrap();
+        f.flush().unwrap();
+        let no_nl_id = confined
+            .probe_regular_file(Path::new(&rel), deadline)
+            .unwrap()
+            .unwrap();
+        let mut meta = SessionMetadata {
+            source_path: rel.clone(),
+            source_format: AGY_SOURCE_FORMAT.into(),
+            started_at_us: None,
+            ended_at_us: None,
+            host: Some("agy".into()),
+            model_profile: None,
+            workspace_hint: None,
+            repository_hint: None,
+            worktree_hint: None,
+            workspace_resolution_kind: WorkspaceResolutionKind::Repository,
+            resolved_repository_instance_id: None,
+            resolved_worktree_instance_id: None,
+            repository_read_restrictions: Some(Vec::new()),
+            prospective_origin: Some(ProspectiveSourceOrigin {
+                snapshot_ref: evertrace_domain::ids::WorktreeSnapshotId::new_v7(),
+                observed_end: init_id.size,
+                record_start: Some(init_id.size),
+                closed: false,
+            }),
+            file_size: no_nl_id.size,
+            file_mtime_us: identity_mtime_us(no_nl_id).unwrap(),
+            source_fingerprint: session_source_fingerprint(no_nl_id).to_string(),
+            source_revision: rev.clone(),
+            parser_version: 1,
+            metadata_state: MetadataState::Indexed,
+        };
+        let source_key = format!("session-agy:{sid}");
+        let mut cursor = CatalogCursor::default();
+        assert!(!has_complete_record_after(
+            &confined,
+            &source_key,
+            &meta,
+            no_nl_id,
+            init_id.size,
+            &mut cursor,
+            deadline,
+        ));
+        assert_eq!(
+            cursor.take_valid_tail_probe(
+                &source_key,
+                TailProbeKind::LiveAppend,
+                &rev,
+                init_id.size,
+                no_nl_id.size,
+            ),
+            Some(no_nl_id.size)
+        );
+        // Re-seed probe and verify mtime changes do not invalidate, while start/rev/size/invalidate_all do.
+        cursor.set_tail_probe(
+            &source_key,
+            TailProbeKind::LiveAppend,
+            &rev,
+            init_id.size,
+            no_nl_id.size,
+        );
+        meta.file_mtime_us += 999;
+        assert_eq!(
+            cursor.take_valid_tail_probe(
+                &source_key,
+                TailProbeKind::LiveAppend,
+                &rev,
+                init_id.size,
+                no_nl_id.size,
+            ),
+            Some(no_nl_id.size)
+        );
+        cursor.set_tail_probe(
+            &source_key,
+            TailProbeKind::LiveAppend,
+            &rev,
+            init_id.size,
+            no_nl_id.size,
+        );
+        assert_eq!(
+            cursor.take_valid_tail_probe(
+                &source_key,
+                TailProbeKind::LiveAppend,
+                &rev,
+                init_id.size + 1,
+                no_nl_id.size,
+            ),
+            None
+        );
+        cursor.set_tail_probe(
+            &source_key,
+            TailProbeKind::LiveAppend,
+            &rev,
+            init_id.size,
+            no_nl_id.size,
+        );
+        assert_eq!(
+            cursor.take_valid_tail_probe(
+                &source_key,
+                TailProbeKind::LiveAppend,
+                &SourceRevision::parse("other-rev").unwrap(),
+                init_id.size,
+                no_nl_id.size,
+            ),
+            None
+        );
+        cursor.set_tail_probe(
+            &source_key,
+            TailProbeKind::LiveAppend,
+            &rev,
+            init_id.size,
+            no_nl_id.size,
+        );
+        assert_eq!(
+            cursor.take_valid_tail_probe(
+                &source_key,
+                TailProbeKind::LiveAppend,
+                &rev,
+                init_id.size,
+                no_nl_id.size - 1,
+            ),
+            None
+        );
+        cursor.set_tail_probe(
+            &source_key,
+            TailProbeKind::LiveAppend,
+            &rev,
+            init_id.size,
+            no_nl_id.size,
+        );
+        cursor.invalidate_all();
+        assert!(cursor.live_tail_probes.is_empty());
+
+        // Appending '\n' completes the >16 MiB AGY record both for live append and prospective_record_start.
+        f.write_all(b"\n").unwrap();
+        f.flush().unwrap();
+        let with_nl_id = confined
+            .probe_regular_file(Path::new(&rel), deadline)
+            .unwrap()
+            .unwrap();
+        meta.file_size = with_nl_id.size;
+        cursor.set_tail_probe(
+            &source_key,
+            TailProbeKind::LiveAppend,
+            &rev,
+            init_id.size,
+            no_nl_id.size,
+        );
+        assert!(has_complete_record_after(
+            &confined,
+            &source_key,
+            &meta,
+            with_nl_id,
+            init_id.size,
+            &mut cursor,
+            deadline,
+        ));
+        assert!(cursor.live_tail_probes.is_empty());
+        assert_eq!(
+            prospective_record_start(
+                &confined,
+                &rel,
+                AGY_SOURCE_FORMAT,
+                with_nl_id,
+                init_id.size + 1,
+                deadline,
+            ),
+            Ok(Some(with_nl_id.size))
+        );
+        assert_eq!(
+            prospective_record_start(
+                &confined,
+                &rel,
+                SOURCE_FORMAT,
+                with_nl_id,
+                init_id.size + 1,
+                deadline,
+            ),
+            Ok(None)
+        );
+        for idx in 0..80_u64 {
+            cursor.set_tail_probe(&format!("k-{idx}"), TailProbeKind::LiveAppend, &rev, 0, idx);
+        }
+        assert_eq!(cursor.live_tail_probes.len(), MAX_LIVE_TAIL_PROBES);
 
         let _ = std::fs::remove_dir_all(&root);
     }

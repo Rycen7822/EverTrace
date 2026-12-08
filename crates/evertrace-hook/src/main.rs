@@ -703,31 +703,31 @@ fn capture(
         && is_blocking_recovery_pretool
         && gate == RecoveryGateMode::Active
     {
-        if cue_host_kind == NativeHostKind::Pi
-            && matches!(
-                evertrace_pi::recovery::parse_pi_pretool_payload(&input.payload),
-                Some(evertrace_pi::recovery::PiPretoolPayload::Bash { .. })
-            )
-            && !check_command_budget_or_block(
-                NativeHostKind::Pi,
-                evertrace_pi::recovery::check_pi_bash_command_budget(&input.payload),
-                &mut *output,
-            )
-        {
-            return Ok(());
-        }
-        if cue_host_kind == NativeHostKind::Agy
-            && matches!(
-                evertrace_agy::recovery::parse_agy_pretool_payload(&input.payload),
-                Some(evertrace_agy::recovery::AgyPretoolPayload::RunCommand { .. })
-            )
-            && !check_command_budget_or_block(
-                NativeHostKind::Agy,
-                evertrace_agy::recovery::check_agy_run_command_budget(&input.payload),
-                &mut *output,
-            )
-        {
-            return Ok(());
+        use evertrace_agy::recovery::{AgyPretoolPayload, parse_agy_pretool_payload};
+        use evertrace_pi::recovery::{
+            MAX_COMMAND_BYTES, PiBashInputCheck, PiPretoolPayload, parse_pi_pretool_payload,
+        };
+
+        let shell_cmd = match cue_host_kind {
+            NativeHostKind::Pi => match parse_pi_pretool_payload(&input.payload) {
+                Some(PiPretoolPayload::Bash { command, .. }) => Some(command),
+                _ => None,
+            },
+            NativeHostKind::Agy => match parse_agy_pretool_payload(&input.payload) {
+                Some(AgyPretoolPayload::RunCommand { command, .. }) => Some(command),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(cmd) = shell_cmd {
+            let check = if cmd.len() > MAX_COMMAND_BYTES {
+                PiBashInputCheck::ExceedsClassifierBudget
+            } else {
+                PiBashInputCheck::Classifiable
+            };
+            if !check_command_budget_or_block(cue_host_kind, check, &mut *output) {
+                return Ok(());
+            }
         }
     }
     let source_observation = source_observation_request(&input);
@@ -1883,11 +1883,56 @@ mod agy_hook_tests {
                 .contains("@active")
         );
         let mut explicit_ws = lazy.clone();
-        explicit_ws["toolCall"]["args"]["Arguments"]["workspace"] = json!("/work/repo-a");
+        explicit_ws["toolCall"]["args"]["Arguments"]["workspace"] = json!("path_hint:/work/repo-a");
         assert_eq!(
             run_agy(offline_snapshot, &explicit_ws),
             json!({"decision": "allow"})
         );
+    }
+
+    #[test]
+    fn agy_pretool_candidate_deduplicates_git_worktree_remove_targets() {
+        use evertrace_domain::repository::DestructiveClass;
+        use std::path::PathBuf;
+
+        let same_cwd = json!({
+            "cwd": "/repo",
+            "toolCall": {
+                "id": "c_wt_same",
+                "name": "run_command",
+                "args": {"CommandLine": "git worktree remove /repo"}
+            }
+        })
+        .to_string();
+        let res =
+            evertrace_agy::recovery::classify_agy_pretool_candidate(&same_cwd, Path::new("/repo"));
+        assert_eq!(res.detection_status, DestructiveDetectionStatus::Matched);
+        assert_eq!(
+            res.destructive_class,
+            Some(DestructiveClass::GitWorktreeRemove)
+        );
+        assert_eq!(res.target_worktree, Some(PathBuf::from("/repo")));
+
+        let repeated = json!({
+            "cwd": "/repo",
+            "toolCall": {
+                "id": "c_wt_rep",
+                "name": "run_command",
+                "args": {"CommandLine": "git worktree remove /wt && git worktree remove /wt"}
+            }
+        })
+        .to_string();
+        let rep_res =
+            evertrace_agy::recovery::classify_agy_pretool_candidate(&repeated, Path::new("/repo"));
+        assert_eq!(
+            rep_res.detection_status,
+            DestructiveDetectionStatus::Matched
+        );
+        assert_eq!(
+            rep_res.destructive_class,
+            Some(DestructiveClass::GitWorktreeRemove)
+        );
+        assert_eq!(rep_res.target_worktree, Some(PathBuf::from("/wt")));
     }
 
     #[test]

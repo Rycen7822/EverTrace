@@ -741,7 +741,11 @@ impl SessionImportWorker {
                 }
                 return Err(SessionImportError::Budget);
             }
-            if eof && pending.is_empty() && !incomplete_oversized {
+            if incomplete_oversized {
+                self.remove_oversized_scan(&scan_key).await;
+                return Err(SessionImportError::Budget);
+            }
+            if eof && pending.is_empty() {
                 let confirmed = self.context(session_id).await?;
                 let terminal = finished_import_state(&confirmed)?;
                 if let Some((body_state, reason)) = terminal {
@@ -827,8 +831,10 @@ impl SessionImportWorker {
             .await?;
             root.revalidate_file(&relative, identity)
                 .map_err(map_source_read)?;
-            if let Some(scan_state) = pending_oversized_state {
-                self.save_oversized_scan(scan_key, scan_state).await;
+            if let Some(scan_state) = pending_oversized_state
+                && !self.save_oversized_scan(scan_key, scan_state).await
+            {
+                return Err(SessionImportError::Budget);
             }
         }
         Ok(SessionImportProgress {
@@ -846,6 +852,7 @@ impl SessionImportWorker {
         if limit == 0 || limit > 32 {
             return Err(SessionImportError::Budget);
         }
+        let scan_limit = if limit > 1 { limit - 1 } else { limit };
         let active_scan_ids: Vec<String> = {
             let scans = self.oversized_scans.lock().await;
             let mut ids = Vec::new();
@@ -853,7 +860,7 @@ impl SessionImportWorker {
                 if !ids.contains(session_id) {
                     ids.push(session_id.clone());
                 }
-                if ids.len() >= limit {
+                if ids.len() >= scan_limit {
                     break;
                 }
             }
@@ -872,7 +879,7 @@ impl SessionImportWorker {
                     ) =>
                 {
                     seen_sessions.insert(sid);
-                    contexts.push(ctx);
+                    contexts.push((ctx, false));
                 }
                 Ok(_) => {
                     self.clear_oversized_scans(&sid).await;
@@ -886,14 +893,22 @@ impl SessionImportWorker {
             let cursor = self.next_session.lock().await.clone();
             let selected = self
                 .writer
-                .session_import_contexts(cursor, remaining_limit)
+                .session_import_contexts(cursor, limit)
                 .await
                 .map_err(|_| SessionImportError::Persistence)?;
             retryable |= selected.has_more;
-            for ctx in selected.contexts {
-                if seen_sessions.insert(ctx.current.source_key()) {
-                    contexts.push(ctx);
+            let mut selected_iter = selected.contexts.into_iter();
+            for ctx in selected_iter.by_ref() {
+                if contexts.len() >= limit {
+                    retryable = true;
+                    break;
                 }
+                if seen_sessions.insert(ctx.current.source_key()) {
+                    contexts.push((ctx, true));
+                }
+            }
+            if selected_iter.next().is_some() {
+                retryable = true;
             }
         } else {
             retryable = true;
@@ -902,19 +917,27 @@ impl SessionImportWorker {
         let mut remaining_bytes = self.operation_config.as_ref().map_or(usize::MAX, |config| {
             config.config().session_import.max_body_import_mib_per_run as usize * 1024 * 1024
         });
-        for context in contexts {
+        let mut first = true;
+        for (context, from_round_robin) in contexts {
             if budget.max_work_time.is_zero() || remaining_bytes == 0 {
                 retryable = true;
                 break;
             }
             let session_id = context.current.source_key();
-            *self.next_session.lock().await = Some(session_id.clone());
+            if from_round_robin {
+                *self.next_session.lock().await = Some(session_id.clone());
+            }
             let budget = SessionImportBudget {
                 max_bytes: budget.max_bytes.min(remaining_bytes),
                 ..budget
             };
+            let initial_context = if std::mem::take(&mut first) {
+                Some(context)
+            } else {
+                None
+            };
             match self
-                .process_checkpoint_with_context(&session_id, budget, Some(context))
+                .process_checkpoint_with_context(&session_id, budget, initial_context)
                 .await
             {
                 Ok(progress) => {
@@ -4180,5 +4203,310 @@ mod tests {
             OversizedLineScan::Found { line_end, .. } if line_end == (payload_len + 1) as u64
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_scan_save_failure_after_ingested_records_returns_budget_error() {
+        use crate::session_import::{
+            SessionCatalogService, SessionImportAdminAction, SessionImportAdminService,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt, time::SystemTime};
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-import-oversized-save-full-{}",
+            RequestId::new_v7()
+        ));
+        let sessions = root.join("sessions/--non-repository--");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(root.join("sessions"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let session = "oversized-save-full-1";
+        let source = format!("session-pi:{session}");
+        let transcript = sessions.join(format!("2026-08-30T00-00-00-000Z_{session}.jsonl"));
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": session,
+            "timestamp": "2026-08-30T00:00:00Z",
+            "cwd": "/non-repository"
+        });
+        let msg = serde_json::json!({
+            "type": "message",
+            "id": "m1",
+            "timestamp": "2026-08-30T00:00:01Z",
+            "message": {"role": "user", "content": "earlier record before oversized line"}
+        });
+        let oversized = "x".repeat(MAX_RECORD_BYTES + 32 * 1024);
+        let content = format!("{header}\n{msg}\n{oversized}\n");
+        fs::write(&transcript, &content).unwrap();
+        fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let report = crate::repository::observe_session_catalog_report(
+            transcript.to_str(),
+            session,
+            "oversized-save-full-test",
+            None,
+        )
+        .unwrap();
+        let (writer, actor) =
+            crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
+        let catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
+        catalog.refresh(&report).await.unwrap();
+        let report = Arc::new(RwLock::new(Some(report)));
+        let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64;
+        admin
+            .handle(
+                RequestId::new_v7(),
+                session,
+                SessionImportAdminAction::QueueImport,
+                now,
+            )
+            .await
+            .unwrap();
+        DeviceKeyStore::new(root.join("keys"))
+            .load_or_create()
+            .unwrap();
+
+        let worker =
+            SessionImportWorker::new(writer.clone(), test_runtime(&root), Arc::clone(&report))
+                .unwrap();
+        let dummy_id = ConfinedFileIdentity {
+            device: 1,
+            inode: 1,
+            size: 1,
+            mtime_seconds: 1,
+            mtime_nanoseconds: 0,
+            ctime_seconds: 1,
+            ctime_nanoseconds: 0,
+        };
+        {
+            let mut scans = worker.oversized_scans.lock().await;
+            for idx in 0..crate::maintenance::PER_LANE_LIMIT {
+                scans.insert(
+                    (format!("session-pi:full-{idx}"), ImportRangeKind::Whole),
+                    OversizedScanState {
+                        source_instance_id: Some(format!("session-pi:full-{idx}")),
+                        source_revision: SourceRevision::parse("rev-dummy").unwrap(),
+                        identity: dummy_id,
+                        line_start: 0,
+                        next_cursor: 1,
+                        scanned_bytes: 1,
+                    },
+                );
+            }
+        }
+
+        let budget = SessionImportBudget {
+            max_bytes: MAX_RECORD_BYTES + 8 * 1024,
+            max_records: 16,
+            max_work_time: Duration::from_millis(250),
+        };
+        let err = worker
+            .process_checkpoint(&source, budget)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SessionImportError::Budget);
+
+        let after_err = writer
+            .session_import_context(&source)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_err.current.body_state, SessionBodyState::Partial);
+        let prefix_end = format!("{header}\n{msg}\n").len() as u64;
+        assert_eq!(
+            after_err.watermark.as_ref().map(|wm| wm.source_sequence),
+            Some(prefix_end)
+        );
+        assert!(
+            !worker
+                .oversized_scans
+                .lock()
+                .await
+                .contains_key(&(source.clone(), ImportRangeKind::Whole))
+        );
+
+        worker.oversized_scans.lock().await.clear();
+        let mut completed = false;
+        for _ in 0..8 {
+            if worker
+                .process_checkpoint(&source, budget)
+                .await
+                .unwrap()
+                .completed
+            {
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+        assert_eq!(
+            writer
+                .session_import_context(&source)
+                .await
+                .unwrap()
+                .unwrap()
+                .current
+                .body_state,
+            SessionBodyState::Imported
+        );
+
+        writer.shutdown().await.unwrap();
+        actor.await.unwrap().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_file(root.with_extension("maintenance.lock")).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn incomplete_at_eof_oversized_scans_evict_and_never_starve_ordinary_sessions() {
+        use crate::session_import::{
+            SessionCatalogService, SessionImportAdminAction, SessionImportAdminService,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt, time::SystemTime};
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-import-incomplete-evict-{}",
+            RequestId::new_v7()
+        ));
+        let sessions = root.join("sessions/--non-repository--");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(root.join("sessions"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let oversized_ids = [
+            "oversized-01",
+            "oversized-02",
+            "oversized-03",
+            "oversized-04",
+            "oversized-06",
+            "oversized-07",
+            "oversized-08",
+            "oversized-09",
+        ];
+        let ordinary_id = "oversized-05";
+        let write_pi_file = |id: &str, body_line: &str| {
+            let path = sessions.join(format!("2026-08-30T00-00-00-000Z_{id}.jsonl"));
+            let header = serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": id,
+                "timestamp": "2026-08-30T00:00:00Z",
+                "cwd": "/non-repository"
+            });
+            fs::write(&path, format!("{header}\n{body_line}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+
+        let incomplete_tail = "z".repeat(MAX_RECORD_BYTES + 16 * 1024);
+        let mut first_tx = None;
+        for id in oversized_ids {
+            let tx = write_pi_file(id, &incomplete_tail);
+            if first_tx.is_none() {
+                first_tx = Some(tx);
+            }
+        }
+        let first_tx = first_tx.unwrap();
+
+        let report = crate::repository::observe_session_catalog_report(
+            first_tx.to_str(),
+            oversized_ids[0],
+            "incomplete-eof-evict-test",
+            None,
+        )
+        .unwrap();
+        let (writer, actor) =
+            crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
+        let catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
+        catalog.refresh(&report).await.unwrap();
+        let report = Arc::new(RwLock::new(Some(report)));
+        let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64;
+        for id in oversized_ids {
+            admin
+                .handle(
+                    RequestId::new_v7(),
+                    id,
+                    SessionImportAdminAction::QueueImport,
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+        DeviceKeyStore::new(root.join("keys"))
+            .load_or_create()
+            .unwrap();
+
+        let worker =
+            SessionImportWorker::new(writer.clone(), test_runtime(&root), Arc::clone(&report))
+                .unwrap();
+        let budget = SessionImportBudget {
+            max_bytes: MAX_RECORD_BYTES + 4 * 1024,
+            max_records: 16,
+            max_work_time: Duration::from_millis(250),
+        };
+        let (processed, retryable) = worker.process_queued_once(8, budget).await.unwrap();
+        assert_eq!(processed, 8);
+        assert!(retryable);
+        assert_eq!(worker.oversized_scans.lock().await.len(), 8);
+
+        let ordinary_msg = serde_json::json!({
+            "type": "message",
+            "id": "m-ord",
+            "timestamp": "2026-08-30T00:00:01Z",
+            "message": {"role": "user", "content": "ordinary queued session"}
+        });
+        write_pi_file(ordinary_id, &format!("{ordinary_msg}\n"));
+        catalog
+            .refresh(report.read().await.as_ref().unwrap())
+            .await
+            .unwrap();
+        admin
+            .handle(
+                RequestId::new_v7(),
+                ordinary_id,
+                SessionImportAdminAction::QueueImport,
+                now + 1,
+            )
+            .await
+            .unwrap();
+
+        let (_, _) = worker.process_queued_once(8, budget).await.unwrap();
+        let ordinary_ctx = writer
+            .session_import_context(&format!("session-pi:{ordinary_id}"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ordinary_ctx.current.body_state,
+            SessionBodyState::Imported,
+            "ordinary session must not be starved even with 8 active oversized scans"
+        );
+        assert_eq!(
+            worker.oversized_scans.lock().await.len(),
+            1,
+            "the 7 resumed IncompleteAtEof entries must be evicted from oversized_scans"
+        );
+
+        let (_, _) = worker.process_queued_once(8, budget).await.unwrap();
+        assert!(
+            worker.oversized_scans.lock().await.is_empty(),
+            "all IncompleteAtEof entries must be evicted from oversized_scans"
+        );
+
+        writer.shutdown().await.unwrap();
+        actor.await.unwrap().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_file(root.with_extension("maintenance.lock")).unwrap();
     }
 }

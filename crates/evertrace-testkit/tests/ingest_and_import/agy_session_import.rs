@@ -29,6 +29,7 @@ use evertrace_engine::{
 use evertrace_store::{
     CurrentFacts, EpisodeCurrentView, JournalPayload, MetadataState, ProjectionSnapshot,
     SessionBodyState, SessionImportCurrentView, WorkspaceResolutionKind,
+    repository::RepositoryCurrentView,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -1287,10 +1288,21 @@ async fn agy_refresh_and_queue_import_enforce_child_closure_scope_expansion_and_
     let reg_view = SessionImportCurrentView::from_snapshot(&after_reg).unwrap();
     let unacc_key = format!("session-agy:{unacc_sid}");
     let unacc_entry = &reg_view.sessions[unacc_key.as_str()];
+    let repo_view = RepositoryCurrentView::from_snapshot(&after_reg).unwrap();
+    let repo_a_canon = fs::canonicalize(&repo_a).unwrap();
+    let repo_a_id = repo_view
+        .repositories
+        .values()
+        .find(|repo| {
+            let path = Path::new(&repo.current_path);
+            path == repo_a_canon || path == repo_a
+        })
+        .expect("repo_a registered")
+        .repository_id;
     assert_eq!(unacc_entry.metadata.metadata_state, MetadataState::Partial);
     assert_eq!(
-        unacc_entry.metadata.read_restrictions().count(),
-        1,
+        unacc_entry.metadata.read_restrictions().collect::<Vec<_>>(),
+        vec![repo_a_id],
         "mixed registered+unregistered session must retain repo_a read restriction"
     );
 
@@ -1638,6 +1650,580 @@ async fn agy_refresh_and_queue_import_enforce_child_closure_scope_expansion_and_
     drop(db);
     drop(worker);
     drop(admin);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_closed_prospective_origin_enforces_ambiguous_rejection_and_repository_requeue() {
+    let temp = new_private_tempdir();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+
+    let gemini = temp.path().join(".gemini");
+    let config_dir = gemini.join("config");
+    let cli_dir = gemini.join("antigravity-cli");
+    let cli_brain = cli_dir.join("brain");
+    for dir in [&gemini, &config_dir, &cli_dir] {
+        mkdir_mode(dir, 0o700);
+    }
+    mkdir_mode(&cli_brain, 0o755);
+    let settings_path = cli_dir.join("settings.json");
+    let settings_bytes = serde_json::to_vec(&serde_json::json!({
+        "trustedWorkspaces": [repo_a.to_string_lossy(), repo_b.to_string_lossy()]
+    }))
+    .unwrap();
+    fs::write(&settings_path, &settings_bytes).unwrap();
+    fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let seed_a_sid = "d1f42da6-2578-4c43-856c-b2f85c301c01";
+    let seed_b_sid = "d2f42da6-2578-4c43-856c-b2f85c301c02";
+    let ambig_fresh_sid = "d3f42da6-2578-4c43-856c-b2f85c301c03";
+    let closed_repo_sid = "d4f42da6-2578-4c43-856c-b2f85c301c04";
+
+    let seed_a_tx = write_agy_transcript(
+        &cli_brain,
+        seed_a_sid,
+        &[agy_user_line(0, "2026-12-08T12:00:00Z", "SEED_A", false)],
+    );
+    write_agy_transcript(
+        &cli_brain,
+        seed_b_sid,
+        &[agy_user_line(0, "2026-12-08T12:00:01Z", "SEED_B", false)],
+    );
+    let closed_repo_tx = write_agy_transcript(
+        &cli_brain,
+        closed_repo_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T12:00:02Z",
+            "CLOSED_REPO_STEP_0",
+            false,
+        )],
+    );
+    let db = write_wal_summaries_db(
+        &cli_dir,
+        &[
+            SummaryRow {
+                conv_id: seed_a_sid,
+                workspace_uris: &[file_uri(&repo_a)],
+                project_id: "",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Seed A",
+            },
+            SummaryRow {
+                conv_id: seed_b_sid,
+                workspace_uris: &[file_uri(&repo_b)],
+                project_id: "",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Seed B",
+            },
+            SummaryRow {
+                conv_id: closed_repo_sid,
+                workspace_uris: &[file_uri(&repo_a)],
+                project_id: "",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Closed Repo Requeue",
+            },
+        ],
+    );
+
+    let data = temp.path().join("data");
+    let writer = open_writer(&data).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    let mut observed =
+        observe_session_catalog_report(seed_a_tx.to_str(), seed_a_sid, "agy-c910-obs", None)
+            .unwrap();
+    observed
+        .merge_verified_agy_config_root(&config_dir)
+        .unwrap();
+    assert_eq!(catalog.refresh(&observed).await.unwrap(), 3);
+
+    // Item #9: Register fresh session -> record_start == Some(0), then drift to Indexed/Ambiguous.
+    let ambig_fresh_tx = cli_brain
+        .join(ambig_fresh_sid)
+        .join(".system_generated/logs/transcript.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    assert!(
+        catalog
+            .register_pending_fresh_session(
+                &observed,
+                ambig_fresh_sid,
+                ambig_fresh_tx.to_str().unwrap(),
+                repo_a.to_str().unwrap(),
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+    write_agy_transcript(
+        &cli_brain,
+        ambig_fresh_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T12:01:00Z",
+            "AMBIG_FRESH_PREFIX",
+            false,
+        )],
+    );
+    let uri_a = serde_json::to_string(&[file_uri(&repo_a)]).unwrap();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,?2,'','',0,'','FreshAmbig','CLI','2026-12-08 12:01:00+00:00')",
+        (ambig_fresh_sid, &uri_a),
+    )
+    .unwrap();
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &observed,
+                ambig_fresh_sid,
+                ambig_fresh_tx.to_str().unwrap(),
+                "agy-c9-live",
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &observed,
+                closed_repo_sid,
+                closed_repo_tx.to_str().unwrap(),
+                "agy-c10-live",
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+
+    let uri_both = serde_json::to_string(&[file_uri(&repo_a), file_uri(&repo_b)]).unwrap();
+    db.execute(
+        "UPDATE conversation_summaries SET workspace_uris = ?1 WHERE conversation_id = ?2",
+        (&uri_both, ambig_fresh_sid),
+    )
+    .unwrap();
+    append_lines(
+        &ambig_fresh_tx,
+        &[agy_user_line(
+            1,
+            "2026-12-08T12:01:05Z",
+            "AMBIG_FRESH_SUFFIX_FORBIDDEN",
+            false,
+        )],
+    );
+    db.execute(
+        "UPDATE conversation_summaries SET parent_conversation_id = ?1, nesting_depth = 1 WHERE conversation_id = ?2",
+        (seed_a_sid, closed_repo_sid),
+    )
+    .unwrap();
+    append_lines(
+        &closed_repo_tx,
+        &[agy_user_line(
+            1,
+            "2026-12-08T12:01:06Z",
+            "CLOSED_REPO_STEP_1",
+            false,
+        )],
+    );
+    let _ = catalog.refresh_active(&observed).await.unwrap();
+
+    let after_close = handle.project().await.unwrap();
+    let close_view = SessionImportCurrentView::from_snapshot(&after_close).unwrap();
+    let ambig_key = format!("session-agy:{ambig_fresh_sid}");
+    let ambig_entry = &close_view.sessions[ambig_key.as_str()];
+    assert_eq!(ambig_entry.metadata.metadata_state, MetadataState::Indexed);
+    assert_eq!(
+        ambig_entry.metadata.workspace_resolution_kind,
+        WorkspaceResolutionKind::Ambiguous
+    );
+    let ambig_origin = ambig_entry.metadata.prospective_origin.as_ref().unwrap();
+    assert!(ambig_origin.closed);
+    assert_eq!(ambig_origin.record_start, Some(0));
+
+    let report = Arc::new(RwLock::new(Some(observed.clone())));
+    let admin = SessionImportAdminService::new(handle.clone(), Arc::clone(&report), CONFIG);
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                ambig_fresh_sid,
+                SessionImportAdminAction::QueueImport,
+                100,
+            )
+            .await,
+        Err(SessionImportServiceError::Unavailable)
+    );
+    let after_reject = handle.project().await.unwrap();
+    let reject_view = SessionImportCurrentView::from_snapshot(&after_reject).unwrap();
+    assert_eq!(
+        reject_view.sessions[ambig_key.as_str()].access_decision,
+        None
+    );
+    assert_eq!(
+        reject_view.sessions[ambig_key.as_str()].body_state,
+        SessionBodyState::NotImported
+    );
+    assert!(receipts_for_source(&after_reject, &ambig_key).is_empty());
+
+    // Item #10: Closed AGY Repository + Indexed session manual queue & post-Imported requeue.
+    let closed_key = format!("session-agy:{closed_repo_sid}");
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                closed_repo_sid,
+                SessionImportAdminAction::QueueImport,
+                101,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    run_import_to_completion(&worker, &closed_key, 16).await;
+
+    let snap_imp1 = handle.project().await.unwrap();
+    let view_imp1 = SessionImportCurrentView::from_snapshot(&snap_imp1).unwrap();
+    assert_eq!(
+        view_imp1.sessions[closed_key.as_str()].body_state,
+        SessionBodyState::Imported
+    );
+    assert!(
+        view_imp1.sessions[closed_key.as_str()]
+            .metadata
+            .prospective_origin
+            .as_ref()
+            .is_some_and(|origin| origin.closed)
+    );
+    let surfaces1 = surface_texts_for_source(&snap_imp1, &closed_key);
+    assert!(surfaces1.iter().any(|t| t.contains("CLOSED_REPO_STEP_1")));
+
+    // Drained transcript returns NoDelta even when trust settings are temporarily unreadable.
+    fs::write(&settings_path, b"not-valid-json").unwrap();
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                closed_repo_sid,
+                SessionImportAdminAction::QueueImport,
+                102,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::NoDelta
+    );
+    fs::write(&settings_path, &settings_bytes).unwrap();
+
+    // Appending a new turn updates file_size on refresh(); manual QueueImport requeues & imports it.
+    append_lines(
+        &closed_repo_tx,
+        &[agy_user_line(
+            2,
+            "2026-12-08T12:02:00Z",
+            "CLOSED_REPO_STEP_2",
+            false,
+        )],
+    );
+    assert!(catalog.refresh(&observed).await.unwrap() >= 1);
+    let snap_pre_requeue = handle.project().await.unwrap();
+    let view_pre_requeue = SessionImportCurrentView::from_snapshot(&snap_pre_requeue).unwrap();
+    assert_eq!(
+        view_pre_requeue.sessions[closed_key.as_str()].body_state,
+        SessionBodyState::Imported
+    );
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                closed_repo_sid,
+                SessionImportAdminAction::QueueImport,
+                103,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+    run_import_to_completion(&worker, &closed_key, 16).await;
+
+    let snap_imp2 = handle.project().await.unwrap();
+    let view_imp2 = SessionImportCurrentView::from_snapshot(&snap_imp2).unwrap();
+    assert_eq!(
+        view_imp2.sessions[closed_key.as_str()].body_state,
+        SessionBodyState::Imported
+    );
+    assert!(
+        view_imp2.sessions[closed_key.as_str()]
+            .metadata
+            .prospective_origin
+            .as_ref()
+            .is_some_and(|origin| origin.closed)
+    );
+    let surfaces2 = surface_texts_for_source(&snap_imp2, &closed_key);
+    assert!(surfaces2.iter().any(|t| t.contains("CLOSED_REPO_STEP_2")));
+
+    // Scope drift to Ambiguous after Imported blocks post-closure requeue when file_size > durable_end.
+    db.execute(
+        "UPDATE conversation_summaries SET workspace_uris = ?1 WHERE conversation_id = ?2",
+        (&uri_both, closed_repo_sid),
+    )
+    .unwrap();
+    append_lines(
+        &closed_repo_tx,
+        &[agy_user_line(
+            3,
+            "2026-12-08T12:03:00Z",
+            "CLOSED_REPO_STEP_3_FORBIDDEN",
+            false,
+        )],
+    );
+    assert!(catalog.refresh(&observed).await.unwrap() >= 1);
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                closed_repo_sid,
+                SessionImportAdminAction::QueueImport,
+                104,
+            )
+            .await,
+        Err(SessionImportServiceError::Unavailable)
+    );
+    let snap_after_drift = handle.project().await.unwrap();
+    let surfaces_after_drift = surface_texts_for_source(&snap_after_drift, &closed_key);
+    assert!(
+        surfaces_after_drift
+            .iter()
+            .all(|t| !t.contains("CLOSED_REPO_STEP_3_FORBIDDEN"))
+    );
+
+    drop(db);
+    drop(worker);
+    drop(admin);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_live_append_over_16_mib_waits_for_newline_then_imports_and_segments() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo-huge");
+    init_git_repo(&repo);
+
+    let gemini = temp.path().join(".gemini");
+    let config_dir = gemini.join("config");
+    let cli_dir = gemini.join("antigravity-cli");
+    let cli_brain = cli_dir.join("brain");
+    for dir in [&gemini, &config_dir, &cli_dir] {
+        mkdir_mode(dir, 0o700);
+    }
+    mkdir_mode(&cli_brain, 0o755);
+    let settings = cli_dir.join("settings.json");
+    fs::write(
+        &settings,
+        serde_json::to_vec(&serde_json::json!({
+            "trustedWorkspaces": [repo.to_string_lossy()]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let huge_sid = "e1f42da6-2578-4c43-856c-b2f85c301c01";
+    let huge_key = format!("session-agy:{huge_sid}");
+    let huge_tx = write_agy_transcript(
+        &cli_brain,
+        huge_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T13:00:00Z",
+            "<USER_REQUEST>\nHUGE_LIVE_INIT\n</USER_REQUEST>",
+            false,
+        )],
+    );
+    let _db = write_wal_summaries_db(
+        &cli_dir,
+        &[SummaryRow {
+            conv_id: huge_sid,
+            workspace_uris: &[file_uri(&repo)],
+            project_id: "",
+            parent_id: "",
+            nesting_depth: 0,
+            agent_name: "",
+            title: "Huge live AGY",
+        }],
+    );
+
+    let data = temp.path().join("data");
+    let writer = open_writer(&data).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+    let mut observed =
+        observe_session_catalog_report(huge_tx.to_str(), huge_sid, "agy-huge-obs", None).unwrap();
+    observed
+        .merge_verified_agy_config_root(&config_dir)
+        .unwrap();
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &observed,
+                huge_sid,
+                huge_tx.to_str().unwrap(),
+                "agy-huge-live",
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap()
+    );
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let report = Arc::new(RwLock::new(Some(observed.clone())));
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    let budget = SessionImportBudget {
+        max_bytes: 2 * 1024 * 1024,
+        max_records: 8,
+        max_work_time: Duration::from_secs(2),
+    };
+
+    // Append >16 MiB PLANNER_RESPONSE without '\n': updates metadata without queueing.
+    let huge_payload = "h".repeat(16 * 1024 * 1024 + 64 * 1024);
+    let huge_line = agy_planner_line(1, "2026-12-08T13:01:00Z", Some(&huge_payload), None, None);
+    {
+        let mut file = OpenOptions::new().append(true).open(&huge_tx).unwrap();
+        file.write_all(huge_line.as_bytes()).unwrap();
+        file.flush().unwrap();
+    }
+    assert_eq!(catalog.refresh_active(&observed).await.unwrap(), 1);
+    assert_eq!(catalog.refresh_active(&observed).await.unwrap(), 0);
+    let before_nl = handle.project().await.unwrap();
+    let before_nl_view = SessionImportCurrentView::from_snapshot(&before_nl).unwrap();
+    assert_eq!(
+        before_nl_view.sessions[huge_key.as_str()].body_state,
+        SessionBodyState::NotImported
+    );
+    assert_eq!(
+        worker.process_queued_once(4, budget).await.unwrap(),
+        (0, false)
+    );
+
+    // Finish the >16 MiB record with '\n' and append subsequent turns.
+    {
+        let mut file = OpenOptions::new().append(true).open(&huge_tx).unwrap();
+        writeln!(file).unwrap();
+        writeln!(
+            file,
+            "{}",
+            agy_user_line(
+                2,
+                "2026-12-08T13:02:00Z",
+                "<USER_REQUEST>\nAFTER_17MIB_USER\n</USER_REQUEST>",
+                false
+            )
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            agy_planner_line(
+                3,
+                "2026-12-08T13:02:01Z",
+                Some("AFTER_17MIB_REPLY"),
+                None,
+                None
+            )
+        )
+        .unwrap();
+    }
+    assert!(catalog.refresh_active(&observed).await.unwrap() >= 1);
+    let after_nl = handle.project().await.unwrap();
+    let after_nl_view = SessionImportCurrentView::from_snapshot(&after_nl).unwrap();
+    assert_eq!(
+        after_nl_view.sessions[huge_key.as_str()].body_state,
+        SessionBodyState::Queued
+    );
+
+    let mut rounds = 0_usize;
+    loop {
+        rounds += 1;
+        assert!(rounds <= 32, ">16 MiB live AGY import did not converge");
+        let (_, retryable) = worker.process_queued_once(4, budget).await.unwrap();
+        if !retryable {
+            break;
+        }
+    }
+    let imported_snap = handle.project().await.unwrap();
+    let imported_view = SessionImportCurrentView::from_snapshot(&imported_snap).unwrap();
+    assert_eq!(
+        imported_view.sessions[huge_key.as_str()].body_state,
+        SessionBodyState::Imported
+    );
+    let surfaces = surface_texts_for_source(&imported_snap, &huge_key);
+    assert!(surfaces.iter().any(|t| t.contains("AFTER_17MIB_USER")));
+    assert!(surfaces.iter().any(|t| t.contains("AFTER_17MIB_REPLY")));
+
+    let scheduler = BackgroundScheduler::new(
+        handle.clone(),
+        catalog.clone(),
+        worker.clone(),
+        Arc::clone(&report),
+        runtime(temp.path()),
+        SynthesisPlanner::new(LlmConfig {
+            enabled: false,
+            ..Default::default()
+        }),
+        DreamingConfig::default(),
+    )
+    .with_segmentation(SessionSegmentationConfig {
+        batch_messages: 2,
+        max_buffer_messages: 2,
+        ..Default::default()
+    });
+    run_scheduler_to_idle(&scheduler).await;
+    let after_seg = handle.project().await.unwrap();
+    let facts = CurrentFacts::try_from(after_seg.clone()).unwrap();
+    let episodes = EpisodeCurrentView::from_snapshot(&after_seg).unwrap();
+    let after_obs_id = receipts_for_source(&after_seg, &huge_key)
+        .into_iter()
+        .find(|r| {
+            facts
+                .evidence_surface(r.source_observation_id)
+                .is_some_and(|(s, _)| s.protected_text.contains("AFTER_17MIB_USER"))
+        })
+        .expect("AFTER_17MIB_USER receipt")
+        .source_observation_id;
+    assert!(
+        episodes
+            .episodes
+            .values()
+            .any(|ep| ep.source_observation_refs.contains(&after_obs_id)),
+        "expected WorkEpisode covering post-17MiB turn"
+    );
+
+    drop(scheduler);
+    drop(worker);
     drop(catalog);
     drop(handle);
     task.await.unwrap().unwrap();

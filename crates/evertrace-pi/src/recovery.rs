@@ -221,36 +221,12 @@ pub fn classify_bash_pretool_command(
     let mut known_worktree_roots = vec![norm_cwd.clone()];
 
     for segment in &segments {
-        if let BashChainSegment::Command {
-            program,
-            args,
-            effective_cwd,
-            cwd_known: true,
-        } = segment
-        {
-            let name = Path::new(program).file_name().and_then(OsStr::to_str);
-            if matches!(name, Some("rm" | "unlink" | "rmdir")) {
-                for target in extract_remove_targets(args) {
-                    if let Some(resolved) = resolve_path(effective_cwd, Path::new(target)) {
-                        protected_paths.push(ProtectedPath {
-                            path: resolved,
-                            kind: ProtectedPathKind::Tracked,
-                        });
-                    }
-                }
-            } else if name == Some("git")
-                && args.first().is_some_and(|v| v == "worktree")
-                && args.get(1).is_some_and(|v| v == "remove")
-            {
-                let targets: Vec<&String> =
-                    args[2..].iter().filter(|v| !v.starts_with('-')).collect();
-                if targets.len() == 1
-                    && let Some(target) = resolve_path(effective_cwd, Path::new(targets[0]))
-                {
-                    known_worktree_roots.push(target);
-                }
-            }
-        }
+        collect_segment_pretool_targets(
+            segment,
+            true,
+            &mut protected_paths,
+            &mut known_worktree_roots,
+        );
     }
 
     let input = PiBashCommandInput {
@@ -279,6 +255,9 @@ pub fn extract_matched_segment_targets(
     let segments = split_bash_chain(command, &norm_cwd);
     let mut targets = Vec::new();
     for segment in segments {
+        let mut protected_paths = Vec::new();
+        let mut known = known_worktree_roots.to_vec();
+        collect_segment_pretool_targets(&segment, false, &mut protected_paths, &mut known);
         let BashChainSegment::Command {
             program,
             args,
@@ -288,30 +267,6 @@ pub fn extract_matched_segment_targets(
         else {
             continue;
         };
-        let mut protected_paths = Vec::new();
-        let mut known = known_worktree_roots.to_vec();
-        let name = Path::new(&program).file_name().and_then(OsStr::to_str);
-        if matches!(name, Some("rm" | "unlink" | "rmdir")) {
-            for target in extract_remove_targets(&args) {
-                if let Some(resolved) = resolve_path(&effective_cwd, Path::new(target)) {
-                    protected_paths.push(ProtectedPath {
-                        path: resolved,
-                        kind: ProtectedPathKind::Tracked,
-                    });
-                }
-            }
-        } else if name == Some("git")
-            && args.first().is_some_and(|v| v == "worktree")
-            && args.get(1).is_some_and(|v| v == "remove")
-        {
-            let pos: Vec<&String> = args[2..].iter().filter(|v| !v.starts_with('-')).collect();
-            if pos.len() == 1
-                && let Some(target) = resolve_path(&effective_cwd, Path::new(pos[0]))
-                && !known.contains(&target)
-            {
-                known.push(target);
-            }
-        }
         let input = PiBashCommandInput {
             command: String::new(),
             cwd: norm_cwd.clone(),
@@ -331,6 +286,48 @@ pub fn extract_matched_segment_targets(
         }
     }
     targets
+}
+
+fn collect_segment_pretool_targets(
+    segment: &BashChainSegment,
+    require_cwd_known: bool,
+    protected_paths: &mut Vec<ProtectedPath>,
+    known_worktree_roots: &mut Vec<PathBuf>,
+) {
+    let BashChainSegment::Command {
+        program,
+        args,
+        effective_cwd,
+        cwd_known,
+    } = segment
+    else {
+        return;
+    };
+    if require_cwd_known && !cwd_known {
+        return;
+    }
+    let name = Path::new(program).file_name().and_then(OsStr::to_str);
+    if matches!(name, Some("rm" | "unlink" | "rmdir")) {
+        for target in extract_remove_targets(args) {
+            if let Some(resolved) = resolve_path(effective_cwd, Path::new(target)) {
+                protected_paths.push(ProtectedPath {
+                    path: resolved,
+                    kind: ProtectedPathKind::Tracked,
+                });
+            }
+        }
+    } else if name == Some("git")
+        && args.first().is_some_and(|v| v == "worktree")
+        && args.get(1).is_some_and(|v| v == "remove")
+    {
+        let targets: Vec<&String> = args[2..].iter().filter(|v| !v.starts_with('-')).collect();
+        if targets.len() == 1
+            && let Some(target) = resolve_path(effective_cwd, Path::new(targets[0]))
+            && !known_worktree_roots.contains(&target)
+        {
+            known_worktree_roots.push(target);
+        }
+    }
 }
 
 /// Parsed Pi `PreToolUse` payload classification from one JSON parse.
@@ -1306,5 +1303,61 @@ mod tests {
             &known,
         );
         assert_eq!(targets, vec![PathBuf::from("/repoB")]);
+    }
+
+    #[test]
+    fn hook_pretool_candidate_deduplicates_worktree_roots_and_respects_cwd_known() {
+        let same_cwd = classify_pi_bash_pretool_candidate(
+            r#"{"command":"git worktree remove /repo"}"#,
+            Path::new("/repo"),
+        );
+        assert_eq!(
+            same_cwd.detection_status,
+            DestructiveDetectionStatus::Matched
+        );
+        assert_eq!(
+            same_cwd.destructive_class,
+            Some(DestructiveClass::GitWorktreeRemove)
+        );
+        assert_eq!(same_cwd.target_worktree, Some(PathBuf::from("/repo")));
+
+        let repeated = classify_pi_bash_pretool_candidate(
+            r#"{"command":"git worktree remove /wt && git worktree remove /wt"}"#,
+            Path::new("/repo"),
+        );
+        assert_eq!(
+            repeated.detection_status,
+            DestructiveDetectionStatus::Matched
+        );
+        assert_eq!(
+            repeated.destructive_class,
+            Some(DestructiveClass::GitWorktreeRemove)
+        );
+        assert_eq!(repeated.target_worktree, Some(PathBuf::from("/wt")));
+
+        // After `cd -`, cwd_known becomes false: git worktree remove must stay Unknown("unknown_cwd")
+        // and absolute rm must not be pre-populated into protected_paths by pre-screening.
+        let unknown_wt = classify_pi_bash_pretool_candidate(
+            r#"{"command":"cd - && git worktree remove /repo"}"#,
+            Path::new("/repo"),
+        );
+        assert_eq!(
+            unknown_wt.detection_status,
+            DestructiveDetectionStatus::Unknown
+        );
+        assert_eq!(unknown_wt.reason_code, "unknown_cwd");
+
+        let unknown_rm = classify_pi_bash_pretool_candidate(
+            r#"{"command":"cd - && rm /repo/a.txt"}"#,
+            Path::new("/repo"),
+        );
+        assert_eq!(
+            unknown_rm.detection_status,
+            DestructiveDetectionStatus::Unsupported
+        );
+        assert_eq!(
+            extract_matched_segment_targets("cd - && rm /repo/a.txt", Path::new("/repo"), &[]),
+            vec![PathBuf::from("/repo/a.txt")]
+        );
     }
 }

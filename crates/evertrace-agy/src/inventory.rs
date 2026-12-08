@@ -632,7 +632,7 @@ fn discover_plugins_dir(
                     None,
                     &mut plan.selections_observed,
                 );
-                if has_alternate_plugin_manifest(&plugin_dir) {
+                if inspect_alternate_plugin_manifest(&plugin_dir, plan) {
                     plan.selections_observed = false;
                 } else {
                     if global_cfg.plugin_enabled_override(dir_name) == Some(false) {
@@ -823,7 +823,7 @@ fn classify_plugin_dir_boundary(
         }
         return Ok(PluginDirBoundary::Enabled(plugin_dir_name.to_owned()));
     }
-    if has_alternate_plugin_manifest(dir) {
+    if inspect_alternate_plugin_manifest(dir, plan) {
         plan.selections_observed = false;
         return Ok(PluginDirBoundary::Invalid);
     }
@@ -1084,7 +1084,7 @@ fn inspect_manifest_files(
                 },
             };
             if path_present_or_error(&resolved.join(AGY_PLUGIN_MANIFEST_FILE))
-                || has_alternate_plugin_manifest(&resolved)
+                || inspect_alternate_plugin_manifest(&resolved, plan)
             {
                 plan.selections_observed = false;
                 return Ok(());
@@ -1229,10 +1229,20 @@ fn path_present_or_error(path: &Path) -> bool {
     !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
-fn has_alternate_plugin_manifest(plugin_dir: &Path) -> bool {
-    ALT_PLUGIN_DIRS
-        .iter()
-        .any(|rel| path_present_or_error(&plugin_dir.join(rel)))
+fn inspect_alternate_plugin_manifest(dir: &Path, plan: &mut AgyFiniteAssetPlan) -> bool {
+    for rel in ALT_PLUGIN_DIRS {
+        let alt = dir.join(rel);
+        if path_present_or_error(&alt) {
+            return true;
+        }
+        push_inspected_entry(
+            &mut plan.inspected_dirs,
+            alt,
+            None,
+            &mut plan.selections_observed,
+        );
+    }
+    false
 }
 
 fn add_checked_root(
@@ -1510,21 +1520,19 @@ fn valid_yaml_aux_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
-fn is_yaml_block_scalar_header(value: &str) -> bool {
-    let Some(first) = value.bytes().next() else {
-        return false;
-    };
+fn parse_yaml_block_scalar_header(value: &str) -> Option<Option<usize>> {
+    let first = value.bytes().next()?;
     if !matches!(first, b'|' | b'>') {
-        return false;
+        return None;
     }
     let header = strip_yaml_plain_comment(value);
     let tail = &header[1..];
     match tail.as_bytes() {
-        [] => true,
-        [b'-' | b'+'] => true,
-        [d] if (b'1'..=b'9').contains(d) => true,
-        [b'-' | b'+', d] | [d, b'-' | b'+'] if (b'1'..=b'9').contains(d) => true,
-        _ => false,
+        [] | [b'-' | b'+'] => Some(None),
+        [d] | [b'-' | b'+', d] | [d, b'-' | b'+'] if (b'1'..=b'9').contains(d) => {
+            Some(Some(usize::from(*d - b'0')))
+        }
+        _ => None,
     }
 }
 
@@ -1604,10 +1612,11 @@ fn parse_yaml_block_scalar(
     lines: &[&str],
     idx: &mut usize,
     parent_indent: usize,
+    explicit_indent: Option<usize>,
 ) -> Result<Option<String>, InventoryAssetError> {
     use InventoryAssetError::Unsupported;
     let mut block = Vec::new();
-    let mut base_indent: Option<usize> = None;
+    let mut base_indent: Option<usize> = explicit_indent.map(|n| parent_indent + n);
     while *idx < lines.len() {
         let next = lines[*idx];
         if next.trim().is_empty() {
@@ -1684,8 +1693,11 @@ fn parse_agy_frontmatter_string(
 ) -> Result<Option<String>, InventoryAssetError> {
     use InventoryAssetError::Unsupported;
 
-    if is_yaml_block_scalar_header(value) {
-        return parse_yaml_block_scalar(lines, idx, 0);
+    if let Some(explicit_indent) = parse_yaml_block_scalar_header(value) {
+        return parse_yaml_block_scalar(lines, idx, 0, explicit_indent);
+    }
+    if value.starts_with(['|', '>']) {
+        return Err(Unsupported);
     }
 
     if value.starts_with('"') {
@@ -1747,6 +1759,24 @@ fn parse_agy_frontmatter_string(
     Ok(Some(parts.join(" ")))
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FlowTokenState {
+    ExpectItem,
+    InPlain {
+        seen_colon_pair: bool,
+        multiline: bool,
+    },
+    AfterAtom {
+        seen_colon_pair: bool,
+    },
+    ExpectValue,
+}
+
+struct FlowFrame {
+    close: u8,
+    state: FlowTokenState,
+}
+
 fn validate_yaml_flow_collection(
     first_line: &str,
     lines: &[&str],
@@ -1754,9 +1784,10 @@ fn validate_yaml_flow_collection(
     parent_indent: usize,
 ) -> Result<(), InventoryAssetError> {
     use InventoryAssetError::Unsupported;
-    let mut stack: Vec<u8> = Vec::new();
+    let mut stack: Vec<FlowFrame> = Vec::new();
     let mut in_double = false;
     let mut in_single = false;
+    let mut quote_from_value = false;
     let mut escaped = false;
     let mut current = first_line;
     let mut first = true;
@@ -1773,6 +1804,9 @@ fn validate_yaml_flow_collection(
                     escaped = true;
                 } else if byte == b'"' {
                     in_double = false;
+                    stack.last_mut().ok_or(Unsupported)?.state = FlowTokenState::AfterAtom {
+                        seen_colon_pair: quote_from_value,
+                    };
                 }
                 pos += 1;
                 continue;
@@ -1784,28 +1818,65 @@ fn validate_yaml_flow_collection(
                         continue;
                     }
                     in_single = false;
+                    stack.last_mut().ok_or(Unsupported)?.state = FlowTokenState::AfterAtom {
+                        seen_colon_pair: quote_from_value,
+                    };
                 }
                 pos += 1;
                 continue;
             }
-            match byte {
-                b'#' if pos == 0 || matches!(bytes[pos - 1], b' ' | b'\t') => break,
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'[' => {
-                    if stack.len() >= MAX_YAML_FLOW_DEPTH {
-                        return Err(Unsupported);
-                    }
-                    stack.push(b']');
+            if byte == b'#' && (pos == 0 || matches!(bytes[pos - 1], b' ' | b'\t')) {
+                if let Some(top) = stack.last_mut()
+                    && let FlowTokenState::InPlain {
+                        seen_colon_pair, ..
+                    } = top.state
+                {
+                    top.state = FlowTokenState::AfterAtom { seen_colon_pair };
                 }
-                b'{' => {
+                break;
+            }
+            match byte {
+                b' ' | b'\t' => {}
+                b'"' | b'\'' => {
+                    let top = stack.last().ok_or(Unsupported)?;
+                    match top.state {
+                        FlowTokenState::ExpectItem => {
+                            quote_from_value = false;
+                            in_double = byte == b'"';
+                            in_single = byte == b'\'';
+                        }
+                        FlowTokenState::ExpectValue => {
+                            quote_from_value = true;
+                            in_double = byte == b'"';
+                            in_single = byte == b'\'';
+                        }
+                        FlowTokenState::InPlain { .. } => {}
+                        FlowTokenState::AfterAtom { .. } => return Err(Unsupported),
+                    }
+                }
+                b'[' | b'{' => {
+                    if let Some(parent) = stack.last()
+                        && !matches!(
+                            parent.state,
+                            FlowTokenState::ExpectItem | FlowTokenState::ExpectValue
+                        )
+                    {
+                        return Err(Unsupported);
+                    }
                     if stack.len() >= MAX_YAML_FLOW_DEPTH {
                         return Err(Unsupported);
                     }
-                    stack.push(b'}');
+                    let close = if byte == b'[' { b']' } else { b'}' };
+                    stack.push(FlowFrame {
+                        close,
+                        state: FlowTokenState::ExpectItem,
+                    });
                 }
                 b']' | b'}' => {
-                    if stack.pop() != Some(byte) {
+                    let Some(frame) = stack.pop() else {
+                        return Err(Unsupported);
+                    };
+                    if frame.close != byte {
                         return Err(Unsupported);
                     }
                     if stack.is_empty() {
@@ -1815,8 +1886,78 @@ fn validate_yaml_flow_collection(
                             Err(Unsupported)
                         };
                     }
+                    let top = stack.last_mut().ok_or(Unsupported)?;
+                    let seen_colon_pair = matches!(top.state, FlowTokenState::ExpectValue);
+                    top.state = FlowTokenState::AfterAtom { seen_colon_pair };
                 }
-                _ => {}
+                b',' => {
+                    let top = stack.last_mut().ok_or(Unsupported)?;
+                    match top.state {
+                        FlowTokenState::ExpectItem => return Err(Unsupported),
+                        FlowTokenState::InPlain { .. }
+                        | FlowTokenState::AfterAtom { .. }
+                        | FlowTokenState::ExpectValue => {
+                            top.state = FlowTokenState::ExpectItem;
+                        }
+                    }
+                }
+                b':' => {
+                    let next_byte = bytes.get(pos + 1).copied();
+                    let is_sep = next_byte.is_none()
+                        || matches!(next_byte, Some(b' ' | b'\t' | b',' | b']' | b'}' | b'#'));
+                    let top = stack.last_mut().ok_or(Unsupported)?;
+                    match top.state {
+                        FlowTokenState::ExpectItem | FlowTokenState::ExpectValue => {
+                            return Err(Unsupported);
+                        }
+                        FlowTokenState::AfterAtom { seen_colon_pair } => {
+                            if seen_colon_pair {
+                                return Err(Unsupported);
+                            }
+                            top.state = FlowTokenState::ExpectValue;
+                        }
+                        FlowTokenState::InPlain {
+                            seen_colon_pair,
+                            multiline,
+                        } => {
+                            if is_sep {
+                                if seen_colon_pair || multiline {
+                                    return Err(Unsupported);
+                                }
+                                top.state = FlowTokenState::ExpectValue;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let top = stack.last_mut().ok_or(Unsupported)?;
+                    let forbidden_lead = matches!(
+                        byte,
+                        b'&' | b'*' | b'!' | b'%' | b'@' | b'`' | b'|' | b'>' | b'#'
+                    );
+                    match top.state {
+                        FlowTokenState::ExpectItem => {
+                            if forbidden_lead {
+                                return Err(Unsupported);
+                            }
+                            top.state = FlowTokenState::InPlain {
+                                seen_colon_pair: false,
+                                multiline: false,
+                            };
+                        }
+                        FlowTokenState::ExpectValue => {
+                            if forbidden_lead {
+                                return Err(Unsupported);
+                            }
+                            top.state = FlowTokenState::InPlain {
+                                seen_colon_pair: true,
+                                multiline: false,
+                            };
+                        }
+                        FlowTokenState::InPlain { .. } => {}
+                        FlowTokenState::AfterAtom { .. } => return Err(Unsupported),
+                    }
+                }
             }
             pos += 1;
         }
@@ -1827,6 +1968,11 @@ fn validate_yaml_flow_collection(
             return if first { Err(Unsupported) } else { Ok(()) };
         }
         first = false;
+        if let Some(top) = stack.last_mut()
+            && let FlowTokenState::InPlain { multiline, .. } = &mut top.state
+        {
+            *multiline = true;
+        }
         while *idx < lines.len() && lines[*idx].trim().is_empty() {
             *idx += 1;
         }
@@ -1863,12 +2009,16 @@ fn validate_yaml_aux_value(
     if trimmed.starts_with(['&', '*', '!', '%', '@', '`']) {
         return Err(Unsupported);
     }
-    if is_yaml_block_scalar_header(trimmed) {
-        let _ = parse_yaml_block_scalar(lines, idx, parent_indent)?;
+    if let Some(explicit_indent) = parse_yaml_block_scalar_header(trimmed) {
+        let _ = parse_yaml_block_scalar(lines, idx, parent_indent, explicit_indent)?;
         return Ok(());
     }
+    if trimmed.starts_with(['|', '>']) {
+        return Err(Unsupported);
+    }
     if trimmed.starts_with(['[', '{']) {
-        return validate_yaml_flow_collection(trimmed, lines, idx, parent_indent);
+        validate_yaml_flow_collection(trimmed, lines, idx, parent_indent)?;
+        return reject_unexpected_indented_continuation(lines, *idx, parent_indent);
     }
     if trimmed.starts_with('"') {
         let _ = parse_yaml_double_quoted(trimmed)?;
@@ -2593,5 +2743,117 @@ mod tests {
             agy_finite_asset_plan_with_budget(&cfg, &repo, &sub, &mut tight),
             Err(AgyPlanError::Budget)
         );
+    }
+
+    #[test]
+    fn resolve_manifest_skill_scope_records_alternate_plugin_absence_proofs_on_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = dir.path().join(".gemini/config");
+        let repo = dir.path().join("repo");
+        let sub = repo.join("sub");
+        let team_skills = sub.join("team/skills");
+        mkdir_700(&cfg);
+        mkdir_700(&sub.join(".agents"));
+        mkdir_700(&team_skills);
+        write_600(
+            &sub.join(".agents/skills.json"),
+            br#"{"entries":[{"path":"team/skills"}]}"#,
+        );
+
+        let plan = agy_finite_asset_plan(&cfg, &repo, &sub).unwrap();
+        assert!(plan.selections_observed);
+        for ancestor in [&team_skills, &sub.join("team"), &sub] {
+            for rel in ALT_PLUGIN_DIRS {
+                assert!(
+                    plan.inspected_dirs
+                        .iter()
+                        .any(|(p, id)| p == &ancestor.join(rel) && id.is_none()),
+                    "missing absence proof for {}",
+                    ancestor.join(rel).display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn authored_agy_skill_fields_handles_explicit_block_indents_and_flow_collection_grammar() {
+        // Explicit block scalar indentation at both root (parent_indent=0) and nested metadata.
+        let (_, root_explicit) = authored_agy_skill_fields(
+            b"---\ndescription: |2\n      six spaces\n    four spaces\n---\n",
+            "fb",
+        )
+        .unwrap();
+        assert_eq!(root_explicit, "six spaces four spaces");
+
+        let (_, nested_explicit) = authored_agy_skill_fields(
+            b"---\ndescription: ok\nmetadata:\n  notes: |2\n      six spaces\n    four spaces\n---\n",
+            "fb",
+        )
+        .unwrap();
+        assert_eq!(nested_explicit, "ok");
+
+        // Under-indented lines relative to explicit indicator fail closed.
+        for under_indented in [
+            b"---\ndescription: |2\n one space\n---\n".as_slice(),
+            b"---\ndescription: ok\nmetadata:\n  notes: |2\n   three spaces\n---\n",
+            b"---\ndescription: |0\n  zero indicator\n---\n",
+        ] {
+            assert_eq!(
+                authored_agy_skill_fields(under_indented, "fb"),
+                Err(InventoryAssetError::Unsupported),
+                "expected Unsupported for {}",
+                String::from_utf8_lossy(under_indented)
+            );
+        }
+
+        // Valid flow collections: apostrophes/quotes mid-plain-scalar, URLs/colons, trailing commas,
+        // flow mappings, compact pairs in sequences.
+        for valid_flow in [
+            b"---\ndescription: ok\nmetadata: [don't, can't]\n---\n".as_slice(),
+            b"---\ndescription: ok\nmetadata: [don\"t, foo \"bar\"]\n---\n",
+            b"---\ndescription: ok\nmetadata: [https://example.com, v1:2]\n---\n",
+            b"---\ndescription: ok\nmetadata: [one,]\n---\n",
+            b"---\ndescription: ok\nmetadata: {a: 1, b: 2}\n---\n",
+            b"---\ndescription: ok\nmetadata: {a: 1,}\n---\n",
+            b"---\ndescription: ok\nmetadata: [a: 1, b: 2]\n---\n",
+            b"---\ndescription: ok\nmetadata: {\"a\":1,\"b\":2}\n---\n",
+            b"---\ndescription: ok\nmetadata: ['a, b', \"c\\\"d\"]\n---\n",
+            b"---\ndescription: ok\nmetadata: {a: [1, 2], b: {c: 3}}\n---\n",
+            b"---\ndescription: ok\nmetadata: [1, # hi\n  2]\n---\n",
+            b"---\ndescription: ok\nmetadata: [1\n  2]\n---\n",
+        ] {
+            assert!(
+                authored_agy_skill_fields(valid_flow, "fb").is_ok(),
+                "expected Ok for {}",
+                String::from_utf8_lossy(valid_flow)
+            );
+        }
+
+        // Invalid flow collections: empty elements, missing commas, invalid colons, unclosed quotes.
+        for invalid_flow in [
+            b"---\ndescription: ok\nmetadata: [one, , two]\n---\n".as_slice(),
+            b"---\ndescription: ok\nmetadata: [, one]\n---\n",
+            b"---\ndescription: ok\nmetadata: [\"a\" b]\n---\n",
+            b"---\ndescription: ok\nmetadata: [\"a\" \"b\"]\n---\n",
+            b"---\ndescription: ok\nmetadata: [[1] [2]]\n---\n",
+            b"---\ndescription: ok\nmetadata: {a: 1, , b: 2}\n---\n",
+            b"---\ndescription: ok\nmetadata: {, a: 1}\n---\n",
+            b"---\ndescription: ok\nmetadata: [: 1]\n---\n",
+            b"---\ndescription: ok\nmetadata: {: 1}\n---\n",
+            b"---\ndescription: ok\nmetadata: {a: 1 b: 2}\n---\n",
+            b"---\ndescription: ok\nmetadata: {a: \"b\" c}\n---\n",
+            b"---\ndescription: ok\nmetadata: [don't, 'unclosed]\n---\n",
+            b"---\ndescription: ok\nmetadata: [a, b]\n  unexpected: x\n---\n",
+            b"---\ndescription: ok\nmetadata: [1 # hi\n  2]\n---\n",
+            b"---\ndescription: ok\nmetadata: [1\n  2: 3]\n---\n",
+        ] {
+            assert_eq!(
+                authored_agy_skill_fields(invalid_flow, "fb"),
+                Err(InventoryAssetError::Unsupported),
+                "expected Unsupported for {}",
+                String::from_utf8_lossy(invalid_flow)
+            );
+        }
     }
 }
