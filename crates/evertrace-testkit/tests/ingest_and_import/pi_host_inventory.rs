@@ -378,6 +378,7 @@ impl PiInventoryHarness {
                     turn_id: "turn-1".into(),
                     tool_use_id: "pi-inv-tool-1".into(),
                     agent_id: None,
+                    bound_cwd: None,
                     action: "search".into(),
                     workspace: "@active".into(),
                     input: "probe".into(),

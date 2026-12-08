@@ -1345,6 +1345,7 @@ impl InventoryScan {
                 Self::new_codex(host, worktree_root, budget, started, deadline)
             }
             NativeHostKind::Pi => Self::new_pi(host, worktree_root, budget, started, deadline),
+            NativeHostKind::Agy => Err(InventoryScanError::Unavailable),
         }
     }
 

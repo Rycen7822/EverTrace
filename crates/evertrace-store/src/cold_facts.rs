@@ -1327,7 +1327,7 @@ impl ColdFactMap<SourceReceipt> {
                 };
                 let is_msg = matches!(
                     fields.source_kind.as_str(),
-                    "codex_session_jsonl" | "pi_session_jsonl"
+                    "codex_session_jsonl" | "pi_session_jsonl" | "agy_session_jsonl"
                 ) && fields.observation_role == "message";
                 record_item(&mut summary, repo, wt, obs, fields.recorded_at_us, is_msg);
             }

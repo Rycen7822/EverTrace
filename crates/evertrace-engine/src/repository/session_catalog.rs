@@ -67,6 +67,7 @@ pub(crate) fn freeze_native_namespace(
             identity.size,
         )
         .ok(),
+        SessionCatalogRootKind::AgySessions => None,
     }
 }
 
@@ -233,6 +234,9 @@ fn observe_session_source_root_at(
     let layout_revision = match root_kind {
         SessionCatalogRootKind::CodexSessions => CODEX_SESSION_LAYOUT_REVISION,
         SessionCatalogRootKind::PiSessions => evertrace_pi::PI_SESSION_LAYOUT_REVISION,
+        SessionCatalogRootKind::AgySessions => {
+            return Err(SessionCatalogObservationError::UnsupportedLayout);
+        }
     };
     let evidence = SessionCatalogRootResult {
         root_kind,

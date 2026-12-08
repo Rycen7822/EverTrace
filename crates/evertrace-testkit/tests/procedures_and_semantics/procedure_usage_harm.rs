@@ -6321,6 +6321,7 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
                                 lane.agent_id.clone()
                             }),
                             transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                            bound_cwd: None,
                             original_input: McpToolInput {
                                 action: McpAction::Search,
                                 workspace: fixture.worktree_id.to_string(),

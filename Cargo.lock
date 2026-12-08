@@ -158,6 +158,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "evertrace-agy"
+version = "0.0.0"
+dependencies = [
+ "evertrace-codex",
+ "evertrace-domain",
+ "evertrace-pi",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "evertrace-capture"
 version = "0.0.0"
 dependencies = [

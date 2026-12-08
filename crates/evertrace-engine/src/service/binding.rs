@@ -22,6 +22,7 @@ pub struct McpBindingIssue {
     pub turn_id: String,
     pub tool_use_id: String,
     pub agent_id: Option<String>,
+    pub bound_cwd: Option<String>,
     pub action: String,
     pub workspace: String,
     pub input: String,
@@ -39,9 +40,20 @@ pub struct McpBindingGrant {
 pub struct McpResolvedScope {
     pub workspace: PublicWorkspace,
     pub anchor: Option<BindingAnchor>,
+    pub bound_cwd: Option<String>,
     pub mechanism: McpScopeMechanism,
     pub(crate) repository_report: Option<Arc<evertrace_codex::CodexCapabilities>>,
     pub(crate) inventory_host: Option<Arc<crate::repository::NativeHostContext>>,
+}
+
+impl McpResolvedScope {
+    pub(crate) fn effective_cwd<'a>(&'a self, client_cwd: &'a str) -> &'a str {
+        if self.mechanism == McpScopeMechanism::ExactClaim {
+            self.bound_cwd.as_deref().unwrap_or(client_cwd)
+        } else {
+            client_cwd
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +84,7 @@ struct McpBindingState {
 
 struct McpClaim {
     anchor: BindingAnchor,
+    bound_cwd: Option<String>,
     workspace: PublicWorkspace,
     canonical_call_auth_tag: [u8; 32],
     expires_at: Instant,
@@ -126,6 +139,13 @@ impl McpBindingAuthority {
         anchor
             .validate()
             .map_err(|_| McpBindingError::ScopeUnresolved)?;
+        if issue
+            .bound_cwd
+            .as_deref()
+            .is_some_and(|path| !valid_lexical_absolute_path(path))
+        {
+            return Err(McpBindingError::ScopeUnresolved);
+        }
         let original = CanonicalBindingCall {
             action: issue.action,
             workspace: issue.workspace,
@@ -158,6 +178,7 @@ impl McpBindingAuthority {
             token.clone(),
             McpClaim {
                 anchor,
+                bound_cwd: issue.bound_cwd,
                 workspace,
                 canonical_call_auth_tag,
                 expires_at: now + MCP_CLAIM_TTL,
@@ -407,6 +428,7 @@ impl McpBindingAuthority {
                 Ok(McpResolvedScope {
                     workspace: claim.workspace,
                     anchor: Some(claim.anchor),
+                    bound_cwd: claim.bound_cwd,
                     mechanism: McpScopeMechanism::ExactClaim,
                     repository_report: claim.repository_report,
                     inventory_host: None,
@@ -417,6 +439,7 @@ impl McpBindingAuthority {
                     Ok(McpResolvedScope {
                         workspace,
                         anchor: None,
+                        bound_cwd: None,
                         mechanism: McpScopeMechanism::CwdOnly,
                         repository_report: None,
                         inventory_host: None,
@@ -425,6 +448,7 @@ impl McpBindingAuthority {
                     Ok(McpResolvedScope {
                         workspace,
                         anchor: None,
+                        bound_cwd: None,
                         mechanism: McpScopeMechanism::Explicit,
                         repository_report: None,
                         inventory_host: None,
@@ -469,6 +493,7 @@ mod tests {
             turn_id: "turn-a".into(),
             tool_use_id: "tool-a".into(),
             agent_id: None,
+            bound_cwd: None,
             action: call.action.clone(),
             workspace: call.workspace.clone(),
             input: call.input.clone(),
@@ -744,5 +769,51 @@ mod tests {
             .count(),
             1
         );
+    }
+
+    #[test]
+    fn bound_cwd_is_validated_single_use_and_never_leaks_across_claims() {
+        let authority = new_authority();
+        let plugin_cwd = "/home/u/.gemini/config/plugins/evertrace";
+        authority.pin_client_cwd("shared-mcp", plugin_cwd).unwrap();
+
+        let original = call("@active", "needle");
+        for invalid in ["", "relative/path", "/repo/../escape", "/bad\npath"] {
+            let mut issue = issue_for(&original);
+            issue.bound_cwd = Some(invalid.into());
+            assert_eq!(
+                authority.issue(issue).err(),
+                Some(McpBindingError::ScopeUnresolved)
+            );
+        }
+
+        let mut issue_a = issue_for(&original);
+        issue_a.session_id = "session-a".into();
+        issue_a.bound_cwd = Some("/workspace/repo-a".into());
+        let grant_a = authority.issue(issue_a).unwrap();
+
+        let mut issue_b = issue_for(&original);
+        issue_b.session_id = "session-b".into();
+        issue_b.bound_cwd = Some("/workspace/repo-b".into());
+        let grant_b = authority.issue(issue_b).unwrap();
+
+        let resolved_a = authority
+            .resolve(&call(&grant_a.bound_workspace, "needle"))
+            .unwrap();
+        assert_eq!(resolved_a.mechanism, McpScopeMechanism::ExactClaim);
+        assert_eq!(resolved_a.bound_cwd.as_deref(), Some("/workspace/repo-a"));
+        assert_eq!(resolved_a.effective_cwd(plugin_cwd), "/workspace/repo-a");
+
+        let resolved_b = authority
+            .resolve(&call(&grant_b.bound_workspace, "needle"))
+            .unwrap();
+        assert_eq!(resolved_b.mechanism, McpScopeMechanism::ExactClaim);
+        assert_eq!(resolved_b.bound_cwd.as_deref(), Some("/workspace/repo-b"));
+        assert_eq!(resolved_b.effective_cwd(plugin_cwd), "/workspace/repo-b");
+
+        let unbound = authority.resolve(&call("@active", "after")).unwrap();
+        assert_eq!(unbound.mechanism, McpScopeMechanism::CwdOnly);
+        assert!(unbound.bound_cwd.is_none());
+        assert_eq!(unbound.effective_cwd(plugin_cwd), plugin_cwd);
     }
 }

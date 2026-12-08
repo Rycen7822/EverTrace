@@ -991,6 +991,7 @@ async fn mcp_output_budgets_are_consumed_by_the_running_daemon() {
                     tool_use_id: "budget-read".into(),
                     agent_id: None,
                     transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                    bound_cwd: None,
                     original_input: McpToolInput {
                         action: McpAction::Search,
                         workspace: repository_id.to_string(),

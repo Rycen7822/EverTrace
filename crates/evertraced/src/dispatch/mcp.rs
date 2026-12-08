@@ -59,6 +59,7 @@ pub(super) async fn handle_issue_mcp_binding(
                 turn_id: issue.turn_id,
                 tool_use_id: issue.tool_use_id,
                 agent_id: issue.agent_id,
+                bound_cwd: issue.bound_cwd,
                 action: issue.original_input.action.as_str().into(),
                 workspace: issue.original_input.workspace,
                 input: issue.original_input.input,

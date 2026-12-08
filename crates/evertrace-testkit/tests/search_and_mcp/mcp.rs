@@ -63,6 +63,7 @@ fn issue(call: &CanonicalBindingCall, session: &str) -> McpBindingIssue {
         turn_id: "turn".into(),
         tool_use_id: "tool".into(),
         agent_id: None,
+        bound_cwd: None,
         action: call.action.clone(),
         workspace: call.workspace.clone(),
         input: call.input.clone(),
@@ -640,6 +641,7 @@ async fn hook_sync_issue_uses_existing_uds_handshake_and_hook_client_kind() {
                         turn_id: issue.turn_id,
                         tool_use_id: issue.tool_use_id,
                         agent_id: issue.agent_id,
+                        bound_cwd: issue.bound_cwd,
                         action: issue.original_input.action.as_str().into(),
                         workspace: issue.original_input.workspace,
                         input: issue.original_input.input,
@@ -661,6 +663,7 @@ async fn hook_sync_issue_uses_existing_uds_handshake_and_hook_client_kind() {
         tool_use_id: "tool-wire".into(),
         agent_id: None,
         transcript_path: None,
+        bound_cwd: None,
         original_input: tool_input(&original),
         launcher_protocol_revision: BINDING_PROTOCOL_REVISION,
     };

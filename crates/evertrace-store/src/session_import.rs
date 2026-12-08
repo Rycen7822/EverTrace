@@ -154,7 +154,9 @@ pub struct SessionImportPrefixPage {
 }
 
 pub fn is_session_import_source(instance: &str) -> bool {
-    instance.starts_with("session-rollout:") || instance.starts_with("session-pi:")
+    instance.starts_with("session-rollout:")
+        || instance.starts_with("session-pi:")
+        || instance.starts_with("session-agy:")
 }
 
 /// Returns `true` when `(observation, receipt)` is a verified weak session-transcript
@@ -193,6 +195,11 @@ pub fn is_weak_session_import_observation(
                 "pi-session-jsonl-v1",
                 "pi-session-import-v1",
                 "pi-session-import-events-v1",
+            ) | (
+                evertrace_domain::evidence::EvidenceSourceKind::AgySessionJsonl,
+                "agy-transcript-jsonl-v1",
+                "agy-session-import-v1",
+                "agy-session-import-events-v1",
             )
         )
         && receipt.source_ref.strip_prefix("session:") == Some(receipt.source_session_ref.as_str())

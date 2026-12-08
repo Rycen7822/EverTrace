@@ -703,6 +703,7 @@ fn binding_rewrite(snapshot: &RuntimeSnapshot, bytes: &[u8]) -> Result<(), ()> {
             tool_use_id: native.tool_use_id,
             agent_id: native.agent_id,
             transcript_path: native.transcript_path,
+            bound_cwd: None,
             original_input: native.tool_input.clone(),
             launcher_protocol_revision: BINDING_PROTOCOL_REVISION,
         },

@@ -26,6 +26,8 @@ pub const MAX_CAPTURE_HOOK_INPUT: usize = 1_048_576;
 const CODEX_HOOK_IDENTITY_DOMAIN: &str = "native-hook-delivery-v1";
 const PI_HOOK_IDENTITY_DOMAIN: &str = "pi-hook-delivery-v1";
 const PI_ELIGIBLE_EVENT_MANIFEST: &str = "pi_host_events_v1";
+const AGY_HOOK_IDENTITY_DOMAIN: &str = "agy-hook-delivery-v1";
+const AGY_ELIGIBLE_EVENT_MANIFEST: &str = "agy_host_events_v1";
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +93,9 @@ impl CaptureHookInput {
             }
             (EvidenceSourceKind::PiHook, PI_HOOK_IDENTITY_DOMAIN) => {
                 crate::binding::NativeHostKind::Pi
+            }
+            (EvidenceSourceKind::AgyHook, AGY_HOOK_IDENTITY_DOMAIN) => {
+                crate::binding::NativeHostKind::Agy
             }
             _ => return None,
         };
@@ -264,6 +269,11 @@ impl CaptureHookInput {
                 EvidenceSourceKind::PiHook,
                 PI_HOOK_IDENTITY_DOMAIN,
                 PI_ELIGIBLE_EVENT_MANIFEST,
+            ),
+            crate::binding::NativeHostKind::Agy => (
+                EvidenceSourceKind::AgyHook,
+                AGY_HOOK_IDENTITY_DOMAIN,
+                AGY_ELIGIBLE_EVENT_MANIFEST,
             ),
         };
         let role = match event_kind {
@@ -543,5 +553,56 @@ mod tests {
         .unwrap();
         assert_eq!(stopped.source_kind, EvidenceSourceKind::PiHook);
         assert_eq!(stopped.event_kind, HookEventKind::ParentSessionEnd);
+    }
+
+    #[test]
+    fn agy_native_envelopes_emit_agy_hook_metadata_and_reject_spoofing() {
+        let tool = NativeToolUse {
+            host_kind: NativeHostKind::Agy,
+            cwd: "/workspace/project".into(),
+            hook_event_name: NativeToolUseEvent::PreToolUse,
+            model: "gemini-2.5-pro".into(),
+            permission_mode: NativePermissionMode::Default,
+            session_id: "019d0000-0000-7000-8000-000000000002".into(),
+            tool_input: serde_json::json!({ "CommandLine": "git status" }),
+            tool_response: None,
+            tool_name: "run_command".into(),
+            tool_use_id: "tool-agy-1".into(),
+            transcript_path: None,
+            turn_id: "step-4".into(),
+            agent_id: None,
+            agent_type: None,
+        };
+        let captured = CaptureHookInput::from_native(tool, 1).unwrap();
+        assert_eq!(captured.source_kind, EvidenceSourceKind::AgyHook);
+        assert_eq!(captured.identity_domain, AGY_HOOK_IDENTITY_DOMAIN);
+        assert_eq!(
+            captured.eligible_event_manifest_ref,
+            AGY_ELIGIBLE_EVENT_MANIFEST
+        );
+        let call = captured.native_source_call().unwrap();
+        assert_eq!(call.request_id, "tool-agy-1");
+
+        let mut spoofed = captured;
+        spoofed.source_kind = EvidenceSourceKind::PiHook;
+        spoofed.identity_domain = PI_HOOK_IDENTITY_DOMAIN.into();
+        assert!(spoofed.native_source_call().is_none());
+
+        let start = CaptureHookInput::from_session_start(
+            NativeSessionStart {
+                host_kind: NativeHostKind::Agy,
+                cwd: "/workspace/project".into(),
+                hook_event_name: "SessionStart".into(),
+                model: "gemini-2.5-pro".into(),
+                permission_mode: NativePermissionMode::Default,
+                session_id: "019d0000-0000-7000-8000-000000000002".into(),
+                source: "startup".into(),
+                transcript_path: None,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(start.source_kind, EvidenceSourceKind::AgyHook);
+        assert_eq!(start.identity_domain, AGY_HOOK_IDENTITY_DOMAIN);
     }
 }

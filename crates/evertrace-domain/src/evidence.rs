@@ -282,16 +282,21 @@ pub enum EvidenceSourceKind {
     CodexSessionJsonl,
     PiHook,
     PiSessionJsonl,
+    AgyHook,
+    AgySessionJsonl,
     Other,
 }
 
 impl EvidenceSourceKind {
     pub const fn is_session_transcript(self) -> bool {
-        matches!(self, Self::CodexSessionJsonl | Self::PiSessionJsonl)
+        matches!(
+            self,
+            Self::CodexSessionJsonl | Self::PiSessionJsonl | Self::AgySessionJsonl
+        )
     }
 
     pub const fn is_host_hook(self) -> bool {
-        matches!(self, Self::CodexHook | Self::PiHook)
+        matches!(self, Self::CodexHook | Self::PiHook | Self::AgyHook)
     }
 }
 
@@ -1727,17 +1732,29 @@ mod tests {
             serde_json::to_string(&EvidenceSourceKind::PiSessionJsonl).unwrap(),
             "\"pi_session_jsonl\""
         );
+        assert_eq!(
+            serde_json::to_string(&EvidenceSourceKind::AgyHook).unwrap(),
+            "\"agy_hook\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EvidenceSourceKind::AgySessionJsonl).unwrap(),
+            "\"agy_session_jsonl\""
+        );
         assert!(EvidenceSourceKind::CodexSessionJsonl.is_session_transcript());
         assert!(EvidenceSourceKind::PiSessionJsonl.is_session_transcript());
+        assert!(EvidenceSourceKind::AgySessionJsonl.is_session_transcript());
         assert!(!EvidenceSourceKind::CodexHook.is_session_transcript());
         assert!(!EvidenceSourceKind::PiHook.is_session_transcript());
+        assert!(!EvidenceSourceKind::AgyHook.is_session_transcript());
         assert!(!EvidenceSourceKind::CodexExecJsonl.is_session_transcript());
         assert!(!EvidenceSourceKind::Other.is_session_transcript());
 
         assert!(EvidenceSourceKind::CodexHook.is_host_hook());
         assert!(EvidenceSourceKind::PiHook.is_host_hook());
+        assert!(EvidenceSourceKind::AgyHook.is_host_hook());
         assert!(!EvidenceSourceKind::CodexSessionJsonl.is_host_hook());
         assert!(!EvidenceSourceKind::PiSessionJsonl.is_host_hook());
+        assert!(!EvidenceSourceKind::AgySessionJsonl.is_host_hook());
         assert!(!EvidenceSourceKind::Other.is_host_hook());
     }
 }

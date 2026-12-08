@@ -5,6 +5,7 @@ members = [
     "crates/evertrace-store",
     "crates/evertrace-codex",
     "crates/evertrace-pi",
+    "crates/evertrace-agy",
     "crates/evertrace-engine",
     "crates/evertrace-protocol",
     "crates/evertrace-hook",
@@ -21,6 +22,7 @@ rust-version = "1.97.1"
 version = "0.0.0"
 
 [workspace.dependencies]
+evertrace-agy = { path = "crates/evertrace-agy" }
 evertrace-pi = { path = "crates/evertrace-pi" }
 fs2 = "=0.4.3"
 hmac = "=0.12.1"

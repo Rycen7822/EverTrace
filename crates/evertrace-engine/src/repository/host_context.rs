@@ -251,6 +251,7 @@ impl NativeHostContext {
                 &config_path,
             )
             .ok()?,
+            NativeHostKind::Agy => return None,
         };
         if host_path != host_locator_path {
             return None;
@@ -286,6 +287,7 @@ impl NativeHostContext {
                     &mut budget,
                 )
             }
+            NativeHostKind::Agy => None,
         }
     }
 

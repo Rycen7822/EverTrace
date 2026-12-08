@@ -1021,6 +1021,7 @@ async fn real_worker_detects_checkpoint_lineage_and_keeps_four_tables() {
             turn_id: "turn-s22-due".into(),
             tool_use_id: "tool-s22-due".into(),
             agent_id: Some("agent-s22".into()),
+            bound_cwd: None,
             action: "search".into(),
             workspace: "@active".into(),
             input: "@due".into(),

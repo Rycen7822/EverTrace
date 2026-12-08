@@ -114,6 +114,7 @@ pub(crate) fn source_ids_from_name(
             let source_instance_id = format!("session-pi:{session_id}");
             Ok((session_id, source_instance_id))
         }
+        SessionCatalogRootKind::AgySessions => Err(SessionCatalogError::Unsupported),
     }
 }
 
@@ -2487,6 +2488,7 @@ impl CatalogReader<'_> {
         match self.root_kind {
             SessionCatalogRootKind::CodexSessions => self.walk_codex(),
             SessionCatalogRootKind::PiSessions => self.walk_pi(),
+            SessionCatalogRootKind::AgySessions => Err(SessionCatalogError::Unsupported),
         }
     }
 
@@ -2669,6 +2671,7 @@ impl CatalogReader<'_> {
                 started_at_us.map(|time| (source_instance_id.as_str(), time)),
                 self.repositories,
             )?,
+            SessionCatalogRootKind::AgySessions => return Err(SessionCatalogError::Unsupported),
         };
         let fingerprint = session_source_fingerprint(identity);
         let source_revision =
@@ -2676,6 +2679,7 @@ impl CatalogReader<'_> {
         let source_format = match self.root_kind {
             SessionCatalogRootKind::CodexSessions => SOURCE_FORMAT,
             SessionCatalogRootKind::PiSessions => PI_SOURCE_FORMAT,
+            SessionCatalogRootKind::AgySessions => return Err(SessionCatalogError::Unsupported),
         };
         Ok(CatalogedSession {
             source_instance_id,
@@ -4333,6 +4337,7 @@ pub(crate) fn read_normalized_session_header(
                 has_parent_session: header.parent_session.is_some(),
             })
         }
+        SessionCatalogRootKind::AgySessions => Err(SessionCatalogError::Unsupported),
     }
 }
 

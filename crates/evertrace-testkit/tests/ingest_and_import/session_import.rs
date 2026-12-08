@@ -287,6 +287,7 @@ async fn imported_messages_scenario() {
                     turn_id: "turn".into(),
                     tool_use_id: "source-summary".into(),
                     agent_id: None,
+                    bound_cwd: None,
                     action: if action == evertrace_engine::McpServiceAction::Get {
                         "get"
                     } else {
@@ -1886,6 +1887,7 @@ async fn source_only_archive_later_restriction_closes_reads_and_purge_after_rest
                             turn_id: "turn".into(),
                             tool_use_id: "source-only".into(),
                             agent_id: None,
+                            bound_cwd: None,
                             action: if action == evertrace_engine::McpServiceAction::Get {
                                 "get"
                             } else {
@@ -4592,6 +4594,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
                     turn_id: "source-start-cross-session".into(),
                     tool_use_id: "source-suffix-read".into(),
                     agent_id: None,
+                    bound_cwd: None,
                     action: if action == evertrace_engine::McpServiceAction::Get {
                         "get"
                     } else {
@@ -5886,6 +5889,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
                 turn_id: "closed-origin-r2-scope".into(),
                 tool_use_id: "archived-proposal-get-r2".into(),
                 agent_id: None,
+                bound_cwd: None,
                 action: "get".into(),
                 workspace: "@active".into(),
                 input: proposal_id.to_string(),
@@ -7367,6 +7371,7 @@ async fn session_auto_segmentation_cuts_coding_and_experiment_episodes_with_tool
                     turn_id: "turn".into(),
                     tool_use_id: "e2e-recall".into(),
                     agent_id: None,
+                    bound_cwd: None,
                     action: "search".into(),
                     workspace: "@active".into(),
                     input: query.into(),

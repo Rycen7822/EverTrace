@@ -412,7 +412,9 @@ fn classify_capture_command(parsed: &[(JournalPayload, u64, i64)]) -> Option<Cap
     if revisions == 0
         && matches!(
             receipt.source_kind,
-            EvidenceSourceKind::PiHook | EvidenceSourceKind::CodexHook
+            EvidenceSourceKind::PiHook
+                | EvidenceSourceKind::CodexHook
+                | EvidenceSourceKind::AgyHook
         )
         && receipt.source_revision_mode == SourceRevisionMode::Append
         && receipt.close_watermark.is_none()

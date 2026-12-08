@@ -22,6 +22,20 @@ use serde_json::{Value, json};
 use crate::config_input as config;
 
 const MCP_FRAME_TIMEOUT: Duration = Duration::from_secs(12);
+const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &[
+    MCP_PROTOCOL_VERSION,
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+fn negotiate_protocol_version(offered: &str) -> &'static str {
+    SUPPORTED_MCP_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|&supported| supported == offered)
+        .unwrap_or(MCP_PROTOCOL_VERSION)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Lifecycle {
@@ -132,17 +146,19 @@ async fn dispatch_line(
     match method {
         "initialize" => {
             let params = request.get("params");
-            if params
+            let Some(offered_version) = params
                 .and_then(|value| value.get("protocolVersion"))
                 .and_then(Value::as_str)
-                .is_none()
-                || params
-                    .and_then(|value| value.get("clientInfo"))
-                    .and_then(Value::as_object)
-                    .is_none_or(|info| {
-                        info.get("name").and_then(Value::as_str).is_none()
-                            || info.get("version").and_then(Value::as_str).is_none()
-                    })
+            else {
+                return Some(error_response(id, -32602, "invalid initialize params"));
+            };
+            if params
+                .and_then(|value| value.get("clientInfo"))
+                .and_then(Value::as_object)
+                .is_none_or(|info| {
+                    info.get("name").and_then(Value::as_str).is_none()
+                        || info.get("version").and_then(Value::as_str).is_none()
+                })
                 || params
                     .and_then(|value| value.get("capabilities"))
                     .and_then(Value::as_object)
@@ -150,11 +166,12 @@ async fn dispatch_line(
             {
                 return Some(error_response(id, -32602, "invalid initialize params"));
             }
+            let protocol_version = negotiate_protocol_version(offered_version);
             *lifecycle = Lifecycle::AwaitInitialized;
             Some(success_response(
                 id,
                 json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "protocolVersion": protocol_version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "evertrace", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": MCP_STATIC_INSTRUCTIONS
@@ -214,13 +231,16 @@ async fn dispatch_line(
                 *client = None;
                 return Some(error_response(id, -32603, "unexpected daemon response"));
             };
+            let Ok(text) = serde_json::to_string(&envelope) else {
+                return Some(error_response(id, -32603, "failed to encode tool result"));
+            };
             if search && !envelope.items.procedures.is_empty() {
                 *returned = Some(request_id);
             }
             Some(success_response(
                 id,
                 json!({
-                    "content": [{"type": "text", "text": "EverTrace result is available in structuredContent."}],
+                    "content": [{"type": "text", "text": text}],
                     "structuredContent": envelope,
                     "isError": false
                 }),
@@ -250,5 +270,16 @@ mod tests {
         assert_eq!(definition["description"], MCP_TOOL_DESCRIPTION);
         assert_eq!(definition["inputSchema"]["additionalProperties"], false);
         assert!(serde_json::to_vec(&definition).unwrap().len() < 1_000);
+    }
+
+    #[test]
+    fn protocol_version_negotiates_supported_versions_and_falls_back() {
+        for version in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+            assert_eq!(negotiate_protocol_version(version), version);
+        }
+        assert_eq!(
+            negotiate_protocol_version("1900-01-01"),
+            MCP_PROTOCOL_VERSION
+        );
     }
 }

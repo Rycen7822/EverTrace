@@ -24,6 +24,7 @@ pub(crate) fn is_expired_distilled_hook_receipt(
         receipt.source_kind,
         evertrace_domain::evidence::EvidenceSourceKind::PiHook
             | evertrace_domain::evidence::EvidenceSourceKind::CodexHook
+            | evertrace_domain::evidence::EvidenceSourceKind::AgyHook
     ) && receipt.recorded_at_us < cutoff_us
         && distilled_hook_watermarks
             .get(&receipt.source_session_ref)

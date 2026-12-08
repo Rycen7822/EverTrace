@@ -82,6 +82,51 @@ fn lifecycle_for_binary(executable: &str) {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn stdio_mcp_negotiates_supported_protocol_version() {
+    let root = std::env::temp_dir().join(format!("evertrace-mcp-ver-{}", RequestId::new_v7()));
+    fs::create_dir_all(&root).unwrap();
+    let config = root.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "config_version = 1\n[runtime]\ndata_dir = {:?}\n",
+            root.join("data").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_evertrace-mcp"))
+        .args(["--config", config.to_str().unwrap(), "--mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "clientInfo": {"name": "agy", "version": "1"},
+            "capabilities": {}
+        }
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{request}").unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value =
+        serde_json::from_str(String::from_utf8(output.stdout).unwrap().trim()).unwrap();
+    assert_eq!(response["result"]["protocolVersion"], "2025-06-18");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stdio_tool_call_uses_one_persistent_mcp_uds_connection() {
     tool_call_for_binary(env!("CARGO_BIN_EXE_evertrace")).await;
@@ -253,8 +298,26 @@ async fn tool_call_for_binary(executable: &str) {
         "needle".repeat(500)
     );
     assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            messages[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap(),
+        messages[1]["result"]["structuredContent"]
+    );
+    assert_eq!(
         messages[2]["result"]["structuredContent"]["items"]["evidence"][0]["text"],
         "second".repeat(500)
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            messages[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap(),
+        messages[2]["result"]["structuredContent"]
     );
     {
         let observed = connection_ids.lock().unwrap();
