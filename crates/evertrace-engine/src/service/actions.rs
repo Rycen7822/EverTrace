@@ -330,7 +330,7 @@ impl McpActionService {
                 }
             }
             self.bindings
-                .retain_inventory_report(connection_id, &binding);
+                .retain_inventory_report(connection_id, &effective_cwd, &binding);
         }
         let filtered_search =
             action == McpServiceAction::Search && crate::search::has_search_filter(&input);

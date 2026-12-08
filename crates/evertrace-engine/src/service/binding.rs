@@ -15,6 +15,7 @@ use thiserror::Error;
 const MCP_CLAIM_TTL: Duration = Duration::from_secs(5);
 const MCP_CWD_TTL: Duration = Duration::from_secs(30);
 const MCP_BINDING_CAPACITY: usize = 256;
+const MAX_INVENTORY_CWDS_PER_CONNECTION: usize = 16;
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct McpBindingIssue {
@@ -94,15 +95,47 @@ struct McpClaim {
 struct McpPinnedCwd {
     path: String,
     expires_at: Instant,
-    inventory_host: Option<Arc<crate::repository::NativeHostContext>>,
-    inventory_report: Option<Arc<evertrace_codex::CodexCapabilities>>,
-    inventory_session: Option<String>,
-    inventory_pending: bool,
+    inventory_slots: BTreeMap<String, McpInventorySlot>,
+}
+
+struct McpInventorySlot {
+    host: Option<Arc<crate::repository::NativeHostContext>>,
+    report: Option<Arc<evertrace_codex::CodexCapabilities>>,
+    session: Option<String>,
+    pending: bool,
+    last_seen: Instant,
 }
 
 impl McpPinnedCwd {
+    fn inventory_slot_mut(&mut self, cwd: &str, now: Instant) -> &mut McpInventorySlot {
+        if !self.inventory_slots.contains_key(cwd)
+            && self.inventory_slots.len() >= MAX_INVENTORY_CWDS_PER_CONNECTION
+            && let Some(oldest_cwd) = self
+                .inventory_slots
+                .iter()
+                .min_by_key(|(_, slot)| slot.last_seen)
+                .map(|(key, _)| key.clone())
+        {
+            self.inventory_slots.remove(&oldest_cwd);
+        }
+        let slot = self
+            .inventory_slots
+            .entry(cwd.to_owned())
+            .or_insert_with(|| McpInventorySlot {
+                host: None,
+                report: None,
+                session: None,
+                pending: false,
+                last_seen: now,
+            });
+        slot.last_seen = now;
+        slot
+    }
+}
+
+impl McpInventorySlot {
     fn request_inventory_rescan(&mut self) {
-        self.inventory_pending = true;
+        self.pending = true;
     }
 }
 
@@ -221,10 +254,7 @@ impl McpBindingAuthority {
             McpPinnedCwd {
                 path: client_cwd.into(),
                 expires_at: now + MCP_CWD_TTL,
-                inventory_host: None,
-                inventory_report: None,
-                inventory_session: None,
-                inventory_pending: false,
+                inventory_slots: BTreeMap::new(),
             },
         );
         Ok(())
@@ -238,21 +268,19 @@ impl McpBindingAuthority {
         data_root: &std::path::Path,
         effective_cwd: &std::path::Path,
     ) -> Option<Arc<crate::repository::NativeHostContext>> {
+        let cwd_key = effective_cwd.to_str()?;
         let cached = self
             .state
             .lock()
             .ok()?
             .client_cwds
             .get(connection_id)?
-            .inventory_host
-            .clone();
+            .inventory_slots
+            .get(cwd_key)
+            .and_then(|slot| slot.host.clone());
         let observed = cached
             .as_ref()
-            .filter(|value| {
-                value.current()
-                    && (value.host_kind != evertrace_codex::binding::NativeHostKind::Agy
-                        || value.cwd == effective_cwd)
-            })
+            .filter(|value| value.current() && value.cwd == effective_cwd)
             .cloned()
             .or_else(|| {
                 crate::repository::NativeHostContext::observe(
@@ -263,29 +291,38 @@ impl McpBindingAuthority {
                 )
                 .map(Arc::new)
             });
+        let now = Instant::now();
         let mut state = self.state.lock().ok()?;
         let entry = state.client_cwds.get_mut(connection_id)?;
+        let slot = entry.inventory_slot_mut(cwd_key, now);
         if cached != observed {
-            entry.inventory_pending = observed.is_some();
+            slot.pending = observed.is_some();
         }
-        entry.inventory_host = observed.clone();
+        slot.host = observed.clone();
         observed
     }
 
-    pub(crate) fn retain_inventory_report(&self, connection: &str, scope: &McpResolvedScope) {
+    pub(crate) fn retain_inventory_report(
+        &self,
+        connection: &str,
+        effective_cwd: &str,
+        scope: &McpResolvedScope,
+    ) {
         if scope.mechanism != McpScopeMechanism::ExactClaim {
             return;
         }
+        let now = Instant::now();
         if let Ok(mut state) = self.state.lock()
             && let Some(entry) = state.client_cwds.get_mut(connection)
         {
+            let slot = entry.inventory_slot_mut(effective_cwd, now);
             let session = scope
                 .anchor
                 .as_ref()
                 .map(|anchor| anchor.session_id.clone());
-            if entry.inventory_session != session
-                || entry
-                    .inventory_report
+            if slot.session != session
+                || slot
+                    .report
                     .as_ref()
                     .and_then(|report| report.inventory_host())
                     != scope
@@ -293,10 +330,10 @@ impl McpBindingAuthority {
                         .as_ref()
                         .and_then(|report| report.inventory_host())
             {
-                entry.inventory_pending = true;
+                slot.pending = true;
             }
-            entry.inventory_session = session;
-            entry.inventory_report = scope
+            slot.session = session;
+            slot.report = scope
                 .repository_report
                 .as_ref()
                 .filter(|report| report.inventory_host().is_some())
@@ -306,38 +343,50 @@ impl McpBindingAuthority {
 
     pub(crate) fn pending_inventory_contexts(
         &self,
-        after: Option<&str>,
+        after: Option<&(String, String)>,
         limit: usize,
     ) -> Vec<(
-        String,
+        (String, String),
         Arc<crate::repository::NativeHostContext>,
         Arc<evertrace_codex::CodexCapabilities>,
     )> {
-        use std::ops::Bound::{Excluded, Unbounded};
         let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        let bounds = (after.map_or(Unbounded, Excluded), Unbounded);
-        state
-            .client_cwds
-            .range::<str, _>(bounds)
-            .filter(|(_, entry)| entry.inventory_pending)
-            .filter_map(|(id, entry)| {
-                Some((
-                    id.clone(),
-                    entry.inventory_host.clone()?,
-                    entry.inventory_report.clone()?,
-                ))
-            })
-            .take(limit)
-            .collect()
+        let mut items = Vec::new();
+        for (connection_id, entry) in &state.client_cwds {
+            if let Some((after_conn, _)) = after
+                && connection_id.as_str() < after_conn.as_str()
+            {
+                continue;
+            }
+            for (cwd_key, slot) in &entry.inventory_slots {
+                if let Some((after_conn, after_cwd)) = after
+                    && (connection_id.as_str(), cwd_key.as_str())
+                        <= (after_conn.as_str(), after_cwd.as_str())
+                {
+                    continue;
+                }
+                if !slot.pending {
+                    continue;
+                }
+                if let (Some(host), Some(report)) = (slot.host.clone(), slot.report.clone()) {
+                    items.push(((connection_id.clone(), cwd_key.clone()), host, report));
+                    if items.len() >= limit {
+                        return items;
+                    }
+                }
+            }
+        }
+        items
     }
 
-    pub(crate) fn inventory_context_admitted(&self, connection: &str) {
+    pub(crate) fn inventory_context_admitted(&self, key: &(String, String)) {
         if let Ok(mut state) = self.state.lock()
-            && let Some(entry) = state.client_cwds.get_mut(connection)
+            && let Some(entry) = state.client_cwds.get_mut(&key.0)
+            && let Some(slot) = entry.inventory_slots.get_mut(&key.1)
         {
-            entry.inventory_pending = false;
+            slot.pending = false;
         }
     }
 
@@ -347,13 +396,15 @@ impl McpBindingAuthority {
     ) {
         if let Ok(mut state) = self.state.lock() {
             for entry in state.client_cwds.values_mut() {
-                if entry.inventory_host.as_ref().is_some_and(|host| {
-                    host.cwd.to_str() == Some(context.cwd.as_str())
-                        && host.home.to_str() == Some(context.host_home.as_str())
-                        && host.config_root.to_str() == Some(context.host_config_root.as_str())
-                        && host.profile == context.host_profile
-                }) {
-                    entry.request_inventory_rescan();
+                for slot in entry.inventory_slots.values_mut() {
+                    if slot.host.as_ref().is_some_and(|host| {
+                        host.cwd.to_str() == Some(context.cwd.as_str())
+                            && host.home.to_str() == Some(context.host_home.as_str())
+                            && host.config_root.to_str() == Some(context.host_config_root.as_str())
+                            && host.profile == context.host_profile
+                    }) {
+                        slot.request_inventory_rescan();
+                    }
                 }
             }
         }
@@ -371,12 +422,8 @@ impl McpBindingAuthority {
         state
             .client_cwds
             .values()
-            .filter_map(|entry| {
-                Some((
-                    entry.inventory_host.clone()?,
-                    entry.inventory_report.clone()?,
-                ))
-            })
+            .flat_map(|entry| entry.inventory_slots.values())
+            .filter_map(|slot| Some((slot.host.clone()?, slot.report.clone()?)))
             .collect()
     }
 
@@ -385,11 +432,15 @@ impl McpBindingAuthority {
         host: &crate::repository::NativeHostContext,
     ) -> Option<String> {
         let state = self.state.lock().ok()?;
-        let mut sessions = state.client_cwds.values().filter_map(|entry| {
-            (entry.inventory_host.as_deref() == Some(host))
-                .then_some(entry.inventory_session.as_deref())
-                .flatten()
-        });
+        let mut sessions = state
+            .client_cwds
+            .values()
+            .flat_map(|entry| entry.inventory_slots.values())
+            .filter_map(|slot| {
+                (slot.host.as_deref() == Some(host))
+                    .then_some(slot.session.as_deref())
+                    .flatten()
+            });
         let session = sessions.next()?;
         sessions
             .all(|other| other == session)
@@ -528,17 +579,22 @@ mod tests {
     fn inventory_pending_needs_host_evidence_and_is_cleared_only_when_admitted() {
         let authority = new_authority();
         authority.pin_client_cwd("reader", "/workspace").unwrap();
+        let key = ("reader".to_owned(), "/workspace".to_owned());
         {
             let mut state = authority.state.lock().unwrap();
             let entry = state.client_cwds.get_mut("reader").unwrap();
-            assert!(!entry.inventory_pending);
-            entry.request_inventory_rescan();
-            entry.request_inventory_rescan();
-            assert!(entry.inventory_pending);
+            let slot = entry.inventory_slot_mut("/workspace", Instant::now());
+            assert!(!slot.pending);
+            slot.request_inventory_rescan();
+            slot.request_inventory_rescan();
+            assert!(slot.pending);
         }
         assert!(authority.pending_inventory_contexts(None, 1).is_empty());
-        authority.inventory_context_admitted("reader");
-        assert!(!authority.state.lock().unwrap().client_cwds["reader"].inventory_pending);
+        authority.inventory_context_admitted(&key);
+        assert!(
+            !authority.state.lock().unwrap().client_cwds["reader"].inventory_slots["/workspace"]
+                .pending
+        );
     }
 
     #[test]
@@ -825,5 +881,136 @@ mod tests {
         assert_eq!(unbound.mechanism, McpScopeMechanism::CwdOnly);
         assert!(unbound.bound_cwd.is_none());
         assert_eq!(unbound.effective_cwd(plugin_cwd), plugin_cwd);
+    }
+
+    #[test]
+    fn shared_connection_keeps_per_cwd_inventory_slots_isolated() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("evertrace-binding-slots-{}", RevisionId::new_v7()));
+        let gemini = dir.join(".gemini");
+        let config_root = gemini.join("config");
+        let plugin_dir = config_root.join("plugins/evertrace");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        for p in [
+            &dir,
+            &gemini,
+            &config_root,
+            &config_root.join("plugins"),
+            &plugin_dir,
+        ] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mcp_cfg = plugin_dir.join("mcp_config.json");
+        std::fs::write(&mcp_cfg, b"{}").unwrap();
+        std::fs::set_permissions(&mcp_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let lifetime = Arc::new(());
+        let host_a = Arc::new(
+            crate::repository::NativeHostContext::for_test_agy(
+                Arc::downgrade(&lifetime),
+                gemini.clone(),
+                config_root.clone(),
+                std::path::PathBuf::from("/workspace/repo-a"),
+                true,
+            )
+            .unwrap(),
+        );
+        let host_b = Arc::new(
+            crate::repository::NativeHostContext::for_test_agy(
+                Arc::downgrade(&lifetime),
+                gemini.clone(),
+                config_root.clone(),
+                std::path::PathBuf::from("/workspace/repo-b"),
+                true,
+            )
+            .unwrap(),
+        );
+        let mk_report = |host: &crate::repository::NativeHostContext| {
+            let obs = evertrace_codex::inventory::InventoryHostObservation {
+                host_kind: host.host_kind,
+                home: host.home.clone(),
+                config_root: host.config_root.clone(),
+                cwd: host.cwd.clone(),
+                profile: host.profile.clone(),
+                selections_observed: true,
+            };
+            Arc::new(
+                evertrace_codex::CodexCapabilities::unobserved("agy-test-v1")
+                    .with_inventory_host(obs)
+                    .unwrap(),
+            )
+        };
+        let report_a = mk_report(&host_a);
+        let report_b = mk_report(&host_b);
+
+        let authority = new_authority();
+        authority
+            .pin_client_cwd("shared-mcp", plugin_dir.to_str().unwrap())
+            .unwrap();
+        {
+            let mut state = authority.state.lock().unwrap();
+            let entry = state.client_cwds.get_mut("shared-mcp").unwrap();
+            let now = Instant::now();
+            let slot_a = entry.inventory_slot_mut("/workspace/repo-a", now);
+            slot_a.host = Some(host_a.clone());
+            let slot_b = entry.inventory_slot_mut("/workspace/repo-b", now);
+            slot_b.host = Some(host_b.clone());
+        }
+        let mk_scope = |sid: &str, cwd: &str, report: Arc<evertrace_codex::CodexCapabilities>| {
+            McpResolvedScope {
+                workspace: PublicWorkspace::Active,
+                anchor: Some(BindingAnchor {
+                    session_id: sid.into(),
+                    turn_id: "step-0".into(),
+                    tool_use_id: "call_1".into(),
+                    agent_id: None,
+                }),
+                bound_cwd: Some(cwd.into()),
+                mechanism: McpScopeMechanism::ExactClaim,
+                repository_report: Some(report),
+                inventory_host: None,
+            }
+        };
+        authority.retain_inventory_report(
+            "shared-mcp",
+            "/workspace/repo-a",
+            &mk_scope("sess-a", "/workspace/repo-a", report_a),
+        );
+        authority.retain_inventory_report(
+            "shared-mcp",
+            "/workspace/repo-b",
+            &mk_scope("sess-b", "/workspace/repo-b", report_b),
+        );
+
+        assert_eq!(authority.active_inventory_contexts().len(), 2);
+        assert_eq!(
+            authority.inventory_session_ref(&host_a).as_deref(),
+            Some("session:sess-a")
+        );
+        assert_eq!(
+            authority.inventory_session_ref(&host_b).as_deref(),
+            Some("session:sess-b")
+        );
+        let pending = authority.pending_inventory_contexts(None, 8);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            pending[0].0,
+            ("shared-mcp".to_owned(), "/workspace/repo-a".to_owned())
+        );
+        assert_eq!(
+            pending[1].0,
+            ("shared-mcp".to_owned(), "/workspace/repo-b".to_owned())
+        );
+
+        // Admitting repo-a must leave repo-b pending and both contexts active.
+        authority.inventory_context_admitted(&pending[0].0);
+        let remaining = authority.pending_inventory_contexts(None, 8);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, pending[1].0);
+        assert_eq!(authority.active_inventory_contexts().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

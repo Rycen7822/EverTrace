@@ -127,6 +127,8 @@ pub struct ObserveSessionSourceCommand {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_session_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_parent_session: Option<bool>,
 }
 
 impl ObserveSessionSourceCommand {

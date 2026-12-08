@@ -19,8 +19,8 @@ use evertrace_domain::inventory::{
 use serde_json::Value;
 
 use crate::{
-    AGY_PLUGIN_NAME, SafeMetaError, ancestors_are_real_dirs, check_safe_dir, check_safe_file,
-    normalize_lexical_absolute,
+    AGY_PLUGIN_NAME, SafeMetaError, ancestors_are_real_dirs, check_safe_dir,
+    normalize_lexical_absolute, read_safe_optional_bounded_file,
 };
 
 pub const AGY_CONTEXT_FILENAMES: &[&str] = &["GEMINI.md", "AGENTS.md"];
@@ -895,21 +895,11 @@ fn read_safe_optional_file(
     allowed_uids: &[u32],
     max_bytes: u64,
 ) -> Result<Option<(Vec<u8>, InventoryPathIdentity)>, SafeMetaError> {
-    let meta = match check_safe_file(path, allowed_uids) {
-        Ok(meta) => meta,
-        Err(SafeMetaError::NotFound) => return Ok(None),
-        Err(error) => return Err(error),
+    let Some((bytes, meta)) = read_safe_optional_bounded_file(path, allowed_uids, max_bytes)?
+    else {
+        return Ok(None);
     };
-    if meta.len() > max_bytes {
-        return Err(SafeMetaError::InvalidType);
-    }
-    let before = metadata_identity(&meta)?;
-    let bytes = fs::read(path).map_err(|_| SafeMetaError::Io)?;
-    let after = metadata_identity(&check_safe_file(path, allowed_uids)?)?;
-    if before != after || bytes.len() as u64 != meta.len() {
-        return Err(SafeMetaError::InvalidType);
-    }
-    Ok(Some((bytes, before)))
+    Ok(Some((bytes, metadata_identity(&meta)?)))
 }
 
 fn resolve_bounded_manifest_path(

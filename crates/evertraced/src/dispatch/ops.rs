@@ -260,6 +260,7 @@ pub(super) async fn handle_observe_session_source(
                             &thread_locator,
                             &observation.transcript_path,
                             fresh_cwd,
+                            observation.has_parent_session.unwrap_or(false),
                             &mut permit,
                         )
                         .map_err(|_| ErrorCode::Untrusted)?;
@@ -287,6 +288,7 @@ pub(super) async fn handle_observe_session_source(
                     &observation.transcript_path,
                     &source_reference,
                     observation.fresh_session_cwd.as_deref(),
+                    observation.has_parent_session.unwrap_or(false),
                     permit,
                 )
                 .await

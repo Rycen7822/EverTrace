@@ -13,8 +13,9 @@ pub mod session_import;
 pub mod trust;
 
 use std::{
-    fs, io,
-    os::unix::fs::MetadataExt,
+    fs,
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -32,8 +33,8 @@ pub const AGY_MCP_SERVER_NAME: &str = "evertrace_memory";
 pub const AGY_MANAGED_HOOK_KEY: &str = "evertrace-managed";
 
 pub use capabilities::{
-    AgyHostKind, AgyHostProbe, agy_gemini_dir_from_env, default_agy_brain_dirs,
-    default_agy_config_dir, default_agy_plugin_dir, default_gemini_dir, inventory_profile_version,
+    AgyHostKind, AgyHostProbe, agy_gemini_dir_from_env, default_agy_config_dir,
+    default_agy_plugin_dir, default_gemini_dir, inventory_profile_version,
     is_agy_managed_language_server_match, probe_agy_host, resolve_agy_managed_language_server,
     valid_agy_version,
 };
@@ -120,6 +121,7 @@ pub(crate) enum SafeMetaError {
     NotFound,
     InvalidType,
     InvalidPermissions,
+    Oversize,
     Io,
 }
 
@@ -137,18 +139,77 @@ pub(crate) fn check_safe_dir(
     Ok(meta)
 }
 
-pub(crate) fn check_safe_file(
-    path: &Path,
-    allowed_uids: &[u32],
-) -> Result<fs::Metadata, SafeMetaError> {
-    let meta = fs::symlink_metadata(path).map_err(map_meta_io)?;
+fn validate_safe_file_meta(meta: &fs::Metadata, allowed_uids: &[u32]) -> Result<(), SafeMetaError> {
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(SafeMetaError::InvalidType);
     }
     if !allowed_uids.contains(&meta.uid()) || meta.mode() & 0o022 != 0 {
         return Err(SafeMetaError::InvalidPermissions);
     }
+    Ok(())
+}
+
+pub(crate) fn check_safe_file(
+    path: &Path,
+    allowed_uids: &[u32],
+) -> Result<fs::Metadata, SafeMetaError> {
+    let meta = fs::symlink_metadata(path).map_err(map_meta_io)?;
+    validate_safe_file_meta(&meta, allowed_uids)?;
     Ok(meta)
+}
+
+fn same_file_snapshot(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+pub(crate) fn read_safe_optional_bounded_file(
+    path: &Path,
+    allowed_uids: &[u32],
+    max_bytes: u64,
+) -> Result<Option<(Vec<u8>, fs::Metadata)>, SafeMetaError> {
+    let flags =
+        (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC)
+            .bits() as i32;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            return Err(SafeMetaError::InvalidType);
+        }
+        Err(_) => return Err(SafeMetaError::Io),
+    };
+    let before = file.metadata().map_err(map_meta_io)?;
+    validate_safe_file_meta(&before, allowed_uids)?;
+    if before.len() > max_bytes {
+        return Err(SafeMetaError::Oversize);
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
+    (&file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| SafeMetaError::Io)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(SafeMetaError::Oversize);
+    }
+    let after_fd = file.metadata().map_err(map_meta_io)?;
+    let after_path = check_safe_file(path, allowed_uids)?;
+    if !same_file_snapshot(&before, &after_fd)
+        || !same_file_snapshot(&before, &after_path)
+        || bytes.len() as u64 != before.len()
+    {
+        return Err(SafeMetaError::InvalidType);
+    }
+    Ok(Some((bytes, before)))
 }
 
 fn map_meta_io(error: io::Error) -> SafeMetaError {

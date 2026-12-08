@@ -27,6 +27,7 @@ use crate::{
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HELP_BYTES: usize = 32 * 1024;
 const MAX_MANAGED_VERSIONS: usize = 256;
+#[cfg(test)]
 const BRAIN_APP_DATA_DIRS: [&str; 3] = ["antigravity", "antigravity-cli", "antigravity-ide"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,6 +92,7 @@ pub fn default_agy_plugin_dir(home: &Path) -> Result<PathBuf, InstallError> {
         .join(AGY_PLUGIN_NAME))
 }
 
+#[cfg(test)]
 pub fn default_agy_brain_dirs(home: &Path) -> Result<Vec<PathBuf>, InstallError> {
     let gemini = default_gemini_dir(home)?;
     Ok(BRAIN_APP_DATA_DIRS
@@ -268,7 +270,7 @@ fn validate_safe_owned_dir(dir: &Path, owner_uid: u32) -> Result<(), InstallErro
 
 fn map_meta_err(error: SafeMetaError) -> InstallError {
     match error {
-        SafeMetaError::InvalidType => InstallError::InvalidType,
+        SafeMetaError::InvalidType | SafeMetaError::Oversize => InstallError::InvalidType,
         SafeMetaError::InvalidPermissions => InstallError::InvalidPermissions,
         SafeMetaError::NotFound | SafeMetaError::Io => InstallError::Io,
     }

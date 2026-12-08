@@ -511,6 +511,59 @@ pub fn parse_agy_hook_input(bytes: &[u8]) -> Result<AgyHookEvent, AgyHookError> 
     }
 }
 
+/// Best-effort AGY camelCase event detector for oversized or field-invalid payloads,
+/// allowing hook runners to emit contract-valid allow/deny JSON instead of empty stdout.
+/// Returns `None` for non-AGY (Codex/Pi) inputs.
+pub fn detect_agy_event_name(bytes: &[u8], oversized: bool) -> Option<&'static str> {
+    if !oversized && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
+        let event = map.get("hookEventName").and_then(Value::as_str)?;
+        if !map.get("conversationId").is_some_and(Value::is_string) {
+            return None;
+        }
+        return Some(canonical_event_name(event));
+    }
+    let prefix = String::from_utf8_lossy(bytes);
+    if let Some(event) = extract_json_string_field(&prefix, "hookEventName") {
+        return Some(canonical_event_name(event));
+    }
+    if prefix.contains("\"toolCall\"")
+        && (prefix.contains("\"conversationId\"")
+            || prefix.contains("\"stepIdx\"")
+            || prefix.contains("\"artifactDirectoryPath\""))
+    {
+        return Some(if prefix.contains("\"result\"") {
+            "PostToolUse"
+        } else {
+            "PreToolUse"
+        });
+    }
+    if prefix.contains("\"conversationId\"") && prefix.contains("\"artifactDirectoryPath\"") {
+        return Some("Unknown");
+    }
+    None
+}
+
+fn canonical_event_name(name: &str) -> &'static str {
+    match name {
+        "PreToolUse" => "PreToolUse",
+        "PostToolUse" => "PostToolUse",
+        "SessionStart" => "SessionStart",
+        "PreInvocation" => "PreInvocation",
+        "PostInvocation" => "PostInvocation",
+        "Stop" => "Stop",
+        _ => "Unknown",
+    }
+}
+
+fn extract_json_string_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
 fn validate_common(raw: RawAgyHookCommon) -> Result<AgyHookCommon, AgyHookError> {
     if !valid_ref(&raw.conversation_id) {
         return Err(AgyHookError::InvalidField);

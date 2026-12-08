@@ -1593,6 +1593,8 @@ def _parse_truncated_jsonl(stripped):
         body = _first_trunc_field(stripped, "content")
         if not body and '"tool_calls"' in stripped:
             return _jsonl_turn("tool", "工具调用", "（工具调用参数较长，点击查看完整原文）", ts)
+        if not body and '"thinking"' in stripped:
+            return _jsonl_turn("system", "助手思考（已过滤）", "（包含较长思考过程，点击查看完整回复）", ts, is_meta=True)
         return _jsonl_turn("assistant", "助手", body or "（助手回复较长，点击查看完整原文）", ts)
     if top_type == "GENERIC":
         body = _strip_agy_generic_timestamps(_first_trunc_field(stripped, "content"))
@@ -1686,7 +1688,9 @@ def _human_jsonl(text):
     agy_ts = obj.get("created_at") or ts
     if top_type == "USER_INPUT":
         body = _clean_agy_user_content(str(obj.get("content") or ""))
-        return _jsonl_turn("user", "用户", body or stripped, agy_ts, is_raw=not body)
+        if not body:
+            return _jsonl_turn("system", "用户输入（仅元数据/附件）", "仅包含上下文元数据或附件，无对话正文。", agy_ts, is_meta=True)
+        return _jsonl_turn("user", "用户", body, agy_ts)
     if top_type == "PLANNER_RESPONSE":
         content = str(obj.get("content") or "").strip()
         tool_calls = [

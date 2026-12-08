@@ -61,18 +61,43 @@ fn run() -> Result<(), ()> {
     if flag != "--runtime-snapshot" || arguments.next().is_some() {
         return Err(());
     }
-    let bytes = read_input()?;
+    let (bytes, oversized) = read_input()?;
     let snapshot = RuntimeSnapshot::load(Path::new(&path)).map_err(|_| ())?;
-    dispatch(snapshot, &bytes, started)
+    dispatch_to(
+        snapshot,
+        &bytes,
+        oversized,
+        started,
+        &mut io::stdout().lock(),
+    )
 }
 
-fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result<(), ()> {
+fn dispatch_to(
+    snapshot: RuntimeSnapshot,
+    bytes: &[u8],
+    oversized: bool,
+    started: Instant,
+    output: &mut impl Write,
+) -> Result<(), ()> {
+    if oversized {
+        return if dispatch_agy_fallback(&snapshot, bytes, true, output) {
+            Ok(())
+        } else {
+            Err(())
+        };
+    }
     match evertrace_agy::hook_protocol::parse_agy_hook_input(bytes) {
         Ok(agy_event) => {
-            return dispatch_agy(snapshot, agy_event, started, &mut io::stdout().lock());
+            return dispatch_agy(snapshot, agy_event, started, output);
         }
         Err(evertrace_agy::hook_protocol::AgyHookError::NotAgyEvent) => {}
-        Err(_) => return Err(()),
+        Err(_) => {
+            return if dispatch_agy_fallback(&snapshot, bytes, false, output) {
+                Ok(())
+            } else {
+                Err(())
+            };
+        }
     }
     let capture_input = CaptureHookInput::from_json(bytes).ok();
     let native_input = NativeToolUse::from_json(bytes).ok();
@@ -80,14 +105,9 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
     let session_start = NativeSessionStart::from_json(bytes).ok();
     let stop = NativeStop::from_json(bytes).ok();
     match (capture_input, native_input, submission, session_start, stop) {
-        (Some(input), None, None, None, None) => capture(
-            snapshot,
-            input,
-            None,
-            None,
-            started,
-            &mut io::stdout().lock(),
-        ),
+        (Some(input), None, None, None, None) => {
+            capture(snapshot, input, None, None, started, output)
+        }
         (None, Some(native), None, None, None)
             if native.hook_event_name == NativeToolUseEvent::PreToolUse
                 && native.targets_evertrace() =>
@@ -102,7 +122,7 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
                         && snapshot.recovery_gate == RecoveryGateMode::Active =>
                 {
                     if evertrace_pi::recovery::is_pi_read_only_tool(&native.tool_name) {
-                        let _ = emit_recovery_allow(NativeHostKind::Pi, io::stdout().lock());
+                        let _ = emit_recovery_allow(NativeHostKind::Pi, output);
                         return Ok(());
                     }
                     let is_bash = native.tool_name == "bash";
@@ -122,6 +142,7 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
                         native.transcript_path,
                         native.agent_id,
                         fresh_cwd,
+                        None,
                     )
                 }
                 NativeToolUseEvent::PreToolUse => Ok(()),
@@ -136,6 +157,7 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
                 submission.transcript_path,
                 submission.agent_id,
                 fresh_cwd,
+                None,
             )
         }
         (None, None, None, Some(session_start), None) => {
@@ -149,6 +171,7 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
                 session_start.transcript_path,
                 None,
                 fresh_cwd,
+                None,
             )
         }
         (None, None, None, None, Some(stop)) => notify_session_source(
@@ -156,6 +179,7 @@ fn dispatch(snapshot: RuntimeSnapshot, bytes: &[u8], started: Instant) -> Result
             started,
             stop.session_id,
             stop.transcript_path,
+            None,
             None,
             None,
         ),
@@ -170,6 +194,7 @@ fn notify_session_source(
     transcript_path: Option<String>,
     agent_id: Option<String>,
     fresh_session_cwd: Option<String>,
+    has_parent_session: Option<bool>,
 ) -> Result<(), ()> {
     let Some(transcript_path) = transcript_path else {
         return Ok(());
@@ -179,11 +204,62 @@ fn notify_session_source(
         transcript_path,
         agent_id,
         fresh_session_cwd,
+        has_parent_session,
     };
     if request.validate() {
         send_session_source_observation(snapshot, started, request);
     }
     Ok(())
+}
+
+fn agy_has_parent_session(common: &evertrace_agy::hook_protocol::AgyHookCommon) -> Option<bool> {
+    common
+        .root_conversation_id
+        .as_deref()
+        .map(|root| root != common.conversation_id)
+}
+
+fn dispatch_agy_fallback(
+    snapshot: &RuntimeSnapshot,
+    bytes: &[u8],
+    oversized: bool,
+    output: &mut impl Write,
+) -> bool {
+    use evertrace_agy::hook_protocol::{
+        AgyPreToolUseOutput, detect_agy_event_name, render_stop_output,
+    };
+
+    let Some(event_name) = detect_agy_event_name(bytes, oversized) else {
+        return false;
+    };
+    let _ = match event_name {
+        "PreToolUse" => {
+            if snapshot.recovery_gate == RecoveryGateMode::Active {
+                let reason = if oversized {
+                    "Blocked by EverTrace recovery barrier: hook input exceeded size limit."
+                } else {
+                    "Blocked by EverTrace recovery barrier: invalid PreToolUse hook payload."
+                };
+                write_agy_output(output, &AgyPreToolUseOutput::deny(reason).to_json().ok())
+            } else {
+                write_agy_output(output, &AgyPreToolUseOutput::allow().to_json().ok())
+            }
+        }
+        "Stop" => write_agy_bytes(output, &render_stop_output()),
+        "SessionStart" | "PreInvocation" | "PostToolUse" | "PostInvocation" => {
+            write_agy_bytes(output, b"{}\n")
+        }
+        _ if oversized && snapshot.recovery_gate == RecoveryGateMode::Active => write_agy_output(
+            output,
+            &AgyPreToolUseOutput::deny(
+                "Blocked by EverTrace recovery barrier: hook input exceeded size limit.",
+            )
+            .to_json()
+            .ok(),
+        ),
+        _ => write_agy_bytes(output, b"{}\n"),
+    };
+    true
 }
 
 fn send_session_source_observation(
@@ -257,6 +333,7 @@ fn dispatch_agy(
                 common.canonical_transcript_path(),
                 None,
                 Some(common.cwd.clone()),
+                agy_has_parent_session(common),
             );
             write_agy_bytes(output, &render_session_start_output())
         }
@@ -273,6 +350,7 @@ fn dispatch_agy(
                     common.canonical_transcript_path(),
                     None,
                     Some(common.cwd.clone()),
+                    agy_has_parent_session(common),
                 );
                 if let Some(cue) = select_agy_recall_cue(&snapshot, &common.conversation_id) {
                     let remaining = Duration::from_millis(250).saturating_sub(started.elapsed());
@@ -318,6 +396,7 @@ fn dispatch_agy(
                     common.canonical_transcript_path(),
                     None,
                     None,
+                    agy_has_parent_session(common),
                 );
             }
             write_agy_bytes(output, &render_post_tool_use_output())
@@ -333,6 +412,7 @@ fn dispatch_agy(
                 common.canonical_transcript_path(),
                 None,
                 None,
+                agy_has_parent_session(common),
             );
             write_agy_bytes(output, &render_stop_output())
         }
@@ -520,7 +600,7 @@ fn pi_recovery_pretool(
     )
 }
 
-fn read_input() -> Result<Vec<u8>, ()> {
+fn read_input() -> Result<(Vec<u8>, bool), ()> {
     let limit = u64::try_from(MAX_CAPTURE_HOOK_INPUT)
         .ok()
         .and_then(|value| value.checked_add(1))
@@ -530,10 +610,11 @@ fn read_input() -> Result<Vec<u8>, ()> {
         .take(limit)
         .read_to_end(&mut bytes)
         .map_err(|_| ())?;
-    if bytes.len() > MAX_CAPTURE_HOOK_INPUT {
-        return Err(());
+    let oversized = bytes.len() > MAX_CAPTURE_HOOK_INPUT;
+    if oversized {
+        bytes.truncate(MAX_CAPTURE_HOOK_INPUT);
     }
-    Ok(bytes)
+    Ok((bytes, oversized))
 }
 
 fn freeze_native_namespace(
@@ -964,6 +1045,7 @@ fn source_observation_request(
         transcript_path,
         agent_id,
         fresh_session_cwd,
+        has_parent_session: None,
     };
     request.validate().then_some(request)
 }
@@ -2061,5 +2143,168 @@ mod agy_hook_tests {
         .unwrap();
         assert!(call.accepts_witness(&witness));
         assert_eq!(witness.namespace.root_session, CONV_ID);
+    }
+
+    #[test]
+    fn agy_forwards_root_conversation_parent_flag_and_handles_oversize_or_invalid_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = make_snapshot(
+            dir.path(),
+            RecoveryGateMode::Active,
+            RecallCueGateMode::Disabled,
+        );
+        let disabled = make_snapshot(
+            dir.path(),
+            RecoveryGateMode::Disabled,
+            RecallCueGateMode::Disabled,
+        );
+
+        let (recorded, handle) = spawn_mock_daemon(
+            &disabled.recovery_socket_path,
+            2,
+            RecoveryRequestStatus::Complete,
+        );
+        let child_id = "0eeec7e3-7e58-4cd5-aaac-1a656aafcd4e";
+        let child_tx = format!(
+            "/home/u/.gemini/antigravity/brain/{child_id}/.system_generated/logs/transcript.jsonl"
+        );
+        let root_tx = format!(
+            "/home/u/.gemini/antigravity/brain/{CONV_ID}/.system_generated/logs/transcript.jsonl"
+        );
+        assert_eq!(
+            run_agy(
+                disabled.clone(),
+                &json!({
+                    "hookEventName": "SessionStart",
+                    "conversationId": child_id,
+                    "rootConversationId": CONV_ID,
+                    "cwd": "/work/repo",
+                    "transcriptPath": child_tx
+                })
+            ),
+            json!({})
+        );
+        assert_eq!(
+            run_agy(
+                disabled.clone(),
+                &json!({
+                    "hookEventName": "SessionStart",
+                    "conversationId": CONV_ID,
+                    "rootConversationId": CONV_ID,
+                    "cwd": "/work/repo",
+                    "transcriptPath": root_tx
+                })
+            ),
+            json!({})
+        );
+        handle.join().unwrap();
+        let cmds = recorded.lock().unwrap();
+        let parent_flags: Vec<Option<bool>> = cmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::ObserveSessionSource(obs) => Some(obs.has_parent_session),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(parent_flags, vec![Some(true), Some(false)]);
+
+        let oversized_prefix = format!(
+            "{{\"conversationId\":\"{CONV_ID}\",\"hookEventName\":\"PreToolUse\",\"toolCall\":{{\"name\":\"write_file\",\"args\":{{\"Content\":\"{}",
+            "x".repeat(64)
+        );
+        let mut active_out = Vec::new();
+        dispatch_to(
+            active.clone(),
+            oversized_prefix.as_bytes(),
+            true,
+            Instant::now(),
+            &mut active_out,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&active_out).unwrap()["decision"],
+            "deny"
+        );
+
+        let mut disabled_out = Vec::new();
+        dispatch_to(
+            disabled.clone(),
+            oversized_prefix.as_bytes(),
+            true,
+            Instant::now(),
+            &mut disabled_out,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&disabled_out).unwrap()["decision"],
+            "allow"
+        );
+
+        let invalid_pretool = serde_json::to_vec(&json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": CONV_ID,
+            "cwd": "relative/not-abs",
+            "toolCall": {"id": "c1", "name": "write_file", "args": {}}
+        }))
+        .unwrap();
+        let mut inv_active = Vec::new();
+        dispatch_to(
+            active.clone(),
+            &invalid_pretool,
+            false,
+            Instant::now(),
+            &mut inv_active,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&inv_active).unwrap()["decision"],
+            "deny"
+        );
+        let mut inv_disabled = Vec::new();
+        dispatch_to(
+            disabled.clone(),
+            &invalid_pretool,
+            false,
+            Instant::now(),
+            &mut inv_disabled,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&inv_disabled).unwrap()["decision"],
+            "allow"
+        );
+
+        let invalid_stop = serde_json::to_vec(&json!({
+            "hookEventName": "Stop",
+            "conversationId": CONV_ID,
+            "cwd": "relative/not-abs"
+        }))
+        .unwrap();
+        let mut stop_out = Vec::new();
+        dispatch_to(
+            active.clone(),
+            &invalid_stop,
+            false,
+            Instant::now(),
+            &mut stop_out,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stop_out).unwrap(),
+            json!({"decision": ""})
+        );
+
+        let mut non_agy = Vec::new();
+        assert!(
+            dispatch_to(
+                active,
+                b"{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"bash\"}",
+                true,
+                Instant::now(),
+                &mut non_agy,
+            )
+            .is_err()
+        );
+        assert!(non_agy.is_empty());
     }
 }

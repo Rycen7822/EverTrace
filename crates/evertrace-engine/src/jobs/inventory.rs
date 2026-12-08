@@ -59,7 +59,7 @@ pub struct InventoryWorker {
 #[derive(Default)]
 struct InventoryWorkerState {
     slots: BTreeMap<JobId, InventorySlot>,
-    after: Option<String>,
+    after: Option<(String, String)>,
 }
 
 struct InventorySlot {
@@ -132,16 +132,16 @@ impl InventoryWorker {
         let after = self.state.lock().await.after.clone();
         let inputs = self
             .bindings
-            .pending_inventory_contexts(after.as_deref(), crate::maintenance::PER_LANE_LIMIT);
+            .pending_inventory_contexts(after.as_ref(), crate::maintenance::PER_LANE_LIMIT);
         if inputs.is_empty() {
             self.state.lock().await.after = None;
             return Ok(false);
         }
         let mut changed = false;
-        for (connection, host, report) in inputs {
-            self.state.lock().await.after = Some(connection.clone());
+        for (key, host, report) in inputs {
+            self.state.lock().await.after = Some(key.clone());
             if !host.current() || !host.selections_observed {
-                self.bindings.inventory_context_admitted(&connection);
+                self.bindings.inventory_context_admitted(&key);
                 continue;
             }
             let deadline = Instant::now() + QUANTUM;
@@ -227,7 +227,7 @@ impl InventoryWorker {
             if trust == evertrace_codex::policy::RepositoryTrustState::Untrusted {
                 self.record_revocation(&repository, current.frontier)
                     .await?;
-                self.bindings.inventory_context_admitted(&connection);
+                self.bindings.inventory_context_admitted(&key);
                 changed = true;
                 continue;
             }
@@ -237,12 +237,12 @@ impl InventoryWorker {
                     current.purge_pending_or_purged,
                 )
             {
-                self.bindings.inventory_context_admitted(&connection);
+                self.bindings.inventory_context_admitted(&key);
                 continue;
             }
             let state = self.state.lock().await;
             if state.slots.values().any(|slot| slot.context == context) {
-                self.bindings.inventory_context_admitted(&connection);
+                self.bindings.inventory_context_admitted(&key);
                 continue;
             }
             if state.slots.len() >= crate::maintenance::PER_LANE_LIMIT {
@@ -297,7 +297,7 @@ impl InventoryWorker {
                     scan: None,
                 },
             );
-            self.bindings.inventory_context_admitted(&connection);
+            self.bindings.inventory_context_admitted(&key);
             changed = true;
         }
         Ok(changed)

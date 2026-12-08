@@ -1276,6 +1276,7 @@ async fn daemon_routes_root_and_child_session_source_locators_to_their_own_trans
                 transcript_path: root_transcript.to_str().unwrap().to_owned(),
                 agent_id: None,
                 fresh_session_cwd: None,
+                has_parent_session: None,
             }),
         )
         .await
@@ -1317,6 +1318,7 @@ async fn daemon_routes_root_and_child_session_source_locators_to_their_own_trans
                 transcript_path: child_transcript.to_str().unwrap().to_owned(),
                 agent_id: Some(child_thread.to_owned()),
                 fresh_session_cwd: None,
+                has_parent_session: None,
             }),
         )
         .await

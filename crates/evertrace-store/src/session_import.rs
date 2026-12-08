@@ -989,11 +989,11 @@ fn valid_source_instance(session: &str, source: Option<&str>) -> bool {
             || source
                 .strip_prefix("session-pi:")
                 .or_else(|| source.strip_prefix("session-agy:"))
-                .is_some_and(|id| id == session && valid_pi_session_id(id))
+                .is_some_and(|id| id == session && valid_native_session_id(id))
     })
 }
 
-fn valid_pi_session_id(value: &str) -> bool {
+fn valid_native_session_id(value: &str) -> bool {
     let bytes = value.as_bytes();
     (1..=128).contains(&bytes.len())
         && bytes.first().is_some_and(u8::is_ascii_alphanumeric)

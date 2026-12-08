@@ -15,8 +15,8 @@ use evertrace_codex::install::current_uid;
 use serde_json::Value;
 
 use crate::{
-    SafeMetaError, ancestors_are_real_dirs, check_safe_dir, check_safe_file, decode_file_uri,
-    normalize_lexical_absolute,
+    SafeMetaError, ancestors_are_real_dirs, check_safe_dir, decode_file_uri,
+    normalize_lexical_absolute, read_safe_optional_bounded_file,
 };
 
 const MAX_TRUST_FILE_BYTES: u64 = 1024 * 1024;
@@ -197,7 +197,18 @@ fn check_safe_dir_if_present(dir: &Path, uid: u32) -> Result<bool, TrustStoreErr
         Err(SafeMetaError::InvalidType | SafeMetaError::InvalidPermissions) => {
             Err(TrustStoreError::UnsafePath)
         }
+        Err(SafeMetaError::Oversize) => Err(TrustStoreError::Oversize),
         Err(SafeMetaError::Io) => Err(TrustStoreError::Io),
+    }
+}
+
+fn map_read_file_err(error: SafeMetaError) -> TrustStoreError {
+    match error {
+        SafeMetaError::InvalidType | SafeMetaError::InvalidPermissions => {
+            TrustStoreError::UnsafePath
+        }
+        SafeMetaError::Oversize => TrustStoreError::Oversize,
+        SafeMetaError::NotFound | SafeMetaError::Io => TrustStoreError::Io,
     }
 }
 
@@ -209,20 +220,9 @@ fn read_safe_optional_file(
     if !check_safe_dir_if_present(parent_dir, uid)? {
         return Ok(None);
     }
-    let meta = match check_safe_file(file_path, &[uid]) {
-        Ok(meta) => meta,
-        Err(SafeMetaError::NotFound) => return Ok(None),
-        Err(SafeMetaError::InvalidType | SafeMetaError::InvalidPermissions) => {
-            return Err(TrustStoreError::UnsafePath);
-        }
-        Err(SafeMetaError::Io) => return Err(TrustStoreError::Io),
-    };
-    if meta.len() > MAX_TRUST_FILE_BYTES {
-        return Err(TrustStoreError::Oversize);
-    }
-    fs::read(file_path)
-        .map(Some)
-        .map_err(|_| TrustStoreError::Io)
+    read_safe_optional_bounded_file(file_path, &[uid], MAX_TRUST_FILE_BYTES)
+        .map(|opt| opt.map(|(bytes, _)| bytes))
+        .map_err(map_read_file_err)
 }
 
 fn read_projects_dir(
@@ -249,16 +249,11 @@ fn read_projects_dir(
         if json_count > MAX_PROJECT_FILES {
             return Err(TrustStoreError::Oversize);
         }
-        let meta = check_safe_file(&path, &[uid]).map_err(|error| match error {
-            SafeMetaError::InvalidType | SafeMetaError::InvalidPermissions => {
-                TrustStoreError::UnsafePath
-            }
-            SafeMetaError::NotFound | SafeMetaError::Io => TrustStoreError::Io,
-        })?;
-        if meta.len() > MAX_TRUST_FILE_BYTES {
-            return Err(TrustStoreError::Oversize);
-        }
-        let bytes = fs::read(&path).map_err(|_| TrustStoreError::Io)?;
+        let Some((bytes, _)) = read_safe_optional_bounded_file(&path, &[uid], MAX_TRUST_FILE_BYTES)
+            .map_err(map_read_file_err)?
+        else {
+            return Err(TrustStoreError::Io);
+        };
         for root in AgyTrustStore::parse_project_json(&bytes)? {
             store.trusted_roots.insert(root);
         }

@@ -397,6 +397,28 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertEqual(generic_err["label"], "工具返回 · 失败")
         self.assertEqual(generic_err["text"], "cmd failed")
 
+        meta_only_user = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-08T09:00:04Z",
+                    "content": "<ADDITIONAL_METADATA>\nINTERNAL_ONLY\n</ADDITIONAL_METADATA>",
+                    "media": [{"mime": "image/png", "data": "AAAA"}],
+                }
+            )
+        )
+        self.assertTrue(meta_only_user["is_meta"])
+        self.assertFalse(meta_only_user["is_raw"])
+        self.assertNotIn("INTERNAL_ONLY", meta_only_user["text"])
+        self.assertNotIn("AAAA", meta_only_user["text"])
+
+        trunc_thinking = _human_jsonl(
+            '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:05Z","thinking":"LONG_SECRET_CHAIN'
+        )
+        self.assertTrue(trunc_thinking["is_meta"])
+        self.assertEqual(trunc_thinking["label"], "助手思考（已过滤）")
+        self.assertNotIn("LONG_SECRET_CHAIN", trunc_thinking["text"])
+
     def test_backend_run_registered_host_canary_allows_codex_pi_and_agy_only(self):
         captured = []
 

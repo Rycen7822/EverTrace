@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::{
     SafeMetaError, ancestors_are_real_dirs, check_safe_dir, check_safe_file, decode_file_uri,
-    normalize_lexical_absolute,
+    normalize_lexical_absolute, read_safe_optional_bounded_file,
     trust::{AgyTrustStore, TrustStoreError},
 };
 
@@ -353,15 +353,12 @@ pub fn resolve_project_folder_uri(
         }
     }
     let project_file = projects_dir.join(format!("{project_id}.json"));
-    let meta = match check_safe_file(&project_file, &[uid]) {
-        Ok(meta) => meta,
-        Err(SafeMetaError::NotFound) => return Ok(Vec::new()),
-        Err(error) => return Err(map_summary_meta_err(error)),
+    let Some((bytes, _)) =
+        read_safe_optional_bounded_file(&project_file, &[uid], MAX_PROJECT_FILE_BYTES)
+            .map_err(map_summary_meta_err)?
+    else {
+        return Ok(Vec::new());
     };
-    if meta.len() > MAX_PROJECT_FILE_BYTES {
-        return Err(SummaryReaderError::UnsafePath);
-    }
-    let bytes = fs::read(&project_file).map_err(|_| SummaryReaderError::Io)?;
     AgyTrustStore::parse_project_json(&bytes).map_err(|error| match error {
         TrustStoreError::UnsafePath => SummaryReaderError::UnsafePath,
         TrustStoreError::Io => SummaryReaderError::Io,
@@ -559,9 +556,9 @@ fn unwrap_tag_pair(input: &str, open_tag: &str, close_tag: &str) -> String {
 
 fn map_summary_meta_err(error: SafeMetaError) -> SummaryReaderError {
     match error {
-        SafeMetaError::InvalidType | SafeMetaError::InvalidPermissions => {
-            SummaryReaderError::UnsafePath
-        }
+        SafeMetaError::InvalidType
+        | SafeMetaError::InvalidPermissions
+        | SafeMetaError::Oversize => SummaryReaderError::UnsafePath,
         SafeMetaError::NotFound | SafeMetaError::Io => SummaryReaderError::Io,
     }
 }

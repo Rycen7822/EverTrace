@@ -299,18 +299,21 @@ evertrace --config /absolute/config.toml --admin session revoke SESSION_ID
 
 Requests remain subject to source/path/trust/concurrency/size checks. Queueing is not completion; revocation does not delete the original host session file. Inspect the final System job/diagnostic.
 
-对 Antigravity（AGY），目录发现会只读扫描 `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/`
-（或 `$EVERTRACE_AGY_HOME` 下的对应目录）以覆盖 App、CLI 与 IDE 会话：仅获准工作区的**根会话**参与前瞻自动导入，
-子会话（subagent/child）仍会编入目录供按需 `--admin session queue` 手动补导入。能力盘点会基于 Hook 绑定的工作区目录，
-扫描全局 `~/.gemini/AGENTS.md` 与 `~/.gemini/config/{rules,skills,plugins}`，以及沿 `worktree_root..=cwd` 的
-`GEMINI.md`/`AGENTS.md` 与 `.agents`/`.agent`/`_agents`/`_agent` 资产，遵循 `config.json`/`plugin.json` 的启停状态，
-并始终跳过 EverTrace 自身插件。
+对 Antigravity（AGY），daemon 启动时目录根集合初始为空，会在各 AGY 端（App `~/.gemini/antigravity/brain/`、CLI
+`~/.gemini/antigravity-cli/brain/`、IDE `~/.gemini/antigravity-ide/brain/`）实际触发 Hook 并上报 `transcriptPath`
+后动态纳管对应端的 `brain/` 目录（`$EVERTRACE_AGY_HOME` 用于覆盖 `--install`/`--doctor`/Canary 与信任查找使用的 `~/.gemini`
+根目录）：仅获准工作区的**根会话**参与前瞻自动导入，子会话（subagent/child）仍会编入目录供按需 `--admin session queue`
+手动补导入。能力盘点会基于 Hook 绑定的工作区目录，扫描全局 `~/.gemini/AGENTS.md` 与 `~/.gemini/config/{rules,skills,plugins}`，
+以及沿 `worktree_root..=cwd` 的 `GEMINI.md`/`AGENTS.md` 与 `.agents`/`.agent`/`_agents`/`_agent` 资产，遵循
+`config.json`/`plugin.json` 的启停状态，并始终跳过 EverTrace 自身插件。
 
-For Antigravity (AGY), catalog discovery scans `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/`
-(or under `$EVERTRACE_AGY_HOME`) read-only across App, CLI, and IDE roots: only authorized **root sessions** are
-eligible for prospective auto-import, while child/subagent sessions remain cataloged for explicit manual
-`--admin session queue`. Capability inventory uses the hook-bound workspace directory to inspect global
-`~/.gemini/AGENTS.md` and `~/.gemini/config/{rules,skills,plugins}` plus repository `GEMINI.md`/`AGENTS.md` and
+For Antigravity (AGY), the daemon starts with an empty AGY root set and dynamically registers each client's `brain/`
+root (`~/.gemini/antigravity/brain/` for App, `~/.gemini/antigravity-cli/brain/` for CLI, `~/.gemini/antigravity-ide/brain/`
+for IDE) once a hook from that client reports its `transcriptPath` (`$EVERTRACE_AGY_HOME` overrides the `~/.gemini` base
+for `--install`, `--doctor`, host canary, and trust lookup): only authorized **root sessions** are eligible for
+prospective auto-import, while child/subagent sessions remain cataloged for explicit manual `--admin session queue`.
+Capability inventory uses the hook-bound workspace directory to inspect global `~/.gemini/AGENTS.md` and
+`~/.gemini/config/{rules,skills,plugins}` plus repository `GEMINI.md`/`AGENTS.md` and
 `.agents`/`.agent`/`_agents`/`_agent` assets along `worktree_root..=cwd`, honoring `config.json`/`plugin.json`
 enablement while always excluding EverTrace's own plugin.
 
