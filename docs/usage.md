@@ -233,9 +233,14 @@ Prefer the complete installer-generated wiring; do not hand-swap executable path
 
 ## MCP 输入与示例 / MCP input and examples
 
-工具名为 `evertrace`（宿主可能显示为带 MCP server 前缀的名称）。它只有 `search`、`get`、`add`、`organize` 四个 action。参数为必需的 `action`、`workspace`、`input` 和可选 `refs`；`input` 是字符串，不是任意 JSON 对象。额外顶层字段会被拒绝。
+工具名为 `evertrace`（宿主可能显示为带 MCP server 前缀的名称；在 Antigravity 受管插件中以 Lazy 模式注册为 `evertrace_memory`
+下的 `evertrace`，通过 `call_mcp_tool` 调用并由 `PreToolUse` 自动绑定工作区）。它只有 `search`、`get`、`add`、`organize` 四个 action。
+参数为必需的 `action`、`workspace`、`input` 和可选 `refs`；`input` 是字符串，不是任意 JSON 对象。额外顶层字段会被拒绝。
 
-The tool is named `evertrace` (a host may show a server-prefixed name). Its four actions are `search`, `get`, `add`, `organize`. Required fields are `action`, `workspace`, `input`; `refs` is optional. `input` is a string, not an arbitrary JSON object. Extra top-level fields are rejected.
+The tool is named `evertrace` (a host may show a server-prefixed name; under the managed Antigravity plugin it is
+registered lazily on MCP server `evertrace_memory`, invoked via `call_mcp_tool` with workspace binding applied by
+`PreToolUse`). Its four actions are `search`, `get`, `add`, `organize`. Required fields are `action`, `workspace`,
+`input`; `refs` is optional. `input` is a string, not an arbitrary JSON object. Extra top-level fields are rejected.
 
 `input` 最多 4096 UTF-8 bytes；workspace 最多 4096 bytes；最多 32 个 refs、每个最多 512 bytes。长中文输入不能简单按字符数计算。示例是工具参数，不是终端命令。
 
@@ -293,6 +298,21 @@ evertrace --config /absolute/config.toml --admin session revoke SESSION_ID
 请求仍受来源、路径、信任和并发/大小限制；queue 是提交，不是完成。revoke 不是删除原始宿主会话文件。查看 System 的最终 job 和诊断。
 
 Requests remain subject to source/path/trust/concurrency/size checks. Queueing is not completion; revocation does not delete the original host session file. Inspect the final System job/diagnostic.
+
+对 Antigravity（AGY），目录发现会只读扫描 `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/`
+（或 `$EVERTRACE_AGY_HOME` 下的对应目录）以覆盖 App、CLI 与 IDE 会话：仅获准工作区的**根会话**参与前瞻自动导入，
+子会话（subagent/child）仍会编入目录供按需 `--admin session queue` 手动补导入。能力盘点会基于 Hook 绑定的工作区目录，
+扫描全局 `~/.gemini/AGENTS.md` 与 `~/.gemini/config/{rules,skills,plugins}`，以及沿 `worktree_root..=cwd` 的
+`GEMINI.md`/`AGENTS.md` 与 `.agents`/`.agent`/`_agents`/`_agent` 资产，遵循 `config.json`/`plugin.json` 的启停状态，
+并始终跳过 EverTrace 自身插件。
+
+For Antigravity (AGY), catalog discovery scans `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/`
+(or under `$EVERTRACE_AGY_HOME`) read-only across App, CLI, and IDE roots: only authorized **root sessions** are
+eligible for prospective auto-import, while child/subagent sessions remain cataloged for explicit manual
+`--admin session queue`. Capability inventory uses the hook-bound workspace directory to inspect global
+`~/.gemini/AGENTS.md` and `~/.gemini/config/{rules,skills,plugins}` plus repository `GEMINI.md`/`AGENTS.md` and
+`.agents`/`.agent`/`_agents`/`_agent` assets along `worktree_root..=cwd`, honoring `config.json`/`plugin.json`
+enablement while always excluding EverTrace's own plugin.
 
 仓库管理命令的 ID、revision、worktree 和可选 inventory job 必须来自当前状态： / Repository administration requires IDs, revisions, worktrees and optional inventory jobs from current state:
 

@@ -391,9 +391,12 @@ impl CatalogCursor {
             session_id.to_owned(),
             canonical_transcript_path.to_owned(),
         );
-        self.pending_fresh
-            .get(&key)
-            .is_some_and(|entry| !has_parent_session && entry.cwd == cwd)
+        self.pending_fresh.get(&key).is_some_and(|entry| {
+            !has_parent_session
+                && (entry.cwd == cwd
+                    || (root_kind == SessionCatalogRootKind::AgySessions
+                        && Path::new(&entry.cwd).starts_with(Path::new(cwd))))
+        })
     }
 
     fn remove_fresh(
@@ -7454,12 +7457,30 @@ mod tests {
 
         let canonical = root.join(&rel).to_string_lossy().into_owned();
         let mut cursor = CatalogCursor::default();
-        cursor.register_fresh(kind, conv_id, &canonical, "/workspace/repo");
+        cursor.register_fresh(kind, conv_id, &canonical, "/workspace/repo/sub");
+        assert!(cursor.has_matching_fresh(kind, conv_id, &canonical, "/workspace/repo/sub", false));
         assert!(cursor.has_matching_fresh(kind, conv_id, &canonical, "/workspace/repo", false));
+        assert!(!cursor.has_matching_fresh(kind, conv_id, &canonical, "/workspace/repo2", false));
+        assert!(!cursor.has_matching_fresh(kind, conv_id, &canonical, "/workspace/repo", true));
         assert!(!cursor.has_matching_fresh(
             SessionCatalogRootKind::PiSessions,
             conv_id,
             &canonical,
+            "/workspace/repo",
+            false
+        ));
+        // PiSessions keeps exact cwd matching (no subdirectory relaxation).
+        let pi_path = "/tmp/pi/sessions/--repo--/2026-10-18T12-34-56-789Z_pi-sub.jsonl";
+        cursor.register_fresh(
+            SessionCatalogRootKind::PiSessions,
+            "pi-sub",
+            pi_path,
+            "/workspace/repo/sub",
+        );
+        assert!(!cursor.has_matching_fresh(
+            SessionCatalogRootKind::PiSessions,
+            "pi-sub",
+            pi_path,
             "/workspace/repo",
             false
         ));

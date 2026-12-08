@@ -12,6 +12,7 @@ pub(crate) enum RepositoryReadAuthority<'a> {
     CurrentConfig {
         codex: Option<std::path::PathBuf>,
         pi: Option<std::path::PathBuf>,
+        agy: Option<std::path::PathBuf>,
     },
     Unavailable,
 }
@@ -42,10 +43,22 @@ impl<'a> RepositoryReadAuthority<'a> {
                 root.to_str()
                     .is_some_and(evertrace_codex::binding::valid_lexical_absolute_path)
             });
-        if codex.is_none() && pi.is_none() {
+        let agy_env = std::env::var_os("EVERTRACE_AGY_HOME");
+        let agy = match home.as_deref() {
+            Some(home) => evertrace_agy::agy_gemini_dir_from_env(home, agy_env.as_deref()).ok(),
+            None => agy_env
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from),
+        }
+        .map(|gemini_dir| gemini_dir.join("config"))
+        .filter(|root| {
+            root.to_str()
+                .is_some_and(evertrace_codex::binding::valid_lexical_absolute_path)
+        });
+        if codex.is_none() && pi.is_none() && agy.is_none() {
             Self::Unavailable
         } else {
-            Self::CurrentConfig { codex, pi }
+            Self::CurrentConfig { codex, pi, agy }
         }
     }
 
@@ -72,20 +85,21 @@ impl<'a> RepositoryReadAuthority<'a> {
         };
         match self {
             Self::Observed(report) => super::read_report_path_trust_before(report, path, deadline),
-            Self::CurrentConfig { codex, pi } => {
+            Self::CurrentConfig { codex, pi, agy } => {
                 let codex_trust = codex.as_deref().map(|root| {
                     super::session_catalog::read_repository_trust_at(root, path, deadline)
                 });
                 let pi_trust = pi.as_deref().map(|root| {
                     super::session_catalog::read_pi_repository_trust_at(root, path, deadline)
                 });
-                match (codex_trust, pi_trust) {
-                    (None, None) => unknown(),
-                    (Some(result), None) | (None, Some(result)) => result,
-                    (Some(codex), Some(pi)) => {
-                        super::session_catalog::combine_repository_trust(codex, pi)
-                    }
-                }
+                let agy_trust = agy.as_deref().map(|root| {
+                    super::session_catalog::read_agy_repository_trust_at(root, path, deadline)
+                });
+                [codex_trust, pi_trust, agy_trust]
+                    .into_iter()
+                    .flatten()
+                    .reduce(super::session_catalog::combine_repository_trust)
+                    .unwrap_or_else(unknown)
             }
             Self::Unavailable => unknown(),
         }
@@ -602,6 +616,7 @@ mod tests {
         let pi_only = RepositoryReadAuthority::CurrentConfig {
             codex: Some(codex.clone()),
             pi: Some(pi.clone()),
+            agy: None,
         };
         assert_eq!(
             pi_only.trust(Some(repo), deadline).state,
@@ -617,6 +632,95 @@ mod tests {
         std::fs::set_permissions(&codex_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             pi_only.trust(Some(repo), deadline).state,
+            RepositoryTrustState::Untrusted
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_config_combines_agy_trust_and_preserves_untrusted_dominance() {
+        let dir = std::env::temp_dir().join(format!(
+            "evertrace-retained-agy-trust-{}",
+            evertrace_domain::ids::CommandId::new_v7()
+        ));
+        let codex = dir.join("codex");
+        let pi = dir.join("pi");
+        let gemini = dir.join("gemini");
+        let agy_cli = gemini.join("antigravity-cli");
+        let agy_config = gemini.join("config");
+        let agy_projects = agy_config.join("projects");
+        for path in [
+            &dir,
+            &codex,
+            &pi,
+            &gemini,
+            &agy_cli,
+            &agy_config,
+            &agy_projects,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let repo_cli = "/tmp/example-agy-cli-repo";
+        let repo_proj = "/tmp/example-agy-proj-repo";
+        let settings_json = agy_cli.join("settings.json");
+        std::fs::write(
+            &settings_json,
+            format!("{{\"trustedWorkspaces\":[\"{repo_cli}\"]}}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&settings_json, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let proj_json = agy_projects.join("proj-a.json");
+        std::fs::write(
+            &proj_json,
+            format!(
+                "{{\"projectResources\":{{\"resources\":[{{\"gitFolder\":{{\"folderUri\":\"file://{repo_proj}\"}}}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&proj_json, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let authority = RepositoryReadAuthority::CurrentConfig {
+            codex: Some(codex.clone()),
+            pi: Some(pi.clone()),
+            agy: Some(agy_config.clone()),
+        };
+        assert_eq!(
+            authority.trust(Some(repo_cli), deadline).state,
+            RepositoryTrustState::Trusted
+        );
+        assert_eq!(
+            authority.trust(Some(repo_proj), deadline).state,
+            RepositoryTrustState::Trusted
+        );
+        assert_eq!(
+            authority
+                .trust(Some("/tmp/unlisted-agy-repo"), deadline)
+                .state,
+            RepositoryTrustState::Unknown
+        );
+
+        // Explicit Pi Untrusted overrides AGY Trusted.
+        let pi_trust = pi.join("trust.json");
+        std::fs::write(&pi_trust, format!("{{\"{repo_cli}\":false}}\n")).unwrap();
+        std::fs::set_permissions(&pi_trust, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            authority.trust(Some(repo_cli), deadline).state,
+            RepositoryTrustState::Untrusted
+        );
+
+        // Explicit Codex Untrusted overrides AGY Trusted.
+        let codex_cfg = codex.join("config.toml");
+        std::fs::write(
+            &codex_cfg,
+            format!("[projects.\"{repo_proj}\"]\ntrust_level = \"untrusted\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            authority.trust(Some(repo_proj), deadline).state,
             RepositoryTrustState::Untrusted
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -133,11 +133,18 @@ LLM-off mode can exercise capture and local reads, but creates no new LLM summar
 
 ## 6. 接入宿主 / Integrate the host
 
-这一步会改动配置：安装器合并 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）中的受管 Hook/MCP 项，发布 Hook 运行资产，并在用户 systemd 可用时创建/启用 `evertraced.service`。它保留非受管配置，并报告备份和失败；**不修改宿主源码，也不替你启用宿主明确关闭的 Hook 或放宽信任策略**。
+这一步会改动配置：对 Codex 合并 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）中的受管 Hook/MCP 项，
+对 Antigravity（AGY）在 `~/.gemini/config/plugins/evertrace/`（可通过 `EVERTRACE_AGY_HOME` 重定向数据根）创建独立受管原生插件，
+发布 Hook 运行资产，并在用户 systemd 可用时创建/启用 `evertraced.service`。它保留非受管配置并报告备份和失败；
+**不修改宿主源码、不修改 `~/.gemini/config/config.json`，也不替你启用宿主明确关闭的 Hook 或放宽信任策略**。
 
-This step changes configuration: managed Hook/MCP entries are merged into `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), Hook assets are published, and `evertraced.service` is created/enabled when user systemd is available.
+This step changes configuration: for Codex it merges managed Hook/MCP entries into `$CODEX_HOME/config.toml`
+(default `~/.codex/config.toml`); for Antigravity (AGY) it writes a standalone managed native plugin under
+`~/.gemini/config/plugins/evertrace/` (or `$EVERTRACE_AGY_HOME/config/plugins/evertrace/`), publishes Hook assets,
+and creates/enables `evertraced.service` when user systemd is available.
 
-Unmanaged configuration is preserved and backups/failures are reported. **Host source is not patched; disabled hooks and trust policy are not overridden.**
+Unmanaged configuration is preserved and backups/failures are reported.
+**Host source is not patched, `~/.gemini/config/config.json` is never modified, and disabled hooks or trust policy are not overridden.**
 
 先停止第 4 步的手动 daemon。确认四个程序位于稳定目录；如果以后清理 `target/`，不要让已安装服务仍引用其中的程序。可自行将同一构建的四个程序放到自己的长期安装目录后，再从那里调用 CLI。以下示例中的路径必须替换为你的真实绝对路径。
 
@@ -167,17 +174,35 @@ This PATH change affects the current shell; use absolute paths in other terminal
 The host executable must be an actual executable regular file; resolve symlinks to the real installed file rather than fabricating wrappers to bypass checks.
 
 ```sh
+# Codex
 /absolute/evertrace-bin/evertrace --config "$HOME/.evertrace/config.toml" --install /absolute/path/to/codex
+
+# Antigravity (AGY): accepts `agy` CLI or Antigravity `language_server`
+/absolute/evertrace-bin/evertrace --config "$HOME/.evertrace/config.toml" --install --host agy /absolute/path/to/agy
 ```
+
+对 Antigravity（AGY），宿主路径可以是 `agy` CLI（如 `~/.local/bin/agy`），也可以是
+`~/.antigravity-server/bin/<version>/language_server`。受管插件仅包含 `plugin.json`、默认 Lazy 加载的
+`mcp_config.json`（MCP server 键 `memory`、无 `eager` 项）、插件根目录 `hooks.json` 以及最小化的
+`rules/AGENTS.md`，不会触碰 `~/.gemini/config/config.json` 或其他插件。
+
+For Antigravity (AGY), pass either the `agy` CLI executable (for example `~/.local/bin/agy`) or
+`~/.antigravity-server/bin/<version>/language_server`. The managed plugin writes only `plugin.json`,
+lazy-by-default `mcp_config.json` (server key `memory`, no `eager` flag), root `hooks.json`, and minimal
+`rules/AGENTS.md`, leaving `~/.gemini/config/config.json` and sibling plugins untouched.
 
 无用户 systemd 时，按安装输出的手动 daemon 命令启动。若使用用户服务，先按[配置指南](configuration.md)将模型密钥提供给服务进程；shell 中的 `export` 不代表服务也收到了密钥。不要手工复制带占位符的 Hook 模板来绕过安装器。
 
 Without user systemd, use the manual daemon command printed by the installer. For a user service, provision its credentials as described in [Configuration](configuration.md); a shell export does not prove the service received the key. Do not bypass installation by pasting placeholder Hook templates.
 
-普通安装不执行真实模型 canary。需要真实接入验证时显式执行： / Installation does not run a live model canary by default. To request it explicitly:
+普通安装不执行宿主探测。需要验证接线与宿主自检时显式执行： / Installation does not run a host canary by default. To request it explicitly:
 
 ```sh
+# Codex
 /absolute/evertrace-bin/evertrace --config "$HOME/.evertrace/config.toml" --doctor --refresh-host /absolute/path/to/codex
+
+# Antigravity (AGY)
+/absolute/evertrace-bin/evertrace --config "$HOME/.evertrace/config.toml" --doctor --refresh-host --host agy
 ```
 
 **费用与副作用：** live canary 使用宿主正常的配置、认证、模型和信任设置，可能产生模型费用；现有第三方 Hook、notify 或 MCP 的副作用不能保证不存在。探测成功也不等于五项能力门全部通过，必须阅读每项结果。`--install ... --live-canary` 具有同类影响。
