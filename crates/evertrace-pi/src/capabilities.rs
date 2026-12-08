@@ -1,15 +1,14 @@
 use std::{
     ffi::OsStr,
-    fs::{self, File},
-    io::{self, Read},
-    os::unix::fs::MetadataExt,
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use evertrace_codex::{
-    binding::valid_lexical_absolute_path,
-    install::{InstallError, bounded_command_with_env, current_uid, package_metadata},
+use evertrace_codex::install::{
+    InstallError, bounded_command_with_env, resolve_home_dir_from_env, validate_host_executable,
+    validate_optional_user_dir,
 };
 
 const MAX_VERSION_BYTES: usize = 64;
@@ -62,36 +61,7 @@ pub fn default_pi_agent_dir(
     home: &Path,
     env_agent_dir: Option<&OsStr>,
 ) -> Result<PathBuf, InstallError> {
-    let home_str = home.to_str().ok_or(InstallError::InvalidType)?;
-    if !valid_lexical_absolute_path(home_str) {
-        return Err(InstallError::InvalidType);
-    }
-    let resolved = match env_agent_dir {
-        Some(raw) if !raw.is_empty() => {
-            let text = raw.to_str().ok_or(InstallError::InvalidType)?;
-            if text.chars().any(char::is_control) {
-                return Err(InstallError::InvalidType);
-            }
-            if text == "~" {
-                home.to_path_buf()
-            } else if let Some(rest) = text.strip_prefix("~/") {
-                if rest.is_empty() {
-                    home.to_path_buf()
-                } else {
-                    home.join(rest)
-                }
-            } else {
-                PathBuf::from(text)
-            }
-        }
-        _ => home.join(".pi").join("agent"),
-    };
-    let normalized: PathBuf = resolved.components().collect();
-    let normalized_str = normalized.to_str().ok_or(InstallError::InvalidType)?;
-    if !valid_lexical_absolute_path(normalized_str) {
-        return Err(InstallError::InvalidType);
-    }
-    Ok(normalized)
+    resolve_home_dir_from_env(home, env_agent_dir, Path::new(".pi/agent"))
 }
 
 pub fn inventory_profile_version(pinned_executable: &Path, deadline: Instant) -> bool {
@@ -116,7 +86,7 @@ pub fn probe_pi_host(executable: &Path, agent_dir: &Path) -> Result<PiHostProbe,
     if !valid_pi_executable_name(executable, &canonical) {
         return Err(InstallError::InvalidType);
     }
-    validate_agent_dir_boundary(agent_dir)?;
+    validate_optional_user_dir(agent_dir)?;
     let deadline = Instant::now() + DEFAULT_PROBE_TIMEOUT;
     let env = Some(("PI_CODING_AGENT_DIR", agent_dir));
     let (status, version) =
@@ -200,37 +170,6 @@ fn env_js_runtime_from_script(path: &Path) -> Option<&'static str> {
     via_env.then(|| js_runtime_name(target)).flatten()
 }
 
-pub(crate) fn validate_host_executable(path: &Path) -> Result<PathBuf, InstallError> {
-    let path_str = path.to_str().ok_or(InstallError::InvalidType)?;
-    if !valid_lexical_absolute_path(path_str) {
-        return Err(InstallError::InvalidType);
-    }
-    let parent = path.parent().ok_or(InstallError::InvalidType)?;
-    for ancestor in parent.ancestors() {
-        let meta = fs::symlink_metadata(ancestor).map_err(map_io)?;
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            return Err(InstallError::InvalidType);
-        }
-    }
-    let uid = current_uid()?;
-    let parent_meta = fs::symlink_metadata(parent).map_err(map_io)?;
-    if ![0, uid].contains(&parent_meta.uid()) || parent_meta.mode() & 0o022 != 0 {
-        return Err(InstallError::InvalidPermissions);
-    }
-    let meta = fs::symlink_metadata(path).map_err(map_io)?;
-    if meta.file_type().is_symlink() {
-        if ![0, uid].contains(&meta.uid()) {
-            return Err(InstallError::InvalidPermissions);
-        }
-        let canonical = fs::canonicalize(path).map_err(map_io)?;
-        package_metadata(&canonical)?;
-        Ok(canonical)
-    } else {
-        package_metadata(path)?;
-        Ok(path.to_path_buf())
-    }
-}
-
 fn valid_pi_executable_name(requested: &Path, canonical: &Path) -> bool {
     let is_codex = |path: &Path| {
         path.file_name()
@@ -248,33 +187,6 @@ fn valid_pi_executable_name(requested: &Path, canonical: &Path) -> bool {
             })
     };
     !is_codex(requested) && !is_codex(canonical) && (is_pi(requested) || is_pi(canonical))
-}
-
-fn validate_agent_dir_boundary(agent_dir: &Path) -> Result<(), InstallError> {
-    let dir_str = agent_dir.to_str().ok_or(InstallError::InvalidType)?;
-    if !valid_lexical_absolute_path(dir_str) {
-        return Err(InstallError::InvalidType);
-    }
-    let uid = current_uid()?;
-    for ancestor in agent_dir.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(meta) => {
-                if !meta.is_dir() || meta.file_type().is_symlink() {
-                    return Err(InstallError::InvalidType);
-                }
-                if ancestor == agent_dir && (meta.uid() != uid || meta.mode() & 0o022 != 0) {
-                    return Err(InstallError::InvalidPermissions);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(map_io(error)),
-        }
-    }
-    Ok(())
-}
-
-fn map_io(_: io::Error) -> InstallError {
-    InstallError::Io
 }
 
 fn valid_semver_numeric(part: &str) -> bool {
@@ -309,6 +221,7 @@ fn valid_semver_identifiers(value: &str, reject_leading_zero_numeric: bool) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn write_exec(path: &Path, script: &[u8]) {

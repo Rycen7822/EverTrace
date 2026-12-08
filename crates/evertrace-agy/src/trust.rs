@@ -15,8 +15,8 @@ use evertrace_codex::install::current_uid;
 use serde_json::Value;
 
 use crate::{
-    SafeMetaError, ancestors_are_real_dirs, check_safe_dir, decode_file_uri,
-    normalize_lexical_absolute, read_safe_optional_bounded_file,
+    SafeMetaError, check_safe_optional_dir_boundary, decode_file_uri, normalize_lexical_absolute,
+    read_safe_optional_bounded_file,
 };
 
 const MAX_TRUST_FILE_BYTES: u64 = 1024 * 1024;
@@ -174,32 +174,13 @@ fn parse_json_object(bytes: &[u8]) -> Result<serde_json::Map<String, Value>, Tru
     if bytes.len() as u64 > MAX_TRUST_FILE_BYTES {
         return Err(TrustStoreError::Oversize);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| TrustStoreError::InvalidFormat)?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let parsed: Value = serde_json::from_str(text).map_err(|_| TrustStoreError::InvalidFormat)?;
-    parsed
-        .as_object()
-        .cloned()
-        .ok_or(TrustStoreError::InvalidFormat)
+    crate::parse_json_object(bytes).ok_or(TrustStoreError::InvalidFormat)
 }
 
 fn check_safe_dir_if_present(dir: &Path, uid: u32) -> Result<bool, TrustStoreError> {
-    let dir_str = dir.to_str().ok_or(TrustStoreError::UnsafePath)?;
-    if normalize_lexical_absolute(dir_str).is_none() {
-        return Err(TrustStoreError::UnsafePath);
-    }
-    if !ancestors_are_real_dirs(dir, true).map_err(|_| TrustStoreError::Io)? {
-        return Err(TrustStoreError::UnsafePath);
-    }
-    match check_safe_dir(dir, &[uid]) {
-        Ok(_) => Ok(true),
-        Err(SafeMetaError::NotFound) => Ok(false),
-        Err(SafeMetaError::InvalidType | SafeMetaError::InvalidPermissions) => {
-            Err(TrustStoreError::UnsafePath)
-        }
-        Err(SafeMetaError::Oversize) => Err(TrustStoreError::Oversize),
-        Err(SafeMetaError::Io) => Err(TrustStoreError::Io),
-    }
+    check_safe_optional_dir_boundary(dir, &[uid])
+        .map(|meta| meta.is_some())
+        .map_err(map_read_file_err)
 }
 
 fn map_read_file_err(error: SafeMetaError) -> TrustStoreError {

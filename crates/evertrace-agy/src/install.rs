@@ -9,23 +9,23 @@ use std::{
 
 use evertrace_codex::install::{
     InstallError, InstallFile, InstalledWiringTargets, ManagedInstallError, ManagedInstallPaths,
-    ManagedInstallResult, ManagedTransactionSpec, current_uid, ensure_install_parent,
-    execute_managed_transaction, package_metadata, shell_path, unit_bytes,
+    ManagedInstallResult, ManagedTransactionSpec, current_uid, dir_exists_no_symlink,
+    ensure_install_parent, execute_managed_transaction, format_hook_command, package_metadata,
+    parse_hook_command, stage_unit_and_config_edits, validate_host_executable,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    AGY_MANAGED_HOOK_KEY, AGY_MCP_SERVER_KEY, AGY_PLUGIN_NAME, ancestors_are_real_dirs,
+    AGY_MANAGED_HOOK_KEY, AGY_MCP_SERVER_KEY, AGY_PLUGIN_NAME,
     capabilities::{
         is_agy_managed_language_server_match, parse_managed_language_server_path, probe_agy_host,
-        resolve_agy_managed_language_server, valid_agy_version, validate_host_executable,
+        resolve_agy_managed_language_server, valid_agy_version,
     },
     normalize_lexical_absolute,
 };
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const SNAPSHOT_RELATIVE: &str = "runtime/hook-runtime-v1.json";
 const PLUGIN_SCHEMA_URL: &str = "https://antigravity.google/schemas/plugin.json";
 const PLUGIN_DISPLAY_NAME: &str = "EverTrace";
 const PLUGIN_DESCRIPTION: &str = "Local-first engineering memory for Antigravity.";
@@ -63,7 +63,7 @@ struct ManagedPluginLayout {
 
 fn managed_plugin_layout(host_config: &Path) -> Result<ManagedPluginLayout, InstallError> {
     let raw = host_config.to_str().ok_or(InstallError::InvalidType)?;
-    if normalize_lexical_absolute(raw).as_deref() != Some(host_config)
+    if normalize_lexical_absolute(raw).is_none()
         || host_config.file_name() != Some(OsStr::new("mcp_config.json"))
     {
         return Err(InstallError::InvalidType);
@@ -256,101 +256,54 @@ fn managed_agy_operation(
 
         stage = "host wiring";
         if !uninstall || dir_exists_no_symlink(&layout.plugin_dir)? {
-            let mut plugin_file = InstallFile::read(&layout.plugin_json)?;
-            if let Some(original) = plugin_file.original_bytes() {
-                validate_managed_plugin_json(original)?;
-            }
-            if uninstall {
-                if plugin_file.original_bytes().is_some() {
-                    plugin_file.set_desired(None);
-                    cleanup_plugin_dir = Some(layout.plugin_dir.clone());
-                }
-            } else {
-                plugin_file.set_desired(Some(render_plugin_json()?));
-            }
-            edits.push(plugin_file);
-
-            let mut mcp_file = InstallFile::read(&layout.mcp_config)?;
-            if let Some(original) = mcp_file.original_bytes() {
-                verify_owned_mcp_config(original, paths)?;
-            }
-            if uninstall {
-                if mcp_file.original_bytes().is_some() {
-                    mcp_file.set_desired(None);
-                    cleanup_plugin_dir = Some(layout.plugin_dir.clone());
-                }
-            } else {
-                mcp_file.set_desired(Some(render_mcp_config_json(paths)?));
-            }
-            edits.push(mcp_file);
-
-            let mut hooks_file = InstallFile::read(&layout.hooks_json)?;
-            if let Some(original) = hooks_file.original_bytes() {
-                verify_owned_hooks_json(original, paths, uninstall)?;
-            }
-            if uninstall {
-                if hooks_file.original_bytes().is_some() {
-                    hooks_file.set_desired(None);
-                    cleanup_plugin_dir = Some(layout.plugin_dir.clone());
-                }
-            } else {
-                hooks_file.set_desired(Some(render_hooks_json(&paths.hook, &paths.data_root)?));
-            }
-            edits.push(hooks_file);
-
+            let mut removed_any = stage_managed_file(
+                &layout.plugin_json,
+                uninstall,
+                validate_managed_plugin_json,
+                render_plugin_json,
+                &mut edits,
+            )?;
+            removed_any |= stage_managed_file(
+                &layout.mcp_config,
+                uninstall,
+                |bytes| verify_owned_mcp_config(bytes, paths),
+                || render_mcp_config_json(paths),
+                &mut edits,
+            )?;
+            removed_any |= stage_managed_file(
+                &layout.hooks_json,
+                uninstall,
+                |bytes| verify_owned_hooks_json(bytes, paths, uninstall),
+                || render_hooks_json(&paths.hook, &paths.data_root),
+                &mut edits,
+            )?;
             if !uninstall || dir_exists_no_symlink(&layout.rules_dir)? {
-                let mut rules_file = InstallFile::read(&layout.rules_agents)?;
-                if let Some(original) = rules_file.original_bytes() {
-                    validate_managed_rule_bytes(original)?;
+                let removed_rules = stage_managed_file(
+                    &layout.rules_agents,
+                    uninstall,
+                    validate_managed_rule_bytes,
+                    || Ok(MANAGED_RULE_AGENTS_MD.as_bytes().to_vec()),
+                    &mut edits,
+                )?;
+                if removed_rules {
+                    cleanup_rules_dir = Some(layout.rules_dir.clone());
+                    removed_any = true;
                 }
-                if uninstall {
-                    if rules_file.original_bytes().is_some() {
-                        rules_file.set_desired(None);
-                        cleanup_rules_dir = Some(layout.rules_dir.clone());
-                        cleanup_plugin_dir = Some(layout.plugin_dir.clone());
-                    }
-                } else {
-                    rules_file.set_desired(Some(MANAGED_RULE_AGENTS_MD.as_bytes().to_vec()));
-                }
-                edits.push(rules_file);
+            }
+            if removed_any {
+                cleanup_plugin_dir = Some(layout.plugin_dir.clone());
             }
         }
 
         stage = "unit ownership";
-        let mut unit_exists = false;
-        if manage_service {
-            let unit_parent = paths.unit.parent().ok_or(InstallError::InvalidType)?;
-            if !uninstall || dir_exists_no_symlink(unit_parent)? {
-                let mut unit = InstallFile::read(&paths.unit)?;
-                let expected_unit = unit_bytes(&paths.daemon, &paths.config)?;
-                if unit
-                    .original_bytes()
-                    .is_some_and(|original| original != expected_unit.as_slice())
-                {
-                    return Err(InstallError::InvalidType);
-                }
-                unit_exists = unit.original_bytes().is_some();
-                unit.set_desired((!uninstall).then_some(expected_unit));
-                unit_edit_index = Some(edits.len());
-                edits.push(unit);
-            }
-        }
-
-        if !uninstall {
-            let mut config = InstallFile::read(&paths.config)?;
-            if let Some(bytes) = config.original_bytes()
-                && bytes != config_bytes
-            {
-                return Err(InstallError::InvalidType);
-            }
-            config.set_desired(
-                config
-                    .original_bytes()
-                    .map(ToOwned::to_owned)
-                    .or_else(|| Some(config_bytes.to_vec())),
-            );
-            edits.push(config);
-        }
+        let (staged_unit_idx, unit_exists) = stage_unit_and_config_edits(
+            paths,
+            config_bytes,
+            uninstall,
+            manage_service,
+            &mut edits,
+        )?;
+        unit_edit_index = staged_unit_idx;
         Ok(unit_exists)
     })();
 
@@ -427,11 +380,7 @@ fn render_mcp_config_json(paths: &ManagedInstallPaths) -> Result<Vec<u8>, Instal
 fn render_hooks_json(hook: &Path, data_root: &Path) -> Result<Vec<u8>, InstallError> {
     let _ = path_str_abs(hook)?;
     let _ = path_str_abs(data_root)?;
-    let command = format!(
-        "{} --runtime-snapshot {}",
-        shell_path(hook)?,
-        shell_path(&data_root.join(SNAPSHOT_RELATIVE))?
-    );
+    let command = format_hook_command(hook, data_root)?;
     let handler = json!({
         "type": "command",
         "command": command,
@@ -526,7 +475,7 @@ fn parse_managed_mcp_config(
     let command = entry
         .get("command")
         .and_then(Value::as_str)
-        .and_then(exact_normalized_abs)
+        .and_then(normalize_lexical_absolute)
         .ok_or(InstallError::InvalidType)?;
     let raw_args = entry
         .get("args")
@@ -549,9 +498,9 @@ fn parse_managed_mcp_config(
     else {
         return Err(InstallError::InvalidType);
     };
-    let cfg_path = exact_normalized_abs(cfg).ok_or(InstallError::InvalidType)?;
-    let exe_path = exact_normalized_abs(exe).ok_or(InstallError::InvalidType)?;
-    let host_cfg_path = exact_normalized_abs(host_cfg).ok_or(InstallError::InvalidType)?;
+    let cfg_path = normalize_lexical_absolute(cfg).ok_or(InstallError::InvalidType)?;
+    let exe_path = normalize_lexical_absolute(exe).ok_or(InstallError::InvalidType)?;
+    let host_cfg_path = normalize_lexical_absolute(host_cfg).ok_or(InstallError::InvalidType)?;
     if expected_config.is_some_and(|expected| expected != cfg_path.as_path())
         || expected_host_config.is_some_and(|expected| expected != host_cfg_path.as_path())
     {
@@ -642,29 +591,6 @@ fn parse_hook_handler(value: &Value, data_root: &Path) -> Result<PathBuf, Instal
     parse_hook_command(command, data_root)
 }
 
-fn parse_hook_command(command: &str, data_root: &Path) -> Result<PathBuf, InstallError> {
-    let suffix = format!(
-        " --runtime-snapshot {}",
-        shell_path(&data_root.join(SNAPSHOT_RELATIVE))?
-    );
-    let quoted = command
-        .strip_suffix(&suffix)
-        .ok_or(InstallError::InvalidType)?;
-    let inner = quoted
-        .strip_prefix('\'')
-        .and_then(|value| value.strip_suffix('\''))
-        .ok_or(InstallError::InvalidType)?;
-    let raw = inner.replace("'\\''", "'");
-    if raw.chars().any(char::is_control) {
-        return Err(InstallError::InvalidType);
-    }
-    let path = exact_normalized_abs(&raw).ok_or(InstallError::InvalidType)?;
-    if shell_path(&path)? != quoted {
-        return Err(InstallError::InvalidType);
-    }
-    Ok(path)
-}
-
 fn verify_owned_hooks_json(
     bytes: &[u8],
     paths: &ManagedInstallPaths,
@@ -731,14 +657,34 @@ fn compute_wiring_hash(
     format!("{:x}", hasher.finalize())
 }
 
-fn exact_normalized_abs(raw: &str) -> Option<PathBuf> {
-    let normalized = normalize_lexical_absolute(raw)?;
-    (normalized.as_path() == Path::new(raw)).then_some(normalized)
+fn stage_managed_file(
+    path: &Path,
+    uninstall: bool,
+    validate: impl FnOnce(&[u8]) -> Result<(), InstallError>,
+    render: impl FnOnce() -> Result<Vec<u8>, InstallError>,
+    edits: &mut Vec<InstallFile>,
+) -> Result<bool, InstallError> {
+    let mut file = InstallFile::read(path)?;
+    if let Some(original) = file.original_bytes() {
+        validate(original)?;
+    }
+    let removed = if uninstall {
+        let existed = file.original_bytes().is_some();
+        if existed {
+            file.set_desired(None);
+        }
+        existed
+    } else {
+        file.set_desired(Some(render()?));
+        false
+    };
+    edits.push(file);
+    Ok(removed)
 }
 
 fn path_str_abs(path: &Path) -> Result<&str, InstallError> {
     let text = path.to_str().ok_or(InstallError::InvalidType)?;
-    if exact_normalized_abs(text).is_none() {
+    if normalize_lexical_absolute(text).is_none() {
         return Err(InstallError::InvalidType);
     }
     Ok(text)
@@ -746,22 +692,6 @@ fn path_str_abs(path: &Path) -> Result<&str, InstallError> {
 
 fn valid_abs_path(path: &Path) -> bool {
     path_str_abs(path).is_ok()
-}
-
-fn dir_exists_no_symlink(dir: &Path) -> Result<bool, InstallError> {
-    if !ancestors_are_real_dirs(dir, true).map_err(map_io)? {
-        return Err(InstallError::InvalidType);
-    }
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(true),
-        Ok(_) => Err(InstallError::InvalidType),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(map_io(error)),
-    }
-}
-
-fn map_io(_: io::Error) -> InstallError {
-    InstallError::Io
 }
 
 #[cfg(test)]

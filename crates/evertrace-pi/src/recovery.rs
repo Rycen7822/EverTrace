@@ -199,10 +199,10 @@ pub fn classify_pi_bash_pretool_candidate(
     let Some((command, envelope_cwd)) = parse_pi_bash_payload(payload) else {
         return unknown(fp, "untyped_or_complex_host_payload");
     };
-    classify_pi_bash_parsed(fp, command, envelope_cwd, observed_cwd)
+    classify_bash_pretool_command(fp, command, envelope_cwd, observed_cwd)
 }
 
-fn classify_pi_bash_parsed(
+pub fn classify_bash_pretool_command(
     fp: String,
     command: String,
     envelope_cwd: Option<String>,
@@ -351,7 +351,7 @@ pub fn classify_pi_pretool_candidate(
     let fp = payload_fingerprint(payload);
     match parse_pi_pretool_payload(payload) {
         Some(PiPretoolPayload::Bash { command, cwd }) => {
-            classify_pi_bash_parsed(fp, command, cwd, observed_cwd)
+            classify_bash_pretool_command(fp, command, cwd, observed_cwd)
         }
         Some(PiPretoolPayload::CustomTool { tool_name, cwd }) => {
             if let Some(cwd) = cwd
@@ -930,27 +930,11 @@ fn payload_fingerprint(payload: &str) -> String {
 }
 
 fn unknown(fingerprint: String, reason: &'static str) -> DestructiveClassification {
-    DestructiveClassification {
-        detection_status: DestructiveDetectionStatus::Unknown,
-        destructive_class: None,
-        untracked_capture_scope: None,
-        target_worktree: None,
-        target_paths: Vec::new(),
-        command_fingerprint: fingerprint,
-        reason_code: reason,
-    }
+    DestructiveClassification::unknown(fingerprint, reason)
 }
 
 fn unsupported(fingerprint: String, reason: &'static str) -> DestructiveClassification {
-    DestructiveClassification {
-        detection_status: DestructiveDetectionStatus::Unsupported,
-        destructive_class: None,
-        untracked_capture_scope: None,
-        target_worktree: None,
-        target_paths: Vec::new(),
-        command_fingerprint: fingerprint,
-        reason_code: reason,
-    }
+    DestructiveClassification::unsupported(fingerprint, reason)
 }
 
 #[cfg(test)]

@@ -24,7 +24,8 @@ pub(crate) fn freeze_native_namespace(
 ) -> Option<evertrace_domain::evidence::SourceLocalNamespaceWitness> {
     let deadline = Instant::now() + SESSION_ROOT_PROBE_BUDGET;
     let transcript = call.transcript_path.as_deref()?;
-    let (root_kind, root, relative) = session_path_kind(transcript).ok()?;
+    let (root_kind, root, relative) =
+        crate::session_import::parse_transcript_path(transcript).ok()?;
     let root = ConfinedRoot::open_external_source(&root).ok()?;
     let identity = match root.read(
         &relative,
@@ -179,7 +180,8 @@ fn observe_session_source_root_at(
         return Err(SessionCatalogObservationError::InvalidNativeInput);
     }
     let transcript = transcript_path.ok_or(SessionCatalogObservationError::UnsupportedLayout)?;
-    let (root_kind, root, relative) = session_path_kind(transcript)?;
+    let (root_kind, root, relative) = crate::session_import::parse_transcript_path(transcript)
+        .map_err(|_| SessionCatalogObservationError::UnsupportedLayout)?;
     let confined = ConfinedRoot::open_external_source(&root)
         .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?;
     let observed_identity = match confined.read(
@@ -303,56 +305,50 @@ pub(crate) fn read_report_worktree_trust_before(
     )
 }
 
+fn read_host_trust_before(
+    report: &CodexCapabilities,
+    inventory_host: Option<&evertrace_codex::inventory::InventoryHostObservation>,
+    host_kind: NativeHostKind,
+    root_kind: SessionCatalogRootKind,
+    read_at: impl Fn(&Path) -> RepositoryTrustResult,
+) -> Option<RepositoryTrustResult> {
+    if let Some(host) = inventory_host.filter(|host| host.host_kind == host_kind) {
+        Some(read_at(&host.config_root))
+    } else {
+        qualified_adapter_roots(report, root_kind)
+            .into_iter()
+            .map(|adapter_root| read_at(&adapter_root))
+            .reduce(combine_repository_trust)
+    }
+}
+
 pub(crate) fn read_report_path_trust_before(
     report: &CodexCapabilities,
     repository_path: Option<&str>,
     deadline: Instant,
 ) -> RepositoryTrustResult {
     let inventory_host = report.inventory_host();
-    let codex_trust = if let Some(host) =
-        inventory_host.filter(|host| host.host_kind == NativeHostKind::Codex)
-    {
-        Some(read_repository_trust_at(
-            &host.config_root,
-            repository_path,
-            deadline,
-        ))
-    } else {
-        qualified_adapter_roots(report, SessionCatalogRootKind::CodexSessions)
-            .into_iter()
-            .map(|adapter_root| read_repository_trust_at(&adapter_root, repository_path, deadline))
-            .reduce(combine_repository_trust)
-    };
-    let pi_trust =
-        if let Some(host) = inventory_host.filter(|host| host.host_kind == NativeHostKind::Pi) {
-            Some(read_pi_repository_trust_at(
-                &host.config_root,
-                repository_path,
-                deadline,
-            ))
-        } else {
-            qualified_adapter_roots(report, SessionCatalogRootKind::PiSessions)
-                .into_iter()
-                .map(|adapter_root| {
-                    read_pi_repository_trust_at(&adapter_root, repository_path, deadline)
-                })
-                .reduce(combine_repository_trust)
-        };
-    let agy_trust =
-        if let Some(host) = inventory_host.filter(|host| host.host_kind == NativeHostKind::Agy) {
-            Some(read_agy_repository_trust_at(
-                &host.config_root,
-                repository_path,
-                deadline,
-            ))
-        } else {
-            qualified_adapter_roots(report, SessionCatalogRootKind::AgySessions)
-                .into_iter()
-                .map(|adapter_root| {
-                    read_agy_repository_trust_at(&adapter_root, repository_path, deadline)
-                })
-                .reduce(combine_repository_trust)
-        };
+    let codex_trust = read_host_trust_before(
+        report,
+        inventory_host,
+        NativeHostKind::Codex,
+        SessionCatalogRootKind::CodexSessions,
+        |root| read_repository_trust_at(root, repository_path, deadline),
+    );
+    let pi_trust = read_host_trust_before(
+        report,
+        inventory_host,
+        NativeHostKind::Pi,
+        SessionCatalogRootKind::PiSessions,
+        |root| read_pi_repository_trust_at(root, repository_path, deadline),
+    );
+    let agy_trust = read_host_trust_before(
+        report,
+        inventory_host,
+        NativeHostKind::Agy,
+        SessionCatalogRootKind::AgySessions,
+        |root| read_agy_repository_trust_at(root, repository_path, deadline),
+    );
     [codex_trust, pi_trust, agy_trust]
         .into_iter()
         .flatten()
@@ -718,33 +714,18 @@ fn agy_file_stamp(meta: &std::fs::Metadata) -> AgyTrustFileStamp {
     )
 }
 
-fn check_optional_owned_dir(
+fn check_optional_owned_entry(
     path: &Path,
     process_uid: u32,
+    expect_dir: bool,
 ) -> Result<Option<std::fs::Metadata>, ()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta)
-            if meta.file_type().is_dir()
-                && !meta.file_type().is_symlink()
-                && meta.uid() == process_uid
-                && meta.permissions().mode() & 0o022 == 0 =>
-        {
-            Ok(Some(meta))
-        }
-        Ok(_) => Err(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(()),
-    }
-}
-
-fn check_optional_owned_file(
-    path: &Path,
-    process_uid: u32,
-) -> Result<Option<std::fs::Metadata>, ()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta)
-            if meta.file_type().is_file()
-                && !meta.file_type().is_symlink()
+            if (if expect_dir {
+                meta.file_type().is_dir()
+            } else {
+                meta.file_type().is_file()
+            }) && !meta.file_type().is_symlink()
                 && meta.uid() == process_uid
                 && meta.permissions().mode() & 0o022 == 0 =>
         {
@@ -766,11 +747,11 @@ fn probe_agy_trust_stamp(
     let mut cli_dir_stamp = None;
     let mut settings_stamp = None;
     if let Some(cli) = cli_dir
-        && let Some(dir_meta) = check_optional_owned_dir(cli, process_uid).ok()?
+        && let Some(dir_meta) = check_optional_owned_entry(cli, process_uid, true).ok()?
     {
         cli_dir_stamp = Some(agy_dir_stamp(&dir_meta));
         if let Some(file_meta) =
-            check_optional_owned_file(&cli.join("settings.json"), process_uid).ok()?
+            check_optional_owned_entry(&cli.join("settings.json"), process_uid, false).ok()?
         {
             evidence_refs.push(format!(
                 "agy_trust_settings:{}:{}",
@@ -784,11 +765,13 @@ fn probe_agy_trust_stamp(
     let mut projects_dir_stamp = None;
     let mut project_files = Vec::new();
     if let Some(config) = config_dir
-        && let Some(cfg_meta) = check_optional_owned_dir(config, process_uid).ok()?
+        && let Some(cfg_meta) = check_optional_owned_entry(config, process_uid, true).ok()?
     {
         config_dir_stamp = Some(agy_dir_stamp(&cfg_meta));
         let projects_path = config.join("projects");
-        if let Some(proj_meta) = check_optional_owned_dir(&projects_path, process_uid).ok()? {
+        if let Some(proj_meta) =
+            check_optional_owned_entry(&projects_path, process_uid, true).ok()?
+        {
             evidence_refs.push(format!(
                 "agy_trust_projects:{}:{}",
                 proj_meta.dev(),
@@ -807,7 +790,7 @@ fn probe_agy_trust_stamp(
                 if project_files.len() >= MAX_AGY_TRUST_PROJECT_FILES {
                     return None;
                 }
-                let file_meta = check_optional_owned_file(&path, process_uid).ok()??;
+                let file_meta = check_optional_owned_entry(&path, process_uid, false).ok()??;
                 let name = entry.file_name().to_str()?.to_owned();
                 project_files.push((name, agy_file_stamp(&file_meta)));
             }
@@ -911,21 +894,6 @@ pub(super) fn read_agy_repository_trust_at(
         canonical_repository_path: Some(path.to_owned()),
         evidence_refs,
     }
-}
-
-fn session_path_kind(
-    transcript: &str,
-) -> Result<(SessionCatalogRootKind, PathBuf, PathBuf), SessionCatalogObservationError> {
-    if let Ok((root, relative)) = evertrace_codex::session_import::native_session_path(transcript) {
-        return Ok((SessionCatalogRootKind::CodexSessions, root, relative));
-    }
-    if let Ok((root, relative)) = evertrace_pi::session_import::pi_session_path(transcript) {
-        return Ok((SessionCatalogRootKind::PiSessions, root, relative));
-    }
-    if let Ok((root, relative)) = evertrace_agy::session_import::agy_session_path(transcript) {
-        return Ok((SessionCatalogRootKind::AgySessions, root, relative));
-    }
-    Err(SessionCatalogObservationError::UnsupportedLayout)
 }
 
 #[cfg(test)]

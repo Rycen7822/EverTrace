@@ -23,11 +23,22 @@ enum CanaryHostKind {
 }
 
 impl CanaryHostKind {
+    const ALL: [Self; 3] = [Self::Codex, Self::Pi, Self::Agy];
+
     fn from_host_config(path: &std::path::Path) -> Option<Self> {
         match path.file_name().and_then(|name| name.to_str()) {
             Some("config.toml") => Some(Self::Codex),
             Some("mcp.json") => Some(Self::Pi),
             Some("mcp_config.json") => Some(Self::Agy),
+            _ => None,
+        }
+    }
+
+    fn from_host_id(host_id: &str) -> Option<Self> {
+        match host_id {
+            REGISTERED_CODEX_HOST_ID => Some(Self::Codex),
+            REGISTERED_PI_HOST_ID => Some(Self::Pi),
+            REGISTERED_AGY_HOST_ID => Some(Self::Agy),
             _ => None,
         }
     }
@@ -39,6 +50,125 @@ impl CanaryHostKind {
             Self::Agy => REGISTERED_AGY_HOST_ID,
         }
     }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex (受管接入)",
+            Self::Pi => "Pi (受管接入)",
+            Self::Agy => "Antigravity (受管接入)",
+        }
+    }
+
+    fn default_host_config(self) -> Option<std::path::PathBuf> {
+        match self {
+            Self::Codex => {
+                let home = std::env::var_os("CODEX_HOME")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|value| std::path::PathBuf::from(value).join(".codex"))
+                    })?;
+                home.is_absolute().then(|| home.join("config.toml"))
+            }
+            Self::Pi => resolve_env_dir_with_home("PI_CODING_AGENT_DIR", |home, env_dir| {
+                evertrace_pi::default_pi_agent_dir(home, env_dir).ok()
+            })
+            .map(|agent_dir| agent_dir.join("mcp.json")),
+            Self::Agy => resolve_env_dir_with_home("EVERTRACE_AGY_HOME", |home, env_dir| {
+                evertrace_agy::capabilities::agy_gemini_dir_from_env(home, env_dir).ok()
+            })
+            .map(|gemini_dir| {
+                gemini_dir
+                    .join("config")
+                    .join("plugins")
+                    .join(evertrace_agy::AGY_PLUGIN_NAME)
+                    .join("mcp_config.json")
+            }),
+        }
+    }
+
+    fn inventory_wiring_locators(
+        self,
+        data_root: &std::path::Path,
+        config_path: &std::path::Path,
+        host_config: &std::path::Path,
+    ) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        match self {
+            Self::Codex => evertrace_codex::install::inventory_wiring_locators(
+                data_root,
+                config_path,
+                host_config,
+            ),
+            Self::Pi => evertrace_pi::install::inventory_wiring_locators(
+                data_root,
+                config_path,
+                host_config,
+            ),
+            Self::Agy => evertrace_agy::install::inventory_wiring_locators(
+                data_root,
+                config_path,
+                host_config,
+            ),
+        }
+        .ok()
+    }
+
+    fn installed_wiring_targets(
+        self,
+        data_root: &std::path::Path,
+        config_path: &std::path::Path,
+        host_config: &std::path::Path,
+    ) -> Option<evertrace_codex::install::InstalledWiringTargets> {
+        match self {
+            Self::Codex => evertrace_codex::install::installed_wiring_targets(
+                data_root,
+                config_path,
+                host_config,
+            ),
+            Self::Pi => {
+                evertrace_pi::install::installed_wiring_targets(data_root, config_path, host_config)
+            }
+            Self::Agy => evertrace_agy::install::installed_wiring_targets(
+                data_root,
+                config_path,
+                host_config,
+            ),
+        }
+        .ok()
+    }
+
+    fn installed_wiring_hash(
+        self,
+        data_root: &std::path::Path,
+        config_path: &std::path::Path,
+        host_config: &std::path::Path,
+    ) -> Option<(std::path::PathBuf, String)> {
+        match self {
+            Self::Codex => {
+                evertrace_codex::install::installed_wiring_hash(data_root, config_path, host_config)
+            }
+            Self::Pi => {
+                evertrace_pi::install::installed_wiring_hash(data_root, config_path, host_config)
+            }
+            Self::Agy => {
+                evertrace_agy::install::installed_wiring_hash(data_root, config_path, host_config)
+            }
+        }
+        .ok()
+    }
+}
+
+fn resolve_env_dir_with_home(
+    env_var: &str,
+    from_home: impl FnOnce(&std::path::Path, Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let env_dir = std::env::var_os(env_var);
+    let dir = if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        from_home(&home, env_dir.as_deref())?
+    } else {
+        std::path::PathBuf::from(env_dir?)
+    };
+    dir.is_absolute().then_some(dir)
 }
 
 fn agy_config_dir_from_host_config(host_config: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -47,43 +177,6 @@ fn agy_config_dir_from_host_config(host_config: &std::path::Path) -> Option<std:
         .parent()?
         .parent()
         .map(std::path::Path::to_path_buf)
-}
-
-fn managed_default_host_config() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|value| std::path::PathBuf::from(value).join(".codex"))
-        })?;
-    home.is_absolute().then(|| home.join("config.toml"))
-}
-
-fn managed_default_pi_host_config() -> Option<std::path::PathBuf> {
-    let env_dir = std::env::var_os("PI_CODING_AGENT_DIR");
-    let agent_dir = if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
-        evertrace_pi::default_pi_agent_dir(&home, env_dir.as_deref()).ok()?
-    } else {
-        let dir = std::path::PathBuf::from(env_dir?);
-        dir.is_absolute().then_some(dir)?
-    };
-    agent_dir.is_absolute().then(|| agent_dir.join("mcp.json"))
-}
-
-fn managed_default_agy_host_config() -> Option<std::path::PathBuf> {
-    let env_dir = std::env::var_os("EVERTRACE_AGY_HOME");
-    let gemini_dir = if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
-        evertrace_agy::capabilities::agy_gemini_dir_from_env(&home, env_dir.as_deref()).ok()?
-    } else {
-        let dir = std::path::PathBuf::from(env_dir?);
-        dir.is_absolute().then_some(dir)?
-    };
-    gemini_dir.is_absolute().then(|| {
-        gemini_dir
-            .join("config")
-            .join("plugins")
-            .join(evertrace_agy::AGY_PLUGIN_NAME)
-            .join("mcp_config.json")
-    })
 }
 
 #[derive(Default)]
@@ -251,18 +344,7 @@ impl CanaryIdentity {
     ) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         let host_config = std::path::Path::new(&request.host_config);
-        let targets = match host_kind {
-            CanaryHostKind::Codex => {
-                evertrace_codex::install::installed_wiring_targets(data, config, host_config)
-                    .ok()?
-            }
-            CanaryHostKind::Pi => {
-                evertrace_pi::install::installed_wiring_targets(data, config, host_config).ok()?
-            }
-            CanaryHostKind::Agy => {
-                evertrace_agy::install::installed_wiring_targets(data, config, host_config).ok()?
-            }
-        };
+        let targets = host_kind.installed_wiring_targets(data, config, host_config)?;
         let runtime_path = evertrace_capture::RuntimeSnapshot::snapshot_path(data);
         let generation = evertrace_capture::RuntimeSnapshot::load(&runtime_path)
             .ok()?
@@ -340,22 +422,10 @@ impl CanaryIdentity {
     }
 
     fn wiring_valid(&self) -> bool {
-        let hash_matches = match self.host_kind {
-            CanaryHostKind::Codex => evertrace_codex::install::installed_wiring_hash(
-                &self.data,
-                &self.config,
-                &self.host,
-            )
-            .is_ok_and(|(_, hash)| hash == self.wiring_hash),
-            CanaryHostKind::Pi => {
-                evertrace_pi::install::installed_wiring_hash(&self.data, &self.config, &self.host)
-                    .is_ok_and(|(_, hash)| hash == self.wiring_hash)
-            }
-            CanaryHostKind::Agy => {
-                evertrace_agy::install::installed_wiring_hash(&self.data, &self.config, &self.host)
-                    .is_ok_and(|(_, hash)| hash == self.wiring_hash)
-            }
-        };
+        let hash_matches = self
+            .host_kind
+            .installed_wiring_hash(&self.data, &self.config, &self.host)
+            .is_some_and(|(_, hash)| hash == self.wiring_hash);
         self.valid() && hash_matches && self.valid()
     }
 
@@ -483,91 +553,31 @@ impl HostCanaryService {
 
     /// Lists registered hosts using Native wiring verification without probing children or providers.
     pub fn registered_hosts(&self) -> Vec<RegisteredHostInfo> {
-        let codex_verified = managed_default_host_config().is_some_and(|host_config| {
-            evertrace_codex::install::inventory_wiring_locators(
-                &self.data_root,
-                &self.config_path,
-                &host_config,
-            )
-            .is_ok()
-        });
-        let pi_verified = managed_default_pi_host_config().is_some_and(|host_config| {
-            evertrace_pi::install::inventory_wiring_locators(
-                &self.data_root,
-                &self.config_path,
-                &host_config,
-            )
-            .is_ok()
-        });
-        let agy_verified = managed_default_agy_host_config().is_some_and(|host_config| {
-            evertrace_agy::install::inventory_wiring_locators(
-                &self.data_root,
-                &self.config_path,
-                &host_config,
-            )
-            .is_ok()
-        });
-        vec![
-            RegisteredHostInfo {
-                host_id: REGISTERED_CODEX_HOST_ID.into(),
-                label: "Codex (受管接入)".into(),
-                wiring_verified: codex_verified,
-            },
-            RegisteredHostInfo {
-                host_id: REGISTERED_PI_HOST_ID.into(),
-                label: "Pi (受管接入)".into(),
-                wiring_verified: pi_verified,
-            },
-            RegisteredHostInfo {
-                host_id: REGISTERED_AGY_HOST_ID.into(),
-                label: "Antigravity (受管接入)".into(),
-                wiring_verified: agy_verified,
-            },
-        ]
+        CanaryHostKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let wiring_verified = kind.default_host_config().is_some_and(|host_config| {
+                    kind.inventory_wiring_locators(&self.data_root, &self.config_path, &host_config)
+                        .is_some()
+                });
+                RegisteredHostInfo {
+                    host_id: kind.host_id().into(),
+                    label: kind.label().into(),
+                    wiring_verified,
+                }
+            })
+            .collect()
     }
 
     pub async fn run_registered(&self, host_id: &str) -> Result<HostCanaryDiagnostic, ()> {
-        let (host_config, host_executable) = match host_id {
-            REGISTERED_CODEX_HOST_ID => {
-                let Some(host_config) = managed_default_host_config() else {
-                    return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
-                };
-                let Ok((_, host_executable)) = evertrace_codex::install::inventory_wiring_locators(
-                    &self.data_root,
-                    &self.config_path,
-                    &host_config,
-                ) else {
-                    return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
-                };
-                (host_config, host_executable)
-            }
-            REGISTERED_PI_HOST_ID => {
-                let Some(host_config) = managed_default_pi_host_config() else {
-                    return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
-                };
-                let Ok((_, host_executable)) = evertrace_pi::install::inventory_wiring_locators(
-                    &self.data_root,
-                    &self.config_path,
-                    &host_config,
-                ) else {
-                    return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
-                };
-                (host_config, host_executable)
-            }
-            REGISTERED_AGY_HOST_ID => {
-                let Some(host_config) = managed_default_agy_host_config() else {
-                    return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
-                };
-                let Ok((_, host_executable)) = evertrace_agy::install::inventory_wiring_locators(
-                    &self.data_root,
-                    &self.config_path,
-                    &host_config,
-                ) else {
-                    return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
-                };
-                (host_config, host_executable)
-            }
-            _ => return Err(()),
+        let kind = CanaryHostKind::from_host_id(host_id).ok_or(())?;
+        let Some(host_config) = kind.default_host_config() else {
+            return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
+        };
+        let Some((_, host_executable)) =
+            kind.inventory_wiring_locators(&self.data_root, &self.config_path, &host_config)
+        else {
+            return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
         };
         Ok(self
             .run(HostCanaryRequest {
@@ -894,6 +904,72 @@ impl HostCanaryService {
         .await
     }
 
+    fn handle_smoke_binding_rpc(
+        &self,
+        command: evertrace_protocol::command::Command,
+        expected_session_id: &str,
+        expected_tool_use_id: &str,
+        expected_bound_cwd: Option<&str>,
+        expected_workspace: &str,
+        expected_input: &str,
+    ) -> Option<evertrace_protocol::response::Response> {
+        let evertrace_protocol::command::Command::IssueMcpBinding(issue) = command else {
+            return None;
+        };
+        if issue.session_id != expected_session_id
+            || issue.tool_use_id != expected_tool_use_id
+            || expected_bound_cwd.is_some_and(|cwd| issue.bound_cwd.as_deref() != Some(cwd))
+            || issue.original_input.workspace != expected_workspace
+            || issue.original_input.input != expected_input
+        {
+            return None;
+        }
+        let grant = self
+            .bindings
+            .issue(crate::McpBindingIssue {
+                session_id: issue.session_id,
+                turn_id: issue.turn_id,
+                tool_use_id: issue.tool_use_id,
+                agent_id: issue.agent_id,
+                bound_cwd: issue.bound_cwd,
+                action: issue.original_input.action.as_str().into(),
+                workspace: issue.original_input.workspace,
+                input: issue.original_input.input,
+                refs: issue.original_input.refs,
+                launcher_protocol_revision: evertrace_codex::binding::BINDING_PROTOCOL_REVISION,
+            })
+            .ok()?;
+        Some(evertrace_protocol::response::Response::McpBindingIssued(
+            evertrace_protocol::response::McpBindingIssuedResponse {
+                bound_workspace: grant.bound_workspace,
+                expires_at_us: grant.expires_at_us,
+            },
+        ))
+    }
+
+    fn verify_smoke_binding_claim(
+        &self,
+        bound_workspace: String,
+        expected_input: &str,
+        expected_session_id: &str,
+        expected_bound_cwd: Option<&str>,
+    ) -> bool {
+        let call = evertrace_codex::binding::CanonicalBindingCall {
+            action: "search".into(),
+            workspace: bound_workspace,
+            input: expected_input.to_owned(),
+            refs: Vec::new(),
+        };
+        self.bindings.resolve(&call).is_ok_and(|resolved| {
+            resolved.mechanism == crate::McpScopeMechanism::ExactClaim
+                && expected_bound_cwd.is_none_or(|cwd| resolved.bound_cwd.as_deref() == Some(cwd))
+                && resolved
+                    .anchor
+                    .as_ref()
+                    .is_some_and(|anchor| anchor.session_id == expected_session_id)
+        })
+    }
+
     async fn run_pi_local_smoke(
         &self,
         identity: &CanaryIdentity,
@@ -903,14 +979,10 @@ impl HostCanaryService {
         extra_dir: &mut Option<(std::path::PathBuf, (u64, u64))>,
     ) -> Result<(bool, bool, bool), HostCanaryStatus> {
         use evertrace_codex::binding::{
-            BINDING_PROTOCOL_REVISION, CODEX_EVERTRACE_TOOL_NAME, CanonicalBindingCall,
-            NativeHostKind, NativePermissionMode, NativeToolUse, NativeToolUseEvent,
+            CODEX_EVERTRACE_TOOL_NAME, NativeHostKind, NativePermissionMode, NativeToolUse,
+            NativeToolUseEvent,
         };
-        use evertrace_protocol::{
-            command::Command as ProtocolCommand,
-            mcp::{McpAction, McpToolInput},
-            response::{McpBindingIssuedResponse, Response},
-        };
+        use evertrace_protocol::mcp::{McpAction, McpToolInput};
         use std::time::Instant;
 
         let deadline = Instant::now() + timeout;
@@ -951,35 +1023,14 @@ impl HostCanaryService {
             &listener,
             deadline,
             |command| {
-                let ProtocolCommand::IssueMcpBinding(issue) = command else {
-                    return None;
-                };
-                if issue.session_id != session_id
-                    || issue.tool_use_id != "call_1/0"
-                    || issue.original_input.workspace != workspace
-                    || issue.original_input.input != nonce
-                {
-                    return None;
-                }
-                let grant = self
-                    .bindings
-                    .issue(crate::McpBindingIssue {
-                        session_id: issue.session_id,
-                        turn_id: issue.turn_id,
-                        tool_use_id: issue.tool_use_id,
-                        agent_id: issue.agent_id,
-                        bound_cwd: issue.bound_cwd,
-                        action: issue.original_input.action.as_str().into(),
-                        workspace: issue.original_input.workspace,
-                        input: issue.original_input.input,
-                        refs: issue.original_input.refs,
-                        launcher_protocol_revision: BINDING_PROTOCOL_REVISION,
-                    })
-                    .ok()?;
-                Some(Response::McpBindingIssued(McpBindingIssuedResponse {
-                    bound_workspace: grant.bound_workspace,
-                    expires_at_us: grant.expires_at_us,
-                }))
+                self.handle_smoke_binding_rpc(
+                    command,
+                    &session_id,
+                    "call_1/0",
+                    None,
+                    &workspace,
+                    nonce,
+                )
             },
         )
         .await?;
@@ -998,19 +1049,7 @@ impl HostCanaryService {
                     bound.starts_with("@bound:v1:").then(|| bound.to_owned())
                 })
                 .is_some_and(|bound_workspace| {
-                    let call = CanonicalBindingCall {
-                        action: "search".into(),
-                        workspace: bound_workspace,
-                        input: nonce.to_owned(),
-                        refs: Vec::new(),
-                    };
-                    self.bindings.resolve(&call).is_ok_and(|resolved| {
-                        resolved.mechanism == crate::McpScopeMechanism::ExactClaim
-                            && resolved
-                                .anchor
-                                .as_ref()
-                                .is_some_and(|anchor| anchor.session_id == session_id)
-                    })
+                    self.verify_smoke_binding_claim(bound_workspace, nonce, &session_id, None)
                 });
 
         // Step 2: PostToolUse(host_kind = Pi) verifies lightweight ObserveSessionSource RPC with zero spool write.
@@ -1046,10 +1085,9 @@ impl HostCanaryService {
         timeout: std::time::Duration,
         extra_dir: &mut Option<(std::path::PathBuf, (u64, u64))>,
     ) -> Result<(bool, bool, bool), HostCanaryStatus> {
-        use evertrace_codex::binding::{BINDING_PROTOCOL_REVISION, CanonicalBindingCall};
         use evertrace_protocol::{
             command::Command as ProtocolCommand,
-            response::{McpBindingIssuedResponse, Response, SessionSourceObservedResponse},
+            response::{Response, SessionSourceObservedResponse},
         };
         use std::time::Instant;
 
@@ -1062,57 +1100,7 @@ impl HostCanaryService {
         let cwd_str = directory.to_string_lossy().into_owned();
         let workspace = format!("path_hint:{cwd_str}");
 
-        let check_binding_claim = |bound_workspace: String| {
-            let call = CanonicalBindingCall {
-                action: "search".into(),
-                workspace: bound_workspace,
-                input: nonce.to_owned(),
-                refs: Vec::new(),
-            };
-            self.bindings.resolve(&call).is_ok_and(|resolved| {
-                resolved.mechanism == crate::McpScopeMechanism::ExactClaim
-                    && resolved.bound_cwd.as_deref() == Some(cwd_str.as_str())
-                    && resolved
-                        .anchor
-                        .as_ref()
-                        .is_some_and(|anchor| anchor.session_id == conv_id)
-            })
-        };
-
-        let handle_binding_rpc = |expected_tool_use_id: &str, command: ProtocolCommand| {
-            let ProtocolCommand::IssueMcpBinding(issue) = command else {
-                return None;
-            };
-            if issue.session_id != conv_id
-                || issue.tool_use_id != expected_tool_use_id
-                || issue.bound_cwd.as_deref() != Some(cwd_str.as_str())
-                || issue.original_input.workspace != workspace
-                || issue.original_input.input != nonce
-            {
-                return None;
-            }
-            let grant = self
-                .bindings
-                .issue(crate::McpBindingIssue {
-                    session_id: issue.session_id,
-                    turn_id: issue.turn_id,
-                    tool_use_id: issue.tool_use_id,
-                    agent_id: issue.agent_id,
-                    bound_cwd: issue.bound_cwd,
-                    action: issue.original_input.action.as_str().into(),
-                    workspace: issue.original_input.workspace,
-                    input: issue.original_input.input,
-                    refs: issue.original_input.refs,
-                    launcher_protocol_revision: BINDING_PROTOCOL_REVISION,
-                })
-                .ok()?;
-            Some(Response::McpBindingIssued(McpBindingIssuedResponse {
-                bound_workspace: grant.bound_workspace,
-                expires_at_us: grant.expires_at_us,
-            }))
-        };
-
-        // Step 1a: Lazy `call_mcp_tool` PreToolUse -> IssueMcpBinding + `overwrite.Arguments`.
+        // Step 1a & 1b: Lazy `call_mcp_tool` and Eager `mcp_evertrace_memory_evertrace` PreToolUse.
         let Ok(lazy_payload) = serde_json::to_vec(&serde_json::json!({
             "hookEventName": "PreToolUse",
             "conversationId": conv_id,
@@ -1136,33 +1124,6 @@ impl HostCanaryService {
         })) else {
             return Err(HostCanaryStatus::Unavailable);
         };
-        let (lazy_rpc, lazy_stdout, lazy_ok) = run_hook_with_smoke_rpc(
-            &identity.hook,
-            &snapshot_path,
-            &lazy_payload,
-            &listener,
-            deadline,
-            |command| handle_binding_rpc("call_lazy_1", command),
-        )
-        .await?;
-        let lazy_claim = lazy_rpc
-            && lazy_ok
-            && serde_json::from_slice::<serde_json::Value>(&lazy_stdout)
-                .ok()
-                .and_then(|value| {
-                    if value.get("decision")?.as_str()? != "allow" {
-                        return None;
-                    }
-                    let bound = value
-                        .get("overwrite")?
-                        .get("Arguments")?
-                        .get("workspace")?
-                        .as_str()?;
-                    bound.starts_with("@bound:v1:").then(|| bound.to_owned())
-                })
-                .is_some_and(&check_binding_claim);
-
-        // Step 1b: Eager `mcp_evertrace_memory_evertrace` PreToolUse (with `toolSummary`).
         let Ok(eager_payload) = serde_json::to_vec(&serde_json::json!({
             "hookEventName": "PreToolUse",
             "conversationId": conv_id,
@@ -1183,27 +1144,52 @@ impl HostCanaryService {
         })) else {
             return Err(HostCanaryStatus::Unavailable);
         };
-        let (eager_rpc, eager_stdout, eager_ok) = run_hook_with_smoke_rpc(
-            &identity.hook,
-            &snapshot_path,
-            &eager_payload,
-            &listener,
-            deadline,
-            |command| handle_binding_rpc("call_eager_1", command),
-        )
-        .await?;
-        let eager_claim = eager_rpc
-            && eager_ok
-            && serde_json::from_slice::<serde_json::Value>(&eager_stdout)
-                .ok()
-                .and_then(|value| {
-                    if value.get("decision")?.as_str()? != "allow" {
-                        return None;
-                    }
-                    let bound = value.get("overwrite")?.get("workspace")?.as_str()?;
-                    bound.starts_with("@bound:v1:").then(|| bound.to_owned())
-                })
-                .is_some_and(&check_binding_claim);
+        let mut binding_rpc_ok = true;
+        let mut mcp_claim_consumed = true;
+        for (tool_use_id, payload, nested_args) in [
+            ("call_lazy_1", lazy_payload, true),
+            ("call_eager_1", eager_payload, false),
+        ] {
+            let (rpc_seen, stdout_bytes, ok) = run_hook_with_smoke_rpc(
+                &identity.hook,
+                &snapshot_path,
+                &payload,
+                &listener,
+                deadline,
+                |command| {
+                    self.handle_smoke_binding_rpc(
+                        command,
+                        &conv_id,
+                        tool_use_id,
+                        Some(&cwd_str),
+                        &workspace,
+                        nonce,
+                    )
+                },
+            )
+            .await?;
+            let step_claim = rpc_seen
+                && ok
+                && serde_json::from_slice::<serde_json::Value>(&stdout_bytes)
+                    .ok()
+                    .and_then(|value| {
+                        if value.get("decision")?.as_str()? != "allow" {
+                            return None;
+                        }
+                        let overwrite = value.get("overwrite")?;
+                        let bound = if nested_args {
+                            overwrite.get("Arguments")?.get("workspace")?.as_str()?
+                        } else {
+                            overwrite.get("workspace")?.as_str()?
+                        };
+                        bound.starts_with("@bound:v1:").then(|| bound.to_owned())
+                    })
+                    .is_some_and(|bound| {
+                        self.verify_smoke_binding_claim(bound, nonce, &conv_id, Some(&cwd_str))
+                    });
+            binding_rpc_ok &= rpc_seen;
+            mcp_claim_consumed &= step_claim;
+        }
 
         // Step 2: camelCase Stop -> ObserveSessionSource (canonicalizing transcript_full -> transcript) with zero spool writes.
         let logs_dir = smoke_data
@@ -1254,8 +1240,7 @@ impl HostCanaryService {
             .is_ok_and(|value| value == serde_json::json!({ "decision": "" }));
         let stop_verified =
             stop_ok && stop_rpc && stop_stdout_ok && verify_smoke_spool_empty(&smoke_data, limits);
-        let native_delivery_observed = lazy_rpc && eager_rpc && stop_verified;
-        let mcp_claim_consumed = lazy_claim && eager_claim;
+        let native_delivery_observed = binding_rpc_ok && stop_verified;
         Ok((native_delivery_observed, mcp_claim_consumed, stop_verified))
     }
 
@@ -1276,19 +1261,7 @@ impl HostCanaryService {
         }) else {
             return false;
         };
-        let call = evertrace_codex::binding::CanonicalBindingCall {
-            action: "search".into(),
-            workspace: grant.bound_workspace,
-            input: nonce.into(),
-            refs: Vec::new(),
-        };
-        self.bindings.resolve(&call).is_ok_and(|resolved| {
-            resolved.mechanism == crate::McpScopeMechanism::ExactClaim
-                && resolved
-                    .anchor
-                    .as_ref()
-                    .is_some_and(|anchor| anchor.session_id == session_id)
-        })
+        self.verify_smoke_binding_claim(grant.bound_workspace, nonce, &session_id, None)
     }
 }
 

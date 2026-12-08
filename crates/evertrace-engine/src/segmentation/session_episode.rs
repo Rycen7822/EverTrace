@@ -2230,31 +2230,37 @@ fn extract_pi_text_only(content: &serde_json::Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+fn format_tool_call_entry(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    args_key: &str,
+) -> String {
+    let name = obj
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("tool");
+    let args = obj
+        .get(args_key)
+        .and_then(|val| serde_json::to_string(val).ok())
+        .filter(|val| val != "{}" && val != "null")
+        .unwrap_or_default();
+    if args.is_empty() {
+        format!("[tool_call:{name}]")
+    } else {
+        format!("[tool_call:{name}] {args}")
+    }
+}
+
 fn extract_pi_tool_calls(content: &serde_json::Value) -> Vec<String> {
     let Some(blocks) = content.as_array() else {
         return Vec::new();
     };
     blocks
         .iter()
+        .filter_map(serde_json::Value::as_object)
         .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("toolCall"))
-        .map(|block| {
-            let name = block
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .unwrap_or("tool");
-            let args = block
-                .get("arguments")
-                .and_then(|value| serde_json::to_string(value).ok())
-                .filter(|value| value != "{}" && value != "null")
-                .unwrap_or_default();
-            if args.is_empty() {
-                format!("[tool_call:{name}]")
-            } else {
-                format!("[tool_call:{name}] {args}")
-            }
-        })
+        .map(|block| format_tool_call_entry(block, "arguments"))
         .collect()
 }
 
@@ -2348,24 +2354,7 @@ fn extract_agy_tool_calls(value: Option<&serde_json::Value>) -> Vec<String> {
     calls
         .iter()
         .filter_map(serde_json::Value::as_object)
-        .map(|call| {
-            let name = call
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .unwrap_or("tool");
-            let args = call
-                .get("args")
-                .and_then(|val| serde_json::to_string(val).ok())
-                .filter(|val| val != "{}" && val != "null")
-                .unwrap_or_default();
-            if args.is_empty() {
-                format!("[tool_call:{name}]")
-            } else {
-                format!("[tool_call:{name}] {args}")
-            }
-        })
+        .map(|call| format_tool_call_entry(call, "args"))
         .collect()
 }
 

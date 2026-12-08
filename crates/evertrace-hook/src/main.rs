@@ -131,7 +131,15 @@ fn dispatch_to(
                     let mut normalized = CaptureHookInput::from_native(native, snapshot.generation)
                         .map_err(|_| ())?;
                     normalized.payload = raw.to_owned();
-                    pi_recovery_pretool(snapshot, normalized, native_cwd, is_bash, started)
+                    blocking_recovery_pretool(
+                        NativeHostKind::Pi,
+                        snapshot,
+                        normalized,
+                        native_cwd,
+                        is_bash,
+                        started,
+                        output,
+                    )
                 }
                 NativeToolUseEvent::PostToolUse => {
                     let fresh_cwd = (native.host_kind == NativeHostKind::Pi).then_some(native.cwd);
@@ -219,6 +227,26 @@ fn agy_has_parent_session(common: &evertrace_agy::hook_protocol::AgyHookCommon) 
         .map(|root| root != common.conversation_id)
 }
 
+const OVERSIZED_DENY_REASON: &str =
+    "Blocked by EverTrace recovery barrier: hook input exceeded size limit.";
+
+fn notify_agy_session_source(
+    snapshot: &RuntimeSnapshot,
+    started: Instant,
+    common: &evertrace_agy::hook_protocol::AgyHookCommon,
+    include_fresh_cwd: bool,
+) {
+    let _ = notify_session_source(
+        snapshot,
+        started,
+        common.conversation_id.clone(),
+        common.canonical_transcript_path(),
+        None,
+        include_fresh_cwd.then(|| common.cwd.clone()),
+        agy_has_parent_session(common),
+    );
+}
+
 fn dispatch_agy_fallback(
     snapshot: &RuntimeSnapshot,
     bytes: &[u8],
@@ -234,16 +262,17 @@ fn dispatch_agy_fallback(
     };
     let _ = match event_name {
         "PreToolUse" => {
-            if snapshot.recovery_gate == RecoveryGateMode::Active {
+            let rendered = if snapshot.recovery_gate == RecoveryGateMode::Active {
                 let reason = if oversized {
-                    "Blocked by EverTrace recovery barrier: hook input exceeded size limit."
+                    OVERSIZED_DENY_REASON
                 } else {
                     "Blocked by EverTrace recovery barrier: invalid PreToolUse hook payload."
                 };
-                write_agy_output(output, &AgyPreToolUseOutput::deny(reason).to_json().ok())
+                AgyPreToolUseOutput::deny(reason).to_json().ok()
             } else {
-                write_agy_output(output, &AgyPreToolUseOutput::allow().to_json().ok())
-            }
+                AgyPreToolUseOutput::allow().to_json().ok()
+            };
+            write_agy_output(output, &rendered)
         }
         "Stop" => write_agy_bytes(output, &render_stop_output()),
         "SessionStart" | "PreInvocation" | "PostToolUse" | "PostInvocation" => {
@@ -251,11 +280,9 @@ fn dispatch_agy_fallback(
         }
         _ if oversized && snapshot.recovery_gate == RecoveryGateMode::Active => write_agy_output(
             output,
-            &AgyPreToolUseOutput::deny(
-                "Blocked by EverTrace recovery barrier: hook input exceeded size limit.",
-            )
-            .to_json()
-            .ok(),
+            &AgyPreToolUseOutput::deny(OVERSIZED_DENY_REASON)
+                .to_json()
+                .ok(),
         ),
         _ => write_agy_bytes(output, b"{}\n"),
     };
@@ -326,15 +353,7 @@ fn dispatch_agy(
             }
         },
         AgyHookEvent::SessionStart { common } => {
-            let _ = notify_session_source(
-                &snapshot,
-                started,
-                common.conversation_id.clone(),
-                common.canonical_transcript_path(),
-                None,
-                Some(common.cwd.clone()),
-                agy_has_parent_session(common),
-            );
+            notify_agy_session_source(&snapshot, started, common, true);
             write_agy_bytes(output, &render_session_start_output())
         }
         AgyHookEvent::PreInvocation {
@@ -343,15 +362,7 @@ fn dispatch_agy(
             ..
         } => {
             if *invocation_num == 0 {
-                let _ = notify_session_source(
-                    &snapshot,
-                    started,
-                    common.conversation_id.clone(),
-                    common.canonical_transcript_path(),
-                    None,
-                    Some(common.cwd.clone()),
-                    agy_has_parent_session(common),
-                );
+                notify_agy_session_source(&snapshot, started, common, true);
                 if let Some(cue) = select_agy_recall_cue(&snapshot, &common.conversation_id) {
                     let remaining = Duration::from_millis(250).saturating_sub(started.elapsed());
                     if remaining >= Duration::from_millis(1)
@@ -389,15 +400,7 @@ fn dispatch_agy(
                 &tool_call.name,
                 Some(&tool_call.args),
             ) {
-                let _ = notify_session_source(
-                    &snapshot,
-                    started,
-                    common.conversation_id.clone(),
-                    common.canonical_transcript_path(),
-                    None,
-                    None,
-                    agy_has_parent_session(common),
-                );
+                notify_agy_session_source(&snapshot, started, common, false);
             }
             write_agy_bytes(output, &render_post_tool_use_output())
         }
@@ -405,15 +408,7 @@ fn dispatch_agy(
             write_agy_bytes(output, &render_post_invocation_output())
         }
         AgyHookEvent::Stop { common, .. } => {
-            let _ = notify_session_source(
-                &snapshot,
-                started,
-                common.conversation_id.clone(),
-                common.canonical_transcript_path(),
-                None,
-                None,
-                agy_has_parent_session(common),
-            );
+            notify_agy_session_source(&snapshot, started, common, false);
             write_agy_bytes(output, &render_stop_output())
         }
     }
@@ -492,7 +487,10 @@ fn agy_recovery_pretool(
     started: Instant,
     output: &mut impl Write,
 ) -> Result<(), ()> {
-    let Some(native) = event.to_native_tool_use() else {
+    let Some(normalized) = event
+        .to_native_tool_use()
+        .and_then(|native| CaptureHookInput::from_native(native, snapshot.generation).ok())
+    else {
         let _ = emit_recovery_block(
             NativeHostKind::Agy,
             output,
@@ -500,33 +498,12 @@ fn agy_recovery_pretool(
         );
         return Ok(());
     };
-    let Ok(normalized) = CaptureHookInput::from_native(native, snapshot.generation) else {
-        let _ = emit_recovery_block(
-            NativeHostKind::Agy,
-            output,
-            "Blocked by EverTrace recovery barrier: invalid tool payload",
-        );
-        return Ok(());
-    };
-    if tool_name == "run_command"
-        && !check_command_budget_or_block(
-            NativeHostKind::Agy,
-            evertrace_agy::recovery::check_agy_run_command_budget(&normalized.payload),
-            &mut *output,
-        )
-    {
-        return Ok(());
-    }
-    let native_cwd = std::path::PathBuf::from(cwd);
-    let Some(preflight) = recovery_preflight(&snapshot, &normalized, Some(&native_cwd)) else {
-        let _ = emit_recovery_allow(NativeHostKind::Agy, output);
-        return Ok(());
-    };
-    capture(
+    blocking_recovery_pretool(
+        NativeHostKind::Agy,
         snapshot,
         normalized,
-        Some(native_cwd),
-        Some(Some(preflight)),
+        std::path::PathBuf::from(cwd),
+        tool_name == "run_command",
         started,
         output,
     )
@@ -569,25 +546,28 @@ fn check_command_budget_or_block(
     false
 }
 
-fn pi_recovery_pretool(
+fn blocking_recovery_pretool(
+    host_kind: NativeHostKind,
     snapshot: RuntimeSnapshot,
     normalized: CaptureHookInput,
     native_cwd: std::path::PathBuf,
-    is_bash: bool,
+    is_shell_tool: bool,
     started: Instant,
+    output: &mut impl Write,
 ) -> Result<(), ()> {
-    let mut stdout = io::stdout().lock();
-    if is_bash
-        && !check_command_budget_or_block(
-            NativeHostKind::Pi,
-            evertrace_pi::recovery::check_pi_bash_command_budget(&normalized.payload),
-            &mut stdout,
-        )
-    {
-        return Ok(());
+    if is_shell_tool {
+        let check = match host_kind {
+            NativeHostKind::Agy => {
+                evertrace_agy::recovery::check_agy_run_command_budget(&normalized.payload)
+            }
+            _ => evertrace_pi::recovery::check_pi_bash_command_budget(&normalized.payload),
+        };
+        if !check_command_budget_or_block(host_kind, check, &mut *output) {
+            return Ok(());
+        }
     }
     let Some(preflight) = recovery_preflight(&snapshot, &normalized, Some(&native_cwd)) else {
-        let _ = emit_recovery_allow(NativeHostKind::Pi, stdout);
+        let _ = emit_recovery_allow(host_kind, output);
         return Ok(());
     };
     capture(
@@ -596,7 +576,7 @@ fn pi_recovery_pretool(
         Some(native_cwd),
         Some(Some(preflight)),
         started,
-        &mut stdout,
+        output,
     )
 }
 
@@ -2208,35 +2188,22 @@ mod agy_hook_tests {
             .collect();
         assert_eq!(parent_flags, vec![Some(true), Some(false)]);
 
+        let dispatch_json = |snap: &RuntimeSnapshot, raw: &[u8], oversized: bool| -> Value {
+            let mut out = Vec::new();
+            dispatch_to(snap.clone(), raw, oversized, Instant::now(), &mut out).unwrap();
+            serde_json::from_slice(&out).unwrap()
+        };
+
         let oversized_prefix = format!(
             "{{\"conversationId\":\"{CONV_ID}\",\"hookEventName\":\"PreToolUse\",\"toolCall\":{{\"name\":\"write_file\",\"args\":{{\"Content\":\"{}",
             "x".repeat(64)
         );
-        let mut active_out = Vec::new();
-        dispatch_to(
-            active.clone(),
-            oversized_prefix.as_bytes(),
-            true,
-            Instant::now(),
-            &mut active_out,
-        )
-        .unwrap();
         assert_eq!(
-            serde_json::from_slice::<Value>(&active_out).unwrap()["decision"],
+            dispatch_json(&active, oversized_prefix.as_bytes(), true)["decision"],
             "deny"
         );
-
-        let mut disabled_out = Vec::new();
-        dispatch_to(
-            disabled.clone(),
-            oversized_prefix.as_bytes(),
-            true,
-            Instant::now(),
-            &mut disabled_out,
-        )
-        .unwrap();
         assert_eq!(
-            serde_json::from_slice::<Value>(&disabled_out).unwrap()["decision"],
+            dispatch_json(&disabled, oversized_prefix.as_bytes(), true)["decision"],
             "allow"
         );
 
@@ -2247,30 +2214,12 @@ mod agy_hook_tests {
             "toolCall": {"id": "c1", "name": "write_file", "args": {}}
         }))
         .unwrap();
-        let mut inv_active = Vec::new();
-        dispatch_to(
-            active.clone(),
-            &invalid_pretool,
-            false,
-            Instant::now(),
-            &mut inv_active,
-        )
-        .unwrap();
         assert_eq!(
-            serde_json::from_slice::<Value>(&inv_active).unwrap()["decision"],
+            dispatch_json(&active, &invalid_pretool, false)["decision"],
             "deny"
         );
-        let mut inv_disabled = Vec::new();
-        dispatch_to(
-            disabled.clone(),
-            &invalid_pretool,
-            false,
-            Instant::now(),
-            &mut inv_disabled,
-        )
-        .unwrap();
         assert_eq!(
-            serde_json::from_slice::<Value>(&inv_disabled).unwrap()["decision"],
+            dispatch_json(&disabled, &invalid_pretool, false)["decision"],
             "allow"
         );
 
@@ -2280,17 +2229,8 @@ mod agy_hook_tests {
             "cwd": "relative/not-abs"
         }))
         .unwrap();
-        let mut stop_out = Vec::new();
-        dispatch_to(
-            active.clone(),
-            &invalid_stop,
-            false,
-            Instant::now(),
-            &mut stop_out,
-        )
-        .unwrap();
         assert_eq!(
-            serde_json::from_slice::<Value>(&stop_out).unwrap(),
+            dispatch_json(&active, &invalid_stop, false),
             json!({"decision": ""})
         );
 

@@ -1,5 +1,5 @@
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -7,8 +7,9 @@ use evertrace_codex::{
     binding::valid_lexical_absolute_path,
     install::{
         InstallError, InstallFile, InstalledWiringTargets, ManagedInstallError,
-        ManagedInstallPaths, ManagedInstallResult, ManagedTransactionSpec, ensure_install_parent,
-        execute_managed_transaction, package_metadata, unit_bytes,
+        ManagedInstallPaths, ManagedInstallResult, ManagedTransactionSpec, SNAPSHOT_RELATIVE,
+        dir_exists_no_symlink, ensure_install_parent, execute_managed_transaction,
+        package_metadata, stage_unit_and_config_edits, validate_host_executable,
     },
 };
 use serde_json::{Map, Value};
@@ -16,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     PI_DEFAULT_MCP_EXPOSURE, PI_MCP_SERVER_DESCRIPTION,
-    capabilities::{probe_pi_host, validate_host_executable},
+    capabilities::probe_pi_host,
     extension_assets::{
         has_managed_extension_marker, parse_managed_extension, render_managed_extension,
         verify_managed_extension,
@@ -25,7 +26,6 @@ use crate::{
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_DESCRIPTION_CHARS: usize = 250;
-const SNAPSHOT_RELATIVE: &str = "runtime/hook-runtime-v1.json";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PiMcpExposure {
@@ -267,40 +267,14 @@ fn managed_pi_operation(
         }
 
         stage = "unit ownership";
-        let mut unit_exists = false;
-        if manage_service {
-            let unit_parent = paths.unit.parent().ok_or(InstallError::InvalidType)?;
-            if !uninstall || dir_exists_no_symlink(unit_parent)? {
-                let mut unit = InstallFile::read(&paths.unit)?;
-                let expected_unit = unit_bytes(&paths.daemon, &paths.config)?;
-                if unit
-                    .original_bytes()
-                    .is_some_and(|original| original != expected_unit.as_slice())
-                {
-                    return Err(InstallError::InvalidType);
-                }
-                unit_exists = unit.original_bytes().is_some();
-                unit.set_desired((!uninstall).then_some(expected_unit));
-                unit_edit_index = Some(edits.len());
-                edits.push(unit);
-            }
-        }
-
-        if !uninstall {
-            let mut config = InstallFile::read(&paths.config)?;
-            if let Some(bytes) = config.original_bytes()
-                && bytes != config_bytes
-            {
-                return Err(InstallError::InvalidType);
-            }
-            config.set_desired(
-                config
-                    .original_bytes()
-                    .map(ToOwned::to_owned)
-                    .or_else(|| Some(config_bytes.to_vec())),
-            );
-            edits.push(config);
-        }
+        let (staged_unit_idx, unit_exists) = stage_unit_and_config_edits(
+            paths,
+            config_bytes,
+            uninstall,
+            manage_service,
+            &mut edits,
+        )?;
+        unit_edit_index = staged_unit_idx;
         Ok(unit_exists)
     })();
     let unit_exists = prepared.map_err(|cause| ManagedInstallError {
@@ -578,27 +552,6 @@ fn path_str_abs(path: &Path) -> Result<&str, InstallError> {
 
 fn valid_abs_path(path: &Path) -> bool {
     path.to_str().is_some_and(valid_lexical_absolute_path)
-}
-
-fn dir_exists_no_symlink(dir: &Path) -> Result<bool, InstallError> {
-    for ancestor in dir.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-            Ok(_) => return Err(InstallError::InvalidType),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(map_io(error)),
-        }
-    }
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(true),
-        Ok(_) => Err(InstallError::InvalidType),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(map_io(error)),
-    }
-}
-
-fn map_io(_: io::Error) -> InstallError {
-    InstallError::Io
 }
 
 #[cfg(test)]

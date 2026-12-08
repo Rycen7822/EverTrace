@@ -16,10 +16,10 @@ use std::{
     fs,
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
-use evertrace_codex::binding::valid_lexical_absolute_path;
+pub(crate) use evertrace_codex::binding::normalize_lexical_absolute;
 
 pub const AGY_LOCAL_MANIFEST_ID: &str = "agy_local_v1";
 pub const AGY_ELIGIBLE_EVENT_MANIFEST: &str = "agy_host_events_v1";
@@ -38,24 +38,6 @@ pub use capabilities::{
     is_agy_managed_language_server_match, probe_agy_host, resolve_agy_managed_language_server,
     valid_agy_version,
 };
-
-pub(crate) fn normalize_lexical_absolute(raw: &str) -> Option<PathBuf> {
-    if !valid_lexical_absolute_path(raw)
-        || raw.split('/').any(|segment| matches!(segment, "." | ".."))
-    {
-        return None;
-    }
-    let mut normalized = PathBuf::new();
-    for component in Path::new(raw).components() {
-        match component {
-            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
-                normalized.push(component.as_os_str());
-            }
-            Component::CurDir | Component::ParentDir => return None,
-        }
-    }
-    Some(normalized)
-}
 
 /// Safely decodes a local `file://` URI into a normalized lexical absolute path,
 /// rejecting remote hosts, query/fragment components, and raw or percent-encoded
@@ -230,6 +212,35 @@ pub(crate) fn ancestors_are_real_dirs(path: &Path, allow_missing: bool) -> io::R
         }
     }
     Ok(true)
+}
+
+pub(crate) fn check_safe_optional_dir_boundary(
+    dir: &Path,
+    allowed_uids: &[u32],
+) -> Result<Option<fs::Metadata>, SafeMetaError> {
+    let dir_str = dir.to_str().ok_or(SafeMetaError::InvalidType)?;
+    if normalize_lexical_absolute(dir_str).is_none() {
+        return Err(SafeMetaError::InvalidType);
+    }
+    if !ancestors_are_real_dirs(dir, true).map_err(|_| SafeMetaError::Io)? {
+        return Err(SafeMetaError::InvalidType);
+    }
+    match check_safe_dir(dir, allowed_uids) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(SafeMetaError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn parse_json_object(
+    bytes: &[u8],
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()?
+        .as_object()
+        .cloned()
 }
 
 #[cfg(test)]

@@ -5,18 +5,14 @@ use std::{
     cmp::Ordering,
     ffi::OsStr,
     fs,
-    io::{self, Read},
-    os::{
-        fd::OwnedFd,
-        unix::{fs::MetadataExt, net::UnixStream},
-    },
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
 use evertrace_codex::install::{
-    InstallError, bounded_command_with_env, current_uid, package_metadata,
+    InstallError, bounded_command_combined, bounded_command_with_env, current_uid,
+    resolve_home_dir_from_env, validate_host_executable, validate_optional_user_dir,
 };
 
 use crate::{
@@ -47,39 +43,14 @@ pub fn valid_agy_version(value: &str) -> bool {
 }
 
 pub fn default_gemini_dir(home: &Path) -> Result<PathBuf, InstallError> {
-    let home_str = home.to_str().ok_or(InstallError::InvalidType)?;
-    let normalized = normalize_lexical_absolute(home_str).ok_or(InstallError::InvalidType)?;
-    Ok(normalized.join(".gemini"))
+    resolve_home_dir_from_env(home, None, Path::new(".gemini"))
 }
 
 pub fn agy_gemini_dir_from_env(
     home: &Path,
     env_agy_home: Option<&OsStr>,
 ) -> Result<PathBuf, InstallError> {
-    let home_str = home.to_str().ok_or(InstallError::InvalidType)?;
-    let home_norm = normalize_lexical_absolute(home_str).ok_or(InstallError::InvalidType)?;
-    let resolved = match env_agy_home {
-        Some(raw) if !raw.is_empty() => {
-            let text = raw.to_str().ok_or(InstallError::InvalidType)?;
-            if text.chars().any(char::is_control) {
-                return Err(InstallError::InvalidType);
-            }
-            if text == "~" {
-                home_norm
-            } else if let Some(rest) = text.strip_prefix("~/") {
-                if rest.is_empty() {
-                    home_norm
-                } else {
-                    home_norm.join(rest)
-                }
-            } else {
-                PathBuf::from(text)
-            }
-        }
-        _ => home_norm.join(".gemini"),
-    };
-    let resolved_str = resolved.to_str().ok_or(InstallError::InvalidType)?;
-    normalize_lexical_absolute(resolved_str).ok_or(InstallError::InvalidType)
+    resolve_home_dir_from_env(home, env_agy_home, Path::new(".gemini"))
 }
 
 pub fn default_agy_config_dir(home: &Path) -> Result<PathBuf, InstallError> {
@@ -103,9 +74,10 @@ pub fn default_agy_brain_dirs(home: &Path) -> Result<Vec<PathBuf>, InstallError>
 
 pub fn inventory_profile_version(pinned_executable: &Path, deadline: Instant) -> bool {
     if pinned_executable.file_name() == Some(OsStr::new("language_server")) {
-        return bounded_command_combined(pinned_executable, &["--help"], deadline).is_ok_and(
-            |(status, out)| matches!(status, 0 | 2) && has_language_server_help_marker(&out),
-        );
+        return bounded_command_combined(pinned_executable, &["--help"], MAX_HELP_BYTES, deadline)
+            .is_ok_and(|(status, out)| {
+                matches!(status, 0 | 2) && has_language_server_help_marker(&out)
+            });
     }
     bounded_command_with_env(pinned_executable, &["--version"], None, deadline)
         .is_ok_and(|(status, value)| status == 0 && valid_agy_version(value.trim()))
@@ -113,7 +85,7 @@ pub fn inventory_profile_version(pinned_executable: &Path, deadline: Instant) ->
 
 pub fn probe_agy_host(executable: &Path, config_dir: &Path) -> Result<AgyHostProbe, InstallError> {
     let canonical = validate_host_executable(executable)?;
-    validate_config_dir_boundary(config_dir)?;
+    validate_optional_user_dir(config_dir)?;
     let deadline = Instant::now() + DEFAULT_PROBE_TIMEOUT;
 
     if is_language_server_name(executable) {
@@ -125,7 +97,8 @@ pub fn probe_agy_host(executable: &Path, config_dir: &Path) -> Result<AgyHostPro
             parse_managed_language_server_path(executable).ok_or(InstallError::InvalidType)?;
         validate_safe_owned_dir(&server_dir, uid)?;
         validate_safe_owned_dir(&bin_dir, uid)?;
-        let (status, help) = bounded_command_combined(executable, &["--help"], deadline)?;
+        let (status, help) =
+            bounded_command_combined(executable, &["--help"], MAX_HELP_BYTES, deadline)?;
         if !matches!(status, 0 | 2) || !has_language_server_help_marker(&help) {
             return Err(InstallError::InvalidType);
         }
@@ -144,7 +117,8 @@ pub fn probe_agy_host(executable: &Path, config_dir: &Path) -> Result<AgyHostPro
     if ver_status != 0 || !valid_agy_version(version) {
         return Err(InstallError::InvalidType);
     }
-    let (help_status, help) = bounded_command_combined(executable, &["--help"], deadline)?;
+    let (help_status, help) =
+        bounded_command_combined(executable, &["--help"], MAX_HELP_BYTES, deadline)?;
     if !matches!(help_status, 0 | 2) || !has_agy_cli_help_marker(&help) {
         return Err(InstallError::InvalidType);
     }
@@ -157,13 +131,7 @@ pub fn probe_agy_host(executable: &Path, config_dir: &Path) -> Result<AgyHostPro
 /// Safely resolves a pinned `<base>/.antigravity-server/bin/<semver>/language_server`
 /// to the latest valid, owner-matching, non-symlink version under the same `bin/` root.
 pub fn resolve_agy_managed_language_server(pinned: &Path, owner_uid: u32) -> Option<PathBuf> {
-    let (server_dir, bin_dir, _) = parse_managed_language_server_path(pinned)?;
-    if !ancestors_are_real_dirs(&bin_dir, false).ok()?
-        || validate_safe_owned_dir(&server_dir, owner_uid).is_err()
-        || validate_safe_owned_dir(&bin_dir, owner_uid).is_err()
-    {
-        return None;
-    }
+    let bin_dir = verified_managed_server_bin_dir(pinned, owner_uid)?;
     let entries = fs::read_dir(&bin_dir).ok()?;
     let mut best: Option<(String, PathBuf)> = None;
     for (count, entry_result) in entries.enumerate() {
@@ -198,21 +166,28 @@ pub fn is_agy_managed_language_server_match(
     candidate: &Path,
     owner_uid: u32,
 ) -> bool {
-    let Some((server_dir, bin_dir, _)) = parse_managed_language_server_path(pinned) else {
+    let Some(bin_dir) = verified_managed_server_bin_dir(pinned, owner_uid) else {
         return false;
     };
     let Some((_, cand_bin_dir, cand_ver)) = parse_managed_language_server_path(candidate) else {
         return false;
     };
-    if bin_dir != cand_bin_dir
-        || !ancestors_are_real_dirs(&bin_dir, false).unwrap_or(false)
-        || validate_safe_owned_dir(&server_dir, owner_uid).is_err()
-        || validate_safe_owned_dir(&bin_dir, owner_uid).is_err()
-    {
+    if bin_dir != cand_bin_dir {
         return false;
     }
     validate_managed_language_server_entry(&bin_dir, &cand_ver, owner_uid)
         .is_some_and(|resolved| resolved == candidate)
+}
+
+fn verified_managed_server_bin_dir(pinned: &Path, owner_uid: u32) -> Option<PathBuf> {
+    let (server_dir, bin_dir, _) = parse_managed_language_server_path(pinned)?;
+    if !ancestors_are_real_dirs(&bin_dir, false).ok()?
+        || validate_safe_owned_dir(&server_dir, owner_uid).is_err()
+        || validate_safe_owned_dir(&bin_dir, owner_uid).is_err()
+    {
+        return None;
+    }
+    Some(bin_dir)
 }
 
 fn validate_managed_language_server_entry(
@@ -276,46 +251,6 @@ fn map_meta_err(error: SafeMetaError) -> InstallError {
     }
 }
 
-pub(crate) fn validate_host_executable(path: &Path) -> Result<PathBuf, InstallError> {
-    let path_str = path.to_str().ok_or(InstallError::InvalidType)?;
-    if normalize_lexical_absolute(path_str).as_deref() != Some(path) {
-        return Err(InstallError::InvalidType);
-    }
-    let parent = path.parent().ok_or(InstallError::InvalidType)?;
-    if !ancestors_are_real_dirs(parent, false).map_err(map_io)? {
-        return Err(InstallError::InvalidType);
-    }
-    let uid = current_uid()?;
-    validate_safe_owned_dir(parent, uid)?;
-    let meta = fs::symlink_metadata(path).map_err(map_io)?;
-    if meta.file_type().is_symlink() {
-        if ![0, uid].contains(&meta.uid()) {
-            return Err(InstallError::InvalidPermissions);
-        }
-        let canonical = fs::canonicalize(path).map_err(map_io)?;
-        package_metadata(&canonical)?;
-        Ok(canonical)
-    } else {
-        package_metadata(path)?;
-        Ok(path.to_path_buf())
-    }
-}
-
-fn validate_config_dir_boundary(config_dir: &Path) -> Result<(), InstallError> {
-    let dir_str = config_dir.to_str().ok_or(InstallError::InvalidType)?;
-    if normalize_lexical_absolute(dir_str).is_none() {
-        return Err(InstallError::InvalidType);
-    }
-    if !ancestors_are_real_dirs(config_dir, true).map_err(map_io)? {
-        return Err(InstallError::InvalidType);
-    }
-    let uid = current_uid()?;
-    match check_safe_dir(config_dir, &[uid]) {
-        Ok(_) | Err(SafeMetaError::NotFound) => Ok(()),
-        Err(error) => Err(map_meta_err(error)),
-    }
-}
-
 fn is_language_server_name(path: &Path) -> bool {
     path.file_name() == Some(OsStr::new("language_server"))
 }
@@ -357,80 +292,6 @@ fn has_agy_cli_help_marker(output: &str) -> bool {
 fn has_language_server_help_marker(output: &str) -> bool {
     output.contains("-app_data_dir")
         && (output.contains("antigravity") || output.contains("GeminiDir"))
-}
-
-/// Captures combined stdout and stderr from a local binary under a strict byte
-/// and wall-clock budget (needed because Go's `flag` package prints `--help` to stderr).
-fn bounded_command_combined(
-    executable: &Path,
-    arguments: &[&str],
-    deadline: Instant,
-) -> Result<(i32, String), InstallError> {
-    let (mut reader, writer) = UnixStream::pair().map_err(map_io)?;
-    if Instant::now() >= deadline {
-        return Err(InstallError::ResourceExhausted);
-    }
-    reader.set_nonblocking(true).map_err(map_io)?;
-    let stderr_writer = writer.try_clone().map_err(map_io)?;
-    let stdout_fd: OwnedFd = writer.into();
-    let stderr_fd: OwnedFd = stderr_writer.into();
-    let mut command = Command::new(executable);
-    command
-        .args(arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_fd))
-        .stderr(Stdio::from(stderr_fd));
-    let mut child = command.spawn().map_err(map_io)?;
-    drop(command);
-
-    let mut bytes = Vec::new();
-    let mut buffer = [0_u8; 1024];
-    loop {
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    bytes.extend_from_slice(&buffer[..count]);
-                    if bytes.len() > MAX_HELP_BYTES {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(InstallError::ResourceExhausted);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(InstallError::Io);
-                }
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(InstallError::ResourceExhausted);
-        }
-        if let Some(status) = child.try_wait().map_err(map_io)? {
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        bytes.extend_from_slice(&buffer[..count]);
-                        if bytes.len() > MAX_HELP_BYTES {
-                            return Err(InstallError::ResourceExhausted);
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => return Err(InstallError::Io),
-                }
-            }
-            return Ok((
-                status.code().unwrap_or(-1),
-                String::from_utf8(bytes).map_err(|_| InstallError::InvalidType)?,
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 fn compare_semver(a: &str, b: &str) -> Ordering {
@@ -482,10 +343,6 @@ fn compare_semver(a: &str, b: &str) -> Ordering {
 
 fn cmp_numeric_str(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-}
-
-fn map_io(_: io::Error) -> InstallError {
-    InstallError::Io
 }
 
 #[cfg(test)]

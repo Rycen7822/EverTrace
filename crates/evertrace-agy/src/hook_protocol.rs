@@ -158,51 +158,49 @@ impl AgyHookEvent {
 
     /// Converts AGY `PreToolUse` / `PostToolUse` into EverTrace's canonical `NativeToolUse`.
     pub fn to_native_tool_use(&self) -> Option<NativeToolUse<Value>> {
-        match self {
+        let (common, tool_call, step_idx, hook_event_name, tool_response) = match self {
             Self::PreToolUse {
                 common,
                 tool_call,
                 step_idx,
-            } => Some(NativeToolUse {
-                host_kind: NativeHostKind::Agy,
-                cwd: common.cwd.clone(),
-                hook_event_name: NativeToolUseEvent::PreToolUse,
-                model: common.effective_model().to_owned(),
-                permission_mode: NativePermissionMode::Default,
-                session_id: common.conversation_id.clone(),
-                tool_input: tool_call.args.clone(),
-                tool_response: None,
-                tool_name: tool_call.name.clone(),
-                tool_use_id: tool_call.id.clone(),
-                transcript_path: common.canonical_transcript_path(),
-                turn_id: format!("step-{step_idx}"),
-                agent_id: None,
-                agent_type: None,
-            }),
+            } => (
+                common,
+                tool_call,
+                *step_idx,
+                NativeToolUseEvent::PreToolUse,
+                None,
+            ),
             Self::PostToolUse {
                 common,
                 tool_call,
                 step_idx,
                 error,
                 ..
-            } => Some(NativeToolUse {
-                host_kind: NativeHostKind::Agy,
-                cwd: common.cwd.clone(),
-                hook_event_name: NativeToolUseEvent::PostToolUse,
-                model: common.effective_model().to_owned(),
-                permission_mode: NativePermissionMode::Default,
-                session_id: common.conversation_id.clone(),
-                tool_input: tool_call.args.clone(),
-                tool_response: Some(json!({ "error": error })),
-                tool_name: tool_call.name.clone(),
-                tool_use_id: tool_call.id.clone(),
-                transcript_path: common.canonical_transcript_path(),
-                turn_id: format!("step-{step_idx}"),
-                agent_id: None,
-                agent_type: None,
-            }),
-            _ => None,
-        }
+            } => (
+                common,
+                tool_call,
+                *step_idx,
+                NativeToolUseEvent::PostToolUse,
+                Some(json!({ "error": error })),
+            ),
+            _ => return None,
+        };
+        Some(NativeToolUse {
+            host_kind: NativeHostKind::Agy,
+            cwd: common.cwd.clone(),
+            hook_event_name,
+            model: common.effective_model().to_owned(),
+            permission_mode: NativePermissionMode::Default,
+            session_id: common.conversation_id.clone(),
+            tool_input: tool_call.args.clone(),
+            tool_response,
+            tool_name: tool_call.name.clone(),
+            tool_use_id: tool_call.id.clone(),
+            transcript_path: common.canonical_transcript_path(),
+            turn_id: format!("step-{step_idx}"),
+            agent_id: None,
+            agent_type: None,
+        })
     }
 
     pub fn to_native_session_start(&self) -> Option<NativeSessionStart> {
@@ -233,11 +231,7 @@ impl AgyHookEvent {
         };
         let reason = termination_reason
             .as_deref()
-            .filter(|value| {
-                !value.is_empty()
-                    && value.len() <= MAX_REASON_BYTES
-                    && !value.chars().any(char::is_control)
-            })
+            .filter(|value| valid_bounded_text(value, MAX_REASON_BYTES))
             .map(ToOwned::to_owned);
         Some(NativeStop {
             host_kind: NativeHostKind::Agy,
@@ -274,21 +268,19 @@ pub fn eager_evertrace_server_name(tool_name: &str) -> Option<&str> {
     is_evertrace_server_name(server).then_some(server)
 }
 
+fn evertrace_lazy_server_name(args: &Value) -> Option<&str> {
+    let obj = args.as_object()?;
+    let server = obj.get("ServerName").and_then(Value::as_str)?;
+    (is_evertrace_server_name(server)
+        && obj.get("ToolName").and_then(Value::as_str) == Some("evertrace"))
+    .then_some(server)
+}
+
 /// Fast check for whether a tool invocation targets EverTrace MCP (Lazy or Eager).
 pub fn is_evertrace_mcp_tool_call(tool_name: &str, tool_args: Option<&Value>) -> bool {
-    if eager_evertrace_server_name(tool_name).is_some() {
-        return true;
-    }
-    if tool_name != "call_mcp_tool" {
-        return false;
-    }
-    let Some(obj) = tool_args.and_then(Value::as_object) else {
-        return false;
-    };
-    obj.get("ServerName")
-        .and_then(Value::as_str)
-        .is_some_and(is_evertrace_server_name)
-        && obj.get("ToolName").and_then(Value::as_str) == Some("evertrace")
+    eager_evertrace_server_name(tool_name).is_some()
+        || (tool_name == "call_mcp_tool"
+            && tool_args.and_then(evertrace_lazy_server_name).is_some())
 }
 
 impl AgyToolCall {
@@ -296,19 +288,11 @@ impl AgyToolCall {
     /// Eager `mcp_<server>_evertrace`. Returns `Ok(None)` for non-EverTrace tools.
     pub fn extract_evertrace_call(&self) -> Result<Option<AgyEvertraceCall>, AgyHookError> {
         if self.name == "call_mcp_tool" {
-            let Some(obj) = self.args.as_object() else {
+            let Some(server) = evertrace_lazy_server_name(&self.args) else {
                 return Ok(None);
             };
-            let Some(server) = obj.get("ServerName").and_then(Value::as_str) else {
-                return Ok(None);
-            };
-            let Some(tool) = obj.get("ToolName").and_then(Value::as_str) else {
-                return Ok(None);
-            };
-            if !is_evertrace_server_name(server) || tool != "evertrace" {
-                return Ok(None);
-            }
-            let arguments = obj
+            let arguments = self
+                .args
                 .get("Arguments")
                 .ok_or(AgyHookError::InvalidMcpArguments)?;
             let call = parse_canonical_binding_call(arguments, false)?;
@@ -576,20 +560,23 @@ fn validate_common(raw: RawAgyHookCommon) -> Result<AgyHookCommon, AgyHookError>
         return Err(AgyHookError::InvalidField);
     }
     let transcript_path = non_empty(raw.transcript_path);
-    if let Some(path) = transcript_path.as_deref()
-        && (path.len() > MAX_PATH_BYTES || path.chars().any(char::is_control))
+    if transcript_path
+        .as_deref()
+        .is_some_and(|path| !valid_bounded_text(path, MAX_PATH_BYTES))
     {
         return Err(AgyHookError::InvalidField);
     }
     let artifact_directory_path = non_empty(raw.artifact_directory_path);
-    if let Some(path) = artifact_directory_path.as_deref()
-        && (path.len() > MAX_PATH_BYTES || path.chars().any(char::is_control))
+    if artifact_directory_path
+        .as_deref()
+        .is_some_and(|path| !valid_bounded_text(path, MAX_PATH_BYTES))
     {
         return Err(AgyHookError::InvalidField);
     }
     let model_name = non_empty(raw.model_name);
-    if let Some(model) = model_name.as_deref()
-        && (model.len() > MAX_MODEL_BYTES || model.chars().any(char::is_control))
+    if model_name
+        .as_deref()
+        .is_some_and(|model| !valid_bounded_text(model, MAX_MODEL_BYTES))
     {
         return Err(AgyHookError::InvalidField);
     }
@@ -607,16 +594,15 @@ fn validate_common(raw: RawAgyHookCommon) -> Result<AgyHookCommon, AgyHookError>
 }
 
 fn validate_tool_call(call: &AgyToolCall) -> Result<(), AgyHookError> {
-    if call.id.is_empty()
-        || call.id.len() > MAX_ID_BYTES
-        || call.id.chars().any(char::is_control)
-        || call.name.is_empty()
-        || call.name.len() > MAX_ID_BYTES
-        || call.name.chars().any(char::is_control)
+    if !valid_bounded_text(&call.id, MAX_ID_BYTES) || !valid_bounded_text(&call.name, MAX_ID_BYTES)
     {
         return Err(AgyHookError::InvalidField);
     }
     Ok(())
+}
+
+fn valid_bounded_text(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {

@@ -137,8 +137,14 @@ pub fn parse_agy_path_manifest(
     boundary_root: &Path,
 ) -> Result<AgyManifestSelection, InventoryParseError> {
     let _ = kind;
-    let base_dir = exact_normalized_abs(base_dir).ok_or(InventoryParseError)?;
-    let boundary_root = exact_normalized_abs(boundary_root).ok_or(InventoryParseError)?;
+    let base_dir = base_dir
+        .to_str()
+        .and_then(normalize_lexical_absolute)
+        .ok_or(InventoryParseError)?;
+    let boundary_root = boundary_root
+        .to_str()
+        .and_then(normalize_lexical_absolute)
+        .ok_or(InventoryParseError)?;
     if !base_dir.starts_with(&boundary_root) {
         return Err(InventoryParseError);
     }
@@ -231,9 +237,18 @@ pub fn agy_finite_asset_plan(
     worktree_root: &Path,
     cwd: &Path,
 ) -> Result<AgyFiniteAssetPlan, InventoryParseError> {
-    let config_dir = exact_normalized_abs(config_dir).ok_or(InventoryParseError)?;
-    let worktree_root = exact_normalized_abs(worktree_root).ok_or(InventoryParseError)?;
-    let cwd = exact_normalized_abs(cwd).ok_or(InventoryParseError)?;
+    let config_dir = config_dir
+        .to_str()
+        .and_then(normalize_lexical_absolute)
+        .ok_or(InventoryParseError)?;
+    let worktree_root = worktree_root
+        .to_str()
+        .and_then(normalize_lexical_absolute)
+        .ok_or(InventoryParseError)?;
+    let cwd = cwd
+        .to_str()
+        .and_then(normalize_lexical_absolute)
+        .ok_or(InventoryParseError)?;
     if !cwd.starts_with(&worktree_root) {
         return Err(InventoryParseError);
     }
@@ -286,44 +301,19 @@ pub fn agy_finite_asset_plan(
                 InventorySourceScope::User,
                 gemini_dir.join("AGENTS.md"),
             );
-            add_checked_root(
+            add_rules_and_skills_roots(
                 &mut plan,
                 InventorySourceScope::User,
-                InventoryAssetKind::Instruction,
-                AgyResourceKind::Rules,
-                config_dir.join("rules"),
-                &allowed_uids,
-            );
-            add_checked_root(
-                &mut plan,
-                InventorySourceScope::User,
-                InventoryAssetKind::Skill,
-                AgyResourceKind::Skills,
-                config_dir.join("skills"),
+                &config_dir,
                 &allowed_uids,
             );
 
             let config_json = config_dir.join(AGY_GLOBAL_CONFIG_FILE);
-            match read_safe_optional_file(&config_json, &allowed_uids, MAX_MANIFEST_BYTES) {
-                Ok(Some((bytes, id))) => {
-                    push_inspected_entry(
-                        &mut plan.inspected_files,
-                        config_json,
-                        Some(id),
-                        &mut plan.selections_observed,
-                    );
-                    match AgyGlobalPluginConfig::parse(&bytes) {
-                        Ok(parsed) => global_cfg = parsed,
-                        Err(_) => plan.selections_observed = false,
-                    }
+            if let Some(bytes) = inspect_optional_file(config_json, &allowed_uids, &mut plan) {
+                match AgyGlobalPluginConfig::parse(&bytes) {
+                    Ok(parsed) => global_cfg = parsed,
+                    Err(_) => plan.selections_observed = false,
                 }
-                Ok(None) => push_inspected_entry(
-                    &mut plan.inspected_files,
-                    config_json,
-                    None,
-                    &mut plan.selections_observed,
-                ),
-                Err(_) => plan.selections_observed = false,
             }
 
             discover_plugins_dir(
@@ -417,20 +407,10 @@ pub fn agy_finite_asset_plan(
                         Some(dot_id),
                         &mut plan.selections_observed,
                     );
-                    add_checked_root(
+                    add_rules_and_skills_roots(
                         &mut plan,
                         InventorySourceScope::Repository,
-                        InventoryAssetKind::Instruction,
-                        AgyResourceKind::Rules,
-                        dot_dir.join("rules"),
-                        &allowed_uids,
-                    );
-                    add_checked_root(
-                        &mut plan,
-                        InventorySourceScope::Repository,
-                        InventoryAssetKind::Skill,
-                        AgyResourceKind::Skills,
-                        dot_dir.join("skills"),
+                        &dot_dir,
                         &allowed_uids,
                     );
                     discover_plugins_dir(
@@ -585,26 +565,104 @@ fn discover_plugins_dir(
                         let scope = InventorySourceScope::Plugin {
                             plugin_id: dir_name.to_owned(),
                         };
-                        add_checked_root(
-                            plan,
-                            scope.clone(),
-                            InventoryAssetKind::Instruction,
-                            AgyResourceKind::Rules,
-                            plugin_dir.join("rules"),
-                            allowed_uids,
-                        );
-                        add_checked_root(
-                            plan,
-                            scope,
-                            InventoryAssetKind::Skill,
-                            AgyResourceKind::Skills,
-                            plugin_dir.join("skills"),
-                            allowed_uids,
-                        );
+                        add_rules_and_skills_roots(plan, scope, &plugin_dir, allowed_uids);
                     }
                 }
             }
         }
+    }
+}
+
+fn add_rules_and_skills_roots(
+    plan: &mut AgyFiniteAssetPlan,
+    scope: InventorySourceScope,
+    base_dir: &Path,
+    allowed_uids: &[u32],
+) {
+    add_checked_root(
+        plan,
+        scope.clone(),
+        InventoryAssetKind::Instruction,
+        AgyResourceKind::Rules,
+        base_dir.join("rules"),
+        allowed_uids,
+    );
+    add_checked_root(
+        plan,
+        scope,
+        InventoryAssetKind::Skill,
+        AgyResourceKind::Skills,
+        base_dir.join("skills"),
+        allowed_uids,
+    );
+}
+
+fn inspect_optional_file(
+    path: PathBuf,
+    allowed_uids: &[u32],
+    plan: &mut AgyFiniteAssetPlan,
+) -> Option<Vec<u8>> {
+    match read_safe_optional_file(&path, allowed_uids, MAX_MANIFEST_BYTES) {
+        Ok(Some((bytes, id))) => {
+            push_inspected_entry(
+                &mut plan.inspected_files,
+                path,
+                Some(id),
+                &mut plan.selections_observed,
+            );
+            Some(bytes)
+        }
+        Ok(None) => {
+            push_inspected_entry(
+                &mut plan.inspected_files,
+                path,
+                None,
+                &mut plan.selections_observed,
+            );
+            None
+        }
+        Err(_) => {
+            plan.selections_observed = false;
+            None
+        }
+    }
+}
+
+fn inspect_path_manifest(
+    manifest_path: PathBuf,
+    kind: AgyManifestKind,
+    base_dir: &Path,
+    boundary_root: &Path,
+    allowed_uids: &[u32],
+    plan: &mut AgyFiniteAssetPlan,
+    mut on_resolved: impl FnMut(PathBuf, &mut AgyFiniteAssetPlan),
+) {
+    let Some(bytes) = inspect_optional_file(manifest_path, allowed_uids, plan) else {
+        return;
+    };
+    let Ok(selection) = parse_agy_path_manifest(&bytes, kind, base_dir, boundary_root) else {
+        plan.selections_observed = false;
+        return;
+    };
+    if !selection.observed {
+        plan.selections_observed = false;
+    }
+    for candidate in selection.paths {
+        if !ancestors_are_real_dirs(&candidate, true).unwrap_or(false) {
+            plan.selections_observed = false;
+            continue;
+        }
+        let Ok(resolved) =
+            resolve_with_boundary_fallback(&candidate, base_dir, boundary_root, plan)
+        else {
+            plan.selections_observed = false;
+            continue;
+        };
+        if !ancestors_are_real_dirs(&resolved, true).unwrap_or(false) {
+            plan.selections_observed = false;
+            continue;
+        }
+        on_resolved(resolved, plan);
     }
 }
 
@@ -617,135 +675,50 @@ fn inspect_manifest_files(
     global_cfg: &AgyGlobalPluginConfig,
     plan: &mut AgyFiniteAssetPlan,
 ) {
-    let skills_manifest = manifest_dir.join(AGY_SKILLS_MANIFEST_FILE);
-    match read_safe_optional_file(&skills_manifest, allowed_uids, MAX_MANIFEST_BYTES) {
-        Ok(None) => push_inspected_entry(
-            &mut plan.inspected_files,
-            skills_manifest,
-            None,
-            &mut plan.selections_observed,
-        ),
-        Err(_) => plan.selections_observed = false,
-        Ok(Some((bytes, id))) => {
-            push_inspected_entry(
-                &mut plan.inspected_files,
-                skills_manifest,
-                Some(id),
-                &mut plan.selections_observed,
+    inspect_path_manifest(
+        manifest_dir.join(AGY_SKILLS_MANIFEST_FILE),
+        AgyManifestKind::Skills,
+        base_dir,
+        boundary_root,
+        allowed_uids,
+        plan,
+        |resolved, plan| {
+            add_checked_root(
+                plan,
+                scope.clone(),
+                InventoryAssetKind::Skill,
+                AgyResourceKind::Skills,
+                resolved,
+                allowed_uids,
             );
-            match parse_agy_path_manifest(&bytes, AgyManifestKind::Skills, base_dir, boundary_root)
-            {
-                Err(_) => plan.selections_observed = false,
-                Ok(selection) => {
-                    if !selection.observed {
-                        plan.selections_observed = false;
-                    }
-                    for candidate in selection.paths {
-                        if !ancestors_are_real_dirs(&candidate, true).unwrap_or(false) {
-                            plan.selections_observed = false;
-                            continue;
-                        }
-                        let Ok(resolved) = resolve_with_boundary_fallback(
-                            &candidate,
-                            base_dir,
-                            boundary_root,
-                            plan,
-                        ) else {
-                            plan.selections_observed = false;
-                            continue;
-                        };
-                        if !ancestors_are_real_dirs(&resolved, true).unwrap_or(false) {
-                            plan.selections_observed = false;
-                            continue;
-                        }
-                        add_checked_root(
-                            plan,
-                            scope.clone(),
-                            InventoryAssetKind::Skill,
-                            AgyResourceKind::Skills,
-                            resolved,
-                            allowed_uids,
-                        );
-                    }
-                }
-            }
-        }
-    }
+        },
+    );
 
-    let plugins_manifest = manifest_dir.join(AGY_PLUGINS_MANIFEST_FILE);
-    match read_safe_optional_file(&plugins_manifest, allowed_uids, MAX_MANIFEST_BYTES) {
-        Ok(None) => push_inspected_entry(
-            &mut plan.inspected_files,
-            plugins_manifest,
-            None,
-            &mut plan.selections_observed,
-        ),
-        Err(_) => plan.selections_observed = false,
-        Ok(Some((bytes, id))) => {
-            push_inspected_entry(
-                &mut plan.inspected_files,
-                plugins_manifest,
-                Some(id),
-                &mut plan.selections_observed,
-            );
-            match parse_agy_path_manifest(&bytes, AgyManifestKind::Plugins, base_dir, boundary_root)
+    inspect_path_manifest(
+        manifest_dir.join(AGY_PLUGINS_MANIFEST_FILE),
+        AgyManifestKind::Plugins,
+        base_dir,
+        boundary_root,
+        allowed_uids,
+        plan,
+        |resolved, plan| {
+            if path_present_or_error(&resolved.join(AGY_PLUGIN_MANIFEST_FILE))
+                || has_alternate_plugin_manifest(&resolved)
             {
-                Err(_) => plan.selections_observed = false,
-                Ok(selection) => {
-                    if !selection.observed {
-                        plan.selections_observed = false;
-                    }
-                    for candidate in selection.paths {
-                        if !ancestors_are_real_dirs(&candidate, true).unwrap_or(false) {
-                            plan.selections_observed = false;
-                            continue;
-                        }
-                        let Ok(resolved) = resolve_with_boundary_fallback(
-                            &candidate,
-                            base_dir,
-                            boundary_root,
-                            plan,
-                        ) else {
-                            plan.selections_observed = false;
-                            continue;
-                        };
-                        if !ancestors_are_real_dirs(&resolved, true).unwrap_or(false) {
-                            plan.selections_observed = false;
-                            continue;
-                        }
-                        if path_present_or_error(&resolved.join(AGY_PLUGIN_MANIFEST_FILE))
-                            || has_alternate_plugin_manifest(&resolved)
-                        {
-                            plan.selections_observed = false;
-                            continue;
-                        }
-                        discover_plugins_dir(&resolved, allowed_uids, global_cfg, plan);
-                    }
-                }
-            }
-        }
-    }
-
-    let rules_manifest = manifest_dir.join(AGY_RULES_MANIFEST_FILE);
-    match read_safe_optional_file(&rules_manifest, allowed_uids, MAX_MANIFEST_BYTES) {
-        Ok(None) => push_inspected_entry(
-            &mut plan.inspected_files,
-            rules_manifest,
-            None,
-            &mut plan.selections_observed,
-        ),
-        Err(_) => plan.selections_observed = false,
-        Ok(Some((bytes, id))) => {
-            push_inspected_entry(
-                &mut plan.inspected_files,
-                rules_manifest,
-                Some(id),
-                &mut plan.selections_observed,
-            );
-            if !is_empty_rules_manifest(&bytes) {
                 plan.selections_observed = false;
+                return;
             }
-        }
+            discover_plugins_dir(&resolved, allowed_uids, global_cfg, plan);
+        },
+    );
+
+    if let Some(bytes) = inspect_optional_file(
+        manifest_dir.join(AGY_RULES_MANIFEST_FILE),
+        allowed_uids,
+        plan,
+    ) && !is_empty_rules_manifest(&bytes)
+    {
+        plan.selections_observed = false;
     }
 }
 
@@ -884,10 +857,7 @@ fn metadata_identity(meta: &fs::Metadata) -> Result<InventoryPathIdentity, SafeM
 }
 
 fn parse_json_object(bytes: &[u8]) -> Result<serde_json::Map<String, Value>, InventoryParseError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| InventoryParseError)?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let parsed: Value = serde_json::from_str(text).map_err(|_| InventoryParseError)?;
-    parsed.as_object().cloned().ok_or(InventoryParseError)
+    crate::parse_json_object(bytes).ok_or(InventoryParseError)
 }
 
 fn read_safe_optional_file(
@@ -941,12 +911,6 @@ fn resolve_bounded_manifest_path(
     let joined = base_dir.join(rel);
     let normalized = normalize_lexical_absolute(joined.to_str()?)?;
     normalized.starts_with(boundary_root).then_some(normalized)
-}
-
-fn exact_normalized_abs(path: &Path) -> Option<PathBuf> {
-    let raw = path.to_str()?;
-    let normalized = normalize_lexical_absolute(raw)?;
-    (normalized.as_path() == path).then_some(normalized)
 }
 
 fn valid_plugin_id(value: &str) -> bool {

@@ -14,7 +14,7 @@ pub use evertrace_pi::recovery::{
     BashChainSegment, DestructiveClassification, MAX_COMMAND_BYTES, PiBashCommandInput,
     PiBashInputCheck, ProtectedPath, ProtectedPathKind, classify_pi_bash_command, split_bash_chain,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{hook_protocol::is_evertrace_mcp_tool_call, normalize_lexical_absolute};
@@ -122,17 +122,16 @@ pub fn classify_agy_mutation_tool(
     let fp = tool_fingerprint(tool_name, cwd);
     if tool_name.is_empty() || tool_name == "run_command" || is_agy_read_only_tool(tool_name, None)
     {
-        return unsupported(fp, "read_only_tool");
+        return DestructiveClassification::unsupported(fp, "read_only_tool");
     }
-    if cwd.to_str().and_then(normalize_lexical_absolute).as_deref() != Some(cwd)
+    if cwd.to_str().and_then(normalize_lexical_absolute).is_none()
         || worktree_root
             .to_str()
             .and_then(normalize_lexical_absolute)
-            .as_deref()
-            != Some(worktree_root)
+            .is_none()
         || !cwd.starts_with(worktree_root)
     {
-        return unknown(fp, "ambiguous_worktree");
+        return DestructiveClassification::unknown(fp, "ambiguous_worktree");
     }
     DestructiveClassification {
         detection_status: DestructiveDetectionStatus::Matched,
@@ -153,27 +152,23 @@ pub fn classify_agy_pretool_candidate(
     let fp = payload_fingerprint(payload);
     match parse_agy_pretool_payload(payload) {
         Some(AgyPretoolPayload::RunCommand { command, cwd }) => {
-            if let Some(envelope_cwd) = cwd
-                && Path::new(&envelope_cwd) != observed_cwd
-            {
-                return unknown(fp, "host_cwd_mismatch");
-            }
-            let wrapped = json!({ "command": command }).to_string();
-            evertrace_pi::recovery::classify_pi_bash_pretool_candidate(&wrapped, observed_cwd)
+            evertrace_pi::recovery::classify_bash_pretool_command(fp, command, cwd, observed_cwd)
         }
         Some(AgyPretoolPayload::MutationTool { tool_name, cwd }) => {
             if let Some(envelope_cwd) = cwd
                 && Path::new(&envelope_cwd) != observed_cwd
             {
-                return unknown(fp, "host_cwd_mismatch");
+                return DestructiveClassification::unknown(fp, "host_cwd_mismatch");
             }
             let Some(norm_cwd) = observed_cwd.to_str().and_then(normalize_lexical_absolute) else {
-                return unknown(fp, "ambiguous_worktree");
+                return DestructiveClassification::unknown(fp, "ambiguous_worktree");
             };
             classify_agy_mutation_tool(&tool_name, &norm_cwd, Path::new("/"))
         }
-        Some(AgyPretoolPayload::ReadOnly) => unsupported(fp, "read_only_tool"),
-        None => unknown(fp, "untyped_or_complex_host_payload"),
+        Some(AgyPretoolPayload::ReadOnly) => {
+            DestructiveClassification::unsupported(fp, "read_only_tool")
+        }
+        None => DestructiveClassification::unknown(fp, "untyped_or_complex_host_payload"),
     }
 }
 
@@ -208,33 +203,10 @@ fn payload_fingerprint(payload: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn unknown(fp: String, reason_code: &'static str) -> DestructiveClassification {
-    DestructiveClassification {
-        detection_status: DestructiveDetectionStatus::Unknown,
-        destructive_class: None,
-        untracked_capture_scope: None,
-        target_worktree: None,
-        target_paths: Vec::new(),
-        command_fingerprint: fp,
-        reason_code,
-    }
-}
-
-fn unsupported(fp: String, reason_code: &'static str) -> DestructiveClassification {
-    DestructiveClassification {
-        detection_status: DestructiveDetectionStatus::Unsupported,
-        destructive_class: None,
-        untracked_capture_scope: None,
-        target_worktree: None,
-        target_paths: Vec::new(),
-        command_fingerprint: fp,
-        reason_code,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::path::PathBuf;
 
     #[test]

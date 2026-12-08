@@ -24,8 +24,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    SafeMetaError, ancestors_are_real_dirs, check_safe_dir, check_safe_file, decode_file_uri,
-    normalize_lexical_absolute, read_safe_optional_bounded_file,
+    SafeMetaError, ancestors_are_real_dirs, check_safe_dir, check_safe_file,
+    check_safe_optional_dir_boundary, decode_file_uri, normalize_lexical_absolute,
+    read_safe_optional_bounded_file,
     trust::{AgyTrustStore, TrustStoreError},
 };
 
@@ -340,16 +341,14 @@ pub fn resolve_project_folder_uri(
         .to_str()
         .ok_or(SummaryReaderError::UnsafePath)?;
     let cfg_norm = normalize_lexical_absolute(cfg_str).ok_or(SummaryReaderError::UnsafePath)?;
-    if !ancestors_are_real_dirs(&cfg_norm, true).map_err(|_| SummaryReaderError::Io)? {
-        return Err(SummaryReaderError::UnsafePath);
-    }
     let uid = current_uid().map_err(|_| SummaryReaderError::Io)?;
     let projects_dir = cfg_norm.join("projects");
     for dir in [&cfg_norm, &projects_dir] {
-        match check_safe_dir(dir, &[uid]) {
-            Ok(_) => {}
-            Err(SafeMetaError::NotFound) => return Ok(Vec::new()),
-            Err(error) => return Err(map_summary_meta_err(error)),
+        if check_safe_optional_dir_boundary(dir, &[uid])
+            .map_err(map_summary_meta_err)?
+            .is_none()
+        {
+            return Ok(Vec::new());
         }
     }
     let project_file = projects_dir.join(format!("{project_id}.json"));

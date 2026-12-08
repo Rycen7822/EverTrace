@@ -731,6 +731,27 @@ fn open_verified_hook_peer(
     Some((budget, hook, environment, home))
 }
 
+fn observe_verified_hook_config_root(
+    peer: NativeHostPeer,
+    deadline: Instant,
+    resolve_and_verify: impl FnOnce(
+        &[u8],
+        &Path,
+        u32,
+    ) -> Option<(
+        PathBuf,
+        evertrace_codex::install::InstalledWiringTargets,
+    )>,
+) -> Option<PathBuf> {
+    let (mut budget, hook, environment, home) = open_verified_hook_peer(peer, deadline)?;
+    let (config_root, targets) = resolve_and_verify(&environment, &home, hook.owner.0)?;
+    if file_identity(&targets.hook)? != hook.executable {
+        return None;
+    }
+    hook.revalidate(&mut budget)?;
+    Some(config_root)
+}
+
 /// Resolves and verifies the running Pi `agent_dir` for a hook peer connecting over UDS.
 ///
 /// Only accepts a peer owned by the daemon's user in the same namespaces whose executable matches
@@ -742,16 +763,14 @@ pub fn observe_verified_pi_hook_config_root(
     config_path: &Path,
     deadline: Instant,
 ) -> Option<PathBuf> {
-    let (mut budget, hook, environment, home) = open_verified_hook_peer(peer, deadline)?;
-    let agent_dir = resolve_pi_agent_dir_env(&environment, &home)?;
-    let mcp_json = agent_dir.join("mcp.json");
-    let targets =
-        evertrace_pi::install::installed_wiring_targets(data_root, config_path, &mcp_json).ok()?;
-    if file_identity(&targets.hook)? != hook.executable {
-        return None;
-    }
-    hook.revalidate(&mut budget)?;
-    Some(agent_dir)
+    observe_verified_hook_config_root(peer, deadline, |environment, home, _| {
+        let agent_dir = resolve_pi_agent_dir_env(environment, home)?;
+        let mcp_json = agent_dir.join("mcp.json");
+        let targets =
+            evertrace_pi::install::installed_wiring_targets(data_root, config_path, &mcp_json)
+                .ok()?;
+        Some((agent_dir, targets))
+    })
 }
 
 /// Resolves and verifies the running Antigravity (AGY) `~/.gemini/config` directory for
@@ -766,21 +785,18 @@ pub fn observe_verified_agy_hook_config_root(
     config_path: &Path,
     deadline: Instant,
 ) -> Option<PathBuf> {
-    let (mut budget, hook, environment, home) = open_verified_hook_peer(peer, deadline)?;
-    let config_dir = resolve_agy_config_dir_env(&environment, &home)?;
-    validate_dir_chain(&config_dir, hook.owner.0, false)?;
-    let mcp_config = config_dir
-        .join("plugins")
-        .join(evertrace_agy::AGY_PLUGIN_NAME)
-        .join("mcp_config.json");
-    let targets =
-        evertrace_agy::install::installed_wiring_targets(data_root, config_path, &mcp_config)
-            .ok()?;
-    if file_identity(&targets.hook)? != hook.executable {
-        return None;
-    }
-    hook.revalidate(&mut budget)?;
-    Some(config_dir)
+    observe_verified_hook_config_root(peer, deadline, |environment, home, owner_uid| {
+        let config_dir = resolve_agy_config_dir_env(environment, home)?;
+        validate_dir_chain(&config_dir, owner_uid, false)?;
+        let mcp_config = config_dir
+            .join("plugins")
+            .join(evertrace_agy::AGY_PLUGIN_NAME)
+            .join("mcp_config.json");
+        let targets =
+            evertrace_agy::install::installed_wiring_targets(data_root, config_path, &mcp_config)
+                .ok()?;
+        Some((config_dir, targets))
+    })
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1092,11 +1108,7 @@ fn classify_pi_host_shape(
 }
 
 fn environment_path(bytes: &[u8], key: &[u8]) -> Option<PathBuf> {
-    let mut values = bytes
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| entry.strip_prefix(key));
-    let path = absolute(std::str::from_utf8(values.next()?).ok()?)?;
-    values.next().is_none().then_some(path)
+    absolute(optional_env_value(bytes, key)??)
 }
 
 fn source_selections(args: &[&str]) -> (Option<String>, bool) {

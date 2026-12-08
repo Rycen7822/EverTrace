@@ -1581,7 +1581,7 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
     assert!(!fresh_path.exists());
     assert!(
         catalog
-            .register_pending_fresh_pi_session(
+            .register_pending_fresh_session(
                 &base_report,
                 fresh_id,
                 fresh_path.to_str().unwrap(),
@@ -1670,7 +1670,7 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
     let race_path = project_dir.join(format!("2026-10-18T12-36-00-000Z_{race_id}.jsonl"));
     assert!(
         catalog
-            .register_pending_fresh_pi_session(
+            .register_pending_fresh_session(
                 &base_report,
                 race_id,
                 race_path.to_str().unwrap(),
@@ -1731,7 +1731,7 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
     );
     assert!(
         !catalog
-            .register_pending_fresh_pi_session(
+            .register_pending_fresh_session(
                 &base_report,
                 resume_id,
                 resume_path.to_str().unwrap(),
@@ -1773,7 +1773,7 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
     let fork_path = project_dir.join(format!("2026-10-18T12-38-00-000Z_{fork_id}.jsonl"));
     assert!(
         catalog
-            .register_pending_fresh_pi_session(
+            .register_pending_fresh_session(
                 &base_report,
                 fork_id,
                 fork_path.to_str().unwrap(),

@@ -1539,6 +1539,11 @@ _META_TYPE_LABELS = {
     "compaction": "上下文压缩",
     "branch_summary": "分支摘要",
 }
+_AGY_META_TYPE_LABELS = {
+    "SYSTEM_MESSAGE": "系统消息",
+    "CHECKPOINT": "上下文压缩",
+    "ERROR_MESSAGE": "错误消息",
+}
 _RE_JSON_STR_FIELD = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"((?:\\.|[^"\\])*)"')
 _RE_JSON_TRUNC_FIELD = re.compile(r'"(text|message|output|summary|command|content)"\s*:\s*"((?:\\.|[^"\\])*)')
 _RE_AGY_STRIP_BLOCKS = re.compile(
@@ -1600,10 +1605,9 @@ def _parse_truncated_jsonl(stripped):
         body = _strip_agy_generic_timestamps(_first_trunc_field(stripped, "content"))
         suffix = " · 失败" if fields.get("error") else ""
         return _jsonl_turn("tool", f"工具返回{suffix}", body or fields.get("error") or "（长工具输出预览截断）", ts)
-    if top_type in ("SYSTEM_MESSAGE", "CHECKPOINT", "ERROR_MESSAGE"):
-        labels = {"SYSTEM_MESSAGE": "系统消息", "CHECKPOINT": "上下文压缩", "ERROR_MESSAGE": "错误消息"}
-        body = _first_trunc_field(stripped, "content") or fields.get("error") or labels[top_type]
-        return _jsonl_turn("system", labels[top_type], body, ts, is_meta=True)
+    if top_type in _AGY_META_TYPE_LABELS:
+        body = _first_trunc_field(stripped, "content") or fields.get("error") or _AGY_META_TYPE_LABELS[top_type]
+        return _jsonl_turn("system", _AGY_META_TYPE_LABELS[top_type], body, ts, is_meta=True)
     if top_type == "custom" or top_type in _META_TYPE_LABELS:
         ctype = fields.get("customType") or "custom"
         label = f"扩展状态 · {ctype}" if top_type == "custom" else _META_TYPE_LABELS[top_type]
@@ -1706,10 +1710,9 @@ def _human_jsonl(text):
         err = str(obj.get("error") or "").strip()
         body = _strip_agy_generic_timestamps(str(obj.get("content") or "")) or err
         return _jsonl_turn("tool", "工具返回 · 失败" if err else "工具返回", body or "（无文本输出）", agy_ts)
-    if top_type in ("SYSTEM_MESSAGE", "CHECKPOINT", "ERROR_MESSAGE"):
-        labels = {"SYSTEM_MESSAGE": "系统消息", "CHECKPOINT": "上下文压缩", "ERROR_MESSAGE": "错误消息"}
+    if top_type in _AGY_META_TYPE_LABELS:
         body = str(obj.get("content") or obj.get("error") or "").strip()
-        return _jsonl_turn("system", labels[top_type], body or labels[top_type], agy_ts, is_meta=True)
+        return _jsonl_turn("system", _AGY_META_TYPE_LABELS[top_type], body or _AGY_META_TYPE_LABELS[top_type], agy_ts, is_meta=True)
     # Codex rollout JSONL format
     payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
     ptype = payload.get("type") or top_type

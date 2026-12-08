@@ -8,10 +8,10 @@ use std::{
     collections::BTreeMap,
     fs, io,
     os::unix::fs::MetadataExt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
-use evertrace_codex::install::current_uid;
+use evertrace_codex::{binding::normalize_lexical_absolute, install::current_uid};
 use serde_json::Value;
 
 const MAX_TRUST_FILE_BYTES: u64 = 1024 * 1024;
@@ -177,30 +177,6 @@ impl PiTrustStore {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-}
-
-pub(crate) fn normalize_lexical_absolute(raw: &str) -> Option<PathBuf> {
-    if raw.is_empty()
-        || raw.len() > 4096
-        || raw.chars().any(char::is_control)
-        || raw.split('/').any(|seg| matches!(seg, "." | ".."))
-    {
-        return None;
-    }
-    let path = Path::new(raw);
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
-                normalized.push(component.as_os_str());
-            }
-            Component::CurDir | Component::ParentDir => return None,
-        }
-    }
-    Some(normalized)
 }
 
 #[cfg(test)]

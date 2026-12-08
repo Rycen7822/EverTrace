@@ -1,5 +1,5 @@
 use std::{
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     str::FromStr,
 };
 
@@ -428,6 +428,24 @@ pub fn valid_lexical_absolute_path(value: &str) -> bool {
                 Component::RootDir | Component::Prefix(_) | Component::Normal(_)
             )
         })
+}
+
+pub fn normalize_lexical_absolute(raw: &str) -> Option<PathBuf> {
+    if !valid_lexical_absolute_path(raw)
+        || raw.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir | Component::ParentDir => return None,
+        }
+    }
+    Some(normalized)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

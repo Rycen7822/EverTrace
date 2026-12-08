@@ -70,9 +70,8 @@ struct CaptureAndCommitContext<'a> {
 
 enum ParsedRecoveryCommand {
     Codex(evertrace_codex::recovery::CodexLocalCommandPayload),
-    PiBash { command: String, cwd: String },
+    ShellChain { command: String, cwd: String },
     PiCustomTool { tool_name: String, cwd: String },
-    AgyRunCommand { command: String, cwd: String },
     AgyMutationTool { tool_name: String, cwd: String },
 }
 
@@ -80,47 +79,59 @@ impl ParsedRecoveryCommand {
     fn cwd(&self) -> &str {
         match self {
             Self::Codex(command) => &command.cwd,
-            Self::PiBash { cwd, .. }
+            Self::ShellChain { cwd, .. }
             | Self::PiCustomTool { cwd, .. }
-            | Self::AgyRunCommand { cwd, .. }
             | Self::AgyMutationTool { cwd, .. } => cwd,
         }
     }
 }
 
-fn parse_pi_barrier_payload(raw: &str, observed_cwd: &str) -> Option<ParsedRecoveryCommand> {
-    match evertrace_pi::recovery::parse_pi_pretool_payload(raw)? {
-        evertrace_pi::recovery::PiPretoolPayload::Bash { command, cwd } => {
-            Some(ParsedRecoveryCommand::PiBash {
-                command,
-                cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
-            })
+fn parse_barrier_payload(
+    source_kind: evertrace_domain::evidence::EvidenceSourceKind,
+    raw: &str,
+    observed_cwd: &str,
+) -> Option<ParsedRecoveryCommand> {
+    let resolve_cwd = |cwd: Option<String>| cwd.unwrap_or_else(|| observed_cwd.to_owned());
+    match source_kind {
+        evertrace_domain::evidence::EvidenceSourceKind::CodexHook => {
+            evertrace_codex::recovery::parse_codex_pretool_payload(raw)
+                .map(ParsedRecoveryCommand::Codex)
         }
-        evertrace_pi::recovery::PiPretoolPayload::CustomTool { tool_name, cwd } => {
-            Some(ParsedRecoveryCommand::PiCustomTool {
-                tool_name,
-                cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
-            })
+        evertrace_domain::evidence::EvidenceSourceKind::PiHook => {
+            match evertrace_pi::recovery::parse_pi_pretool_payload(raw)? {
+                evertrace_pi::recovery::PiPretoolPayload::Bash { command, cwd } => {
+                    Some(ParsedRecoveryCommand::ShellChain {
+                        command,
+                        cwd: resolve_cwd(cwd),
+                    })
+                }
+                evertrace_pi::recovery::PiPretoolPayload::CustomTool { tool_name, cwd } => {
+                    Some(ParsedRecoveryCommand::PiCustomTool {
+                        tool_name,
+                        cwd: resolve_cwd(cwd),
+                    })
+                }
+                evertrace_pi::recovery::PiPretoolPayload::ReadOnly => None,
+            }
         }
-        evertrace_pi::recovery::PiPretoolPayload::ReadOnly => None,
-    }
-}
-
-fn parse_agy_barrier_payload(raw: &str, observed_cwd: &str) -> Option<ParsedRecoveryCommand> {
-    match evertrace_agy::recovery::parse_agy_pretool_payload(raw)? {
-        evertrace_agy::recovery::AgyPretoolPayload::RunCommand { command, cwd } => {
-            Some(ParsedRecoveryCommand::AgyRunCommand {
-                command,
-                cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
-            })
+        evertrace_domain::evidence::EvidenceSourceKind::AgyHook => {
+            match evertrace_agy::recovery::parse_agy_pretool_payload(raw)? {
+                evertrace_agy::recovery::AgyPretoolPayload::RunCommand { command, cwd } => {
+                    Some(ParsedRecoveryCommand::ShellChain {
+                        command,
+                        cwd: resolve_cwd(cwd),
+                    })
+                }
+                evertrace_agy::recovery::AgyPretoolPayload::MutationTool { tool_name, cwd } => {
+                    Some(ParsedRecoveryCommand::AgyMutationTool {
+                        tool_name,
+                        cwd: resolve_cwd(cwd),
+                    })
+                }
+                evertrace_agy::recovery::AgyPretoolPayload::ReadOnly => None,
+            }
         }
-        evertrace_agy::recovery::AgyPretoolPayload::MutationTool { tool_name, cwd } => {
-            Some(ParsedRecoveryCommand::AgyMutationTool {
-                tool_name,
-                cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
-            })
-        }
-        evertrace_agy::recovery::AgyPretoolPayload::ReadOnly => None,
+        _ => None,
     }
 }
 
@@ -143,7 +154,7 @@ fn classify_recovery_command(
                 },
             )
         }
-        ParsedRecoveryCommand::PiBash { command, cwd } => {
+        ParsedRecoveryCommand::ShellChain { command, cwd } => {
             evertrace_pi::recovery::classify_pi_bash_command(
                 &evertrace_pi::recovery::PiBashCommandInput {
                     command: command.clone(),
@@ -159,17 +170,6 @@ fn classify_recovery_command(
                 tool_name,
                 std::path::Path::new(cwd),
                 &worktree_root,
-            )
-        }
-        ParsedRecoveryCommand::AgyRunCommand { command, cwd } => {
-            evertrace_agy::recovery::classify_agy_run_command(
-                &evertrace_agy::recovery::PiBashCommandInput {
-                    command: command.clone(),
-                    cwd: std::path::PathBuf::from(cwd),
-                    worktree_root,
-                    known_worktree_roots,
-                    protected_paths,
-                },
             )
         }
         ParsedRecoveryCommand::AgyMutationTool { tool_name, cwd } => {
@@ -447,23 +447,8 @@ impl RecoveryBarrierService {
         {
             return Err(RecoveryError::NotAdmitted);
         }
-        let command = match body.source_kind {
-            evertrace_domain::evidence::EvidenceSourceKind::CodexHook => {
-                ParsedRecoveryCommand::Codex(
-                    evertrace_codex::recovery::parse_codex_pretool_payload(raw)
-                        .ok_or(RecoveryError::NotAdmitted)?,
-                )
-            }
-            evertrace_domain::evidence::EvidenceSourceKind::PiHook => {
-                parse_pi_barrier_payload(raw, &candidate.observed_cwd)
-                    .ok_or(RecoveryError::NotAdmitted)?
-            }
-            evertrace_domain::evidence::EvidenceSourceKind::AgyHook => {
-                parse_agy_barrier_payload(raw, &candidate.observed_cwd)
-                    .ok_or(RecoveryError::NotAdmitted)?
-            }
-            _ => return Err(RecoveryError::NotAdmitted),
-        };
+        let command = parse_barrier_payload(body.source_kind, raw, &candidate.observed_cwd)
+            .ok_or(RecoveryError::NotAdmitted)?;
         if command.cwd() != candidate.observed_cwd
             || !std::path::Path::new(command.cwd()).starts_with(&source_root)
         {
@@ -1185,6 +1170,14 @@ mod tests {
         let worktree = PathBuf::from("/workspace/repo");
         let observed_cwd = "/workspace/repo/src";
 
+        let parse_agy = |raw: &str| {
+            parse_barrier_payload(
+                evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
+                raw,
+                observed_cwd,
+            )
+        };
+
         let reset_raw = serde_json::json!({
             "cwd": observed_cwd,
             "toolCall": {
@@ -1194,7 +1187,7 @@ mod tests {
             }
         })
         .to_string();
-        let reset_cmd = parse_agy_barrier_payload(&reset_raw, observed_cwd).unwrap();
+        let reset_cmd = parse_agy(&reset_raw).unwrap();
         assert_eq!(reset_cmd.cwd(), observed_cwd);
         let reset_cls = classify_recovery_command(
             &reset_cmd,
@@ -1222,7 +1215,7 @@ mod tests {
                 }
             })
             .to_string();
-            let cmd = parse_agy_barrier_payload(&mut_raw, observed_cwd).unwrap();
+            let cmd = parse_agy(&mut_raw).unwrap();
             let cls = classify_recovery_command(
                 &cmd,
                 worktree.clone(),
@@ -1259,7 +1252,7 @@ mod tests {
                 }
             }),
         ] {
-            assert!(parse_agy_barrier_payload(&readonly.to_string(), observed_cwd).is_none());
+            assert!(parse_agy(&readonly.to_string()).is_none());
         }
 
         let outside = serde_json::json!({
@@ -1267,7 +1260,7 @@ mod tests {
             "toolCall": { "id": "c6", "name": "write_file", "args": {} }
         })
         .to_string();
-        let outside_cmd = parse_agy_barrier_payload(&outside, observed_cwd).unwrap();
+        let outside_cmd = parse_agy(&outside).unwrap();
         assert_ne!(outside_cmd.cwd(), observed_cwd);
         let outside_cls =
             classify_recovery_command(&outside_cmd, worktree.clone(), vec![worktree], Vec::new());

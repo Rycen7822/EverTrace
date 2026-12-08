@@ -20,12 +20,8 @@ pub(crate) fn is_expired_distilled_hook_receipt(
     let Some(cutoff_us) = cutoff_us else {
         return false;
     };
-    matches!(
-        receipt.source_kind,
-        evertrace_domain::evidence::EvidenceSourceKind::PiHook
-            | evertrace_domain::evidence::EvidenceSourceKind::CodexHook
-            | evertrace_domain::evidence::EvidenceSourceKind::AgyHook
-    ) && receipt.recorded_at_us < cutoff_us
+    receipt.source_kind.is_host_hook()
+        && receipt.recorded_at_us < cutoff_us
         && distilled_hook_watermarks
             .get(&receipt.source_session_ref)
             .is_some_and(|&wm| source_event_seq <= wm)

@@ -1057,14 +1057,6 @@ impl DirectoryScan {
         path: PathBuf,
         scope: InventorySourceScope,
         depth: usize,
-    ) -> Result<Self, InventoryScanError> {
-        Self::open_with_mode(path, scope, depth, DirectoryScanMode::CodexSkills)
-    }
-
-    fn open_with_mode(
-        path: PathBuf,
-        scope: InventorySourceScope,
-        depth: usize,
         mode: DirectoryScanMode,
     ) -> Result<Self, InventoryScanError> {
         let root = ConfinedRoot::open_external_source(&path)
@@ -1121,11 +1113,12 @@ impl DirectoryScan {
                     if self.depth >= MAX_SKILL_DEPTH {
                         return Err(InventoryScanError::Budget);
                     }
-                    Ok(Some(ScanItem::SkillRoot(
+                    Ok(Some(ScanItem::AssetRoot {
                         path,
-                        self.scope.clone(),
-                        self.depth + 1,
-                    )))
+                        scope: self.scope.clone(),
+                        depth: self.depth + 1,
+                        mode: DirectoryScanMode::CodexSkills,
+                    }))
                 } else if file_type.is_file() && name == "SKILL.md" {
                     Ok(Some(ScanItem::File(
                         path,
@@ -1141,123 +1134,109 @@ impl DirectoryScan {
                 resource_kind,
                 base_dir,
                 ..
-            } => match resource_kind {
-                Some(PiResourceKind::Skills) => {
-                    if file_type.is_dir() {
-                        if self.depth >= MAX_SKILL_DEPTH {
-                            return Err(InventoryScanError::Budget);
+            } => {
+                let pi_file = |path| {
+                    Ok(Some(ScanItem::PiFile {
+                        path,
+                        scope: self.scope.clone(),
+                        asset_kind: *asset_kind,
+                        resource_kind: *resource_kind,
+                        base_dir: base_dir.clone(),
+                    }))
+                };
+                let pi_root = |path, depth| {
+                    Ok(Some(ScanItem::PiAssetRoot {
+                        path,
+                        scope: self.scope.clone(),
+                        asset_kind: *asset_kind,
+                        resource_kind: *resource_kind,
+                        base_dir: base_dir.clone(),
+                        depth,
+                    }))
+                };
+                match resource_kind {
+                    Some(PiResourceKind::Skills) => {
+                        if file_type.is_dir() {
+                            if self.depth >= MAX_SKILL_DEPTH {
+                                return Err(InventoryScanError::Budget);
+                            }
+                            pi_root(path, self.depth + 1)
+                        } else if file_type.is_file()
+                            && (name == "SKILL.md" || (self.depth == 0 && name.ends_with(".md")))
+                        {
+                            pi_file(path)
+                        } else {
+                            Ok(None)
                         }
-                        Ok(Some(ScanItem::PiAssetRoot {
-                            path,
-                            scope: self.scope.clone(),
-                            asset_kind: *asset_kind,
-                            resource_kind: *resource_kind,
-                            base_dir: base_dir.clone(),
-                            depth: self.depth + 1,
-                        }))
-                    } else if file_type.is_file()
-                        && (name == "SKILL.md" || (self.depth == 0 && name.ends_with(".md")))
-                    {
-                        Ok(Some(ScanItem::PiFile {
-                            path,
-                            scope: self.scope.clone(),
-                            asset_kind: *asset_kind,
-                            resource_kind: *resource_kind,
-                            base_dir: base_dir.clone(),
-                        }))
-                    } else {
-                        Ok(None)
                     }
-                }
-                Some(PiResourceKind::Prompts) => {
-                    if self.depth == 0 && file_type.is_file() && name.ends_with(".md") {
-                        Ok(Some(ScanItem::PiFile {
-                            path,
-                            scope: self.scope.clone(),
-                            asset_kind: *asset_kind,
-                            resource_kind: *resource_kind,
-                            base_dir: base_dir.clone(),
-                        }))
-                    } else {
-                        Ok(None)
+                    Some(PiResourceKind::Prompts) => {
+                        if self.depth == 0 && file_type.is_file() && name.ends_with(".md") {
+                            pi_file(path)
+                        } else {
+                            Ok(None)
+                        }
                     }
-                }
-                Some(PiResourceKind::Extensions) => {
-                    if self.depth == 0
-                        && file_type.is_file()
-                        && (name.ends_with(".ts") || name.ends_with(".js"))
-                    {
-                        Ok(Some(ScanItem::PiFile {
-                            path,
-                            scope: self.scope.clone(),
-                            asset_kind: *asset_kind,
-                            resource_kind: *resource_kind,
-                            base_dir: base_dir.clone(),
-                        }))
-                    } else if self.depth == 0 && file_type.is_dir() {
-                        Ok(Some(ScanItem::PiAssetRoot {
-                            path,
-                            scope: self.scope.clone(),
-                            asset_kind: *asset_kind,
-                            resource_kind: *resource_kind,
-                            base_dir: base_dir.clone(),
-                            depth: 1,
-                        }))
-                    } else if self.depth == 1
-                        && file_type.is_file()
-                        && matches!(name, "index.ts" | "index.js")
-                    {
-                        Ok(Some(ScanItem::PiFile {
-                            path,
-                            scope: self.scope.clone(),
-                            asset_kind: *asset_kind,
-                            resource_kind: *resource_kind,
-                            base_dir: base_dir.clone(),
-                        }))
-                    } else {
-                        Ok(None)
+                    Some(PiResourceKind::Extensions) => {
+                        if self.depth == 0
+                            && file_type.is_file()
+                            && (name.ends_with(".ts") || name.ends_with(".js"))
+                        {
+                            pi_file(path)
+                        } else if self.depth == 0 && file_type.is_dir() {
+                            pi_root(path, 1)
+                        } else if self.depth == 1
+                            && file_type.is_file()
+                            && matches!(name, "index.ts" | "index.js")
+                        {
+                            pi_file(path)
+                        } else {
+                            Ok(None)
+                        }
                     }
+                    None => Ok(None),
                 }
-                None => Ok(None),
-            },
+            }
             DirectoryScanMode::Agy {
                 asset_kind,
                 resource_kind,
-            } => match resource_kind {
-                AgyResourceKind::Rules => {
-                    if self.depth == 0 && file_type.is_file() && name.ends_with(".md") {
-                        Ok(Some(ScanItem::AgyFile {
-                            path,
-                            scope: self.scope.clone(),
-                            asset_kind: *asset_kind,
-                        }))
-                    } else {
-                        Ok(None)
-                    }
-                }
-                AgyResourceKind::Skills => {
-                    if file_type.is_dir() {
-                        if self.depth >= MAX_SKILL_DEPTH {
-                            return Err(InventoryScanError::Budget);
+            } => {
+                let agy_file = |path| {
+                    Ok(Some(ScanItem::AgyFile {
+                        path,
+                        scope: self.scope.clone(),
+                        asset_kind: *asset_kind,
+                    }))
+                };
+                match resource_kind {
+                    AgyResourceKind::Rules => {
+                        if self.depth == 0 && file_type.is_file() && name.ends_with(".md") {
+                            agy_file(path)
+                        } else {
+                            Ok(None)
                         }
-                        Ok(Some(ScanItem::AgyAssetRoot {
-                            path,
-                            scope: self.scope.clone(),
-                            asset_kind: *asset_kind,
-                            resource_kind: *resource_kind,
-                            depth: self.depth + 1,
-                        }))
-                    } else if file_type.is_file() && name == "SKILL.md" {
-                        Ok(Some(ScanItem::AgyFile {
-                            path,
-                            scope: self.scope.clone(),
-                            asset_kind: *asset_kind,
-                        }))
-                    } else {
-                        Ok(None)
+                    }
+                    AgyResourceKind::Skills => {
+                        if file_type.is_dir() {
+                            if self.depth >= MAX_SKILL_DEPTH {
+                                return Err(InventoryScanError::Budget);
+                            }
+                            Ok(Some(ScanItem::AssetRoot {
+                                path,
+                                scope: self.scope.clone(),
+                                depth: self.depth + 1,
+                                mode: DirectoryScanMode::Agy {
+                                    asset_kind: *asset_kind,
+                                    resource_kind: *resource_kind,
+                                },
+                            }))
+                        } else if file_type.is_file() && name == "SKILL.md" {
+                            agy_file(path)
+                        } else {
+                            Ok(None)
+                        }
                     }
                 }
-            },
+            }
         }
     }
 
@@ -1297,7 +1276,12 @@ enum ScanItem {
     RepositoryDirectory(PathBuf),
     Configuration(PathBuf),
     Plugin(String),
-    SkillRoot(PathBuf, InventorySourceScope, usize),
+    AssetRoot {
+        path: PathBuf,
+        scope: InventorySourceScope,
+        depth: usize,
+        mode: DirectoryScanMode,
+    },
     File(PathBuf, InventorySourceScope, InventoryAssetKind),
     Instructions(PathBuf, InventorySourceScope),
     PiContextDirectory(PathBuf, InventorySourceScope),
@@ -1318,13 +1302,6 @@ enum ScanItem {
         base_dir: PathBuf,
     },
     AgyOptionalInstruction(PathBuf, InventorySourceScope),
-    AgyAssetRoot {
-        path: PathBuf,
-        scope: InventorySourceScope,
-        asset_kind: InventoryAssetKind,
-        resource_kind: AgyResourceKind,
-        depth: usize,
-    },
     AgyFile {
         path: PathBuf,
         scope: InventorySourceScope,
@@ -1401,20 +1378,54 @@ impl InventoryScan {
         {
             return Err(InventoryScanError::Unavailable);
         }
-        match host.host_kind {
-            NativeHostKind::Codex => {
-                Self::new_codex(host, worktree_root, budget, started, deadline)
-            }
-            NativeHostKind::Pi => Self::new_pi(host, worktree_root, budget, started, deadline),
-            NativeHostKind::Agy => Self::new_agy(host, worktree_root, budget, started, deadline),
+        let mut scan = match host.host_kind {
+            NativeHostKind::Codex => Self::new_codex(host, worktree_root, budget, deadline)?,
+            NativeHostKind::Pi => Self::new_pi(host, worktree_root, budget, deadline)?,
+            NativeHostKind::Agy => Self::new_agy(host, worktree_root, budget, deadline)?,
+        };
+        scan.remaining_time = scan.remaining_time.saturating_sub(started.elapsed());
+        if scan.remaining_time.is_zero() {
+            return Err(InventoryScanError::Budget);
         }
+        Ok(scan)
+    }
+
+    fn base(
+        host: Arc<crate::repository::NativeHostContext>,
+        selection: HostSelection,
+        initial_proof: FileProof,
+        budget: &JobBudget,
+        remaining_bytes: u64,
+        remaining_instruction_bytes: u64,
+    ) -> Self {
+        let mut scan = Self {
+            host,
+            snapshot: CapabilityInventorySnapshot {
+                sources: Vec::new(),
+                signatures: Vec::new(),
+            },
+            protected: BTreeMap::new(),
+            selection,
+            work: VecDeque::new(),
+            directories: Vec::new(),
+            directory_proofs: Vec::new(),
+            marker_proofs: Vec::new(),
+            file_proofs: vec![initial_proof],
+            verified_proofs: 0,
+            verified_entries: BTreeMap::new(),
+            remaining_items: budget.max_items - 1,
+            remaining_bytes,
+            remaining_time: Duration::from_millis(budget.max_wall_time_ms),
+            remaining_instruction_bytes,
+        };
+        scan.add_unobserved_source(InventorySourceScope::OtherHost);
+        scan
     }
 
     fn new_codex(
         host: Arc<crate::repository::NativeHostContext>,
         worktree_root: &Path,
         budget: &JobBudget,
-        started: Instant,
         deadline: Instant,
     ) -> Result<Self, InventoryScanError> {
         let root = ConfinedRoot::open_external_source(&host.config_root)
@@ -1440,49 +1451,28 @@ impl InventoryScan {
                 return Err(InventoryScanError::Unavailable);
             }
         }
-        let config_bytes = config.bytes.len() as u64;
+        let remaining_bytes = budget
+            .max_bytes
+            .unwrap_or(256 * 1024)
+            .checked_sub(config.bytes.len() as u64)
+            .ok_or(InventoryScanError::Budget)?;
         let remaining_instruction_bytes = selection.project_doc_max_bytes;
-        let mut scan = Self {
-            host: Arc::clone(&host),
-            snapshot: CapabilityInventorySnapshot {
-                sources: Vec::new(),
-                signatures: Vec::new(),
-            },
-            protected: BTreeMap::new(),
-            selection: HostSelection::Codex(selection),
-            work: VecDeque::new(),
-            directories: Vec::new(),
-            directory_proofs: Vec::new(),
-            marker_proofs: Vec::new(),
-            file_proofs: vec![FileProof {
-                path: host.config_root.join("config.toml"),
+        let config_path = host.config_root.join("config.toml");
+        let mut scan = Self::base(
+            Arc::clone(&host),
+            HostSelection::Codex(selection),
+            FileProof {
+                path: config_path,
                 root,
                 relative: PathBuf::from("config.toml"),
                 identity: Some(config.identity),
-            }],
-            verified_proofs: 0,
-            verified_entries: BTreeMap::new(),
-            remaining_items: budget.max_items - 1,
-            remaining_bytes: budget
-                .max_bytes
-                .unwrap_or(256 * 1024)
-                .checked_sub(config_bytes)
-                .ok_or(InventoryScanError::Budget)?,
-            remaining_time: Duration::from_millis(budget.max_wall_time_ms),
+            },
+            budget,
+            remaining_bytes,
             remaining_instruction_bytes,
-        };
-        scan.snapshot.sources.push(InventorySource {
-            scope: InventorySourceScope::OtherHost,
-            root: None,
-            observed: false,
-            entries: Vec::new(),
-        });
+        );
         scan.add_source(host.config_root.clone(), InventorySourceScope::User);
         scan.plan_roots(worktree_root, deadline)?;
-        scan.remaining_time = scan.remaining_time.saturating_sub(started.elapsed());
-        if scan.remaining_time.is_zero() {
-            return Err(InventoryScanError::Budget);
-        }
         Ok(scan)
     }
 
@@ -1490,7 +1480,6 @@ impl InventoryScan {
         host: Arc<crate::repository::NativeHostContext>,
         worktree_root: &Path,
         budget: &JobBudget,
-        started: Instant,
         deadline: Instant,
     ) -> Result<Self, InventoryScanError> {
         let pi_flags = host.pi_flags.ok_or(InventoryScanError::Unavailable)?;
@@ -1513,32 +1502,19 @@ impl InventoryScan {
             pi_flags,
         );
         let max_bytes = budget.max_bytes.unwrap_or(256 * 1024);
-        let mut scan = Self {
-            host: Arc::clone(&host),
-            snapshot: CapabilityInventorySnapshot {
-                sources: Vec::new(),
-                signatures: Vec::new(),
-            },
-            protected: BTreeMap::new(),
-            selection: HostSelection::Pi(Box::new(placeholder)),
-            work: VecDeque::new(),
-            directories: Vec::new(),
-            directory_proofs: Vec::new(),
-            marker_proofs: Vec::new(),
-            file_proofs: vec![FileProof {
+        let mut scan = Self::base(
+            Arc::clone(&host),
+            HostSelection::Pi(Box::new(placeholder)),
+            FileProof {
                 path: host.config_root.join("mcp.json"),
                 root: config_root,
                 relative: PathBuf::from("mcp.json"),
                 identity: Some(mcp_identity),
-            }],
-            verified_proofs: 0,
-            verified_entries: BTreeMap::new(),
-            remaining_items: budget.max_items - 1,
-            remaining_bytes: max_bytes,
-            remaining_time: Duration::from_millis(budget.max_wall_time_ms),
-            remaining_instruction_bytes: max_bytes,
-        };
-        scan.add_unobserved_source(InventorySourceScope::OtherHost);
+            },
+            budget,
+            max_bytes,
+            max_bytes,
+        );
         scan.add_source(host.config_root.clone(), InventorySourceScope::User);
         scan.add_source(worktree_root.to_owned(), InventorySourceScope::Repository);
 
@@ -1633,11 +1609,6 @@ impl InventoryScan {
                 scan.add_unobserved_source(descriptor.scope);
             }
         }
-
-        scan.remaining_time = scan.remaining_time.saturating_sub(started.elapsed());
-        if scan.remaining_time.is_zero() {
-            return Err(InventoryScanError::Budget);
-        }
         Ok(scan)
     }
 
@@ -1645,7 +1616,6 @@ impl InventoryScan {
         host: Arc<crate::repository::NativeHostContext>,
         worktree_root: &Path,
         budget: &JobBudget,
-        started: Instant,
         deadline: Instant,
     ) -> Result<Self, InventoryScanError> {
         let plugin_dir = host
@@ -1664,32 +1634,19 @@ impl InventoryScan {
             return Err(InventoryScanError::Unavailable);
         }
         let max_bytes = budget.max_bytes.unwrap_or(256 * 1024);
-        let mut scan = Self {
-            host: Arc::clone(&host),
-            snapshot: CapabilityInventorySnapshot {
-                sources: Vec::new(),
-                signatures: Vec::new(),
-            },
-            protected: BTreeMap::new(),
-            selection: HostSelection::Agy,
-            work: VecDeque::new(),
-            directories: Vec::new(),
-            directory_proofs: Vec::new(),
-            marker_proofs: Vec::new(),
-            file_proofs: vec![FileProof {
+        let mut scan = Self::base(
+            Arc::clone(&host),
+            HostSelection::Agy,
+            FileProof {
                 path: plugin_dir.join("mcp_config.json"),
                 root: plugin_root,
                 relative: PathBuf::from("mcp_config.json"),
                 identity: Some(mcp_identity),
-            }],
-            verified_proofs: 0,
-            verified_entries: BTreeMap::new(),
-            remaining_items: budget.max_items - 1,
-            remaining_bytes: max_bytes,
-            remaining_time: Duration::from_millis(budget.max_wall_time_ms),
-            remaining_instruction_bytes: max_bytes,
-        };
-        scan.add_unobserved_source(InventorySourceScope::OtherHost);
+            },
+            budget,
+            max_bytes,
+            max_bytes,
+        );
         scan.add_source(plan.gemini_dir.clone(), InventorySourceScope::User);
         scan.add_source(plan.config_dir.clone(), InventorySourceScope::User);
         scan.add_source(worktree_root.to_owned(), InventorySourceScope::Repository);
@@ -1719,18 +1676,15 @@ impl InventoryScan {
                 continue;
             }
             scan.add_source(descriptor.root.clone(), descriptor.scope.clone());
-            scan.work.push_back(ScanItem::AgyAssetRoot {
+            scan.work.push_back(ScanItem::AssetRoot {
                 path: descriptor.root,
                 scope: descriptor.scope,
-                asset_kind: descriptor.asset_kind,
-                resource_kind: descriptor.resource_kind,
                 depth: 0,
+                mode: DirectoryScanMode::Agy {
+                    asset_kind: descriptor.asset_kind,
+                    resource_kind: descriptor.resource_kind,
+                },
             });
-        }
-
-        scan.remaining_time = scan.remaining_time.saturating_sub(started.elapsed());
-        if scan.remaining_time.is_zero() {
-            return Err(InventoryScanError::Budget);
         }
         Ok(scan)
     }
@@ -1813,26 +1767,14 @@ impl InventoryScan {
             .map(|(plugin_id, _)| plugin_id.clone())
             .collect::<Vec<_>>();
         for path in selectors {
-            self.remaining_items = self
-                .remaining_items
-                .checked_sub(1)
-                .ok_or(InventoryScanError::Budget)?;
-            let (root, relative) = confined_parent(&path)?;
-            let identity = root
-                .probe_regular_file(&relative, deadline)
-                .map_err(|_| InventoryScanError::Unavailable)?;
+            self.consume_item()?;
+            self.probe_optional_file(&path, deadline)?;
             self.add_source(
                 path.parent()
                     .ok_or(InventoryScanError::Unavailable)?
                     .to_owned(),
                 user.clone(),
             );
-            self.file_proofs.push(FileProof {
-                path,
-                root,
-                relative,
-                identity,
-            });
         }
         self.add_root(self.host.config_root.join("skills"), user.clone());
         self.add_root(self.host.home.join(".agents/skills"), user.clone());
@@ -2029,7 +1971,12 @@ impl InventoryScan {
 
     fn add_root(&mut self, path: PathBuf, scope: InventorySourceScope) {
         self.add_source(path.clone(), scope.clone());
-        self.work.push_back(ScanItem::SkillRoot(path, scope, 0));
+        self.work.push_back(ScanItem::AssetRoot {
+            path,
+            scope,
+            depth: 0,
+            mode: DirectoryScanMode::CodexSkills,
+        });
     }
 
     fn read_optional(
@@ -2125,12 +2072,10 @@ impl InventoryScan {
             }
             if let Some(directory) = self.directories.last_mut() {
                 if let Some(entry) = directory.entries.next() {
-                    self.remaining_items = self
-                        .remaining_items
-                        .checked_sub(1)
-                        .ok_or(InventoryScanError::Budget)?;
                     let entry = entry.map_err(|_| InventoryScanError::Unavailable)?;
-                    if let Some(item) = directory.classify(entry)? {
+                    let classified = directory.classify(entry)?;
+                    self.consume_item()?;
+                    if let Some(item) = classified {
                         self.work.push_back(item);
                     }
                     continue;
@@ -2144,10 +2089,7 @@ impl InventoryScan {
             let Some(item) = self.work.pop_front() else {
                 return Ok(true);
             };
-            self.remaining_items = self
-                .remaining_items
-                .checked_sub(1)
-                .ok_or(InventoryScanError::Budget)?;
+            self.consume_item()?;
             match item {
                 ScanItem::RepositoryDirectory(path) => self.plan_repository_directory(path)?,
                 ScanItem::Configuration(path) => {
@@ -2160,16 +2102,21 @@ impl InventoryScan {
                     }
                 }
                 ScanItem::Plugin(id) => self.plan_plugin(id, deadline)?,
-                ScanItem::SkillRoot(path, scope, depth) => match fs::symlink_metadata(&path) {
+                ScanItem::AssetRoot {
+                    path,
+                    scope,
+                    depth,
+                    mode,
+                } => match fs::symlink_metadata(&path) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if self.read_optional(&path, deadline)?.is_some() {
+                        if self.probe_optional_file(&path, deadline)?.is_some() {
                             return Err(InventoryScanError::Changed);
                         }
                     }
                     Err(_) => return Err(InventoryScanError::Unavailable),
                     Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                         self.directories
-                            .push(DirectoryScan::open(path, scope, depth)?);
+                            .push(DirectoryScan::open(path, scope, depth, mode)?);
                     }
                     Ok(_) => return Err(InventoryScanError::Unavailable),
                 },
@@ -2254,7 +2201,7 @@ impl InventoryScan {
                     depth,
                 } => match fs::symlink_metadata(&path) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if self.read_optional(&path, deadline)?.is_some() {
+                        if self.probe_optional_file(&path, deadline)?.is_some() {
                             return Err(InventoryScanError::Changed);
                         }
                     }
@@ -2267,7 +2214,7 @@ impl InventoryScan {
                             agent_dir: self.host.config_root.clone(),
                         };
                         self.directories
-                            .push(DirectoryScan::open_with_mode(path, scope, depth, mode)?);
+                            .push(DirectoryScan::open(path, scope, depth, mode)?);
                     }
                     Ok(metadata)
                         if depth == 0
@@ -2321,29 +2268,6 @@ impl InventoryScan {
                         )?;
                     }
                 }
-                ScanItem::AgyAssetRoot {
-                    path,
-                    scope,
-                    asset_kind,
-                    resource_kind,
-                    depth,
-                } => match fs::symlink_metadata(&path) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if self.probe_optional_file(&path, deadline)?.is_some() {
-                            return Err(InventoryScanError::Changed);
-                        }
-                    }
-                    Err(_) => return Err(InventoryScanError::Unavailable),
-                    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                        let mode = DirectoryScanMode::Agy {
-                            asset_kind,
-                            resource_kind,
-                        };
-                        self.directories
-                            .push(DirectoryScan::open_with_mode(path, scope, depth, mode)?);
-                    }
-                    Ok(_) => return Err(InventoryScanError::Unavailable),
-                },
                 ScanItem::AgyFile {
                     path,
                     scope,
@@ -2886,8 +2810,13 @@ mod tests {
         CapabilityInventorySnapshot,
         BTreeMap<String, ProtectedPayload>,
     ) {
-        let mut scan =
-            DirectoryScan::open(path.to_owned(), InventorySourceScope::Repository, 0).unwrap();
+        let mut scan = DirectoryScan::open(
+            path.to_owned(),
+            InventorySourceScope::Repository,
+            0,
+            DirectoryScanMode::CodexSkills,
+        )
+        .unwrap();
         let mut signatures = Vec::new();
         let mut payloads = BTreeMap::new();
         let mut entries = Vec::new();
@@ -3388,8 +3317,13 @@ mod tests {
         ));
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut scan =
-            DirectoryScan::open(path.clone(), InventorySourceScope::Repository, 0).unwrap();
+        let mut scan = DirectoryScan::open(
+            path.clone(),
+            InventorySourceScope::Repository,
+            0,
+            DirectoryScanMode::CodexSkills,
+        )
+        .unwrap();
         assert!(scan.entries.next().is_none());
         fs::write(
             path.join("SKILL.md"),
@@ -3398,8 +3332,13 @@ mod tests {
         .unwrap();
         assert!(scan.root.revalidate_stable().is_ok());
         assert!(matches!(scan.finish(), Err(InventoryScanError::Changed)));
-        let mut scan =
-            DirectoryScan::open(path.clone(), InventorySourceScope::Repository, 0).unwrap();
+        let mut scan = DirectoryScan::open(
+            path.clone(),
+            InventorySourceScope::Repository,
+            0,
+            DirectoryScanMode::CodexSkills,
+        )
+        .unwrap();
         let entry = scan.entries.next().unwrap().unwrap();
         assert!(matches!(
             scan.classify(entry).unwrap(),
@@ -3414,6 +3353,7 @@ mod tests {
             path.clone(),
             InventorySourceScope::Repository,
             MAX_SKILL_DEPTH,
+            DirectoryScanMode::CodexSkills,
         )
         .unwrap();
         let entry = scan
