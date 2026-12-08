@@ -3038,3 +3038,230 @@ async fn pi_bash_recovery_barrier_captures_single_and_chained_and_rejects_comple
     drop(handle);
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn agy_recovery_barrier_handles_new_write_file_shell_worktree_and_identity_mismatch() {
+    let root = TempDir::new().unwrap();
+    std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    let data = root.path().join("data");
+    let wt_a = root.path().join("wt-a");
+    let wt_b = root.path().join("wt-b");
+    let init_repo = |dir: &Path, dirty_note: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700)).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "evertrace@example.test"],
+            &["config", "user.name", "EverTrace"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+        std::fs::write(dir.join("tracked.txt"), b"baseline\n").unwrap();
+        for args in [&["add", "tracked.txt"][..], &["commit", "-q", "-m", "init"]] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+        std::fs::write(dir.join("tracked.txt"), dirty_note.as_bytes()).unwrap();
+    };
+    init_repo(&wt_a, "dirty-a\n");
+    init_repo(&wt_b, "dirty-b\n");
+
+    let snapshot = runtime_snapshot(
+        &data,
+        1,
+        SpoolLimits {
+            high_watermark_bytes: 1 << 20,
+            low_watermark_bytes: 1,
+            max_main_files: 4,
+            emergency_slots: 1,
+        },
+        RecoveryGateMode::Active,
+        10_000,
+    );
+    let seed_a = pending();
+    let seed_b = pending();
+    let mut writer = JournalWriter::open(&data).await.unwrap();
+    DeviceKeyStore::new(&snapshot.device_key_dir)
+        .load_or_create()
+        .unwrap();
+    writer
+        .commit(&repository_seed_command(&seed_a, &wt_a), 1)
+        .await
+        .unwrap();
+    writer
+        .commit(&repository_seed_command(&seed_b, &wt_b), 2)
+        .await
+        .unwrap();
+    let (handle, task) = spawn_writer(writer, 8).unwrap();
+    let barrier = RecoveryBarrierService::new(snapshot.clone(), handle.clone());
+
+    let run_agy_barrier =
+        |seq: u64, envelope_cwd: &Path, tool_name: &str, args: serde_json::Value| {
+            let mut req = pending();
+            req.repository_instance_id = seed_a.repository_instance_id;
+            req.worktree_instance_id = seed_a.worktree_instance_id;
+            req.started_at_us = i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_micros(),
+            )
+            .unwrap();
+            let mut input = capture_input(&req);
+            input.spool_record_id = Some(format!("agy-spool-{seq}"));
+            input.source_record_identity = Some(format!("agy-pretool-{seq}"));
+            input.source_kind = EvidenceSourceKind::AgyHook;
+            input.identity_domain = evertrace_agy::AGY_IDENTITY_DOMAIN.into();
+            input.eligible_event_manifest_ref = "agy_host_events_v1".into();
+            input.source_sequence = seq;
+            input.repository_instance_id = None;
+            input.worktree_instance_id = None;
+            input.raw_payload = serde_json::to_vec(&serde_json::json!({
+                "host_kind": "agy",
+                "cwd": envelope_cwd.to_string_lossy(),
+                "hook_event_name": "PreToolUse",
+                "model": "gemini-3",
+                "permission_mode": "default",
+                "session_id": "1ef42da6-2578-4c43-856c-b2f85c301c23",
+                "tool_name": tool_name,
+                "tool_use_id": format!("call_agy_{seq}"),
+                "tool_input": args,
+                "transcript_path": null,
+                "turn_id": format!("step-{seq}"),
+            }))
+            .unwrap();
+            let mut rt = CaptureRuntime::open(snapshot.clone()).unwrap();
+            let CaptureOutcome::Durable {
+                spool_record_id,
+                recovery_preflight: Some(loc),
+                ..
+            } = rt
+                .capture_with_recovery_preflight(input, preflight(&req, envelope_cwd))
+                .unwrap()
+            else {
+                panic!("expected durable preflight for AGY seq {seq}");
+            };
+            drop(rt);
+            evertrace_engine::RecoveryBarrierLocator {
+                spool_record_id,
+                recovery_capture_request_id: loc.request_id,
+                pending_revision_id: loc.pending_revision_id,
+            }
+        };
+
+    // B7: write_file targeting a brand-new absent file under wt_a succeeds (Complete/Skipped, not Failed).
+    let loc_new = run_agy_barrier(
+        1,
+        &wt_a,
+        "write_file",
+        serde_json::json!({"Path": wt_a.join("brand_new.txt").to_string_lossy(), "Content": "hi"}),
+    );
+    let ack_new = barrier.handle(loc_new).await.unwrap();
+    assert!(matches!(
+        ack_new.status,
+        RecoveryRequestStatus::Complete | RecoveryRequestStatus::Skipped
+    ));
+
+    // B6: run_command with args.Cwd targeting wt_b captures wt_b even when envelope cwd is wt_a.
+    let loc_cwd_b = run_agy_barrier(
+        2,
+        &wt_a,
+        "run_command",
+        serde_json::json!({
+            "CommandLine": "git reset --hard",
+            "Cwd": wt_b.to_string_lossy()
+        }),
+    );
+    let ack_cwd_b = barrier.handle(loc_cwd_b.clone()).await.unwrap();
+    assert_eq!(ack_cwd_b.status, RecoveryRequestStatus::Complete);
+    let cur_b = RecoveryCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+    assert_eq!(
+        cur_b
+            .terminal_request(loc_cwd_b.recovery_capture_request_id)
+            .unwrap()
+            .worktree_instance_id,
+        seed_b.worktree_instance_id
+    );
+
+    // B8: `cd <wt_b> && git reset --hard` from wt_a captures wt_b; read-only `cd <wt_b> && git status` is NotAdmitted;
+    // multi-worktree destructive chain fails closed with Probe.
+    let loc_cd_b = run_agy_barrier(
+        3,
+        &wt_a,
+        "run_command",
+        serde_json::json!({
+            "CommandLine": format!("cd {} && git reset --hard", wt_b.to_string_lossy())
+        }),
+    );
+    let ack_cd_b = barrier.handle(loc_cd_b.clone()).await.unwrap();
+    assert_eq!(ack_cd_b.status, RecoveryRequestStatus::Complete);
+    let cur_cd = RecoveryCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+    assert_eq!(
+        cur_cd
+            .terminal_request(loc_cd_b.recovery_capture_request_id)
+            .unwrap()
+            .worktree_instance_id,
+        seed_b.worktree_instance_id
+    );
+
+    let loc_ro = run_agy_barrier(
+        4,
+        &wt_a,
+        "run_command",
+        serde_json::json!({
+            "CommandLine": format!("cd {} && git status", wt_b.to_string_lossy())
+        }),
+    );
+    assert_eq!(
+        barrier.handle(loc_ro).await.unwrap_err(),
+        evertrace_engine::RecoveryError::NotAdmitted
+    );
+
+    let loc_multi = run_agy_barrier(
+        5,
+        &wt_a,
+        "run_command",
+        serde_json::json!({
+            "CommandLine": format!(
+                "cd {} && git reset --hard && cd {} && git reset --hard",
+                wt_a.to_string_lossy(),
+                wt_b.to_string_lossy()
+            )
+        }),
+    );
+    assert_eq!(
+        barrier.handle(loc_multi).await.unwrap_err(),
+        evertrace_engine::RecoveryError::Probe
+    );
+
+    // B9: Replacing wt_b with a fresh git repo (inode/identity mismatch) fails closed with Probe, not NotAdmitted.
+    std::fs::remove_dir_all(&wt_b).unwrap();
+    init_repo(&wt_b, "replaced-b\n");
+    let loc_mismatch = run_agy_barrier(
+        6,
+        &wt_b,
+        "run_command",
+        serde_json::json!({"CommandLine": "git reset --hard"}),
+    );
+    assert_eq!(
+        barrier.handle(loc_mismatch).await.unwrap_err(),
+        evertrace_engine::RecoveryError::Probe
+    );
+
+    drop(barrier);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}

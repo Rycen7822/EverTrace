@@ -80,11 +80,7 @@ fn dispatch_to(
     output: &mut impl Write,
 ) -> Result<(), ()> {
     if oversized {
-        return if dispatch_agy_fallback(&snapshot, bytes, true, output) {
-            Ok(())
-        } else {
-            Err(())
-        };
+        return dispatch_agy_fallback(&snapshot, bytes, true, output).unwrap_or(Err(()));
     }
     match evertrace_agy::hook_protocol::parse_agy_hook_input(bytes) {
         Ok(agy_event) => {
@@ -92,11 +88,7 @@ fn dispatch_to(
         }
         Err(evertrace_agy::hook_protocol::AgyHookError::NotAgyEvent) => {}
         Err(_) => {
-            return if dispatch_agy_fallback(&snapshot, bytes, false, output) {
-                Ok(())
-            } else {
-                Err(())
-            };
+            return dispatch_agy_fallback(&snapshot, bytes, false, output).unwrap_or(Err(()));
         }
     }
     let capture_input = CaptureHookInput::from_json(bytes).ok();
@@ -252,15 +244,13 @@ fn dispatch_agy_fallback(
     bytes: &[u8],
     oversized: bool,
     output: &mut impl Write,
-) -> bool {
+) -> Option<Result<(), ()>> {
     use evertrace_agy::hook_protocol::{
         AgyPreToolUseOutput, detect_agy_event_name, render_stop_output,
     };
 
-    let Some(event_name) = detect_agy_event_name(bytes, oversized) else {
-        return false;
-    };
-    let _ = match event_name {
+    let event_name = detect_agy_event_name(bytes, oversized)?;
+    Some(match event_name {
         "PreToolUse" => {
             let rendered = if snapshot.recovery_gate == RecoveryGateMode::Active {
                 let reason = if oversized {
@@ -285,8 +275,7 @@ fn dispatch_agy_fallback(
                 .ok(),
         ),
         _ => write_agy_bytes(output, b"{}\n"),
-    };
-    true
+    })
 }
 
 fn send_session_source_observation(
@@ -363,18 +352,21 @@ fn dispatch_agy(
         } => {
             if *invocation_num == 0 {
                 let mut stdout_written = false;
-                if let Some(cue) = select_agy_recall_cue(&snapshot, &common.conversation_id) {
-                    let remaining = Duration::from_millis(250).saturating_sub(started.elapsed());
-                    if remaining >= Duration::from_millis(1)
-                        && let Ok(cue_bytes) =
-                            render_pre_invocation_output(Some(RECALL_CUE_MESSAGE))
-                    {
+                if let Ok(cue_bytes) = render_pre_invocation_output(Some(RECALL_CUE_MESSAGE)) {
+                    for cue in select_agy_recall_cues(&snapshot, &common.conversation_id) {
+                        let remaining =
+                            Duration::from_millis(250).saturating_sub(started.elapsed());
+                        if remaining < Duration::from_millis(1) {
+                            break;
+                        }
+                        let mut emit_attempted = false;
                         let _ = request_recall_cue_sync(
                             &snapshot.recovery_socket_path,
                             env!("CARGO_PKG_VERSION"),
                             cue,
                             remaining,
                             |_| {
+                                emit_attempted = true;
                                 let state = emit_recall_bytes(&mut *output, &cue_bytes);
                                 if state
                                     != evertrace_domain::recall::PresentationAttemptState::FailedPreEmit
@@ -384,6 +376,9 @@ fn dispatch_agy(
                                 state
                             },
                         );
+                        if emit_attempted {
+                            break;
+                        }
                     }
                 }
                 notify_agy_session_source(&snapshot, started, common, true);
@@ -947,19 +942,55 @@ const fn host_kind_for_source(source_kind: EvidenceSourceKind) -> NativeHostKind
     }
 }
 
+fn select_agy_recall_cues(
+    snapshot: &RuntimeSnapshot,
+    conversation_id: &str,
+) -> Vec<evertrace_domain::recall::RecallCueSnapshot> {
+    let Some(manifest) = snapshot.recall_cue_adapter_manifest_id.as_deref() else {
+        return Vec::new();
+    };
+    if snapshot.recall_cue_gate != RecallCueGateMode::Active {
+        return Vec::new();
+    }
+    let Some(now) = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|value| i64::try_from(value.as_micros()).ok())
+    else {
+        return Vec::new();
+    };
+    let mut cues: Vec<_> = snapshot
+        .recall_cues
+        .iter()
+        .filter(|cue| {
+            cue.session_id == conversation_id
+                && cue.adapter_manifest_id == manifest
+                && cue.runtime_generation == snapshot.generation
+                && cue.expires_at_us > now
+        })
+        .cloned()
+        .collect();
+    cues.sort_by(|left, right| {
+        left.expires_at_us
+            .cmp(&right.expires_at_us)
+            .then(left.execution_lane_id.cmp(&right.execution_lane_id))
+            .then(
+                left.presentation_attempt_id
+                    .cmp(&right.presentation_attempt_id),
+            )
+            .then(left.recall_need_hash.cmp(&right.recall_need_hash))
+    });
+    cues
+}
+
+#[cfg(test)]
 fn select_agy_recall_cue(
     snapshot: &RuntimeSnapshot,
     conversation_id: &str,
 ) -> Option<evertrace_domain::recall::RecallCueSnapshot> {
-    let manifest = snapshot.recall_cue_adapter_manifest_id.as_deref()?;
-    select_recall_cue(
-        snapshot,
-        NativeHostKind::Agy,
-        conversation_id,
-        None,
-        manifest,
-        true,
-    )
+    select_agy_recall_cues(snapshot, conversation_id)
+        .into_iter()
+        .next()
 }
 
 fn select_recall_cue(
@@ -970,42 +1001,25 @@ fn select_recall_cue(
     adapter_manifest_id: &str,
     cue_boundary: bool,
 ) -> Option<evertrace_domain::recall::RecallCueSnapshot> {
-    if host_kind == NativeHostKind::Pi
+    if host_kind != NativeHostKind::Codex
         || snapshot.recall_cue_gate != RecallCueGateMode::Active
         || !cue_boundary
         || snapshot.recall_cue_adapter_manifest_id.as_deref() != Some(adapter_manifest_id)
     {
         return None;
     }
-    let required_lane = match host_kind {
-        NativeHostKind::Agy => None,
-        _ => Some(host_lane_key?),
-    };
+    let required_lane = host_lane_key?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|value| i64::try_from(value.as_micros()).ok())?;
     let mut matches = snapshot.recall_cues.iter().filter(|cue| {
         cue.session_id == session_id
-            && required_lane.is_none_or(|lane| cue.host_lane_key == lane)
+            && cue.host_lane_key == required_lane
             && cue.adapter_manifest_id == adapter_manifest_id
             && cue.runtime_generation == snapshot.generation
             && cue.expires_at_us > now
     });
-    if host_kind == NativeHostKind::Agy {
-        return matches
-            .min_by(|left, right| {
-                left.expires_at_us
-                    .cmp(&right.expires_at_us)
-                    .then(left.execution_lane_id.cmp(&right.execution_lane_id))
-                    .then(
-                        left.presentation_attempt_id
-                            .cmp(&right.presentation_attempt_id),
-                    )
-                    .then(left.recall_need_hash.cmp(&right.recall_need_hash))
-            })
-            .cloned();
-    }
     let cue = matches.next()?.clone();
     matches.next().is_none().then_some(cue)
 }
@@ -1042,6 +1056,15 @@ fn source_observation_request(
             (native.session_id, native.transcript_path?, None, None)
         }
         _ => return None,
+    };
+    let transcript_path = if input.source_kind == EvidenceSourceKind::AgyHook
+        && let Ok(canonical) =
+            evertrace_agy::session_import::canonical_agy_transcript_path(&transcript_path)
+        && let Some(text) = canonical.to_str()
+    {
+        text.to_owned()
+    } else {
+        transcript_path
     };
     let request = evertrace_protocol::command::ObserveSessionSourceCommand {
         session_id,
@@ -1975,7 +1998,8 @@ mod agy_hook_tests {
         .unwrap();
         snapshot.recall_cues.push(cue);
 
-        // Multiple eligible cues for the same AGY session must select the earliest-expiring cue deterministically.
+        // Multiple eligible cues for the same AGY session must select the earliest-expiring cue deterministically,
+        // and if the daemon rejects the first cue, PreInvocation(0) retries the next eligible cue.
         let mut multi_snap = snapshot.clone();
         let later_cue = RecallCueSnapshot {
             session_id: CONV_ID.into(),
@@ -1991,7 +2015,128 @@ mod agy_hook_tests {
         .seal()
         .unwrap();
         multi_snap.recall_cues.push(later_cue.clone());
-        assert_eq!(select_agy_recall_cue(&multi_snap, CONV_ID), Some(later_cue));
+        assert_eq!(
+            select_agy_recall_cue(&multi_snap, CONV_ID),
+            Some(later_cue.clone())
+        );
+
+        let retry_dir = tempfile::tempdir().unwrap();
+        let mut retry_snap = make_snapshot(
+            retry_dir.path(),
+            RecoveryGateMode::Disabled,
+            RecallCueGateMode::Active,
+        );
+        retry_snap.recall_cues = multi_snap.recall_cues.clone();
+        let rejected_attempt = later_cue.presentation_attempt_id;
+        let retry_sock = retry_snap.recovery_socket_path.clone();
+        if let Some(parent) = retry_sock.parent() {
+            fs::create_dir_all(parent).unwrap();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let retry_listener = UnixListener::bind(&retry_sock).unwrap();
+        fs::set_permissions(&retry_sock, fs::Permissions::from_mode(0o600)).unwrap();
+        let retry_recorded = Arc::new(Mutex::new(Vec::new()));
+        let retry_bg = Arc::clone(&retry_recorded);
+        let retry_handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = retry_listener.accept().unwrap();
+                let ClientEnvelope::Handshake(hs) =
+                    read_frame_sync::<ClientEnvelope>(&mut stream, MAX_FRAME_SIZE).unwrap()
+                else {
+                    panic!("expected handshake");
+                };
+                write_frame_sync(
+                    &mut stream,
+                    &ServerEnvelope::HandshakeAck(HandshakeAck {
+                        protocol_version: PROTOCOL_VERSION,
+                        build_id: hs.build_id,
+                        max_frame: MAX_FRAME_SIZE as u32,
+                    }),
+                    MAX_FRAME_SIZE,
+                )
+                .unwrap();
+                loop {
+                    let Ok(ClientEnvelope::Command(env)) =
+                        read_frame_sync::<ClientEnvelope>(&mut stream, MAX_FRAME_SIZE)
+                    else {
+                        break;
+                    };
+                    retry_bg.lock().unwrap().push(env.command.clone());
+                    let reply = match env.command {
+                        Command::RecallCue(RecallCueCommand::Authorize { snapshot })
+                            if snapshot.presentation_attempt_id == rejected_attempt =>
+                        {
+                            ServerEnvelope::Error(evertrace_protocol::error::WireError {
+                                code: evertrace_domain::error::ErrorCode::Conflict,
+                                request_id: Some(env.request_id),
+                            })
+                        }
+                        Command::RecallCue(RecallCueCommand::Authorize { .. }) => {
+                            ServerEnvelope::Response(ResponseEnvelope {
+                                request_id: env.request_id,
+                                response: Response::RecallCue(RecallCueResponse::Authorized),
+                            })
+                        }
+                        Command::RecallCue(RecallCueCommand::Outcome { .. }) => {
+                            ServerEnvelope::Response(ResponseEnvelope {
+                                request_id: env.request_id,
+                                response: Response::RecallCue(RecallCueResponse::OutcomeAccepted),
+                            })
+                        }
+                        Command::ObserveSessionSource(_) => {
+                            ServerEnvelope::Response(ResponseEnvelope {
+                                request_id: env.request_id,
+                                response: Response::SessionSourceObserved(
+                                    SessionSourceObservedResponse { changed: true },
+                                ),
+                            })
+                        }
+                        other => panic!("unexpected retry command: {other:?}"),
+                    };
+                    write_frame_sync(&mut stream, &reply, MAX_FRAME_SIZE).unwrap();
+                }
+            }
+        });
+        let retry_tx = format!(
+            "/home/u/.gemini/antigravity/brain/{CONV_ID}/.system_generated/logs/transcript.jsonl"
+        );
+        let retry_out = run_agy(
+            retry_snap,
+            &json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": CONV_ID,
+                "cwd": "/work/repo",
+                "transcriptPath": retry_tx,
+                "invocationNum": 0,
+                "initialNumSteps": 1
+            }),
+        );
+        retry_handle.join().unwrap();
+        assert_eq!(
+            retry_out,
+            json!({
+                "injectSteps": [{
+                    "systemMessage": {
+                        "systemMessage": RECALL_CUE_MESSAGE
+                    }
+                }]
+            })
+        );
+        let retry_cmds = retry_recorded.lock().unwrap();
+        assert_eq!(
+            retry_cmds
+                .iter()
+                .filter(|c| matches!(c, Command::RecallCue(RecallCueCommand::Authorize { .. })))
+                .count(),
+            2
+        );
+        assert!(retry_cmds.iter().any(|c| matches!(
+            c,
+            Command::RecallCue(RecallCueCommand::Outcome {
+                snapshot,
+                outcome: PresentationAttemptState::Emitted,
+            }) if snapshot.presentation_attempt_id != rejected_attempt
+        )));
 
         // Expect 5 connections: SessionStart(observe) + PreInvocation(0)(recall_cue + observe)
         // + PostToolUse(edit_file observe) + Stop(observe). PreInvocation(1) & PostToolUse(read_file)
@@ -2270,6 +2415,27 @@ mod agy_hook_tests {
         assert_eq!(
             dispatch_json(&disabled, &invalid_pretool, false)["decision"],
             "allow"
+        );
+
+        // B4: Write failure during oversized PreToolUse denial must propagate Err(()).
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(
+            dispatch_to(
+                active.clone(),
+                oversized_prefix.as_bytes(),
+                true,
+                Instant::now(),
+                &mut FailingWriter,
+            )
+            .is_err()
         );
 
         let invalid_stop = serde_json::to_vec(&json!({

@@ -460,6 +460,33 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertEqual(literal_meta["role"], "user")
         self.assertEqual(literal_meta["text"], "Explain the literal <ADDITIONAL_METADATA> tag.")
 
+        # Already-sanitized search evidence_surface preserves literal metadata-like tags without re-stripping.
+        sanitized_payload = json.dumps(
+            {
+                "type": "USER_INPUT",
+                "created_at": "2026-12-08T09:00:10Z",
+                "content": "Explain <ADDITIONAL_METADATA> literally.",
+            }
+        )
+        sanitized_turn = _human_jsonl(sanitized_payload, sanitized=True)
+        self.assertEqual(sanitized_turn["role"], "user")
+        self.assertEqual(sanitized_turn["text"], "Explain <ADDITIONAL_METADATA> literally.")
+
+        app = App(None, "127.0.0.1:8765")
+        rendered = app.templates.get_template("search_results.html").render(
+            messages=[],
+            hits=[{"candidate_id": "c1", "object_kind": "evidence_surface", "row_variant": "evidence_surface", "source_ref": "src:1"}],
+            candidates={"c1": {"text": sanitized_payload}},
+            citations={},
+            types={},
+            status="complete",
+            view=None,
+            order={},
+            projection=1,
+            authority=1,
+        )
+        self.assertIn("Explain &lt;ADDITIONAL_METADATA&gt; literally.", rendered)
+
     def test_backend_run_registered_host_canary_allows_codex_pi_and_agy_only(self):
         captured = []
 

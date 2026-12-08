@@ -14,14 +14,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use evertrace_codex::{install::current_uid, inventory::InventoryParseError};
+use evertrace_codex::{
+    install::current_uid,
+    inventory::{InventoryAssetError, InventoryParseError},
+};
 use evertrace_domain::inventory::{
     InventoryAssetKind, InventoryPathIdentity, InventorySourceScope,
 };
 use serde_json::Value;
 
 use crate::{
-    AGY_PLUGIN_NAME, SafeMetaError, ancestors_are_real_dirs, check_safe_dir,
+    AGY_PLUGIN_NAME, SafeMetaError, ancestors_are_real_dirs, check_safe_dir, check_safe_file,
     normalize_lexical_absolute, read_safe_optional_bounded_file,
 };
 
@@ -36,6 +39,9 @@ pub const AGY_RULES_MANIFEST_FILE: &str = "rules.json";
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_MANIFEST_ENTRIES: usize = 64;
 const MAX_PLUGINS_PER_DIR: usize = 128;
+const MAX_SKILL_SUBTREE_DEPTH: usize = 6;
+const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
+const MAX_FRONTMATTER_LINES: usize = 512;
 const MAX_ANCESTOR_DEPTH: usize = 128;
 const MAX_PLUGIN_ID_CHARS: usize = 256;
 const ALT_PLUGIN_DIRS: [&str; 2] = [".antigravity-plugin", ".gemini-plugin"];
@@ -43,7 +49,10 @@ const ALT_PLUGIN_DIRS: [&str; 2] = [".antigravity-plugin", ".gemini-plugin"];
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum AgyResourceKind {
     Rules,
+    /// Default `skills/` root: checks immediate child directories (`<root>/<skill>/SKILL.md`).
     Skills,
+    /// Explicit manifest-selected skill tree (`skills.json`): recursively discovers `SKILL.md`.
+    ManifestSkills,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -261,6 +270,8 @@ pub struct AgyFiniteAssetPlan {
     pub gemini_dir: PathBuf,
     pub config_dir: PathBuf,
     pub instruction_files: Vec<(InventorySourceScope, PathBuf)>,
+    /// Direct `SKILL.md` files explicitly named in `skills.json` manifests.
+    pub skill_files: Vec<(InventorySourceScope, PathBuf)>,
     pub roots: Vec<AgyAssetRootDescriptor>,
     /// Plugin directories (EverTrace own plugin, renamed EverTrace manifests, or disabled plugins)
     /// that recursive skill scans must skip even when an ancestor directory is listed in `skills.json`.
@@ -338,6 +349,7 @@ pub fn agy_finite_asset_plan_with_budget(
         gemini_dir: gemini_dir.clone(),
         config_dir: config_dir.clone(),
         instruction_files: Vec::new(),
+        skill_files: Vec::new(),
         roots: Vec::new(),
         excluded_plugin_dirs: vec![config_dir.join("plugins").join(AGY_PLUGIN_NAME)],
         inspected_files: Vec::new(),
@@ -738,21 +750,141 @@ fn inspect_path_manifest(
     }
     for candidate in selection.paths {
         budget.check_time()?;
-        if !ancestors_are_real_dirs(&candidate, true).unwrap_or(false) {
+        let is_skill_file = kind == AgyManifestKind::Skills
+            && candidate.file_name() == Some(OsStr::new("SKILL.md"));
+        if !target_dirs_are_real(&candidate, is_skill_file) {
             plan.selections_observed = false;
             continue;
         }
-        let Ok(resolved) =
-            resolve_with_boundary_fallback(&candidate, base_dir, boundary_root, plan)
-        else {
+        let Ok(resolved) = resolve_with_boundary_fallback(
+            &candidate,
+            is_skill_file,
+            base_dir,
+            boundary_root,
+            allowed_uids,
+            plan,
+        ) else {
             plan.selections_observed = false;
             continue;
         };
-        if !ancestors_are_real_dirs(&resolved, true).unwrap_or(false) {
+        if !target_dirs_are_real(&resolved, is_skill_file) {
             plan.selections_observed = false;
             continue;
         }
         on_resolved(resolved, plan, budget)?;
+    }
+    Ok(())
+}
+
+/// Walks subdirectories inside a manifest-selected skill tree up to `MAX_SKILL_SUBTREE_DEPTH`,
+/// inspecting plugin boundaries (`plugin.json`, alternate plugin manifests, `plugins/evertrace`,
+/// and global disabled overrides) and retaining file/directory proofs so disabled or
+/// indeterminable plugin subtrees are never scanned for skills.
+fn inspect_manifest_skill_subtree_plugins(
+    root: &Path,
+    allowed_uids: &[u32],
+    global_cfg: &AgyGlobalPluginConfig,
+    plan: &mut AgyFiniteAssetPlan,
+    budget: &mut AgyPlanBudget,
+) -> Result<(), AgyPlanError> {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        budget.consume_item()?;
+        let dir_meta = match check_safe_dir(&dir, allowed_uids) {
+            Ok(meta) => meta,
+            Err(SafeMetaError::NotFound) if depth == 0 => {
+                push_inspected_entry(
+                    &mut plan.inspected_dirs,
+                    dir,
+                    None,
+                    &mut plan.selections_observed,
+                );
+                return Ok(());
+            }
+            Err(_) => {
+                plan.selections_observed = false;
+                return Ok(());
+            }
+        };
+        let Ok(dir_id) = metadata_identity(&dir_meta) else {
+            plan.selections_observed = false;
+            return Ok(());
+        };
+        if depth > 0 {
+            let dir_name = dir.file_name().and_then(OsStr::to_str);
+            let under_plugins =
+                dir.parent().and_then(Path::file_name) == Some(OsStr::new("plugins"));
+            if under_plugins && dir_name == Some(AGY_PLUGIN_NAME) {
+                push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, dir);
+                continue;
+            }
+            let manifest_path = dir.join(AGY_PLUGIN_MANIFEST_FILE);
+            if let Some(bytes) = inspect_optional_file(manifest_path, allowed_uids, plan, budget)? {
+                push_inspected_entry(
+                    &mut plan.inspected_dirs,
+                    dir.clone(),
+                    Some(dir_id),
+                    &mut plan.selections_observed,
+                );
+                let Some(plugin_dir_name) = dir_name.filter(|name| valid_plugin_id(name)) else {
+                    plan.selections_observed = false;
+                    continue;
+                };
+                let Ok(manifest) = AgyPluginManifest::parse(&bytes) else {
+                    plan.selections_observed = false;
+                    continue;
+                };
+                if !manifest.is_enabled(plugin_dir_name, Some(global_cfg)) {
+                    push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, dir);
+                    continue;
+                }
+            } else if has_alternate_plugin_manifest(&dir) {
+                plan.selections_observed = false;
+                continue;
+            } else if under_plugins
+                && let Some(plugin_dir_name) = dir_name
+                && global_cfg.plugin_enabled_override(plugin_dir_name) == Some(false)
+            {
+                push_inspected_entry(
+                    &mut plan.inspected_dirs,
+                    dir.clone(),
+                    Some(dir_id),
+                    &mut plan.selections_observed,
+                );
+                push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, dir);
+                continue;
+            }
+        }
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            plan.selections_observed = false;
+            return Ok(());
+        };
+        let mut children = Vec::new();
+        for entry_result in read_dir {
+            budget.check_time()?;
+            let Ok(entry) = entry_result else {
+                plan.selections_observed = false;
+                return Ok(());
+            };
+            let Ok(ft) = entry.file_type() else {
+                plan.selections_observed = false;
+                return Ok(());
+            };
+            if ft.is_symlink() {
+                plan.selections_observed = false;
+                return Ok(());
+            }
+            if ft.is_dir() {
+                if depth >= MAX_SKILL_SUBTREE_DEPTH {
+                    return Err(AgyPlanError::Budget);
+                }
+                children.push(entry.path());
+            }
+        }
+        children.sort();
+        for child in children.into_iter().rev() {
+            stack.push((child, depth + 1));
+        }
     }
     Ok(())
 }
@@ -836,8 +968,18 @@ fn inspect_manifest_files(
         plan,
         budget,
         |resolved, plan, budget| {
+            let is_skill_file = resolved.file_name() == Some(OsStr::new("SKILL.md"));
+            let scope_root = if is_skill_file {
+                let Some(parent) = resolved.parent() else {
+                    plan.selections_observed = false;
+                    return Ok(());
+                };
+                parent
+            } else {
+                resolved.as_path()
+            };
             if let Some(effective_scope) = resolve_manifest_skill_scope(
-                &resolved,
+                scope_root,
                 boundary_root,
                 &scope,
                 allowed_uids,
@@ -845,14 +987,50 @@ fn inspect_manifest_files(
                 plan,
                 budget,
             )? {
-                add_checked_root(
-                    plan,
-                    effective_scope,
-                    InventoryAssetKind::Skill,
-                    AgyResourceKind::Skills,
-                    resolved,
-                    allowed_uids,
-                );
+                if is_skill_file {
+                    match check_safe_file(&resolved, allowed_uids) {
+                        Ok(meta) => {
+                            let Ok(id) = metadata_identity(&meta) else {
+                                plan.selections_observed = false;
+                                return Ok(());
+                            };
+                            push_inspected_entry(
+                                &mut plan.inspected_files,
+                                resolved.clone(),
+                                Some(id),
+                                &mut plan.selections_observed,
+                            );
+                            push_instruction(&mut plan.skill_files, effective_scope, resolved);
+                        }
+                        Err(SafeMetaError::NotFound) => {
+                            push_inspected_entry(
+                                &mut plan.inspected_files,
+                                resolved,
+                                None,
+                                &mut plan.selections_observed,
+                            );
+                        }
+                        Err(_) => {
+                            plan.selections_observed = false;
+                        }
+                    }
+                } else {
+                    inspect_manifest_skill_subtree_plugins(
+                        &resolved,
+                        allowed_uids,
+                        global_cfg,
+                        plan,
+                        budget,
+                    )?;
+                    add_checked_root(
+                        plan,
+                        effective_scope,
+                        InventoryAssetKind::Skill,
+                        AgyResourceKind::ManifestSkills,
+                        resolved,
+                        allowed_uids,
+                    );
+                }
             }
             Ok(())
         },
@@ -928,10 +1106,21 @@ fn is_empty_rules_manifest(bytes: &[u8]) -> bool {
     })
 }
 
+fn target_dirs_are_real(path: &Path, is_file_candidate: bool) -> bool {
+    if is_file_candidate {
+        path.parent()
+            .is_some_and(|parent| ancestors_are_real_dirs(parent, true).unwrap_or(false))
+    } else {
+        ancestors_are_real_dirs(path, true).unwrap_or(false)
+    }
+}
+
 fn resolve_with_boundary_fallback(
     candidate: &Path,
+    is_file_candidate: bool,
     base_dir: &Path,
     boundary_root: &Path,
+    allowed_uids: &[u32],
     plan: &mut AgyFiniteAssetPlan,
 ) -> Result<PathBuf, ()> {
     if base_dir == boundary_root {
@@ -941,16 +1130,35 @@ fn resolve_with_boundary_fallback(
         return Err(());
     };
     let fallback = boundary_root.join(rel);
-    match fs::symlink_metadata(candidate) {
-        Ok(_) => Ok(candidate.to_path_buf()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if !ancestors_are_real_dirs(&fallback, true).unwrap_or(false) {
+    let candidate_check = if is_file_candidate {
+        check_safe_file(candidate, allowed_uids)
+    } else {
+        check_safe_dir(candidate, allowed_uids)
+    };
+    let list = if is_file_candidate {
+        &mut plan.inspected_files
+    } else {
+        &mut plan.inspected_dirs
+    };
+    match candidate_check {
+        Ok(meta) => {
+            let id = metadata_identity(&meta).map_err(|_| ())?;
+            push_inspected_entry(
+                list,
+                candidate.to_path_buf(),
+                Some(id),
+                &mut plan.selections_observed,
+            );
+            Ok(candidate.to_path_buf())
+        }
+        Err(SafeMetaError::NotFound) => {
+            if !target_dirs_are_real(&fallback, is_file_candidate) {
                 return Err(());
             }
             match fs::symlink_metadata(&fallback) {
                 Ok(_) => {
                     push_inspected_entry(
-                        &mut plan.inspected_dirs,
+                        list,
                         candidate.to_path_buf(),
                         None,
                         &mut plan.selections_observed,
@@ -958,12 +1166,7 @@ fn resolve_with_boundary_fallback(
                     Ok(fallback)
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    push_inspected_entry(
-                        &mut plan.inspected_dirs,
-                        fallback,
-                        None,
-                        &mut plan.selections_observed,
-                    );
+                    push_inspected_entry(list, fallback, None, &mut plan.selections_observed);
                     Ok(candidate.to_path_buf())
                 }
                 Err(_) => Err(()),
@@ -1136,6 +1339,248 @@ fn valid_plugin_id(value: &str) -> bool {
         && !value.contains('\\')
         && value != "."
         && value != ".."
+}
+
+/// Bounded AGY-compatible YAML frontmatter parser for `SKILL.md` files.
+///
+/// Accepts valid scalar, single/double-quoted, multiline block scalar (`|`, `|-`, `|+`, `>`,
+/// `>-`, `>+`), and multiline plain `name`/`description` fields plus nested auxiliary YAML
+/// blocks such as `metadata:`. Fails closed (`Unsupported`) on malformed YAML, unclosed
+/// frontmatter, tab indentation, anchors/aliases/tags, non-string `name`/`description`, or
+/// frontmatter exceeding bounded limits.
+pub fn authored_agy_skill_fields(
+    bytes: &[u8],
+    fallback_name: &str,
+) -> Result<(String, String), InventoryAssetError> {
+    use InventoryAssetError::{Invalid, Unsupported};
+
+    let text = std::str::from_utf8(bytes).map_err(|_| Unsupported)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let all_lines: Vec<&str> = text.lines().collect();
+    if all_lines.first().map(|line| line.trim()) != Some("---") {
+        return Err(Invalid);
+    }
+
+    let mut fm_lines = Vec::new();
+    let mut fm_bytes = 0usize;
+    let mut closed = false;
+    for &line in &all_lines[1..] {
+        if matches!(line.trim(), "---" | "...") {
+            closed = true;
+            break;
+        }
+        fm_bytes = fm_bytes.saturating_add(line.len() + 1);
+        if fm_bytes > MAX_FRONTMATTER_BYTES || fm_lines.len() >= MAX_FRONTMATTER_LINES {
+            return Err(Unsupported);
+        }
+        if line.bytes().any(|b| b == 0) {
+            return Err(Unsupported);
+        }
+        fm_lines.push(line);
+    }
+    if !closed {
+        return Err(Unsupported);
+    }
+    if fm_lines.is_empty() {
+        return Err(Invalid);
+    }
+
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let mut name_val: Option<Option<String>> = None;
+    let mut desc_val: Option<Option<String>> = None;
+    let mut idx = 0usize;
+
+    while idx < fm_lines.len() {
+        let line = fm_lines[idx];
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            idx += 1;
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) {
+            return Err(Unsupported);
+        }
+        let (key, rest) = line.split_once(':').ok_or(Unsupported)?;
+        if !valid_yaml_key(key) {
+            return Err(Unsupported);
+        }
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+            return Err(Unsupported);
+        }
+        if !seen_keys.insert(key) {
+            return Err(Unsupported);
+        }
+        idx += 1;
+
+        if matches!(key, "name" | "description") {
+            let parsed = parse_agy_frontmatter_string(rest.trim(), &fm_lines, &mut idx)?;
+            if key == "name" {
+                name_val = Some(parsed);
+            } else {
+                desc_val = Some(parsed);
+            }
+        } else {
+            let trimmed_rest = rest.trim();
+            if trimmed_rest.starts_with(['&', '*', '!']) {
+                return Err(Unsupported);
+            }
+            while idx < fm_lines.len() {
+                let next = fm_lines[idx];
+                if next.trim().is_empty() {
+                    idx += 1;
+                    continue;
+                }
+                if next.starts_with('\t') {
+                    return Err(Unsupported);
+                }
+                if next.starts_with(' ') {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    let clean = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = name_val
+        .flatten()
+        .map(|v| clean(&v))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| fallback_name.to_owned());
+    let description = desc_val
+        .flatten()
+        .map(|v| clean(&v))
+        .filter(|v| !v.is_empty())
+        .ok_or(Invalid)?;
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(Invalid);
+    }
+    Ok((name, description))
+}
+
+fn valid_yaml_key(key: &str) -> bool {
+    key.as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+}
+
+fn is_yaml_block_scalar_header(value: &str) -> bool {
+    let Some(first) = value.bytes().next() else {
+        return false;
+    };
+    if !matches!(first, b'|' | b'>') {
+        return false;
+    }
+    let header = value.split('#').next().unwrap_or("").trim();
+    let tail = &header[1..];
+    match tail.as_bytes() {
+        [] => true,
+        [b'-' | b'+'] => true,
+        [d] if (b'1'..=b'9').contains(d) => true,
+        [b'-' | b'+', d] | [d, b'-' | b'+'] if (b'1'..=b'9').contains(d) => true,
+        _ => false,
+    }
+}
+
+fn parse_agy_frontmatter_string(
+    value: &str,
+    lines: &[&str],
+    idx: &mut usize,
+) -> Result<Option<String>, InventoryAssetError> {
+    use InventoryAssetError::Unsupported;
+
+    if is_yaml_block_scalar_header(value) {
+        let mut block = Vec::new();
+        let mut base_indent: Option<usize> = None;
+        while *idx < lines.len() {
+            let next = lines[*idx];
+            if next.trim().is_empty() {
+                block.push("");
+                *idx += 1;
+                continue;
+            }
+            if next.starts_with('\t') {
+                return Err(Unsupported);
+            }
+            let indent = next.bytes().take_while(|b| *b == b' ').count();
+            if indent == 0 {
+                break;
+            }
+            match base_indent {
+                None => base_indent = Some(indent),
+                Some(min_indent) if indent < min_indent => return Err(Unsupported),
+                Some(_) => {}
+            }
+            block.push(&next[base_indent.unwrap_or(indent)..]);
+            *idx += 1;
+        }
+        let joined = block.join("\n");
+        let trimmed = joined.trim();
+        return Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+    }
+
+    if value.starts_with('"') {
+        let parsed = serde_json::from_str::<String>(value).map_err(|_| Unsupported)?;
+        return Ok(Some(parsed));
+    }
+
+    if value.starts_with('\'') {
+        if value.len() < 2 || !value.ends_with('\'') {
+            return Err(Unsupported);
+        }
+        let inner = &value[1..value.len() - 1];
+        let mut chars = inner.chars().peekable();
+        let mut out = String::with_capacity(inner.len());
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.next() != Some('\'') {
+                    return Err(Unsupported);
+                }
+                out.push('\'');
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(Some(out));
+    }
+
+    if value.starts_with(['[', '{', '&', '*', '!', '%', '@', '`']) {
+        return Err(Unsupported);
+    }
+
+    if matches!(value, "" | "null" | "Null" | "NULL" | "~") {
+        if value.is_empty() {
+            while *idx < lines.len() && lines[*idx].trim().is_empty() {
+                *idx += 1;
+            }
+            if *idx < lines.len() && lines[*idx].starts_with([' ', '\t']) {
+                return Err(Unsupported);
+            }
+        }
+        return Ok(None);
+    }
+
+    let mut parts = vec![value];
+    while *idx < lines.len() {
+        let next = lines[*idx];
+        if next.trim().is_empty() {
+            *idx += 1;
+            continue;
+        }
+        if next.starts_with('\t') {
+            return Err(Unsupported);
+        }
+        if next.starts_with(' ') {
+            parts.push(next.trim());
+            *idx += 1;
+            continue;
+        }
+        break;
+    }
+    Ok(Some(parts.join(" ")))
 }
 
 #[cfg(test)]
@@ -1476,6 +1921,89 @@ mod tests {
                 Path::new("/home/u/other"),
             ),
             Err(InventoryParseError)
+        );
+    }
+
+    #[test]
+    fn manifest_direct_skill_md_nested_disabled_plugin_precedence_pin_and_yaml_frontmatter() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = dir.path().join(".gemini/config");
+        let repo = dir.path().join("repo");
+        let sub = repo.join("sub");
+        mkdir_700(&dir.path().join(".gemini"));
+        mkdir_700(&cfg);
+        mkdir_700(&repo);
+        mkdir_700(&sub);
+        mkdir_700(&sub.join(".agents"));
+
+        // C1: Direct SKILL.md entry in skills.json.
+        mkdir_700(&sub.join("direct-skill"));
+        let direct_skill_md = sub.join("direct-skill/SKILL.md");
+        write_600(
+            &direct_skill_md,
+            b"---\nname: direct\ndescription: |\n  Multi-line block\n  description.\n---\nBody\n",
+        );
+
+        // C2: Manifest-selected skill tree containing a disabled nested plugin.
+        mkdir_700(&sub.join("shared/bundle/skills/off-skill"));
+        write_600(
+            &sub.join("shared/bundle/plugin.json"),
+            br#"{"name":"bundle","disabled":true}"#,
+        );
+        write_600(
+            &sub.join("shared/bundle/skills/off-skill/SKILL.md"),
+            b"---\ndescription: disabled\n---\n",
+        );
+
+        // C3: sub/shared-skills wins precedence over repo/shared-skills and pins its identity.
+        mkdir_700(&sub.join("shared-skills"));
+        mkdir_700(&repo.join("shared-skills"));
+
+        write_600(
+            &sub.join(".agents/skills.json"),
+            br#"{"entries":[{"path":"direct-skill/SKILL.md"},{"path":"shared"},{"path":"shared-skills"}]}"#,
+        );
+
+        let plan = agy_finite_asset_plan(&cfg, &repo, &sub).unwrap();
+        assert!(plan.selections_observed);
+        assert!(
+            plan.skill_files
+                .contains(&(InventorySourceScope::Repository, direct_skill_md.clone()))
+        );
+        assert!(
+            plan.excluded_plugin_dirs
+                .contains(&sub.join("shared/bundle"))
+        );
+        assert!(
+            plan.inspected_files
+                .iter()
+                .any(|(p, id)| p == &sub.join("shared/bundle/plugin.json") && id.is_some())
+        );
+        assert!(
+            plan.inspected_dirs
+                .iter()
+                .any(|(p, id)| p == &sub.join("shared-skills") && id.is_some())
+        );
+        assert!(plan.roots.iter().any(|r| {
+            r.root == sub.join("shared") && r.resource_kind == AgyResourceKind::ManifestSkills
+        }));
+
+        // C5: AGY YAML frontmatter supports block scalars and nested metadata, fails closed on malformed.
+        let (name, desc) = authored_agy_skill_fields(
+            b"---\nname: block-skill\ndescription: |-\n  Line one\n  Line two\nmetadata:\n  tags:\n  - a\n  - b\n---\nBody\n",
+            "fallback",
+        )
+        .unwrap();
+        assert_eq!(name, "block-skill");
+        assert_eq!(desc, "Line one Line two");
+        assert_eq!(
+            authored_agy_skill_fields(b"---\ndescription: |-\n\ttabbed\n---\n", "fb"),
+            Err(InventoryAssetError::Unsupported)
+        );
+        assert_eq!(
+            authored_agy_skill_fields(b"---\ndescription: unclosed\n", "fb"),
+            Err(InventoryAssetError::Unsupported)
         );
     }
 }

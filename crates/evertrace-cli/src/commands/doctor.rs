@@ -13,8 +13,11 @@ use crate::{
     daemon_client,
 };
 
-fn print_canary(result: &evertrace_protocol::dto::HostCanaryDiagnostic) {
-    if result.simulated_local_smoke {
+fn print_canary(
+    result: &evertrace_protocol::dto::HostCanaryDiagnostic,
+    simulated_local_smoke_hint: bool,
+) {
+    if result.simulated_local_smoke || simulated_local_smoke_hint {
         println!(
             concat!(
                 "host_canary={:?} mode=simulated_local_smoke simulated_delivery_observed={} ",
@@ -75,10 +78,11 @@ pub async fn run(
     println!("local_checks=metadata_only; native_content=not_checked; acceptance_a_f=not_run");
     let socket = data_dir.join("runtime/evertraced-v1.sock");
     if let Some(refresh) = refresh_host {
-        let result = match refresh {
+        let (result, is_agy) = match refresh {
             RefreshHostSpec::Registered(target) => {
-                daemon_client::explain_host_check(target == HostTarget::Agy);
-                let host_config_override = if target == HostTarget::Agy
+                let is_agy = target == HostTarget::Agy;
+                daemon_client::explain_host_check(is_agy);
+                let host_config_override = if is_agy
                     && let Some(agy_env) =
                         env::var_os("EVERTRACE_AGY_HOME").filter(|value| !value.is_empty())
                 {
@@ -91,12 +95,13 @@ pub async fn run(
                 } else {
                     None
                 };
-                daemon_client::run_registered_host_canary(
+                let result = daemon_client::run_registered_host_canary(
                     &socket,
                     target.registered_host_id(),
                     host_config_override.as_deref(),
                 )
-                .await?
+                .await?;
+                (result, is_agy)
             }
             RefreshHostSpec::Executable { host, executable } => {
                 let home_dir = home.as_deref().ok_or("Host home unavailable")?;
@@ -108,12 +113,15 @@ pub async fn run(
                 )?;
                 let target =
                     resolve_refresh_target(host, &executable, &data_dir, &selected_config, &homes);
-                daemon_client::explain_host_check(target == HostTarget::Agy);
+                let is_agy = target == HostTarget::Agy;
+                daemon_client::explain_host_check(is_agy);
                 let host_config = install::host_config_path(&homes, target)?;
-                daemon_client::run_host_canary(&socket, &executable, &host_config).await?
+                let result =
+                    daemon_client::run_host_canary(&socket, &executable, &host_config).await?;
+                (result, is_agy)
             }
         };
-        print_canary(&result);
+        print_canary(&result, is_agy);
     }
     let health = daemon_client::health(&socket).await.map_err(|_| {
         println!("daemon=unavailable; protocol=unavailable; current_diagnostics=unavailable; local checks retained");
@@ -121,7 +129,7 @@ pub async fn run(
     })?;
     let (diagnostics, registered_hosts) = daemon_client::system_diagnostics(&socket).await?;
     match &diagnostics.host {
-        Some(result) => print_canary(result),
+        Some(result) => print_canary(result, false),
         None => println!("host_canary=not_run: no current observation in this daemon"),
     }
     for host in &registered_hosts {

@@ -82,19 +82,24 @@ pub fn inventory_profile_version_with_runtime(
 }
 
 pub fn probe_pi_host(executable: &Path, agent_dir: &Path) -> Result<PiHostProbe, InstallError> {
-    let canonical = validate_host_executable(executable)?;
-    if !valid_pi_executable_name(executable, &canonical) {
+    let exe_str = executable.to_str().ok_or(InstallError::InvalidType)?;
+    if !evertrace_codex::binding::valid_lexical_absolute_path(exe_str) || exe_str.ends_with("/.") {
+        return Err(InstallError::InvalidType);
+    }
+    let normalized: PathBuf = executable.components().collect();
+    let canonical = validate_host_executable(&normalized)?;
+    if !valid_pi_executable_name(&normalized, &canonical) {
         return Err(InstallError::InvalidType);
     }
     validate_optional_user_dir(agent_dir)?;
     let deadline = Instant::now() + DEFAULT_PROBE_TIMEOUT;
     let env = Some(("PI_CODING_AGENT_DIR", agent_dir));
     let (status, version) =
-        if let Some(runtime) = resolve_verified_shebang_runtime(executable, &canonical) {
+        if let Some(runtime) = resolve_verified_shebang_runtime(&normalized, &canonical) {
             let script = canonical.to_str().ok_or(InstallError::InvalidType)?;
             bounded_command_with_env(&runtime, &[script, "--version"], env, deadline)?
         } else {
-            bounded_command_with_env(executable, &["--version"], env, deadline)?
+            bounded_command_with_env(&normalized, &["--version"], env, deadline)?
         };
     let version = version.trim();
     if status != 0 || !valid_pi_version(version) {
@@ -310,6 +315,16 @@ mod tests {
             PiHostProbe {
                 observed_version: "1.8.0".into(),
             }
+        );
+        assert_eq!(
+            probe_pi_host(&bin.join(".").join("pi"), &agent).unwrap(),
+            PiHostProbe {
+                observed_version: "1.8.0".into(),
+            }
+        );
+        assert_eq!(
+            probe_pi_host(&real_pi.join("."), &agent),
+            Err(InstallError::InvalidType)
         );
         assert!(inventory_profile_version(
             &real_pi,

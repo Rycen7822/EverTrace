@@ -112,10 +112,40 @@ async fn dispatch_line(
     client: &mut Option<LocalClient>,
     returned: &mut Option<RequestId>,
 ) -> Option<Value> {
-    let request: Value = match serde_json::from_str(line) {
+    let payload: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(_) => return Some(error_response(Value::Null, -32700, "parse error")),
     };
+    match payload {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Some(error_response(Value::Null, -32600, "invalid request"));
+            }
+            let mut responses = Vec::with_capacity(items.len());
+            for item in &items {
+                if let Some(response) =
+                    dispatch_single(item, socket, client_cwd, lifecycle, client, returned).await
+                {
+                    responses.push(response);
+                }
+            }
+            (!responses.is_empty()).then_some(Value::Array(responses))
+        }
+        other => dispatch_single(&other, socket, client_cwd, lifecycle, client, returned).await,
+    }
+}
+
+async fn dispatch_single(
+    request: &Value,
+    socket: &std::path::Path,
+    client_cwd: &str,
+    lifecycle: &mut Lifecycle,
+    client: &mut Option<LocalClient>,
+    returned: &mut Option<RequestId>,
+) -> Option<Value> {
+    if !request.is_object() {
+        return Some(error_response(Value::Null, -32600, "invalid request"));
+    }
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     if request.get("jsonrpc") != Some(&Value::String("2.0".into())) {
         return Some(error_response(id, -32600, "invalid request"));
@@ -208,6 +238,7 @@ async fn dispatch_line(
                     Err(_) => return Some(error_response(id, -32603, "daemon unavailable")),
                 }
             }
+            *returned = None;
             let request_id = RequestId::new_v7();
             let search = input.action == evertrace_protocol::mcp::McpAction::Search;
             let response = client

@@ -560,7 +560,7 @@ pub fn sanitize_agy_payload_for_surface_bounded(
     }
     let serialized = serde_json::to_vec(root).ok()?;
     if serialized.len() <= max_bytes {
-        return changed.then_some(serialized);
+        return (changed || protected.len() > max_bytes).then_some(serialized);
     }
     compact_agy_surface_object(root, max_bytes)
 }
@@ -1134,5 +1134,17 @@ mod tests {
         assert!(bounded_tool.len() <= 16 * 1024);
         let parsed_tool: Value = serde_json::from_slice(&bounded_tool).unwrap();
         assert_eq!(parsed_tool["tool_calls"][0]["name"], "edit_file");
+
+        // E3: >16 KiB JSON with whitespace or \u escapes shrinks <=16 KiB on reserialization even with no field edits.
+        let padded = format!(
+            "{{\"type\":\"PLANNER_RESPONSE\",{}\"content\":\"short answer\"}}",
+            " ".repeat(17 * 1024)
+        );
+        assert!(padded.len() > 16 * 1024);
+        let compact =
+            sanitize_agy_payload_for_surface_bounded(padded.as_bytes(), 16 * 1024).unwrap();
+        assert!(compact.len() <= 16 * 1024);
+        let parsed_compact: Value = serde_json::from_slice(&compact).unwrap();
+        assert_eq!(parsed_compact["content"], "short answer");
     }
 }

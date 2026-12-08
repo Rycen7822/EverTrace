@@ -230,8 +230,20 @@ mod canary_evidence_tests {
         diagnostic.status = HostCanaryStatus::EvidenceMissing;
         assert!(!diagnostic.installed_path_observed());
         assert_eq!(
-            canary_timeout(),
+            canary_diagnostic_for(CanaryHostKind::Codex, HostCanaryStatus::TimedOut),
             canary_diagnostic(HostCanaryStatus::TimedOut)
+        );
+        assert!(
+            canary_diagnostic_for(CanaryHostKind::Agy, HostCanaryStatus::TimedOut)
+                .simulated_local_smoke
+        );
+        assert!(
+            canary_diagnostic_for(CanaryHostKind::Agy, HostCanaryStatus::IdentityChanged)
+                .simulated_local_smoke
+        );
+        assert!(
+            canary_diagnostic_for(CanaryHostKind::Agy, HostCanaryStatus::Interrupted)
+                .simulated_local_smoke
         );
     }
 
@@ -468,12 +480,9 @@ fn canary_diagnostic_for(
     diag
 }
 
-fn canary_timeout() -> HostCanaryDiagnostic {
-    canary_diagnostic(HostCanaryStatus::TimedOut)
-}
-
 struct SmokeDirGuard {
     service: HostCanaryService,
+    host_kind: CanaryHostKind,
     host_id: &'static str,
     directory: std::path::PathBuf,
     directory_identity: (u64, u64),
@@ -488,7 +497,8 @@ impl Drop for SmokeDirGuard {
             && let Ok(mut state) = self.service.current.lock()
             && let Some(current) = state.by_host.get_mut(self.host_id)
         {
-            current.diagnostic = canary_diagnostic(HostCanaryStatus::Interrupted);
+            current.diagnostic =
+                canary_diagnostic_for(self.host_kind, HostCanaryStatus::Interrupted);
         }
         for (dir, identity) in std::iter::once((&self.directory, self.directory_identity))
             .chain(self.extra_dir.as_ref().map(|(path, id)| (path, *id)))
@@ -551,12 +561,11 @@ impl HostCanaryService {
         host_id: &str,
     ) -> Option<HostCanaryDiagnostic> {
         let current = state.by_host.get_mut(host_id)?;
-        if current
-            .identity
-            .as_ref()
-            .is_some_and(|identity| !identity.valid())
+        if let Some(identity) = current.identity.as_ref()
+            && !identity.valid()
         {
-            current.diagnostic = canary_diagnostic(HostCanaryStatus::IdentityChanged);
+            current.diagnostic =
+                canary_diagnostic_for(identity.host_kind, HostCanaryStatus::IdentityChanged);
         }
         Some(current.diagnostic.clone())
     }
@@ -661,10 +670,10 @@ impl HostCanaryService {
         let host_id = host_kind.host_id();
         let _permit = {
             let Ok(mut running) = self.running.lock() else {
-                return canary_diagnostic(HostCanaryStatus::Unavailable);
+                return canary_diagnostic_for(host_kind, HostCanaryStatus::Unavailable);
             };
             if !running.insert(host_id) {
-                return canary_diagnostic(HostCanaryStatus::Running);
+                return canary_diagnostic_for(host_kind, HostCanaryStatus::Running);
             }
             RunningHostGuard {
                 running: std::sync::Arc::clone(&self.running),
@@ -674,7 +683,7 @@ impl HostCanaryService {
         let budget = std::time::Duration::from_secs(10);
         let result = tokio::time::timeout(budget, self.run_inner(host_kind, host_id, request))
             .await
-            .unwrap_or_else(|_| canary_timeout());
+            .unwrap_or_else(|_| canary_diagnostic_for(host_kind, HostCanaryStatus::TimedOut));
         if let Ok(mut state) = self.current.lock() {
             state.last_host = Some(host_id);
             if let Some(stored) = state.by_host.get_mut(host_id) {
@@ -714,10 +723,10 @@ impl HostCanaryService {
             || !host_config.is_absolute()
             || CanaryHostKind::from_host_config(host_config) != Some(host_kind)
         {
-            return canary_diagnostic(Status::Unavailable);
+            return canary_diagnostic_for(host_kind, Status::Unavailable);
         }
         let Some(host_parent) = host_config.parent() else {
-            return canary_diagnostic(Status::Unavailable);
+            return canary_diagnostic_for(host_kind, Status::Unavailable);
         };
         let host_probe_ok = match host_kind {
             CanaryHostKind::Codex => evertrace_codex::probe_install_host(
@@ -732,7 +741,7 @@ impl HostCanaryService {
             .is_ok(),
             CanaryHostKind::Agy => {
                 let Some(agy_config_dir) = agy_config_dir_from_host_config(host_config) else {
-                    return canary_diagnostic(Status::Unavailable);
+                    return canary_diagnostic_for(host_kind, Status::Unavailable);
                 };
                 evertrace_agy::probe_agy_host(
                     std::path::Path::new(&request.host_executable),
@@ -742,12 +751,12 @@ impl HostCanaryService {
             }
         };
         if !host_probe_ok {
-            return canary_diagnostic(Status::Unavailable);
+            return canary_diagnostic_for(host_kind, Status::Unavailable);
         }
         let Some(identity) =
             CanaryIdentity::capture(host_kind, &self.data_root, &self.config_path, &request)
         else {
-            return canary_diagnostic(Status::Unavailable);
+            return canary_diagnostic_for(host_kind, Status::Unavailable);
         };
         let config_current = (|| {
             let file = evertrace_capture::open_regular_nofollow(&self.config_path).ok()?;
@@ -770,10 +779,10 @@ impl HostCanaryService {
         })()
         .unwrap_or(false);
         if !config_current || !identity.valid() {
-            return canary_diagnostic(Status::IdentityChanged);
+            return canary_diagnostic_for(host_kind, Status::IdentityChanged);
         }
         if self.writer.project().await.is_err() {
-            return canary_diagnostic(Status::Unavailable);
+            return canary_diagnostic_for(host_kind, Status::Unavailable);
         }
         let nonce = evertrace_domain::revision::RevisionId::new_v7().to_string();
         let directory = self
@@ -785,13 +794,14 @@ impl HostCanaryService {
             .create(&directory)
             .is_err()
         {
-            return canary_diagnostic(Status::Unavailable);
+            return canary_diagnostic_for(host_kind, Status::Unavailable);
         }
         let Ok(metadata) = std::fs::symlink_metadata(&directory) else {
-            return canary_diagnostic(Status::Unavailable);
+            return canary_diagnostic_for(host_kind, Status::Unavailable);
         };
         let mut guard = SmokeDirGuard {
             service: self.clone(),
+            host_kind,
             host_id,
             directory: directory.clone(),
             directory_identity: (metadata.dev(), metadata.ino()),
@@ -804,7 +814,7 @@ impl HostCanaryService {
                 host_id,
                 CurrentCanary {
                     identity: Some(identity.clone()),
-                    diagnostic: canary_diagnostic(Status::Running),
+                    diagnostic: canary_diagnostic_for(host_kind, Status::Running),
                 },
             );
         }

@@ -127,6 +127,67 @@ fn stdio_mcp_negotiates_supported_protocol_version() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn stdio_mcp_2025_03_26_supports_jsonrpc_batches() {
+    let root = std::env::temp_dir().join(format!("evertrace-mcp-batch-{}", RequestId::new_v7()));
+    fs::create_dir_all(&root).unwrap();
+    let config = root.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "config_version = 1\n[runtime]\ndata_dir = {:?}\n",
+            root.join("data").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_evertrace-mcp"))
+        .args(["--config", config.to_str().unwrap(), "--mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let requests = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":",
+        "{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{\"name\":\"agy\",\"version\":\"1\"},",
+        "\"capabilities\":{}}}\n",
+        "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]\n",
+        "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"},",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}]\n",
+        "[]\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}\n"
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(requests.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let messages: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["result"]["protocolVersion"], "2025-03-26");
+    let batch = messages[1].as_array().expect("batch response array");
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0]["id"], 2);
+    assert_eq!(batch[0]["result"]["tools"][0]["name"], "evertrace");
+    assert_eq!(batch[1]["id"], 3);
+    assert_eq!(batch[1]["result"], serde_json::json!({}));
+    assert_eq!(messages[2]["error"]["code"], -32600);
+    assert_eq!(messages[3]["id"], 4);
+    assert_eq!(messages[3]["result"], serde_json::json!({}));
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stdio_tool_call_uses_one_persistent_mcp_uds_connection() {
     tool_call_for_binary(env!("CARGO_BIN_EXE_evertrace")).await;

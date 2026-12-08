@@ -266,6 +266,72 @@ pub fn classify_bash_pretool_command(
     classify_segments(chain_fp, segments, &input)
 }
 
+/// Extracts target paths (worktree directories or file targets) for every shell-chain
+/// segment that matches a destructive command class, independent of any single worktree root.
+pub fn extract_matched_segment_targets(
+    command: &str,
+    start_cwd: &Path,
+    known_worktree_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let Some(norm_cwd) = normalize_absolute(start_cwd) else {
+        return Vec::new();
+    };
+    let segments = split_bash_chain(command, &norm_cwd);
+    let mut targets = Vec::new();
+    for segment in segments {
+        let BashChainSegment::Command {
+            program,
+            args,
+            effective_cwd,
+            cwd_known,
+        } = segment
+        else {
+            continue;
+        };
+        let mut protected_paths = Vec::new();
+        let mut known = known_worktree_roots.to_vec();
+        let name = Path::new(&program).file_name().and_then(OsStr::to_str);
+        if matches!(name, Some("rm" | "unlink" | "rmdir")) {
+            for target in extract_remove_targets(&args) {
+                if let Some(resolved) = resolve_path(&effective_cwd, Path::new(target)) {
+                    protected_paths.push(ProtectedPath {
+                        path: resolved,
+                        kind: ProtectedPathKind::Tracked,
+                    });
+                }
+            }
+        } else if name == Some("git")
+            && args.first().is_some_and(|v| v == "worktree")
+            && args.get(1).is_some_and(|v| v == "remove")
+        {
+            let pos: Vec<&String> = args[2..].iter().filter(|v| !v.starts_with('-')).collect();
+            if pos.len() == 1
+                && let Some(target) = resolve_path(&effective_cwd, Path::new(pos[0]))
+            {
+                known.push(target);
+            }
+        }
+        let input = PiBashCommandInput {
+            command: String::new(),
+            cwd: norm_cwd.clone(),
+            worktree_root: PathBuf::from("/"),
+            known_worktree_roots: known,
+            protected_paths,
+        };
+        let result = classify_segment(program, args, effective_cwd.clone(), cwd_known, &input);
+        if result.detection_status == DestructiveDetectionStatus::Matched {
+            if result.destructive_class == Some(DestructiveClass::GitWorktreeRemove) {
+                targets.push(result.target_worktree.unwrap_or(effective_cwd));
+            } else if !result.target_paths.is_empty() {
+                targets.extend(result.target_paths);
+            } else {
+                targets.push(effective_cwd);
+            }
+        }
+    }
+    targets
+}
+
 /// Parsed Pi `PreToolUse` payload classification from one JSON parse.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PiPretoolPayload {

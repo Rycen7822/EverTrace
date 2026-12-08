@@ -67,6 +67,7 @@ pub struct ConfinedFile {
 pub enum ConfinedEntryType {
     File,
     Directory,
+    Unsupported,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -442,11 +443,14 @@ impl ConfinedRoot {
             check_deadline(deadline)?;
             let stat = statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| ConfinedReadError::Io)?;
-            self.validate_external_entry(&stat)?;
             let entry_type = match FileType::from_raw_mode(stat.st_mode) {
-                FileType::RegularFile => ConfinedEntryType::File,
-                FileType::Directory => ConfinedEntryType::Directory,
-                _ => return Err(ConfinedReadError::UnsupportedType),
+                FileType::RegularFile if self.validate_external_entry(&stat).is_ok() => {
+                    ConfinedEntryType::File
+                }
+                FileType::Directory if self.validate_external_entry(&stat).is_ok() => {
+                    ConfinedEntryType::Directory
+                }
+                _ => ConfinedEntryType::Unsupported,
             };
             entries.push(ConfinedDirectoryEntry {
                 name,
@@ -459,7 +463,9 @@ impl ConfinedRoot {
                 check_deadline(deadline)?;
                 let stat = statat(&directory, entry.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
                     .map_err(|_| ConfinedReadError::Io)?;
-                self.validate_external_entry(&stat)?;
+                if entry.entry_type != ConfinedEntryType::Unsupported {
+                    self.validate_external_entry(&stat)?;
+                }
                 if identity(&stat)? != entry.identity {
                     return Err(ConfinedReadError::Changed);
                 }

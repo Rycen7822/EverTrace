@@ -110,6 +110,17 @@ pub fn managed_plugin_files(host_config: &Path) -> Result<Vec<PathBuf>, InstallE
     ])
 }
 
+fn verify_managed_mcp_command(command: &Path) -> Result<(), InstallError> {
+    let Some(name) = command.file_name().and_then(OsStr::to_str) else {
+        return Err(InstallError::InvalidType);
+    };
+    if !matches!(name, "evertrace-mcp" | "evertrace") {
+        return Err(InstallError::InvalidType);
+    }
+    package_metadata(command)?;
+    Ok(())
+}
+
 /// Returns true when `host_config` is a valid managed AGY plugin `mcp_config.json`
 /// wired to this installation's `config` with a verified existing package binary
 /// (used to decide whether to preserve shared `evertraced.service` on uninstall).
@@ -126,7 +137,7 @@ pub fn has_service_managed_wiring(config: &Path, host_config: &Path) -> bool {
     let Ok((cli, _)) = parse_managed_mcp_config(bytes, Some(config), Some(host_config)) else {
         return false;
     };
-    package_metadata(&cli).is_ok()
+    verify_managed_mcp_command(&cli).is_ok()
 }
 
 /// Returns true when the managed AGY plugin directory exists without symlinks and
@@ -216,7 +227,7 @@ pub fn installed_wiring_targets(
     let mcp_bytes = mcp_file.original_bytes().ok_or(InstallError::InvalidType)?;
     let (cli, pinned_host_exe) =
         parse_managed_mcp_config(mcp_bytes, Some(config), Some(host_config))?;
-    package_metadata(&cli)?;
+    verify_managed_mcp_command(&cli)?;
     let resolved_host_exe = resolve_installed_host_executable(&pinned_host_exe)?;
 
     let hooks_file = InstallFile::read(&layout.hooks_json)?;

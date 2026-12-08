@@ -196,7 +196,7 @@ impl AgyHookEvent {
             tool_response,
             tool_name: tool_call.name.clone(),
             tool_use_id: tool_call.id.clone(),
-            transcript_path: common.canonical_transcript_path(),
+            transcript_path: common.transcript_path.clone(),
             turn_id: format!("step-{step_idx}"),
             agent_id: None,
             agent_type: None,
@@ -215,7 +215,7 @@ impl AgyHookEvent {
             permission_mode: NativePermissionMode::Default,
             session_id: common.conversation_id.clone(),
             source: "startup".into(),
-            transcript_path: common.canonical_transcript_path(),
+            transcript_path: common.transcript_path.clone(),
         })
     }
 
@@ -241,7 +241,7 @@ impl AgyHookEvent {
             permission_mode: NativePermissionMode::Default,
             session_id: common.conversation_id.clone(),
             turn_id: Some(format!("exec-{execution_num}")),
-            transcript_path: common.canonical_transcript_path(),
+            transcript_path: common.transcript_path.clone(),
             reason,
         })
     }
@@ -428,7 +428,8 @@ pub fn parse_agy_hook_input(bytes: &[u8]) -> Result<AgyHookEvent, AgyHookError> 
     }
     let raw: Value = serde_json::from_slice(bytes).map_err(|_| AgyHookError::InvalidJson)?;
     let obj = raw.as_object().ok_or(AgyHookError::NotAgyEvent)?;
-    if is_foreign_native_object(obj) {
+    let has_explicit_agy_event = obj.get("hookEventName").and_then(Value::as_str).is_some();
+    if !has_explicit_agy_event && is_foreign_native_object(obj) {
         return Err(AgyHookError::NotAgyEvent);
     }
     if !obj.contains_key("hookEventName")
@@ -505,11 +506,11 @@ pub fn parse_agy_hook_input(bytes: &[u8]) -> Result<AgyHookEvent, AgyHookError> 
 /// returns `None` for non-AGY (Codex/Pi) inputs.
 pub fn detect_agy_event_name(bytes: &[u8], oversized: bool) -> Option<&'static str> {
     if !oversized && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
-        if is_foreign_native_object(&map) {
-            return None;
-        }
         if let Some(event) = map.get("hookEventName").and_then(Value::as_str) {
             return Some(canonical_event_name(event));
+        }
+        if is_foreign_native_object(&map) {
+            return None;
         }
         if map.get("toolCall").is_some_and(Value::is_object)
             && (map.contains_key("hookEventName")
@@ -531,11 +532,11 @@ pub fn detect_agy_event_name(bytes: &[u8], oversized: bool) -> Option<&'static s
         return None;
     }
     let scan = scan_top_level_agy_fields(bytes);
-    if scan.has_foreign_snake {
-        return None;
-    }
     if let Some(event) = scan.hook_event_name.as_deref() {
         return Some(canonical_event_name(event));
+    }
+    if scan.has_foreign_snake {
+        return None;
     }
     if scan.has_tool_call_obj {
         return Some(if scan.has_result {
@@ -686,7 +687,7 @@ fn scan_top_level_agy_fields(bytes: &[u8]) -> TopLevelAgyScan {
         match key.as_str() {
             "hook_event_name" | "event_kind" | "tool_name" | "tool_input" | "session_id" => {
                 scan.has_foreign_snake = true;
-                break;
+                skip_json_value(bytes, &mut pos);
             }
             "hookEventName" => {
                 scan.has_hook_event_key = true;
@@ -769,7 +770,8 @@ fn validate_common(raw: RawAgyHookCommon) -> Result<AgyHookCommon, AgyHookError>
 }
 
 fn validate_tool_call(call: &AgyToolCall) -> Result<(), AgyHookError> {
-    if !valid_bounded_text(&call.id, MAX_ID_BYTES) || !valid_bounded_text(&call.name, MAX_ID_BYTES)
+    if !evertrace_codex::hook_input::valid_tool_ref(&call.id)
+        || !valid_bounded_text(&call.name, MAX_ID_BYTES)
     {
         return Err(AgyHookError::InvalidField);
     }
@@ -949,6 +951,14 @@ mod tests {
                 .transcript_path
                 .as_deref()
                 .unwrap()
+                .ends_with("/.system_generated/logs/transcript_full.jsonl")
+        );
+        assert!(
+            event
+                .common()
+                .canonical_transcript_path()
+                .as_deref()
+                .unwrap()
                 .ends_with("/.system_generated/logs/transcript.jsonl")
         );
 
@@ -1072,6 +1082,55 @@ mod tests {
         let nested_in_unknown =
             br#"{"cwd":"/work","payload":{"hookEventName":"PreToolUse","toolCall":{"name":"write_file"}}"#;
         assert_eq!(detect_agy_event_name(nested_in_unknown, true), None);
+
+        // B1: AGY boundary enforces same valid_tool_ref charset as native delivery.
+        let bad_tool_id = serde_json::to_vec(&json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": CONV_ID,
+            "cwd": "/work/evertrace",
+            "toolCall": {"id": "call@bad 1", "name": "write_file", "args": {"Path": "/work/evertrace/a"}}
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_agy_hook_input(&bad_tool_id),
+            Err(AgyHookError::InvalidField)
+        );
+
+        // B2 & B3: Explicit hookEventName wins over extra snake_case field (session_id),
+        // and to_native_tool_use preserves the raw transcript_full.jsonl path for witness capture.
+        let agy_with_extra_and_full = serde_json::to_vec(&json!({
+            "hookEventName": "PreToolUse",
+            "session_id": "ignored-extra-field",
+            "conversationId": CONV_ID,
+            "cwd": "/work/evertrace",
+            "transcriptPath": "/home/u/.gemini/antigravity/brain/1ef42da6-2578-4c43-856c-b2f85c301c23/.system_generated/logs/transcript_full.jsonl",
+            "toolCall": {"id": "call_ok|1+2=/3", "name": "write_file", "args": {"Path": "/work/evertrace/a"}}
+        }))
+        .unwrap();
+        let parsed_event = parse_agy_hook_input(&agy_with_extra_and_full).unwrap();
+        assert_eq!(
+            detect_agy_event_name(&agy_with_extra_and_full, false),
+            Some("PreToolUse")
+        );
+        assert_eq!(
+            detect_agy_event_name(&agy_with_extra_and_full, true),
+            Some("PreToolUse")
+        );
+        let native = parsed_event.to_native_tool_use().unwrap();
+        assert!(
+            native
+                .transcript_path
+                .as_deref()
+                .unwrap()
+                .ends_with("/transcript_full.jsonl")
+        );
+        assert!(
+            parsed_event
+                .common()
+                .canonical_transcript_path()
+                .unwrap()
+                .ends_with("/transcript.jsonl")
+        );
     }
 
     #[test]

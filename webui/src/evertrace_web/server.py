@@ -1686,7 +1686,7 @@ def _scan_top_level_json_prefix(stripped):
     return str_fields, present
 
 
-def _parse_truncated_jsonl(stripped):
+def _parse_truncated_jsonl(stripped, sanitized=False):
     """Best-effort parser for byte-truncated JSONL previews (e.g. 512B/2048B windows)."""
     fields = {}
     for m in _RE_JSON_STR_FIELD.finditer(stripped):
@@ -1695,7 +1695,8 @@ def _parse_truncated_jsonl(stripped):
     top_type = top_fields.get("type") or fields.get("type") or ""
     ts = top_fields.get("timestamp") or top_fields.get("created_at") or fields.get("timestamp") or fields.get("created_at")
     if top_type == "USER_INPUT":
-        body = _clean_agy_user_content(top_fields.get("content") or "")
+        raw_content = top_fields.get("content") or ""
+        body = raw_content.strip() if sanitized else _clean_agy_user_content(raw_content)
         return _jsonl_turn("user", "用户", body or "（长消息预览截断，点击查看完整原文）", ts)
     if top_type == "PLANNER_RESPONSE":
         body = (top_fields.get("content") or "").strip()
@@ -1744,7 +1745,7 @@ def _parse_truncated_jsonl(stripped):
     return _jsonl_turn("assistant", "助手", text_val or "（助手回复较长，点击查看完整原文）", ts)
 
 
-def _human_jsonl(text):
+def _human_jsonl(text, sanitized=False):
     if not isinstance(text, str) or not text.strip():
         return _jsonl_turn("raw", "原文", "", is_raw=True)
     stripped = text.strip()
@@ -1753,7 +1754,7 @@ def _human_jsonl(text):
     try:
         obj = json.loads(stripped)
     except ValueError:
-        return _parse_truncated_jsonl(stripped) or _jsonl_turn("raw", "原始片段", stripped, is_raw=True)
+        return _parse_truncated_jsonl(stripped, sanitized=sanitized) or _jsonl_turn("raw", "原始片段", stripped, is_raw=True)
     if not isinstance(obj, dict):
         return _jsonl_turn("raw", "原文", stripped, is_raw=True)
     ts, top_type = obj.get("timestamp"), obj.get("type") or ""
@@ -1798,7 +1799,8 @@ def _human_jsonl(text):
     # Antigravity (AGY) transcript JSONL format
     agy_ts = obj.get("created_at") or ts
     if top_type == "USER_INPUT":
-        body = _clean_agy_user_content(str(obj.get("content") or ""))
+        raw_content = str(obj.get("content") or "")
+        body = raw_content.strip() if sanitized else _clean_agy_user_content(raw_content)
         if not body:
             return _jsonl_turn("system", "用户输入（仅元数据/附件）", "仅包含上下文元数据或附件，无对话正文。", agy_ts, is_meta=True)
         return _jsonl_turn("user", "用户", body, agy_ts)

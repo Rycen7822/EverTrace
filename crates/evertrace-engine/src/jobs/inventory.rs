@@ -1219,6 +1219,23 @@ impl DirectoryScan {
                         }
                     }
                     AgyResourceKind::Skills => {
+                        if self.depth == 0 && file_type.is_dir() {
+                            Ok(Some(ScanItem::AssetRoot {
+                                path,
+                                scope: self.scope.clone(),
+                                depth: 1,
+                                mode: DirectoryScanMode::Agy {
+                                    asset_kind: *asset_kind,
+                                    resource_kind: *resource_kind,
+                                },
+                            }))
+                        } else if self.depth == 1 && file_type.is_file() && name == "SKILL.md" {
+                            agy_file(path)
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    AgyResourceKind::ManifestSkills => {
                         if file_type.is_dir() {
                             if self.depth >= MAX_SKILL_DEPTH {
                                 return Err(InventoryScanError::Budget);
@@ -1693,6 +1710,20 @@ impl InventoryScan {
         for (scope, path) in plan.instruction_files {
             scan.work
                 .push_back(ScanItem::AgyOptionalInstruction(path, scope));
+        }
+        for (scope, path) in plan.skill_files {
+            if is_evertrace_plugin_dir(&path, &host.config_root) || scan.is_excluded_agy_dir(&path)
+            {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                scan.add_source(parent.to_path_buf(), scope.clone());
+            }
+            scan.work.push_back(ScanItem::AgyFile {
+                path,
+                scope,
+                asset_kind: InventoryAssetKind::Skill,
+            });
         }
         for descriptor in plan.roots {
             if is_evertrace_plugin_dir(&descriptor.root, &host.config_root) {
@@ -2326,7 +2357,9 @@ impl InventoryScan {
                     if asset_kind != InventoryAssetKind::Instruction
                         || !String::from_utf8_lossy(&bytes).trim().is_empty()
                     {
-                        self.record_unfiltered(path, scope, asset_kind, &bytes, key)?;
+                        self.record_unfiltered_with_parser(
+                            path, scope, asset_kind, &bytes, key, true,
+                        )?;
                     }
                 }
             }
@@ -2343,9 +2376,15 @@ impl InventoryScan {
         key: &DeviceKey,
     ) -> Result<(), InventoryScanError> {
         let selection = self.selection.codex()?;
-        if let Some((signature, payload)) =
-            inventory_asset(&path, scope, asset_kind, &bytes, key, Some(selection))?
-        {
+        if let Some((signature, payload)) = inventory_asset(
+            &path,
+            scope,
+            asset_kind,
+            &bytes,
+            key,
+            Some(selection),
+            false,
+        )? {
             self.protected
                 .insert(signature.content_cas_ref.clone(), payload);
             self.snapshot.signatures.push(signature);
@@ -2381,9 +2420,27 @@ impl InventoryScan {
         bytes: &[u8],
         key: &DeviceKey,
     ) -> Result<(), InventoryScanError> {
-        if let Some((signature, payload)) =
-            inventory_asset(&path, scope, asset_kind, bytes, key, None)?
-        {
+        self.record_unfiltered_with_parser(path, scope, asset_kind, bytes, key, false)
+    }
+
+    fn record_unfiltered_with_parser(
+        &mut self,
+        path: PathBuf,
+        scope: InventorySourceScope,
+        asset_kind: InventoryAssetKind,
+        bytes: &[u8],
+        key: &DeviceKey,
+        use_agy_frontmatter: bool,
+    ) -> Result<(), InventoryScanError> {
+        if let Some((signature, payload)) = inventory_asset(
+            &path,
+            scope,
+            asset_kind,
+            bytes,
+            key,
+            None,
+            use_agy_frontmatter,
+        )? {
             let duplicate = self.snapshot.signatures.iter().any(|existing| {
                 existing.scope == signature.scope && existing.source_path == signature.source_path
             });
@@ -2511,6 +2568,7 @@ fn inventory_asset(
     bytes: &[u8],
     key: &DeviceKey,
     selection: Option<&FiniteSourceSelection>,
+    use_agy_frontmatter: bool,
 ) -> Result<Option<(CapabilitySignature, ProtectedPayload)>, InventoryScanError> {
     let use_parent =
         selection.is_some() || path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md");
@@ -2521,8 +2579,15 @@ fn inventory_asset(
     }
     .and_then(|name| name.to_str())
     .ok_or(InventoryScanError::Unavailable)?;
+    let parse_skill = |input: &[u8]| {
+        if use_agy_frontmatter {
+            evertrace_agy::inventory::authored_agy_skill_fields(input, fallback)
+        } else {
+            evertrace_codex::inventory::authored_skill_fields(input, fallback)
+        }
+    };
     if asset_kind == InventoryAssetKind::Skill {
-        match evertrace_codex::inventory::authored_skill_fields(bytes, fallback) {
+        match parse_skill(bytes) {
             Ok((name, _)) if selection.is_none_or(|sel| sel.skill_enabled(path, &name)) => {}
             Ok(_) | Err(evertrace_codex::inventory::InventoryAssetError::Invalid) => {
                 return Ok(None);
@@ -2536,7 +2601,7 @@ fn inventory_asset(
     let content_cas_ref =
         evertrace_capture::CasDigest::for_protected_bytes(payload.protected_bytes()).to_string();
     let (authored_name, authored_description) = if asset_kind == InventoryAssetKind::Skill {
-        evertrace_codex::inventory::authored_skill_fields(payload.protected_bytes(), fallback)
+        parse_skill(payload.protected_bytes())
             .map(|(name, description)| {
                 (
                     Some(name),
@@ -2818,6 +2883,7 @@ mod tests {
                 bytes,
                 &key,
                 Some(&selection),
+                false,
             )
         };
         assert!(
@@ -2883,6 +2949,7 @@ mod tests {
                 &file.bytes,
                 key,
                 Some(&source_selection(b"", None).unwrap()),
+                false,
             )
             .unwrap()
             .unwrap();
@@ -3719,7 +3786,24 @@ mod tests {
         let repo_skill = mkdir_700(&worktree, ".agents/skills/repo-skill").join("SKILL.md");
         write_600(
             &repo_skill,
-            "---\nname: repo-skill\ndescription: repo skill desc\n---\n",
+            "---\nname: repo-skill\ndescription: |\n  repo skill block\n  description\nmetadata:\n  tags:\n  - agy\n---\n",
+        );
+        // C4: Nested skill deeper than immediate child under default `.agents/skills/` must NOT be discovered.
+        let nested_default_skill =
+            mkdir_700(&worktree, ".agents/skills/team/review").join("SKILL.md");
+        write_600(
+            &nested_default_skill,
+            "---\nname: nested-ignored\ndescription: ignored deep default skill\n---\n",
+        );
+        // C1: Direct `SKILL.md` listed in `skills.json` IS discovered.
+        let direct_manifest_skill = mkdir_700(&worktree, "custom-direct").join("SKILL.md");
+        write_600(
+            &direct_manifest_skill,
+            "---\nname: custom-direct\ndescription: direct manifest skill\n---\n",
+        );
+        write_600(
+            &worktree.join(".agents/skills.json"),
+            r#"{"entries":[{"path":"custom-direct/SKILL.md"}]}"#,
         );
         let repo_plugin = mkdir_700(&worktree, ".agents/plugins/repo-plugin");
         write_600(
@@ -3856,6 +3940,10 @@ mod tests {
             ),
             (
                 (InventorySourceScope::Repository, repo_skill),
+                InventoryAssetKind::Skill,
+            ),
+            (
+                (InventorySourceScope::Repository, direct_manifest_skill),
                 InventoryAssetKind::Skill,
             ),
             (

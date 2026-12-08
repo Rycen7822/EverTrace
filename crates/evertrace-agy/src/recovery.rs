@@ -47,6 +47,7 @@ pub enum AgyPretoolPayload {
     RunCommand {
         command: String,
         cwd: Option<String>,
+        command_cwd: Option<String>,
     },
     MutationTool {
         tool_name: String,
@@ -54,6 +55,19 @@ pub enum AgyPretoolPayload {
         target_path: Option<PathBuf>,
     },
     ReadOnly,
+}
+
+fn parse_optional_command_cwd(map: &serde_json::Map<String, Value>) -> Option<Option<String>> {
+    match map.get("Cwd") {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) if raw.is_empty() => Some(None),
+        Some(Value::String(raw)) => Some(Some(
+            normalize_lexical_absolute(raw)?
+                .to_string_lossy()
+                .into_owned(),
+        )),
+        Some(_) => None,
+    }
 }
 
 fn is_file_target_mutation_tool(tool_name: &str) -> bool {
@@ -83,7 +97,12 @@ pub fn parse_agy_pretool_payload(payload: &str) -> Option<AgyPretoolPayload> {
         .get("CommandLine")
         .and_then(Value::as_str)?
         .to_owned();
-    Some(AgyPretoolPayload::RunCommand { command, cwd })
+    let command_cwd = parse_optional_command_cwd(object)?;
+    Some(AgyPretoolPayload::RunCommand {
+        command,
+        cwd,
+        command_cwd,
+    })
 }
 
 fn classify_parsed_tool(
@@ -98,12 +117,14 @@ fn classify_parsed_tool(
         return Some(AgyPretoolPayload::ReadOnly);
     }
     if tool_name == "run_command" {
-        let command = tool_args
-            .and_then(Value::as_object)
-            .and_then(|args| args.get("CommandLine"))
-            .and_then(Value::as_str)?
-            .to_owned();
-        return Some(AgyPretoolPayload::RunCommand { command, cwd });
+        let args = tool_args.and_then(Value::as_object)?;
+        let command = args.get("CommandLine").and_then(Value::as_str)?.to_owned();
+        let command_cwd = parse_optional_command_cwd(args)?;
+        return Some(AgyPretoolPayload::RunCommand {
+            command,
+            cwd,
+            command_cwd,
+        });
     }
     let target_path = if is_file_target_mutation_tool(tool_name) {
         let raw_path = tool_args
@@ -175,8 +196,21 @@ pub fn classify_agy_pretool_candidate(
 ) -> DestructiveClassification {
     let fp = payload_fingerprint(payload);
     match parse_agy_pretool_payload(payload) {
-        Some(AgyPretoolPayload::RunCommand { command, cwd }) => {
-            evertrace_pi::recovery::classify_bash_pretool_command(fp, command, cwd, observed_cwd)
+        Some(AgyPretoolPayload::RunCommand {
+            command,
+            cwd,
+            command_cwd,
+        }) => {
+            if let Some(envelope_cwd) = cwd.as_deref()
+                && Path::new(envelope_cwd) != observed_cwd
+            {
+                return DestructiveClassification::unknown(fp, "host_cwd_mismatch");
+            }
+            let effective_cwd = command_cwd
+                .as_deref()
+                .map(Path::new)
+                .unwrap_or(observed_cwd);
+            evertrace_pi::recovery::classify_bash_pretool_command(fp, command, None, effective_cwd)
         }
         Some(AgyPretoolPayload::MutationTool {
             tool_name,
@@ -364,5 +398,44 @@ mod tests {
             check_agy_run_command_budget(&missing_cmd),
             PiBashInputCheck::MissingOrTruncated
         );
+
+        // B6: run_command with args.Cwd differing from envelope cwd parses and classifies using args.Cwd.
+        let cross_cwd = json!({
+            "cwd": "/work/repo-a",
+            "toolCall": {
+                "id": "c3",
+                "name": "run_command",
+                "args": {"CommandLine": "git reset --hard HEAD", "Cwd": "/work/repo-b"}
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_agy_pretool_payload(&cross_cwd),
+            Some(AgyPretoolPayload::RunCommand {
+                command: "git reset --hard HEAD".into(),
+                cwd: Some("/work/repo-a".into()),
+                command_cwd: Some("/work/repo-b".into()),
+            })
+        );
+        let cross_res = classify_agy_pretool_candidate(&cross_cwd, Path::new("/work/repo-a"));
+        assert_eq!(
+            cross_res.detection_status,
+            DestructiveDetectionStatus::Matched
+        );
+        assert_eq!(
+            cross_res.destructive_class,
+            Some(DestructiveClass::GitResetHard)
+        );
+        // Invalid relative args.Cwd fails closed.
+        let bad_cwd = json!({
+            "cwd": "/work/repo-a",
+            "toolCall": {
+                "id": "c4",
+                "name": "run_command",
+                "args": {"CommandLine": "git reset --hard", "Cwd": "../repo-b"}
+            }
+        })
+        .to_string();
+        assert!(parse_agy_pretool_payload(&bad_cwd).is_none());
     }
 }

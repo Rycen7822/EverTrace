@@ -267,7 +267,7 @@ pub(super) async fn handle_observe_session_source(
                             &mut permit,
                         )
                         .map_err(|_| ErrorCode::Untrusted)?;
-                    let persist = (has_current && learned_hook_root).then_some(base_report);
+                    let persist = learned_hook_root.then_some(base_report);
                     return Ok((
                         Response::SessionSourceObserved(SessionSourceObservedResponse {
                             changed: false,

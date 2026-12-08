@@ -1208,17 +1208,34 @@ impl SessionCatalogService {
         if let Some(seam) = &self.observation_commit_seam {
             seam.pause(frontier).await;
         }
-        if Instant::now() >= deadline {
-            return Err(SessionImportServiceError::Unavailable);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(SessionImportServiceError::Unavailable);
+            }
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.writer.commit_source_observation(
+                    command.clone(),
+                    occurred_at_us,
+                    guard.clone(),
+                    agy_root_check.clone(),
+                ),
+            )
+            .await
+            .map_err(|_| SessionImportServiceError::Unavailable)?
+            .map_err(map_writer)?
+            {
+                crate::jobs::SourceObservationCommit::Committed(_) => break,
+                crate::jobs::SourceObservationCommit::AgySummaryReadUnavailable => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(SessionImportServiceError::Unavailable);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15).min(remaining)).await;
+                }
+            }
         }
-        tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            self.writer
-                .commit_source_observation(command, occurred_at_us, guard, agy_root_check),
-        )
-        .await
-        .map_err(|_| SessionImportServiceError::Unavailable)?
-        .map_err(map_writer)?;
         permit
             ._cursor
             .remove_fresh(root_kind, session_id, &canonical_transcript);
@@ -1467,10 +1484,26 @@ impl SessionCatalogService {
                 .get(&root_key)
                 .ok_or(SessionImportServiceError::Unavailable)?;
             let old = current.sessions.get(&source_key);
+            let mut agy_authority_ok = true;
             if let Some(old) = old
                 && old.metadata.source_revision == item.metadata.source_revision
             {
-                if item.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
+                let mut close_prospective = false;
+                if item.metadata.source_format == AGY_SOURCE_FORMAT {
+                    let Ok(outcome) = reconcile_same_revision_agy_metadata(
+                        old,
+                        &mut item,
+                        &repositories,
+                        report,
+                        preflight_deadline,
+                    ) else {
+                        any_unavailable = true;
+                        continue;
+                    };
+                    agy_authority_ok = outcome.authority_ok;
+                    close_prospective = outcome.close_prospective;
+                } else if item.metadata.workspace_resolution_kind
+                    != WorkspaceResolutionKind::Unavailable
                     && old.metadata.workspace_resolution_kind
                         != WorkspaceResolutionKind::Unavailable
                     && workspace_resolution_inputs_agree(&old.metadata, &item.metadata)
@@ -1483,7 +1516,16 @@ impl SessionCatalogService {
                         old.metadata.resolved_worktree_instance_id;
                 }
                 item.metadata.prospective_origin = old.metadata.prospective_origin.clone();
-                if fill_prospective_record_start(&page.root, &mut item.metadata, preflight_deadline)
+                if close_prospective && let Some(origin) = item.metadata.prospective_origin.as_mut()
+                {
+                    origin.closed = true;
+                }
+                if !close_prospective
+                    && fill_prospective_record_start(
+                        &page.root,
+                        &mut item.metadata,
+                        preflight_deadline,
+                    )
                     .is_err()
                 {
                     any_unavailable = true;
@@ -1513,16 +1555,17 @@ impl SessionCatalogService {
                 &repositories,
                 location.as_ref(),
             )?;
-            let complete_live_append = old.is_some_and(|old| {
-                let initial_ready = is_initial_prospective_ready(old, &item.metadata);
-                has_complete_live_append(
-                    &page.root,
-                    old,
-                    &item.metadata,
-                    initial_ready,
-                    preflight_deadline,
-                )
-            });
+            let complete_live_append = agy_authority_ok
+                && old.is_some_and(|old| {
+                    let initial_ready = is_initial_prospective_ready(old, &item.metadata);
+                    has_complete_live_append(
+                        &page.root,
+                        old,
+                        &item.metadata,
+                        initial_ready,
+                        preflight_deadline,
+                    )
+                });
             let active_job = if let Some(old) = old {
                 self.writer
                     .session_import_context(&old.source_key())
@@ -1725,23 +1768,39 @@ impl SessionCatalogService {
             reconcile_source_revision(&old.metadata, &mut item.metadata)
                 .map_err(|_| SessionImportServiceError::Unavailable)?;
             let same_revision = old.metadata.source_revision == item.metadata.source_revision;
+            let mut agy_authority_ok = true;
             if same_revision {
-                if item.metadata.source_format == AGY_SOURCE_FORMAT
-                    && item.metadata.workspace_hint.is_none()
-                    && old.metadata.workspace_hint.is_some()
-                {
-                    item.metadata.workspace_hint = old.metadata.workspace_hint.clone();
-                    item.metadata.metadata_state = old.metadata.metadata_state;
+                let mut close_prospective = false;
+                if item.metadata.source_format == AGY_SOURCE_FORMAT {
+                    let Ok(outcome) = reconcile_same_revision_agy_metadata(
+                        &old,
+                        &mut item,
+                        &catalog.repositories,
+                        report,
+                        deadline,
+                    ) else {
+                        continue;
+                    };
+                    agy_authority_ok = outcome.authority_ok;
+                    close_prospective = outcome.close_prospective;
+                } else {
+                    item.metadata.workspace_resolution_kind =
+                        old.metadata.workspace_resolution_kind;
+                    item.metadata.resolved_repository_instance_id =
+                        old.metadata.resolved_repository_instance_id;
+                    item.metadata.resolved_worktree_instance_id =
+                        old.metadata.resolved_worktree_instance_id;
+                    item.metadata.repository_read_restrictions =
+                        old.metadata.repository_read_restrictions.clone();
                 }
-                item.metadata.workspace_resolution_kind = old.metadata.workspace_resolution_kind;
-                item.metadata.resolved_repository_instance_id =
-                    old.metadata.resolved_repository_instance_id;
-                item.metadata.resolved_worktree_instance_id =
-                    old.metadata.resolved_worktree_instance_id;
-                item.metadata.repository_read_restrictions =
-                    old.metadata.repository_read_restrictions.clone();
                 item.metadata.prospective_origin = old.metadata.prospective_origin.clone();
-                if fill_prospective_record_start(&page.root, &mut item.metadata, deadline).is_err()
+                if close_prospective && let Some(origin) = item.metadata.prospective_origin.as_mut()
+                {
+                    origin.closed = true;
+                }
+                if !close_prospective
+                    && fill_prospective_record_start(&page.root, &mut item.metadata, deadline)
+                        .is_err()
                 {
                     continue;
                 }
@@ -1757,6 +1816,7 @@ impl SessionCatalogService {
             let initial_ready =
                 context.watermark.is_none() && is_initial_prospective_ready(&old, &item.metadata);
             let has_complete_append = same_revision
+                && agy_authority_ok
                 && has_complete_live_append(
                     &page.root,
                     &old,
@@ -2028,11 +2088,12 @@ impl SessionImportAdminService {
                     if prepared_current.metadata.source_format == AGY_SOURCE_FORMAT
                         && prepared_current.metadata.workspace_resolution_kind
                             != WorkspaceResolutionKind::Repository
-                        && prepared_current
-                            .metadata
-                            .read_restrictions()
-                            .next()
-                            .is_none()
+                        && (prepared_current.metadata.metadata_state != MetadataState::Indexed
+                            || prepared_current
+                                .metadata
+                                .read_restrictions()
+                                .next()
+                                .is_none())
                     {
                         unavailable += 1;
                         continue;
@@ -2910,6 +2971,10 @@ impl CatalogReader<'_> {
             let last_window_name = entries.last().map(|entry| entry.name.clone());
             for entry in entries {
                 if entry.entry_type != ConfinedEntryType::Directory {
+                    if entry.entry_type == ConfinedEntryType::Unsupported {
+                        self.last_scanned = Some(format!("{}/", entry.name));
+                        self.unavailable = true;
+                    }
                     continue;
                 }
                 if self.completed_directory(&entry.name) {
@@ -2973,10 +3038,19 @@ impl CatalogReader<'_> {
         }
         for (conv_id, relative, identity, conv_dir) in candidates {
             let key = relative.to_string_lossy().into_owned();
-            self.last_scanned = Some(key);
             match self.read_header_with_agy_summary(relative, identity, summaries.get(&conv_id)) {
-                Ok(item) => self.sessions.push(item),
-                Err(SessionCatalogError::Unsupported) => self.unavailable = true,
+                Ok(item) => {
+                    self.last_scanned = Some(key);
+                    self.sessions.push(item);
+                }
+                Err(SessionCatalogError::Unsupported) => {
+                    self.last_scanned = Some(key);
+                    self.unavailable = true;
+                }
+                Err(SessionCatalogError::Budget) if !self.sessions.is_empty() => {
+                    self.has_more = true;
+                    return Ok(());
+                }
                 Err(error) => return Err(error),
             }
             if self.sessions.len() == self.max_sessions {
@@ -3157,7 +3231,13 @@ impl CatalogReader<'_> {
                     }
                 }
                 let resolved = resolve_agy_workspace(&paths, self.repositories);
+                if resolved.candidate_repository_ids.len()
+                    > evertrace_store::MAX_REPOSITORY_READ_RESTRICTIONS
+                {
+                    return Err(SessionCatalogError::Unsupported);
+                }
                 let metadata_state = if resolved.resolution == WorkspaceResolutionKind::Unavailable
+                    || resolved.has_unaccounted_path
                 {
                     MetadataState::Partial
                 } else {
@@ -3233,6 +3313,9 @@ fn retain_read_restrictions(
     let mut restrictions = metadata
         .read_restrictions()
         .collect::<std::collections::BTreeSet<_>>();
+    if restrictions.len() > evertrace_store::MAX_REPOSITORY_READ_RESTRICTIONS {
+        return Err(SessionImportServiceError::Unavailable);
+    }
     let candidates = old
         .into_iter()
         .flat_map(SessionMetadata::read_restrictions)
@@ -4765,12 +4848,29 @@ fn load_agy_summaries(
     }
 }
 
-pub(crate) fn verify_agy_not_child_session(brain_root: &Path, conversation_id: &str) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AgyRootCheckResult {
+    Root,
+    Child,
+    ReadError,
+}
+
+pub(crate) fn verify_agy_not_child_session(
+    brain_root: &Path,
+    conversation_id: &str,
+) -> AgyRootCheckResult {
     let (summaries, db_unavailable) = load_agy_summaries(brain_root, &[conversation_id]);
-    !db_unavailable
-        && !summaries
-            .get(conversation_id)
-            .is_some_and(evertrace_agy::session_import::AgyConversationSummary::has_parent_session)
+    if db_unavailable {
+        return AgyRootCheckResult::ReadError;
+    }
+    if summaries
+        .get(conversation_id)
+        .is_some_and(evertrace_agy::session_import::AgyConversationSummary::has_parent_session)
+    {
+        AgyRootCheckResult::Child
+    } else {
+        AgyRootCheckResult::Root
+    }
 }
 
 fn workspace_resolution_inputs_agree(old: &SessionMetadata, current: &SessionMetadata) -> bool {
@@ -4787,12 +4887,14 @@ struct AgyWorkspaceResolution {
     repository_id: Option<evertrace_domain::ids::RepositoryId>,
     worktree_id: Option<evertrace_domain::ids::WorktreeId>,
     candidate_repository_ids: Vec<evertrace_domain::ids::RepositoryId>,
+    has_unaccounted_path: bool,
 }
 
 impl AgyWorkspaceResolution {
     fn unresolved(
         resolution: WorkspaceResolutionKind,
         candidate_repository_ids: Vec<evertrace_domain::ids::RepositoryId>,
+        has_unaccounted_path: bool,
     ) -> Self {
         Self {
             workspace_hint: None,
@@ -4800,6 +4902,7 @@ impl AgyWorkspaceResolution {
             repository_id: None,
             worktree_id: None,
             candidate_repository_ids,
+            has_unaccounted_path,
         }
     }
 }
@@ -4807,15 +4910,19 @@ impl AgyWorkspaceResolution {
 fn collect_agy_candidate_repositories(
     paths: &[PathBuf],
     repositories: &RepositoryCurrentView,
-) -> Vec<evertrace_domain::ids::RepositoryId> {
+) -> (Vec<evertrace_domain::ids::RepositoryId>, bool) {
     let mut ids = BTreeSet::new();
+    let mut has_unaccounted_path = false;
     for path in paths {
         let Some(raw) = path.to_str() else {
+            has_unaccounted_path = true;
             continue;
         };
+        let mut matched_this_path = false;
         let (_, repo, _) = resolve_pi_workspace(Some(raw), repositories);
         if let Some(repo_id) = repo {
             ids.insert(repo_id);
+            matched_this_path = true;
         }
         let target = Path::new(raw);
         for repository in repositories.repositories.values() {
@@ -4826,6 +4933,7 @@ fn collect_agy_candidate_repositories(
                     .any(|entry| target.starts_with(&entry.path))
             {
                 ids.insert(repository.repository_id);
+                matched_this_path = true;
             }
         }
         for worktree in repositories.worktrees.values() {
@@ -4839,10 +4947,14 @@ fn collect_agy_candidate_repositories(
                     .any(|entry| target.starts_with(&entry.path))
             {
                 ids.insert(worktree.repository_instance_id);
+                matched_this_path = true;
             }
         }
+        if !matched_this_path {
+            has_unaccounted_path = true;
+        }
     }
-    ids.into_iter().collect()
+    (ids.into_iter().collect(), has_unaccounted_path)
 }
 
 fn resolve_agy_workspace(
@@ -4853,14 +4965,17 @@ fn resolve_agy_workspace(
         return AgyWorkspaceResolution::unresolved(
             WorkspaceResolutionKind::Unavailable,
             Vec::new(),
+            false,
         );
     }
-    let candidate_repository_ids = collect_agy_candidate_repositories(paths, repositories);
+    let (candidate_repository_ids, has_unaccounted_path) =
+        collect_agy_candidate_repositories(paths, repositories);
     if paths.len() == 1 {
         let Some(raw) = paths[0].to_str() else {
             return AgyWorkspaceResolution::unresolved(
                 WorkspaceResolutionKind::Ambiguous,
                 candidate_repository_ids,
+                true,
             );
         };
         let (kind, repo, wt) = resolve_pi_workspace(Some(raw), repositories);
@@ -4870,6 +4985,7 @@ fn resolve_agy_workspace(
             repository_id: repo,
             worktree_id: wt,
             candidate_repository_ids,
+            has_unaccounted_path: false,
         };
     }
     let mut resolved_repo = None;
@@ -4905,9 +5021,91 @@ fn resolve_agy_workspace(
             repository_id: Some(repo_id),
             worktree_id: Some(wt_id),
             candidate_repository_ids,
+            has_unaccounted_path: false,
         };
     }
-    AgyWorkspaceResolution::unresolved(WorkspaceResolutionKind::Ambiguous, candidate_repository_ids)
+    AgyWorkspaceResolution::unresolved(
+        WorkspaceResolutionKind::Ambiguous,
+        candidate_repository_ids,
+        has_unaccounted_path,
+    )
+}
+
+struct AgySameRevisionOutcome {
+    authority_ok: bool,
+    close_prospective: bool,
+}
+
+fn reconcile_same_revision_agy_metadata(
+    old: &SessionImportCurrent,
+    item: &mut CatalogedSession,
+    repositories: &RepositoryCurrentView,
+    report: &CodexCapabilities,
+    deadline: Instant,
+) -> Result<AgySameRevisionOutcome, SessionImportServiceError> {
+    let location = if item.metadata.workspace_resolution_kind
+        == WorkspaceResolutionKind::Unavailable
+        && item.metadata.workspace_hint.is_none()
+        && old.metadata.workspace_hint.is_some()
+    {
+        item.metadata.workspace_hint = old.metadata.workspace_hint.clone();
+        item.metadata.workspace_resolution_kind = old.metadata.workspace_resolution_kind;
+        item.metadata.resolved_repository_instance_id =
+            old.metadata.resolved_repository_instance_id;
+        item.metadata.resolved_worktree_instance_id = old.metadata.resolved_worktree_instance_id;
+        item.metadata.repository_read_restrictions =
+            old.metadata.repository_read_restrictions.clone();
+        item.metadata.metadata_state = old.metadata.metadata_state;
+        workspace_location(&item.metadata, deadline).ok().flatten()
+    } else {
+        let location = workspace_location(&item.metadata, deadline).ok().flatten();
+        retain_read_restrictions(
+            &mut item.metadata,
+            Some(&old.metadata),
+            repositories,
+            location.as_ref(),
+        )?;
+        location
+    };
+    let workspace_drifted = item.metadata.workspace_resolution_kind
+        != WorkspaceResolutionKind::Repository
+        || item.metadata.metadata_state != MetadataState::Indexed
+        || item.metadata.resolved_repository_instance_id
+            != old.metadata.resolved_repository_instance_id
+        || item.metadata.resolved_worktree_instance_id
+            != old.metadata.resolved_worktree_instance_id;
+    if workspace_drifted && old.metadata.prospective_origin.is_some() {
+        // Preserve the original workspace hint only to keep the historical
+        // prospective_origin anchor valid while downgrading scope to Ambiguous.
+        item.metadata.workspace_hint = old.metadata.workspace_hint.clone();
+        item.metadata.workspace_resolution_kind = WorkspaceResolutionKind::Ambiguous;
+        item.metadata.resolved_repository_instance_id = None;
+        item.metadata.resolved_worktree_instance_id = None;
+    }
+    let restrictions_trusted = item.metadata.read_restrictions().all(|id| {
+        repositories
+            .repositories
+            .get(&id)
+            .is_some_and(|repository| {
+                crate::repository::read_report_path_trust_before(
+                    report,
+                    Some(repository_trust_path(
+                        &item.metadata,
+                        repository,
+                        location.as_ref(),
+                        repositories.worktrees.values(),
+                    )),
+                    deadline,
+                )
+                .state
+                    == RepositoryTrustState::Trusted
+            })
+    });
+    let close_prospective = item.has_parent_session || workspace_drifted;
+    Ok(AgySameRevisionOutcome {
+        authority_ok: !item.has_parent_session && !workspace_drifted && restrictions_trusted,
+        close_prospective,
+    })
 }
 
 fn apply_native_workspace_resolution(
@@ -4918,6 +5116,19 @@ fn apply_native_workspace_resolution(
         metadata.source_format.as_str(),
         PI_SOURCE_FORMAT | AGY_SOURCE_FORMAT
     ) || metadata.workspace_resolution_kind == WorkspaceResolutionKind::Repository
+    {
+        return;
+    }
+    if metadata.source_format == AGY_SOURCE_FORMAT
+        && (metadata.metadata_state != MetadataState::Indexed
+            || metadata
+                .repository_read_restrictions
+                .as_ref()
+                .is_some_and(|ids| ids.len() > 1)
+            || metadata
+                .prospective_origin
+                .as_ref()
+                .is_some_and(|origin| origin.closed))
     {
         return;
     }
@@ -7922,6 +8133,7 @@ mod tests {
                 repository_id: None,
                 worktree_id: None,
                 candidate_repository_ids: Vec::new(),
+                has_unaccounted_path: false,
             }
         );
         // Two subpaths in the same repo & worktree resolve cleanly.
@@ -7939,6 +8151,7 @@ mod tests {
                 repository_id: Some(repo_a),
                 worktree_id: Some(wt_a1),
                 candidate_repository_ids: vec![repo_a],
+                has_unaccounted_path: false,
             }
         );
         // Two worktrees of the same repo return persistable Ambiguous metadata while retaining repo restriction.
@@ -7956,6 +8169,7 @@ mod tests {
                 repository_id: None,
                 worktree_id: None,
                 candidate_repository_ids: vec![repo_a],
+                has_unaccounted_path: false,
             }
         );
         // Distinct repositories fail closed to Ambiguous while retaining both candidate repositories.
@@ -7972,9 +8186,10 @@ mod tests {
                 repository_id: None,
                 worktree_id: None,
                 candidate_repository_ids: expected_both,
+                has_unaccounted_path: false,
             }
         );
-        // One known repo + one unregistered path fails closed to Ambiguous while retaining repo_a.
+        // One known repo + one unregistered path fails closed to Ambiguous, retains repo_a, and marks unaccounted path.
         assert_eq!(
             resolve_agy_workspace(
                 &[
@@ -7989,6 +8204,7 @@ mod tests {
                 repository_id: None,
                 worktree_id: None,
                 candidate_repository_ids: vec![repo_a],
+                has_unaccounted_path: true,
             }
         );
     }
@@ -8136,6 +8352,129 @@ mod tests {
             64,
         );
         assert!(matches!(bad_page, Err(SessionCatalogError::Unavailable)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walk_agy_skips_symlinks_pauses_on_budget_and_classifies_child_read_errors() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-walk-agy-edge-{}",
+            evertrace_domain::ids::JobId::new_v7()
+        ));
+        let app_dir = root.join(".gemini/antigravity");
+        let brain = app_dir.join("brain");
+        let symlink_id = "00000001-2578-4c43-856c-b2f85c301c23";
+        let first_id = "11111111-2578-4c43-856c-b2f85c301c23";
+        let second_id = "22222222-2578-4c43-856c-b2f85c301c23";
+        for dir in [&root, &root.join(".gemini"), &app_dir, &brain] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // D1: UUID-named symlink in brain/ must be skipped without aborting the walk.
+        let decoy = root.join("decoy-dir");
+        std::fs::create_dir_all(&decoy).unwrap();
+        symlink(&decoy, brain.join(symlink_id)).unwrap();
+
+        let line = concat!(
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",",
+            "\"status\":\"DONE\",\"created_at\":\"2026-12-08T09:00:00Z\",\"content\":\"hello\"}\n"
+        );
+        let mk_tx = |id: &str| {
+            let conv = brain.join(id);
+            let sys = conv.join(".system_generated");
+            let logs = sys.join("logs");
+            for d in [&conv, &sys, &logs] {
+                std::fs::create_dir_all(d).unwrap();
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let tx = logs.join("transcript.jsonl");
+            std::fs::write(&tx, line).unwrap();
+            std::fs::set_permissions(&tx, std::fs::Permissions::from_mode(0o600)).unwrap();
+            tx
+        };
+        let first_tx = mk_tx(first_id);
+        let _second_tx = mk_tx(second_id);
+
+        let report = crate::repository::observe_session_catalog_report(
+            first_tx.to_str(),
+            first_id,
+            "agy-edge-obs",
+            None,
+        )
+        .unwrap();
+        let full_budget = SessionCatalogBudget {
+            max_entries: 64,
+            max_metadata_bytes: 1024 * 1024,
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let page = catalog_sessions_after(
+            &report,
+            SessionCatalogRootKind::AgySessions,
+            &brain,
+            &RepositoryCurrentView::default(),
+            &BTreeMap::new(),
+            full_budget,
+            None,
+            64,
+        )
+        .unwrap();
+        assert!(page.unavailable, "symlink UUID dir must set unavailable");
+        let ids: Vec<&str> = page
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(ids, vec![first_id, second_id]);
+
+        // D2: Tight byte budget (fits only first_id's transcript) pauses cleanly and resumes at second_id.
+        let tight_budget = SessionCatalogBudget {
+            max_entries: 64,
+            max_metadata_bytes: line.len() + 4,
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let p1 = catalog_sessions_after(
+            &report,
+            SessionCatalogRootKind::AgySessions,
+            &brain,
+            &RepositoryCurrentView::default(),
+            &BTreeMap::new(),
+            tight_budget,
+            None,
+            64,
+        )
+        .unwrap();
+        assert!(p1.has_more);
+        assert_eq!(p1.sessions.len(), 1);
+        assert_eq!(p1.sessions[0].session_id, first_id);
+        let p2 = catalog_sessions_after(
+            &report,
+            SessionCatalogRootKind::AgySessions,
+            &brain,
+            &RepositoryCurrentView::default(),
+            &BTreeMap::new(),
+            tight_budget,
+            p1.last_scanned.as_deref(),
+            64,
+        )
+        .unwrap();
+        assert_eq!(p2.sessions.len(), 1);
+        assert_eq!(p2.sessions[0].session_id, second_id);
+
+        // D7: Absent DB returns Root; world-writable/unreadable DB returns ReadError.
+        assert_eq!(
+            verify_agy_not_child_session(&brain, first_id),
+            AgyRootCheckResult::Root
+        );
+        let db_path = app_dir.join("conversation_summaries.db");
+        std::fs::write(&db_path, b"not-a-db").unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            verify_agy_not_child_session(&brain, first_id),
+            AgyRootCheckResult::ReadError
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

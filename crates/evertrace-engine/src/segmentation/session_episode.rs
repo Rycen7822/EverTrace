@@ -1931,16 +1931,16 @@ fn current_workstream(
     Ok(latest.map(|(_, stream)| stream))
 }
 
-fn read_receipt_text(
+fn read_receipt_text_with_origin(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
     receipt: &SourceReceipt,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     if let Some((surface, _)) = current.evidence_surface(receipt.source_observation_id) {
-        return Some(surface.protected_text.clone());
+        return Some((surface.protected_text.clone(), true));
     }
     if let Some(ProtectedPresentation::Inline { text }) = &receipt.protected_presentation {
-        return Some(text.clone());
+        return Some((text.clone(), false));
     }
     if let Some(cas) = cas
         && let Ok(digest) = evertrace_capture::CasDigest::from_str(&receipt.cas_ref)
@@ -1948,12 +1948,20 @@ fn read_receipt_text(
         && bytes.len() as u64 == receipt.protected_length
         && let Ok(text) = std::str::from_utf8(&bytes)
     {
-        return Some(text.to_owned());
+        return Some((text.to_owned(), false));
     }
     if let Some(ProtectedPresentation::Preview { text }) = &receipt.protected_presentation {
-        return Some(text.clone());
+        return Some((text.clone(), false));
     }
     None
+}
+
+fn read_receipt_text(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    receipt: &SourceReceipt,
+) -> Option<String> {
+    read_receipt_text_with_origin(current, cas, receipt).map(|(text, _)| text)
 }
 
 enum ParsedReceiptContent {
@@ -2277,12 +2285,18 @@ fn parse_agy_receipt_content(
     {
         return None;
     }
-    let raw = read_receipt_text(current, cas, receipt)?;
+    let (raw, from_surface) = read_receipt_text_with_origin(current, cas, receipt)?;
     let json = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
     match json.get("type").and_then(serde_json::Value::as_str)? {
         "USER_INPUT" => {
             let content = json.get("content").and_then(serde_json::Value::as_str)?;
-            let normalized = evertrace_agy::session_import::normalize_agy_user_input(content);
+            let normalized = if from_surface {
+                std::borrow::Cow::Borrowed(content)
+            } else {
+                std::borrow::Cow::Owned(evertrace_agy::session_import::normalize_agy_user_input(
+                    content,
+                ))
+            };
             let trimmed = normalized.trim();
             (!trimmed.is_empty()).then(|| ParsedReceiptContent::Message {
                 role: "user",
@@ -4267,5 +4281,65 @@ mod tests {
         let (is_msg, err_out) = extract_synthesis_text(&current, None, &generic_err).unwrap();
         assert!(!is_msg);
         assert_eq!(err_out, "[tool_output:err] exit status 1");
+
+        // E5: EvidenceSurface text is already normalized; literal <ADDITIONAL_METADATA> in content must not be stripped a second time.
+        let literal_payload = r#"{"type":"USER_INPUT","content":"Keep <ADDITIONAL_METADATA>one</ADDITIONAL_METADATA> verbatim"}"#;
+        let surface_user = make_agy_receipt(7, ObservationRole::Message, None, literal_payload);
+        let obs_id = surface_user.source_observation_id;
+        let surface = EvidenceSurface {
+            source_observation_revision_ref: obs_id,
+            source_role: SourceRole::Imported,
+            content_trust: ContentTrust::ImportedClaim,
+            instruction_authority: InstructionAuthority::None,
+            task_id: None,
+            repository_instance_id: None,
+            worktree_instance_id: None,
+            event_time_us: 1_000,
+            recorded_at_us: 1_000,
+            source_sequence: 8,
+            capture_completeness: CaptureCompleteness::Complete,
+            canonicalization_version: 1,
+            span_hash: hex_hash(evidence_span_hash(obs_id, 1, literal_payload).unwrap()),
+            projection_generation: 1,
+            protected_text: literal_payload.to_owned(),
+        };
+        let with_surface = CurrentFacts::try_from(ProjectionSnapshot {
+            frontier: 1,
+            rows: vec![ObjectRow {
+                row_id: format!("projection:evidence_surface:{obs_id}"),
+                row_class: Some(ObjectRowClass::Projection),
+                object_family: None,
+                object_kind: Some("evidence_surface".into()),
+                object_id: None,
+                current_revision_id: Some(obs_id.to_string()),
+                lifecycle: None,
+                epistemic: Some("evidence".into()),
+                authority: Some("none".into()),
+                publication_state: None,
+                support_state: None,
+                project_id: None,
+                repository_id: None,
+                worktree_id: None,
+                task_id: None,
+                workstream_id: None,
+                session_id: None,
+                payload_json: Some(
+                    JournalPayload::EvidenceSurfaceRecorded(Box::new(surface))
+                        .canonical_json()
+                        .unwrap()
+                        .into(),
+                ),
+                source_event_seq: 1,
+                projection_generation: 1,
+            }],
+        })
+        .unwrap();
+        let (is_msg, literal_out) =
+            extract_synthesis_text(&with_surface, None, &surface_user).unwrap();
+        assert!(is_msg);
+        assert_eq!(
+            literal_out,
+            "[user] Keep <ADDITIONAL_METADATA>one</ADDITIONAL_METADATA> verbatim"
+        );
     }
 }

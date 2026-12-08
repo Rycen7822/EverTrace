@@ -397,6 +397,7 @@ pub fn resolve_home_dir_from_env(
             if text == "~" {
                 home_norm
             } else if let Some(rest) = text.strip_prefix("~/") {
+                let rest = rest.trim_start_matches('/');
                 if rest.is_empty() {
                     home_norm
                 } else {
@@ -892,6 +893,19 @@ pub fn validate_installed_wiring(
     host_config: &Path,
 ) -> Result<PathBuf, InstallError> {
     installed_wiring_targets(data_root, config, host_config).map(|targets| targets.cli)
+}
+
+/// Returns true when `host_config` is a bounded regular file containing the
+/// EverTrace managed wiring marker, without requiring package binaries to exist
+/// on disk (so `--uninstall --host all` still removes stale Codex wiring).
+pub fn has_removable_managed_wiring(host_config: &Path) -> bool {
+    let Ok(file) = InstallFile::read(host_config) else {
+        return false;
+    };
+    let Some((_, bytes)) = file.original.as_ref() else {
+        return false;
+    };
+    std::str::from_utf8(bytes).is_ok_and(|text| text.contains(OWNED_BEGIN))
 }
 
 pub fn installed_wiring_targets(
@@ -1678,6 +1692,23 @@ mod tests {
             )
             .unwrap(),
             PathBuf::from("/home/tester/pi-agent")
+        );
+        assert_eq!(
+            resolve_home_dir_from_env(
+                home,
+                Some(std::ffi::OsStr::new("~//custom-gemini")),
+                Path::new(".gemini"),
+            )
+            .unwrap(),
+            PathBuf::from("/home/tester/custom-gemini")
+        );
+        assert!(
+            resolve_home_dir_from_env(
+                home,
+                Some(std::ffi::OsStr::new("~//../escape")),
+                Path::new(".gemini"),
+            )
+            .is_err()
         );
         assert!(
             resolve_home_dir_from_env(

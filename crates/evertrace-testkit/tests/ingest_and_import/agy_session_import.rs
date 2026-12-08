@@ -1154,3 +1154,362 @@ async fn agy_large_planner_response_segments_cleanly_and_oversized_scan_charges_
     drop(handle);
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_refresh_and_queue_import_enforce_child_closure_scope_expansion_and_oversized_fairness()
+{
+    let temp = new_private_tempdir();
+    let repo_a = temp.path().join("repo-a");
+    let repo_b = temp.path().join("repo-b");
+    let unregistered = temp.path().join("unregistered-ws");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+    mkdir_mode(&unregistered, 0o755);
+
+    let gemini = temp.path().join(".gemini");
+    let config_dir = gemini.join("config");
+    let app_dir = gemini.join("antigravity");
+    let brain = app_dir.join("brain");
+    for dir in [&gemini, &config_dir, &app_dir] {
+        mkdir_mode(dir, 0o700);
+    }
+    mkdir_mode(&brain, 0o755);
+    write_project_json(&config_dir, "proj-a", &repo_a);
+    let settings_path = config_dir.join("settings.json");
+    fs::write(
+        &settings_path,
+        serde_json::to_vec(&serde_json::json!({
+            "trustedWorkspaces": [repo_a.to_string_lossy()]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let unacc_sid = "6ef42da6-2578-4c43-856c-b2f85c301c23";
+    let child_sid = "7ef42da6-2578-4c43-856c-b2f85c301c23";
+    let expand_sid = "8ef42da6-2578-4c43-856c-b2f85c301c23";
+    let seed_b_sid = "8ff42da6-2578-4c43-856c-b2f85c301c23";
+    let unacc_tx = write_agy_transcript(
+        &brain,
+        unacc_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T11:00:00Z",
+            "UNACC_PROMPT",
+            false,
+        )],
+    );
+    let child_tx = write_agy_transcript(
+        &brain,
+        child_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T11:01:00Z",
+            "CHILD_INIT",
+            false,
+        )],
+    );
+    let expand_tx = write_agy_transcript(
+        &brain,
+        expand_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T11:02:00Z",
+            "EXPAND_INIT",
+            false,
+        )],
+    );
+    let _seed_b_tx = write_agy_transcript(
+        &brain,
+        seed_b_sid,
+        &[agy_user_line(0, "2026-12-08T11:02:30Z", "SEED_B", false)],
+    );
+
+    let db = write_wal_summaries_db(
+        &app_dir,
+        &[
+            SummaryRow {
+                conv_id: unacc_sid,
+                workspace_uris: &[file_uri(&repo_a), file_uri(&unregistered)],
+                project_id: "proj-a",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Mixed registered and unregistered",
+            },
+            SummaryRow {
+                conv_id: child_sid,
+                workspace_uris: &[file_uri(&repo_a)],
+                project_id: "proj-a",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Later confirmed child",
+            },
+            SummaryRow {
+                conv_id: expand_sid,
+                workspace_uris: &[file_uri(&repo_a)],
+                project_id: "proj-a",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Later expanded scope",
+            },
+            SummaryRow {
+                conv_id: seed_b_sid,
+                workspace_uris: &[file_uri(&repo_b)],
+                project_id: "",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Untrusted repo B seed",
+            },
+        ],
+    );
+
+    let data = temp.path().join("data");
+    let writer = open_writer(&data).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+
+    // Refresh registers both repo_a (trusted) and repo_b (untrusted) via single-repo sessions.
+    let mut observed =
+        observe_session_catalog_report(unacc_tx.to_str(), unacc_sid, "agy-d456-obs", None).unwrap();
+    observed
+        .merge_verified_agy_config_root(&config_dir)
+        .unwrap();
+    assert_eq!(catalog.refresh(&observed).await.unwrap(), 4);
+
+    // Observe child_sid and expand_sid live so both gain prospective_origin in trusted repo_a.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for (sid, tx) in [(child_sid, &child_tx), (expand_sid, &expand_tx)] {
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &observed,
+                sid,
+                tx.to_str().unwrap(),
+                "agy-d456-live",
+                deadline,
+            )
+            .await
+            .unwrap();
+    }
+
+    // D6: Session mixing trusted repo_a + unregistered workspace must be blocked by QueueImport.
+    let report = Arc::new(RwLock::new(Some(observed.clone())));
+    let admin = SessionImportAdminService::new(handle.clone(), Arc::clone(&report), CONFIG);
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                unacc_sid,
+                SessionImportAdminAction::QueueImport,
+                20,
+            )
+            .await,
+        Err(SessionImportServiceError::Unavailable)
+    );
+
+    // D4 & D5: Mutate summaries (child_sid gains parent; expand_sid adds untrusted repo_b) and append turns.
+    db.execute(
+        "UPDATE conversation_summaries SET parent_conversation_id = ?1, nesting_depth = 1 WHERE conversation_id = ?2",
+        (unacc_sid, child_sid),
+    )
+    .unwrap();
+    let both_uris = serde_json::to_string(&[file_uri(&repo_a), file_uri(&repo_b)]).unwrap();
+    db.execute(
+        "UPDATE conversation_summaries SET workspace_uris = ?1 WHERE conversation_id = ?2",
+        (&both_uris, expand_sid),
+    )
+    .unwrap();
+    append_lines(
+        &child_tx,
+        &[agy_user_line(
+            1,
+            "2026-12-08T11:05:00Z",
+            "CHILD_LATER",
+            false,
+        )],
+    );
+    append_lines(
+        &expand_tx,
+        &[agy_user_line(
+            1,
+            "2026-12-08T11:06:00Z",
+            "EXPAND_LATER",
+            false,
+        )],
+    );
+
+    let _ = catalog.refresh_active(&observed).await.unwrap();
+    let after_active = handle.project().await.unwrap();
+    let view = SessionImportCurrentView::from_snapshot(&after_active).unwrap();
+    let child_key = format!("session-agy:{child_sid}");
+    let expand_key = format!("session-agy:{expand_sid}");
+
+    assert!(
+        view.sessions[child_key.as_str()]
+            .metadata
+            .prospective_origin
+            .as_ref()
+            .is_some_and(|origin| origin.closed),
+        "D4: newly confirmed AGY child must close prospective_origin"
+    );
+    assert_ne!(
+        view.sessions[child_key.as_str()].body_state,
+        SessionBodyState::Queued
+    );
+    assert_eq!(
+        view.sessions[expand_key.as_str()]
+            .metadata
+            .workspace_resolution_kind,
+        WorkspaceResolutionKind::Ambiguous
+    );
+    assert_eq!(
+        view.sessions[expand_key.as_str()]
+            .metadata
+            .read_restrictions()
+            .count(),
+        2,
+        "D5: scope expansion to repo_a + repo_b must retain both repository read restrictions"
+    );
+    assert_ne!(
+        view.sessions[expand_key.as_str()].body_state,
+        SessionBodyState::Queued
+    );
+
+    // D3: An AGY conversation referencing >16 registered repos is skipped locally without failing healthy refreshes.
+    let mut many_uris = vec![file_uri(&repo_a), file_uri(&repo_b)];
+    for idx in 0..15_usize {
+        let extra = temp.path().join(format!("repo-extra-{idx:02}"));
+        init_git_repo(&extra);
+        let extra_sid = format!("bef42da6-2578-4c43-856c-b2f85c301c{idx:02}");
+        write_agy_transcript(
+            &brain,
+            &extra_sid,
+            &[agy_user_line(
+                0,
+                "2026-12-08T11:07:00Z",
+                "EXTRA_SEED",
+                false,
+            )],
+        );
+        let extra_uri = serde_json::to_string(&[file_uri(&extra)]).unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1,?2,'','',0,'','Extra','CLI','2026-12-08 11:07:00+00:00')",
+            (&extra_sid, &extra_uri),
+        )
+        .unwrap();
+        many_uris.push(file_uri(&extra));
+    }
+    assert!(catalog.refresh(&observed).await.unwrap() >= 15);
+    let over_cap_sid = "aef42da6-2578-4c43-856c-b2f85c301c23";
+    write_agy_transcript(
+        &brain,
+        over_cap_sid,
+        &[agy_user_line(0, "2026-12-08T11:08:00Z", "OVER_CAP", false)],
+    );
+    let many_uris_json = serde_json::to_string(&many_uris).unwrap();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,?2,'','',0,'','OverCap','CLI','2026-12-08 11:08:00+00:00')",
+        (over_cap_sid, &many_uris_json),
+    )
+    .unwrap();
+
+    // E1: 9 queued AGY sessions (> PER_LANE_LIMIT=8) each with an oversized ~350 KiB line all converge.
+    let mut big_ids = Vec::new();
+    let big_line = agy_planner_line(
+        1,
+        "2026-12-08T11:10:00Z",
+        Some(&"q".repeat(350 * 1024)),
+        None,
+        None,
+    );
+    for idx in 0..9_usize {
+        let sid = format!("9ef42da6-2578-4c43-856c-b2f85c301c0{idx}");
+        write_agy_transcript(
+            &brain,
+            &sid,
+            &[
+                agy_user_line(0, "2026-12-08T11:09:00Z", "START", false),
+                big_line.clone(),
+                agy_user_line(2, "2026-12-08T11:11:00Z", &format!("TAIL_{idx}"), false),
+            ],
+        );
+        let uri_a = serde_json::to_string(&[file_uri(&repo_a)]).unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?1,?2,'proj-a','',0,'','Big','CLI','2026-12-08 11:11:00+00:00')",
+            (&sid, &uri_a),
+        )
+        .unwrap();
+        big_ids.push(sid);
+    }
+    // D3: Refresh commits all 9 healthy sessions while surfacing Unavailable for the skipped >16-repo entry.
+    assert_eq!(
+        catalog.refresh(&observed).await,
+        Err(SessionImportServiceError::Unavailable)
+    );
+    for sid in &big_ids {
+        assert_eq!(
+            admin
+                .handle(
+                    RequestId::new_v7(),
+                    sid,
+                    SessionImportAdminAction::QueueImport,
+                    30,
+                )
+                .await
+                .unwrap(),
+            SessionImportAdminOutcome::Queued
+        );
+    }
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    let budget = SessionImportBudget {
+        max_bytes: 256 * 1024,
+        max_records: 8,
+        max_work_time: Duration::from_secs(2),
+    };
+    let mut rounds = 0_usize;
+    loop {
+        rounds += 1;
+        assert!(
+            rounds <= 40,
+            "9 oversized AGY sessions must converge without scan-map thrash"
+        );
+        let (_, retryable) = worker.process_queued_once(4, budget).await.unwrap();
+        if !retryable {
+            break;
+        }
+    }
+    let final_snap = handle.project().await.unwrap();
+    let final_view = SessionImportCurrentView::from_snapshot(&final_snap).unwrap();
+    assert!(
+        !final_view
+            .sessions
+            .contains_key(&format!("session-agy:{over_cap_sid}")),
+        "D3: >16-repo conversation must be skipped locally without breaking healthy refreshes"
+    );
+    for (idx, sid) in big_ids.iter().enumerate() {
+        let key = format!("session-agy:{sid}");
+        assert_eq!(
+            final_view.sessions[key.as_str()].body_state,
+            SessionBodyState::Imported
+        );
+        let surfaces = surface_texts_for_source(&final_snap, &key);
+        assert!(surfaces.iter().any(|t| t.contains(&format!("TAIL_{idx}"))));
+    }
+
+    drop(db);
+    drop(worker);
+    drop(admin);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}

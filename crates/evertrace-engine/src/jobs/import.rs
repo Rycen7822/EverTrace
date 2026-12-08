@@ -475,7 +475,7 @@ impl SessionImportWorker {
             if let Some(prefix) = fork_prefix.as_mut() {
                 prefix.in_prefix = false;
             }
-            if run_oversized_scan(
+            match run_oversized_scan(
                 saved.line_start,
                 saved.scanned_bytes,
                 saved.next_cursor,
@@ -486,8 +486,22 @@ impl SessionImportWorker {
                 &mut consumed,
                 &mut pending_oversized_state,
                 &mut incomplete_oversized,
-            )? {
-                eof = cursor == import_range.end && !pending.contains(&b'\n');
+            ) {
+                Ok(true) => {
+                    eof = cursor == import_range.end && !pending.contains(&b'\n');
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    if matches!(
+                        error,
+                        SessionImportError::Budget
+                            | SessionImportError::Unavailable
+                            | SessionImportError::Persistence
+                    ) {
+                        self.save_oversized_scan(scan_key, saved).await;
+                    }
+                    return Err(error);
+                }
             }
         }
         while pending_oversized_state.is_none()
@@ -817,18 +831,63 @@ impl SessionImportWorker {
         if limit == 0 || limit > 32 {
             return Err(SessionImportError::Budget);
         }
-        let cursor = self.next_session.lock().await.clone();
-        let selected = self
-            .writer
-            .session_import_contexts(cursor, limit)
-            .await
-            .map_err(|_| SessionImportError::Persistence)?;
+        let active_scan_ids: Vec<String> = {
+            let scans = self.oversized_scans.lock().await;
+            let mut ids = Vec::new();
+            for (session_id, _) in scans.keys() {
+                if !ids.contains(session_id) {
+                    ids.push(session_id.clone());
+                }
+                if ids.len() >= limit {
+                    break;
+                }
+            }
+            ids
+        };
+        let mut contexts = Vec::with_capacity(limit);
+        let mut seen_sessions = HashSet::new();
+        for sid in active_scan_ids {
+            match self.writer.session_import_context(&sid).await {
+                Ok(Some(ctx))
+                    if matches!(
+                        ctx.current.body_state,
+                        SessionBodyState::Queued
+                            | SessionBodyState::Importing
+                            | SessionBodyState::Partial
+                    ) =>
+                {
+                    seen_sessions.insert(sid);
+                    contexts.push(ctx);
+                }
+                Ok(_) => {
+                    self.clear_oversized_scans(&sid).await;
+                }
+                Err(_) => return Err(SessionImportError::Persistence),
+            }
+        }
+        let remaining_limit = limit.saturating_sub(contexts.len());
+        let mut retryable = false;
+        if remaining_limit > 0 {
+            let cursor = self.next_session.lock().await.clone();
+            let selected = self
+                .writer
+                .session_import_contexts(cursor, remaining_limit)
+                .await
+                .map_err(|_| SessionImportError::Persistence)?;
+            retryable |= selected.has_more;
+            for ctx in selected.contexts {
+                if seen_sessions.insert(ctx.current.source_key()) {
+                    contexts.push(ctx);
+                }
+            }
+        } else {
+            retryable = true;
+        }
         let mut processed = 0;
-        let mut retryable = selected.has_more;
         let mut remaining_bytes = self.operation_config.as_ref().map_or(usize::MAX, |config| {
             config.config().session_import.max_body_import_mib_per_run as usize * 1024 * 1024
         });
-        for context in selected.contexts {
+        for context in contexts {
             if budget.max_work_time.is_zero() || remaining_bytes == 0 {
                 retryable = true;
                 break;
@@ -866,6 +925,9 @@ impl SessionImportWorker {
                 ) => retryable = true,
                 Err(SessionImportError::Changed) => {}
             }
+        }
+        if !self.oversized_scans.lock().await.is_empty() {
+            retryable = true;
         }
         Ok((processed, retryable))
     }
@@ -1201,7 +1263,7 @@ impl SessionImportWorker {
     async fn save_oversized_scan(&self, key: (String, ImportRangeKind), state: OversizedScanState) {
         let mut scans = self.oversized_scans.lock().await;
         if scans.len() >= crate::maintenance::PER_LANE_LIMIT && !scans.contains_key(&key) {
-            scans.clear();
+            return;
         }
         scans.insert(key, state);
     }
@@ -2045,9 +2107,16 @@ fn scan_oversized_pi_line_end(
             .min(budget_remaining)
             .min(usize::try_from(range_end - cursor).map_err(|_| SessionImportError::Budget)?);
         let chunk_start = cursor;
-        let chunk = root
-            .read_range(relative, identity, cursor, max_len, deadline)
-            .map_err(map_source_read)?;
+        let chunk = match root.read_range(relative, identity, cursor, max_len, deadline) {
+            Ok(chunk) => chunk,
+            Err(evertrace_capture::ConfinedReadError::Deadline) => {
+                return Ok(OversizedLineScan::Paused {
+                    next_cursor: cursor,
+                    scanned_bytes: total_len,
+                });
+            }
+            Err(error) => return Err(map_source_read(error)),
+        };
         if chunk.bytes.is_empty() && !chunk.eof {
             return Err(SessionImportError::Changed);
         }

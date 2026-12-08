@@ -450,7 +450,7 @@ fn valid_ref(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
 }
 
-fn valid_tool_ref(value: &str) -> bool {
+pub fn valid_tool_ref(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && value.bytes().all(|byte| {
