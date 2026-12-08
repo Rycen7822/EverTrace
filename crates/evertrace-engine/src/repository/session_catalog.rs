@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use evertrace_agy::trust::{AgyTrustDecision, AgyTrustStore};
 use evertrace_capture::{ConfinedFile, ConfinedReadError, ConfinedReadLimits, ConfinedRoot};
 use evertrace_codex::{
     CODEX_SESSION_LAYOUT_REVISION, CodexCapabilities, NativeHostKind, SessionCatalogRootKind,
@@ -307,11 +308,6 @@ pub(crate) fn read_report_path_trust_before(
     repository_path: Option<&str>,
     deadline: Instant,
 ) -> RepositoryTrustResult {
-    let unknown = || RepositoryTrustResult {
-        state: RepositoryTrustState::Unknown,
-        canonical_repository_path: None,
-        evidence_refs: Vec::new(),
-    };
     let inventory_host = report.inventory_host();
     let codex_trust = if let Some(host) =
         inventory_host.filter(|host| host.host_kind == NativeHostKind::Codex)
@@ -342,11 +338,26 @@ pub(crate) fn read_report_path_trust_before(
                 })
                 .reduce(combine_repository_trust)
         };
-    match (codex_trust, pi_trust) {
-        (None, None) => unknown(),
-        (Some(result), None) | (None, Some(result)) => result,
-        (Some(codex), Some(pi)) => combine_repository_trust(codex, pi),
-    }
+    let agy_trust =
+        if let Some(host) = inventory_host.filter(|host| host.host_kind == NativeHostKind::Agy) {
+            Some(read_agy_repository_trust_at(
+                &host.config_root,
+                repository_path,
+                deadline,
+            ))
+        } else {
+            qualified_adapter_roots(report, SessionCatalogRootKind::AgySessions)
+                .into_iter()
+                .map(|adapter_root| {
+                    read_agy_repository_trust_at(&adapter_root, repository_path, deadline)
+                })
+                .reduce(combine_repository_trust)
+        };
+    [codex_trust, pi_trust, agy_trust]
+        .into_iter()
+        .flatten()
+        .reduce(combine_repository_trust)
+        .unwrap_or_else(unknown_repository_trust)
 }
 
 fn qualified_adapter_roots(
@@ -373,14 +384,36 @@ fn qualified_adapter_roots(
         {
             continue;
         }
-        if let Some(parent) = qualified.path().parent().map(Path::to_path_buf)
-            && !adapter_roots.contains(&parent)
+        let derived = if root_kind == SessionCatalogRootKind::AgySessions {
+            // Standard `<gemini_dir>/<app_data_dir>/brain` maps to `<gemini_dir>/config`.
+            if qualified.path().file_name().and_then(|v| v.to_str()) != Some("brain") {
+                None
+            } else {
+                qualified
+                    .path()
+                    .parent()
+                    .and_then(Path::parent)
+                    .filter(|gemini| *gemini != Path::new("/"))
+                    .map(|gemini| gemini.join("config"))
+            }
+        } else {
+            qualified.path().parent().map(Path::to_path_buf)
+        };
+        if let Some(root_dir) = derived
+            && !adapter_roots.contains(&root_dir)
         {
-            adapter_roots.push(parent);
+            adapter_roots.push(root_dir);
         }
     }
     if root_kind == SessionCatalogRootKind::PiSessions {
         for verified in report.verified_pi_config_roots() {
+            let path = PathBuf::from(verified);
+            if !adapter_roots.contains(&path) {
+                adapter_roots.push(path);
+            }
+        }
+    } else if root_kind == SessionCatalogRootKind::AgySessions {
+        for verified in report.verified_agy_config_roots() {
             let path = PathBuf::from(verified);
             if !adapter_roots.contains(&path) {
                 adapter_roots.push(path);
@@ -391,21 +424,22 @@ fn qualified_adapter_roots(
 }
 
 pub(super) fn combine_repository_trust(
-    codex: RepositoryTrustResult,
-    pi: RepositoryTrustResult,
+    left: RepositoryTrustResult,
+    right: RepositoryTrustResult,
 ) -> RepositoryTrustResult {
-    let canonical_repository_path = codex
+    let canonical_repository_path = left
         .canonical_repository_path
         .clone()
-        .or_else(|| pi.canonical_repository_path.clone());
-    if codex.state == RepositoryTrustState::Untrusted || pi.state == RepositoryTrustState::Untrusted
+        .or_else(|| right.canonical_repository_path.clone());
+    if left.state == RepositoryTrustState::Untrusted
+        || right.state == RepositoryTrustState::Untrusted
     {
         let mut evidence_refs = Vec::new();
-        if codex.state == RepositoryTrustState::Untrusted {
-            evidence_refs.extend(codex.evidence_refs);
+        if left.state == RepositoryTrustState::Untrusted {
+            evidence_refs.extend(left.evidence_refs);
         }
-        if pi.state == RepositoryTrustState::Untrusted {
-            evidence_refs.extend(pi.evidence_refs);
+        if right.state == RepositoryTrustState::Untrusted {
+            evidence_refs.extend(right.evidence_refs);
         }
         return RepositoryTrustResult {
             state: RepositoryTrustState::Untrusted,
@@ -413,13 +447,13 @@ pub(super) fn combine_repository_trust(
             evidence_refs,
         };
     }
-    if codex.state == RepositoryTrustState::Trusted || pi.state == RepositoryTrustState::Trusted {
+    if left.state == RepositoryTrustState::Trusted || right.state == RepositoryTrustState::Trusted {
         let mut evidence_refs = Vec::new();
-        if codex.state == RepositoryTrustState::Trusted {
-            evidence_refs.extend(codex.evidence_refs);
+        if left.state == RepositoryTrustState::Trusted {
+            evidence_refs.extend(left.evidence_refs);
         }
-        if pi.state == RepositoryTrustState::Trusted {
-            evidence_refs.extend(pi.evidence_refs);
+        if right.state == RepositoryTrustState::Trusted {
+            evidence_refs.extend(right.evidence_refs);
         }
         return RepositoryTrustResult {
             state: RepositoryTrustState::Trusted,
@@ -427,8 +461,8 @@ pub(super) fn combine_repository_trust(
             evidence_refs,
         };
     }
-    let mut evidence_refs = codex.evidence_refs;
-    evidence_refs.extend(pi.evidence_refs);
+    let mut evidence_refs = left.evidence_refs;
+    evidence_refs.extend(right.evidence_refs);
     RepositoryTrustResult {
         state: RepositoryTrustState::Unknown,
         canonical_repository_path,
@@ -607,6 +641,278 @@ pub(super) fn read_pi_repository_trust_at(
     }
 }
 
+fn agy_trust_roots_from_config(config_root: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    match config_root.file_name().and_then(|value| value.to_str()) {
+        Some("config") => (
+            config_root
+                .parent()
+                .map(|gemini| gemini.join("antigravity-cli")),
+            Some(config_root.to_path_buf()),
+        ),
+        Some("antigravity-cli") => (
+            Some(config_root.to_path_buf()),
+            config_root.parent().map(|gemini| gemini.join("config")),
+        ),
+        _ => (
+            Some(config_root.join("antigravity-cli")),
+            Some(config_root.join("config")),
+        ),
+    }
+}
+
+const MAX_AGY_TRUST_PROJECT_FILES: usize = 512;
+
+type AgyDirStamp = (u64, u64, i64, i64, u32, u32);
+type AgyTrustFileStamp = (u64, u64, u64, i64, i64, i64, i64, u32, u32);
+type AgyTrustCacheKey = (Option<PathBuf>, Option<PathBuf>);
+type AgyTrustCache = std::sync::Mutex<std::collections::BTreeMap<AgyTrustCacheKey, CachedAgyTrust>>;
+
+#[derive(Clone, Eq, PartialEq)]
+struct AgyTrustStamp {
+    cli_dir: Option<AgyDirStamp>,
+    settings_file: Option<AgyTrustFileStamp>,
+    config_dir: Option<AgyDirStamp>,
+    projects_dir: Option<AgyDirStamp>,
+    project_files: Vec<(String, AgyTrustFileStamp)>,
+}
+
+struct CachedAgyTrust {
+    stamp: AgyTrustStamp,
+    store: std::sync::Arc<AgyTrustStore>,
+    evidence_refs: Vec<String>,
+}
+
+fn agy_trust_cache() -> &'static AgyTrustCache {
+    static CACHE: std::sync::OnceLock<AgyTrustCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn evict_agy_trust(key: &AgyTrustCacheKey) {
+    if let Ok(mut cache) = agy_trust_cache().lock() {
+        cache.remove(key);
+    }
+}
+
+fn agy_dir_stamp(meta: &std::fs::Metadata) -> AgyDirStamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.permissions().mode(),
+        meta.uid(),
+    )
+}
+
+fn agy_file_stamp(meta: &std::fs::Metadata) -> AgyTrustFileStamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.permissions().mode(),
+        meta.uid(),
+    )
+}
+
+fn check_optional_owned_dir(
+    path: &Path,
+    process_uid: u32,
+) -> Result<Option<std::fs::Metadata>, ()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.file_type().is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == process_uid
+                && meta.permissions().mode() & 0o022 == 0 =>
+        {
+            Ok(Some(meta))
+        }
+        Ok(_) => Err(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn check_optional_owned_file(
+    path: &Path,
+    process_uid: u32,
+) -> Result<Option<std::fs::Metadata>, ()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.file_type().is_file()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == process_uid
+                && meta.permissions().mode() & 0o022 == 0 =>
+        {
+            Ok(Some(meta))
+        }
+        Ok(_) => Err(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn probe_agy_trust_stamp(
+    cli_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+    process_uid: u32,
+    deadline: Instant,
+) -> Option<(AgyTrustStamp, Vec<String>)> {
+    let mut evidence_refs = Vec::new();
+    let mut cli_dir_stamp = None;
+    let mut settings_stamp = None;
+    if let Some(cli) = cli_dir
+        && let Some(dir_meta) = check_optional_owned_dir(cli, process_uid).ok()?
+    {
+        cli_dir_stamp = Some(agy_dir_stamp(&dir_meta));
+        if let Some(file_meta) =
+            check_optional_owned_file(&cli.join("settings.json"), process_uid).ok()?
+        {
+            evidence_refs.push(format!(
+                "agy_trust_settings:{}:{}",
+                file_meta.dev(),
+                file_meta.ino()
+            ));
+            settings_stamp = Some(agy_file_stamp(&file_meta));
+        }
+    }
+    let mut config_dir_stamp = None;
+    let mut projects_dir_stamp = None;
+    let mut project_files = Vec::new();
+    if let Some(config) = config_dir
+        && let Some(cfg_meta) = check_optional_owned_dir(config, process_uid).ok()?
+    {
+        config_dir_stamp = Some(agy_dir_stamp(&cfg_meta));
+        let projects_path = config.join("projects");
+        if let Some(proj_meta) = check_optional_owned_dir(&projects_path, process_uid).ok()? {
+            evidence_refs.push(format!(
+                "agy_trust_projects:{}:{}",
+                proj_meta.dev(),
+                proj_meta.ino()
+            ));
+            projects_dir_stamp = Some(agy_dir_stamp(&proj_meta));
+            for entry_res in std::fs::read_dir(&projects_path).ok()? {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                let entry = entry_res.ok()?;
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                if project_files.len() >= MAX_AGY_TRUST_PROJECT_FILES {
+                    return None;
+                }
+                let file_meta = check_optional_owned_file(&path, process_uid).ok()??;
+                let name = entry.file_name().to_str()?.to_owned();
+                project_files.push((name, agy_file_stamp(&file_meta)));
+            }
+            project_files.sort_by(|left, right| left.0.cmp(&right.0));
+        }
+    }
+    Some((
+        AgyTrustStamp {
+            cli_dir: cli_dir_stamp,
+            settings_file: settings_stamp,
+            config_dir: config_dir_stamp,
+            projects_dir: projects_dir_stamp,
+            project_files,
+        },
+        evidence_refs,
+    ))
+}
+
+fn read_cached_agy_trust_store(
+    cli_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+    deadline: Instant,
+) -> Option<(std::sync::Arc<AgyTrustStore>, Vec<String>)> {
+    let key = (
+        cli_dir.map(Path::to_path_buf),
+        config_dir.map(Path::to_path_buf),
+    );
+    let process_uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let Some((stamp_before, evidence_refs)) =
+        probe_agy_trust_stamp(cli_dir, config_dir, process_uid, deadline)
+    else {
+        evict_agy_trust(&key);
+        return None;
+    };
+    if evidence_refs.is_empty() {
+        evict_agy_trust(&key);
+        return None;
+    }
+    if let Ok(cache) = agy_trust_cache().lock()
+        && let Some(hit) = cache.get(&key)
+        && hit.stamp == stamp_before
+    {
+        return Some((std::sync::Arc::clone(&hit.store), hit.evidence_refs.clone()));
+    }
+    let Ok(store) = AgyTrustStore::read_from_roots(cli_dir, config_dir) else {
+        evict_agy_trust(&key);
+        return None;
+    };
+    let Some((stamp_after, _)) = probe_agy_trust_stamp(cli_dir, config_dir, process_uid, deadline)
+    else {
+        evict_agy_trust(&key);
+        return None;
+    };
+    if stamp_after != stamp_before {
+        evict_agy_trust(&key);
+        return None;
+    }
+    let store = std::sync::Arc::new(store);
+    if let Ok(mut cache) = agy_trust_cache().lock() {
+        if cache.len() >= 16 && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedAgyTrust {
+                stamp: stamp_before,
+                store: std::sync::Arc::clone(&store),
+                evidence_refs: evidence_refs.clone(),
+            },
+        );
+    }
+    Some((store, evidence_refs))
+}
+
+pub(super) fn read_agy_repository_trust_at(
+    adapter_root: &Path,
+    repository_path: Option<&str>,
+    deadline: Instant,
+) -> RepositoryTrustResult {
+    if Instant::now() >= deadline {
+        return unknown_repository_trust();
+    }
+    let Some(path) = repository_path else {
+        return unknown_repository_trust();
+    };
+    let (cli_dir, config_dir) = agy_trust_roots_from_config(adapter_root);
+    let Some((store, evidence_refs)) =
+        read_cached_agy_trust_store(cli_dir.as_deref(), config_dir.as_deref(), deadline)
+    else {
+        return unknown_repository_trust();
+    };
+    let Ok(evidence) = store.lookup(Path::new(path)) else {
+        return unknown_repository_trust();
+    };
+    let state = match evidence.decision {
+        AgyTrustDecision::Trusted => RepositoryTrustState::Trusted,
+        AgyTrustDecision::Unknown => RepositoryTrustState::Unknown,
+    };
+    RepositoryTrustResult {
+        state,
+        canonical_repository_path: Some(path.to_owned()),
+        evidence_refs,
+    }
+}
+
 fn session_path_kind(
     transcript: &str,
 ) -> Result<(SessionCatalogRootKind, PathBuf, PathBuf), SessionCatalogObservationError> {
@@ -740,6 +1046,120 @@ mod tests {
             assert_eq!(witness.observed_file_length, line.len() as u64);
             assert!(call.accepts_witness(&witness));
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_trust_reads_cli_settings_and_project_resources_and_never_overrides_untrusted() {
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-session-catalog-agy-trust-{}",
+            evertrace_domain::ids::JobId::new_v7()
+        ));
+        let gemini = root.join(".gemini");
+        let cli_dir = gemini.join("antigravity-cli");
+        let config_dir = gemini.join("config");
+        let projects_dir = config_dir.join("projects");
+        let pi_dir = root.join("pi-agent");
+        let repo_cli = root.join("repo-cli");
+        let repo_proj = root.join("repo-proj");
+        let repo_other = root.join("repo-other");
+        for dir in [
+            &root,
+            &gemini,
+            &cli_dir,
+            &config_dir,
+            &projects_dir,
+            &pi_dir,
+            &repo_cli,
+            &repo_proj,
+            &repo_other,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let settings = cli_dir.join("settings.json");
+        fs::write(
+            &settings,
+            format!("{{\"trustedWorkspaces\":[\"{}\"]}}\n", repo_cli.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let project_file = projects_dir.join("p1.json");
+        fs::write(
+            &project_file,
+            format!(
+                "{{\"projectResources\":{{\"resources\":[{{\"gitFolder\":{{\"folderUri\":\"file://{}\"}}}}]}}}}\n",
+                repo_proj.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&project_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let pi_trust = pi_dir.join("trust.json");
+        fs::write(
+            &pi_trust,
+            format!("{{\"{}\": false}}\n", repo_cli.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&pi_trust, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let agy_host_report = CodexCapabilities::unobserved("agy-host-test")
+            .with_inventory_host(evertrace_codex::inventory::InventoryHostObservation {
+                host_kind: NativeHostKind::Agy,
+                home: root.clone(),
+                config_root: config_dir.clone(),
+                cwd: repo_cli.clone(),
+                profile: None,
+                selections_observed: true,
+            })
+            .unwrap();
+        let cli_trust =
+            read_report_path_trust_before(&agy_host_report, repo_cli.to_str(), deadline);
+        assert_eq!(cli_trust.state, RepositoryTrustState::Trusted);
+        assert!(
+            cli_trust
+                .evidence_refs
+                .iter()
+                .any(|r| r.starts_with("agy_trust_settings:"))
+        );
+        let proj_trust =
+            read_report_path_trust_before(&agy_host_report, repo_proj.to_str(), deadline);
+        assert_eq!(proj_trust.state, RepositoryTrustState::Trusted);
+        assert!(
+            proj_trust
+                .evidence_refs
+                .iter()
+                .any(|r| r.starts_with("agy_trust_projects:"))
+        );
+        let other_trust =
+            read_report_path_trust_before(&agy_host_report, repo_other.to_str(), deadline);
+        assert_eq!(other_trust.state, RepositoryTrustState::Unknown);
+
+        // AGY Trusted must never override explicit Untrusted from another host.
+        let mut mixed = CodexCapabilities::unobserved("agy-pi-mixed");
+        mixed.merge_verified_agy_config_root(&config_dir).unwrap();
+        mixed.merge_verified_pi_config_root(&pi_dir).unwrap();
+        let combined = read_report_path_trust_before(&mixed, repo_cli.to_str(), deadline);
+        assert_eq!(combined.state, RepositoryTrustState::Untrusted);
+        let proj_combined = read_report_path_trust_before(&mixed, repo_proj.to_str(), deadline);
+        assert_eq!(proj_combined.state, RepositoryTrustState::Trusted);
+
+        // Modifying settings.json invalidates the AGY trust cache immediately.
+        fs::write(
+            &settings,
+            format!(
+                "{{\"trustedWorkspaces\":[\"{}\",\"{}\"]}}\n",
+                repo_cli.display(),
+                repo_other.display()
+            ),
+        )
+        .unwrap();
+        let refreshed_other =
+            read_report_path_trust_before(&agy_host_report, repo_other.to_str(), deadline);
+        assert_eq!(refreshed_other.state, RepositoryTrustState::Trusted);
 
         let _ = fs::remove_dir_all(&root);
     }

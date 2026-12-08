@@ -1644,6 +1644,7 @@ fn session_import_gate_from_views(
     }
     let rollout_prefix = format!("session-rollout:{session_id}:");
     let pi_source_key = format!("session-pi:{session_id}");
+    let agy_source_key = format!("session-agy:{session_id}");
     let active_import = active_rollout_body
         || jobs.jobs.iter().any(|job| {
             job.kind == "session_import_v1"
@@ -1654,6 +1655,7 @@ fn session_import_gate_from_views(
                     .is_some_and(|key| {
                         key == session_id
                             || key == pi_source_key
+                            || key == agy_source_key
                             || source_keys.contains(key)
                             || key.starts_with(&rollout_prefix)
                     })
@@ -1965,8 +1967,14 @@ fn parse_receipt_content(
     receipt: &SourceReceipt,
     need_tool_text: bool,
 ) -> Option<ParsedReceiptContent> {
-    if receipt.source_kind == EvidenceSourceKind::PiSessionJsonl {
-        return parse_pi_receipt_content(current, cas, receipt, need_tool_text);
+    match receipt.source_kind {
+        EvidenceSourceKind::PiSessionJsonl => {
+            return parse_pi_receipt_content(current, cas, receipt, need_tool_text);
+        }
+        EvidenceSourceKind::AgySessionJsonl => {
+            return parse_agy_receipt_content(current, cas, receipt, need_tool_text);
+        }
+        _ => {}
     }
     let surface = current.evidence_surface(receipt.source_observation_id);
     let surface_role = surface.as_ref().map(|(s, _)| s.source_role);
@@ -2248,6 +2256,131 @@ fn extract_pi_tool_calls(content: &serde_json::Value) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn parse_agy_receipt_content(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    receipt: &SourceReceipt,
+    need_tool_text: bool,
+) -> Option<ParsedReceiptContent> {
+    if matches!(
+        receipt.observation_role,
+        ObservationRole::StateProbe | ObservationRole::Lifecycle
+    ) || receipt.unsupported_record_classification.is_some()
+    {
+        return None;
+    }
+    let raw = read_receipt_text(current, cas, receipt)?;
+    let json = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    match json.get("type").and_then(serde_json::Value::as_str)? {
+        "USER_INPUT" => {
+            let content = json.get("content").and_then(serde_json::Value::as_str)?;
+            let normalized = evertrace_agy::session_import::normalize_agy_user_input(content);
+            let trimmed = normalized.trim();
+            (!trimmed.is_empty()).then(|| ParsedReceiptContent::Message {
+                role: "user",
+                text: trimmed.to_owned(),
+            })
+        }
+        "PLANNER_RESPONSE" => {
+            let content = json
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(ToOwned::to_owned);
+            let tool_calls = extract_agy_tool_calls(json.get("tool_calls"));
+            if let Some(mut text) = content {
+                if need_tool_text && !tool_calls.is_empty() {
+                    text.push('\n');
+                    text.push_str(&tool_calls.join("\n"));
+                }
+                Some(ParsedReceiptContent::Message {
+                    role: "assistant",
+                    text,
+                })
+            } else if !tool_calls.is_empty() {
+                Some(ParsedReceiptContent::Tool {
+                    text: need_tool_text.then(|| tool_calls.join("\n")),
+                })
+            } else {
+                None
+            }
+        }
+        "GENERIC" => {
+            let error = json
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            let suffix = if error.is_some() { ":err" } else { "" };
+            let text = if need_tool_text {
+                let raw_body = json
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .map(strip_agy_generic_timestamps)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let body = if !raw_body.is_empty() {
+                    raw_body
+                } else {
+                    error.unwrap_or("")
+                };
+                if body.is_empty() {
+                    Some(format!("[tool_output{suffix}]"))
+                } else {
+                    Some(format!("[tool_output{suffix}] {body}"))
+                }
+            } else {
+                None
+            };
+            Some(ParsedReceiptContent::Tool { text })
+        }
+        _ => None,
+    }
+}
+
+fn extract_agy_tool_calls(value: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(calls) = value.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    calls
+        .iter()
+        .filter_map(serde_json::Value::as_object)
+        .map(|call| {
+            let name = call
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("tool");
+            let args = call
+                .get("args")
+                .and_then(|val| serde_json::to_string(val).ok())
+                .filter(|val| val != "{}" && val != "null")
+                .unwrap_or_default();
+            if args.is_empty() {
+                format!("[tool_call:{name}]")
+            } else {
+                format!("[tool_call:{name}] {args}")
+            }
+        })
+        .collect()
+}
+
+fn strip_agy_generic_timestamps(mut raw: &str) -> &str {
+    loop {
+        let trimmed = raw.trim_start_matches(['\r', '\n']);
+        if trimmed.starts_with("Created At:") || trimmed.starts_with("Completed At:") {
+            match trimmed.find('\n') {
+                Some(idx) => raw = &trimmed[idx + 1..],
+                None => return "",
+            }
+        } else {
+            return trimmed;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3997,5 +4130,153 @@ mod tests {
         assert!(!llm_input.is_final);
         let encoded = serde_json::to_string(&llm_input).unwrap();
         assert!(encoded.len() < crate::provider::PROVIDER_REQUEST_MAX_BYTES - 16 * 1024);
+    }
+
+    #[test]
+    fn agy_receipt_parsing_normalizes_user_input_excludes_thinking_and_formats_tools() {
+        let current = CurrentFacts::try_from(ProjectionSnapshot {
+            frontier: 0,
+            rows: Vec::new(),
+        })
+        .unwrap();
+        let make_agy_receipt = |seq: u64,
+                                role: ObservationRole,
+                                unsupported: Option<UnsupportedRecordClassification>,
+                                payload: &str| {
+            let src = SourceInstanceId::parse("session-agy:agy-parse-test").unwrap();
+            let rev = SourceRevision::parse("rev-agy-1").unwrap();
+            let rec_id = SourceRecordIdentity::parse(format!("bytes:{seq}-{}", seq + 1)).unwrap();
+            let obs_id =
+                evertrace_domain::evidence::source_observation_id(&src, &rev, &rec_id).unwrap();
+            let receipt_id =
+                evertrace_domain::evidence::source_receipt_id(&src, &rev, &rec_id).unwrap();
+            SourceReceipt {
+                source_receipt_id: receipt_id,
+                source_observation_id: obs_id,
+                source_instance_id: src,
+                source_kind: EvidenceSourceKind::AgySessionJsonl,
+                identity_domain: evertrace_agy::AGY_IDENTITY_DOMAIN.into(),
+                source_ref: "session:agy-parse-test".into(),
+                source_session_ref: "agy-parse-test".into(),
+                source_revision: rev,
+                source_record_identity: rec_id,
+                identity_strength: IdentityStrength::StableSourceSequence,
+                source_sequence: seq + 1,
+                source_sequence_origin: Some(0),
+                task_id: None,
+                repository_instance_id: None,
+                worktree_instance_id: None,
+                source_byte_range: Some(EvidenceByteRange {
+                    start: seq,
+                    end: seq + 1,
+                }),
+                spool_byte_range: EvidenceByteRange {
+                    start: seq,
+                    end: seq + 1,
+                },
+                source_revision_mode: SourceRevisionMode::Append,
+                previous_source_revision: None,
+                close_watermark: None,
+                observation_role: role,
+                unsupported_record_classification: unsupported,
+                capture_completeness: if unsupported.is_some() {
+                    CaptureCompleteness::Partial
+                } else {
+                    CaptureCompleteness::Complete
+                },
+                archive_mode: SourceArchiveMode::Exact,
+                cas_ref: "a".repeat(64),
+                protected_length: payload.len() as u64,
+                protected_presentation: Some(ProtectedPresentation::Inline {
+                    text: payload.to_owned(),
+                }),
+                original_length: payload.len() as u64,
+                protected_secret_digest: None,
+                redaction_spans: Vec::new(),
+                adapter_revision: 1,
+                adapter_manifest_ref: "agy-session-import-v1".into(),
+                eligible_event_manifest_ref: "agy-session-import-events-v1".into(),
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                protection_key_generation: 1,
+                event_time_us: 1_000,
+                recorded_at_us: 1_000,
+                event_time_provenance: None,
+                lifecycle: None,
+            }
+        };
+
+        let user = make_agy_receipt(
+            1,
+            ObservationRole::Message,
+            None,
+            concat!(
+                r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nFix AGY parser\n</USER_REQUEST>\n"#,
+                r#"<ADDITIONAL_METADATA>\nLocal time: now\n</ADDITIONAL_METADATA>"}"#
+            ),
+        );
+        let (is_msg, user_text) = extract_synthesis_text(&current, None, &user).unwrap();
+        assert!(is_msg);
+        assert_eq!(user_text, "[user] Fix AGY parser");
+
+        let planner = make_agy_receipt(
+            2,
+            ObservationRole::Message,
+            None,
+            concat!(
+                r#"{"type":"PLANNER_RESPONSE","thinking":"HIDDEN_THOUGHT","#,
+                r#""content":"Checking files","tool_calls":[{"name":"read_file","args":{"Path":"a.rs"}}]}"#
+            ),
+        );
+        let (is_msg, synth) = extract_synthesis_text(&current, None, &planner).unwrap();
+        assert!(is_msg);
+        assert!(!synth.contains("HIDDEN_THOUGHT"));
+        assert!(synth.contains("[assistant] Checking files"));
+        assert!(synth.contains(r#"[tool_call:read_file] {"Path":"a.rs"}"#));
+
+        let tool_only = make_agy_receipt(
+            3,
+            ObservationRole::Intent,
+            None,
+            r#"{"type":"PLANNER_RESPONSE","thinking":"HIDDEN","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}"#,
+        );
+        let (is_msg, tool_synth) = extract_synthesis_text(&current, None, &tool_only).unwrap();
+        assert!(!is_msg);
+        assert!(!tool_synth.contains("HIDDEN"));
+        assert!(tool_synth.contains(r#"[tool_call:run_command] {"CommandLine":"ls"}"#));
+
+        let thinking_only = make_agy_receipt(
+            4,
+            ObservationRole::Other,
+            Some(UnsupportedRecordClassification::Reasoning),
+            r#"{"type":"PLANNER_RESPONSE","thinking":"ONLY_THOUGHT"}"#,
+        );
+        assert!(extract_synthesis_text(&current, None, &thinking_only).is_none());
+
+        let generic_ok = make_agy_receipt(
+            5,
+            ObservationRole::Result,
+            None,
+            concat!(
+                r#"{"type":"GENERIC","content":"Created At: 2026-12-08T01:00:00Z\n"#,
+                r#"Completed At: 2026-12-08T01:00:01Z\nCreated At: 2026-12-08T01:00:00Z\n"#,
+                r#"Completed At: 2026-12-08T01:00:01Z\nCommand output OK"}"#
+            ),
+        );
+        let (is_msg, ok_out) = extract_synthesis_text(&current, None, &generic_ok).unwrap();
+        assert!(!is_msg);
+        assert_eq!(ok_out, "[tool_output] Command output OK");
+
+        let generic_err = make_agy_receipt(
+            6,
+            ObservationRole::Result,
+            None,
+            r#"{"type":"GENERIC","content":"Created At: 2026-12-08T01:00:00Z\nCompleted At: 2026-12-08T01:00:01Z\n","error":"exit status 1"}"#,
+        );
+        let (is_msg, err_out) = extract_synthesis_text(&current, None, &generic_err).unwrap();
+        assert!(!is_msg);
+        assert_eq!(err_out, "[tool_output:err] exit status 1");
     }
 }

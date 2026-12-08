@@ -1,0 +1,920 @@
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use evertrace_capture::{CasStore, DeviceKeyStore, RuntimeSnapshot};
+use evertrace_codex::{CodexCapabilities, SessionCatalogRootKind};
+use evertrace_domain::{
+    config::{DreamingConfig, LlmConfig, SessionSegmentationConfig},
+    evidence::{
+        EventTimeProvenance, EvidenceSourceKind, ObservationRole, SourceArchiveMode, SourceReceipt,
+        UnsupportedRecordClassification,
+    },
+    ids::RequestId,
+};
+use evertrace_engine::{
+    BackgroundScheduler, SessionImportBudget, SessionImportWorker, SynthesisPlanner, open_writer,
+    repository::observe_session_catalog_report,
+    session_import::{
+        SessionCatalogService, SessionImportAdminAction, SessionImportAdminOutcome,
+        SessionImportAdminService, SessionImportServiceError,
+    },
+    spawn_writer,
+};
+use evertrace_store::{
+    CurrentFacts, EpisodeCurrentView, JournalPayload, MetadataState, ProjectionSnapshot,
+    SessionBodyState, SessionImportCurrentView, WorkspaceResolutionKind,
+};
+use rusqlite::Connection;
+use tempfile::TempDir;
+use tokio::sync::RwLock;
+
+const CONFIG: [u8; 32] = [0x3b; 32];
+
+fn runtime(root: &Path) -> RuntimeSnapshot {
+    evertrace_testkit::harness::runtime_snapshot_with_spool(root, CONFIG)
+}
+
+fn new_private_tempdir() -> TempDir {
+    let temp = TempDir::new().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    temp
+}
+
+fn mkdir_mode(path: &Path, mode: u32) {
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn init_git_repo(path: &Path) {
+    mkdir_mode(path, 0o755);
+    let status = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git init failed for {}", path.display());
+    for (key, value) in [
+        ("user.name", "EverTrace Test"),
+        ("user.email", "test@evertrace.invalid"),
+    ] {
+        let status = Command::new("git")
+            .args(["config", key, value])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    fs::write(path.join("README.md"), "agy test repo\n").unwrap();
+    for args in [
+        &["add", "README.md"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+fn file_uri(path: &Path) -> String {
+    format!("file://{}", path.to_str().unwrap())
+}
+
+fn write_agy_transcript(brain_dir: &Path, conv_id: &str, lines: &[String]) -> PathBuf {
+    let conv_dir = brain_dir.join(conv_id);
+    let sys_dir = conv_dir.join(".system_generated");
+    let logs_dir = sys_dir.join("logs");
+    mkdir_mode(&conv_dir, 0o755);
+    mkdir_mode(&sys_dir, 0o755);
+    mkdir_mode(&logs_dir, 0o755);
+    let path = logs_dir.join("transcript.jsonl");
+    let mut body = lines.join("\n");
+    body.push('\n');
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    path
+}
+
+fn append_lines(path: &Path, lines: &[String]) {
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    for line in lines {
+        writeln!(file, "{line}").unwrap();
+    }
+}
+
+struct SummaryRow<'a> {
+    conv_id: &'a str,
+    workspace_uris: &'a [String],
+    project_id: &'a str,
+    parent_id: &'a str,
+    nesting_depth: i64,
+    agent_name: &'a str,
+    title: &'a str,
+}
+
+fn write_wal_summaries_db(app_dir: &Path, rows: &[SummaryRow<'_>]) -> Connection {
+    let db_path = app_dir.join("conversation_summaries.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE conversation_summaries (
+             conversation_id text PRIMARY KEY,
+             workspace_uris text NOT NULL,
+             project_id text NOT NULL DEFAULT '',
+             parent_conversation_id text NOT NULL DEFAULT '',
+             nesting_depth integer NOT NULL DEFAULT 0,
+             agent_name text NOT NULL DEFAULT '',
+             title text NOT NULL DEFAULT '',
+             source text NOT NULL DEFAULT '',
+             last_modified_time text NOT NULL DEFAULT ''
+         );",
+    )
+    .unwrap();
+    for row in rows {
+        let uris_json = serde_json::to_string(row.workspace_uris).unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            (
+                row.conv_id,
+                uris_json,
+                row.project_id,
+                row.parent_id,
+                row.nesting_depth,
+                row.agent_name,
+                row.title,
+                "CORTEX_TRAJECTORY_SOURCE_CLI",
+                "2026-12-08 09:00:00+00:00",
+            ),
+        )
+        .unwrap();
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let candidate = PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
+        if candidate.exists() {
+            fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    conn
+}
+
+fn write_project_json(config_dir: &Path, project_id: &str, repo: &Path) {
+    let projects = config_dir.join("projects");
+    mkdir_mode(&projects, 0o700);
+    let path = projects.join(format!("{project_id}.json"));
+    let body = serde_json::json!({
+        "id": project_id,
+        "name": "test-project",
+        "projectResources": {
+            "resources": [{
+                "gitFolder": {
+                    "folderUri": file_uri(repo),
+                    "defaultBranch": "main"
+                }
+            }]
+        }
+    });
+    fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn agy_user_line(step: u64, ts: &str, content: &str, with_media: bool) -> String {
+    let mut obj = serde_json::json!({
+        "step_index": step,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": ts,
+        "content": content,
+    });
+    if with_media {
+        obj["media"] = serde_json::json!([{"mime": "image/png", "data": "AGY_MEDIA_BLOB_SECRET"}]);
+    }
+    obj.to_string()
+}
+
+fn agy_planner_line(
+    step: u64,
+    ts: &str,
+    content: Option<&str>,
+    thinking: Option<&str>,
+    tool_calls: Option<serde_json::Value>,
+) -> String {
+    let mut obj = serde_json::json!({
+        "step_index": step,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": ts,
+        "model": "gemini-4",
+    });
+    if let Some(c) = content {
+        obj["content"] = serde_json::Value::String(c.into());
+    }
+    if let Some(t) = thinking {
+        obj["thinking"] = serde_json::Value::String(t.into());
+    }
+    if let Some(calls) = tool_calls {
+        obj["tool_calls"] = calls;
+    }
+    obj.to_string()
+}
+
+fn agy_generic_line(step: u64, ts: &str, content: &str, error: Option<&str>) -> String {
+    let mut obj = serde_json::json!({
+        "step_index": step,
+        "source": "MODEL",
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": ts,
+        "content": content,
+    });
+    if let Some(err) = error {
+        obj["error"] = serde_json::Value::String(err.into());
+    }
+    obj.to_string()
+}
+
+async fn run_import_to_completion(
+    worker: &SessionImportWorker,
+    source_key: &str,
+    max_records: usize,
+) {
+    let mut completed = false;
+    for _ in 0..32 {
+        let progress = worker
+            .process_checkpoint(
+                source_key,
+                SessionImportBudget {
+                    max_bytes: 256 * 1024,
+                    max_records,
+                    max_work_time: Duration::from_millis(500),
+                },
+            )
+            .await
+            .unwrap();
+        if progress.completed {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "import did not complete for {source_key}");
+}
+
+async fn run_scheduler_to_idle(scheduler: &BackgroundScheduler) {
+    for _ in 0..8 {
+        let progress = scheduler.run_once().await.unwrap();
+        if progress.completed == 0 && !progress.retryable {
+            break;
+        }
+    }
+}
+
+fn receipts_for_source(snapshot: &ProjectionSnapshot, source_instance: &str) -> Vec<SourceReceipt> {
+    let mut receipts = snapshot
+        .data_rows()
+        .filter_map(|row| {
+            match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
+                JournalPayload::SourceReceiptRecorded(receipt)
+                    if receipt.source_instance_id.as_str() == source_instance =>
+                {
+                    Some(*receipt)
+                }
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    receipts.sort_by_key(|receipt| receipt.source_sequence);
+    receipts
+}
+
+fn surface_texts_for_source(snapshot: &ProjectionSnapshot, source_instance: &str) -> Vec<String> {
+    let facts = CurrentFacts::try_from(snapshot.clone()).unwrap();
+    receipts_for_source(snapshot, source_instance)
+        .into_iter()
+        .filter_map(|receipt| {
+            facts
+                .evidence_surface(receipt.source_observation_id)
+                .map(|(surface, _)| surface.protected_text.clone())
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_dual_roots_wal_fallback_child_gating_rewind_sanitization_and_segmentation() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo");
+    init_git_repo(&repo);
+
+    let gemini = temp.path().join(".gemini");
+    let config_dir = gemini.join("config");
+    let app_dir = gemini.join("antigravity");
+    let app_brain = app_dir.join("brain");
+    let cli_dir = gemini.join("antigravity-cli");
+    let cli_brain = cli_dir.join("brain");
+    for dir in [&gemini, &config_dir, &app_dir, &cli_dir] {
+        mkdir_mode(dir, 0o700);
+    }
+    mkdir_mode(&app_brain, 0o755);
+    mkdir_mode(&cli_brain, 0o755);
+
+    // Non-UUID directory under brain/ must be skipped cleanly without aborting discovery.
+    let junk_dir = app_brain.join("tempmediaStorage");
+    mkdir_mode(&junk_dir, 0o755);
+    fs::write(junk_dir.join("preview.png"), b"png-bytes").unwrap();
+
+    // Project JSON grants both AGY trust and ephemeral worktree fallback.
+    write_project_json(&config_dir, "proj-agy-1", &repo);
+
+    let root_id = "019d0000-0000-7000-8000-00000000a101";
+    let child_id = "019d0000-0000-7000-8000-00000000a102";
+    let cli_id = "019d0000-0000-7000-8000-00000000a103";
+
+    let ephemeral_wt = app_dir.join("worktrees").join(root_id).join("wt-gone");
+    let _app_db_guard = write_wal_summaries_db(
+        &app_dir,
+        &[
+            SummaryRow {
+                conv_id: root_id,
+                workspace_uris: &[file_uri(&repo)],
+                project_id: "proj-agy-1",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "AGY root session",
+            },
+            SummaryRow {
+                conv_id: child_id,
+                workspace_uris: &[file_uri(&ephemeral_wt)],
+                project_id: "proj-agy-1",
+                parent_id: root_id,
+                nesting_depth: 1,
+                agent_name: "worker",
+                title: "AGY subagent child",
+            },
+        ],
+    );
+    let _cli_db_guard = write_wal_summaries_db(
+        &cli_dir,
+        &[SummaryRow {
+            conv_id: cli_id,
+            workspace_uris: &[file_uri(&repo)],
+            project_id: "proj-agy-1",
+            parent_id: "",
+            nesting_depth: 0,
+            agent_name: "",
+            title: "AGY CLI session",
+        }],
+    );
+
+    let root_transcript = write_agy_transcript(
+        &app_brain,
+        root_id,
+        &[serde_json::json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:00Z",
+            "content": "<SYSTEM_MESSAGE>boot</SYSTEM_MESSAGE>"
+        })
+        .to_string()],
+    );
+    let child_transcript = write_agy_transcript(
+        &app_brain,
+        child_id,
+        &[agy_user_line(
+            0,
+            "2026-12-08T09:01:00Z",
+            "<USER_REQUEST>\nCHILD_INITIAL_TASK\n</USER_REQUEST>",
+            false,
+        )],
+    );
+    let cli_transcript = write_agy_transcript(
+        &cli_brain,
+        cli_id,
+        &[
+            agy_user_line(
+                0,
+                "2026-12-08T09:02:00Z",
+                "<USER_REQUEST>\nCLI_DUAL_ROOT_PROMPT\n</USER_REQUEST>",
+                false,
+            ),
+            agy_planner_line(
+                1,
+                "2026-12-08T09:02:01Z",
+                Some("CLI_DUAL_ROOT_REPLY"),
+                Some("CLI_THINKING_HIDDEN"),
+                None,
+            ),
+        ],
+    );
+
+    let data = temp.path().join("data");
+    let writer = open_writer(&data).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+
+    // Unobserved AGY fails closed.
+    let empty_report = CodexCapabilities::unobserved("agy-unobserved");
+    assert_eq!(
+        catalog.refresh(&empty_report).await,
+        Err(SessionImportServiceError::Unavailable)
+    );
+
+    // Observe App brain/ via transcript_full.jsonl (matching real AGY hooks) and CLI brain/.
+    let root_full = root_transcript.with_file_name("transcript_full.jsonl");
+    let mut combined =
+        observe_session_catalog_report(root_full.to_str(), root_id, "agy-obs-app", None).unwrap();
+    let cli_obs =
+        observe_session_catalog_report(cli_transcript.to_str(), cli_id, "agy-obs-cli", None)
+            .unwrap();
+    for root in cli_obs.session_catalog_roots().iter().cloned() {
+        combined.merge_session_root(root);
+    }
+    combined
+        .merge_verified_agy_config_root(&config_dir)
+        .unwrap();
+    assert_eq!(combined.session_catalog_roots().len(), 2);
+    assert!(
+        combined
+            .session_catalog_roots()
+            .iter()
+            .all(|root| root.root_kind == SessionCatalogRootKind::AgySessions
+                && root.layout_revision == "agy_transcript_jsonl_v1")
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    // Live-observe both root and child conversations, then append turns to both.
+    assert!(
+        catalog
+            .observe_native_session_source(
+                RequestId::new_v7(),
+                &combined,
+                root_id,
+                root_full.to_str().unwrap(),
+                "agy-live-root",
+                deadline,
+            )
+            .await
+            .unwrap()
+    );
+    let _ = catalog
+        .observe_native_session_source(
+            RequestId::new_v7(),
+            &combined,
+            child_id,
+            child_transcript.to_str().unwrap(),
+            "agy-live-child",
+            deadline,
+        )
+        .await
+        .unwrap();
+
+    append_lines(
+        &root_transcript,
+        &[
+            agy_user_line(
+                1,
+                "2026-12-08T09:00:05Z",
+                concat!(
+                    "<USER_REQUEST>\nAGY_VISIBLE_USER_PROMPT\n</USER_REQUEST>\n",
+                    "<ADDITIONAL_METADATA>\nAGY_SECRET_METADATA_TIME\n</ADDITIONAL_METADATA>"
+                ),
+                true,
+            ),
+            agy_planner_line(
+                2,
+                "2026-12-08T09:00:06Z",
+                Some("AGY_VISIBLE_ASSISTANT_REPLY"),
+                Some("AGY_PRIVATE_THINKING_MIXED"),
+                Some(serde_json::json!([{"name": "read_file", "args": {"Path": "README.md"}}])),
+            ),
+            agy_planner_line(
+                3,
+                "2026-12-08T09:00:07Z",
+                None,
+                Some("AGY_THINKING_ONLY_SECRET"),
+                None,
+            ),
+            agy_generic_line(
+                4,
+                "2026-12-08T09:00:08Z",
+                "Created At: 2026-12-08T09:00:08Z\nCompleted At: 2026-12-08T09:00:09Z\nREADME ok",
+                None,
+            ),
+            serde_json::json!({
+                "step_index": 5,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-12-08T09:00:10Z",
+                "content": "CHECKPOINT_SECRET_SUMMARY"
+            })
+            .to_string(),
+        ],
+    );
+    append_lines(
+        &child_transcript,
+        &[agy_planner_line(
+            1,
+            "2026-12-08T09:01:05Z",
+            Some("CHILD_MANUAL_IMPORT_REPLY"),
+            Some("CHILD_THINKING_SECRET"),
+            None,
+        )],
+    );
+
+    // Full catalog scan finds all 3 conversations across both App & CLI brains (skipping junk)
+    // and auto-queues root_key; refresh_active right after has 0 further pending live appends.
+    assert_eq!(catalog.refresh(&combined).await.unwrap(), 3);
+    assert_eq!(catalog.refresh_active(&combined).await.unwrap(), 0);
+
+    let after_cat = handle.project().await.unwrap();
+    let import_view = SessionImportCurrentView::from_snapshot(&after_cat).unwrap();
+    let root_key = format!("session-agy:{root_id}");
+    let child_key = format!("session-agy:{child_id}");
+    let cli_key = format!("session-agy:{cli_id}");
+
+    for key in [&root_key, &child_key, &cli_key] {
+        let entry = import_view.sessions.get(key.as_str()).expect(key);
+        assert_eq!(entry.metadata.metadata_state, MetadataState::Indexed);
+        assert_eq!(
+            entry.metadata.workspace_resolution_kind,
+            WorkspaceResolutionKind::Repository
+        );
+        assert!(entry.metadata.resolved_repository_instance_id.is_some());
+    }
+
+    // Q3: root conversation auto-queues prospectively; child conversation stays NotImported
+    // until explicitly queued by admin.
+    let root_entry = &import_view.sessions[root_key.as_str()];
+    assert!(root_entry.metadata.prospective_origin.is_some());
+    assert_eq!(root_entry.body_state, SessionBodyState::Queued);
+
+    let child_entry = &import_view.sessions[child_key.as_str()];
+    assert!(child_entry.metadata.prospective_origin.is_none());
+    assert_eq!(child_entry.body_state, SessionBodyState::NotImported);
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let report = Arc::new(RwLock::new(Some(combined.clone())));
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    run_import_to_completion(&worker, &root_key, 16).await;
+
+    let snap1 = handle.project().await.unwrap();
+    let facts1 = CurrentFacts::try_from(snap1.clone()).unwrap();
+    let receipts1 = receipts_for_source(&snap1, &root_key);
+    assert!(
+        receipts1
+            .iter()
+            .all(|r| r.source_kind == EvidenceSourceKind::AgySessionJsonl
+                && r.identity_domain == evertrace_agy::AGY_IDENTITY_DOMAIN
+                && r.adapter_manifest_ref == "agy-session-import-v1"
+                && r.eligible_event_manifest_ref == "agy-session-import-events-v1"
+                && r.archive_mode == SourceArchiveMode::ExternalIndexed
+                && r.protected_presentation.is_none()),
+        "AGY imports must use ExternalIndexed mode and AGY identity metadata"
+    );
+    let reasoning_receipt = receipts1
+        .iter()
+        .find(|r| {
+            r.unsupported_record_classification == Some(UnsupportedRecordClassification::Reasoning)
+        })
+        .expect("thinking-only AGY record classified as Reasoning");
+    assert!(
+        facts1
+            .evidence_surface(reasoning_receipt.source_observation_id)
+            .is_none()
+    );
+    let msg_receipt = receipts1
+        .iter()
+        .find(|r| r.observation_role == ObservationRole::Message)
+        .expect("AGY Message receipt");
+    assert!(matches!(
+        msg_receipt.event_time_provenance,
+        Some(EventTimeProvenance::SourceTimestamp {
+            utc_offset_seconds: 0,
+            precision_us: 1_000_000,
+            uncertainty_us: None,
+        })
+    ));
+
+    // Append-only step_index rewind (step_index 2 -> 1) imports cleanly without identity collision.
+    append_lines(
+        &root_transcript,
+        &[
+            agy_user_line(
+                1,
+                "2026-12-08T09:05:00Z",
+                "<USER_REQUEST>\nREWIND_BRANCH_PROMPT\n</USER_REQUEST>",
+                false,
+            ),
+            agy_planner_line(
+                2,
+                "2026-12-08T09:05:01Z",
+                Some("REWIND_BRANCH_REPLY"),
+                Some("REWIND_THINKING_SECRET"),
+                None,
+            ),
+        ],
+    );
+    assert_eq!(catalog.refresh(&combined).await.unwrap(), 1);
+    run_import_to_completion(&worker, &root_key, 16).await;
+
+    let snap2 = handle.project().await.unwrap();
+    let receipts2 = receipts_for_source(&snap2, &root_key);
+    assert_eq!(receipts2.len(), receipts1.len() + 2);
+    assert_eq!(
+        receipts2[..receipts1.len()]
+            .iter()
+            .map(|r| r.source_receipt_id)
+            .collect::<Vec<_>>(),
+        receipts1
+            .iter()
+            .map(|r| r.source_receipt_id)
+            .collect::<Vec<_>>()
+    );
+
+    let surfaces = surface_texts_for_source(&snap2, &root_key);
+    for expected in [
+        "AGY_VISIBLE_USER_PROMPT",
+        "AGY_VISIBLE_ASSISTANT_REPLY",
+        "REWIND_BRANCH_PROMPT",
+        "REWIND_BRANCH_REPLY",
+    ] {
+        assert!(
+            surfaces.iter().any(|text| text.contains(expected)),
+            "expected `{expected}` in AGY EvidenceSurface"
+        );
+    }
+    for forbidden in [
+        "AGY_PRIVATE_THINKING_MIXED",
+        "AGY_THINKING_ONLY_SECRET",
+        "AGY_SECRET_METADATA_TIME",
+        "AGY_MEDIA_BLOB_SECRET",
+        "CHECKPOINT_SECRET_SUMMARY",
+        "REWIND_THINKING_SECRET",
+    ] {
+        assert!(
+            surfaces.iter().all(|text| !text.contains(forbidden)),
+            "forbidden token `{forbidden}` leaked into AGY EvidenceSurface"
+        );
+    }
+    let cas = CasStore::open_existing(temp.path().join("cas")).unwrap();
+    assert!(cas.read(&msg_receipt.cas_ref.parse().unwrap()).is_err());
+
+    // Manual admin queue of child conversation succeeds despite ephemeral worktree fallback.
+    let admin = SessionImportAdminService::new(handle.clone(), Arc::clone(&report), CONFIG);
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                child_id,
+                SessionImportAdminAction::QueueImport,
+                10,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+    run_import_to_completion(&worker, &child_key, 16).await;
+    let snap_child = handle.project().await.unwrap();
+    let child_surfaces = surface_texts_for_source(&snap_child, &child_key);
+    assert!(
+        child_surfaces
+            .iter()
+            .any(|text| text.contains("CHILD_MANUAL_IMPORT_REPLY"))
+    );
+    assert!(
+        child_surfaces
+            .iter()
+            .all(|text| !text.contains("CHILD_THINKING_SECRET"))
+    );
+
+    // Deterministic WorkEpisode segmentation succeeds for AGY sessions.
+    let scheduler = BackgroundScheduler::new(
+        handle.clone(),
+        catalog.clone(),
+        worker.clone(),
+        Arc::clone(&report),
+        runtime(temp.path()),
+        SynthesisPlanner::new(LlmConfig {
+            enabled: false,
+            ..Default::default()
+        }),
+        DreamingConfig::default(),
+    )
+    .with_segmentation(SessionSegmentationConfig {
+        batch_messages: 2,
+        max_buffer_messages: 2,
+        ..Default::default()
+    });
+    run_scheduler_to_idle(&scheduler).await;
+
+    let after_seg = handle.project().await.unwrap();
+    let episodes = EpisodeCurrentView::from_snapshot(&after_seg).unwrap();
+    assert!(
+        !episodes.episodes.is_empty(),
+        "expected deterministic WorkEpisode for AGY session"
+    );
+
+    drop(scheduler);
+    drop(admin);
+    drop(worker);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_trust_from_cli_settings_admits_trusted_repo_and_blocks_untrusted_repo() {
+    let temp = new_private_tempdir();
+    let trusted_repo = temp.path().join("repo-trusted");
+    let untrusted_repo = temp.path().join("repo-untrusted");
+    init_git_repo(&trusted_repo);
+    init_git_repo(&untrusted_repo);
+
+    let gemini = temp.path().join(".gemini");
+    let config_dir = gemini.join("config");
+    let cli_dir = gemini.join("antigravity-cli");
+    let cli_brain = cli_dir.join("brain");
+    for dir in [&gemini, &config_dir, &cli_dir] {
+        mkdir_mode(dir, 0o700);
+    }
+    mkdir_mode(&cli_brain, 0o755);
+
+    // Trust ONLY trusted_repo via antigravity-cli/settings.json (no projects/*.json).
+    let settings = cli_dir.join("settings.json");
+    fs::write(
+        &settings,
+        serde_json::to_vec(&serde_json::json!({
+            "trustedWorkspaces": [trusted_repo.to_string_lossy()]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let trusted_sid = "019d0000-0000-7000-8000-00000000a201";
+    let untrusted_sid = "019d0000-0000-7000-8000-00000000a202";
+    let _db_guard = write_wal_summaries_db(
+        &cli_dir,
+        &[
+            SummaryRow {
+                conv_id: trusted_sid,
+                workspace_uris: &[file_uri(&trusted_repo)],
+                project_id: "",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Trusted CLI session",
+            },
+            SummaryRow {
+                conv_id: untrusted_sid,
+                workspace_uris: &[file_uri(&untrusted_repo)],
+                project_id: "",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Untrusted CLI session",
+            },
+        ],
+    );
+
+    let trusted_path = write_agy_transcript(
+        &cli_brain,
+        trusted_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T09:10:00Z",
+            "<USER_REQUEST>\nTRUSTED_SETTINGS_PROMPT\n</USER_REQUEST>",
+            false,
+        )],
+    );
+    let untrusted_path = write_agy_transcript(
+        &cli_brain,
+        untrusted_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T09:11:00Z",
+            "<USER_REQUEST>\nUNTRUSTED_REPO_PROMPT\n</USER_REQUEST>",
+            false,
+        )],
+    );
+
+    let data = temp.path().join("data");
+    let writer = open_writer(&data).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+
+    let mut observed =
+        observe_session_catalog_report(trusted_path.to_str(), trusted_sid, "agy-trust-obs", None)
+            .unwrap();
+    observed
+        .merge_verified_agy_config_root(&config_dir)
+        .unwrap();
+    assert_eq!(catalog.refresh(&observed).await.unwrap(), 2);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let _ = catalog
+        .observe_native_session_source(
+            RequestId::new_v7(),
+            &observed,
+            trusted_sid,
+            trusted_path.to_str().unwrap(),
+            "agy-trust-live-ok",
+            deadline,
+        )
+        .await
+        .unwrap();
+    let _ = catalog
+        .observe_native_session_source(
+            RequestId::new_v7(),
+            &observed,
+            untrusted_sid,
+            untrusted_path.to_str().unwrap(),
+            "agy-trust-live-blocked",
+            deadline,
+        )
+        .await
+        .unwrap();
+
+    let after_obs = handle.project().await.unwrap();
+    let view = SessionImportCurrentView::from_snapshot(&after_obs).unwrap();
+    let trusted_key = format!("session-agy:{trusted_sid}");
+    let untrusted_key = format!("session-agy:{untrusted_sid}");
+
+    assert!(
+        view.sessions[trusted_key.as_str()]
+            .metadata
+            .prospective_origin
+            .is_some()
+    );
+    assert!(
+        view.sessions[untrusted_key.as_str()]
+            .metadata
+            .prospective_origin
+            .is_none()
+    );
+
+    let report = Arc::new(RwLock::new(Some(observed)));
+    let admin = SessionImportAdminService::new(handle.clone(), Arc::clone(&report), CONFIG);
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                trusted_sid,
+                SessionImportAdminAction::QueueImport,
+                10,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                untrusted_sid,
+                SessionImportAdminAction::QueueImport,
+                10,
+            )
+            .await,
+        Err(SessionImportServiceError::Unavailable)
+    );
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+    run_import_to_completion(&worker, &trusted_key, 16).await;
+
+    let snap = handle.project().await.unwrap();
+    let surfaces = surface_texts_for_source(&snap, &trusted_key);
+    assert!(
+        surfaces
+            .iter()
+            .any(|text| text.contains("TRUSTED_SETTINGS_PROMPT"))
+    );
+
+    drop(worker);
+    drop(admin);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}

@@ -144,6 +144,9 @@ impl StoreState {
             }
         } else {
             let prefix = format!("session-rollout:{session_id}:");
+            let agy_entry = self
+                .session_imports
+                .get(&format!("session-agy:{session_id}"));
             let pi_entry = self
                 .session_imports
                 .get(&format!("session-pi:{session_id}"));
@@ -156,7 +159,12 @@ impl StoreState {
                 .range(prefix.clone()..)
                 .take_while(|(key, _)| key.starts_with(&prefix))
                 .map(|(_, current)| current);
-            for current in legacy.into_iter().chain(pi_entry).chain(rollouts) {
+            for current in legacy
+                .into_iter()
+                .chain(agy_entry)
+                .chain(pi_entry)
+                .chain(rollouts)
+            {
                 check()?;
                 if std::time::Instant::now() >= deadline {
                     return Ok(O::TooLarge);

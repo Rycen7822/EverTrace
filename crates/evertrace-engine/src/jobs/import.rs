@@ -34,8 +34,8 @@ use crate::{
     EvidenceIngestor, WriterHandle,
     repository::SESSION_ROOT_PROBE_BUDGET,
     session_import::{
-        MAX_RECORD_BYTES, PI_SOURCE_FORMAT, qualified_roots_for_kind, session_root_kind_for_format,
-        session_source_fingerprint, source_ids_from_name,
+        AGY_SOURCE_FORMAT, MAX_RECORD_BYTES, PI_SOURCE_FORMAT, qualified_roots_for_kind,
+        session_root_kind_for_format, session_source_fingerprint, source_ids_from_relative,
     },
 };
 
@@ -370,6 +370,7 @@ impl SessionImportWorker {
         let mut incomplete_oversized = false;
         let deadline = Instant::now() + budget.max_work_time;
         let is_pi = current.metadata.source_format == PI_SOURCE_FORMAT;
+        let allow_record_gaps = is_pi || current.metadata.source_format == AGY_SOURCE_FORMAT;
         let mut fork_prefix = if is_pi {
             self.load_pi_fork_prefix_state(
                 &report, &context, &root, &relative, identity, offset, deadline,
@@ -432,7 +433,7 @@ impl SessionImportWorker {
                     )
                     .ok_or(SessionImportError::Budget)?;
                 if end - used > MAX_RECORD_BYTES {
-                    if !is_pi {
+                    if !allow_record_gaps {
                         return Err(SessionImportError::Unsupported);
                     }
                     if let Some(prefix) = fork_prefix.as_mut() {
@@ -443,7 +444,7 @@ impl SessionImportWorker {
                     {
                         break;
                     }
-                    batch.push_pi_gap(
+                    batch.push_record_gap(
                         line_start,
                         line_end,
                         "oversized_record",
@@ -498,11 +499,11 @@ impl SessionImportWorker {
                         }
                         batch.push_record(line, line_start, line_end, visibility)?;
                     }
-                    Err(SessionImportError::Unsupported) if is_pi && line_start > 0 => {
+                    Err(SessionImportError::Unsupported) if allow_record_gaps && line_start > 0 => {
                         if batch.flush_noise_span(&mut noise_span)? {
                             break;
                         }
-                        batch.push_pi_gap(
+                        batch.push_record_gap(
                             line_start,
                             line_end,
                             "corrupt_record",
@@ -517,7 +518,7 @@ impl SessionImportWorker {
             pending_start = pending_start
                 .checked_add(u64::try_from(used).map_err(|_| SessionImportError::Budget)?)
                 .ok_or(SessionImportError::Budget)?;
-            if is_pi
+            if allow_record_gaps
                 && batch.is_empty()
                 && skipped_span.is_none()
                 && noise_span.is_none()
@@ -539,7 +540,7 @@ impl SessionImportWorker {
                 }
             }
             if pending.len() > MAX_RECORD_BYTES {
-                if !is_pi {
+                if !allow_record_gaps {
                     return Err(SessionImportError::Unsupported);
                 }
                 if let Some(prefix) = fork_prefix.as_mut() {
@@ -569,7 +570,7 @@ impl SessionImportWorker {
                         leftover,
                         next_cursor,
                     } => {
-                        batch.push_pi_gap(
+                        batch.push_record_gap(
                             line_start,
                             line_end,
                             "oversized_record",
@@ -1236,7 +1237,7 @@ impl SessionImportWorker {
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or(SessionImportError::Unsupported)?;
-        let (thread, expected_source) = source_ids_from_name(root_kind, file_name)
+        let (thread, expected_source) = source_ids_from_relative(root_kind, &relative)
             .map_err(|_| SessionImportError::Unavailable)?;
         if thread != current.session_id
             || current
@@ -2175,7 +2176,7 @@ impl ImportRecordBuilder<'_> {
         Ok(())
     }
 
-    fn push_pi_gap(
+    fn push_record_gap(
         &mut self,
         start: u64,
         end: u64,
@@ -2189,7 +2190,7 @@ impl ImportRecordBuilder<'_> {
                 "\"byte_length\":{byte_length},\"start_byte\":{start},\"end_byte\":{end}}}"
             ),
             gap_kind = gap_kind,
-            fmt = PI_SOURCE_FORMAT,
+            fmt = self.context.current.metadata.source_format,
             byte_length = byte_length,
             start = start,
             end = end,
@@ -2260,9 +2261,22 @@ fn classify_record_for_format(
 ) -> Result<RecordVisibility, SessionImportError> {
     if source_format == PI_SOURCE_FORMAT {
         classify_pi_record(bytes)
+    } else if source_format == AGY_SOURCE_FORMAT {
+        classify_agy_record(bytes)
     } else {
         classify_record(bytes)
     }
+}
+
+fn classify_agy_record(bytes: &[u8]) -> Result<RecordVisibility, SessionImportError> {
+    let classified = evertrace_agy::session_import::classify_agy_record(bytes)
+        .map_err(|_| SessionImportError::Unsupported)?;
+    Ok(RecordVisibility {
+        source_time: classified.source_time,
+        role: classified.role,
+        unsupported: classified.unsupported,
+        surface_eligible: classified.surface_eligible,
+    })
 }
 
 fn pi_content_has_non_empty_text(content: &serde_json::Value) -> bool {
@@ -2611,6 +2625,13 @@ fn capture_input(
                 evertrace_pi::PI_IDENTITY_DOMAIN,
                 "pi-session-import-v1",
                 "pi-session-import-events-v1",
+            )
+        } else if current.metadata.source_format == AGY_SOURCE_FORMAT {
+            (
+                EvidenceSourceKind::AgySessionJsonl,
+                evertrace_agy::AGY_IDENTITY_DOMAIN,
+                "agy-session-import-v1",
+                "agy-session-import-events-v1",
             )
         } else {
             (
@@ -3701,5 +3722,117 @@ mod tests {
                 "{fields}"
             );
         }
+    }
+
+    #[test]
+    fn agy_classify_and_capture_input_map_roles_timestamps_and_byte_ranges() {
+        let user = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:00Z",
+            "content": "<USER_REQUEST>ship it</USER_REQUEST>"
+        })
+        .to_string();
+        let user_vis = classify_record_for_format(AGY_SOURCE_FORMAT, user.as_bytes()).unwrap();
+        assert_eq!(user_vis.role, ObservationRole::Message);
+        assert!(user_vis.surface_eligible && user_vis.unsupported.is_none());
+        assert!(user_vis.source_time.is_some());
+
+        let thinking = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:01Z",
+            "thinking": "private chain"
+        })
+        .to_string();
+        let thinking_vis =
+            classify_record_for_format(AGY_SOURCE_FORMAT, thinking.as_bytes()).unwrap();
+        assert_eq!(thinking_vis.role, ObservationRole::Other);
+        assert!(!thinking_vis.surface_eligible);
+        assert_eq!(
+            thinking_vis.unsupported,
+            Some(UnsupportedRecordClassification::Reasoning)
+        );
+
+        let checkpoint = serde_json::json!({
+            "step_index": 2,
+            "source": "SYSTEM",
+            "type": "CHECKPOINT",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:02Z",
+            "content": "checkpoint"
+        })
+        .to_string();
+        let cp_vis = classify_record_for_format(AGY_SOURCE_FORMAT, checkpoint.as_bytes()).unwrap();
+        assert_eq!(cp_vis.role, ObservationRole::StateProbe);
+        assert!(!cp_vis.surface_eligible);
+        assert!(is_coalesceable_session_noise(cp_vis));
+
+        let conv_id = "1ef42da6-2578-4c43-856c-b2f85c301c23";
+        let current = SessionImportCurrent {
+            source_instance_id: Some(format!("session-agy:{conv_id}")),
+            session_id: conv_id.into(),
+            revision: 1,
+            body_state: SessionBodyState::Importing,
+            access_decision: None,
+            source_event_seq: 1,
+            metadata: evertrace_store::SessionMetadata {
+                source_path: format!("{conv_id}/.system_generated/logs/transcript.jsonl"),
+                source_format: AGY_SOURCE_FORMAT.into(),
+                started_at_us: Some(1_765_184_400_000_000),
+                ended_at_us: None,
+                host: Some("agy".into()),
+                model_profile: None,
+                workspace_hint: Some("/work/repo".into()),
+                repository_hint: None,
+                worktree_hint: None,
+                workspace_resolution_kind: WorkspaceResolutionKind::Repository,
+                resolved_repository_instance_id: None,
+                resolved_worktree_instance_id: None,
+                repository_read_restrictions: None,
+                prospective_origin: None,
+                file_size: 400,
+                file_mtime_us: 1_765_184_400_000_000,
+                source_fingerprint: "fp-agy-1".into(),
+                source_revision: SourceRevision::parse("rev-agy-1").unwrap(),
+                parser_version: 1,
+                metadata_state: MetadataState::Indexed,
+            },
+        };
+        let first = capture_input(
+            &current,
+            user.as_bytes(),
+            0,
+            120,
+            SourceRevisionMode::Append,
+            None,
+            user_vis,
+        );
+        let rewound = capture_input(
+            &current,
+            user.as_bytes(),
+            240,
+            360,
+            SourceRevisionMode::Append,
+            None,
+            user_vis,
+        );
+        assert_eq!(first.source_kind, EvidenceSourceKind::AgySessionJsonl);
+        assert_eq!(first.identity_domain, evertrace_agy::AGY_IDENTITY_DOMAIN);
+        assert_eq!(first.adapter_manifest_ref, "agy-session-import-v1");
+        assert_eq!(
+            first.eligible_event_manifest_ref,
+            "agy-session-import-events-v1"
+        );
+        assert_eq!(first.source_record_identity.as_deref(), Some("bytes:0-120"));
+        assert_eq!(
+            rewound.source_record_identity.as_deref(),
+            Some("bytes:240-360")
+        );
+        assert_ne!(first.spool_record_id, rewound.spool_record_id);
     }
 }

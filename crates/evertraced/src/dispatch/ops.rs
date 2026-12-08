@@ -286,6 +286,7 @@ pub(super) async fn handle_observe_session_source(
                     &thread_locator,
                     &observation.transcript_path,
                     &source_reference,
+                    observation.fresh_session_cwd.as_deref(),
                     permit,
                 )
                 .await

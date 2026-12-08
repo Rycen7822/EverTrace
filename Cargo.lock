@@ -318,6 +318,7 @@ dependencies = [
 name = "evertrace-testkit"
 version = "0.0.0"
 dependencies = [
+ "evertrace-agy",
  "evertrace-capture",
  "evertrace-codex",
  "evertrace-domain",
