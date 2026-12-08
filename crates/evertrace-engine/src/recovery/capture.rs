@@ -28,6 +28,10 @@ pub(super) struct PrepareCaptureContext<'a> {
     pub(super) pinned_root: &'a evertrace_capture::ConfinedRoot,
     pub(super) protected_target_paths: Vec<std::path::PathBuf>,
     pub(super) allow_absent_targets: bool,
+    pub(super) pre_git_protected_targets: Option<(
+        Vec<std::path::PathBuf>,
+        Result<Vec<(std::path::PathBuf, ProtectedTargetState)>, RecoveryError>,
+    )>,
     pub(super) repository_view: &'a evertrace_store::repository::RepositoryCurrentView,
     pub(super) attempt_anchor_ids: Vec<evertrace_domain::ids::AttemptId>,
     pub(super) artifact_refs: Vec<String>,
@@ -50,6 +54,7 @@ pub(super) fn prepare_capture(
         pinned_root,
         protected_target_paths,
         allow_absent_targets,
+        pre_git_protected_targets,
         repository_view,
         attempt_anchor_ids,
         artifact_refs,
@@ -77,13 +82,16 @@ pub(super) fn prepare_capture(
     {
         return Err(RecoveryError::NotAdmitted);
     }
-    let protected_targets = validate_protected_targets(
-        pinned_root,
-        target_path,
-        &protected_target_paths,
-        allow_absent_targets,
-        deadline,
-    )?;
+    let protected_targets = match pre_git_protected_targets {
+        Some((observed_paths, observed)) if observed_paths == protected_target_paths => observed?,
+        _ => validate_protected_targets(
+            pinned_root,
+            target_path,
+            &protected_target_paths,
+            allow_absent_targets,
+            deadline,
+        )?,
+    };
     if deadline.expired() && before.fingerprint.is_none() {
         return Ok(PreparedRecoveryCapture {
             snapshot: None,
@@ -396,7 +404,7 @@ struct CapturedUntrackedFence {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum ProtectedTargetState {
+pub(super) enum ProtectedTargetState {
     Present(evertrace_capture::ConfinedFileIdentity),
     Absent,
 }
@@ -407,7 +415,7 @@ struct CapturedProtectedTargetFence {
     state: ProtectedTargetState,
 }
 
-fn validate_protected_targets(
+pub(super) fn validate_protected_targets(
     root: &evertrace_capture::ConfinedRoot,
     target_root: &std::path::Path,
     targets: &[std::path::PathBuf],

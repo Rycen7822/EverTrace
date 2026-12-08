@@ -1280,6 +1280,19 @@ async fn agy_refresh_and_queue_import_enforce_child_closure_scope_expansion_and_
         .merge_verified_agy_config_root(&config_dir)
         .unwrap();
     assert_eq!(catalog.refresh(&observed).await.unwrap(), 4);
+    // Refresh a second time now that repo_a is registered so unacc_sid retains repo_a's
+    // RepositoryId as a read restriction while remaining MetadataState::Partial.
+    assert!(catalog.refresh(&observed).await.unwrap() >= 1);
+    let after_reg = handle.project().await.unwrap();
+    let reg_view = SessionImportCurrentView::from_snapshot(&after_reg).unwrap();
+    let unacc_key = format!("session-agy:{unacc_sid}");
+    let unacc_entry = &reg_view.sessions[unacc_key.as_str()];
+    assert_eq!(unacc_entry.metadata.metadata_state, MetadataState::Partial);
+    assert_eq!(
+        unacc_entry.metadata.read_restrictions().count(),
+        1,
+        "mixed registered+unregistered session must retain repo_a read restriction"
+    );
 
     // Observe child_sid and expand_sid live so both gain prospective_origin in trusted repo_a.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1297,7 +1310,8 @@ async fn agy_refresh_and_queue_import_enforce_child_closure_scope_expansion_and_
             .unwrap();
     }
 
-    // D6: Session mixing trusted repo_a + unregistered workspace must be blocked by QueueImport.
+    // D6: Session mixing trusted repo_a + unregistered workspace must be blocked by QueueImport
+    // even after repo_a is registered and retained in repository_read_restrictions.
     let report = Arc::new(RwLock::new(Some(observed.clone())));
     let admin = SessionImportAdminService::new(handle.clone(), Arc::clone(&report), CONFIG);
     assert_eq!(
@@ -1505,6 +1519,121 @@ async fn agy_refresh_and_queue_import_enforce_child_closure_scope_expansion_and_
         let surfaces = surface_texts_for_source(&final_snap, &key);
         assert!(surfaces.iter().any(|t| t.contains(&format!("TAIL_{idx}"))));
     }
+
+    // T21: Late-confirmed child session in trusted repo_a stays closed for auto-import,
+    // yet an explicit `--admin session queue` imports its remaining bytes cleanly.
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                child_sid,
+                SessionImportAdminAction::QueueImport,
+                40,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+    run_import_to_completion(&worker, &child_key, 16).await;
+    let after_child_manual = handle.project().await.unwrap();
+    let child_manual_view = SessionImportCurrentView::from_snapshot(&after_child_manual).unwrap();
+    assert_eq!(
+        child_manual_view.sessions[child_key.as_str()].body_state,
+        SessionBodyState::Imported
+    );
+    assert!(
+        child_manual_view.sessions[child_key.as_str()]
+            .metadata
+            .prospective_origin
+            .as_ref()
+            .is_some_and(|origin| origin.closed),
+        "T21: manual child import must not reopen prospective_origin"
+    );
+    let child_surfaces = surface_texts_for_source(&after_child_manual, &child_key);
+    assert!(child_surfaces.iter().any(|t| t.contains("CHILD_LATER")));
+
+    // T22: An append observed while trust settings are temporarily unreadable is reconsidered
+    // and queued once trust returns without requiring another file append.
+    let trust_sid = "cef42da6-2578-4c43-856c-b2f85c301c23";
+    let trust_key = format!("session-agy:{trust_sid}");
+    let trust_tx = write_agy_transcript(
+        &brain,
+        trust_sid,
+        &[agy_user_line(
+            0,
+            "2026-12-08T11:12:00Z",
+            "TRUST_INIT",
+            false,
+        )],
+    );
+    let uri_a = serde_json::to_string(&[file_uri(&repo_a)]).unwrap();
+    db.execute(
+        "INSERT INTO conversation_summaries VALUES (?1,?2,'proj-a','',0,'','TrustReturn','CLI','2026-12-08 11:12:00+00:00')",
+        (trust_sid, &uri_a),
+    )
+    .unwrap();
+    catalog
+        .observe_native_session_source(
+            RequestId::new_v7(),
+            &observed,
+            trust_sid,
+            trust_tx.to_str().unwrap(),
+            "agy-t22-live",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    append_lines(
+        &trust_tx,
+        &[agy_user_line(
+            1,
+            "2026-12-08T11:12:30Z",
+            "TRUST_LIVE_1",
+            false,
+        )],
+    );
+    assert!(catalog.refresh_active(&observed).await.unwrap() >= 1);
+    run_import_to_completion(&worker, &trust_key, 16).await;
+
+    // Temporarily make project trust settings unreadable while appending a new complete turn.
+    let project_trust_path = config_dir.join("projects").join("proj-a.json");
+    let orig_project_trust = fs::read(&project_trust_path).unwrap();
+    fs::write(&project_trust_path, b"not-valid-json").unwrap();
+    append_lines(
+        &trust_tx,
+        &[agy_user_line(
+            2,
+            "2026-12-08T11:13:00Z",
+            "AFTER_TRUST_RETURN",
+            false,
+        )],
+    );
+    let _ = catalog.refresh_active(&observed).await.unwrap();
+    let mid_view =
+        SessionImportCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+    assert_eq!(
+        mid_view.sessions[trust_key.as_str()].body_state,
+        SessionBodyState::Imported,
+        "append during unreadable trust must not queue immediately"
+    );
+    assert_eq!(
+        mid_view.sessions[trust_key.as_str()].metadata.file_size,
+        fs::metadata(&trust_tx).unwrap().len(),
+        "metadata file_size was recorded while trust was unreadable"
+    );
+
+    // Restore trust and refresh without any additional file write -> append must now queue & import.
+    fs::write(&project_trust_path, &orig_project_trust).unwrap();
+    assert!(catalog.refresh_active(&observed).await.unwrap() >= 1);
+    run_import_to_completion(&worker, &trust_key, 16).await;
+    let after_trust_snap = handle.project().await.unwrap();
+    let trust_surfaces = surface_texts_for_source(&after_trust_snap, &trust_key);
+    assert!(
+        trust_surfaces
+            .iter()
+            .any(|t| t.contains("AFTER_TRUST_RETURN")),
+        "T22: unqueued append must be imported once repository trust returns"
+    );
 
     drop(db);
     drop(worker);

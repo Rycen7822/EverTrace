@@ -424,12 +424,23 @@ fn agy_binding_rewrite(
     let Some(original_input) = mcp_tool_input_from_canonical(&evertrace_call.call) else {
         return write_agy_output(output, &fallback_allow);
     };
-    if PublicWorkspace::parse(&original_input.workspace).is_err() {
+    let Ok(parsed_workspace) = PublicWorkspace::parse(&original_input.workspace) else {
         return write_agy_output(output, &fallback_allow);
-    }
+    };
+    let fallback = || {
+        if parsed_workspace == PublicWorkspace::Active {
+            AgyPreToolUseOutput::deny(
+                "Blocked by EverTrace: unable to bind @active workspace to current session cwd.",
+            )
+            .to_json()
+            .ok()
+        } else {
+            fallback_allow.clone()
+        }
+    };
     let timeout = CHILD_TIMEOUT.saturating_sub(started.elapsed());
     if timeout < Duration::from_millis(1) {
-        return write_agy_output(output, &fallback_allow);
+        return write_agy_output(output, &fallback());
     }
     let issued = request_mcp_binding_sync(
         &snapshot.recovery_socket_path,
@@ -453,7 +464,7 @@ fn agy_binding_rewrite(
                 .ok()
         })
         .and_then(|out| out.to_json().ok())
-        .or(fallback_allow);
+        .or_else(fallback);
     write_agy_output(output, &rendered)
 }
 
@@ -1650,11 +1661,14 @@ mod agy_hook_tests {
         snapshot
     }
 
-    fn spawn_mock_daemon(
+    fn spawn_mock_daemon_with<F>(
         socket_path: &Path,
         expected_conns: usize,
-        barrier_status: RecoveryRequestStatus,
-    ) -> (Arc<Mutex<Vec<Command>>>, thread::JoinHandle<()>) {
+        mut responder: F,
+    ) -> (Arc<Mutex<Vec<Command>>>, thread::JoinHandle<()>)
+    where
+        F: FnMut(evertrace_domain::ids::RequestId, Command) -> ServerEnvelope + Send + 'static,
+    {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent).unwrap();
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1708,51 +1722,54 @@ mod agy_hook_tests {
                     };
                     let cmd = env.command.clone();
                     recorded_bg.lock().unwrap().push(cmd.clone());
-                    let response = match cmd {
-                        Command::IssueMcpBinding(_) => {
-                            Response::McpBindingIssued(McpBindingIssuedResponse {
-                                bound_workspace: BOUND_TOKEN.into(),
-                                expires_at_us: i64::MAX,
-                            })
-                        }
-                        Command::ObserveSessionSource(_) => {
-                            Response::SessionSourceObserved(SessionSourceObservedResponse {
-                                changed: true,
-                            })
-                        }
-                        Command::RecoveryBarrier(locator) => {
-                            Response::RecoveryTerminal(RecoveryTerminalResponse {
-                                recovery_capture_request_id: locator.recovery_capture_request_id,
-                                pending_revision_id: locator.pending_revision_id,
-                                terminal_revision_id: RevisionId::new_v7(),
-                                status: barrier_status,
-                                recovery_bundle_id: (barrier_status
-                                    == RecoveryRequestStatus::Complete)
-                                    .then(RecoveryBundleId::new_v7),
-                                durable_terminal_proven: true,
-                            })
-                        }
-                        Command::RecallCue(RecallCueCommand::Authorize { .. }) => {
-                            Response::RecallCue(RecallCueResponse::Authorized)
-                        }
-                        Command::RecallCue(RecallCueCommand::Outcome { .. }) => {
-                            Response::RecallCue(RecallCueResponse::OutcomeAccepted)
-                        }
-                        other => panic!("unexpected command: {other:?}"),
-                    };
-                    write_frame_sync(
-                        &mut stream,
-                        &ServerEnvelope::Response(ResponseEnvelope {
-                            request_id: env.request_id,
-                            response,
-                        }),
-                        MAX_FRAME_SIZE,
-                    )
-                    .unwrap();
+                    let reply = responder(env.request_id, cmd);
+                    write_frame_sync(&mut stream, &reply, MAX_FRAME_SIZE).unwrap();
                 }
             }
         });
         (recorded, handle)
+    }
+
+    fn spawn_mock_daemon(
+        socket_path: &Path,
+        expected_conns: usize,
+        barrier_status: RecoveryRequestStatus,
+    ) -> (Arc<Mutex<Vec<Command>>>, thread::JoinHandle<()>) {
+        spawn_mock_daemon_with(socket_path, expected_conns, move |request_id, cmd| {
+            let response = match cmd {
+                Command::IssueMcpBinding(_) => {
+                    Response::McpBindingIssued(McpBindingIssuedResponse {
+                        bound_workspace: BOUND_TOKEN.into(),
+                        expires_at_us: i64::MAX,
+                    })
+                }
+                Command::ObserveSessionSource(_) => {
+                    Response::SessionSourceObserved(SessionSourceObservedResponse { changed: true })
+                }
+                Command::RecoveryBarrier(locator) => {
+                    Response::RecoveryTerminal(RecoveryTerminalResponse {
+                        recovery_capture_request_id: locator.recovery_capture_request_id,
+                        pending_revision_id: locator.pending_revision_id,
+                        terminal_revision_id: RevisionId::new_v7(),
+                        status: barrier_status,
+                        recovery_bundle_id: (barrier_status == RecoveryRequestStatus::Complete)
+                            .then(RecoveryBundleId::new_v7),
+                        durable_terminal_proven: true,
+                    })
+                }
+                Command::RecallCue(RecallCueCommand::Authorize { .. }) => {
+                    Response::RecallCue(RecallCueResponse::Authorized)
+                }
+                Command::RecallCue(RecallCueCommand::Outcome { .. }) => {
+                    Response::RecallCue(RecallCueResponse::OutcomeAccepted)
+                }
+                other => panic!("unexpected command: {other:?}"),
+            };
+            ServerEnvelope::Response(ResponseEnvelope {
+                request_id,
+                response,
+            })
+        })
     }
 
     fn run_agy(snapshot: RuntimeSnapshot, payload: &Value) -> Value {
@@ -1849,15 +1866,26 @@ mod agy_hook_tests {
         assert_eq!(second.bound_cwd.as_deref(), Some("/work/repo-b"));
         assert_eq!(second.turn_id, "step-3");
 
-        // Daemon unreachable degrades cleanly to plain allow without blocking AGY.
+        // Daemon unreachable fails closed for @active (preventing wrong-cwd MCP resolution),
+        // while explicit workspaces still degrade cleanly to plain allow.
         let offline_dir = tempfile::tempdir().unwrap();
         let offline_snapshot = make_snapshot(
             offline_dir.path(),
             RecoveryGateMode::Disabled,
             RecallCueGateMode::Disabled,
         );
+        let offline_active = run_agy(offline_snapshot.clone(), &lazy);
+        assert_eq!(offline_active["decision"], "deny");
+        assert!(
+            offline_active["reason"]
+                .as_str()
+                .unwrap()
+                .contains("@active")
+        );
+        let mut explicit_ws = lazy.clone();
+        explicit_ws["toolCall"]["args"]["Arguments"]["workspace"] = json!("/work/repo-a");
         assert_eq!(
-            run_agy(offline_snapshot, &lazy),
+            run_agy(offline_snapshot, &explicit_ws),
             json!({"decision": "allow"})
         );
     }
@@ -1973,6 +2001,36 @@ mod agy_hook_tests {
                 .unwrap()
                 .contains("recovery barrier")
         );
+
+        // Blocking daemon errors (e.g. StoreCorrupt when commit_failed cannot record a failed capture)
+        // must deny execution rather than falling open.
+        let err_dir = tempfile::tempdir().unwrap();
+        let err_snapshot = make_snapshot(
+            err_dir.path(),
+            RecoveryGateMode::Active,
+            RecallCueGateMode::Disabled,
+        );
+        let (_, err_handle) =
+            spawn_mock_daemon_with(&err_snapshot.recovery_socket_path, 1, |request_id, cmd| {
+                match cmd {
+                    Command::RecoveryBarrier(_) => {
+                        ServerEnvelope::Error(evertrace_protocol::error::WireError {
+                            code: evertrace_domain::error::ErrorCode::StoreCorrupt,
+                            request_id: Some(request_id),
+                        })
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            });
+        let err_denied = run_agy(err_snapshot, &reset);
+        err_handle.join().unwrap();
+        assert_eq!(err_denied["decision"], "deny");
+        assert!(
+            err_denied["reason"]
+                .as_str()
+                .unwrap()
+                .contains("recovery barrier")
+        );
     }
 
     #[test]
@@ -2028,75 +2086,39 @@ mod agy_hook_tests {
         );
         retry_snap.recall_cues = multi_snap.recall_cues.clone();
         let rejected_attempt = later_cue.presentation_attempt_id;
-        let retry_sock = retry_snap.recovery_socket_path.clone();
-        if let Some(parent) = retry_sock.parent() {
-            fs::create_dir_all(parent).unwrap();
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let retry_listener = UnixListener::bind(&retry_sock).unwrap();
-        fs::set_permissions(&retry_sock, fs::Permissions::from_mode(0o600)).unwrap();
-        let retry_recorded = Arc::new(Mutex::new(Vec::new()));
-        let retry_bg = Arc::clone(&retry_recorded);
-        let retry_handle = thread::spawn(move || {
-            for _ in 0..3 {
-                let (mut stream, _) = retry_listener.accept().unwrap();
-                let ClientEnvelope::Handshake(hs) =
-                    read_frame_sync::<ClientEnvelope>(&mut stream, MAX_FRAME_SIZE).unwrap()
-                else {
-                    panic!("expected handshake");
-                };
-                write_frame_sync(
-                    &mut stream,
-                    &ServerEnvelope::HandshakeAck(HandshakeAck {
-                        protocol_version: PROTOCOL_VERSION,
-                        build_id: hs.build_id,
-                        max_frame: MAX_FRAME_SIZE as u32,
-                    }),
-                    MAX_FRAME_SIZE,
-                )
-                .unwrap();
-                loop {
-                    let Ok(ClientEnvelope::Command(env)) =
-                        read_frame_sync::<ClientEnvelope>(&mut stream, MAX_FRAME_SIZE)
-                    else {
-                        break;
-                    };
-                    retry_bg.lock().unwrap().push(env.command.clone());
-                    let reply = match env.command {
-                        Command::RecallCue(RecallCueCommand::Authorize { snapshot })
-                            if snapshot.presentation_attempt_id == rejected_attempt =>
-                        {
-                            ServerEnvelope::Error(evertrace_protocol::error::WireError {
-                                code: evertrace_domain::error::ErrorCode::Conflict,
-                                request_id: Some(env.request_id),
-                            })
-                        }
-                        Command::RecallCue(RecallCueCommand::Authorize { .. }) => {
-                            ServerEnvelope::Response(ResponseEnvelope {
-                                request_id: env.request_id,
-                                response: Response::RecallCue(RecallCueResponse::Authorized),
-                            })
-                        }
-                        Command::RecallCue(RecallCueCommand::Outcome { .. }) => {
-                            ServerEnvelope::Response(ResponseEnvelope {
-                                request_id: env.request_id,
-                                response: Response::RecallCue(RecallCueResponse::OutcomeAccepted),
-                            })
-                        }
-                        Command::ObserveSessionSource(_) => {
-                            ServerEnvelope::Response(ResponseEnvelope {
-                                request_id: env.request_id,
-                                response: Response::SessionSourceObserved(
-                                    SessionSourceObservedResponse { changed: true },
-                                ),
-                            })
-                        }
-                        other => panic!("unexpected retry command: {other:?}"),
-                    };
-                    write_frame_sync(&mut stream, &reply, MAX_FRAME_SIZE).unwrap();
+        let (retry_recorded, retry_handle) = spawn_mock_daemon_with(
+            &retry_snap.recovery_socket_path,
+            3,
+            move |request_id, cmd| match cmd {
+                Command::RecallCue(RecallCueCommand::Authorize { snapshot })
+                    if snapshot.presentation_attempt_id == rejected_attempt =>
+                {
+                    ServerEnvelope::Error(evertrace_protocol::error::WireError {
+                        code: evertrace_domain::error::ErrorCode::Conflict,
+                        request_id: Some(request_id),
+                    })
                 }
-            }
-        });
+                Command::RecallCue(RecallCueCommand::Authorize { .. }) => {
+                    ServerEnvelope::Response(ResponseEnvelope {
+                        request_id,
+                        response: Response::RecallCue(RecallCueResponse::Authorized),
+                    })
+                }
+                Command::RecallCue(RecallCueCommand::Outcome { .. }) => {
+                    ServerEnvelope::Response(ResponseEnvelope {
+                        request_id,
+                        response: Response::RecallCue(RecallCueResponse::OutcomeAccepted),
+                    })
+                }
+                Command::ObserveSessionSource(_) => ServerEnvelope::Response(ResponseEnvelope {
+                    request_id,
+                    response: Response::SessionSourceObserved(SessionSourceObservedResponse {
+                        changed: true,
+                    }),
+                }),
+                other => panic!("unexpected retry command: {other:?}"),
+            },
+        );
         let retry_tx = format!(
             "/home/u/.gemini/antigravity/brain/{CONV_ID}/.system_generated/logs/transcript.jsonl"
         );

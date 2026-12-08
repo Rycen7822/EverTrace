@@ -69,7 +69,7 @@ pub async fn run(
         if line.is_empty() {
             continue;
         }
-        let mut returned = None;
+        let mut returned = Vec::new();
         let response = dispatch_line(
             &line,
             &socket,
@@ -83,7 +83,7 @@ pub async fn run(
             serde_json::to_writer(&mut stdout, &response)?;
             stdout.write_all(b"\n")?;
             stdout.flush()?;
-            if let Some(request_id) = returned {
+            for request_id in returned {
                 let confirmed = match client.as_mut() {
                     Some(connection) => matches!(
                         connection
@@ -97,6 +97,7 @@ pub async fn run(
                 // retransmits it or turns that successful write into an error.
                 if !confirmed {
                     client = None;
+                    break;
                 }
             }
         }
@@ -110,7 +111,7 @@ async fn dispatch_line(
     client_cwd: &str,
     lifecycle: &mut Lifecycle,
     client: &mut Option<LocalClient>,
-    returned: &mut Option<RequestId>,
+    returned: &mut Vec<RequestId>,
 ) -> Option<Value> {
     let payload: Value = match serde_json::from_str(line) {
         Ok(value) => value,
@@ -118,7 +119,7 @@ async fn dispatch_line(
     };
     match payload {
         Value::Array(items) => {
-            if items.is_empty() {
+            if items.is_empty() || items.len() > evertrace_protocol::MAX_PENDING_MCP_RETURNS {
                 return Some(error_response(Value::Null, -32600, "invalid request"));
             }
             let mut responses = Vec::with_capacity(items.len());
@@ -141,7 +142,7 @@ async fn dispatch_single(
     client_cwd: &str,
     lifecycle: &mut Lifecycle,
     client: &mut Option<LocalClient>,
-    returned: &mut Option<RequestId>,
+    returned: &mut Vec<RequestId>,
 ) -> Option<Value> {
     if !request.is_object() {
         return Some(error_response(Value::Null, -32600, "invalid request"));
@@ -238,7 +239,6 @@ async fn dispatch_single(
                     Err(_) => return Some(error_response(id, -32603, "daemon unavailable")),
                 }
             }
-            *returned = None;
             let request_id = RequestId::new_v7();
             let search = input.action == evertrace_protocol::mcp::McpAction::Search;
             let response = client
@@ -256,17 +256,19 @@ async fn dispatch_single(
                 Ok(response) => response,
                 Err(_) => {
                     *client = None;
+                    returned.clear();
                     return Some(error_response(id, -32603, "daemon request failed"));
                 }
             }) else {
                 *client = None;
+                returned.clear();
                 return Some(error_response(id, -32603, "unexpected daemon response"));
             };
             let Ok(text) = serde_json::to_string(&envelope) else {
                 return Some(error_response(id, -32603, "failed to encode tool result"));
             };
             if search && !envelope.items.procedures.is_empty() {
-                *returned = Some(request_id);
+                returned.push(request_id);
             }
             Some(success_response(
                 id,

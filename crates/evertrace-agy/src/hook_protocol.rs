@@ -509,9 +509,6 @@ pub fn detect_agy_event_name(bytes: &[u8], oversized: bool) -> Option<&'static s
         if let Some(event) = map.get("hookEventName").and_then(Value::as_str) {
             return Some(canonical_event_name(event));
         }
-        if is_foreign_native_object(&map) {
-            return None;
-        }
         if map.get("toolCall").is_some_and(Value::is_object)
             && (map.contains_key("hookEventName")
                 || map.contains_key("conversationId")
@@ -535,10 +532,9 @@ pub fn detect_agy_event_name(bytes: &[u8], oversized: bool) -> Option<&'static s
     if let Some(event) = scan.hook_event_name.as_deref() {
         return Some(canonical_event_name(event));
     }
-    if scan.has_foreign_snake {
-        return None;
-    }
-    if scan.has_tool_call_obj {
+    if scan.has_tool_call_obj
+        && (scan.has_agy_marker || scan.has_hook_event_key || !scan.has_foreign_snake)
+    {
         return Some(if scan.has_result {
             "PostToolUse"
         } else {
@@ -1115,6 +1111,23 @@ mod tests {
         assert_eq!(
             detect_agy_event_name(&agy_with_extra_and_full, true),
             Some("PreToolUse")
+        );
+        // Oversized AGY PreToolUse with a tolerated snake_case field (session_id) and truncated
+        // hookEventName must still be detected as PreToolUse so the oversized deny fires.
+        let truncated_agy_with_extra = concat!(
+            r#"{"session_id":"ignored","conversationId":"1ef42da6-2578-4c43-856c-b2f85c301c23","#,
+            r#""toolCall":{"id":"c1","name":"write_file","args":{"Content":"aaaa"#
+        )
+        .as_bytes();
+        assert_eq!(
+            detect_agy_event_name(truncated_agy_with_extra, true),
+            Some("PreToolUse")
+        );
+        let truncated_agy_marker_with_extra =
+            br#"{"session_id":"ignored","conversationId":"1ef42da6-2578-4c43-856c-b2f85c301c23","big":"aaaa"#;
+        assert_eq!(
+            detect_agy_event_name(truncated_agy_marker_with_extra, true),
+            Some("Unknown")
         );
         let native = parsed_event.to_native_tool_use().unwrap();
         assert!(

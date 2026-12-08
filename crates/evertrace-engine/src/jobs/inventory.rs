@@ -9,7 +9,7 @@ use std::{
 
 use evertrace_agy::inventory::{
     AgyPlanBudget, AgyPlanError, AgyResourceKind, agy_finite_asset_plan_with_budget,
-    is_evertrace_plugin_dir,
+    is_evertrace_plugin_dir, is_skipped_agy_scan_entry_name,
 };
 use evertrace_capture::{
     ConfinedFileIdentity, ConfinedReadLimits, ConfinedRoot, DeviceKey, ProtectedPayload, protect,
@@ -1100,7 +1100,7 @@ impl DirectoryScan {
         if matches!(
             &self.mode,
             DirectoryScanMode::Pi { .. } | DirectoryScanMode::Agy { .. }
-        ) && name == "node_modules"
+        ) && is_skipped_agy_scan_entry_name(name)
         {
             return Ok(None);
         }
@@ -1368,6 +1368,7 @@ pub(crate) struct InventoryScan {
     remaining_time: Duration,
     remaining_instruction_bytes: u64,
     excluded_agy_dirs: Vec<PathBuf>,
+    agy_dir_scopes: BTreeMap<PathBuf, InventorySourceScope>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1439,6 +1440,7 @@ impl InventoryScan {
             remaining_time: Duration::from_millis(budget.max_wall_time_ms),
             remaining_instruction_bytes,
             excluded_agy_dirs: Vec::new(),
+            agy_dir_scopes: BTreeMap::new(),
         };
         scan.add_unobserved_source(InventorySourceScope::OtherHost);
         scan
@@ -1684,6 +1686,7 @@ impl InventoryScan {
         );
         scan.remaining_items = plan_budget.remaining_items;
         scan.excluded_agy_dirs = plan.excluded_plugin_dirs;
+        scan.agy_dir_scopes = plan.plugin_dir_scopes;
         if !scan.excluded_agy_dirs.contains(&plugin_dir) {
             scan.excluded_agy_dirs.push(plugin_dir);
         }
@@ -2137,15 +2140,21 @@ impl InventoryScan {
                     let entry = entry.map_err(|_| InventoryScanError::Unavailable)?;
                     let classified = directory.classify(entry)?;
                     self.consume_item()?;
-                    if let Some(item) = classified {
+                    if let Some(mut item) = classified {
                         if let ScanItem::AssetRoot {
                             ref path,
+                            ref mut scope,
                             mode: DirectoryScanMode::Agy { .. },
                             ..
                         } = item
-                            && self.is_excluded_agy_dir(path)
                         {
-                            continue;
+                            if self.is_excluded_agy_dir(path) {
+                                continue;
+                            }
+                            if let Some(plugin_scope) = self.agy_dir_scopes.get(path) {
+                                *scope = plugin_scope.clone();
+                                self.add_source(path.clone(), plugin_scope.clone());
+                            }
                         }
                         self.work.push_back(item);
                     }
@@ -3795,7 +3804,9 @@ mod tests {
             &nested_default_skill,
             "---\nname: nested-ignored\ndescription: ignored deep default skill\n---\n",
         );
-        // C1: Direct `SKILL.md` listed in `skills.json` IS discovered.
+        // C1 + T17: Direct `SKILL.md` listed in `skills.json` IS discovered, and a
+        // manifest-selected directory covering `.agents/plugins` preserves `Plugin`
+        // scope without duplicating plugin skills under `Repository`.
         let direct_manifest_skill = mkdir_700(&worktree, "custom-direct").join("SKILL.md");
         write_600(
             &direct_manifest_skill,
@@ -3803,7 +3814,7 @@ mod tests {
         );
         write_600(
             &worktree.join(".agents/skills.json"),
-            r#"{"entries":[{"path":"custom-direct/SKILL.md"}]}"#,
+            r#"{"entries":[{"path":"custom-direct/SKILL.md"},{"path":".agents/plugins"}]}"#,
         );
         let repo_plugin = mkdir_700(&worktree, ".agents/plugins/repo-plugin");
         write_600(
@@ -3959,6 +3970,7 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(actual, expected);
+        assert_eq!(scan.snapshot.signatures.len(), expected.len());
         assert_eq!(scan.protected.len(), expected.len());
 
         // Editing global config.json invalidates the recorded snapshot.

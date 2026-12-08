@@ -121,23 +121,29 @@ fn verify_managed_mcp_command(command: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
-/// Returns true when `host_config` is a valid managed AGY plugin `mcp_config.json`
-/// wired to this installation's `config` with a verified existing package binary
-/// (used to decide whether to preserve shared `evertraced.service` on uninstall).
-pub fn has_service_managed_wiring(config: &Path, host_config: &Path) -> bool {
+/// Returns true when the managed AGY plugin has active service-using wiring:
+/// either a valid `mcp_config.json` wired to `config` with a verified EverTrace MCP binary,
+/// or a valid `hooks.json` wired to `data_root` with a verified `evertrace-hook` binary.
+pub fn has_service_managed_wiring(data_root: &Path, config: &Path, host_config: &Path) -> bool {
     let Ok(layout) = managed_plugin_layout(host_config) else {
         return false;
     };
-    let Ok(file) = InstallFile::read(&layout.mcp_config) else {
-        return false;
-    };
-    let Some(bytes) = file.original_bytes() else {
-        return false;
-    };
-    let Ok((cli, _)) = parse_managed_mcp_config(bytes, Some(config), Some(host_config)) else {
-        return false;
-    };
-    verify_managed_mcp_command(&cli).is_ok()
+    let has_mcp = InstallFile::read(&layout.mcp_config)
+        .ok()
+        .and_then(|file| file.original_bytes().map(<[u8]>::to_vec))
+        .and_then(|bytes| parse_managed_mcp_config(&bytes, Some(config), Some(host_config)).ok())
+        .is_some_and(|(cli, _)| verify_managed_mcp_command(&cli).is_ok());
+    if has_mcp {
+        return true;
+    }
+    InstallFile::read(&layout.hooks_json)
+        .ok()
+        .and_then(|file| file.original_bytes().map(<[u8]>::to_vec))
+        .and_then(|bytes| parse_managed_hooks_json(&bytes, data_root).ok())
+        .is_some_and(|hook| {
+            hook.file_name().and_then(OsStr::to_str) == Some("evertrace-hook")
+                && package_metadata(&hook).is_ok()
+        })
 }
 
 /// Returns true when the managed AGY plugin directory exists without symlinks and
@@ -908,6 +914,7 @@ mod tests {
         assert!(rule_text.len() < 500);
 
         assert!(has_service_managed_wiring(
+            &paths.data_root,
             &paths.config,
             &paths.host_config
         ));
@@ -945,6 +952,7 @@ mod tests {
             assert!(!file.exists(), "expected removed: {}", file.display());
         }
         assert!(!has_service_managed_wiring(
+            &paths.data_root,
             &paths.config,
             &paths.host_config
         ));

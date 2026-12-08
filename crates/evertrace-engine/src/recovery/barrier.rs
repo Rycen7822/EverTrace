@@ -1,4 +1,7 @@
-use super::capture::{PrepareCaptureContext, prepare_capture, tracked_paths};
+use super::capture::{
+    PrepareCaptureContext, ProtectedTargetState, prepare_capture, tracked_paths,
+    validate_protected_targets,
+};
 use super::{RecoveryError, pending_request_command, terminal_capture_command};
 use evertrace_capture::{CasError, CasStore, MaintenanceFence};
 use evertrace_domain::{
@@ -53,6 +56,10 @@ struct CaptureAndCommitContext<'a> {
     target_path: &'a std::path::Path,
     protected_target_paths: Vec<std::path::PathBuf>,
     allow_absent_targets: bool,
+    pre_git_protected_targets: Option<(
+        Vec<std::path::PathBuf>,
+        Result<Vec<(std::path::PathBuf, ProtectedTargetState)>, RecoveryError>,
+    )>,
     repository_view: &'a evertrace_store::repository::RepositoryCurrentView,
     recovery_view: &'a RecoveryCurrentView,
     attempt_view: &'a evertrace_store::projections::AttemptCurrentView,
@@ -151,11 +158,13 @@ fn resolve_shell_chain_worktree<'a>(
         }
     }
     if uncovered {
+        let resolved_envelope = resolve_canonical_target_path(std::path::Path::new(envelope_cwd))
+            .unwrap_or_else(|| std::path::PathBuf::from(envelope_cwd));
         let envelope_tracked =
-            resolve_active_worktree_for_cwd(repository_view, std::path::Path::new(envelope_cwd))
-                .is_some();
+            resolve_active_worktree_for_cwd(repository_view, &resolved_envelope).is_some();
+        let cwd_overridden = std::path::Path::new(effective_cwd) != resolved_envelope.as_path();
         return Err(
-            if resolved_wt.is_some() || envelope_tracked || effective_cwd != envelope_cwd {
+            if resolved_wt.is_some() || envelope_tracked || cwd_overridden {
                 RecoveryError::Probe
             } else {
                 RecoveryError::NotAdmitted
@@ -534,13 +543,24 @@ impl RecoveryBarrierService {
         if command.cwd() != candidate.observed_cwd {
             return Err(RecoveryError::NotAdmitted);
         }
-        if let ParsedRecoveryCommand::AgyMutationTool {
-            target_path: Some(raw_target),
-            ..
-        } = &mut command
-        {
-            let resolved = resolve_canonical_target_path(raw_target).ok_or(RecoveryError::Probe)?;
-            *raw_target = resolved;
+        match &mut command {
+            ParsedRecoveryCommand::AgyMutationTool {
+                target_path: Some(raw_target),
+                ..
+            } => {
+                let resolved =
+                    resolve_canonical_target_path(raw_target).ok_or(RecoveryError::Probe)?;
+                *raw_target = resolved;
+            }
+            ParsedRecoveryCommand::ShellChain { effective_cwd, .. } => {
+                if let Some(resolved) =
+                    resolve_canonical_target_path(std::path::Path::new(effective_cwd))
+                    && let Some(resolved_str) = resolved.to_str()
+                {
+                    *effective_cwd = resolved_str.to_owned();
+                }
+            }
+            _ => {}
         }
         let repository_view =
             evertrace_store::repository::RepositoryCurrentView::from_snapshot(&projected)?;
@@ -700,6 +720,8 @@ impl RecoveryBarrierService {
         let target_probe_path = probe_path.clone();
         let captured_at_us = current_time_us();
         let spool_ref = format!("spool:{}", locator.spool_record_id);
+        let pre_probe_targets = preliminary.target_paths.clone();
+        let allow_absent_targets = command.allow_absent_targets();
         let evidence = tokio::task::spawn_blocking(move || {
             let pinned_root = evertrace_capture::ConfinedRoot::open(&probe_path)
                 .map_err(|_| crate::repository::RepositoryProbeError::InvalidInput)?;
@@ -709,6 +731,18 @@ impl RecoveryBarrierService {
             let identity = evertrace_domain::repository::FilesystemIdentity {
                 device: pinned_root.identity().device,
                 inode: pinned_root.identity().inode,
+            };
+            let pre_git_targets = if !pre_probe_targets.is_empty() {
+                let observed = validate_protected_targets(
+                    &pinned_root,
+                    &probe_path,
+                    &pre_probe_targets,
+                    allow_absent_targets,
+                    deadline,
+                );
+                Some((pre_probe_targets, observed))
+            } else {
+                None
             };
             crate::repository::with_probe_deadline(deadline.0, || {
                 let capture = crate::repository::probe_recovery_capture_scoped_pinned(
@@ -733,6 +767,7 @@ impl RecoveryBarrierService {
                     target,
                     admission_lease,
                     pinned_root,
+                    pre_git_targets,
                 ))
             })
         })
@@ -740,7 +775,7 @@ impl RecoveryBarrierService {
         if deadline.expired() {
             return Err(RecoveryError::Deadline);
         }
-        let (evidence, target_probe, lease, pinned_root) = evidence
+        let (evidence, target_probe, lease, pinned_root, pre_git_protected_targets) = evidence
             .map_err(|_| RecoveryError::Probe)?
             .map_err(|_| RecoveryError::Probe)?;
         let protected_paths = tracked_paths(&target_path, evidence.index_entries.as_deref());
@@ -804,7 +839,6 @@ impl RecoveryBarrierService {
             .map_err(|_| RecoveryError::NotAdmitted)?;
         let request = admitted;
         let protected_target_paths = classification.target_paths.clone();
-        let allow_absent_targets = command.allow_absent_targets();
         let validate_result = super::capture::validate_recovery_target(
             &repository_view,
             &request,
@@ -888,6 +922,7 @@ impl RecoveryBarrierService {
                 target_path: &target_path,
                 protected_target_paths,
                 allow_absent_targets,
+                pre_git_protected_targets,
                 repository_view: &repository_view,
                 recovery_view: &recovery_view,
                 attempt_view: &attempt_view,
@@ -909,7 +944,17 @@ impl RecoveryBarrierService {
         match capture_result {
             Ok(ack) => Ok(ack),
             Err(error @ RecoveryError::Store) => Err(error),
-            Err(error) => self.commit_failed(&request).await.map_err(|_| error),
+            Err(error) => self.commit_failed(&request).await.map_err(|commit_err| {
+                if matches!(error, RecoveryError::NotAdmitted) {
+                    if matches!(commit_err, RecoveryError::NotAdmitted) {
+                        RecoveryError::Store
+                    } else {
+                        commit_err
+                    }
+                } else {
+                    error
+                }
+            }),
         }
     }
 
@@ -1035,6 +1080,7 @@ impl RecoveryBarrierService {
             target_path,
             protected_target_paths,
             allow_absent_targets,
+            pre_git_protected_targets,
             repository_view,
             recovery_view,
             attempt_view,
@@ -1066,6 +1112,7 @@ impl RecoveryBarrierService {
                 pinned_root: &pinned_root,
                 protected_target_paths,
                 allow_absent_targets,
+                pre_git_protected_targets,
                 repository_view: &repository_view,
                 attempt_anchor_ids,
                 artifact_refs,

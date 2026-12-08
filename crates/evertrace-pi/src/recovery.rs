@@ -307,6 +307,7 @@ pub fn extract_matched_segment_targets(
             let pos: Vec<&String> = args[2..].iter().filter(|v| !v.starts_with('-')).collect();
             if pos.len() == 1
                 && let Some(target) = resolve_path(&effective_cwd, Path::new(pos[0]))
+                && !known.contains(&target)
             {
                 known.push(target);
             }
@@ -1290,5 +1291,20 @@ mod tests {
             outside.detection_status,
             DestructiveDetectionStatus::Unknown
         );
+    }
+
+    #[test]
+    fn extract_matched_segment_targets_keeps_already_registered_worktree_remove_target() {
+        let known = vec![
+            PathBuf::from("/repoA"),
+            PathBuf::from("/repoB"),
+            PathBuf::from("/repoC"),
+        ];
+        let targets = extract_matched_segment_targets(
+            "cd /repoC && git worktree remove --force /repoB",
+            Path::new("/repoA"),
+            &known,
+        );
+        assert_eq!(targets, vec![PathBuf::from("/repoB")]);
     }
 }

@@ -1146,5 +1146,17 @@ mod tests {
         assert!(compact.len() <= 16 * 1024);
         let parsed_compact: Value = serde_json::from_slice(&compact).unwrap();
         assert_eq!(parsed_compact["content"], "short answer");
+
+        // >16 KiB JSON built with \u0061 unicode escapes shrinks <=16 KiB on compact reserialization.
+        let escaped = format!(
+            "{{\"type\":\"PLANNER_RESPONSE\",\"content\":\"{}\"}}",
+            "\\u0061".repeat(3_000)
+        );
+        assert!(escaped.len() > 16 * 1024);
+        let compact_escaped =
+            sanitize_agy_payload_for_surface_bounded(escaped.as_bytes(), 16 * 1024).unwrap();
+        assert!(compact_escaped.len() <= 16 * 1024);
+        let parsed_escaped: Value = serde_json::from_slice(&compact_escaped).unwrap();
+        assert_eq!(parsed_escaped["content"], "a".repeat(3_000));
     }
 }

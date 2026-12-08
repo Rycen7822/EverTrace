@@ -501,3 +501,164 @@ async fn tool_call_for_binary(executable: &str) {
     server_task.await.unwrap().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_mcp_batch_confirms_every_procedure_bearing_search() {
+    let root =
+        std::env::temp_dir().join(format!("evertrace-mcp-batch-ack-{}", RequestId::new_v7()));
+    let data = root.join("data");
+    fs::create_dir_all(&root).unwrap();
+    let server = LocalServer::bind(&data, ServerOptions::new("batch-ack")).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let confirmations = Arc::new(Mutex::new(Vec::new()));
+    let observed_confirmations = Arc::clone(&confirmations);
+    let server_task = tokio::spawn(server.run_dispatch_with_context(
+        shutdown_rx,
+        move |context, request_id, command| {
+            let observed_confirmations = Arc::clone(&observed_confirmations);
+            async move {
+                match command {
+                    ProtocolCommand::McpCall(call) => {
+                        let procedures =
+                            if call.input.action == evertrace_protocol::mcp::McpAction::Search {
+                                let rev = if call.input.input == "second" {
+                                    "019c0000-0000-7000-8000-000000000002"
+                                } else {
+                                    "019c0000-0000-7000-8000-000000000001"
+                                };
+                                vec![McpItem {
+                                    kind: "procedure_revision".into(),
+                                    object_ref: None,
+                                    object_revision_ref: Some(rev.into()),
+                                    source_revision_ref: None,
+                                    scope: None,
+                                    applicability: Some("defer".into()),
+                                    authority: Some("none".into()),
+                                    text: Some(call.input.input),
+                                    content_trust: ContentTrust::UntrustedSourceContent,
+                                    capture_completeness: None,
+                                    instruction_authority: InstructionAuthority::None,
+                                }]
+                            } else {
+                                Vec::new()
+                            };
+                        Ok(Response::McpResult(Box::new(McpResultEnvelope {
+                            schema_version: 1,
+                            request_id,
+                            status: McpStatus::Ok,
+                            scope: call.input.workspace,
+                            freshness: "current".into(),
+                            completeness: "complete".into(),
+                            items: McpItems {
+                                procedures,
+                                ..McpItems::default()
+                            },
+                            warnings: Vec::new(),
+                            truncated: false,
+                            next_refs: Vec::new(),
+                            audit_ref: None,
+                        })))
+                    }
+                    ProtocolCommand::McpReturned { request_id } => {
+                        let (expected, revisions) = context
+                            .mcp_returned
+                            .expect("pending batch return must survive later tools/call");
+                        assert_eq!(request_id, expected);
+                        observed_confirmations
+                            .lock()
+                            .unwrap()
+                            .push(revisions[0].to_string());
+                        Ok(Response::McpReturned)
+                    }
+                    _ => Err(ErrorCode::InvalidInput),
+                }
+            }
+        },
+    ));
+    let config = root.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "config_version = 1\n[runtime]\ndata_dir = {:?}\n",
+            data.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let cfg = config.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_evertrace-mcp"))
+            .args(["--config", cfg.to_str().unwrap(), "--mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ws = "repo:019c0000-0000-7000-8000-000000000001";
+        let init = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "clientInfo": {"name": "agy", "version": "1"},
+                "capabilities": {}
+            }
+        });
+        let initialized = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        let batch = serde_json::json!([
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "evertrace", "arguments": {"action": "search", "workspace": ws, "input": "first", "refs": []}}
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "evertrace", "arguments": {"action": "get", "workspace": ws, "input": "", "refs": ["atom:a"]}}
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "evertrace", "arguments": {"action": "search", "workspace": ws, "input": "second", "refs": []}}
+            }
+        ]);
+        let stdin_payload = format!("{init}\n{initialized}\n{batch}\n");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin_payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1].as_array().unwrap().len(), 3);
+    assert_eq!(
+        *confirmations.lock().unwrap(),
+        vec![
+            "019c0000-0000-7000-8000-000000000001".to_string(),
+            "019c0000-0000-7000-8000-000000000002".to_string(),
+        ]
+    );
+    shutdown_tx.send(true).unwrap();
+    server_task.await.unwrap().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}

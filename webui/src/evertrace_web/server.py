@@ -1807,9 +1807,11 @@ def _human_jsonl(text, sanitized=False):
     if top_type == "PLANNER_RESPONSE":
         content = str(obj.get("content") or "").strip()
         err = str(obj.get("error") or "").strip()
+        raw_tool_calls = obj.get("tool_calls")
         tool_calls = [
             f"[调用工具 {c.get('name') or 'tool'}] {_compact_tool_args(c.get('args'))}".strip()
-            for c in (obj.get("tool_calls") or []) if isinstance(c, dict)
+            for c in (raw_tool_calls if isinstance(raw_tool_calls, list) else [])
+            if isinstance(c, dict)
         ]
         parts = ([content] if content else []) + tool_calls
         if not parts:

@@ -636,6 +636,13 @@ class MultiHostUiTests(unittest.TestCase):
         revoked_detail = app.templates.get_template("job_detail.html").render(job=jobs[1], result=None, now_us=2_000)
         self.assertIn("已撤销", revoked_detail)
 
+    def test_agy_planner_response_ignores_non_array_tool_calls(self):
+        from evertrace_web.server import _human_jsonl
+
+        turn = _human_jsonl(json.dumps({"type": "PLANNER_RESPONSE", "content": "Done", "tool_calls": True}))
+        self.assertEqual(turn["role"], "assistant")
+        self.assertEqual(turn["text"], "Done")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3247,11 +3247,31 @@ async fn agy_recovery_barrier_handles_new_write_file_shell_worktree_and_identity
         evertrace_engine::RecoveryError::Probe
     );
 
-    // B9: Replacing wt_b with a fresh git repo (inode/identity mismatch) fails closed with Probe, not NotAdmitted.
-    std::fs::remove_dir_all(&wt_b).unwrap();
+    // T18: Absolute Cwd symlink pointing to a tracked worktree reaches capture for its physical root.
+    let wt_b_link = root.path().join("wt-b-link");
+    std::os::unix::fs::symlink(&wt_b, &wt_b_link).unwrap();
+    let loc_symlink_cwd = run_agy_barrier(
+        6,
+        &wt_a,
+        "run_command",
+        serde_json::json!({
+            "CommandLine": "git reset --hard",
+            "Cwd": wt_b_link.to_string_lossy()
+        }),
+    );
+    let symlink_ack = barrier.handle(loc_symlink_cwd).await.unwrap();
+    assert!(matches!(
+        symlink_ack.status,
+        RecoveryRequestStatus::Complete | RecoveryRequestStatus::Skipped
+    ));
+
+    // B9 & T26: Rename wt_b before recreating it so the old .git inode stays allocated and cannot
+    // be reused, ensuring validate_recovery_target fails closed with Probe rather than NotAdmitted.
+    let retired_wt_b = root.path().join("wt-b-retired");
+    std::fs::rename(&wt_b, &retired_wt_b).unwrap();
     init_repo(&wt_b, "replaced-b\n");
     let loc_mismatch = run_agy_barrier(
-        6,
+        7,
         &wt_b,
         "run_command",
         serde_json::json!({"CommandLine": "git reset --hard"}),
@@ -3260,6 +3280,7 @@ async fn agy_recovery_barrier_handles_new_write_file_shell_worktree_and_identity
         barrier.handle(loc_mismatch).await.unwrap_err(),
         evertrace_engine::RecoveryError::Probe
     );
+    assert!(retired_wt_b.exists());
 
     drop(barrier);
     drop(handle);

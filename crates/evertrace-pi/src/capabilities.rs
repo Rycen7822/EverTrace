@@ -81,12 +81,16 @@ pub fn inventory_profile_version_with_runtime(
         .is_ok_and(|(status, value)| status == 0 && valid_pi_version(value.trim()))
 }
 
-pub fn probe_pi_host(executable: &Path, agent_dir: &Path) -> Result<PiHostProbe, InstallError> {
+pub(crate) fn normalize_pi_executable_path(executable: &Path) -> Result<PathBuf, InstallError> {
     let exe_str = executable.to_str().ok_or(InstallError::InvalidType)?;
     if !evertrace_codex::binding::valid_lexical_absolute_path(exe_str) || exe_str.ends_with("/.") {
         return Err(InstallError::InvalidType);
     }
-    let normalized: PathBuf = executable.components().collect();
+    Ok(executable.components().collect())
+}
+
+pub fn probe_pi_host(executable: &Path, agent_dir: &Path) -> Result<PiHostProbe, InstallError> {
+    let normalized = normalize_pi_executable_path(executable)?;
     let canonical = validate_host_executable(&normalized)?;
     if !valid_pi_executable_name(&normalized, &canonical) {
         return Err(InstallError::InvalidType);

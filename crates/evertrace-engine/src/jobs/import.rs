@@ -400,18 +400,27 @@ impl SessionImportWorker {
         let scan_key = (session_id.to_owned(), import_range.kind);
         let resumed_scan = if allow_record_gaps {
             let mut scans = self.oversized_scans.lock().await;
-            let existing = scans.remove(&scan_key);
-            existing.filter(|state| {
-                state.source_instance_id == current.source_instance_id
-                    && state.source_revision == current.metadata.source_revision
-                    && state.identity == identity
-                    && state.line_start == offset
-                    && state.next_cursor > offset
-                    && state.next_cursor <= import_range.end
-            })
+            match scans.get(&scan_key).cloned() {
+                Some(state)
+                    if state.source_instance_id == current.source_instance_id
+                        && state.source_revision == current.metadata.source_revision
+                        && state.identity == identity
+                        && state.line_start == offset
+                        && state.next_cursor > offset
+                        && state.next_cursor <= import_range.end =>
+                {
+                    Some(state)
+                }
+                Some(_) => {
+                    scans.remove(&scan_key);
+                    None
+                }
+                None => None,
+            }
         } else {
             None
         };
+        let oversized_record_cap = is_pi.then_some(MAX_OVERSIZED_PI_RECORD_BYTES);
         let run_oversized_scan = |line_start: u64,
                                   buffered_len: u64,
                                   scan_cursor: u64,
@@ -431,6 +440,7 @@ impl SessionImportWorker {
                 buffered_len,
                 scan_cursor,
                 import_range.end,
+                oversized_record_cap,
                 consumed,
                 budget.max_bytes,
                 deadline,
@@ -492,13 +502,13 @@ impl SessionImportWorker {
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    if matches!(
+                    if !matches!(
                         error,
                         SessionImportError::Budget
                             | SessionImportError::Unavailable
                             | SessionImportError::Persistence
                     ) {
-                        self.save_oversized_scan(scan_key, saved).await;
+                        self.remove_oversized_scan(&scan_key).await;
                     }
                     return Err(error);
                 }
@@ -712,7 +722,9 @@ impl SessionImportWorker {
             if let Some(scan_state) = pending_oversized_state {
                 root.revalidate_file(&relative, identity)
                     .map_err(map_source_read)?;
-                self.save_oversized_scan(scan_key, scan_state).await;
+                if !self.save_oversized_scan(scan_key, scan_state).await {
+                    return Err(SessionImportError::Budget);
+                }
                 if consumed > 0 {
                     let confirmed = self.context(session_id).await?;
                     self.advance(
@@ -772,6 +784,9 @@ impl SessionImportWorker {
         let (confirmed_end, confirmed_digest) = imported_range_progress(&confirmed, &import_range)?;
         if confirmed_end != pending_start || confirmed_digest.is_none() {
             return Err(SessionImportError::Persistence);
+        }
+        if allow_record_gaps {
+            self.remove_oversized_scan(&scan_key).await;
         }
         root.revalidate_file(&relative, identity)
             .map_err(map_source_read)?;
@@ -1260,12 +1275,21 @@ impl SessionImportWorker {
         Ok(())
     }
 
-    async fn save_oversized_scan(&self, key: (String, ImportRangeKind), state: OversizedScanState) {
+    async fn save_oversized_scan(
+        &self,
+        key: (String, ImportRangeKind),
+        state: OversizedScanState,
+    ) -> bool {
         let mut scans = self.oversized_scans.lock().await;
         if scans.len() >= crate::maintenance::PER_LANE_LIMIT && !scans.contains_key(&key) {
-            return;
+            return false;
         }
         scans.insert(key, state);
+        true
+    }
+
+    async fn remove_oversized_scan(&self, key: &(String, ImportRangeKind)) {
+        self.oversized_scans.lock().await.remove(key);
     }
 
     async fn clear_oversized_scans(&self, session_key: &str) {
@@ -1655,7 +1679,8 @@ fn import_ranges(context: &SessionImportContext) -> Result<Vec<ImportRange>, Ses
             return Err(SessionImportError::Changed);
         }
         let mut ranges = Vec::new();
-        if suffix_end < current.metadata.file_size && !origin.closed {
+        let suffix_allowed = !origin.closed || closed_origin_manual_import_allowed(current);
+        if suffix_end < current.metadata.file_size && suffix_allowed {
             ranges.push(ImportRange {
                 kind: ImportRangeKind::ProspectiveSuffix,
                 start: suffix_end,
@@ -1689,6 +1714,13 @@ fn import_ranges(context: &SessionImportContext) -> Result<Vec<ImportRange>, Ses
         end: current.metadata.file_size,
         chain_start: 0,
     }])
+}
+
+fn closed_origin_manual_import_allowed(current: &SessionImportCurrent) -> bool {
+    current.metadata.source_format == AGY_SOURCE_FORMAT
+        && current.metadata.workspace_resolution_kind == WorkspaceResolutionKind::Repository
+        && current.metadata.metadata_state == MetadataState::Indexed
+        && current.access_decision == Some(SessionAccessDecision::Approved)
 }
 
 fn prefix_accessible(current: &SessionImportCurrent, fence: u64) -> bool {
@@ -1789,10 +1821,12 @@ fn finished_import_state(
     let prefix_end = watermark
         .and_then(|value| value.earlier_prefix.as_ref())
         .map_or(0, |prefix| prefix.through_byte);
-    let suffix_complete = origin.closed || suffix_end == current.metadata.file_size;
+    let suffix_allowed = !origin.closed || closed_origin_manual_import_allowed(current);
+    let suffix_complete = !suffix_allowed || suffix_end == current.metadata.file_size;
     let prefix_complete = prefix_end == fence;
     if suffix_complete && (prefix_complete || !prefix_accessible(current, fence)) {
-        let imported = prefix_complete && !origin.closed;
+        let imported =
+            prefix_complete && suffix_allowed && suffix_end == current.metadata.file_size;
         return Ok(Some((
             if imported {
                 SessionBodyState::Imported
@@ -2087,12 +2121,13 @@ fn scan_oversized_pi_line_end(
     buffered_len: u64,
     mut cursor: u64,
     range_end: u64,
+    max_record_bytes: Option<u64>,
     consumed: &mut usize,
     max_bytes: usize,
     deadline: Instant,
 ) -> Result<OversizedLineScan, SessionImportError> {
     let mut total_len = buffered_len;
-    if total_len > MAX_OVERSIZED_PI_RECORD_BYTES {
+    if max_record_bytes.is_some_and(|limit| total_len > limit) {
         return Err(SessionImportError::Unsupported);
     }
     while cursor < range_end {
@@ -2125,7 +2160,7 @@ fn scan_oversized_pi_line_end(
             let line_end = chunk_start
                 .checked_add(u64::try_from(pos + 1).map_err(|_| SessionImportError::Budget)?)
                 .ok_or(SessionImportError::Budget)?;
-            if line_end.saturating_sub(line_start) > MAX_OVERSIZED_PI_RECORD_BYTES {
+            if max_record_bytes.is_some_and(|limit| line_end.saturating_sub(line_start) > limit) {
                 return Err(SessionImportError::Unsupported);
             }
             return Ok(OversizedLineScan::Found {
@@ -2137,7 +2172,7 @@ fn scan_oversized_pi_line_end(
         total_len = total_len
             .checked_add(u64::try_from(chunk.bytes.len()).map_err(|_| SessionImportError::Budget)?)
             .ok_or(SessionImportError::Unsupported)?;
-        if total_len > MAX_OVERSIZED_PI_RECORD_BYTES {
+        if max_record_bytes.is_some_and(|limit| total_len > limit) {
             return Err(SessionImportError::Unsupported);
         }
         cursor = chunk.next_offset;
@@ -4090,5 +4125,60 @@ mod tests {
             Some("bytes:240-360")
         );
         assert_ne!(first.spool_record_id, rewound.spool_record_id);
+
+        // T6: AGY oversized scan (max_record_bytes = None) skips past >16 MiB lines cleanly,
+        // while Pi (Some(MAX_OVERSIZED_PI_RECORD_BYTES)) still rejects them as Unsupported.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("evertrace-agy-t6-{}", RequestId::new_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("huge.jsonl");
+        let payload_len = (MAX_OVERSIZED_PI_RECORD_BYTES as usize) + 64;
+        let mut huge = vec![b'a'; payload_len];
+        huge.push(b'\n');
+        huge.extend_from_slice(b"{\"type\":\"USER_INPUT\"}\n");
+        std::fs::write(&file, &huge).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let root = ConfinedRoot::open_external_source(&dir).unwrap();
+        let rel = Path::new("huge.jsonl");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let id = root.probe_regular_file(rel, deadline).unwrap().unwrap();
+        let mut pi_consumed = 0usize;
+        assert!(matches!(
+            scan_oversized_pi_line_end(
+                &root,
+                rel,
+                id,
+                0,
+                0,
+                0,
+                id.size,
+                Some(MAX_OVERSIZED_PI_RECORD_BYTES),
+                &mut pi_consumed,
+                payload_len + 128,
+                deadline,
+            ),
+            Err(SessionImportError::Unsupported)
+        ));
+        let mut agy_consumed = 0usize;
+        let found = scan_oversized_pi_line_end(
+            &root,
+            rel,
+            id,
+            0,
+            0,
+            0,
+            id.size,
+            None,
+            &mut agy_consumed,
+            payload_len + 128,
+            deadline,
+        )
+        .unwrap();
+        assert!(matches!(
+            found,
+            OversizedLineScan::Found { line_end, .. } if line_end == (payload_len + 1) as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

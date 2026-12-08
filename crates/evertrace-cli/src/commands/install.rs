@@ -458,7 +458,11 @@ fn host_uses_shared_service(
                 &config_path,
             )
             .is_ok()
-                || evertrace_agy::install::has_service_managed_wiring(&env.config, &config_path)
+                || evertrace_agy::install::has_service_managed_wiring(
+                    &env.data_root,
+                    &env.config,
+                    &config_path,
+                )
         }
     })
 }
@@ -767,20 +771,30 @@ mod tests {
         let codex_paths = env.paths_for(HostTarget::Codex, codex_exe.clone()).unwrap();
         let agy_paths = env.paths_for(HostTarget::Agy, agy_exe).unwrap();
 
-        // Partial AGY install without mcp_config.json is still cleaned by --uninstall --host all.
+        // Partial AGY install without mcp_config.json still preserves evertraced.service during
+        // Codex-only uninstall (its managed hooks.json still calls evertrace-hook), and is cleaned
+        // up completely by `--uninstall --host all`.
+        install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
         install_host_offline(HostTarget::Agy, &agy_paths).unwrap();
         fs::remove_file(&agy_paths.host_config).unwrap();
         let plugin_dir =
             evertrace_agy::install::managed_plugin_dir(&agy_paths.host_config).unwrap();
         assert!(plugin_dir.join("hooks.json").exists());
+        assert!(host_uses_shared_service(&env, HostTarget::Agy).unwrap());
+        let codex_with_partial_agy =
+            uninstall_host_offline(&env, UninstallHostTarget::Codex).unwrap();
+        assert!(codex_with_partial_agy.service_preserved);
+        assert!(env.unit.exists());
         assert!(host_has_removable_wiring(&env, HostTarget::Agy));
         uninstall_host_offline(&env, UninstallHostTarget::All).unwrap();
         assert!(!plugin_dir.join("hooks.json").exists());
         assert!(!env.unit.exists());
 
-        // Stale AGY mcp_config.json pointing to a deleted package does not preserve evertraced.service.
+        // Stale AGY mcp_config.json pointing to a deleted package (with no live hooks.json)
+        // does not preserve evertraced.service.
         install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
         install_host_offline(HostTarget::Agy, &agy_paths).unwrap();
+        fs::remove_file(plugin_dir.join("hooks.json")).unwrap();
         let mut stale_mcp: serde_json::Value =
             serde_json::from_slice(&fs::read(&agy_paths.host_config).unwrap()).unwrap();
         stale_mcp["mcpServers"]["memory"]["command"] =
@@ -796,9 +810,11 @@ mod tests {
         fs::remove_file(&agy_paths.host_config).unwrap();
         fs::remove_dir_all(&plugin_dir).unwrap();
 
-        // Non-EverTrace executable in AGY mcp_config.json (e.g. /usr/bin/true) is not valid wiring.
+        // Non-EverTrace executable in AGY mcp_config.json (e.g. /usr/bin/true, with no live hooks)
+        // is not valid wiring.
         install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
         install_host_offline(HostTarget::Agy, &agy_paths).unwrap();
+        fs::remove_file(plugin_dir.join("hooks.json")).unwrap();
         let decoy = env.cli.parent().unwrap().join("true");
         write_exec(&decoy, b"#!/bin/sh\nexit 0\n");
         let mut decoy_mcp: serde_json::Value =

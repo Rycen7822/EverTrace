@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     PI_DEFAULT_MCP_EXPOSURE, PI_MCP_SERVER_DESCRIPTION,
-    capabilities::probe_pi_host,
+    capabilities::{normalize_pi_executable_path, probe_pi_host},
     extension_assets::{
         has_managed_extension_marker, parse_managed_extension, render_managed_extension,
         verify_managed_extension,
@@ -135,9 +135,14 @@ pub fn installed_wiring_targets(
         .collect::<Option<Vec<_>>>()
         .ok_or(InstallError::InvalidType)?;
     let (_, locator) = parse_evertrace_args(&args, Some(config), Some(host_config))?;
-    if let Some((exe, _)) = &locator {
-        validate_host_executable(exe)?;
-    }
+    let host_executable = match locator {
+        Some((exe, _)) => {
+            let normalized = normalize_pi_executable_path(&exe)?;
+            validate_host_executable(&normalized)?;
+            Some(normalized)
+        }
+        None => None,
+    };
 
     let ext_file = InstallFile::read(&ext_path)?;
     let ext_bytes = ext_file.original_bytes().ok_or(InstallError::InvalidType)?;
@@ -154,7 +159,7 @@ pub fn installed_wiring_targets(
     Ok(InstalledWiringTargets {
         cli,
         hook: ext_meta.hook_executable,
-        host_executable: locator.map(|(exe, _)| exe),
+        host_executable,
         wiring_hash,
     })
 }
@@ -347,7 +352,8 @@ fn merge_mcp_json(
 
     let mcp_str = path_str_abs(&paths.mcp)?;
     let config_str = path_str_abs(&paths.config)?;
-    let host_exe_str = path_str_abs(&paths.host_executable)?;
+    let normalized_host_exe = normalize_pi_executable_path(&paths.host_executable)?;
+    let host_exe_str = path_str_abs(&normalized_host_exe)?;
     let host_cfg_str = path_str_abs(&paths.host_config)?;
 
     entry.insert("command".into(), Value::String(mcp_str.into()));
@@ -818,5 +824,43 @@ mod tests {
         assert_eq!(err.cause, InstallError::ServiceExit(1));
         assert_eq!(fs::read(&paths.host_config).unwrap(), original);
         assert!(!ext_path.exists());
+    }
+
+    #[test]
+    fn normalizes_dot_segment_pi_executable_on_install_and_accepts_legacy_wiring() {
+        let (_dir, mut paths) = make_fixture();
+        let canonical_exe = paths.host_executable.clone();
+        let dot_exe = canonical_exe.parent().unwrap().join(".").join("pi");
+        paths.host_executable = dot_exe.clone();
+
+        install_offline(&paths, b"config_version = 1\n", || Ok(())).unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&fs::read(&paths.host_config).unwrap()).unwrap();
+        let args = persisted["mcpServers"]["evertrace"]["args"]
+            .as_array()
+            .unwrap();
+        assert_eq!(args[4].as_str(), canonical_exe.to_str());
+        assert_eq!(
+            inventory_wiring_locators(&paths.data_root, &paths.config, &paths.host_config)
+                .unwrap()
+                .1,
+            canonical_exe
+        );
+
+        // Pre-existing wiring containing an interior `/./` segment remains readable.
+        let mut legacy = persisted;
+        legacy["mcpServers"]["evertrace"]["args"][4] =
+            Value::String(dot_exe.to_string_lossy().into_owned());
+        fs::write(
+            &paths.host_config,
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            inventory_wiring_locators(&paths.data_root, &paths.config, &paths.host_config)
+                .unwrap()
+                .1,
+            canonical_exe
+        );
     }
 }

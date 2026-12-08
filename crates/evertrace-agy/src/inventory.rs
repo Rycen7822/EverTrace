@@ -42,9 +42,17 @@ const MAX_PLUGINS_PER_DIR: usize = 128;
 const MAX_SKILL_SUBTREE_DEPTH: usize = 6;
 const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
 const MAX_FRONTMATTER_LINES: usize = 512;
+const MAX_YAML_NESTING_DEPTH: usize = 8;
+const MAX_YAML_FLOW_DEPTH: usize = 16;
 const MAX_ANCESTOR_DEPTH: usize = 128;
 const MAX_PLUGIN_ID_CHARS: usize = 256;
 const ALT_PLUGIN_DIRS: [&str; 2] = [".antigravity-plugin", ".gemini-plugin"];
+
+/// Directory/file entry names skipped during both AGY manifest planning and
+/// directory scanning (hidden dot-entries and `node_modules`).
+pub fn is_skipped_agy_scan_entry_name(name: &str) -> bool {
+    name.starts_with('.') || name == "node_modules"
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum AgyResourceKind {
@@ -276,6 +284,10 @@ pub struct AgyFiniteAssetPlan {
     /// Plugin directories (EverTrace own plugin, renamed EverTrace manifests, or disabled plugins)
     /// that recursive skill scans must skip even when an ancestor directory is listed in `skills.json`.
     pub excluded_plugin_dirs: Vec<PathBuf>,
+    /// Enabled plugin directories discovered inside manifest-selected skill trees, mapping each
+    /// plugin root directory to its `InventorySourceScope::Plugin` so recursive scans keep plugin
+    /// scope instead of duplicating records under the manifest's enclosing scope.
+    pub plugin_dir_scopes: BTreeMap<PathBuf, InventorySourceScope>,
     /// Inspected regular config/manifest files paired with the `InventoryPathIdentity`
     /// observed during planning (`None` when absent), for TOCTOU `FileProof` verification.
     pub inspected_files: Vec<(PathBuf, Option<InventoryPathIdentity>)>,
@@ -352,6 +364,7 @@ pub fn agy_finite_asset_plan_with_budget(
         skill_files: Vec::new(),
         roots: Vec::new(),
         excluded_plugin_dirs: vec![config_dir.join("plugins").join(AGY_PLUGIN_NAME)],
+        plugin_dir_scopes: BTreeMap::new(),
         inspected_files: Vec::new(),
         inspected_dirs: Vec::new(),
         selections_observed: true,
@@ -734,6 +747,7 @@ fn inspect_path_manifest(
     budget: &mut AgyPlanBudget,
     mut on_resolved: impl FnMut(
         PathBuf,
+        bool,
         &mut AgyFiniteAssetPlan,
         &mut AgyPlanBudget,
     ) -> Result<(), AgyPlanError>,
@@ -750,15 +764,11 @@ fn inspect_path_manifest(
     }
     for candidate in selection.paths {
         budget.check_time()?;
-        let is_skill_file = kind == AgyManifestKind::Skills
+        let may_be_skill_file = kind == AgyManifestKind::Skills
             && candidate.file_name() == Some(OsStr::new("SKILL.md"));
-        if !target_dirs_are_real(&candidate, is_skill_file) {
-            plan.selections_observed = false;
-            continue;
-        }
-        let Ok(resolved) = resolve_with_boundary_fallback(
+        let Ok((resolved, is_file)) = resolve_with_boundary_fallback(
             &candidate,
-            is_skill_file,
+            may_be_skill_file,
             base_dir,
             boundary_root,
             allowed_uids,
@@ -767,19 +777,71 @@ fn inspect_path_manifest(
             plan.selections_observed = false;
             continue;
         };
-        if !target_dirs_are_real(&resolved, is_skill_file) {
+        if !target_dirs_are_real(&resolved, is_file) {
             plan.selections_observed = false;
             continue;
         }
-        on_resolved(resolved, plan, budget)?;
+        on_resolved(resolved, is_file, plan, budget)?;
     }
     Ok(())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum PluginDirBoundary {
+    NotPlugin,
+    Enabled(String),
+    Excluded,
+    Invalid,
+}
+
+fn classify_plugin_dir_boundary(
+    dir: &Path,
+    allowed_uids: &[u32],
+    global_cfg: &AgyGlobalPluginConfig,
+    plan: &mut AgyFiniteAssetPlan,
+    budget: &mut AgyPlanBudget,
+) -> Result<PluginDirBoundary, AgyPlanError> {
+    let dir_name = dir.file_name().and_then(OsStr::to_str);
+    let under_plugins = dir.parent().and_then(Path::file_name) == Some(OsStr::new("plugins"));
+    if under_plugins && dir_name == Some(AGY_PLUGIN_NAME) {
+        push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, dir.to_path_buf());
+        return Ok(PluginDirBoundary::Excluded);
+    }
+    let manifest_path = dir.join(AGY_PLUGIN_MANIFEST_FILE);
+    if let Some(bytes) = inspect_optional_file(manifest_path, allowed_uids, plan, budget)? {
+        let Some(plugin_dir_name) = dir_name.filter(|name| valid_plugin_id(name)) else {
+            plan.selections_observed = false;
+            return Ok(PluginDirBoundary::Invalid);
+        };
+        let Ok(manifest) = AgyPluginManifest::parse(&bytes) else {
+            plan.selections_observed = false;
+            return Ok(PluginDirBoundary::Invalid);
+        };
+        if !manifest.is_enabled(plugin_dir_name, Some(global_cfg)) {
+            push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, dir.to_path_buf());
+            return Ok(PluginDirBoundary::Excluded);
+        }
+        return Ok(PluginDirBoundary::Enabled(plugin_dir_name.to_owned()));
+    }
+    if has_alternate_plugin_manifest(dir) {
+        plan.selections_observed = false;
+        return Ok(PluginDirBoundary::Invalid);
+    }
+    if under_plugins
+        && let Some(plugin_dir_name) = dir_name
+        && global_cfg.plugin_enabled_override(plugin_dir_name) == Some(false)
+    {
+        push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, dir.to_path_buf());
+        return Ok(PluginDirBoundary::Excluded);
+    }
+    Ok(PluginDirBoundary::NotPlugin)
+}
+
 /// Walks subdirectories inside a manifest-selected skill tree up to `MAX_SKILL_SUBTREE_DEPTH`,
 /// inspecting plugin boundaries (`plugin.json`, alternate plugin manifests, `plugins/evertrace`,
-/// and global disabled overrides) and retaining file/directory proofs so disabled or
-/// indeterminable plugin subtrees are never scanned for skills.
+/// and global disabled overrides) and retaining directory/file proofs so disabled or
+/// indeterminable plugin subtrees are never scanned for skills and post-plan additions
+/// invalidate the plan.
 fn inspect_manifest_skill_subtree_plugins(
     root: &Path,
     allowed_uids: &[u32],
@@ -787,9 +849,9 @@ fn inspect_manifest_skill_subtree_plugins(
     plan: &mut AgyFiniteAssetPlan,
     budget: &mut AgyPlanBudget,
 ) -> Result<(), AgyPlanError> {
+    budget.consume_item()?;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        budget.consume_item()?;
         let dir_meta = match check_safe_dir(&dir, allowed_uids) {
             Ok(meta) => meta,
             Err(SafeMetaError::NotFound) if depth == 0 => {
@@ -810,49 +872,20 @@ fn inspect_manifest_skill_subtree_plugins(
             plan.selections_observed = false;
             return Ok(());
         };
+        push_inspected_entry(
+            &mut plan.inspected_dirs,
+            dir.clone(),
+            Some(dir_id),
+            &mut plan.selections_observed,
+        );
         if depth > 0 {
-            let dir_name = dir.file_name().and_then(OsStr::to_str);
-            let under_plugins =
-                dir.parent().and_then(Path::file_name) == Some(OsStr::new("plugins"));
-            if under_plugins && dir_name == Some(AGY_PLUGIN_NAME) {
-                push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, dir);
-                continue;
-            }
-            let manifest_path = dir.join(AGY_PLUGIN_MANIFEST_FILE);
-            if let Some(bytes) = inspect_optional_file(manifest_path, allowed_uids, plan, budget)? {
-                push_inspected_entry(
-                    &mut plan.inspected_dirs,
-                    dir.clone(),
-                    Some(dir_id),
-                    &mut plan.selections_observed,
-                );
-                let Some(plugin_dir_name) = dir_name.filter(|name| valid_plugin_id(name)) else {
-                    plan.selections_observed = false;
-                    continue;
-                };
-                let Ok(manifest) = AgyPluginManifest::parse(&bytes) else {
-                    plan.selections_observed = false;
-                    continue;
-                };
-                if !manifest.is_enabled(plugin_dir_name, Some(global_cfg)) {
-                    push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, dir);
-                    continue;
+            match classify_plugin_dir_boundary(&dir, allowed_uids, global_cfg, plan, budget)? {
+                PluginDirBoundary::NotPlugin => {}
+                PluginDirBoundary::Enabled(plugin_id) => {
+                    plan.plugin_dir_scopes
+                        .insert(dir.clone(), InventorySourceScope::Plugin { plugin_id });
                 }
-            } else if has_alternate_plugin_manifest(&dir) {
-                plan.selections_observed = false;
-                continue;
-            } else if under_plugins
-                && let Some(plugin_dir_name) = dir_name
-                && global_cfg.plugin_enabled_override(plugin_dir_name) == Some(false)
-            {
-                push_inspected_entry(
-                    &mut plan.inspected_dirs,
-                    dir.clone(),
-                    Some(dir_id),
-                    &mut plan.selections_observed,
-                );
-                push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, dir);
-                continue;
+                PluginDirBoundary::Excluded | PluginDirBoundary::Invalid => continue,
             }
         }
         let Ok(read_dir) = fs::read_dir(&dir) else {
@@ -861,11 +894,19 @@ fn inspect_manifest_skill_subtree_plugins(
         };
         let mut children = Vec::new();
         for entry_result in read_dir {
-            budget.check_time()?;
+            budget.consume_item()?;
             let Ok(entry) = entry_result else {
                 plan.selections_observed = false;
                 return Ok(());
             };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                plan.selections_observed = false;
+                return Ok(());
+            };
+            if is_skipped_agy_scan_entry_name(name) {
+                continue;
+            }
             let Ok(ft) = entry.file_type() else {
                 plan.selections_observed = false;
                 return Ok(());
@@ -891,8 +932,9 @@ fn inspect_manifest_skill_subtree_plugins(
 
 /// Resolves whether a manifest-selected skills root belongs to a plugin inside
 /// `boundary_root`, enforcing plugin enablement and EverTrace exclusion (by both
-/// directory name and manifest `"name": "evertrace"`). Returns `Ok(None)` when the
-/// root is excluded, or `Ok(Some(scope))` for standalone or enabled-plugin roots.
+/// directory name and manifest `"name": "evertrace"`) across every enclosing plugin
+/// up to `boundary_root`. Returns `Ok(None)` when any enclosing plugin is excluded,
+/// or `Ok(Some(scope))` for standalone or enabled-plugin roots (nearest enabled plugin).
 #[allow(clippy::too_many_arguments)]
 fn resolve_manifest_skill_scope(
     resolved: &Path,
@@ -903,49 +945,24 @@ fn resolve_manifest_skill_scope(
     plan: &mut AgyFiniteAssetPlan,
     budget: &mut AgyPlanBudget,
 ) -> Result<Option<InventorySourceScope>, AgyPlanError> {
+    let mut candidate_scope: Option<InventorySourceScope> = None;
     let mut cursor = Some(resolved);
     while let Some(anc) = cursor {
         if anc == boundary_root || !anc.starts_with(boundary_root) {
             break;
         }
-        let dir_name = anc.file_name().and_then(OsStr::to_str);
-        let under_plugins = anc.parent().and_then(Path::file_name) == Some(OsStr::new("plugins"));
-        if under_plugins && dir_name == Some(AGY_PLUGIN_NAME) {
-            push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, anc.to_path_buf());
-            return Ok(None);
-        }
-        let manifest_path = anc.join(AGY_PLUGIN_MANIFEST_FILE);
-        if let Some(bytes) = inspect_optional_file(manifest_path, allowed_uids, plan, budget)? {
-            let Some(plugin_dir_name) = dir_name.filter(|name| valid_plugin_id(name)) else {
-                plan.selections_observed = false;
-                return Ok(None);
-            };
-            let Ok(manifest) = AgyPluginManifest::parse(&bytes) else {
-                plan.selections_observed = false;
-                return Ok(None);
-            };
-            if !manifest.is_enabled(plugin_dir_name, Some(global_cfg)) {
-                push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, anc.to_path_buf());
-                return Ok(None);
+        match classify_plugin_dir_boundary(anc, allowed_uids, global_cfg, plan, budget)? {
+            PluginDirBoundary::NotPlugin => {}
+            PluginDirBoundary::Enabled(plugin_id) => {
+                candidate_scope.get_or_insert(InventorySourceScope::Plugin { plugin_id });
             }
-            return Ok(Some(InventorySourceScope::Plugin {
-                plugin_id: plugin_dir_name.to_owned(),
-            }));
-        }
-        if has_alternate_plugin_manifest(anc) {
-            plan.selections_observed = false;
-            return Ok(None);
-        }
-        if under_plugins
-            && let Some(plugin_dir_name) = dir_name
-            && global_cfg.plugin_enabled_override(plugin_dir_name) == Some(false)
-        {
-            push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, anc.to_path_buf());
-            return Ok(None);
+            PluginDirBoundary::Excluded | PluginDirBoundary::Invalid => return Ok(None),
         }
         cursor = anc.parent();
     }
-    Ok(Some(default_scope.clone()))
+    Ok(Some(
+        candidate_scope.unwrap_or_else(|| default_scope.clone()),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -967,8 +984,7 @@ fn inspect_manifest_files(
         allowed_uids,
         plan,
         budget,
-        |resolved, plan, budget| {
-            let is_skill_file = resolved.file_name() == Some(OsStr::new("SKILL.md"));
+        |resolved, is_skill_file, plan, budget| {
             let scope_root = if is_skill_file {
                 let Some(parent) = resolved.parent() else {
                     plan.selections_observed = false;
@@ -1044,7 +1060,7 @@ fn inspect_manifest_files(
         allowed_uids,
         plan,
         budget,
-        |resolved, plan, budget| {
+        |resolved, _is_file, plan, budget| {
             let id_before = match check_safe_dir(&resolved, allowed_uids) {
                 Err(SafeMetaError::NotFound) => {
                     push_inspected_entry(
@@ -1115,64 +1131,97 @@ fn target_dirs_are_real(path: &Path, is_file_candidate: bool) -> bool {
     }
 }
 
+fn probe_manifest_target(
+    path: &Path,
+    may_be_file: bool,
+    allowed_uids: &[u32],
+) -> Result<Option<(bool, InventoryPathIdentity)>, ()> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !target_dirs_are_real(path, true) {
+                return Err(());
+            }
+            Ok(None)
+        }
+        Err(_) => Err(()),
+        Ok(meta) if meta.file_type().is_symlink() => Err(()),
+        Ok(meta) if meta.is_dir() => {
+            if !target_dirs_are_real(path, false) {
+                return Err(());
+            }
+            let safe_meta = check_safe_dir(path, allowed_uids).map_err(|_| ())?;
+            let id = metadata_identity(&safe_meta).map_err(|_| ())?;
+            Ok(Some((false, id)))
+        }
+        Ok(meta) if may_be_file && meta.is_file() => {
+            if !target_dirs_are_real(path, true) {
+                return Err(());
+            }
+            let safe_meta = check_safe_file(path, allowed_uids).map_err(|_| ())?;
+            let id = metadata_identity(&safe_meta).map_err(|_| ())?;
+            Ok(Some((true, id)))
+        }
+        Ok(_) => Err(()),
+    }
+}
+
 fn resolve_with_boundary_fallback(
     candidate: &Path,
-    is_file_candidate: bool,
+    may_be_file: bool,
     base_dir: &Path,
     boundary_root: &Path,
     allowed_uids: &[u32],
     plan: &mut AgyFiniteAssetPlan,
-) -> Result<PathBuf, ()> {
-    if base_dir == boundary_root {
-        return Ok(candidate.to_path_buf());
-    }
-    let Ok(rel) = candidate.strip_prefix(base_dir) else {
-        return Err(());
-    };
-    let fallback = boundary_root.join(rel);
-    let candidate_check = if is_file_candidate {
-        check_safe_file(candidate, allowed_uids)
-    } else {
-        check_safe_dir(candidate, allowed_uids)
-    };
-    let list = if is_file_candidate {
-        &mut plan.inspected_files
-    } else {
-        &mut plan.inspected_dirs
-    };
-    match candidate_check {
-        Ok(meta) => {
-            let id = metadata_identity(&meta).map_err(|_| ())?;
-            push_inspected_entry(
-                list,
-                candidate.to_path_buf(),
-                Some(id),
-                &mut plan.selections_observed,
-            );
-            Ok(candidate.to_path_buf())
-        }
-        Err(SafeMetaError::NotFound) => {
-            if !target_dirs_are_real(&fallback, is_file_candidate) {
-                return Err(());
+) -> Result<(PathBuf, bool), ()> {
+    match probe_manifest_target(candidate, may_be_file, allowed_uids)? {
+        Some((is_file, id)) => {
+            if base_dir != boundary_root {
+                let list = if is_file {
+                    &mut plan.inspected_files
+                } else {
+                    &mut plan.inspected_dirs
+                };
+                push_inspected_entry(
+                    list,
+                    candidate.to_path_buf(),
+                    Some(id),
+                    &mut plan.selections_observed,
+                );
             }
-            match fs::symlink_metadata(&fallback) {
-                Ok(_) => {
+            Ok((candidate.to_path_buf(), is_file))
+        }
+        None => {
+            if base_dir == boundary_root {
+                return Ok((candidate.to_path_buf(), may_be_file));
+            }
+            let rel = candidate.strip_prefix(base_dir).map_err(|_| ())?;
+            let fallback = boundary_root.join(rel);
+            match probe_manifest_target(&fallback, may_be_file, allowed_uids)? {
+                Some((is_file, _)) => {
+                    let list = if is_file {
+                        &mut plan.inspected_files
+                    } else {
+                        &mut plan.inspected_dirs
+                    };
                     push_inspected_entry(
                         list,
                         candidate.to_path_buf(),
                         None,
                         &mut plan.selections_observed,
                     );
-                    Ok(fallback)
+                    Ok((fallback, is_file))
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                None => {
+                    let list = if may_be_file {
+                        &mut plan.inspected_files
+                    } else {
+                        &mut plan.inspected_dirs
+                    };
                     push_inspected_entry(list, fallback, None, &mut plan.selections_observed);
-                    Ok(candidate.to_path_buf())
+                    Ok((candidate.to_path_buf(), may_be_file))
                 }
-                Err(_) => Err(()),
             }
         }
-        Err(_) => Err(()),
     }
 }
 
@@ -1357,7 +1406,10 @@ pub fn authored_agy_skill_fields(
     let text = std::str::from_utf8(bytes).map_err(|_| Unsupported)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let all_lines: Vec<&str> = text.lines().collect();
-    if all_lines.first().map(|line| line.trim()) != Some("---") {
+    if all_lines
+        .first()
+        .is_none_or(|line| line.starts_with([' ', '\t']) || line.trim_end() != "---")
+    {
         return Err(Invalid);
     }
 
@@ -1365,7 +1417,7 @@ pub fn authored_agy_skill_fields(
     let mut fm_bytes = 0usize;
     let mut closed = false;
     for &line in &all_lines[1..] {
-        if matches!(line.trim(), "---" | "...") {
+        if !line.starts_with([' ', '\t']) && matches!(line.trim_end(), "---" | "...") {
             closed = true;
             break;
         }
@@ -1419,25 +1471,7 @@ pub fn authored_agy_skill_fields(
                 desc_val = Some(parsed);
             }
         } else {
-            let trimmed_rest = rest.trim();
-            if trimmed_rest.starts_with(['&', '*', '!']) {
-                return Err(Unsupported);
-            }
-            while idx < fm_lines.len() {
-                let next = fm_lines[idx];
-                if next.trim().is_empty() {
-                    idx += 1;
-                    continue;
-                }
-                if next.starts_with('\t') {
-                    return Err(Unsupported);
-                }
-                if next.starts_with(' ') {
-                    idx += 1;
-                    continue;
-                }
-                break;
-            }
+            validate_yaml_aux_value(rest, &fm_lines, &mut idx, 0, 0)?;
         }
     }
 
@@ -1467,6 +1501,15 @@ fn valid_yaml_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
 }
 
+fn valid_yaml_aux_key(key: &str) -> bool {
+    key.as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
 fn is_yaml_block_scalar_header(value: &str) -> bool {
     let Some(first) = value.bytes().next() else {
         return false;
@@ -1474,7 +1517,7 @@ fn is_yaml_block_scalar_header(value: &str) -> bool {
     if !matches!(first, b'|' | b'>') {
         return false;
     }
-    let header = value.split('#').next().unwrap_or("").trim();
+    let header = strip_yaml_plain_comment(value);
     let tail = &header[1..];
     match tail.as_bytes() {
         [] => true,
@@ -1482,6 +1525,155 @@ fn is_yaml_block_scalar_header(value: &str) -> bool {
         [d] if (b'1'..=b'9').contains(d) => true,
         [b'-' | b'+', d] | [d, b'-' | b'+'] if (b'1'..=b'9').contains(d) => true,
         _ => false,
+    }
+}
+
+fn valid_yaml_trailing_comment(trailing: &str) -> bool {
+    if trailing.is_empty() {
+        return true;
+    }
+    if !trailing.starts_with([' ', '\t']) {
+        return false;
+    }
+    let trimmed = trailing.trim_start_matches([' ', '\t']);
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+fn strip_yaml_plain_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'#' && (idx == 0 || matches!(bytes[idx - 1], b' ' | b'\t')) {
+            return value[..idx].trim_end_matches([' ', '\t']);
+        }
+    }
+    value.trim_end_matches([' ', '\t'])
+}
+
+fn parse_yaml_double_quoted(raw: &str) -> Result<String, InventoryAssetError> {
+    use InventoryAssetError::Unsupported;
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return Err(Unsupported);
+    }
+    let mut escaped = false;
+    let mut close_idx = None;
+    for (idx, &byte) in bytes.iter().enumerate().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            close_idx = Some(idx);
+            break;
+        }
+    }
+    let end = close_idx.ok_or(Unsupported)?;
+    if !valid_yaml_trailing_comment(&raw[end + 1..]) {
+        return Err(Unsupported);
+    }
+    serde_json::from_str::<String>(&raw[..=end]).map_err(|_| Unsupported)
+}
+
+fn parse_yaml_single_quoted(raw: &str) -> Result<String, InventoryAssetError> {
+    use InventoryAssetError::Unsupported;
+    if !raw.starts_with('\'') {
+        return Err(Unsupported);
+    }
+    let mut out = String::new();
+    let mut chars = raw[1..].char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        if ch == '\'' {
+            if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                let trailing = &raw[1 + offset + 1..];
+                if !valid_yaml_trailing_comment(trailing) {
+                    return Err(Unsupported);
+                }
+                return Ok(out);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Err(Unsupported)
+}
+
+fn parse_yaml_block_scalar(
+    lines: &[&str],
+    idx: &mut usize,
+    parent_indent: usize,
+) -> Result<Option<String>, InventoryAssetError> {
+    use InventoryAssetError::Unsupported;
+    let mut block = Vec::new();
+    let mut base_indent: Option<usize> = None;
+    while *idx < lines.len() {
+        let next = lines[*idx];
+        if next.trim().is_empty() {
+            block.push("");
+            *idx += 1;
+            continue;
+        }
+        if next.starts_with('\t') {
+            return Err(Unsupported);
+        }
+        let indent = next.bytes().take_while(|b| *b == b' ').count();
+        if indent <= parent_indent {
+            break;
+        }
+        match base_indent {
+            None => base_indent = Some(indent),
+            Some(min_indent) if indent < min_indent => return Err(Unsupported),
+            Some(_) => {}
+        }
+        block.push(&next[base_indent.unwrap_or(indent)..]);
+        *idx += 1;
+    }
+    let joined = block.join("\n");
+    let trimmed = joined.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
+fn is_yaml_non_string_scalar(value: &str) -> bool {
+    if matches!(
+        value,
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
+    ) {
+        return true;
+    }
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if matches!(unsigned, ".inf" | ".Inf" | ".INF") || matches!(value, ".nan" | ".NaN" | ".NAN") {
+        return true;
+    }
+    if let Some(oct) = value.strip_prefix("0o") {
+        return !oct.is_empty() && oct.bytes().all(|b| (b'0'..=b'7').contains(&b));
+    }
+    if let Some(hex) = value.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if unsigned.is_empty() {
+        return false;
+    }
+    if unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let (mantissa, exp) = match unsigned.find(['e', 'E']) {
+        Some(pos) => (&unsigned[..pos], Some(&unsigned[pos + 1..])),
+        None => (unsigned, None),
+    };
+    if let Some(exp) = exp {
+        let exp_digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if let Some((int_part, frac_part)) = mantissa.split_once('.') {
+        (!int_part.is_empty() || !frac_part.is_empty())
+            && int_part.bytes().all(|b| b.is_ascii_digit())
+            && frac_part.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        exp.is_some() && !mantissa.is_empty() && mantissa.bytes().all(|b| b.is_ascii_digit())
     }
 }
 
@@ -1493,67 +1685,27 @@ fn parse_agy_frontmatter_string(
     use InventoryAssetError::Unsupported;
 
     if is_yaml_block_scalar_header(value) {
-        let mut block = Vec::new();
-        let mut base_indent: Option<usize> = None;
-        while *idx < lines.len() {
-            let next = lines[*idx];
-            if next.trim().is_empty() {
-                block.push("");
-                *idx += 1;
-                continue;
-            }
-            if next.starts_with('\t') {
-                return Err(Unsupported);
-            }
-            let indent = next.bytes().take_while(|b| *b == b' ').count();
-            if indent == 0 {
-                break;
-            }
-            match base_indent {
-                None => base_indent = Some(indent),
-                Some(min_indent) if indent < min_indent => return Err(Unsupported),
-                Some(_) => {}
-            }
-            block.push(&next[base_indent.unwrap_or(indent)..]);
-            *idx += 1;
-        }
-        let joined = block.join("\n");
-        let trimmed = joined.trim();
-        return Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()));
+        return parse_yaml_block_scalar(lines, idx, 0);
     }
 
     if value.starts_with('"') {
-        let parsed = serde_json::from_str::<String>(value).map_err(|_| Unsupported)?;
-        return Ok(Some(parsed));
+        return Ok(Some(parse_yaml_double_quoted(value)?));
     }
 
     if value.starts_with('\'') {
-        if value.len() < 2 || !value.ends_with('\'') {
-            return Err(Unsupported);
-        }
-        let inner = &value[1..value.len() - 1];
-        let mut chars = inner.chars().peekable();
-        let mut out = String::with_capacity(inner.len());
-        while let Some(ch) = chars.next() {
-            if ch == '\'' {
-                if chars.next() != Some('\'') {
-                    return Err(Unsupported);
-                }
-                out.push('\'');
-            } else {
-                out.push(ch);
-            }
-        }
-        return Ok(Some(out));
+        return Ok(Some(parse_yaml_single_quoted(value)?));
     }
 
     if value.starts_with(['[', '{', '&', '*', '!', '%', '@', '`']) {
         return Err(Unsupported);
     }
 
-    if matches!(value, "" | "null" | "Null" | "NULL" | "~") {
-        if value.is_empty() {
-            while *idx < lines.len() && lines[*idx].trim().is_empty() {
+    let cleaned = strip_yaml_plain_comment(value);
+    if matches!(cleaned, "" | "null" | "Null" | "NULL" | "~") {
+        if cleaned.is_empty() {
+            while *idx < lines.len()
+                && (lines[*idx].trim().is_empty() || lines[*idx].trim_start().starts_with('#'))
+            {
                 *idx += 1;
             }
             if *idx < lines.len() && lines[*idx].starts_with([' ', '\t']) {
@@ -1562,11 +1714,14 @@ fn parse_agy_frontmatter_string(
         }
         return Ok(None);
     }
+    if cleaned.contains(": ") || cleaned.ends_with(':') {
+        return Err(Unsupported);
+    }
 
-    let mut parts = vec![value];
+    let mut parts = vec![cleaned];
     while *idx < lines.len() {
         let next = lines[*idx];
-        if next.trim().is_empty() {
+        if next.trim().is_empty() || next.trim_start().starts_with('#') {
             *idx += 1;
             continue;
         }
@@ -1574,13 +1729,319 @@ fn parse_agy_frontmatter_string(
             return Err(Unsupported);
         }
         if next.starts_with(' ') {
-            parts.push(next.trim());
+            let cont = strip_yaml_plain_comment(next.trim());
+            if cont.contains(": ") || cont.ends_with(':') {
+                return Err(Unsupported);
+            }
+            if !cont.is_empty() {
+                parts.push(cont);
+            }
             *idx += 1;
             continue;
         }
         break;
     }
+    if parts.len() == 1 && is_yaml_non_string_scalar(parts[0]) {
+        return Err(Unsupported);
+    }
     Ok(Some(parts.join(" ")))
+}
+
+fn validate_yaml_flow_collection(
+    first_line: &str,
+    lines: &[&str],
+    idx: &mut usize,
+    parent_indent: usize,
+) -> Result<(), InventoryAssetError> {
+    use InventoryAssetError::Unsupported;
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut current = first_line;
+    let mut first = true;
+
+    loop {
+        let bytes = current.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let byte = bytes[pos];
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_double = false;
+                }
+                pos += 1;
+                continue;
+            }
+            if in_single {
+                if byte == b'\'' {
+                    if bytes.get(pos + 1) == Some(&b'\'') {
+                        pos += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                pos += 1;
+                continue;
+            }
+            match byte {
+                b'#' if pos == 0 || matches!(bytes[pos - 1], b' ' | b'\t') => break,
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'[' => {
+                    if stack.len() >= MAX_YAML_FLOW_DEPTH {
+                        return Err(Unsupported);
+                    }
+                    stack.push(b']');
+                }
+                b'{' => {
+                    if stack.len() >= MAX_YAML_FLOW_DEPTH {
+                        return Err(Unsupported);
+                    }
+                    stack.push(b'}');
+                }
+                b']' | b'}' => {
+                    if stack.pop() != Some(byte) {
+                        return Err(Unsupported);
+                    }
+                    if stack.is_empty() {
+                        return if valid_yaml_trailing_comment(&current[pos + 1..]) {
+                            Ok(())
+                        } else {
+                            Err(Unsupported)
+                        };
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+        if in_double || in_single {
+            return Err(Unsupported);
+        }
+        if stack.is_empty() {
+            return if first { Err(Unsupported) } else { Ok(()) };
+        }
+        first = false;
+        while *idx < lines.len() && lines[*idx].trim().is_empty() {
+            *idx += 1;
+        }
+        let Some(&next) = lines.get(*idx) else {
+            return Err(Unsupported);
+        };
+        if next.starts_with('\t') {
+            return Err(Unsupported);
+        }
+        let indent = next.bytes().take_while(|b| *b == b' ').count();
+        if indent <= parent_indent {
+            return Err(Unsupported);
+        }
+        *idx += 1;
+        current = next.trim();
+    }
+}
+
+fn validate_yaml_aux_value(
+    rest: &str,
+    lines: &[&str],
+    idx: &mut usize,
+    parent_indent: usize,
+    depth: usize,
+) -> Result<(), InventoryAssetError> {
+    use InventoryAssetError::Unsupported;
+    if depth > MAX_YAML_NESTING_DEPTH {
+        return Err(Unsupported);
+    }
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return validate_yaml_block(lines, idx, parent_indent, depth + 1, true);
+    }
+    if trimmed.starts_with(['&', '*', '!', '%', '@', '`']) {
+        return Err(Unsupported);
+    }
+    if is_yaml_block_scalar_header(trimmed) {
+        let _ = parse_yaml_block_scalar(lines, idx, parent_indent)?;
+        return Ok(());
+    }
+    if trimmed.starts_with(['[', '{']) {
+        return validate_yaml_flow_collection(trimmed, lines, idx, parent_indent);
+    }
+    if trimmed.starts_with('"') {
+        let _ = parse_yaml_double_quoted(trimmed)?;
+        return reject_unexpected_indented_continuation(lines, *idx, parent_indent);
+    }
+    if trimmed.starts_with('\'') {
+        let _ = parse_yaml_single_quoted(trimmed)?;
+        return reject_unexpected_indented_continuation(lines, *idx, parent_indent);
+    }
+    let cleaned = strip_yaml_plain_comment(trimmed);
+    if cleaned.contains(": ") || cleaned.ends_with(':') {
+        return Err(Unsupported);
+    }
+    while *idx < lines.len() {
+        let next = lines[*idx];
+        if next.trim().is_empty() || next.trim_start().starts_with('#') {
+            *idx += 1;
+            continue;
+        }
+        if next.starts_with('\t') {
+            return Err(Unsupported);
+        }
+        let indent = next.bytes().take_while(|b| *b == b' ').count();
+        if indent <= parent_indent {
+            break;
+        }
+        let cont = strip_yaml_plain_comment(next.trim());
+        if cont.contains(": ") || cont.ends_with(':') {
+            return Err(Unsupported);
+        }
+        *idx += 1;
+    }
+    Ok(())
+}
+
+fn skip_yaml_blank_and_comments(lines: &[&str], idx: &mut usize) {
+    while *idx < lines.len()
+        && (lines[*idx].trim().is_empty() || lines[*idx].trim_start().starts_with('#'))
+    {
+        *idx += 1;
+    }
+}
+
+fn yaml_line_indent(line: &str) -> Result<usize, InventoryAssetError> {
+    if line.starts_with('\t') {
+        return Err(InventoryAssetError::Unsupported);
+    }
+    Ok(line.bytes().take_while(|b| *b == b' ').count())
+}
+
+fn reject_unexpected_indented_continuation(
+    lines: &[&str],
+    mut pos: usize,
+    parent_indent: usize,
+) -> Result<(), InventoryAssetError> {
+    skip_yaml_blank_and_comments(lines, &mut pos);
+    if let Some(&next) = lines.get(pos)
+        && yaml_line_indent(next)? > parent_indent
+    {
+        return Err(InventoryAssetError::Unsupported);
+    }
+    Ok(())
+}
+
+fn is_yaml_sequence_line(trimmed: &str) -> bool {
+    trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t")
+}
+
+fn validate_yaml_block(
+    lines: &[&str],
+    idx: &mut usize,
+    parent_indent: usize,
+    depth: usize,
+    allow_same_indent_seq: bool,
+) -> Result<(), InventoryAssetError> {
+    use InventoryAssetError::Unsupported;
+    if depth > MAX_YAML_NESTING_DEPTH {
+        return Err(Unsupported);
+    }
+    skip_yaml_blank_and_comments(lines, idx);
+    let Some(&first) = lines.get(*idx) else {
+        return Ok(());
+    };
+    let block_indent = yaml_line_indent(first)?;
+    let first_trimmed = &first[block_indent..];
+    if block_indent < parent_indent
+        || (block_indent == parent_indent
+            && !(allow_same_indent_seq && is_yaml_sequence_line(first_trimmed)))
+    {
+        return Ok(());
+    }
+    if is_yaml_sequence_line(first_trimmed) {
+        while {
+            skip_yaml_blank_and_comments(lines, idx);
+            *idx < lines.len()
+        } {
+            let line = lines[*idx];
+            let indent = yaml_line_indent(line)?;
+            if indent < block_indent {
+                break;
+            }
+            if indent > block_indent {
+                return Err(Unsupported);
+            }
+            let content = &line[indent..];
+            if !is_yaml_sequence_line(content) {
+                if block_indent == parent_indent && allow_same_indent_seq {
+                    break;
+                }
+                return Err(Unsupported);
+            }
+            *idx += 1;
+            let after_dash = content[1..].trim_start_matches([' ', '\t']);
+            if after_dash.is_empty() || after_dash.starts_with('#') {
+                validate_yaml_block(lines, idx, block_indent, depth + 1, false)?;
+            } else if let Some((k, r)) = after_dash.split_once(':')
+                && valid_yaml_aux_key(k)
+                && (r.is_empty() || r.starts_with([' ', '\t']))
+            {
+                let item_indent = block_indent
+                    + 1
+                    + content[1..]
+                        .bytes()
+                        .take_while(|b| matches!(b, b' ' | b'\t'))
+                        .count();
+                validate_yaml_aux_value(r, lines, idx, item_indent, depth + 1)?;
+                validate_yaml_mapping_at_indent(lines, idx, item_indent, depth + 1, Some(k))?;
+            } else {
+                validate_yaml_aux_value(after_dash, lines, idx, block_indent, depth + 1)?;
+            }
+        }
+        Ok(())
+    } else {
+        validate_yaml_mapping_at_indent(lines, idx, block_indent, depth, None)
+    }
+}
+
+fn validate_yaml_mapping_at_indent<'a>(
+    lines: &[&'a str],
+    idx: &mut usize,
+    map_indent: usize,
+    depth: usize,
+    initial_key: Option<&'a str>,
+) -> Result<(), InventoryAssetError> {
+    use InventoryAssetError::Unsupported;
+    let mut seen_keys = std::collections::BTreeSet::new();
+    if let Some(key) = initial_key {
+        seen_keys.insert(key);
+    }
+    while {
+        skip_yaml_blank_and_comments(lines, idx);
+        *idx < lines.len()
+    } {
+        let line = lines[*idx];
+        let indent = yaml_line_indent(line)?;
+        if indent < map_indent {
+            break;
+        }
+        if indent > map_indent {
+            return Err(Unsupported);
+        }
+        let content = &line[indent..];
+        let (key, rest) = content.split_once(':').ok_or(Unsupported)?;
+        if !valid_yaml_aux_key(key)
+            || (!rest.is_empty() && !rest.starts_with([' ', '\t']))
+            || !seen_keys.insert(key)
+        {
+            return Err(Unsupported);
+        }
+        *idx += 1;
+        validate_yaml_aux_value(rest, lines, idx, map_indent, depth + 1)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2004,6 +2465,133 @@ mod tests {
         assert_eq!(
             authored_agy_skill_fields(b"---\ndescription: unclosed\n", "fb"),
             Err(InventoryAssetError::Unsupported)
+        );
+        // Indented --- inside block scalar does not close frontmatter.
+        let (_, indented_delim) = authored_agy_skill_fields(
+            b"---\ndescription: |\n  First line\n  ---\n  Last line\n---\n",
+            "fb",
+        )
+        .unwrap();
+        assert_eq!(indented_delim, "First line --- Last line");
+        // Inline comments after quoted strings are accepted; `#` inside quotes is preserved.
+        let (_, quoted_comment) = authored_agy_skill_fields(
+            b"---\ndescription: \"Review #1 changes\" # rationale\n---\n",
+            "fb",
+        )
+        .unwrap();
+        assert_eq!(quoted_comment, "Review #1 changes");
+        let (_, single_quoted_comment) =
+            authored_agy_skill_fields(b"---\ndescription: 'It''s #2' # comment\n---\n", "fb")
+                .unwrap();
+        assert_eq!(single_quoted_comment, "It's #2");
+        // Unquoted booleans/numbers are rejected; quoted "true" stays valid.
+        for non_str in [
+            b"---\ndescription: true\n---\n".as_slice(),
+            b"---\ndescription: 42\n---\n",
+            b"---\ndescription: 3.14\n---\n",
+            b"---\nname: false\ndescription: ok\n---\n",
+        ] {
+            assert_eq!(
+                authored_agy_skill_fields(non_str, "fb"),
+                Err(InventoryAssetError::Unsupported)
+            );
+        }
+        assert_eq!(
+            authored_agy_skill_fields(b"---\ndescription: \"true\"\n---\n", "fb")
+                .unwrap()
+                .1,
+            "true"
+        );
+        // Malformed auxiliary YAML fails closed with Unsupported.
+        for bad_aux in [
+            b"---\ndescription: valid skill\nmetadata: [unterminated\n---\n".as_slice(),
+            b"---\ndescription: valid skill\nmetadata: \"unclosed\n---\n",
+            b"---\ndescription: valid skill\nmetadata:\n  broken line\n---\n",
+        ] {
+            assert_eq!(
+                authored_agy_skill_fields(bad_aux, "fb"),
+                Err(InventoryAssetError::Unsupported)
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_planner_handles_skill_md_dir_pins_subdirs_skips_node_modules_and_checks_outer_plugins()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join(".gemini/config");
+        let repo = dir.path().join("repo");
+        let sub = repo.join("sub");
+        mkdir_700(&cfg);
+        mkdir_700(&sub.join(".agents"));
+
+        // T8: A directory literally named `SKILL.md` is planned as a directory root, not a file.
+        mkdir_700(&sub.join("dir-skill/SKILL.md/review"));
+        write_600(
+            &sub.join("dir-skill/SKILL.md/review/SKILL.md"),
+            b"---\ndescription: nested inside SKILL.md dir\n---\n",
+        );
+        // T9 & T11 & T17: `shared/group` (no plugin.json) is pinned in inspected_dirs;
+        // `shared/node_modules/link` symlink is skipped; `shared/enabled_p` records Plugin scope.
+        mkdir_700(&sub.join("shared/group"));
+        mkdir_700(&sub.join("shared/node_modules"));
+        symlink(&cfg, sub.join("shared/node_modules/pkg-link")).unwrap();
+        mkdir_700(&sub.join("shared/enabled_p/skills/s1"));
+        write_600(&sub.join("shared/enabled_p/plugin.json"), b"{}\n");
+        write_600(
+            &sub.join("shared/enabled_p/skills/s1/SKILL.md"),
+            b"---\ndescription: enabled plugin skill\n---\n",
+        );
+        // T12: Direct skill inside enabled `inner` enclosed by disabled `outer` is excluded.
+        mkdir_700(&sub.join("outer/inner/skills/review"));
+        write_600(&sub.join("outer/plugin.json"), b"{\"disabled\":true}\n");
+        write_600(&sub.join("outer/inner/plugin.json"), b"{}\n");
+        let nested_direct = sub.join("outer/inner/skills/review/SKILL.md");
+        write_600(&nested_direct, b"---\ndescription: blocked by outer\n---\n");
+
+        write_600(
+            &sub.join(".agents/skills.json"),
+            br#"{"entries":[{"path":"dir-skill/SKILL.md"},{"path":"shared"},{"path":"outer/inner/skills/review/SKILL.md"}]}"#,
+        );
+
+        let plan = agy_finite_asset_plan(&cfg, &repo, &sub).unwrap();
+        assert!(plan.selections_observed);
+        assert!(plan.roots.iter().any(|r| {
+            r.root == sub.join("dir-skill/SKILL.md")
+                && r.resource_kind == AgyResourceKind::ManifestSkills
+        }));
+        assert!(
+            plan.inspected_dirs
+                .iter()
+                .any(|(p, id)| p == &sub.join("shared/group") && id.is_some())
+        );
+        assert_eq!(
+            plan.plugin_dir_scopes.get(&sub.join("shared/enabled_p")),
+            Some(&InventorySourceScope::Plugin {
+                plugin_id: "enabled_p".into()
+            })
+        );
+        assert!(!plan.skill_files.iter().any(|(_, p)| p == &nested_direct));
+        assert!(plan.excluded_plugin_dirs.contains(&sub.join("outer")));
+
+        // T10: Item budget bounds planning when a selected directory holds many ordinary files.
+        let crowded = sub.join("crowded");
+        mkdir_700(&crowded);
+        for idx in 0..20 {
+            write_600(&crowded.join(format!("f{idx}.txt")), b"x");
+        }
+        write_600(
+            &sub.join(".agents/skills.json"),
+            br#"{"entries":[{"path":"crowded"}]}"#,
+        );
+        let mut tight = AgyPlanBudget {
+            remaining_bytes: 1024 * 1024,
+            remaining_items: 15,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        assert_eq!(
+            agy_finite_asset_plan_with_budget(&cfg, &repo, &sub, &mut tight),
+            Err(AgyPlanError::Budget)
         );
     }
 }
