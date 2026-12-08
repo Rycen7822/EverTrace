@@ -298,6 +298,19 @@ impl EvidenceSourceKind {
     pub const fn is_host_hook(self) -> bool {
         matches!(self, Self::CodexHook | Self::PiHook | Self::AgyHook)
     }
+
+    pub const fn hook_identity_domain(self) -> Option<&'static str> {
+        match self {
+            Self::CodexHook => Some("native-hook-delivery-v1"),
+            Self::PiHook => Some("pi-hook-delivery-v1"),
+            Self::AgyHook => Some("agy-hook-delivery-v1"),
+            _ => None,
+        }
+    }
+
+    pub fn matches_hook_identity_domain(self, domain: &str) -> bool {
+        self.hook_identity_domain() == Some(domain)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

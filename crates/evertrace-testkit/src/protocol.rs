@@ -410,10 +410,34 @@ pub struct DynamicProviderStub {
     calls: std::sync::Arc<std::sync::Mutex<Vec<CapturedProviderCall>>>,
     shutdown: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+    paused: std::sync::Arc<tokio::sync::Notify>,
 }
 
+type PausePredicate = Box<dyn Fn(&CapturedProviderCall) -> bool + Send + 'static>;
+
 impl DynamicProviderStub {
-    pub async fn spawn<F>(mut handler: F) -> Self
+    pub async fn spawn<F>(handler: F) -> Self
+    where
+        F: FnMut(&CapturedProviderCall) -> serde_json::Value + Send + 'static,
+    {
+        Self::spawn_inner(handler, None, None).await
+    }
+
+    pub async fn spawn_paused<P, F>(pause_when: P, handler: F) -> (Self, oneshot::Sender<()>)
+    where
+        P: Fn(&CapturedProviderCall) -> bool + Send + 'static,
+        F: FnMut(&CapturedProviderCall) -> serde_json::Value + Send + 'static,
+    {
+        let (release_tx, gate_rx) = oneshot::channel();
+        let stub = Self::spawn_inner(handler, Some(Box::new(pause_when)), Some(gate_rx)).await;
+        (stub, release_tx)
+    }
+
+    async fn spawn_inner<F>(
+        mut handler: F,
+        pause_when: Option<PausePredicate>,
+        mut gate: Option<oneshot::Receiver<()>>,
+    ) -> Self
     where
         F: FnMut(&CapturedProviderCall) -> serde_json::Value + Send + 'static,
     {
@@ -421,6 +445,8 @@ impl DynamicProviderStub {
         let address = listener.local_addr().unwrap();
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = std::sync::Arc::clone(&calls);
+        let paused = std::sync::Arc::new(tokio::sync::Notify::new());
+        let paused_bg = std::sync::Arc::clone(&paused);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             loop {
@@ -476,8 +502,14 @@ impl DynamicProviderStub {
                     system_prompt,
                     user_input,
                 };
+                recorded.lock().unwrap().push(call.clone());
+                if pause_when.as_ref().is_some_and(|pred| pred(&call)) {
+                    paused_bg.notify_one();
+                    if let Some(gate_rx) = gate.take() {
+                        let _ = gate_rx.await;
+                    }
+                }
                 let content_json = handler(&call);
-                recorded.lock().unwrap().push(call);
                 let envelope = serde_json::to_vec(&serde_json::json!({
                     "choices": [{"message": {"content": content_json.to_string()}}],
                     "usage": {"prompt_tokens": 17, "completion_tokens": 5}
@@ -501,7 +533,12 @@ impl DynamicProviderStub {
             calls,
             shutdown: Some(shutdown_tx),
             task,
+            paused,
         }
+    }
+
+    pub async fn wait_paused(&self) {
+        self.paused.notified().await;
     }
 
     pub fn call_count(&self) -> usize {

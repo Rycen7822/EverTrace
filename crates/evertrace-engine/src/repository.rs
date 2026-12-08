@@ -23,9 +23,9 @@ pub(crate) use access::{
     read_inventory_before, read_procedure_historical_inventory, record_trust_revocations,
     repository_read_assessment, repository_read_gate, row_repository_contexts_from_scopes,
 };
-pub(crate) use host_context::NativeHostContext;
-pub use host_context::{
-    NativeHostPeer, observe_verified_agy_hook_config_root, observe_verified_pi_hook_config_root,
+pub use host_context::NativeHostPeer;
+pub(crate) use host_context::{
+    NativeHostContext, observe_verified_agy_hook_config_root, observe_verified_pi_hook_config_root,
 };
 
 pub fn is_pi_transcript_path(path: &str) -> bool {
@@ -34,6 +34,30 @@ pub fn is_pi_transcript_path(path: &str) -> bool {
 
 pub fn is_agy_transcript_path(path: &str) -> bool {
     evertrace_agy::session_import::agy_session_path(path).is_ok()
+}
+
+pub fn resolve_disk_transcript_path(path: &str) -> std::path::PathBuf {
+    evertrace_agy::session_import::canonical_agy_transcript_path(path)
+        .unwrap_or_else(|_| std::path::PathBuf::from(path))
+}
+
+pub fn merge_verified_hook_config_root(
+    report: &mut evertrace_codex::CodexCapabilities,
+    peer: NativeHostPeer,
+    transcript_path: &str,
+    data_dir: &std::path::Path,
+    config_path: &std::path::Path,
+    deadline: std::time::Instant,
+) -> bool {
+    if is_pi_transcript_path(transcript_path) {
+        return observe_verified_pi_hook_config_root(peer, data_dir, config_path, deadline)
+            .is_some_and(|dir| report.merge_verified_pi_config_root(&dir).is_ok());
+    }
+    if is_agy_transcript_path(transcript_path) {
+        return observe_verified_agy_hook_config_root(peer, data_dir, config_path, deadline)
+            .is_some_and(|dir| report.merge_verified_agy_config_root(&dir).is_ok());
+    }
+    false
 }
 pub(crate) use session_catalog::{
     SESSION_ROOT_PROBE_BUDGET, freeze_native_namespace, read_report_path_trust_before,

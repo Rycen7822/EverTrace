@@ -1,4 +1,4 @@
-//! Read-only parser and nearest-ancestor evaluator for Antigravity workspace trust:
+//! Read-only parser, cache stamp prober, and nearest-ancestor evaluator for Antigravity workspace trust:
 //! - `<gemini_dir>/antigravity-cli/settings.json` (`trustedWorkspaces`)
 //! - `<gemini_dir>/config/projects/*.json` (`projectResources.resources[].{gitFolder.folderUri, folderUri}`)
 //!
@@ -8,6 +8,7 @@
 use std::{
     collections::BTreeSet,
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -16,12 +17,15 @@ use evertrace_codex::install::current_uid;
 use serde_json::Value;
 
 use crate::{
-    SafeMetaError, check_safe_optional_dir_boundary, decode_file_uri, normalize_lexical_absolute,
-    read_safe_optional_bounded_file,
+    SafeMetaError, check_safe_dir, check_safe_file, check_safe_optional_dir_boundary,
+    decode_file_uri, normalize_lexical_absolute, read_safe_optional_bounded_file,
 };
 
 const MAX_TRUST_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_PROJECT_FILES: usize = 512;
+
+type DirStamp = (u64, u64, i64, i64, u32, u32);
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64, u32, u32);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrustStoreError {
@@ -52,13 +56,24 @@ pub struct AgyProjectTrustEvidence {
     pub matched_path: Option<PathBuf>,
 }
 
+/// Metadata snapshot of AGY trust directories and JSON files for cache invalidation
+/// and before/after TOCTOU verification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgyTrustStamp {
+    cli_dir: Option<DirStamp>,
+    settings_file: Option<FileStamp>,
+    config_dir: Option<DirStamp>,
+    projects_dir: Option<DirStamp>,
+    project_files: Vec<(String, FileStamp)>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AgyTrustStore {
     trusted_roots: BTreeSet<PathBuf>,
 }
 
 impl AgyTrustStore {
-    pub fn parse_settings_json(bytes: &[u8]) -> Result<Self, TrustStoreError> {
+    fn parse_settings_json(bytes: &[u8]) -> Result<Self, TrustStoreError> {
         let root = parse_json_object(bytes)?;
         let mut store = Self::default();
         let Some(raw_list) = root.get("trustedWorkspaces") else {
@@ -77,7 +92,7 @@ impl AgyTrustStore {
         Ok(store)
     }
 
-    pub fn parse_project_json(bytes: &[u8]) -> Result<Vec<PathBuf>, TrustStoreError> {
+    pub(crate) fn parse_project_json(bytes: &[u8]) -> Result<Vec<PathBuf>, TrustStoreError> {
         let root = parse_json_object(bytes)?;
         let Some(resources) = root
             .get("projectResources")
@@ -113,33 +128,10 @@ impl AgyTrustStore {
         Ok(out)
     }
 
-    pub fn read_from_gemini_dir(gemini_dir: &Path) -> Result<Self, TrustStoreError> {
-        let dir_str = gemini_dir.to_str().ok_or(TrustStoreError::UnsafePath)?;
-        let norm = normalize_lexical_absolute(dir_str).ok_or(TrustStoreError::UnsafePath)?;
-        let cli_dir = norm.join("antigravity-cli");
-        let config_dir = norm.join("config");
-        Self::read_from_roots(Some(&cli_dir), Some(&config_dir))
-    }
-
-    pub fn read_from_roots(
-        cli_dir: Option<&Path>,
-        config_dir: Option<&Path>,
-    ) -> Result<Self, TrustStoreError> {
-        Self::read_from_roots_inner(cli_dir, config_dir, None)
-    }
-
     pub fn read_from_roots_before(
         cli_dir: Option<&Path>,
         config_dir: Option<&Path>,
         deadline: Instant,
-    ) -> Result<Self, TrustStoreError> {
-        Self::read_from_roots_inner(cli_dir, config_dir, Some(deadline))
-    }
-
-    fn read_from_roots_inner(
-        cli_dir: Option<&Path>,
-        config_dir: Option<&Path>,
-        deadline: Option<Instant>,
     ) -> Result<Self, TrustStoreError> {
         check_deadline(deadline)?;
         let uid = current_uid().map_err(|_| TrustStoreError::Io)?;
@@ -148,21 +140,15 @@ impl AgyTrustStore {
             check_deadline(deadline)?;
             if let Some(bytes) = read_safe_optional_file(cli, &cli.join("settings.json"), uid)? {
                 check_deadline(deadline)?;
-                store.merge(Self::parse_settings_json(&bytes)?);
+                store
+                    .trusted_roots
+                    .extend(Self::parse_settings_json(&bytes)?.trusted_roots);
             }
         }
         if let Some(config) = config_dir {
             read_projects_dir(config, uid, deadline, &mut store)?;
         }
         Ok(store)
-    }
-
-    pub fn merge(&mut self, other: Self) {
-        self.trusted_roots.extend(other.trusted_roots);
-    }
-
-    pub fn insert_trusted_path(&mut self, path: PathBuf) {
-        self.trusted_roots.insert(path);
     }
 
     pub fn lookup(&self, cwd: &Path) -> Result<AgyProjectTrustEvidence, TrustStoreError> {
@@ -181,14 +167,119 @@ impl AgyTrustStore {
             matched_path: None,
         })
     }
+}
 
-    pub fn is_empty(&self) -> bool {
-        self.trusted_roots.is_empty()
+/// Probes metadata stamps and evidence refs for AGY trust roots (`cli_dir/settings.json`
+/// and `config_dir/projects/*.json`), enforcing ownership (`current_uid`), `mode & 0o022 == 0`,
+/// non-symlink ancestors/files, `MAX_PROJECT_FILES`, and `deadline`.
+/// Absent optional directories/files are ignored (matching `read_from_roots_before`).
+pub fn probe_trust_stamp(
+    cli_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+    deadline: Instant,
+) -> Result<(AgyTrustStamp, Vec<String>), TrustStoreError> {
+    check_deadline(deadline)?;
+    let uid = current_uid().map_err(|_| TrustStoreError::Io)?;
+    let mut evidence_refs = Vec::new();
+
+    let mut cli_dir_stamp = None;
+    let mut settings_file = None;
+    if let Some(cli) = cli_dir
+        && let Some(dir_meta) =
+            check_safe_optional_dir_boundary(cli, &[uid]).map_err(map_read_file_err)?
+    {
+        cli_dir_stamp = Some(dir_stamp(&dir_meta));
+        match check_safe_file(&cli.join("settings.json"), &[uid]) {
+            Ok(file_meta) => {
+                evidence_refs.push(format!(
+                    "agy_trust_settings:{}:{}",
+                    file_meta.dev(),
+                    file_meta.ino()
+                ));
+                settings_file = Some(file_stamp(&file_meta));
+            }
+            Err(SafeMetaError::NotFound) => {}
+            Err(error) => return Err(map_read_file_err(error)),
+        }
     }
 
-    pub fn trusted_roots(&self) -> &BTreeSet<PathBuf> {
-        &self.trusted_roots
+    let mut config_dir_stamp = None;
+    let mut projects_dir_stamp = None;
+    let mut project_files = Vec::new();
+    if let Some(config) = config_dir
+        && let Some(cfg_meta) =
+            check_safe_optional_dir_boundary(config, &[uid]).map_err(map_read_file_err)?
+    {
+        config_dir_stamp = Some(dir_stamp(&cfg_meta));
+        let projects_path = config.join("projects");
+        match check_safe_dir(&projects_path, &[uid]) {
+            Ok(proj_meta) => {
+                evidence_refs.push(format!(
+                    "agy_trust_projects:{}:{}",
+                    proj_meta.dev(),
+                    proj_meta.ino()
+                ));
+                projects_dir_stamp = Some(dir_stamp(&proj_meta));
+                for entry_res in fs::read_dir(&projects_path).map_err(|_| TrustStoreError::Io)? {
+                    check_deadline(deadline)?;
+                    let entry = entry_res.map_err(|_| TrustStoreError::Io)?;
+                    let path = entry.path();
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                        continue;
+                    }
+                    if project_files.len() >= MAX_PROJECT_FILES {
+                        return Err(TrustStoreError::Oversize);
+                    }
+                    let file_meta = check_safe_file(&path, &[uid]).map_err(map_read_file_err)?;
+                    let name = entry
+                        .file_name()
+                        .to_str()
+                        .ok_or(TrustStoreError::UnsafePath)?
+                        .to_owned();
+                    project_files.push((name, file_stamp(&file_meta)));
+                }
+                project_files.sort_by(|left, right| left.0.cmp(&right.0));
+            }
+            Err(SafeMetaError::NotFound) => {}
+            Err(error) => return Err(map_read_file_err(error)),
+        }
     }
+
+    Ok((
+        AgyTrustStamp {
+            cli_dir: cli_dir_stamp,
+            settings_file,
+            config_dir: config_dir_stamp,
+            projects_dir: projects_dir_stamp,
+            project_files,
+        },
+        evidence_refs,
+    ))
+}
+
+fn dir_stamp(meta: &fs::Metadata) -> DirStamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.mode(),
+        meta.uid(),
+    )
+}
+
+fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.mode(),
+        meta.uid(),
+    )
 }
 
 fn parse_json_object(bytes: &[u8]) -> Result<serde_json::Map<String, Value>, TrustStoreError> {
@@ -227,8 +318,8 @@ fn read_safe_optional_file(
         .map_err(map_read_file_err)
 }
 
-fn check_deadline(deadline: Option<Instant>) -> Result<(), TrustStoreError> {
-    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+fn check_deadline(deadline: Instant) -> Result<(), TrustStoreError> {
+    if Instant::now() >= deadline {
         return Err(TrustStoreError::Deadline);
     }
     Ok(())
@@ -237,7 +328,7 @@ fn check_deadline(deadline: Option<Instant>) -> Result<(), TrustStoreError> {
 fn read_projects_dir(
     config_dir: &Path,
     uid: u32,
-    deadline: Option<Instant>,
+    deadline: Instant,
     store: &mut AgyTrustStore,
 ) -> Result<(), TrustStoreError> {
     check_deadline(deadline)?;
@@ -277,35 +368,41 @@ fn read_projects_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use crate::test_support::{mkdir_700, write_600};
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        time::Duration,
+    };
 
-    fn mkdir_700(path: &Path) {
-        fs::create_dir_all(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    fn read_from_gemini_dir(gemini: &Path) -> Result<AgyTrustStore, TrustStoreError> {
+        let cli = gemini.join("antigravity-cli");
+        let config = gemini.join("config");
+        AgyTrustStore::read_from_roots_before(
+            Some(&cli),
+            Some(&config),
+            Instant::now() + Duration::from_secs(5),
+        )
     }
 
     #[test]
-    fn nearest_ancestor_lookup_merges_settings_and_project_resources() {
+    fn nearest_ancestor_lookup_merges_settings_and_project_resources_and_stamps() {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let gemini = dir.path().join(".gemini");
         let cli = gemini.join("antigravity-cli");
-        let projects = gemini.join("config/projects");
-        mkdir_700(&gemini);
-        mkdir_700(&cli);
-        mkdir_700(&gemini.join("config"));
-        mkdir_700(&projects);
+        let config = gemini.join("config");
+        let projects = config.join("projects");
+        for path in [&gemini, &cli, &config, &projects] {
+            mkdir_700(path);
+        }
 
         let settings = cli.join("settings.json");
-        fs::write(
+        write_600(
             &settings,
             br#"{"trustedWorkspaces":["/work/root/","C:\\win\\ignored","file:///work/uri%20repo"]}"#,
-        )
-        .unwrap();
-        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
-
+        );
         let proj_a = projects.join("p1.json");
-        fs::write(
+        write_600(
             &proj_a,
             br#"{
                 "id": "p1",
@@ -317,11 +414,17 @@ mod tests {
                     ]
                 }
             }"#,
-        )
-        .unwrap();
-        fs::set_permissions(&proj_a, fs::Permissions::from_mode(0o600)).unwrap();
+        );
 
-        let store = AgyTrustStore::read_from_gemini_dir(&gemini).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (stamp1, refs1) = probe_trust_stamp(Some(&cli), Some(&config), deadline).unwrap();
+        assert_eq!(refs1.len(), 2);
+        assert!(refs1[0].starts_with("agy_trust_settings:"));
+        assert!(refs1[1].starts_with("agy_trust_projects:"));
+        let (stamp2, _) = probe_trust_stamp(Some(&cli), Some(&config), deadline).unwrap();
+        assert_eq!(stamp1, stamp2);
+
+        let store = read_from_gemini_dir(&gemini).unwrap();
         let nearest = store
             .lookup(Path::new("/work/root/evertrace/crates"))
             .unwrap();
@@ -346,18 +449,28 @@ mod tests {
         assert_eq!(unknown.decision, AgyTrustDecision::Unknown);
         assert!(!unknown.decision.is_trusted());
         assert_eq!(unknown.matched_path, None);
+
+        write_600(&settings, br#"{"trustedWorkspaces":["/work/changed"]}"#);
+        let (stamp3, _) = probe_trust_stamp(Some(&cli), Some(&config), deadline).unwrap();
+        assert_ne!(stamp1, stamp3);
     }
 
     #[test]
-    fn read_rejects_symlinks_invalid_json_and_unsafe_lookup_paths() {
+    fn read_and_stamp_reject_symlinks_invalid_json_and_unsafe_lookup_paths() {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let gemini = dir.path().join(".gemini");
         mkdir_700(&gemini);
 
-        // Absent subdirectories yield an empty store without error.
-        let empty = AgyTrustStore::read_from_gemini_dir(&gemini).unwrap();
-        assert!(empty.is_empty());
+        let empty = read_from_gemini_dir(&gemini).unwrap();
+        assert!(empty.trusted_roots.is_empty());
+        let (_, empty_refs) = probe_trust_stamp(
+            Some(&gemini.join("antigravity-cli")),
+            Some(&gemini.join("config")),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(empty_refs.is_empty());
         assert_eq!(
             empty.lookup(Path::new("/work/../escape")),
             Err(TrustStoreError::UnsafePath)
@@ -367,14 +480,17 @@ mod tests {
             Err(TrustStoreError::UnsafePath)
         );
 
-        // Symlinked settings.json is rejected fail-closed.
         let cli = gemini.join("antigravity-cli");
         mkdir_700(&cli);
         let outside = dir.path().join("outside.json");
         fs::write(&outside, br#"{"trustedWorkspaces":["/work"]}"#).unwrap();
         symlink(&outside, cli.join("settings.json")).unwrap();
         assert_eq!(
-            AgyTrustStore::read_from_gemini_dir(&gemini),
+            read_from_gemini_dir(&gemini),
+            Err(TrustStoreError::UnsafePath)
+        );
+        assert_eq!(
+            probe_trust_stamp(Some(&cli), None, Instant::now() + Duration::from_secs(5)),
             Err(TrustStoreError::UnsafePath)
         );
 

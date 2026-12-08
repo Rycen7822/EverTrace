@@ -287,6 +287,18 @@ impl CodexCapabilities {
         merge_verified_config_root(&mut self.verified_agy_config_roots, path)
     }
 
+    pub fn merge_from(&mut self, incoming: Self) {
+        for root in incoming.session_catalog_roots {
+            self.merge_session_root(root);
+        }
+        for root in incoming.verified_pi_config_roots {
+            let _ = self.merge_verified_pi_config_root(Path::new(&root));
+        }
+        for root in incoming.verified_agy_config_roots {
+            let _ = self.merge_verified_agy_config_root(Path::new(&root));
+        }
+    }
+
     pub fn merge_session_root(&mut self, root: SessionCatalogRootResult) {
         if root.canonical_absolute_path.is_none() {
             self.session_catalog_roots

@@ -532,6 +532,72 @@ pub fn stage_unit_and_config_edits(
     Ok((unit_edit_index, unit_exists))
 }
 
+pub fn format_mcp_locator_args(
+    config: &Path,
+    host: Option<(&Path, &Path)>,
+) -> Result<Vec<String>, InstallError> {
+    let config_str = config.to_str().ok_or(InstallError::InvalidType)?;
+    if !crate::binding::valid_lexical_absolute_path(config_str) {
+        return Err(InstallError::InvalidType);
+    }
+    let mut args = vec!["--config".into(), config_str.into(), "--mcp".into()];
+    if let Some((executable, host_config)) = host {
+        let exe_str = executable.to_str().ok_or(InstallError::InvalidType)?;
+        let host_cfg_str = host_config.to_str().ok_or(InstallError::InvalidType)?;
+        if !crate::binding::valid_lexical_absolute_path(exe_str)
+            || !crate::binding::valid_lexical_absolute_path(host_cfg_str)
+        {
+            return Err(InstallError::InvalidType);
+        }
+        args.extend([
+            "--host-executable".into(),
+            exe_str.into(),
+            "--host-config".into(),
+            host_cfg_str.into(),
+        ]);
+    }
+    Ok(args)
+}
+
+pub fn parse_mcp_locator_args(
+    args: &[&str],
+    expected_config: Option<&Path>,
+    expected_host_config: Option<&Path>,
+) -> Result<(PathBuf, Option<(PathBuf, PathBuf)>), InstallError> {
+    use crate::binding::valid_lexical_absolute_path;
+    match args {
+        ["--config", cfg, "--mcp"] if valid_lexical_absolute_path(cfg) => {
+            let cfg_path = PathBuf::from(cfg);
+            if expected_config.is_some_and(|expected| expected != cfg_path.as_path()) {
+                return Err(InstallError::InvalidType);
+            }
+            Ok((cfg_path, None))
+        }
+        [
+            "--config",
+            cfg,
+            "--mcp",
+            "--host-executable",
+            exe,
+            "--host-config",
+            host_cfg,
+        ] if valid_lexical_absolute_path(cfg)
+            && valid_lexical_absolute_path(exe)
+            && valid_lexical_absolute_path(host_cfg) =>
+        {
+            let cfg_path = PathBuf::from(cfg);
+            let host_cfg_path = PathBuf::from(host_cfg);
+            if expected_config.is_some_and(|expected| expected != cfg_path.as_path())
+                || expected_host_config.is_some_and(|expected| expected != host_cfg_path.as_path())
+            {
+                return Err(InstallError::InvalidType);
+            }
+            Ok((cfg_path, Some((PathBuf::from(exe), host_cfg_path))))
+        }
+        _ => Err(InstallError::InvalidType),
+    }
+}
+
 fn wiring_with_host(
     data_root: &Path,
     hook: &Path,
@@ -546,25 +612,12 @@ fn wiring_with_host(
     .map_err(|_| InstallError::InvalidType)?;
     mcp["mcp_servers"]["evertrace"]["command"] =
         toml::Value::String(cli.to_str().ok_or(InstallError::InvalidType)?.into());
-    mcp["mcp_servers"]["evertrace"]["args"][1] =
-        toml::Value::String(config.to_str().ok_or(InstallError::InvalidType)?.into());
-    mcp["mcp_servers"]["evertrace"]["args"][2] = toml::Value::String("--mcp".into());
-    if let Some((executable, host_config)) = host {
-        if !executable.is_absolute() || !host_config.is_absolute() {
-            return Err(InstallError::InvalidType);
-        }
-        let args = mcp["mcp_servers"]["evertrace"]["args"]
-            .as_array_mut()
-            .ok_or(InstallError::InvalidType)?;
-        for value in [
-            "--host-executable",
-            executable.to_str().ok_or(InstallError::InvalidType)?,
-            "--host-config",
-            host_config.to_str().ok_or(InstallError::InvalidType)?,
-        ] {
-            args.push(toml::Value::String(value.into()));
-        }
-    }
+    mcp["mcp_servers"]["evertrace"]["args"] = toml::Value::Array(
+        format_mcp_locator_args(config, host)?
+            .into_iter()
+            .map(toml::Value::String)
+            .collect(),
+    );
     let mut hooks: serde_json::Value = serde_json::from_str(include_str!(
         "../../../packaging/codex/hooks.v1.template.json"
     ))
@@ -1007,21 +1060,7 @@ fn wiring_host_locator(bytes: &[u8]) -> Result<Option<(PathBuf, PathBuf)>, Insta
         .map(toml::Value::as_str)
         .collect::<Option<Vec<_>>>()
         .ok_or(InstallError::InvalidType)?;
-    match args.as_slice() {
-        ["--config", _, "--mcp"] => Ok(None),
-        [
-            "--config",
-            _,
-            "--mcp",
-            "--host-executable",
-            executable,
-            "--host-config",
-            config,
-        ] if Path::new(executable).is_absolute() && Path::new(config).is_absolute() => {
-            Ok(Some((PathBuf::from(executable), PathBuf::from(config))))
-        }
-        _ => Err(InstallError::InvalidType),
-    }
+    parse_mcp_locator_args(&args, None, None).map(|(_, locator)| locator)
 }
 
 pub fn ensure_install_parent(path: &Path) -> Result<(), InstallError> {

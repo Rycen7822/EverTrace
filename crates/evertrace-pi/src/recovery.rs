@@ -129,7 +129,7 @@ pub fn classify_pi_bash_command(input: &PiBashCommandInput) -> DestructiveClassi
         || normalize_absolute(&input.worktree_root).as_deref()
             != Some(input.worktree_root.as_path())
     {
-        return unknown(fp, "ambiguous_worktree");
+        return DestructiveClassification::unknown(fp, "ambiguous_worktree");
     }
     let segments = split_bash_chain(&input.command, &input.cwd);
     classify_segments(fp, segments, input)
@@ -141,7 +141,7 @@ fn classify_segments(
     input: &PiBashCommandInput,
 ) -> DestructiveClassification {
     if segments.is_empty() {
-        return unsupported(fp, "empty_command");
+        return DestructiveClassification::unsupported(fp, "empty_command");
     }
 
     let mut matched_hits = Vec::new();
@@ -153,7 +153,7 @@ fn classify_segments(
                 // Preserve already-matched earlier destructive segments rather than dropping backup
                 // snapshots on chains like `git reset --hard && cargo test 2>&1 | tail -n 20`.
                 return if matched_hits.is_empty() {
-                    unknown(fp, reason)
+                    DestructiveClassification::unknown(fp, reason)
                 } else {
                     merge_matched_hits(fp, matched_hits)
                 };
@@ -168,7 +168,7 @@ fn classify_segments(
         match result.detection_status {
             DestructiveDetectionStatus::Unknown => {
                 return if matched_hits.is_empty() {
-                    unknown(fp, result.reason_code)
+                    DestructiveClassification::unknown(fp, result.reason_code)
                 } else {
                     merge_matched_hits(fp, matched_hits)
                 };
@@ -181,7 +181,7 @@ fn classify_segments(
     }
 
     if matched_hits.is_empty() {
-        return unsupported(fp, last_unsupported_reason);
+        return DestructiveClassification::unsupported(fp, last_unsupported_reason);
     }
     merge_matched_hits(fp, matched_hits)
 }
@@ -197,7 +197,7 @@ pub fn classify_pi_bash_pretool_candidate(
 ) -> DestructiveClassification {
     let fp = payload_fingerprint(payload);
     let Some((command, envelope_cwd)) = parse_pi_bash_payload(payload) else {
-        return unknown(fp, "untyped_or_complex_host_payload");
+        return DestructiveClassification::unknown(fp, "untyped_or_complex_host_payload");
     };
     classify_bash_pretool_command(fp, command, envelope_cwd, observed_cwd)
 }
@@ -211,10 +211,10 @@ pub fn classify_bash_pretool_command(
     if let Some(cwd) = envelope_cwd
         && Path::new(&cwd) != observed_cwd
     {
-        return unknown(fp, "host_cwd_mismatch");
+        return DestructiveClassification::unknown(fp, "host_cwd_mismatch");
     }
     let Some(norm_cwd) = normalize_absolute(observed_cwd) else {
-        return unknown(fp, "ambiguous_worktree");
+        return DestructiveClassification::unknown(fp, "ambiguous_worktree");
     };
     let segments = split_bash_chain(&command, &norm_cwd);
     let mut protected_paths = Vec::new();
@@ -387,13 +387,13 @@ pub fn classify_pi_custom_tool(
 ) -> DestructiveClassification {
     let fp = chain_fingerprint(&format!("pi_tool:{tool_name}"), cwd);
     if tool_name.is_empty() || tool_name == "bash" || is_pi_read_only_tool(tool_name) {
-        return unsupported(fp, "read_only_tool");
+        return DestructiveClassification::unsupported(fp, "read_only_tool");
     }
     if normalize_absolute(cwd).as_deref() != Some(cwd)
         || normalize_absolute(worktree_root).as_deref() != Some(worktree_root)
         || !cwd.starts_with(worktree_root)
     {
-        return unknown(fp, "ambiguous_worktree");
+        return DestructiveClassification::unknown(fp, "ambiguous_worktree");
     }
     DestructiveClassification {
         detection_status: DestructiveDetectionStatus::Matched,
@@ -421,15 +421,17 @@ pub fn classify_pi_pretool_candidate(
             if let Some(cwd) = cwd
                 && Path::new(&cwd) != observed_cwd
             {
-                return unknown(fp, "host_cwd_mismatch");
+                return DestructiveClassification::unknown(fp, "host_cwd_mismatch");
             }
             let Some(norm_cwd) = normalize_absolute(observed_cwd) else {
-                return unknown(fp, "ambiguous_worktree");
+                return DestructiveClassification::unknown(fp, "ambiguous_worktree");
             };
             classify_pi_custom_tool(&tool_name, &norm_cwd, Path::new("/"))
         }
-        Some(PiPretoolPayload::ReadOnly) => unsupported(fp, "read_only_tool"),
-        None => unknown(fp, "untyped_or_complex_host_payload"),
+        Some(PiPretoolPayload::ReadOnly) => {
+            DestructiveClassification::unsupported(fp, "read_only_tool")
+        }
+        None => DestructiveClassification::unknown(fp, "untyped_or_complex_host_payload"),
     }
 }
 
@@ -465,14 +467,14 @@ fn classify_segment(
     let fp = chain_fingerprint(&program, &effective_cwd);
     if !cwd_known {
         if prog_name == Some("git") {
-            return unknown(fp, "unknown_cwd");
+            return DestructiveClassification::unknown(fp, "unknown_cwd");
         }
         if matches!(prog_name, Some("rm" | "unlink" | "rmdir"))
             && extract_remove_targets(&args)
                 .into_iter()
                 .any(|target| !Path::new(target).is_absolute())
         {
-            return unknown(fp, "unknown_cwd");
+            return DestructiveClassification::unknown(fp, "unknown_cwd");
         }
     }
 
@@ -524,21 +526,31 @@ fn classify_recursive_rm(
                         match ch {
                             'r' | 'R' => recursive = true,
                             'f' | 'd' => {}
-                            _ => return unsupported(fp, "unsupported_remove_options"),
+                            _ => {
+                                return DestructiveClassification::unsupported(
+                                    fp,
+                                    "unsupported_remove_options",
+                                );
+                            }
                         }
                     }
                 }
-                _ => return unsupported(fp, "unsupported_remove_options"),
+                _ => {
+                    return DestructiveClassification::unsupported(
+                        fp,
+                        "unsupported_remove_options",
+                    );
+                }
             }
         } else {
             raw_targets.push(arg.as_str());
         }
     }
     if !recursive {
-        return unsupported(fp, "unsupported_remove_options");
+        return DestructiveClassification::unsupported(fp, "unsupported_remove_options");
     }
     if raw_targets.is_empty() {
-        return unsupported(fp, "missing_file_target");
+        return DestructiveClassification::unsupported(fp, "missing_file_target");
     }
 
     let mut class: Option<DestructiveClass> = None;
@@ -549,19 +561,19 @@ fn classify_recursive_rm(
             .components()
             .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
         {
-            return unknown(fp, "non_strict_file_target");
+            return DestructiveClassification::unknown(fp, "non_strict_file_target");
         }
         if value
             .bytes()
             .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'$'))
         {
-            return unknown(fp, "dynamic_file_target");
+            return DestructiveClassification::unknown(fp, "dynamic_file_target");
         }
         let Some(target) = resolve_path(cwd, Path::new(value)) else {
-            return unknown(fp, "dynamic_file_target");
+            return DestructiveClassification::unknown(fp, "dynamic_file_target");
         };
         if !target.starts_with(worktree_root) {
-            return unknown(fp, "target_outside_worktree");
+            return DestructiveClassification::unknown(fp, "target_outside_worktree");
         }
         for known in protected_paths {
             let Some(known_norm) = normalize_absolute(&known.path) else {
@@ -576,7 +588,7 @@ fn classify_recursive_rm(
                     }
                 };
                 if class.is_some_and(|current| current != candidate) {
-                    return unknown(fp, "mixed_destructive_classes");
+                    return DestructiveClassification::unknown(fp, "mixed_destructive_classes");
                 }
                 class = Some(candidate);
                 matched_paths.insert(known_norm);
@@ -585,7 +597,7 @@ fn classify_recursive_rm(
     }
 
     let Some(class) = class else {
-        return unsupported(fp, "file_not_in_supported_recovery_set");
+        return DestructiveClassification::unsupported(fp, "file_not_in_supported_recovery_set");
     };
     DestructiveClassification {
         detection_status: DestructiveDetectionStatus::Matched,
@@ -603,13 +615,13 @@ fn merge_matched_hits(
     hits: Vec<DestructiveClassification>,
 ) -> DestructiveClassification {
     let Some(first_worktree) = hits[0].target_worktree.clone() else {
-        return unknown(fp, "ambiguous_worktree");
+        return DestructiveClassification::unknown(fp, "ambiguous_worktree");
     };
     if hits
         .iter()
         .any(|hit| hit.target_worktree.as_ref() != Some(&first_worktree))
     {
-        return unknown(fp, "cross_worktree_ambiguity");
+        return DestructiveClassification::unknown(fp, "cross_worktree_ambiguity");
     }
 
     let mut scope: Option<UntrackedCaptureScope> = None;
@@ -619,7 +631,7 @@ fn merge_matched_hits(
 
     for hit in hits {
         let Some(class) = hit.destructive_class else {
-            return unknown(fp, "ambiguous_destructive_class");
+            return DestructiveClassification::unknown(fp, "ambiguous_destructive_class");
         };
         let hit_scope = if class == DestructiveClass::GitWorktreeRemove {
             UntrackedCaptureScope::StandardAndIgnored
@@ -644,7 +656,7 @@ fn merge_matched_hits(
 
     let class = chosen_class.expect("hits non-empty");
     if is_file_remove_class(class) && file_classes.len() > 1 {
-        return unknown(fp, "mixed_destructive_classes");
+        return DestructiveClassification::unknown(fp, "mixed_destructive_classes");
     }
     DestructiveClassification {
         detection_status: DestructiveDetectionStatus::Matched,
@@ -991,14 +1003,6 @@ fn payload_fingerprint(payload: &str) -> String {
     hash.update(b"evertrace.pi_bash_untyped_payload.v1\0");
     hash.update(payload.as_bytes());
     format!("{:x}", hash.finalize())
-}
-
-fn unknown(fingerprint: String, reason: &'static str) -> DestructiveClassification {
-    DestructiveClassification::unknown(fingerprint, reason)
-}
-
-fn unsupported(fingerprint: String, reason: &'static str) -> DestructiveClassification {
-    DestructiveClassification::unsupported(fingerprint, reason)
 }
 
 #[cfg(test)]

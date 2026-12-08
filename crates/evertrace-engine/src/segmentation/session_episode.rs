@@ -2120,24 +2120,11 @@ fn parse_pi_receipt_content(
                 }
                 "assistant" => {
                     let content = message.get("content")?;
-                    let text = extract_pi_text_only(content);
-                    let tool_calls = extract_pi_tool_calls(content);
-                    if let Some(mut text) = text {
-                        if need_tool_text && !tool_calls.is_empty() {
-                            text.push('\n');
-                            text.push_str(&tool_calls.join("\n"));
-                        }
-                        Some(ParsedReceiptContent::Message {
-                            role: "assistant",
-                            text,
-                        })
-                    } else if !tool_calls.is_empty() {
-                        Some(ParsedReceiptContent::Tool {
-                            text: need_tool_text.then(|| tool_calls.join("\n")),
-                        })
-                    } else {
-                        None
-                    }
+                    compose_assistant_content(
+                        extract_pi_text_only(content),
+                        extract_pi_tool_calls(content),
+                        need_tool_text,
+                    )
                 }
                 "toolResult" => {
                     let tool_name = message
@@ -2238,6 +2225,29 @@ fn extract_pi_text_only(content: &serde_json::Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+fn compose_assistant_content(
+    content: Option<String>,
+    tool_calls: Vec<String>,
+    need_tool_text: bool,
+) -> Option<ParsedReceiptContent> {
+    if let Some(mut text) = content {
+        if need_tool_text && !tool_calls.is_empty() {
+            text.push('\n');
+            text.push_str(&tool_calls.join("\n"));
+        }
+        Some(ParsedReceiptContent::Message {
+            role: "assistant",
+            text,
+        })
+    } else if !tool_calls.is_empty() {
+        Some(ParsedReceiptContent::Tool {
+            text: need_tool_text.then(|| tool_calls.join("\n")),
+        })
+    } else {
+        None
+    }
+}
+
 fn format_tool_call_entry(
     obj: &serde_json::Map<String, serde_json::Value>,
     args_key: &str,
@@ -2310,23 +2320,11 @@ fn parse_agy_receipt_content(
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
                 .map(ToOwned::to_owned);
-            let tool_calls = extract_agy_tool_calls(json.get("tool_calls"));
-            if let Some(mut text) = content {
-                if need_tool_text && !tool_calls.is_empty() {
-                    text.push('\n');
-                    text.push_str(&tool_calls.join("\n"));
-                }
-                Some(ParsedReceiptContent::Message {
-                    role: "assistant",
-                    text,
-                })
-            } else if !tool_calls.is_empty() {
-                Some(ParsedReceiptContent::Tool {
-                    text: need_tool_text.then(|| tool_calls.join("\n")),
-                })
-            } else {
-                None
-            }
+            compose_assistant_content(
+                content,
+                extract_agy_tool_calls(json.get("tool_calls")),
+                need_tool_text,
+            )
         }
         "GENERIC" => {
             let error = json

@@ -4038,6 +4038,90 @@ async fn direct_source_replacement_observation_does_not_inherit_historical_scope
     task.await.unwrap().unwrap();
 }
 
+fn user_item_completed_line(
+    session: &str,
+    timestamp: &str,
+    turn_id: &str,
+    item_id: &str,
+    text: &str,
+    completed_at_ms: i64,
+) -> String {
+    serde_json::json!({
+        "timestamp": timestamp,
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": session,
+            "turn_id": turn_id,
+            "item": {
+                "type": "UserMessage",
+                "id": item_id,
+                "content": [{
+                    "type": "text",
+                    "text": text,
+                    "text_elements": []
+                }]
+            },
+            "completed_at_ms": completed_at_ms
+        }
+    })
+    .to_string()
+}
+
+async fn append_and_drain_partial(
+    transcript: &std::path::Path,
+    lines: &[String],
+    catalog: &SessionCatalogService,
+    report: &evertrace_codex::CodexCapabilities,
+    scheduler: &evertrace_engine::BackgroundScheduler,
+    writer: &evertrace_engine::WriterHandle,
+    source: &str,
+) -> u64 {
+    use std::io::Write as _;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(transcript)
+        .unwrap();
+    for line in lines {
+        writeln!(file, "{line}").unwrap();
+    }
+    drop(file);
+    let end = fs::metadata(transcript).unwrap().len();
+    catalog.refresh(report).await.unwrap();
+    let mut current = writer
+        .session_import_context(source)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..8 {
+        if current.current.metadata.file_size == end
+            && current.current.body_state == SessionBodyState::Partial
+            && current.job.is_none()
+            && current
+                .watermark
+                .as_ref()
+                .is_some_and(|watermark| watermark.source_sequence == end)
+        {
+            break;
+        }
+        let running = scheduler.clone();
+        tokio::spawn(async move { running.run_once().await })
+            .await
+            .unwrap()
+            .unwrap();
+        current = writer
+            .session_import_context(source)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(current.current.metadata.file_size, end);
+    assert_eq!(current.current.body_state, SessionBodyState::Partial);
+    assert!(current.job.is_none());
+    assert_eq!(current.watermark.as_ref().unwrap().source_sequence, end);
+    end
+}
+
 #[tokio::test]
 async fn source_start_boundary_is_the_catalog_resolution_input() {
     source_start_boundary_is_the_catalog_resolution_input_body().await;
@@ -4056,7 +4140,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         jobs::SynthesisPlanner,
     };
     use evertrace_store::{WorkspaceResolutionKind, repository::RepositoryCurrentView};
-    use provider_stub::{CapturedProviderCall, DynamicProviderStub, ProviderStub};
+    use provider_stub::{DynamicProviderStub, ProviderStub};
     use std::io::Write as _;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -4457,93 +4541,38 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .collect::<Vec<_>>();
     assert_eq!(first_suffix_receipts.len(), 1);
     let first_suffix_ref = first_suffix_receipts[0].source_observation_id.to_string();
-    let method_suffix_line_2 = serde_json::json!({
-        "timestamp": "2026-10-06T00:02:11Z",
-        "type": "event_msg",
-        "payload": {
-            "type": "item_completed",
-            "thread_id": session,
-            "turn_id": "turn-after-start-method-2",
-            "item": {
-                "type": "UserMessage",
-                "id": "user-after-start-method-2",
-                "content": [{
-                    "type": "text",
-                    "text": concat!(
-                        "Staging check: build the replacement cache in a sibling ",
-                        "temporary directory and verify every manifest entry before atomic rename."
-                    ),
-                    "text_elements": []
-                }]
-            },
-            "completed_at_ms": 1_791_244_931_000_i64
-        }
-    })
-    .to_string();
-    let method_suffix_line_3 = serde_json::json!({
-        "timestamp": "2026-10-06T00:02:21Z",
-        "type": "event_msg",
-        "payload": {
-            "type": "item_completed",
-            "thread_id": session,
-            "turn_id": "turn-after-start-method-3",
-            "item": {
-                "type": "UserMessage",
-                "id": "user-after-start-method-3",
-                "content": [{
-                    "type": "text",
-                    "text": concat!(
-                        "Rollback verification check: abort atomic replacement whenever any ",
-                        "expected manifest entry is missing so the live repository cache remains untouched."
-                    ),
-                    "text_elements": []
-                }]
-            },
-            "completed_at_ms": 1_791_244_941_000_i64
-        }
-    })
-    .to_string();
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .open(&transcript)
-        .unwrap();
-    writeln!(file, "{method_suffix_line_2}").unwrap();
-    writeln!(file, "{method_suffix_line_3}").unwrap();
-    drop(file);
-    let post_method_end = fs::metadata(&transcript).unwrap().len();
-    catalog.refresh(&start_report).await.unwrap();
-    let mut method_ready = writer
-        .session_import_context(&source)
-        .await
-        .unwrap()
-        .unwrap();
-    for _ in 0..8 {
-        if method_ready.current.body_state == SessionBodyState::Partial
-            && method_ready.job.is_none()
-            && method_ready
-                .watermark
-                .as_ref()
-                .is_some_and(|watermark| watermark.source_sequence == post_method_end)
-        {
-            break;
-        }
-        let running_scheduler = scheduler.clone();
-        tokio::spawn(async move { running_scheduler.run_once().await })
-            .await
-            .unwrap()
-            .unwrap();
-        method_ready = writer
-            .session_import_context(&source)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-    assert_eq!(method_ready.current.body_state, SessionBodyState::Partial);
-    assert!(method_ready.job.is_none());
-    assert_eq!(
-        method_ready.watermark.as_ref().unwrap().source_sequence,
-        post_method_end
+    let method_suffix_line_2 = user_item_completed_line(
+        session,
+        "2026-10-06T00:02:11Z",
+        "turn-after-start-method-2",
+        "user-after-start-method-2",
+        concat!(
+            "Staging check: build the replacement cache in a sibling ",
+            "temporary directory and verify every manifest entry before atomic rename."
+        ),
+        1_791_244_931_000_i64,
     );
+    let method_suffix_line_3 = user_item_completed_line(
+        session,
+        "2026-10-06T00:02:21Z",
+        "turn-after-start-method-3",
+        "user-after-start-method-3",
+        concat!(
+            "Rollback verification check: abort atomic replacement whenever any ",
+            "expected manifest entry is missing so the live repository cache remains untouched."
+        ),
+        1_791_244_941_000_i64,
+    );
+    let _post_method_end = append_and_drain_partial(
+        &transcript,
+        &[method_suffix_line_2, method_suffix_line_3],
+        &catalog,
+        &start_report,
+        &scheduler,
+        &writer,
+        &source,
+    )
+    .await;
     let method_content = serde_json::json!({
         "title": "Saffron atomic cache replacement",
         "summary": "A reusable cache replacement hypothesis; effectiveness remains unverified.",
@@ -4833,131 +4862,50 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     }
     drop(method_scheduler);
 
-    let summary_helper_line = serde_json::json!({
-        "timestamp": "2026-10-06T00:02:51Z",
-        "type": "event_msg",
-        "payload": {
-            "type": "item_completed",
-            "thread_id": session,
-            "turn_id": "turn-after-start-summary-helper",
-            "item": {
-                "type": "UserMessage",
-                "id": "user-after-start-summary-helper",
-                "content": [{
-                    "type": "text",
-                    "text": concat!(
-                        "Saffron pre-summary note: keep the live repository cache manifest ",
-                        "comparison strictly isolated to post-observation suffix records."
-                    ),
-                    "text_elements": []
-                }]
-            },
-            "completed_at_ms": 1_791_244_971_000_i64
-        }
-    })
-    .to_string();
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .open(&transcript)
-        .unwrap();
-    writeln!(file, "{summary_helper_line}").unwrap();
-    drop(file);
-    let helper_end = fs::metadata(&transcript).unwrap().len();
-    catalog.refresh(&start_report).await.unwrap();
-    let mut helper_drained = writer
-        .session_import_context(&source)
-        .await
-        .unwrap()
-        .unwrap();
-    for _ in 0..8 {
-        if helper_drained.current.metadata.file_size == helper_end
-            && helper_drained.current.body_state == SessionBodyState::Partial
-            && helper_drained.job.is_none()
-            && helper_drained
-                .watermark
-                .as_ref()
-                .is_some_and(|watermark| watermark.source_sequence == helper_end)
-        {
-            break;
-        }
-        let running_scheduler = scheduler.clone();
-        tokio::spawn(async move { running_scheduler.run_once().await })
-            .await
-            .unwrap()
-            .unwrap();
-        helper_drained = writer
-            .session_import_context(&source)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-    assert_eq!(helper_drained.current.metadata.file_size, helper_end);
-    assert_eq!(helper_drained.current.body_state, SessionBodyState::Partial);
-    assert!(helper_drained.job.is_none());
+    let summary_helper_line = user_item_completed_line(
+        session,
+        "2026-10-06T00:02:51Z",
+        "turn-after-start-summary-helper",
+        "user-after-start-summary-helper",
+        concat!(
+            "Saffron pre-summary note: keep the live repository cache manifest ",
+            "comparison strictly isolated to post-observation suffix records."
+        ),
+        1_791_244_971_000_i64,
+    );
+    let first_suffix_end = append_and_drain_partial(
+        &transcript,
+        &[summary_helper_line],
+        &catalog,
+        &start_report,
+        &scheduler,
+        &writer,
+        &source,
+    )
+    .await;
 
-    let first_suffix_end = helper_end;
-    let next_line = serde_json::json!({
-        "timestamp": "2026-10-06T00:03:01Z",
-        "type": "event_msg",
-        "payload": {
-            "type": "item_completed",
-            "thread_id": session,
-            "turn_id": "turn-after-start-2",
-            "item": {
-                "type": "UserMessage",
-                "id": "user-after-start-2",
-                "content": [{
-                    "type": "text",
-                    "text": concat!(
-                        "Saffron verification note: after replacing the live repository cache, ",
-                        "reopen it and compare its manifest against the validated sibling before ",
-                        "reporting completion; effectiveness remains unverified."
-                    ),
-                    "text_elements": []
-                }]
-            },
-            "completed_at_ms": 1_791_244_981_000_i64
-        }
-    })
-    .to_string();
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .open(&transcript)
-        .unwrap();
-    writeln!(file, "{next_line}").unwrap();
-    drop(file);
-    let appended_end = fs::metadata(&transcript).unwrap().len();
-    catalog.refresh(&start_report).await.unwrap();
-    let mut drained_again = writer
-        .session_import_context(&source)
-        .await
-        .unwrap()
-        .unwrap();
-    for _ in 0..8 {
-        if drained_again.current.metadata.file_size == appended_end
-            && drained_again.current.body_state == SessionBodyState::Partial
-            && drained_again.job.is_none()
-            && drained_again
-                .watermark
-                .as_ref()
-                .is_some_and(|watermark| watermark.source_sequence == appended_end)
-        {
-            break;
-        }
-        let running_scheduler = scheduler.clone();
-        tokio::spawn(async move { running_scheduler.run_once().await })
-            .await
-            .unwrap()
-            .unwrap();
-        drained_again = writer
-            .session_import_context(&source)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-    assert_eq!(drained_again.current.metadata.file_size, appended_end);
-    assert_eq!(drained_again.current.body_state, SessionBodyState::Partial);
-    assert!(drained_again.job.is_none());
+    let next_line = user_item_completed_line(
+        session,
+        "2026-10-06T00:03:01Z",
+        "turn-after-start-2",
+        "user-after-start-2",
+        concat!(
+            "Saffron verification note: after replacing the live repository cache, ",
+            "reopen it and compare its manifest against the validated sibling before ",
+            "reporting completion; effectiveness remains unverified."
+        ),
+        1_791_244_981_000_i64,
+    );
+    let appended_end = append_and_drain_partial(
+        &transcript,
+        &[next_line],
+        &catalog,
+        &start_report,
+        &scheduler,
+        &writer,
+        &source,
+    )
+    .await;
 
     let second_suffix_receipts = projected_source_receipts(&writer.project().await.unwrap())
         .filter(|receipt| {
@@ -5583,151 +5531,76 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         first_provider_reference, provider_reference,
         "the independently runnable source must have durable progress beyond its first receipt"
     );
-    let (revoked_base_url, revoked_received, release_provider, revoked_calls, revoked_shutdown, revoked_task) = {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
-            sync::{Notify, oneshot},
-        };
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let received = Arc::new(Notify::new());
-        let notify = Arc::clone(&received);
-        let calls = Arc::new(std::sync::Mutex::new(Vec::<CapturedProviderCall>::new()));
-        let recorded = Arc::clone(&calls);
-        let (release_tx, gate_rx) = oneshot::channel::<()>();
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            let mut gate = Some(gate_rx);
-            loop {
-                let accept = tokio::select! {
-                    _ = &mut shutdown_rx => break,
-                    conn = listener.accept() => conn,
-                };
-                let Ok((mut stream, _)) = accept else {
-                    break;
-                };
-                let mut bytes = Vec::new();
-                let mut chunk = [0_u8; 4096];
-                let header_end = loop {
-                    let Ok(read) = stream.read(&mut chunk).await else {
-                        break None;
-                    };
-                    if read == 0 {
-                        break bytes.windows(4).position(|value| value == b"\r\n\r\n");
-                    }
-                    bytes.extend_from_slice(&chunk[..read]);
-                    let Some(pos) = bytes.windows(4).position(|value| value == b"\r\n\r\n") else {
-                        continue;
-                    };
-                    let headers = String::from_utf8_lossy(&bytes[..pos]);
-                    let content_length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.split_once(':').and_then(|(name, value)| {
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                        })
-                        .unwrap_or(0);
-                    if bytes.len() >= pos + 4 + content_length {
-                        break Some(pos);
-                    }
-                };
-                let Some(pos) = header_end else {
-                    continue;
-                };
-                let body: serde_json::Value =
-                    serde_json::from_slice(&bytes[pos + 4..]).unwrap_or(serde_json::Value::Null);
-                let system_prompt = body["messages"][0]["content"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                let user_str = body["messages"][1]["content"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                let user_input = serde_json::from_str::<serde_json::Value>(&user_str)
-                    .unwrap_or(serde_json::Value::Null);
-                recorded.lock().unwrap().push(CapturedProviderCall {
-                    system_prompt: system_prompt.clone(),
-                    user_input: user_input.clone(),
-                });
-                let content_json = if system_prompt
-                    .contains("partitioning the supplied chronological conversation messages")
-                {
-                    let msg_count = user_input["messages"]
-                        .as_array()
-                        .map(Vec::len)
-                        .unwrap_or(1)
-                        .max(1);
-                    serde_json::json!({
-                        "segments": [{
-                            "end_msg_idx": msg_count,
-                            "phase_kind": "implement",
-                            "phase_label": "provider-segment",
-                            "local_goal": "Segment prospective messages"
-                        }],
-                        "tail_start_msg_idx": msg_count
-                    })
-                } else if system_prompt.contains(
+    let (revoked_stub, release_provider) = DynamicProviderStub::spawn_paused(
+        |call| {
+            !call
+                .system_prompt
+                .contains("partitioning the supplied chronological conversation messages")
+                && !call.system_prompt.contains(
                     "Extract ONLY durable, cross-session reusable long-term memory candidates",
-                ) {
-                    serde_json::json!({"atoms": []})
-                } else if system_prompt
+                )
+                && !call
+                    .system_prompt
                     .contains("You distill abstract, reusable problem-solving Procedures")
-                    || system_prompt
-                        .contains("You are a memory reconciler for a long-term memory review queue")
-                {
-                    serde_json::json!({"ops": []})
-                } else {
-                    if user_str.contains("A prospective provider candidate must be discarded") {
-                        notify.notify_one();
-                        if let Some(gate_rx) = gate.take() {
-                            let _ = gate_rx.await;
-                        }
-                    }
-                    serde_json::json!({
-                        "approach": "Prospective provider summary",
-                        "key_insight": "Prospective provider insight",
-                        "outcome_score": 80,
-                        "has_exploration": false,
-                        "has_user_correction": false,
-                        "progress_delta": [],
-                        "decision_delta": [],
-                        "failed_routes": [],
-                        "resolved_items": [],
-                        "open_loops": [],
-                        "outcome_delta": [],
-                        "omissions": [],
-                        "completeness": "partial"
-                    })
-                };
-                let envelope = serde_json::to_vec(&serde_json::json!({
-                    "choices": [{"message": {"content": content_json.to_string()}}],
-                    "usage": {"prompt_tokens": 17, "completion_tokens": 5}
-                }))
-                .unwrap();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    envelope.len()
-                );
-                if stream.write_all(resp.as_bytes()).await.is_ok() {
-                    let _ = stream.write_all(&envelope).await;
-                    let _ = stream.shutdown().await;
-                }
+                && !call
+                    .system_prompt
+                    .contains("You are a memory reconciler for a long-term memory review queue")
+                && call
+                    .user_input
+                    .to_string()
+                    .contains("A prospective provider candidate must be discarded")
+        },
+        |call| {
+            if call
+                .system_prompt
+                .contains("partitioning the supplied chronological conversation messages")
+            {
+                let msg_count = call.user_input["messages"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(1)
+                    .max(1);
+                serde_json::json!({
+                    "segments": [{
+                        "end_msg_idx": msg_count,
+                        "phase_kind": "implement",
+                        "phase_label": "provider-segment",
+                        "local_goal": "Segment prospective messages"
+                    }],
+                    "tail_start_msg_idx": msg_count
+                })
+            } else if call.system_prompt.contains(
+                "Extract ONLY durable, cross-session reusable long-term memory candidates",
+            ) {
+                serde_json::json!({"atoms": []})
+            } else if call
+                .system_prompt
+                .contains("You distill abstract, reusable problem-solving Procedures")
+                || call
+                    .system_prompt
+                    .contains("You are a memory reconciler for a long-term memory review queue")
+            {
+                serde_json::json!({"ops": []})
+            } else {
+                serde_json::json!({
+                    "approach": "Prospective provider summary",
+                    "key_insight": "Prospective provider insight",
+                    "outcome_score": 80,
+                    "has_exploration": false,
+                    "has_user_correction": false,
+                    "progress_delta": [],
+                    "decision_delta": [],
+                    "failed_routes": [],
+                    "resolved_items": [],
+                    "open_loops": [],
+                    "outcome_delta": [],
+                    "omissions": [],
+                    "completeness": "partial"
+                })
             }
-        });
-        (
-            format!("http://{addr}/v1"),
-            received,
-            release_tx,
-            calls,
-            shutdown_tx,
-            task,
-        )
-    };
+        },
+    )
+    .await;
     let revoking_scheduler = BackgroundScheduler::new(
         writer.clone(),
         catalog.clone(),
@@ -5735,7 +5608,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         Arc::clone(&report),
         configured_runtime.clone(),
         SynthesisPlanner::new(LlmConfig {
-            base_url: ValidatedBaseUrl::parse(&revoked_base_url).unwrap(),
+            base_url: ValidatedBaseUrl::parse(&revoked_stub.base_url).unwrap(),
             api_key_env: "PATH".into(),
             ..LlmConfig::default()
         }),
@@ -5763,56 +5636,32 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             Ok::<(), evertrace_engine::BackgroundSchedulerError>(())
         }
     });
-    tokio::time::timeout(Duration::from_secs(10), revoked_received.notified())
+    tokio::time::timeout(Duration::from_secs(10), revoked_stub.wait_paused())
         .await
         .unwrap_or_else(|err| {
             panic!(
                 "synthesis provider did not reach the controlled in-flight point: {err}; calls={}",
-                revoked_calls.lock().unwrap().len()
+                revoked_stub.call_count()
             )
         });
     stop_revoking.store(true, Ordering::Release);
 
-    let concurrent_line_1 = serde_json::json!({
-        "timestamp": "2026-10-06T00:04:40Z",
-        "type": "event_msg",
-        "payload": {
-            "type": "item_completed",
-            "thread_id": session,
-            "turn_id": "concurrent-main-1",
-            "item": {
-                "type": "UserMessage",
-                "id": "concurrent-main-1",
-                "content": [{
-                    "type": "text",
-                    "text": "concurrent live source advance while provider is paused",
-                    "text_elements": []
-                }]
-            },
-            "completed_at_ms": 1_791_245_080_000_i64
-        }
-    })
-    .to_string();
-    let concurrent_line_2 = serde_json::json!({
-        "timestamp": "2026-10-06T00:04:50Z",
-        "type": "event_msg",
-        "payload": {
-            "type": "item_completed",
-            "thread_id": session,
-            "turn_id": "concurrent-main-2",
-            "item": {
-                "type": "UserMessage",
-                "id": "concurrent-main-2",
-                "content": [{
-                    "type": "text",
-                    "text": "remaining queued item for missing-git checkpoint check",
-                    "text_elements": []
-                }]
-            },
-            "completed_at_ms": 1_791_245_090_000_i64
-        }
-    })
-    .to_string();
+    let concurrent_line_1 = user_item_completed_line(
+        session,
+        "2026-10-06T00:04:40Z",
+        "concurrent-main-1",
+        "concurrent-main-1",
+        "concurrent live source advance while provider is paused",
+        1_791_245_080_000_i64,
+    );
+    let concurrent_line_2 = user_item_completed_line(
+        session,
+        "2026-10-06T00:04:50Z",
+        "concurrent-main-2",
+        "concurrent-main-2",
+        "remaining queued item for missing-git checkpoint check",
+        1_791_245_090_000_i64,
+    );
     let mut file = fs::OpenOptions::new()
         .append(true)
         .open(&transcript)
@@ -5879,9 +5728,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     );
     release_provider.send(()).unwrap();
     running_revocation.await.unwrap().unwrap();
-    let _ = revoked_shutdown.send(());
-    let _ = revoked_task.await;
-    let revoked_requests = revoked_calls.lock().unwrap().clone();
+    let revoked_requests = revoked_stub.shutdown().await;
     assert!(revoked_requests.iter().any(|call| {
         call.user_input
             .to_string()

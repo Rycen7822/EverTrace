@@ -153,23 +153,16 @@ async fn dispatch_single(
     client: &mut Option<LocalClient>,
     returned: &mut Vec<RequestId>,
 ) -> Option<Value> {
-    if !request.is_object() {
-        return Some(error_response(Value::Null, -32600, "invalid request"));
-    }
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
-    if request.get("jsonrpc") != Some(&Value::String("2.0".into())) {
-        return Some(error_response(id, -32600, "invalid request"));
-    }
-    let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return Some(error_response(id, -32600, "invalid request"));
+    let (method, id) = match parse_jsonrpc_envelope(request) {
+        Ok(envelope) => envelope,
+        Err(error) => return Some(error),
     };
-    let notification = request.get("id").is_none();
-    if notification {
+    let Some(id) = id else {
         if *lifecycle == Lifecycle::AwaitInitialized && method == "notifications/initialized" {
             *lifecycle = Lifecycle::Ready;
         }
         return None;
-    }
+    };
     if *lifecycle == Lifecycle::AwaitInitialize && method != "initialize" {
         return Some(error_response(id, -32002, "server not initialized"));
     }
@@ -302,19 +295,34 @@ async fn dispatch_single(
     }
 }
 
-fn batch_overflow_error(request: &Value) -> Option<Value> {
+fn parse_jsonrpc_envelope(request: &Value) -> Result<(&str, Option<Value>), Value> {
     if !request.is_object() {
-        return Some(error_response(Value::Null, -32600, "invalid request"));
+        return Err(error_response(Value::Null, -32600, "invalid request"));
     }
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
-    if request.get("jsonrpc") != Some(&Value::String("2.0".into()))
-        || request.get("method").and_then(Value::as_str).is_none()
-    {
-        return Some(error_response(id, -32600, "invalid request"));
+    let id = request.get("id").cloned();
+    if request.get("jsonrpc") != Some(&Value::String("2.0".into())) {
+        return Err(error_response(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid request",
+        ));
     }
-    request
-        .get("id")
-        .map(|id| error_response(id.clone(), -32600, "batch limit exceeded"))
+    let Some(method) = request.get("method").and_then(Value::as_str) else {
+        return Err(error_response(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid request",
+        ));
+    };
+    Ok((method, id))
+}
+
+fn batch_overflow_error(request: &Value) -> Option<Value> {
+    match parse_jsonrpc_envelope(request) {
+        Ok((_, Some(id))) => Some(error_response(id, -32600, "batch limit exceeded")),
+        Ok((_, None)) => None,
+        Err(error) => Some(error),
+    }
 }
 
 fn success_response(id: Value, result: Value) -> Value {

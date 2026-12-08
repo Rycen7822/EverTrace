@@ -47,13 +47,6 @@ enum WriterRequest {
         condition: WriterCommitCondition,
         reply: oneshot::Sender<Result<CommitOutcome, WriterActorError>>,
     },
-    CommitSourceObservation {
-        command: JournalCommand,
-        ingested_at_us: i64,
-        guard: Box<SourceObservationGuard>,
-        agy_root_check: Option<(PathBuf, String)>,
-        reply: oneshot::Sender<Result<SourceObservationCommit, WriterActorError>>,
-    },
     CommitBatch {
         commands: Vec<(JournalCommand, i64)>,
         reply: oneshot::Sender<Result<Vec<CommitOutcome>, WriterActorError>>,
@@ -76,15 +69,10 @@ enum WriterRequest {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SourceObservationCommit {
-    Committed(CommitOutcome),
-    AgySummaryReadUnavailable,
-}
-
 enum WriterCommitCondition {
     None,
     Frontier(u64),
+    SourceObservation(Box<SourceObservationGuard>),
 }
 
 #[derive(Clone)]
@@ -1012,20 +1000,13 @@ impl WriterHandle {
         command: JournalCommand,
         ingested_at_us: i64,
         guard: SourceObservationGuard,
-        agy_root_check: Option<(PathBuf, String)>,
-    ) -> Result<SourceObservationCommit, WriterActorError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .send(WriterRequest::CommitSourceObservation {
-                command,
-                ingested_at_us,
-                guard: Box::new(guard),
-                agy_root_check,
-                reply,
-            })
-            .await
-            .map_err(|_| WriterActorError::Stopped)?;
-        response.await.map_err(|_| WriterActorError::Stopped)?
+    ) -> Result<CommitOutcome, WriterActorError> {
+        self.commit_with_condition(
+            command,
+            ingested_at_us,
+            WriterCommitCondition::SourceObservation(Box::new(guard)),
+        )
+        .await
     }
 
     pub async fn commit_batch(
@@ -1387,59 +1368,46 @@ async fn run_writer(
                                 .commit_if_frontier(&command, ingested_at_us, frontier)
                                 .await
                         }
+                        WriterCommitCondition::SourceObservation(guard) => {
+                            writer
+                                .commit_source_observation(&command, ingested_at_us, *guard)
+                                .await
+                        }
                     }
                     .map_err(map_store_error);
-                    let fatal = finish_commit(
-                        writer,
-                        &command,
-                        &result,
-                        &recall_frontier,
-                        &background_frontier,
-                    )
-                    .await?;
-                    let _ = reply.send(result);
-                    if let Some(error) = fatal {
-                        return Err(error);
-                    }
-                }
-                WriterRequest::CommitSourceObservation {
-                    command,
-                    ingested_at_us,
-                    guard,
-                    agy_root_check,
-                    reply,
-                } => {
-                    let writer = writer.as_mut().ok_or(WriterActorError::Stopped)?;
-                    if let Some((brain_root, conversation_id)) = agy_root_check {
-                        match crate::session_import::verify_agy_not_child_session(
-                            &brain_root,
-                            &conversation_id,
-                        ) {
-                            crate::session_import::AgyRootCheckResult::Root => {}
-                            crate::session_import::AgyRootCheckResult::Child => {
-                                let _ = reply.send(Err(WriterActorError::StaleFrontier));
-                                continue;
-                            }
-                            crate::session_import::AgyRootCheckResult::ReadError => {
-                                let _ = reply
-                                    .send(Ok(SourceObservationCommit::AgySummaryReadUnavailable));
-                                continue;
+                    let notify = result
+                        .as_ref()
+                        .ok()
+                        .filter(|_| recall_relevant(&command))
+                        .map(|outcome| outcome.last_seq);
+                    let background_notify = result
+                        .as_ref()
+                        .ok()
+                        .filter(|outcome| !outcome.replayed && background_relevant(&command))
+                        .map(|outcome| outcome.last_seq);
+                    let fatal = result.as_ref().err().copied().filter(|error| {
+                        matches!(
+                            error,
+                            WriterActorError::Store | WriterActorError::StoreCorrupt
+                        )
+                    });
+                    let mut reconciled_frontier = None;
+                    if result.is_ok() && object_deletion_relevant(&command) {
+                        match Box::pin(reconcile_object_deletions(writer)).await {
+                            Ok(frontier) => reconciled_frontier = frontier,
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                                return Err(error);
                             }
                         }
                     }
-                    let result = writer
-                        .commit_source_observation(&command, ingested_at_us, *guard)
-                        .await
-                        .map_err(map_store_error);
-                    let fatal = finish_commit(
-                        writer,
-                        &command,
-                        &result,
-                        &recall_frontier,
-                        &background_frontier,
-                    )
-                    .await?;
-                    let _ = reply.send(result.map(SourceObservationCommit::Committed));
+                    let _ = reply.send(result);
+                    if let Some(frontier) = reconciled_frontier.or(notify) {
+                        recall_frontier.send_replace(frontier);
+                    }
+                    if let Some(frontier) = reconciled_frontier.or(background_notify) {
+                        background_frontier.send_replace(frontier);
+                    }
                     if let Some(error) = fatal {
                         return Err(error);
                     }
@@ -1577,42 +1545,6 @@ async fn run_writer(
         Some(error) => Err(error),
         None => Ok(()),
     }
-}
-
-async fn finish_commit(
-    writer: &mut JournalWriter,
-    command: &JournalCommand,
-    result: &Result<CommitOutcome, WriterActorError>,
-    recall_frontier: &watch::Sender<u64>,
-    background_frontier: &watch::Sender<u64>,
-) -> Result<Option<WriterActorError>, WriterActorError> {
-    let notify = result
-        .as_ref()
-        .ok()
-        .filter(|_| recall_relevant(command))
-        .map(|outcome| outcome.last_seq);
-    let background_notify = result
-        .as_ref()
-        .ok()
-        .filter(|outcome| !outcome.replayed && background_relevant(command))
-        .map(|outcome| outcome.last_seq);
-    let fatal = result.as_ref().err().copied().filter(|error| {
-        matches!(
-            error,
-            WriterActorError::Store | WriterActorError::StoreCorrupt
-        )
-    });
-    let mut reconciled_frontier = None;
-    if result.is_ok() && object_deletion_relevant(command) {
-        reconciled_frontier = Box::pin(reconcile_object_deletions(writer)).await?;
-    }
-    if let Some(frontier) = reconciled_frontier.or(notify) {
-        recall_frontier.send_replace(frontier);
-    }
-    if let Some(frontier) = reconciled_frontier.or(background_notify) {
-        background_frontier.send_replace(frontier);
-    }
-    Ok(fatal)
 }
 
 pub(crate) async fn create_quiesced_backup(

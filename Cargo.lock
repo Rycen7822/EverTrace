@@ -340,7 +340,6 @@ dependencies = [
 name = "evertraced"
 version = "0.0.0"
 dependencies = [
- "evertrace-agy",
  "evertrace-domain",
  "evertrace-engine",
  "evertrace-protocol",

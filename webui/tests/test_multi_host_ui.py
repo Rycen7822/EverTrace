@@ -229,7 +229,7 @@ class _SystemBackend:
 
 class MultiHostUiTests(unittest.TestCase):
     def test_pi_hook_source_detail_extracts_inline_directory_and_renders_html(self):
-        payload_text = json.dumps(
+        pi_payload = json.dumps(
             {
                 "host_kind": "pi",
                 "session_id": "sess-pi-01",
@@ -238,47 +238,6 @@ class MultiHostUiTests(unittest.TestCase):
             },
             separators=(",", ":"),
         )
-        backend = _SourceDetailBackend("pi_hook", payload_text)
-
-        detail = asyncio.run(
-            read_source_detail(backend, backend.ref, 55, backend.rev, "source_observation")
-        )
-        item = detail["items"][0]
-        self.assertEqual(item["evidence_detail"]["source_kind"], "pi_hook")
-        self.assertEqual(
-            item["source_context"]["directory"],
-            {"path": "/workspace/pi-app", "origin": "record"},
-        )
-
-        app = App(backend, "127.0.0.1:8765")
-        status, resp = asyncio.run(
-            _post_json(
-                app,
-                "/api/read",
-                {
-                    "kind": "detail",
-                    "surface": "explorer",
-                    "object_kind": "source_observation",
-                    "reference": backend.ref,
-                    "revision": backend.rev,
-                    "frontier": "55",
-                },
-            )
-        )
-        self.assertEqual(status, 200, resp)
-        self.assertEqual(resp["source_preview"], payload_text)
-        self.assertIn("来源格式：pi_hook", resp["html"])
-        self.assertIn("目录：/workspace/pi-app", resp["html"])
-
-        codex_backend = _SourceDetailBackend("codex_hook", payload_text)
-        codex_detail = asyncio.run(
-            read_source_detail(codex_backend, codex_backend.ref, 55, codex_backend.rev, "source_observation")
-        )
-        self.assertEqual(
-            codex_detail["items"][0]["source_context"]["directory"],
-            {"path": "/workspace/pi-app", "origin": "record"},
-        )
-
         agy_payload = json.dumps(
             {
                 "host_kind": "agy",
@@ -288,190 +247,207 @@ class MultiHostUiTests(unittest.TestCase):
             },
             separators=(",", ":"),
         )
-        agy_backend = _SourceDetailBackend("agy_hook", agy_payload, session_ref="sess-agy-01")
-        agy_detail = asyncio.run(
-            read_source_detail(agy_backend, agy_backend.ref, 55, agy_backend.rev, "source_observation")
-        )
-        self.assertEqual(agy_detail["items"][0]["evidence_detail"]["source_kind"], "agy_hook")
-        self.assertEqual(
-            agy_detail["items"][0]["source_context"]["directory"],
-            {"path": "/workspace/agy-app", "origin": "record"},
-        )
-        agy_app = App(agy_backend, "127.0.0.1:8765")
-        agy_status, agy_resp = asyncio.run(
-            _post_json(
-                agy_app,
-                "/api/read",
-                {
-                    "kind": "detail",
-                    "surface": "explorer",
-                    "object_kind": "source_observation",
-                    "reference": agy_backend.ref,
-                    "revision": agy_backend.rev,
-                    "frontier": "55",
-                },
-            )
-        )
-        self.assertEqual(agy_status, 200, agy_resp)
-        self.assertIn("来源格式：agy_hook", agy_resp["html"])
-        self.assertIn("目录：/workspace/agy-app", agy_resp["html"])
+        cases = [
+            ("pi_hook", pi_payload, "sess-pi-01", "/workspace/pi-app", True),
+            ("codex_hook", pi_payload, "sess-pi-01", "/workspace/pi-app", False),
+            ("agy_hook", agy_payload, "sess-agy-01", "/workspace/agy-app", True),
+        ]
+        for source_kind, payload_text, session_ref, expected_dir, check_html in cases:
+            with self.subTest(source_kind=source_kind):
+                backend = _SourceDetailBackend(source_kind, payload_text, session_ref=session_ref)
+                detail = asyncio.run(
+                    read_source_detail(backend, backend.ref, 55, backend.rev, "source_observation")
+                )
+                item = detail["items"][0]
+                self.assertEqual(item["evidence_detail"]["source_kind"], source_kind)
+                self.assertEqual(
+                    item["source_context"]["directory"],
+                    {"path": expected_dir, "origin": "record"},
+                )
+                if check_html:
+                    app = App(backend, "127.0.0.1:8765")
+                    status, resp = asyncio.run(
+                        _post_json(
+                            app,
+                            "/api/read",
+                            {
+                                "kind": "detail",
+                                "surface": "explorer",
+                                "object_kind": "source_observation",
+                                "reference": backend.ref,
+                                "revision": backend.rev,
+                                "frontier": "55",
+                            },
+                        )
+                    )
+                    self.assertEqual(status, 200, resp)
+                    self.assertEqual(resp["source_preview"], payload_text)
+                    self.assertIn(f"来源格式：{source_kind}", resp["html"])
+                    self.assertIn(f"目录：{expected_dir}", resp["html"])
 
     def test_inline_directory_rejects_non_hook_mismatched_session_and_traversal(self):
-        valid_payload = json.dumps(
-            {"session_id": "sess-pi-01", "cwd": "/workspace/pi-app"}, separators=(",", ":")
-        )
-        for non_hook_kind in ("pi_session_jsonl", "agy_session_jsonl"):
-            non_hook = _SourceDetailBackend(non_hook_kind, valid_payload)
-            non_hook_detail = asyncio.run(
-                read_source_detail(non_hook, non_hook.ref, 55, non_hook.rev, "source_observation")
-            )
-            self.assertIsNone(non_hook_detail["items"][0]["source_context"]["directory"])
-
-        mismatch_payload = json.dumps(
-            {"session_id": "sess-other", "cwd": "/workspace/pi-app"}, separators=(",", ":")
-        )
-        for hook_kind in ("pi_hook", "agy_hook"):
-            mismatch = _SourceDetailBackend(hook_kind, mismatch_payload)
-            mismatch_detail = asyncio.run(
-                read_source_detail(mismatch, mismatch.ref, 55, mismatch.rev, "source_observation")
-            )
-            self.assertIsNone(mismatch_detail["items"][0]["source_context"]["directory"])
-
-        traversal_payload = json.dumps(
-            {"session_id": "sess-pi-01", "cwd": "/workspace/../etc"}, separators=(",", ":")
-        )
-        for hook_kind in ("pi_hook", "agy_hook"):
-            traversal = _SourceDetailBackend(hook_kind, traversal_payload)
-            traversal_detail = asyncio.run(
-                read_source_detail(traversal, traversal.ref, 55, traversal.rev, "source_observation")
-            )
-            self.assertIsNone(traversal_detail["items"][0]["source_context"]["directory"])
+        cases = [
+            ("pi_session_jsonl", {"session_id": "sess-pi-01", "cwd": "/workspace/pi-app"}),
+            ("agy_session_jsonl", {"session_id": "sess-pi-01", "cwd": "/workspace/pi-app"}),
+            ("pi_hook", {"session_id": "sess-other", "cwd": "/workspace/pi-app"}),
+            ("agy_hook", {"session_id": "sess-other", "cwd": "/workspace/pi-app"}),
+            ("pi_hook", {"session_id": "sess-pi-01", "cwd": "/workspace/../etc"}),
+            ("agy_hook", {"session_id": "sess-pi-01", "cwd": "/workspace/../etc"}),
+        ]
+        for kind, payload_obj in cases:
+            with self.subTest(kind=kind, payload=payload_obj):
+                backend = _SourceDetailBackend(kind, json.dumps(payload_obj, separators=(",", ":")))
+                detail = asyncio.run(
+                    read_source_detail(backend, backend.ref, 55, backend.rev, "source_observation")
+                )
+                self.assertIsNone(detail["items"][0]["source_context"]["directory"])
 
     def test_human_jsonl_renders_agy_transcript_records_and_excludes_thinking(self):
-        user_turn = _human_jsonl(
-            json.dumps(
-                {
-                    "type": "USER_INPUT",
-                    "created_at": "2026-12-08T09:00:00Z",
-                    "content": "<USER_REQUEST>\nFix AGY\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nSECRET_META\n</ADDITIONAL_METADATA>",
-                }
-            )
-        )
-        self.assertEqual(user_turn["role"], "user")
-        self.assertEqual(user_turn["text"], "Fix AGY")
-        self.assertNotIn("SECRET_META", user_turn["text"])
+        cases = [
+            (
+                "user_request_strips_metadata",
+                json.dumps(
+                    {
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-08T09:00:00Z",
+                        "content": "<USER_REQUEST>\nFix AGY\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nSECRET_META\n</ADDITIONAL_METADATA>",
+                    }
+                ),
+                False,
+                {"role": "user", "text": "Fix AGY"},
+                [],
+                ["SECRET_META"],
+            ),
+            (
+                "planner_with_tool_calls_hides_thinking",
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-08T09:00:01Z",
+                        "thinking": "PRIVATE_CHAIN",
+                        "content": "Done.",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": "a.rs"}}],
+                    }
+                ),
+                False,
+                {"role": "assistant"},
+                ["Done.", "[调用工具 read_file]"],
+                ["PRIVATE_CHAIN"],
+            ),
+            (
+                "thinking_only_is_meta",
+                json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-08T09:00:02Z", "thinking": "HIDDEN"}),
+                False,
+                {"is_meta": True},
+                [],
+                ["HIDDEN"],
+            ),
+            (
+                "generic_tool_error",
+                json.dumps(
+                    {
+                        "type": "GENERIC",
+                        "created_at": "2026-12-08T09:00:03Z",
+                        "content": "Created At: 2026-12-08T09:00:03Z\nCompleted At: 2026-12-08T09:00:04Z\ncmd failed",
+                        "error": "exit status 1",
+                    }
+                ),
+                False,
+                {"role": "tool", "label": "工具返回 · 失败", "text": "cmd failed"},
+                [],
+                [],
+            ),
+            (
+                "meta_only_user_hides_media_and_metadata",
+                json.dumps(
+                    {
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-08T09:00:04Z",
+                        "content": "<ADDITIONAL_METADATA>\nINTERNAL_ONLY\n</ADDITIONAL_METADATA>",
+                        "media": [{"mime": "image/png", "data": "AAAA"}],
+                    }
+                ),
+                False,
+                {"is_meta": True, "is_raw": False},
+                [],
+                ["INTERNAL_ONLY", "AAAA"],
+            ),
+            (
+                "truncated_thinking_is_filtered",
+                '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:05Z","thinking":"LONG_SECRET_CHAIN',
+                False,
+                {"is_meta": True, "label": "助手思考（已过滤）"},
+                [],
+                ["LONG_SECRET_CHAIN"],
+            ),
+            (
+                "truncated_tool_only_does_not_leak_nested_content",
+                '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:06Z","content":"",'
+                '"tool_calls":[{"name":"write_file","args":{"content":"NESTED_FILE_BODY',
+                False,
+                {"role": "tool", "label": "工具调用"},
+                [],
+                ["NESTED_FILE_BODY"],
+            ),
+            (
+                "planner_error_renders_visibly",
+                json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-08T09:00:07Z", "error": "RESOURCE_EXHAUSTED"}),
+                False,
+                {"role": "assistant", "label": "助手 · 错误", "text": "RESOURCE_EXHAUSTED", "is_meta": False},
+                [],
+                [],
+            ),
+            (
+                "truncated_planner_error_renders_visibly",
+                '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:08Z","error":"RESOURCE_EXHAUSTED","thinking":"IGNORED',
+                False,
+                {"role": "assistant", "text": "RESOURCE_EXHAUSTED", "is_meta": False},
+                [],
+                [],
+            ),
+            (
+                "literal_metadata_inside_user_request",
+                json.dumps(
+                    {
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-08T09:00:09Z",
+                        "content": (
+                            "<USER_REQUEST>\nExplain the literal <ADDITIONAL_METADATA> tag.\n</USER_REQUEST>\n"
+                            "<ADDITIONAL_METADATA>\nTAIL_HOST_META"
+                        ),
+                    }
+                ),
+                False,
+                {"role": "user", "text": "Explain the literal <ADDITIONAL_METADATA> tag."},
+                [],
+                [],
+            ),
+            (
+                "already_sanitized_preserves_literal_tag",
+                json.dumps(
+                    {
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-08T09:00:10Z",
+                        "content": "Explain <ADDITIONAL_METADATA> literally.",
+                    }
+                ),
+                True,
+                {"role": "user", "text": "Explain <ADDITIONAL_METADATA> literally."},
+                [],
+                [],
+            ),
+        ]
+        for name, raw, sanitized, expected, must_contain, must_exclude in cases:
+            with self.subTest(case=name):
+                turn = _human_jsonl(raw, sanitized=sanitized)
+                for key, value in expected.items():
+                    self.assertEqual(turn[key], value)
+                for needle in must_contain:
+                    self.assertIn(needle, turn["text"])
+                for forbidden in must_exclude:
+                    self.assertNotIn(forbidden, turn["text"])
 
-        planner_turn = _human_jsonl(
-            json.dumps(
-                {
-                    "type": "PLANNER_RESPONSE",
-                    "created_at": "2026-12-08T09:00:01Z",
-                    "thinking": "PRIVATE_CHAIN",
-                    "content": "Done.",
-                    "tool_calls": [{"name": "read_file", "args": {"Path": "a.rs"}}],
-                }
-            )
-        )
-        self.assertEqual(planner_turn["role"], "assistant")
-        self.assertIn("Done.", planner_turn["text"])
-        self.assertIn("[调用工具 read_file]", planner_turn["text"])
-        self.assertNotIn("PRIVATE_CHAIN", planner_turn["text"])
-
-        thinking_only = _human_jsonl(
-            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-08T09:00:02Z", "thinking": "HIDDEN"})
-        )
-        self.assertTrue(thinking_only["is_meta"])
-        self.assertNotIn("HIDDEN", thinking_only["text"])
-
-        generic_err = _human_jsonl(
-            json.dumps(
-                {
-                    "type": "GENERIC",
-                    "created_at": "2026-12-08T09:00:03Z",
-                    "content": "Created At: 2026-12-08T09:00:03Z\nCompleted At: 2026-12-08T09:00:04Z\ncmd failed",
-                    "error": "exit status 1",
-                }
-            )
-        )
-        self.assertEqual(generic_err["role"], "tool")
-        self.assertEqual(generic_err["label"], "工具返回 · 失败")
-        self.assertEqual(generic_err["text"], "cmd failed")
-
-        meta_only_user = _human_jsonl(
-            json.dumps(
-                {
-                    "type": "USER_INPUT",
-                    "created_at": "2026-12-08T09:00:04Z",
-                    "content": "<ADDITIONAL_METADATA>\nINTERNAL_ONLY\n</ADDITIONAL_METADATA>",
-                    "media": [{"mime": "image/png", "data": "AAAA"}],
-                }
-            )
-        )
-        self.assertTrue(meta_only_user["is_meta"])
-        self.assertFalse(meta_only_user["is_raw"])
-        self.assertNotIn("INTERNAL_ONLY", meta_only_user["text"])
-        self.assertNotIn("AAAA", meta_only_user["text"])
-
-        trunc_thinking = _human_jsonl(
-            '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:05Z","thinking":"LONG_SECRET_CHAIN'
-        )
-        self.assertTrue(trunc_thinking["is_meta"])
-        self.assertEqual(trunc_thinking["label"], "助手思考（已过滤）")
-        self.assertNotIn("LONG_SECRET_CHAIN", trunc_thinking["text"])
-
-        # IC3-03: Empty top-level content followed by nested tool_calls[].args.content must reach tool-call fallback.
-        trunc_tool_only = _human_jsonl(
-            '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:06Z","content":"",'
-            '"tool_calls":[{"name":"write_file","args":{"content":"NESTED_FILE_BODY'
-        )
-        self.assertEqual(trunc_tool_only["role"], "tool")
-        self.assertEqual(trunc_tool_only["label"], "工具调用")
-        self.assertNotIn("NESTED_FILE_BODY", trunc_tool_only["text"])
-
-        # IC3-04: Planner errors must render visibly before the thinking-only fallback.
-        planner_err = _human_jsonl(
-            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-08T09:00:07Z", "error": "RESOURCE_EXHAUSTED"})
-        )
-        self.assertEqual(planner_err["role"], "assistant")
-        self.assertEqual(planner_err["label"], "助手 · 错误")
-        self.assertEqual(planner_err["text"], "RESOURCE_EXHAUSTED")
-        self.assertFalse(planner_err["is_meta"])
-
-        trunc_planner_err = _human_jsonl(
-            '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:08Z","error":"RESOURCE_EXHAUSTED","thinking":"IGNORED'
-        )
-        self.assertEqual(trunc_planner_err["role"], "assistant")
-        self.assertEqual(trunc_planner_err["text"], "RESOURCE_EXHAUSTED")
-        self.assertFalse(trunc_planner_err["is_meta"])
-
-        # Literal <ADDITIONAL_METADATA> inside <USER_REQUEST> must stay intact while trailing host metadata is stripped.
-        literal_meta = _human_jsonl(
-            json.dumps(
-                {
-                    "type": "USER_INPUT",
-                    "created_at": "2026-12-08T09:00:09Z",
-                    "content": (
-                        "<USER_REQUEST>\nExplain the literal <ADDITIONAL_METADATA> tag.\n</USER_REQUEST>\n"
-                        "<ADDITIONAL_METADATA>\nTAIL_HOST_META"
-                    ),
-                }
-            )
-        )
-        self.assertEqual(literal_meta["role"], "user")
-        self.assertEqual(literal_meta["text"], "Explain the literal <ADDITIONAL_METADATA> tag.")
-
-        # Already-sanitized search evidence_surface preserves literal metadata-like tags without re-stripping.
-        sanitized_payload = json.dumps(
-            {
-                "type": "USER_INPUT",
-                "created_at": "2026-12-08T09:00:10Z",
-                "content": "Explain <ADDITIONAL_METADATA> literally.",
-            }
-        )
-        sanitized_turn = _human_jsonl(sanitized_payload, sanitized=True)
-        self.assertEqual(sanitized_turn["role"], "user")
-        self.assertEqual(sanitized_turn["text"], "Explain <ADDITIONAL_METADATA> literally.")
-
+        sanitized_payload = cases[-1][1]
         app = App(None, "127.0.0.1:8765")
         rendered = app.templates.get_template("search_results.html").render(
             messages=[],
@@ -637,8 +613,6 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertIn("已撤销", revoked_detail)
 
     def test_agy_planner_response_ignores_non_array_tool_calls(self):
-        from evertrace_web.server import _human_jsonl
-
         turn = _human_jsonl(json.dumps({"type": "PLANNER_RESPONSE", "content": "Done", "tool_calls": True}))
         self.assertEqual(turn["role"], "assistant")
         self.assertEqual(turn["text"], "Done")

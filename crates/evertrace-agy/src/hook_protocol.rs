@@ -6,16 +6,16 @@ use std::fmt;
 
 use evertrace_codex::{
     binding::{
-        CanonicalBindingCall, NativeHostKind, NativePermissionMode, NativeSessionStart, NativeStop,
-        NativeToolUse, NativeToolUseEvent, validated_bound_workspace,
+        CanonicalBindingCall, NativeHostKind, NativePermissionMode, NativeToolUse,
+        NativeToolUseEvent, validated_bound_workspace,
     },
-    hook_input::MAX_CAPTURE_HOOK_INPUT,
+    hook_input::{MAX_CAPTURE_HOOK_INPUT, valid_ref, valid_tool_ref},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AGY_MCP_SERVER_NAME, AGY_PLUGIN_NAME, normalize_lexical_absolute,
+    AGY_MCP_SERVER_NAME, AGY_PLUGIN_NAME, non_empty, normalize_lexical_absolute,
     session_import::canonical_agy_transcript_path,
 };
 
@@ -24,7 +24,6 @@ const AGY_MCP_SERVER_NAME_ALT: &str = "evertrace_evertrace";
 const MAX_ID_BYTES: usize = 256;
 const MAX_MODEL_BYTES: usize = 512;
 const MAX_PATH_BYTES: usize = 4096;
-const MAX_REASON_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgyHookError {
@@ -202,53 +201,6 @@ impl AgyHookEvent {
             agent_type: None,
         })
     }
-
-    pub fn to_native_session_start(&self) -> Option<NativeSessionStart> {
-        let Self::SessionStart { common } = self else {
-            return None;
-        };
-        Some(NativeSessionStart {
-            host_kind: NativeHostKind::Agy,
-            cwd: common.cwd.clone(),
-            hook_event_name: "SessionStart".into(),
-            model: common.effective_model().to_owned(),
-            permission_mode: NativePermissionMode::Default,
-            session_id: common.conversation_id.clone(),
-            source: "startup".into(),
-            transcript_path: common.transcript_path.clone(),
-        })
-    }
-
-    pub fn to_native_stop(&self) -> Option<NativeStop> {
-        let Self::Stop {
-            common,
-            execution_num,
-            termination_reason,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        let reason = termination_reason
-            .as_deref()
-            .filter(|value| valid_bounded_text(value, MAX_REASON_BYTES))
-            .map(ToOwned::to_owned);
-        Some(NativeStop {
-            host_kind: NativeHostKind::Agy,
-            cwd: common.cwd.clone(),
-            hook_event_name: "Stop".into(),
-            model: common.effective_model().to_owned(),
-            permission_mode: NativePermissionMode::Default,
-            session_id: common.conversation_id.clone(),
-            turn_id: Some(format!("exec-{execution_num}")),
-            transcript_path: common.transcript_path.clone(),
-            reason,
-        })
-    }
-}
-
-pub const fn agy_mcp_server_name() -> &'static str {
-    AGY_MCP_SERVER_NAME
 }
 
 /// Closed exact match for EverTrace's AGY MCP server name (managed plugin server
@@ -341,81 +293,6 @@ fn parse_canonical_binding_call(
     Ok(call)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawAgyHookCommon {
-    hook_event_name: String,
-    conversation_id: String,
-    #[serde(default)]
-    root_conversation_id: Option<String>,
-    cwd: String,
-    #[serde(default)]
-    workspace_paths: Vec<String>,
-    #[serde(default)]
-    transcript_path: Option<String>,
-    #[serde(default)]
-    artifact_directory_path: Option<String>,
-    #[serde(default)]
-    model_name: Option<String>,
-    #[serde(default)]
-    last_user_input: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawPreToolUse {
-    tool_call: AgyToolCall,
-    #[serde(default)]
-    step_idx: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawPostToolUse {
-    tool_call: AgyToolCall,
-    #[serde(default)]
-    step_idx: u64,
-    #[serde(default)]
-    error: Option<String>,
-    #[serde(default)]
-    result: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawPreInvocation {
-    #[serde(default)]
-    invocation_num: u64,
-    #[serde(default)]
-    initial_num_steps: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawPostInvocation {
-    #[serde(default)]
-    invocation_num: u64,
-    #[serde(default)]
-    initial_num_steps: u64,
-    #[serde(default)]
-    final_num_steps: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawStop {
-    #[serde(default)]
-    execution_num: u64,
-    #[serde(default)]
-    termination_reason: Option<String>,
-    #[serde(default)]
-    fully_idle: bool,
-    #[serde(default)]
-    continuation_active: bool,
-    #[serde(default)]
-    error: Option<String>,
-}
-
 /// Parses an AGY camelCase hook payload from stdin bytes.
 ///
 /// Unknown top-level fields (such as future protojson fields) are tolerated; returns
@@ -426,114 +303,72 @@ pub fn parse_agy_hook_input(bytes: &[u8]) -> Result<AgyHookEvent, AgyHookError> 
     if bytes.len() > MAX_CAPTURE_HOOK_INPUT {
         return Err(AgyHookError::Oversize);
     }
-    let raw: Value = serde_json::from_slice(bytes).map_err(|_| AgyHookError::InvalidJson)?;
-    let obj = raw.as_object().ok_or(AgyHookError::NotAgyEvent)?;
-    let has_explicit_agy_event = obj.get("hookEventName").and_then(Value::as_str).is_some();
-    if !has_explicit_agy_event && is_foreign_native_object(obj) {
+    let Value::Object(mut map) =
+        serde_json::from_slice::<Value>(bytes).map_err(|_| AgyHookError::InvalidJson)?
+    else {
+        return Err(AgyHookError::NotAgyEvent);
+    };
+    let has_explicit_agy_event = map.get("hookEventName").and_then(Value::as_str).is_some();
+    if !has_explicit_agy_event && is_foreign_native_object(&map) {
         return Err(AgyHookError::NotAgyEvent);
     }
-    if !obj.contains_key("hookEventName")
-        && !(obj.contains_key("conversationId") && obj.contains_key("toolCall"))
+    if !map.contains_key("hookEventName")
+        && !(map.contains_key("conversationId") && map.contains_key("toolCall"))
     {
         return Err(AgyHookError::NotAgyEvent);
     }
-    let raw_common: RawAgyHookCommon =
-        serde_json::from_value(raw.clone()).map_err(|_| AgyHookError::InvalidField)?;
-    let common = validate_common(raw_common)?;
+    let common = take_and_validate_common(&mut map)?;
 
     match common.hook_event_name.as_str() {
         "SessionStart" => Ok(AgyHookEvent::SessionStart { common }),
-        "PreToolUse" => {
-            let fields: RawPreToolUse =
-                serde_json::from_value(raw).map_err(|_| AgyHookError::InvalidField)?;
-            validate_tool_call(&fields.tool_call)?;
-            Ok(AgyHookEvent::PreToolUse {
-                common,
-                tool_call: fields.tool_call,
-                step_idx: fields.step_idx,
-            })
-        }
-        "PostToolUse" => {
-            let fields: RawPostToolUse =
-                serde_json::from_value(raw).map_err(|_| AgyHookError::InvalidField)?;
-            validate_tool_call(&fields.tool_call)?;
-            Ok(AgyHookEvent::PostToolUse {
-                common,
-                tool_call: fields.tool_call,
-                step_idx: fields.step_idx,
-                error: non_empty(fields.error),
-                result: non_empty(fields.result),
-            })
-        }
-        "PreInvocation" => {
-            let fields: RawPreInvocation =
-                serde_json::from_value(raw).map_err(|_| AgyHookError::InvalidField)?;
-            Ok(AgyHookEvent::PreInvocation {
-                common,
-                invocation_num: fields.invocation_num,
-                initial_num_steps: fields.initial_num_steps,
-            })
-        }
-        "PostInvocation" => {
-            let fields: RawPostInvocation =
-                serde_json::from_value(raw).map_err(|_| AgyHookError::InvalidField)?;
-            Ok(AgyHookEvent::PostInvocation {
-                common,
-                invocation_num: fields.invocation_num,
-                initial_num_steps: fields.initial_num_steps,
-                final_num_steps: fields.final_num_steps,
-            })
-        }
-        "Stop" => {
-            let fields: RawStop =
-                serde_json::from_value(raw).map_err(|_| AgyHookError::InvalidField)?;
-            Ok(AgyHookEvent::Stop {
-                common,
-                execution_num: fields.execution_num,
-                termination_reason: non_empty(fields.termination_reason),
-                fully_idle: fields.fully_idle,
-                continuation_active: fields.continuation_active,
-                error: non_empty(fields.error),
-            })
-        }
+        "PreToolUse" => Ok(AgyHookEvent::PreToolUse {
+            common,
+            tool_call: take_tool_call(&mut map)?,
+            step_idx: take_default_u64(&mut map, "stepIdx")?,
+        }),
+        "PostToolUse" => Ok(AgyHookEvent::PostToolUse {
+            common,
+            tool_call: take_tool_call(&mut map)?,
+            step_idx: take_default_u64(&mut map, "stepIdx")?,
+            error: take_optional_str(&mut map, "error")?,
+            result: take_optional_str(&mut map, "result")?,
+        }),
+        "PreInvocation" => Ok(AgyHookEvent::PreInvocation {
+            common,
+            invocation_num: take_default_u64(&mut map, "invocationNum")?,
+            initial_num_steps: take_default_u64(&mut map, "initialNumSteps")?,
+        }),
+        "PostInvocation" => Ok(AgyHookEvent::PostInvocation {
+            common,
+            invocation_num: take_default_u64(&mut map, "invocationNum")?,
+            initial_num_steps: take_default_u64(&mut map, "initialNumSteps")?,
+            final_num_steps: take_default_u64(&mut map, "finalNumSteps")?,
+        }),
+        "Stop" => Ok(AgyHookEvent::Stop {
+            common,
+            execution_num: take_default_u64(&mut map, "executionNum")?,
+            termination_reason: take_optional_str(&mut map, "terminationReason")?,
+            fully_idle: take_default_bool(&mut map, "fullyIdle")?,
+            continuation_active: take_default_bool(&mut map, "continuationActive")?,
+            error: take_optional_str(&mut map, "error")?,
+        }),
         _ => Err(AgyHookError::UnsupportedEvent),
     }
 }
 
 /// Best-effort AGY camelCase event detector for oversized or field-invalid payloads,
 /// allowing hook runners to emit contract-valid allow/deny JSON instead of empty stdout.
-/// Inspects only top-level JSON keys (tracking nesting and string boundaries) and
-/// returns `None` for non-AGY (Codex/Pi) inputs.
+/// Inspects only top-level JSON keys (tracking nesting and string boundaries) without
+/// allocating a full JSON DOM, returning `None` for non-AGY (Codex/Pi) inputs.
 pub fn detect_agy_event_name(bytes: &[u8], oversized: bool) -> Option<&'static str> {
-    if !oversized && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
-        if let Some(event) = map.get("hookEventName").and_then(Value::as_str) {
-            return Some(canonical_event_name(event));
-        }
-        if map.get("toolCall").is_some_and(Value::is_object)
-            && (map.contains_key("hookEventName")
-                || map.contains_key("conversationId")
-                || map.contains_key("stepIdx")
-                || map.contains_key("artifactDirectoryPath"))
-        {
-            return Some(if map.contains_key("result") {
-                "PostToolUse"
-            } else {
-                "PreToolUse"
-            });
-        }
-        if map.contains_key("hookEventName")
-            || (map.contains_key("conversationId") && map.contains_key("artifactDirectoryPath"))
-        {
-            return Some("Unknown");
-        }
-        return None;
-    }
     let scan = scan_top_level_agy_fields(bytes);
     if let Some(event) = scan.hook_event_name.as_deref() {
         return Some(canonical_event_name(event));
     }
     if scan.has_tool_call_obj
-        && (scan.has_agy_marker || scan.has_hook_event_key || !scan.has_foreign_snake)
+        && (scan.has_agy_marker
+            || scan.has_hook_event_key
+            || (oversized && !scan.has_foreign_snake))
     {
         return Some(if scan.has_result {
             "PostToolUse"
@@ -541,7 +376,10 @@ pub fn detect_agy_event_name(bytes: &[u8], oversized: bool) -> Option<&'static s
             "PreToolUse"
         });
     }
-    if scan.has_hook_event_key || (oversized && scan.has_agy_marker) {
+    if scan.has_hook_event_key
+        || (scan.has_conversation_id && scan.has_artifact_dir)
+        || (oversized && scan.has_agy_marker)
+    {
         return Some("Unknown");
     }
     None
@@ -575,6 +413,8 @@ struct TopLevelAgyScan {
     has_tool_call_obj: bool,
     has_result: bool,
     has_agy_marker: bool,
+    has_conversation_id: bool,
+    has_artifact_dir: bool,
 }
 
 fn skip_ws(bytes: &[u8], pos: &mut usize) {
@@ -583,7 +423,7 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-fn scan_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+fn skip_json_string(bytes: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
     if bytes.get(*pos) != Some(&b'"') {
         return None;
     }
@@ -598,10 +438,15 @@ fn scan_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
         } else if byte == b'\\' {
             escaped = true;
         } else if byte == b'"' {
-            return serde_json::from_slice::<String>(&bytes[start..*pos]).ok();
+            return Some((start, *pos));
         }
     }
     None
+}
+
+fn scan_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    let (start, end) = skip_json_string(bytes, pos)?;
+    serde_json::from_slice::<String>(&bytes[start..end]).ok()
 }
 
 fn skip_json_value(bytes: &[u8], pos: &mut usize) {
@@ -610,35 +455,29 @@ fn skip_json_value(bytes: &[u8], pos: &mut usize) {
     };
     match first {
         b'"' => {
-            let _ = scan_json_string(bytes, pos);
+            let _ = skip_json_string(bytes, pos);
         }
         b'{' | b'[' => {
             let mut depth = 0usize;
-            let mut in_string = false;
-            let mut escaped = false;
             while *pos < bytes.len() {
-                let byte = bytes[*pos];
-                *pos += 1;
-                if in_string {
-                    if escaped {
-                        escaped = false;
-                    } else if byte == b'\\' {
-                        escaped = true;
-                    } else if byte == b'"' {
-                        in_string = false;
-                    }
-                } else {
-                    match byte {
-                        b'"' => in_string = true,
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                break;
-                            }
+                match bytes[*pos] {
+                    b'"' => {
+                        if skip_json_string(bytes, pos).is_none() {
+                            break;
                         }
-                        _ => {}
                     }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *pos += 1;
+                    }
+                    b'}' | b']' => {
+                        *pos += 1;
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => *pos += 1,
                 }
             }
         }
@@ -703,13 +542,17 @@ fn scan_top_level_agy_fields(bytes: &[u8]) -> TopLevelAgyScan {
                 scan.has_result = true;
                 skip_json_value(bytes, &mut pos);
             }
-            "conversationId"
-            | "artifactDirectoryPath"
-            | "workspacePaths"
-            | "transcriptPath"
-            | "lastUserInput"
-            | "stepIdx"
-            | "invocationNum"
+            "conversationId" => {
+                scan.has_agy_marker = true;
+                scan.has_conversation_id = true;
+                skip_json_value(bytes, &mut pos);
+            }
+            "artifactDirectoryPath" => {
+                scan.has_agy_marker = true;
+                scan.has_artifact_dir = true;
+                skip_json_value(bytes, &mut pos);
+            }
+            "workspacePaths" | "transcriptPath" | "lastUserInput" | "stepIdx" | "invocationNum"
             | "executionNum" => {
                 scan.has_agy_marker = true;
                 skip_json_value(bytes, &mut pos);
@@ -720,74 +563,113 @@ fn scan_top_level_agy_fields(bytes: &[u8]) -> TopLevelAgyScan {
     scan
 }
 
-fn validate_common(raw: RawAgyHookCommon) -> Result<AgyHookCommon, AgyHookError> {
-    if !valid_ref(&raw.conversation_id) {
-        return Err(AgyHookError::InvalidField);
+fn take_required_str(map: &mut Map<String, Value>, key: &str) -> Result<String, AgyHookError> {
+    match map.remove(key) {
+        Some(Value::String(value)) => Ok(value),
+        _ => Err(AgyHookError::InvalidField),
     }
-    let norm_cwd = normalize_lexical_absolute(&raw.cwd).ok_or(AgyHookError::InvalidField)?;
-    let root_conversation_id = non_empty(raw.root_conversation_id);
-    if let Some(root_id) = root_conversation_id.as_deref()
-        && !valid_ref(root_id)
+}
+
+fn take_optional_str(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, AgyHookError> {
+    match map.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(non_empty(Some(value))),
+        Some(_) => Err(AgyHookError::InvalidField),
+    }
+}
+
+fn take_optional_bounded_str(
+    map: &mut Map<String, Value>,
+    key: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, AgyHookError> {
+    let value = take_optional_str(map, key)?;
+    if value
+        .as_deref()
+        .is_some_and(|text| !valid_bounded_text(text, max_bytes))
     {
         return Err(AgyHookError::InvalidField);
     }
-    let transcript_path = non_empty(raw.transcript_path);
-    if transcript_path
-        .as_deref()
-        .is_some_and(|path| !valid_bounded_text(path, MAX_PATH_BYTES))
-    {
+    Ok(value)
+}
+
+fn take_default_u64(map: &mut Map<String, Value>, key: &str) -> Result<u64, AgyHookError> {
+    match map.remove(key) {
+        None => Ok(0),
+        Some(value) => value.as_u64().ok_or(AgyHookError::InvalidField),
+    }
+}
+
+fn take_default_bool(map: &mut Map<String, Value>, key: &str) -> Result<bool, AgyHookError> {
+    match map.remove(key) {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or(AgyHookError::InvalidField),
+    }
+}
+
+fn take_default_str_vec(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, AgyHookError> {
+    match map.remove(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(s) => Ok(s),
+                _ => Err(AgyHookError::InvalidField),
+            })
+            .collect(),
+        Some(_) => Err(AgyHookError::InvalidField),
+    }
+}
+
+fn take_tool_call(map: &mut Map<String, Value>) -> Result<AgyToolCall, AgyHookError> {
+    let raw = map.remove("toolCall").ok_or(AgyHookError::InvalidField)?;
+    let call: AgyToolCall = serde_json::from_value(raw).map_err(|_| AgyHookError::InvalidField)?;
+    if !valid_tool_ref(&call.id) || !valid_bounded_text(&call.name, MAX_ID_BYTES) {
         return Err(AgyHookError::InvalidField);
     }
-    let artifact_directory_path = non_empty(raw.artifact_directory_path);
-    if artifact_directory_path
-        .as_deref()
-        .is_some_and(|path| !valid_bounded_text(path, MAX_PATH_BYTES))
-    {
+    Ok(call)
+}
+
+fn take_and_validate_common(map: &mut Map<String, Value>) -> Result<AgyHookCommon, AgyHookError> {
+    let hook_event_name = take_required_str(map, "hookEventName")?;
+    let conversation_id = take_required_str(map, "conversationId")?;
+    if !valid_ref(&conversation_id) {
         return Err(AgyHookError::InvalidField);
     }
-    let model_name = non_empty(raw.model_name);
-    if model_name
+    let cwd_raw = take_required_str(map, "cwd")?;
+    let norm_cwd = normalize_lexical_absolute(&cwd_raw).ok_or(AgyHookError::InvalidField)?;
+    let root_conversation_id = take_optional_str(map, "rootConversationId")?;
+    if root_conversation_id
         .as_deref()
-        .is_some_and(|model| !valid_bounded_text(model, MAX_MODEL_BYTES))
+        .is_some_and(|root_id| !valid_ref(root_id))
     {
         return Err(AgyHookError::InvalidField);
     }
     Ok(AgyHookCommon {
-        hook_event_name: raw.hook_event_name,
-        conversation_id: raw.conversation_id,
+        hook_event_name,
+        conversation_id,
         root_conversation_id,
         cwd: norm_cwd.to_string_lossy().into_owned(),
-        workspace_paths: raw.workspace_paths,
-        transcript_path,
-        artifact_directory_path,
-        model_name,
-        last_user_input: non_empty(raw.last_user_input),
+        workspace_paths: take_default_str_vec(map, "workspacePaths")?,
+        transcript_path: take_optional_bounded_str(map, "transcriptPath", MAX_PATH_BYTES)?,
+        artifact_directory_path: take_optional_bounded_str(
+            map,
+            "artifactDirectoryPath",
+            MAX_PATH_BYTES,
+        )?,
+        model_name: take_optional_bounded_str(map, "modelName", MAX_MODEL_BYTES)?,
+        last_user_input: take_optional_str(map, "lastUserInput")?,
     })
-}
-
-fn validate_tool_call(call: &AgyToolCall) -> Result<(), AgyHookError> {
-    if !evertrace_codex::hook_input::valid_tool_ref(&call.id)
-        || !valid_bounded_text(&call.name, MAX_ID_BYTES)
-    {
-        return Err(AgyHookError::InvalidField);
-    }
-    Ok(())
 }
 
 fn valid_bounded_text(value: &str, max_bytes: usize) -> bool {
     !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
-}
-
-fn non_empty(value: Option<String>) -> Option<String> {
-    value.filter(|text| !text.is_empty())
-}
-
-fn valid_ref(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_ID_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -795,9 +677,6 @@ fn valid_ref(value: &str) -> bool {
 pub enum AgyPreToolUseDecision {
     Allow,
     Deny,
-    Ask,
-    ForceAsk,
-    AutoApprove,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -861,15 +740,7 @@ impl AgyPreToolUseOutput {
     }
 }
 
-pub fn render_post_tool_use_output() -> Vec<u8> {
-    b"{}".to_vec()
-}
-
-pub fn render_session_start_output() -> Vec<u8> {
-    b"{}".to_vec()
-}
-
-pub fn render_post_invocation_output() -> Vec<u8> {
+pub fn render_empty_output() -> Vec<u8> {
     b"{}".to_vec()
 }
 
@@ -879,8 +750,7 @@ pub fn render_stop_output() -> Vec<u8> {
 
 pub fn render_pre_invocation_output(system_message: Option<&str>) -> Result<Vec<u8>, AgyHookError> {
     match system_message {
-        None => Ok(b"{}".to_vec()),
-        Some(message) if message.is_empty() => Ok(b"{}".to_vec()),
+        None | Some("") => Ok(render_empty_output()),
         Some(message) => serde_json::to_vec(&json!({
             "injectSteps": [{
                 "systemMessage": {
@@ -992,11 +862,9 @@ mod tests {
 
     #[test]
     fn rejects_foreign_mcp_servers_extra_args_and_non_agy_envelopes() {
-        // Codex/Pi snake_case payload must yield NotAgyEvent.
         let codex = br#"{"hook_event_name":"PreToolUse","session_id":"s1","cwd":"/work"}"#;
         assert_eq!(parse_agy_hook_input(codex), Err(AgyHookError::NotAgyEvent));
 
-        // Third-party MCP server must NOT match EverTrace.
         let other = AgyToolCall {
             id: "c1".into(),
             name: "call_mcp_tool".into(),
@@ -1009,7 +877,6 @@ mod tests {
         assert_eq!(other.extract_evertrace_call().unwrap(), None);
         assert!(!is_evertrace_mcp_tool_call(&other.name, Some(&other.args)));
 
-        // Unexpected field (other than Eager toolSummary) is rejected fail-closed.
         let extra = AgyToolCall {
             id: "c2".into(),
             name: "mcp_evertrace_memory_evertrace".into(),
@@ -1025,7 +892,6 @@ mod tests {
             Err(AgyHookError::InvalidMcpArguments)
         );
 
-        // Lazy Arguments stays strictly closed (even toolSummary inside Arguments is rejected).
         let lazy_extra = AgyToolCall {
             id: "c3".into(),
             name: "call_mcp_tool".into(),
@@ -1045,11 +911,10 @@ mod tests {
             Err(AgyHookError::InvalidMcpArguments)
         );
         assert_eq!(
-            agy_mcp_server_name(),
+            AGY_MCP_SERVER_NAME,
             format!("{}_{}", crate::AGY_PLUGIN_NAME, crate::AGY_MCP_SERVER_KEY)
         );
 
-        // Malformed AGY event (null conversationId) must return InvalidField for fallback, not NotAgyEvent.
         let malformed_agy = br#"{"hookEventName":"PreToolUse","conversationId":null,"toolCall":{"id":"c1","name":"write_file","args":{}}}"#;
         assert_eq!(
             parse_agy_hook_input(malformed_agy),
@@ -1060,15 +925,14 @@ mod tests {
             Some("PreToolUse")
         );
 
-        // Oversized AGY PreToolUse where huge toolCall.args truncates before hookEventName/stepIdx/conversationId.
         let truncated_tool_call =
             br#"{"toolCall":{"id":"c1","name":"write_file","args":{"Content":"aaaa"#;
         assert_eq!(
             detect_agy_event_name(truncated_tool_call, true),
             Some("PreToolUse")
         );
+        assert_eq!(detect_agy_event_name(br#"{"toolCall":{}}"#, false), None);
 
-        // Oversized Pi/Codex payloads with nested `"hookEventName":"PreToolUse"` must NOT be detected as AGY.
         let nested_in_pi = concat!(
             r#"{"hook_event_name":"PreToolUse","tool_input":{"content":"#,
             r#""\"hookEventName\":\"PreToolUse\"","nested":{"hookEventName":"PreToolUse"}}}"#
@@ -1079,7 +943,6 @@ mod tests {
             br#"{"cwd":"/work","payload":{"hookEventName":"PreToolUse","toolCall":{"name":"write_file"}}"#;
         assert_eq!(detect_agy_event_name(nested_in_unknown, true), None);
 
-        // B1: AGY boundary enforces same valid_tool_ref charset as native delivery.
         let bad_tool_id = serde_json::to_vec(&json!({
             "hookEventName": "PreToolUse",
             "conversationId": CONV_ID,
@@ -1092,8 +955,6 @@ mod tests {
             Err(AgyHookError::InvalidField)
         );
 
-        // B2 & B3: Explicit hookEventName wins over extra snake_case field (session_id),
-        // and to_native_tool_use preserves the raw transcript_full.jsonl path for witness capture.
         let agy_with_extra_and_full = serde_json::to_vec(&json!({
             "hookEventName": "PreToolUse",
             "session_id": "ignored-extra-field",
@@ -1112,8 +973,6 @@ mod tests {
             detect_agy_event_name(&agy_with_extra_and_full, true),
             Some("PreToolUse")
         );
-        // Oversized AGY PreToolUse with a tolerated snake_case field (session_id) and truncated
-        // hookEventName must still be detected as PreToolUse so the oversized deny fires.
         let truncated_agy_with_extra = concat!(
             r#"{"session_id":"ignored","conversationId":"1ef42da6-2578-4c43-856c-b2f85c301c23","#,
             r#""toolCall":{"id":"c1","name":"write_file","args":{"Content":"aaaa"#
@@ -1148,9 +1007,7 @@ mod tests {
 
     #[test]
     fn renders_pre_invocation_stop_and_lifecycle_outputs() {
-        assert_eq!(render_session_start_output(), b"{}");
-        assert_eq!(render_post_tool_use_output(), b"{}");
-        assert_eq!(render_post_invocation_output(), b"{}");
+        assert_eq!(render_empty_output(), b"{}");
         assert_eq!(render_stop_output(), br#"{"decision":""}"#);
         assert_eq!(render_pre_invocation_output(None).unwrap(), b"{}");
 
@@ -1175,8 +1032,16 @@ mod tests {
         }))
         .unwrap();
         let stop = parse_agy_hook_input(&stop_raw).unwrap();
-        let native_stop = stop.to_native_stop().unwrap();
-        assert_eq!(native_stop.host_kind, NativeHostKind::Agy);
-        assert_eq!(native_stop.reason.as_deref(), Some("NO_TOOL_CALL"));
+        assert!(matches!(
+            stop,
+            AgyHookEvent::Stop {
+                execution_num: 0,
+                termination_reason: Some(ref reason),
+                fully_idle: true,
+                continuation_active: false,
+                error: None,
+                ..
+            } if reason == "NO_TOOL_CALL"
+        ));
     }
 }

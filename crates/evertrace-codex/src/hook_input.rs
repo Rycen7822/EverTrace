@@ -23,10 +23,7 @@ pub enum HookEventKind {
 
 pub const CAPTURE_HOOK_INPUT_VERSION: u16 = 5;
 pub const MAX_CAPTURE_HOOK_INPUT: usize = 1_048_576;
-const CODEX_HOOK_IDENTITY_DOMAIN: &str = "native-hook-delivery-v1";
-const PI_HOOK_IDENTITY_DOMAIN: &str = "pi-hook-delivery-v1";
 const PI_ELIGIBLE_EVENT_MANIFEST: &str = "pi_host_events_v1";
-const AGY_HOOK_IDENTITY_DOMAIN: &str = "agy-hook-delivery-v1";
 const AGY_ELIGIBLE_EVENT_MANIFEST: &str = "agy_host_events_v1";
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -87,16 +84,16 @@ impl CaptureHookInput {
     /// Recognizes only the ordinary, independently weak native-delivery profile.
     /// Internal v5 callers do not gain namespace authority by supplying a field.
     pub fn native_source_call(&self) -> Option<evertrace_domain::evidence::SourceLocalNativeCall> {
-        let expected_host = match (self.source_kind, self.identity_domain.as_str()) {
-            (EvidenceSourceKind::CodexHook, CODEX_HOOK_IDENTITY_DOMAIN) => {
-                crate::binding::NativeHostKind::Codex
-            }
-            (EvidenceSourceKind::PiHook, PI_HOOK_IDENTITY_DOMAIN) => {
-                crate::binding::NativeHostKind::Pi
-            }
-            (EvidenceSourceKind::AgyHook, AGY_HOOK_IDENTITY_DOMAIN) => {
-                crate::binding::NativeHostKind::Agy
-            }
+        if !self
+            .source_kind
+            .matches_hook_identity_domain(&self.identity_domain)
+        {
+            return None;
+        }
+        let expected_host = match self.source_kind {
+            EvidenceSourceKind::CodexHook => crate::binding::NativeHostKind::Codex,
+            EvidenceSourceKind::PiHook => crate::binding::NativeHostKind::Pi,
+            EvidenceSourceKind::AgyHook => crate::binding::NativeHostKind::Agy,
             _ => return None,
         };
         let raw =
@@ -259,23 +256,21 @@ impl CaptureHookInput {
         let report = native_generation_report(generation)?;
         let manifest = report.adapter_manifest_id;
         let source = SourceInstanceId::new_v7().as_str().to_owned();
-        let (source_kind, identity_domain, eligible_event_manifest_ref) = match host_kind {
+        let (source_kind, eligible_event_manifest_ref) = match host_kind {
             crate::binding::NativeHostKind::Codex => (
                 EvidenceSourceKind::CodexHook,
-                CODEX_HOOK_IDENTITY_DOMAIN,
                 crate::CODEX_ELIGIBLE_EVENT_MANIFEST,
             ),
-            crate::binding::NativeHostKind::Pi => (
-                EvidenceSourceKind::PiHook,
-                PI_HOOK_IDENTITY_DOMAIN,
-                PI_ELIGIBLE_EVENT_MANIFEST,
-            ),
-            crate::binding::NativeHostKind::Agy => (
-                EvidenceSourceKind::AgyHook,
-                AGY_HOOK_IDENTITY_DOMAIN,
-                AGY_ELIGIBLE_EVENT_MANIFEST,
-            ),
+            crate::binding::NativeHostKind::Pi => {
+                (EvidenceSourceKind::PiHook, PI_ELIGIBLE_EVENT_MANIFEST)
+            }
+            crate::binding::NativeHostKind::Agy => {
+                (EvidenceSourceKind::AgyHook, AGY_ELIGIBLE_EVENT_MANIFEST)
+            }
         };
+        let identity_domain = source_kind
+            .hook_identity_domain()
+            .ok_or(HookInputError::Invalid)?;
         let role = match event_kind {
             HookEventKind::PreToolUse => ObservationRole::Intent,
             HookEventKind::PostToolUse => ObservationRole::Result,
@@ -442,7 +437,7 @@ pub enum HookInputError {
     Oversize,
 }
 
-fn valid_ref(value: &str) -> bool {
+pub fn valid_ref(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && value
@@ -487,7 +482,7 @@ mod tests {
         };
         let captured = CaptureHookInput::from_native(tool, 1).unwrap();
         assert_eq!(captured.source_kind, EvidenceSourceKind::PiHook);
-        assert_eq!(captured.identity_domain, PI_HOOK_IDENTITY_DOMAIN);
+        assert_eq!(captured.identity_domain, "pi-hook-delivery-v1");
         assert_eq!(
             captured.eligible_event_manifest_ref,
             PI_ELIGIBLE_EVENT_MANIFEST
@@ -497,7 +492,7 @@ mod tests {
 
         let mut spoofed = captured;
         spoofed.source_kind = EvidenceSourceKind::CodexHook;
-        spoofed.identity_domain = CODEX_HOOK_IDENTITY_DOMAIN.into();
+        spoofed.identity_domain = "native-hook-delivery-v1".into();
         assert!(spoofed.native_source_call().is_none());
 
         let start = CaptureHookInput::from_session_start(
@@ -515,7 +510,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(start.source_kind, EvidenceSourceKind::PiHook);
-        assert_eq!(start.identity_domain, PI_HOOK_IDENTITY_DOMAIN);
+        assert_eq!(start.identity_domain, "pi-hook-delivery-v1");
 
         let submitted = CaptureHookInput::from_submission(
             NativeInputSubmission {
@@ -575,7 +570,7 @@ mod tests {
         };
         let captured = CaptureHookInput::from_native(tool, 1).unwrap();
         assert_eq!(captured.source_kind, EvidenceSourceKind::AgyHook);
-        assert_eq!(captured.identity_domain, AGY_HOOK_IDENTITY_DOMAIN);
+        assert_eq!(captured.identity_domain, "agy-hook-delivery-v1");
         assert_eq!(
             captured.eligible_event_manifest_ref,
             AGY_ELIGIBLE_EVENT_MANIFEST
@@ -585,7 +580,7 @@ mod tests {
 
         let mut spoofed = captured;
         spoofed.source_kind = EvidenceSourceKind::PiHook;
-        spoofed.identity_domain = PI_HOOK_IDENTITY_DOMAIN.into();
+        spoofed.identity_domain = "pi-hook-delivery-v1".into();
         assert!(spoofed.native_source_call().is_none());
 
         let start = CaptureHookInput::from_session_start(
@@ -603,6 +598,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(start.source_kind, EvidenceSourceKind::AgyHook);
-        assert_eq!(start.identity_domain, AGY_HOOK_IDENTITY_DOMAIN);
+        assert_eq!(start.identity_domain, "agy-hook-delivery-v1");
     }
 }

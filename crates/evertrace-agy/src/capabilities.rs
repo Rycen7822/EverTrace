@@ -16,15 +16,13 @@ use evertrace_codex::install::{
 };
 
 use crate::{
-    AGY_PLUGIN_NAME, SafeMetaError, ancestors_are_real_dirs, check_safe_dir, check_safe_file,
+    SafeMetaError, ancestors_are_real_dirs, check_safe_dir, check_safe_file,
     normalize_lexical_absolute,
 };
 
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HELP_BYTES: usize = 32 * 1024;
 const MAX_MANAGED_VERSIONS: usize = 256;
-#[cfg(test)]
-const BRAIN_APP_DATA_DIRS: [&str; 3] = ["antigravity", "antigravity-cli", "antigravity-ide"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgyHostKind {
@@ -42,43 +40,11 @@ pub fn valid_agy_version(value: &str) -> bool {
     evertrace_pi::valid_pi_version(value)
 }
 
-pub fn default_gemini_dir(home: &Path) -> Result<PathBuf, InstallError> {
-    resolve_home_dir_from_env(home, None, Path::new(".gemini"))
-}
-
 pub fn agy_gemini_dir_from_env(
     home: &Path,
     env_agy_home: Option<&OsStr>,
 ) -> Result<PathBuf, InstallError> {
     resolve_home_dir_from_env(home, env_agy_home, Path::new(".gemini"))
-}
-
-pub fn default_agy_config_dir(home: &Path) -> Result<PathBuf, InstallError> {
-    Ok(default_gemini_dir(home)?.join("config"))
-}
-
-pub fn default_agy_plugin_dir(home: &Path) -> Result<PathBuf, InstallError> {
-    Ok(default_agy_config_dir(home)?
-        .join("plugins")
-        .join(AGY_PLUGIN_NAME))
-}
-
-#[cfg(test)]
-pub fn default_agy_brain_dirs(home: &Path) -> Result<Vec<PathBuf>, InstallError> {
-    let gemini = default_gemini_dir(home)?;
-    Ok(BRAIN_APP_DATA_DIRS
-        .iter()
-        .map(|app_dir| gemini.join(app_dir).join("brain"))
-        .collect())
-}
-
-pub fn inventory_profile_version(pinned_executable: &Path, deadline: Instant) -> bool {
-    let kind = if is_language_server_name(pinned_executable) {
-        AgyHostKind::LanguageServer
-    } else {
-        AgyHostKind::Cli
-    };
-    inventory_profile_version_for_kind(pinned_executable, kind, deadline)
 }
 
 pub fn inventory_profile_version_for_kind(
@@ -182,14 +148,6 @@ pub fn resolve_agy_managed_language_servers(pinned: &Path, owner_uid: u32) -> Ve
     }
     candidates.sort_by(|(a, _), (b, _)| compare_semver(b, a).then_with(|| b.cmp(a)));
     candidates.into_iter().map(|(_, path)| path).collect()
-}
-
-/// Safely resolves a pinned `<base>/.antigravity-server/bin/<semver>/language_server`
-/// to the latest valid, owner-matching, non-symlink version under the same `bin/` root.
-pub fn resolve_agy_managed_language_server(pinned: &Path, owner_uid: u32) -> Option<PathBuf> {
-    resolve_agy_managed_language_servers(pinned, owner_uid)
-        .into_iter()
-        .next()
 }
 
 /// Returns true when `candidate` is a valid managed `language_server` sibling in the
@@ -380,47 +338,22 @@ fn cmp_numeric_str(a: &str, b: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{AGY_CLI_STUB, LS_STUB, mkdir_700, write_exec};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    fn write_exec(path: &Path, script: &[u8]) {
-        fs::write(path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    fn mkdir_700(path: &Path) {
-        fs::create_dir_all(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
     #[test]
-    fn default_paths_resolve_and_reject_traversal() {
+    fn agy_gemini_dir_resolves_and_rejects_traversal() {
         let home = Path::new("/home/tester");
         assert_eq!(
-            default_gemini_dir(home).unwrap(),
+            agy_gemini_dir_from_env(home, None).unwrap(),
             PathBuf::from("/home/tester/.gemini")
-        );
-        assert_eq!(
-            default_agy_config_dir(home).unwrap(),
-            PathBuf::from("/home/tester/.gemini/config")
-        );
-        assert_eq!(
-            default_agy_plugin_dir(home).unwrap(),
-            PathBuf::from("/home/tester/.gemini/config/plugins/evertrace")
-        );
-        assert_eq!(
-            default_agy_brain_dirs(home).unwrap(),
-            vec![
-                PathBuf::from("/home/tester/.gemini/antigravity/brain"),
-                PathBuf::from("/home/tester/.gemini/antigravity-cli/brain"),
-                PathBuf::from("/home/tester/.gemini/antigravity-ide/brain"),
-            ]
         );
         assert_eq!(
             agy_gemini_dir_from_env(home, Some(OsStr::new("~/alt-gemini/"))).unwrap(),
             PathBuf::from("/home/tester/alt-gemini")
         );
-        assert!(default_gemini_dir(Path::new("relative")).is_err());
-        assert!(default_gemini_dir(Path::new("/home/../escape")).is_err());
+        assert!(agy_gemini_dir_from_env(Path::new("relative"), None).is_err());
+        assert!(agy_gemini_dir_from_env(Path::new("/home/../escape"), None).is_err());
         assert!(agy_gemini_dir_from_env(home, Some(OsStr::new("~/../escape"))).is_err());
     }
 
@@ -435,16 +368,7 @@ mod tests {
         mkdir_700(&cfg);
 
         let agy = bin.join("agy");
-        write_exec(
-            &agy,
-            concat!(
-                "#!/bin/sh\n",
-                "if [ \"$1\" = \"--version\" ]; then echo '1.5.26'; exit 0; fi\n",
-                "if [ \"$1\" = \"--help\" ]; then echo 'Usage of agy:\n  --conversation' >&2; exit 0; fi\n",
-                "exit 1\n"
-            )
-            .as_bytes(),
-        );
+        write_exec(&agy, AGY_CLI_STUB);
         assert_eq!(
             probe_agy_host(&agy, &cfg).unwrap(),
             AgyHostProbe {
@@ -470,18 +394,7 @@ mod tests {
         mkdir_700(&srv_bin);
         mkdir_700(&ver_dir);
         let ls = ver_dir.join("language_server");
-        write_exec(
-            &ls,
-            concat!(
-                "#!/bin/sh\n",
-                "if [ \"$1\" = \"--help\" ]; then\n",
-                "  echo 'Usage of language_server:\n  -app_data_dir=\"antigravity-ide\": GeminiDir' >&2\n",
-                "  exit 2\n",
-                "fi\n",
-                "exit 1\n"
-            )
-            .as_bytes(),
-        );
+        write_exec(&ls, LS_STUB);
         assert_eq!(
             probe_agy_host(&ls, &cfg).unwrap(),
             AgyHostProbe {
@@ -489,8 +402,9 @@ mod tests {
                 observed_version: "2.38.0".into(),
             }
         );
-        assert!(inventory_profile_version(
+        assert!(inventory_profile_version_for_kind(
             &ls,
+            AgyHostKind::LanguageServer,
             Instant::now() + Duration::from_secs(2)
         ));
 
@@ -503,16 +417,7 @@ mod tests {
 
         // Symlink named `agy` pointing to a Pi basename (`pi_custom`) must be rejected by AGY probe.
         let pi_custom = bin.join("pi_custom");
-        write_exec(
-            &pi_custom,
-            concat!(
-                "#!/bin/sh\n",
-                "if [ \"$1\" = \"--version\" ]; then echo '1.5.26'; exit 0; fi\n",
-                "if [ \"$1\" = \"--help\" ]; then echo 'Usage of agy:\n  --conversation' >&2; exit 0; fi\n",
-                "exit 1\n"
-            )
-            .as_bytes(),
-        );
+        write_exec(&pi_custom, AGY_CLI_STUB);
         let agy_to_pi = bin.join("agy-pi-link");
         symlink(&pi_custom, &agy_to_pi).unwrap();
         assert_eq!(
@@ -553,10 +458,9 @@ mod tests {
         .unwrap();
 
         let pinned = bin.join("2.9.0/language_server");
-        let resolved = resolve_agy_managed_language_server(&pinned, uid).unwrap();
-        assert_eq!(resolved, bin.join("2.38.0/language_server"));
+        let resolved_all = resolve_agy_managed_language_servers(&pinned, uid);
         assert_eq!(
-            resolve_agy_managed_language_servers(&pinned, uid),
+            resolved_all,
             vec![
                 bin.join("2.38.0/language_server"),
                 bin.join("2.38.0-rc.1/language_server"),
@@ -564,16 +468,18 @@ mod tests {
             ]
         );
         assert!(is_agy_managed_language_server_match(
-            &pinned, &resolved, uid
+            &pinned,
+            &resolved_all[0],
+            uid
         ));
         assert!(!is_agy_managed_language_server_match(
             &pinned,
             &unsafe_exe,
             uid
         ));
-        assert_eq!(
-            resolve_agy_managed_language_server(Path::new("/usr/bin/language_server"), uid),
-            None
+        assert!(
+            resolve_agy_managed_language_servers(Path::new("/usr/bin/language_server"), uid)
+                .is_empty()
         );
     }
 }

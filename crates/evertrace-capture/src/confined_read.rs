@@ -77,6 +77,13 @@ pub struct ConfinedDirectoryEntry {
     pub identity: ConfinedFileIdentity,
 }
 
+struct OpenListingDir<'a> {
+    components: Vec<&'a OsStr>,
+    directory: OwnedFd,
+    identities: Vec<ConfinedFileIdentity>,
+    before: ConfinedFileIdentity,
+}
+
 #[derive(Eq, PartialEq)]
 pub struct ConfinedFileRange {
     pub bytes: Vec<u8>,
@@ -312,6 +319,58 @@ impl ConfinedRoot {
         self.read_impl(relative, limits, false, || {})
     }
 
+    fn open_directory_for_listing<'a>(
+        &self,
+        relative: Option<&'a Path>,
+        deadline: Instant,
+    ) -> Result<OpenListingDir<'a>, ConfinedReadError> {
+        check_deadline(deadline)?;
+        let components = relative
+            .map(strict_components)
+            .transpose()?
+            .unwrap_or_default();
+        let (directory, identities) = self.open_directory_chain(&components, deadline)?;
+        let before = identity(&fstat(&directory).map_err(|_| ConfinedReadError::Io)?)?;
+        Ok(OpenListingDir {
+            components,
+            directory,
+            identities,
+            before,
+        })
+    }
+
+    fn finish_directory_listing(
+        &self,
+        listing: OpenListingDir<'_>,
+        entries: &[ConfinedDirectoryEntry],
+        deadline: Instant,
+    ) -> Result<(), ConfinedReadError> {
+        if self.external_source {
+            for entry in entries {
+                check_deadline(deadline)?;
+                let stat = statat(
+                    &listing.directory,
+                    entry.name.as_str(),
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .map_err(|_| ConfinedReadError::Io)?;
+                if entry.entry_type != ConfinedEntryType::Unsupported {
+                    self.validate_external_entry(&stat)?;
+                }
+                if identity(&stat)? != entry.identity {
+                    return Err(ConfinedReadError::Changed);
+                }
+            }
+        }
+        let after = identity(&fstat(&listing.directory).map_err(|_| ConfinedReadError::Io)?)?;
+        if listing.before != after {
+            return Err(ConfinedReadError::Changed);
+        }
+        check_deadline(deadline)?;
+        self.validate_directory_chain(&listing.components, &listing.identities, deadline)?;
+        self.revalidate()
+    }
+
     pub fn list_directory(
         &self,
         relative: Option<&Path>,
@@ -321,16 +380,10 @@ impl ConfinedRoot {
         if max_entries == 0 {
             return Err(ConfinedReadError::InvalidPath);
         }
-        check_deadline(deadline)?;
-        let components = relative
-            .map(strict_components)
-            .transpose()?
-            .unwrap_or_default();
-        let (directory, identities) = self.open_directory_chain(&components, deadline)?;
-        let before = identity(&fstat(&directory).map_err(|_| ConfinedReadError::Io)?)?;
+        let listing = self.open_directory_for_listing(relative, deadline)?;
         let mut buffer = [MaybeUninit::uninit(); 8192];
         let mut entries = Vec::new();
-        let mut directory_entries = RawDir::new(&directory, &mut buffer);
+        let mut directory_entries = RawDir::new(&listing.directory, &mut buffer);
         while let Some(entry) = directory_entries.next() {
             check_deadline(deadline)?;
             let entry = entry.map_err(|_| ConfinedReadError::Io)?;
@@ -342,7 +395,7 @@ impl ConfinedRoot {
             if name.is_empty() || name.as_bytes().contains(&b'/') {
                 return Err(ConfinedReadError::InvalidPath);
             }
-            let stat = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)
+            let stat = statat(&listing.directory, name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| ConfinedReadError::Io)?;
             self.validate_external_entry(&stat)?;
             let entry_type = match FileType::from_raw_mode(stat.st_mode) {
@@ -358,29 +411,14 @@ impl ConfinedRoot {
             if entries.len() > max_entries {
                 return Err(ConfinedReadError::LimitExceeded {
                     kind: ConfinedLimitKind::Bundle,
-                    metadata: ConfinedFileMetadata { identity: before },
+                    metadata: ConfinedFileMetadata {
+                        identity: listing.before,
+                    },
                 });
             }
         }
         entries.sort();
-        if self.external_source {
-            for entry in &entries {
-                check_deadline(deadline)?;
-                let stat = statat(&directory, entry.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(|_| ConfinedReadError::Io)?;
-                self.validate_external_entry(&stat)?;
-                if identity(&stat)? != entry.identity {
-                    return Err(ConfinedReadError::Changed);
-                }
-            }
-        }
-        let after = identity(&fstat(&directory).map_err(|_| ConfinedReadError::Io)?)?;
-        if before != after {
-            return Err(ConfinedReadError::Changed);
-        }
-        check_deadline(deadline)?;
-        self.validate_directory_chain(&components, &identities, deadline)?;
-        self.revalidate()?;
+        self.finish_directory_listing(listing, &entries, deadline)?;
         Ok(entries)
     }
 
@@ -398,17 +436,11 @@ impl ConfinedRoot {
         if max_window == 0 {
             return Err(ConfinedReadError::InvalidPath);
         }
-        check_deadline(deadline)?;
-        let components = relative
-            .map(strict_components)
-            .transpose()?
-            .unwrap_or_default();
-        let (directory, identities) = self.open_directory_chain(&components, deadline)?;
-        let before = identity(&fstat(&directory).map_err(|_| ConfinedReadError::Io)?)?;
+        let listing = self.open_directory_for_listing(relative, deadline)?;
         let mut buffer = [MaybeUninit::uninit(); 8192];
         let mut window = std::collections::BTreeSet::<String>::new();
         let mut has_more = false;
-        let mut directory_entries = RawDir::new(&directory, &mut buffer);
+        let mut directory_entries = RawDir::new(&listing.directory, &mut buffer);
         while let Some(entry) = directory_entries.next() {
             check_deadline(deadline)?;
             let entry = entry.map_err(|_| ConfinedReadError::Io)?;
@@ -441,7 +473,7 @@ impl ConfinedRoot {
         let mut entries = Vec::with_capacity(window.len());
         for name in window {
             check_deadline(deadline)?;
-            let stat = statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            let stat = statat(&listing.directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| ConfinedReadError::Io)?;
             let entry_type = match FileType::from_raw_mode(stat.st_mode) {
                 FileType::RegularFile if self.validate_external_entry(&stat).is_ok() => {
@@ -458,26 +490,7 @@ impl ConfinedRoot {
                 identity: identity(&stat)?,
             });
         }
-        if self.external_source {
-            for entry in &entries {
-                check_deadline(deadline)?;
-                let stat = statat(&directory, entry.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(|_| ConfinedReadError::Io)?;
-                if entry.entry_type != ConfinedEntryType::Unsupported {
-                    self.validate_external_entry(&stat)?;
-                }
-                if identity(&stat)? != entry.identity {
-                    return Err(ConfinedReadError::Changed);
-                }
-            }
-        }
-        let after = identity(&fstat(&directory).map_err(|_| ConfinedReadError::Io)?)?;
-        if before != after {
-            return Err(ConfinedReadError::Changed);
-        }
-        check_deadline(deadline)?;
-        self.validate_directory_chain(&components, &identities, deadline)?;
-        self.revalidate()?;
+        self.finish_directory_listing(listing, &entries, deadline)?;
         Ok((entries, has_more))
     }
 

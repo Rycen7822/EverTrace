@@ -143,10 +143,14 @@ impl McpInventorySlot {
     }
 }
 
+fn advance_inventory_token(counter: &mut u64) -> u64 {
+    *counter = counter.wrapping_add(1).max(1);
+    *counter
+}
+
 impl McpBindingState {
     fn next_token(&mut self) -> u64 {
-        self.next_inventory_token = self.next_inventory_token.wrapping_add(1).max(1);
-        self.next_inventory_token
+        advance_inventory_token(&mut self.next_inventory_token)
     }
 }
 
@@ -421,8 +425,12 @@ impl McpBindingAuthority {
         context: &evertrace_domain::inventory::InventoryContext,
     ) {
         if let Ok(mut state) = self.state.lock() {
-            let mut next_token = state.next_inventory_token;
-            for entry in state.client_cwds.values_mut() {
+            let McpBindingState {
+                client_cwds,
+                next_inventory_token,
+                ..
+            } = &mut *state;
+            for entry in client_cwds.values_mut() {
                 for slot in entry.inventory_slots.values_mut() {
                     if slot.host.as_ref().is_some_and(|host| {
                         host.cwd.to_str() == Some(context.cwd.as_str())
@@ -430,12 +438,10 @@ impl McpBindingAuthority {
                             && host.config_root.to_str() == Some(context.host_config_root.as_str())
                             && host.profile == context.host_profile
                     }) {
-                        next_token = next_token.wrapping_add(1).max(1);
-                        slot.mark_pending(next_token);
+                        slot.mark_pending(advance_inventory_token(next_inventory_token));
                     }
                 }
             }
-            state.next_inventory_token = next_token;
         }
     }
 
@@ -525,25 +531,19 @@ impl McpBindingAuthority {
                 })
             }
             TransportWorkspace::Public(workspace) => {
-                if workspace == PublicWorkspace::Active {
-                    Ok(McpResolvedScope {
-                        workspace,
-                        anchor: None,
-                        bound_cwd: None,
-                        mechanism: McpScopeMechanism::CwdOnly,
-                        repository_report: None,
-                        inventory_host: None,
-                    })
+                let mechanism = if workspace == PublicWorkspace::Active {
+                    McpScopeMechanism::CwdOnly
                 } else {
-                    Ok(McpResolvedScope {
-                        workspace,
-                        anchor: None,
-                        bound_cwd: None,
-                        mechanism: McpScopeMechanism::Explicit,
-                        repository_report: None,
-                        inventory_host: None,
-                    })
-                }
+                    McpScopeMechanism::Explicit
+                };
+                Ok(McpResolvedScope {
+                    workspace,
+                    anchor: None,
+                    bound_cwd: None,
+                    mechanism,
+                    repository_report: None,
+                    inventory_host: None,
+                })
             }
         }
     }

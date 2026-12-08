@@ -408,23 +408,14 @@ fn verify_capture_record_inner(
     let surface =
         build_evidence_surface(&receipt, &observation, display_bytes, body.surface_eligible)
             .map_err(|_| IngestError::InvalidRecord)?;
-    let native_call = if matches!(
-        (body.source_kind, body.identity_domain.as_str()),
-        (
-            evertrace_domain::evidence::EvidenceSourceKind::CodexHook,
-            "native-hook-delivery-v1"
-        ) | (
-            evertrace_domain::evidence::EvidenceSourceKind::PiHook,
-            evertrace_pi::PI_HOOK_IDENTITY_DOMAIN
-        ) | (
-            evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
-            evertrace_agy::AGY_HOOK_IDENTITY_DOMAIN
-        )
-    ) && matches!(
-        body.observation_role,
-        evertrace_domain::evidence::ObservationRole::Intent
-            | evertrace_domain::evidence::ObservationRole::Result
-    ) {
+    let native_call = if body
+        .source_kind
+        .matches_hook_identity_domain(&body.identity_domain)
+        && matches!(
+            body.observation_role,
+            evertrace_domain::evidence::ObservationRole::Intent
+                | evertrace_domain::evidence::ObservationRole::Result
+        ) {
         evertrace_codex::hook_input::native_call_from_raw(&protected, body.observation_role).filter(
             |call| {
                 call.session_id == body.source_session_ref

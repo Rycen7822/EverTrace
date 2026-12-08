@@ -33,10 +33,9 @@ pub const AGY_MCP_SERVER_NAME: &str = "evertrace_memory";
 pub const AGY_MANAGED_HOOK_KEY: &str = "evertrace-managed";
 
 pub use capabilities::{
-    AgyHostKind, AgyHostProbe, agy_gemini_dir_from_env, default_agy_config_dir,
-    default_agy_plugin_dir, default_gemini_dir, inventory_profile_version,
+    AgyHostKind, AgyHostProbe, agy_gemini_dir_from_env, inventory_profile_version_for_kind,
     is_agy_managed_language_server_match, probe_agy_host, probe_agy_host_with_deadline,
-    resolve_agy_managed_language_server, resolve_agy_managed_language_servers, valid_agy_version,
+    resolve_agy_managed_language_servers, valid_agy_version,
 };
 
 /// Safely decodes a local `file://` URI into a normalized lexical absolute path,
@@ -108,28 +107,40 @@ pub(crate) enum SafeMetaError {
     Io,
 }
 
+fn validate_owner_and_mode(meta: &fs::Metadata, allowed_uids: &[u32]) -> Result<(), SafeMetaError> {
+    if !allowed_uids.contains(&meta.uid()) || meta.mode() & 0o022 != 0 {
+        return Err(SafeMetaError::InvalidPermissions);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_safe_dir_meta(
+    meta: &fs::Metadata,
+    allowed_uids: &[u32],
+) -> Result<(), SafeMetaError> {
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(SafeMetaError::InvalidType);
+    }
+    validate_owner_and_mode(meta, allowed_uids)
+}
+
 pub(crate) fn check_safe_dir(
     path: &Path,
     allowed_uids: &[u32],
 ) -> Result<fs::Metadata, SafeMetaError> {
     let meta = fs::symlink_metadata(path).map_err(map_meta_io)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(SafeMetaError::InvalidType);
-    }
-    if !allowed_uids.contains(&meta.uid()) || meta.mode() & 0o022 != 0 {
-        return Err(SafeMetaError::InvalidPermissions);
-    }
+    validate_safe_dir_meta(&meta, allowed_uids)?;
     Ok(meta)
 }
 
-fn validate_safe_file_meta(meta: &fs::Metadata, allowed_uids: &[u32]) -> Result<(), SafeMetaError> {
+pub(crate) fn validate_safe_file_meta(
+    meta: &fs::Metadata,
+    allowed_uids: &[u32],
+) -> Result<(), SafeMetaError> {
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(SafeMetaError::InvalidType);
     }
-    if !allowed_uids.contains(&meta.uid()) || meta.mode() & 0o022 != 0 {
-        return Err(SafeMetaError::InvalidPermissions);
-    }
-    Ok(())
+    validate_owner_and_mode(meta, allowed_uids)
 }
 
 pub(crate) fn check_safe_file(
@@ -233,6 +244,10 @@ pub(crate) fn check_safe_optional_dir_boundary(
     }
 }
 
+pub(crate) fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.is_empty())
+}
+
 pub(crate) fn parse_json_object(
     bytes: &[u8],
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -242,6 +257,44 @@ pub(crate) fn parse_json_object(
         .ok()?
         .as_object()
         .cloned()
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+    pub const AGY_CLI_STUB: &[u8] = concat!(
+        "#!/bin/sh\n",
+        "if [ \"$1\" = \"--version\" ]; then echo '1.5.26'; exit 0; fi\n",
+        "if [ \"$1\" = \"--help\" ]; then echo 'Usage of agy:\n  --conversation' >&2; exit 0; fi\n",
+        "exit 1\n"
+    )
+    .as_bytes();
+
+    pub const LS_STUB: &[u8] = concat!(
+        "#!/bin/sh\n",
+        "if [ \"$1\" = \"--help\" ]; then\n",
+        "  echo 'Usage of language_server:\n  -app_data_dir=\"antigravity-ide\": GeminiDir' >&2\n",
+        "  exit 2\n",
+        "fi\n",
+        "exit 1\n"
+    )
+    .as_bytes();
+
+    pub fn mkdir_700(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    pub fn write_600(path: &Path, content: &[u8]) {
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    pub fn write_exec(path: &Path, script: &[u8]) {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }
 
 #[cfg(test)]

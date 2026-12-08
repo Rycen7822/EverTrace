@@ -1,10 +1,12 @@
 use std::{
+    collections::BTreeMap,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
-use evertrace_agy::trust::{AgyTrustDecision, AgyTrustStore};
+use evertrace_agy::trust::{AgyTrustDecision, AgyTrustStamp, AgyTrustStore, probe_trust_stamp};
 use evertrace_capture::{ConfinedFile, ConfinedReadError, ConfinedReadLimits, ConfinedRoot};
 use evertrace_codex::{
     CODEX_SESSION_LAYOUT_REVISION, CodexCapabilities, NativeHostKind, SessionCatalogRootKind,
@@ -393,16 +395,7 @@ fn qualified_adapter_roots(
         }
         let derived = if root_kind == SessionCatalogRootKind::AgySessions {
             // Standard `<gemini_dir>/<app_data_dir>/brain` maps to `<gemini_dir>/config`.
-            if qualified.path().file_name().and_then(|v| v.to_str()) != Some("brain") {
-                None
-            } else {
-                qualified
-                    .path()
-                    .parent()
-                    .and_then(Path::parent)
-                    .filter(|gemini| *gemini != Path::new("/"))
-                    .map(|gemini| gemini.join("config"))
-            }
+            crate::session_import::agy_config_dir_from_brain_root(qualified.path())
         } else {
             qualified.path().parent().map(Path::to_path_buf)
         };
@@ -470,15 +463,47 @@ pub(super) fn combine_repository_trust(
     }
 }
 
-type TrustFileStamp = (u64, u64, u64, i64, i64, u32, u32);
-type TrustFileCache =
-    std::sync::Mutex<std::collections::BTreeMap<(PathBuf, &'static str), CachedTrustFile>>;
+const MAX_TRUST_CACHE_ENTRIES: usize = 16;
 
-struct CachedTrustFile {
-    root_stamp: (u64, u64, u32),
-    file_stamp: TrustFileStamp,
-    file: std::sync::Arc<ConfinedFile>,
+struct BoundedStampCache<K, S, V> {
+    entries: Mutex<BTreeMap<K, (S, V)>>,
 }
+
+impl<K: Ord, S: PartialEq, V: Clone> BoundedStampCache<K, S, V> {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn get_if_fresh(&self, key: &K, stamp: &S) -> Option<V> {
+        let cache = self.entries.lock().ok()?;
+        let (cached_stamp, value) = cache.get(key)?;
+        (cached_stamp == stamp).then(|| value.clone())
+    }
+
+    fn insert(&self, key: K, stamp: S, value: V) {
+        if let Ok(mut cache) = self.entries.lock() {
+            if cache.len() >= MAX_TRUST_CACHE_ENTRIES && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(key, (stamp, value));
+        }
+    }
+
+    fn evict(&self, key: &K) {
+        if let Ok(mut cache) = self.entries.lock() {
+            cache.remove(key);
+        }
+    }
+}
+
+type TrustFileStamp = (u64, u64, u64, i64, i64, u32, u32);
+type TrustFileCache = BoundedStampCache<
+    (PathBuf, &'static str),
+    ((u64, u64, u32), TrustFileStamp),
+    Arc<ConfinedFile>,
+>;
 
 fn trust_file_stamp(meta: &std::fs::Metadata) -> TrustFileStamp {
     (
@@ -493,21 +518,15 @@ fn trust_file_stamp(meta: &std::fs::Metadata) -> TrustFileStamp {
 }
 
 fn trust_file_cache() -> &'static TrustFileCache {
-    static CACHE: std::sync::OnceLock<TrustFileCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
-}
-
-fn evict_trust_file(key: &(PathBuf, &'static str)) {
-    if let Ok(mut cache) = trust_file_cache().lock() {
-        cache.remove(key);
-    }
+    static CACHE: OnceLock<TrustFileCache> = OnceLock::new();
+    CACHE.get_or_init(BoundedStampCache::new)
 }
 
 fn read_confined_owner_file(
     adapter_root: &Path,
     file_name: &'static str,
     deadline: Instant,
-) -> Option<std::sync::Arc<ConfinedFile>> {
+) -> Option<Arc<ConfinedFile>> {
     let key = (adapter_root.to_path_buf(), file_name);
     let root_meta = std::fs::symlink_metadata(adapter_root).ok()?;
     let file_meta = std::fs::symlink_metadata(adapter_root.join(file_name)).ok()?;
@@ -517,7 +536,7 @@ fn read_confined_owner_file(
         || file_meta.file_type().is_symlink()
         || file_meta.permissions().mode() & 0o022 != 0
     {
-        evict_trust_file(&key);
+        trust_file_cache().evict(&key);
         return None;
     }
     let root_stamp = (
@@ -526,15 +545,11 @@ fn read_confined_owner_file(
         root_meta.permissions().mode(),
     );
     let file_stamp = trust_file_stamp(&file_meta);
-    if let Ok(cache) = trust_file_cache().lock()
-        && let Some(hit) = cache.get(&key)
-        && hit.root_stamp == root_stamp
-        && hit.file_stamp == file_stamp
-    {
-        return Some(std::sync::Arc::clone(&hit.file));
+    if let Some(hit) = trust_file_cache().get_if_fresh(&key, &(root_stamp, file_stamp)) {
+        return Some(hit);
     }
     let confined = ConfinedRoot::open_external_source(adapter_root).ok()?;
-    let file = std::sync::Arc::new(
+    let file = Arc::new(
         confined
             .read(
                 Path::new(file_name),
@@ -558,22 +573,14 @@ fn read_confined_owner_file(
         || metadata.size() != file.identity.size
         || confined.revalidate().is_err()
     {
-        evict_trust_file(&key);
+        trust_file_cache().evict(&key);
         return None;
     }
-    if let Ok(mut cache) = trust_file_cache().lock() {
-        if cache.len() >= 16 && !cache.contains_key(&key) {
-            cache.clear();
-        }
-        cache.insert(
-            key,
-            CachedTrustFile {
-                root_stamp,
-                file_stamp: trust_file_stamp(&metadata),
-                file: std::sync::Arc::clone(&file),
-            },
-        );
-    }
+    trust_file_cache().insert(
+        key,
+        (root_stamp, trust_file_stamp(&metadata)),
+        Arc::clone(&file),
+    );
     Some(file)
 }
 
@@ -660,243 +667,52 @@ fn agy_trust_roots_from_config(config_root: &Path) -> (Option<PathBuf>, Option<P
     }
 }
 
-const MAX_AGY_TRUST_PROJECT_FILES: usize = 512;
-
-type AgyDirStamp = (u64, u64, i64, i64, u32, u32);
-type AgyTrustFileStamp = (u64, u64, u64, i64, i64, i64, i64, u32, u32);
-type AgyTrustCacheKey = (Option<PathBuf>, Option<PathBuf>);
-type AgyTrustCache = std::sync::Mutex<std::collections::BTreeMap<AgyTrustCacheKey, CachedAgyTrust>>;
-
-#[derive(Clone, Eq, PartialEq)]
-struct AgyTrustStamp {
-    cli_dir: Option<AgyDirStamp>,
-    settings_file: Option<AgyTrustFileStamp>,
-    config_dir: Option<AgyDirStamp>,
-    projects_dir: Option<AgyDirStamp>,
-    project_files: Vec<(String, AgyTrustFileStamp)>,
-}
-
-struct CachedAgyTrust {
-    stamp: AgyTrustStamp,
-    store: std::sync::Arc<AgyTrustStore>,
-    evidence_refs: Vec<String>,
-}
+type AgyTrustCache = BoundedStampCache<
+    (Option<PathBuf>, Option<PathBuf>),
+    AgyTrustStamp,
+    (Arc<AgyTrustStore>, Vec<String>),
+>;
 
 fn agy_trust_cache() -> &'static AgyTrustCache {
-    static CACHE: std::sync::OnceLock<AgyTrustCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
-}
-
-fn evict_agy_trust(key: &AgyTrustCacheKey) {
-    if let Ok(mut cache) = agy_trust_cache().lock() {
-        cache.remove(key);
-    }
-}
-
-fn agy_dir_stamp(meta: &std::fs::Metadata) -> AgyDirStamp {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.permissions().mode(),
-        meta.uid(),
-    )
-}
-
-fn agy_file_stamp(meta: &std::fs::Metadata) -> AgyTrustFileStamp {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.size(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-        meta.permissions().mode(),
-        meta.uid(),
-    )
-}
-
-fn check_optional_owned_entry(
-    path: &Path,
-    process_uid: u32,
-    expect_dir: bool,
-) -> Result<Option<std::fs::Metadata>, ()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta)
-            if (if expect_dir {
-                meta.file_type().is_dir()
-            } else {
-                meta.file_type().is_file()
-            }) && !meta.file_type().is_symlink()
-                && meta.uid() == process_uid
-                && meta.permissions().mode() & 0o022 == 0 =>
-        {
-            Ok(Some(meta))
-        }
-        Ok(_) => Err(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(()),
-    }
-}
-
-fn ancestors_are_real_dirs(path: &Path) -> bool {
-    let Some(path_str) = path.to_str() else {
-        return false;
-    };
-    if evertrace_codex::binding::normalize_lexical_absolute(path_str).is_none() {
-        return false;
-    }
-    for ancestor in path.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            _ => return false,
-        }
-    }
-    true
-}
-
-fn probe_agy_trust_stamp(
-    cli_dir: Option<&Path>,
-    config_dir: Option<&Path>,
-    process_uid: u32,
-    deadline: Instant,
-) -> Option<(AgyTrustStamp, Vec<String>)> {
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let mut evidence_refs = Vec::new();
-    let mut cli_dir_stamp = None;
-    let mut settings_stamp = None;
-    if let Some(cli) = cli_dir {
-        if !ancestors_are_real_dirs(cli) {
-            return None;
-        }
-        if let Some(dir_meta) = check_optional_owned_entry(cli, process_uid, true).ok()? {
-            cli_dir_stamp = Some(agy_dir_stamp(&dir_meta));
-            if let Some(file_meta) =
-                check_optional_owned_entry(&cli.join("settings.json"), process_uid, false).ok()?
-            {
-                evidence_refs.push(format!(
-                    "agy_trust_settings:{}:{}",
-                    file_meta.dev(),
-                    file_meta.ino()
-                ));
-                settings_stamp = Some(agy_file_stamp(&file_meta));
-            }
-        }
-    }
-    let mut config_dir_stamp = None;
-    let mut projects_dir_stamp = None;
-    let mut project_files = Vec::new();
-    if let Some(config) = config_dir {
-        if !ancestors_are_real_dirs(config) {
-            return None;
-        }
-        if let Some(cfg_meta) = check_optional_owned_entry(config, process_uid, true).ok()? {
-            config_dir_stamp = Some(agy_dir_stamp(&cfg_meta));
-            let projects_path = config.join("projects");
-            if let Some(proj_meta) =
-                check_optional_owned_entry(&projects_path, process_uid, true).ok()?
-            {
-                evidence_refs.push(format!(
-                    "agy_trust_projects:{}:{}",
-                    proj_meta.dev(),
-                    proj_meta.ino()
-                ));
-                projects_dir_stamp = Some(agy_dir_stamp(&proj_meta));
-                for entry_res in std::fs::read_dir(&projects_path).ok()? {
-                    if Instant::now() >= deadline {
-                        return None;
-                    }
-                    let entry = entry_res.ok()?;
-                    let path = entry.path();
-                    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                        continue;
-                    }
-                    if project_files.len() >= MAX_AGY_TRUST_PROJECT_FILES {
-                        return None;
-                    }
-                    let file_meta =
-                        check_optional_owned_entry(&path, process_uid, false).ok()??;
-                    let name = entry.file_name().to_str()?.to_owned();
-                    project_files.push((name, agy_file_stamp(&file_meta)));
-                }
-                project_files.sort_by(|left, right| left.0.cmp(&right.0));
-            }
-        }
-    }
-    Some((
-        AgyTrustStamp {
-            cli_dir: cli_dir_stamp,
-            settings_file: settings_stamp,
-            config_dir: config_dir_stamp,
-            projects_dir: projects_dir_stamp,
-            project_files,
-        },
-        evidence_refs,
-    ))
+    static CACHE: OnceLock<AgyTrustCache> = OnceLock::new();
+    CACHE.get_or_init(BoundedStampCache::new)
 }
 
 fn read_cached_agy_trust_store(
     cli_dir: Option<&Path>,
     config_dir: Option<&Path>,
     deadline: Instant,
-) -> Option<(std::sync::Arc<AgyTrustStore>, Vec<String>)> {
+) -> Option<(Arc<AgyTrustStore>, Vec<String>)> {
     let key = (
         cli_dir.map(Path::to_path_buf),
         config_dir.map(Path::to_path_buf),
     );
-    let process_uid = std::fs::metadata("/proc/self").ok()?.uid();
-    let Some((stamp_before, evidence_refs)) =
-        probe_agy_trust_stamp(cli_dir, config_dir, process_uid, deadline)
-    else {
-        evict_agy_trust(&key);
+    let Ok((stamp_before, evidence_refs)) = probe_trust_stamp(cli_dir, config_dir, deadline) else {
+        agy_trust_cache().evict(&key);
         return None;
     };
     if evidence_refs.is_empty() {
-        evict_agy_trust(&key);
+        agy_trust_cache().evict(&key);
         return None;
     }
-    if let Ok(cache) = agy_trust_cache().lock()
-        && let Some(hit) = cache.get(&key)
-        && hit.stamp == stamp_before
-    {
-        return Some((std::sync::Arc::clone(&hit.store), hit.evidence_refs.clone()));
+    if let Some(hit) = agy_trust_cache().get_if_fresh(&key, &stamp_before) {
+        return Some(hit);
     }
     let Ok(store) = AgyTrustStore::read_from_roots_before(cli_dir, config_dir, deadline) else {
-        evict_agy_trust(&key);
+        agy_trust_cache().evict(&key);
         return None;
     };
-    let Some((stamp_after, _)) = probe_agy_trust_stamp(cli_dir, config_dir, process_uid, deadline)
-    else {
-        evict_agy_trust(&key);
+    let Ok((stamp_after, _)) = probe_trust_stamp(cli_dir, config_dir, deadline) else {
+        agy_trust_cache().evict(&key);
         return None;
     };
     if stamp_after != stamp_before {
-        evict_agy_trust(&key);
+        agy_trust_cache().evict(&key);
         return None;
     }
-    let store = std::sync::Arc::new(store);
-    if let Ok(mut cache) = agy_trust_cache().lock() {
-        if cache.len() >= 16 && !cache.contains_key(&key) {
-            cache.clear();
-        }
-        cache.insert(
-            key,
-            CachedAgyTrust {
-                stamp: stamp_before,
-                store: std::sync::Arc::clone(&store),
-                evidence_refs: evidence_refs.clone(),
-            },
-        );
-    }
-    Some((store, evidence_refs))
+    let result = (Arc::new(store), evidence_refs);
+    agy_trust_cache().insert(key, stamp_before, result.clone());
+    Some(result)
 }
 
 pub(super) fn read_agy_repository_trust_at(

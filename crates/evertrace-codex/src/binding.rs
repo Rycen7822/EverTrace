@@ -170,6 +170,15 @@ impl NativeHostKind {
     pub const fn is_codex(&self) -> bool {
         matches!(self, Self::Codex)
     }
+
+    pub fn from_host_config_path(path: &Path) -> Option<Self> {
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("config.toml") => Some(Self::Codex),
+            Some("mcp.json") => Some(Self::Pi),
+            Some("mcp_config.json") => Some(Self::Agy),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

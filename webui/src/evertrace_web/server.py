@@ -1545,7 +1545,7 @@ _AGY_META_TYPE_LABELS = {
     "ERROR_MESSAGE": "错误消息",
 }
 _RE_JSON_STR_FIELD = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"((?:\\.|[^"\\])*)"')
-_RE_JSON_TRUNC_FIELD = re.compile(r'"(text|message|output|summary|command|content)"\s*:\s*"((?:\\.|[^"\\])*)')
+_RE_JSON_TRUNC_FIELD = re.compile(r'"(text|message|output|summary|command)"\s*:\s*"((?:\\.|[^"\\])*)')
 _RE_AGY_STRIP_BLOCKS = re.compile(
     r"<ADDITIONAL_METADATA>.*?(?:</ADDITIONAL_METADATA>|$)|<USER_SETTINGS_CHANGE>.*?(?:</USER_SETTINGS_CHANGE>|$)",
     re.DOTALL,
@@ -1686,36 +1686,77 @@ def _scan_top_level_json_prefix(stripped):
     return str_fields, present
 
 
+def _format_agy_turn(
+    top_type,
+    raw_content,
+    raw_error,
+    ts,
+    *,
+    sanitized=False,
+    raw_tool_calls=None,
+    has_tool_calls=False,
+    has_thinking=False,
+    truncated=False,
+):
+    if top_type == "USER_INPUT":
+        body = raw_content.strip() if sanitized else _clean_agy_user_content(raw_content)
+        if not body:
+            if truncated:
+                return _jsonl_turn("user", "用户", "（长消息预览截断，点击查看完整原文）", ts)
+            return _jsonl_turn("system", "用户输入（仅元数据/附件）", "仅包含上下文元数据或附件，无对话正文。", ts, is_meta=True)
+        return _jsonl_turn("user", "用户", body, ts)
+    if top_type == "PLANNER_RESPONSE":
+        content = raw_content.strip()
+        err = raw_error.strip()
+        calls = [
+            f"[调用工具 {c.get('name') or 'tool'}] {_compact_tool_args(c.get('args'))}".strip()
+            for c in (raw_tool_calls if isinstance(raw_tool_calls, list) else [])
+            if isinstance(c, dict)
+        ]
+        parts = ([content] if content else []) + calls
+        if not parts:
+            if truncated and has_tool_calls:
+                return _jsonl_turn("tool", "工具调用", "（工具调用参数较长，点击查看完整原文）", ts)
+            if err:
+                return _jsonl_turn("assistant", "助手 · 错误", err, ts)
+            if truncated and not has_thinking:
+                return _jsonl_turn("assistant", "助手", "（助手回复较长，点击查看完整原文）", ts)
+            msg = "（包含较长思考过程，点击查看完整回复）" if truncated else "仅包含内部思考块，无对外回复或工具调用。"
+            return _jsonl_turn("system", "助手思考（已过滤）", msg, ts, is_meta=True)
+        is_tool_only = not content and bool(calls)
+        return _jsonl_turn("tool" if is_tool_only else "assistant", "工具调用" if is_tool_only else "助手", "\n".join(parts), ts)
+    if top_type == "GENERIC":
+        err = raw_error.strip()
+        body = _strip_agy_generic_timestamps(raw_content) or err
+        fallback = "（长工具输出预览截断）" if truncated else "（无文本输出）"
+        return _jsonl_turn("tool", "工具返回 · 失败" if err else "工具返回", body or fallback, ts)
+    if top_type in _AGY_META_TYPE_LABELS:
+        body = (raw_content or raw_error).strip() or _AGY_META_TYPE_LABELS[top_type]
+        return _jsonl_turn("system", _AGY_META_TYPE_LABELS[top_type], body, ts, is_meta=True)
+    return None
+
+
 def _parse_truncated_jsonl(stripped, sanitized=False):
     """Best-effort parser for byte-truncated JSONL previews (e.g. 512B/2048B windows)."""
+    top_fields, top_present = _scan_top_level_json_prefix(stripped)
+    agy_ts = top_fields.get("created_at") or top_fields.get("timestamp")
+    agy_turn = _format_agy_turn(
+        top_fields.get("type") or "",
+        top_fields.get("content") or "",
+        top_fields.get("error") or "",
+        agy_ts,
+        sanitized=sanitized,
+        has_tool_calls="tool_calls" in top_present,
+        has_thinking="thinking" in top_present,
+        truncated=True,
+    )
+    if agy_turn is not None:
+        return agy_turn
     fields = {}
     for m in _RE_JSON_STR_FIELD.finditer(stripped):
         fields.setdefault(m.group(1), _unescape_json_fragment(m.group(2)))
-    top_fields, top_present = _scan_top_level_json_prefix(stripped)
     top_type = top_fields.get("type") or fields.get("type") or ""
     ts = top_fields.get("timestamp") or top_fields.get("created_at") or fields.get("timestamp") or fields.get("created_at")
-    if top_type == "USER_INPUT":
-        raw_content = top_fields.get("content") or ""
-        body = raw_content.strip() if sanitized else _clean_agy_user_content(raw_content)
-        return _jsonl_turn("user", "用户", body or "（长消息预览截断，点击查看完整原文）", ts)
-    if top_type == "PLANNER_RESPONSE":
-        body = (top_fields.get("content") or "").strip()
-        err = (top_fields.get("error") or "").strip()
-        if not body and "tool_calls" in top_present:
-            return _jsonl_turn("tool", "工具调用", "（工具调用参数较长，点击查看完整原文）", ts)
-        if not body and err:
-            return _jsonl_turn("assistant", "助手 · 错误", err, ts)
-        if not body and "thinking" in top_present:
-            return _jsonl_turn("system", "助手思考（已过滤）", "（包含较长思考过程，点击查看完整回复）", ts, is_meta=True)
-        return _jsonl_turn("assistant", "助手", body or "（助手回复较长，点击查看完整原文）", ts)
-    if top_type == "GENERIC":
-        err = (top_fields.get("error") or "").strip()
-        body = _strip_agy_generic_timestamps(top_fields.get("content") or "")
-        suffix = " · 失败" if err else ""
-        return _jsonl_turn("tool", f"工具返回{suffix}", body or err or "（长工具输出预览截断）", ts)
-    if top_type in _AGY_META_TYPE_LABELS:
-        body = (top_fields.get("content") or top_fields.get("error") or "").strip() or _AGY_META_TYPE_LABELS[top_type]
-        return _jsonl_turn("system", _AGY_META_TYPE_LABELS[top_type], body, ts, is_meta=True)
     if top_type == "custom" or top_type in _META_TYPE_LABELS:
         ctype = fields.get("customType") or "custom"
         label = f"扩展状态 · {ctype}" if top_type == "custom" else _META_TYPE_LABELS[top_type]
@@ -1797,36 +1838,16 @@ def _human_jsonl(text, sanitized=False):
             info = str(obj.get("summary") or ("上下文已压缩" if top_type == "compaction" else ""))
         return _jsonl_turn("system", _META_TYPE_LABELS[top_type], info or stripped, ts, is_raw=not info, is_meta=True)
     # Antigravity (AGY) transcript JSONL format
-    agy_ts = obj.get("created_at") or ts
-    if top_type == "USER_INPUT":
-        raw_content = str(obj.get("content") or "")
-        body = raw_content.strip() if sanitized else _clean_agy_user_content(raw_content)
-        if not body:
-            return _jsonl_turn("system", "用户输入（仅元数据/附件）", "仅包含上下文元数据或附件，无对话正文。", agy_ts, is_meta=True)
-        return _jsonl_turn("user", "用户", body, agy_ts)
-    if top_type == "PLANNER_RESPONSE":
-        content = str(obj.get("content") or "").strip()
-        err = str(obj.get("error") or "").strip()
-        raw_tool_calls = obj.get("tool_calls")
-        tool_calls = [
-            f"[调用工具 {c.get('name') or 'tool'}] {_compact_tool_args(c.get('args'))}".strip()
-            for c in (raw_tool_calls if isinstance(raw_tool_calls, list) else [])
-            if isinstance(c, dict)
-        ]
-        parts = ([content] if content else []) + tool_calls
-        if not parts:
-            if err:
-                return _jsonl_turn("assistant", "助手 · 错误", err, agy_ts)
-            return _jsonl_turn("system", "助手思考（已过滤）", "仅包含内部思考块，无对外回复或工具调用。", agy_ts, is_meta=True)
-        is_tool_only = not content and bool(tool_calls)
-        return _jsonl_turn("tool" if is_tool_only else "assistant", "工具调用" if is_tool_only else "助手", "\n".join(parts), agy_ts)
-    if top_type == "GENERIC":
-        err = str(obj.get("error") or "").strip()
-        body = _strip_agy_generic_timestamps(str(obj.get("content") or "")) or err
-        return _jsonl_turn("tool", "工具返回 · 失败" if err else "工具返回", body or "（无文本输出）", agy_ts)
-    if top_type in _AGY_META_TYPE_LABELS:
-        body = str(obj.get("content") or obj.get("error") or "").strip()
-        return _jsonl_turn("system", _AGY_META_TYPE_LABELS[top_type], body or _AGY_META_TYPE_LABELS[top_type], agy_ts, is_meta=True)
+    agy_turn = _format_agy_turn(
+        top_type,
+        str(obj.get("content") or ""),
+        str(obj.get("error") or ""),
+        obj.get("created_at") or ts,
+        sanitized=sanitized,
+        raw_tool_calls=obj.get("tool_calls"),
+    )
+    if agy_turn is not None:
+        return agy_turn
     # Codex rollout JSONL format
     payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
     ptype = payload.get("type") or top_type

@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-pub use evertrace_codex::session_import::{MAX_RECORD_BYTES, SessionMetadataError};
+pub use evertrace_codex::session_import::SessionMetadataError;
 use evertrace_codex::{
     install::current_uid,
     source_time::{ParsedSourceTimestamp, parse_source_timestamp},
@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::{
     SafeMetaError, ancestors_are_real_dirs, check_safe_dir, check_safe_file,
-    check_safe_optional_dir_boundary, decode_file_uri, normalize_lexical_absolute,
+    check_safe_optional_dir_boundary, decode_file_uri, non_empty, normalize_lexical_absolute,
     read_safe_optional_bounded_file,
     trust::{AgyTrustStore, TrustStoreError},
 };
@@ -52,10 +52,6 @@ pub struct AgyConversationSummary {
     pub project_id: Option<String>,
     pub parent_conversation_id: Option<String>,
     pub nesting_depth: u32,
-    pub agent_name: Option<String>,
-    pub title: Option<String>,
-    pub source: Option<String>,
-    pub last_modified_time: Option<String>,
 }
 
 impl AgyConversationSummary {
@@ -285,9 +281,8 @@ impl AgySummaryReader {
             let sql = format!(
                 concat!(
                     "SELECT conversation_id, workspace_uris, project_id, ",
-                    "parent_conversation_id, nesting_depth, agent_name, title, source, ",
-                    "last_modified_time FROM conversation_summaries ",
-                    "WHERE conversation_id IN ({})"
+                    "parent_conversation_id, nesting_depth ",
+                    "FROM conversation_summaries WHERE conversation_id IN ({})"
                 ),
                 placeholders
             );
@@ -302,24 +297,16 @@ impl AgySummaryReader {
                     let project_id: Option<String> = row.get(2)?;
                     let parent_id: Option<String> = row.get(3)?;
                     let nesting_depth: Option<i64> = row.get(4)?;
-                    let agent_name: Option<String> = row.get(5)?;
-                    let title: Option<String> = row.get(6)?;
-                    let source: Option<String> = row.get(7)?;
-                    let last_modified: Option<String> = row.get(8)?;
                     Ok(AgyConversationSummary {
                         conversation_id,
                         workspace_uris: parse_workspace_uris_json(
                             workspace_uris_raw.as_deref().unwrap_or(""),
                         ),
-                        project_id: non_empty_opt(project_id),
-                        parent_conversation_id: non_empty_opt(parent_id),
+                        project_id: non_empty(project_id),
+                        parent_conversation_id: non_empty(parent_id),
                         nesting_depth: nesting_depth
                             .and_then(|v| u32::try_from(v).ok())
                             .unwrap_or(0),
-                        agent_name: non_empty_opt(agent_name),
-                        title: non_empty_opt(title),
-                        source: non_empty_opt(source),
-                        last_modified_time: non_empty_opt(last_modified),
                     })
                 })
                 .map_err(|_| SummaryReaderError::Database)?;
@@ -334,7 +321,7 @@ impl AgySummaryReader {
 
 /// Returns true when `path` points inside an ephemeral AGY worktree directory
 /// (`.../.gemini/antigravity{,-cli,-ide}/worktrees/...`).
-pub fn is_ephemeral_agy_worktree_path(path: &Path) -> bool {
+fn is_ephemeral_agy_worktree_path(path: &Path) -> bool {
     let parts: Vec<&str> = path
         .components()
         .filter_map(|component| match component {
@@ -349,7 +336,7 @@ pub fn is_ephemeral_agy_worktree_path(path: &Path) -> bool {
 
 /// Read-only lookup of `<gemini_config_dir>/projects/<project_id>.json`, returning
 /// decoded local folder paths (`gitFolder.folderUri` / `folderUri`).
-pub fn resolve_project_folder_uri(
+fn resolve_project_folder_uri(
     gemini_config_dir: &Path,
     project_id: &str,
 ) -> Result<Vec<PathBuf>, SummaryReaderError> {
@@ -429,13 +416,6 @@ pub fn agy_record_source_timestamp(bytes: &[u8]) -> Option<ParsedSourceTimestamp
     }
     let record: AgyTimestamp = serde_json::from_slice(bytes).ok()?;
     parse_source_timestamp(record.created_at.as_deref()?)
-}
-
-pub fn parse_first_step_timestamp(bytes: &[u8]) -> Option<i64> {
-    if bytes.is_empty() || bytes.len() > MAX_RECORD_BYTES {
-        return None;
-    }
-    agy_record_source_timestamp(bytes).map(|parsed| parsed.timestamp_us)
 }
 
 /// Classifies a single AGY `transcript.jsonl` record for EverTrace ingest & FTS eligibility.
@@ -525,13 +505,6 @@ pub fn normalize_agy_user_input(raw: &str) -> String {
     }
 }
 
-/// Sanitizes an AGY `transcript.jsonl` JSON record before FTS / surface indexing:
-/// strips `thinking` and `media`, and normalizes `USER_INPUT.content` wrappers.
-/// Returns `Some(sanitized)` only when the payload was modified.
-pub fn sanitize_agy_payload_for_surface(protected: &[u8]) -> Option<Vec<u8>> {
-    sanitize_agy_payload_for_surface_bounded(protected, usize::MAX)
-}
-
 /// Sanitizes an AGY `transcript.jsonl` JSON record before FTS / surface indexing and, when
 /// the sanitized JSON still exceeds `max_bytes`, compacts it into a bounded, valid sanitized
 /// JSON projection strictly within `max_bytes` so segmentation and search can read it without
@@ -584,10 +557,11 @@ fn compact_agy_surface_object(
             out.insert(key.into(), Value::String(val.to_owned()));
         }
     }
-    let base_len = serde_json::to_vec(&out).ok()?.len();
-    if base_len > max_bytes {
+    let mut out_len = serde_json::to_vec(&out).ok()?.len();
+    if out_len > max_bytes {
         return None;
     }
+    let base_len = out_len;
 
     let content = root
         .get("content")
@@ -623,28 +597,34 @@ fn compact_agy_surface_object(
     };
 
     if let Some(err) = error {
-        insert_bounded_json_string(&mut out, "error", err, base_len + error_budget);
-    }
-    if let Some(calls) = tool_calls {
-        let cur_len = serde_json::to_vec(&out).ok()?.len();
-        insert_bounded_tool_calls(
+        insert_bounded_json_string(
             &mut out,
-            calls,
-            cur_len.saturating_add(tools_budget).min(max_bytes),
+            &mut out_len,
+            "error",
+            err,
+            base_len + error_budget,
         );
     }
+    if let Some(calls) = tool_calls {
+        let tools_limit = out_len.saturating_add(tools_budget).min(max_bytes);
+        insert_bounded_tool_calls(&mut out, &mut out_len, calls, tools_limit);
+    }
     if let Some(body) = content {
-        insert_bounded_json_string(&mut out, "content", body, max_bytes);
+        insert_bounded_json_string(&mut out, &mut out_len, "content", body, max_bytes);
     }
     let bytes = serde_json::to_vec(&out).ok()?;
     (bytes.len() <= max_bytes).then_some(bytes)
 }
 
-fn safe_prefix_end(text: &str, max_raw: usize) -> usize {
-    let mut end = text.len().min(max_raw);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
     }
+}
+
+fn avoid_split_redaction(text: &str, mut end: usize) -> usize {
     for (start, _) in text.match_indices("[REDACTED]") {
         if start >= end {
             break;
@@ -657,73 +637,83 @@ fn safe_prefix_end(text: &str, max_raw: usize) -> usize {
     end
 }
 
+fn safe_prefix_end(text: &str, max_raw: usize) -> usize {
+    let mut end = text.len().min(max_raw);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    avoid_split_redaction(text, end)
+}
+
+fn fit_json_string(value: &str, max_json_bytes: usize) -> Option<(String, usize)> {
+    const JSON_STRING_QUOTES_BYTES: usize = "\"\"".len();
+    if max_json_bytes < JSON_STRING_QUOTES_BYTES {
+        return None;
+    }
+    let mut total_encoded = JSON_STRING_QUOTES_BYTES;
+    let mut trunc_end = 0usize;
+    let mut trunc_encoded = JSON_STRING_QUOTES_BYTES;
+    let mut fits_full = true;
+    for (idx, ch) in value.char_indices() {
+        let next_total = total_encoded + json_escaped_char_len(ch);
+        if next_total + 3 <= max_json_bytes {
+            trunc_end = idx + ch.len_utf8();
+            trunc_encoded = next_total;
+        }
+        total_encoded = next_total;
+        if total_encoded > max_json_bytes {
+            fits_full = false;
+            break;
+        }
+    }
+    if fits_full {
+        return Some((value.to_owned(), total_encoded));
+    }
+    let safe_end = avoid_split_redaction(value, trunc_end);
+    if safe_end == 0 {
+        return None;
+    }
+    let trimmed_encoded: usize = value[safe_end..trunc_end]
+        .chars()
+        .map(json_escaped_char_len)
+        .sum();
+    Some((
+        format!("{}...", &value[..safe_end]),
+        trunc_encoded - trimmed_encoded + 3,
+    ))
+}
+
 fn insert_bounded_json_string(
     out: &mut serde_json::Map<String, Value>,
+    out_len: &mut usize,
     key: &str,
     value: &str,
     max_total_bytes: usize,
 ) {
-    let cur_len = match serde_json::to_vec(out) {
-        Ok(v) => v.len(),
-        Err(_) => return,
-    };
-    // Overhead for `,"<key>":` plus closing brace safety margin.
-    let key_overhead = key.len() + 4;
-    if cur_len + key_overhead + 2 > max_total_bytes {
+    const JSON_OBJECT_KEY_OVERHEAD: usize = ",\"\":".len();
+    let key_overhead = key.len() + JSON_OBJECT_KEY_OVERHEAD;
+    if *out_len + key_overhead > max_total_bytes {
         return;
     }
-    let max_val_json = max_total_bytes - cur_len - key_overhead;
-    if let Ok(full_json) = serde_json::to_vec(&Value::String(value.to_owned()))
-        && full_json.len() <= max_val_json
-    {
-        out.insert(key.into(), Value::String(value.to_owned()));
-        return;
-    }
-    let format_truncated = |end: usize| {
-        if end < value.len() {
-            format!("{}...", &value[..end])
-        } else {
-            value[..end].to_owned()
-        }
-    };
-    let mut lo = 0_usize;
-    let mut hi = value.len();
-    let mut best = 0_usize;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let end = safe_prefix_end(value, mid);
-        let encoded_len = serde_json::to_vec(&Value::String(format_truncated(end)))
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX);
-        if encoded_len <= max_val_json {
-            best = end;
-            lo = mid.saturating_add(1);
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if best == 0 {
-        return;
-    }
-    out.insert(key.into(), Value::String(format_truncated(best)));
-    if serde_json::to_vec(out)
-        .map(|v| v.len())
-        .unwrap_or(usize::MAX)
-        > max_total_bytes
-    {
-        out.remove(key);
+    let max_val_json = max_total_bytes - *out_len - key_overhead;
+    if let Some((fitted, encoded_len)) = fit_json_string(value, max_val_json) {
+        out.insert(key.into(), Value::String(fitted));
+        *out_len += key_overhead + encoded_len;
     }
 }
 
 fn insert_bounded_tool_calls(
     out: &mut serde_json::Map<String, Value>,
+    out_len: &mut usize,
     calls: &[Value],
     max_total_bytes: usize,
 ) {
-    out.insert("tool_calls".into(), Value::Array(Vec::new()));
-    let mut count = 0_usize;
+    const TOOLS_OVERHEAD: usize = r#","tool_calls":[]"#.len();
+    if *out_len + TOOLS_OVERHEAD > max_total_bytes {
+        return;
+    }
+    let mut entries = Vec::new();
+    let mut used = *out_len + TOOLS_OVERHEAD;
     for call in calls.iter().take(16) {
         let Some(obj) = call.as_object() else {
             continue;
@@ -745,29 +735,28 @@ fn insert_bounded_tool_calls(
         {
             entry.insert("args".into(), args.clone());
         }
-        let mut inserted = false;
-        for strip_args in [false, true] {
-            if strip_args && entry.remove("args").is_none() {
-                break;
-            }
-            if let Some(Value::Array(arr)) = out.get_mut("tool_calls") {
-                arr.push(Value::Object(entry.clone()));
-            }
-            if serde_json::to_vec(out).is_ok_and(|v| v.len() <= max_total_bytes) {
-                count += 1;
-                inserted = true;
-                break;
-            }
-            if let Some(Value::Array(arr)) = out.get_mut("tool_calls") {
-                arr.pop();
-            }
-        }
-        if !inserted {
+        let sep = usize::from(!entries.is_empty());
+        let fit_len = if let Ok(bytes) = serde_json::to_vec(&entry)
+            && used + sep + bytes.len() <= max_total_bytes
+        {
+            Some(bytes.len())
+        } else if entry.remove("args").is_some()
+            && let Ok(bytes) = serde_json::to_vec(&entry)
+            && used + sep + bytes.len() <= max_total_bytes
+        {
+            Some(bytes.len())
+        } else {
+            None
+        };
+        let Some(len) = fit_len else {
             break;
-        }
+        };
+        entries.push(Value::Object(entry));
+        used += sep + len;
     }
-    if count == 0 {
-        out.remove("tool_calls");
+    if !entries.is_empty() {
+        out.insert("tool_calls".into(), Value::Array(entries));
+        *out_len = used;
     }
 }
 
@@ -850,10 +839,6 @@ fn parse_workspace_uris_json(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(trimmed).unwrap_or_default()
 }
 
-fn non_empty_opt(value: Option<String>) -> Option<String> {
-    value.filter(|text| !text.is_empty())
-}
-
 fn valid_project_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_PROJECT_ID_BYTES
@@ -865,16 +850,12 @@ fn valid_project_id(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::mkdir_700;
     use serde_json::json;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     const CONV_A: &str = "1ef42da6-2578-4c43-856c-b2f85c301c23";
     const CONV_B: &str = "55596d41-aaed-438c-ae68-69543d44cdca";
-
-    fn mkdir_700(path: &Path) {
-        fs::create_dir_all(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
 
     #[test]
     fn agy_session_path_canonicalizes_transcript_full_and_rejects_invalid_layouts() {
@@ -1029,9 +1010,8 @@ mod tests {
         }))
         .unwrap();
         assert!(agy_record_source_timestamp(&user).is_some());
-        assert!(parse_first_step_timestamp(&user).is_some());
 
-        let sanitized = sanitize_agy_payload_for_surface(&user).unwrap();
+        let sanitized = sanitize_agy_payload_for_surface_bounded(&user, usize::MAX).unwrap();
         let val: Value = serde_json::from_slice(&sanitized).unwrap();
         assert_eq!(val["content"], "Fix AGY import");
         assert!(val.get("media").is_none());
@@ -1044,7 +1024,7 @@ mod tests {
             "content": "Done."
         }))
         .unwrap();
-        let p_san = sanitize_agy_payload_for_surface(&planner).unwrap();
+        let p_san = sanitize_agy_payload_for_surface_bounded(&planner, usize::MAX).unwrap();
         let p_val: Value = serde_json::from_slice(&p_san).unwrap();
         assert!(p_val.get("thinking").is_none());
         assert_eq!(p_val["content"], "Done.");
@@ -1158,5 +1138,20 @@ mod tests {
         assert!(compact_escaped.len() <= 16 * 1024);
         let parsed_escaped: Value = serde_json::from_slice(&compact_escaped).unwrap();
         assert_eq!(parsed_escaped["content"], "a".repeat(3_000));
+
+        let redacted_content = format!("prefix \"quoted\"\n{}[REDACTED]tail", "x".repeat(60));
+        let redacted_rec = serde_json::to_vec(&json!({
+            "type": "PLANNER_RESPONSE",
+            "content": redacted_content
+        }))
+        .unwrap();
+        let mid_redacted_budget = redacted_rec.len() - "CTED]tail".len() + "...".len();
+        let bounded_redacted =
+            sanitize_agy_payload_for_surface_bounded(&redacted_rec, mid_redacted_budget).unwrap();
+        assert!(bounded_redacted.len() <= mid_redacted_budget);
+        let parsed_redacted: Value = serde_json::from_slice(&bounded_redacted).unwrap();
+        let text = parsed_redacted["content"].as_str().unwrap();
+        assert_eq!(text, format!("prefix \"quoted\"\n{}...", "x".repeat(60)));
+        assert!(!text.contains("[REDACT"));
     }
 }

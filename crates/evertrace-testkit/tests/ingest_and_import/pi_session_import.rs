@@ -3,7 +3,6 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -11,15 +10,14 @@ use std::{
 use evertrace_capture::{CasStore, DeviceKeyStore, RuntimeSnapshot};
 use evertrace_codex::{CodexCapabilities, SessionCatalogRootKind};
 use evertrace_domain::{
-    config::{DreamingConfig, LlmConfig, SessionSegmentationConfig},
     evidence::{
         CaptureCompleteness, EventTimeProvenance, EvidenceByteRange, EvidenceSourceKind,
-        ObservationRole, SourceReceipt, UnsupportedRecordClassification,
+        ObservationRole, UnsupportedRecordClassification,
     },
     ids::RequestId,
 };
 use evertrace_engine::{
-    BackgroundScheduler, SessionImportBudget, SessionImportWorker, SynthesisPlanner, open_writer,
+    SessionImportBudget, SessionImportWorker, open_writer,
     repository::observe_session_catalog_report,
     session_import::{
         SessionCatalogService, SessionImportAdminAction, SessionImportAdminOutcome,
@@ -28,56 +26,20 @@ use evertrace_engine::{
     spawn_writer,
 };
 use evertrace_store::{
-    CurrentFacts, EpisodeCurrentView, JournalPayload, ProjectionSnapshot, SessionBodyState,
-    SessionImportCurrentView,
+    CurrentFacts, EpisodeCurrentView, SessionBodyState, SessionImportCurrentView,
 };
-use tempfile::TempDir;
 use tokio::sync::RwLock;
+
+use super::import_harness::{
+    append_lines, init_git_repo, new_private_tempdir, receipts_for_source,
+    run_import_to_completion, run_scheduler_to_idle, segmentation_scheduler,
+    surface_texts_for_source,
+};
 
 const CONFIG: [u8; 32] = [0x2a; 32];
 
 fn runtime(root: &Path) -> RuntimeSnapshot {
     evertrace_testkit::harness::runtime_snapshot_with_spool(root, CONFIG)
-}
-
-fn init_git_repo(path: &Path) {
-    fs::create_dir_all(path).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    let status = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(path)
-        .status()
-        .unwrap();
-    assert!(status.success(), "git init failed for {}", path.display());
-    for (key, value) in [
-        ("user.name", "EverTrace Test"),
-        ("user.email", "test@evertrace.invalid"),
-    ] {
-        let status = Command::new("git")
-            .args(["config", key, value])
-            .current_dir(path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-    fs::write(path.join("README.md"), "pi test repo\n").unwrap();
-    for args in [
-        &["add", "README.md"][..],
-        &["commit", "-q", "-m", "init"][..],
-    ] {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-}
-
-fn new_private_tempdir() -> TempDir {
-    let temp = TempDir::new().unwrap();
-    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    temp
 }
 
 fn setup_pi_agent_dir(base: &Path, trusted_repo: &Path) -> (PathBuf, PathBuf) {
@@ -95,22 +57,6 @@ fn setup_pi_agent_dir(base: &Path, trusted_repo: &Path) -> (PathBuf, PathBuf) {
     fs::write(&trust_path, serde_json::to_vec(&trust).unwrap()).unwrap();
     fs::set_permissions(&trust_path, fs::Permissions::from_mode(0o644)).unwrap();
     (agent, project_dir)
-}
-
-fn append_lines(path: &Path, lines: &[String]) {
-    let mut file = OpenOptions::new().append(true).open(path).unwrap();
-    for line in lines {
-        writeln!(file, "{line}").unwrap();
-    }
-}
-
-async fn run_scheduler_to_idle(scheduler: &BackgroundScheduler) {
-    for _ in 0..8 {
-        let progress = scheduler.run_once().await.unwrap();
-        if progress.completed == 0 && !progress.retryable {
-            break;
-        }
-    }
 }
 
 fn write_pi_session(project_dir: &Path, ts_prefix: &str, id: &str, lines: &[String]) -> PathBuf {
@@ -162,62 +108,6 @@ fn pi_assistant_text_line(id: &str, parent_id: Option<&str>, ts: &str, text: &st
         }
     })
     .to_string()
-}
-
-async fn run_import_to_completion(
-    worker: &SessionImportWorker,
-    source_key: &str,
-    max_records: usize,
-) {
-    let mut completed = false;
-    for _ in 0..32 {
-        let progress = worker
-            .process_checkpoint(
-                source_key,
-                SessionImportBudget {
-                    max_bytes: 256 * 1024,
-                    max_records,
-                    max_work_time: Duration::from_millis(500),
-                },
-            )
-            .await
-            .unwrap();
-        if progress.completed {
-            completed = true;
-            break;
-        }
-    }
-    assert!(completed, "import did not complete for {source_key}");
-}
-
-fn receipts_for_source(snapshot: &ProjectionSnapshot, source_instance: &str) -> Vec<SourceReceipt> {
-    let mut receipts = snapshot
-        .data_rows()
-        .filter_map(|row| {
-            match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
-                JournalPayload::SourceReceiptRecorded(receipt)
-                    if receipt.source_instance_id.as_str() == source_instance =>
-                {
-                    Some(*receipt)
-                }
-                _ => None,
-            }
-        })
-        .collect::<Vec<_>>();
-    receipts.sort_by_key(|receipt| receipt.source_sequence);
-    receipts
-}
-
-fn surface_texts_for_source(snapshot: &ProjectionSnapshot, source_instance: &str) -> Vec<String> {
-    let facts = CurrentFacts::try_from(snapshot.clone()).unwrap();
-    receipts_for_source(snapshot, source_instance)
-        .into_iter()
-        .filter_map(|receipt| {
-            facts
-                .evidence_surface(receipt.source_observation_id)
-                .map(|(surface, _)| surface.protected_text.clone())
-        })
-        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -806,23 +696,8 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
     );
 
     // Run BackgroundScheduler to verify automatic deterministic WorkEpisode segmentation on Pi.
-    let scheduler = BackgroundScheduler::new(
-        handle.clone(),
-        catalog.clone(),
-        worker.clone(),
-        Arc::clone(&report),
-        runtime(temp.path()),
-        SynthesisPlanner::new(LlmConfig {
-            enabled: false,
-            ..Default::default()
-        }),
-        DreamingConfig::default(),
-    )
-    .with_segmentation(SessionSegmentationConfig {
-        batch_messages: 2,
-        max_buffer_messages: 2,
-        ..Default::default()
-    });
+    let scheduler =
+        segmentation_scheduler(&handle, &catalog, &worker, &report, runtime(temp.path()), 2);
     run_scheduler_to_idle(&scheduler).await;
 
     let after_seg = handle.project().await.unwrap();
@@ -994,23 +869,8 @@ async fn codex_and_pi_concurrent_multi_root_coexistence_and_episodes() {
     run_import_to_completion(&worker, &codex_key, 16).await;
     run_import_to_completion(&worker, &pi_key, 16).await;
 
-    let scheduler = BackgroundScheduler::new(
-        handle.clone(),
-        catalog.clone(),
-        worker.clone(),
-        Arc::clone(&report),
-        runtime(temp.path()),
-        SynthesisPlanner::new(LlmConfig {
-            enabled: false,
-            ..Default::default()
-        }),
-        DreamingConfig::default(),
-    )
-    .with_segmentation(SessionSegmentationConfig {
-        batch_messages: 2,
-        max_buffer_messages: 2,
-        ..Default::default()
-    });
+    let scheduler =
+        segmentation_scheduler(&handle, &catalog, &worker, &report, runtime(temp.path()), 2);
     run_scheduler_to_idle(&scheduler).await;
 
     let snapshot = handle.project().await.unwrap();
@@ -1310,23 +1170,8 @@ async fn pi_oversized_base64_image_record_is_skipped_and_later_turns_remain_sear
             .any(|t| t.contains("AFTER_SCREENSHOT_REPLY"))
     );
 
-    let scheduler = BackgroundScheduler::new(
-        handle.clone(),
-        catalog.clone(),
-        worker.clone(),
-        Arc::clone(&report),
-        runtime(temp.path()),
-        SynthesisPlanner::new(LlmConfig {
-            enabled: false,
-            ..Default::default()
-        }),
-        DreamingConfig::default(),
-    )
-    .with_segmentation(SessionSegmentationConfig {
-        batch_messages: 2,
-        max_buffer_messages: 2,
-        ..Default::default()
-    });
+    let scheduler =
+        segmentation_scheduler(&handle, &catalog, &worker, &report, runtime(temp.path()), 2);
     run_scheduler_to_idle(&scheduler).await;
     let after_seg = handle.project().await.unwrap();
     let episodes = EpisodeCurrentView::from_snapshot(&after_seg).unwrap();
@@ -1422,23 +1267,8 @@ async fn pi_custom_flat_session_dir_imports_and_segments_work_episodes() {
     let flat_key = format!("session-pi:{flat_sid}");
     run_import_to_completion(&worker, &flat_key, 16).await;
 
-    let scheduler = BackgroundScheduler::new(
-        handle.clone(),
-        catalog.clone(),
-        worker.clone(),
-        Arc::clone(&report),
-        runtime(temp.path()),
-        SynthesisPlanner::new(LlmConfig {
-            enabled: false,
-            ..Default::default()
-        }),
-        DreamingConfig::default(),
-    )
-    .with_segmentation(SessionSegmentationConfig {
-        batch_messages: 2,
-        max_buffer_messages: 2,
-        ..Default::default()
-    });
+    let scheduler =
+        segmentation_scheduler(&handle, &catalog, &worker, &report, runtime(temp.path()), 2);
     run_scheduler_to_idle(&scheduler).await;
 
     let snapshot = handle.project().await.unwrap();

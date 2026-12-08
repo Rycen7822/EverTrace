@@ -20,6 +20,11 @@ pub(super) struct PreparedRecoveryCapture {
     pub(super) status: RecoveryRequestStatus,
 }
 
+pub(super) struct PreGitProtectedTargets {
+    pub(super) paths: Vec<std::path::PathBuf>,
+    pub(super) observed: Result<Vec<(std::path::PathBuf, ProtectedTargetState)>, RecoveryError>,
+}
+
 pub(super) struct PrepareCaptureContext<'a> {
     pub(super) runtime: &'a evertrace_capture::RuntimeSnapshot,
     pub(super) pending: &'a RecoveryCaptureRequest,
@@ -28,10 +33,7 @@ pub(super) struct PrepareCaptureContext<'a> {
     pub(super) pinned_root: &'a evertrace_capture::ConfinedRoot,
     pub(super) protected_target_paths: Vec<std::path::PathBuf>,
     pub(super) allow_absent_targets: bool,
-    pub(super) pre_git_protected_targets: Option<(
-        Vec<std::path::PathBuf>,
-        Result<Vec<(std::path::PathBuf, ProtectedTargetState)>, RecoveryError>,
-    )>,
+    pub(super) pre_git_protected_targets: Option<PreGitProtectedTargets>,
     pub(super) repository_view: &'a evertrace_store::repository::RepositoryCurrentView,
     pub(super) attempt_anchor_ids: Vec<evertrace_domain::ids::AttemptId>,
     pub(super) artifact_refs: Vec<String>,
@@ -83,7 +85,7 @@ pub(super) fn prepare_capture(
         return Err(RecoveryError::NotAdmitted);
     }
     let protected_targets = match pre_git_protected_targets {
-        Some((observed_paths, observed)) if observed_paths == protected_target_paths => observed?,
+        Some(pre_git) if pre_git.paths == protected_target_paths => pre_git.observed?,
         _ => validate_protected_targets(
             pinned_root,
             target_path,

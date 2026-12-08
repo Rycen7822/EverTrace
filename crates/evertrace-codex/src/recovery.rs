@@ -53,24 +53,24 @@ pub fn classify_destructive_command(input: &DestructiveCommandInput) -> Destruct
         || normalize_absolute(&input.worktree_root).as_deref()
             != Some(input.worktree_root.as_path())
     {
-        return unknown(fingerprint, "ambiguous_worktree");
+        return DestructiveClassification::unknown(fingerprint, "ambiguous_worktree");
     }
     let Some(program) = Path::new(&input.program)
         .file_name()
         .and_then(OsStr::to_str)
     else {
-        return unknown(fingerprint, "dynamic_wrapper");
+        return DestructiveClassification::unknown(fingerprint, "dynamic_wrapper");
     };
     if matches!(
         program,
         "sh" | "bash" | "zsh" | "fish" | "cmd" | "powershell"
     ) {
-        return unknown(fingerprint, "complex_shell");
+        return DestructiveClassification::unknown(fingerprint, "complex_shell");
     }
     match program {
         "git" => classify_git(input, fingerprint),
         "rm" | "unlink" | "rmdir" => classify_remove(input, fingerprint),
-        _ => unsupported(fingerprint, "unsupported_tool"),
+        _ => DestructiveClassification::unsupported(fingerprint, "unsupported_tool"),
     }
 }
 
@@ -94,14 +94,17 @@ pub fn classify_codex_pretool_candidate(
     observed_cwd: &Path,
 ) -> DestructiveClassification {
     let Some(command) = parse_codex_pretool_payload(payload) else {
-        return unknown(
+        return DestructiveClassification::unknown(
             payload_fingerprint(payload),
             "untyped_or_complex_host_payload",
         );
     };
     let cwd = PathBuf::from(&command.cwd);
     if cwd != observed_cwd {
-        return unknown(payload_fingerprint(payload), "host_cwd_mismatch");
+        return DestructiveClassification::unknown(
+            payload_fingerprint(payload),
+            "host_cwd_mismatch",
+        );
     }
     let protected_paths = Path::new(&command.program)
         .file_name()
@@ -160,20 +163,29 @@ fn payload_fingerprint(payload: &str) -> String {
 
 fn classify_git(input: &DestructiveCommandInput, fingerprint: String) -> DestructiveClassification {
     let Some(subcommand) = input.args.first() else {
-        return unsupported(fingerprint, "missing_git_subcommand");
+        return DestructiveClassification::unsupported(fingerprint, "missing_git_subcommand");
     };
     if subcommand.starts_with('-') {
-        return unsupported(fingerprint, "git_global_options_unsupported");
+        return DestructiveClassification::unsupported(
+            fingerprint,
+            "git_global_options_unsupported",
+        );
     }
     let tail = &input.args[1..];
     let class = match subcommand.as_str() {
         "reset" if tail.iter().any(|arg| arg == "--hard") => DestructiveClass::GitResetHard,
         "clean" => {
             let Some(scope) = classify_clean_scope(tail) else {
-                return unsupported(fingerprint, "unsupported_git_clean_options");
+                return DestructiveClassification::unsupported(
+                    fingerprint,
+                    "unsupported_git_clean_options",
+                );
             };
             if !input.cwd.starts_with(&input.worktree_root) {
-                return unknown(fingerprint, "command_cwd_outside_target_worktree");
+                return DestructiveClassification::unknown(
+                    fingerprint,
+                    "command_cwd_outside_target_worktree",
+                );
             }
             return matched_with_scope(
                 fingerprint,
@@ -195,17 +207,26 @@ fn classify_git(input: &DestructiveCommandInput, fingerprint: String) -> Destruc
                 .iter()
                 .any(|arg| arg.starts_with('-') && arg != "-f" && arg != "--force")
             {
-                return unsupported(fingerprint, "unsupported_worktree_remove_options");
+                return DestructiveClassification::unsupported(
+                    fingerprint,
+                    "unsupported_worktree_remove_options",
+                );
             }
             let targets = tail[1..]
                 .iter()
                 .filter(|arg| !arg.starts_with('-'))
                 .collect::<Vec<_>>();
             if targets.len() != 1 {
-                return unknown(fingerprint, "ambiguous_worktree_target");
+                return DestructiveClassification::unknown(
+                    fingerprint,
+                    "ambiguous_worktree_target",
+                );
             }
             let Some(target) = resolve(&input.cwd, Path::new(targets[0])) else {
-                return unknown(fingerprint, "ambiguous_worktree_target");
+                return DestructiveClassification::unknown(
+                    fingerprint,
+                    "ambiguous_worktree_target",
+                );
             };
             let matches = input
                 .known_worktree_roots
@@ -214,7 +235,7 @@ fn classify_git(input: &DestructiveCommandInput, fingerprint: String) -> Destruc
                 .filter(|root| *root == target)
                 .collect::<Vec<_>>();
             if matches.len() != 1 {
-                return unknown(fingerprint, "unknown_worktree_target");
+                return DestructiveClassification::unknown(fingerprint, "unknown_worktree_target");
             }
             return matched(
                 fingerprint,
@@ -223,10 +244,18 @@ fn classify_git(input: &DestructiveCommandInput, fingerprint: String) -> Destruc
                 Vec::new(),
             );
         }
-        _ => return unsupported(fingerprint, "outside_supported_mutation_domain"),
+        _ => {
+            return DestructiveClassification::unsupported(
+                fingerprint,
+                "outside_supported_mutation_domain",
+            );
+        }
     };
     if !input.cwd.starts_with(&input.worktree_root) {
-        return unknown(fingerprint, "command_cwd_outside_target_worktree");
+        return DestructiveClassification::unknown(
+            fingerprint,
+            "command_cwd_outside_target_worktree",
+        );
     }
     matched(fingerprint, class, input.worktree_root.clone(), Vec::new())
 }
@@ -243,7 +272,7 @@ fn classify_remove(
             && arg != "-d"
             && arg != "--dir"
     }) {
-        return unsupported(fingerprint, "unsupported_remove_options");
+        return DestructiveClassification::unsupported(fingerprint, "unsupported_remove_options");
     }
     let raw = input
         .args
@@ -251,7 +280,7 @@ fn classify_remove(
         .filter(|arg| !arg.starts_with('-') && arg.as_str() != "--")
         .collect::<Vec<_>>();
     if raw.is_empty() {
-        return unsupported(fingerprint, "missing_file_target");
+        return DestructiveClassification::unsupported(fingerprint, "missing_file_target");
     }
     let mut class = None;
     let mut targets = Vec::new();
@@ -260,26 +289,29 @@ fn classify_remove(
             .components()
             .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
         {
-            return unknown(fingerprint, "non_strict_file_target");
+            return DestructiveClassification::unknown(fingerprint, "non_strict_file_target");
         }
         if value
             .bytes()
             .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'$'))
         {
-            return unknown(fingerprint, "dynamic_file_target");
+            return DestructiveClassification::unknown(fingerprint, "dynamic_file_target");
         }
         let Some(target) = resolve(&input.cwd, Path::new(value)) else {
-            return unknown(fingerprint, "dynamic_file_target");
+            return DestructiveClassification::unknown(fingerprint, "dynamic_file_target");
         };
         if !target.starts_with(&input.worktree_root) {
-            return unknown(fingerprint, "target_outside_worktree");
+            return DestructiveClassification::unknown(fingerprint, "target_outside_worktree");
         }
         let Some(protected) = input
             .protected_paths
             .iter()
             .find(|known| normalize_absolute(&known.path).as_ref() == Some(&target))
         else {
-            return unsupported(fingerprint, "file_not_in_supported_recovery_set");
+            return DestructiveClassification::unsupported(
+                fingerprint,
+                "file_not_in_supported_recovery_set",
+            );
         };
         let candidate = match protected.kind {
             ProtectedPathKind::Tracked => DestructiveClass::TrackedFileRemove,
@@ -287,7 +319,7 @@ fn classify_remove(
             ProtectedPathKind::RegisteredArtifact => DestructiveClass::RegisteredArtifactRemove,
         };
         if class.is_some_and(|current| current != candidate) {
-            return unknown(fingerprint, "mixed_destructive_classes");
+            return DestructiveClassification::unknown(fingerprint, "mixed_destructive_classes");
         }
         class = Some(candidate);
         targets.push(target);
@@ -397,14 +429,6 @@ impl DestructiveClassification {
             reason_code,
         }
     }
-}
-
-fn unknown(fingerprint: String, reason: &'static str) -> DestructiveClassification {
-    DestructiveClassification::unknown(fingerprint, reason)
-}
-
-fn unsupported(fingerprint: String, reason: &'static str) -> DestructiveClassification {
-    DestructiveClassification::unsupported(fingerprint, reason)
 }
 
 fn classify_clean_scope(args: &[String]) -> Option<UntrackedCaptureScope> {

@@ -9,7 +9,8 @@ use evertrace_codex::{
         InstallError, InstallFile, InstalledWiringTargets, ManagedInstallError,
         ManagedInstallPaths, ManagedInstallResult, ManagedTransactionSpec, SNAPSHOT_RELATIVE,
         dir_exists_no_symlink, ensure_install_parent, execute_managed_transaction,
-        package_metadata, stage_unit_and_config_edits, validate_host_executable,
+        format_mcp_locator_args, package_metadata, parse_mcp_locator_args,
+        stage_unit_and_config_edits, validate_host_executable,
     },
 };
 use serde_json::{Map, Value};
@@ -134,7 +135,7 @@ pub fn installed_wiring_targets(
         .map(Value::as_str)
         .collect::<Option<Vec<_>>>()
         .ok_or(InstallError::InvalidType)?;
-    let (_, locator) = parse_evertrace_args(&args, Some(config), Some(host_config))?;
+    let (_, locator) = parse_mcp_locator_args(&args, Some(config), Some(host_config))?;
     let host_executable = match locator {
         Some((exe, _)) => {
             let normalized = normalize_pi_executable_path(&exe)?;
@@ -350,29 +351,21 @@ fn merge_mcp_json(
         }
     };
 
-    let mcp_str = path_str_abs(&paths.mcp)?;
-    let config_str = path_str_abs(&paths.config)?;
+    let mcp_str = paths
+        .mcp
+        .to_str()
+        .filter(|value| valid_lexical_absolute_path(value))
+        .ok_or(InstallError::InvalidType)?;
     let normalized_host_exe = normalize_pi_executable_path(&paths.host_executable)?;
-    let host_exe_str = path_str_abs(&normalized_host_exe)?;
-    let host_cfg_str = path_str_abs(&paths.host_config)?;
+    let formatted_args = format_mcp_locator_args(
+        &paths.config,
+        Some((&normalized_host_exe, &paths.host_config)),
+    )?;
 
     entry.insert("command".into(), Value::String(mcp_str.into()));
     entry.insert(
         "args".into(),
-        Value::Array(
-            [
-                "--config",
-                config_str,
-                "--mcp",
-                "--host-executable",
-                host_exe_str,
-                "--host-config",
-                host_cfg_str,
-            ]
-            .into_iter()
-            .map(|item| Value::String(item.into()))
-            .collect(),
-        ),
+        Value::Array(formatted_args.into_iter().map(Value::String).collect()),
     );
     entry
         .entry("description".to_owned())
@@ -442,7 +435,7 @@ fn verify_owned_mcp_entry(
         .map(Value::as_str)
         .collect::<Option<Vec<_>>>()
         .ok_or(InstallError::InvalidType)?;
-    let _ = parse_evertrace_args(&args, Some(&paths.config), Some(&paths.host_config))?;
+    let _ = parse_mcp_locator_args(&args, Some(&paths.config), Some(&paths.host_config))?;
     Ok(())
 }
 
@@ -496,44 +489,6 @@ fn validate_optional_description(entry: &Map<String, Value>) -> Result<(), Insta
     Ok(())
 }
 
-fn parse_evertrace_args(
-    args: &[&str],
-    expected_config: Option<&Path>,
-    expected_host_config: Option<&Path>,
-) -> Result<(PathBuf, Option<(PathBuf, PathBuf)>), InstallError> {
-    match args {
-        ["--config", cfg, "--mcp"] if valid_lexical_absolute_path(cfg) => {
-            let cfg_path = PathBuf::from(cfg);
-            if expected_config.is_some_and(|expected| expected != cfg_path.as_path()) {
-                return Err(InstallError::InvalidType);
-            }
-            Ok((cfg_path, None))
-        }
-        [
-            "--config",
-            cfg,
-            "--mcp",
-            "--host-executable",
-            exe,
-            "--host-config",
-            host_cfg,
-        ] if valid_lexical_absolute_path(cfg)
-            && valid_lexical_absolute_path(exe)
-            && valid_lexical_absolute_path(host_cfg) =>
-        {
-            let cfg_path = PathBuf::from(cfg);
-            let host_cfg_path = PathBuf::from(host_cfg);
-            if expected_config.is_some_and(|expected| expected != cfg_path.as_path())
-                || expected_host_config.is_some_and(|expected| expected != host_cfg_path.as_path())
-            {
-                return Err(InstallError::InvalidType);
-            }
-            Ok((cfg_path, Some((PathBuf::from(exe), host_cfg_path))))
-        }
-        _ => Err(InstallError::InvalidType),
-    }
-}
-
 fn compute_wiring_hash(
     mcp_entry: &Map<String, Value>,
     extension_bytes: &[u8],
@@ -546,14 +501,6 @@ fn compute_wiring_hash(
     hasher.update(b"\0");
     hasher.update(extension_bytes);
     Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn path_str_abs(path: &Path) -> Result<&str, InstallError> {
-    let text = path.to_str().ok_or(InstallError::InvalidType)?;
-    if !valid_lexical_absolute_path(text) {
-        return Err(InstallError::InvalidType);
-    }
-    Ok(text)
 }
 
 fn valid_abs_path(path: &Path) -> bool {

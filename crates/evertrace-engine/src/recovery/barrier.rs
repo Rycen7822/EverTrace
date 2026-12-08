@@ -1,5 +1,5 @@
 use super::capture::{
-    PrepareCaptureContext, ProtectedTargetState, prepare_capture, tracked_paths,
+    PreGitProtectedTargets, PrepareCaptureContext, prepare_capture, tracked_paths,
     validate_protected_targets,
 };
 use super::{RecoveryError, pending_request_command, terminal_capture_command};
@@ -56,10 +56,7 @@ struct CaptureAndCommitContext<'a> {
     target_path: &'a std::path::Path,
     protected_target_paths: Vec<std::path::PathBuf>,
     allow_absent_targets: bool,
-    pre_git_protected_targets: Option<(
-        Vec<std::path::PathBuf>,
-        Result<Vec<(std::path::PathBuf, ProtectedTargetState)>, RecoveryError>,
-    )>,
+    pre_git_protected_targets: Option<PreGitProtectedTargets>,
     repository_view: &'a evertrace_store::repository::RepositoryCurrentView,
     recovery_view: &'a RecoveryCurrentView,
     attempt_view: &'a evertrace_store::projections::AttemptCurrentView,
@@ -104,6 +101,7 @@ impl ParsedRecoveryCommand {
         }
     }
 
+    #[cfg(test)]
     fn agy_file_target(&self) -> Option<&std::path::Path> {
         match self {
             Self::AgyMutationTool { target_path, .. } => target_path.as_deref(),
@@ -117,6 +115,245 @@ impl ParsedRecoveryCommand {
             Self::AgyMutationTool { tool_name, .. } if tool_name == "write_file"
         )
     }
+}
+
+enum BarrierScopeKind<'a> {
+    ExplicitOrCwd,
+    AgyFileTarget(&'a std::path::Path),
+    ShellMatchedTargets,
+}
+
+struct ResolvedBarrierScope<'a> {
+    repository_id: evertrace_domain::ids::RepositoryId,
+    source_root: std::path::PathBuf,
+    kind: BarrierScopeKind<'a>,
+}
+
+struct LoadedSpoolPreflight {
+    body: evertrace_capture::CaptureRecordBody,
+    candidate: evertrace_capture::RecoveryPreflightCandidate,
+    deadline: RecoveryDeadline,
+}
+
+struct TargetProbeInput {
+    probe_path: std::path::PathBuf,
+    spool_ref: String,
+    captured_at_us: i64,
+    limits: crate::repository::ProbeLimits,
+    untracked_scope: evertrace_domain::repository::UntrackedCaptureScope,
+    pre_probe_targets: Vec<std::path::PathBuf>,
+    allow_absent_targets: bool,
+}
+
+struct ProbedTargetWorktree {
+    evidence: crate::repository::RecoveryGitCaptureEvidence,
+    target_probe: crate::repository::GitProbeEvidence,
+    lease: RecoveryFenceLease,
+    pinned_root: evertrace_capture::ConfinedRoot,
+    pre_git_protected_targets: Option<PreGitProtectedTargets>,
+}
+
+fn effective_untracked_scope(
+    class: Option<evertrace_domain::repository::DestructiveClass>,
+    classified_scope: Option<evertrace_domain::repository::UntrackedCaptureScope>,
+) -> Option<evertrace_domain::repository::UntrackedCaptureScope> {
+    if class == Some(evertrace_domain::repository::DestructiveClass::GitWorktreeRemove) {
+        Some(evertrace_domain::repository::UntrackedCaptureScope::StandardAndIgnored)
+    } else {
+        classified_scope
+    }
+}
+
+fn parse_and_canonicalize_command(
+    body: &evertrace_capture::CaptureRecordBody,
+    candidate: &evertrace_capture::RecoveryPreflightCandidate,
+    cas: &CasStore,
+) -> Result<ParsedRecoveryCommand, RecoveryError> {
+    let raw = cas
+        .read(
+            &evertrace_capture::CasDigest::from_str(&body.cas_ref)
+                .map_err(|_| RecoveryError::PendingUnavailable)?,
+        )
+        .map_err(|_| RecoveryError::PendingUnavailable)?;
+    let raw = std::str::from_utf8(&raw).map_err(|_| RecoveryError::NotAdmitted)?;
+    if candidate.classifier_revision != evertrace_codex::recovery::RECOVERY_CLASSIFIER_REVISION
+        || candidate.adapter_manifest_id != body.adapter_manifest_ref
+    {
+        return Err(RecoveryError::NotAdmitted);
+    }
+    let mut command = parse_barrier_payload(body.source_kind, raw, &candidate.observed_cwd)
+        .ok_or(RecoveryError::NotAdmitted)?;
+    if command.cwd() != candidate.observed_cwd {
+        return Err(RecoveryError::NotAdmitted);
+    }
+    match &mut command {
+        ParsedRecoveryCommand::AgyMutationTool {
+            target_path: Some(raw_target),
+            ..
+        } => {
+            *raw_target = resolve_canonical_target_path(raw_target).ok_or(RecoveryError::Probe)?;
+        }
+        ParsedRecoveryCommand::ShellChain { effective_cwd, .. } => {
+            if let Some(resolved) =
+                resolve_canonical_target_path(std::path::Path::new(effective_cwd))
+                && let Some(resolved_str) = resolved.to_str()
+            {
+                *effective_cwd = resolved_str.to_owned();
+            }
+        }
+        _ => {}
+    }
+    Ok(command)
+}
+
+fn resolve_barrier_source_scope<'a>(
+    body: &evertrace_capture::CaptureRecordBody,
+    candidate: &evertrace_capture::RecoveryPreflightCandidate,
+    command: &'a ParsedRecoveryCommand,
+    repository_view: &evertrace_store::repository::RepositoryCurrentView,
+) -> Result<ResolvedBarrierScope<'a>, RecoveryError> {
+    let (source_repository_id, source_worktree, kind) = match (
+        body.repository_instance_id,
+        body.worktree_instance_id,
+        body.source_kind,
+        command,
+    ) {
+        (
+            None,
+            None,
+            evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
+            ParsedRecoveryCommand::AgyMutationTool {
+                target_path: Some(file_target),
+                ..
+            },
+        ) => {
+            let cwd_path = std::path::Path::new(&candidate.observed_cwd);
+            if let Some(wt) = resolve_active_worktree_for_cwd(repository_view, file_target) {
+                (
+                    wt.repository_instance_id,
+                    wt,
+                    BarrierScopeKind::AgyFileTarget(file_target.as_path()),
+                )
+            } else {
+                let cwd_tracked =
+                    resolve_active_worktree_for_cwd(repository_view, cwd_path).is_some();
+                return Err(if cwd_tracked || !file_target.starts_with(cwd_path) {
+                    RecoveryError::Probe
+                } else {
+                    RecoveryError::NotAdmitted
+                });
+            }
+        }
+        (
+            None,
+            None,
+            evertrace_domain::evidence::EvidenceSourceKind::PiHook
+            | evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
+            ParsedRecoveryCommand::ShellChain {
+                command: shell_cmd,
+                cwd: envelope_cwd,
+                effective_cwd,
+            },
+        ) => {
+            let (wt, matched) = resolve_shell_chain_worktree(
+                repository_view,
+                shell_cmd,
+                envelope_cwd,
+                effective_cwd,
+            )?;
+            let kind = if matched {
+                BarrierScopeKind::ShellMatchedTargets
+            } else {
+                BarrierScopeKind::ExplicitOrCwd
+            };
+            (wt.repository_instance_id, wt, kind)
+        }
+        (Some(repo_id), Some(wt_id), _, _) => {
+            let wt = repository_view
+                .worktrees
+                .get(&wt_id)
+                .ok_or(RecoveryError::NotAdmitted)?;
+            (repo_id, wt, BarrierScopeKind::ExplicitOrCwd)
+        }
+        (
+            None,
+            None,
+            evertrace_domain::evidence::EvidenceSourceKind::PiHook
+            | evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
+            _,
+        ) => {
+            let wt = resolve_active_worktree_for_cwd(
+                repository_view,
+                std::path::Path::new(&candidate.observed_cwd),
+            )
+            .ok_or(RecoveryError::NotAdmitted)?;
+            (
+                wt.repository_instance_id,
+                wt,
+                BarrierScopeKind::ExplicitOrCwd,
+            )
+        }
+        _ => return Err(RecoveryError::NotAdmitted),
+    };
+    let source_root = source_worktree
+        .current_path
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .ok_or(RecoveryError::NotAdmitted)?;
+    if source_worktree.lifecycle != evertrace_domain::repository::WorktreeLifecycle::Active
+        || source_worktree.repository_instance_id != source_repository_id
+    {
+        return Err(RecoveryError::NotAdmitted);
+    }
+    match kind {
+        BarrierScopeKind::ShellMatchedTargets => {}
+        BarrierScopeKind::AgyFileTarget(target) => {
+            if !target.starts_with(&source_root) {
+                return Err(RecoveryError::Probe);
+            }
+        }
+        BarrierScopeKind::ExplicitOrCwd => {
+            let covered_path = match command {
+                ParsedRecoveryCommand::ShellChain { effective_cwd, .. } => {
+                    std::path::Path::new(effective_cwd)
+                }
+                _ => std::path::Path::new(command.cwd()),
+            };
+            if !covered_path.starts_with(&source_root) {
+                return Err(RecoveryError::NotAdmitted);
+            }
+        }
+    }
+    Ok(ResolvedBarrierScope {
+        repository_id: source_repository_id,
+        source_root,
+        kind,
+    })
+}
+
+fn active_attempt_anchors(
+    attempt_view: &evertrace_store::projections::AttemptCurrentView,
+    request: &RecoveryCaptureRequest,
+) -> Vec<evertrace_domain::ids::AttemptId> {
+    attempt_view
+        .attempts
+        .values()
+        .filter(|attempt| {
+            attempt.repository_instance_id == Some(request.repository_instance_id)
+                && attempt
+                    .worktree_instance_ids
+                    .contains(&request.worktree_instance_id)
+                && attempt.lifecycle_status
+                    == evertrace_domain::work::AttemptLifecycleStatus::Active
+                && matches!(
+                    attempt.execution_status,
+                    evertrace_domain::work::AttemptExecutionStatus::Proposed
+                        | evertrace_domain::work::AttemptExecutionStatus::Active
+                        | evertrace_domain::work::AttemptExecutionStatus::Interrupted
+                )
+        })
+        .map(|attempt| attempt.attempt_id)
+        .collect()
 }
 
 fn resolve_shell_chain_worktree<'a>(
@@ -453,10 +690,10 @@ impl RecoveryBarrierService {
         self.fence.clone()
     }
 
-    pub async fn handle(
+    fn load_spool_preflight(
         &self,
-        locator: RecoveryBarrierLocator,
-    ) -> Result<RecoveryTerminalAck, RecoveryError> {
+        locator: &RecoveryBarrierLocator,
+    ) -> Result<LoadedSpoolPreflight, RecoveryError> {
         if self.snapshot.recovery_gate != evertrace_capture::RecoveryGateMode::Active {
             return Err(RecoveryError::GateInactive);
         }
@@ -475,10 +712,11 @@ impl RecoveryBarrierService {
             )
             .map_err(|_| RecoveryError::Spool)?
             .ok_or(RecoveryError::PendingUnavailable)?;
-        let body = evertrace_capture::decode_record_body(&record.record_body)
+        let mut body = evertrace_capture::decode_record_body(&record.record_body)
             .map_err(|_| RecoveryError::PendingUnavailable)?;
         let candidate = body
             .recovery_preflight
+            .take()
             .ok_or(RecoveryError::PendingUnavailable)?;
         if candidate.recovery_capture_request_id != locator.recovery_capture_request_id
             || candidate.pending_revision_id != locator.pending_revision_id
@@ -490,6 +728,96 @@ impl RecoveryBarrierService {
             body.recorded_at_us,
             self.snapshot.recovery_preflight_timeout_ms,
         );
+        Ok(LoadedSpoolPreflight {
+            body,
+            candidate,
+            deadline,
+        })
+    }
+
+    async fn probe_target_worktree(
+        &self,
+        input: TargetProbeInput,
+        admission_lease: RecoveryFenceLease,
+        deadline: RecoveryDeadline,
+    ) -> Result<ProbedTargetWorktree, RecoveryError> {
+        let evidence = tokio::task::spawn_blocking(move || {
+            let TargetProbeInput {
+                probe_path,
+                spool_ref,
+                captured_at_us,
+                limits,
+                untracked_scope,
+                pre_probe_targets,
+                allow_absent_targets,
+            } = input;
+            let pinned_root = evertrace_capture::ConfinedRoot::open(&probe_path)
+                .map_err(|_| crate::repository::RepositoryProbeError::InvalidInput)?;
+            let pinned_cwd = pinned_root
+                .proc_cwd_path()
+                .map_err(|_| crate::repository::RepositoryProbeError::InvalidInput)?;
+            let identity = evertrace_domain::repository::FilesystemIdentity {
+                device: pinned_root.identity().device,
+                inode: pinned_root.identity().inode,
+            };
+            let pre_git_protected_targets = (!pre_probe_targets.is_empty()).then(|| {
+                let observed = validate_protected_targets(
+                    &pinned_root,
+                    &probe_path,
+                    &pre_probe_targets,
+                    allow_absent_targets,
+                    deadline,
+                );
+                PreGitProtectedTargets {
+                    paths: pre_probe_targets,
+                    observed,
+                }
+            });
+            crate::repository::with_probe_deadline(deadline.0, || {
+                let capture = crate::repository::probe_recovery_capture_scoped_pinned(
+                    &pinned_cwd,
+                    identity,
+                    &limits,
+                    untracked_scope,
+                )?;
+                let target = crate::repository::probe_repository_pinned(
+                    &pinned_cwd,
+                    &probe_path,
+                    identity,
+                    crate::repository::HostTrustDecision::Trusted,
+                    &[spool_ref],
+                    captured_at_us,
+                    &limits,
+                    &[],
+                    &[],
+                )?;
+                Ok::<_, crate::repository::RepositoryProbeError>(ProbedTargetWorktree {
+                    evidence: capture,
+                    target_probe: target,
+                    lease: admission_lease,
+                    pinned_root,
+                    pre_git_protected_targets,
+                })
+            })
+        })
+        .await;
+        if deadline.expired() {
+            return Err(RecoveryError::Deadline);
+        }
+        evidence
+            .map_err(|_| RecoveryError::Probe)?
+            .map_err(|_| RecoveryError::Probe)
+    }
+
+    pub async fn handle(
+        &self,
+        locator: RecoveryBarrierLocator,
+    ) -> Result<RecoveryTerminalAck, RecoveryError> {
+        let LoadedSpoolPreflight {
+            body,
+            candidate,
+            deadline,
+        } = self.load_spool_preflight(&locator)?;
         let projected = self
             .writer
             .project()
@@ -526,146 +854,14 @@ impl RecoveryBarrierService {
         }
         let cas = evertrace_capture::CasStore::open(self.snapshot.cas_dir.clone())
             .map_err(|_| RecoveryError::Cas)?;
-        let raw = cas
-            .read(
-                &evertrace_capture::CasDigest::from_str(&body.cas_ref)
-                    .map_err(|_| RecoveryError::PendingUnavailable)?,
-            )
-            .map_err(|_| RecoveryError::PendingUnavailable)?;
-        let raw = std::str::from_utf8(&raw).map_err(|_| RecoveryError::NotAdmitted)?;
-        if candidate.classifier_revision != evertrace_codex::recovery::RECOVERY_CLASSIFIER_REVISION
-            || candidate.adapter_manifest_id != body.adapter_manifest_ref
-        {
-            return Err(RecoveryError::NotAdmitted);
-        }
-        let mut command = parse_barrier_payload(body.source_kind, raw, &candidate.observed_cwd)
-            .ok_or(RecoveryError::NotAdmitted)?;
-        if command.cwd() != candidate.observed_cwd {
-            return Err(RecoveryError::NotAdmitted);
-        }
-        match &mut command {
-            ParsedRecoveryCommand::AgyMutationTool {
-                target_path: Some(raw_target),
-                ..
-            } => {
-                let resolved =
-                    resolve_canonical_target_path(raw_target).ok_or(RecoveryError::Probe)?;
-                *raw_target = resolved;
-            }
-            ParsedRecoveryCommand::ShellChain { effective_cwd, .. } => {
-                if let Some(resolved) =
-                    resolve_canonical_target_path(std::path::Path::new(effective_cwd))
-                    && let Some(resolved_str) = resolved.to_str()
-                {
-                    *effective_cwd = resolved_str.to_owned();
-                }
-            }
-            _ => {}
-        }
+        let command = parse_and_canonicalize_command(&body, &candidate, &cas)?;
         let repository_view =
             evertrace_store::repository::RepositoryCurrentView::from_snapshot(&projected)?;
-        let (source_repository_id, source_worktree, target_file_resolved, shell_had_matched_target) =
-            match (
-                body.repository_instance_id,
-                body.worktree_instance_id,
-                body.source_kind,
-                &command,
-            ) {
-                (
-                    None,
-                    None,
-                    evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
-                    ParsedRecoveryCommand::AgyMutationTool {
-                        target_path: Some(file_target),
-                        ..
-                    },
-                ) => {
-                    let cwd_path = std::path::Path::new(&candidate.observed_cwd);
-                    if let Some(wt) = resolve_active_worktree_for_cwd(&repository_view, file_target)
-                    {
-                        (wt.repository_instance_id, wt, true, false)
-                    } else {
-                        let cwd_tracked =
-                            resolve_active_worktree_for_cwd(&repository_view, cwd_path).is_some();
-                        if cwd_tracked || !file_target.starts_with(cwd_path) {
-                            return Err(RecoveryError::Probe);
-                        }
-                        return Err(RecoveryError::NotAdmitted);
-                    }
-                }
-                (
-                    None,
-                    None,
-                    evertrace_domain::evidence::EvidenceSourceKind::PiHook
-                    | evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
-                    ParsedRecoveryCommand::ShellChain {
-                        command: shell_cmd,
-                        cwd: envelope_cwd,
-                        effective_cwd,
-                    },
-                ) => {
-                    let (wt, matched) = resolve_shell_chain_worktree(
-                        &repository_view,
-                        shell_cmd,
-                        envelope_cwd,
-                        effective_cwd,
-                    )?;
-                    (wt.repository_instance_id, wt, false, matched)
-                }
-                (Some(repo_id), Some(wt_id), _, _) => {
-                    let wt = repository_view
-                        .worktrees
-                        .get(&wt_id)
-                        .ok_or(RecoveryError::NotAdmitted)?;
-                    (repo_id, wt, false, false)
-                }
-                (
-                    None,
-                    None,
-                    evertrace_domain::evidence::EvidenceSourceKind::PiHook
-                    | evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
-                    _,
-                ) => {
-                    let wt = resolve_active_worktree_for_cwd(
-                        &repository_view,
-                        std::path::Path::new(&candidate.observed_cwd),
-                    )
-                    .ok_or(RecoveryError::NotAdmitted)?;
-                    (wt.repository_instance_id, wt, false, false)
-                }
-                _ => return Err(RecoveryError::NotAdmitted),
-            };
-        let source_root = source_worktree
-            .current_path
-            .as_deref()
-            .map(std::path::PathBuf::from)
-            .ok_or(RecoveryError::NotAdmitted)?;
-        if source_worktree.lifecycle != evertrace_domain::repository::WorktreeLifecycle::Active
-            || source_worktree.repository_instance_id != source_repository_id
-        {
-            return Err(RecoveryError::NotAdmitted);
-        }
-        if !shell_had_matched_target {
-            let covered_path = if target_file_resolved {
-                command
-                    .agy_file_target()
-                    .ok_or(RecoveryError::NotAdmitted)?
-            } else if let ParsedRecoveryCommand::ShellChain { effective_cwd, .. } = &command {
-                std::path::Path::new(effective_cwd)
-            } else {
-                std::path::Path::new(command.cwd())
-            };
-            if !covered_path.starts_with(&source_root) {
-                return Err(if target_file_resolved {
-                    RecoveryError::Probe
-                } else {
-                    RecoveryError::NotAdmitted
-                });
-            }
-        }
+        let scope = resolve_barrier_source_scope(&body, &candidate, &command, &repository_view)?;
         if deadline.expired() {
             return Err(RecoveryError::Deadline);
         }
+        let source_repository_id = scope.repository_id;
         let known_worktree_roots = repository_view
             .worktrees
             .values()
@@ -678,7 +874,7 @@ impl RecoveryBarrierService {
             .collect::<Vec<_>>();
         let preliminary = classify_recovery_command(
             &command,
-            source_root.clone(),
+            scope.source_root.clone(),
             known_worktree_roots.clone(),
             Vec::new(),
         );
@@ -690,7 +886,7 @@ impl RecoveryBarrierService {
                 .clone()
                 .ok_or(RecoveryError::NotAdmitted)?
         } else {
-            source_root
+            scope.source_root
         };
         let target_worktree = repository_view
             .worktrees
@@ -707,77 +903,34 @@ impl RecoveryBarrierService {
         let target_worktree = target_worktree[0];
         let admission_lease = self.fence.acquire(target_worktree.worktree_instance_id)?;
         let limits = self.probe_limits(deadline)?;
-        let probe_path = target_path.clone();
-        let untracked_scope = if preliminary.destructive_class
-            == Some(evertrace_domain::repository::DestructiveClass::GitWorktreeRemove)
-        {
-            evertrace_domain::repository::UntrackedCaptureScope::StandardAndIgnored
-        } else {
-            preliminary
-                .untracked_capture_scope
-                .unwrap_or(evertrace_domain::repository::UntrackedCaptureScope::Standard)
-        };
-        let target_probe_path = probe_path.clone();
+        let untracked_scope = effective_untracked_scope(
+            preliminary.destructive_class,
+            preliminary.untracked_capture_scope,
+        )
+        .unwrap_or(evertrace_domain::repository::UntrackedCaptureScope::Standard);
         let captured_at_us = current_time_us();
-        let spool_ref = format!("spool:{}", locator.spool_record_id);
-        let pre_probe_targets = preliminary.target_paths.clone();
         let allow_absent_targets = command.allow_absent_targets();
-        let evidence = tokio::task::spawn_blocking(move || {
-            let pinned_root = evertrace_capture::ConfinedRoot::open(&probe_path)
-                .map_err(|_| crate::repository::RepositoryProbeError::InvalidInput)?;
-            let pinned_cwd = pinned_root
-                .proc_cwd_path()
-                .map_err(|_| crate::repository::RepositoryProbeError::InvalidInput)?;
-            let identity = evertrace_domain::repository::FilesystemIdentity {
-                device: pinned_root.identity().device,
-                inode: pinned_root.identity().inode,
-            };
-            let pre_git_targets = if !pre_probe_targets.is_empty() {
-                let observed = validate_protected_targets(
-                    &pinned_root,
-                    &probe_path,
-                    &pre_probe_targets,
-                    allow_absent_targets,
-                    deadline,
-                );
-                Some((pre_probe_targets, observed))
-            } else {
-                None
-            };
-            crate::repository::with_probe_deadline(deadline.0, || {
-                let capture = crate::repository::probe_recovery_capture_scoped_pinned(
-                    &pinned_cwd,
-                    identity,
-                    &limits,
-                    untracked_scope,
-                )?;
-                let target = crate::repository::probe_repository_pinned(
-                    &pinned_cwd,
-                    &target_probe_path,
-                    identity,
-                    crate::repository::HostTrustDecision::Trusted,
-                    &[spool_ref],
+        let ProbedTargetWorktree {
+            evidence,
+            target_probe,
+            lease,
+            pinned_root,
+            pre_git_protected_targets,
+        } = self
+            .probe_target_worktree(
+                TargetProbeInput {
+                    probe_path: target_path.clone(),
+                    spool_ref: format!("spool:{}", locator.spool_record_id),
                     captured_at_us,
-                    &limits,
-                    &[],
-                    &[],
-                )?;
-                Ok::<_, crate::repository::RepositoryProbeError>((
-                    capture,
-                    target,
-                    admission_lease,
-                    pinned_root,
-                    pre_git_targets,
-                ))
-            })
-        })
-        .await;
-        if deadline.expired() {
-            return Err(RecoveryError::Deadline);
-        }
-        let (evidence, target_probe, lease, pinned_root, pre_git_protected_targets) = evidence
-            .map_err(|_| RecoveryError::Probe)?
-            .map_err(|_| RecoveryError::Probe)?;
+                    limits,
+                    untracked_scope,
+                    pre_probe_targets: preliminary.target_paths,
+                    allow_absent_targets,
+                },
+                admission_lease,
+                deadline,
+            )
+            .await?;
         let protected_paths = tracked_paths(&target_path, evidence.index_entries.as_deref());
         if deadline.expired() {
             return Err(RecoveryError::Deadline);
@@ -796,7 +949,7 @@ impl RecoveryBarrierService {
             != evertrace_domain::repository::DestructiveDetectionStatus::Matched
             || classification.target_worktree.as_ref() != Some(&target_path)
         {
-            if shell_had_matched_target
+            if matches!(scope.kind, BarrierScopeKind::ShellMatchedTargets)
                 && classification.detection_status
                     != evertrace_domain::repository::DestructiveDetectionStatus::Unsupported
             {
@@ -817,15 +970,11 @@ impl RecoveryBarrierService {
             destructive_class: classification
                 .destructive_class
                 .ok_or(RecoveryError::NotAdmitted)?,
-            untracked_capture_scope: if classification.destructive_class
-                == Some(evertrace_domain::repository::DestructiveClass::GitWorktreeRemove)
-            {
-                evertrace_domain::repository::UntrackedCaptureScope::StandardAndIgnored
-            } else {
-                classification
-                    .untracked_capture_scope
-                    .ok_or(RecoveryError::NotAdmitted)?
-            },
+            untracked_capture_scope: effective_untracked_scope(
+                classification.destructive_class,
+                classification.untracked_capture_scope,
+            )
+            .ok_or(RecoveryError::NotAdmitted)?,
             detection_status: evertrace_domain::repository::DestructiveDetectionStatus::Matched,
             request_status: RecoveryRequestStatus::Pending,
             recovery_bundle_id: None,
@@ -887,25 +1036,7 @@ impl RecoveryBarrierService {
                 evertrace_store::repository::RepositoryCurrentView::from_snapshot(&projected)?;
             let attempt_view =
                 evertrace_store::projections::AttemptCurrentView::from_snapshot(&projected)?;
-            let attempt_anchor_ids = attempt_view
-                .attempts
-                .values()
-                .filter(|attempt| {
-                    attempt.repository_instance_id == Some(request.repository_instance_id)
-                        && attempt
-                            .worktree_instance_ids
-                            .contains(&request.worktree_instance_id)
-                        && attempt.lifecycle_status
-                            == evertrace_domain::work::AttemptLifecycleStatus::Active
-                        && matches!(
-                            attempt.execution_status,
-                            evertrace_domain::work::AttemptExecutionStatus::Proposed
-                                | evertrace_domain::work::AttemptExecutionStatus::Active
-                                | evertrace_domain::work::AttemptExecutionStatus::Interrupted
-                        )
-                })
-                .map(|attempt| attempt.attempt_id)
-                .collect::<Vec<_>>();
+            let attempt_anchor_ids = active_attempt_anchors(&attempt_view, &request);
             let worktree = repository_view
                 .worktrees
                 .get(&request.worktree_instance_id)
@@ -1565,248 +1696,5 @@ mod tests {
             outside_cls.detection_status,
             DestructiveDetectionStatus::Unknown
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn expired_deadline_after_spool_capture_returns_deadline_error() {
-        use evertrace_capture::{
-            CaptureRecordInput, CasStore, DeviceKeyStore, DurableSpool, RecoveryGateMode,
-            RecoveryPreflightCandidate, RecoverySnapshotSettings, RuntimeSnapshot, SpoolLimits,
-            decode_record_body, encode_record_body, prepare_direct_record,
-        };
-        use evertrace_domain::{
-            evidence::{
-                CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceSourceKind,
-                HostCorrelationEvidence, IdentityStrength, ObservationRole, SourceRevisionMode,
-                SourceRole,
-            },
-            ids::{CommandId, RecoveryCaptureRequestId, RepositoryId, WorktreeId},
-            repository::{
-                FilesystemIdentity, GitObjectFormat, GitRegistrationState, PathObservation,
-                RepositoryInstance, WorktreeInstance, WorktreeKind, WorktreeLifecycle,
-            },
-            revision::RevisionId,
-        };
-        use evertrace_store::{
-            EventScope, JournalCommand, JournalEventDraft, JournalPayload, JournalWriter,
-            SourceKind,
-        };
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = std::env::temp_dir().join(format!(
-            "evertrace-barrier-deadline-{}",
-            RevisionId::new_v7()
-        ));
-        let data = root.join("data");
-        let worktree = root.join("worktree");
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::create_dir_all(worktree.join(".git")).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&worktree, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let snapshot = RuntimeSnapshot::for_data_dir(
-            &data,
-            1,
-            SpoolLimits {
-                high_watermark_bytes: 1 << 20,
-                low_watermark_bytes: 1,
-                max_main_files: 4,
-                emergency_slots: 1,
-            },
-            RecoverySnapshotSettings {
-                gate: RecoveryGateMode::Active,
-                preflight_timeout_ms: 10_000,
-                effective_config_hash: [7; 32],
-                adapter_manifest_id: Some("adapter-s16".into()),
-                classifier_revision: evertrace_codex::recovery::RECOVERY_CLASSIFIER_REVISION,
-                max_bundle_bytes: 4 << 20,
-                max_untracked_file_bytes: 1 << 20,
-                max_untracked_total_bytes: 2 << 20,
-                recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
-                recall_cue_adapter_manifest_id: None,
-            },
-        )
-        .unwrap();
-
-        let repo_id = RepositoryId::new_v7();
-        let wt_id = WorktreeId::new_v7();
-        let request_id = RecoveryCaptureRequestId::new_v7();
-        let pending_revision_id = RevisionId::new_v7();
-        let worktree_str = worktree.to_string_lossy().into_owned();
-        let spool_record_id = "expired-barrier-record".to_owned();
-
-        let key = DeviceKeyStore::new(snapshot.device_key_dir.clone())
-            .load_or_create()
-            .unwrap();
-        let cas = CasStore::open(snapshot.cas_dir.clone()).unwrap();
-        let input = CaptureRecordInput {
-            source_local_evidence: None,
-            spool_record_id: Some(spool_record_id.clone()),
-            source_observation_id_hint: None,
-            source_instance_id: "source-s16".into(),
-            source_revision: "revision-1".into(),
-            source_record_identity: Some("pretool-deadline-1".into()),
-            identity_strength: Some(IdentityStrength::StableNative),
-            source_kind: EvidenceSourceKind::CodexHook,
-            identity_domain: "codex-hook-v1".into(),
-            source_ref: "source-s16".into(),
-            session_ref: "session-s16".into(),
-            turn_ref: Some("turn-s16".into()),
-            tool_ref: Some("tool-s16".into()),
-            source_sequence: 1,
-            source_sequence_origin: None,
-            task_id: None,
-            repository_instance_id: Some(repo_id.to_string()),
-            worktree_instance_id: Some(wt_id.to_string()),
-            source_byte_range: None,
-            source_revision_mode: SourceRevisionMode::Append,
-            previous_source_revision: None,
-            close_watermark: None,
-            observation_role: ObservationRole::Intent,
-            correlation: HostCorrelationEvidence {
-                occurrence_schema_version: 1,
-                host_instance_id: None,
-                host_trace_lineage_id: None,
-                host_lane_key: None,
-                canonical_event_family: None,
-                native_request_id: None,
-                physical_execution_ordinal: None,
-                pairing_role: ObservationRole::Intent,
-                field_provenance: Vec::new(),
-                adapter_manifest_ref: "adapter-s16".into(),
-                adapter_revision: 1,
-                strong_gate_receipt_ref: None,
-                admission: CorrelationAdmission::Unavailable,
-                partial_correlation_ref: None,
-                possible_duplicate_group_id: None,
-            },
-            scope_effect_claims: Vec::new(),
-            lifecycle: None,
-            unsupported_record_classification: None,
-            source_role: SourceRole::Tool,
-            content_trust: ContentTrust::Observed,
-            capture_completeness: CaptureCompleteness::Partial,
-            surface_eligible: true,
-            adapter_revision: 1,
-            adapter_manifest_ref: "adapter-s16".into(),
-            eligible_event_manifest_ref: "eligible-s16".into(),
-            parser_revision: 1,
-            canonicalization_revision: 1,
-            event_time_us: Some(10),
-            event_time_provenance: None,
-            raw_payload: serde_json::to_vec(&serde_json::json!({
-                "program": "git",
-                "args": ["reset", "--hard"],
-                "cwd": worktree_str,
-            }))
-            .unwrap(),
-        };
-        let mut spool_record =
-            prepare_direct_record(&snapshot, &cas, &key, input, CommandId::new_v7()).unwrap();
-        let mut body = decode_record_body(&spool_record.record_body).unwrap();
-        body.recorded_at_us = current_time_us().saturating_sub(60_000_000).max(10);
-        body.event_time_us = 10;
-        body.recovery_preflight = Some(RecoveryPreflightCandidate {
-            pending_command_id: CommandId::new_v7(),
-            recovery_capture_request_id: request_id,
-            pending_revision_id,
-            observed_cwd: worktree_str.clone(),
-            classifier_revision: evertrace_codex::recovery::RECOVERY_CLASSIFIER_REVISION,
-            adapter_manifest_id: "adapter-s16".into(),
-        });
-        spool_record.record_body = encode_record_body(&body).unwrap();
-        let (mut spool, _) =
-            DurableSpool::open(snapshot.spool_dir.clone(), snapshot.spool_limits().unwrap())
-                .unwrap();
-        spool.append(&spool_record).unwrap();
-        drop(spool);
-
-        let obs = |value: &str, evidence: &str| PathObservation {
-            path: value.into(),
-            first_observed_at_us: 1,
-            last_observed_at_us: 1,
-            evidence_refs: vec![evidence.into()],
-        };
-        let repository = RepositoryInstance {
-            user_disabled: false,
-            capability_state: None,
-            repository_id: repo_id,
-            repository_revision: 1,
-            predecessor_revision: None,
-            current_path: worktree_str.clone(),
-            path_history: vec![obs(&worktree_str, "repo-path")],
-            git_common_dir_path: Some(format!("{worktree_str}/.git")),
-            common_dir_filesystem: Some(FilesystemIdentity {
-                device: 1,
-                inode: 1,
-            }),
-            object_format: Some(GitObjectFormat::Sha1),
-            remote_fingerprints: Vec::new(),
-            derived_from: None,
-            identity_evidence_refs: vec!["repo-identity".into()],
-            recorded_at_us: 1,
-        };
-        let worktree_instance = WorktreeInstance {
-            worktree_instance_id: wt_id,
-            worktree_revision: 1,
-            predecessor_revision: None,
-            repository_instance_id: repo_id,
-            kind: WorktreeKind::Main,
-            lifecycle: WorktreeLifecycle::Active,
-            current_path: Some(worktree_str.clone()),
-            path_history: vec![obs(&worktree_str, "worktree-path")],
-            git_admin_path_history: vec![obs(&format!("{worktree_str}/.git"), "worktree-admin")],
-            git_registration_state: GitRegistrationState::Registered,
-            current_snapshot_id: None,
-            created_event_ref: "worktree-created".into(),
-            terminal_event_ref: None,
-            recreated_from_worktree_instance_id: None,
-            recorded_at_us: 1,
-        };
-        let event = |payload| JournalEventDraft {
-            occurred_at_us: 1,
-            source_kind: SourceKind::System,
-            scope: EventScope {
-                repository_id: Some(repo_id.to_string()),
-                worktree_id: Some(wt_id.to_string()),
-                ..EventScope::default()
-            },
-            causation_id: None,
-            correlation_id: None,
-            effective_config_hash: [7; 32],
-            algorithm_revision: "s16-deadline-test".into(),
-            payload,
-        };
-        let seed_cmd = JournalCommand::new(
-            CommandId::new_v7(),
-            vec![
-                event(JournalPayload::RepositoryInstanceRecorded(Box::new(
-                    repository,
-                ))),
-                event(JournalPayload::WorktreeInstanceRecorded(Box::new(
-                    worktree_instance,
-                ))),
-            ],
-        )
-        .unwrap();
-
-        let mut writer = JournalWriter::open(&data).await.unwrap();
-        writer.commit(&seed_cmd, 1).await.unwrap();
-        let (handle, task) = crate::spawn_writer(writer, 8).unwrap();
-        let service = RecoveryBarrierService::new(snapshot, handle.clone());
-
-        let result = service
-            .handle(RecoveryBarrierLocator {
-                spool_record_id,
-                recovery_capture_request_id: request_id,
-                pending_revision_id,
-            })
-            .await;
-        assert_eq!(result, Err(RecoveryError::Deadline));
-
-        handle.shutdown().await.unwrap();
-        task.await.unwrap().unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

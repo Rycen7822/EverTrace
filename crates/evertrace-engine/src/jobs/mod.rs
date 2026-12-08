@@ -28,8 +28,7 @@ pub use deterministic::{
 };
 pub(crate) use executor::reconcile_repository_scope_purge_batch;
 pub use executor::{
-    SourceObservationCommit, WriterActorError, WriterHandle, WriterTask, open_writer,
-    open_writer_with_options, spawn_writer,
+    WriterActorError, WriterHandle, WriterTask, open_writer, open_writer_with_options, spawn_writer,
 };
 pub use import::{
     SessionImportBudget, SessionImportError, SessionImportProgress, SessionImportWorker,

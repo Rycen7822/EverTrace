@@ -5,6 +5,7 @@ mod ingest_and_import {
     mod capture_receipt;
     mod evidence_ingest;
     mod host_probe;
+    mod import_harness;
     mod occurrence_operation;
     mod pi_host_inventory;
     mod pi_session_import;

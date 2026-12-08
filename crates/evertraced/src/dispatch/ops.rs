@@ -4,11 +4,7 @@ use evertrace_engine::{
     RecoveryBarrierLocator as EngineRecoveryLocator, RecoveryError, RecoveryRequest,
     SynthesisPlanner, WriterActorError,
     jobs::deep_dream,
-    repository::{
-        NativeHostPeer, is_agy_transcript_path, is_pi_transcript_path,
-        observe_session_source_report, observe_verified_agy_hook_config_root,
-        observe_verified_pi_hook_config_root,
-    },
+    repository::{NativeHostPeer, observe_session_source_report, resolve_disk_transcript_path},
     semantic::SemanticServiceError,
     session_import::SessionImportAdminOutcome,
 };
@@ -151,23 +147,20 @@ pub(super) fn merge_verified_hook_config_root(
     config_path: &std::path::Path,
     deadline: std::time::Instant,
 ) -> bool {
-    let Some(peer) = peer else {
-        return false;
-    };
-    let host_peer = NativeHostPeer {
-        pid: peer.pid,
-        uid: peer.uid,
-        gid: peer.gid,
-    };
-    if is_pi_transcript_path(transcript_path) {
-        return observe_verified_pi_hook_config_root(host_peer, data_dir, config_path, deadline)
-            .is_some_and(|dir| report.merge_verified_pi_config_root(&dir).is_ok());
-    }
-    if is_agy_transcript_path(transcript_path) {
-        return observe_verified_agy_hook_config_root(host_peer, data_dir, config_path, deadline)
-            .is_some_and(|dir| report.merge_verified_agy_config_root(&dir).is_ok());
-    }
-    false
+    peer.is_some_and(|peer| {
+        evertrace_engine::repository::merge_verified_hook_config_root(
+            report,
+            NativeHostPeer {
+                pid: peer.pid,
+                uid: peer.uid,
+                gid: peer.gid,
+            },
+            transcript_path,
+            data_dir,
+            config_path,
+            deadline,
+        )
+    })
 }
 
 pub(super) async fn handle_observe_session_source(
@@ -235,13 +228,7 @@ pub(super) async fn handle_observe_session_source(
                 ));
             }
             let source_reference = format!("native_session_source_observation:{}", req.request_id);
-            let canonical_agy = evertrace_agy::session_import::canonical_agy_transcript_path(
-                &observation.transcript_path,
-            )
-            .ok();
-            let disk_transcript = canonical_agy
-                .as_deref()
-                .unwrap_or_else(|| std::path::Path::new(&observation.transcript_path));
+            let disk_transcript = resolve_disk_transcript_path(&observation.transcript_path);
             let observed = match observe_session_source_report(
                 &observation.transcript_path,
                 &observation.session_id,
@@ -252,7 +239,7 @@ pub(super) async fn handle_observe_session_source(
                 Ok(report) => report,
                 Err(_)
                     if observation.fresh_session_cwd.is_some()
-                        && std::fs::symlink_metadata(disk_transcript)
+                        && std::fs::symlink_metadata(&disk_transcript)
                             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
                 {
                     let fresh_cwd = observation.fresh_session_cwd.as_deref().unwrap_or("");

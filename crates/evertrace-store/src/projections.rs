@@ -1128,25 +1128,6 @@ fn source_receipt_dependency(
     })
 }
 
-fn is_native_hook_delivery(
-    source_kind: evertrace_domain::evidence::EvidenceSourceKind,
-    identity_domain: &str,
-) -> bool {
-    matches!(
-        (source_kind, identity_domain),
-        (
-            evertrace_domain::evidence::EvidenceSourceKind::CodexHook,
-            "native-hook-delivery-v1"
-        ) | (
-            evertrace_domain::evidence::EvidenceSourceKind::PiHook,
-            "pi-hook-delivery-v1"
-        ) | (
-            evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
-            "agy-hook-delivery-v1"
-        )
-    )
-}
-
 fn validate_source_local_relations(
     observations: &SourceObservationFacts,
     receipts: &SourceReceiptFacts,
@@ -1165,7 +1146,10 @@ fn validate_source_local_relations(
             .get(&observation.source_receipt_ref)
             .ok_or(error)?
             .0;
-        if !is_native_hook_delivery(receipt.source_kind, &receipt.identity_domain) {
+        if !receipt
+            .source_kind
+            .matches_hook_identity_domain(&receipt.identity_domain)
+        {
             return Err(error);
         }
         match observation.source_local_evidence.as_ref().ok_or(error)? {
@@ -1183,10 +1167,10 @@ fn validate_source_local_relations(
                     let original = &observations.get(id).ok_or(error)?.0;
                     let original_receipt =
                         &receipts.get(&original.source_receipt_ref).ok_or(error)?.0;
-                    if !is_native_hook_delivery(
-                        original_receipt.source_kind,
-                        &original_receipt.identity_domain,
-                    ) || original_receipt.source_kind != receipt.source_kind
+                    if !original_receipt
+                        .source_kind
+                        .matches_hook_identity_domain(&original_receipt.identity_domain)
+                        || original_receipt.source_kind != receipt.source_kind
                         || original_receipt.identity_domain != receipt.identity_domain
                         || original_receipt.source_session_ref != supported_call.session_id
                         || original.correlation.native_request_id.as_deref()

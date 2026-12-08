@@ -2011,6 +2011,77 @@ async fn expired_preflight_returns_deadline_and_creates_no_logical_request() {
     task.await.unwrap().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_deadline_after_spool_capture_returns_deadline_error() {
+    let root = TempDir::new().unwrap();
+    std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    let data = root.path().join("data");
+    let worktree = root.path().join("worktree");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(worktree.join(".git")).unwrap();
+    std::fs::set_permissions(&data, PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&worktree, PermissionsExt::from_mode(0o700)).unwrap();
+
+    let snapshot = runtime_snapshot(
+        &data,
+        1,
+        SpoolLimits {
+            high_watermark_bytes: 1 << 20,
+            low_watermark_bytes: 1,
+            max_main_files: 4,
+            emergency_slots: 1,
+        },
+        RecoveryGateMode::Active,
+        10_000,
+    );
+    let req = pending();
+    let key = DeviceKeyStore::new(&snapshot.device_key_dir)
+        .load_or_create()
+        .unwrap();
+    let cas = CasStore::open(snapshot.cas_dir.clone()).unwrap();
+    let spool_record_id = "expired-barrier-record".to_owned();
+    let mut input = capture_input_at(&req, &worktree);
+    input.spool_record_id = Some(spool_record_id.clone());
+    input.source_record_identity = Some("pretool-deadline-1".into());
+    let mut spool_record =
+        evertrace_capture::prepare_direct_record(&snapshot, &cas, &key, input, CommandId::new_v7())
+            .unwrap();
+    let mut body = evertrace_capture::decode_record_body(&spool_record.record_body).unwrap();
+    let now_us = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros(),
+    )
+    .unwrap();
+    body.recorded_at_us = now_us.saturating_sub(60_000_000).max(10);
+    body.event_time_us = 10;
+    body.recovery_preflight = Some(preflight(&req, &worktree));
+    spool_record.record_body = evertrace_capture::encode_record_body(&body).unwrap();
+    let (mut spool, _) =
+        DurableSpool::open(snapshot.spool_dir.clone(), snapshot.spool_limits().unwrap()).unwrap();
+    spool.append(&spool_record).unwrap();
+    drop(spool);
+
+    let mut writer = JournalWriter::open(&data).await.unwrap();
+    writer
+        .commit(&repository_seed_command(&req, &worktree), 1)
+        .await
+        .unwrap();
+    let (handle, task) = spawn_writer(writer, 8).unwrap();
+    let result = RecoveryBarrierService::new(snapshot, handle.clone())
+        .handle(evertrace_engine::RecoveryBarrierLocator {
+            spool_record_id,
+            recovery_capture_request_id: req.recovery_capture_request_id,
+            pending_revision_id: req.request_revision_id,
+        })
+        .await;
+    assert_eq!(result, Err(evertrace_engine::RecoveryError::Deadline));
+
+    handle.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn immutable_pending_timeout_replays_and_rebuilds_from_fresh_current_view() {
     let root = TempDir::new().unwrap();
@@ -3047,33 +3118,9 @@ async fn agy_recovery_barrier_handles_new_write_file_shell_worktree_and_identity
     let wt_a = root.path().join("wt-a");
     let wt_b = root.path().join("wt-b");
     let init_repo = |dir: &Path, dirty_note: &str| {
-        std::fs::create_dir_all(dir).unwrap();
+        evertrace_testkit::git::init_repo(dir);
         std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700)).unwrap();
-        for args in [
-            &["init", "-q"][..],
-            &["config", "user.email", "evertrace@example.test"],
-            &["config", "user.name", "EverTrace"],
-        ] {
-            let status = std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?} failed");
-        }
-        std::fs::write(dir.join("tracked.txt"), b"baseline\n").unwrap();
-        for args in [&["add", "tracked.txt"][..], &["commit", "-q", "-m", "init"]] {
-            let status = std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?} failed");
-        }
+        evertrace_testkit::git::commit_file(dir, "tracked.txt", "baseline\n");
         std::fs::write(dir.join("tracked.txt"), dirty_note.as_bytes()).unwrap();
     };
     init_repo(&wt_a, "dirty-a\n");
@@ -3259,11 +3306,19 @@ async fn agy_recovery_barrier_handles_new_write_file_shell_worktree_and_identity
             "Cwd": wt_b_link.to_string_lossy()
         }),
     );
-    let symlink_ack = barrier.handle(loc_symlink_cwd).await.unwrap();
+    let symlink_ack = barrier.handle(loc_symlink_cwd.clone()).await.unwrap();
     assert!(matches!(
         symlink_ack.status,
         RecoveryRequestStatus::Complete | RecoveryRequestStatus::Skipped
     ));
+    let cur_symlink = RecoveryCurrentView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+    assert_eq!(
+        cur_symlink
+            .terminal_request(loc_symlink_cwd.recovery_capture_request_id)
+            .unwrap()
+            .worktree_instance_id,
+        seed_b.worktree_instance_id
+    );
 
     // B9 & T26: Rename wt_b before recreating it so the old .git inode stays allocated and cannot
     // be reused, ensuring validate_recovery_target fails closed with Probe rather than NotAdmitted.

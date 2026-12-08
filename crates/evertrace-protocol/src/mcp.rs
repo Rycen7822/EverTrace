@@ -34,6 +34,20 @@ impl McpAction {
     }
 }
 
+impl std::str::FromStr for McpAction {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "search" => Ok(Self::Search),
+            "get" => Ok(Self::Get),
+            "add" => Ok(Self::Add),
+            "organize" => Ok(Self::Organize),
+            _ => Err(()),
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpToolInput {

@@ -2,6 +2,7 @@
 //! verification under `<gemini_config_dir>/plugins/evertrace/`.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
@@ -10,9 +11,11 @@ use std::{
 use evertrace_codex::install::{
     InstallError, InstallFile, InstalledWiringTargets, ManagedInstallError, ManagedInstallPaths,
     ManagedInstallResult, ManagedTransactionSpec, current_uid, dir_exists_no_symlink,
-    ensure_install_parent, execute_managed_transaction, format_hook_command, package_metadata,
-    parse_hook_command, stage_unit_and_config_edits, validate_host_executable,
+    ensure_install_parent, execute_managed_transaction, format_hook_command,
+    format_mcp_locator_args, package_metadata, parse_hook_command, stage_unit_and_config_edits,
+    validate_host_executable,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -20,8 +23,7 @@ use crate::{
     AGY_MANAGED_HOOK_KEY, AGY_MCP_SERVER_KEY, AGY_PLUGIN_NAME,
     capabilities::{
         is_agy_managed_language_server_match, parse_managed_language_server_path, probe_agy_host,
-        resolve_agy_managed_language_server, resolve_agy_managed_language_servers,
-        valid_agy_version,
+        resolve_agy_managed_language_servers, valid_agy_version,
     },
     normalize_lexical_absolute,
 };
@@ -90,6 +92,19 @@ fn managed_plugin_layout(host_config: &Path) -> Result<ManagedPluginLayout, Inst
         rules_agents: rules_dir.join("AGENTS.md"),
         rules_dir,
     })
+}
+
+/// Returns `<config_dir>/plugins/evertrace/mcp_config.json`.
+pub fn managed_mcp_config_path(config_dir: &Path) -> PathBuf {
+    config_dir
+        .join("plugins")
+        .join(AGY_PLUGIN_NAME)
+        .join("mcp_config.json")
+}
+
+/// Returns the parent `<gemini_config_dir>` for a validated managed `mcp_config.json` path.
+pub fn managed_config_dir(host_config: &Path) -> Result<PathBuf, InstallError> {
+    managed_plugin_layout(host_config).map(|layout| layout.config_dir)
 }
 
 /// Returns the managed AGY plugin directory (`<gemini_config_dir>/plugins/evertrace`)
@@ -178,42 +193,8 @@ pub fn registered_canary_host_candidates(
     config: &Path,
     host_config: &Path,
 ) -> Result<Vec<PathBuf>, InstallError> {
-    let layout = managed_plugin_layout(host_config)?;
-    let targets = installed_wiring_targets(data_root, config, host_config)?;
-    let mcp_file = InstallFile::read(&layout.mcp_config)?;
-    let mcp_bytes = mcp_file.original_bytes().ok_or(InstallError::InvalidType)?;
-    let (_, pinned_host_exe) =
-        parse_managed_mcp_config(mcp_bytes, Some(config), Some(host_config))?;
-    if parse_managed_language_server_path(&pinned_host_exe).is_some()
-        && matches!(
-            fs::symlink_metadata(&pinned_host_exe),
-            Err(error) if error.kind() == io::ErrorKind::NotFound
-        )
-    {
-        let uid = current_uid()?;
-        let candidates: Vec<PathBuf> = resolve_agy_managed_language_servers(&pinned_host_exe, uid)
-            .into_iter()
-            .filter(|candidate| {
-                validate_host_executable(candidate)
-                    .is_ok_and(|canonical| canonical == candidate.as_path())
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Err(InstallError::Io);
-        }
-        return Ok(candidates);
-    }
-    let host = targets.host_executable.ok_or(InstallError::InvalidType)?;
-    validate_host_executable(&host)?;
-    Ok(vec![host])
-}
-
-pub fn validate_installed_wiring(
-    data_root: &Path,
-    config: &Path,
-    host_config: &Path,
-) -> Result<PathBuf, InstallError> {
-    installed_wiring_targets(data_root, config, host_config).map(|targets| targets.cli)
+    installed_wiring_with_candidates(data_root, config, host_config)
+        .map(|(_, candidates)| candidates)
 }
 
 pub fn installed_wiring_targets(
@@ -221,47 +202,65 @@ pub fn installed_wiring_targets(
     config: &Path,
     host_config: &Path,
 ) -> Result<InstalledWiringTargets, InstallError> {
+    installed_wiring_with_candidates(data_root, config, host_config).map(|(targets, _)| targets)
+}
+
+fn installed_wiring_with_candidates(
+    data_root: &Path,
+    config: &Path,
+    host_config: &Path,
+) -> Result<(InstalledWiringTargets, Vec<PathBuf>), InstallError> {
     let layout = managed_plugin_layout(host_config)?;
     if !valid_abs_path(data_root) || !valid_abs_path(config) {
         return Err(InstallError::InvalidType);
     }
 
-    let plugin_file = InstallFile::read(&layout.plugin_json)?;
+    let plugin_file = read_required_file(&layout.plugin_json)?;
+    let mcp_file = read_required_file(&layout.mcp_config)?;
+    let hooks_file = read_required_file(&layout.hooks_json)?;
+    let rules_file = read_required_file(&layout.rules_agents)?;
+
     let plugin_bytes = plugin_file
         .original_bytes()
         .ok_or(InstallError::InvalidType)?;
-    validate_managed_plugin_json(plugin_bytes)?;
-
-    let mcp_file = InstallFile::read(&layout.mcp_config)?;
     let mcp_bytes = mcp_file.original_bytes().ok_or(InstallError::InvalidType)?;
-    let (cli, pinned_host_exe) =
-        parse_managed_mcp_config(mcp_bytes, Some(config), Some(host_config))?;
-    verify_managed_mcp_command(&cli)?;
-    let resolved_host_exe = resolve_installed_host_executable(&pinned_host_exe)?;
-
-    let hooks_file = InstallFile::read(&layout.hooks_json)?;
     let hooks_bytes = hooks_file
         .original_bytes()
         .ok_or(InstallError::InvalidType)?;
-    let hook = parse_managed_hooks_json(hooks_bytes, data_root)?;
-    package_metadata(&hook)?;
-
-    let rules_file = InstallFile::read(&layout.rules_agents)?;
     let rules_bytes = rules_file
         .original_bytes()
         .ok_or(InstallError::InvalidType)?;
+
+    validate_managed_plugin_json(plugin_bytes)?;
+    let (cli, pinned_host_exe) =
+        parse_managed_mcp_config(mcp_bytes, Some(config), Some(host_config))?;
+    verify_managed_mcp_command(&cli)?;
+    let host_candidates = resolve_installed_host_candidates(&pinned_host_exe)?;
+    let hook = parse_managed_hooks_json(hooks_bytes, data_root)?;
+    package_metadata(&hook)?;
     validate_managed_rule_bytes(rules_bytes)?;
 
     let wiring_hash = compute_wiring_hash(plugin_bytes, mcp_bytes, hooks_bytes, rules_bytes);
     for file in [&plugin_file, &mcp_file, &hooks_file, &rules_file] {
         file.revalidate(file.original_identity())?;
     }
-    Ok(InstalledWiringTargets {
-        cli,
-        hook,
-        host_executable: Some(resolved_host_exe),
-        wiring_hash,
-    })
+    Ok((
+        InstalledWiringTargets {
+            cli,
+            hook,
+            host_executable: host_candidates.first().cloned(),
+            wiring_hash,
+        },
+        host_candidates,
+    ))
+}
+
+fn read_required_file(path: &Path) -> Result<InstallFile, InstallError> {
+    let file = InstallFile::read(path)?;
+    if file.original_bytes().is_none() {
+        return Err(InstallError::InvalidType);
+    }
+    Ok(file)
 }
 
 pub fn inventory_wiring_locators(
@@ -431,33 +430,22 @@ fn render_plugin_json() -> Result<Vec<u8>, InstallError> {
 
 fn render_mcp_config_json(paths: &ManagedInstallPaths) -> Result<Vec<u8>, InstallError> {
     let mcp_str = path_str_abs(&paths.mcp)?;
-    let config_str = path_str_abs(&paths.config)?;
-    let host_exe_str = path_str_abs(&paths.host_executable)?;
-    let host_cfg_str = path_str_abs(&paths.host_config)?;
-    let mut server = Map::new();
-    server.insert("command".into(), Value::String(mcp_str.into()));
-    server.insert(
-        "args".into(),
-        Value::Array(
-            [
-                "--config",
-                config_str,
-                "--mcp",
-                "--host-executable",
-                host_exe_str,
-                "--host-config",
-                host_cfg_str,
-            ]
-            .into_iter()
-            .map(|item| Value::String(item.into()))
-            .collect(),
-        ),
-    );
-    let mut servers = Map::new();
-    servers.insert(AGY_MCP_SERVER_KEY.into(), Value::Object(server));
-    let mut root = Map::new();
-    root.insert("mcpServers".into(), Value::Object(servers));
-    render_json_pretty(&Value::Object(root))
+    let _ = path_str_abs(&paths.config)?;
+    let _ = path_str_abs(&paths.host_executable)?;
+    let _ = path_str_abs(&paths.host_config)?;
+    let args = format_mcp_locator_args(
+        &paths.config,
+        Some((&paths.host_executable, &paths.host_config)),
+    )?;
+    let value = json!({
+        "mcpServers": {
+            AGY_MCP_SERVER_KEY: {
+                "command": mcp_str,
+                "args": args,
+            }
+        }
+    });
+    render_json_pretty(&value)
 }
 
 fn render_hooks_json(hook: &Path, data_root: &Path) -> Result<Vec<u8>, InstallError> {
@@ -470,17 +458,16 @@ fn render_hooks_json(hook: &Path, data_root: &Path) -> Result<Vec<u8>, InstallEr
         "timeout": HOOK_TIMEOUT_SECS,
     });
     let mut group = Map::new();
-    group.insert("SessionStart".into(), Value::Array(vec![handler.clone()]));
+    for event in FLAT_HOOK_EVENTS {
+        group.insert(event.into(), Value::Array(vec![handler.clone()]));
+    }
     group.insert(
         "PreToolUse".into(),
         Value::Array(vec![json!({
             "matcher": AGY_PRE_TOOL_USE_MATCHER,
-            "hooks": [handler.clone()],
+            "hooks": [handler],
         })]),
     );
-    group.insert("PreInvocation".into(), Value::Array(vec![handler.clone()]));
-    group.insert("Stop".into(), Value::Array(vec![handler]));
-
     let mut root = Map::new();
     root.insert(AGY_MANAGED_HOOK_KEY.into(), Value::Object(group));
     render_json_pretty(&Value::Object(root))
@@ -496,39 +483,50 @@ fn render_json_pretty(value: &Value) -> Result<Vec<u8>, InstallError> {
     Ok(rendered.into_bytes())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ManagedPluginJson {
+    #[serde(rename = "$schema")]
+    schema: String,
+    name: String,
+    display_name: String,
+    version: String,
+    description: String,
+    suggested_prompts: Vec<String>,
+}
+
 fn validate_managed_plugin_json(bytes: &[u8]) -> Result<(), InstallError> {
-    let parsed: Value = serde_json::from_slice(bytes).map_err(|_| InstallError::InvalidType)?;
-    let obj = parsed.as_object().ok_or(InstallError::InvalidType)?;
-    if obj.len() != 6 {
-        return Err(InstallError::InvalidType);
-    }
-    if obj.get("$schema").and_then(Value::as_str) != Some(PLUGIN_SCHEMA_URL)
-        || obj.get("name").and_then(Value::as_str) != Some(AGY_PLUGIN_NAME)
-        || obj.get("displayName").and_then(Value::as_str) != Some(PLUGIN_DISPLAY_NAME)
-        || obj.get("description").and_then(Value::as_str) != Some(PLUGIN_DESCRIPTION)
+    let parsed: ManagedPluginJson =
+        serde_json::from_slice(bytes).map_err(|_| InstallError::InvalidType)?;
+    if parsed.schema != PLUGIN_SCHEMA_URL
+        || parsed.name != AGY_PLUGIN_NAME
+        || parsed.display_name != PLUGIN_DISPLAY_NAME
+        || parsed.description != PLUGIN_DESCRIPTION
+        || !valid_agy_version(&parsed.version)
+        || parsed.suggested_prompts.len() != PLUGIN_SUGGESTED_PROMPTS.len()
+        || !parsed
+            .suggested_prompts
+            .iter()
+            .zip(PLUGIN_SUGGESTED_PROMPTS)
+            .all(|(actual, expected)| actual == expected)
     {
         return Err(InstallError::InvalidType);
     }
-    let version = obj
-        .get("version")
-        .and_then(Value::as_str)
-        .ok_or(InstallError::InvalidType)?;
-    if !valid_agy_version(version) {
-        return Err(InstallError::InvalidType);
-    }
-    let prompts = obj
-        .get("suggestedPrompts")
-        .and_then(Value::as_array)
-        .ok_or(InstallError::InvalidType)?;
-    if prompts.len() != PLUGIN_SUGGESTED_PROMPTS.len() {
-        return Err(InstallError::InvalidType);
-    }
-    for (actual, expected) in prompts.iter().zip(PLUGIN_SUGGESTED_PROMPTS.iter()) {
-        if actual.as_str() != Some(*expected) {
-            return Err(InstallError::InvalidType);
-        }
-    }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedMcpConfig {
+    #[serde(rename = "mcpServers")]
+    mcp_servers: BTreeMap<String, ManagedMcpEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedMcpEntry {
+    command: String,
+    args: Vec<String>,
 }
 
 fn parse_managed_mcp_config(
@@ -536,39 +534,17 @@ fn parse_managed_mcp_config(
     expected_config: Option<&Path>,
     expected_host_config: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf), InstallError> {
-    let parsed: Value = serde_json::from_slice(bytes).map_err(|_| InstallError::InvalidType)?;
-    let root = parsed.as_object().ok_or(InstallError::InvalidType)?;
-    if root.len() != 1 {
+    let parsed: ManagedMcpConfig =
+        serde_json::from_slice(bytes).map_err(|_| InstallError::InvalidType)?;
+    if parsed.mcp_servers.len() != 1 {
         return Err(InstallError::InvalidType);
     }
-    let servers = root
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .ok_or(InstallError::InvalidType)?;
-    if servers.len() != 1 {
-        return Err(InstallError::InvalidType);
-    }
-    let entry = servers
+    let entry = parsed
+        .mcp_servers
         .get(AGY_MCP_SERVER_KEY)
-        .and_then(Value::as_object)
         .ok_or(InstallError::InvalidType)?;
-    if entry.len() != 2 {
-        return Err(InstallError::InvalidType);
-    }
-    let command = entry
-        .get("command")
-        .and_then(Value::as_str)
-        .and_then(normalize_lexical_absolute)
-        .ok_or(InstallError::InvalidType)?;
-    let raw_args = entry
-        .get("args")
-        .and_then(Value::as_array)
-        .ok_or(InstallError::InvalidType)?;
-    let args = raw_args
-        .iter()
-        .map(Value::as_str)
-        .collect::<Option<Vec<_>>>()
-        .ok_or(InstallError::InvalidType)?;
+    let command = normalize_lexical_absolute(&entry.command).ok_or(InstallError::InvalidType)?;
+    let args: Vec<&str> = entry.args.iter().map(String::as_str).collect();
     let [
         "--config",
         cfg,
@@ -601,129 +577,116 @@ fn verify_owned_mcp_config(bytes: &[u8], paths: &ManagedInstallPaths) -> Result<
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedHookHandler {
+    #[serde(rename = "type")]
+    kind: String,
+    command: String,
+    timeout: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedPreToolUseEntry {
+    matcher: String,
+    hooks: Vec<ManagedHookHandler>,
+}
+
+fn parse_hook_handler(
+    handler: &ManagedHookHandler,
+    data_root: &Path,
+) -> Result<PathBuf, InstallError> {
+    if handler.kind != "command" || handler.timeout != HOOK_TIMEOUT_SECS {
+        return Err(InstallError::InvalidType);
+    }
+    parse_hook_command(&handler.command, data_root)
+}
+
+fn parse_hook_handler_value(value: &Value, data_root: &Path) -> Result<PathBuf, InstallError> {
+    let handler: ManagedHookHandler =
+        serde_json::from_value(value.clone()).map_err(|_| InstallError::InvalidType)?;
+    parse_hook_handler(&handler, data_root)
+}
+
 fn is_verified_evertrace_hook(hook: &Path) -> bool {
     hook.file_name().and_then(OsStr::to_str) == Some("evertrace-hook")
         && package_metadata(hook).is_ok()
 }
 
-fn managed_event_hooks(
-    event: &str,
-    value: &Value,
-    data_root: &Path,
-    strict: bool,
-) -> Result<Vec<PathBuf>, InstallError> {
-    let arr = value.as_array().ok_or(InstallError::InvalidType)?;
-    if strict && arr.len() != 1 {
-        return Err(InstallError::InvalidType);
-    }
-    let mut out = Vec::new();
-    if event == "PreToolUse" {
-        for item in arr {
-            let Some(entry) = item.as_object() else {
-                if strict {
-                    return Err(InstallError::InvalidType);
-                }
-                continue;
-            };
-            if strict
-                && (entry.len() != 2
-                    || entry.get("matcher").and_then(Value::as_str)
-                        != Some(AGY_PRE_TOOL_USE_MATCHER))
-            {
-                return Err(InstallError::InvalidType);
-            }
-            let Some(hooks) = entry.get("hooks").and_then(Value::as_array) else {
-                if strict {
-                    return Err(InstallError::InvalidType);
-                }
-                continue;
-            };
-            if strict && hooks.len() != 1 {
-                return Err(InstallError::InvalidType);
-            }
-            for hook in hooks {
-                match parse_hook_handler(hook, data_root) {
-                    Ok(exe) => out.push(exe),
-                    Err(err) if strict => return Err(err),
-                    Err(_) => {}
-                }
-            }
-        }
-    } else {
-        for hook in arr {
-            match parse_hook_handler(hook, data_root) {
-                Ok(exe) => out.push(exe),
-                Err(err) if strict => return Err(err),
-                Err(_) => {}
-            }
-        }
-    }
-    Ok(out)
-}
-
 fn has_any_managed_hook_binary(bytes: &[u8], data_root: &Path) -> bool {
-    let Ok(parsed) = serde_json::from_slice::<Value>(bytes) else {
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(bytes) else {
         return false;
     };
-    let Some(group) = parsed
-        .as_object()
-        .and_then(|root| root.get(AGY_MANAGED_HOOK_KEY))
-        .and_then(Value::as_object)
-    else {
+    let Some(group) = root.get(AGY_MANAGED_HOOK_KEY).and_then(Value::as_object) else {
         return false;
     };
-    FLAT_HOOK_EVENTS
-        .into_iter()
-        .chain(["PreToolUse"])
-        .filter_map(|event| group.get(event).map(|value| (event, value)))
-        .filter_map(|(event, value)| managed_event_hooks(event, value, data_root, false).ok())
-        .flatten()
-        .any(|hook| is_verified_evertrace_hook(&hook))
+    let matches_handler = |value: &Value| {
+        parse_hook_handler_value(value, data_root)
+            .is_ok_and(|hook| is_verified_evertrace_hook(&hook))
+    };
+    let flat_hit = FLAT_HOOK_EVENTS.into_iter().any(|event| {
+        group
+            .get(event)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(matches_handler))
+    });
+    if flat_hit {
+        return true;
+    }
+    group
+        .get("PreToolUse")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry
+                    .as_object()
+                    .and_then(|obj| obj.get("hooks"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|hooks| hooks.iter().any(matches_handler))
+            })
+        })
 }
 
 fn parse_managed_hooks_json(bytes: &[u8], data_root: &Path) -> Result<PathBuf, InstallError> {
-    let parsed: Value = serde_json::from_slice(bytes).map_err(|_| InstallError::InvalidType)?;
-    let root = parsed.as_object().ok_or(InstallError::InvalidType)?;
+    let root: BTreeMap<String, BTreeMap<String, Value>> =
+        serde_json::from_slice(bytes).map_err(|_| InstallError::InvalidType)?;
     if root.len() != 1 {
         return Err(InstallError::InvalidType);
     }
     let group = root
         .get(AGY_MANAGED_HOOK_KEY)
-        .and_then(Value::as_object)
         .ok_or(InstallError::InvalidType)?;
     if group.len() != FLAT_HOOK_EVENTS.len() + 1 {
         return Err(InstallError::InvalidType);
     }
 
-    let mut hook_exe: Option<PathBuf> = None;
-    for event in FLAT_HOOK_EVENTS.into_iter().chain(["PreToolUse"]) {
-        let value = group.get(event).ok_or(InstallError::InvalidType)?;
-        let exes = managed_event_hooks(event, value, data_root, true)?;
-        let [parsed_exe] = exes.as_slice() else {
-            return Err(InstallError::InvalidType);
-        };
-        match &hook_exe {
-            Some(prev) if prev != parsed_exe => return Err(InstallError::InvalidType),
-            None => hook_exe = Some(parsed_exe.clone()),
-            Some(_) => {}
-        }
-    }
-    hook_exe.ok_or(InstallError::InvalidType)
-}
-
-fn parse_hook_handler(value: &Value, data_root: &Path) -> Result<PathBuf, InstallError> {
-    let obj = value.as_object().ok_or(InstallError::InvalidType)?;
-    if obj.len() != 3
-        || obj.get("type").and_then(Value::as_str) != Some("command")
-        || obj.get("timeout").and_then(Value::as_u64) != Some(HOOK_TIMEOUT_SECS)
-    {
+    let pre_val = group.get("PreToolUse").ok_or(InstallError::InvalidType)?;
+    let pre_entries: Vec<ManagedPreToolUseEntry> =
+        serde_json::from_value(pre_val.clone()).map_err(|_| InstallError::InvalidType)?;
+    let [pre_entry] = pre_entries.as_slice() else {
+        return Err(InstallError::InvalidType);
+    };
+    if pre_entry.matcher != AGY_PRE_TOOL_USE_MATCHER {
         return Err(InstallError::InvalidType);
     }
-    let command = obj
-        .get("command")
-        .and_then(Value::as_str)
-        .ok_or(InstallError::InvalidType)?;
-    parse_hook_command(command, data_root)
+    let [pre_handler] = pre_entry.hooks.as_slice() else {
+        return Err(InstallError::InvalidType);
+    };
+    let hook_exe = parse_hook_handler(pre_handler, data_root)?;
+
+    for event in FLAT_HOOK_EVENTS {
+        let val = group.get(event).ok_or(InstallError::InvalidType)?;
+        let handlers: Vec<ManagedHookHandler> =
+            serde_json::from_value(val.clone()).map_err(|_| InstallError::InvalidType)?;
+        let [handler] = handlers.as_slice() else {
+            return Err(InstallError::InvalidType);
+        };
+        if parse_hook_handler(handler, data_root)? != hook_exe {
+            return Err(InstallError::InvalidType);
+        }
+    }
+    Ok(hook_exe)
 }
 
 fn verify_owned_hooks_json(bytes: &[u8], paths: &ManagedInstallPaths) -> Result<(), InstallError> {
@@ -747,7 +710,7 @@ fn validate_managed_rule_bytes(bytes: &[u8]) -> Result<(), InstallError> {
     }
 }
 
-fn resolve_installed_host_executable(pinned: &Path) -> Result<PathBuf, InstallError> {
+fn resolve_installed_host_candidates(pinned: &Path) -> Result<Vec<PathBuf>, InstallError> {
     if parse_managed_language_server_path(pinned).is_some() {
         let uid = current_uid()?;
         match fs::symlink_metadata(pinned) {
@@ -759,22 +722,26 @@ fn resolve_installed_host_executable(pinned: &Path) -> Result<PathBuf, InstallEr
                 if !is_agy_managed_language_server_match(pinned, pinned, uid) {
                     return Err(InstallError::InvalidPermissions);
                 }
-                Ok(pinned.to_path_buf())
+                Ok(vec![pinned.to_path_buf()])
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let resolved =
-                    resolve_agy_managed_language_server(pinned, uid).ok_or(InstallError::Io)?;
-                let canonical = validate_host_executable(&resolved)?;
-                if canonical != resolved {
-                    return Err(InstallError::InvalidType);
+                let candidates: Vec<PathBuf> = resolve_agy_managed_language_servers(pinned, uid)
+                    .into_iter()
+                    .filter(|candidate| {
+                        validate_host_executable(candidate)
+                            .is_ok_and(|canonical| canonical == candidate.as_path())
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    return Err(InstallError::Io);
                 }
-                Ok(resolved)
+                Ok(candidates)
             }
             Err(_) => Err(InstallError::Io),
         }
     } else {
         validate_host_executable(pinned)?;
-        Ok(pinned.to_path_buf())
+        Ok(vec![pinned.to_path_buf()])
     }
 }
 
@@ -833,35 +800,8 @@ fn valid_abs_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{AGY_CLI_STUB, LS_STUB, mkdir_700, write_exec};
     use std::os::unix::fs::{PermissionsExt, symlink};
-
-    const AGY_CLI_STUB: &[u8] = concat!(
-        "#!/bin/sh\n",
-        "if [ \"$1\" = \"--version\" ]; then echo '1.5.26'; exit 0; fi\n",
-        "if [ \"$1\" = \"--help\" ]; then echo 'Usage of agy:\n  --conversation' >&2; exit 0; fi\n",
-        "exit 1\n"
-    )
-    .as_bytes();
-
-    const LS_STUB: &[u8] = concat!(
-        "#!/bin/sh\n",
-        "if [ \"$1\" = \"--help\" ]; then\n",
-        "  echo 'Usage of language_server:\n  -app_data_dir=\"antigravity-ide\": GeminiDir' >&2\n",
-        "  exit 2\n",
-        "fi\n",
-        "exit 1\n"
-    )
-    .as_bytes();
-
-    fn write_exec(path: &Path, script: &[u8]) {
-        fs::write(path, script).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    fn mkdir_700(path: &Path) {
-        fs::create_dir_all(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
 
     fn make_fixture(use_language_server: bool) -> (tempfile::TempDir, ManagedInstallPaths) {
         let dir = tempfile::tempdir().unwrap();
@@ -893,10 +833,7 @@ mod tests {
         }
         let paths = ManagedInstallPaths {
             data_root: root.join("data"),
-            host_config: cfg_dir
-                .join("plugins")
-                .join(AGY_PLUGIN_NAME)
-                .join("mcp_config.json"),
+            host_config: managed_mcp_config_path(&cfg_dir),
             unit: root.join("systemd/evertraced.service"),
             config: root.join("evertrace/config.toml"),
             cli: bin.join("evertrace"),
@@ -913,6 +850,8 @@ mod tests {
     fn install_reinstall_and_uninstall_preserve_global_config_and_sibling_plugins() {
         let (dir, paths) = make_fixture(false);
         let cfg_dir = dir.path().join(".gemini/config");
+        assert_eq!(managed_config_dir(&paths.host_config).unwrap(), cfg_dir);
+
         let global_cfg = cfg_dir.join("config.json");
         let global_cfg_bytes = b"{\"plugins\":{\"other\":{\"enabled\":true}}}\n";
         fs::write(&global_cfg, global_cfg_bytes).unwrap();
@@ -949,7 +888,6 @@ mod tests {
             );
         }
 
-        // Verify schemas match strict M0 contract.
         let mcp_val: Value =
             serde_json::from_slice(&fs::read(&paths.host_config).unwrap()).unwrap();
         assert!(mcp_val.get("eager").is_none());
@@ -991,7 +929,6 @@ mod tests {
             (paths.mcp.clone(), targets.wiring_hash.clone())
         );
 
-        // Idempotent reinstall produces zero backups and identical hash.
         let reinstalled = install_offline(&paths, b"config_version = 1\n", || Ok(())).unwrap();
         assert!(reinstalled.backups.is_empty());
         assert_eq!(
@@ -1001,7 +938,6 @@ mod tests {
             targets.wiring_hash
         );
 
-        // Uninstall with manage_service = false keeps systemd unit, global config, and sibling plugin.
         uninstall_offline(&paths, b"config_version = 1\n", false).unwrap();
         for file in &files {
             assert!(!file.exists(), "expected removed: {}", file.display());
@@ -1019,7 +955,6 @@ mod tests {
             b"{\"name\":\"other\"}\n"
         );
 
-        // Reinstall, then uninstall with manage_service = true removes unit too.
         install_offline(&paths, b"config_version = 1\n", || Ok(())).unwrap();
         uninstall_offline(&paths, b"config_version = 1\n", true).unwrap();
         assert!(!paths.unit.exists());
@@ -1089,7 +1024,6 @@ mod tests {
             assert_eq!(fs::read(&target).unwrap(), tampered);
         }
 
-        // Externally edited hooks.json pointing all handlers to a custom executable must be rejected on reinstall.
         let (_custom_dir, custom_paths) = make_fixture(false);
         let custom_plugin_dir = managed_plugin_dir(&custom_paths.host_config).unwrap();
         install_offline(&custom_paths, b"config_version = 1\n", || Ok(())).unwrap();
@@ -1115,7 +1049,6 @@ mod tests {
             edited_hooks
         );
 
-        // Also reject non-plugin or root-anchored host_config paths.
         let global_mcp = plugin_dir
             .parent()
             .unwrap()
@@ -1127,7 +1060,7 @@ mod tests {
             Err(InstallError::InvalidType)
         );
         assert_eq!(
-            managed_plugin_dir(Path::new("/plugins/evertrace/mcp_config.json")),
+            managed_config_dir(Path::new("/plugins/evertrace/mcp_config.json")),
             Err(InstallError::InvalidType)
         );
     }
@@ -1151,7 +1084,6 @@ mod tests {
             installed_wiring_targets(&paths.data_root, &paths.config, &paths.host_config).is_err()
         );
 
-        // Unsafe world-writable 9.0.0 and symlink 8.0.0 must be skipped.
         let unsafe_dir = srv_bin.join("9.0.0");
         mkdir_700(&unsafe_dir);
         let unsafe_ls = unsafe_dir.join("language_server");
@@ -1162,18 +1094,21 @@ mod tests {
         mkdir_700(&link_dir);
         symlink(&new_ls, link_dir.join("language_server")).unwrap();
 
-        // Simulate App auto-upgrade removing 2.37.0.
         fs::remove_dir_all(&old_dir).unwrap();
 
         let targets =
             installed_wiring_targets(&paths.data_root, &paths.config, &paths.host_config).unwrap();
         assert_eq!(targets.host_executable.as_deref(), Some(new_ls.as_path()));
         assert_eq!(
+            registered_canary_host_candidates(&paths.data_root, &paths.config, &paths.host_config)
+                .unwrap(),
+            vec![new_ls.clone()]
+        );
+        assert_eq!(
             inventory_wiring_locators(&paths.data_root, &paths.config, &paths.host_config).unwrap(),
             (paths.mcp.clone(), new_ls.clone())
         );
 
-        // Removing the only safe version leaves only unsafe entries -> fail closed.
         fs::remove_dir_all(&new_dir).unwrap();
         assert!(
             installed_wiring_targets(&paths.data_root, &paths.config, &paths.host_config).is_err()
@@ -1201,8 +1136,6 @@ mod tests {
         fs::write(&hooks_path, &stop_only).unwrap();
         fs::set_permissions(&hooks_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-        // Missing mcp_config.json and only Stop event present: service wiring is active,
-        // while strict installed_wiring_targets / verify_owned_hooks_json still reject it.
         assert!(has_service_managed_wiring(
             &paths.data_root,
             &paths.config,
@@ -1223,7 +1156,6 @@ mod tests {
             InstallError::InvalidType
         );
 
-        // PreToolUse-only partial hooks.json is also detected when pointing to evertrace-hook.
         let pre_tool_only = render_json_pretty(&json!({
             AGY_MANAGED_HOOK_KEY: {
                 "PreToolUse": [{
@@ -1244,7 +1176,6 @@ mod tests {
             &paths.host_config
         ));
 
-        // Non-evertrace hook binary or different data_root is NOT reported as active wiring.
         let other_root = dir.path().join("other-data");
         let other_cmd = format_hook_command(&paths.hook, &other_root).unwrap();
         let wrong_root = render_json_pretty(&json!({

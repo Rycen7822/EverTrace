@@ -10,9 +10,8 @@ use std::path::{Path, PathBuf};
 use evertrace_domain::repository::{
     DestructiveClass, DestructiveDetectionStatus, UntrackedCaptureScope,
 };
-pub use evertrace_pi::recovery::{
-    BashChainSegment, DestructiveClassification, MAX_COMMAND_BYTES, PiBashCommandInput,
-    PiBashInputCheck, ProtectedPath, ProtectedPathKind, classify_pi_bash_command, split_bash_chain,
+use evertrace_pi::recovery::{
+    DestructiveClassification, MAX_COMMAND_BYTES, PiBashInputCheck, classify_bash_pretool_command,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -33,12 +32,8 @@ pub const AGY_READ_ONLY_TOOLS: &[&str] = &[
     "list_plugin_accounts",
 ];
 
-pub fn is_agy_builtin_read_only_tool(tool_name: &str) -> bool {
-    AGY_READ_ONLY_TOOLS.contains(&tool_name)
-}
-
 pub fn is_agy_read_only_tool(tool_name: &str, tool_args: Option<&Value>) -> bool {
-    is_agy_builtin_read_only_tool(tool_name) || is_evertrace_mcp_tool_call(tool_name, tool_args)
+    AGY_READ_ONLY_TOOLS.contains(&tool_name) || is_evertrace_mcp_tool_call(tool_name, tool_args)
 }
 
 /// Parsed AGY `PreToolUse` payload classification from one JSON parse.
@@ -142,12 +137,6 @@ fn classify_parsed_tool(
     })
 }
 
-/// Authoritative daemon-side classification for AGY `run_command`, delegating directly
-/// to `evertrace_pi::recovery::classify_pi_bash_command`.
-pub fn classify_agy_run_command(input: &PiBashCommandInput) -> DestructiveClassification {
-    classify_pi_bash_command(input)
-}
-
 /// Authoritative daemon-side classification for non-read-only AGY mutation tools
 /// (`write_file`, `edit_file`, etc.). When `target_path` is provided (for file-editing
 /// tools), `worktree_root` must cover `target_path` rather than merely `cwd`.
@@ -195,33 +184,39 @@ pub fn classify_agy_pretool_candidate(
     observed_cwd: &Path,
 ) -> DestructiveClassification {
     let fp = payload_fingerprint(payload);
-    match parse_agy_pretool_payload(payload) {
-        Some(AgyPretoolPayload::RunCommand {
+    let parsed = match parse_agy_pretool_payload(payload) {
+        Some(AgyPretoolPayload::ReadOnly) => {
+            return DestructiveClassification::unsupported(fp, "read_only_tool");
+        }
+        Some(parsed) => parsed,
+        None => return DestructiveClassification::unknown(fp, "untyped_or_complex_host_payload"),
+    };
+    let envelope_cwd = match &parsed {
+        AgyPretoolPayload::RunCommand { cwd, .. } | AgyPretoolPayload::MutationTool { cwd, .. } => {
+            cwd.as_deref()
+        }
+        AgyPretoolPayload::ReadOnly => unreachable!(),
+    };
+    if envelope_cwd.is_some_and(|cwd| Path::new(cwd) != observed_cwd) {
+        return DestructiveClassification::unknown(fp, "host_cwd_mismatch");
+    }
+    match parsed {
+        AgyPretoolPayload::RunCommand {
             command,
-            cwd,
             command_cwd,
-        }) => {
-            if let Some(envelope_cwd) = cwd.as_deref()
-                && Path::new(envelope_cwd) != observed_cwd
-            {
-                return DestructiveClassification::unknown(fp, "host_cwd_mismatch");
-            }
+            ..
+        } => {
             let effective_cwd = command_cwd
                 .as_deref()
                 .map(Path::new)
                 .unwrap_or(observed_cwd);
-            evertrace_pi::recovery::classify_bash_pretool_command(fp, command, None, effective_cwd)
+            classify_bash_pretool_command(fp, command, None, effective_cwd)
         }
-        Some(AgyPretoolPayload::MutationTool {
+        AgyPretoolPayload::MutationTool {
             tool_name,
-            cwd,
             target_path,
-        }) => {
-            if let Some(envelope_cwd) = cwd
-                && Path::new(&envelope_cwd) != observed_cwd
-            {
-                return DestructiveClassification::unknown(fp, "host_cwd_mismatch");
-            }
+            ..
+        } => {
             let Some(norm_cwd) = observed_cwd.to_str().and_then(normalize_lexical_absolute) else {
                 return DestructiveClassification::unknown(fp, "ambiguous_worktree");
             };
@@ -232,10 +227,7 @@ pub fn classify_agy_pretool_candidate(
                 Path::new("/"),
             )
         }
-        Some(AgyPretoolPayload::ReadOnly) => {
-            DestructiveClassification::unsupported(fp, "read_only_tool")
-        }
-        None => DestructiveClassification::unknown(fp, "untyped_or_complex_host_payload"),
+        AgyPretoolPayload::ReadOnly => unreachable!(),
     }
 }
 
@@ -293,7 +285,6 @@ mod tests {
             "mcp_evertrace_memory_evertrace",
             None
         ));
-        // Non-EverTrace MCP and manage_task stay outside the read-only allowlist.
         assert!(!is_agy_read_only_tool(
             "call_mcp_tool",
             Some(&json!({"ServerName": "github", "ToolName": "delete_repo"}))
@@ -399,7 +390,6 @@ mod tests {
             PiBashInputCheck::MissingOrTruncated
         );
 
-        // B6: run_command with args.Cwd differing from envelope cwd parses and classifies using args.Cwd.
         let cross_cwd = json!({
             "cwd": "/work/repo-a",
             "toolCall": {
@@ -437,5 +427,45 @@ mod tests {
         })
         .to_string();
         assert!(parse_agy_pretool_payload(&bad_cwd).is_none());
+    }
+
+    #[test]
+    fn agy_pretool_candidate_deduplicates_git_worktree_remove_targets() {
+        let same_cwd = json!({
+            "cwd": "/repo",
+            "toolCall": {
+                "id": "c_wt_same",
+                "name": "run_command",
+                "args": {"CommandLine": "git worktree remove /repo"}
+            }
+        })
+        .to_string();
+        let res = classify_agy_pretool_candidate(&same_cwd, Path::new("/repo"));
+        assert_eq!(res.detection_status, DestructiveDetectionStatus::Matched);
+        assert_eq!(
+            res.destructive_class,
+            Some(DestructiveClass::GitWorktreeRemove)
+        );
+        assert_eq!(res.target_worktree, Some(PathBuf::from("/repo")));
+
+        let repeated = json!({
+            "cwd": "/repo",
+            "toolCall": {
+                "id": "c_wt_rep",
+                "name": "run_command",
+                "args": {"CommandLine": "git worktree remove /wt && git worktree remove /wt"}
+            }
+        })
+        .to_string();
+        let rep_res = classify_agy_pretool_candidate(&repeated, Path::new("/repo"));
+        assert_eq!(
+            rep_res.detection_status,
+            DestructiveDetectionStatus::Matched
+        );
+        assert_eq!(
+            rep_res.destructive_class,
+            Some(DestructiveClass::GitWorktreeRemove)
+        );
+        assert_eq!(rep_res.target_worktree, Some(PathBuf::from("/wt")));
     }
 }
