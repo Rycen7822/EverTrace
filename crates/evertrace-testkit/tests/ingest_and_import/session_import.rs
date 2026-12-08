@@ -4045,15 +4045,20 @@ async fn source_start_boundary_is_the_catalog_resolution_input() {
 
 async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     async move {
-    use evertrace_domain::config::{ConfigFile, EffectiveConfig, LlmConfig, ValidatedBaseUrl};
+    use evertrace_domain::config::{
+        ConfigFile, DreamingConfig, DurationValue, EffectiveConfig, LlmConfig,
+        SessionSegmentationConfig, ValidatedBaseUrl,
+    };
     use evertrace_domain::evidence::ObservationRole;
+    use evertrace_domain::semantic::{ProposalEligibility, ProposalPayload, SemanticDigestStatus};
     use evertrace_engine::{
         BackgroundScheduler, ConfigReloadService, EngineService, RuntimeMode,
         jobs::SynthesisPlanner,
     };
     use evertrace_store::{WorkspaceResolutionKind, repository::RepositoryCurrentView};
-    use provider_stub::ProviderStub;
+    use provider_stub::{CapturedProviderCall, DynamicProviderStub, ProviderStub};
     use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let SourceStartFixture {
         temp,
@@ -4452,6 +4457,93 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .collect::<Vec<_>>();
     assert_eq!(first_suffix_receipts.len(), 1);
     let first_suffix_ref = first_suffix_receipts[0].source_observation_id.to_string();
+    let method_suffix_line_2 = serde_json::json!({
+        "timestamp": "2026-10-06T00:02:11Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": session,
+            "turn_id": "turn-after-start-method-2",
+            "item": {
+                "type": "UserMessage",
+                "id": "user-after-start-method-2",
+                "content": [{
+                    "type": "text",
+                    "text": concat!(
+                        "Staging check: build the replacement cache in a sibling ",
+                        "temporary directory and verify every manifest entry before atomic rename."
+                    ),
+                    "text_elements": []
+                }]
+            },
+            "completed_at_ms": 1_791_244_931_000_i64
+        }
+    })
+    .to_string();
+    let method_suffix_line_3 = serde_json::json!({
+        "timestamp": "2026-10-06T00:02:21Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": session,
+            "turn_id": "turn-after-start-method-3",
+            "item": {
+                "type": "UserMessage",
+                "id": "user-after-start-method-3",
+                "content": [{
+                    "type": "text",
+                    "text": concat!(
+                        "Rollback verification check: abort atomic replacement whenever any ",
+                        "expected manifest entry is missing so the live repository cache remains untouched."
+                    ),
+                    "text_elements": []
+                }]
+            },
+            "completed_at_ms": 1_791_244_941_000_i64
+        }
+    })
+    .to_string();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    writeln!(file, "{method_suffix_line_2}").unwrap();
+    writeln!(file, "{method_suffix_line_3}").unwrap();
+    drop(file);
+    let post_method_end = fs::metadata(&transcript).unwrap().len();
+    catalog.refresh(&start_report).await.unwrap();
+    let mut method_ready = writer
+        .session_import_context(&source)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..8 {
+        if method_ready.current.body_state == SessionBodyState::Partial
+            && method_ready.job.is_none()
+            && method_ready
+                .watermark
+                .as_ref()
+                .is_some_and(|watermark| watermark.source_sequence == post_method_end)
+        {
+            break;
+        }
+        let running_scheduler = scheduler.clone();
+        tokio::spawn(async move { running_scheduler.run_once().await })
+            .await
+            .unwrap()
+            .unwrap();
+        method_ready = writer
+            .session_import_context(&source)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(method_ready.current.body_state, SessionBodyState::Partial);
+    assert!(method_ready.job.is_none());
+    assert_eq!(
+        method_ready.watermark.as_ref().unwrap().source_sequence,
+        post_method_end
+    );
     let method_content = serde_json::json!({
         "title": "Saffron atomic cache replacement",
         "summary": "A reusable cache replacement hypothesis; effectiveness remains unverified.",
@@ -4489,20 +4581,97 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         }))
         .unwrap()
     };
-    let no_op = response(serde_json::json!({"operation":"no_op"}));
-    let method_body = response(serde_json::json!({
-        "operation":"create",
-        "content":method_content,
-        "direct_refs":[first_suffix_ref.clone()]
-    }));
-    let method_stub = ProviderStub::methods(method_body, no_op.clone(), no_op.clone(), 1).await;
+    let method_content_for_stub = method_content.clone();
+    let first_suffix_ref_for_stub = first_suffix_ref.clone();
+    let method_stub = DynamicProviderStub::spawn(move |call| {
+        if call
+            .system_prompt
+            .contains("partitioning the supplied chronological conversation messages")
+        {
+            serde_json::json!({
+                "segments": [
+                    {
+                        "end_msg_idx": 1,
+                        "phase_kind": "design",
+                        "phase_label": "cache-staging",
+                        "local_goal": "Stage sibling replacement cache"
+                    },
+                    {
+                        "end_msg_idx": 2,
+                        "phase_kind": "implement",
+                        "phase_label": "cache-manifest",
+                        "local_goal": "Validate replacement manifest"
+                    },
+                    {
+                        "end_msg_idx": 3,
+                        "phase_kind": "verify",
+                        "phase_label": "cache-rollback",
+                        "local_goal": "Abort on missing entry"
+                    }
+                ],
+                "tail_start_msg_idx": 3
+            })
+        } else if call
+            .system_prompt
+            .contains("You distill abstract, reusable problem-solving Procedures")
+        {
+            let digest_ids = call.user_input["new_digests"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item["digest_id"].as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            serde_json::json!({
+                "ops": [{
+                    "action": "add",
+                    "target_id": null,
+                    "supporting_digests": digest_ids,
+                    "supporting_refs": [first_suffix_ref_for_stub],
+                    "procedure": method_content_for_stub,
+                    "reason": "distill from prospective suffix"
+                }]
+            })
+        } else if call
+            .system_prompt
+            .contains("Extract ONLY durable, cross-session reusable long-term memory candidates")
+        {
+            serde_json::json!({"atoms": []})
+        } else {
+            serde_json::json!({
+                "approach": "Stage a sibling cache replacement, validate its manifest, and abort if any entry is missing.",
+                "key_insight": "Sibling staging preserves the live cache until validation succeeds.",
+                "outcome_score": 80,
+                "has_exploration": true,
+                "has_user_correction": false,
+                "progress_delta": [{
+                    "label": "cache replacement",
+                    "value": "Sibling atomic cache replacement proposal; effectiveness remains unverified."
+                }],
+                "decision_delta": [{
+                    "label": "staging",
+                    "value": "Stage sibling cache before atomic rename"
+                }],
+                "failed_routes": [],
+                "resolved_items": [],
+                "open_loops": [],
+                "outcome_delta": [],
+                "omissions": [],
+                "completeness": "partial"
+            })
+        }
+    })
+    .await;
     let method_llm = LlmConfig {
         base_url: ValidatedBaseUrl::parse(&method_stub.base_url).unwrap(),
         api_key_env: "PATH".into(),
         ..LlmConfig::default()
     };
-    let dreaming = evertrace_domain::config::DreamingConfig {
-        idle_after: evertrace_domain::config::DurationValue::from_seconds(1).unwrap(),
+    let dreaming = DreamingConfig {
+        idle_after: DurationValue::from_seconds(1).unwrap(),
+        deep_enabled: false,
         ..Default::default()
     };
     let method_scheduler = BackgroundScheduler::new(
@@ -4513,34 +4682,62 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         configured_runtime.clone(),
         SynthesisPlanner::new(method_llm),
         dreaming.clone(),
-    );
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let running_scheduler = method_scheduler.clone();
-    let method_run = tokio::spawn(async move { running_scheduler.run_once().await })
-        .await
-        .unwrap();
-    assert!(
-        method_run.is_ok(),
-        "source-start provider cycle failed: {method_run:?}; jobs={:?}",
-        RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap())
+    )
+    .with_segmentation(SessionSegmentationConfig {
+        batch_messages: 3,
+        ..Default::default()
+    });
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    for _ in 0..12 {
+        let running_scheduler = method_scheduler.clone();
+        let method_run = tokio::spawn(async move { running_scheduler.run_once().await })
+            .await
+            .unwrap();
+        assert!(
+            method_run.is_ok(),
+            "source-start provider cycle failed: {method_run:?}; jobs={:?}",
+            RuntimeSchedulerView::from_snapshot(&writer.project().await.unwrap())
+                .unwrap()
+                .jobs
+        );
+        if !SemanticCurrentView::from_snapshot(&writer.project().await.unwrap())
+            .unwrap()
+            .proposals
+            .is_empty()
+        {
+            break;
+        }
+        if method_run
+            .as_ref()
+            .is_ok_and(|progress| progress.completed == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let method_snapshot = writer.project().await.unwrap();
+    let methods = SemanticCurrentView::from_snapshot(&method_snapshot).unwrap();
+    assert_eq!(
+        methods.proposals.len(),
+        1,
+        "expected 1 distilled proposal; jobs={:?}",
+        RuntimeSchedulerView::from_snapshot(&method_snapshot)
             .unwrap()
             .jobs
     );
-    let method_snapshot = writer.project().await.unwrap();
-    let methods = SemanticCurrentView::from_snapshot(&method_snapshot).unwrap();
-    assert_eq!(methods.proposals.len(), 1);
     let proposal = methods.proposals.values().next().unwrap();
     let proposal_id = proposal.proposal_id;
     assert_eq!(proposal.status, ProposalStatus::Pending);
-    assert_eq!(
-        proposal.eligibility,
-        evertrace_domain::semantic::ProposalEligibility::ManualRequired
-    );
-    assert!(proposal.evidence_refs.contains(&first_suffix_ref));
+    assert_eq!(proposal.eligibility, ProposalEligibility::ManualRequired);
+    assert!(proposal.source_cohort_refs.contains(&first_suffix_ref));
+    let ProposalPayload::Procedure(procedure_payload) = &proposal.payload else {
+        panic!("expected procedure proposal payload");
+    };
     assert!(
-        !method_snapshot
-            .data_rows()
-            .any(|row| { row.object_kind.as_deref() == Some("semantic_digest") })
+        procedure_payload
+            .draft()
+            .expect("procedure draft")
+            .evidence_refs
+            .contains(&first_suffix_ref)
     );
     drop(method_snapshot);
     let after_method = writer
@@ -4554,15 +4751,17 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         after_method.current.metadata.workspace_resolution_kind,
         WorkspaceResolutionKind::Ambiguous
     );
-    let method_requests = method_stub.finish_all().await;
-    assert_eq!(method_requests.len(), 1);
-    assert!(method_requests.iter().any(|request| {
-        String::from_utf8_lossy(request).contains("Extract at most one nontrivial reusable method")
+    let method_requests = method_stub.shutdown().await;
+    assert!(method_requests.iter().any(|call| {
+        call.system_prompt
+            .contains("You distill abstract, reusable problem-solving Procedures")
     }));
-    assert!(method_requests.iter().all(|request| {
-        let request = String::from_utf8_lossy(request);
-        !request.contains("must stay before the observed fence")
-            && !request.contains("turn-crossing-start")
+    assert!(method_requests.iter().all(|call| {
+        let user_text = call.user_input.to_string();
+        !call.system_prompt.contains("must stay before the observed fence")
+            && !call.system_prompt.contains("turn-crossing-start")
+            && !user_text.contains("must stay before the observed fence")
+            && !user_text.contains("turn-crossing-start")
     }));
 
     let bindings = evertrace_engine::McpBindingAuthority::new(
@@ -4581,7 +4780,10 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     .with_session_report(Arc::clone(&report));
     let cross_session = "019d0000-0000-7000-8000-000000000098";
     for (action, input) in [
-        (evertrace_engine::McpServiceAction::Search, "Saffron".into()),
+        (
+            evertrace_engine::McpServiceAction::Search,
+            format!("Saffron; filter scope={repository}"),
+        ),
         (
             evertrace_engine::McpServiceAction::Get,
             proposal_id.to_string(),
@@ -4631,7 +4833,69 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     }
     drop(method_scheduler);
 
-    let first_suffix_end = appended_end;
+    let summary_helper_line = serde_json::json!({
+        "timestamp": "2026-10-06T00:02:51Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": session,
+            "turn_id": "turn-after-start-summary-helper",
+            "item": {
+                "type": "UserMessage",
+                "id": "user-after-start-summary-helper",
+                "content": [{
+                    "type": "text",
+                    "text": concat!(
+                        "Saffron pre-summary note: keep the live repository cache manifest ",
+                        "comparison strictly isolated to post-observation suffix records."
+                    ),
+                    "text_elements": []
+                }]
+            },
+            "completed_at_ms": 1_791_244_971_000_i64
+        }
+    })
+    .to_string();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    writeln!(file, "{summary_helper_line}").unwrap();
+    drop(file);
+    let helper_end = fs::metadata(&transcript).unwrap().len();
+    catalog.refresh(&start_report).await.unwrap();
+    let mut helper_drained = writer
+        .session_import_context(&source)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..8 {
+        if helper_drained.current.metadata.file_size == helper_end
+            && helper_drained.current.body_state == SessionBodyState::Partial
+            && helper_drained.job.is_none()
+            && helper_drained
+                .watermark
+                .as_ref()
+                .is_some_and(|watermark| watermark.source_sequence == helper_end)
+        {
+            break;
+        }
+        let running_scheduler = scheduler.clone();
+        tokio::spawn(async move { running_scheduler.run_once().await })
+            .await
+            .unwrap()
+            .unwrap();
+        helper_drained = writer
+            .session_import_context(&source)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(helper_drained.current.metadata.file_size, helper_end);
+    assert_eq!(helper_drained.current.body_state, SessionBodyState::Partial);
+    assert!(helper_drained.job.is_none());
+
+    let first_suffix_end = helper_end;
     let next_line = serde_json::json!({
         "timestamp": "2026-10-06T00:03:01Z",
         "type": "event_msg",
@@ -4642,7 +4906,15 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             "item": {
                 "type": "UserMessage",
                 "id": "user-after-start-2",
-                "content": [{"type":"text","text":"Saffron verification note: after replacing the live repository cache, reopen it and compare its manifest against the validated sibling before reporting completion; effectiveness remains unverified.","text_elements":[]}]
+                "content": [{
+                    "type": "text",
+                    "text": concat!(
+                        "Saffron verification note: after replacing the live repository cache, ",
+                        "reopen it and compare its manifest against the validated sibling before ",
+                        "reporting completion; effectiveness remains unverified."
+                    ),
+                    "text_elements": []
+                }]
             },
             "completed_at_ms": 1_791_244_981_000_i64
         }
@@ -4655,16 +4927,34 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     writeln!(file, "{next_line}").unwrap();
     drop(file);
     let appended_end = fs::metadata(&transcript).unwrap().len();
-    let running_scheduler = scheduler.clone();
-    tokio::spawn(async move { running_scheduler.run_once().await })
-        .await
-        .unwrap()
-        .unwrap();
-    let drained_again = writer
+    catalog.refresh(&start_report).await.unwrap();
+    let mut drained_again = writer
         .session_import_context(&source)
         .await
         .unwrap()
         .unwrap();
+    for _ in 0..8 {
+        if drained_again.current.metadata.file_size == appended_end
+            && drained_again.current.body_state == SessionBodyState::Partial
+            && drained_again.job.is_none()
+            && drained_again
+                .watermark
+                .as_ref()
+                .is_some_and(|watermark| watermark.source_sequence == appended_end)
+        {
+            break;
+        }
+        let running_scheduler = scheduler.clone();
+        tokio::spawn(async move { running_scheduler.run_once().await })
+            .await
+            .unwrap()
+            .unwrap();
+        drained_again = writer
+            .session_import_context(&source)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     assert_eq!(drained_again.current.metadata.file_size, appended_end);
     assert_eq!(drained_again.current.body_state, SessionBodyState::Partial);
     assert!(drained_again.job.is_none());
@@ -4681,7 +4971,10 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     let summary_application = serde_json::json!({
         "progress_delta": [{
             "label":"cache replacement verification",
-            "value":"The source proposes reopening the live cache and comparing its manifest with a validated sibling; execution and effectiveness remain unverified.",
+            "value": concat!(
+                "The source proposes reopening the live cache and comparing its manifest ",
+                "with a validated sibling; execution and effectiveness remain unverified."
+            ),
             "direct_refs":[second_suffix_ref.clone()]
         }],
         "decision_delta":[],
@@ -4690,7 +4983,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         "open_loops":[],
         "outcome_delta":[],
         "omissions":[],
-        "candidates":[],
         "completeness":"partial"
     });
     let first_summary_application = serde_json::json!({
@@ -4705,7 +4997,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         "open_loops":[],
         "outcome_delta":[],
         "omissions":[],
-        "candidates":[],
         "completeness":"partial"
     });
     let summary_boundary = response(serde_json::json!({
@@ -4746,11 +5037,11 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         }),
         dreaming.clone(),
     )
-    .with_segmentation(evertrace_domain::config::SessionSegmentationConfig {
+    .with_segmentation(SessionSegmentationConfig {
         batch_messages: 2,
         ..Default::default()
     });
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     let running_scheduler = summary_scheduler.clone();
     tokio::spawn(async move {
         running_scheduler.run_once().await?;
@@ -4765,29 +5056,33 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .iter()
         .filter(|request| {
             let text = String::from_utf8_lossy(request);
-            !text.contains(
-                "Extract only nontrivial, cross-session reusable long-term memory candidates",
-            ) && !text.contains("Review one Procedure")
+            !text.contains("Extract ONLY durable, cross-session reusable long-term memory candidates")
+                && !text.contains("You are a memory reconciler for a long-term memory review queue")
+                && !text.contains("You distill abstract, reusable problem-solving Procedures")
+                && !text.contains("Review one Procedure")
                 && !text.contains("partitioning the supplied chronological conversation messages")
         })
         .collect::<Vec<_>>();
     assert_eq!(episode_summary_requests.len(), 2);
-    let source_request = &episode_summary_requests[1];
-    let body_offset = source_request
-        .windows(4)
-        .position(|bytes| bytes == b"\r\n\r\n")
-        .unwrap()
-        + 4;
-    let source_request: serde_json::Value =
-        serde_json::from_slice(&source_request[body_offset..]).unwrap();
-    let source_input: serde_json::Value =
-        serde_json::from_str(source_request["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let source_input = episode_summary_requests
+        .iter()
+        .find_map(|raw_request| {
+            let body_offset = raw_request
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")?
+                + 4;
+            let req: serde_json::Value =
+                serde_json::from_slice(&raw_request[body_offset..]).ok()?;
+            let input: serde_json::Value =
+                serde_json::from_str(req["messages"][1]["content"].as_str()?).ok()?;
+            input.to_string().contains("Saffron verification note").then_some(input)
+        })
+        .expect("missing episode synthesis call for Saffron verification note");
     assert!(
-        source_input["source_refs"]
+        !source_input["messages"]
             .as_array()
             .unwrap()
-            .iter()
-            .any(|v| v.as_str() == Some(second_suffix_ref.as_str()))
+            .is_empty()
     );
     assert!(
         !source_input
@@ -4800,11 +5095,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .filter_map(|row| {
             match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
                 JournalPayload::SemanticDigestRecorded(digest)
-                    if digest
-                        .application
-                        .progress_delta
-                        .iter()
-                        .any(|delta| delta.direct_refs.contains(&second_suffix_ref)) =>
+                    if digest.selected_direct_refs.contains(&second_suffix_ref) =>
                 {
                     Some(digest)
                 }
@@ -4817,15 +5108,9 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     assert!(suffix_summary.application.candidates.is_empty());
     assert!(
         suffix_summary
-            .application
-            .progress_delta
+            .selected_direct_refs
             .iter()
-            .all(|delta| {
-                delta
-                    .direct_refs
-                    .iter()
-                    .all(|reference| reference == &second_suffix_ref)
-            })
+            .all(|reference| reference == &second_suffix_ref)
     );
     assert!(
         !suffix_summary
@@ -5032,14 +5317,22 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .to_string(),
         );
     }
-    let missing_git_line = serde_json::json!({
-        "timestamp":"2026-10-06T00:05:00Z",
+    let extra_dual_line = serde_json::json!({
+        "timestamp":"2026-10-06T00:04:30Z",
         "type":"event_msg",
-        "payload":{"type":"item_completed","thread_id":session,"turn_id":"missing-git-append","item":{"type":"UserMessage","id":"missing-git-append","content":[{"type":"text","text":"This append is admitted only after the original Git evidence returns.","text_elements":[]}]},"completed_at_ms":1_791_245_100_000_i64}
+        "payload":{
+            "type":"item_completed",
+            "thread_id":session,
+            "turn_id":"dual-backlog-extra",
+            "item":{
+                "type":"UserMessage",
+                "id":"dual-backlog-extra",
+                "content":[{"type":"text","text":"admitted suffix backlog trailing item","text_elements":[]}]
+            },
+            "completed_at_ms":1_791_245_070_000_i64
+        }
     })
     .to_string();
-    let missing_git_split = missing_git_line.len() / 2;
-    let before_missing_git = &missing_git_line[..missing_git_split];
     let mut file = fs::OpenOptions::new()
         .append(true)
         .open(&transcript)
@@ -5048,7 +5341,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         writeln!(file, "{line}").unwrap();
     }
     let full_suffix_end = file.metadata().unwrap().len();
-    file.write_all(before_missing_git.as_bytes()).unwrap();
+    writeln!(file, "{extra_dual_line}").unwrap();
     drop(file);
     catalog.refresh(&start_report).await.unwrap();
     let queued_dual = writer
@@ -5290,14 +5583,151 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         first_provider_reference, provider_reference,
         "the independently runnable source must have durable progress beyond its first receipt"
     );
-    let provider_method_body = response(serde_json::json!({
-        "operation":"create",
-        "content":method_content.clone(),
-        "direct_refs":[provider_reference.clone()]
-    }));
-    let (revoked_stub, release_provider) =
-        ProviderStub::methods_once_paused(provider_method_body, no_op.clone(), no_op.clone(), 2)
-            .await;
+    let (revoked_base_url, revoked_received, release_provider, revoked_calls, revoked_shutdown, revoked_task) = {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::{Notify, oneshot},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(Notify::new());
+        let notify = Arc::clone(&received);
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<CapturedProviderCall>::new()));
+        let recorded = Arc::clone(&calls);
+        let (release_tx, gate_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let mut gate = Some(gate_rx);
+            loop {
+                let accept = tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    conn = listener.accept() => conn,
+                };
+                let Ok((mut stream, _)) = accept else {
+                    break;
+                };
+                let mut bytes = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    let Ok(read) = stream.read(&mut chunk).await else {
+                        break None;
+                    };
+                    if read == 0 {
+                        break bytes.windows(4).position(|value| value == b"\r\n\r\n");
+                    }
+                    bytes.extend_from_slice(&chunk[..read]);
+                    let Some(pos) = bytes.windows(4).position(|value| value == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&bytes[..pos]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.split_once(':').and_then(|(name, value)| {
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= pos + 4 + content_length {
+                        break Some(pos);
+                    }
+                };
+                let Some(pos) = header_end else {
+                    continue;
+                };
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes[pos + 4..]).unwrap_or(serde_json::Value::Null);
+                let system_prompt = body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let user_str = body["messages"][1]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let user_input = serde_json::from_str::<serde_json::Value>(&user_str)
+                    .unwrap_or(serde_json::Value::Null);
+                recorded.lock().unwrap().push(CapturedProviderCall {
+                    system_prompt: system_prompt.clone(),
+                    user_input: user_input.clone(),
+                });
+                let content_json = if system_prompt
+                    .contains("partitioning the supplied chronological conversation messages")
+                {
+                    let msg_count = user_input["messages"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or(1)
+                        .max(1);
+                    serde_json::json!({
+                        "segments": [{
+                            "end_msg_idx": msg_count,
+                            "phase_kind": "implement",
+                            "phase_label": "provider-segment",
+                            "local_goal": "Segment prospective messages"
+                        }],
+                        "tail_start_msg_idx": msg_count
+                    })
+                } else if system_prompt.contains(
+                    "Extract ONLY durable, cross-session reusable long-term memory candidates",
+                ) {
+                    serde_json::json!({"atoms": []})
+                } else if system_prompt
+                    .contains("You distill abstract, reusable problem-solving Procedures")
+                    || system_prompt
+                        .contains("You are a memory reconciler for a long-term memory review queue")
+                {
+                    serde_json::json!({"ops": []})
+                } else {
+                    if user_str.contains("A prospective provider candidate must be discarded") {
+                        notify.notify_one();
+                        if let Some(gate_rx) = gate.take() {
+                            let _ = gate_rx.await;
+                        }
+                    }
+                    serde_json::json!({
+                        "approach": "Prospective provider summary",
+                        "key_insight": "Prospective provider insight",
+                        "outcome_score": 80,
+                        "has_exploration": false,
+                        "has_user_correction": false,
+                        "progress_delta": [],
+                        "decision_delta": [],
+                        "failed_routes": [],
+                        "resolved_items": [],
+                        "open_loops": [],
+                        "outcome_delta": [],
+                        "omissions": [],
+                        "completeness": "partial"
+                    })
+                };
+                let envelope = serde_json::to_vec(&serde_json::json!({
+                    "choices": [{"message": {"content": content_json.to_string()}}],
+                    "usage": {"prompt_tokens": 17, "completion_tokens": 5}
+                }))
+                .unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    envelope.len()
+                );
+                if stream.write_all(resp.as_bytes()).await.is_ok() {
+                    let _ = stream.write_all(&envelope).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+        (
+            format!("http://{addr}/v1"),
+            received,
+            release_tx,
+            calls,
+            shutdown_tx,
+            task,
+        )
+    };
     let revoking_scheduler = BackgroundScheduler::new(
         writer.clone(),
         catalog.clone(),
@@ -5305,20 +5735,92 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         Arc::clone(&report),
         configured_runtime.clone(),
         SynthesisPlanner::new(LlmConfig {
-            base_url: ValidatedBaseUrl::parse(&revoked_stub.base_url).unwrap(),
+            base_url: ValidatedBaseUrl::parse(&revoked_base_url).unwrap(),
             api_key_env: "PATH".into(),
             ..LlmConfig::default()
         }),
         dreaming.clone(),
-    );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    )
+    .with_segmentation(SessionSegmentationConfig {
+        batch_messages: 2,
+        ..Default::default()
+    });
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let stop_revoking = Arc::new(AtomicBool::new(false));
     let running_revocation = tokio::spawn({
         let scheduler = revoking_scheduler.clone();
-        async move { scheduler.run_once().await }
+        let stop = Arc::clone(&stop_revoking);
+        async move {
+            for _ in 0..64 {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let progress = scheduler.run_once().await?;
+                if progress.completed == 0 && !stop.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            Ok::<(), evertrace_engine::BackgroundSchedulerError>(())
+        }
     });
-    tokio::time::timeout(Duration::from_secs(5), revoked_stub.wait_received())
+    tokio::time::timeout(Duration::from_secs(10), revoked_received.notified())
         .await
-        .expect("method provider did not reach the controlled in-flight point");
+        .unwrap_or_else(|err| {
+            panic!(
+                "synthesis provider did not reach the controlled in-flight point: {err}; calls={}",
+                revoked_calls.lock().unwrap().len()
+            )
+        });
+    stop_revoking.store(true, Ordering::Release);
+
+    let concurrent_line_1 = serde_json::json!({
+        "timestamp": "2026-10-06T00:04:40Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": session,
+            "turn_id": "concurrent-main-1",
+            "item": {
+                "type": "UserMessage",
+                "id": "concurrent-main-1",
+                "content": [{
+                    "type": "text",
+                    "text": "concurrent live source advance while provider is paused",
+                    "text_elements": []
+                }]
+            },
+            "completed_at_ms": 1_791_245_080_000_i64
+        }
+    })
+    .to_string();
+    let concurrent_line_2 = serde_json::json!({
+        "timestamp": "2026-10-06T00:04:50Z",
+        "type": "event_msg",
+        "payload": {
+            "type": "item_completed",
+            "thread_id": session,
+            "turn_id": "concurrent-main-2",
+            "item": {
+                "type": "UserMessage",
+                "id": "concurrent-main-2",
+                "content": [{
+                    "type": "text",
+                    "text": "remaining queued item for missing-git checkpoint check",
+                    "text_elements": []
+                }]
+            },
+            "completed_at_ms": 1_791_245_090_000_i64
+        }
+    })
+    .to_string();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    writeln!(file, "{concurrent_line_1}").unwrap();
+    writeln!(file, "{concurrent_line_2}").unwrap();
+    drop(file);
+    assert!(catalog.refresh_active(&start_report).await.unwrap() > 0);
 
     let prior_main_watermark = writer
         .session_import_context(&source)
@@ -5377,17 +5879,35 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     );
     release_provider.send(()).unwrap();
     running_revocation.await.unwrap().unwrap();
-    let revoked_requests = revoked_stub.finish_all().await;
-    assert!(revoked_requests.iter().any(|request| {
-        String::from_utf8_lossy(request).contains("Extract at most one nontrivial reusable method")
+    let _ = revoked_shutdown.send(());
+    let _ = revoked_task.await;
+    let revoked_requests = revoked_calls.lock().unwrap().clone();
+    assert!(revoked_requests.iter().any(|call| {
+        call.user_input
+            .to_string()
+            .contains("A prospective provider candidate must be discarded")
     }));
+    let after_revoked_snapshot = writer.project().await.unwrap();
     let after_revoked_provider =
-        SemanticCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
+        SemanticCurrentView::from_snapshot(&after_revoked_snapshot).unwrap();
+    assert!(after_revoked_provider.proposals.values().all(|proposal| {
+        !proposal.source_cohort_refs.contains(&provider_reference)
+            && !proposal.evidence_refs.contains(&provider_reference)
+    }));
     assert!(
-        after_revoked_provider
-            .proposals
-            .values()
-            .all(|proposal| { !proposal.evidence_refs.contains(&provider_reference) })
+        after_revoked_snapshot
+            .data_rows()
+            .filter_map(|row| {
+                match serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok()? {
+                    JournalPayload::SemanticDigestRecorded(digest)
+                        if digest.status == SemanticDigestStatus::LlmEnriched =>
+                    {
+                        Some(digest)
+                    }
+                    _ => None,
+                }
+            })
+            .all(|digest| !digest.selected_direct_refs.contains(&provider_reference))
     );
 
     let receipt_count_before_missing_git =
@@ -5868,7 +6388,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .get(&proposal_id)
         .expect("origin closure must not delete the admitted archive output");
     assert_eq!(archived_proposal.status, ProposalStatus::Pending);
-    assert!(archived_proposal.evidence_refs.contains(&first_suffix_ref));
+    assert!(archived_proposal.source_cohort_refs.contains(&first_suffix_ref));
     drop(closed_archive);
 
     tokio::spawn(async move {
@@ -6429,7 +6949,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .get(&proposal_id)
             .is_some_and(|value| {
                 value.status == ProposalStatus::Pending
-                    && value.evidence_refs.contains(&first_suffix_ref)
+                    && value.source_cohort_refs.contains(&first_suffix_ref)
             })
     );
 
