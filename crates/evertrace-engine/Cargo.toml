@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+evertrace-agy.workspace = true
 evertrace-capture = { path = "../evertrace-capture" }
 evertrace-codex = { path = "../evertrace-codex" }
 evertrace-domain = { path = "../evertrace-domain" }

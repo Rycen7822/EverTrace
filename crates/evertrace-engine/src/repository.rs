@@ -24,10 +24,16 @@ pub(crate) use access::{
     repository_read_assessment, repository_read_gate, row_repository_contexts_from_scopes,
 };
 pub(crate) use host_context::NativeHostContext;
-pub use host_context::{NativeHostPeer, observe_verified_pi_hook_config_root};
+pub use host_context::{
+    NativeHostPeer, observe_verified_agy_hook_config_root, observe_verified_pi_hook_config_root,
+};
 
 pub fn is_pi_transcript_path(path: &str) -> bool {
     evertrace_pi::session_import::pi_session_path(path).is_ok()
+}
+
+pub fn is_agy_transcript_path(path: &str) -> bool {
+    evertrace_agy::session_import::agy_session_path(path).is_ok()
 }
 pub(crate) use session_catalog::{
     SESSION_ROOT_PROBE_BUDGET, freeze_native_namespace, read_report_path_trust_before,

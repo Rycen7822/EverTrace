@@ -170,6 +170,9 @@ impl CaptureRecordBody {
                 ) | (
                     evertrace_domain::evidence::EvidenceSourceKind::PiHook,
                     "pi-hook-delivery-v1"
+                ) | (
+                    evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
+                    "agy-hook-delivery-v1"
                 )
             ) {
                 return Err(SpoolFrameError::Invalid);
@@ -283,12 +286,15 @@ impl CaptureRecordBody {
             previous_end = span.end;
         }
         if let Some(intent) = &self.recovery_preflight {
-            let scope_valid =
-                if self.source_kind == evertrace_domain::evidence::EvidenceSourceKind::PiHook {
-                    self.repository_instance_id.is_some() == self.worktree_instance_id.is_some()
-                } else {
-                    self.repository_instance_id.is_some() && self.worktree_instance_id.is_some()
-                };
+            let scope_valid = if matches!(
+                self.source_kind,
+                evertrace_domain::evidence::EvidenceSourceKind::PiHook
+                    | evertrace_domain::evidence::EvidenceSourceKind::AgyHook
+            ) {
+                self.repository_instance_id.is_some() == self.worktree_instance_id.is_some()
+            } else {
+                self.repository_instance_id.is_some() && self.worktree_instance_id.is_some()
+            };
             if intent.pending_command_id == self.command_id
                 || !scope_valid
                 || intent.adapter_manifest_id != self.adapter_manifest_ref

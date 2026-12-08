@@ -240,6 +240,7 @@ dependencies = [
 name = "evertrace-engine"
 version = "0.0.0"
 dependencies = [
+ "evertrace-agy",
  "evertrace-capture",
  "evertrace-codex",
  "evertrace-domain",
@@ -261,11 +262,14 @@ dependencies = [
 name = "evertrace-hook"
 version = "0.0.0"
 dependencies = [
+ "evertrace-agy",
  "evertrace-capture",
  "evertrace-codex",
  "evertrace-domain",
  "evertrace-pi",
  "evertrace-protocol",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -333,6 +337,7 @@ dependencies = [
 name = "evertraced"
 version = "0.0.0"
 dependencies = [
+ "evertrace-agy",
  "evertrace-domain",
  "evertrace-engine",
  "evertrace-protocol",

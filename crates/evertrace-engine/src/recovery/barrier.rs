@@ -72,13 +72,18 @@ enum ParsedRecoveryCommand {
     Codex(evertrace_codex::recovery::CodexLocalCommandPayload),
     PiBash { command: String, cwd: String },
     PiCustomTool { tool_name: String, cwd: String },
+    AgyRunCommand { command: String, cwd: String },
+    AgyMutationTool { tool_name: String, cwd: String },
 }
 
 impl ParsedRecoveryCommand {
     fn cwd(&self) -> &str {
         match self {
             Self::Codex(command) => &command.cwd,
-            Self::PiBash { cwd, .. } | Self::PiCustomTool { cwd, .. } => cwd,
+            Self::PiBash { cwd, .. }
+            | Self::PiCustomTool { cwd, .. }
+            | Self::AgyRunCommand { cwd, .. }
+            | Self::AgyMutationTool { cwd, .. } => cwd,
         }
     }
 }
@@ -98,6 +103,24 @@ fn parse_pi_barrier_payload(raw: &str, observed_cwd: &str) -> Option<ParsedRecov
             })
         }
         evertrace_pi::recovery::PiPretoolPayload::ReadOnly => None,
+    }
+}
+
+fn parse_agy_barrier_payload(raw: &str, observed_cwd: &str) -> Option<ParsedRecoveryCommand> {
+    match evertrace_agy::recovery::parse_agy_pretool_payload(raw)? {
+        evertrace_agy::recovery::AgyPretoolPayload::RunCommand { command, cwd } => {
+            Some(ParsedRecoveryCommand::AgyRunCommand {
+                command,
+                cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
+            })
+        }
+        evertrace_agy::recovery::AgyPretoolPayload::MutationTool { tool_name, cwd } => {
+            Some(ParsedRecoveryCommand::AgyMutationTool {
+                tool_name,
+                cwd: cwd.unwrap_or_else(|| observed_cwd.to_owned()),
+            })
+        }
+        evertrace_agy::recovery::AgyPretoolPayload::ReadOnly => None,
     }
 }
 
@@ -133,6 +156,24 @@ fn classify_recovery_command(
         }
         ParsedRecoveryCommand::PiCustomTool { tool_name, cwd } => {
             evertrace_pi::recovery::classify_pi_custom_tool(
+                tool_name,
+                std::path::Path::new(cwd),
+                &worktree_root,
+            )
+        }
+        ParsedRecoveryCommand::AgyRunCommand { command, cwd } => {
+            evertrace_agy::recovery::classify_agy_run_command(
+                &evertrace_agy::recovery::PiBashCommandInput {
+                    command: command.clone(),
+                    cwd: std::path::PathBuf::from(cwd),
+                    worktree_root,
+                    known_worktree_roots,
+                    protected_paths,
+                },
+            )
+        }
+        ParsedRecoveryCommand::AgyMutationTool { tool_name, cwd } => {
+            evertrace_agy::recovery::classify_agy_mutation_tool(
                 tool_name,
                 std::path::Path::new(cwd),
                 &worktree_root,
@@ -378,7 +419,12 @@ impl RecoveryBarrierService {
                     .ok_or(RecoveryError::NotAdmitted)?;
                 (repo_id, wt)
             }
-            (None, None, evertrace_domain::evidence::EvidenceSourceKind::PiHook) => {
+            (
+                None,
+                None,
+                evertrace_domain::evidence::EvidenceSourceKind::PiHook
+                | evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
+            ) => {
                 let wt = resolve_active_worktree_for_cwd(
                     &repository_view,
                     std::path::Path::new(&candidate.observed_cwd),
@@ -410,6 +456,10 @@ impl RecoveryBarrierService {
             }
             evertrace_domain::evidence::EvidenceSourceKind::PiHook => {
                 parse_pi_barrier_payload(raw, &candidate.observed_cwd)
+                    .ok_or(RecoveryError::NotAdmitted)?
+            }
+            evertrace_domain::evidence::EvidenceSourceKind::AgyHook => {
+                parse_agy_barrier_payload(raw, &candidate.observed_cwd)
                     .ok_or(RecoveryError::NotAdmitted)?
             }
             _ => return Err(RecoveryError::NotAdmitted),
@@ -1125,5 +1175,105 @@ mod tests {
         );
         let future_start = current_time_us().saturating_add(1_000_000);
         assert_eq!(terminal_finished_at(future_start), future_start);
+    }
+
+    #[test]
+    fn agy_barrier_parses_and_classifies_run_command_mutations_and_ignores_readonly() {
+        use evertrace_domain::repository::{DestructiveClass, DestructiveDetectionStatus};
+        use std::path::PathBuf;
+
+        let worktree = PathBuf::from("/workspace/repo");
+        let observed_cwd = "/workspace/repo/src";
+
+        let reset_raw = serde_json::json!({
+            "cwd": observed_cwd,
+            "toolCall": {
+                "id": "call-1",
+                "name": "run_command",
+                "args": { "CommandLine": "git reset --hard HEAD~1" }
+            }
+        })
+        .to_string();
+        let reset_cmd = parse_agy_barrier_payload(&reset_raw, observed_cwd).unwrap();
+        assert_eq!(reset_cmd.cwd(), observed_cwd);
+        let reset_cls = classify_recovery_command(
+            &reset_cmd,
+            worktree.clone(),
+            vec![worktree.clone()],
+            Vec::new(),
+        );
+        assert_eq!(
+            reset_cls.detection_status,
+            DestructiveDetectionStatus::Matched
+        );
+        assert_eq!(
+            reset_cls.destructive_class,
+            Some(DestructiveClass::GitResetHard)
+        );
+        assert_eq!(reset_cls.target_worktree, Some(worktree.clone()));
+
+        for tool in ["write_file", "edit_file"] {
+            let mut_raw = serde_json::json!({
+                "cwd": observed_cwd,
+                "toolCall": {
+                    "id": "call-2",
+                    "name": tool,
+                    "args": { "Path": "/workspace/repo/src/lib.rs" }
+                }
+            })
+            .to_string();
+            let cmd = parse_agy_barrier_payload(&mut_raw, observed_cwd).unwrap();
+            let cls = classify_recovery_command(
+                &cmd,
+                worktree.clone(),
+                vec![worktree.clone()],
+                Vec::new(),
+            );
+            assert_eq!(cls.detection_status, DestructiveDetectionStatus::Matched);
+            assert_eq!(
+                cls.destructive_class,
+                Some(DestructiveClass::UnclassifiedToolMutation)
+            );
+            assert_eq!(cls.target_worktree, Some(worktree.clone()));
+        }
+
+        for readonly in [
+            serde_json::json!({
+                "cwd": observed_cwd,
+                "toolCall": { "id": "c3", "name": "read_file", "args": { "Path": "/workspace/repo/a" } }
+            }),
+            serde_json::json!({
+                "cwd": observed_cwd,
+                "toolCall": {
+                    "id": "c4",
+                    "name": "call_mcp_tool",
+                    "args": { "ServerName": "evertrace_memory", "ToolName": "evertrace" }
+                }
+            }),
+            serde_json::json!({
+                "cwd": observed_cwd,
+                "toolCall": {
+                    "id": "c5",
+                    "name": "mcp_evertrace_memory_evertrace",
+                    "args": { "action": "search" }
+                }
+            }),
+        ] {
+            assert!(parse_agy_barrier_payload(&readonly.to_string(), observed_cwd).is_none());
+        }
+
+        let outside = serde_json::json!({
+            "cwd": "/elsewhere/other",
+            "toolCall": { "id": "c6", "name": "write_file", "args": {} }
+        })
+        .to_string();
+        let outside_cmd = parse_agy_barrier_payload(&outside, observed_cwd).unwrap();
+        assert_ne!(outside_cmd.cwd(), observed_cwd);
+        let outside_cls =
+            classify_recovery_command(&outside_cmd, worktree.clone(), vec![worktree], Vec::new());
+        assert_eq!(
+            outside_cls.detection_status,
+            DestructiveDetectionStatus::Unknown
+        );
     }
 }

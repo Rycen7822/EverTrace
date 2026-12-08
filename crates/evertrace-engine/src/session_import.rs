@@ -81,6 +81,7 @@ pub(crate) fn session_root_kind_for_format(format: &str) -> Option<SessionCatalo
     match format {
         SOURCE_FORMAT => Some(SessionCatalogRootKind::CodexSessions),
         PI_SOURCE_FORMAT => Some(SessionCatalogRootKind::PiSessions),
+        evertrace_agy::AGY_SOURCE_FORMAT => Some(SessionCatalogRootKind::AgySessions),
         _ => None,
     }
 }
@@ -93,6 +94,9 @@ pub(crate) fn parse_transcript_path(
     }
     if let Ok((root, relative)) = evertrace_pi::session_import::pi_session_path(transcript) {
         return Ok((SessionCatalogRootKind::PiSessions, root, relative));
+    }
+    if let Ok((root, relative)) = evertrace_agy::session_import::agy_session_path(transcript) {
+        return Ok((SessionCatalogRootKind::AgySessions, root, relative));
     }
     Err(SessionCatalogError::Unsupported)
 }
@@ -115,6 +119,27 @@ pub(crate) fn source_ids_from_name(
             Ok((session_id, source_instance_id))
         }
         SessionCatalogRootKind::AgySessions => Err(SessionCatalogError::Unsupported),
+    }
+}
+
+pub(crate) fn source_ids_from_relative(
+    root_kind: SessionCatalogRootKind,
+    relative: &Path,
+) -> Result<(String, String), SessionCatalogError> {
+    match root_kind {
+        SessionCatalogRootKind::AgySessions => {
+            let session_id = evertrace_agy::session_import::conversation_id_from_relative(relative)
+                .map_err(|_| SessionCatalogError::Unsupported)?;
+            let source_instance_id = format!("session-agy:{session_id}");
+            Ok((session_id, source_instance_id))
+        }
+        SessionCatalogRootKind::CodexSessions | SessionCatalogRootKind::PiSessions => {
+            let name = relative
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or(SessionCatalogError::Unsupported)?;
+            source_ids_from_name(root_kind, name)
+        }
     }
 }
 
@@ -296,11 +321,11 @@ impl ObservationCommitSeam {
     }
 }
 
-const MAX_PENDING_FRESH_PI_SESSIONS: usize = 64;
-const PENDING_FRESH_PI_TTL: Duration = Duration::from_secs(600);
+const MAX_PENDING_FRESH_SESSIONS: usize = 64;
+const PENDING_FRESH_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug)]
-struct PendingFreshPiSession {
+struct PendingFreshSession {
     cwd: String,
     registered_at: Instant,
 }
@@ -309,55 +334,78 @@ struct PendingFreshPiSession {
 struct CatalogCursor {
     roots: BTreeMap<(SessionCatalogRootKind, PathBuf), RootCatalogCursor>,
     live_after: Option<String>,
-    pending_fresh_pi: BTreeMap<(String, String), PendingFreshPiSession>,
+    pending_fresh: BTreeMap<(SessionCatalogRootKind, String, String), PendingFreshSession>,
 }
 
 impl CatalogCursor {
-    fn register_fresh_pi(&mut self, session_id: &str, transcript_path: &str, cwd: &str) {
+    fn register_fresh(
+        &mut self,
+        root_kind: SessionCatalogRootKind,
+        session_id: &str,
+        canonical_transcript_path: &str,
+        cwd: &str,
+    ) {
         let now = Instant::now();
-        self.pending_fresh_pi.retain(|_, entry| {
-            now.saturating_duration_since(entry.registered_at) < PENDING_FRESH_PI_TTL
+        self.pending_fresh.retain(|_, entry| {
+            now.saturating_duration_since(entry.registered_at) < PENDING_FRESH_TTL
         });
-        let key = (session_id.to_owned(), transcript_path.to_owned());
-        if !self.pending_fresh_pi.contains_key(&key)
-            && self.pending_fresh_pi.len() >= MAX_PENDING_FRESH_PI_SESSIONS
+        let key = (
+            root_kind,
+            session_id.to_owned(),
+            canonical_transcript_path.to_owned(),
+        );
+        if !self.pending_fresh.contains_key(&key)
+            && self.pending_fresh.len() >= MAX_PENDING_FRESH_SESSIONS
             && let Some(oldest_key) = self
-                .pending_fresh_pi
+                .pending_fresh
                 .iter()
                 .min_by_key(|(_, entry)| entry.registered_at)
                 .map(|(k, _)| k.clone())
         {
-            self.pending_fresh_pi.remove(&oldest_key);
+            self.pending_fresh.remove(&oldest_key);
         }
-        self.pending_fresh_pi.insert(
+        self.pending_fresh.insert(
             key,
-            PendingFreshPiSession {
+            PendingFreshSession {
                 cwd: cwd.to_owned(),
                 registered_at: now,
             },
         );
     }
 
-    fn has_matching_fresh_pi(
+    fn has_matching_fresh(
         &mut self,
+        root_kind: SessionCatalogRootKind,
         session_id: &str,
-        transcript_path: &str,
+        canonical_transcript_path: &str,
         cwd: &str,
         has_parent_session: bool,
     ) -> bool {
         let now = Instant::now();
-        self.pending_fresh_pi.retain(|_, entry| {
-            now.saturating_duration_since(entry.registered_at) < PENDING_FRESH_PI_TTL
+        self.pending_fresh.retain(|_, entry| {
+            now.saturating_duration_since(entry.registered_at) < PENDING_FRESH_TTL
         });
-        let key = (session_id.to_owned(), transcript_path.to_owned());
-        self.pending_fresh_pi
+        let key = (
+            root_kind,
+            session_id.to_owned(),
+            canonical_transcript_path.to_owned(),
+        );
+        self.pending_fresh
             .get(&key)
             .is_some_and(|entry| !has_parent_session && entry.cwd == cwd)
     }
 
-    fn remove_fresh_pi(&mut self, session_id: &str, transcript_path: &str) {
-        self.pending_fresh_pi
-            .remove(&(session_id.to_owned(), transcript_path.to_owned()));
+    fn remove_fresh(
+        &mut self,
+        root_kind: SessionCatalogRootKind,
+        session_id: &str,
+        canonical_transcript_path: &str,
+    ) {
+        self.pending_fresh.remove(&(
+            root_kind,
+            session_id.to_owned(),
+            canonical_transcript_path.to_owned(),
+        ));
     }
 }
 
@@ -531,8 +579,20 @@ impl SessionCatalogService {
         cwd: &str,
         deadline: Instant,
     ) -> Result<bool, SessionImportServiceError> {
+        self.register_pending_fresh_session(report, session_id, transcript_path, cwd, deadline)
+            .await
+    }
+
+    pub async fn register_pending_fresh_session(
+        &self,
+        report: &CodexCapabilities,
+        session_id: &str,
+        transcript_path: &str,
+        cwd: &str,
+        deadline: Instant,
+    ) -> Result<bool, SessionImportServiceError> {
         let mut permit = self.acquire_source_observation_permit(deadline).await?;
-        self.register_pending_fresh_pi_session_with_permit(
+        self.register_pending_fresh_session_with_permit(
             report,
             session_id,
             transcript_path,
@@ -541,7 +601,7 @@ impl SessionCatalogService {
         )
     }
 
-    pub fn register_pending_fresh_pi_session_with_permit(
+    pub fn register_pending_fresh_session_with_permit(
         &self,
         report: &CodexCapabilities,
         session_id: &str,
@@ -553,23 +613,29 @@ impl SessionCatalogService {
         if Instant::now() >= deadline {
             return Err(SessionImportServiceError::Unavailable);
         }
-        let (_, relative) = evertrace_pi::session_import::pi_session_path(transcript_path)
+        let (root_kind, root, relative) = parse_transcript_path(transcript_path)
             .map_err(|_| SessionImportServiceError::Unavailable)?;
-        let file_name = relative
-            .file_name()
-            .and_then(|value| value.to_str())
-            .ok_or(SessionImportServiceError::Unavailable)?;
-        let parsed_id = evertrace_pi::session_import::session_id_from_name(file_name)
+        if !matches!(
+            root_kind,
+            SessionCatalogRootKind::PiSessions | SessionCatalogRootKind::AgySessions
+        ) {
+            return Err(SessionImportServiceError::Unavailable);
+        }
+        let (parsed_id, _) = source_ids_from_relative(root_kind, &relative)
             .map_err(|_| SessionImportServiceError::Unavailable)?;
         if parsed_id != session_id {
             return Err(SessionImportServiceError::Unavailable);
         }
+        let canonical_path = root.join(&relative);
+        let canonical_str = canonical_path
+            .to_str()
+            .ok_or(SessionImportServiceError::Unavailable)?;
         // Only pre-register when the transcript file genuinely does not exist yet on disk.
-        match std::fs::symlink_metadata(transcript_path) {
+        match std::fs::symlink_metadata(&canonical_path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Ok(false),
         }
-        if !safe_pending_pi_ancestor(Path::new(transcript_path)) {
+        if !safe_pending_session_ancestor(&canonical_path) {
             return Err(SessionImportServiceError::Unavailable);
         }
         let Some(location) = crate::repository::workspace_git_location(Path::new(cwd), deadline)
@@ -589,7 +655,7 @@ impl SessionCatalogService {
         }
         permit
             ._cursor
-            .register_fresh_pi(session_id, transcript_path, cwd);
+            .register_fresh(root_kind, session_id, canonical_str, cwd);
         Ok(true)
     }
 
@@ -932,18 +998,22 @@ impl SessionCatalogService {
             &repositories,
             Some(&location),
         )?;
+        let canonical_transcript = expected_root.join(&relative).to_string_lossy().into_owned();
         let fresh_origin = old.as_ref().is_none_or(|current| {
             current.body_state == SessionBodyState::NotImported
                 && current.metadata.prospective_origin.is_none()
-        }) && root_kind == SessionCatalogRootKind::PiSessions
-            && item.metadata.workspace_hint.as_deref().is_some_and(|cwd| {
-                permit._cursor.has_matching_fresh_pi(
-                    session_id,
-                    transcript_path,
-                    cwd,
-                    item.has_parent_session,
-                )
-            });
+        }) && matches!(
+            root_kind,
+            SessionCatalogRootKind::PiSessions | SessionCatalogRootKind::AgySessions
+        ) && item.metadata.workspace_hint.as_deref().is_some_and(|cwd| {
+            permit._cursor.has_matching_fresh(
+                root_kind,
+                session_id,
+                &canonical_transcript,
+                cwd,
+                item.has_parent_session,
+            )
+        });
         let (observed_end, record_start) = if fresh_origin {
             (0_u64, Some(0_u64))
         } else {
@@ -1056,7 +1126,9 @@ impl SessionCatalogService {
         .await
         .map_err(|_| SessionImportServiceError::Unavailable)?
         .map_err(map_writer)?;
-        permit._cursor.remove_fresh_pi(session_id, transcript_path);
+        permit
+            ._cursor
+            .remove_fresh(root_kind, session_id, &canonical_transcript);
         Ok(true)
     }
 
@@ -1181,11 +1253,7 @@ impl SessionCatalogService {
             Ok(qualified) => qualified,
             Err(_) => return Ok(false),
         };
-        let name = relative
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(SessionImportServiceError::Unavailable)?;
-        let (thread, source_key) = source_ids_from_name(root_kind, name)
+        let (thread, source_key) = source_ids_from_relative(root_kind, &relative)
             .map_err(|_| SessionImportServiceError::Unavailable)?;
         if thread != session_id {
             return Ok(false);
@@ -2128,12 +2196,9 @@ fn current_catalog_source<'a>(
         .sessions
         .get(&item.session_id)
         .filter(|old| {
-            Path::new(&old.metadata.source_path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| {
-                    session_root_kind_for_format(&old.metadata.source_format)
-                        .and_then(|kind| source_ids_from_name(kind, name).ok())
+            session_root_kind_for_format(&old.metadata.source_format)
+                .and_then(|kind| {
+                    source_ids_from_relative(kind, Path::new(&old.metadata.source_path)).ok()
                 })
                 .is_some_and(|(_, source_instance_id)| {
                     item.source_instance_id == source_instance_id
@@ -2638,11 +2703,7 @@ impl CatalogReader<'_> {
         relative: PathBuf,
         identity: ConfinedFileIdentity,
     ) -> Result<CatalogedSession, SessionCatalogError> {
-        let name = relative
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(SessionCatalogError::Unsupported)?;
-        let (session_id, source_instance_id) = source_ids_from_name(self.root_kind, name)?;
+        let (session_id, source_instance_id) = source_ids_from_relative(self.root_kind, &relative)?;
         let mut remaining = self
             .budget
             .max_metadata_bytes
@@ -4300,16 +4361,16 @@ pub(crate) fn read_normalized_session_header(
     remaining: &mut usize,
     deadline: Instant,
 ) -> Result<NormalizedSessionHeader, SessionCatalogError> {
-    let name = relative
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or(SessionCatalogError::Unsupported)?;
-    source_ids_from_name(root_kind, name)?;
+    let (parsed_id, _) = source_ids_from_relative(root_kind, relative)?;
     let bytes = root
         .read_first_record(relative, identity, MAX_RECORD_BYTES, remaining, deadline)
         .map_err(map_read)?;
     match root_kind {
         SessionCatalogRootKind::CodexSessions => {
+            let name = relative
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or(SessionCatalogError::Unsupported)?;
             let header = evertrace_codex::session_import::parse_session_header(name, &bytes)
                 .map_err(|_| SessionCatalogError::Unsupported)?;
             Ok(NormalizedSessionHeader {
@@ -4324,6 +4385,10 @@ pub(crate) fn read_normalized_session_header(
             })
         }
         SessionCatalogRootKind::PiSessions => {
+            let name = relative
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or(SessionCatalogError::Unsupported)?;
             let header = evertrace_pi::session_import::parse_session_header(name, &bytes)
                 .map_err(|_| SessionCatalogError::Unsupported)?;
             Ok(NormalizedSessionHeader {
@@ -4337,11 +4402,35 @@ pub(crate) fn read_normalized_session_header(
                 has_parent_session: header.parent_session.is_some(),
             })
         }
-        SessionCatalogRootKind::AgySessions => Err(SessionCatalogError::Unsupported),
+        SessionCatalogRootKind::AgySessions => {
+            let timestamp =
+                agy_first_step_timestamp_str(&bytes).ok_or(SessionCatalogError::Unsupported)?;
+            Ok(NormalizedSessionHeader {
+                session_id: Some(parsed_id.clone()),
+                id: parsed_id,
+                timestamp,
+                cwd: None,
+                originator: Some("agy".to_owned()),
+                model_provider: None,
+                git: SessionGit::Missing,
+                has_parent_session: false,
+            })
+        }
     }
 }
 
-fn safe_pending_pi_ancestor(transcript: &Path) -> bool {
+fn agy_first_step_timestamp_str(bytes: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct AgyHeaderTimestamp {
+        created_at: Option<String>,
+    }
+    let parsed: AgyHeaderTimestamp = serde_json::from_slice(bytes).ok()?;
+    let created_at = parsed.created_at?;
+    evertrace_codex::source_time::parse_source_timestamp(&created_at)?;
+    Some(created_at)
+}
+
+fn safe_pending_session_ancestor(transcript: &Path) -> bool {
     let Ok(uid) = evertrace_codex::install::current_uid() else {
         return false;
     };
@@ -6881,19 +6970,60 @@ mod tests {
         let mut cursor = CatalogCursor::default();
         let sid = "019d0000-0000-7000-8000-00000000f801";
         let path = "/tmp/pi/sessions/--repo--/2026-10-18T12-34-56-789Z_019d0000-0000-7000-8000-00000000f801.jsonl";
-        cursor.register_fresh_pi(sid, path, "/repo");
+        let kind = SessionCatalogRootKind::PiSessions;
+        cursor.register_fresh(kind, sid, path, "/repo");
 
         // Simulate idle Pi session left open past the 10-minute TTL without sleeping.
-        let key = (sid.to_owned(), path.to_owned());
-        cursor.pending_fresh_pi.get_mut(&key).unwrap().registered_at =
-            Instant::now() - PENDING_FRESH_PI_TTL - Duration::from_secs(5);
-        assert!(!cursor.has_matching_fresh_pi(sid, path, "/repo", false));
+        let key = (kind, sid.to_owned(), path.to_owned());
+        cursor.pending_fresh.get_mut(&key).unwrap().registered_at =
+            Instant::now() - PENDING_FRESH_TTL - Duration::from_secs(5);
+        assert!(!cursor.has_matching_fresh(kind, sid, path, "/repo", false));
 
         // UserPromptSubmit renews the marker while the transcript still does not exist on disk.
-        cursor.register_fresh_pi(sid, path, "/repo");
-        assert!(cursor.has_matching_fresh_pi(sid, path, "/repo", false));
-        assert!(!cursor.has_matching_fresh_pi(sid, path, "/repo", true));
-        assert!(!cursor.has_matching_fresh_pi(sid, path, "/other", false));
+        cursor.register_fresh(kind, sid, path, "/repo");
+        assert!(cursor.has_matching_fresh(kind, sid, path, "/repo", false));
+        assert!(!cursor.has_matching_fresh(kind, sid, path, "/repo", true));
+        assert!(!cursor.has_matching_fresh(kind, sid, path, "/other", false));
+        assert!(!cursor.has_matching_fresh(
+            SessionCatalogRootKind::AgySessions,
+            sid,
+            path,
+            "/repo",
+            false
+        ));
+    }
+
+    #[test]
+    fn agy_parse_transcript_path_canonicalizes_and_pending_fresh_tracks_root_kind() {
+        let conv_id = "1ef42da6-2578-4c43-856c-b2f85c301c23";
+        let full = format!(
+            "/home/u/.gemini/antigravity/brain/{conv_id}/.system_generated/logs/transcript_full.jsonl"
+        );
+        let (kind, root, rel) = parse_transcript_path(&full).unwrap();
+        assert_eq!(kind, SessionCatalogRootKind::AgySessions);
+        assert_eq!(root, Path::new("/home/u/.gemini/antigravity/brain"));
+        assert_eq!(
+            rel,
+            PathBuf::from(format!("{conv_id}/.system_generated/logs/transcript.jsonl"))
+        );
+        assert_eq!(
+            source_ids_from_relative(kind, &rel).unwrap(),
+            (conv_id.to_owned(), format!("session-agy:{conv_id}"))
+        );
+
+        let canonical = root.join(&rel).to_string_lossy().into_owned();
+        let mut cursor = CatalogCursor::default();
+        cursor.register_fresh(kind, conv_id, &canonical, "/workspace/repo");
+        assert!(cursor.has_matching_fresh(kind, conv_id, &canonical, "/workspace/repo", false));
+        assert!(!cursor.has_matching_fresh(
+            SessionCatalogRootKind::PiSessions,
+            conv_id,
+            &canonical,
+            "/workspace/repo",
+            false
+        ));
+        cursor.remove_fresh(kind, conv_id, &canonical);
+        assert!(!cursor.has_matching_fresh(kind, conv_id, &canonical, "/workspace/repo", false));
     }
 
     #[test]

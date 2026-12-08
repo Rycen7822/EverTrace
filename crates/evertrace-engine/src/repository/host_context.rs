@@ -560,17 +560,10 @@ impl PartialEq for NativeHostContext {
 
 impl Eq for NativeHostContext {}
 
-/// Resolves and verifies the running Pi `agent_dir` for a hook peer connecting over UDS.
-///
-/// Only accepts a peer owned by the daemon's user in the same namespaces whose executable matches
-/// the `evertrace-hook` binary recorded in `<agent_dir>/mcp.json` + SHA-256 verified managed
-/// extension for this exact `(data_root, config_path)`.
-pub fn observe_verified_pi_hook_config_root(
+fn open_verified_hook_peer(
     peer: NativeHostPeer,
-    data_root: &Path,
-    config_path: &Path,
     deadline: Instant,
-) -> Option<PathBuf> {
+) -> Option<(ReadBudget, NativeProcess, Vec<u8>, PathBuf)> {
     let mut budget = ReadBudget {
         deadline: deadline.min(Instant::now() + OBSERVATION_BUDGET),
         remaining: OBSERVATION_BYTES,
@@ -585,6 +578,21 @@ pub fn observe_verified_pi_hook_config_root(
     }
     let environment = budget.read(&hook.path("environ"))?;
     let home = environment_path(&environment, b"HOME=")?;
+    Some((budget, hook, environment, home))
+}
+
+/// Resolves and verifies the running Pi `agent_dir` for a hook peer connecting over UDS.
+///
+/// Only accepts a peer owned by the daemon's user in the same namespaces whose executable matches
+/// the `evertrace-hook` binary recorded in `<agent_dir>/mcp.json` + SHA-256 verified managed
+/// extension for this exact `(data_root, config_path)`.
+pub fn observe_verified_pi_hook_config_root(
+    peer: NativeHostPeer,
+    data_root: &Path,
+    config_path: &Path,
+    deadline: Instant,
+) -> Option<PathBuf> {
+    let (mut budget, hook, environment, home) = open_verified_hook_peer(peer, deadline)?;
     let agent_dir = resolve_pi_agent_dir_env(&environment, &home)?;
     let mcp_json = agent_dir.join("mcp.json");
     let targets =
@@ -594,6 +602,33 @@ pub fn observe_verified_pi_hook_config_root(
     }
     hook.revalidate(&mut budget)?;
     Some(agent_dir)
+}
+
+/// Resolves and validates the running Antigravity (AGY) `~/.gemini/config` directory for
+/// a hook peer connecting over UDS.
+///
+/// Validates same owner uid/gid, same kernel namespaces, safe non-symlink directory
+/// ancestry, owner uid, and `mode & 0o022 == 0` fail-closed.
+pub fn observe_verified_agy_hook_config_root(
+    peer: NativeHostPeer,
+    data_root: &Path,
+    config_path: &Path,
+    deadline: Instant,
+) -> Option<PathBuf> {
+    if !data_root
+        .to_str()
+        .is_some_and(evertrace_codex::binding::valid_lexical_absolute_path)
+        || !config_path
+            .to_str()
+            .is_some_and(evertrace_codex::binding::valid_lexical_absolute_path)
+    {
+        return None;
+    }
+    let (mut budget, hook, environment, home) = open_verified_hook_peer(peer, deadline)?;
+    let config_dir = resolve_agy_config_dir_env(&environment, &home)?;
+    validate_dir_chain(&config_dir, hook.owner.0, false)?;
+    hook.revalidate(&mut budget)?;
+    Some(config_dir)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -618,22 +653,34 @@ enum PiHostShape {
     },
 }
 
-fn resolve_pi_agent_dir_env(bytes: &[u8], home: &Path) -> Option<PathBuf> {
+fn optional_env_value<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<Option<&'a str>> {
     let mut values = bytes
         .split(|byte| *byte == 0)
-        .filter_map(|entry| entry.strip_prefix(b"PI_CODING_AGENT_DIR="));
+        .filter_map(|entry| entry.strip_prefix(prefix));
     let first = values.next();
     if values.next().is_some() {
         return None;
     }
-    let env_value = match first {
-        Some(raw) => Some(std::str::from_utf8(raw).ok()?),
-        None => None,
-    };
+    match first {
+        Some(raw) => Some(Some(std::str::from_utf8(raw).ok()?)),
+        None => Some(None),
+    }
+}
+
+fn resolve_pi_agent_dir_env(bytes: &[u8], home: &Path) -> Option<PathBuf> {
+    let env_value = optional_env_value(bytes, b"PI_CODING_AGENT_DIR=")?;
     evertrace_pi::default_pi_agent_dir(home, env_value.map(OsStr::new)).ok()
 }
 
-fn validate_owned_dir_chain(dir: &Path, owner_uid: u32) -> Option<()> {
+fn resolve_agy_config_dir_env(bytes: &[u8], home: &Path) -> Option<PathBuf> {
+    let env_value = optional_env_value(bytes, b"EVERTRACE_AGY_HOME=")?;
+    let gemini_dir =
+        evertrace_agy::capabilities::agy_gemini_dir_from_env(home, env_value.map(OsStr::new))
+            .ok()?;
+    Some(gemini_dir.join("config"))
+}
+
+fn validate_dir_chain(dir: &Path, owner_uid: u32, allow_root: bool) -> Option<()> {
     for ancestor in dir.ancestors() {
         let meta = fs::symlink_metadata(ancestor).ok()?;
         if !meta.is_dir() || meta.file_type().is_symlink() {
@@ -641,7 +688,9 @@ fn validate_owned_dir_chain(dir: &Path, owner_uid: u32) -> Option<()> {
         }
     }
     let meta = fs::symlink_metadata(dir).ok()?;
-    ([0, owner_uid].contains(&meta.uid()) && meta.mode() & 0o022 == 0).then_some(())
+    let owner_ok = meta.uid() == owner_uid || (allow_root && meta.uid() == 0);
+    (meta.is_dir() && !meta.file_type().is_symlink() && owner_ok && meta.mode() & 0o022 == 0)
+        .then_some(())
 }
 
 fn resolve_pi_host_canonical(host_path: &Path, owner_uid: u32) -> Option<(PathBuf, bool)> {
@@ -649,7 +698,7 @@ fn resolve_pi_host_canonical(host_path: &Path, owner_uid: u32) -> Option<(PathBu
     if !evertrace_codex::binding::valid_lexical_absolute_path(path_str) {
         return None;
     }
-    validate_owned_dir_chain(host_path.parent()?, owner_uid)?;
+    validate_dir_chain(host_path.parent()?, owner_uid, true)?;
     let meta = fs::symlink_metadata(host_path).ok()?;
     if meta.file_type().is_symlink() {
         if ![0, owner_uid].contains(&meta.uid()) {
@@ -665,7 +714,7 @@ fn resolve_pi_host_canonical(host_path: &Path, owner_uid: u32) -> Option<(PathBu
         {
             return None;
         }
-        validate_owned_dir_chain(canonical.parent()?, owner_uid)?;
+        validate_dir_chain(canonical.parent()?, owner_uid, true)?;
         Some((canonical, true))
     } else if meta.is_file()
         && [0, owner_uid].contains(&meta.uid())
@@ -1007,6 +1056,41 @@ mod tests {
             resolve_pi_agent_dir_env(b"PI_CODING_AGENT_DIR=/a\0PI_CODING_AGENT_DIR=/b\0", home)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn agy_config_dir_env_and_safe_dir_validate_boundaries() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            resolve_agy_config_dir_env(b"HOME=/home/tester\0", home),
+            Some(PathBuf::from("/home/tester/.gemini/config"))
+        );
+        assert_eq!(
+            resolve_agy_config_dir_env(b"EVERTRACE_AGY_HOME=~/custom-gemini\0", home),
+            Some(PathBuf::from("/home/tester/custom-gemini/config"))
+        );
+        assert!(resolve_agy_config_dir_env(b"EVERTRACE_AGY_HOME=relative\0", home).is_none());
+        assert!(resolve_agy_config_dir_env(b"EVERTRACE_AGY_HOME=~/../escape\0", home).is_none());
+        assert!(
+            resolve_agy_config_dir_env(b"EVERTRACE_AGY_HOME=/a\0EVERTRACE_AGY_HOME=/b\0", home)
+                .is_none()
+        );
+
+        let dir = TempTestDir::new("agy-config");
+        let uid = fs::metadata(dir.path()).unwrap().uid();
+        let cfg = dir.path().join(".gemini/config");
+        ensure_private_dir(&cfg);
+        assert!(validate_dir_chain(&cfg, uid, false).is_some());
+        assert!(validate_dir_chain(&dir.path().join("missing"), uid, false).is_none());
+
+        let linked = dir.path().join("linked-config");
+        symlink(&cfg, &linked).unwrap();
+        assert!(validate_dir_chain(&linked, uid, false).is_none());
+
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_dir_chain(&cfg, uid, false).is_none());
     }
 
     #[test]

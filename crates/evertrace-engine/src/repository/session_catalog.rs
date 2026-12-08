@@ -38,6 +38,15 @@ pub(crate) fn freeze_native_namespace(
         Err(ConfinedReadError::LimitExceeded { metadata, .. }) => metadata.identity,
         Err(_) => return None,
     };
+    if root_kind == SessionCatalogRootKind::AgySessions {
+        return evertrace_agy::session_import::namespace_from_transcript(
+            call,
+            identity.device,
+            identity.inode,
+            identity.size,
+        )
+        .ok();
+    }
     let mut remaining = evertrace_codex::session_import::MAX_RECORD_BYTES + 1;
     let bytes = root
         .read_first_record(
@@ -67,7 +76,7 @@ pub(crate) fn freeze_native_namespace(
             identity.size,
         )
         .ok(),
-        SessionCatalogRootKind::AgySessions => None,
+        SessionCatalogRootKind::AgySessions => unreachable!(),
     }
 }
 
@@ -185,7 +194,8 @@ fn observe_session_source_root_at(
         Err(ConfinedReadError::LimitExceeded { metadata, .. }) => metadata.identity,
         Err(_) => return Err(SessionCatalogObservationError::UnsafeIdentity),
     };
-    let transcript_metadata = std::fs::symlink_metadata(transcript)
+    let canonical_transcript = root.join(&relative);
+    let transcript_metadata = std::fs::symlink_metadata(&canonical_transcript)
         .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?;
     let root_metadata = std::fs::symlink_metadata(&root)
         .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?;
@@ -234,9 +244,7 @@ fn observe_session_source_root_at(
     let layout_revision = match root_kind {
         SessionCatalogRootKind::CodexSessions => CODEX_SESSION_LAYOUT_REVISION,
         SessionCatalogRootKind::PiSessions => evertrace_pi::PI_SESSION_LAYOUT_REVISION,
-        SessionCatalogRootKind::AgySessions => {
-            return Err(SessionCatalogObservationError::UnsupportedLayout);
-        }
+        SessionCatalogRootKind::AgySessions => evertrace_agy::AGY_SESSION_LAYOUT_REVISION,
     };
     let evidence = SessionCatalogRootResult {
         root_kind,
@@ -608,6 +616,9 @@ fn session_path_kind(
     if let Ok((root, relative)) = evertrace_pi::session_import::pi_session_path(transcript) {
         return Ok((SessionCatalogRootKind::PiSessions, root, relative));
     }
+    if let Ok((root, relative)) = evertrace_agy::session_import::agy_session_path(transcript) {
+        return Ok((SessionCatalogRootKind::AgySessions, root, relative));
+    }
     Err(SessionCatalogObservationError::UnsupportedLayout)
 }
 
@@ -659,6 +670,77 @@ mod tests {
                 .iter()
                 .any(|r| r.starts_with("pi_trust:"))
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_transcript_and_transcript_full_observe_ready_root_and_freeze_namespace() {
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-session-catalog-agy-{}",
+            evertrace_domain::ids::JobId::new_v7()
+        ));
+        let conv_id = "1ef42da6-2578-4c43-856c-b2f85c301c23";
+        let app_dir = root.join(".gemini/antigravity");
+        let brain = app_dir.join("brain");
+        let logs = brain.join(conv_id).join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        for dir in [
+            &root,
+            &root.join(".gemini"),
+            &app_dir,
+            &brain,
+            &brain.join(conv_id),
+            &brain.join(conv_id).join(".system_generated"),
+            &logs,
+        ] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let compact = logs.join("transcript.jsonl");
+        let full = logs.join("transcript_full.jsonl");
+        let line = concat!(
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",",
+            "\"status\":\"DONE\",\"created_at\":\"2026-12-08T09:35:26Z\",",
+            "\"content\":\"hello\"}\n"
+        );
+        fs::write(&compact, line).unwrap();
+        fs::write(&full, format!("{line}{line}")).unwrap();
+        fs::set_permissions(&compact, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&full, fs::Permissions::from_mode(0o600)).unwrap();
+
+        for observed_path in [&compact, &full] {
+            let path_str = observed_path.to_str().unwrap();
+            assert!(crate::repository::is_agy_transcript_path(path_str));
+            let report =
+                observe_session_catalog_report(Some(path_str), conv_id, "tool-agy-1", None)
+                    .unwrap();
+            assert_eq!(report.session_catalog_roots().len(), 1);
+            let entry = &report.session_catalog_roots()[0];
+            assert_eq!(entry.root_kind, SessionCatalogRootKind::AgySessions);
+            assert_eq!(entry.state, SessionCatalogRootState::Ready);
+            assert_eq!(
+                entry.layout_revision,
+                evertrace_agy::AGY_SESSION_LAYOUT_REVISION
+            );
+            assert_eq!(
+                entry.canonical_absolute_path.as_deref(),
+                Some(brain.to_str().unwrap())
+            );
+
+            let call = evertrace_domain::evidence::SourceLocalNativeCall {
+                session_id: conv_id.into(),
+                agent_id: None,
+                transcript_path: Some(path_str.into()),
+                request_id: "tool-agy-1".into(),
+                turn_id: "step-0".into(),
+                tool_name: "call_mcp_tool".into(),
+                namespace_witness: None,
+            };
+            let witness = freeze_native_namespace(&call).unwrap();
+            assert_eq!(witness.namespace.root_session, conv_id);
+            assert_eq!(witness.observed_file_length, line.len() as u64);
+            assert!(call.accepts_witness(&witness));
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }
