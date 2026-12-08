@@ -1540,7 +1540,24 @@ _META_TYPE_LABELS = {
     "branch_summary": "分支摘要",
 }
 _RE_JSON_STR_FIELD = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"((?:\\.|[^"\\])*)"')
-_RE_JSON_TRUNC_FIELD = re.compile(r'"(text|message|output|summary|command)"\s*:\s*"((?:\\.|[^"\\])*)')
+_RE_JSON_TRUNC_FIELD = re.compile(r'"(text|message|output|summary|command|content)"\s*:\s*"((?:\\.|[^"\\])*)')
+_RE_AGY_STRIP_BLOCKS = re.compile(
+    r"<ADDITIONAL_METADATA>.*?(?:</ADDITIONAL_METADATA>|$)|<USER_SETTINGS_CHANGE>.*?(?:</USER_SETTINGS_CHANGE>|$)",
+    re.DOTALL,
+)
+
+
+def _clean_agy_user_content(raw):
+    text = _RE_AGY_STRIP_BLOCKS.sub("", raw or "")
+    return text.replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").strip()
+
+
+def _strip_agy_generic_timestamps(raw):
+    lines = (raw or "").splitlines()
+    idx = 0
+    while idx < len(lines) and (not lines[idx].strip() or lines[idx].startswith(("Created At:", "Completed At:"))):
+        idx += 1
+    return "\n".join(lines[idx:]).strip()
 
 
 def _unescape_json_fragment(raw):
@@ -1568,7 +1585,23 @@ def _parse_truncated_jsonl(stripped):
     fields = {}
     for m in _RE_JSON_STR_FIELD.finditer(stripped):
         fields.setdefault(m.group(1), _unescape_json_fragment(m.group(2)))
-    top_type, ts = fields.get("type") or "", fields.get("timestamp")
+    top_type, ts = fields.get("type") or "", fields.get("timestamp") or fields.get("created_at")
+    if top_type == "USER_INPUT":
+        body = _clean_agy_user_content(_first_trunc_field(stripped, "content"))
+        return _jsonl_turn("user", "用户", body or "（长消息预览截断，点击查看完整原文）", ts)
+    if top_type == "PLANNER_RESPONSE":
+        body = _first_trunc_field(stripped, "content")
+        if not body and '"tool_calls"' in stripped:
+            return _jsonl_turn("tool", "工具调用", "（工具调用参数较长，点击查看完整原文）", ts)
+        return _jsonl_turn("assistant", "助手", body or "（助手回复较长，点击查看完整原文）", ts)
+    if top_type == "GENERIC":
+        body = _strip_agy_generic_timestamps(_first_trunc_field(stripped, "content"))
+        suffix = " · 失败" if fields.get("error") else ""
+        return _jsonl_turn("tool", f"工具返回{suffix}", body or fields.get("error") or "（长工具输出预览截断）", ts)
+    if top_type in ("SYSTEM_MESSAGE", "CHECKPOINT", "ERROR_MESSAGE"):
+        labels = {"SYSTEM_MESSAGE": "系统消息", "CHECKPOINT": "上下文压缩", "ERROR_MESSAGE": "错误消息"}
+        body = _first_trunc_field(stripped, "content") or fields.get("error") or labels[top_type]
+        return _jsonl_turn("system", labels[top_type], body, ts, is_meta=True)
     if top_type == "custom" or top_type in _META_TYPE_LABELS:
         ctype = fields.get("customType") or "custom"
         label = f"扩展状态 · {ctype}" if top_type == "custom" else _META_TYPE_LABELS[top_type]
@@ -1649,6 +1682,30 @@ def _human_jsonl(text):
         else:
             info = str(obj.get("summary") or ("上下文已压缩" if top_type == "compaction" else ""))
         return _jsonl_turn("system", _META_TYPE_LABELS[top_type], info or stripped, ts, is_raw=not info, is_meta=True)
+    # Antigravity (AGY) transcript JSONL format
+    agy_ts = obj.get("created_at") or ts
+    if top_type == "USER_INPUT":
+        body = _clean_agy_user_content(str(obj.get("content") or ""))
+        return _jsonl_turn("user", "用户", body or stripped, agy_ts, is_raw=not body)
+    if top_type == "PLANNER_RESPONSE":
+        content = str(obj.get("content") or "").strip()
+        tool_calls = [
+            f"[调用工具 {c.get('name') or 'tool'}] {_compact_tool_args(c.get('args'))}".strip()
+            for c in (obj.get("tool_calls") or []) if isinstance(c, dict)
+        ]
+        parts = ([content] if content else []) + tool_calls
+        if not parts:
+            return _jsonl_turn("system", "助手思考（已过滤）", "仅包含内部思考块，无对外回复或工具调用。", agy_ts, is_meta=True)
+        is_tool_only = not content and bool(tool_calls)
+        return _jsonl_turn("tool" if is_tool_only else "assistant", "工具调用" if is_tool_only else "助手", "\n".join(parts), agy_ts)
+    if top_type == "GENERIC":
+        err = str(obj.get("error") or "").strip()
+        body = _strip_agy_generic_timestamps(str(obj.get("content") or "")) or err
+        return _jsonl_turn("tool", "工具返回 · 失败" if err else "工具返回", body or "（无文本输出）", agy_ts)
+    if top_type in ("SYSTEM_MESSAGE", "CHECKPOINT", "ERROR_MESSAGE"):
+        labels = {"SYSTEM_MESSAGE": "系统消息", "CHECKPOINT": "上下文压缩", "ERROR_MESSAGE": "错误消息"}
+        body = str(obj.get("content") or obj.get("error") or "").strip()
+        return _jsonl_turn("system", labels[top_type], body or labels[top_type], agy_ts, is_meta=True)
     # Codex rollout JSONL format
     payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
     ptype = payload.get("type") or top_type

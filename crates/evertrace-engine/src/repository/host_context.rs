@@ -604,29 +604,31 @@ pub fn observe_verified_pi_hook_config_root(
     Some(agent_dir)
 }
 
-/// Resolves and validates the running Antigravity (AGY) `~/.gemini/config` directory for
+/// Resolves and verifies the running Antigravity (AGY) `~/.gemini/config` directory for
 /// a hook peer connecting over UDS.
 ///
-/// Validates same owner uid/gid, same kernel namespaces, safe non-symlink directory
-/// ancestry, owner uid, and `mode & 0o022 == 0` fail-closed.
+/// Only accepts a peer owned by the daemon's user in the same namespaces whose executable matches
+/// the `evertrace-hook` binary recorded in `<config_dir>/plugins/evertrace/mcp_config.json` and
+/// SHA-256 verified managed plugin files for this exact `(data_root, config_path)`.
 pub fn observe_verified_agy_hook_config_root(
     peer: NativeHostPeer,
     data_root: &Path,
     config_path: &Path,
     deadline: Instant,
 ) -> Option<PathBuf> {
-    if !data_root
-        .to_str()
-        .is_some_and(evertrace_codex::binding::valid_lexical_absolute_path)
-        || !config_path
-            .to_str()
-            .is_some_and(evertrace_codex::binding::valid_lexical_absolute_path)
-    {
-        return None;
-    }
     let (mut budget, hook, environment, home) = open_verified_hook_peer(peer, deadline)?;
     let config_dir = resolve_agy_config_dir_env(&environment, &home)?;
     validate_dir_chain(&config_dir, hook.owner.0, false)?;
+    let mcp_config = config_dir
+        .join("plugins")
+        .join(evertrace_agy::AGY_PLUGIN_NAME)
+        .join("mcp_config.json");
+    let targets =
+        evertrace_agy::install::installed_wiring_targets(data_root, config_path, &mcp_config)
+            .ok()?;
+    if file_identity(&targets.hook)? != hook.executable {
+        return None;
+    }
     hook.revalidate(&mut budget)?;
     Some(config_dir)
 }
@@ -1091,6 +1093,24 @@ mod tests {
 
         fs::set_permissions(&cfg, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(validate_dir_chain(&cfg, uid, false).is_none());
+
+        // Without matching installed AGY plugin wiring + hook executable identity, fail closed.
+        let mut budget = ReadBudget::new();
+        let current = NativeProcess::open(std::process::id(), &mut budget).unwrap();
+        let peer = NativeHostPeer {
+            pid: current.pid,
+            uid: current.owner.0,
+            gid: current.owner.1,
+        };
+        assert!(
+            observe_verified_agy_hook_config_root(
+                peer,
+                dir.path(),
+                &dir.path().join("evertrace.toml"),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .is_none()
+        );
     }
 
     #[test]

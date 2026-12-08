@@ -100,7 +100,7 @@ MAX_FRAME = 1_048_576
 HEALTH_CACHE_TTL = 5.0
 GRACEFUL_DRAIN_SECONDS = 0.12
 RECORD_DETAIL_LIMIT = 65535
-REGISTERED_HOST_IDS = frozenset({"codex_installed", "pi_installed"})
+REGISTERED_HOST_IDS = frozenset({"codex_installed", "pi_installed", "agy_installed"})
 _NON_RETRYABLE_CODES = frozenset({
     "version_mismatch",
     "unsafe_namespace",

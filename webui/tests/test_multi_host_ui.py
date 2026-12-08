@@ -1,4 +1,4 @@
-"""Unit and ASGI tests for multi-host WebUI support (pi_hook detail and pi_installed canary)."""
+"""Unit and ASGI tests for multi-host WebUI support (Codex, Pi, and AGY hooks/canaries)."""
 
 import asyncio
 import json
@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from evertrace_web.backend import Backend, BackendError  # noqa: E402
-from evertrace_web.server import App  # noqa: E402
+from evertrace_web.server import App, _human_jsonl  # noqa: E402
 from evertrace_web.sources import read_source_detail  # noqa: E402
 from evertrace_web.system import read_system_overview  # noqa: E402
 
@@ -207,6 +207,7 @@ class _SystemBackend:
             "registered_hosts": [
                 {"host_id": "codex_installed", "label": "Codex (受管接入)", "wiring_verified": True},
                 {"host_id": "pi_installed", "label": "Pi (受管接入)", "wiring_verified": True},
+                {"host_id": "agy_installed", "label": "Antigravity (受管接入)", "wiring_verified": True},
             ],
         }
 
@@ -278,35 +279,125 @@ class MultiHostUiTests(unittest.TestCase):
             {"path": "/workspace/pi-app", "origin": "record"},
         )
 
+        agy_payload = json.dumps(
+            {
+                "host_kind": "agy",
+                "session_id": "sess-agy-01",
+                "cwd": "/workspace/agy-app",
+                "tool_name": "call_mcp_tool",
+            },
+            separators=(",", ":"),
+        )
+        agy_backend = _SourceDetailBackend("agy_hook", agy_payload, session_ref="sess-agy-01")
+        agy_detail = asyncio.run(
+            read_source_detail(agy_backend, agy_backend.ref, 55, agy_backend.rev, "source_observation")
+        )
+        self.assertEqual(agy_detail["items"][0]["evidence_detail"]["source_kind"], "agy_hook")
+        self.assertEqual(
+            agy_detail["items"][0]["source_context"]["directory"],
+            {"path": "/workspace/agy-app", "origin": "record"},
+        )
+        agy_app = App(agy_backend, "127.0.0.1:8765")
+        agy_status, agy_resp = asyncio.run(
+            _post_json(
+                agy_app,
+                "/api/read",
+                {
+                    "kind": "detail",
+                    "surface": "explorer",
+                    "object_kind": "source_observation",
+                    "reference": agy_backend.ref,
+                    "revision": agy_backend.rev,
+                    "frontier": "55",
+                },
+            )
+        )
+        self.assertEqual(agy_status, 200, agy_resp)
+        self.assertIn("来源格式：agy_hook", agy_resp["html"])
+        self.assertIn("目录：/workspace/agy-app", agy_resp["html"])
+
     def test_inline_directory_rejects_non_hook_mismatched_session_and_traversal(self):
         valid_payload = json.dumps(
             {"session_id": "sess-pi-01", "cwd": "/workspace/pi-app"}, separators=(",", ":")
         )
-        non_hook = _SourceDetailBackend("pi_session_jsonl", valid_payload)
-        non_hook_detail = asyncio.run(
-            read_source_detail(non_hook, non_hook.ref, 55, non_hook.rev, "source_observation")
-        )
-        self.assertIsNone(non_hook_detail["items"][0]["source_context"]["directory"])
+        for non_hook_kind in ("pi_session_jsonl", "agy_session_jsonl"):
+            non_hook = _SourceDetailBackend(non_hook_kind, valid_payload)
+            non_hook_detail = asyncio.run(
+                read_source_detail(non_hook, non_hook.ref, 55, non_hook.rev, "source_observation")
+            )
+            self.assertIsNone(non_hook_detail["items"][0]["source_context"]["directory"])
 
         mismatch_payload = json.dumps(
             {"session_id": "sess-other", "cwd": "/workspace/pi-app"}, separators=(",", ":")
         )
-        mismatch = _SourceDetailBackend("pi_hook", mismatch_payload)
-        mismatch_detail = asyncio.run(
-            read_source_detail(mismatch, mismatch.ref, 55, mismatch.rev, "source_observation")
-        )
-        self.assertIsNone(mismatch_detail["items"][0]["source_context"]["directory"])
+        for hook_kind in ("pi_hook", "agy_hook"):
+            mismatch = _SourceDetailBackend(hook_kind, mismatch_payload)
+            mismatch_detail = asyncio.run(
+                read_source_detail(mismatch, mismatch.ref, 55, mismatch.rev, "source_observation")
+            )
+            self.assertIsNone(mismatch_detail["items"][0]["source_context"]["directory"])
 
         traversal_payload = json.dumps(
             {"session_id": "sess-pi-01", "cwd": "/workspace/../etc"}, separators=(",", ":")
         )
-        traversal = _SourceDetailBackend("pi_hook", traversal_payload)
-        traversal_detail = asyncio.run(
-            read_source_detail(traversal, traversal.ref, 55, traversal.rev, "source_observation")
-        )
-        self.assertIsNone(traversal_detail["items"][0]["source_context"]["directory"])
+        for hook_kind in ("pi_hook", "agy_hook"):
+            traversal = _SourceDetailBackend(hook_kind, traversal_payload)
+            traversal_detail = asyncio.run(
+                read_source_detail(traversal, traversal.ref, 55, traversal.rev, "source_observation")
+            )
+            self.assertIsNone(traversal_detail["items"][0]["source_context"]["directory"])
 
-    def test_backend_run_registered_host_canary_allows_codex_and_pi_only(self):
+    def test_human_jsonl_renders_agy_transcript_records_and_excludes_thinking(self):
+        user_turn = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-08T09:00:00Z",
+                    "content": "<USER_REQUEST>\nFix AGY\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nSECRET_META\n</ADDITIONAL_METADATA>",
+                }
+            )
+        )
+        self.assertEqual(user_turn["role"], "user")
+        self.assertEqual(user_turn["text"], "Fix AGY")
+        self.assertNotIn("SECRET_META", user_turn["text"])
+
+        planner_turn = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-08T09:00:01Z",
+                    "thinking": "PRIVATE_CHAIN",
+                    "content": "Done.",
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "a.rs"}}],
+                }
+            )
+        )
+        self.assertEqual(planner_turn["role"], "assistant")
+        self.assertIn("Done.", planner_turn["text"])
+        self.assertIn("[调用工具 read_file]", planner_turn["text"])
+        self.assertNotIn("PRIVATE_CHAIN", planner_turn["text"])
+
+        thinking_only = _human_jsonl(
+            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-08T09:00:02Z", "thinking": "HIDDEN"})
+        )
+        self.assertTrue(thinking_only["is_meta"])
+        self.assertNotIn("HIDDEN", thinking_only["text"])
+
+        generic_err = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "GENERIC",
+                    "created_at": "2026-12-08T09:00:03Z",
+                    "content": "Created At: 2026-12-08T09:00:03Z\nCompleted At: 2026-12-08T09:00:04Z\ncmd failed",
+                    "error": "exit status 1",
+                }
+            )
+        )
+        self.assertEqual(generic_err["role"], "tool")
+        self.assertEqual(generic_err["label"], "工具返回 · 失败")
+        self.assertEqual(generic_err["text"], "cmd failed")
+
+    def test_backend_run_registered_host_canary_allows_codex_pi_and_agy_only(self):
         captured = []
 
         class StubBackend(Backend):
@@ -318,7 +409,7 @@ class MultiHostUiTests(unittest.TestCase):
                 return {"host_canary": {"status": "observed"}}
 
         backend = StubBackend()
-        for host_id in ("codex_installed", "pi_installed"):
+        for host_id in ("codex_installed", "pi_installed", "agy_installed"):
             result = asyncio.run(backend.run_registered_host_canary(host_id))
             self.assertEqual(result, {"status": "observed"})
 
@@ -327,22 +418,25 @@ class MultiHostUiTests(unittest.TestCase):
             [
                 {"run_registered_host_canary": {"host_id": "codex_installed"}},
                 {"run_registered_host_canary": {"host_id": "pi_installed"}},
+                {"run_registered_host_canary": {"host_id": "agy_installed"}},
             ],
         )
 
-        for bad_host in ("unknown_host", "", None, 123, ["pi_installed"], {"host_id": "pi_installed"}):
+        for bad_host in ("unknown_host", "", None, 123, ["agy_installed"], {"host_id": "agy_installed"}):
             with self.assertRaises(BackendError) as ctx:
                 asyncio.run(backend.run_registered_host_canary(bad_host))
             self.assertEqual(ctx.exception.code, "invalid_input")
 
-    def test_system_overview_and_host_check_endpoint_support_pi_installed(self):
+    def test_system_overview_and_host_check_endpoint_support_pi_and_agy_installed(self):
         backend = _SystemBackend()
         app = App(backend, "127.0.0.1:8765")
 
         overview = asyncio.run(read_system_overview(backend, app.templates))
         self.assertIn('data-run-host-check="codex_installed"', overview["html"])
         self.assertIn('data-run-host-check="pi_installed"', overview["html"])
+        self.assertIn('data-run-host-check="agy_installed"', overview["html"])
         self.assertIn("Pi (自动集成)", overview["html"])
+        self.assertIn("Antigravity (自动集成)", overview["html"])
         self.assertNotIn("（余 None）", overview["html"])
         self.assertNotIn("历史失败 0 次", overview["html"])
 
@@ -354,12 +448,17 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertEqual(resp["diagnostic"]["status"], "observed")
         self.assertTrue(resp["diagnostic"]["capture_receipt_observed"])
 
+        status_agy, resp_agy = asyncio.run(_post_json(app, "/api/host-check", {"host_id": "agy_installed"}))
+        self.assertEqual(status_agy, 200, resp_agy)
+        self.assertEqual(resp_agy["host_id"], "agy_installed")
+        self.assertEqual(resp_agy["status_label"], "通信链路正常")
+
         status_codex, resp_codex = asyncio.run(
             _post_json(app, "/api/host-check", {"host_id": "codex_installed"})
         )
         self.assertEqual(status_codex, 200, resp_codex)
         self.assertEqual(resp_codex["host_id"], "codex_installed")
-        self.assertEqual(backend.canary_calls, ["pi_installed", "codex_installed"])
+        self.assertEqual(backend.canary_calls, ["pi_installed", "agy_installed", "codex_installed"])
 
         for bad_payload in (
             {"host_id": "other_host"},

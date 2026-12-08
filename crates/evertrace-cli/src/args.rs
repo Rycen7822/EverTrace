@@ -66,6 +66,7 @@ pub enum Command {
 pub enum HostTarget {
     Codex,
     Pi,
+    Agy,
 }
 
 impl HostTarget {
@@ -74,6 +75,7 @@ impl HostTarget {
         match self {
             Self::Codex => "codex",
             Self::Pi => "pi",
+            Self::Agy => "agy",
         }
     }
 
@@ -82,6 +84,7 @@ impl HostTarget {
         match self {
             Self::Codex => "codex_installed",
             Self::Pi => "pi_installed",
+            Self::Agy => "agy_installed",
         }
     }
 }
@@ -90,6 +93,7 @@ impl HostTarget {
 pub enum UninstallHostTarget {
     Codex,
     Pi,
+    Agy,
     All,
 }
 
@@ -134,8 +138,8 @@ const ADMIN_REQUIRED: &str = "--admin requires a valid session or repository act
 const BACKUP_REQUIRED: &str = "--backup requires create or verify BACKUP_JOB_ID";
 const HOST_REQUIRED: &str =
     "--install requires an absolute Host executable path; run --uninstall to remove wiring";
-const HOST_TARGET_REQUIRED: &str = "--host requires codex or pi";
-const UNINSTALL_HOST_REQUIRED: &str = "--uninstall --host requires codex, pi, or all";
+const HOST_TARGET_REQUIRED: &str = "--host requires codex, pi, or agy";
+const UNINSTALL_HOST_REQUIRED: &str = "--uninstall --host requires codex, pi, agy, or all";
 const WEB_PORT_REQUIRED: &str = "--web --port requires a decimal port from 0 to 65535";
 const MCP_LOCATOR_REQUIRED: &str = "--mcp host observation requires --host-executable ABSOLUTE_HOST_EXECUTABLE --host-config ABSOLUTE_CONFIG_PATH";
 const DEEP_DREAM_REPO_REQUIRED: &str =
@@ -268,6 +272,7 @@ fn parse_host_target(
     match values.next().as_deref().and_then(|value| value.to_str()) {
         Some("codex") => Ok(HostTarget::Codex),
         Some("pi") => Ok(HostTarget::Pi),
+        Some("agy") => Ok(HostTarget::Agy),
         _ => Err(ParseError::Rejected(HOST_TARGET_REQUIRED)),
     }
 }
@@ -316,6 +321,7 @@ fn parse_uninstall_host(
             match values.next().as_deref().and_then(|value| value.to_str()) {
                 Some("codex") => Ok(UninstallHostTarget::Codex),
                 Some("pi") => Ok(UninstallHostTarget::Pi),
+                Some("agy") => Ok(UninstallHostTarget::Agy),
                 Some("all") => Ok(UninstallHostTarget::All),
                 _ => Err(ParseError::Rejected(UNINSTALL_HOST_REQUIRED)),
             }
@@ -490,12 +496,12 @@ Modes:
   --web [--port PORT]
       Run the optional same-package Python Web component in the foreground.
       Default: 127.0.0.1 with an ephemeral port. No daemon or dependency installation.
-  --doctor [--refresh-host [--host codex|pi] [HOST_EXECUTABLE]]
+  --doctor [--refresh-host [--host codex|pi|agy] [HOST_EXECUTABLE]]
   --config-check
   --config-show
   --config-reload [--socket ABSOLUTE_SOCKET_PATH]
-  --install HOST_EXECUTABLE [--host codex|pi] [--live-canary]
-  --uninstall [--host codex|pi|all]
+  --install HOST_EXECUTABLE [--host codex|pi|agy] [--live-canary]
+  --uninstall [--host codex|pi|agy|all]
   --upgrade
       Verify the existing native store offline.
   --compact
@@ -675,6 +681,32 @@ mod tests {
                 .command,
             Command::Doctor {
                 refresh_host: Some(RefreshHostSpec::Registered(HostTarget::Pi)),
+            }
+        );
+        assert_eq!(
+            parse(&["--install", "--host", "agy", "/bin/agy"])
+                .unwrap()
+                .command,
+            Command::Install {
+                host: Some(HostTarget::Agy),
+                host_executable: PathBuf::from("/bin/agy"),
+                live_canary: false,
+            }
+        );
+        assert_eq!(HostTarget::Agy.as_str(), "agy");
+        assert_eq!(HostTarget::Agy.registered_host_id(), "agy_installed");
+        assert_eq!(
+            parse(&["--uninstall", "--host", "agy"]).unwrap().command,
+            Command::Uninstall {
+                host: UninstallHostTarget::Agy,
+            }
+        );
+        assert_eq!(
+            parse(&["--doctor", "--refresh-host", "--host", "agy"])
+                .unwrap()
+                .command,
+            Command::Doctor {
+                refresh_host: Some(RefreshHostSpec::Registered(HostTarget::Agy)),
             }
         );
         assert!(parse(&["--doctor", "--refresh-host"]).is_err());

@@ -195,6 +195,7 @@ dependencies = [
 name = "evertrace-cli"
 version = "0.0.0"
 dependencies = [
+ "evertrace-agy",
  "evertrace-codex",
  "evertrace-domain",
  "evertrace-engine",

@@ -231,7 +231,9 @@ fn validate_managed_language_server_entry(
     Some(exe)
 }
 
-fn parse_managed_language_server_path(path: &Path) -> Option<(PathBuf, PathBuf, String)> {
+pub(crate) fn parse_managed_language_server_path(
+    path: &Path,
+) -> Option<(PathBuf, PathBuf, String)> {
     let raw = path.to_str()?;
     let normalized = normalize_lexical_absolute(raw)?;
     if normalized != path || normalized.file_name() != Some(OsStr::new("language_server")) {

@@ -6,6 +6,7 @@
 
 pub mod capabilities;
 pub mod hook_protocol;
+pub mod install;
 pub mod recovery;
 pub mod session_import;
 pub mod trust;
@@ -30,9 +31,10 @@ pub const AGY_MCP_SERVER_NAME: &str = "evertrace_memory";
 pub const AGY_MANAGED_HOOK_KEY: &str = "evertrace-managed";
 
 pub use capabilities::{
-    AgyHostKind, AgyHostProbe, default_agy_brain_dirs, default_agy_config_dir,
-    default_agy_plugin_dir, default_gemini_dir, inventory_profile_version, probe_agy_host,
-    resolve_agy_managed_language_server, valid_agy_version,
+    AgyHostKind, AgyHostProbe, agy_gemini_dir_from_env, default_agy_brain_dirs,
+    default_agy_config_dir, default_agy_plugin_dir, default_gemini_dir, inventory_profile_version,
+    is_agy_managed_language_server_match, probe_agy_host, resolve_agy_managed_language_server,
+    valid_agy_version,
 };
 
 pub(crate) fn normalize_lexical_absolute(raw: &str) -> Option<PathBuf> {

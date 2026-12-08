@@ -7,6 +7,7 @@ license.workspace = true
 default-run = "evertrace"
 
 [dependencies]
+evertrace-agy = { workspace = true }
 evertrace-codex = { path = "../evertrace-codex" }
 evertrace-domain = { path = "../evertrace-domain" }
 evertrace-engine = { path = "../evertrace-engine" }

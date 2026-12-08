@@ -73,6 +73,7 @@ pub async fn run(
                     home_dir,
                     env::var_os("CODEX_HOME").as_deref(),
                     env::var_os("PI_CODING_AGENT_DIR").as_deref(),
+                    env::var_os("EVERTRACE_AGY_HOME").as_deref(),
                 )?;
                 let target =
                     resolve_refresh_target(host, &executable, &data_dir, &selected_config, &homes);
@@ -97,7 +98,7 @@ pub async fn run(
             host.host_id, host.label, host.wiring_verified
         );
     }
-    println!("refresh: evertrace --doctor --refresh-host [--host codex|pi] [/absolute/host]");
+    println!("refresh: evertrace --doctor --refresh-host [--host codex|pi|agy] [/absolute/host]");
     println!(
         "protocol_version={} mode={:?} config_version={} config_hash={} algorithm_revision={}",
         health.protocol_version,
@@ -150,15 +151,27 @@ fn resolve_refresh_target(
     }
     let codex_config = install::host_config_path(homes, HostTarget::Codex);
     let pi_config = install::host_config_path(homes, HostTarget::Pi);
+    let agy_config = install::host_config_path(homes, HostTarget::Agy);
     let codex_matches =
         evertrace_codex::install::inventory_wiring_locators(data_dir, config_path, &codex_config)
             .is_ok_and(|(_, exe)| exe == executable);
     let pi_matches =
         evertrace_pi::install::inventory_wiring_locators(data_dir, config_path, &pi_config)
             .is_ok_and(|(_, exe)| exe == executable);
-    match (codex_matches, pi_matches) {
-        (true, false) => HostTarget::Codex,
-        (false, true) => HostTarget::Pi,
+    let agy_matches =
+        evertrace_agy::install::inventory_wiring_locators(data_dir, config_path, &agy_config)
+            .is_ok_and(|(_, exe)| {
+                exe == executable
+                    || evertrace_codex::install::current_uid().is_ok_and(|uid| {
+                        evertrace_agy::capabilities::is_agy_managed_language_server_match(
+                            &exe, executable, uid,
+                        )
+                    })
+            });
+    match (codex_matches, pi_matches, agy_matches) {
+        (true, false, false) => HostTarget::Codex,
+        (false, true, false) => HostTarget::Pi,
+        (false, false, true) => HostTarget::Agy,
         _ => install::detect_host_target(executable, homes, None).unwrap_or(HostTarget::Codex),
     }
 }
