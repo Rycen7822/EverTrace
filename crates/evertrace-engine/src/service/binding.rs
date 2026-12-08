@@ -236,6 +236,7 @@ impl McpBindingAuthority {
         peer: crate::repository::NativeHostPeer,
         lifetime: std::sync::Weak<()>,
         data_root: &std::path::Path,
+        effective_cwd: &std::path::Path,
     ) -> Option<Arc<crate::repository::NativeHostContext>> {
         let cached = self
             .state
@@ -247,11 +248,20 @@ impl McpBindingAuthority {
             .clone();
         let observed = cached
             .as_ref()
-            .filter(|value| value.current())
+            .filter(|value| {
+                value.current()
+                    && (value.host_kind != evertrace_codex::binding::NativeHostKind::Agy
+                        || value.cwd == effective_cwd)
+            })
             .cloned()
             .or_else(|| {
-                crate::repository::NativeHostContext::observe(peer, lifetime, data_root)
-                    .map(Arc::new)
+                crate::repository::NativeHostContext::observe(
+                    peer,
+                    lifetime,
+                    data_root,
+                    Some(effective_cwd),
+                )
+                .map(Arc::new)
             });
         let mut state = self.state.lock().ok()?;
         let entry = state.client_cwds.get_mut(connection_id)?;

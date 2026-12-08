@@ -309,6 +309,7 @@ impl McpActionService {
                 *peer,
                 connection.clone(),
                 data_root,
+                std::path::Path::new(&effective_cwd),
             );
             if let Some(host) = binding
                 .inventory_host

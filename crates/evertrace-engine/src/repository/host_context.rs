@@ -140,6 +140,9 @@ enum HostProcessBinding {
         executable_path: PathBuf,
         allow_symlink_host: bool,
     },
+    AgyManagedLanguageServer {
+        resolved_path: PathBuf,
+    },
     InterpretedScript {
         runtime_path: PathBuf,
         launcher_canonical: PathBuf,
@@ -165,6 +168,14 @@ impl HostProcessBinding {
                         && file_identity(executable_path)
                             .is_some_and(|identity| identity == host.executable)
                 })
+            }
+            Self::AgyManagedLanguageServer { resolved_path } => {
+                evertrace_agy::capabilities::is_agy_managed_language_server_match(
+                    host_path,
+                    resolved_path,
+                    host.owner.0,
+                ) && file_identity(resolved_path)
+                    .is_some_and(|identity| identity == host.executable)
             }
             Self::InterpretedScript {
                 runtime_path,
@@ -195,6 +206,7 @@ pub(crate) struct NativeHostContext {
     host_binding: HostProcessBinding,
     config_path: PathBuf,
     config_identity: FileIdentity,
+    child_cwd: PathBuf,
     pub(crate) host_kind: NativeHostKind,
     pub(crate) home: PathBuf,
     pub(crate) cwd: PathBuf,
@@ -204,11 +216,21 @@ pub(crate) struct NativeHostContext {
     pub(crate) pi_flags: Option<PiResourceFlags>,
 }
 
+fn host_kind_from_config_path(config_path: &Path) -> Option<NativeHostKind> {
+    match config_path.file_name().and_then(OsStr::to_str) {
+        Some("config.toml") => Some(NativeHostKind::Codex),
+        Some("mcp.json") => Some(NativeHostKind::Pi),
+        Some("mcp_config.json") => Some(NativeHostKind::Agy),
+        _ => None,
+    }
+}
+
 impl NativeHostContext {
     pub(crate) fn observe(
         peer: NativeHostPeer,
         connection: Weak<()>,
         data_root: &Path,
+        effective_cwd: Option<&Path>,
     ) -> Option<Self> {
         let mut budget = ReadBudget::new();
         let child = NativeProcess::open(peer.pid, &mut budget)?;
@@ -233,11 +255,7 @@ impl NativeHostContext {
         let config_path = absolute(host_config)?;
         let evertrace_config = absolute(config)?;
         let host_locator_path = absolute(host_locator)?;
-        let host_kind = match config_path.file_name().and_then(OsStr::to_str) {
-            Some("config.toml") => NativeHostKind::Codex,
-            Some("mcp.json") => NativeHostKind::Pi,
-            _ => return None,
-        };
+        let host_kind = host_kind_from_config_path(&config_path)?;
         let (cli_path, host_path) = match host_kind {
             NativeHostKind::Codex => evertrace_codex::install::inventory_wiring_locators(
                 data_root,
@@ -251,9 +269,21 @@ impl NativeHostContext {
                 &config_path,
             )
             .ok()?,
-            NativeHostKind::Agy => return None,
+            NativeHostKind::Agy => evertrace_agy::install::inventory_wiring_locators(
+                data_root,
+                &evertrace_config,
+                &config_path,
+            )
+            .ok()?,
         };
-        if host_path != host_locator_path {
+        let locator_matches = host_path == host_locator_path
+            || (host_kind == NativeHostKind::Agy
+                && evertrace_agy::capabilities::is_agy_managed_language_server_match(
+                    &host_locator_path,
+                    &host_path,
+                    peer.uid,
+                ));
+        if !locator_matches {
             return None;
         }
         let host = NativeProcess::open(child.parent, &mut budget)?;
@@ -287,7 +317,19 @@ impl NativeHostContext {
                     &mut budget,
                 )
             }
-            NativeHostKind::Agy => None,
+            NativeHostKind::Agy => {
+                budget.deadline = Instant::now() + PI_OBSERVATION_BUDGET;
+                Self::observe_agy(
+                    connection,
+                    child,
+                    host,
+                    cli_path,
+                    host_path,
+                    config_path,
+                    effective_cwd,
+                    &mut budget,
+                )
+            }
         }
     }
 
@@ -355,6 +397,7 @@ impl NativeHostContext {
             host_binding,
             config_path,
             config_identity,
+            child_cwd: cwd.clone(),
             host_kind: NativeHostKind::Codex,
             home,
             cwd,
@@ -468,6 +511,7 @@ impl NativeHostContext {
             host_binding,
             config_path,
             config_identity,
+            child_cwd: cwd.clone(),
             host_kind: NativeHostKind::Pi,
             home,
             cwd,
@@ -475,6 +519,67 @@ impl NativeHostContext {
             profile: None,
             selections_observed,
             pi_flags: Some(pi_flags),
+        };
+        result.revalidate_before(budget)?;
+        Some(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_agy(
+        connection: Weak<()>,
+        child: NativeProcess,
+        host: NativeProcess,
+        cli_path: PathBuf,
+        host_path: PathBuf,
+        config_path: PathBuf,
+        effective_cwd: Option<&Path>,
+        budget: &mut ReadBudget,
+    ) -> Option<Self> {
+        let config_identity = file_identity(&config_path)?;
+        let child_cwd = fs::read_link(child.path("cwd")).ok()?;
+        absolute(child_cwd.to_str()?)?;
+        let cwd = effective_cwd.and_then(|path| path.to_str().and_then(absolute))?;
+        let environment = budget.read(&host.path("environ"))?;
+        let home = environment_path(&environment, b"HOME=")?;
+        let config_root = resolve_agy_config_dir_env(&environment, &home)?;
+        let expected_config = config_root
+            .join("plugins")
+            .join(evertrace_agy::AGY_PLUGIN_NAME)
+            .join("mcp_config.json");
+        if config_path != expected_config {
+            return None;
+        }
+        validate_dir_chain(&config_root, host.owner.0, false)?;
+        let host_exe_path = fs::read_link(host.path("exe")).ok()?;
+        let (resolved_exe, host_binding) = verify_agy_parent_executable(
+            &host_path,
+            &host_exe_path,
+            &host.executable,
+            host.owner.0,
+        )?;
+        if !evertrace_agy::inventory_profile_version(&resolved_exe, budget.deadline) {
+            return None;
+        }
+        let host_arguments = budget.read(&host.path("cmdline"))?;
+        let selections_observed =
+            agy_host_cmdline_selections_observed(&arguments(&host_arguments)?);
+        let result = Self {
+            connection,
+            child,
+            host,
+            cli_path,
+            host_path,
+            host_binding,
+            config_path,
+            config_identity,
+            child_cwd,
+            host_kind: NativeHostKind::Agy,
+            home,
+            cwd,
+            config_root,
+            profile: None,
+            selections_observed,
+            pi_flags: None,
         };
         result.revalidate_before(budget)?;
         Some(result)
@@ -497,11 +602,55 @@ impl NativeHostContext {
         if file_identity(&self.cli_path)? != self.child.executable
             || !self.host_binding.revalidate(&self.host_path, &self.host)
             || file_identity(&self.config_path)? != self.config_identity
-            || fs::read_link(self.child.path("cwd")).ok()? != self.cwd
+            || fs::read_link(self.child.path("cwd")).ok()? != self.child_cwd
         {
             return None;
         }
         budget.check()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_agy(
+        connection: Weak<()>,
+        home: PathBuf,
+        config_root: PathBuf,
+        cwd: PathBuf,
+        selections_observed: bool,
+    ) -> Option<Self> {
+        let mut budget = ReadBudget::new();
+        let pid = std::process::id();
+        let child = NativeProcess::open(pid, &mut budget)?;
+        let host = NativeProcess::open(pid, &mut budget)?;
+        let exe = fs::read_link(child.path("exe")).ok()?;
+        let child_cwd = fs::read_link(child.path("cwd")).ok()?;
+        let config_path = config_root
+            .join("plugins")
+            .join(evertrace_agy::AGY_PLUGIN_NAME)
+            .join("mcp_config.json");
+        let config_identity = file_identity(&config_path)?;
+        let result = Self {
+            connection,
+            child,
+            host,
+            cli_path: exe.clone(),
+            host_path: exe.clone(),
+            host_binding: HostProcessBinding::DirectExecutable {
+                executable_path: exe,
+                allow_symlink_host: false,
+            },
+            config_path,
+            config_identity,
+            child_cwd,
+            host_kind: NativeHostKind::Agy,
+            home,
+            cwd,
+            config_root,
+            profile: None,
+            selections_observed,
+            pi_flags: None,
+        };
+        result.revalidate_before(&mut budget)?;
+        Some(result)
     }
 }
 
@@ -551,6 +700,7 @@ impl PartialEq for NativeHostContext {
             && self.config_identity == other.config_identity
             && self.home == other.home
             && self.config_root == other.config_root
+            && self.child_cwd == other.child_cwd
             && self.cwd == other.cwd
             && self.profile == other.profile
             && self.selections_observed == other.selections_observed
@@ -680,6 +830,59 @@ fn resolve_agy_config_dir_env(bytes: &[u8], home: &Path) -> Option<PathBuf> {
         evertrace_agy::capabilities::agy_gemini_dir_from_env(home, env_value.map(OsStr::new))
             .ok()?;
     Some(gemini_dir.join("config"))
+}
+
+fn verify_agy_parent_executable(
+    pinned_host_path: &Path,
+    actual_exe_path: &Path,
+    actual_exe_identity: &FileIdentity,
+    owner_uid: u32,
+) -> Option<(PathBuf, HostProcessBinding)> {
+    if let Some((canonical, allow_symlink_host)) =
+        resolve_pi_host_canonical(pinned_host_path, owner_uid)
+        && canonical == actual_exe_path
+        && file_identity(&canonical).as_ref() == Some(actual_exe_identity)
+    {
+        return Some((
+            canonical.clone(),
+            HostProcessBinding::DirectExecutable {
+                executable_path: canonical,
+                allow_symlink_host,
+            },
+        ));
+    }
+    if evertrace_agy::capabilities::is_agy_managed_language_server_match(
+        pinned_host_path,
+        actual_exe_path,
+        owner_uid,
+    ) && file_identity(actual_exe_path).as_ref() == Some(actual_exe_identity)
+    {
+        return Some((
+            actual_exe_path.to_path_buf(),
+            HostProcessBinding::AgyManagedLanguageServer {
+                resolved_path: actual_exe_path.to_path_buf(),
+            },
+        ));
+    }
+    None
+}
+
+fn agy_host_cmdline_selections_observed(args: &[&str]) -> bool {
+    for &arg in args.iter().skip(1) {
+        match arg {
+            "--" => break,
+            "--add-dir" | "--plugin-dir" | "--mcp-config" => return false,
+            value
+                if value.starts_with("--add-dir=")
+                    || value.starts_with("--plugin-dir=")
+                    || value.starts_with("--mcp-config=") =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn validate_dir_chain(dir: &Path, owner_uid: u32, allow_root: bool) -> Option<()> {
@@ -951,7 +1154,8 @@ mod tests {
             NativeHostContext::observe(
                 peer,
                 std::sync::Arc::downgrade(&connection),
-                Path::new("/not-an-installation")
+                Path::new("/not-an-installation"),
+                None,
             )
             .is_none()
         );
@@ -1305,5 +1509,92 @@ mod tests {
             "/tmp/custom.ts".into(),
         ]);
         assert!(!dynamic.selections_observed);
+    }
+
+    #[test]
+    fn agy_host_context_detects_mcp_config_and_verifies_cli_and_semver_language_server() {
+        use std::os::unix::fs::symlink;
+
+        assert_eq!(
+            host_kind_from_config_path(Path::new("/home/u/.codex/config.toml")),
+            Some(NativeHostKind::Codex)
+        );
+        assert_eq!(
+            host_kind_from_config_path(Path::new("/home/u/.pi/agent/mcp.json")),
+            Some(NativeHostKind::Pi)
+        );
+        assert_eq!(
+            host_kind_from_config_path(Path::new(
+                "/home/u/.gemini/config/plugins/evertrace/mcp_config.json"
+            )),
+            Some(NativeHostKind::Agy)
+        );
+        assert!(host_kind_from_config_path(Path::new("/home/u/other.json")).is_none());
+
+        let dir = TempTestDir::new("agy-parent");
+        let root = dir.path();
+        let uid = fs::metadata(root).unwrap().uid();
+
+        // Direct `agy` CLI binary and symlinked `agy` launcher.
+        let agy_bin = root.join("bin/agy");
+        write_exec_file(&agy_bin, b"\x7fELFfake-agy");
+        let agy_id = file_identity(&agy_bin).unwrap();
+        let (resolved, binding) =
+            verify_agy_parent_executable(&agy_bin, &agy_bin, &agy_id, uid).unwrap();
+        assert_eq!(resolved, agy_bin);
+        assert!(matches!(
+            binding,
+            HostProcessBinding::DirectExecutable {
+                allow_symlink_host: false,
+                ..
+            }
+        ));
+
+        let agy_link = root.join("bin/agy-link");
+        symlink(&agy_bin, &agy_link).unwrap();
+        let (resolved_link, link_binding) =
+            verify_agy_parent_executable(&agy_link, &agy_bin, &agy_id, uid).unwrap();
+        assert_eq!(resolved_link, agy_bin);
+        assert!(matches!(
+            link_binding,
+            HostProcessBinding::DirectExecutable {
+                allow_symlink_host: true,
+                ..
+            }
+        ));
+
+        // Pinned `language_server` 1.5.20 -> upgraded running sibling 1.5.21 matches.
+        let ls_old = root.join(".antigravity-server/bin/1.5.20/language_server");
+        let ls_new = root.join(".antigravity-server/bin/1.5.21/language_server");
+        write_exec_file(&ls_old, b"\x7fELFfake-ls-old");
+        write_exec_file(&ls_new, b"\x7fELFfake-ls-new");
+        let ls_new_id = file_identity(&ls_new).unwrap();
+        let (resolved_ls, ls_binding) =
+            verify_agy_parent_executable(&ls_old, &ls_new, &ls_new_id, uid).unwrap();
+        assert_eq!(resolved_ls, ls_new);
+        assert!(matches!(
+            ls_binding,
+            HostProcessBinding::AgyManagedLanguageServer { ref resolved_path }
+                if *resolved_path == ls_new
+        ));
+
+        // Unrelated binary fails closed.
+        let rogue = root.join("bin/other");
+        write_exec_file(&rogue, b"\x7fELFrogue");
+        let rogue_id = file_identity(&rogue).unwrap();
+        assert!(verify_agy_parent_executable(&ls_old, &rogue, &rogue_id, uid).is_none());
+
+        assert!(agy_host_cmdline_selections_observed(&[
+            "agy", "-p", "hello"
+        ]));
+        assert!(!agy_host_cmdline_selections_observed(&[
+            "agy",
+            "--add-dir",
+            "/extra"
+        ]));
+        assert!(!agy_host_cmdline_selections_observed(&[
+            "agy",
+            "--plugin-dir=/custom"
+        ]));
     }
 }

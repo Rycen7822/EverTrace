@@ -7,6 +7,7 @@
 pub mod capabilities;
 pub mod hook_protocol;
 pub mod install;
+pub mod inventory;
 pub mod recovery;
 pub mod session_import;
 pub mod trust;

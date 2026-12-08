@@ -1,0 +1,1312 @@
+//! Read-only Antigravity (AGY) customization discovery and finite asset planning.
+//!
+//! Follows AGY discovery boundaries (global `~/.gemini/AGENTS.md`, `~/.gemini/config/{rules,skills,plugins}`,
+//! and workspace `worktree_root..=cwd` `GEMINI.md`/`AGENTS.md` + `.agents`/`.agent`/`_agents`/`_agent`),
+//! excludes EverTrace's own managed plugin, and fails closed (`selections_observed = false`) on malformed,
+//! symlinked, unsafe-permission, or external/complex manifest configurations.
+
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+use evertrace_codex::{install::current_uid, inventory::InventoryParseError};
+use evertrace_domain::inventory::{
+    InventoryAssetKind, InventoryPathIdentity, InventorySourceScope,
+};
+use serde_json::Value;
+
+use crate::{
+    AGY_PLUGIN_NAME, SafeMetaError, ancestors_are_real_dirs, check_safe_dir, check_safe_file,
+    normalize_lexical_absolute,
+};
+
+pub const AGY_CONTEXT_FILENAMES: &[&str] = &["GEMINI.md", "AGENTS.md"];
+pub const AGY_WORKSPACE_AGENT_DIRS: &[&str] = &[".agents", ".agent", "_agents", "_agent"];
+pub const AGY_GLOBAL_CONFIG_FILE: &str = "config.json";
+pub const AGY_PLUGIN_MANIFEST_FILE: &str = "plugin.json";
+pub const AGY_SKILLS_MANIFEST_FILE: &str = "skills.json";
+pub const AGY_PLUGINS_MANIFEST_FILE: &str = "plugins.json";
+pub const AGY_RULES_MANIFEST_FILE: &str = "rules.json";
+
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_MANIFEST_ENTRIES: usize = 64;
+const MAX_PLUGINS_PER_DIR: usize = 128;
+const MAX_ANCESTOR_DEPTH: usize = 128;
+const MAX_PLUGIN_ID_CHARS: usize = 256;
+const ALT_PLUGIN_DIRS: [&str; 2] = [".antigravity-plugin", ".gemini-plugin"];
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum AgyResourceKind {
+    Rules,
+    Skills,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AgyManifestKind {
+    Skills,
+    Plugins,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AgyGlobalPluginConfig {
+    /// Plugin directory name -> explicit `enabled` override from `<config_dir>/config.json`.
+    pub plugins: BTreeMap<String, bool>,
+}
+
+impl AgyGlobalPluginConfig {
+    pub fn parse(bytes: &[u8]) -> Result<Self, InventoryParseError> {
+        let parsed = parse_json_object(bytes)?;
+        let mut config = Self::default();
+        if let Some(plugins_val) = parsed.get("plugins") {
+            let plugins_obj = plugins_val.as_object().ok_or(InventoryParseError)?;
+            if plugins_obj.len() > MAX_PLUGINS_PER_DIR * 2 {
+                return Err(InventoryParseError);
+            }
+            for (dir_name, entry_val) in plugins_obj {
+                if !valid_plugin_id(dir_name) {
+                    return Err(InventoryParseError);
+                }
+                let entry_obj = entry_val.as_object().ok_or(InventoryParseError)?;
+                if let Some(enabled_val) = entry_obj.get("enabled") {
+                    let enabled = enabled_val.as_bool().ok_or(InventoryParseError)?;
+                    config.plugins.insert(dir_name.clone(), enabled);
+                }
+            }
+        }
+        Ok(config)
+    }
+
+    pub fn plugin_enabled_override(&self, dir_name: &str) -> Option<bool> {
+        self.plugins.get(dir_name).copied()
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AgyPluginManifest {
+    pub name: Option<String>,
+    pub disabled: bool,
+}
+
+impl AgyPluginManifest {
+    pub fn parse(bytes: &[u8]) -> Result<Self, InventoryParseError> {
+        let parsed = parse_json_object(bytes)?;
+        let name = match parsed.get("name") {
+            None => None,
+            Some(value) => {
+                let text = value.as_str().ok_or(InventoryParseError)?;
+                if !valid_plugin_id(text) {
+                    return Err(InventoryParseError);
+                }
+                Some(text.to_owned())
+            }
+        };
+        let disabled = match parsed.get("disabled") {
+            None => false,
+            Some(value) => value.as_bool().ok_or(InventoryParseError)?,
+        };
+        Ok(Self { name, disabled })
+    }
+
+    pub fn is_evertrace_plugin(&self, dir_name: &str) -> bool {
+        dir_name == AGY_PLUGIN_NAME || self.name.as_deref() == Some(AGY_PLUGIN_NAME)
+    }
+
+    pub fn is_enabled(&self, dir_name: &str, global: Option<&AgyGlobalPluginConfig>) -> bool {
+        if self.is_evertrace_plugin(dir_name) {
+            return false;
+        }
+        global
+            .and_then(|cfg| cfg.plugin_enabled_override(dir_name))
+            .unwrap_or(!self.disabled)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AgyManifestSelection {
+    pub paths: Vec<PathBuf>,
+    pub observed: bool,
+}
+
+pub fn parse_agy_path_manifest(
+    bytes: &[u8],
+    kind: AgyManifestKind,
+    base_dir: &Path,
+    boundary_root: &Path,
+) -> Result<AgyManifestSelection, InventoryParseError> {
+    let _ = kind;
+    let base_dir = exact_normalized_abs(base_dir).ok_or(InventoryParseError)?;
+    let boundary_root = exact_normalized_abs(boundary_root).ok_or(InventoryParseError)?;
+    if !base_dir.starts_with(&boundary_root) {
+        return Err(InventoryParseError);
+    }
+    let parsed = parse_json_object(bytes)?;
+    let mut selection = AgyManifestSelection {
+        paths: Vec::new(),
+        observed: true,
+    };
+
+    for complex_key in ["inherits", "exclude", "include_only"] {
+        if let Some(value) = parsed.get(complex_key) {
+            let array = value.as_array().ok_or(InventoryParseError)?;
+            if !array.is_empty() {
+                selection.observed = false;
+            }
+        }
+    }
+
+    if let Some(entries_val) = parsed.get("entries") {
+        let entries = entries_val.as_array().ok_or(InventoryParseError)?;
+        if entries.len() > MAX_MANIFEST_ENTRIES {
+            return Err(InventoryParseError);
+        }
+        for entry in entries {
+            let obj = entry.as_object().ok_or(InventoryParseError)?;
+            for filter_key in ["include_only", "exclude"] {
+                if let Some(value) = obj.get(filter_key) {
+                    let array = value.as_array().ok_or(InventoryParseError)?;
+                    if !array.is_empty() {
+                        selection.observed = false;
+                    }
+                }
+            }
+            let raw_path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or(InventoryParseError)?;
+            if raw_path.is_empty()
+                || raw_path.len() > 1024
+                || raw_path.chars().any(char::is_control)
+            {
+                return Err(InventoryParseError);
+            }
+            if let Some(resolved) =
+                resolve_bounded_manifest_path(raw_path, &base_dir, &boundary_root)
+            {
+                if !selection.paths.contains(&resolved) {
+                    selection.paths.push(resolved);
+                }
+            } else {
+                selection.observed = false;
+            }
+        }
+    }
+    Ok(selection)
+}
+
+/// Returns true if `path` is inside `<config_dir>/plugins/evertrace` (EverTrace's own plugin).
+pub fn is_evertrace_plugin_dir(path: &Path, config_dir: &Path) -> bool {
+    path.starts_with(config_dir.join("plugins").join(AGY_PLUGIN_NAME))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgyAssetRootDescriptor {
+    pub scope: InventorySourceScope,
+    pub asset_kind: InventoryAssetKind,
+    pub resource_kind: AgyResourceKind,
+    pub root: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgyFiniteAssetPlan {
+    pub gemini_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub instruction_files: Vec<(InventorySourceScope, PathBuf)>,
+    pub roots: Vec<AgyAssetRootDescriptor>,
+    /// Inspected regular config/manifest files paired with the `InventoryPathIdentity`
+    /// observed during planning (`None` when absent), for TOCTOU `FileProof` verification.
+    pub inspected_files: Vec<(PathBuf, Option<InventoryPathIdentity>)>,
+    /// Inspected directories paired with the `InventoryPathIdentity` observed during planning
+    /// (`None` when absent), for TOCTOU `DirectoryProof` / absence-proof verification.
+    pub inspected_dirs: Vec<(PathBuf, Option<InventoryPathIdentity>)>,
+    /// Fail-closed: false when any global/workspace config, plugin metadata, path manifest,
+    /// symlink, or permission boundary could not be finitely and safely observed.
+    pub selections_observed: bool,
+}
+
+pub fn agy_finite_asset_plan(
+    config_dir: &Path,
+    worktree_root: &Path,
+    cwd: &Path,
+) -> Result<AgyFiniteAssetPlan, InventoryParseError> {
+    let config_dir = exact_normalized_abs(config_dir).ok_or(InventoryParseError)?;
+    let worktree_root = exact_normalized_abs(worktree_root).ok_or(InventoryParseError)?;
+    let cwd = exact_normalized_abs(cwd).ok_or(InventoryParseError)?;
+    if !cwd.starts_with(&worktree_root) {
+        return Err(InventoryParseError);
+    }
+    let gemini_dir = config_dir
+        .parent()
+        .filter(|parent| parent.file_name().is_some())
+        .ok_or(InventoryParseError)?
+        .to_path_buf();
+    let uid = current_uid().map_err(|_| InventoryParseError)?;
+    let allowed_uids = [uid];
+
+    let mut ancestor_dirs = Vec::new();
+    let mut cursor = Some(cwd.as_path());
+    while let Some(dir) = cursor {
+        ancestor_dirs.push(dir.to_path_buf());
+        if ancestor_dirs.len() > MAX_ANCESTOR_DEPTH {
+            return Err(InventoryParseError);
+        }
+        if dir == worktree_root.as_path() {
+            break;
+        }
+        cursor = dir.parent();
+    }
+    ancestor_dirs.reverse();
+
+    let mut plan = AgyFiniteAssetPlan {
+        gemini_dir: gemini_dir.clone(),
+        config_dir: config_dir.clone(),
+        instruction_files: Vec::new(),
+        roots: Vec::new(),
+        inspected_files: Vec::new(),
+        inspected_dirs: Vec::new(),
+        selections_observed: true,
+    };
+
+    // 1. Global customizations under `<gemini_dir>` and `<config_dir>`.
+    let mut global_cfg = AgyGlobalPluginConfig::default();
+    if !ancestors_are_real_dirs(&config_dir, true).unwrap_or(false) {
+        plan.selections_observed = false;
+        return Ok(plan);
+    }
+    match check_safe_dir(&config_dir, &allowed_uids) {
+        Ok(_) => {
+            if check_safe_dir(&gemini_dir, &allowed_uids).is_err() {
+                plan.selections_observed = false;
+                return Ok(plan);
+            }
+            push_instruction(
+                &mut plan.instruction_files,
+                InventorySourceScope::User,
+                gemini_dir.join("AGENTS.md"),
+            );
+            add_checked_root(
+                &mut plan,
+                InventorySourceScope::User,
+                InventoryAssetKind::Instruction,
+                AgyResourceKind::Rules,
+                config_dir.join("rules"),
+                &allowed_uids,
+            );
+            add_checked_root(
+                &mut plan,
+                InventorySourceScope::User,
+                InventoryAssetKind::Skill,
+                AgyResourceKind::Skills,
+                config_dir.join("skills"),
+                &allowed_uids,
+            );
+
+            let config_json = config_dir.join(AGY_GLOBAL_CONFIG_FILE);
+            match read_safe_optional_file(&config_json, &allowed_uids, MAX_MANIFEST_BYTES) {
+                Ok(Some((bytes, id))) => {
+                    push_inspected_entry(
+                        &mut plan.inspected_files,
+                        config_json,
+                        Some(id),
+                        &mut plan.selections_observed,
+                    );
+                    match AgyGlobalPluginConfig::parse(&bytes) {
+                        Ok(parsed) => global_cfg = parsed,
+                        Err(_) => plan.selections_observed = false,
+                    }
+                }
+                Ok(None) => push_inspected_entry(
+                    &mut plan.inspected_files,
+                    config_json,
+                    None,
+                    &mut plan.selections_observed,
+                ),
+                Err(_) => plan.selections_observed = false,
+            }
+
+            discover_plugins_dir(
+                &config_dir.join("plugins"),
+                &allowed_uids,
+                &global_cfg,
+                &mut plan,
+            );
+            inspect_manifest_files(
+                &config_dir,
+                &config_dir,
+                &config_dir,
+                InventorySourceScope::User,
+                &allowed_uids,
+                &global_cfg,
+                &mut plan,
+            );
+        }
+        Err(SafeMetaError::NotFound) => match check_safe_dir(&gemini_dir, &allowed_uids) {
+            Ok(_) => {
+                push_instruction(
+                    &mut plan.instruction_files,
+                    InventorySourceScope::User,
+                    gemini_dir.join("AGENTS.md"),
+                );
+                push_inspected_entry(
+                    &mut plan.inspected_dirs,
+                    config_dir.clone(),
+                    None,
+                    &mut plan.selections_observed,
+                );
+            }
+            Err(SafeMetaError::NotFound) => {
+                push_inspected_entry(
+                    &mut plan.inspected_dirs,
+                    gemini_dir.clone(),
+                    None,
+                    &mut plan.selections_observed,
+                );
+            }
+            Err(_) => {
+                plan.selections_observed = false;
+                return Ok(plan);
+            }
+        },
+        Err(_) => {
+            plan.selections_observed = false;
+            return Ok(plan);
+        }
+    }
+
+    // 2. Workspace / repository customizations along `worktree_root..=cwd`.
+    if !ancestors_are_real_dirs(&cwd, false).unwrap_or(false) {
+        plan.selections_observed = false;
+        return Ok(plan);
+    }
+    for dir in &ancestor_dirs {
+        if check_safe_dir(dir, &allowed_uids).is_err() {
+            plan.selections_observed = false;
+            return Ok(plan);
+        }
+        for filename in AGY_CONTEXT_FILENAMES {
+            push_instruction(
+                &mut plan.instruction_files,
+                InventorySourceScope::Repository,
+                dir.join(filename),
+            );
+        }
+        for dot_name in AGY_WORKSPACE_AGENT_DIRS {
+            let dot_dir = dir.join(dot_name);
+            match check_safe_dir(&dot_dir, &allowed_uids) {
+                Err(SafeMetaError::NotFound) => {
+                    push_inspected_entry(
+                        &mut plan.inspected_dirs,
+                        dot_dir,
+                        None,
+                        &mut plan.selections_observed,
+                    );
+                }
+                Err(_) => {
+                    plan.selections_observed = false;
+                }
+                Ok(meta) => {
+                    let Ok(dot_id) = metadata_identity(&meta) else {
+                        plan.selections_observed = false;
+                        continue;
+                    };
+                    push_inspected_entry(
+                        &mut plan.inspected_dirs,
+                        dot_dir.clone(),
+                        Some(dot_id),
+                        &mut plan.selections_observed,
+                    );
+                    add_checked_root(
+                        &mut plan,
+                        InventorySourceScope::Repository,
+                        InventoryAssetKind::Instruction,
+                        AgyResourceKind::Rules,
+                        dot_dir.join("rules"),
+                        &allowed_uids,
+                    );
+                    add_checked_root(
+                        &mut plan,
+                        InventorySourceScope::Repository,
+                        InventoryAssetKind::Skill,
+                        AgyResourceKind::Skills,
+                        dot_dir.join("skills"),
+                        &allowed_uids,
+                    );
+                    discover_plugins_dir(
+                        &dot_dir.join("plugins"),
+                        &allowed_uids,
+                        &global_cfg,
+                        &mut plan,
+                    );
+                    inspect_manifest_files(
+                        &dot_dir,
+                        dir,
+                        &worktree_root,
+                        InventorySourceScope::Repository,
+                        &allowed_uids,
+                        &global_cfg,
+                        &mut plan,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(plan)
+}
+
+fn discover_plugins_dir(
+    plugins_dir: &Path,
+    allowed_uids: &[u32],
+    global_cfg: &AgyGlobalPluginConfig,
+    plan: &mut AgyFiniteAssetPlan,
+) {
+    match check_safe_dir(plugins_dir, allowed_uids) {
+        Err(SafeMetaError::NotFound) => {
+            push_inspected_entry(
+                &mut plan.inspected_dirs,
+                plugins_dir.to_path_buf(),
+                None,
+                &mut plan.selections_observed,
+            );
+            return;
+        }
+        Err(_) => {
+            plan.selections_observed = false;
+            return;
+        }
+        Ok(meta) => {
+            let Ok(dir_id) = metadata_identity(&meta) else {
+                plan.selections_observed = false;
+                return;
+            };
+            push_inspected_entry(
+                &mut plan.inspected_dirs,
+                plugins_dir.to_path_buf(),
+                Some(dir_id),
+                &mut plan.selections_observed,
+            );
+        }
+    }
+
+    let Ok(read_dir) = fs::read_dir(plugins_dir) else {
+        plan.selections_observed = false;
+        return;
+    };
+    let mut entries = Vec::new();
+    for entry_result in read_dir {
+        if entries.len() >= MAX_PLUGINS_PER_DIR {
+            plan.selections_observed = false;
+            return;
+        }
+        let Ok(entry) = entry_result else {
+            plan.selections_observed = false;
+            return;
+        };
+        entries.push(entry);
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let os_name = entry.file_name();
+        let Some(dir_name) = os_name.to_str() else {
+            plan.selections_observed = false;
+            continue;
+        };
+        if dir_name.starts_with('.') {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            plan.selections_observed = false;
+            continue;
+        };
+        if file_type.is_symlink() {
+            plan.selections_observed = false;
+            continue;
+        }
+        if !file_type.is_dir() {
+            continue;
+        }
+        if !valid_plugin_id(dir_name) {
+            plan.selections_observed = false;
+            continue;
+        }
+        if dir_name == AGY_PLUGIN_NAME {
+            continue;
+        }
+        let plugin_dir = plugins_dir.join(dir_name);
+        let Ok(plugin_meta) = check_safe_dir(&plugin_dir, allowed_uids) else {
+            plan.selections_observed = false;
+            continue;
+        };
+        let Ok(plugin_dir_id) = metadata_identity(&plugin_meta) else {
+            plan.selections_observed = false;
+            continue;
+        };
+        let manifest_path = plugin_dir.join(AGY_PLUGIN_MANIFEST_FILE);
+        match read_safe_optional_file(&manifest_path, allowed_uids, MAX_MANIFEST_BYTES) {
+            Ok(None) => {
+                push_inspected_entry(
+                    &mut plan.inspected_files,
+                    manifest_path,
+                    None,
+                    &mut plan.selections_observed,
+                );
+                if has_alternate_plugin_manifest(&plugin_dir) {
+                    plan.selections_observed = false;
+                } else {
+                    push_inspected_entry(
+                        &mut plan.inspected_dirs,
+                        plugin_dir,
+                        Some(plugin_dir_id),
+                        &mut plan.selections_observed,
+                    );
+                }
+            }
+            Err(_) => {
+                plan.selections_observed = false;
+            }
+            Ok(Some((bytes, manifest_id))) => {
+                push_inspected_entry(
+                    &mut plan.inspected_files,
+                    manifest_path,
+                    Some(manifest_id),
+                    &mut plan.selections_observed,
+                );
+                match AgyPluginManifest::parse(&bytes) {
+                    Err(_) => {
+                        plan.selections_observed = false;
+                    }
+                    Ok(manifest) => {
+                        if !manifest.is_enabled(dir_name, Some(global_cfg)) {
+                            continue;
+                        }
+                        let scope = InventorySourceScope::Plugin {
+                            plugin_id: dir_name.to_owned(),
+                        };
+                        add_checked_root(
+                            plan,
+                            scope.clone(),
+                            InventoryAssetKind::Instruction,
+                            AgyResourceKind::Rules,
+                            plugin_dir.join("rules"),
+                            allowed_uids,
+                        );
+                        add_checked_root(
+                            plan,
+                            scope,
+                            InventoryAssetKind::Skill,
+                            AgyResourceKind::Skills,
+                            plugin_dir.join("skills"),
+                            allowed_uids,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn inspect_manifest_files(
+    manifest_dir: &Path,
+    base_dir: &Path,
+    boundary_root: &Path,
+    scope: InventorySourceScope,
+    allowed_uids: &[u32],
+    global_cfg: &AgyGlobalPluginConfig,
+    plan: &mut AgyFiniteAssetPlan,
+) {
+    let skills_manifest = manifest_dir.join(AGY_SKILLS_MANIFEST_FILE);
+    match read_safe_optional_file(&skills_manifest, allowed_uids, MAX_MANIFEST_BYTES) {
+        Ok(None) => push_inspected_entry(
+            &mut plan.inspected_files,
+            skills_manifest,
+            None,
+            &mut plan.selections_observed,
+        ),
+        Err(_) => plan.selections_observed = false,
+        Ok(Some((bytes, id))) => {
+            push_inspected_entry(
+                &mut plan.inspected_files,
+                skills_manifest,
+                Some(id),
+                &mut plan.selections_observed,
+            );
+            match parse_agy_path_manifest(&bytes, AgyManifestKind::Skills, base_dir, boundary_root)
+            {
+                Err(_) => plan.selections_observed = false,
+                Ok(selection) => {
+                    if !selection.observed {
+                        plan.selections_observed = false;
+                    }
+                    for candidate in selection.paths {
+                        if !ancestors_are_real_dirs(&candidate, true).unwrap_or(false) {
+                            plan.selections_observed = false;
+                            continue;
+                        }
+                        let Ok(resolved) = resolve_with_boundary_fallback(
+                            &candidate,
+                            base_dir,
+                            boundary_root,
+                            plan,
+                        ) else {
+                            plan.selections_observed = false;
+                            continue;
+                        };
+                        if !ancestors_are_real_dirs(&resolved, true).unwrap_or(false) {
+                            plan.selections_observed = false;
+                            continue;
+                        }
+                        add_checked_root(
+                            plan,
+                            scope.clone(),
+                            InventoryAssetKind::Skill,
+                            AgyResourceKind::Skills,
+                            resolved,
+                            allowed_uids,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let plugins_manifest = manifest_dir.join(AGY_PLUGINS_MANIFEST_FILE);
+    match read_safe_optional_file(&plugins_manifest, allowed_uids, MAX_MANIFEST_BYTES) {
+        Ok(None) => push_inspected_entry(
+            &mut plan.inspected_files,
+            plugins_manifest,
+            None,
+            &mut plan.selections_observed,
+        ),
+        Err(_) => plan.selections_observed = false,
+        Ok(Some((bytes, id))) => {
+            push_inspected_entry(
+                &mut plan.inspected_files,
+                plugins_manifest,
+                Some(id),
+                &mut plan.selections_observed,
+            );
+            match parse_agy_path_manifest(&bytes, AgyManifestKind::Plugins, base_dir, boundary_root)
+            {
+                Err(_) => plan.selections_observed = false,
+                Ok(selection) => {
+                    if !selection.observed {
+                        plan.selections_observed = false;
+                    }
+                    for candidate in selection.paths {
+                        if !ancestors_are_real_dirs(&candidate, true).unwrap_or(false) {
+                            plan.selections_observed = false;
+                            continue;
+                        }
+                        let Ok(resolved) = resolve_with_boundary_fallback(
+                            &candidate,
+                            base_dir,
+                            boundary_root,
+                            plan,
+                        ) else {
+                            plan.selections_observed = false;
+                            continue;
+                        };
+                        if !ancestors_are_real_dirs(&resolved, true).unwrap_or(false) {
+                            plan.selections_observed = false;
+                            continue;
+                        }
+                        if path_present_or_error(&resolved.join(AGY_PLUGIN_MANIFEST_FILE))
+                            || has_alternate_plugin_manifest(&resolved)
+                        {
+                            plan.selections_observed = false;
+                            continue;
+                        }
+                        discover_plugins_dir(&resolved, allowed_uids, global_cfg, plan);
+                    }
+                }
+            }
+        }
+    }
+
+    let rules_manifest = manifest_dir.join(AGY_RULES_MANIFEST_FILE);
+    match read_safe_optional_file(&rules_manifest, allowed_uids, MAX_MANIFEST_BYTES) {
+        Ok(None) => push_inspected_entry(
+            &mut plan.inspected_files,
+            rules_manifest,
+            None,
+            &mut plan.selections_observed,
+        ),
+        Err(_) => plan.selections_observed = false,
+        Ok(Some((bytes, id))) => {
+            push_inspected_entry(
+                &mut plan.inspected_files,
+                rules_manifest,
+                Some(id),
+                &mut plan.selections_observed,
+            );
+            if !is_empty_rules_manifest(&bytes) {
+                plan.selections_observed = false;
+            }
+        }
+    }
+}
+
+fn is_empty_rules_manifest(bytes: &[u8]) -> bool {
+    let Ok(parsed) = parse_json_object(bytes) else {
+        return false;
+    };
+    parsed.iter().all(|(key, value)| {
+        matches!(key.as_str(), "entries" | "inherits" | "rules")
+            && value.as_array().is_some_and(Vec::is_empty)
+    })
+}
+
+fn resolve_with_boundary_fallback(
+    candidate: &Path,
+    base_dir: &Path,
+    boundary_root: &Path,
+    plan: &mut AgyFiniteAssetPlan,
+) -> Result<PathBuf, ()> {
+    if base_dir == boundary_root {
+        return Ok(candidate.to_path_buf());
+    }
+    let Ok(rel) = candidate.strip_prefix(base_dir) else {
+        return Err(());
+    };
+    let fallback = boundary_root.join(rel);
+    match fs::symlink_metadata(candidate) {
+        Ok(_) => Ok(candidate.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if !ancestors_are_real_dirs(&fallback, true).unwrap_or(false) {
+                return Err(());
+            }
+            match fs::symlink_metadata(&fallback) {
+                Ok(_) => {
+                    push_inspected_entry(
+                        &mut plan.inspected_dirs,
+                        candidate.to_path_buf(),
+                        None,
+                        &mut plan.selections_observed,
+                    );
+                    Ok(fallback)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    push_inspected_entry(
+                        &mut plan.inspected_dirs,
+                        fallback,
+                        None,
+                        &mut plan.selections_observed,
+                    );
+                    Ok(candidate.to_path_buf())
+                }
+                Err(_) => Err(()),
+            }
+        }
+        Err(_) => Err(()),
+    }
+}
+
+fn path_present_or_error(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+fn has_alternate_plugin_manifest(plugin_dir: &Path) -> bool {
+    ALT_PLUGIN_DIRS
+        .iter()
+        .any(|rel| path_present_or_error(&plugin_dir.join(rel)))
+}
+
+fn add_checked_root(
+    plan: &mut AgyFiniteAssetPlan,
+    scope: InventorySourceScope,
+    asset_kind: InventoryAssetKind,
+    resource_kind: AgyResourceKind,
+    root: PathBuf,
+    allowed_uids: &[u32],
+) {
+    match check_safe_dir(&root, allowed_uids) {
+        Ok(_) | Err(SafeMetaError::NotFound) => {
+            let descriptor = AgyAssetRootDescriptor {
+                scope,
+                asset_kind,
+                resource_kind,
+                root,
+            };
+            if !plan.roots.contains(&descriptor) {
+                plan.roots.push(descriptor);
+            }
+        }
+        Err(_) => {
+            plan.selections_observed = false;
+        }
+    }
+}
+
+fn push_instruction(
+    list: &mut Vec<(InventorySourceScope, PathBuf)>,
+    scope: InventorySourceScope,
+    path: PathBuf,
+) {
+    if !list.iter().any(|(_, existing)| existing == &path) {
+        list.push((scope, path));
+    }
+}
+
+fn push_inspected_entry(
+    list: &mut Vec<(PathBuf, Option<InventoryPathIdentity>)>,
+    path: PathBuf,
+    identity: Option<InventoryPathIdentity>,
+    observed: &mut bool,
+) {
+    if let Some((_, existing)) = list.iter().find(|(p, _)| p == &path) {
+        if *existing != identity {
+            *observed = false;
+        }
+    } else {
+        list.push((path, identity));
+    }
+}
+
+fn metadata_identity(meta: &fs::Metadata) -> Result<InventoryPathIdentity, SafeMetaError> {
+    Ok(InventoryPathIdentity {
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.size(),
+        mtime_seconds: meta.mtime(),
+        mtime_nanoseconds: meta
+            .mtime_nsec()
+            .try_into()
+            .map_err(|_| SafeMetaError::InvalidType)?,
+        ctime_seconds: meta.ctime(),
+        ctime_nanoseconds: meta
+            .ctime_nsec()
+            .try_into()
+            .map_err(|_| SafeMetaError::InvalidType)?,
+    })
+}
+
+fn parse_json_object(bytes: &[u8]) -> Result<serde_json::Map<String, Value>, InventoryParseError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| InventoryParseError)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let parsed: Value = serde_json::from_str(text).map_err(|_| InventoryParseError)?;
+    parsed.as_object().cloned().ok_or(InventoryParseError)
+}
+
+fn read_safe_optional_file(
+    path: &Path,
+    allowed_uids: &[u32],
+    max_bytes: u64,
+) -> Result<Option<(Vec<u8>, InventoryPathIdentity)>, SafeMetaError> {
+    let meta = match check_safe_file(path, allowed_uids) {
+        Ok(meta) => meta,
+        Err(SafeMetaError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if meta.len() > max_bytes {
+        return Err(SafeMetaError::InvalidType);
+    }
+    let before = metadata_identity(&meta)?;
+    let bytes = fs::read(path).map_err(|_| SafeMetaError::Io)?;
+    let after = metadata_identity(&check_safe_file(path, allowed_uids)?)?;
+    if before != after || bytes.len() as u64 != meta.len() {
+        return Err(SafeMetaError::InvalidType);
+    }
+    Ok(Some((bytes, before)))
+}
+
+fn resolve_bounded_manifest_path(
+    raw: &str,
+    base_dir: &Path,
+    boundary_root: &Path,
+) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed == "~"
+        || trimmed.starts_with("~/")
+        || trimmed.contains('\\')
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+        || trimmed.contains('[')
+        || trimmed.contains('{')
+        || trimmed.starts_with("http:")
+        || trimmed.starts_with("https:")
+        || trimmed.starts_with("git:")
+        || trimmed.starts_with("ssh:")
+        || trimmed.starts_with("npm:")
+        || trimmed.starts_with("github:")
+        || trimmed.starts_with("file:")
+    {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for segment in trimmed.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => return None,
+            other => rel.push(other),
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let joined = base_dir.join(rel);
+    let normalized = normalize_lexical_absolute(joined.to_str()?)?;
+    normalized.starts_with(boundary_root).then_some(normalized)
+}
+
+fn exact_normalized_abs(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    let normalized = normalize_lexical_absolute(raw)?;
+    (normalized.as_path() == path).then_some(normalized)
+}
+
+fn valid_plugin_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= MAX_PLUGIN_ID_CHARS
+        && !value.chars().any(char::is_control)
+        && !value.contains('/')
+        && !value.contains('\\')
+        && value != "."
+        && value != ".."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn mkdir_700(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn write_600(path: &Path, content: &[u8]) {
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn global_and_workspace_discovery_filters_disabled_and_evertrace_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let gemini = dir.path().join(".gemini");
+        let cfg = gemini.join("config");
+        let plugins = cfg.join("plugins");
+        let repo = dir.path().join("repo");
+        let sub = repo.join("crates/app");
+        for d in [
+            &gemini,
+            &cfg,
+            &cfg.join("rules"),
+            &cfg.join("skills"),
+            &plugins,
+            &repo,
+            &repo.join("crates"),
+            &sub,
+            &repo.join(".agents"),
+            &repo.join(".agents/rules"),
+            &repo.join(".agents/skills"),
+            &repo.join(".agents/plugins"),
+            &sub.join("_agent"),
+            &sub.join("_agent/skills"),
+            &repo.join("shared-skills"),
+        ] {
+            mkdir_700(d);
+        }
+
+        // Global config.json disables `off-by-cfg`, re-enables `on-by-cfg`, and tries to enable `evertrace`.
+        write_600(
+            &cfg.join("config.json"),
+            br#"{
+                "plugins": {
+                    "off-by-cfg": { "enabled": false },
+                    "on-by-cfg": { "enabled": true },
+                    "evertrace": { "enabled": true }
+                }
+            }"#,
+        );
+
+        // 1. EverTrace own plugin by dir name -> ALWAYS excluded.
+        mkdir_700(&plugins.join("evertrace"));
+        write_600(
+            &plugins.join("evertrace/plugin.json"),
+            br#"{"name":"evertrace"}"#,
+        );
+        // 2. EverTrace own plugin by manifest name in renamed dir -> ALWAYS excluded.
+        mkdir_700(&plugins.join("evertrace-copy"));
+        write_600(
+            &plugins.join("evertrace-copy/plugin.json"),
+            br#"{"name":"evertrace"}"#,
+        );
+        // 3. Disabled via config.json -> excluded.
+        mkdir_700(&plugins.join("off-by-cfg"));
+        write_600(
+            &plugins.join("off-by-cfg/plugin.json"),
+            br#"{"name":"off-by-cfg"}"#,
+        );
+        // 4. Disabled via plugin.json -> excluded.
+        mkdir_700(&plugins.join("off-by-manifest"));
+        write_600(
+            &plugins.join("off-by-manifest/plugin.json"),
+            br#"{"name":"off-by-manifest","disabled":true}"#,
+        );
+        // 5. Shipped disabled in plugin.json, explicitly enabled in config.json -> INCLUDED.
+        mkdir_700(&plugins.join("on-by-cfg"));
+        write_600(
+            &plugins.join("on-by-cfg/plugin.json"),
+            br#"{"name":"on-by-cfg","disabled":true}"#,
+        );
+        // 6. Standard enabled global plugin -> INCLUDED.
+        mkdir_700(&plugins.join("alpha"));
+        write_600(&plugins.join("alpha/plugin.json"), br#"{"name":"alpha"}"#);
+
+        // Workspace plugin + workspace skills.json pointing to an in-worktree directory.
+        mkdir_700(&repo.join(".agents/plugins/team-kit"));
+        write_600(
+            &repo.join(".agents/plugins/team-kit/plugin.json"),
+            br#"{"name":"team-kit"}"#,
+        );
+        write_600(
+            &repo.join(".agents/skills.json"),
+            br#"{"entries":[{"path":"shared-skills"}]}"#,
+        );
+
+        let plan = agy_finite_asset_plan(&cfg, &repo, &sub).unwrap();
+        assert!(plan.selections_observed);
+        assert_eq!(plan.gemini_dir, gemini);
+        assert_eq!(plan.config_dir, cfg);
+
+        // Instruction files include global AGENTS.md + ancestor GEMINI.md/AGENTS.md along repo..=sub.
+        assert!(
+            plan.instruction_files
+                .contains(&(InventorySourceScope::User, gemini.join("AGENTS.md"),))
+        );
+        for ancestor in [&repo, &repo.join("crates"), &sub] {
+            assert!(
+                plan.instruction_files
+                    .contains(&(InventorySourceScope::Repository, ancestor.join("GEMINI.md"),))
+            );
+            assert!(
+                plan.instruction_files
+                    .contains(&(InventorySourceScope::Repository, ancestor.join("AGENTS.md"),))
+            );
+        }
+
+        // Global + enabled plugins + workspace roots present.
+        let root_paths: Vec<(&InventorySourceScope, &PathBuf)> =
+            plan.roots.iter().map(|r| (&r.scope, &r.root)).collect();
+        assert!(root_paths.contains(&(&InventorySourceScope::User, &cfg.join("rules"))));
+        assert!(root_paths.contains(&(&InventorySourceScope::User, &cfg.join("skills"))));
+        assert!(root_paths.contains(&(
+            &InventorySourceScope::Plugin {
+                plugin_id: "alpha".into()
+            },
+            &plugins.join("alpha/skills"),
+        )));
+        assert!(root_paths.contains(&(
+            &InventorySourceScope::Plugin {
+                plugin_id: "on-by-cfg".into()
+            },
+            &plugins.join("on-by-cfg/rules"),
+        )));
+        assert!(root_paths.contains(&(
+            &InventorySourceScope::Plugin {
+                plugin_id: "team-kit".into()
+            },
+            &repo.join(".agents/plugins/team-kit/skills"),
+        )));
+        assert!(root_paths.contains(&(
+            &InventorySourceScope::Repository,
+            &sub.join("_agent/skills"),
+        )));
+        assert!(root_paths.contains(&(
+            &InventorySourceScope::Repository,
+            &repo.join("shared-skills"),
+        )));
+
+        // Disabled and EverTrace self plugins must NEVER appear in roots.
+        for excluded in [
+            "evertrace",
+            "evertrace-copy",
+            "off-by-cfg",
+            "off-by-manifest",
+        ] {
+            assert!(
+                !plan.roots.iter().any(|r| {
+                    matches!(&r.scope, InventorySourceScope::Plugin { plugin_id } if plugin_id == excluded)
+                        || r.root.starts_with(plugins.join(excluded))
+                }),
+                "unexpectedly included excluded plugin: {excluded}"
+            );
+        }
+        assert!(is_evertrace_plugin_dir(
+            &plugins.join("evertrace/rules/AGENTS.md"),
+            &cfg
+        ));
+        assert!(!is_evertrace_plugin_dir(
+            &plugins.join("alpha/rules/AGENTS.md"),
+            &cfg
+        ));
+
+        // Verify pre-plan TOCTOU identities captured for present & absent files/dirs.
+        assert!(
+            plan.inspected_files
+                .iter()
+                .any(|(p, id)| p == &cfg.join("config.json") && id.is_some())
+        );
+        assert!(
+            plan.inspected_files
+                .iter()
+                .any(|(p, id)| p == &cfg.join("skills.json") && id.is_none())
+        );
+        assert!(
+            plan.inspected_dirs
+                .iter()
+                .any(|(p, id)| p == &plugins && id.is_some())
+        );
+        assert!(
+            plan.inspected_dirs
+                .iter()
+                .any(|(p, id)| p == &repo.join(".agent") && id.is_none())
+        );
+
+        // Manifest-less subdir in plugins/ is pinned in inspected_dirs, and boundary fallback
+        // records absent sibling dirs for invalidation.
+        let empty_sub = plugins.join("no-manifest-dir");
+        mkdir_700(&empty_sub);
+        write_600(
+            &sub.join("_agent/skills.json"),
+            br#"{"entries":[{"path":"shared-skills"},{"path":"absent-skills"}]}"#,
+        );
+        let plan2 = agy_finite_asset_plan(&cfg, &repo, &sub).unwrap();
+        assert!(plan2.selections_observed);
+        assert!(
+            plan2
+                .inspected_dirs
+                .iter()
+                .any(|(p, id)| p == &empty_sub && id.is_some())
+        );
+        // Fallback hit (`repo/shared-skills`) pins absent shadowing `sub/shared-skills`.
+        assert!(
+            plan2
+                .inspected_dirs
+                .iter()
+                .any(|(p, id)| p == &sub.join("shared-skills") && id.is_none())
+        );
+        // Both absent pins absent fallback `repo/absent-skills`.
+        assert!(
+            plan2
+                .inspected_dirs
+                .iter()
+                .any(|(p, id)| p == &repo.join("absent-skills") && id.is_none())
+        );
+    }
+
+    #[test]
+    fn fails_closed_on_malformed_config_unsafe_permissions_symlinks_and_external_manifests() {
+        // 1. Malformed global config.json -> selections_observed = false.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let cfg = dir.path().join(".gemini/config");
+            let repo = dir.path().join("repo");
+            mkdir_700(&dir.path().join(".gemini"));
+            mkdir_700(&cfg);
+            mkdir_700(&repo);
+            write_600(&cfg.join("config.json"), b"{not-json");
+            let plan = agy_finite_asset_plan(&cfg, &repo, &repo).unwrap();
+            assert!(!plan.selections_observed);
+        }
+
+        // 2. World-writable plugin.json -> selections_observed = false.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let cfg = dir.path().join(".gemini/config");
+            let repo = dir.path().join("repo");
+            let pdir = cfg.join("plugins/unsafe-plug");
+            mkdir_700(&dir.path().join(".gemini"));
+            mkdir_700(&cfg);
+            mkdir_700(&cfg.join("plugins"));
+            mkdir_700(&pdir);
+            mkdir_700(&repo);
+            let manifest = pdir.join("plugin.json");
+            write_600(&manifest, br#"{"name":"unsafe-plug"}"#);
+            fs::set_permissions(&manifest, fs::Permissions::from_mode(0o666)).unwrap();
+            let plan = agy_finite_asset_plan(&cfg, &repo, &repo).unwrap();
+            assert!(!plan.selections_observed);
+        }
+
+        // 3. Symlinked `.agents` directory -> selections_observed = false.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let cfg = dir.path().join(".gemini/config");
+            let repo = dir.path().join("repo");
+            let outside = dir.path().join("outside");
+            mkdir_700(&dir.path().join(".gemini"));
+            mkdir_700(&cfg);
+            mkdir_700(&repo);
+            mkdir_700(&outside);
+            symlink(&outside, repo.join(".agents")).unwrap();
+            let plan = agy_finite_asset_plan(&cfg, &repo, &repo).unwrap();
+            assert!(!plan.selections_observed);
+        }
+
+        // 4. External/traversal/inherited `skills.json` -> selections_observed = false.
+        for bad_manifest in [
+            br#"{"entries":[{"path":"../escape"}]}"#.as_slice(),
+            br#"{"entries":[{"path":"/etc/skills"}]}"#.as_slice(),
+            br#"{"entries":[{"path":"~/shared"}]}"#.as_slice(),
+            br#"{"inherits":[{"path":"/tmp/other.json"}]}"#.as_slice(),
+            br#"{"entries":[{"path":"local","exclude":["exp-.*"]}]}"#.as_slice(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let cfg = dir.path().join(".gemini/config");
+            let repo = dir.path().join("repo");
+            mkdir_700(&dir.path().join(".gemini"));
+            mkdir_700(&cfg);
+            mkdir_700(&repo);
+            mkdir_700(&repo.join(".agents"));
+            write_600(&repo.join(".agents/skills.json"), bad_manifest);
+            let plan = agy_finite_asset_plan(&cfg, &repo, &repo).unwrap();
+            assert!(
+                !plan.selections_observed,
+                "expected fail-closed for {}",
+                String::from_utf8_lossy(bad_manifest)
+            );
+        }
+
+        // 5. plugins.json pointing at a single alternate-layout plugin fails closed.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let cfg = dir.path().join(".gemini/config");
+            let repo = dir.path().join("repo");
+            let alt_plug = repo.join("alt-plugin");
+            mkdir_700(&dir.path().join(".gemini"));
+            mkdir_700(&cfg);
+            mkdir_700(&repo);
+            mkdir_700(&repo.join(".agents"));
+            mkdir_700(&alt_plug);
+            mkdir_700(&alt_plug.join(".antigravity-plugin"));
+            write_600(
+                &repo.join(".agents/plugins.json"),
+                br#"{"entries":[{"path":"alt-plugin"}]}"#,
+            );
+            let plan = agy_finite_asset_plan(&cfg, &repo, &repo).unwrap();
+            assert!(!plan.selections_observed);
+        }
+
+        // 6. Out-of-worktree cwd rejected with InventoryParseError.
+        assert_eq!(
+            agy_finite_asset_plan(
+                Path::new("/home/u/.gemini/config"),
+                Path::new("/home/u/repo"),
+                Path::new("/home/u/other"),
+            ),
+            Err(InventoryParseError)
+        );
+    }
+}
