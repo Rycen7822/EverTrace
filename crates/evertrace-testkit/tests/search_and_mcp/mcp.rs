@@ -1470,3 +1470,295 @@ async fn real_store_scope_union_and_four_actions_preserve_authority_boundaries()
             && row.current_revision_id.as_deref() == Some(proposal_revision_ref.as_str())
     }));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_daemon_issue_mcp_binding_bound_cwd_selects_bound_repository_over_plugin_cwd() {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        process::{Command as ProcessCommand, Stdio},
+        time::Instant,
+    };
+
+    use evertrace_domain::config::EffectiveConfig;
+    use evertrace_protocol::{LocalClient, command::McpCallCommand, request_health};
+
+    let temp = TempDir::new().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let bound_repo_dir = temp.path().join("bound-repo");
+    let plugin_repo_dir = temp.path().join("plugin-repo");
+    fs::create_dir(&bound_repo_dir).unwrap();
+    fs::create_dir(&plugin_repo_dir).unwrap();
+    let bound_path = bound_repo_dir.display().to_string();
+    let plugin_path = plugin_repo_dir.display().to_string();
+
+    let adapter = temp.path().join("adapter");
+    let dated = adapter.join("sessions/2026/09/09");
+    fs::create_dir_all(&dated).unwrap();
+    fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+    let session = "019d0000-0000-7000-8000-000000000099";
+    let transcript = dated.join(format!("rollout-2026-09-09T00-00-00-{session}.jsonl"));
+    fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "ordinal": 0,
+                "timestamp": "2026-09-09T00:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": session,
+                    "session_id": session,
+                    "cwd": bound_path,
+                    "originator": "codex_cli_rs",
+                    "model_provider": "test",
+                    "git": null
+                }
+            })
+        ),
+    )
+    .unwrap();
+    fs::write(
+        adapter.join("config.toml"),
+        format!(
+            "[projects.{}]\ntrust_level = \"trusted\"\n[projects.{}]\ntrust_level = \"trusted\"\n",
+            serde_json::to_string(&bound_path).unwrap(),
+            serde_json::to_string(&plugin_path).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let data_root = temp.path().join("data");
+    let default = EffectiveConfig::default();
+    let mut source = default.config().clone();
+    source.runtime.data_dir = data_root.to_string_lossy().into_owned();
+    source.llm.enabled = false;
+    let config = EffectiveConfig::new(source).unwrap();
+    let config_path = temp.path().join("evertrace.toml");
+    fs::write(&config_path, config.to_toml().unwrap()).unwrap();
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    fs::create_dir_all(&data_root).unwrap();
+    fs::set_permissions(&data_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = evertrace_engine::publish_recovery_runtime(&data_root, &config, None).unwrap();
+    DeviceKeyStore::new(&runtime.device_key_dir)
+        .load_or_create()
+        .unwrap();
+    let writer = open_writer(&data_root).await.unwrap();
+    let (handle, writer_task) = spawn_writer(writer, 8).unwrap();
+
+    let bound_repo_id = RepositoryId::new_v7();
+    let plugin_repo_id = RepositoryId::new_v7();
+    for (seq, repo_val) in [
+        (1, repository(bound_repo_id, &bound_path)),
+        (2, repository(plugin_repo_id, &plugin_path)),
+    ] {
+        handle
+            .commit(
+                JournalCommand::new(
+                    CommandId::new_v7(),
+                    vec![JournalEventDraft::runtime(
+                        seq,
+                        config.hash(),
+                        "bound-cwd-test-v1",
+                        JournalPayload::RepositoryInstanceRecorded(Box::new(repo_val)),
+                    )],
+                )
+                .unwrap(),
+                seq,
+            )
+            .await
+            .unwrap();
+    }
+    let mut capture = CaptureRuntime::open(runtime.clone()).unwrap();
+    capture
+        .capture(capture_input("bound-ev", 1, None, Some(bound_repo_id)))
+        .unwrap();
+    capture
+        .capture(capture_input("plugin-ev", 2, None, Some(plugin_repo_id)))
+        .unwrap();
+    drop(capture);
+    assert_eq!(
+        EvidenceIngestor::new(
+            runtime.clone(),
+            handle.clone(),
+            config.hash(),
+            "bound-cwd-test-v1"
+        )
+        .unwrap()
+        .drain_once()
+        .await
+        .unwrap()
+        .committed_frames,
+        2
+    );
+    let (bound_atom_cmd, bound_rev) = atom_command(
+        "bound-ev",
+        "sharedboundneedle BOUND_REPO_MARKER",
+        AtomScope::Repository {
+            repository_instance_id: bound_repo_id,
+        },
+        3,
+    );
+    let (plugin_atom_cmd, plugin_rev) = atom_command(
+        "plugin-ev",
+        "sharedboundneedle PLUGIN_REPO_MARKER",
+        AtomScope::Repository {
+            repository_instance_id: plugin_repo_id,
+        },
+        4,
+    );
+    handle.commit(bound_atom_cmd, 3).await.unwrap();
+    handle.commit(plugin_atom_cmd, 4).await.unwrap();
+    handle.project().await.unwrap();
+    handle.shutdown().await.unwrap();
+    writer_task.await.unwrap().unwrap();
+
+    struct DaemonGuard(std::process::Child);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let daemon_bin = evertrace_testkit::harness::package_bin_dir().join("evertraced");
+    let mut daemon = DaemonGuard(
+        ProcessCommand::new(&daemon_bin)
+            .arg("--config")
+            .arg(&config_path)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn real evertraced daemon"),
+    );
+    let socket = data_root.join("runtime/evertraced-v1.sock");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !request_health(&socket, env!("CARGO_PKG_VERSION"), Duration::from_secs(2))
+        .await
+        .is_ok_and(|h| h.validate())
+    {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "evertraced exited early"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for evertraced socket"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut hook = LocalClient::connect(
+        &socket,
+        "bound-cwd-hook",
+        ClientKind::Hook,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let Response::McpBindingIssued(grant) = hook
+        .request(
+            RequestId::new_v7(),
+            Command::IssueMcpBinding(McpBindingIssueCommand {
+                session_id: session.into(),
+                turn_id: "turn-bound".into(),
+                tool_use_id: "tool-bound".into(),
+                agent_id: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                bound_cwd: Some(bound_path.clone()),
+                original_input: McpToolInput {
+                    action: McpAction::Search,
+                    workspace: "@active".into(),
+                    input: "sharedboundneedle".into(),
+                    refs: Vec::new(),
+                },
+                launcher_protocol_revision: BINDING_PROTOCOL_REVISION,
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected McpBindingIssued response");
+    };
+
+    let mut mcp = LocalClient::connect(
+        &socket,
+        "bound-cwd-mcp",
+        ClientKind::Mcp,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let Response::McpResult(bound_result) = mcp
+        .request(
+            RequestId::new_v7(),
+            Command::McpCall(McpCallCommand {
+                input: McpToolInput {
+                    action: McpAction::Search,
+                    workspace: grant.bound_workspace,
+                    input: "sharedboundneedle".into(),
+                    refs: Vec::new(),
+                },
+                client_cwd: plugin_path.clone(),
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected McpResult response for bound_cwd search");
+    };
+    let collect_revs = |result: &evertrace_protocol::envelope::McpResultEnvelope| -> Vec<String> {
+        result
+            .items
+            .normative_constraints
+            .iter()
+            .chain(&result.items.procedures)
+            .chain(&result.items.evidence)
+            .filter_map(|item| item.object_revision_ref.clone())
+            .collect()
+    };
+    let bound_revs = collect_revs(&bound_result);
+    assert!(
+        bound_revs.iter().any(|rev| rev == &bound_rev.to_string()),
+        "real daemon must select bound_cwd repository rather than plugin client_cwd: {bound_result:?}"
+    );
+    assert!(
+        bound_revs.iter().all(|rev| rev != &plugin_rev.to_string()),
+        "bound_cwd search must not leak plugin client_cwd repository: {bound_result:?}"
+    );
+
+    // Control check: an unbound @active call with plugin_path selects plugin_repo, proving bound_cwd drove selection.
+    let Response::McpResult(unbound_result) = mcp
+        .request(
+            RequestId::new_v7(),
+            Command::McpCall(McpCallCommand {
+                input: McpToolInput {
+                    action: McpAction::Search,
+                    workspace: "@active".into(),
+                    input: "sharedboundneedle".into(),
+                    refs: Vec::new(),
+                },
+                client_cwd: plugin_path,
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected McpResult response for unbound control search");
+    };
+    let unbound_revs = collect_revs(&unbound_result);
+    assert!(
+        unbound_revs
+            .iter()
+            .any(|rev| rev == &plugin_rev.to_string()),
+        "control unbound search should select plugin client_cwd repository: {unbound_result:?}"
+    );
+    assert!(
+        unbound_revs.iter().all(|rev| rev != &bound_rev.to_string()),
+        "control unbound search must stay scoped to plugin client_cwd repository: {unbound_result:?}"
+    );
+
+    drop(daemon);
+}

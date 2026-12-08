@@ -7,9 +7,11 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use evertrace_codex::{install::current_uid, inventory::InventoryParseError};
@@ -215,12 +217,54 @@ pub struct AgyAssetRootDescriptor {
     pub root: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AgyPlanError {
+    Invalid,
+    Budget,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AgyPlanBudget {
+    pub remaining_bytes: u64,
+    pub remaining_items: u32,
+    pub deadline: Instant,
+}
+
+impl AgyPlanBudget {
+    fn check_time(&self) -> Result<(), AgyPlanError> {
+        if Instant::now() >= self.deadline {
+            return Err(AgyPlanError::Budget);
+        }
+        Ok(())
+    }
+
+    fn consume_item(&mut self) -> Result<(), AgyPlanError> {
+        self.check_time()?;
+        self.remaining_items = self
+            .remaining_items
+            .checked_sub(1)
+            .ok_or(AgyPlanError::Budget)?;
+        Ok(())
+    }
+
+    fn consume_bytes(&mut self, len: u64) -> Result<(), AgyPlanError> {
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(len)
+            .ok_or(AgyPlanError::Budget)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgyFiniteAssetPlan {
     pub gemini_dir: PathBuf,
     pub config_dir: PathBuf,
     pub instruction_files: Vec<(InventorySourceScope, PathBuf)>,
     pub roots: Vec<AgyAssetRootDescriptor>,
+    /// Plugin directories (EverTrace own plugin, renamed EverTrace manifests, or disabled plugins)
+    /// that recursive skill scans must skip even when an ancestor directory is listed in `skills.json`.
+    pub excluded_plugin_dirs: Vec<PathBuf>,
     /// Inspected regular config/manifest files paired with the `InventoryPathIdentity`
     /// observed during planning (`None` when absent), for TOCTOU `FileProof` verification.
     pub inspected_files: Vec<(PathBuf, Option<InventoryPathIdentity>)>,
@@ -237,27 +281,43 @@ pub fn agy_finite_asset_plan(
     worktree_root: &Path,
     cwd: &Path,
 ) -> Result<AgyFiniteAssetPlan, InventoryParseError> {
+    let mut budget = AgyPlanBudget {
+        remaining_bytes: 32 * 1024 * 1024,
+        remaining_items: 8192,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    agy_finite_asset_plan_with_budget(config_dir, worktree_root, cwd, &mut budget)
+        .map_err(|_| InventoryParseError)
+}
+
+pub fn agy_finite_asset_plan_with_budget(
+    config_dir: &Path,
+    worktree_root: &Path,
+    cwd: &Path,
+    budget: &mut AgyPlanBudget,
+) -> Result<AgyFiniteAssetPlan, AgyPlanError> {
+    budget.check_time()?;
     let config_dir = config_dir
         .to_str()
         .and_then(normalize_lexical_absolute)
-        .ok_or(InventoryParseError)?;
+        .ok_or(AgyPlanError::Invalid)?;
     let worktree_root = worktree_root
         .to_str()
         .and_then(normalize_lexical_absolute)
-        .ok_or(InventoryParseError)?;
+        .ok_or(AgyPlanError::Invalid)?;
     let cwd = cwd
         .to_str()
         .and_then(normalize_lexical_absolute)
-        .ok_or(InventoryParseError)?;
+        .ok_or(AgyPlanError::Invalid)?;
     if !cwd.starts_with(&worktree_root) {
-        return Err(InventoryParseError);
+        return Err(AgyPlanError::Invalid);
     }
     let gemini_dir = config_dir
         .parent()
         .filter(|parent| parent.file_name().is_some())
-        .ok_or(InventoryParseError)?
+        .ok_or(AgyPlanError::Invalid)?
         .to_path_buf();
-    let uid = current_uid().map_err(|_| InventoryParseError)?;
+    let uid = current_uid().map_err(|_| AgyPlanError::Invalid)?;
     let allowed_uids = [uid];
 
     let mut ancestor_dirs = Vec::new();
@@ -265,7 +325,7 @@ pub fn agy_finite_asset_plan(
     while let Some(dir) = cursor {
         ancestor_dirs.push(dir.to_path_buf());
         if ancestor_dirs.len() > MAX_ANCESTOR_DEPTH {
-            return Err(InventoryParseError);
+            return Err(AgyPlanError::Invalid);
         }
         if dir == worktree_root.as_path() {
             break;
@@ -279,6 +339,7 @@ pub fn agy_finite_asset_plan(
         config_dir: config_dir.clone(),
         instruction_files: Vec::new(),
         roots: Vec::new(),
+        excluded_plugin_dirs: vec![config_dir.join("plugins").join(AGY_PLUGIN_NAME)],
         inspected_files: Vec::new(),
         inspected_dirs: Vec::new(),
         selections_observed: true,
@@ -309,7 +370,9 @@ pub fn agy_finite_asset_plan(
             );
 
             let config_json = config_dir.join(AGY_GLOBAL_CONFIG_FILE);
-            if let Some(bytes) = inspect_optional_file(config_json, &allowed_uids, &mut plan) {
+            if let Some(bytes) =
+                inspect_optional_file(config_json, &allowed_uids, &mut plan, budget)?
+            {
                 match AgyGlobalPluginConfig::parse(&bytes) {
                     Ok(parsed) => global_cfg = parsed,
                     Err(_) => plan.selections_observed = false,
@@ -321,7 +384,8 @@ pub fn agy_finite_asset_plan(
                 &allowed_uids,
                 &global_cfg,
                 &mut plan,
-            );
+                budget,
+            )?;
             inspect_manifest_files(
                 &config_dir,
                 &config_dir,
@@ -330,7 +394,8 @@ pub fn agy_finite_asset_plan(
                 &allowed_uids,
                 &global_cfg,
                 &mut plan,
-            );
+                budget,
+            )?;
         }
         Err(SafeMetaError::NotFound) => match check_safe_dir(&gemini_dir, &allowed_uids) {
             Ok(_) => {
@@ -371,6 +436,7 @@ pub fn agy_finite_asset_plan(
         return Ok(plan);
     }
     for dir in &ancestor_dirs {
+        budget.check_time()?;
         if check_safe_dir(dir, &allowed_uids).is_err() {
             plan.selections_observed = false;
             return Ok(plan);
@@ -383,6 +449,7 @@ pub fn agy_finite_asset_plan(
             );
         }
         for dot_name in AGY_WORKSPACE_AGENT_DIRS {
+            budget.check_time()?;
             let dot_dir = dir.join(dot_name);
             match check_safe_dir(&dot_dir, &allowed_uids) {
                 Err(SafeMetaError::NotFound) => {
@@ -418,7 +485,8 @@ pub fn agy_finite_asset_plan(
                         &allowed_uids,
                         &global_cfg,
                         &mut plan,
-                    );
+                        budget,
+                    )?;
                     inspect_manifest_files(
                         &dot_dir,
                         dir,
@@ -427,7 +495,8 @@ pub fn agy_finite_asset_plan(
                         &allowed_uids,
                         &global_cfg,
                         &mut plan,
-                    );
+                        budget,
+                    )?;
                 }
             }
         }
@@ -441,7 +510,9 @@ fn discover_plugins_dir(
     allowed_uids: &[u32],
     global_cfg: &AgyGlobalPluginConfig,
     plan: &mut AgyFiniteAssetPlan,
-) {
+    budget: &mut AgyPlanBudget,
+) -> Result<(), AgyPlanError> {
+    budget.consume_item()?;
     match check_safe_dir(plugins_dir, allowed_uids) {
         Err(SafeMetaError::NotFound) => {
             push_inspected_entry(
@@ -450,16 +521,16 @@ fn discover_plugins_dir(
                 None,
                 &mut plan.selections_observed,
             );
-            return;
+            return Ok(());
         }
         Err(_) => {
             plan.selections_observed = false;
-            return;
+            return Ok(());
         }
         Ok(meta) => {
             let Ok(dir_id) = metadata_identity(&meta) else {
                 plan.selections_observed = false;
-                return;
+                return Ok(());
             };
             push_inspected_entry(
                 &mut plan.inspected_dirs,
@@ -472,23 +543,25 @@ fn discover_plugins_dir(
 
     let Ok(read_dir) = fs::read_dir(plugins_dir) else {
         plan.selections_observed = false;
-        return;
+        return Ok(());
     };
     let mut entries = Vec::new();
     for entry_result in read_dir {
+        budget.check_time()?;
         if entries.len() >= MAX_PLUGINS_PER_DIR {
             plan.selections_observed = false;
-            return;
+            return Ok(());
         }
         let Ok(entry) = entry_result else {
             plan.selections_observed = false;
-            return;
+            return Ok(());
         };
         entries.push(entry);
     }
     entries.sort_by_key(|entry| entry.file_name());
 
     for entry in entries {
+        budget.consume_item()?;
         let os_name = entry.file_name();
         let Some(dir_name) = os_name.to_str() else {
             plan.selections_observed = false;
@@ -512,10 +585,11 @@ fn discover_plugins_dir(
             plan.selections_observed = false;
             continue;
         }
+        let plugin_dir = plugins_dir.join(dir_name);
         if dir_name == AGY_PLUGIN_NAME {
+            push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, plugin_dir);
             continue;
         }
-        let plugin_dir = plugins_dir.join(dir_name);
         let Ok(plugin_meta) = check_safe_dir(&plugin_dir, allowed_uids) else {
             plan.selections_observed = false;
             continue;
@@ -525,7 +599,7 @@ fn discover_plugins_dir(
             continue;
         };
         let manifest_path = plugin_dir.join(AGY_PLUGIN_MANIFEST_FILE);
-        match read_safe_optional_file(&manifest_path, allowed_uids, MAX_MANIFEST_BYTES) {
+        match read_safe_optional_file_budgeted(&manifest_path, allowed_uids, budget)? {
             Ok(None) => {
                 push_inspected_entry(
                     &mut plan.inspected_files,
@@ -536,6 +610,12 @@ fn discover_plugins_dir(
                 if has_alternate_plugin_manifest(&plugin_dir) {
                     plan.selections_observed = false;
                 } else {
+                    if global_cfg.plugin_enabled_override(dir_name) == Some(false) {
+                        push_excluded_plugin_dir(
+                            &mut plan.excluded_plugin_dirs,
+                            plugin_dir.clone(),
+                        );
+                    }
                     push_inspected_entry(
                         &mut plan.inspected_dirs,
                         plugin_dir,
@@ -560,6 +640,7 @@ fn discover_plugins_dir(
                     }
                     Ok(manifest) => {
                         if !manifest.is_enabled(dir_name, Some(global_cfg)) {
+                            push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, plugin_dir);
                             continue;
                         }
                         let scope = InventorySourceScope::Plugin {
@@ -571,6 +652,7 @@ fn discover_plugins_dir(
             }
         }
     }
+    Ok(())
 }
 
 fn add_rules_and_skills_roots(
@@ -601,8 +683,9 @@ fn inspect_optional_file(
     path: PathBuf,
     allowed_uids: &[u32],
     plan: &mut AgyFiniteAssetPlan,
-) -> Option<Vec<u8>> {
-    match read_safe_optional_file(&path, allowed_uids, MAX_MANIFEST_BYTES) {
+    budget: &mut AgyPlanBudget,
+) -> Result<Option<Vec<u8>>, AgyPlanError> {
+    match read_safe_optional_file_budgeted(&path, allowed_uids, budget)? {
         Ok(Some((bytes, id))) => {
             push_inspected_entry(
                 &mut plan.inspected_files,
@@ -610,7 +693,7 @@ fn inspect_optional_file(
                 Some(id),
                 &mut plan.selections_observed,
             );
-            Some(bytes)
+            Ok(Some(bytes))
         }
         Ok(None) => {
             push_inspected_entry(
@@ -619,15 +702,16 @@ fn inspect_optional_file(
                 None,
                 &mut plan.selections_observed,
             );
-            None
+            Ok(None)
         }
         Err(_) => {
             plan.selections_observed = false;
-            None
+            Ok(None)
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_path_manifest(
     manifest_path: PathBuf,
     kind: AgyManifestKind,
@@ -635,19 +719,25 @@ fn inspect_path_manifest(
     boundary_root: &Path,
     allowed_uids: &[u32],
     plan: &mut AgyFiniteAssetPlan,
-    mut on_resolved: impl FnMut(PathBuf, &mut AgyFiniteAssetPlan),
-) {
-    let Some(bytes) = inspect_optional_file(manifest_path, allowed_uids, plan) else {
-        return;
+    budget: &mut AgyPlanBudget,
+    mut on_resolved: impl FnMut(
+        PathBuf,
+        &mut AgyFiniteAssetPlan,
+        &mut AgyPlanBudget,
+    ) -> Result<(), AgyPlanError>,
+) -> Result<(), AgyPlanError> {
+    let Some(bytes) = inspect_optional_file(manifest_path, allowed_uids, plan, budget)? else {
+        return Ok(());
     };
     let Ok(selection) = parse_agy_path_manifest(&bytes, kind, base_dir, boundary_root) else {
         plan.selections_observed = false;
-        return;
+        return Ok(());
     };
     if !selection.observed {
         plan.selections_observed = false;
     }
     for candidate in selection.paths {
+        budget.check_time()?;
         if !ancestors_are_real_dirs(&candidate, true).unwrap_or(false) {
             plan.selections_observed = false;
             continue;
@@ -662,10 +752,71 @@ fn inspect_path_manifest(
             plan.selections_observed = false;
             continue;
         }
-        on_resolved(resolved, plan);
+        on_resolved(resolved, plan, budget)?;
     }
+    Ok(())
 }
 
+/// Resolves whether a manifest-selected skills root belongs to a plugin inside
+/// `boundary_root`, enforcing plugin enablement and EverTrace exclusion (by both
+/// directory name and manifest `"name": "evertrace"`). Returns `Ok(None)` when the
+/// root is excluded, or `Ok(Some(scope))` for standalone or enabled-plugin roots.
+#[allow(clippy::too_many_arguments)]
+fn resolve_manifest_skill_scope(
+    resolved: &Path,
+    boundary_root: &Path,
+    default_scope: &InventorySourceScope,
+    allowed_uids: &[u32],
+    global_cfg: &AgyGlobalPluginConfig,
+    plan: &mut AgyFiniteAssetPlan,
+    budget: &mut AgyPlanBudget,
+) -> Result<Option<InventorySourceScope>, AgyPlanError> {
+    let mut cursor = Some(resolved);
+    while let Some(anc) = cursor {
+        if anc == boundary_root || !anc.starts_with(boundary_root) {
+            break;
+        }
+        let dir_name = anc.file_name().and_then(OsStr::to_str);
+        let under_plugins = anc.parent().and_then(Path::file_name) == Some(OsStr::new("plugins"));
+        if under_plugins && dir_name == Some(AGY_PLUGIN_NAME) {
+            push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, anc.to_path_buf());
+            return Ok(None);
+        }
+        let manifest_path = anc.join(AGY_PLUGIN_MANIFEST_FILE);
+        if let Some(bytes) = inspect_optional_file(manifest_path, allowed_uids, plan, budget)? {
+            let Some(plugin_dir_name) = dir_name.filter(|name| valid_plugin_id(name)) else {
+                plan.selections_observed = false;
+                return Ok(None);
+            };
+            let Ok(manifest) = AgyPluginManifest::parse(&bytes) else {
+                plan.selections_observed = false;
+                return Ok(None);
+            };
+            if !manifest.is_enabled(plugin_dir_name, Some(global_cfg)) {
+                push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, anc.to_path_buf());
+                return Ok(None);
+            }
+            return Ok(Some(InventorySourceScope::Plugin {
+                plugin_id: plugin_dir_name.to_owned(),
+            }));
+        }
+        if has_alternate_plugin_manifest(anc) {
+            plan.selections_observed = false;
+            return Ok(None);
+        }
+        if under_plugins
+            && let Some(plugin_dir_name) = dir_name
+            && global_cfg.plugin_enabled_override(plugin_dir_name) == Some(false)
+        {
+            push_excluded_plugin_dir(&mut plan.excluded_plugin_dirs, anc.to_path_buf());
+            return Ok(None);
+        }
+        cursor = anc.parent();
+    }
+    Ok(Some(default_scope.clone()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn inspect_manifest_files(
     manifest_dir: &Path,
     base_dir: &Path,
@@ -674,7 +825,8 @@ fn inspect_manifest_files(
     allowed_uids: &[u32],
     global_cfg: &AgyGlobalPluginConfig,
     plan: &mut AgyFiniteAssetPlan,
-) {
+    budget: &mut AgyPlanBudget,
+) -> Result<(), AgyPlanError> {
     inspect_path_manifest(
         manifest_dir.join(AGY_SKILLS_MANIFEST_FILE),
         AgyManifestKind::Skills,
@@ -682,17 +834,29 @@ fn inspect_manifest_files(
         boundary_root,
         allowed_uids,
         plan,
-        |resolved, plan| {
-            add_checked_root(
-                plan,
-                scope.clone(),
-                InventoryAssetKind::Skill,
-                AgyResourceKind::Skills,
-                resolved,
+        budget,
+        |resolved, plan, budget| {
+            if let Some(effective_scope) = resolve_manifest_skill_scope(
+                &resolved,
+                boundary_root,
+                &scope,
                 allowed_uids,
-            );
+                global_cfg,
+                plan,
+                budget,
+            )? {
+                add_checked_root(
+                    plan,
+                    effective_scope,
+                    InventoryAssetKind::Skill,
+                    AgyResourceKind::Skills,
+                    resolved,
+                    allowed_uids,
+                );
+            }
+            Ok(())
         },
-    );
+    )?;
 
     inspect_path_manifest(
         manifest_dir.join(AGY_PLUGINS_MANIFEST_FILE),
@@ -701,25 +865,57 @@ fn inspect_manifest_files(
         boundary_root,
         allowed_uids,
         plan,
-        |resolved, plan| {
+        budget,
+        |resolved, plan, budget| {
+            let id_before = match check_safe_dir(&resolved, allowed_uids) {
+                Err(SafeMetaError::NotFound) => {
+                    push_inspected_entry(
+                        &mut plan.inspected_dirs,
+                        resolved,
+                        None,
+                        &mut plan.selections_observed,
+                    );
+                    return Ok(());
+                }
+                Err(_) => {
+                    plan.selections_observed = false;
+                    return Ok(());
+                }
+                Ok(meta) => match metadata_identity(&meta) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        plan.selections_observed = false;
+                        return Ok(());
+                    }
+                },
+            };
             if path_present_or_error(&resolved.join(AGY_PLUGIN_MANIFEST_FILE))
                 || has_alternate_plugin_manifest(&resolved)
             {
                 plan.selections_observed = false;
-                return;
+                return Ok(());
             }
-            discover_plugins_dir(&resolved, allowed_uids, global_cfg, plan);
+            discover_plugins_dir(&resolved, allowed_uids, global_cfg, plan, budget)?;
+            let id_after = check_safe_dir(&resolved, allowed_uids)
+                .ok()
+                .and_then(|meta| metadata_identity(&meta).ok());
+            if id_after != Some(id_before) {
+                plan.selections_observed = false;
+            }
+            Ok(())
         },
-    );
+    )?;
 
     if let Some(bytes) = inspect_optional_file(
         manifest_dir.join(AGY_RULES_MANIFEST_FILE),
         allowed_uids,
         plan,
-    ) && !is_empty_rules_manifest(&bytes)
+        budget,
+    )? && !is_empty_rules_manifest(&bytes)
     {
         plan.selections_observed = false;
     }
+    Ok(())
 }
 
 fn is_empty_rules_manifest(bytes: &[u8]) -> bool {
@@ -860,16 +1056,35 @@ fn parse_json_object(bytes: &[u8]) -> Result<serde_json::Map<String, Value>, Inv
     crate::parse_json_object(bytes).ok_or(InventoryParseError)
 }
 
-fn read_safe_optional_file(
+fn push_excluded_plugin_dir(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.contains(&path) {
+        list.push(path);
+    }
+}
+
+fn read_safe_optional_file_budgeted(
     path: &Path,
     allowed_uids: &[u32],
-    max_bytes: u64,
-) -> Result<Option<(Vec<u8>, InventoryPathIdentity)>, SafeMetaError> {
-    let Some((bytes, meta)) = read_safe_optional_bounded_file(path, allowed_uids, max_bytes)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((bytes, metadata_identity(&meta)?)))
+    budget: &mut AgyPlanBudget,
+) -> Result<Result<Option<(Vec<u8>, InventoryPathIdentity)>, SafeMetaError>, AgyPlanError> {
+    budget.consume_item()?;
+    let limit = MAX_MANIFEST_BYTES.min(budget.remaining_bytes);
+    match read_safe_optional_bounded_file(path, allowed_uids, limit) {
+        Ok(Some((bytes, meta))) => {
+            budget.consume_bytes(bytes.len() as u64)?;
+            Ok(metadata_identity(&meta).map(|id| Some((bytes, id))))
+        }
+        Ok(None) => Ok(Ok(None)),
+        Err(SafeMetaError::Oversize) if budget.remaining_bytes < MAX_MANIFEST_BYTES => {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES => {
+                    Err(AgyPlanError::Budget)
+                }
+                _ => Ok(Err(SafeMetaError::Oversize)),
+            }
+        }
+        Err(error) => Ok(Err(error)),
+    }
 }
 
 fn resolve_bounded_manifest_path(

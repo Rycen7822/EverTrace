@@ -319,7 +319,10 @@ fn verify_capture_record_inner(
             sanitize_pi_payload_for_surface(&protected)
         }
         evertrace_domain::evidence::EvidenceSourceKind::AgySessionJsonl => {
-            evertrace_agy::session_import::sanitize_agy_payload_for_surface(&protected)
+            evertrace_agy::session_import::sanitize_agy_payload_for_surface_bounded(
+                &protected,
+                evertrace_domain::evidence::MAX_EVIDENCE_SURFACE_BYTES,
+            )
         }
         _ => None,
     };

@@ -35,8 +35,8 @@ pub const AGY_MANAGED_HOOK_KEY: &str = "evertrace-managed";
 pub use capabilities::{
     AgyHostKind, AgyHostProbe, agy_gemini_dir_from_env, default_agy_config_dir,
     default_agy_plugin_dir, default_gemini_dir, inventory_profile_version,
-    is_agy_managed_language_server_match, probe_agy_host, resolve_agy_managed_language_server,
-    valid_agy_version,
+    is_agy_managed_language_server_match, probe_agy_host, probe_agy_host_with_deadline,
+    resolve_agy_managed_language_server, resolve_agy_managed_language_servers, valid_agy_version,
 };
 
 /// Safely decodes a local `file://` URI into a normalized lexical absolute path,
@@ -48,6 +48,7 @@ pub(crate) fn decode_file_uri(raw: &str) -> Option<PathBuf> {
         || raw.chars().any(char::is_control)
         || raw.contains('?')
         || raw.contains('#')
+        || raw.contains('\\')
     {
         return None;
     }
@@ -272,6 +273,7 @@ mod tests {
             "file:///home/u/./repo",
             "file:///home/u/a%2fb",
             "file:///home/u/a%5cb",
+            "file:///home/u/..\\secret",
             "file:///home/u/a%00b",
             "file:///home/u/repo?query=1",
             "file:///home/u/repo#frag",

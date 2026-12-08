@@ -170,6 +170,10 @@ fn env_js_runtime_from_script(path: &Path) -> Option<&'static str> {
     via_env.then(|| js_runtime_name(target)).flatten()
 }
 
+pub fn is_pi_executable_basename(name: &str) -> bool {
+    name == "pi" || name.starts_with("pi-") || name.starts_with("pi_") || name.starts_with("pi.")
+}
+
 fn valid_pi_executable_name(requested: &Path, canonical: &Path) -> bool {
     let is_codex = |path: &Path| {
         path.file_name()
@@ -179,12 +183,7 @@ fn valid_pi_executable_name(requested: &Path, canonical: &Path) -> bool {
     let is_pi = |path: &Path| {
         path.file_name()
             .and_then(OsStr::to_str)
-            .is_some_and(|name| {
-                name == "pi"
-                    || name.starts_with("pi-")
-                    || name.starts_with("pi_")
-                    || name.starts_with("pi.")
-            })
+            .is_some_and(is_pi_executable_basename)
     };
     !is_codex(requested) && !is_codex(canonical) && (is_pi(requested) || is_pi(canonical))
 }

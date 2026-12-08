@@ -86,11 +86,22 @@ pub struct SessionImportWorker {
     runtime: RuntimeSnapshot,
     report: Arc<RwLock<Option<CodexCapabilities>>>,
     next_body: Arc<Mutex<BTreeMap<String, ImportRangeKind>>>,
+    oversized_scans: Arc<Mutex<BTreeMap<(String, ImportRangeKind), OversizedScanState>>>,
     next_session: Arc<Mutex<Option<String>>>,
     operation_config: Option<Arc<evertrace_domain::config::EffectiveConfig>>,
     config: Option<Arc<crate::ConfigReloadService>>,
     #[cfg(test)]
     terminal_handoff_pause: Option<Arc<tokio::sync::Notify>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OversizedScanState {
+    source_instance_id: Option<String>,
+    source_revision: SourceRevision,
+    identity: ConfinedFileIdentity,
+    line_start: u64,
+    next_cursor: u64,
+    scanned_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -99,7 +110,7 @@ struct ClaimedImportLease {
     deadline: Instant,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum ImportRangeKind {
     Whole,
     HistoricalPrefix,
@@ -152,6 +163,7 @@ impl SessionImportWorker {
             runtime,
             report,
             next_body: Arc::new(Mutex::new(BTreeMap::new())),
+            oversized_scans: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
             terminal_handoff_pause: None,
             next_session: Arc::new(Mutex::new(None)),
@@ -238,6 +250,7 @@ impl SessionImportWorker {
             }
             Err(error) => {
                 self.next_body.lock().await.remove(session_id);
+                self.clear_oversized_scans(session_id).await;
                 return Err(error);
             }
         };
@@ -368,6 +381,7 @@ impl SessionImportWorker {
         };
         let mut eof = false;
         let mut incomplete_oversized = false;
+        let mut pending_oversized_state: Option<OversizedScanState> = None;
         let deadline = Instant::now() + budget.max_work_time;
         let is_pi = current.metadata.source_format == PI_SOURCE_FORMAT;
         let allow_record_gaps = is_pi || current.metadata.source_format == AGY_SOURCE_FORMAT;
@@ -383,7 +397,102 @@ impl SessionImportWorker {
         let mut noise_span: Option<(u64, u64, usize)> = None;
         self.consume_body_turn(&context, import_range.kind, &pending_ranges)
             .await;
-        while !batch.is_full()
+        let scan_key = (session_id.to_owned(), import_range.kind);
+        let resumed_scan = if allow_record_gaps {
+            let mut scans = self.oversized_scans.lock().await;
+            let existing = scans.remove(&scan_key);
+            existing.filter(|state| {
+                state.source_instance_id == current.source_instance_id
+                    && state.source_revision == current.metadata.source_revision
+                    && state.identity == identity
+                    && state.line_start == offset
+                    && state.next_cursor > offset
+                    && state.next_cursor <= import_range.end
+            })
+        } else {
+            None
+        };
+        let run_oversized_scan = |line_start: u64,
+                                  buffered_len: u64,
+                                  scan_cursor: u64,
+                                  batch: &mut ImportRecordBuilder<'_>,
+                                  pending: &mut Vec<u8>,
+                                  pending_start: &mut u64,
+                                  cursor: &mut u64,
+                                  consumed: &mut usize,
+                                  pending_oversized_state: &mut Option<OversizedScanState>,
+                                  incomplete_oversized: &mut bool|
+         -> Result<bool, SessionImportError> {
+            match scan_oversized_pi_line_end(
+                &root,
+                &relative,
+                identity,
+                line_start,
+                buffered_len,
+                scan_cursor,
+                import_range.end,
+                consumed,
+                budget.max_bytes,
+                deadline,
+            )? {
+                OversizedLineScan::Found {
+                    line_end,
+                    leftover,
+                    next_cursor,
+                } => {
+                    batch.push_record_gap(
+                        line_start,
+                        line_end,
+                        "oversized_record",
+                        UnsupportedRecordClassification::Binary,
+                    )?;
+                    *pending = leftover;
+                    *pending_start = line_end;
+                    *cursor = next_cursor;
+                    Ok(true)
+                }
+                OversizedLineScan::Paused {
+                    next_cursor,
+                    scanned_bytes,
+                } => {
+                    *pending_oversized_state = Some(OversizedScanState {
+                        source_instance_id: current.source_instance_id.clone(),
+                        source_revision: current.metadata.source_revision.clone(),
+                        identity,
+                        line_start,
+                        next_cursor,
+                        scanned_bytes,
+                    });
+                    Ok(false)
+                }
+                OversizedLineScan::IncompleteAtEof => {
+                    *incomplete_oversized = true;
+                    Ok(false)
+                }
+            }
+        };
+        if let Some(saved) = resumed_scan {
+            if let Some(prefix) = fork_prefix.as_mut() {
+                prefix.in_prefix = false;
+            }
+            if run_oversized_scan(
+                saved.line_start,
+                saved.scanned_bytes,
+                saved.next_cursor,
+                &mut batch,
+                &mut pending,
+                &mut pending_start,
+                &mut cursor,
+                &mut consumed,
+                &mut pending_oversized_state,
+                &mut incomplete_oversized,
+            )? {
+                eof = cursor == import_range.end && !pending.contains(&b'\n');
+            }
+        }
+        while pending_oversized_state.is_none()
+            && !incomplete_oversized
+            && !batch.is_full()
             && ((consumed < budget.max_bytes && cursor < import_range.end)
                 || pending.contains(&b'\n'))
         {
@@ -482,7 +591,12 @@ impl SessionImportWorker {
                     }
                 }
                 match classify_record_for_format(&current.metadata.source_format, line) {
-                    Ok(visibility) if is_coalesceable_session_noise(visibility) => {
+                    Ok(visibility)
+                        if is_coalesceable_session_noise(
+                            &current.metadata.source_format,
+                            visibility,
+                        ) =>
+                    {
                         match &mut noise_span {
                             Some((_, span_end, count)) => {
                                 *span_end = line_end;
@@ -533,6 +647,7 @@ impl SessionImportWorker {
                 if probe.bytes.is_empty() && !probe.eof {
                     return Err(SessionImportError::Changed);
                 }
+                consumed = consumed.saturating_add(probe.bytes.len());
                 pending.extend_from_slice(&probe.bytes);
                 cursor = probe.next_offset;
                 if probe.bytes.as_slice() == b"\n" {
@@ -555,35 +670,19 @@ impl SessionImportWorker {
                 let buffered_len =
                     u64::try_from(pending.len()).map_err(|_| SessionImportError::Budget)?;
                 pending.clear();
-                match scan_oversized_pi_line_end(
-                    &root,
-                    &relative,
-                    identity,
+                if !run_oversized_scan(
                     line_start,
                     buffered_len,
                     cursor,
-                    import_range.end,
-                    deadline,
+                    &mut batch,
+                    &mut pending,
+                    &mut pending_start,
+                    &mut cursor,
+                    &mut consumed,
+                    &mut pending_oversized_state,
+                    &mut incomplete_oversized,
                 )? {
-                    OversizedLineScan::Found {
-                        line_end,
-                        leftover,
-                        next_cursor,
-                    } => {
-                        batch.push_record_gap(
-                            line_start,
-                            line_end,
-                            "oversized_record",
-                            UnsupportedRecordClassification::Binary,
-                        )?;
-                        pending = leftover;
-                        pending_start = line_end;
-                        cursor = next_cursor;
-                    }
-                    OversizedLineScan::IncompleteAtEof | OversizedLineScan::DeadlineExceeded => {
-                        incomplete_oversized = true;
-                        break;
-                    }
+                    break;
                 }
             }
             eof = cursor == import_range.end && !pending.contains(&b'\n');
@@ -596,6 +695,26 @@ impl SessionImportWorker {
         let records = batch.records;
         if records.is_empty() {
             drop(maintenance);
+            if let Some(scan_state) = pending_oversized_state {
+                root.revalidate_file(&relative, identity)
+                    .map_err(map_source_read)?;
+                self.save_oversized_scan(scan_key, scan_state).await;
+                if consumed > 0 {
+                    let confirmed = self.context(session_id).await?;
+                    self.advance(
+                        &confirmed.current,
+                        SessionBodyState::Partial,
+                        BodyStateReason::BudgetExhausted,
+                    )
+                    .await?;
+                    return Ok(SessionImportProgress {
+                        records: 0,
+                        bytes: consumed,
+                        completed: false,
+                    });
+                }
+                return Err(SessionImportError::Budget);
+            }
             if eof && pending.is_empty() && !incomplete_oversized {
                 let confirmed = self.context(session_id).await?;
                 let terminal = finished_import_state(&confirmed)?;
@@ -679,6 +798,9 @@ impl SessionImportWorker {
             .await?;
             root.revalidate_file(&relative, identity)
                 .map_err(map_source_read)?;
+            if let Some(scan_state) = pending_oversized_state {
+                self.save_oversized_scan(scan_key, scan_state).await;
+            }
         }
         Ok(SessionImportProgress {
             records: records.len(),
@@ -727,6 +849,7 @@ impl SessionImportWorker {
                     retryable |= !progress.completed;
                 }
                 Err(SessionImportError::Unsupported) => {
+                    self.clear_oversized_scans(&session_id).await;
                     let current = self.current(&session_id).await?;
                     self.advance(
                         &current,
@@ -880,6 +1003,7 @@ impl SessionImportWorker {
             .await
             .map_err(|_| SessionImportError::Persistence)?;
         self.next_body.lock().await.remove(&expected.source_key());
+        self.clear_oversized_scans(&expected.source_key()).await;
         root.revalidate_file(&fresh_relative, fresh_identity)
             .map_err(map_source_read)?;
         Ok(())
@@ -1070,7 +1194,21 @@ impl SessionImportWorker {
             .await
             .map_err(|_| SessionImportError::Persistence)?;
         self.next_body.lock().await.remove(&current.source_key());
+        self.clear_oversized_scans(&current.source_key()).await;
         Ok(())
+    }
+
+    async fn save_oversized_scan(&self, key: (String, ImportRangeKind), state: OversizedScanState) {
+        let mut scans = self.oversized_scans.lock().await;
+        if scans.len() >= crate::maintenance::PER_LANE_LIMIT && !scans.contains_key(&key) {
+            scans.clear();
+        }
+        scans.insert(key, state);
+    }
+
+    async fn clear_oversized_scans(&self, session_key: &str) {
+        let mut scans = self.oversized_scans.lock().await;
+        scans.retain(|(key, _), _| key != session_key);
     }
 
     async fn advance(
@@ -1104,6 +1242,7 @@ impl SessionImportWorker {
             SessionBodyState::Queued | SessionBodyState::Importing | SessionBodyState::Partial
         ) {
             self.next_body.lock().await.remove(&current.source_key());
+            self.clear_oversized_scans(&current.source_key()).await;
         }
         Ok(())
     }
@@ -1870,8 +2009,11 @@ enum OversizedLineScan {
         leftover: Vec<u8>,
         next_cursor: u64,
     },
+    Paused {
+        next_cursor: u64,
+        scanned_bytes: u64,
+    },
     IncompleteAtEof,
-    DeadlineExceeded,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1883,6 +2025,8 @@ fn scan_oversized_pi_line_end(
     buffered_len: u64,
     mut cursor: u64,
     range_end: u64,
+    consumed: &mut usize,
+    max_bytes: usize,
     deadline: Instant,
 ) -> Result<OversizedLineScan, SessionImportError> {
     let mut total_len = buffered_len;
@@ -1890,10 +2034,15 @@ fn scan_oversized_pi_line_end(
         return Err(SessionImportError::Unsupported);
     }
     while cursor < range_end {
-        if Instant::now() >= deadline {
-            return Ok(OversizedLineScan::DeadlineExceeded);
+        if Instant::now() >= deadline || *consumed >= max_bytes {
+            return Ok(OversizedLineScan::Paused {
+                next_cursor: cursor,
+                scanned_bytes: total_len,
+            });
         }
+        let budget_remaining = max_bytes - *consumed;
         let max_len = CHUNK_BYTES
+            .min(budget_remaining)
             .min(usize::try_from(range_end - cursor).map_err(|_| SessionImportError::Budget)?);
         let chunk_start = cursor;
         let chunk = root
@@ -1902,6 +2051,7 @@ fn scan_oversized_pi_line_end(
         if chunk.bytes.is_empty() && !chunk.eof {
             return Err(SessionImportError::Changed);
         }
+        *consumed = consumed.saturating_add(chunk.bytes.len());
         if let Some(pos) = chunk.bytes.iter().position(|byte| *byte == b'\n') {
             let line_end = chunk_start
                 .checked_add(u64::try_from(pos + 1).map_err(|_| SessionImportError::Budget)?)
@@ -2120,7 +2270,10 @@ struct ImportRecordBuilder<'a> {
     records: Vec<(SpoolRecord, Vec<u8>)>,
 }
 
-fn is_coalesceable_session_noise(visibility: RecordVisibility) -> bool {
+fn is_coalesceable_session_noise(source_format: &str, visibility: RecordVisibility) -> bool {
+    if source_format == AGY_SOURCE_FORMAT && visibility.surface_eligible {
+        return false;
+    }
     visibility.unsupported.is_none()
         && matches!(
             visibility.role,
@@ -3770,7 +3923,41 @@ mod tests {
         let cp_vis = classify_record_for_format(AGY_SOURCE_FORMAT, checkpoint.as_bytes()).unwrap();
         assert_eq!(cp_vis.role, ObservationRole::StateProbe);
         assert!(!cp_vis.surface_eligible);
-        assert!(is_coalesceable_session_noise(cp_vis));
+        assert!(is_coalesceable_session_noise(AGY_SOURCE_FORMAT, cp_vis));
+
+        // Surface-eligible AGY tool-only PLANNER_RESPONSE and GENERIC records must NOT coalesce into noise spans.
+        let tool_planner = serde_json::json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:03Z",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "README.md"}}]
+        })
+        .to_string();
+        let tool_vis =
+            classify_record_for_format(AGY_SOURCE_FORMAT, tool_planner.as_bytes()).unwrap();
+        assert_eq!(tool_vis.role, ObservationRole::Intent);
+        assert!(tool_vis.surface_eligible);
+        assert!(!is_coalesceable_session_noise(AGY_SOURCE_FORMAT, tool_vis));
+
+        let generic = serde_json::json!({
+            "step_index": 4,
+            "source": "TOOL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:04Z",
+            "content": "README ok"
+        })
+        .to_string();
+        let generic_vis =
+            classify_record_for_format(AGY_SOURCE_FORMAT, generic.as_bytes()).unwrap();
+        assert_eq!(generic_vis.role, ObservationRole::Result);
+        assert!(generic_vis.surface_eligible);
+        assert!(!is_coalesceable_session_noise(
+            AGY_SOURCE_FORMAT,
+            generic_vis
+        ));
 
         let conv_id = "1ef42da6-2578-4c43-856c-b2f85c301c23";
         let current = SessionImportCurrent {

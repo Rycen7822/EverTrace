@@ -72,7 +72,10 @@ enum WriterRequest {
 enum WriterCommitCondition {
     None,
     Frontier(u64),
-    SourceObservation(Box<SourceObservationGuard>),
+    SourceObservation {
+        guard: Box<SourceObservationGuard>,
+        agy_root_check: Option<(PathBuf, String)>,
+    },
 }
 
 #[derive(Clone)]
@@ -1000,11 +1003,15 @@ impl WriterHandle {
         command: JournalCommand,
         ingested_at_us: i64,
         guard: SourceObservationGuard,
+        agy_root_check: Option<(PathBuf, String)>,
     ) -> Result<CommitOutcome, WriterActorError> {
         self.commit_with_condition(
             command,
             ingested_at_us,
-            WriterCommitCondition::SourceObservation(Box::new(guard)),
+            WriterCommitCondition::SourceObservation {
+                guard: Box::new(guard),
+                agy_root_check,
+            },
         )
         .await
     }
@@ -1368,10 +1375,22 @@ async fn run_writer(
                                 .commit_if_frontier(&command, ingested_at_us, frontier)
                                 .await
                         }
-                        WriterCommitCondition::SourceObservation(guard) => {
-                            writer
-                                .commit_source_observation(&command, ingested_at_us, *guard)
-                                .await
+                        WriterCommitCondition::SourceObservation {
+                            guard,
+                            agy_root_check,
+                        } => {
+                            if let Some((brain_root, conversation_id)) = agy_root_check
+                                && !crate::session_import::verify_agy_not_child_session(
+                                    &brain_root,
+                                    &conversation_id,
+                                )
+                            {
+                                Err(StoreError::StaleFrontier)
+                            } else {
+                                writer
+                                    .commit_source_observation(&command, ingested_at_us, *guard)
+                                    .await
+                            }
                         }
                     }
                     .map_err(map_store_error);

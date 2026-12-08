@@ -201,9 +201,16 @@ Without user systemd, use the manual daemon command printed by the installer. Fo
 # Codex
 /absolute/evertrace-bin/evertrace --config "$HOME/.evertrace/config.toml" --doctor --refresh-host /absolute/path/to/codex
 
-# Antigravity (AGY)
-/absolute/evertrace-bin/evertrace --config "$HOME/.evertrace/config.toml" --doctor --refresh-host --host agy
+# Antigravity (AGY): runs a simulated local hook/MCP smoke test (works with default or EVERTRACE_AGY_HOME root)
+/absolute/evertrace-bin/evertrace --config "$HOME/.evertrace/config.toml" --doctor --refresh-host --host agy /absolute/path/to/agy
 ```
+
+对 Antigravity（AGY），`--refresh-host` 执行的是本地模拟自检（由 daemon 使用合成事件直接调用 `evertrace-hook` 并验证 MCP 绑定往返），
+不会启动 Antigravity 进程；要验证 Antigravity 真实加载插件并投递 Hook 事件，仍需开启新的 Antigravity 会话。
+
+For Antigravity (AGY), `--refresh-host` runs a simulated local smoke test (the daemon invokes
+`evertrace-hook` directly with synthetic events and verifies the MCP binding round-trip) rather than
+launching Antigravity; start a new Antigravity session to verify live plugin loading and event delivery.
 
 **费用与副作用：** live canary 使用宿主正常的配置、认证、模型和信任设置，可能产生模型费用；现有第三方 Hook、notify 或 MCP 的副作用不能保证不存在。探测成功也不等于五项能力门全部通过，必须阅读每项结果。`--install ... --live-canary` 具有同类影响。
 

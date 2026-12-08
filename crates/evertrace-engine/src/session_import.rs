@@ -1031,6 +1031,14 @@ impl SessionCatalogService {
             .ok_or(SessionImportServiceError::Unavailable)?;
         if final_item.metadata.source_revision != item.metadata.source_revision
             || final_item.metadata.workspace_hint != item.metadata.workspace_hint
+            || final_item.has_parent_session != item.has_parent_session
+            || (root_kind == SessionCatalogRootKind::AgySessions
+                && (final_item.has_parent_session
+                    || permit._cursor.is_pending_fresh_child(
+                        root_kind,
+                        session_id,
+                        &canonical_transcript,
+                    )))
             || final_item.metadata.source_fingerprint
                 != session_source_fingerprint(identity).to_string()
         {
@@ -1055,6 +1063,7 @@ impl SessionCatalogService {
             reconcile_source_revision(&old.metadata, &mut metadata)
                 .map_err(|_| SessionImportServiceError::Unavailable)?;
             if metadata.source_revision == old.metadata.source_revision
+                && workspace_resolution_inputs_agree(&old.metadata, &metadata)
                 && (old.metadata.workspace_resolution_kind == WorkspaceResolutionKind::Repository
                     || !matches!(
                         metadata.source_format.as_str(),
@@ -1189,6 +1198,9 @@ impl SessionCatalogService {
             s11_facts,
         )
         .map_err(|_| SessionImportServiceError::Corrupt)?;
+        let agy_root_check = (root_kind == SessionCatalogRootKind::AgySessions
+            && metadata.prospective_origin.is_some())
+        .then(|| (qualified.path().to_path_buf(), session_id.to_owned()));
         drop(repositories);
         drop(page);
         drop(qualified);
@@ -1202,7 +1214,7 @@ impl SessionCatalogService {
         tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             self.writer
-                .commit_source_observation(command, occurred_at_us, guard),
+                .commit_source_observation(command, occurred_at_us, guard, agy_root_check),
         )
         .await
         .map_err(|_| SessionImportServiceError::Unavailable)?
@@ -1461,6 +1473,7 @@ impl SessionCatalogService {
                 if item.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
                     && old.metadata.workspace_resolution_kind
                         != WorkspaceResolutionKind::Unavailable
+                    && workspace_resolution_inputs_agree(&old.metadata, &item.metadata)
                 {
                     item.metadata.workspace_resolution_kind =
                         old.metadata.workspace_resolution_kind;
@@ -1469,8 +1482,6 @@ impl SessionCatalogService {
                     item.metadata.resolved_worktree_instance_id =
                         old.metadata.resolved_worktree_instance_id;
                 }
-                item.metadata.repository_read_restrictions =
-                    old.metadata.repository_read_restrictions.clone();
                 item.metadata.prospective_origin = old.metadata.prospective_origin.clone();
                 if fill_prospective_record_start(&page.root, &mut item.metadata, preflight_deadline)
                     .is_err()
@@ -2014,6 +2025,18 @@ impl SessionImportAdminService {
                         &repositories,
                         location.as_ref(),
                     )?;
+                    if prepared_current.metadata.source_format == AGY_SOURCE_FORMAT
+                        && prepared_current.metadata.workspace_resolution_kind
+                            != WorkspaceResolutionKind::Repository
+                        && prepared_current
+                            .metadata
+                            .read_restrictions()
+                            .next()
+                            .is_none()
+                    {
+                        unavailable += 1;
+                        continue;
+                    }
                     if prepared_current.metadata.read_restrictions().any(|id| {
                         repositories
                             .repositories
@@ -2856,44 +2879,91 @@ impl CatalogReader<'_> {
     fn walk_agy(&mut self) -> Result<(), SessionCatalogError> {
         let mut candidates: Vec<(String, PathBuf, ConfinedFileIdentity, PathBuf)> = Vec::new();
         let mut more_after_page = false;
-        for entry in self.directory(None)? {
-            if entry.entry_type != ConfinedEntryType::Directory
-                || !evertrace_agy::session_import::valid_conversation_uuid(&entry.name)
-            {
-                // Non-UUID directories (such as `tempmediaStorage`) and loose files are skipped.
-                continue;
-            }
-            if self.completed_directory(&entry.name) {
-                continue;
-            }
-            let conv_dir = PathBuf::from(&entry.name);
-            let relative = conv_dir
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            let key = relative.to_string_lossy().into_owned();
-            if self.after.is_some_and(|after| key.as_str() <= after) {
-                continue;
-            }
-            if self.budget.max_entries <= self.seen_entries {
-                return Err(SessionCatalogError::Budget);
-            }
-            self.seen_entries += 1;
-            let identity = match self
-                .root
-                .probe_regular_file(&relative, self.budget.deadline)
-            {
-                Ok(Some(identity)) => identity,
-                Ok(None) => continue,
-                Err(error) => return Err(map_read(error)),
-            };
-            if candidates.len() == self.max_sessions {
+        let mut window_after = self
+            .after
+            .and_then(|after| after.split_once('/').map(|(dir, _)| dir.to_owned()));
+        while candidates.len() < self.max_sessions {
+            let remaining = self.budget.max_entries.saturating_sub(self.seen_entries);
+            if remaining < 2 {
+                if candidates.is_empty() && self.last_scanned.is_none() {
+                    return Err(SessionCatalogError::Budget);
+                }
                 more_after_page = true;
                 break;
             }
-            candidates.push((entry.name, relative, identity, conv_dir));
+            let needed = (self.max_sessions - candidates.len()).saturating_add(1);
+            let window_limit = (remaining / 2).clamp(1, needed.min(256));
+            let (entries, window_has_more) = self
+                .root
+                .list_directory_window(
+                    None,
+                    window_after.as_deref(),
+                    window_limit,
+                    self.budget.deadline,
+                    evertrace_agy::session_import::valid_conversation_uuid,
+                )
+                .map_err(map_read)?;
+            self.seen_entries = self
+                .seen_entries
+                .checked_add(entries.len())
+                .ok_or(SessionCatalogError::Budget)?;
+            let last_window_name = entries.last().map(|entry| entry.name.clone());
+            for entry in entries {
+                if entry.entry_type != ConfinedEntryType::Directory {
+                    continue;
+                }
+                if self.completed_directory(&entry.name) {
+                    continue;
+                }
+                let conv_dir = PathBuf::from(&entry.name);
+                let relative = conv_dir
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
+                let key = relative.to_string_lossy().into_owned();
+                if self.after.is_some_and(|after| key.as_str() <= after) {
+                    continue;
+                }
+                if self.budget.max_entries <= self.seen_entries {
+                    more_after_page = true;
+                    break;
+                }
+                self.seen_entries += 1;
+                let identity = match self
+                    .root
+                    .probe_regular_file(&relative, self.budget.deadline)
+                {
+                    Ok(Some(identity)) => identity,
+                    Ok(None) => continue,
+                    Err(ConfinedReadError::UnsupportedType) => {
+                        self.last_scanned = Some(key);
+                        self.unavailable = true;
+                        continue;
+                    }
+                    Err(error) => return Err(map_read(error)),
+                };
+                if candidates.len() == self.max_sessions {
+                    more_after_page = true;
+                    break;
+                }
+                candidates.push((entry.name, relative, identity, conv_dir));
+            }
+            if more_after_page || !window_has_more {
+                if window_has_more {
+                    more_after_page = true;
+                }
+                break;
+            }
+            let Some(last_name) = last_window_name else {
+                break;
+            };
+            self.last_scanned = Some(format!("{last_name}/"));
+            window_after = Some(last_name);
         }
         if candidates.is_empty() {
+            if more_after_page {
+                self.has_more = true;
+            }
             return Ok(());
         }
         let conv_ids: Vec<&str> = candidates.iter().map(|(id, _, _, _)| id.as_str()).collect();
@@ -3029,6 +3099,7 @@ impl CatalogReader<'_> {
             resolution,
             repository_id,
             worktree_id,
+            repository_read_restrictions,
             metadata_state,
         ) = match self.root_kind {
             SessionCatalogRootKind::CodexSessions => {
@@ -3046,6 +3117,7 @@ impl CatalogReader<'_> {
                     resolution,
                     repository_id,
                     worktree_id,
+                    None,
                     MetadataState::Indexed,
                 )
             }
@@ -3060,6 +3132,7 @@ impl CatalogReader<'_> {
                     resolution,
                     repository_id,
                     worktree_id,
+                    None,
                     MetadataState::Indexed,
                 )
             }
@@ -3083,20 +3156,23 @@ impl CatalogReader<'_> {
                         paths.push(PathBuf::from(cwd));
                     }
                 }
-                let (workspace_hint, resolution, repository_id, worktree_id) =
-                    resolve_agy_workspace(&paths, self.repositories);
-                let metadata_state = if resolution == WorkspaceResolutionKind::Unavailable {
+                let resolved = resolve_agy_workspace(&paths, self.repositories);
+                let metadata_state = if resolved.resolution == WorkspaceResolutionKind::Unavailable
+                {
                     MetadataState::Partial
                 } else {
                     MetadataState::Indexed
                 };
+                let restrictions = (!resolved.candidate_repository_ids.is_empty())
+                    .then_some(resolved.candidate_repository_ids);
                 (
                     AGY_SOURCE_FORMAT,
                     has_parent_session,
-                    workspace_hint,
-                    resolution,
-                    repository_id,
-                    worktree_id,
+                    resolved.workspace_hint,
+                    resolved.resolution,
+                    resolved.repository_id,
+                    resolved.worktree_id,
+                    restrictions,
                     metadata_state,
                 )
             }
@@ -3121,7 +3197,7 @@ impl CatalogReader<'_> {
                 workspace_resolution_kind: resolution,
                 resolved_repository_instance_id: repository_id,
                 resolved_worktree_instance_id: worktree_id,
-                repository_read_restrictions: None,
+                repository_read_restrictions,
                 prospective_origin: None,
                 file_size: identity.size,
                 file_mtime_us: identity_mtime_us(identity)?,
@@ -4689,57 +4765,149 @@ fn load_agy_summaries(
     }
 }
 
+pub(crate) fn verify_agy_not_child_session(brain_root: &Path, conversation_id: &str) -> bool {
+    let (summaries, db_unavailable) = load_agy_summaries(brain_root, &[conversation_id]);
+    !db_unavailable
+        && !summaries
+            .get(conversation_id)
+            .is_some_and(evertrace_agy::session_import::AgyConversationSummary::has_parent_session)
+}
+
+fn workspace_resolution_inputs_agree(old: &SessionMetadata, current: &SessionMetadata) -> bool {
+    old.workspace_hint == current.workspace_hint
+        && (current.source_format != AGY_SOURCE_FORMAT
+            || (current.workspace_resolution_kind != WorkspaceResolutionKind::Ambiguous
+                && old.workspace_resolution_kind == current.workspace_resolution_kind))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct AgyWorkspaceResolution {
+    workspace_hint: Option<String>,
+    resolution: WorkspaceResolutionKind,
+    repository_id: Option<evertrace_domain::ids::RepositoryId>,
+    worktree_id: Option<evertrace_domain::ids::WorktreeId>,
+    candidate_repository_ids: Vec<evertrace_domain::ids::RepositoryId>,
+}
+
+impl AgyWorkspaceResolution {
+    fn unresolved(
+        resolution: WorkspaceResolutionKind,
+        candidate_repository_ids: Vec<evertrace_domain::ids::RepositoryId>,
+    ) -> Self {
+        Self {
+            workspace_hint: None,
+            resolution,
+            repository_id: None,
+            worktree_id: None,
+            candidate_repository_ids,
+        }
+    }
+}
+
+fn collect_agy_candidate_repositories(
+    paths: &[PathBuf],
+    repositories: &RepositoryCurrentView,
+) -> Vec<evertrace_domain::ids::RepositoryId> {
+    let mut ids = BTreeSet::new();
+    for path in paths {
+        let Some(raw) = path.to_str() else {
+            continue;
+        };
+        let (_, repo, _) = resolve_pi_workspace(Some(raw), repositories);
+        if let Some(repo_id) = repo {
+            ids.insert(repo_id);
+        }
+        let target = Path::new(raw);
+        for repository in repositories.repositories.values() {
+            if target.starts_with(&repository.current_path)
+                || repository
+                    .path_history
+                    .iter()
+                    .any(|entry| target.starts_with(&entry.path))
+            {
+                ids.insert(repository.repository_id);
+            }
+        }
+        for worktree in repositories.worktrees.values() {
+            if worktree
+                .current_path
+                .as_deref()
+                .is_some_and(|root| target.starts_with(root))
+                || worktree
+                    .path_history
+                    .iter()
+                    .any(|entry| target.starts_with(&entry.path))
+            {
+                ids.insert(worktree.repository_instance_id);
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
 fn resolve_agy_workspace(
     paths: &[PathBuf],
     repositories: &RepositoryCurrentView,
-) -> (
-    Option<String>,
-    WorkspaceResolutionKind,
-    Option<evertrace_domain::ids::RepositoryId>,
-    Option<evertrace_domain::ids::WorktreeId>,
-) {
+) -> AgyWorkspaceResolution {
     if paths.is_empty() {
-        return (None, WorkspaceResolutionKind::Unavailable, None, None);
+        return AgyWorkspaceResolution::unresolved(
+            WorkspaceResolutionKind::Unavailable,
+            Vec::new(),
+        );
     }
+    let candidate_repository_ids = collect_agy_candidate_repositories(paths, repositories);
     if paths.len() == 1 {
         let Some(raw) = paths[0].to_str() else {
-            return (None, WorkspaceResolutionKind::Ambiguous, None, None);
+            return AgyWorkspaceResolution::unresolved(
+                WorkspaceResolutionKind::Ambiguous,
+                candidate_repository_ids,
+            );
         };
         let (kind, repo, wt) = resolve_pi_workspace(Some(raw), repositories);
-        return (Some(raw.to_owned()), kind, repo, wt);
+        return AgyWorkspaceResolution {
+            workspace_hint: Some(raw.to_owned()),
+            resolution: kind,
+            repository_id: repo,
+            worktree_id: wt,
+            candidate_repository_ids,
+        };
     }
     let mut resolved_repo = None;
-    let mut resolved_wt: Option<Option<evertrace_domain::ids::WorktreeId>> = None;
+    let mut resolved_wt = None;
+    let mut all_agree_one_worktree = true;
     for path in paths {
         let Some(raw) = path.to_str() else {
-            return (None, WorkspaceResolutionKind::Ambiguous, None, None);
+            all_agree_one_worktree = false;
+            break;
         };
         let (kind, repo, wt) = resolve_pi_workspace(Some(raw), repositories);
-        if kind != WorkspaceResolutionKind::Repository {
-            return (None, WorkspaceResolutionKind::Ambiguous, None, None);
-        }
-        let Some(repo_id) = repo else {
-            return (None, WorkspaceResolutionKind::Ambiguous, None, None);
+        let (WorkspaceResolutionKind::Repository, Some(repo_id), Some(wt_id)) = (kind, repo, wt)
+        else {
+            all_agree_one_worktree = false;
+            break;
         };
-        if let Some(existing) = resolved_repo {
-            if existing != repo_id {
-                return (None, WorkspaceResolutionKind::Ambiguous, None, None);
-            }
-        } else {
-            resolved_repo = Some(repo_id);
+        if resolved_repo.is_some_and(|existing| existing != repo_id)
+            || resolved_wt.is_some_and(|existing| existing != wt_id)
+        {
+            all_agree_one_worktree = false;
+            break;
         }
-        match resolved_wt {
-            None => resolved_wt = Some(wt),
-            Some(existing_wt) if existing_wt != wt => resolved_wt = Some(None),
-            Some(_) => {}
-        }
+        resolved_repo = Some(repo_id);
+        resolved_wt = Some(wt_id);
     }
-    (
-        paths[0].to_str().map(ToOwned::to_owned),
-        WorkspaceResolutionKind::Repository,
-        resolved_repo,
-        resolved_wt.flatten(),
-    )
+    if all_agree_one_worktree
+        && let (Some(hint), Some(repo_id), Some(wt_id)) =
+            (paths[0].to_str(), resolved_repo, resolved_wt)
+    {
+        return AgyWorkspaceResolution {
+            workspace_hint: Some(hint.to_owned()),
+            resolution: WorkspaceResolutionKind::Repository,
+            repository_id: Some(repo_id),
+            worktree_id: Some(wt_id),
+            candidate_repository_ids,
+        };
+    }
+    AgyWorkspaceResolution::unresolved(WorkspaceResolutionKind::Ambiguous, candidate_repository_ids)
 }
 
 fn apply_native_workspace_resolution(
@@ -4837,7 +5005,13 @@ pub(crate) fn read_normalized_session_header(
     let (parsed_id, _) = source_ids_from_relative(root_kind, relative)?;
     let bytes = root
         .read_first_record(relative, identity, MAX_RECORD_BYTES, remaining, deadline)
-        .map_err(map_read)?;
+        .map_err(|error| match error {
+            ConfinedReadError::LimitExceeded {
+                kind: evertrace_capture::ConfinedLimitKind::SingleFile,
+                ..
+            } => SessionCatalogError::Unsupported,
+            other => map_read(other),
+        })?;
     match root_kind {
         SessionCatalogRootKind::CodexSessions => {
             let name = relative
@@ -7742,7 +7916,13 @@ mod tests {
         // Empty workspace list fails closed to Unavailable.
         assert_eq!(
             resolve_agy_workspace(&[], &view),
-            (None, WorkspaceResolutionKind::Unavailable, None, None)
+            AgyWorkspaceResolution {
+                workspace_hint: None,
+                resolution: WorkspaceResolutionKind::Unavailable,
+                repository_id: None,
+                worktree_id: None,
+                candidate_repository_ids: Vec::new(),
+            }
         );
         // Two subpaths in the same repo & worktree resolve cleanly.
         assert_eq!(
@@ -7753,14 +7933,15 @@ mod tests {
                 ],
                 &view
             ),
-            (
-                Some("/work/repo-a/crates/a".into()),
-                WorkspaceResolutionKind::Repository,
-                Some(repo_a),
-                Some(wt_a1),
-            )
+            AgyWorkspaceResolution {
+                workspace_hint: Some("/work/repo-a/crates/a".into()),
+                resolution: WorkspaceResolutionKind::Repository,
+                repository_id: Some(repo_a),
+                worktree_id: Some(wt_a1),
+                candidate_repository_ids: vec![repo_a],
+            }
         );
-        // Two worktrees of the same repo preserve repo and clear worktree_id.
+        // Two worktrees of the same repo return persistable Ambiguous metadata while retaining repo restriction.
         assert_eq!(
             resolve_agy_workspace(
                 &[
@@ -7769,22 +7950,31 @@ mod tests {
                 ],
                 &view
             ),
-            (
-                Some("/work/repo-a".into()),
-                WorkspaceResolutionKind::Repository,
-                Some(repo_a),
-                None,
-            )
+            AgyWorkspaceResolution {
+                workspace_hint: None,
+                resolution: WorkspaceResolutionKind::Ambiguous,
+                repository_id: None,
+                worktree_id: None,
+                candidate_repository_ids: vec![repo_a],
+            }
         );
-        // Distinct repositories fail closed to Ambiguous without leaking workspace_hint.
+        // Distinct repositories fail closed to Ambiguous while retaining both candidate repositories.
+        let mut expected_both = vec![repo_a, repo_b];
+        expected_both.sort();
         assert_eq!(
             resolve_agy_workspace(
                 &[PathBuf::from("/work/repo-a"), PathBuf::from("/work/repo-b")],
                 &view
             ),
-            (None, WorkspaceResolutionKind::Ambiguous, None, None)
+            AgyWorkspaceResolution {
+                workspace_hint: None,
+                resolution: WorkspaceResolutionKind::Ambiguous,
+                repository_id: None,
+                worktree_id: None,
+                candidate_repository_ids: expected_both,
+            }
         );
-        // One known repo + one unregistered path fails closed to Ambiguous.
+        // One known repo + one unregistered path fails closed to Ambiguous while retaining repo_a.
         assert_eq!(
             resolve_agy_workspace(
                 &[
@@ -7793,7 +7983,13 @@ mod tests {
                 ],
                 &view
             ),
-            (None, WorkspaceResolutionKind::Ambiguous, None, None)
+            AgyWorkspaceResolution {
+                workspace_hint: None,
+                resolution: WorkspaceResolutionKind::Ambiguous,
+                repository_id: None,
+                worktree_id: None,
+                candidate_repository_ids: vec![repo_a],
+            }
         );
     }
 

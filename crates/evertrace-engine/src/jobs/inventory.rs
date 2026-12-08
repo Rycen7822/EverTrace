@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use evertrace_agy::inventory::{AgyResourceKind, agy_finite_asset_plan, is_evertrace_plugin_dir};
+use evertrace_agy::inventory::{
+    AgyPlanBudget, AgyPlanError, AgyResourceKind, agy_finite_asset_plan_with_budget,
+    is_evertrace_plugin_dir,
+};
 use evertrace_capture::{
     ConfinedFileIdentity, ConfinedReadLimits, ConfinedRoot, DeviceKey, ProtectedPayload, protect,
 };
@@ -138,10 +141,10 @@ impl InventoryWorker {
             return Ok(false);
         }
         let mut changed = false;
-        for (key, host, report) in inputs {
+        for (key, token, host, report) in inputs {
             self.state.lock().await.after = Some(key.clone());
             if !host.current() || !host.selections_observed {
-                self.bindings.inventory_context_admitted(&key);
+                self.bindings.inventory_context_admitted(&key, token);
                 continue;
             }
             let deadline = Instant::now() + QUANTUM;
@@ -227,7 +230,7 @@ impl InventoryWorker {
             if trust == evertrace_codex::policy::RepositoryTrustState::Untrusted {
                 self.record_revocation(&repository, current.frontier)
                     .await?;
-                self.bindings.inventory_context_admitted(&key);
+                self.bindings.inventory_context_admitted(&key, token);
                 changed = true;
                 continue;
             }
@@ -237,12 +240,12 @@ impl InventoryWorker {
                     current.purge_pending_or_purged,
                 )
             {
-                self.bindings.inventory_context_admitted(&key);
+                self.bindings.inventory_context_admitted(&key, token);
                 continue;
             }
             let state = self.state.lock().await;
             if state.slots.values().any(|slot| slot.context == context) {
-                self.bindings.inventory_context_admitted(&key);
+                self.bindings.inventory_context_admitted(&key, token);
                 continue;
             }
             if state.slots.len() >= crate::maintenance::PER_LANE_LIMIT {
@@ -297,7 +300,7 @@ impl InventoryWorker {
                     scan: None,
                 },
             );
-            self.bindings.inventory_context_admitted(&key);
+            self.bindings.inventory_context_admitted(&key, token);
             changed = true;
         }
         Ok(changed)
@@ -1347,6 +1350,7 @@ pub(crate) struct InventoryScan {
     remaining_bytes: u64,
     remaining_time: Duration,
     remaining_instruction_bytes: u64,
+    excluded_agy_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1417,6 +1421,7 @@ impl InventoryScan {
             remaining_bytes,
             remaining_time: Duration::from_millis(budget.max_wall_time_ms),
             remaining_instruction_bytes,
+            excluded_agy_dirs: Vec::new(),
         };
         scan.add_unobserved_source(InventorySourceScope::OtherHost);
         scan
@@ -1628,12 +1633,25 @@ impl InventoryScan {
             .probe_regular_file(Path::new("mcp_config.json"), deadline)
             .map_err(|_| InventoryScanError::Unavailable)?
             .ok_or(InventoryScanError::Unavailable)?;
-        let plan = agy_finite_asset_plan(&host.config_root, worktree_root, &host.cwd)
-            .map_err(|_| InventoryScanError::Unavailable)?;
+        let max_bytes = budget.max_bytes.unwrap_or(256 * 1024);
+        let mut plan_budget = AgyPlanBudget {
+            remaining_bytes: max_bytes,
+            remaining_items: budget.max_items.saturating_sub(1),
+            deadline,
+        };
+        let plan = agy_finite_asset_plan_with_budget(
+            &host.config_root,
+            worktree_root,
+            &host.cwd,
+            &mut plan_budget,
+        )
+        .map_err(|error| match error {
+            AgyPlanError::Budget => InventoryScanError::Budget,
+            AgyPlanError::Invalid => InventoryScanError::Unavailable,
+        })?;
         if !plan.selections_observed {
             return Err(InventoryScanError::Unavailable);
         }
-        let max_bytes = budget.max_bytes.unwrap_or(256 * 1024);
         let mut scan = Self::base(
             Arc::clone(&host),
             HostSelection::Agy,
@@ -1644,9 +1662,14 @@ impl InventoryScan {
                 identity: Some(mcp_identity),
             },
             budget,
-            max_bytes,
-            max_bytes,
+            plan_budget.remaining_bytes,
+            plan_budget.remaining_bytes,
         );
+        scan.remaining_items = plan_budget.remaining_items;
+        scan.excluded_agy_dirs = plan.excluded_plugin_dirs;
+        if !scan.excluded_agy_dirs.contains(&plugin_dir) {
+            scan.excluded_agy_dirs.push(plugin_dir);
+        }
         scan.add_source(plan.gemini_dir.clone(), InventorySourceScope::User);
         scan.add_source(plan.config_dir.clone(), InventorySourceScope::User);
         scan.add_source(worktree_root.to_owned(), InventorySourceScope::Repository);
@@ -2061,6 +2084,14 @@ impl InventoryScan {
         result
     }
 
+    fn is_excluded_agy_dir(&self, path: &Path) -> bool {
+        is_evertrace_plugin_dir(path, &self.host.config_root)
+            || self
+                .excluded_agy_dirs
+                .iter()
+                .any(|excluded| path.starts_with(excluded))
+    }
+
     fn advance_before(
         &mut self,
         key: &DeviceKey,
@@ -2076,6 +2107,15 @@ impl InventoryScan {
                     let classified = directory.classify(entry)?;
                     self.consume_item()?;
                     if let Some(item) = classified {
+                        if let ScanItem::AssetRoot {
+                            ref path,
+                            mode: DirectoryScanMode::Agy { .. },
+                            ..
+                        } = item
+                            && self.is_excluded_agy_dir(path)
+                        {
+                            continue;
+                        }
                         self.work.push_back(item);
                     }
                     continue;
@@ -2107,19 +2147,26 @@ impl InventoryScan {
                     scope,
                     depth,
                     mode,
-                } => match fs::symlink_metadata(&path) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if self.probe_optional_file(&path, deadline)?.is_some() {
-                            return Err(InventoryScanError::Changed);
+                } => {
+                    if matches!(mode, DirectoryScanMode::Agy { .. })
+                        && self.is_excluded_agy_dir(&path)
+                    {
+                        continue;
+                    }
+                    match fs::symlink_metadata(&path) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            if self.probe_optional_file(&path, deadline)?.is_some() {
+                                return Err(InventoryScanError::Changed);
+                            }
                         }
+                        Err(_) => return Err(InventoryScanError::Unavailable),
+                        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                            self.directories
+                                .push(DirectoryScan::open(path, scope, depth, mode)?);
+                        }
+                        Ok(_) => return Err(InventoryScanError::Unavailable),
                     }
-                    Err(_) => return Err(InventoryScanError::Unavailable),
-                    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                        self.directories
-                            .push(DirectoryScan::open(path, scope, depth, mode)?);
-                    }
-                    Ok(_) => return Err(InventoryScanError::Unavailable),
-                },
+                }
                 ScanItem::Instructions(path, scope) => {
                     if self.remaining_instruction_bytes == 0 {
                         continue;

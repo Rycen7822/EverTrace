@@ -419,16 +419,20 @@ struct RawStop {
 /// Parses an AGY camelCase hook payload from stdin bytes.
 ///
 /// Unknown top-level fields (such as future protojson fields) are tolerated; returns
-/// `Err(AgyHookError::NotAgyEvent)` when AGY camelCase markers (`hookEventName` and
-/// `conversationId`) are absent so callers can fall through to Codex/Pi parsers.
+/// `Err(AgyHookError::NotAgyEvent)` only for foreign (e.g. Codex/Pi snake_case)
+/// payloads so callers can fall through to native parsers, while recognizable
+/// malformed AGY envelopes return `Err(AgyHookError::InvalidField)` for AGY fallback.
 pub fn parse_agy_hook_input(bytes: &[u8]) -> Result<AgyHookEvent, AgyHookError> {
     if bytes.len() > MAX_CAPTURE_HOOK_INPUT {
         return Err(AgyHookError::Oversize);
     }
     let raw: Value = serde_json::from_slice(bytes).map_err(|_| AgyHookError::InvalidJson)?;
     let obj = raw.as_object().ok_or(AgyHookError::NotAgyEvent)?;
-    if !obj.get("hookEventName").is_some_and(Value::is_string)
-        || !obj.get("conversationId").is_some_and(Value::is_string)
+    if is_foreign_native_object(obj) {
+        return Err(AgyHookError::NotAgyEvent);
+    }
+    if !obj.contains_key("hookEventName")
+        && !(obj.contains_key("conversationId") && obj.contains_key("toolCall"))
     {
         return Err(AgyHookError::NotAgyEvent);
     }
@@ -497,34 +501,61 @@ pub fn parse_agy_hook_input(bytes: &[u8]) -> Result<AgyHookEvent, AgyHookError> 
 
 /// Best-effort AGY camelCase event detector for oversized or field-invalid payloads,
 /// allowing hook runners to emit contract-valid allow/deny JSON instead of empty stdout.
-/// Returns `None` for non-AGY (Codex/Pi) inputs.
+/// Inspects only top-level JSON keys (tracking nesting and string boundaries) and
+/// returns `None` for non-AGY (Codex/Pi) inputs.
 pub fn detect_agy_event_name(bytes: &[u8], oversized: bool) -> Option<&'static str> {
     if !oversized && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
-        let event = map.get("hookEventName").and_then(Value::as_str)?;
-        if !map.get("conversationId").is_some_and(Value::is_string) {
+        if is_foreign_native_object(&map) {
             return None;
         }
+        if let Some(event) = map.get("hookEventName").and_then(Value::as_str) {
+            return Some(canonical_event_name(event));
+        }
+        if map.get("toolCall").is_some_and(Value::is_object)
+            && (map.contains_key("hookEventName")
+                || map.contains_key("conversationId")
+                || map.contains_key("stepIdx")
+                || map.contains_key("artifactDirectoryPath"))
+        {
+            return Some(if map.contains_key("result") {
+                "PostToolUse"
+            } else {
+                "PreToolUse"
+            });
+        }
+        if map.contains_key("hookEventName")
+            || (map.contains_key("conversationId") && map.contains_key("artifactDirectoryPath"))
+        {
+            return Some("Unknown");
+        }
+        return None;
+    }
+    let scan = scan_top_level_agy_fields(bytes);
+    if scan.has_foreign_snake {
+        return None;
+    }
+    if let Some(event) = scan.hook_event_name.as_deref() {
         return Some(canonical_event_name(event));
     }
-    let prefix = String::from_utf8_lossy(bytes);
-    if let Some(event) = extract_json_string_field(&prefix, "hookEventName") {
-        return Some(canonical_event_name(event));
-    }
-    if prefix.contains("\"toolCall\"")
-        && (prefix.contains("\"conversationId\"")
-            || prefix.contains("\"stepIdx\"")
-            || prefix.contains("\"artifactDirectoryPath\""))
-    {
-        return Some(if prefix.contains("\"result\"") {
+    if scan.has_tool_call_obj {
+        return Some(if scan.has_result {
             "PostToolUse"
         } else {
             "PreToolUse"
         });
     }
-    if prefix.contains("\"conversationId\"") && prefix.contains("\"artifactDirectoryPath\"") {
+    if scan.has_hook_event_key || (oversized && scan.has_agy_marker) {
         return Some("Unknown");
     }
     None
+}
+
+fn is_foreign_native_object(map: &Map<String, Value>) -> bool {
+    map.contains_key("hook_event_name")
+        || map.contains_key("event_kind")
+        || map.contains_key("tool_name")
+        || map.contains_key("tool_input")
+        || map.contains_key("session_id")
 }
 
 fn canonical_event_name(name: &str) -> &'static str {
@@ -539,13 +570,157 @@ fn canonical_event_name(name: &str) -> &'static str {
     }
 }
 
-fn extract_json_string_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let start = text.find(&needle)? + needle.len();
-    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+#[derive(Default)]
+struct TopLevelAgyScan {
+    has_foreign_snake: bool,
+    has_hook_event_key: bool,
+    hook_event_name: Option<String>,
+    has_tool_call_obj: bool,
+    has_result: bool,
+    has_agy_marker: bool,
+}
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn scan_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    let start = *pos;
+    *pos += 1;
+    let mut escaped = false;
+    while *pos < bytes.len() {
+        let byte = bytes[*pos];
+        *pos += 1;
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            return serde_json::from_slice::<String>(&bytes[start..*pos]).ok();
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], pos: &mut usize) {
+    let Some(&first) = bytes.get(*pos) else {
+        return;
+    };
+    match first {
+        b'"' => {
+            let _ = scan_json_string(bytes, pos);
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            while *pos < bytes.len() {
+                let byte = bytes[*pos];
+                *pos += 1;
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match byte {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {
+            while *pos < bytes.len()
+                && !matches!(bytes[*pos], b',' | b'}' | b']')
+                && !bytes[*pos].is_ascii_whitespace()
+            {
+                *pos += 1;
+            }
+        }
+    }
+}
+
+fn scan_top_level_agy_fields(bytes: &[u8]) -> TopLevelAgyScan {
+    let mut scan = TopLevelAgyScan::default();
+    let mut pos = 0usize;
+    skip_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return scan;
+    }
+    pos += 1;
+    while pos < bytes.len() {
+        skip_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(b'}') | None => break,
+            Some(b',') => {
+                pos += 1;
+                skip_ws(bytes, &mut pos);
+            }
+            _ => {}
+        }
+        let Some(key) = scan_json_string(bytes, &mut pos) else {
+            break;
+        };
+        skip_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            break;
+        }
+        pos += 1;
+        skip_ws(bytes, &mut pos);
+        match key.as_str() {
+            "hook_event_name" | "event_kind" | "tool_name" | "tool_input" | "session_id" => {
+                scan.has_foreign_snake = true;
+                break;
+            }
+            "hookEventName" => {
+                scan.has_hook_event_key = true;
+                if bytes.get(pos) == Some(&b'"') {
+                    scan.hook_event_name = scan_json_string(bytes, &mut pos);
+                } else {
+                    skip_json_value(bytes, &mut pos);
+                }
+            }
+            "toolCall" => {
+                if bytes.get(pos) == Some(&b'{') {
+                    scan.has_tool_call_obj = true;
+                }
+                skip_json_value(bytes, &mut pos);
+            }
+            "result" => {
+                scan.has_result = true;
+                skip_json_value(bytes, &mut pos);
+            }
+            "conversationId"
+            | "artifactDirectoryPath"
+            | "workspacePaths"
+            | "transcriptPath"
+            | "lastUserInput"
+            | "stepIdx"
+            | "invocationNum"
+            | "executionNum" => {
+                scan.has_agy_marker = true;
+                skip_json_value(bytes, &mut pos);
+            }
+            _ => skip_json_value(bytes, &mut pos),
+        }
+    }
+    scan
 }
 
 fn validate_common(raw: RawAgyHookCommon) -> Result<AgyHookCommon, AgyHookError> {
@@ -867,6 +1042,36 @@ mod tests {
             agy_mcp_server_name(),
             format!("{}_{}", crate::AGY_PLUGIN_NAME, crate::AGY_MCP_SERVER_KEY)
         );
+
+        // Malformed AGY event (null conversationId) must return InvalidField for fallback, not NotAgyEvent.
+        let malformed_agy = br#"{"hookEventName":"PreToolUse","conversationId":null,"toolCall":{"id":"c1","name":"write_file","args":{}}}"#;
+        assert_eq!(
+            parse_agy_hook_input(malformed_agy),
+            Err(AgyHookError::InvalidField)
+        );
+        assert_eq!(
+            detect_agy_event_name(malformed_agy, false),
+            Some("PreToolUse")
+        );
+
+        // Oversized AGY PreToolUse where huge toolCall.args truncates before hookEventName/stepIdx/conversationId.
+        let truncated_tool_call =
+            br#"{"toolCall":{"id":"c1","name":"write_file","args":{"Content":"aaaa"#;
+        assert_eq!(
+            detect_agy_event_name(truncated_tool_call, true),
+            Some("PreToolUse")
+        );
+
+        // Oversized Pi/Codex payloads with nested `"hookEventName":"PreToolUse"` must NOT be detected as AGY.
+        let nested_in_pi = concat!(
+            r#"{"hook_event_name":"PreToolUse","tool_input":{"content":"#,
+            r#""\"hookEventName\":\"PreToolUse\"","nested":{"hookEventName":"PreToolUse"}}}"#
+        )
+        .as_bytes();
+        assert_eq!(detect_agy_event_name(nested_in_pi, true), None);
+        let nested_in_unknown =
+            br#"{"cwd":"/work","payload":{"hookEventName":"PreToolUse","toolCall":{"name":"write_file"}}"#;
+        assert_eq!(detect_agy_event_name(nested_in_unknown, true), None);
     }
 
     #[test]

@@ -1300,6 +1300,10 @@ impl WebManagementOutcomeQuery {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Current process-local observation, never a capability grant or durable audit.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1308,6 +1312,8 @@ pub struct HostCanaryDiagnostic {
     pub native_delivery_observed: bool,
     pub mcp_claim_consumed: bool,
     pub capture_receipt_observed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub simulated_local_smoke: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

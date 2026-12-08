@@ -557,7 +557,19 @@ impl NativeHostContext {
             &host.executable,
             host.owner.0,
         )?;
-        if !evertrace_agy::inventory_profile_version(&resolved_exe, budget.deadline) {
+        let agy_kind = if resolved_exe.file_name() == Some(OsStr::new("language_server")) {
+            evertrace_agy::AgyHostKind::LanguageServer
+        } else {
+            evertrace_agy::AgyHostKind::Cli
+        };
+        let executable = File::open(host.path("exe")).ok()?;
+        if FileIdentity::from(executable.metadata().ok()?) != host.executable
+            || !evertrace_agy::capabilities::inventory_profile_version_for_kind(
+                &PathBuf::from(format!("/proc/self/fd/{}", executable.as_raw_fd())),
+                agy_kind,
+                budget.deadline,
+            )
+        {
             return None;
         }
         let host_arguments = budget.read(&host.path("cmdline"))?;

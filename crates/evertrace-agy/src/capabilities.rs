@@ -73,20 +73,45 @@ pub fn default_agy_brain_dirs(home: &Path) -> Result<Vec<PathBuf>, InstallError>
 }
 
 pub fn inventory_profile_version(pinned_executable: &Path, deadline: Instant) -> bool {
-    if pinned_executable.file_name() == Some(OsStr::new("language_server")) {
-        return bounded_command_combined(pinned_executable, &["--help"], MAX_HELP_BYTES, deadline)
-            .is_ok_and(|(status, out)| {
-                matches!(status, 0 | 2) && has_language_server_help_marker(&out)
-            });
+    let kind = if is_language_server_name(pinned_executable) {
+        AgyHostKind::LanguageServer
+    } else {
+        AgyHostKind::Cli
+    };
+    inventory_profile_version_for_kind(pinned_executable, kind, deadline)
+}
+
+pub fn inventory_profile_version_for_kind(
+    executable: &Path,
+    kind: AgyHostKind,
+    deadline: Instant,
+) -> bool {
+    match kind {
+        AgyHostKind::LanguageServer => {
+            bounded_command_combined(executable, &["--help"], MAX_HELP_BYTES, deadline).is_ok_and(
+                |(status, out)| matches!(status, 0 | 2) && has_language_server_help_marker(&out),
+            )
+        }
+        AgyHostKind::Cli => bounded_command_with_env(executable, &["--version"], None, deadline)
+            .is_ok_and(|(status, value)| status == 0 && valid_agy_version(value.trim())),
     }
-    bounded_command_with_env(pinned_executable, &["--version"], None, deadline)
-        .is_ok_and(|(status, value)| status == 0 && valid_agy_version(value.trim()))
 }
 
 pub fn probe_agy_host(executable: &Path, config_dir: &Path) -> Result<AgyHostProbe, InstallError> {
+    probe_agy_host_with_deadline(
+        executable,
+        config_dir,
+        Instant::now() + DEFAULT_PROBE_TIMEOUT,
+    )
+}
+
+pub fn probe_agy_host_with_deadline(
+    executable: &Path,
+    config_dir: &Path,
+    deadline: Instant,
+) -> Result<AgyHostProbe, InstallError> {
     let canonical = validate_host_executable(executable)?;
     validate_optional_user_dir(config_dir)?;
-    let deadline = Instant::now() + DEFAULT_PROBE_TIMEOUT;
 
     if is_language_server_name(executable) {
         if canonical != executable {
@@ -128,15 +153,19 @@ pub fn probe_agy_host(executable: &Path, config_dir: &Path) -> Result<AgyHostPro
     })
 }
 
-/// Safely resolves a pinned `<base>/.antigravity-server/bin/<semver>/language_server`
-/// to the latest valid, owner-matching, non-symlink version under the same `bin/` root.
-pub fn resolve_agy_managed_language_server(pinned: &Path, owner_uid: u32) -> Option<PathBuf> {
-    let bin_dir = verified_managed_server_bin_dir(pinned, owner_uid)?;
-    let entries = fs::read_dir(&bin_dir).ok()?;
-    let mut best: Option<(String, PathBuf)> = None;
+/// Lists all valid, owner-matching, non-symlink managed `language_server` versions
+/// under the same `<base>/.antigravity-server/bin/` root, ordered newest semver first.
+pub fn resolve_agy_managed_language_servers(pinned: &Path, owner_uid: u32) -> Vec<PathBuf> {
+    let Some(bin_dir) = verified_managed_server_bin_dir(pinned, owner_uid) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&bin_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     for (count, entry_result) in entries.enumerate() {
         if count >= MAX_MANAGED_VERSIONS {
-            return None;
+            return Vec::new();
         }
         let Ok(entry) = entry_result else {
             continue;
@@ -149,14 +178,18 @@ pub fn resolve_agy_managed_language_server(pinned: &Path, owner_uid: u32) -> Opt
         else {
             continue;
         };
-        let replace = best
-            .as_ref()
-            .is_none_or(|(cur, _)| compare_semver(ver_name, cur) == Ordering::Greater);
-        if replace {
-            best = Some((ver_name.to_owned(), exe));
-        }
+        candidates.push((ver_name.to_owned(), exe));
     }
-    best.map(|(_, path)| path)
+    candidates.sort_by(|(a, _), (b, _)| compare_semver(b, a).then_with(|| b.cmp(a)));
+    candidates.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Safely resolves a pinned `<base>/.antigravity-server/bin/<semver>/language_server`
+/// to the latest valid, owner-matching, non-symlink version under the same `bin/` root.
+pub fn resolve_agy_managed_language_server(pinned: &Path, owner_uid: u32) -> Option<PathBuf> {
+    resolve_agy_managed_language_servers(pinned, owner_uid)
+        .into_iter()
+        .next()
 }
 
 /// Returns true when `candidate` is a valid managed `language_server` sibling in the
@@ -262,8 +295,7 @@ fn valid_agy_cli_name(requested: &Path, canonical: &Path) -> bool {
             .is_some_and(|name| {
                 name == "codex"
                     || name.starts_with("codex-")
-                    || name == "pi"
-                    || name.starts_with("pi-")
+                    || evertrace_pi::capabilities::is_pi_executable_basename(name)
             })
     };
     let is_agy = |path: &Path| {
@@ -468,6 +500,25 @@ mod tests {
             probe_agy_host(&ls_link, &cfg),
             Err(InstallError::InvalidType)
         );
+
+        // Symlink named `agy` pointing to a Pi basename (`pi_custom`) must be rejected by AGY probe.
+        let pi_custom = bin.join("pi_custom");
+        write_exec(
+            &pi_custom,
+            concat!(
+                "#!/bin/sh\n",
+                "if [ \"$1\" = \"--version\" ]; then echo '1.5.26'; exit 0; fi\n",
+                "if [ \"$1\" = \"--help\" ]; then echo 'Usage of agy:\n  --conversation' >&2; exit 0; fi\n",
+                "exit 1\n"
+            )
+            .as_bytes(),
+        );
+        let agy_to_pi = bin.join("agy-pi-link");
+        symlink(&pi_custom, &agy_to_pi).unwrap();
+        assert_eq!(
+            probe_agy_host(&agy_to_pi, &cfg),
+            Err(InstallError::InvalidType)
+        );
     }
 
     #[test]
@@ -504,6 +555,14 @@ mod tests {
         let pinned = bin.join("2.9.0/language_server");
         let resolved = resolve_agy_managed_language_server(&pinned, uid).unwrap();
         assert_eq!(resolved, bin.join("2.38.0/language_server"));
+        assert_eq!(
+            resolve_agy_managed_language_servers(&pinned, uid),
+            vec![
+                bin.join("2.38.0/language_server"),
+                bin.join("2.38.0-rc.1/language_server"),
+                bin.join("2.9.0/language_server"),
+            ]
+        );
         assert!(is_agy_managed_language_server_match(
             &pinned, &resolved, uid
         ));

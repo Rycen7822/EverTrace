@@ -9,6 +9,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use evertrace_codex::install::current_uid;
@@ -27,6 +28,7 @@ pub enum TrustStoreError {
     InvalidFormat,
     UnsafePath,
     Oversize,
+    Deadline,
     Io,
 }
 
@@ -123,15 +125,34 @@ impl AgyTrustStore {
         cli_dir: Option<&Path>,
         config_dir: Option<&Path>,
     ) -> Result<Self, TrustStoreError> {
+        Self::read_from_roots_inner(cli_dir, config_dir, None)
+    }
+
+    pub fn read_from_roots_before(
+        cli_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+        deadline: Instant,
+    ) -> Result<Self, TrustStoreError> {
+        Self::read_from_roots_inner(cli_dir, config_dir, Some(deadline))
+    }
+
+    fn read_from_roots_inner(
+        cli_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+        deadline: Option<Instant>,
+    ) -> Result<Self, TrustStoreError> {
+        check_deadline(deadline)?;
         let uid = current_uid().map_err(|_| TrustStoreError::Io)?;
         let mut store = Self::default();
-        if let Some(cli) = cli_dir
-            && let Some(bytes) = read_safe_optional_file(cli, &cli.join("settings.json"), uid)?
-        {
-            store.merge(Self::parse_settings_json(&bytes)?);
+        if let Some(cli) = cli_dir {
+            check_deadline(deadline)?;
+            if let Some(bytes) = read_safe_optional_file(cli, &cli.join("settings.json"), uid)? {
+                check_deadline(deadline)?;
+                store.merge(Self::parse_settings_json(&bytes)?);
+            }
         }
         if let Some(config) = config_dir {
-            read_projects_dir(config, uid, &mut store)?;
+            read_projects_dir(config, uid, deadline, &mut store)?;
         }
         Ok(store)
     }
@@ -206,11 +227,20 @@ fn read_safe_optional_file(
         .map_err(map_read_file_err)
 }
 
+fn check_deadline(deadline: Option<Instant>) -> Result<(), TrustStoreError> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Err(TrustStoreError::Deadline);
+    }
+    Ok(())
+}
+
 fn read_projects_dir(
     config_dir: &Path,
     uid: u32,
+    deadline: Option<Instant>,
     store: &mut AgyTrustStore,
 ) -> Result<(), TrustStoreError> {
+    check_deadline(deadline)?;
     if !check_safe_dir_if_present(config_dir, uid)? {
         return Ok(());
     }
@@ -221,6 +251,7 @@ fn read_projects_dir(
     let entries = fs::read_dir(&projects_dir).map_err(|_| TrustStoreError::Io)?;
     let mut json_count = 0usize;
     for entry_res in entries {
+        check_deadline(deadline)?;
         let entry = entry_res.map_err(|_| TrustStoreError::Io)?;
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -235,6 +266,7 @@ fn read_projects_dir(
         else {
             return Err(TrustStoreError::Io);
         };
+        check_deadline(deadline)?;
         for root in AgyTrustStore::parse_project_json(&bytes)? {
             store.trusted_roots.insert(root);
         }

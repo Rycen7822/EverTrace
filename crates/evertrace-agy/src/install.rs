@@ -20,7 +20,8 @@ use crate::{
     AGY_MANAGED_HOOK_KEY, AGY_MCP_SERVER_KEY, AGY_PLUGIN_NAME,
     capabilities::{
         is_agy_managed_language_server_match, parse_managed_language_server_path, probe_agy_host,
-        resolve_agy_managed_language_server, valid_agy_version,
+        resolve_agy_managed_language_server, resolve_agy_managed_language_servers,
+        valid_agy_version,
     },
     normalize_lexical_absolute,
 };
@@ -37,8 +38,7 @@ const PLUGIN_SUGGESTED_PROMPTS: [&str; 3] = [
 const HOOK_TIMEOUT_SECS: u64 = 10;
 const FLAT_HOOK_EVENTS: [&str; 3] = ["SessionStart", "PreInvocation", "Stop"];
 
-pub const AGY_PRE_TOOL_USE_MATCHER: &str =
-    "call_mcp_tool|mcp_evertrace_.*|run_command|write_file|edit_file";
+pub const AGY_PRE_TOOL_USE_MATCHER: &str = "*";
 pub const AGY_MANAGED_RULE_MARKER: &str = "<!-- evertrace-managed-rule-v1 -->";
 
 const MANAGED_RULE_AGENTS_MD: &str = concat!(
@@ -111,8 +111,9 @@ pub fn managed_plugin_files(host_config: &Path) -> Result<Vec<PathBuf>, InstallE
 }
 
 /// Returns true when `host_config` is a valid managed AGY plugin `mcp_config.json`
-/// wired to EverTrace (used to preserve shared daemon service across multi-host uninstalls).
-pub fn has_managed_wiring(host_config: &Path) -> bool {
+/// wired to this installation's `config` with a verified existing package binary
+/// (used to decide whether to preserve shared `evertraced.service` on uninstall).
+pub fn has_service_managed_wiring(config: &Path, host_config: &Path) -> bool {
     let Ok(layout) = managed_plugin_layout(host_config) else {
         return false;
     };
@@ -122,7 +123,69 @@ pub fn has_managed_wiring(host_config: &Path) -> bool {
     let Some(bytes) = file.original_bytes() else {
         return false;
     };
-    parse_managed_mcp_config(bytes, None, Some(host_config)).is_ok()
+    let Ok((cli, _)) = parse_managed_mcp_config(bytes, Some(config), Some(host_config)) else {
+        return false;
+    };
+    package_metadata(&cli).is_ok()
+}
+
+/// Returns true when the managed AGY plugin directory exists without symlinks and
+/// contains at least one recognized managed plugin file (allowing partial AGY
+/// installs without `mcp_config.json` to be selected for per-file ownership checks
+/// while ignoring directories containing only user files such as `custom.txt`).
+pub fn has_removable_managed_files(host_config: &Path) -> bool {
+    let Ok(layout) = managed_plugin_layout(host_config) else {
+        return false;
+    };
+    if !dir_exists_no_symlink(&layout.plugin_dir).unwrap_or(false) {
+        return false;
+    }
+    [
+        &layout.plugin_json,
+        &layout.mcp_config,
+        &layout.hooks_json,
+        &layout.rules_agents,
+    ]
+    .into_iter()
+    .any(|path| fs::symlink_metadata(path).is_ok())
+}
+
+/// Returns candidate AGY host executables for a registered canary refresh, ordered
+/// newest semver first when the pinned managed `language_server` was replaced.
+/// Performs metadata checks only and spawns no child processes.
+pub fn registered_canary_host_candidates(
+    data_root: &Path,
+    config: &Path,
+    host_config: &Path,
+) -> Result<Vec<PathBuf>, InstallError> {
+    let layout = managed_plugin_layout(host_config)?;
+    let targets = installed_wiring_targets(data_root, config, host_config)?;
+    let mcp_file = InstallFile::read(&layout.mcp_config)?;
+    let mcp_bytes = mcp_file.original_bytes().ok_or(InstallError::InvalidType)?;
+    let (_, pinned_host_exe) =
+        parse_managed_mcp_config(mcp_bytes, Some(config), Some(host_config))?;
+    if parse_managed_language_server_path(&pinned_host_exe).is_some()
+        && matches!(
+            fs::symlink_metadata(&pinned_host_exe),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        )
+    {
+        let uid = current_uid()?;
+        let candidates: Vec<PathBuf> = resolve_agy_managed_language_servers(&pinned_host_exe, uid)
+            .into_iter()
+            .filter(|candidate| {
+                validate_host_executable(candidate)
+                    .is_ok_and(|canonical| canonical == candidate.as_path())
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Err(InstallError::Io);
+        }
+        return Ok(candidates);
+    }
+    let host = targets.host_executable.ok_or(InstallError::InvalidType)?;
+    validate_host_executable(&host)?;
+    Ok(vec![host])
 }
 
 pub fn validate_installed_wiring(
@@ -273,7 +336,7 @@ fn managed_agy_operation(
             removed_any |= stage_managed_file(
                 &layout.hooks_json,
                 uninstall,
-                |bytes| verify_owned_hooks_json(bytes, paths, uninstall),
+                |bytes| verify_owned_hooks_json(bytes, paths),
                 || render_hooks_json(&paths.hook, &paths.data_root),
                 &mut edits,
             )?;
@@ -591,13 +654,14 @@ fn parse_hook_handler(value: &Value, data_root: &Path) -> Result<PathBuf, Instal
     parse_hook_command(command, data_root)
 }
 
-fn verify_owned_hooks_json(
-    bytes: &[u8],
-    paths: &ManagedInstallPaths,
-    require_exact_hook: bool,
-) -> Result<(), InstallError> {
+fn verify_owned_hooks_json(bytes: &[u8], paths: &ManagedInstallPaths) -> Result<(), InstallError> {
     let hook_exe = parse_managed_hooks_json(bytes, &paths.data_root)?;
-    if require_exact_hook && hook_exe != paths.hook {
+    let expected_hook = paths
+        .hook
+        .to_str()
+        .and_then(normalize_lexical_absolute)
+        .ok_or(InstallError::InvalidType)?;
+    if hook_exe != expected_hook {
         return Err(InstallError::InvalidType);
     }
     Ok(())
@@ -832,7 +896,11 @@ mod tests {
         assert!(rule_text.starts_with(AGY_MANAGED_RULE_MARKER));
         assert!(rule_text.len() < 500);
 
-        assert!(has_managed_wiring(&paths.host_config));
+        assert!(has_service_managed_wiring(
+            &paths.config,
+            &paths.host_config
+        ));
+        assert!(has_removable_managed_files(&paths.host_config));
         let targets =
             installed_wiring_targets(&paths.data_root, &paths.config, &paths.host_config).unwrap();
         assert_eq!(targets.cli, paths.mcp);
@@ -865,7 +933,11 @@ mod tests {
         for file in &files {
             assert!(!file.exists(), "expected removed: {}", file.display());
         }
-        assert!(!has_managed_wiring(&paths.host_config));
+        assert!(!has_service_managed_wiring(
+            &paths.config,
+            &paths.host_config
+        ));
+        assert!(!has_removable_managed_files(&paths.host_config));
         assert!(paths.unit.exists());
         assert_eq!(fs::read(&global_cfg).unwrap(), global_cfg_bytes);
         assert_eq!(
@@ -942,6 +1014,32 @@ mod tests {
             );
             assert_eq!(fs::read(&target).unwrap(), tampered);
         }
+
+        // Externally edited hooks.json pointing all handlers to a custom executable must be rejected on reinstall.
+        let (_custom_dir, custom_paths) = make_fixture(false);
+        let custom_plugin_dir = managed_plugin_dir(&custom_paths.host_config).unwrap();
+        install_offline(&custom_paths, b"config_version = 1\n", || Ok(())).unwrap();
+        let edited_hooks = render_hooks_json(
+            Path::new("/usr/local/bin/custom-hook"),
+            &custom_paths.data_root,
+        )
+        .unwrap();
+        fs::write(custom_plugin_dir.join("hooks.json"), &edited_hooks).unwrap();
+        fs::set_permissions(
+            custom_plugin_dir.join("hooks.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert_eq!(
+            install_offline(&custom_paths, b"config_version = 1\n", || Ok(()))
+                .unwrap_err()
+                .cause,
+            InstallError::InvalidType
+        );
+        assert_eq!(
+            fs::read(custom_plugin_dir.join("hooks.json")).unwrap(),
+            edited_hooks
+        );
 
         // Also reject non-plugin or root-anchored host_config paths.
         let global_mcp = plugin_dir

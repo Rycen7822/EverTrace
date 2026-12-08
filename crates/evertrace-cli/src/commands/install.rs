@@ -14,7 +14,7 @@ use crate::args::{HostTarget, UninstallHostTarget};
 pub(super) struct HostHomeRoots {
     pub codex_home: PathBuf,
     pub pi_agent_dir: PathBuf,
-    pub gemini_config_dir: PathBuf,
+    pub gemini_config_dir: Result<PathBuf, InstallError>,
 }
 
 pub(super) fn resolve_host_homes(
@@ -29,7 +29,8 @@ pub(super) fn resolve_host_homes(
     };
     let pi_agent_dir = evertrace_pi::default_pi_agent_dir(home, pi_agent_dir_env)?;
     let gemini_config_dir =
-        evertrace_agy::capabilities::agy_gemini_dir_from_env(home, agy_home_env)?.join("config");
+        evertrace_agy::capabilities::agy_gemini_dir_from_env(home, agy_home_env)
+            .map(|dir| dir.join("config"));
     Ok(HostHomeRoots {
         codex_home,
         pi_agent_dir,
@@ -37,15 +38,23 @@ pub(super) fn resolve_host_homes(
     })
 }
 
-pub(super) fn host_config_path(homes: &HostHomeRoots, target: HostTarget) -> PathBuf {
+pub(super) fn agy_mcp_config_path(gemini_config_dir: &Path) -> PathBuf {
+    gemini_config_dir
+        .join("plugins")
+        .join(evertrace_agy::AGY_PLUGIN_NAME)
+        .join("mcp_config.json")
+}
+
+pub(super) fn host_config_path(
+    homes: &HostHomeRoots,
+    target: HostTarget,
+) -> Result<PathBuf, InstallError> {
     match target {
-        HostTarget::Codex => homes.codex_home.join("config.toml"),
-        HostTarget::Pi => homes.pi_agent_dir.join("mcp.json"),
-        HostTarget::Agy => homes
-            .gemini_config_dir
-            .join("plugins")
-            .join(evertrace_agy::AGY_PLUGIN_NAME)
-            .join("mcp_config.json"),
+        HostTarget::Codex => Ok(homes.codex_home.join("config.toml")),
+        HostTarget::Pi => Ok(homes.pi_agent_dir.join("mcp.json")),
+        HostTarget::Agy => Ok(agy_mcp_config_path(
+            homes.gemini_config_dir.as_ref().map_err(|err| *err)?,
+        )),
     }
 }
 
@@ -57,9 +66,17 @@ pub(super) fn detect_host_target(
     if !executable.is_absolute() {
         return Err("Host executable must be an explicit absolute path".into());
     }
+    if requested == Some(HostTarget::Agy)
+        && let Err(err) = &homes.gemini_config_dir
+    {
+        return Err(Box::new(*err));
+    }
     let codex_ok = evertrace_codex::probe_install_host(executable, &homes.codex_home).is_ok();
     let pi_ok = evertrace_pi::probe_pi_host(executable, &homes.pi_agent_dir).is_ok();
-    let agy_ok = evertrace_agy::probe_agy_host(executable, &homes.gemini_config_dir).is_ok();
+    let agy_ok = homes
+        .gemini_config_dir
+        .as_ref()
+        .is_ok_and(|dir| evertrace_agy::probe_agy_host(executable, dir).is_ok());
     let matched = [
         codex_ok.then_some(HostTarget::Codex),
         pi_ok.then_some(HostTarget::Pi),
@@ -90,9 +107,15 @@ pub(super) fn detect_host_target(
         }
         None => match matched.as_slice() {
             [only] => Ok(*only),
-            [] => Err(
-                "unsupported or invalid host executable: failed codex, pi, and agy probes".into(),
-            ),
+            [] => {
+                if let Err(err) = &homes.gemini_config_dir {
+                    return Err(Box::new(*err));
+                }
+                Err(
+                    "unsupported or invalid host executable: failed codex, pi, and agy probes"
+                        .into(),
+                )
+            }
             many => {
                 let names = many
                     .iter()
@@ -116,7 +139,7 @@ pub async fn run_install(
     }
     let env_layout = HostInstallEnv::from_process(config)?;
     let target = detect_host_target(&host_executable, &env_layout.homes, requested_host)?;
-    let paths = env_layout.paths_for(target, host_executable);
+    let paths = env_layout.paths_for(target, host_executable)?;
     let result = install_host_offline(target, &paths)?;
     let hook_note = match target {
         HostTarget::Codex => "wired_unobserved; review /hooks trust",
@@ -147,7 +170,7 @@ pub async fn run_install(
             "host_canary=not_run: explicit --live-canary or evertrace --doctor --refresh-host required"
         );
     } else {
-        crate::daemon_client::explain_live_host();
+        crate::daemon_client::explain_host_check(target == HostTarget::Agy);
         let socket = paths.data_root.join("runtime/evertraced-v1.sock");
         match crate::daemon_client::health(&socket).await {
             Ok(_) => match crate::daemon_client::run_host_canary(
@@ -157,6 +180,16 @@ pub async fn run_install(
             )
             .await
             {
+                Ok(result) if result.simulated_local_smoke => {
+                    println!(
+                        concat!(
+                            "host_canary_simulated_local_smoke={:?}; ",
+                            "live Antigravity delivery requires a new session; ",
+                            "independent capability gates unchanged"
+                        ),
+                        result
+                    )
+                }
                 Ok(result) => {
                     println!("host_canary={result:?}; independent capability gates unchanged")
                 }
@@ -251,10 +284,14 @@ impl HostInstallEnv {
         })
     }
 
-    fn paths_for(&self, target: HostTarget, host_executable: PathBuf) -> ManagedInstallPaths {
-        ManagedInstallPaths {
+    fn paths_for(
+        &self,
+        target: HostTarget,
+        host_executable: PathBuf,
+    ) -> Result<ManagedInstallPaths, InstallError> {
+        Ok(ManagedInstallPaths {
             data_root: self.data_root.clone(),
-            host_config: host_config_path(&self.homes, target),
+            host_config: host_config_path(&self.homes, target)?,
             unit: self.unit.clone(),
             config: self.config.clone(),
             cli: self.cli.clone(),
@@ -263,7 +300,7 @@ impl HostInstallEnv {
             daemon: self.daemon.clone(),
             systemctl: self.systemctl.clone(),
             host_executable,
-        }
+        })
     }
 }
 
@@ -345,8 +382,10 @@ fn install_host_offline(
     }
 }
 
-fn host_wiring_present(env: &HostInstallEnv, target: HostTarget) -> bool {
-    let config_path = host_config_path(&env.homes, target);
+fn host_uses_shared_service(env: &HostInstallEnv, target: HostTarget) -> bool {
+    let Ok(config_path) = host_config_path(&env.homes, target) else {
+        return false;
+    };
     match target {
         HostTarget::Codex => evertrace_codex::install::installed_wiring_targets(
             &env.data_root,
@@ -370,9 +409,21 @@ fn host_wiring_present(env: &HostInstallEnv, target: HostTarget) -> bool {
                 &config_path,
             )
             .is_ok()
-                || evertrace_agy::install::has_managed_wiring(&config_path)
+                || evertrace_agy::install::has_service_managed_wiring(&env.config, &config_path)
         }
     }
+}
+
+fn host_has_removable_wiring(env: &HostInstallEnv, target: HostTarget) -> bool {
+    if host_uses_shared_service(env, target) {
+        return true;
+    }
+    if target == HostTarget::Agy
+        && let Ok(config_path) = host_config_path(&env.homes, HostTarget::Agy)
+    {
+        return evertrace_agy::install::has_removable_managed_files(&config_path);
+    }
+    false
 }
 
 fn uninstall_single_host(
@@ -381,7 +432,13 @@ fn uninstall_single_host(
     config_bytes: &[u8],
     manage_service: bool,
 ) -> Result<ManagedInstallResult, ManagedInstallError> {
-    let paths = env.paths_for(host, PathBuf::new());
+    let paths = env
+        .paths_for(host, PathBuf::new())
+        .map_err(|cause| ManagedInstallError {
+            stage: "host config",
+            cause,
+            preserved: Vec::new(),
+        })?;
     match host {
         HostTarget::Codex => evertrace_codex::install::managed_uninstall_with_service(
             &paths,
@@ -411,16 +468,23 @@ fn uninstall_host_offline(
     if let Some(host) = single {
         let other_present = ALL_HOSTS
             .into_iter()
-            .any(|other| other != host && host_wiring_present(env, other));
+            .any(|other| other != host && host_uses_shared_service(env, other));
         let result = uninstall_single_host(env, host, &config_bytes, !other_present)?;
         return Ok(UninstallOutcome {
             result,
             service_preserved: other_present,
         });
     }
+    if let Err(cause) = &env.homes.gemini_config_dir {
+        return Err(ManagedInstallError {
+            stage: "host config",
+            cause: *cause,
+            preserved: Vec::new(),
+        });
+    }
     let mut active: Vec<HostTarget> = ALL_HOSTS
         .into_iter()
-        .filter(|&host| host_wiring_present(env, host))
+        .filter(|&host| host_has_removable_wiring(env, host))
         .collect();
     if active.is_empty() {
         active.push(HostTarget::Codex);
@@ -485,7 +549,7 @@ mod tests {
             homes: HostHomeRoots {
                 codex_home,
                 pi_agent_dir: pi_agent,
-                gemini_config_dir: gemini_config,
+                gemini_config_dir: Ok(gemini_config),
             },
             unit: root.join("systemd/evertraced.service"),
             config: root.join("evertrace/config.toml"),
@@ -535,38 +599,38 @@ mod tests {
     fn dual_host_install_and_selective_uninstall_preserve_shared_service_until_last_host() {
         let (_dir, env, codex_exe, pi_exe, agy_exe) = make_env();
 
-        let codex_paths = env.paths_for(HostTarget::Codex, codex_exe.clone());
-        let pi_paths = env.paths_for(HostTarget::Pi, pi_exe.clone());
-        let agy_paths = env.paths_for(HostTarget::Agy, agy_exe.clone());
+        let codex_paths = env.paths_for(HostTarget::Codex, codex_exe.clone()).unwrap();
+        let pi_paths = env.paths_for(HostTarget::Pi, pi_exe.clone()).unwrap();
+        let agy_paths = env.paths_for(HostTarget::Agy, agy_exe.clone()).unwrap();
         install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
         install_host_offline(HostTarget::Pi, &pi_paths).unwrap();
         install_host_offline(HostTarget::Agy, &agy_paths).unwrap();
-        assert!(host_wiring_present(&env, HostTarget::Codex));
-        assert!(host_wiring_present(&env, HostTarget::Pi));
-        assert!(host_wiring_present(&env, HostTarget::Agy));
+        assert!(host_uses_shared_service(&env, HostTarget::Codex));
+        assert!(host_uses_shared_service(&env, HostTarget::Pi));
+        assert!(host_uses_shared_service(&env, HostTarget::Agy));
         assert!(env.unit.exists());
 
         // Uninstall AGY only -> Codex + Pi wiring and shared evertraced.service stay intact.
         let agy_removed = uninstall_host_offline(&env, UninstallHostTarget::Agy).unwrap();
         assert!(agy_removed.service_preserved);
-        assert!(!host_wiring_present(&env, HostTarget::Agy));
-        assert!(host_wiring_present(&env, HostTarget::Codex));
-        assert!(host_wiring_present(&env, HostTarget::Pi));
+        assert!(!host_uses_shared_service(&env, HostTarget::Agy));
+        assert!(host_uses_shared_service(&env, HostTarget::Codex));
+        assert!(host_uses_shared_service(&env, HostTarget::Pi));
         assert!(env.unit.exists());
 
         // Uninstall Pi only -> Codex wiring and shared evertraced.service stay intact.
         let pi_removed = uninstall_host_offline(&env, UninstallHostTarget::Pi).unwrap();
         assert!(pi_removed.service_preserved);
-        assert!(!host_wiring_present(&env, HostTarget::Pi));
-        assert!(host_wiring_present(&env, HostTarget::Codex));
+        assert!(!host_uses_shared_service(&env, HostTarget::Pi));
+        assert!(host_uses_shared_service(&env, HostTarget::Codex));
         assert!(env.unit.exists());
 
         // Re-install AGY, then uninstall Codex only -> AGY wiring and shared service stay intact.
         install_host_offline(HostTarget::Agy, &agy_paths).unwrap();
         let codex_removed = uninstall_host_offline(&env, UninstallHostTarget::Codex).unwrap();
         assert!(codex_removed.service_preserved);
-        assert!(!host_wiring_present(&env, HostTarget::Codex));
-        assert!(host_wiring_present(&env, HostTarget::Agy));
+        assert!(!host_uses_shared_service(&env, HostTarget::Codex));
+        assert!(host_uses_shared_service(&env, HostTarget::Agy));
         assert!(env.unit.exists());
 
         // Re-install Codex + Pi, then uninstall all -> all 3 hosts and shared service removed.
@@ -574,15 +638,15 @@ mod tests {
         install_host_offline(HostTarget::Pi, &pi_paths).unwrap();
         let all_removed = uninstall_host_offline(&env, UninstallHostTarget::All).unwrap();
         assert!(!all_removed.service_preserved);
-        assert!(!host_wiring_present(&env, HostTarget::Codex));
-        assert!(!host_wiring_present(&env, HostTarget::Pi));
-        assert!(!host_wiring_present(&env, HostTarget::Agy));
+        assert!(!host_uses_shared_service(&env, HostTarget::Codex));
+        assert!(!host_uses_shared_service(&env, HostTarget::Pi));
+        assert!(!host_uses_shared_service(&env, HostTarget::Agy));
         assert!(!env.unit.exists());
 
         // Disabled Pi entry still counts as present during Codex-only uninstall.
         install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
         install_host_offline(HostTarget::Pi, &pi_paths).unwrap();
-        let pi_cfg = host_config_path(&env.homes, HostTarget::Pi);
+        let pi_cfg = host_config_path(&env.homes, HostTarget::Pi).unwrap();
         let mut parsed: serde_json::Value =
             serde_json::from_slice(&fs::read(&pi_cfg).unwrap()).unwrap();
         parsed["mcpServers"]["evertrace"]["enabled"] = serde_json::Value::Bool(false);
@@ -595,7 +659,7 @@ mod tests {
     #[test]
     fn uninstall_all_skips_uninstalled_pi_dir_with_unrelated_user_files() {
         let (_dir, env, codex_exe, _, _) = make_env();
-        let codex_paths = env.paths_for(HostTarget::Codex, codex_exe);
+        let codex_paths = env.paths_for(HostTarget::Codex, codex_exe).unwrap();
         install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
 
         let custom_ext = env.homes.pi_agent_dir.join("extensions/evertrace/index.ts");
@@ -605,15 +669,62 @@ mod tests {
         let custom_agy = env
             .homes
             .gemini_config_dir
+            .as_ref()
+            .unwrap()
             .join("plugins/evertrace/custom.txt");
         fs::create_dir_all(custom_agy.parent().unwrap()).unwrap();
         fs::write(&custom_agy, b"user custom file\n").unwrap();
 
         let removed = uninstall_host_offline(&env, UninstallHostTarget::All).unwrap();
         assert!(!removed.service_preserved);
-        assert!(!host_wiring_present(&env, HostTarget::Codex));
+        assert!(!host_uses_shared_service(&env, HostTarget::Codex));
         assert!(!env.unit.exists());
         assert!(custom_ext.exists());
         assert!(custom_agy.exists());
+    }
+
+    #[test]
+    fn invalid_agy_override_does_not_block_codex_and_partial_or_stale_agy_behaves_correctly() {
+        let (_dir, mut env, codex_exe, _, agy_exe) = make_env();
+        let codex_paths = env.paths_for(HostTarget::Codex, codex_exe.clone()).unwrap();
+        let agy_paths = env.paths_for(HostTarget::Agy, agy_exe).unwrap();
+
+        // Partial AGY install without mcp_config.json is still cleaned by --uninstall --host all.
+        install_host_offline(HostTarget::Agy, &agy_paths).unwrap();
+        fs::remove_file(&agy_paths.host_config).unwrap();
+        let plugin_dir =
+            evertrace_agy::install::managed_plugin_dir(&agy_paths.host_config).unwrap();
+        assert!(plugin_dir.join("hooks.json").exists());
+        assert!(host_has_removable_wiring(&env, HostTarget::Agy));
+        uninstall_host_offline(&env, UninstallHostTarget::All).unwrap();
+        assert!(!plugin_dir.join("hooks.json").exists());
+        assert!(!env.unit.exists());
+
+        // Stale AGY mcp_config.json pointing to a deleted package does not preserve evertraced.service.
+        install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
+        install_host_offline(HostTarget::Agy, &agy_paths).unwrap();
+        let mut stale_mcp: serde_json::Value =
+            serde_json::from_slice(&fs::read(&agy_paths.host_config).unwrap()).unwrap();
+        stale_mcp["mcpServers"]["memory"]["command"] =
+            serde_json::Value::String("/nonexistent/deleted-evertrace-mcp".into());
+        fs::write(
+            &agy_paths.host_config,
+            serde_json::to_vec_pretty(&stale_mcp).unwrap(),
+        )
+        .unwrap();
+        let removed_codex = uninstall_host_offline(&env, UninstallHostTarget::Codex).unwrap();
+        assert!(!removed_codex.service_preserved);
+        assert!(!env.unit.exists());
+
+        // Invalid EVERTRACE_AGY_HOME does not block explicit Codex install/uninstall.
+        env.homes.gemini_config_dir = Err(InstallError::InvalidType);
+        assert_eq!(
+            detect_host_target(&codex_exe, &env.homes, Some(HostTarget::Codex)).unwrap(),
+            HostTarget::Codex
+        );
+        install_host_offline(HostTarget::Codex, &codex_paths).unwrap();
+        let codex_uninstalled = uninstall_host_offline(&env, UninstallHostTarget::Codex).unwrap();
+        assert!(!codex_uninstalled.service_preserved);
+        assert!(uninstall_host_offline(&env, UninstallHostTarget::Agy).is_err());
     }
 }

@@ -81,6 +81,7 @@ pub struct McpBindingAuthority {
 struct McpBindingState {
     claims: BTreeMap<String, McpClaim>,
     client_cwds: BTreeMap<String, McpPinnedCwd>,
+    next_inventory_token: u64,
 }
 
 struct McpClaim {
@@ -103,6 +104,7 @@ struct McpInventorySlot {
     report: Option<Arc<evertrace_codex::CodexCapabilities>>,
     session: Option<String>,
     pending: bool,
+    pending_token: u64,
     last_seen: Instant,
 }
 
@@ -126,6 +128,7 @@ impl McpPinnedCwd {
                 report: None,
                 session: None,
                 pending: false,
+                pending_token: 0,
                 last_seen: now,
             });
         slot.last_seen = now;
@@ -134,8 +137,16 @@ impl McpPinnedCwd {
 }
 
 impl McpInventorySlot {
-    fn request_inventory_rescan(&mut self) {
+    fn mark_pending(&mut self, token: u64) {
         self.pending = true;
+        self.pending_token = token;
+    }
+}
+
+impl McpBindingState {
+    fn next_token(&mut self) -> u64 {
+        self.next_inventory_token = self.next_inventory_token.wrapping_add(1).max(1);
+        self.next_inventory_token
     }
 }
 
@@ -293,10 +304,15 @@ impl McpBindingAuthority {
             });
         let now = Instant::now();
         let mut state = self.state.lock().ok()?;
+        let token = (cached != observed && observed.is_some()).then(|| state.next_token());
         let entry = state.client_cwds.get_mut(connection_id)?;
         let slot = entry.inventory_slot_mut(cwd_key, now);
         if cached != observed {
-            slot.pending = observed.is_some();
+            if let Some(token) = token {
+                slot.mark_pending(token);
+            } else {
+                slot.pending = false;
+            }
         }
         slot.host = observed.clone();
         observed
@@ -312,41 +328,44 @@ impl McpBindingAuthority {
             return;
         }
         let now = Instant::now();
-        if let Ok(mut state) = self.state.lock()
-            && let Some(entry) = state.client_cwds.get_mut(connection)
-        {
-            let slot = entry.inventory_slot_mut(effective_cwd, now);
-            let session = scope
-                .anchor
-                .as_ref()
-                .map(|anchor| anchor.session_id.clone());
-            if slot.session != session
-                || slot
-                    .report
+        if let Ok(mut state) = self.state.lock() {
+            let next_token = state.next_token();
+            if let Some(entry) = state.client_cwds.get_mut(connection) {
+                let slot = entry.inventory_slot_mut(effective_cwd, now);
+                let session = scope
+                    .anchor
                     .as_ref()
-                    .and_then(|report| report.inventory_host())
-                    != scope
-                        .repository_report
+                    .map(|anchor| anchor.session_id.clone());
+                if slot.session != session
+                    || slot
+                        .report
                         .as_ref()
                         .and_then(|report| report.inventory_host())
-            {
-                slot.pending = true;
+                        != scope
+                            .repository_report
+                            .as_ref()
+                            .and_then(|report| report.inventory_host())
+                {
+                    slot.mark_pending(next_token);
+                }
+                slot.session = session;
+                slot.report = scope
+                    .repository_report
+                    .as_ref()
+                    .filter(|report| report.inventory_host().is_some())
+                    .cloned();
             }
-            slot.session = session;
-            slot.report = scope
-                .repository_report
-                .as_ref()
-                .filter(|report| report.inventory_host().is_some())
-                .cloned();
         }
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn pending_inventory_contexts(
         &self,
         after: Option<&(String, String)>,
         limit: usize,
     ) -> Vec<(
         (String, String),
+        u64,
         Arc<crate::repository::NativeHostContext>,
         Arc<evertrace_codex::CodexCapabilities>,
     )> {
@@ -371,7 +390,12 @@ impl McpBindingAuthority {
                     continue;
                 }
                 if let (Some(host), Some(report)) = (slot.host.clone(), slot.report.clone()) {
-                    items.push(((connection_id.clone(), cwd_key.clone()), host, report));
+                    items.push((
+                        (connection_id.clone(), cwd_key.clone()),
+                        slot.pending_token,
+                        host,
+                        report,
+                    ));
                     if items.len() >= limit {
                         return items;
                     }
@@ -381,10 +405,12 @@ impl McpBindingAuthority {
         items
     }
 
-    pub(crate) fn inventory_context_admitted(&self, key: &(String, String)) {
+    pub(crate) fn inventory_context_admitted(&self, key: &(String, String), token: u64) {
         if let Ok(mut state) = self.state.lock()
             && let Some(entry) = state.client_cwds.get_mut(&key.0)
             && let Some(slot) = entry.inventory_slots.get_mut(&key.1)
+            && slot.pending
+            && slot.pending_token == token
         {
             slot.pending = false;
         }
@@ -395,6 +421,7 @@ impl McpBindingAuthority {
         context: &evertrace_domain::inventory::InventoryContext,
     ) {
         if let Ok(mut state) = self.state.lock() {
+            let mut next_token = state.next_inventory_token;
             for entry in state.client_cwds.values_mut() {
                 for slot in entry.inventory_slots.values_mut() {
                     if slot.host.as_ref().is_some_and(|host| {
@@ -403,10 +430,12 @@ impl McpBindingAuthority {
                             && host.config_root.to_str() == Some(context.host_config_root.as_str())
                             && host.profile == context.host_profile
                     }) {
-                        slot.request_inventory_rescan();
+                        next_token = next_token.wrapping_add(1).max(1);
+                        slot.mark_pending(next_token);
                     }
                 }
             }
+            state.next_inventory_token = next_token;
         }
     }
 
@@ -580,17 +609,27 @@ mod tests {
         let authority = new_authority();
         authority.pin_client_cwd("reader", "/workspace").unwrap();
         let key = ("reader".to_owned(), "/workspace".to_owned());
-        {
+        let token = {
             let mut state = authority.state.lock().unwrap();
+            let t1 = state.next_token();
+            let t2 = state.next_token();
             let entry = state.client_cwds.get_mut("reader").unwrap();
             let slot = entry.inventory_slot_mut("/workspace", Instant::now());
             assert!(!slot.pending);
-            slot.request_inventory_rescan();
-            slot.request_inventory_rescan();
+            slot.mark_pending(t1);
+            slot.mark_pending(t2);
             assert!(slot.pending);
-        }
+            (t1, t2)
+        };
         assert!(authority.pending_inventory_contexts(None, 1).is_empty());
-        authority.inventory_context_admitted(&key);
+        // Stale token must NOT clear the newer pending observation.
+        authority.inventory_context_admitted(&key, token.0);
+        assert!(
+            authority.state.lock().unwrap().client_cwds["reader"].inventory_slots["/workspace"]
+                .pending
+        );
+        // Matching token clears it.
+        authority.inventory_context_admitted(&key, token.1);
         assert!(
             !authority.state.lock().unwrap().client_cwds["reader"].inventory_slots["/workspace"]
                 .pending
@@ -1004,8 +1043,10 @@ mod tests {
             ("shared-mcp".to_owned(), "/workspace/repo-b".to_owned())
         );
 
-        // Admitting repo-a must leave repo-b pending and both contexts active.
-        authority.inventory_context_admitted(&pending[0].0);
+        // Admitting repo-a must leave repo-b pending and both contexts active; stale token is ignored.
+        authority.inventory_context_admitted(&pending[0].0, pending[0].1.wrapping_add(99));
+        assert_eq!(authority.pending_inventory_contexts(None, 8).len(), 2);
+        authority.inventory_context_admitted(&pending[0].0, pending[0].1);
         let remaining = authority.pending_inventory_contexts(None, 8);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].0, pending[1].0);

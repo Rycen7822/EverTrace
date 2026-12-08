@@ -76,20 +76,15 @@ pub fn valid_conversation_uuid(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|parsed| parsed.to_string() == value)
 }
 
-/// Validates `<app_data_dir>/brain/<uuid>/.system_generated/logs/transcript{,_full}.jsonl`
-/// and returns `(brain_root, "<uuid>/.system_generated/logs/transcript.jsonl")`.
-///
-/// AGY hooks emit `transcript_full.jsonl` in `transcriptPath`, while EverTrace imports
-/// the sibling compact `transcript.jsonl`; this helper canonicalizes both to `transcript.jsonl`.
-pub fn agy_session_path(transcript: &str) -> Result<(PathBuf, PathBuf), SessionMetadataError> {
+fn parse_agy_transcript_layout(
+    transcript: &str,
+) -> Result<(PathBuf, String, &'static str), SessionMetadataError> {
     let normalized = normalize_lexical_absolute(transcript).ok_or(SessionMetadataError)?;
-    let file_name = normalized
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or(SessionMetadataError)?;
-    if !matches!(file_name, "transcript.jsonl" | "transcript_full.jsonl") {
-        return Err(SessionMetadataError);
-    }
+    let file_name = match normalized.file_name().and_then(OsStr::to_str) {
+        Some("transcript.jsonl") => "transcript.jsonl",
+        Some("transcript_full.jsonl") => "transcript_full.jsonl",
+        _ => return Err(SessionMetadataError),
+    };
     let logs_dir = normalized.parent().ok_or(SessionMetadataError)?;
     if logs_dir.file_name().and_then(OsStr::to_str) != Some("logs") {
         return Err(SessionMetadataError);
@@ -116,11 +111,35 @@ pub fn agy_session_path(transcript: &str) -> Result<(PathBuf, PathBuf), SessionM
     {
         return Err(SessionMetadataError);
     }
+    Ok((brain_root.to_path_buf(), conv_id.to_owned(), file_name))
+}
+
+/// Validates `<app_data_dir>/brain/<uuid>/.system_generated/logs/transcript{,_full}.jsonl`
+/// and returns `(brain_root, "<uuid>/.system_generated/logs/transcript.jsonl")`.
+///
+/// AGY hooks emit `transcript_full.jsonl` in `transcriptPath`, while EverTrace imports
+/// the sibling compact `transcript.jsonl`; this helper canonicalizes both to `transcript.jsonl`.
+pub fn agy_session_path(transcript: &str) -> Result<(PathBuf, PathBuf), SessionMetadataError> {
+    let (brain_root, conv_id, _) = parse_agy_transcript_layout(transcript)?;
     let relative = PathBuf::from(conv_id)
         .join(".system_generated")
         .join("logs")
         .join("transcript.jsonl");
-    Ok((brain_root.to_path_buf(), relative))
+    Ok((brain_root, relative))
+}
+
+/// Validates `<app_data_dir>/brain/<uuid>/.system_generated/logs/transcript{,_full}.jsonl`
+/// and returns `(brain_root, "<uuid>/.system_generated/logs/<actual_filename>")` so witness
+/// identity probes observe the exact file named by `transcript`.
+pub fn agy_transcript_witness_path(
+    transcript: &str,
+) -> Result<(PathBuf, PathBuf), SessionMetadataError> {
+    let (brain_root, conv_id, file_name) = parse_agy_transcript_layout(transcript)?;
+    let relative = PathBuf::from(conv_id)
+        .join(".system_generated")
+        .join("logs")
+        .join(file_name);
+    Ok((brain_root, relative))
 }
 
 pub fn canonical_agy_transcript_path(transcript: &str) -> Result<PathBuf, SessionMetadataError> {
@@ -360,7 +379,7 @@ pub fn resolve_project_folder_uri(
     };
     AgyTrustStore::parse_project_json(&bytes).map_err(|error| match error {
         TrustStoreError::UnsafePath => SummaryReaderError::UnsafePath,
-        TrustStoreError::Io => SummaryReaderError::Io,
+        TrustStoreError::Io | TrustStoreError::Deadline => SummaryReaderError::Io,
         TrustStoreError::InvalidFormat | TrustStoreError::Oversize => {
             SummaryReaderError::InvalidFormat
         }
@@ -488,10 +507,16 @@ pub fn classify_agy_record(bytes: &[u8]) -> Result<AgyRecordClassification, Sess
 
 /// Strips AGY's `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>`,
 /// `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>`, and `<USER_REQUEST>` wrapper
-/// tags from `USER_INPUT.content` while preserving user text.
+/// tags from `USER_INPUT.content` while preserving literal user text inside `<USER_REQUEST>`.
 pub fn normalize_agy_user_input(raw: &str) -> String {
-    let mut text = strip_xml_block(raw, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>");
-    text = strip_xml_block(&text, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>");
+    if let Some((open, close)) = find_outer_user_request(raw) {
+        let before = strip_host_metadata(&raw[..open]);
+        let body = &raw[open + "<USER_REQUEST>".len()..close];
+        let after = strip_host_metadata(&raw[close + "</USER_REQUEST>".len()..]);
+        let combined = format!("{before}{body}{after}");
+        return combined.trim().to_owned();
+    }
+    let text = strip_host_metadata(raw);
     let unwrapped = unwrap_tag_pair(&text, "<USER_REQUEST>", "</USER_REQUEST>");
     if unwrapped == raw {
         raw.to_owned()
@@ -504,6 +529,17 @@ pub fn normalize_agy_user_input(raw: &str) -> String {
 /// strips `thinking` and `media`, and normalizes `USER_INPUT.content` wrappers.
 /// Returns `Some(sanitized)` only when the payload was modified.
 pub fn sanitize_agy_payload_for_surface(protected: &[u8]) -> Option<Vec<u8>> {
+    sanitize_agy_payload_for_surface_bounded(protected, usize::MAX)
+}
+
+/// Sanitizes an AGY `transcript.jsonl` JSON record before FTS / surface indexing and, when
+/// the sanitized JSON still exceeds `max_bytes`, compacts it into a bounded, valid sanitized
+/// JSON projection strictly within `max_bytes` so segmentation and search can read it without
+/// raising the surface limit or falling back to unfiltered transcript bytes.
+pub fn sanitize_agy_payload_for_surface_bounded(
+    protected: &[u8],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     let mut value: Value = serde_json::from_slice(protected).ok()?;
     let root = value.as_object_mut()?;
     let mut changed = false;
@@ -522,7 +558,251 @@ pub fn sanitize_agy_payload_for_surface(protected: &[u8]) -> Option<Vec<u8>> {
             changed = true;
         }
     }
-    changed.then(|| serde_json::to_vec(&value).ok()).flatten()
+    let serialized = serde_json::to_vec(root).ok()?;
+    if serialized.len() <= max_bytes {
+        return changed.then_some(serialized);
+    }
+    compact_agy_surface_object(root, max_bytes)
+}
+
+fn compact_agy_surface_object(
+    root: &serde_json::Map<String, Value>,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let record_type = root.get("type")?.as_str()?;
+    let mut out = serde_json::Map::new();
+    out.insert("type".into(), Value::String(record_type.to_owned()));
+    if let Some(step) = root.get("step_index").filter(|v| v.is_number()) {
+        out.insert("step_index".into(), step.clone());
+    }
+    for key in ["source", "status", "created_at"] {
+        if let Some(val) = root
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| s.len() <= 128)
+        {
+            out.insert(key.into(), Value::String(val.to_owned()));
+        }
+    }
+    let base_len = serde_json::to_vec(&out).ok()?.len();
+    if base_len > max_bytes {
+        return None;
+    }
+
+    let content = root
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let error = root
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let tool_calls = root
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty());
+
+    let remaining_after_base = max_bytes.saturating_sub(base_len);
+    let error_budget = if error.is_some() {
+        if content.is_some() || tool_calls.is_some() {
+            remaining_after_base.min(1024)
+        } else {
+            remaining_after_base
+        }
+    } else {
+        0
+    };
+    let tools_budget = if tool_calls.is_some() {
+        if content.is_some() {
+            remaining_after_base.saturating_sub(error_budget).min(2048)
+        } else {
+            remaining_after_base.saturating_sub(error_budget)
+        }
+    } else {
+        0
+    };
+
+    if let Some(err) = error {
+        insert_bounded_json_string(&mut out, "error", err, base_len + error_budget);
+    }
+    if let Some(calls) = tool_calls {
+        let cur_len = serde_json::to_vec(&out).ok()?.len();
+        insert_bounded_tool_calls(
+            &mut out,
+            calls,
+            cur_len.saturating_add(tools_budget).min(max_bytes),
+        );
+    }
+    if let Some(body) = content {
+        insert_bounded_json_string(&mut out, "content", body, max_bytes);
+    }
+    let bytes = serde_json::to_vec(&out).ok()?;
+    (bytes.len() <= max_bytes).then_some(bytes)
+}
+
+fn safe_prefix_end(text: &str, max_raw: usize) -> usize {
+    let mut end = text.len().min(max_raw);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    for (start, _) in text.match_indices("[REDACTED]") {
+        if start >= end {
+            break;
+        }
+        if start + "[REDACTED]".len() > end {
+            end = start;
+            break;
+        }
+    }
+    end
+}
+
+fn insert_bounded_json_string(
+    out: &mut serde_json::Map<String, Value>,
+    key: &str,
+    value: &str,
+    max_total_bytes: usize,
+) {
+    let cur_len = match serde_json::to_vec(out) {
+        Ok(v) => v.len(),
+        Err(_) => return,
+    };
+    // Overhead for `,"<key>":` plus closing brace safety margin.
+    let key_overhead = key.len() + 4;
+    if cur_len + key_overhead + 2 > max_total_bytes {
+        return;
+    }
+    let max_val_json = max_total_bytes - cur_len - key_overhead;
+    if let Ok(full_json) = serde_json::to_vec(&Value::String(value.to_owned()))
+        && full_json.len() <= max_val_json
+    {
+        out.insert(key.into(), Value::String(value.to_owned()));
+        return;
+    }
+    let format_truncated = |end: usize| {
+        if end < value.len() {
+            format!("{}...", &value[..end])
+        } else {
+            value[..end].to_owned()
+        }
+    };
+    let mut lo = 0_usize;
+    let mut hi = value.len();
+    let mut best = 0_usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let end = safe_prefix_end(value, mid);
+        let encoded_len = serde_json::to_vec(&Value::String(format_truncated(end)))
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        if encoded_len <= max_val_json {
+            best = end;
+            lo = mid.saturating_add(1);
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best == 0 {
+        return;
+    }
+    out.insert(key.into(), Value::String(format_truncated(best)));
+    if serde_json::to_vec(out)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+        > max_total_bytes
+    {
+        out.remove(key);
+    }
+}
+
+fn insert_bounded_tool_calls(
+    out: &mut serde_json::Map<String, Value>,
+    calls: &[Value],
+    max_total_bytes: usize,
+) {
+    out.insert("tool_calls".into(), Value::Array(Vec::new()));
+    let mut count = 0_usize;
+    for call in calls.iter().take(16) {
+        let Some(obj) = call.as_object() else {
+            continue;
+        };
+        let raw_name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("tool");
+        let name_end = safe_prefix_end(raw_name, 128);
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "name".into(),
+            Value::String(raw_name[..name_end].to_owned()),
+        );
+        if let Some(args) = obj.get("args")
+            && serde_json::to_vec(args).is_ok_and(|bytes| bytes.len() <= 256)
+        {
+            entry.insert("args".into(), args.clone());
+        }
+        let mut inserted = false;
+        for strip_args in [false, true] {
+            if strip_args && entry.remove("args").is_none() {
+                break;
+            }
+            if let Some(Value::Array(arr)) = out.get_mut("tool_calls") {
+                arr.push(Value::Object(entry.clone()));
+            }
+            if serde_json::to_vec(out).is_ok_and(|v| v.len() <= max_total_bytes) {
+                count += 1;
+                inserted = true;
+                break;
+            }
+            if let Some(Value::Array(arr)) = out.get_mut("tool_calls") {
+                arr.pop();
+            }
+        }
+        if !inserted {
+            break;
+        }
+    }
+    if count == 0 {
+        out.remove("tool_calls");
+    }
+}
+
+const HOST_METADATA_TAGS: [(&str, &str); 2] = [
+    ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+    ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
+];
+
+fn find_outer_user_request(raw: &str) -> Option<(usize, usize)> {
+    let mut pos = 0;
+    loop {
+        let rest = &raw[pos..];
+        pos += rest.len() - rest.trim_start().len();
+        let rest = &raw[pos..];
+        let Some(next_pos) = HOST_METADATA_TAGS.iter().find_map(|(open, close)| {
+            let after = rest.strip_prefix(open)?;
+            let end = after.find(close)?;
+            Some(pos + open.len() + end + close.len())
+        }) else {
+            break;
+        };
+        pos = next_pos;
+    }
+    let open = pos + raw[pos..].find("<USER_REQUEST>")?;
+    let body_start = open + "<USER_REQUEST>".len();
+    let close = body_start + raw[body_start..].rfind("</USER_REQUEST>")?;
+    Some((open, close))
+}
+
+fn strip_host_metadata(input: &str) -> String {
+    HOST_METADATA_TAGS
+        .iter()
+        .fold(input.to_owned(), |acc, (open, close)| {
+            strip_xml_block(&acc, open, close)
+        })
 }
 
 fn strip_xml_block(input: &str, open_tag: &str, close_tag: &str) -> String {
@@ -801,5 +1081,58 @@ mod tests {
         assert_eq!(witness.namespace.root_session, CONV_A);
         assert_eq!(witness.transcript_path, full_path);
         assert!(namespace_from_transcript(&call, 11, 22, 1).is_err());
+    }
+
+    #[test]
+    fn normalize_agy_user_input_preserves_literal_metadata_tags_inside_user_request() {
+        let raw = concat!(
+            "<ADDITIONAL_METADATA>\nLeading host metadata\n</ADDITIONAL_METADATA>\n",
+            "<USER_REQUEST>\nExplain the literal <ADDITIONAL_METADATA> tag and <USER_SETTINGS_CHANGE>.\n</USER_REQUEST>\n",
+            "<ADDITIONAL_METADATA>\nTruncated host tail without close"
+        );
+        assert_eq!(
+            normalize_agy_user_input(raw),
+            "Explain the literal <ADDITIONAL_METADATA> tag and <USER_SETTINGS_CHANGE>."
+        );
+    }
+
+    #[test]
+    fn sanitize_agy_payload_for_surface_bounded_compacts_oversized_records_without_leaking_thinking()
+     {
+        let big_content = format!("HEAD_MARKER {} TAIL_MARKER", "a".repeat(20 * 1024));
+        let planner = serde_json::to_vec(&json!({
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-08T09:35:30Z",
+            "thinking": "PRIVATE_THINKING_MUST_NOT_APPEAR",
+            "content": big_content,
+            "tool_calls": [{"name": "write_file", "args": {"Content": "z".repeat(8 * 1024)}}]
+        }))
+        .unwrap();
+        assert!(planner.len() > 16 * 1024);
+
+        let bounded = sanitize_agy_payload_for_surface_bounded(&planner, 16 * 1024).unwrap();
+        assert!(bounded.len() <= 16 * 1024);
+        let parsed: Value = serde_json::from_slice(&bounded).unwrap();
+        assert_eq!(parsed["type"], "PLANNER_RESPONSE");
+        assert!(parsed.get("thinking").is_none());
+        let content = parsed["content"].as_str().unwrap();
+        assert!(content.starts_with("HEAD_MARKER"));
+        assert!(content.ends_with("..."));
+        assert_eq!(parsed["tool_calls"][0]["name"], "write_file");
+        assert!(parsed["tool_calls"][0].get("args").is_none());
+
+        // Tool-only oversized PLANNER_RESPONSE preserves tool name cleanly within surface cap.
+        let tool_only = serde_json::to_vec(&json!({
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-08T09:35:31Z",
+            "tool_calls": [{"name": "edit_file", "args": {"Replacement": "b".repeat(24 * 1024)}}]
+        }))
+        .unwrap();
+        let bounded_tool = sanitize_agy_payload_for_surface_bounded(&tool_only, 16 * 1024).unwrap();
+        assert!(bounded_tool.len() <= 16 * 1024);
+        let parsed_tool: Value = serde_json::from_slice(&bounded_tool).unwrap();
+        assert_eq!(parsed_tool["tool_calls"][0]["name"], "edit_file");
     }
 }

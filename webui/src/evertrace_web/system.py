@@ -165,6 +165,7 @@ def _build_overview_metrics(checks, registered_hosts, repositories, diagnostics)
             "native_ok": bool(raw_host.get("native_delivery_observed")),
             "mcp_ok": bool(raw_host.get("mcp_claim_consumed")),
             "capture_ok": raw_host.get("capture_receipt_observed"),
+            "simulated_local_smoke": bool(raw_host.get("simulated_local_smoke")),
         }
 
     in_count = in_tok.get("count") if in_tok else None

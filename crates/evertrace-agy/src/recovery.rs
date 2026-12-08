@@ -5,7 +5,7 @@
 //! to `evertrace_pi::recovery`; `write_file`, `edit_file`, and all other non-read-only
 //! tools classify as `DestructiveClass::UnclassifiedToolMutation`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use evertrace_domain::repository::{
     DestructiveClass, DestructiveDetectionStatus, UntrackedCaptureScope,
@@ -51,8 +51,13 @@ pub enum AgyPretoolPayload {
     MutationTool {
         tool_name: String,
         cwd: Option<String>,
+        target_path: Option<PathBuf>,
     },
     ReadOnly,
+}
+
+fn is_file_target_mutation_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "edit_file" | "write_file")
 }
 
 /// Parses an AGY camelCase `PreToolUse` payload, an EverTrace `NativeToolUse` snake_case
@@ -100,9 +105,19 @@ fn classify_parsed_tool(
             .to_owned();
         return Some(AgyPretoolPayload::RunCommand { command, cwd });
     }
+    let target_path = if is_file_target_mutation_tool(tool_name) {
+        let raw_path = tool_args
+            .and_then(Value::as_object)
+            .and_then(|args| args.get("Path"))
+            .and_then(Value::as_str)?;
+        Some(normalize_lexical_absolute(raw_path)?)
+    } else {
+        None
+    };
     Some(AgyPretoolPayload::MutationTool {
         tool_name: tool_name.to_owned(),
         cwd,
+        target_path,
     })
 }
 
@@ -113,23 +128,30 @@ pub fn classify_agy_run_command(input: &PiBashCommandInput) -> DestructiveClassi
 }
 
 /// Authoritative daemon-side classification for non-read-only AGY mutation tools
-/// (`write_file`, `edit_file`, etc.).
+/// (`write_file`, `edit_file`, etc.). When `target_path` is provided (for file-editing
+/// tools), `worktree_root` must cover `target_path` rather than merely `cwd`.
 pub fn classify_agy_mutation_tool(
     tool_name: &str,
     cwd: &Path,
+    target_path: Option<&Path>,
     worktree_root: &Path,
 ) -> DestructiveClassification {
-    let fp = tool_fingerprint(tool_name, cwd);
+    let fp = tool_fingerprint(tool_name, cwd, target_path);
     if tool_name.is_empty() || tool_name == "run_command" || is_agy_read_only_tool(tool_name, None)
     {
         return DestructiveClassification::unsupported(fp, "read_only_tool");
     }
+    let effective_target = target_path.unwrap_or(cwd);
     if cwd.to_str().and_then(normalize_lexical_absolute).is_none()
+        || effective_target
+            .to_str()
+            .and_then(normalize_lexical_absolute)
+            .is_none()
         || worktree_root
             .to_str()
             .and_then(normalize_lexical_absolute)
             .is_none()
-        || !cwd.starts_with(worktree_root)
+        || !effective_target.starts_with(worktree_root)
     {
         return DestructiveClassification::unknown(fp, "ambiguous_worktree");
     }
@@ -138,7 +160,9 @@ pub fn classify_agy_mutation_tool(
         destructive_class: Some(DestructiveClass::UnclassifiedToolMutation),
         untracked_capture_scope: Some(UntrackedCaptureScope::Standard),
         target_worktree: Some(worktree_root.to_path_buf()),
-        target_paths: Vec::new(),
+        target_paths: target_path
+            .map(|path| vec![path.to_path_buf()])
+            .unwrap_or_default(),
         command_fingerprint: fp,
         reason_code: "unclassified_tool_mutation",
     }
@@ -154,7 +178,11 @@ pub fn classify_agy_pretool_candidate(
         Some(AgyPretoolPayload::RunCommand { command, cwd }) => {
             evertrace_pi::recovery::classify_bash_pretool_command(fp, command, cwd, observed_cwd)
         }
-        Some(AgyPretoolPayload::MutationTool { tool_name, cwd }) => {
+        Some(AgyPretoolPayload::MutationTool {
+            tool_name,
+            cwd,
+            target_path,
+        }) => {
             if let Some(envelope_cwd) = cwd
                 && Path::new(&envelope_cwd) != observed_cwd
             {
@@ -163,7 +191,12 @@ pub fn classify_agy_pretool_candidate(
             let Some(norm_cwd) = observed_cwd.to_str().and_then(normalize_lexical_absolute) else {
                 return DestructiveClassification::unknown(fp, "ambiguous_worktree");
             };
-            classify_agy_mutation_tool(&tool_name, &norm_cwd, Path::new("/"))
+            classify_agy_mutation_tool(
+                &tool_name,
+                &norm_cwd,
+                target_path.as_deref(),
+                Path::new("/"),
+            )
         }
         Some(AgyPretoolPayload::ReadOnly) => {
             DestructiveClassification::unsupported(fp, "read_only_tool")
@@ -187,12 +220,16 @@ pub fn check_agy_run_command_budget(payload: &str) -> PiBashInputCheck {
     }
 }
 
-fn tool_fingerprint(tool_name: &str, cwd: &Path) -> String {
+fn tool_fingerprint(tool_name: &str, cwd: &Path, target_path: Option<&Path>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"agy-tool-v1\0");
     hasher.update(tool_name.as_bytes());
     hasher.update(b"\0");
     hasher.update(cwd.to_string_lossy().as_bytes());
+    if let Some(target) = target_path {
+        hasher.update(b"\0");
+        hasher.update(target.to_string_lossy().as_bytes());
+    }
     format!("{:x}", hasher.finalize())
 }
 
@@ -269,7 +306,8 @@ mod tests {
             Some(DestructiveClass::UnclassifiedToolMutation)
         );
 
-        let write_auth = classify_agy_mutation_tool("write_file", cwd, cwd);
+        let write_auth =
+            classify_agy_mutation_tool("write_file", cwd, Some(Path::new("/work/repo/a.rs")), cwd);
         assert_eq!(
             write_auth.destructive_class,
             Some(DestructiveClass::UnclassifiedToolMutation)
@@ -279,7 +317,34 @@ mod tests {
             Some(PathBuf::from("/work/repo"))
         );
         assert_eq!(
-            classify_agy_mutation_tool("mcp_evertrace_memory_evertrace", cwd, cwd).detection_status,
+            write_auth.target_paths,
+            vec![PathBuf::from("/work/repo/a.rs")]
+        );
+        // Cross-worktree edit: cwd is in repo A, Path is in repo B -> must match B and reject A.
+        let cross_b = classify_agy_mutation_tool(
+            "edit_file",
+            Path::new("/work/repo-a"),
+            Some(Path::new("/work/repo-b/src/lib.rs")),
+            Path::new("/work/repo-b"),
+        );
+        assert_eq!(
+            cross_b.detection_status,
+            DestructiveDetectionStatus::Matched
+        );
+        assert_eq!(cross_b.target_worktree, Some(PathBuf::from("/work/repo-b")));
+        let cross_wrong_wt = classify_agy_mutation_tool(
+            "edit_file",
+            Path::new("/work/repo-a"),
+            Some(Path::new("/work/repo-b/src/lib.rs")),
+            Path::new("/work/repo-a"),
+        );
+        assert_eq!(
+            cross_wrong_wt.detection_status,
+            DestructiveDetectionStatus::Unknown
+        );
+        assert_eq!(
+            classify_agy_mutation_tool("mcp_evertrace_memory_evertrace", cwd, None, cwd)
+                .detection_status,
             DestructiveDetectionStatus::Unsupported
         );
 

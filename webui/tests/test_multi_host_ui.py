@@ -419,6 +419,47 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertEqual(trunc_thinking["label"], "助手思考（已过滤）")
         self.assertNotIn("LONG_SECRET_CHAIN", trunc_thinking["text"])
 
+        # IC3-03: Empty top-level content followed by nested tool_calls[].args.content must reach tool-call fallback.
+        trunc_tool_only = _human_jsonl(
+            '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:06Z","content":"",'
+            '"tool_calls":[{"name":"write_file","args":{"content":"NESTED_FILE_BODY'
+        )
+        self.assertEqual(trunc_tool_only["role"], "tool")
+        self.assertEqual(trunc_tool_only["label"], "工具调用")
+        self.assertNotIn("NESTED_FILE_BODY", trunc_tool_only["text"])
+
+        # IC3-04: Planner errors must render visibly before the thinking-only fallback.
+        planner_err = _human_jsonl(
+            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-08T09:00:07Z", "error": "RESOURCE_EXHAUSTED"})
+        )
+        self.assertEqual(planner_err["role"], "assistant")
+        self.assertEqual(planner_err["label"], "助手 · 错误")
+        self.assertEqual(planner_err["text"], "RESOURCE_EXHAUSTED")
+        self.assertFalse(planner_err["is_meta"])
+
+        trunc_planner_err = _human_jsonl(
+            '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:08Z","error":"RESOURCE_EXHAUSTED","thinking":"IGNORED'
+        )
+        self.assertEqual(trunc_planner_err["role"], "assistant")
+        self.assertEqual(trunc_planner_err["text"], "RESOURCE_EXHAUSTED")
+        self.assertFalse(trunc_planner_err["is_meta"])
+
+        # Literal <ADDITIONAL_METADATA> inside <USER_REQUEST> must stay intact while trailing host metadata is stripped.
+        literal_meta = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-08T09:00:09Z",
+                    "content": (
+                        "<USER_REQUEST>\nExplain the literal <ADDITIONAL_METADATA> tag.\n</USER_REQUEST>\n"
+                        "<ADDITIONAL_METADATA>\nTAIL_HOST_META"
+                    ),
+                }
+            )
+        )
+        self.assertEqual(literal_meta["role"], "user")
+        self.assertEqual(literal_meta["text"], "Explain the literal <ADDITIONAL_METADATA> tag.")
+
     def test_backend_run_registered_host_canary_allows_codex_pi_and_agy_only(self):
         captured = []
 
@@ -474,6 +515,17 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertEqual(status_agy, 200, resp_agy)
         self.assertEqual(resp_agy["host_id"], "agy_installed")
         self.assertEqual(resp_agy["status_label"], "通信链路正常")
+
+        class _SimulatedAgyBackend(_SystemBackend):
+            async def diagnostics(self):
+                reply = await super().diagnostics()
+                reply["diagnostics"]["host"]["simulated_local_smoke"] = True
+                return reply
+
+        sim_app = App(_SimulatedAgyBackend(), "127.0.0.1:8765")
+        sim_overview = asyncio.run(read_system_overview(sim_app.backend, sim_app.templates))
+        self.assertIn("最近模拟冒烟（非实际宿主投递）", sim_overview["html"])
+        self.assertIn("需在新 Antigravity 会话中验证", sim_overview["html"])
 
         status_codex, resp_codex = asyncio.run(
             _post_json(app, "/api/host-check", {"host_id": "codex_installed"})

@@ -62,6 +62,8 @@ pub struct RunHostCanaryCommand {
 #[serde(deny_unknown_fields)]
 pub struct RunRegisteredHostCanaryCommand {
     pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_config: Option<String>,
 }
 
 impl Command {

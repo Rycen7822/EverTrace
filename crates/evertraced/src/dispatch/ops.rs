@@ -71,9 +71,12 @@ pub(super) async fn handle_run_registered_host_canary(
     if req.context.client_kind != ClientKind::Cli && !req.verified_web {
         return Err(ErrorCode::Untrusted);
     }
+    if req.context.client_kind != ClientKind::Cli && request.host_config.is_some() {
+        return Err(ErrorCode::Untrusted);
+    }
     let diagnostic = req
         .host_canary
-        .run_registered(&request.host_id)
+        .run_registered(&request.host_id, request.host_config.as_deref())
         .await
         .map_err(|_| ErrorCode::InvalidInput)?;
     Ok(Response::HostCanary(diagnostic))

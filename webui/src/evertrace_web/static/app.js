@@ -3366,10 +3366,12 @@ $("system-overview").onclick = (event) => {
       }
       const d = data.diagnostic || {};
       const label = data.status_label || d.status || "未知";
+      const prefix = d.simulated_local_smoke ? "模拟冒烟结果（合成事件，非实际宿主投递）" : "检测结果";
+      const suffix = d.simulated_local_smoke ? "（未触发付费模型；实际触发需在新 Antigravity 会话中验证）" : "（未触发付费模型）";
       statusBox.className = d.status === "observed" ? "system-inline-note system-inline-note-ok" : "system-inline-note";
-      statusBox.textContent = `检测结果：${label} · 本地通道${d.native_delivery_observed ? "已验证" : "未观测"}`
+      statusBox.textContent = `${prefix}：${label} · 本地通道${d.native_delivery_observed ? "已验证" : "未观测"}`
         + ` · MCP 响应${d.mcp_claim_consumed ? "已验证" : "未观测"}`
-        + ` · 采集回执${d.capture_receipt_observed ? "已入库" : "未观测"}（未触发付费模型）`;
+        + ` · 采集回执${d.capture_receipt_observed ? "已入库" : "未观测"}${suffix}`;
     }).catch(() => {
       const statusBox = $("host-check-status");
       if (statusBox) statusBox.textContent = "连接检测请求失败，请确认本地服务正在运行。";

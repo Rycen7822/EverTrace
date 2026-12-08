@@ -362,14 +362,13 @@ fn dispatch_agy(
             ..
         } => {
             if *invocation_num == 0 {
-                notify_agy_session_source(&snapshot, started, common, true);
+                let mut stdout_written = false;
                 if let Some(cue) = select_agy_recall_cue(&snapshot, &common.conversation_id) {
                     let remaining = Duration::from_millis(250).saturating_sub(started.elapsed());
                     if remaining >= Duration::from_millis(1)
                         && let Ok(cue_bytes) =
                             render_pre_invocation_output(Some(RECALL_CUE_MESSAGE))
                     {
-                        let mut stdout_written = false;
                         let _ = request_recall_cue_sync(
                             &snapshot.recovery_socket_path,
                             env!("CARGO_PKG_VERSION"),
@@ -385,10 +384,11 @@ fn dispatch_agy(
                                 state
                             },
                         );
-                        if stdout_written {
-                            return Ok(());
-                        }
                     }
+                }
+                notify_agy_session_source(&snapshot, started, common, true);
+                if stdout_written {
+                    return Ok(());
                 }
             }
             write_agy_output(output, &render_pre_invocation_output(None).ok())
@@ -565,6 +565,15 @@ fn blocking_recovery_pretool(
         if !check_command_budget_or_block(host_kind, check, &mut *output) {
             return Ok(());
         }
+    } else if host_kind == NativeHostKind::Agy
+        && evertrace_agy::recovery::parse_agy_pretool_payload(&normalized.payload).is_none()
+    {
+        let _ = emit_recovery_block(
+            host_kind,
+            output,
+            "Blocked by EverTrace recovery barrier: invalid or untargeted file mutation payload",
+        );
+        return Ok(());
     }
     let Some(preflight) = recovery_preflight(&snapshot, &normalized, Some(&native_cwd)) else {
         let _ = emit_recovery_allow(host_kind, output);
@@ -613,7 +622,7 @@ fn freeze_native_namespace(
             evertrace_pi::session_import::pi_session_path(transcript).ok()?
         }
         EvidenceSourceKind::AgyHook => {
-            evertrace_agy::session_import::agy_session_path(transcript).ok()?
+            evertrace_agy::session_import::agy_transcript_witness_path(transcript).ok()?
         }
         _ => return None,
     };
@@ -983,6 +992,20 @@ fn select_recall_cue(
             && cue.runtime_generation == snapshot.generation
             && cue.expires_at_us > now
     });
+    if host_kind == NativeHostKind::Agy {
+        return matches
+            .min_by(|left, right| {
+                left.expires_at_us
+                    .cmp(&right.expires_at_us)
+                    .then(left.execution_lane_id.cmp(&right.execution_lane_id))
+                    .then(
+                        left.presentation_attempt_id
+                            .cmp(&right.presentation_attempt_id),
+                    )
+                    .then(left.recall_need_hash.cmp(&right.recall_need_hash))
+            })
+            .cloned();
+    }
     let cue = matches.next()?.clone();
     matches.next().is_none().then_some(cue)
 }
@@ -1952,7 +1975,25 @@ mod agy_hook_tests {
         .unwrap();
         snapshot.recall_cues.push(cue);
 
-        // Expect 5 connections: SessionStart(observe) + PreInvocation(0)(observe + recall_cue)
+        // Multiple eligible cues for the same AGY session must select the earliest-expiring cue deterministically.
+        let mut multi_snap = snapshot.clone();
+        let later_cue = RecallCueSnapshot {
+            session_id: CONV_ID.into(),
+            execution_lane_id: ExecutionLaneId::new_v7(),
+            host_lane_key: "lane:agy-2".into(),
+            adapter_manifest_id: test_manifest_id(),
+            runtime_generation: snapshot.generation,
+            recall_need_hash: [10; 32],
+            presentation_attempt_id: PresentationAttemptId::new_v7(),
+            expires_at_us: i64::MAX - 1,
+            checksum: [0; 32],
+        }
+        .seal()
+        .unwrap();
+        multi_snap.recall_cues.push(later_cue.clone());
+        assert_eq!(select_agy_recall_cue(&multi_snap, CONV_ID), Some(later_cue));
+
+        // Expect 5 connections: SessionStart(observe) + PreInvocation(0)(recall_cue + observe)
         // + PostToolUse(edit_file observe) + Stop(observe). PreInvocation(1) & PostToolUse(read_file)
         // must make 0 RPCs.
         let (recorded, handle) = spawn_mock_daemon(
@@ -2099,30 +2140,38 @@ mod agy_hook_tests {
             fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let compact = logs.join("transcript.jsonl");
-        fs::write(
-            &compact,
-            b"{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-08T09:00:00Z\"}\n",
-        )
-        .unwrap();
+        let line =
+            b"{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-08T09:00:00Z\"}\n";
+        fs::write(&compact, line).unwrap();
         fs::set_permissions(&compact, fs::Permissions::from_mode(0o600)).unwrap();
         let full = logs.join("transcript_full.jsonl");
-        let call = evertrace_domain::evidence::SourceLocalNativeCall {
-            session_id: CONV_ID.into(),
-            agent_id: None,
-            transcript_path: Some(full.to_string_lossy().into_owned()),
-            request_id: "call_1".into(),
-            turn_id: "step-0".into(),
-            tool_name: "run_command".into(),
-            namespace_witness: None,
-        };
-        let witness = freeze_native_namespace(
-            EvidenceSourceKind::AgyHook,
-            &call,
-            Instant::now() + Duration::from_secs(1),
-        )
-        .unwrap();
-        assert!(call.accepts_witness(&witness));
-        assert_eq!(witness.namespace.root_session, CONV_ID);
+        fs::write(&full, [line.as_slice(), line.as_slice()].concat()).unwrap();
+        fs::set_permissions(&full, fs::Permissions::from_mode(0o600)).unwrap();
+        for target in [&compact, &full] {
+            let meta = fs::metadata(target).unwrap();
+            let call = evertrace_domain::evidence::SourceLocalNativeCall {
+                session_id: CONV_ID.into(),
+                agent_id: None,
+                transcript_path: Some(target.to_string_lossy().into_owned()),
+                request_id: "call_1".into(),
+                turn_id: "step-0".into(),
+                tool_name: "run_command".into(),
+                namespace_witness: None,
+            };
+            let witness = freeze_native_namespace(
+                EvidenceSourceKind::AgyHook,
+                &call,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(call.accepts_witness(&witness));
+            assert_eq!(witness.namespace.root_session, CONV_ID);
+            assert_eq!(
+                witness.filesystem_inode,
+                std::os::unix::fs::MetadataExt::ino(&meta)
+            );
+            assert_eq!(witness.observed_file_length, meta.len());
+        }
     }
 
     #[test]

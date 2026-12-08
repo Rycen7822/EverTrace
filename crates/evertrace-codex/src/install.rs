@@ -346,20 +346,33 @@ pub fn format_hook_command(hook: &Path, data_root: &Path) -> Result<String, Inst
 }
 
 pub fn parse_hook_command(command: &str, data_root: &Path) -> Result<PathBuf, InstallError> {
-    let suffix = format!(
+    let raw_suffix = format!(
         " --runtime-snapshot {}",
         shell_path(&data_root.join(SNAPSHOT_RELATIVE))?
     );
-    let quoted = command
-        .strip_suffix(&suffix)
-        .ok_or(InstallError::InvalidType)?;
+    let quoted = match command.strip_suffix(&raw_suffix) {
+        Some(prefix) => prefix,
+        None => {
+            let norm_root = data_root
+                .to_str()
+                .and_then(crate::binding::normalize_lexical_absolute)
+                .ok_or(InstallError::InvalidType)?;
+            let norm_suffix = format!(
+                " --runtime-snapshot {}",
+                shell_path(&norm_root.join(SNAPSHOT_RELATIVE))?
+            );
+            command
+                .strip_suffix(&norm_suffix)
+                .ok_or(InstallError::InvalidType)?
+        }
+    };
     let inner = quoted
         .strip_prefix('\'')
         .and_then(|value| value.strip_suffix('\''))
         .ok_or(InstallError::InvalidType)?;
     let raw = inner.replace("'\\''", "'");
     let path = crate::binding::normalize_lexical_absolute(&raw).ok_or(InstallError::InvalidType)?;
-    if shell_path(&path)? != quoted {
+    if shell_path(Path::new(&raw))? != quoted {
         return Err(InstallError::InvalidType);
     }
     Ok(path)
@@ -370,9 +383,11 @@ pub fn resolve_home_dir_from_env(
     env_override: Option<&std::ffi::OsStr>,
     default_rel: &Path,
 ) -> Result<PathBuf, InstallError> {
-    let home_str = home.to_str().ok_or(InstallError::InvalidType)?;
-    let home_norm =
-        crate::binding::normalize_lexical_absolute(home_str).ok_or(InstallError::InvalidType)?;
+    let home_norm: PathBuf = home.components().collect();
+    let home_str = home_norm.to_str().ok_or(InstallError::InvalidType)?;
+    if !crate::binding::valid_lexical_absolute_path(home_str) {
+        return Err(InstallError::InvalidType);
+    }
     let resolved = match env_override {
         Some(raw) if !raw.is_empty() => {
             let text = raw.to_str().ok_or(InstallError::InvalidType)?;
@@ -393,8 +408,12 @@ pub fn resolve_home_dir_from_env(
         }
         _ => home_norm.join(default_rel),
     };
-    let resolved_str = resolved.to_str().ok_or(InstallError::InvalidType)?;
-    crate::binding::normalize_lexical_absolute(resolved_str).ok_or(InstallError::InvalidType)
+    let normalized: PathBuf = resolved.components().collect();
+    let normalized_str = normalized.to_str().ok_or(InstallError::InvalidType)?;
+    if !crate::binding::valid_lexical_absolute_path(normalized_str) {
+        return Err(InstallError::InvalidType);
+    }
+    Ok(normalized)
 }
 
 pub fn dir_exists_no_symlink(dir: &Path) -> Result<bool, InstallError> {
@@ -1638,5 +1657,35 @@ mod tests {
         assert!(after.contains("model = \"gpt-5\""));
         assert!(!after.contains(OWNED_BEGIN));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_command_roundtrip_accepts_redundant_separators_and_home_dir_normalizes_dot_segments() {
+        let hook_with_double_slash = Path::new("/opt/evertrace//evertrace-hook");
+        let data_root = Path::new("/var/lib/evertrace");
+        let cmd = format_hook_command(hook_with_double_slash, data_root).unwrap();
+        assert_eq!(
+            parse_hook_command(&cmd, data_root).unwrap(),
+            PathBuf::from("/opt/evertrace/evertrace-hook")
+        );
+
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            resolve_home_dir_from_env(
+                home,
+                Some(std::ffi::OsStr::new("/home/tester/./pi-agent")),
+                Path::new(".pi/agent"),
+            )
+            .unwrap(),
+            PathBuf::from("/home/tester/pi-agent")
+        );
+        assert!(
+            resolve_home_dir_from_env(
+                home,
+                Some(std::ffi::OsStr::new("/home/tester/../escape")),
+                Path::new(".pi/agent"),
+            )
+            .is_err()
+        );
     }
 }

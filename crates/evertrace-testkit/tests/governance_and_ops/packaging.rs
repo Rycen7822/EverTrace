@@ -3491,7 +3491,7 @@ async fn multi_host_codex_and_pi_install_uninstall_coexistence_and_pi_canary() {
     let hosts = canary.registered_hosts();
     assert!(hosts.iter().any(|h| h.host_id == "codex_installed"));
     assert!(hosts.iter().any(|h| h.host_id == "pi_installed"));
-    assert!(canary.run_registered("unknown_host").await.is_err());
+    assert!(canary.run_registered("unknown_host", None).await.is_err());
 
     let codex_diag = canary
         .run(HostCanaryRequest {

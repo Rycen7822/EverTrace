@@ -3,7 +3,6 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -54,35 +53,10 @@ fn mkdir_mode(path: &Path, mode: u32) {
 
 fn init_git_repo(path: &Path) {
     mkdir_mode(path, 0o755);
-    let status = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(path)
-        .status()
-        .unwrap();
-    assert!(status.success(), "git init failed for {}", path.display());
-    for (key, value) in [
-        ("user.name", "EverTrace Test"),
-        ("user.email", "test@evertrace.invalid"),
-    ] {
-        let status = Command::new("git")
-            .args(["config", key, value])
-            .current_dir(path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
+    evertrace_testkit::git::git(path, &["init", "-q"]);
     fs::write(path.join("README.md"), "agy test repo\n").unwrap();
-    for args in [
-        &["add", "README.md"][..],
-        &["commit", "-q", "-m", "init"][..],
-    ] {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
+    evertrace_testkit::git::git(path, &["add", "README.md"]);
+    evertrace_testkit::git::git(path, &["commit", "-q", "-m", "init"]);
 }
 
 fn file_uri(path: &Path) -> String {
@@ -506,14 +480,23 @@ async fn agy_dual_roots_wal_fallback_child_gating_rewind_sanitization_and_segmen
                 Some("AGY_THINKING_ONLY_SECRET"),
                 None,
             ),
-            agy_generic_line(
+            agy_planner_line(
                 4,
+                "2026-12-08T09:00:07Z",
+                None,
+                None,
+                Some(
+                    serde_json::json!([{"name": "grep_search", "args": {"Query": "AGY_TOOL_ONLY_MARKER"}}]),
+                ),
+            ),
+            agy_generic_line(
+                5,
                 "2026-12-08T09:00:08Z",
-                "Created At: 2026-12-08T09:00:08Z\nCompleted At: 2026-12-08T09:00:09Z\nREADME ok",
+                "Created At: 2026-12-08T09:00:08Z\nCompleted At: 2026-12-08T09:00:09Z\nREADME ok AGY_GENERIC_MARKER",
                 None,
             ),
             serde_json::json!({
-                "step_index": 5,
+                "step_index": 6,
                 "source": "SYSTEM",
                 "type": "CHECKPOINT",
                 "status": "DONE",
@@ -652,6 +635,8 @@ async fn agy_dual_roots_wal_fallback_child_gating_rewind_sanitization_and_segmen
     for expected in [
         "AGY_VISIBLE_USER_PROMPT",
         "AGY_VISIBLE_ASSISTANT_REPLY",
+        "AGY_TOOL_ONLY_MARKER",
+        "AGY_GENERIC_MARKER",
         "REWIND_BRANCH_PROMPT",
         "REWIND_BRANCH_REPLY",
     ] {
@@ -660,6 +645,15 @@ async fn agy_dual_roots_wal_fallback_child_gating_rewind_sanitization_and_segmen
             "expected `{expected}` in AGY EvidenceSurface"
         );
     }
+    assert!(
+        receipts2
+            .iter()
+            .any(|r| r.observation_role == ObservationRole::Intent)
+            && receipts2
+                .iter()
+                .any(|r| r.observation_role == ObservationRole::Result),
+        "surface-eligible AGY tool-only PLANNER_RESPONSE and GENERIC must not be coalesced into noise spans"
+    );
     for forbidden in [
         "AGY_PRIVATE_THINKING_MIXED",
         "AGY_THINKING_ONLY_SECRET",
@@ -912,6 +906,248 @@ async fn agy_trust_from_cli_settings_admits_trusted_repo_and_blocks_untrusted_re
             .any(|text| text.contains("TRUSTED_SETTINGS_PROMPT"))
     );
 
+    drop(worker);
+    drop(admin);
+    drop(catalog);
+    drop(handle);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_large_planner_response_segments_cleanly_and_oversized_scan_charges_byte_budget() {
+    let temp = new_private_tempdir();
+    let repo = temp.path().join("repo-budget");
+    init_git_repo(&repo);
+
+    let gemini = temp.path().join(".gemini");
+    let config_dir = gemini.join("config");
+    let app_dir = gemini.join("antigravity");
+    let brain = app_dir.join("brain");
+    for dir in [&gemini, &config_dir, &app_dir] {
+        mkdir_mode(dir, 0o700);
+    }
+    mkdir_mode(&brain, 0o755);
+    write_project_json(&config_dir, "proj-budget", &repo);
+
+    // 1) Conversation with a 20 KiB PLANNER_RESPONSE (> 16 KiB surface limit, <= 64 KiB record limit).
+    let large_id = "4ef42da6-2578-4c43-856c-b2f85c301c23";
+    let large_content = format!("LARGE_AGY_HEAD {} LARGE_AGY_TAIL", "x".repeat(20 * 1024));
+    let large_transcript = write_agy_transcript(
+        &brain,
+        large_id,
+        &[
+            agy_user_line(
+                0,
+                "2026-12-08T10:00:00Z",
+                "<USER_REQUEST>\nSummarize large AGY reply\n</USER_REQUEST>",
+                false,
+            ),
+            agy_planner_line(
+                1,
+                "2026-12-08T10:00:05Z",
+                Some(&large_content),
+                Some("LARGE_PRIVATE_THINKING"),
+                None,
+            ),
+        ],
+    );
+
+    // 2) Conversation with a normal step-0 header, then a ~600 KiB oversized record followed by a normal record.
+    let oversized_id = "5ef42da6-2578-4c43-856c-b2f85c301c23";
+    let before_oversized = agy_user_line(
+        0,
+        "2026-12-08T10:00:55Z",
+        "<USER_REQUEST>\nBEFORE_OVERSIZED_PROMPT\n</USER_REQUEST>",
+        false,
+    );
+    let oversized_line = agy_planner_line(
+        1,
+        "2026-12-08T10:01:00Z",
+        Some(&"z".repeat(600 * 1024)),
+        None,
+        None,
+    );
+    let after_oversized = agy_user_line(
+        2,
+        "2026-12-08T10:01:05Z",
+        "<USER_REQUEST>\nAFTER_OVERSIZED_PROMPT\n</USER_REQUEST>",
+        false,
+    );
+    let oversized_transcript = write_agy_transcript(
+        &brain,
+        oversized_id,
+        &[before_oversized, oversized_line, after_oversized],
+    );
+    let oversized_file_len = fs::metadata(&oversized_transcript).unwrap().len() as usize;
+
+    let _db = write_wal_summaries_db(
+        &app_dir,
+        &[
+            SummaryRow {
+                conv_id: large_id,
+                workspace_uris: &[file_uri(&repo)],
+                project_id: "proj-budget",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Large reply",
+            },
+            SummaryRow {
+                conv_id: oversized_id,
+                workspace_uris: &[file_uri(&repo)],
+                project_id: "proj-budget",
+                parent_id: "",
+                nesting_depth: 0,
+                agent_name: "",
+                title: "Oversized scan",
+            },
+        ],
+    );
+
+    let data = temp.path().join("data");
+    let writer = open_writer(&data).await.unwrap();
+    let (handle, task) = spawn_writer(writer, 32).unwrap();
+    let catalog = SessionCatalogService::new(handle.clone(), CONFIG);
+
+    let mut observed =
+        observe_session_catalog_report(large_transcript.to_str(), large_id, "agy-large-obs", None)
+            .unwrap();
+    observed
+        .merge_verified_agy_config_root(&config_dir)
+        .unwrap();
+    assert_eq!(catalog.refresh(&observed).await.unwrap(), 2);
+
+    let report = Arc::new(RwLock::new(Some(observed)));
+    let admin = SessionImportAdminService::new(handle.clone(), Arc::clone(&report), CONFIG);
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                large_id,
+                SessionImportAdminAction::QueueImport,
+                10,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+
+    DeviceKeyStore::new(temp.path().join("keys"))
+        .load_or_create()
+        .unwrap();
+    let worker =
+        SessionImportWorker::new(handle.clone(), runtime(temp.path()), Arc::clone(&report))
+            .unwrap();
+
+    // Verify 20 KiB PLANNER_RESPONSE imports with ExternalIndexed + bounded sanitized surface and segments cleanly.
+    let large_key = format!("session-agy:{large_id}");
+    run_import_to_completion(&worker, &large_key, 16).await;
+    let snap_large = handle.project().await.unwrap();
+    let large_receipts = receipts_for_source(&snap_large, &large_key);
+    assert_eq!(large_receipts.len(), 2);
+    assert!(
+        large_receipts
+            .iter()
+            .all(|r| r.archive_mode == SourceArchiveMode::ExternalIndexed
+                && r.protected_presentation.is_none())
+    );
+    let large_surfaces = surface_texts_for_source(&snap_large, &large_key);
+    assert!(
+        large_surfaces
+            .iter()
+            .any(|text| text.contains("LARGE_AGY_HEAD") && text.len() <= 16 * 1024),
+        "20 KiB PLANNER_RESPONSE must persist a bounded <=16 KiB sanitized surface"
+    );
+    assert!(
+        large_surfaces
+            .iter()
+            .all(|text| !text.contains("LARGE_PRIVATE_THINKING"))
+    );
+
+    let scheduler = BackgroundScheduler::new(
+        handle.clone(),
+        catalog.clone(),
+        worker.clone(),
+        Arc::clone(&report),
+        runtime(temp.path()),
+        SynthesisPlanner::new(LlmConfig {
+            enabled: false,
+            ..Default::default()
+        }),
+        DreamingConfig::default(),
+    )
+    .with_segmentation(SessionSegmentationConfig {
+        batch_messages: 2,
+        max_buffer_messages: 2,
+        ..Default::default()
+    });
+    run_scheduler_to_idle(&scheduler).await;
+    let after_seg = handle.project().await.unwrap();
+    let episodes = EpisodeCurrentView::from_snapshot(&after_seg).unwrap();
+    let large_episode = episodes
+        .episodes
+        .values()
+        .find(|ep| ep.source_observation_refs.len() == 2)
+        .expect(
+            "clean-store segmentation must include both user and 20 KiB assistant observations",
+        );
+    assert_eq!(large_episode.source_observation_refs.len(), 2);
+
+    // Verify oversized ~600 KiB record charges byte budget per 256 KiB checkpoint without rereading prefix.
+    assert_eq!(
+        admin
+            .handle(
+                RequestId::new_v7(),
+                oversized_id,
+                SessionImportAdminAction::QueueImport,
+                10,
+            )
+            .await
+            .unwrap(),
+        SessionImportAdminOutcome::Queued
+    );
+    let oversized_key = format!("session-agy:{oversized_id}");
+    let checkpoint_budget = SessionImportBudget {
+        max_bytes: 256 * 1024,
+        max_records: 8,
+        max_work_time: Duration::from_secs(1),
+    };
+    let mut checkpoints = 0_usize;
+    let mut total_bytes = 0_usize;
+    loop {
+        checkpoints += 1;
+        assert!(checkpoints <= 8, "oversized AGY import did not converge");
+        let progress = worker
+            .process_checkpoint(&oversized_key, checkpoint_budget)
+            .await
+            .unwrap();
+        assert!(
+            progress.bytes <= checkpoint_budget.max_bytes,
+            "checkpoint exceeded max_bytes: {}",
+            progress.bytes
+        );
+        total_bytes += progress.bytes;
+        if progress.completed {
+            break;
+        }
+    }
+    assert!(
+        checkpoints >= 3,
+        "600 KiB record under 256 KiB budget must span multiple checkpoints, got {checkpoints}"
+    );
+    assert_eq!(
+        total_bytes, oversized_file_len,
+        "resumable oversized scan must read each byte exactly once without rereading prefix"
+    );
+    let snap_over = handle.project().await.unwrap();
+    let over_surfaces = surface_texts_for_source(&snap_over, &oversized_key);
+    assert!(
+        over_surfaces
+            .iter()
+            .any(|text| text.contains("AFTER_OVERSIZED_PROMPT"))
+    );
+
+    drop(scheduler);
     drop(worker);
     drop(admin);
     drop(catalog);

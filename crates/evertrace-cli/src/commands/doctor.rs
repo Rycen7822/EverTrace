@@ -14,13 +14,27 @@ use crate::{
 };
 
 fn print_canary(result: &evertrace_protocol::dto::HostCanaryDiagnostic) {
-    println!(
-        "host_canary={:?} native_delivery_observed={} mcp_claim_consumed={} capture_receipt_observed={}",
-        result.status,
-        result.native_delivery_observed,
-        result.mcp_claim_consumed,
-        result.capture_receipt_observed
-    );
+    if result.simulated_local_smoke {
+        println!(
+            concat!(
+                "host_canary={:?} mode=simulated_local_smoke simulated_delivery_observed={} ",
+                "mcp_claim_consumed={} capture_receipt_observed={} ",
+                "live_host_delivery=unobserved; start a new Antigravity session to verify live delivery"
+            ),
+            result.status,
+            result.native_delivery_observed,
+            result.mcp_claim_consumed,
+            result.capture_receipt_observed
+        );
+    } else {
+        println!(
+            "host_canary={:?} native_delivery_observed={} mcp_claim_consumed={} capture_receipt_observed={}",
+            result.status,
+            result.native_delivery_observed,
+            result.mcp_claim_consumed,
+            result.capture_receipt_observed
+        );
+    }
 }
 
 pub async fn run(
@@ -61,11 +75,28 @@ pub async fn run(
     println!("local_checks=metadata_only; native_content=not_checked; acceptance_a_f=not_run");
     let socket = data_dir.join("runtime/evertraced-v1.sock");
     if let Some(refresh) = refresh_host {
-        daemon_client::explain_live_host();
         let result = match refresh {
             RefreshHostSpec::Registered(target) => {
-                daemon_client::run_registered_host_canary(&socket, target.registered_host_id())
-                    .await?
+                daemon_client::explain_host_check(target == HostTarget::Agy);
+                let host_config_override = if target == HostTarget::Agy
+                    && let Some(agy_env) =
+                        env::var_os("EVERTRACE_AGY_HOME").filter(|value| !value.is_empty())
+                {
+                    let home_dir = home.as_deref().ok_or("Host home unavailable")?;
+                    let gemini_dir = evertrace_agy::capabilities::agy_gemini_dir_from_env(
+                        home_dir,
+                        Some(&agy_env),
+                    )?;
+                    Some(install::agy_mcp_config_path(&gemini_dir.join("config")))
+                } else {
+                    None
+                };
+                daemon_client::run_registered_host_canary(
+                    &socket,
+                    target.registered_host_id(),
+                    host_config_override.as_deref(),
+                )
+                .await?
             }
             RefreshHostSpec::Executable { host, executable } => {
                 let home_dir = home.as_deref().ok_or("Host home unavailable")?;
@@ -77,7 +108,8 @@ pub async fn run(
                 )?;
                 let target =
                     resolve_refresh_target(host, &executable, &data_dir, &selected_config, &homes);
-                let host_config = install::host_config_path(&homes, target);
+                daemon_client::explain_host_check(target == HostTarget::Agy);
+                let host_config = install::host_config_path(&homes, target)?;
                 daemon_client::run_host_canary(&socket, &executable, &host_config).await?
             }
         };
@@ -149,25 +181,35 @@ fn resolve_refresh_target(
     if let Some(target) = host {
         return target;
     }
-    let codex_config = install::host_config_path(homes, HostTarget::Codex);
-    let pi_config = install::host_config_path(homes, HostTarget::Pi);
-    let agy_config = install::host_config_path(homes, HostTarget::Agy);
-    let codex_matches =
-        evertrace_codex::install::inventory_wiring_locators(data_dir, config_path, &codex_config)
-            .is_ok_and(|(_, exe)| exe == executable);
-    let pi_matches =
-        evertrace_pi::install::inventory_wiring_locators(data_dir, config_path, &pi_config)
-            .is_ok_and(|(_, exe)| exe == executable);
-    let agy_matches =
-        evertrace_agy::install::inventory_wiring_locators(data_dir, config_path, &agy_config)
-            .is_ok_and(|(_, exe)| {
-                exe == executable
-                    || evertrace_codex::install::current_uid().is_ok_and(|uid| {
-                        evertrace_agy::capabilities::is_agy_managed_language_server_match(
-                            &exe, executable, uid,
-                        )
-                    })
-            });
+    let codex_matches = install::host_config_path(homes, HostTarget::Codex)
+        .ok()
+        .is_some_and(|codex_config| {
+            evertrace_codex::install::inventory_wiring_locators(
+                data_dir,
+                config_path,
+                &codex_config,
+            )
+            .is_ok_and(|(_, exe)| exe == executable)
+        });
+    let pi_matches = install::host_config_path(homes, HostTarget::Pi)
+        .ok()
+        .is_some_and(|pi_config| {
+            evertrace_pi::install::inventory_wiring_locators(data_dir, config_path, &pi_config)
+                .is_ok_and(|(_, exe)| exe == executable)
+        });
+    let agy_matches = install::host_config_path(homes, HostTarget::Agy)
+        .ok()
+        .is_some_and(|agy_config| {
+            evertrace_agy::install::inventory_wiring_locators(data_dir, config_path, &agy_config)
+                .is_ok_and(|(_, exe)| {
+                    exe == executable
+                        || evertrace_codex::install::current_uid().is_ok_and(|uid| {
+                            evertrace_agy::capabilities::is_agy_managed_language_server_match(
+                                &exe, executable, uid,
+                            )
+                        })
+                })
+        });
     match (codex_matches, pi_matches, agy_matches) {
         (true, false, false) => HostTarget::Codex,
         (false, true, false) => HostTarget::Pi,

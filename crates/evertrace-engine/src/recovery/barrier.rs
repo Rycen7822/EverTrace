@@ -70,9 +70,19 @@ struct CaptureAndCommitContext<'a> {
 
 enum ParsedRecoveryCommand {
     Codex(evertrace_codex::recovery::CodexLocalCommandPayload),
-    ShellChain { command: String, cwd: String },
-    PiCustomTool { tool_name: String, cwd: String },
-    AgyMutationTool { tool_name: String, cwd: String },
+    ShellChain {
+        command: String,
+        cwd: String,
+    },
+    PiCustomTool {
+        tool_name: String,
+        cwd: String,
+    },
+    AgyMutationTool {
+        tool_name: String,
+        cwd: String,
+        target_path: Option<std::path::PathBuf>,
+    },
 }
 
 impl ParsedRecoveryCommand {
@@ -82,6 +92,35 @@ impl ParsedRecoveryCommand {
             Self::ShellChain { cwd, .. }
             | Self::PiCustomTool { cwd, .. }
             | Self::AgyMutationTool { cwd, .. } => cwd,
+        }
+    }
+
+    fn agy_file_target(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::AgyMutationTool { target_path, .. } => target_path.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+fn resolve_canonical_target_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(_) => {
+                let mut canonical = std::fs::canonicalize(&existing).ok()?;
+                for component in tail.into_iter().rev() {
+                    canonical.push(component);
+                }
+                return evertrace_codex::binding::normalize_lexical_absolute(canonical.to_str()?);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = existing.file_name()?.to_os_string();
+                tail.push(name);
+                existing = existing.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
         }
     }
 }
@@ -122,12 +161,15 @@ fn parse_barrier_payload(
                         cwd: resolve_cwd(cwd),
                     })
                 }
-                evertrace_agy::recovery::AgyPretoolPayload::MutationTool { tool_name, cwd } => {
-                    Some(ParsedRecoveryCommand::AgyMutationTool {
-                        tool_name,
-                        cwd: resolve_cwd(cwd),
-                    })
-                }
+                evertrace_agy::recovery::AgyPretoolPayload::MutationTool {
+                    tool_name,
+                    cwd,
+                    target_path,
+                } => Some(ParsedRecoveryCommand::AgyMutationTool {
+                    tool_name,
+                    cwd: resolve_cwd(cwd),
+                    target_path,
+                }),
                 evertrace_agy::recovery::AgyPretoolPayload::ReadOnly => None,
             }
         }
@@ -172,13 +214,16 @@ fn classify_recovery_command(
                 &worktree_root,
             )
         }
-        ParsedRecoveryCommand::AgyMutationTool { tool_name, cwd } => {
-            evertrace_agy::recovery::classify_agy_mutation_tool(
-                tool_name,
-                std::path::Path::new(cwd),
-                &worktree_root,
-            )
-        }
+        ParsedRecoveryCommand::AgyMutationTool {
+            tool_name,
+            cwd,
+            target_path,
+        } => evertrace_agy::recovery::classify_agy_mutation_tool(
+            tool_name,
+            std::path::Path::new(cwd),
+            target_path.as_deref(),
+            &worktree_root,
+        ),
     }
 }
 
@@ -405,32 +450,70 @@ impl RecoveryBarrierService {
             )
             .map_err(|_| RecoveryError::PendingUnavailable)?;
         let raw = std::str::from_utf8(&raw).map_err(|_| RecoveryError::NotAdmitted)?;
+        if candidate.classifier_revision != evertrace_codex::recovery::RECOVERY_CLASSIFIER_REVISION
+            || candidate.adapter_manifest_id != body.adapter_manifest_ref
+        {
+            return Err(RecoveryError::NotAdmitted);
+        }
+        let mut command = parse_barrier_payload(body.source_kind, raw, &candidate.observed_cwd)
+            .ok_or(RecoveryError::NotAdmitted)?;
+        if command.cwd() != candidate.observed_cwd {
+            return Err(RecoveryError::NotAdmitted);
+        }
+        if let ParsedRecoveryCommand::AgyMutationTool {
+            target_path: Some(raw_target),
+            ..
+        } = &mut command
+        {
+            let resolved = resolve_canonical_target_path(raw_target).ok_or(RecoveryError::Probe)?;
+            *raw_target = resolved;
+        }
         let repository_view =
             evertrace_store::repository::RepositoryCurrentView::from_snapshot(&projected)?;
-        let (source_repository_id, source_worktree) = match (
+        let (source_repository_id, source_worktree, target_file_resolved) = match (
             body.repository_instance_id,
             body.worktree_instance_id,
             body.source_kind,
+            command.agy_file_target(),
         ) {
-            (Some(repo_id), Some(wt_id), _) => {
+            (
+                None,
+                None,
+                evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
+                Some(file_target),
+            ) => {
+                let cwd_path = std::path::Path::new(&candidate.observed_cwd);
+                if let Some(wt) = resolve_active_worktree_for_cwd(&repository_view, file_target) {
+                    (wt.repository_instance_id, wt, true)
+                } else {
+                    let cwd_tracked =
+                        resolve_active_worktree_for_cwd(&repository_view, cwd_path).is_some();
+                    if cwd_tracked || !file_target.starts_with(cwd_path) {
+                        return Err(RecoveryError::Probe);
+                    }
+                    return Err(RecoveryError::NotAdmitted);
+                }
+            }
+            (Some(repo_id), Some(wt_id), _, _) => {
                 let wt = repository_view
                     .worktrees
                     .get(&wt_id)
                     .ok_or(RecoveryError::NotAdmitted)?;
-                (repo_id, wt)
+                (repo_id, wt, false)
             }
             (
                 None,
                 None,
                 evertrace_domain::evidence::EvidenceSourceKind::PiHook
                 | evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
+                None,
             ) => {
                 let wt = resolve_active_worktree_for_cwd(
                     &repository_view,
                     std::path::Path::new(&candidate.observed_cwd),
                 )
                 .ok_or(RecoveryError::NotAdmitted)?;
-                (wt.repository_instance_id, wt)
+                (wt.repository_instance_id, wt, false)
             }
             _ => return Err(RecoveryError::NotAdmitted),
         };
@@ -441,18 +524,22 @@ impl RecoveryBarrierService {
             .ok_or(RecoveryError::NotAdmitted)?;
         if source_worktree.lifecycle != evertrace_domain::repository::WorktreeLifecycle::Active
             || source_worktree.repository_instance_id != source_repository_id
-            || candidate.classifier_revision
-                != evertrace_codex::recovery::RECOVERY_CLASSIFIER_REVISION
-            || candidate.adapter_manifest_id != body.adapter_manifest_ref
         {
             return Err(RecoveryError::NotAdmitted);
         }
-        let command = parse_barrier_payload(body.source_kind, raw, &candidate.observed_cwd)
-            .ok_or(RecoveryError::NotAdmitted)?;
-        if command.cwd() != candidate.observed_cwd
-            || !std::path::Path::new(command.cwd()).starts_with(&source_root)
-        {
-            return Err(RecoveryError::NotAdmitted);
+        let covered_path = if target_file_resolved {
+            command
+                .agy_file_target()
+                .ok_or(RecoveryError::NotAdmitted)?
+        } else {
+            std::path::Path::new(command.cwd())
+        };
+        if !covered_path.starts_with(&source_root) {
+            return Err(if target_file_resolved {
+                RecoveryError::Probe
+            } else {
+                RecoveryError::NotAdmitted
+            });
         }
         if deadline.expired() {
             return Err(RecoveryError::NotAdmitted);
@@ -1255,9 +1342,50 @@ mod tests {
             assert!(parse_agy(&readonly.to_string()).is_none());
         }
 
+        // Missing Path on write_file fails closed.
+        let missing_path = serde_json::json!({
+            "cwd": "/elsewhere/other",
+            "toolCall": { "id": "c6a", "name": "write_file", "args": {} }
+        })
+        .to_string();
+        assert!(parse_agy(&missing_path).is_none());
+
+        // Cross-worktree edit_file carries its Path target so worktree B is matched, not cwd's worktree A.
+        let cross_worktree = serde_json::json!({
+            "cwd": observed_cwd,
+            "toolCall": {
+                "id": "c6b",
+                "name": "edit_file",
+                "args": { "Path": "/workspace/repo-b/src/main.rs" }
+            }
+        })
+        .to_string();
+        let cross_cmd = parse_agy(&cross_worktree).unwrap();
+        assert_eq!(
+            cross_cmd.agy_file_target(),
+            Some(std::path::Path::new("/workspace/repo-b/src/main.rs"))
+        );
+        let worktree_b = PathBuf::from("/workspace/repo-b");
+        let cross_cls = classify_recovery_command(
+            &cross_cmd,
+            worktree_b.clone(),
+            vec![worktree.clone(), worktree_b.clone()],
+            Vec::new(),
+        );
+        assert_eq!(
+            cross_cls.detection_status,
+            DestructiveDetectionStatus::Matched
+        );
+        assert_eq!(cross_cls.target_worktree, Some(worktree_b));
+
+        // write_file targeting a path outside worktree classifies as Unknown against that worktree.
         let outside = serde_json::json!({
             "cwd": "/elsewhere/other",
-            "toolCall": { "id": "c6", "name": "write_file", "args": {} }
+            "toolCall": {
+                "id": "c6",
+                "name": "write_file",
+                "args": { "Path": "/elsewhere/other/out.txt" }
+            }
         })
         .to_string();
         let outside_cmd = parse_agy(&outside).unwrap();

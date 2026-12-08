@@ -26,6 +26,11 @@ pub(crate) fn freeze_native_namespace(
     let transcript = call.transcript_path.as_deref()?;
     let (root_kind, root, relative) =
         crate::session_import::parse_transcript_path(transcript).ok()?;
+    let (root, relative) = if root_kind == SessionCatalogRootKind::AgySessions {
+        evertrace_agy::session_import::agy_transcript_witness_path(transcript).ok()?
+    } else {
+        (root, relative)
+    };
     let root = ConfinedRoot::open_external_source(&root).ok()?;
     let identity = match root.read(
         &relative,
@@ -360,6 +365,12 @@ fn qualified_adapter_roots(
     report: &CodexCapabilities,
     root_kind: SessionCatalogRootKind,
 ) -> Vec<PathBuf> {
+    if root_kind == SessionCatalogRootKind::AgySessions {
+        let verified = report.verified_agy_config_roots();
+        if !verified.is_empty() {
+            return verified.iter().map(PathBuf::from).collect();
+        }
+    }
     let mut adapter_roots = Vec::new();
     for root in report
         .session_catalog_roots()
@@ -403,13 +414,6 @@ fn qualified_adapter_roots(
     }
     if root_kind == SessionCatalogRootKind::PiSessions {
         for verified in report.verified_pi_config_roots() {
-            let path = PathBuf::from(verified);
-            if !adapter_roots.contains(&path) {
-                adapter_roots.push(path);
-            }
-        }
-    } else if root_kind == SessionCatalogRootKind::AgySessions {
-        for verified in report.verified_agy_config_roots() {
             let path = PathBuf::from(verified);
             if !adapter_roots.contains(&path) {
                 adapter_roots.push(path);
@@ -737,64 +741,94 @@ fn check_optional_owned_entry(
     }
 }
 
+fn ancestors_are_real_dirs(path: &Path) -> bool {
+    let Some(path_str) = path.to_str() else {
+        return false;
+    };
+    if evertrace_codex::binding::normalize_lexical_absolute(path_str).is_none() {
+        return false;
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn probe_agy_trust_stamp(
     cli_dir: Option<&Path>,
     config_dir: Option<&Path>,
     process_uid: u32,
     deadline: Instant,
 ) -> Option<(AgyTrustStamp, Vec<String>)> {
+    if Instant::now() >= deadline {
+        return None;
+    }
     let mut evidence_refs = Vec::new();
     let mut cli_dir_stamp = None;
     let mut settings_stamp = None;
-    if let Some(cli) = cli_dir
-        && let Some(dir_meta) = check_optional_owned_entry(cli, process_uid, true).ok()?
-    {
-        cli_dir_stamp = Some(agy_dir_stamp(&dir_meta));
-        if let Some(file_meta) =
-            check_optional_owned_entry(&cli.join("settings.json"), process_uid, false).ok()?
-        {
-            evidence_refs.push(format!(
-                "agy_trust_settings:{}:{}",
-                file_meta.dev(),
-                file_meta.ino()
-            ));
-            settings_stamp = Some(agy_file_stamp(&file_meta));
+    if let Some(cli) = cli_dir {
+        if !ancestors_are_real_dirs(cli) {
+            return None;
+        }
+        if let Some(dir_meta) = check_optional_owned_entry(cli, process_uid, true).ok()? {
+            cli_dir_stamp = Some(agy_dir_stamp(&dir_meta));
+            if let Some(file_meta) =
+                check_optional_owned_entry(&cli.join("settings.json"), process_uid, false).ok()?
+            {
+                evidence_refs.push(format!(
+                    "agy_trust_settings:{}:{}",
+                    file_meta.dev(),
+                    file_meta.ino()
+                ));
+                settings_stamp = Some(agy_file_stamp(&file_meta));
+            }
         }
     }
     let mut config_dir_stamp = None;
     let mut projects_dir_stamp = None;
     let mut project_files = Vec::new();
-    if let Some(config) = config_dir
-        && let Some(cfg_meta) = check_optional_owned_entry(config, process_uid, true).ok()?
-    {
-        config_dir_stamp = Some(agy_dir_stamp(&cfg_meta));
-        let projects_path = config.join("projects");
-        if let Some(proj_meta) =
-            check_optional_owned_entry(&projects_path, process_uid, true).ok()?
-        {
-            evidence_refs.push(format!(
-                "agy_trust_projects:{}:{}",
-                proj_meta.dev(),
-                proj_meta.ino()
-            ));
-            projects_dir_stamp = Some(agy_dir_stamp(&proj_meta));
-            for entry_res in std::fs::read_dir(&projects_path).ok()? {
-                if Instant::now() >= deadline {
-                    return None;
+    if let Some(config) = config_dir {
+        if !ancestors_are_real_dirs(config) {
+            return None;
+        }
+        if let Some(cfg_meta) = check_optional_owned_entry(config, process_uid, true).ok()? {
+            config_dir_stamp = Some(agy_dir_stamp(&cfg_meta));
+            let projects_path = config.join("projects");
+            if let Some(proj_meta) =
+                check_optional_owned_entry(&projects_path, process_uid, true).ok()?
+            {
+                evidence_refs.push(format!(
+                    "agy_trust_projects:{}:{}",
+                    proj_meta.dev(),
+                    proj_meta.ino()
+                ));
+                projects_dir_stamp = Some(agy_dir_stamp(&proj_meta));
+                for entry_res in std::fs::read_dir(&projects_path).ok()? {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    let entry = entry_res.ok()?;
+                    let path = entry.path();
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                        continue;
+                    }
+                    if project_files.len() >= MAX_AGY_TRUST_PROJECT_FILES {
+                        return None;
+                    }
+                    let file_meta =
+                        check_optional_owned_entry(&path, process_uid, false).ok()??;
+                    let name = entry.file_name().to_str()?.to_owned();
+                    project_files.push((name, agy_file_stamp(&file_meta)));
                 }
-                let entry = entry_res.ok()?;
-                let path = entry.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                    continue;
-                }
-                if project_files.len() >= MAX_AGY_TRUST_PROJECT_FILES {
-                    return None;
-                }
-                let file_meta = check_optional_owned_entry(&path, process_uid, false).ok()??;
-                let name = entry.file_name().to_str()?.to_owned();
-                project_files.push((name, agy_file_stamp(&file_meta)));
+                project_files.sort_by(|left, right| left.0.cmp(&right.0));
             }
-            project_files.sort_by(|left, right| left.0.cmp(&right.0));
         }
     }
     Some((
@@ -835,7 +869,7 @@ fn read_cached_agy_trust_store(
     {
         return Some((std::sync::Arc::clone(&hit.store), hit.evidence_refs.clone()));
     }
-    let Ok(store) = AgyTrustStore::read_from_roots(cli_dir, config_dir) else {
+    let Ok(store) = AgyTrustStore::read_from_roots_before(cli_dir, config_dir, deadline) else {
         evict_agy_trust(&key);
         return None;
     };
@@ -1009,9 +1043,12 @@ mod tests {
                 tool_name: "call_mcp_tool".into(),
                 namespace_witness: None,
             };
+            let observed_meta = fs::metadata(observed_path).unwrap();
             let witness = freeze_native_namespace(&call).unwrap();
             assert_eq!(witness.namespace.root_session, conv_id);
-            assert_eq!(witness.observed_file_length, line.len() as u64);
+            assert_eq!(witness.transcript_path, path_str);
+            assert_eq!(witness.filesystem_inode, observed_meta.ino());
+            assert_eq!(witness.observed_file_length, observed_meta.len());
             assert!(call.accepts_witness(&witness));
         }
 
@@ -1128,6 +1165,54 @@ mod tests {
         let refreshed_other =
             read_report_path_trust_before(&agy_host_report, repo_other.to_str(), deadline);
         assert_eq!(refreshed_other.state, RepositoryTrustState::Trusted);
+
+        // Verified AGY config override must NOT merge inferred trust from a default brain root.
+        let override_cfg = root.join("override-gemini/config");
+        fs::create_dir_all(&override_cfg).unwrap();
+        fs::set_permissions(
+            &root.join("override-gemini"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(&override_cfg, fs::Permissions::from_mode(0o700)).unwrap();
+        let brain = gemini.join("antigravity/brain");
+        fs::create_dir_all(&brain).unwrap();
+        fs::set_permissions(
+            &gemini.join("antigravity"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(&brain, fs::Permissions::from_mode(0o700)).unwrap();
+        let brain_meta = fs::metadata(&brain).unwrap();
+        let mut override_report = CodexCapabilities::for_session_root(
+            "agy-override-test",
+            SessionCatalogRootResult {
+                root_kind: SessionCatalogRootKind::AgySessions,
+                state: SessionCatalogRootState::Ready,
+                canonical_absolute_path: Some(brain.to_string_lossy().into_owned()),
+                layout_revision: evertrace_agy::AGY_SESSION_LAYOUT_REVISION.into(),
+                filesystem_device: Some(brain_meta.dev()),
+                filesystem_inode: Some(brain_meta.ino()),
+                evidence_refs: vec!["test".into()],
+            },
+        )
+        .unwrap();
+        override_report
+            .merge_verified_agy_config_root(&override_cfg)
+            .unwrap();
+        assert_eq!(
+            read_report_path_trust_before(&override_report, repo_cli.to_str(), deadline).state,
+            RepositoryTrustState::Unknown
+        );
+
+        // Moving `.gemini` and replacing it with a symlink must invalidate the cached AGY trust.
+        let moved_gemini = root.join("moved-gemini");
+        fs::rename(&gemini, &moved_gemini).unwrap();
+        std::os::unix::fs::symlink(&moved_gemini, &gemini).unwrap();
+        assert_eq!(
+            read_report_path_trust_before(&agy_host_report, repo_cli.to_str(), deadline).state,
+            RepositoryTrustState::Unknown
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

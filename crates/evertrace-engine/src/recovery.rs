@@ -455,7 +455,17 @@ fn canary_diagnostic(status: HostCanaryStatus) -> HostCanaryDiagnostic {
         native_delivery_observed: false,
         mcp_claim_consumed: false,
         capture_receipt_observed: false,
+        simulated_local_smoke: false,
     }
+}
+
+fn canary_diagnostic_for(
+    host_kind: CanaryHostKind,
+    status: HostCanaryStatus,
+) -> HostCanaryDiagnostic {
+    let mut diag = canary_diagnostic(status);
+    diag.simulated_local_smoke = host_kind == CanaryHostKind::Agy;
+    diag
 }
 
 fn canary_timeout() -> HostCanaryDiagnostic {
@@ -569,15 +579,70 @@ impl HostCanaryService {
             .collect()
     }
 
-    pub async fn run_registered(&self, host_id: &str) -> Result<HostCanaryDiagnostic, ()> {
+    pub async fn run_registered(
+        &self,
+        host_id: &str,
+        host_config_override: Option<&str>,
+    ) -> Result<HostCanaryDiagnostic, ()> {
         let kind = CanaryHostKind::from_host_id(host_id).ok_or(())?;
-        let Some(host_config) = kind.default_host_config() else {
-            return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
+        let host_config = if let Some(raw) = host_config_override {
+            let Some(normalized) = evertrace_codex::binding::normalize_lexical_absolute(raw) else {
+                return Err(());
+            };
+            if raw.len() > 4096 || CanaryHostKind::from_host_config(&normalized) != Some(kind) {
+                return Err(());
+            }
+            if kind == CanaryHostKind::Agy
+                && evertrace_agy::install::managed_plugin_dir(&normalized).is_err()
+            {
+                return Err(());
+            }
+            normalized
+        } else {
+            let Some(default_cfg) = kind.default_host_config() else {
+                return Ok(canary_diagnostic_for(kind, HostCanaryStatus::Unavailable));
+            };
+            default_cfg
         };
-        let Some((_, host_executable)) =
-            kind.inventory_wiring_locators(&self.data_root, &self.config_path, &host_config)
-        else {
-            return Ok(canary_diagnostic(HostCanaryStatus::Unavailable));
+        let host_executable = if kind == CanaryHostKind::Agy {
+            let Ok(candidates) = evertrace_agy::install::registered_canary_host_candidates(
+                &self.data_root,
+                &self.config_path,
+                &host_config,
+            ) else {
+                return Ok(canary_diagnostic_for(kind, HostCanaryStatus::Unavailable));
+            };
+            let Some(agy_config_dir) = agy_config_dir_from_host_config(&host_config) else {
+                return Ok(canary_diagnostic_for(kind, HostCanaryStatus::Unavailable));
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut selected = None;
+            for candidate in candidates {
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                if evertrace_agy::probe_agy_host_with_deadline(
+                    &candidate,
+                    &agy_config_dir,
+                    deadline,
+                )
+                .is_ok()
+                {
+                    selected = Some(candidate);
+                    break;
+                }
+            }
+            let Some(executable) = selected else {
+                return Ok(canary_diagnostic_for(kind, HostCanaryStatus::Unavailable));
+            };
+            executable
+        } else {
+            let Some((_, executable)) =
+                kind.inventory_wiring_locators(&self.data_root, &self.config_path, &host_config)
+            else {
+                return Ok(canary_diagnostic_for(kind, HostCanaryStatus::Unavailable));
+            };
+            executable
         };
         Ok(self
             .run(HostCanaryRequest {
@@ -764,12 +829,14 @@ impl HostCanaryService {
                             native_delivery_observed: true,
                             mcp_claim_consumed: true,
                             capture_receipt_observed: false,
+                            simulated_local_smoke: false,
                         },
                         Ok(observed) => HostCanaryDiagnostic {
                             status: Status::EvidenceMissing,
                             native_delivery_observed: observed,
                             mcp_claim_consumed,
                             capture_receipt_observed: false,
+                            simulated_local_smoke: false,
                         },
                         Err(status) => canary_diagnostic(status),
                     }
@@ -799,8 +866,9 @@ impl HostCanaryService {
                     }
                     CanaryHostKind::Codex => unreachable!(),
                 };
+                let simulated_local_smoke = host_kind == CanaryHostKind::Agy;
                 if !identity.wiring_valid() {
-                    canary_diagnostic(Status::IdentityChanged)
+                    canary_diagnostic_for(host_kind, Status::IdentityChanged)
                 } else {
                     match smoke {
                         Ok((true, true, true)) => HostCanaryDiagnostic {
@@ -808,6 +876,7 @@ impl HostCanaryService {
                             native_delivery_observed: true,
                             mcp_claim_consumed: true,
                             capture_receipt_observed: true,
+                            simulated_local_smoke,
                         },
                         Ok((native_delivery_observed, mcp_claim_consumed, capture_receipt)) => {
                             HostCanaryDiagnostic {
@@ -816,9 +885,10 @@ impl HostCanaryService {
                                 mcp_claim_consumed,
                                 capture_receipt_observed: native_delivery_observed
                                     && capture_receipt,
+                                simulated_local_smoke,
                             }
                         }
-                        Err(status) => canary_diagnostic(status),
+                        Err(status) => canary_diagnostic_for(host_kind, status),
                     }
                 }
             }
