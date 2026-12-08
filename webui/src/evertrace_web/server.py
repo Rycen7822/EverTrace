@@ -58,7 +58,6 @@ SECURITY = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
-    "Connection": "close",
 }
 STATIC = {
     "/styles.css": ("styles.css", "text/css"),
@@ -68,7 +67,18 @@ STATIC = {
 
 
 class BoundedHTTP(H11Protocol):
-    """Apply limits before ASGI starts, including an incomplete HTTP header."""
+    """Apply limits before ASGI starts, including an incomplete HTTP header, while allowing loopback keep-alive."""
+
+    def _arm_request_deadline(self):
+        if getattr(self, "web_deadline", None) is not None:
+            self.web_deadline.cancel()
+        if self.transport is not None:
+            self.web_deadline = self.loop.call_later(10, self.transport.close)
+
+    def _cancel_request_deadline(self):
+        if getattr(self, "web_deadline", None) is not None:
+            self.web_deadline.cancel()
+            self.web_deadline = None
 
     def connection_made(self, transport):
         self.transport = transport
@@ -77,11 +87,19 @@ class BoundedHTTP(H11Protocol):
             transport.close()
             return
         super().connection_made(transport)
-        self.web_deadline = self.loop.call_later(10, transport.close)
+        self._arm_request_deadline()
+
+    def data_received(self, data):
+        if getattr(self, "web_deadline", None) is None:
+            self._arm_request_deadline()
+        super().data_received(data)
+
+    def on_response_complete(self):
+        self._cancel_request_deadline()
+        super().on_response_complete()
 
     def connection_lost(self, exc):
-        if getattr(self, "web_deadline", None) is not None:
-            self.web_deadline.cancel()
+        self._cancel_request_deadline()
         super().connection_lost(exc)
 
 
@@ -963,16 +981,33 @@ class App:
                     surface == "explorer" or payload["object_kind"] in NATIVE_DETAIL_KINDS
                 ):
                     reader = read_usage_detail if payload["object_kind"] in USAGE_DETAIL_KINDS else read_record_detail
-                    result = await reader(
-                        self.backend, payload["reference"], frontier, payload["revision"], payload["object_kind"],
+                    prefetch_alias = (
+                        surface == "explorer"
+                        and payload["object_kind"] == "atom_revision"
+                        and payload["reference"] != payload["revision"]
                     )
+                    if prefetch_alias:
+                        result, alias_prefetched = await asyncio.gather(
+                            reader(self.backend, payload["reference"], frontier, payload["revision"], payload["object_kind"]),
+                            self.backend.read_record_window(payload["reference"], None),
+                        )
+                    else:
+                        result = await reader(
+                            self.backend, payload["reference"], frontier, payload["revision"], payload["object_kind"],
+                        )
+                        alias_prefetched = None
                     if surface == "explorer" and payload["object_kind"] == "atom_revision" and result.get("items"):
                         item = result["items"][0]
                         atom = (item["semantic_detail"].get("content") or {}).get("value")
                         if (atom and atom["lifecycle_status"] == "active"
                             and atom["scope"]["kind"] in ("task", "worktree", "repository")):
                             body_frontier, identity = result["read_boundary"]
-                            alias = await self.backend.read_record_window(item["object_ref"], None, data_identity=identity)
+                            if (alias_prefetched is not None
+                                and item["object_ref"] == payload["reference"]
+                                and alias_prefetched.get("page", {}).get("state", {}).get("data_identity") == identity):
+                                alias = alias_prefetched
+                            else:
+                                alias = await self.backend.read_record_window(item["object_ref"], None, data_identity=identity)
                             page = alias.get("page", {})
                             if (page.get("content_state") == "ready"
                                 and page["selection"]["revision_ref"] == item["revision_ref"]
@@ -1666,29 +1701,30 @@ async def _enrich_work_episode_detail(backend, result, frontier):
         return
     episode = content["value"]
     _, identity = result["read_boundary"]
-    digests = []
-    for digest_ref in (episode.get("semantic_digest_refs") or [])[:4]:
+    digest_refs = (episode.get("semantic_digest_refs") or [])[:4]
+    obs_refs = (episode.get("source_observation_refs") or [])[:24]
+    sem = asyncio.Semaphore(6)
+
+    async def _read_digest(digest_ref):
         try:
-            d_res = await read_record_detail(
-                backend, digest_ref, frontier, digest_ref, "semantic_digest", data_identity=identity,
-            )
+            async with sem:
+                d_res = await read_record_detail(
+                    backend, digest_ref, frontier, digest_ref, "semantic_digest", data_identity=identity,
+                )
             if d_res.get("kind") == "detail" and d_res.get("items"):
                 d_detail = d_res["items"][0].get("semantic_detail") or {}
                 if d_detail.get("state") == "ready" and d_detail.get("content"):
-                    digests.append(d_detail["content"]["value"])
+                    return d_detail["content"]["value"]
         except BackendError:
-            continue
-    if digests:
-        result["episode_digests"] = digests
-
-    obs_refs = (episode.get("source_observation_refs") or [])[:24]
-    turns = []
+            return None
+        return None
 
     async def _read_turn(obs_ref):
         try:
-            reply = await backend.read_source_window(
-                obs_ref, obs_ref, {"offset": 0, "length": 2048}, identity, field="presentation",
-            )
+            async with sem:
+                reply = await backend.read_source_window(
+                    obs_ref, obs_ref, {"offset": 0, "length": 2048}, identity, field="presentation",
+                )
             if reply.get("kind") != "source_window":
                 return None
             page = reply["page"]
@@ -1706,9 +1742,14 @@ async def _enrich_work_episode_detail(backend, result, frontier):
         except BackendError:
             return None
 
-    for start in range(0, len(obs_refs), 8):
-        batch = await asyncio.gather(*(_read_turn(ref) for ref in obs_refs[start:start + 8]))
-        turns.extend(turn for turn in batch if turn is not None)
+    digest_results, turn_results = await asyncio.gather(
+        asyncio.gather(*(_read_digest(ref) for ref in digest_refs)),
+        asyncio.gather(*(_read_turn(ref) for ref in obs_refs)),
+    )
+    digests = [d for d in digest_results if d is not None]
+    turns = [t for t in turn_results if t is not None]
+    if digests:
+        result["episode_digests"] = digests
     if turns:
         result["episode_turns"] = turns
 
@@ -1747,7 +1788,7 @@ async def serve(socket_path, config_hash, build_id, port):
             server_header=False,
             date_header=False,
             log_level="warning",
-            timeout_keep_alive=0,
+            timeout_keep_alive=15,
             h11_max_incomplete_event_size=16_384,
         )
         print(f"WebUI: {app.origin}/", flush=True)

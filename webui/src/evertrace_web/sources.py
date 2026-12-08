@@ -1,4 +1,5 @@
 """Source and revision reading models. Native owns identities, visibility, metadata counts and keyset selection."""
+import asyncio
 import json
 from datetime import datetime
 from pathlib import PurePosixPath
@@ -352,18 +353,6 @@ async def read_source_links(backend, reference, frontier, revision, after=None, 
     state, page = batch["state"], batch["items"][0]["page"]
     if expected is not None and state["frontier"] < expected:
         return {"kind":"conflict"}
-    final = await backend.read_batch([item], None, state["data_identity"])
-    if final["kind"] == "conflict":
-        return final
-    final_state = final["page"]["state"]
-    current = final["page"]["items"][0]["page"]
-    if (final_state["data_identity"] != state["data_identity"]
-        or final_state["effective_config_hash"] != state["effective_config_hash"]
-        or final_state["frontier"] < state["frontier"]
-        or current["content_state"] == "ready" and current["selection"] != page["selection"]):
-        return {"kind":"conflict"}
-    state = final_state
-    page = current
     items, unavailable = [], []
     selection = page["selection"]
     owner = selection["object_kind"] if selection is not None else None
@@ -466,12 +455,30 @@ async def read_source_archive(backend, query, after=None, frontier=None, limit=3
     page = {**original}
     identity, expected = batch["state"]["data_identity"], batch["state"]["frontier"]
     if page["state"] == "ready" and query["kind"] == "records":
+        raw_records = page["entries"]["records"]
+        preview_indices = [
+            idx for idx, record in enumerate(raw_records)
+            if record["presentation"] in ("inline", "preview")
+        ]
+        previews = {}
+        if preview_indices:
+            sem = asyncio.Semaphore(6)
+
+            async def _fetch_preview(idx):
+                record = raw_records[idx]
+                async with sem:
+                    return idx, await backend.read_source_window(
+                        record["stable_key"], record["observation_id"],
+                        {"offset": 0, "length": 512}, identity, field="presentation",
+                    )
+
+            for idx, reply in await asyncio.gather(*(_fetch_preview(i) for i in preview_indices)):
+                previews[idx] = reply
         records = []
-        for record in page["entries"]["records"]:
-            row = {**record, "preview":None, "preview_truncated":False}
-            if record["presentation"] in ("inline", "preview"):
-                reply = await backend.read_source_window(record["stable_key"], record["observation_id"],
-                    {"offset":0, "length":512}, identity, field="presentation")
+        for idx, record in enumerate(raw_records):
+            row = {**record, "preview": None, "preview_truncated": False}
+            if idx in previews:
+                reply = previews[idx]
                 if reply["kind"] == "conflict":
                     return reply
                 value = reply["page"]
@@ -490,26 +497,27 @@ async def read_source_archive(backend, query, after=None, frontier=None, limit=3
                 row["preview"], row["preview_truncated"] = window["text"], window["end"] < window["total_bytes"]
             records.append(row)
         page["entries"] = {"kind":"records", "records":records}
-        # Recheck current permissions/visibility on the same data_identity without rejecting
-        # harmless background appends that advance frontier during preview reads.
-        final = (
-            await _read_keyset_page(backend, item, after, expected, identity)
-            if after is not None
-            else await backend.read_batch([item], None, identity)
-        )
-        if final["kind"] == "conflict":
-            return final
-        final_state = final["page"]["state"]
-        current = final["page"]["items"][0]["page"]
-        if current["state"] != "ready":
-            page = {**current}
-        elif (final_state["data_identity"] != identity
-              or final_state["effective_config_hash"] != batch["state"]["effective_config_hash"]
-              or final_state["frontier"] < expected
-              or current["entries"] != original["entries"]):
-            return {"kind":"conflict"}
-        else:
-            expected = final_state["frontier"]
+        if preview_indices:
+            # Recheck current permissions/visibility after secondary preview reads without rejecting
+            # harmless background appends that advance frontier during preview reads.
+            final = (
+                await _read_keyset_page(backend, item, after, expected, identity)
+                if after is not None
+                else await backend.read_batch([item], None, identity)
+            )
+            if final["kind"] == "conflict":
+                return final
+            final_state = final["page"]["state"]
+            current = final["page"]["items"][0]["page"]
+            if current["state"] != "ready":
+                page = {**current}
+            elif (final_state["data_identity"] != identity
+                  or final_state["effective_config_hash"] != batch["state"]["effective_config_hash"]
+                  or final_state["frontier"] < expected
+                  or current["entries"] != original["entries"]):
+                return {"kind":"conflict"}
+            else:
+                expected = final_state["frontier"]
     next_cursor = None
     if page["next"] is not None:
         next_cursor = json.dumps({"algorithm":_ARCHIVE_ALGORITHM, "query":query, "frontier":expected,

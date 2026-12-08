@@ -10,7 +10,7 @@ from .backend import BackendError, _decode
 _FIELDS_CACHE_MAX = 512
 _FIELDS_CACHE_TTL = 30.0
 _FIELDS_CACHE = OrderedDict()
-_CARD_CONCURRENCY = 4
+_CARD_CONCURRENCY = 6
 
 
 def clear_fields_cache():
@@ -19,17 +19,19 @@ def clear_fields_cache():
 
 def _fields_cache_key(backend, revision, boundary=None):
     ident = boundary.get("data_identity") if isinstance(boundary, dict) else None
+    cfg = boundary.get("effective_config_hash") if isinstance(boundary, dict) else None
     epoch = getattr(backend, "cache_epoch", 0)
     if isinstance(ident, dict):
         return (
             id(backend),
             epoch,
+            cfg,
             ident.get("database_device"),
             ident.get("database_inode"),
             ident.get("incarnation"),
             revision,
         )
-    return (id(backend), epoch, None, None, None, revision)
+    return (id(backend), epoch, cfg, None, None, None, revision)
 
 
 def _text(value, limit):
@@ -358,13 +360,19 @@ async def read_overview(backend, query, expected_frontier=None):
     changes.sort(key=lambda row: (-row["event_time_us"] if order == "event_newest" else 0,
                                   -row["source_event_seq"], row["row_id"]))
     metadata_only = set(reviews["metadata_only_refs"])
-    sections = {}
-    for name, rows in (("summaries", summaries["records"]), ("changes", changes[:limit]),
-                       ("unresolved", work["records"]), ("reviews", reviews["records"])):
-        cards = await _gather_cards(backend, rows, boundary, metadata_only if name == "reviews" else None)
-        if cards is None:
-            return {"kind": "conflict"}
-        sections[name] = cards
+    section_specs = (
+        ("summaries", summaries["records"], None),
+        ("changes", changes[:limit], None),
+        ("unresolved", work["records"], None),
+        ("reviews", reviews["records"], metadata_only),
+    )
+    gathered = await asyncio.gather(*(
+        _gather_cards(backend, rows, boundary, meta_only)
+        for _, rows, meta_only in section_specs
+    ))
+    if any(cards is None for cards in gathered):
+        return {"kind": "conflict"}
+    sections = {name: cards for (name, _, _), cards in zip(section_specs, gathered)}
     complete = scope_available and metadata_complete and all(
         (item["reading_preview"] or {}).get("state") == "ready" or item["stable_key"] in metadata_only
         for cards in sections.values() for item in cards)

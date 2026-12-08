@@ -134,6 +134,7 @@ function notice(text, action = null) {
   el.hidden = false;
 }
 function closed(text, broadcast = false) {
+  routeCache.clear();
   archive = null;
   episodePager = null;
   search = null;
@@ -202,7 +203,61 @@ function closed(text, broadcast = false) {
   if (broadcast) channel.postMessage("closed");
 }
 channel.onmessage = () => closed("网页会话已结束；请重新运行 evertrace --web。");
+const ROUTE_CACHE_MAX = 8;
+const routeCache = new Map();
+function routeCacheKey(name = state.route) {
+  if (name === "memories") return "memories:" + JSON.stringify(state.query);
+  if (name === "overview") {
+    return "overview:" + JSON.stringify({
+      selection: state.query.selection,
+      include_global: state.query.include_global,
+      time_range: state.query.time_range,
+      limit: Number($("overview-limit")?.value || 8),
+    });
+  }
+  if (name === "sources") {
+    return "sources:" + JSON.stringify({ ...sourceQuery, selection: state.query.selection });
+  }
+  return null;
+}
+function saveRouteCache(key, entry) {
+  if (!key) return;
+  routeCache.delete(key);
+  routeCache.set(key, entry);
+  while (routeCache.size > ROUTE_CACHE_MAX) {
+    routeCache.delete(routeCache.keys().next().value);
+  }
+}
+function restoreRouteCache(name, cached) {
+  state.frontier = cached.frontier;
+  state.next = cached.next ?? null;
+  if (cached.html !== undefined) updateListHtml(cached.html, 0);
+  if (name === "overview" && cached.observedAtUs !== undefined) {
+    const obsEl = $("memory-items").querySelector("[data-overview-observed]");
+    if (obsEl) {
+      obsEl.textContent = "更新于 " + cached.observedLabel;
+      obsEl.title = "原生微秒 " + cached.observedAtUs + " µs";
+    }
+    $("page-count").textContent = "所选范围 · 当前修订";
+  } else if (name === "memories") {
+    $("page-count").textContent = cached.pageCount || "";
+    $("atom-create-open").hidden = Boolean(cached.atomCreateHidden);
+    updateListPager();
+  } else if (name === "sources") {
+    $("page-count").textContent = cached.pageCount || "";
+    $("source-picked").textContent = cached.picked || "";
+    if (cached.detailHtml !== undefined) {
+      patchHtml($("detail-body"), cached.detailHtml);
+      initEpisodePagerFromDom();
+    }
+    updateListPager();
+  }
+}
+
 async function api(path, body, signal, { keepSessionOnDisconnect = false } = {}) {
+  if (body !== undefined && path !== "read" && path !== "search") {
+    routeCache.clear();
+  }
   const headers = { "X-EverTrace-Web": "1" };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -1567,6 +1622,16 @@ async function readCatalogue(controller, { background = false, retried = false, 
   $("source-picked").textContent = conditions.join(" · ");
   updateListPager();
   notice(page.state === "ready" ? "" : `来源范围当前不可读取（${page.state}）。`);
+  if (!state.after && page.state === "ready" && !state.selected && !archive) {
+    saveRouteCache(routeCacheKey("sources"), {
+      frontier: page.frontier,
+      next: page.next_cursor,
+      html: page.html,
+      detailHtml: page.detail_html,
+      pageCount: $("page-count").textContent,
+      picked: $("source-picked").textContent,
+    });
+  }
 }
 function changeSourceQuery(patch) {
   cancel();
@@ -2154,6 +2219,12 @@ async function readOverview(controller, { background = false, retried = false } 
     page.query.time_range?.basis === "event" ? "event_newest" : "recorded_newest",
   );
   $("page-count").textContent = "所选范围 · 当前修订";
+  saveRouteCache(routeCacheKey("overview"), {
+    frontier: page.frontier,
+    html: page.html,
+    observedLabel: page.observed_label || displayTime(page.observed_at_us),
+    observedAtUs: page.observed_at_us,
+  });
   notice(
     !page.scope_available
       ? "所选范围当前不可用。"
@@ -2375,6 +2446,15 @@ async function refresh(restore = null, options = {}) {
         page.total_count +
         " 条";
     updateListPager();
+    if (!state.after && page.scope_available) {
+      saveRouteCache(routeCacheKey("memories"), {
+        frontier: page.frontier,
+        next: page.next_cursor,
+        html: page.html,
+        pageCount: $("page-count").textContent,
+        atomCreateHidden: $("atom-create-open").hidden,
+      });
+    }
     notice(
       !page.scope_available
         ? "所选范围当前不可用。"
@@ -2488,8 +2568,10 @@ function route(name, options = {}) {
   $("system-panel").hidden = !state.active || name !== "system" || state.systemTab === "jobs";
   if (name !== "system") {
     $("system-status-bar").hidden = true;
-    $("system-overview").replaceChildren();
-    state.configDirty = false;
+    if (state.configDirty) {
+      $("system-overview").replaceChildren();
+      state.configDirty = false;
+    }
   } else {
     applySystemTab(state.systemTab, { load: false });
   }
@@ -2521,8 +2603,16 @@ function route(name, options = {}) {
   if (name === "search") {
     renderEmpty($("detail-body"), "搜索记忆、方法与来源", "输入关键词、报错、路径或编号，点击搜索即可查看结果与原对话。");
   }
-  notice(name === "search" ? "输入关键词、报错或符号开始检索。" : connected ? "正在读取…" : "该页面尚未接入本地服务。");
-  refresh();
+  const cached = connected ? routeCache.get(routeCacheKey(name)) : null;
+  if (cached && state.active) {
+    restoreRouteCache(name, cached);
+    notice("");
+    refresh(null, { background: true });
+    return;
+  }
+  const hasSystemDeck = name === "system" && state.systemTab !== "jobs" && Boolean($("system-overview").querySelector(".system-deck"));
+  notice(name === "search" ? "输入关键词、报错或符号开始检索。" : hasSystemDeck ? "" : connected ? "正在读取…" : "该页面尚未接入本地服务。");
+  refresh(null, { background: hasSystemDeck });
 }
 $("detail-body").oninput = (event) => {
   if (event.target.matches(waitingCondition)) {

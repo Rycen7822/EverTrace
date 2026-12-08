@@ -97,7 +97,7 @@ def normalize_time_range(value):
 
 
 MAX_FRAME = 1_048_576
-HEALTH_CACHE_TTL = 2.0
+HEALTH_CACHE_TTL = 5.0
 GRACEFUL_DRAIN_SECONDS = 0.12
 RECORD_DETAIL_LIMIT = 65535
 REGISTERED_HOST_IDS = frozenset({"codex_installed", "pi_installed"})
@@ -360,16 +360,17 @@ class Backend:
     def confirmation_available(self):
         return True
 
-    def _invalidate_health(self):
+    def _invalidate_health(self, *, clear_fields=False):
         self._health_cache = None
         self._health_at = 0.0
-        self.cache_epoch += 1
+        if clear_fields:
+            self.cache_epoch += 1
 
     def _close(self):
         for task in list(self._drain_tasks):
             task.cancel()
         self._drain_tasks.clear()
-        self._invalidate_health()
+        self._invalidate_health(clear_fields=True)
         for channel in self._channels:
             channel.close()
         self._pool_loop = None
@@ -879,6 +880,7 @@ class Backend:
         reply = await self._request(
             None,
             write=True,
+            clear_fields=True,
             raw_command={"session_import_admin": {"session_id": session_id, "action": action}},
             request_id=request_id,
         )
@@ -922,7 +924,7 @@ class Backend:
                 "inventory_ref": inventory_ref,
             },
         }
-        reply = await self._request(None, write=True, action=act, request_id=request_id)
+        reply = await self._request(None, write=True, clear_fields=True, action=act, request_id=request_id)
         return proposal_action_result(reply)
 
     async def forget_object(
@@ -949,7 +951,7 @@ class Backend:
                 "expected_deletion_generation": expected_deletion_generation,
             },
         }
-        reply = await self._request(None, write=True, action=act, request_id=request_id)
+        reply = await self._request(None, write=True, clear_fields=True, action=act, request_id=request_id)
         return proposal_action_result(reply)
 
     async def wake_memory(self, request_id, expected_frontier, target):
@@ -999,7 +1001,7 @@ class Backend:
                 "expected_deletion_generation": expected_deletion_generation,
             },
         }
-        reply = await self._request(None, write=True, action=act, request_id=request_id)
+        reply = await self._request(None, write=True, clear_fields=True, action=act, request_id=request_id)
         return proposal_action_result(reply)
 
     async def maintenance_job(self, request_id, expected_frontier, kind, backup_job_id=None):
@@ -1048,13 +1050,15 @@ class Backend:
     async def config_reload(self, request_id):
         if not _valid_uuid7(request_id):
             raise BackendError("invalid_input")
-        reply = await self._request(None, write=True, raw_command="config_reload", request_id=request_id)
+        reply = await self._request(
+            None, write=True, clear_fields=True, raw_command="config_reload", request_id=request_id,
+        )
         result = reply["config_reload"]
         self._sync_applied_config(result)
         return result
 
     def _sync_applied_config(self, result):
-        self._invalidate_health()
+        self._invalidate_health(clear_fields=True)
         if result.get("outcome") in ("applied", "restart_required"):
             active = result.get("active_hash")
             if isinstance(active, (bytes, bytearray, list)) and len(active) == 32:
@@ -1302,7 +1306,9 @@ class Backend:
         self._drain_tasks.add(drain_task)
         drain_task.add_done_callback(self._drain_tasks.discard)
 
-    async def _request(self, read, *, write=False, action=None, request_id=None, raw_command=None, timeout=8.5):
+    async def _request(
+        self, read, *, write=False, clear_fields=False, action=None, request_id=None, raw_command=None, timeout=8.5,
+    ):
         pure_health = read is None and action is None and raw_command is None
         self._ensure_pool()
 
@@ -1310,7 +1316,11 @@ class Backend:
             channel = await self._acquire_channel()
             requeue = True
             try:
-                health = await self._checked_health(channel, force_fresh=pure_health or write, raw_command=raw_command)
+                health = await self._checked_health(
+                    channel,
+                    force_fresh=pure_health or raw_command == "config_reload",
+                    raw_command=raw_command,
+                )
                 if pure_health:
                     return health
                 self._validate_health(health, raw_command=raw_command)
@@ -1318,8 +1328,8 @@ class Backend:
                     result = await self._dispatch(
                         channel, read, action=action, request_id=request_id, raw_command=raw_command,
                     )
-                    if write:
-                        self._invalidate_health()
+                    if clear_fields or raw_command == "config_reload":
+                        self._invalidate_health(clear_fields=True)
                     return result
                 inflight = asyncio.create_task(
                     self._dispatch(channel, read, action=action, request_id=request_id, raw_command=raw_command)
@@ -1331,6 +1341,8 @@ class Backend:
                     self._schedule_graceful_drain(channel, inflight)
                     raise
             except BackendError as error:
+                if error.code in ("inactive_configuration", "maintenance_mode"):
+                    self._invalidate_health(clear_fields=True)
                 if not error.keep_channel:
                     channel.close()
                 raise
