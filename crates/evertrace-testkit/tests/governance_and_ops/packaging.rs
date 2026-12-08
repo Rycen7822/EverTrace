@@ -991,6 +991,7 @@ async fn mcp_output_budgets_are_consumed_by_the_running_daemon() {
                     tool_use_id: "budget-read".into(),
                     agent_id: None,
                     transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                    bound_cwd: None,
                     original_input: McpToolInput {
                         action: McpAction::Search,
                         workspace: repository_id.to_string(),
@@ -1275,6 +1276,7 @@ async fn daemon_routes_root_and_child_session_source_locators_to_their_own_trans
                 transcript_path: root_transcript.to_str().unwrap().to_owned(),
                 agent_id: None,
                 fresh_session_cwd: None,
+                has_parent_session: None,
             }),
         )
         .await
@@ -1316,6 +1318,7 @@ async fn daemon_routes_root_and_child_session_source_locators_to_their_own_trans
                 transcript_path: child_transcript.to_str().unwrap().to_owned(),
                 agent_id: Some(child_thread.to_owned()),
                 fresh_session_cwd: None,
+                has_parent_session: None,
             }),
         )
         .await
@@ -3488,7 +3491,7 @@ async fn multi_host_codex_and_pi_install_uninstall_coexistence_and_pi_canary() {
     let hosts = canary.registered_hosts();
     assert!(hosts.iter().any(|h| h.host_id == "codex_installed"));
     assert!(hosts.iter().any(|h| h.host_id == "pi_installed"));
-    assert!(canary.run_registered("unknown_host").await.is_err());
+    assert!(canary.run_registered("unknown_host", None).await.is_err());
 
     let codex_diag = canary
         .run(HostCanaryRequest {

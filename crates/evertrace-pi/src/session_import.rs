@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use evertrace_codex::binding::valid_lexical_absolute_path;
+use evertrace_codex::binding::normalize_lexical_absolute;
 pub use evertrace_codex::session_import::{MAX_RECORD_BYTES, SessionMetadataError};
 use serde::Deserialize;
 
@@ -193,10 +193,7 @@ pub fn extract_entry_id(line: &[u8]) -> Option<String> {
 }
 
 fn strict_lexical_absolute_path(value: &str) -> bool {
-    valid_lexical_absolute_path(value)
-        && !value
-            .split('/')
-            .any(|segment| matches!(segment, "." | ".."))
+    normalize_lexical_absolute(value).is_some()
 }
 
 fn valid_filename_timestamp(value: &str) -> bool {

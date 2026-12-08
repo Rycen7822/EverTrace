@@ -1,4 +1,4 @@
-"""Unit and ASGI tests for multi-host WebUI support (pi_hook detail and pi_installed canary)."""
+"""Unit and ASGI tests for multi-host WebUI support (Codex, Pi, and AGY hooks/canaries)."""
 
 import asyncio
 import json
@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from evertrace_web.backend import Backend, BackendError  # noqa: E402
-from evertrace_web.server import App  # noqa: E402
+from evertrace_web.server import App, _human_jsonl  # noqa: E402
 from evertrace_web.sources import read_source_detail  # noqa: E402
 from evertrace_web.system import read_system_overview  # noqa: E402
 
@@ -207,6 +207,7 @@ class _SystemBackend:
             "registered_hosts": [
                 {"host_id": "codex_installed", "label": "Codex (受管接入)", "wiring_verified": True},
                 {"host_id": "pi_installed", "label": "Pi (受管接入)", "wiring_verified": True},
+                {"host_id": "agy_installed", "label": "Antigravity (受管接入)", "wiring_verified": True},
             ],
         }
 
@@ -278,35 +279,215 @@ class MultiHostUiTests(unittest.TestCase):
             {"path": "/workspace/pi-app", "origin": "record"},
         )
 
+        agy_payload = json.dumps(
+            {
+                "host_kind": "agy",
+                "session_id": "sess-agy-01",
+                "cwd": "/workspace/agy-app",
+                "tool_name": "call_mcp_tool",
+            },
+            separators=(",", ":"),
+        )
+        agy_backend = _SourceDetailBackend("agy_hook", agy_payload, session_ref="sess-agy-01")
+        agy_detail = asyncio.run(
+            read_source_detail(agy_backend, agy_backend.ref, 55, agy_backend.rev, "source_observation")
+        )
+        self.assertEqual(agy_detail["items"][0]["evidence_detail"]["source_kind"], "agy_hook")
+        self.assertEqual(
+            agy_detail["items"][0]["source_context"]["directory"],
+            {"path": "/workspace/agy-app", "origin": "record"},
+        )
+        agy_app = App(agy_backend, "127.0.0.1:8765")
+        agy_status, agy_resp = asyncio.run(
+            _post_json(
+                agy_app,
+                "/api/read",
+                {
+                    "kind": "detail",
+                    "surface": "explorer",
+                    "object_kind": "source_observation",
+                    "reference": agy_backend.ref,
+                    "revision": agy_backend.rev,
+                    "frontier": "55",
+                },
+            )
+        )
+        self.assertEqual(agy_status, 200, agy_resp)
+        self.assertIn("来源格式：agy_hook", agy_resp["html"])
+        self.assertIn("目录：/workspace/agy-app", agy_resp["html"])
+
     def test_inline_directory_rejects_non_hook_mismatched_session_and_traversal(self):
         valid_payload = json.dumps(
             {"session_id": "sess-pi-01", "cwd": "/workspace/pi-app"}, separators=(",", ":")
         )
-        non_hook = _SourceDetailBackend("pi_session_jsonl", valid_payload)
-        non_hook_detail = asyncio.run(
-            read_source_detail(non_hook, non_hook.ref, 55, non_hook.rev, "source_observation")
-        )
-        self.assertIsNone(non_hook_detail["items"][0]["source_context"]["directory"])
+        for non_hook_kind in ("pi_session_jsonl", "agy_session_jsonl"):
+            non_hook = _SourceDetailBackend(non_hook_kind, valid_payload)
+            non_hook_detail = asyncio.run(
+                read_source_detail(non_hook, non_hook.ref, 55, non_hook.rev, "source_observation")
+            )
+            self.assertIsNone(non_hook_detail["items"][0]["source_context"]["directory"])
 
         mismatch_payload = json.dumps(
             {"session_id": "sess-other", "cwd": "/workspace/pi-app"}, separators=(",", ":")
         )
-        mismatch = _SourceDetailBackend("pi_hook", mismatch_payload)
-        mismatch_detail = asyncio.run(
-            read_source_detail(mismatch, mismatch.ref, 55, mismatch.rev, "source_observation")
-        )
-        self.assertIsNone(mismatch_detail["items"][0]["source_context"]["directory"])
+        for hook_kind in ("pi_hook", "agy_hook"):
+            mismatch = _SourceDetailBackend(hook_kind, mismatch_payload)
+            mismatch_detail = asyncio.run(
+                read_source_detail(mismatch, mismatch.ref, 55, mismatch.rev, "source_observation")
+            )
+            self.assertIsNone(mismatch_detail["items"][0]["source_context"]["directory"])
 
         traversal_payload = json.dumps(
             {"session_id": "sess-pi-01", "cwd": "/workspace/../etc"}, separators=(",", ":")
         )
-        traversal = _SourceDetailBackend("pi_hook", traversal_payload)
-        traversal_detail = asyncio.run(
-            read_source_detail(traversal, traversal.ref, 55, traversal.rev, "source_observation")
-        )
-        self.assertIsNone(traversal_detail["items"][0]["source_context"]["directory"])
+        for hook_kind in ("pi_hook", "agy_hook"):
+            traversal = _SourceDetailBackend(hook_kind, traversal_payload)
+            traversal_detail = asyncio.run(
+                read_source_detail(traversal, traversal.ref, 55, traversal.rev, "source_observation")
+            )
+            self.assertIsNone(traversal_detail["items"][0]["source_context"]["directory"])
 
-    def test_backend_run_registered_host_canary_allows_codex_and_pi_only(self):
+    def test_human_jsonl_renders_agy_transcript_records_and_excludes_thinking(self):
+        user_turn = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-08T09:00:00Z",
+                    "content": "<USER_REQUEST>\nFix AGY\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nSECRET_META\n</ADDITIONAL_METADATA>",
+                }
+            )
+        )
+        self.assertEqual(user_turn["role"], "user")
+        self.assertEqual(user_turn["text"], "Fix AGY")
+        self.assertNotIn("SECRET_META", user_turn["text"])
+
+        planner_turn = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-08T09:00:01Z",
+                    "thinking": "PRIVATE_CHAIN",
+                    "content": "Done.",
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "a.rs"}}],
+                }
+            )
+        )
+        self.assertEqual(planner_turn["role"], "assistant")
+        self.assertIn("Done.", planner_turn["text"])
+        self.assertIn("[调用工具 read_file]", planner_turn["text"])
+        self.assertNotIn("PRIVATE_CHAIN", planner_turn["text"])
+
+        thinking_only = _human_jsonl(
+            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-08T09:00:02Z", "thinking": "HIDDEN"})
+        )
+        self.assertTrue(thinking_only["is_meta"])
+        self.assertNotIn("HIDDEN", thinking_only["text"])
+
+        generic_err = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "GENERIC",
+                    "created_at": "2026-12-08T09:00:03Z",
+                    "content": "Created At: 2026-12-08T09:00:03Z\nCompleted At: 2026-12-08T09:00:04Z\ncmd failed",
+                    "error": "exit status 1",
+                }
+            )
+        )
+        self.assertEqual(generic_err["role"], "tool")
+        self.assertEqual(generic_err["label"], "工具返回 · 失败")
+        self.assertEqual(generic_err["text"], "cmd failed")
+
+        meta_only_user = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-08T09:00:04Z",
+                    "content": "<ADDITIONAL_METADATA>\nINTERNAL_ONLY\n</ADDITIONAL_METADATA>",
+                    "media": [{"mime": "image/png", "data": "AAAA"}],
+                }
+            )
+        )
+        self.assertTrue(meta_only_user["is_meta"])
+        self.assertFalse(meta_only_user["is_raw"])
+        self.assertNotIn("INTERNAL_ONLY", meta_only_user["text"])
+        self.assertNotIn("AAAA", meta_only_user["text"])
+
+        trunc_thinking = _human_jsonl(
+            '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:05Z","thinking":"LONG_SECRET_CHAIN'
+        )
+        self.assertTrue(trunc_thinking["is_meta"])
+        self.assertEqual(trunc_thinking["label"], "助手思考（已过滤）")
+        self.assertNotIn("LONG_SECRET_CHAIN", trunc_thinking["text"])
+
+        # IC3-03: Empty top-level content followed by nested tool_calls[].args.content must reach tool-call fallback.
+        trunc_tool_only = _human_jsonl(
+            '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:06Z","content":"",'
+            '"tool_calls":[{"name":"write_file","args":{"content":"NESTED_FILE_BODY'
+        )
+        self.assertEqual(trunc_tool_only["role"], "tool")
+        self.assertEqual(trunc_tool_only["label"], "工具调用")
+        self.assertNotIn("NESTED_FILE_BODY", trunc_tool_only["text"])
+
+        # IC3-04: Planner errors must render visibly before the thinking-only fallback.
+        planner_err = _human_jsonl(
+            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-12-08T09:00:07Z", "error": "RESOURCE_EXHAUSTED"})
+        )
+        self.assertEqual(planner_err["role"], "assistant")
+        self.assertEqual(planner_err["label"], "助手 · 错误")
+        self.assertEqual(planner_err["text"], "RESOURCE_EXHAUSTED")
+        self.assertFalse(planner_err["is_meta"])
+
+        trunc_planner_err = _human_jsonl(
+            '{"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:08Z","error":"RESOURCE_EXHAUSTED","thinking":"IGNORED'
+        )
+        self.assertEqual(trunc_planner_err["role"], "assistant")
+        self.assertEqual(trunc_planner_err["text"], "RESOURCE_EXHAUSTED")
+        self.assertFalse(trunc_planner_err["is_meta"])
+
+        # Literal <ADDITIONAL_METADATA> inside <USER_REQUEST> must stay intact while trailing host metadata is stripped.
+        literal_meta = _human_jsonl(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-08T09:00:09Z",
+                    "content": (
+                        "<USER_REQUEST>\nExplain the literal <ADDITIONAL_METADATA> tag.\n</USER_REQUEST>\n"
+                        "<ADDITIONAL_METADATA>\nTAIL_HOST_META"
+                    ),
+                }
+            )
+        )
+        self.assertEqual(literal_meta["role"], "user")
+        self.assertEqual(literal_meta["text"], "Explain the literal <ADDITIONAL_METADATA> tag.")
+
+        # Already-sanitized search evidence_surface preserves literal metadata-like tags without re-stripping.
+        sanitized_payload = json.dumps(
+            {
+                "type": "USER_INPUT",
+                "created_at": "2026-12-08T09:00:10Z",
+                "content": "Explain <ADDITIONAL_METADATA> literally.",
+            }
+        )
+        sanitized_turn = _human_jsonl(sanitized_payload, sanitized=True)
+        self.assertEqual(sanitized_turn["role"], "user")
+        self.assertEqual(sanitized_turn["text"], "Explain <ADDITIONAL_METADATA> literally.")
+
+        app = App(None, "127.0.0.1:8765")
+        rendered = app.templates.get_template("search_results.html").render(
+            messages=[],
+            hits=[{"candidate_id": "c1", "object_kind": "evidence_surface", "row_variant": "evidence_surface", "source_ref": "src:1"}],
+            candidates={"c1": {"text": sanitized_payload}},
+            citations={},
+            types={},
+            status="complete",
+            view=None,
+            order={},
+            projection=1,
+            authority=1,
+        )
+        self.assertIn("Explain &lt;ADDITIONAL_METADATA&gt; literally.", rendered)
+
+    def test_backend_run_registered_host_canary_allows_codex_pi_and_agy_only(self):
         captured = []
 
         class StubBackend(Backend):
@@ -318,7 +499,7 @@ class MultiHostUiTests(unittest.TestCase):
                 return {"host_canary": {"status": "observed"}}
 
         backend = StubBackend()
-        for host_id in ("codex_installed", "pi_installed"):
+        for host_id in ("codex_installed", "pi_installed", "agy_installed"):
             result = asyncio.run(backend.run_registered_host_canary(host_id))
             self.assertEqual(result, {"status": "observed"})
 
@@ -327,22 +508,25 @@ class MultiHostUiTests(unittest.TestCase):
             [
                 {"run_registered_host_canary": {"host_id": "codex_installed"}},
                 {"run_registered_host_canary": {"host_id": "pi_installed"}},
+                {"run_registered_host_canary": {"host_id": "agy_installed"}},
             ],
         )
 
-        for bad_host in ("unknown_host", "", None, 123, ["pi_installed"], {"host_id": "pi_installed"}):
+        for bad_host in ("unknown_host", "", None, 123, ["agy_installed"], {"host_id": "agy_installed"}):
             with self.assertRaises(BackendError) as ctx:
                 asyncio.run(backend.run_registered_host_canary(bad_host))
             self.assertEqual(ctx.exception.code, "invalid_input")
 
-    def test_system_overview_and_host_check_endpoint_support_pi_installed(self):
+    def test_system_overview_and_host_check_endpoint_support_pi_and_agy_installed(self):
         backend = _SystemBackend()
         app = App(backend, "127.0.0.1:8765")
 
         overview = asyncio.run(read_system_overview(backend, app.templates))
         self.assertIn('data-run-host-check="codex_installed"', overview["html"])
         self.assertIn('data-run-host-check="pi_installed"', overview["html"])
+        self.assertIn('data-run-host-check="agy_installed"', overview["html"])
         self.assertIn("Pi (自动集成)", overview["html"])
+        self.assertIn("Antigravity (自动集成)", overview["html"])
         self.assertNotIn("（余 None）", overview["html"])
         self.assertNotIn("历史失败 0 次", overview["html"])
 
@@ -354,12 +538,28 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertEqual(resp["diagnostic"]["status"], "observed")
         self.assertTrue(resp["diagnostic"]["capture_receipt_observed"])
 
+        status_agy, resp_agy = asyncio.run(_post_json(app, "/api/host-check", {"host_id": "agy_installed"}))
+        self.assertEqual(status_agy, 200, resp_agy)
+        self.assertEqual(resp_agy["host_id"], "agy_installed")
+        self.assertEqual(resp_agy["status_label"], "通信链路正常")
+
+        class _SimulatedAgyBackend(_SystemBackend):
+            async def diagnostics(self):
+                reply = await super().diagnostics()
+                reply["diagnostics"]["host"]["simulated_local_smoke"] = True
+                return reply
+
+        sim_app = App(_SimulatedAgyBackend(), "127.0.0.1:8765")
+        sim_overview = asyncio.run(read_system_overview(sim_app.backend, sim_app.templates))
+        self.assertIn("最近模拟冒烟（非实际宿主投递）", sim_overview["html"])
+        self.assertIn("需在新 Antigravity 会话中验证", sim_overview["html"])
+
         status_codex, resp_codex = asyncio.run(
             _post_json(app, "/api/host-check", {"host_id": "codex_installed"})
         )
         self.assertEqual(status_codex, 200, resp_codex)
         self.assertEqual(resp_codex["host_id"], "codex_installed")
-        self.assertEqual(backend.canary_calls, ["pi_installed", "codex_installed"])
+        self.assertEqual(backend.canary_calls, ["pi_installed", "agy_installed", "codex_installed"])
 
         for bad_payload in (
             {"host_id": "other_host"},
@@ -435,6 +635,13 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertIn("租约已过期（等待后台调度恢复）", detail_html)
         revoked_detail = app.templates.get_template("job_detail.html").render(job=jobs[1], result=None, now_us=2_000)
         self.assertIn("已撤销", revoked_detail)
+
+    def test_agy_planner_response_ignores_non_array_tool_calls(self):
+        from evertrace_web.server import _human_jsonl
+
+        turn = _human_jsonl(json.dumps({"type": "PLANNER_RESPONSE", "content": "Done", "tool_calls": True}))
+        self.assertEqual(turn["role"], "assistant")
+        self.assertEqual(turn["text"], "Done")
 
 
 if __name__ == "__main__":

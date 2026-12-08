@@ -1,5 +1,5 @@
 use std::{
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     str::FromStr,
 };
 
@@ -163,6 +163,7 @@ pub enum NativeHostKind {
     #[default]
     Codex,
     Pi,
+    Agy,
 }
 
 impl NativeHostKind {
@@ -269,6 +270,9 @@ impl NativeSessionStart {
                 self.source.as_str(),
                 "startup" | "new" | "resume" | "fork" | "reload"
             ),
+            NativeHostKind::Agy => {
+                matches!(self.source.as_str(), "startup" | "new" | "resume" | "fork")
+            }
         };
         if self.hook_event_name != "SessionStart"
             || !valid_source
@@ -424,6 +428,24 @@ pub fn valid_lexical_absolute_path(value: &str) -> bool {
                 Component::RootDir | Component::Prefix(_) | Component::Normal(_)
             )
         })
+}
+
+pub fn normalize_lexical_absolute(raw: &str) -> Option<PathBuf> {
+    if !valid_lexical_absolute_path(raw)
+        || raw.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir | Component::ParentDir => return None,
+        }
+    }
+    Some(normalized)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -667,5 +689,57 @@ mod tests {
         nested.validate_host_fields().unwrap();
         assert_eq!(nested.host_kind, NativeHostKind::Pi);
         assert!(nested.targets_evertrace());
+    }
+
+    #[test]
+    fn agy_host_envelopes_allow_agy_sources_and_stop() {
+        assert_eq!(
+            serde_json::to_string(&NativeHostKind::Agy).unwrap(),
+            "\"agy\""
+        );
+        for source in ["startup", "new", "resume", "fork"] {
+            let raw = serde_json::json!({
+                "host_kind": "agy",
+                "cwd": "/workspace/project",
+                "hook_event_name": "SessionStart",
+                "model": "gemini-2.5-pro",
+                "permission_mode": "default",
+                "session_id": "019d0000-0000-7000-8000-000000000002",
+                "source": source,
+                "transcript_path": null
+            });
+            let parsed = NativeSessionStart::from_json(&serde_json::to_vec(&raw).unwrap()).unwrap();
+            assert_eq!(parsed.host_kind, NativeHostKind::Agy);
+        }
+        let invalid_reload = serde_json::json!({
+            "host_kind": "agy",
+            "cwd": "/workspace/project",
+            "hook_event_name": "SessionStart",
+            "model": "gemini-2.5-pro",
+            "permission_mode": "default",
+            "session_id": "019d0000-0000-7000-8000-000000000002",
+            "source": "reload",
+            "transcript_path": null
+        });
+        assert!(
+            NativeSessionStart::from_json(&serde_json::to_vec(&invalid_reload).unwrap()).is_err()
+        );
+
+        let stop = NativeStop::from_json(
+            &serde_json::to_vec(&serde_json::json!({
+                "host_kind": "agy",
+                "cwd": "/workspace/project",
+                "hook_event_name": "Stop",
+                "model": "gemini-2.5-pro",
+                "permission_mode": "default",
+                "session_id": "019d0000-0000-7000-8000-000000000002",
+                "turn_id": "step-3",
+                "transcript_path": "/home/u/.gemini/antigravity/brain/019d0000-0000-7000-8000-000000000002/.system_generated/logs/transcript.jsonl",
+                "reason": "completed"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stop.host_kind, NativeHostKind::Agy);
     }
 }

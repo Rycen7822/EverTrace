@@ -1140,6 +1140,9 @@ fn is_native_hook_delivery(
         ) | (
             evertrace_domain::evidence::EvidenceSourceKind::PiHook,
             "pi-hook-delivery-v1"
+        ) | (
+            evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
+            "agy-hook-delivery-v1"
         )
     )
 }

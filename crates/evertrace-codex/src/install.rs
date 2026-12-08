@@ -13,7 +13,7 @@ use thiserror::Error;
 const OWNED_BEGIN: &str = "# BEGIN EverTrace managed wiring v1\n";
 const OWNED_END: &str = "# END EverTrace managed wiring v1\n";
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const SNAPSHOT_RELATIVE: &str = "runtime/hook-runtime-v1.json";
+pub const SNAPSHOT_RELATIVE: &str = "runtime/hook-runtime-v1.json";
 
 /// Explicit local paths supplied by the offline CLI, never discovered from PATH.
 pub struct ManagedInstallPaths {
@@ -337,24 +337,199 @@ pub fn shell_path(path: &Path) -> Result<String, InstallError> {
     Ok(format!("'{}'", text.replace('\'', "'\\''")))
 }
 
-fn parse_hook_executable(command: &str, data_root: &Path) -> Result<PathBuf, InstallError> {
-    let suffix = format!(
+pub fn format_hook_command(hook: &Path, data_root: &Path) -> Result<String, InstallError> {
+    Ok(format!(
+        "{} --runtime-snapshot {}",
+        shell_path(hook)?,
+        shell_path(&data_root.join(SNAPSHOT_RELATIVE))?
+    ))
+}
+
+pub fn parse_hook_command(command: &str, data_root: &Path) -> Result<PathBuf, InstallError> {
+    let raw_suffix = format!(
         " --runtime-snapshot {}",
         shell_path(&data_root.join(SNAPSHOT_RELATIVE))?
     );
-    let quoted = command
-        .strip_suffix(&suffix)
-        .ok_or(InstallError::InvalidType)?;
+    let quoted = match command.strip_suffix(&raw_suffix) {
+        Some(prefix) => prefix,
+        None => {
+            let norm_root = data_root
+                .to_str()
+                .and_then(crate::binding::normalize_lexical_absolute)
+                .ok_or(InstallError::InvalidType)?;
+            let norm_suffix = format!(
+                " --runtime-snapshot {}",
+                shell_path(&norm_root.join(SNAPSHOT_RELATIVE))?
+            );
+            command
+                .strip_suffix(&norm_suffix)
+                .ok_or(InstallError::InvalidType)?
+        }
+    };
     let inner = quoted
         .strip_prefix('\'')
         .and_then(|value| value.strip_suffix('\''))
         .ok_or(InstallError::InvalidType)?;
     let raw = inner.replace("'\\''", "'");
-    let path = PathBuf::from(&raw);
-    if !path.is_absolute() || raw.chars().any(char::is_control) || shell_path(&path)? != quoted {
+    let path = crate::binding::normalize_lexical_absolute(&raw).ok_or(InstallError::InvalidType)?;
+    if shell_path(Path::new(&raw))? != quoted {
         return Err(InstallError::InvalidType);
     }
     Ok(path)
+}
+
+pub fn resolve_home_dir_from_env(
+    home: &Path,
+    env_override: Option<&std::ffi::OsStr>,
+    default_rel: &Path,
+) -> Result<PathBuf, InstallError> {
+    let home_norm: PathBuf = home.components().collect();
+    let home_str = home_norm.to_str().ok_or(InstallError::InvalidType)?;
+    if !crate::binding::valid_lexical_absolute_path(home_str) {
+        return Err(InstallError::InvalidType);
+    }
+    let resolved = match env_override {
+        Some(raw) if !raw.is_empty() => {
+            let text = raw.to_str().ok_or(InstallError::InvalidType)?;
+            if text.chars().any(char::is_control) {
+                return Err(InstallError::InvalidType);
+            }
+            if text == "~" {
+                home_norm
+            } else if let Some(rest) = text.strip_prefix("~/") {
+                let rest = rest.trim_start_matches('/');
+                if rest.is_empty() {
+                    home_norm
+                } else {
+                    home_norm.join(rest)
+                }
+            } else {
+                PathBuf::from(text)
+            }
+        }
+        _ => home_norm.join(default_rel),
+    };
+    let normalized: PathBuf = resolved.components().collect();
+    let normalized_str = normalized.to_str().ok_or(InstallError::InvalidType)?;
+    if !crate::binding::valid_lexical_absolute_path(normalized_str) {
+        return Err(InstallError::InvalidType);
+    }
+    Ok(normalized)
+}
+
+pub fn dir_exists_no_symlink(dir: &Path) -> Result<bool, InstallError> {
+    let mut dir_exists = false;
+    for ancestor in dir.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                if ancestor == dir {
+                    dir_exists = true;
+                }
+            }
+            Ok(_) => return Err(InstallError::InvalidType),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(map_io(error)),
+        }
+    }
+    Ok(dir_exists)
+}
+
+pub fn validate_optional_user_dir(dir: &Path) -> Result<(), InstallError> {
+    let dir_str = dir.to_str().ok_or(InstallError::InvalidType)?;
+    if crate::binding::normalize_lexical_absolute(dir_str).is_none() {
+        return Err(InstallError::InvalidType);
+    }
+    let uid = current_uid()?;
+    for ancestor in dir.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if !meta.is_dir() || meta.file_type().is_symlink() {
+                    return Err(InstallError::InvalidType);
+                }
+                if ancestor == dir && (meta.uid() != uid || meta.mode() & 0o022 != 0) {
+                    return Err(InstallError::InvalidPermissions);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(map_io(error)),
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_host_executable(path: &Path) -> Result<PathBuf, InstallError> {
+    let path_str = path.to_str().ok_or(InstallError::InvalidType)?;
+    if crate::binding::normalize_lexical_absolute(path_str).is_none() {
+        return Err(InstallError::InvalidType);
+    }
+    let parent = path.parent().ok_or(InstallError::InvalidType)?;
+    for ancestor in parent.ancestors() {
+        let meta = fs::symlink_metadata(ancestor).map_err(map_io)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(InstallError::InvalidType);
+        }
+    }
+    let uid = current_uid()?;
+    let parent_meta = fs::symlink_metadata(parent).map_err(map_io)?;
+    if ![0, uid].contains(&parent_meta.uid()) || parent_meta.mode() & 0o022 != 0 {
+        return Err(InstallError::InvalidPermissions);
+    }
+    let meta = fs::symlink_metadata(path).map_err(map_io)?;
+    if meta.file_type().is_symlink() {
+        if ![0, uid].contains(&meta.uid()) {
+            return Err(InstallError::InvalidPermissions);
+        }
+        let canonical = fs::canonicalize(path).map_err(map_io)?;
+        package_metadata(&canonical)?;
+        Ok(canonical)
+    } else {
+        package_metadata(path)?;
+        Ok(path.to_path_buf())
+    }
+}
+
+pub fn stage_unit_and_config_edits(
+    paths: &ManagedInstallPaths,
+    config_bytes: &[u8],
+    uninstall: bool,
+    manage_service: bool,
+    edits: &mut Vec<InstallFile>,
+) -> Result<(Option<usize>, bool), InstallError> {
+    let mut unit_edit_index = None;
+    let mut unit_exists = false;
+    if manage_service {
+        let unit_parent = paths.unit.parent().ok_or(InstallError::InvalidType)?;
+        if !uninstall || dir_exists_no_symlink(unit_parent)? {
+            let mut unit = InstallFile::read(&paths.unit)?;
+            let expected_unit = unit_bytes(&paths.daemon, &paths.config)?;
+            if unit
+                .original_bytes()
+                .is_some_and(|original| original != expected_unit.as_slice())
+            {
+                return Err(InstallError::InvalidType);
+            }
+            unit_exists = unit.original_bytes().is_some();
+            unit.set_desired((!uninstall).then_some(expected_unit));
+            unit_edit_index = Some(edits.len());
+            edits.push(unit);
+        }
+    }
+    if !uninstall {
+        let mut config = InstallFile::read(&paths.config)?;
+        if let Some(bytes) = config.original_bytes()
+            && bytes != config_bytes
+        {
+            return Err(InstallError::InvalidType);
+        }
+        config.set_desired(
+            config
+                .original_bytes()
+                .map(ToOwned::to_owned)
+                .or_else(|| Some(config_bytes.to_vec())),
+        );
+        edits.push(config);
+    }
+    Ok((unit_edit_index, unit_exists))
 }
 
 fn wiring_with_host(
@@ -364,11 +539,7 @@ fn wiring_with_host(
     config: &Path,
     host: Option<(&Path, &Path)>,
 ) -> Result<Vec<u8>, InstallError> {
-    let command = format!(
-        "{} --runtime-snapshot {}",
-        shell_path(hook)?,
-        shell_path(&data_root.join(SNAPSHOT_RELATIVE))?
-    );
+    let command = format_hook_command(hook, data_root)?;
     let mut mcp: toml::Value = toml::from_str(include_str!(
         "../../../packaging/codex/mcp.v1.template.toml"
     ))
@@ -724,6 +895,19 @@ pub fn validate_installed_wiring(
     installed_wiring_targets(data_root, config, host_config).map(|targets| targets.cli)
 }
 
+/// Returns true when `host_config` is a bounded regular file containing the
+/// EverTrace managed wiring marker, without requiring package binaries to exist
+/// on disk (so `--uninstall --host all` still removes stale Codex wiring).
+pub fn has_removable_managed_wiring(host_config: &Path) -> bool {
+    let Ok(file) = InstallFile::read(host_config) else {
+        return false;
+    };
+    let Some((_, bytes)) = file.original.as_ref() else {
+        return false;
+    };
+    std::str::from_utf8(bytes).is_ok_and(|text| text.contains(OWNED_BEGIN))
+}
+
 pub fn installed_wiring_targets(
     data_root: &Path,
     config: &Path,
@@ -754,7 +938,7 @@ pub fn installed_wiring_targets(
         .and_then(|entry| entry.get("command"))
         .and_then(toml::Value::as_str)
         .ok_or(InstallError::InvalidType)?;
-    let hook = parse_hook_executable(hook_cmd, data_root)?;
+    let hook = parse_hook_command(hook_cmd, data_root)?;
     package_metadata(&cli)?;
     package_metadata(&hook)?;
     let locator = wiring_host_locator(bytes)?;
@@ -939,41 +1123,78 @@ pub fn bounded_command_with_env(
     env: Option<(&str, &Path)>,
     deadline: std::time::Instant,
 ) -> Result<(i32, String), InstallError> {
+    bounded_command_inner(executable, arguments, env, false, 16 * 1024, deadline)
+}
+
+pub fn bounded_command_combined(
+    executable: &Path,
+    arguments: &[&str],
+    max_bytes: usize,
+    deadline: std::time::Instant,
+) -> Result<(i32, String), InstallError> {
+    bounded_command_inner(executable, arguments, None, true, max_bytes, deadline)
+}
+
+fn bounded_command_inner(
+    executable: &Path,
+    arguments: &[&str],
+    env: Option<(&str, &Path)>,
+    merge_stderr: bool,
+    max_bytes: usize,
+    deadline: std::time::Instant,
+) -> Result<(i32, String), InstallError> {
     use std::{
         os::fd::OwnedFd,
         os::unix::net::UnixStream,
         process::{Command, Stdio},
         time::{Duration, Instant},
     };
-    let (mut reader, output) = UnixStream::pair().map_err(map_io)?;
+    let (mut reader, writer) = UnixStream::pair().map_err(map_io)?;
     if Instant::now() >= deadline {
         return Err(InstallError::ResourceExhausted);
     }
     reader.set_nonblocking(true).map_err(map_io)?;
-    let descriptor: OwnedFd = output.into();
+    let stderr_stdio = if merge_stderr {
+        let stderr_fd: OwnedFd = writer.try_clone().map_err(map_io)?.into();
+        Stdio::from(stderr_fd)
+    } else {
+        Stdio::null()
+    };
+    let stdout_fd: OwnedFd = writer.into();
     let mut command = Command::new(executable);
     command
         .args(arguments)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(descriptor))
-        .stderr(Stdio::null());
+        .stdout(Stdio::from(stdout_fd))
+        .stderr(stderr_stdio);
     if let Some((key, value)) = env {
         command.env(key, value);
     }
     let mut child = command.spawn().map_err(map_io)?;
+    drop(command);
     let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 1024];
     loop {
-        let mut buffer = [0; 1024];
-        match reader.read(&mut buffer) {
-            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(InstallError::Io);
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    bytes.extend_from_slice(&buffer[..count]);
+                    if bytes.len() > max_bytes {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(InstallError::ResourceExhausted);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(InstallError::Io);
+                }
             }
         }
-        if bytes.len() > 16 * 1024 || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return Err(InstallError::ResourceExhausted);
@@ -984,7 +1205,7 @@ pub fn bounded_command_with_env(
                     Ok(0) => break,
                     Ok(count) => {
                         bytes.extend_from_slice(&buffer[..count]);
-                        if bytes.len() > 16 * 1024 {
+                        if bytes.len() > max_bytes {
                             return Err(InstallError::ResourceExhausted);
                         }
                     }
@@ -1450,5 +1671,52 @@ mod tests {
         assert!(after.contains("model = \"gpt-5\""));
         assert!(!after.contains(OWNED_BEGIN));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hook_command_roundtrip_accepts_redundant_separators_and_home_dir_normalizes_dot_segments() {
+        let hook_with_double_slash = Path::new("/opt/evertrace//evertrace-hook");
+        let data_root = Path::new("/var/lib/evertrace");
+        let cmd = format_hook_command(hook_with_double_slash, data_root).unwrap();
+        assert_eq!(
+            parse_hook_command(&cmd, data_root).unwrap(),
+            PathBuf::from("/opt/evertrace/evertrace-hook")
+        );
+
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            resolve_home_dir_from_env(
+                home,
+                Some(std::ffi::OsStr::new("/home/tester/./pi-agent")),
+                Path::new(".pi/agent"),
+            )
+            .unwrap(),
+            PathBuf::from("/home/tester/pi-agent")
+        );
+        assert_eq!(
+            resolve_home_dir_from_env(
+                home,
+                Some(std::ffi::OsStr::new("~//custom-gemini")),
+                Path::new(".gemini"),
+            )
+            .unwrap(),
+            PathBuf::from("/home/tester/custom-gemini")
+        );
+        assert!(
+            resolve_home_dir_from_env(
+                home,
+                Some(std::ffi::OsStr::new("~//../escape")),
+                Path::new(".gemini"),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_home_dir_from_env(
+                home,
+                Some(std::ffi::OsStr::new("/home/tester/../escape")),
+                Path::new(".pi/agent"),
+            )
+            .is_err()
+        );
     }
 }

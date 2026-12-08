@@ -373,28 +373,38 @@ fn matched_with_scope(
     }
 }
 
-fn unknown(fingerprint: String, reason: &'static str) -> DestructiveClassification {
-    DestructiveClassification {
-        detection_status: DestructiveDetectionStatus::Unknown,
-        destructive_class: None,
-        untracked_capture_scope: None,
-        target_worktree: None,
-        target_paths: Vec::new(),
-        command_fingerprint: fingerprint,
-        reason_code: reason,
+impl DestructiveClassification {
+    pub fn unknown(command_fingerprint: String, reason_code: &'static str) -> Self {
+        Self {
+            detection_status: DestructiveDetectionStatus::Unknown,
+            destructive_class: None,
+            untracked_capture_scope: None,
+            target_worktree: None,
+            target_paths: Vec::new(),
+            command_fingerprint,
+            reason_code,
+        }
+    }
+
+    pub fn unsupported(command_fingerprint: String, reason_code: &'static str) -> Self {
+        Self {
+            detection_status: DestructiveDetectionStatus::Unsupported,
+            destructive_class: None,
+            untracked_capture_scope: None,
+            target_worktree: None,
+            target_paths: Vec::new(),
+            command_fingerprint,
+            reason_code,
+        }
     }
 }
 
+fn unknown(fingerprint: String, reason: &'static str) -> DestructiveClassification {
+    DestructiveClassification::unknown(fingerprint, reason)
+}
+
 fn unsupported(fingerprint: String, reason: &'static str) -> DestructiveClassification {
-    DestructiveClassification {
-        detection_status: DestructiveDetectionStatus::Unsupported,
-        destructive_class: None,
-        untracked_capture_scope: None,
-        target_worktree: None,
-        target_paths: Vec::new(),
-        command_fingerprint: fingerprint,
-        reason_code: reason,
-    }
+    DestructiveClassification::unsupported(fingerprint, reason)
 }
 
 fn classify_clean_scope(args: &[String]) -> Option<UntrackedCaptureScope> {

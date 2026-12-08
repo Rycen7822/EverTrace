@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+evertrace-agy = { path = "../evertrace-agy" }
 evertrace-capture = { path = "../evertrace-capture" }
 evertrace-codex = { path = "../evertrace-codex" }
 evertrace-domain = { path = "../evertrace-domain" }

@@ -20,10 +20,10 @@ use evertrace_capture::{
 };
 use evertrace_domain::{
     evidence::{
-        CaptureCompleteness, CorrelationAdmission, EvidenceByteRange, EvidenceSourceKind,
-        IdentityStrength, ObservationRole, SourceArchiveMode, SourceInstanceId, SourceObservation,
-        SourceReceipt, SourceRecordIdentity, SourceRevision, SourceRevisionMode,
-        payload_fingerprint, source_observation_id, source_receipt_id,
+        CaptureCompleteness, CorrelationAdmission, EvidenceByteRange, IdentityStrength,
+        ObservationRole, SourceArchiveMode, SourceInstanceId, SourceObservation, SourceReceipt,
+        SourceRecordIdentity, SourceRevision, SourceRevisionMode, payload_fingerprint,
+        source_observation_id, source_receipt_id,
     },
     ids::{CommandId, HostOccurrenceId, JobId, SourceObservationId, SourceReceiptId},
 };
@@ -410,10 +410,7 @@ fn classify_capture_command(parsed: &[(JournalPayload, u64, i64)]) -> Option<Cap
         return Some(CaptureCommandKind::Session);
     }
     if revisions == 0
-        && matches!(
-            receipt.source_kind,
-            EvidenceSourceKind::PiHook | EvidenceSourceKind::CodexHook
-        )
+        && receipt.source_kind.is_host_hook()
         && receipt.source_revision_mode == SourceRevisionMode::Append
         && receipt.close_watermark.is_none()
         && receipt.lifecycle.is_none()

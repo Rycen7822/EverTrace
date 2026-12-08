@@ -290,6 +290,9 @@ fn verify_capture_record_inner(
             evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl => {
                 pi_record_source_timestamp(&protected)
             }
+            evertrace_domain::evidence::EvidenceSourceKind::AgySessionJsonl => {
+                evertrace_agy::session_import::agy_record_source_timestamp(&protected)
+            }
             _ => None,
         }
         .ok_or(IngestError::InvalidRecord)?;
@@ -311,16 +314,22 @@ fn verify_capture_record_inner(
         &body.source_record_identity,
     )
     .map_err(|_| IngestError::InvalidRecord)?;
-    let pi_filtered =
-        if body.source_kind == evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl {
+    let surface_filtered = match body.source_kind {
+        evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl => {
             sanitize_pi_payload_for_surface(&protected)
-        } else {
-            None
-        };
-    let display_bytes = pi_filtered.as_deref().unwrap_or(&protected);
+        }
+        evertrace_domain::evidence::EvidenceSourceKind::AgySessionJsonl => {
+            evertrace_agy::session_import::sanitize_agy_payload_for_surface_bounded(
+                &protected,
+                evertrace_domain::evidence::MAX_EVIDENCE_SURFACE_BYTES,
+            )
+        }
+        _ => None,
+    };
+    let display_bytes = surface_filtered.as_deref().unwrap_or(&protected);
     let receipt = SourceReceipt {
         protected_presentation: if body.archive_mode == SourceArchiveMode::ExternalIndexed
-            || pi_filtered.is_some()
+            || surface_filtered.is_some()
         {
             None
         } else {
@@ -407,6 +416,9 @@ fn verify_capture_record_inner(
         ) | (
             evertrace_domain::evidence::EvidenceSourceKind::PiHook,
             evertrace_pi::PI_HOOK_IDENTITY_DOMAIN
+        ) | (
+            evertrace_domain::evidence::EvidenceSourceKind::AgyHook,
+            evertrace_agy::AGY_HOOK_IDENTITY_DOMAIN
         )
     ) && matches!(
         body.observation_role,
@@ -3488,6 +3500,194 @@ mod tests {
         assert!(surface.protected_text.contains("Visible answer."));
         assert!(!surface.protected_text.contains("PRIVATE_CHAIN_OF_THOUGHT"));
         assert!(!surface.protected_text.contains("SIG_ABC"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_filtered_surface_strips_thinking_metadata_media_and_validates_created_at() {
+        use evertrace_capture::{
+            CaptureRecordBody, CasStore, DeviceKeyStore, SpoolRecord, encode_record_body, protect,
+        };
+        use evertrace_domain::{
+            config::CaptureConfig,
+            evidence::{
+                CaptureCompleteness, ContentTrust, CorrelationAdmission, EventTimeProvenance,
+                EvidenceSourceKind, HostCorrelationEvidence, IdentityStrength, ObservationRole,
+                SourceArchiveMode, SourceInstanceId, SourceRecordIdentity, SourceRevision,
+                SourceRevisionMode, SourceRole, source_observation_id,
+            },
+            ids::CommandId,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-agy-capture-test-{}",
+            CommandId::new_v7()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let key = DeviceKeyStore::new(root.join("keys"))
+            .load_or_create()
+            .unwrap();
+        let cas = CasStore::open(root.join("cas")).unwrap();
+
+        let make_spool_record =
+            |seq: u64,
+             raw_line: &str,
+             event_time_us: i64,
+             provenance: Option<EventTimeProvenance>| {
+                let protected = protect(raw_line.as_bytes(), &key).unwrap();
+                let digest = cas.put(&protected).unwrap();
+                let cas_ref = digest.to_string();
+                let instance = SourceInstanceId::parse("session-agy:capture-test").unwrap();
+                let revision = SourceRevision::parse("rev-1").unwrap();
+                let record_id =
+                    SourceRecordIdentity::parse(format!("bytes:{seq}-{}", seq + 1)).unwrap();
+                let obs_id = source_observation_id(&instance, &revision, &record_id).unwrap();
+                let body = CaptureRecordBody {
+                    body_version: evertrace_capture::CAPTURE_RECORD_BODY_VERSION,
+                    command_id: CommandId::new_v7(),
+                    source_instance_id: instance,
+                    source_revision: revision,
+                    source_record_identity: record_id,
+                    identity_strength: IdentityStrength::StableSourceSequence,
+                    source_observation_id_hint: Some(obs_id),
+                    source_kind: EvidenceSourceKind::AgySessionJsonl,
+                    identity_domain: evertrace_agy::AGY_IDENTITY_DOMAIN.into(),
+                    source_ref: "session:capture-test".into(),
+                    source_session_ref: "capture-test".into(),
+                    source_sequence: seq + 1,
+                    source_sequence_origin: Some(0),
+                    task_id: None,
+                    repository_instance_id: None,
+                    worktree_instance_id: None,
+                    source_byte_range: Some(EvidenceByteRange {
+                        start: seq,
+                        end: seq + 1,
+                    }),
+                    source_revision_mode: SourceRevisionMode::Append,
+                    previous_source_revision: None,
+                    close_watermark: None,
+                    observation_role: ObservationRole::Message,
+                    correlation: HostCorrelationEvidence {
+                        occurrence_schema_version: 1,
+                        host_instance_id: None,
+                        host_trace_lineage_id: None,
+                        host_lane_key: None,
+                        canonical_event_family: None,
+                        native_request_id: None,
+                        physical_execution_ordinal: None,
+                        pairing_role: ObservationRole::Message,
+                        field_provenance: Vec::new(),
+                        adapter_manifest_ref: "agy-session-import-v1".into(),
+                        adapter_revision: 1,
+                        strong_gate_receipt_ref: None,
+                        admission: CorrelationAdmission::Unavailable,
+                        partial_correlation_ref: None,
+                        possible_duplicate_group_id: None,
+                    },
+                    scope_effect_claims: Vec::new(),
+                    source_local_evidence: None,
+                    lifecycle: None,
+                    unsupported_record_classification: None,
+                    source_role: SourceRole::Imported,
+                    content_trust: ContentTrust::ImportedClaim,
+                    capture_completeness: CaptureCompleteness::Complete,
+                    surface_eligible: true,
+                    cas_ref: cas_ref.clone(),
+                    archive_mode: SourceArchiveMode::Exact,
+                    protected_length: protected.protected_bytes().len() as u64,
+                    original_length: raw_line.len() as u64,
+                    protected_secret_digest: None,
+                    redaction_spans: Vec::new(),
+                    adapter_revision: 1,
+                    adapter_manifest_ref: "agy-session-import-v1".into(),
+                    eligible_event_manifest_ref: "agy-session-import-events-v1".into(),
+                    parser_revision: 2,
+                    canonicalization_revision: 1,
+                    detector_revision: evertrace_capture::protect::DETECTOR_REVISION,
+                    redaction_revision: evertrace_capture::protect::REDACTION_REVISION,
+                    protection_key_generation: key.generation(),
+                    event_time_us,
+                    recorded_at_us: event_time_us + 1_000,
+                    event_time_provenance: provenance,
+                    recovery_preflight: None,
+                };
+                SpoolRecord {
+                    spool_generation: 1,
+                    spool_record_id: format!("rec-{seq}"),
+                    source_observation_id: obs_id.to_string(),
+                    cas_refs: vec![cas_ref],
+                    record_body: encode_record_body(&body).unwrap(),
+                }
+            };
+
+        let planner_raw = concat!(
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:35:26Z","#,
+            r#""thinking":"SECRET_AGY_THOUGHT","content":"Visible AGY answer."}"#
+        );
+        let parsed_ts =
+            evertrace_agy::session_import::agy_record_source_timestamp(planner_raw.as_bytes())
+                .unwrap();
+        let planner_rec = make_spool_record(
+            0,
+            planner_raw,
+            parsed_ts.timestamp_us,
+            Some(parsed_ts.provenance),
+        );
+        let mut remaining = (u64::MAX, u64::MAX);
+        let verified = verify_capture_record_presented(
+            &planner_rec,
+            &cas,
+            &mut remaining,
+            Some(&CaptureConfig::default()),
+        )
+        .expect("AGY PLANNER_RESPONSE with created_at must validate");
+        assert!(verified.receipt.protected_presentation.is_none());
+        let surface = verified.surface.expect("sanitized AGY surface");
+        assert!(surface.protected_text.contains("Visible AGY answer."));
+        assert!(!surface.protected_text.contains("SECRET_AGY_THOUGHT"));
+
+        // Mismatched created_at timestamp fails closed.
+        let bad_ts_rec = make_spool_record(
+            1,
+            planner_raw,
+            parsed_ts.timestamp_us + 1_000_000,
+            Some(parsed_ts.provenance),
+        );
+        assert!(
+            verify_capture_record_presented(
+                &bad_ts_rec,
+                &cas,
+                &mut remaining,
+                Some(&CaptureConfig::default()),
+            )
+            .is_err()
+        );
+
+        let user_raw = concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-08T09:35:26Z","#,
+            r#""content":"<USER_REQUEST>\nAGY_USER_QUESTION\n</USER_REQUEST>\n"#,
+            r#"<ADDITIONAL_METADATA>\nSECRET_META_TIME\n</ADDITIONAL_METADATA>","#,
+            r#""media":[{"mime":"image/png","data":"INLINE_MEDIA_BLOB"}]}"#
+        );
+        let user_rec = make_spool_record(
+            2,
+            user_raw,
+            parsed_ts.timestamp_us,
+            Some(parsed_ts.provenance),
+        );
+        let user_verified = verify_capture_record_presented(
+            &user_rec,
+            &cas,
+            &mut remaining,
+            Some(&CaptureConfig::default()),
+        )
+        .expect("AGY USER_INPUT must validate");
+        assert!(user_verified.receipt.protected_presentation.is_none());
+        let user_surface = user_verified.surface.expect("sanitized user surface");
+        assert!(user_surface.protected_text.contains("AGY_USER_QUESTION"));
+        assert!(!user_surface.protected_text.contains("SECRET_META_TIME"));
+        assert!(!user_surface.protected_text.contains("INLINE_MEDIA_BLOB"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

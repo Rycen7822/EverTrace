@@ -36,6 +36,8 @@ impl StoreState {
         let exact = query.source_instance_id.as_deref();
         let session = query.session_id.as_deref().filter(|_| exact.is_none());
         let prefix = session.map(|id| format!("session-rollout:{id}:"));
+        let agy_entry =
+            session.and_then(|id| self.source_catalog_entry(&format!("session-agy:{id}")));
         let pi_entry =
             session.and_then(|id| self.source_catalog_entry(&format!("session-pi:{id}")));
         let legacy = session.and_then(|id| {
@@ -45,6 +47,9 @@ impl StoreState {
         });
         let mut before_rollouts = Vec::new();
         let mut after_rollouts = None;
+        if let Some(entry) = agy_entry {
+            before_rollouts.push(entry);
+        }
         if let Some(entry) = pi_entry {
             before_rollouts.push(entry);
         }

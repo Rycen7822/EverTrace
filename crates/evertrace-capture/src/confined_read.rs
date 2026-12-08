@@ -67,6 +67,7 @@ pub struct ConfinedFile {
 pub enum ConfinedEntryType {
     File,
     Directory,
+    Unsupported,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -383,6 +384,103 @@ impl ConfinedRoot {
         Ok(entries)
     }
 
+    /// Streams a confined directory and returns at most `max_window` lexicographically
+    /// smallest matching entries strictly greater than `after_name`, applying the cursor
+    /// before stating entries so large flat directories can paginate within bounded budgets.
+    pub fn list_directory_window(
+        &self,
+        relative: Option<&Path>,
+        after_name: Option<&str>,
+        max_window: usize,
+        deadline: Instant,
+        mut include_name: impl FnMut(&str) -> bool,
+    ) -> Result<(Vec<ConfinedDirectoryEntry>, bool), ConfinedReadError> {
+        if max_window == 0 {
+            return Err(ConfinedReadError::InvalidPath);
+        }
+        check_deadline(deadline)?;
+        let components = relative
+            .map(strict_components)
+            .transpose()?
+            .unwrap_or_default();
+        let (directory, identities) = self.open_directory_chain(&components, deadline)?;
+        let before = identity(&fstat(&directory).map_err(|_| ConfinedReadError::Io)?)?;
+        let mut buffer = [MaybeUninit::uninit(); 8192];
+        let mut window = std::collections::BTreeSet::<String>::new();
+        let mut has_more = false;
+        let mut directory_entries = RawDir::new(&directory, &mut buffer);
+        while let Some(entry) = directory_entries.next() {
+            check_deadline(deadline)?;
+            let entry = entry.map_err(|_| ConfinedReadError::Io)?;
+            let raw_name = entry.file_name().to_bytes();
+            if raw_name == b"." || raw_name == b".." {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(raw_name) else {
+                continue;
+            };
+            if name.is_empty() || name.as_bytes().contains(&b'/') {
+                return Err(ConfinedReadError::InvalidPath);
+            }
+            if !include_name(name) {
+                continue;
+            }
+            if after_name.is_some_and(|after| name <= after) {
+                continue;
+            }
+            if window.len() < max_window {
+                window.insert(name.to_owned());
+            } else if window.last().is_some_and(|last| name < last.as_str()) {
+                window.pop_last();
+                window.insert(name.to_owned());
+                has_more = true;
+            } else {
+                has_more = true;
+            }
+        }
+        let mut entries = Vec::with_capacity(window.len());
+        for name in window {
+            check_deadline(deadline)?;
+            let stat = statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| ConfinedReadError::Io)?;
+            let entry_type = match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile if self.validate_external_entry(&stat).is_ok() => {
+                    ConfinedEntryType::File
+                }
+                FileType::Directory if self.validate_external_entry(&stat).is_ok() => {
+                    ConfinedEntryType::Directory
+                }
+                _ => ConfinedEntryType::Unsupported,
+            };
+            entries.push(ConfinedDirectoryEntry {
+                name,
+                entry_type,
+                identity: identity(&stat)?,
+            });
+        }
+        if self.external_source {
+            for entry in &entries {
+                check_deadline(deadline)?;
+                let stat = statat(&directory, entry.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|_| ConfinedReadError::Io)?;
+                if entry.entry_type != ConfinedEntryType::Unsupported {
+                    self.validate_external_entry(&stat)?;
+                }
+                if identity(&stat)? != entry.identity {
+                    return Err(ConfinedReadError::Changed);
+                }
+            }
+        }
+        let after = identity(&fstat(&directory).map_err(|_| ConfinedReadError::Io)?)?;
+        if before != after {
+            return Err(ConfinedReadError::Changed);
+        }
+        check_deadline(deadline)?;
+        self.validate_directory_chain(&components, &identities, deadline)?;
+        self.revalidate()?;
+        Ok((entries, has_more))
+    }
+
     /// Open a regular file without following any component below this root.
     pub fn open_regular_file(&self, relative: &Path) -> Result<std::fs::File, ConfinedReadError> {
         let components = strict_components(relative)?;
@@ -496,10 +594,16 @@ impl ConfinedRoot {
             .ok_or(ConfinedReadError::Arithmetic)?;
         let mut bytes = Vec::new();
         loop {
-            let limit = 4096.min(*remaining).min(bound - bytes.len());
+            let record_remaining = bound - bytes.len();
+            let limit = 4096.min(*remaining).min(record_remaining);
             if limit == 0 {
+                let kind = if record_remaining == 0 {
+                    ConfinedLimitKind::SingleFile
+                } else {
+                    ConfinedLimitKind::Bundle
+                };
                 return Err(ConfinedReadError::LimitExceeded {
-                    kind: ConfinedLimitKind::SingleFile,
+                    kind,
                     metadata: ConfinedFileMetadata { identity: expected },
                 });
             }

@@ -34,8 +34,9 @@ use crate::{
     EvidenceIngestor, WriterHandle,
     repository::SESSION_ROOT_PROBE_BUDGET,
     session_import::{
-        MAX_RECORD_BYTES, PI_SOURCE_FORMAT, qualified_roots_for_kind, session_root_kind_for_format,
-        session_source_fingerprint, source_ids_from_name,
+        AGY_SOURCE_FORMAT, ClosedFenceScanCache, MAX_RECORD_BYTES, PI_SOURCE_FORMAT,
+        qualified_roots_for_kind, session_root_kind_for_format, session_source_fingerprint,
+        source_ids_from_relative,
     },
 };
 
@@ -44,6 +45,8 @@ const MAX_RECORDS: usize = 16;
 const MAX_FORK_PARENT_SCAN_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FORK_PARENT_ENTRY_IDS: usize = 16_384;
 const MAX_OVERSIZED_PI_RECORD_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EOF_OVERSIZED_SCANS: usize = 64;
+const OVERSIZED_TAIL_ANCHOR_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionImportBudget {
@@ -86,11 +89,42 @@ pub struct SessionImportWorker {
     runtime: RuntimeSnapshot,
     report: Arc<RwLock<Option<CodexCapabilities>>>,
     next_body: Arc<Mutex<BTreeMap<String, ImportRangeKind>>>,
+    oversized_scans: Arc<Mutex<BTreeMap<(String, ImportRangeKind), OversizedScanState>>>,
+    eof_oversized_scans: Arc<Mutex<BTreeMap<(String, ImportRangeKind), OversizedScanState>>>,
+    closed_fence_scans: Arc<Mutex<ClosedFenceScanCache>>,
     next_session: Arc<Mutex<Option<String>>>,
     operation_config: Option<Arc<evertrace_domain::config::EffectiveConfig>>,
     config: Option<Arc<crate::ConfigReloadService>>,
     #[cfg(test)]
     terminal_handoff_pause: Option<Arc<tokio::sync::Notify>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OversizedScanState {
+    source_instance_id: Option<String>,
+    source_revision: SourceRevision,
+    identity: ConfinedFileIdentity,
+    line_start: u64,
+    next_cursor: u64,
+    scanned_bytes: u64,
+    tail_anchor: Vec<u8>,
+    touched_at: Instant,
+}
+
+enum CheckpointOutcome {
+    Progress(SessionImportProgress),
+    WaitingAtEof,
+}
+
+enum ResumedOversizedScan {
+    None,
+    Resume(OversizedScanState),
+    WaitingAtEof,
+}
+
+enum ScanCapPolicy {
+    RejectWhenFull,
+    EvictOldestTouched,
 }
 
 #[derive(Clone)]
@@ -99,7 +133,7 @@ struct ClaimedImportLease {
     deadline: Instant,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum ImportRangeKind {
     Whole,
     HistoricalPrefix,
@@ -152,6 +186,9 @@ impl SessionImportWorker {
             runtime,
             report,
             next_body: Arc::new(Mutex::new(BTreeMap::new())),
+            oversized_scans: Arc::new(Mutex::new(BTreeMap::new())),
+            eof_oversized_scans: Arc::new(Mutex::new(BTreeMap::new())),
+            closed_fence_scans: Arc::new(Mutex::new(ClosedFenceScanCache::default())),
             #[cfg(test)]
             terminal_handoff_pause: None,
             next_session: Arc::new(Mutex::new(None)),
@@ -165,16 +202,21 @@ impl SessionImportWorker {
         session_id: &str,
         budget: SessionImportBudget,
     ) -> Result<SessionImportProgress, SessionImportError> {
-        self.process_checkpoint_with_context(session_id, budget, None)
-            .await
+        match self
+            .process_checkpoint_outcome(session_id, budget, None)
+            .await?
+        {
+            CheckpointOutcome::Progress(progress) => Ok(progress),
+            CheckpointOutcome::WaitingAtEof => Err(SessionImportError::Budget),
+        }
     }
 
-    async fn process_checkpoint_with_context(
+    async fn process_checkpoint_outcome(
         &self,
         session_id: &str,
         budget: SessionImportBudget,
         context: Option<SessionImportContext>,
-    ) -> Result<SessionImportProgress, SessionImportError> {
+    ) -> Result<CheckpointOutcome, SessionImportError> {
         if budget.max_bytes == 0
             || budget.max_records == 0
             || budget.max_records > MAX_RECORDS
@@ -197,29 +239,30 @@ impl SessionImportWorker {
             .clone()
             .ok_or(SessionImportError::Unavailable)?;
         let current = &context.current;
-        if crate::session_import::preflight_import_context(
+        if crate::session_import::preflight_import_context_with_fence_scans(
             &self.writer,
             &report,
             &context,
             self.runtime.effective_config_hash,
+            Some(&self.closed_fence_scans),
         )
         .await
         .map_err(|_| SessionImportError::Unavailable)?
         {
-            return Ok(SessionImportProgress {
+            return Ok(CheckpointOutcome::Progress(SessionImportProgress {
                 records: 0,
                 bytes: 0,
                 completed: false,
-            });
+            }));
         }
         let pending_ranges = import_ranges(&context)?;
         let terminal = finished_import_state(&context)?;
         if pending_ranges.is_empty() && terminal.is_none() {
-            return Ok(SessionImportProgress {
+            return Ok(CheckpointOutcome::Progress(SessionImportProgress {
                 records: 0,
                 bytes: 0,
                 completed: false,
-            });
+            }));
         }
         let (root, relative, identity) = match self.authorized_source(
             &report,
@@ -238,6 +281,8 @@ impl SessionImportWorker {
             }
             Err(error) => {
                 self.next_body.lock().await.remove(session_id);
+                self.clear_oversized_scans(session_id).await;
+                self.clear_closed_fence_scan(session_id).await;
                 return Err(error);
             }
         };
@@ -251,22 +296,22 @@ impl SessionImportWorker {
         };
         let Some(import_range) = import_range else {
             let Some((body_state, reason)) = terminal else {
-                return Ok(SessionImportProgress {
+                return Ok(CheckpointOutcome::Progress(SessionImportProgress {
                     records: 0,
                     bytes: 0,
                     completed: false,
-                });
+                }));
             };
             if context
                 .job
                 .as_ref()
                 .is_none_or(|job| matches!(job.state, JobStatus::Succeeded | JobStatus::Failed))
             {
-                return Ok(SessionImportProgress {
+                return Ok(CheckpointOutcome::Progress(SessionImportProgress {
                     records: 0,
                     bytes: 0,
                     completed: true,
-                });
+                }));
             }
             let lease = self.claim_job(&context).await?;
             if matches!(
@@ -295,31 +340,71 @@ impl SessionImportWorker {
             .await?;
             root.revalidate_file(&relative, identity)
                 .map_err(map_source_read)?;
-            return Ok(SessionImportProgress {
+            return Ok(CheckpointOutcome::Progress(SessionImportProgress {
                 records: 0,
                 bytes: 0,
                 completed: true,
-            });
+            }));
         };
         let offset = import_range.start;
+        let is_pi = current.metadata.source_format == PI_SOURCE_FORMAT;
+        let allow_record_gaps = is_pi || current.metadata.source_format == AGY_SOURCE_FORMAT;
+        let scan_key = (session_id.to_owned(), import_range.kind);
+        let deadline = Instant::now() + budget.max_work_time;
+        if allow_record_gaps {
+            let eof_waiting = {
+                let eof_scans = self.eof_oversized_scans.lock().await;
+                eof_scans.get(&scan_key).is_some_and(|state| {
+                    state.source_instance_id == current.source_instance_id
+                        && state.source_revision == current.metadata.source_revision
+                        && state.identity == identity
+                        && state.line_start == offset
+                        && state.next_cursor == import_range.end
+                })
+            };
+            if eof_waiting {
+                self.consume_body_turn(&context, import_range.kind, &pending_ranges)
+                    .await;
+                return Ok(CheckpointOutcome::WaitingAtEof);
+            }
+        }
         // O(1) boundary check when resuming after a previously committed JSONL
         // line: every committed record ended with `\n`, so a missing newline at
         // `offset - 1` proves an in-place rewrite shifted byte offsets.
         if offset > 0 {
             let boundary = root
-                .read_range(
-                    &relative,
-                    identity,
-                    offset - 1,
-                    1,
-                    Instant::now() + budget.max_work_time,
-                )
+                .read_range(&relative, identity, offset - 1, 1, deadline)
                 .map_err(map_source_read)?;
             if boundary.bytes.as_slice() != b"\n" {
                 self.mark_source_replaced(current, identity).await?;
                 return Err(SessionImportError::Changed);
             }
         }
+        let resumed_scan = if allow_record_gaps {
+            match self
+                .revalidate_resumed_oversized_scan(
+                    &scan_key,
+                    current,
+                    &root,
+                    &relative,
+                    identity,
+                    offset,
+                    import_range.end,
+                    deadline,
+                )
+                .await?
+            {
+                ResumedOversizedScan::None => None,
+                ResumedOversizedScan::Resume(state) => Some(state),
+                ResumedOversizedScan::WaitingAtEof => {
+                    self.consume_body_turn(&context, import_range.kind, &pending_ranges)
+                        .await;
+                    return Ok(CheckpointOutcome::WaitingAtEof);
+                }
+            }
+        } else {
+            None
+        };
         let lease = self.claim_job(&context).await?;
         let previous_revision = context.previous_revision.clone();
         if matches!(
@@ -367,9 +452,8 @@ impl SessionImportWorker {
             records: Vec::new(),
         };
         let mut eof = false;
-        let mut incomplete_oversized = false;
-        let deadline = Instant::now() + budget.max_work_time;
-        let is_pi = current.metadata.source_format == PI_SOURCE_FORMAT;
+        let mut pending_oversized_state: Option<OversizedScanState> = None;
+        let mut eof_oversized_state: Option<OversizedScanState> = None;
         let mut fork_prefix = if is_pi {
             self.load_pi_fork_prefix_state(
                 &report, &context, &root, &relative, identity, offset, deadline,
@@ -382,7 +466,123 @@ impl SessionImportWorker {
         let mut noise_span: Option<(u64, u64, usize)> = None;
         self.consume_body_turn(&context, import_range.kind, &pending_ranges)
             .await;
-        while !batch.is_full()
+        let oversized_record_cap = is_pi.then_some(MAX_OVERSIZED_PI_RECORD_BYTES);
+        #[allow(clippy::too_many_arguments)]
+        let run_oversized_scan = |line_start: u64,
+                                  buffered_len: u64,
+                                  scan_cursor: u64,
+                                  tail_anchor: Vec<u8>,
+                                  batch: &mut ImportRecordBuilder<'_>,
+                                  pending: &mut Vec<u8>,
+                                  pending_start: &mut u64,
+                                  cursor: &mut u64,
+                                  consumed: &mut usize,
+                                  pending_oversized_state: &mut Option<OversizedScanState>,
+                                  eof_oversized_state: &mut Option<OversizedScanState>|
+         -> Result<bool, SessionImportError> {
+            match scan_oversized_pi_line_end(
+                &root,
+                &relative,
+                identity,
+                line_start,
+                buffered_len,
+                scan_cursor,
+                import_range.end,
+                oversized_record_cap,
+                tail_anchor,
+                consumed,
+                budget.max_bytes,
+                deadline,
+            )? {
+                OversizedLineScan::Found {
+                    line_end,
+                    leftover,
+                    next_cursor,
+                } => {
+                    batch.push_record_gap(
+                        line_start,
+                        line_end,
+                        "oversized_record",
+                        UnsupportedRecordClassification::Binary,
+                    )?;
+                    *pending = leftover;
+                    *pending_start = line_end;
+                    *cursor = next_cursor;
+                    Ok(true)
+                }
+                OversizedLineScan::Paused {
+                    next_cursor,
+                    scanned_bytes,
+                    tail_anchor,
+                } => {
+                    *pending_oversized_state = Some(OversizedScanState {
+                        source_instance_id: current.source_instance_id.clone(),
+                        source_revision: current.metadata.source_revision.clone(),
+                        identity,
+                        line_start,
+                        next_cursor,
+                        scanned_bytes,
+                        tail_anchor,
+                        touched_at: Instant::now(),
+                    });
+                    Ok(false)
+                }
+                OversizedLineScan::IncompleteAtEof {
+                    next_cursor,
+                    scanned_bytes,
+                    tail_anchor,
+                } => {
+                    *eof_oversized_state = Some(OversizedScanState {
+                        source_instance_id: current.source_instance_id.clone(),
+                        source_revision: current.metadata.source_revision.clone(),
+                        identity,
+                        line_start,
+                        next_cursor,
+                        scanned_bytes,
+                        tail_anchor,
+                        touched_at: Instant::now(),
+                    });
+                    Ok(false)
+                }
+            }
+        };
+        if let Some(saved) = resumed_scan {
+            if let Some(prefix) = fork_prefix.as_mut() {
+                prefix.in_prefix = false;
+            }
+            match run_oversized_scan(
+                saved.line_start,
+                saved.scanned_bytes,
+                saved.next_cursor,
+                saved.tail_anchor,
+                &mut batch,
+                &mut pending,
+                &mut pending_start,
+                &mut cursor,
+                &mut consumed,
+                &mut pending_oversized_state,
+                &mut eof_oversized_state,
+            ) {
+                Ok(true) => {
+                    eof = cursor == import_range.end && !pending.contains(&b'\n');
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    if !matches!(
+                        error,
+                        SessionImportError::Budget
+                            | SessionImportError::Unavailable
+                            | SessionImportError::Persistence
+                    ) {
+                        self.remove_oversized_scan(&scan_key).await;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        while pending_oversized_state.is_none()
+            && eof_oversized_state.is_none()
+            && !batch.is_full()
             && ((consumed < budget.max_bytes && cursor < import_range.end)
                 || pending.contains(&b'\n'))
         {
@@ -432,7 +632,7 @@ impl SessionImportWorker {
                     )
                     .ok_or(SessionImportError::Budget)?;
                 if end - used > MAX_RECORD_BYTES {
-                    if !is_pi {
+                    if !allow_record_gaps {
                         return Err(SessionImportError::Unsupported);
                     }
                     if let Some(prefix) = fork_prefix.as_mut() {
@@ -443,7 +643,7 @@ impl SessionImportWorker {
                     {
                         break;
                     }
-                    batch.push_pi_gap(
+                    batch.push_record_gap(
                         line_start,
                         line_end,
                         "oversized_record",
@@ -481,7 +681,12 @@ impl SessionImportWorker {
                     }
                 }
                 match classify_record_for_format(&current.metadata.source_format, line) {
-                    Ok(visibility) if is_coalesceable_session_noise(visibility) => {
+                    Ok(visibility)
+                        if is_coalesceable_session_noise(
+                            &current.metadata.source_format,
+                            visibility,
+                        ) =>
+                    {
                         match &mut noise_span {
                             Some((_, span_end, count)) => {
                                 *span_end = line_end;
@@ -498,11 +703,11 @@ impl SessionImportWorker {
                         }
                         batch.push_record(line, line_start, line_end, visibility)?;
                     }
-                    Err(SessionImportError::Unsupported) if is_pi && line_start > 0 => {
+                    Err(SessionImportError::Unsupported) if allow_record_gaps && line_start > 0 => {
                         if batch.flush_noise_span(&mut noise_span)? {
                             break;
                         }
-                        batch.push_pi_gap(
+                        batch.push_record_gap(
                             line_start,
                             line_end,
                             "corrupt_record",
@@ -517,7 +722,7 @@ impl SessionImportWorker {
             pending_start = pending_start
                 .checked_add(u64::try_from(used).map_err(|_| SessionImportError::Budget)?)
                 .ok_or(SessionImportError::Budget)?;
-            if is_pi
+            if allow_record_gaps
                 && batch.is_empty()
                 && skipped_span.is_none()
                 && noise_span.is_none()
@@ -532,6 +737,7 @@ impl SessionImportWorker {
                 if probe.bytes.is_empty() && !probe.eof {
                     return Err(SessionImportError::Changed);
                 }
+                consumed = consumed.saturating_add(probe.bytes.len());
                 pending.extend_from_slice(&probe.bytes);
                 cursor = probe.next_offset;
                 if probe.bytes.as_slice() == b"\n" {
@@ -539,7 +745,7 @@ impl SessionImportWorker {
                 }
             }
             if pending.len() > MAX_RECORD_BYTES {
-                if !is_pi {
+                if !allow_record_gaps {
                     return Err(SessionImportError::Unsupported);
                 }
                 if let Some(prefix) = fork_prefix.as_mut() {
@@ -553,36 +759,22 @@ impl SessionImportWorker {
                 let line_start = pending_start;
                 let buffered_len =
                     u64::try_from(pending.len()).map_err(|_| SessionImportError::Budget)?;
+                let initial_tail = tail_anchor_slice(&pending);
                 pending.clear();
-                match scan_oversized_pi_line_end(
-                    &root,
-                    &relative,
-                    identity,
+                if !run_oversized_scan(
                     line_start,
                     buffered_len,
                     cursor,
-                    import_range.end,
-                    deadline,
+                    initial_tail,
+                    &mut batch,
+                    &mut pending,
+                    &mut pending_start,
+                    &mut cursor,
+                    &mut consumed,
+                    &mut pending_oversized_state,
+                    &mut eof_oversized_state,
                 )? {
-                    OversizedLineScan::Found {
-                        line_end,
-                        leftover,
-                        next_cursor,
-                    } => {
-                        batch.push_pi_gap(
-                            line_start,
-                            line_end,
-                            "oversized_record",
-                            UnsupportedRecordClassification::Binary,
-                        )?;
-                        pending = leftover;
-                        pending_start = line_end;
-                        cursor = next_cursor;
-                    }
-                    OversizedLineScan::IncompleteAtEof | OversizedLineScan::DeadlineExceeded => {
-                        incomplete_oversized = true;
-                        break;
-                    }
+                    break;
                 }
             }
             eof = cursor == import_range.end && !pending.contains(&b'\n');
@@ -595,7 +787,44 @@ impl SessionImportWorker {
         let records = batch.records;
         if records.is_empty() {
             drop(maintenance);
-            if eof && pending.is_empty() && !incomplete_oversized {
+            if let Some(scan_state) = pending_oversized_state {
+                root.revalidate_file(&relative, identity)
+                    .map_err(map_source_read)?;
+                if !self.save_oversized_scan(scan_key, scan_state).await {
+                    return Err(SessionImportError::Budget);
+                }
+                if consumed > 0 {
+                    let confirmed = self.context(session_id).await?;
+                    self.advance(
+                        &confirmed.current,
+                        SessionBodyState::Partial,
+                        BodyStateReason::BudgetExhausted,
+                    )
+                    .await?;
+                    return Ok(CheckpointOutcome::Progress(SessionImportProgress {
+                        records: 0,
+                        bytes: consumed,
+                        completed: false,
+                    }));
+                }
+                return Err(SessionImportError::Budget);
+            }
+            if let Some(eof_state) = eof_oversized_state {
+                root.revalidate_file(&relative, identity)
+                    .map_err(map_source_read)?;
+                let _ = self.save_eof_oversized_scan(scan_key, eof_state).await;
+                let confirmed = self.context(session_id).await?;
+                if confirmed.current.body_state == SessionBodyState::Importing {
+                    self.advance(
+                        &confirmed.current,
+                        SessionBodyState::Partial,
+                        BodyStateReason::BudgetExhausted,
+                    )
+                    .await?;
+                }
+                return Ok(CheckpointOutcome::WaitingAtEof);
+            }
+            if eof && pending.is_empty() {
                 let confirmed = self.context(session_id).await?;
                 let terminal = finished_import_state(&confirmed)?;
                 if let Some((body_state, reason)) = terminal {
@@ -620,11 +849,11 @@ impl SessionImportWorker {
                     )
                     .await?;
                 }
-                return Ok(SessionImportProgress {
+                return Ok(CheckpointOutcome::Progress(SessionImportProgress {
                     records: 0,
                     bytes: consumed,
                     completed: terminal.is_some(),
-                });
+                }));
             }
             return Err(SessionImportError::Budget);
         }
@@ -638,6 +867,9 @@ impl SessionImportWorker {
         let (confirmed_end, confirmed_digest) = imported_range_progress(&confirmed, &import_range)?;
         if confirmed_end != pending_start || confirmed_digest.is_none() {
             return Err(SessionImportError::Persistence);
+        }
+        if allow_record_gaps {
+            self.remove_oversized_scan(&scan_key).await;
         }
         root.revalidate_file(&relative, identity)
             .map_err(map_source_read)?;
@@ -678,12 +910,17 @@ impl SessionImportWorker {
             .await?;
             root.revalidate_file(&relative, identity)
                 .map_err(map_source_read)?;
+            if let Some(scan_state) = pending_oversized_state {
+                let _ = self.save_oversized_scan(scan_key, scan_state).await;
+            } else if let Some(eof_state) = eof_oversized_state {
+                let _ = self.save_eof_oversized_scan(scan_key, eof_state).await;
+            }
         }
-        Ok(SessionImportProgress {
+        Ok(CheckpointOutcome::Progress(SessionImportProgress {
             records: records.len(),
             bytes: consumed,
             completed: terminal.is_some(),
-        })
+        }))
     }
 
     pub async fn process_queued_once(
@@ -694,38 +931,154 @@ impl SessionImportWorker {
         if limit == 0 || limit > 32 {
             return Err(SessionImportError::Budget);
         }
-        let cursor = self.next_session.lock().await.clone();
-        let selected = self
-            .writer
-            .session_import_contexts(cursor, limit)
-            .await
-            .map_err(|_| SessionImportError::Persistence)?;
+        let scan_limit = if limit > 1 { limit - 1 } else { limit };
+        let active_scan_ids: Vec<String> = {
+            let scans = self.oversized_scans.lock().await;
+            let mut ids = Vec::new();
+            for (session_id, _) in scans.keys() {
+                if !ids.contains(session_id) {
+                    ids.push(session_id.clone());
+                }
+                if ids.len() >= scan_limit {
+                    break;
+                }
+            }
+            ids
+        };
+        let mut contexts = Vec::with_capacity(limit);
+        let mut seen_sessions = HashSet::new();
+        for sid in active_scan_ids {
+            match self.writer.session_import_context(&sid).await {
+                Ok(Some(ctx))
+                    if matches!(
+                        ctx.current.body_state,
+                        SessionBodyState::Queued
+                            | SessionBodyState::Importing
+                            | SessionBodyState::Partial
+                    ) =>
+                {
+                    seen_sessions.insert(sid);
+                    contexts.push((ctx, false));
+                }
+                Ok(_) => {
+                    self.clear_oversized_scans(&sid).await;
+                    self.clear_closed_fence_scan(&sid).await;
+                }
+                Err(_) => return Err(SessionImportError::Persistence),
+            }
+        }
+        if contexts.len() < scan_limit {
+            let eof_candidates: Vec<(String, OversizedScanState)> = self
+                .eof_oversized_scans
+                .lock()
+                .await
+                .iter()
+                .map(|((sid, _), state)| (sid.clone(), state.clone()))
+                .collect();
+            if !eof_candidates.is_empty() {
+                let report = self.report.read().await.clone();
+                for (sid, state) in eof_candidates {
+                    if contexts.len() >= scan_limit {
+                        break;
+                    }
+                    if seen_sessions.contains(&sid) {
+                        continue;
+                    }
+                    match self.writer.session_import_context(&sid).await {
+                        Ok(Some(ctx))
+                            if matches!(
+                                ctx.current.body_state,
+                                SessionBodyState::Queued
+                                    | SessionBodyState::Importing
+                                    | SessionBodyState::Partial
+                            ) =>
+                        {
+                            let changed = ctx.current.metadata.source_revision
+                                != state.source_revision
+                                || ctx.current.metadata.file_size != state.identity.size
+                                || ctx.current.source_instance_id != state.source_instance_id
+                                || report.as_ref().is_some_and(|rep| {
+                                    self.authorized_source(
+                                        rep,
+                                        &ctx,
+                                        Instant::now() + SESSION_ROOT_PROBE_BUDGET,
+                                    )
+                                    .is_ok_and(|(_, _, current_id)| current_id != state.identity)
+                                });
+                            if changed && seen_sessions.insert(sid) {
+                                contexts.push((ctx, false));
+                            }
+                        }
+                        Ok(_) => {
+                            self.clear_oversized_scans(&sid).await;
+                            self.clear_closed_fence_scan(&sid).await;
+                        }
+                        Err(_) => return Err(SessionImportError::Persistence),
+                    }
+                }
+            }
+        }
+        let remaining_limit = limit.saturating_sub(contexts.len());
+        let mut retryable = false;
+        if remaining_limit > 0 {
+            let cursor = self.next_session.lock().await.clone();
+            let selected = self
+                .writer
+                .session_import_contexts(cursor, limit)
+                .await
+                .map_err(|_| SessionImportError::Persistence)?;
+            retryable |= selected.has_more;
+            let mut selected_iter = selected.contexts.into_iter();
+            for ctx in selected_iter.by_ref() {
+                if contexts.len() >= limit {
+                    retryable = true;
+                    break;
+                }
+                if seen_sessions.insert(ctx.current.source_key()) {
+                    contexts.push((ctx, true));
+                }
+            }
+            if selected_iter.next().is_some() {
+                retryable = true;
+            }
+        } else {
+            retryable = true;
+        }
         let mut processed = 0;
-        let mut retryable = selected.has_more;
         let mut remaining_bytes = self.operation_config.as_ref().map_or(usize::MAX, |config| {
             config.config().session_import.max_body_import_mib_per_run as usize * 1024 * 1024
         });
-        for context in selected.contexts {
+        let mut first = true;
+        for (context, from_round_robin) in contexts {
             if budget.max_work_time.is_zero() || remaining_bytes == 0 {
                 retryable = true;
                 break;
             }
             let session_id = context.current.source_key();
-            *self.next_session.lock().await = Some(session_id.clone());
+            if from_round_robin {
+                *self.next_session.lock().await = Some(session_id.clone());
+            }
             let budget = SessionImportBudget {
                 max_bytes: budget.max_bytes.min(remaining_bytes),
                 ..budget
             };
+            let initial_context = if std::mem::take(&mut first) {
+                Some(context)
+            } else {
+                None
+            };
             match self
-                .process_checkpoint_with_context(&session_id, budget, Some(context))
+                .process_checkpoint_outcome(&session_id, budget, initial_context)
                 .await
             {
-                Ok(progress) => {
+                Ok(CheckpointOutcome::Progress(progress)) => {
                     remaining_bytes = remaining_bytes.saturating_sub(progress.bytes);
                     processed += 1;
                     retryable |= !progress.completed;
                 }
+                Ok(CheckpointOutcome::WaitingAtEof) => {}
                 Err(SessionImportError::Unsupported) => {
+                    self.clear_oversized_scans(&session_id).await;
                     let current = self.current(&session_id).await?;
                     self.advance(
                         &current,
@@ -742,6 +1095,9 @@ impl SessionImportWorker {
                 ) => retryable = true,
                 Err(SessionImportError::Changed) => {}
             }
+        }
+        if !self.oversized_scans.lock().await.is_empty() {
+            retryable = true;
         }
         Ok((processed, retryable))
     }
@@ -879,6 +1235,8 @@ impl SessionImportWorker {
             .await
             .map_err(|_| SessionImportError::Persistence)?;
         self.next_body.lock().await.remove(&expected.source_key());
+        self.clear_oversized_scans(&expected.source_key()).await;
+        self.clear_closed_fence_scan(&expected.source_key()).await;
         root.revalidate_file(&fresh_relative, fresh_identity)
             .map_err(map_source_read)?;
         Ok(())
@@ -1069,7 +1427,150 @@ impl SessionImportWorker {
             .await
             .map_err(|_| SessionImportError::Persistence)?;
         self.next_body.lock().await.remove(&current.source_key());
+        self.clear_oversized_scans(&current.source_key()).await;
+        self.clear_closed_fence_scan(&current.source_key()).await;
         Ok(())
+    }
+
+    async fn clear_closed_fence_scan(&self, session_key: &str) {
+        self.closed_fence_scans.lock().await.remove(session_key);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn revalidate_resumed_oversized_scan(
+        &self,
+        scan_key: &(String, ImportRangeKind),
+        current: &SessionImportCurrent,
+        root: &ConfinedRoot,
+        relative: &Path,
+        identity: ConfinedFileIdentity,
+        offset: u64,
+        range_end: u64,
+        deadline: Instant,
+    ) -> Result<ResumedOversizedScan, SessionImportError> {
+        let matches_context = |state: &OversizedScanState| {
+            state.source_instance_id == current.source_instance_id
+                && state.source_revision == current.metadata.source_revision
+                && state.line_start == offset
+                && state.next_cursor > offset
+                && state.next_cursor <= range_end
+        };
+        let paused_candidate = {
+            let mut scans = self.oversized_scans.lock().await;
+            match scans.get(scan_key).cloned() {
+                Some(state) if matches_context(&state) => Some(state),
+                Some(_) => {
+                    scans.remove(scan_key);
+                    None
+                }
+                None => None,
+            }
+        };
+        let (mut state, from_eof) = if let Some(state) = paused_candidate {
+            (state, false)
+        } else {
+            let mut eof_scans = self.eof_oversized_scans.lock().await;
+            match eof_scans.get(scan_key).cloned() {
+                Some(state) if matches_context(&state) => (state, true),
+                Some(_) => {
+                    eof_scans.remove(scan_key);
+                    return Ok(ResumedOversizedScan::None);
+                }
+                None => return Ok(ResumedOversizedScan::None),
+            }
+        };
+        if state.identity != identity {
+            if state.identity.device != identity.device
+                || state.identity.inode != identity.inode
+                || identity.size < state.next_cursor
+            {
+                if from_eof {
+                    self.eof_oversized_scans.lock().await.remove(scan_key);
+                } else {
+                    self.oversized_scans.lock().await.remove(scan_key);
+                }
+                return Ok(ResumedOversizedScan::None);
+            }
+            root.revalidate_file(relative, identity)
+                .map_err(map_source_read)?;
+            if !state.tail_anchor.is_empty() {
+                let anchor_start = state
+                    .next_cursor
+                    .checked_sub(state.tail_anchor.len() as u64)
+                    .ok_or(SessionImportError::Changed)?;
+                let anchor = root
+                    .read_range(
+                        relative,
+                        identity,
+                        anchor_start,
+                        state.tail_anchor.len(),
+                        deadline,
+                    )
+                    .map_err(map_source_read)?;
+                if anchor.bytes != state.tail_anchor {
+                    self.mark_source_replaced(current, identity).await?;
+                    return Err(SessionImportError::Changed);
+                }
+            }
+            state.identity = identity;
+            if from_eof && state.next_cursor == range_end {
+                let _ = self.save_eof_oversized_scan(scan_key.clone(), state).await;
+                return Ok(ResumedOversizedScan::WaitingAtEof);
+            }
+        }
+        if state.next_cursor == range_end {
+            let _ = self.save_eof_oversized_scan(scan_key.clone(), state).await;
+            return Ok(ResumedOversizedScan::WaitingAtEof);
+        }
+        Ok(ResumedOversizedScan::Resume(state))
+    }
+
+    async fn save_oversized_scan(
+        &self,
+        key: (String, ImportRangeKind),
+        state: OversizedScanState,
+    ) -> bool {
+        self.eof_oversized_scans.lock().await.remove(&key);
+        let mut scans = self.oversized_scans.lock().await;
+        insert_bounded_oversized_scan(
+            &mut scans,
+            key,
+            state,
+            crate::maintenance::PER_LANE_LIMIT,
+            ScanCapPolicy::RejectWhenFull,
+        )
+    }
+
+    async fn save_eof_oversized_scan(
+        &self,
+        key: (String, ImportRangeKind),
+        state: OversizedScanState,
+    ) -> bool {
+        self.oversized_scans.lock().await.remove(&key);
+        let mut scans = self.eof_oversized_scans.lock().await;
+        insert_bounded_oversized_scan(
+            &mut scans,
+            key,
+            state,
+            MAX_EOF_OVERSIZED_SCANS,
+            ScanCapPolicy::EvictOldestTouched,
+        )
+    }
+
+    async fn remove_oversized_scan(&self, key: &(String, ImportRangeKind)) {
+        self.oversized_scans.lock().await.remove(key);
+        self.eof_oversized_scans.lock().await.remove(key);
+    }
+
+    async fn clear_oversized_scans(&self, session_key: &str) {
+        self.oversized_scans
+            .lock()
+            .await
+            .retain(|(key, _), _| key != session_key);
+        self.eof_oversized_scans
+            .lock()
+            .await
+            .retain(|(key, _), _| key != session_key);
     }
 
     async fn advance(
@@ -1103,6 +1604,8 @@ impl SessionImportWorker {
             SessionBodyState::Queued | SessionBodyState::Importing | SessionBodyState::Partial
         ) {
             self.next_body.lock().await.remove(&current.source_key());
+            self.clear_oversized_scans(&current.source_key()).await;
+            self.clear_closed_fence_scan(&current.source_key()).await;
         }
         Ok(())
     }
@@ -1236,7 +1739,7 @@ impl SessionImportWorker {
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or(SessionImportError::Unsupported)?;
-        let (thread, expected_source) = source_ids_from_name(root_kind, file_name)
+        let (thread, expected_source) = source_ids_from_relative(root_kind, &relative)
             .map_err(|_| SessionImportError::Unavailable)?;
         if thread != current.session_id
             || current
@@ -1453,7 +1956,8 @@ fn import_ranges(context: &SessionImportContext) -> Result<Vec<ImportRange>, Ses
             return Err(SessionImportError::Changed);
         }
         let mut ranges = Vec::new();
-        if suffix_end < current.metadata.file_size && !origin.closed {
+        let suffix_allowed = !origin.closed || closed_origin_manual_import_allowed(current);
+        if suffix_end < current.metadata.file_size && suffix_allowed {
             ranges.push(ImportRange {
                 kind: ImportRangeKind::ProspectiveSuffix,
                 start: suffix_end,
@@ -1487,6 +1991,13 @@ fn import_ranges(context: &SessionImportContext) -> Result<Vec<ImportRange>, Ses
         end: current.metadata.file_size,
         chain_start: 0,
     }])
+}
+
+fn closed_origin_manual_import_allowed(current: &SessionImportCurrent) -> bool {
+    current.metadata.source_format == AGY_SOURCE_FORMAT
+        && current.metadata.workspace_resolution_kind == WorkspaceResolutionKind::Repository
+        && current.metadata.metadata_state == MetadataState::Indexed
+        && current.access_decision == Some(SessionAccessDecision::Approved)
 }
 
 fn prefix_accessible(current: &SessionImportCurrent, fence: u64) -> bool {
@@ -1587,10 +2098,12 @@ fn finished_import_state(
     let prefix_end = watermark
         .and_then(|value| value.earlier_prefix.as_ref())
         .map_or(0, |prefix| prefix.through_byte);
-    let suffix_complete = origin.closed || suffix_end == current.metadata.file_size;
+    let suffix_allowed = !origin.closed || closed_origin_manual_import_allowed(current);
+    let suffix_complete = !suffix_allowed || suffix_end == current.metadata.file_size;
     let prefix_complete = prefix_end == fence;
     if suffix_complete && (prefix_complete || !prefix_accessible(current, fence)) {
-        let imported = prefix_complete && !origin.closed;
+        let imported =
+            prefix_complete && suffix_allowed && suffix_end == current.metadata.file_size;
         return Ok(Some((
             if imported {
                 SessionBodyState::Imported
@@ -1863,14 +2376,64 @@ struct PiForkPrefixState {
     in_prefix: bool,
 }
 
+fn insert_bounded_oversized_scan(
+    scans: &mut BTreeMap<(String, ImportRangeKind), OversizedScanState>,
+    key: (String, ImportRangeKind),
+    state: OversizedScanState,
+    capacity: usize,
+    policy: ScanCapPolicy,
+) -> bool {
+    if !scans.contains_key(&key) && scans.len() >= capacity {
+        match policy {
+            ScanCapPolicy::RejectWhenFull => return false,
+            ScanCapPolicy::EvictOldestTouched => {
+                if let Some(oldest_key) = scans
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.touched_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    scans.remove(&oldest_key);
+                }
+            }
+        }
+    }
+    scans.insert(key, state);
+    true
+}
+
+fn tail_anchor_slice(bytes: &[u8]) -> Vec<u8> {
+    let start = bytes.len().saturating_sub(OVERSIZED_TAIL_ANCHOR_BYTES);
+    bytes[start..].to_vec()
+}
+
+fn update_tail_anchor(tail_anchor: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.len() >= OVERSIZED_TAIL_ANCHOR_BYTES {
+        *tail_anchor = tail_anchor_slice(chunk);
+        return;
+    }
+    let combined = tail_anchor.len() + chunk.len();
+    if combined > OVERSIZED_TAIL_ANCHOR_BYTES {
+        tail_anchor.drain(..combined - OVERSIZED_TAIL_ANCHOR_BYTES);
+    }
+    tail_anchor.extend_from_slice(chunk);
+}
+
 enum OversizedLineScan {
     Found {
         line_end: u64,
         leftover: Vec<u8>,
         next_cursor: u64,
     },
-    IncompleteAtEof,
-    DeadlineExceeded,
+    Paused {
+        next_cursor: u64,
+        scanned_bytes: u64,
+        tail_anchor: Vec<u8>,
+    },
+    IncompleteAtEof {
+        next_cursor: u64,
+        scanned_bytes: u64,
+        tail_anchor: Vec<u8>,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1882,30 +2445,49 @@ fn scan_oversized_pi_line_end(
     buffered_len: u64,
     mut cursor: u64,
     range_end: u64,
+    max_record_bytes: Option<u64>,
+    mut tail_anchor: Vec<u8>,
+    consumed: &mut usize,
+    max_bytes: usize,
     deadline: Instant,
 ) -> Result<OversizedLineScan, SessionImportError> {
     let mut total_len = buffered_len;
-    if total_len > MAX_OVERSIZED_PI_RECORD_BYTES {
+    if max_record_bytes.is_some_and(|limit| total_len > limit) {
         return Err(SessionImportError::Unsupported);
     }
     while cursor < range_end {
-        if Instant::now() >= deadline {
-            return Ok(OversizedLineScan::DeadlineExceeded);
+        if Instant::now() >= deadline || *consumed >= max_bytes {
+            return Ok(OversizedLineScan::Paused {
+                next_cursor: cursor,
+                scanned_bytes: total_len,
+                tail_anchor,
+            });
         }
+        let budget_remaining = max_bytes - *consumed;
         let max_len = CHUNK_BYTES
+            .min(budget_remaining)
             .min(usize::try_from(range_end - cursor).map_err(|_| SessionImportError::Budget)?);
         let chunk_start = cursor;
-        let chunk = root
-            .read_range(relative, identity, cursor, max_len, deadline)
-            .map_err(map_source_read)?;
+        let chunk = match root.read_range(relative, identity, cursor, max_len, deadline) {
+            Ok(chunk) => chunk,
+            Err(evertrace_capture::ConfinedReadError::Deadline) => {
+                return Ok(OversizedLineScan::Paused {
+                    next_cursor: cursor,
+                    scanned_bytes: total_len,
+                    tail_anchor,
+                });
+            }
+            Err(error) => return Err(map_source_read(error)),
+        };
         if chunk.bytes.is_empty() && !chunk.eof {
             return Err(SessionImportError::Changed);
         }
+        *consumed = consumed.saturating_add(chunk.bytes.len());
         if let Some(pos) = chunk.bytes.iter().position(|byte| *byte == b'\n') {
             let line_end = chunk_start
                 .checked_add(u64::try_from(pos + 1).map_err(|_| SessionImportError::Budget)?)
                 .ok_or(SessionImportError::Budget)?;
-            if line_end.saturating_sub(line_start) > MAX_OVERSIZED_PI_RECORD_BYTES {
+            if max_record_bytes.is_some_and(|limit| line_end.saturating_sub(line_start) > limit) {
                 return Err(SessionImportError::Unsupported);
             }
             return Ok(OversizedLineScan::Found {
@@ -1914,10 +2496,11 @@ fn scan_oversized_pi_line_end(
                 next_cursor: chunk.next_offset,
             });
         }
+        update_tail_anchor(&mut tail_anchor, &chunk.bytes);
         total_len = total_len
             .checked_add(u64::try_from(chunk.bytes.len()).map_err(|_| SessionImportError::Budget)?)
             .ok_or(SessionImportError::Unsupported)?;
-        if total_len > MAX_OVERSIZED_PI_RECORD_BYTES {
+        if max_record_bytes.is_some_and(|limit| total_len > limit) {
             return Err(SessionImportError::Unsupported);
         }
         cursor = chunk.next_offset;
@@ -1925,7 +2508,11 @@ fn scan_oversized_pi_line_end(
             return Err(SessionImportError::Changed);
         }
     }
-    Ok(OversizedLineScan::IncompleteAtEof)
+    Ok(OversizedLineScan::IncompleteAtEof {
+        next_cursor: cursor,
+        scanned_bytes: total_len,
+        tail_anchor,
+    })
 }
 
 fn parent_durably_imported_ranges(
@@ -2119,7 +2706,10 @@ struct ImportRecordBuilder<'a> {
     records: Vec<(SpoolRecord, Vec<u8>)>,
 }
 
-fn is_coalesceable_session_noise(visibility: RecordVisibility) -> bool {
+fn is_coalesceable_session_noise(source_format: &str, visibility: RecordVisibility) -> bool {
+    if source_format == AGY_SOURCE_FORMAT && visibility.surface_eligible {
+        return false;
+    }
     visibility.unsupported.is_none()
         && matches!(
             visibility.role,
@@ -2175,7 +2765,7 @@ impl ImportRecordBuilder<'_> {
         Ok(())
     }
 
-    fn push_pi_gap(
+    fn push_record_gap(
         &mut self,
         start: u64,
         end: u64,
@@ -2189,7 +2779,7 @@ impl ImportRecordBuilder<'_> {
                 "\"byte_length\":{byte_length},\"start_byte\":{start},\"end_byte\":{end}}}"
             ),
             gap_kind = gap_kind,
-            fmt = PI_SOURCE_FORMAT,
+            fmt = self.context.current.metadata.source_format,
             byte_length = byte_length,
             start = start,
             end = end,
@@ -2260,9 +2850,22 @@ fn classify_record_for_format(
 ) -> Result<RecordVisibility, SessionImportError> {
     if source_format == PI_SOURCE_FORMAT {
         classify_pi_record(bytes)
+    } else if source_format == AGY_SOURCE_FORMAT {
+        classify_agy_record(bytes)
     } else {
         classify_record(bytes)
     }
+}
+
+fn classify_agy_record(bytes: &[u8]) -> Result<RecordVisibility, SessionImportError> {
+    let classified = evertrace_agy::session_import::classify_agy_record(bytes)
+        .map_err(|_| SessionImportError::Unsupported)?;
+    Ok(RecordVisibility {
+        source_time: classified.source_time,
+        role: classified.role,
+        unsupported: classified.unsupported,
+        surface_eligible: classified.surface_eligible,
+    })
 }
 
 fn pi_content_has_non_empty_text(content: &serde_json::Value) -> bool {
@@ -2611,6 +3214,13 @@ fn capture_input(
                 evertrace_pi::PI_IDENTITY_DOMAIN,
                 "pi-session-import-v1",
                 "pi-session-import-events-v1",
+            )
+        } else if current.metadata.source_format == AGY_SOURCE_FORMAT {
+            (
+                EvidenceSourceKind::AgySessionJsonl,
+                evertrace_agy::AGY_IDENTITY_DOMAIN,
+                "agy-session-import-v1",
+                "agy-session-import-events-v1",
             )
         } else {
             (
@@ -3701,5 +4311,1287 @@ mod tests {
                 "{fields}"
             );
         }
+    }
+
+    #[test]
+    fn agy_classify_and_capture_input_map_roles_timestamps_and_byte_ranges() {
+        let user = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:00Z",
+            "content": "<USER_REQUEST>ship it</USER_REQUEST>"
+        })
+        .to_string();
+        let user_vis = classify_record_for_format(AGY_SOURCE_FORMAT, user.as_bytes()).unwrap();
+        assert_eq!(user_vis.role, ObservationRole::Message);
+        assert!(user_vis.surface_eligible && user_vis.unsupported.is_none());
+        assert!(user_vis.source_time.is_some());
+
+        let thinking = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:01Z",
+            "thinking": "private chain"
+        })
+        .to_string();
+        let thinking_vis =
+            classify_record_for_format(AGY_SOURCE_FORMAT, thinking.as_bytes()).unwrap();
+        assert_eq!(thinking_vis.role, ObservationRole::Other);
+        assert!(!thinking_vis.surface_eligible);
+        assert_eq!(
+            thinking_vis.unsupported,
+            Some(UnsupportedRecordClassification::Reasoning)
+        );
+
+        let checkpoint = serde_json::json!({
+            "step_index": 2,
+            "source": "SYSTEM",
+            "type": "CHECKPOINT",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:02Z",
+            "content": "checkpoint"
+        })
+        .to_string();
+        let cp_vis = classify_record_for_format(AGY_SOURCE_FORMAT, checkpoint.as_bytes()).unwrap();
+        assert_eq!(cp_vis.role, ObservationRole::StateProbe);
+        assert!(!cp_vis.surface_eligible);
+        assert!(is_coalesceable_session_noise(AGY_SOURCE_FORMAT, cp_vis));
+
+        // Surface-eligible AGY tool-only PLANNER_RESPONSE and GENERIC records must NOT coalesce into noise spans.
+        let tool_planner = serde_json::json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:03Z",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "README.md"}}]
+        })
+        .to_string();
+        let tool_vis =
+            classify_record_for_format(AGY_SOURCE_FORMAT, tool_planner.as_bytes()).unwrap();
+        assert_eq!(tool_vis.role, ObservationRole::Intent);
+        assert!(tool_vis.surface_eligible);
+        assert!(!is_coalesceable_session_noise(AGY_SOURCE_FORMAT, tool_vis));
+
+        let generic = serde_json::json!({
+            "step_index": 4,
+            "source": "TOOL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:04Z",
+            "content": "README ok"
+        })
+        .to_string();
+        let generic_vis =
+            classify_record_for_format(AGY_SOURCE_FORMAT, generic.as_bytes()).unwrap();
+        assert_eq!(generic_vis.role, ObservationRole::Result);
+        assert!(generic_vis.surface_eligible);
+        assert!(!is_coalesceable_session_noise(
+            AGY_SOURCE_FORMAT,
+            generic_vis
+        ));
+
+        let conv_id = "1ef42da6-2578-4c43-856c-b2f85c301c23";
+        let current = SessionImportCurrent {
+            source_instance_id: Some(format!("session-agy:{conv_id}")),
+            session_id: conv_id.into(),
+            revision: 1,
+            body_state: SessionBodyState::Importing,
+            access_decision: None,
+            source_event_seq: 1,
+            metadata: evertrace_store::SessionMetadata {
+                source_path: format!("{conv_id}/.system_generated/logs/transcript.jsonl"),
+                source_format: AGY_SOURCE_FORMAT.into(),
+                started_at_us: Some(1_765_184_400_000_000),
+                ended_at_us: None,
+                host: Some("agy".into()),
+                model_profile: None,
+                workspace_hint: Some("/work/repo".into()),
+                repository_hint: None,
+                worktree_hint: None,
+                workspace_resolution_kind: WorkspaceResolutionKind::Repository,
+                resolved_repository_instance_id: None,
+                resolved_worktree_instance_id: None,
+                repository_read_restrictions: None,
+                prospective_origin: None,
+                file_size: 400,
+                file_mtime_us: 1_765_184_400_000_000,
+                source_fingerprint: "fp-agy-1".into(),
+                source_revision: SourceRevision::parse("rev-agy-1").unwrap(),
+                parser_version: 1,
+                metadata_state: MetadataState::Indexed,
+            },
+        };
+        let first = capture_input(
+            &current,
+            user.as_bytes(),
+            0,
+            120,
+            SourceRevisionMode::Append,
+            None,
+            user_vis,
+        );
+        let rewound = capture_input(
+            &current,
+            user.as_bytes(),
+            240,
+            360,
+            SourceRevisionMode::Append,
+            None,
+            user_vis,
+        );
+        assert_eq!(first.source_kind, EvidenceSourceKind::AgySessionJsonl);
+        assert_eq!(first.identity_domain, evertrace_agy::AGY_IDENTITY_DOMAIN);
+        assert_eq!(first.adapter_manifest_ref, "agy-session-import-v1");
+        assert_eq!(
+            first.eligible_event_manifest_ref,
+            "agy-session-import-events-v1"
+        );
+        assert_eq!(first.source_record_identity.as_deref(), Some("bytes:0-120"));
+        assert_eq!(
+            rewound.source_record_identity.as_deref(),
+            Some("bytes:240-360")
+        );
+        assert_ne!(first.spool_record_id, rewound.spool_record_id);
+
+        // T6: AGY oversized scan (max_record_bytes = None) skips past >16 MiB lines cleanly,
+        // while Pi (Some(MAX_OVERSIZED_PI_RECORD_BYTES)) still rejects them as Unsupported.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("evertrace-agy-t6-{}", RequestId::new_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("huge.jsonl");
+        let payload_len = (MAX_OVERSIZED_PI_RECORD_BYTES as usize) + 64;
+        let mut huge = vec![b'a'; payload_len];
+        huge.push(b'\n');
+        huge.extend_from_slice(b"{\"type\":\"USER_INPUT\"}\n");
+        std::fs::write(&file, &huge).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let root = ConfinedRoot::open_external_source(&dir).unwrap();
+        let rel = Path::new("huge.jsonl");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let id = root.probe_regular_file(rel, deadline).unwrap().unwrap();
+        let mut pi_consumed = 0usize;
+        assert!(matches!(
+            scan_oversized_pi_line_end(
+                &root,
+                rel,
+                id,
+                0,
+                0,
+                0,
+                id.size,
+                Some(MAX_OVERSIZED_PI_RECORD_BYTES),
+                Vec::new(),
+                &mut pi_consumed,
+                payload_len + 128,
+                deadline,
+            ),
+            Err(SessionImportError::Unsupported)
+        ));
+        let mut agy_consumed = 0usize;
+        let found = scan_oversized_pi_line_end(
+            &root,
+            rel,
+            id,
+            0,
+            0,
+            0,
+            id.size,
+            None,
+            Vec::new(),
+            &mut agy_consumed,
+            payload_len + 128,
+            deadline,
+        )
+        .unwrap();
+        assert!(matches!(
+            found,
+            OversizedLineScan::Found { line_end, .. } if line_end == (payload_len + 1) as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_scan_save_failure_after_ingested_records_reports_committed_progress() {
+        use crate::session_import::{
+            SessionCatalogService, SessionImportAdminAction, SessionImportAdminService,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt, time::SystemTime};
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-import-oversized-save-full-{}",
+            RequestId::new_v7()
+        ));
+        let sessions = root.join("sessions/--non-repository--");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(root.join("sessions"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let session = "oversized-save-full-1";
+        let source = format!("session-pi:{session}");
+        let transcript = sessions.join(format!("2026-08-30T00-00-00-000Z_{session}.jsonl"));
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": session,
+            "timestamp": "2026-08-30T00:00:00Z",
+            "cwd": "/non-repository"
+        });
+        let msg = serde_json::json!({
+            "type": "message",
+            "id": "m1",
+            "timestamp": "2026-08-30T00:00:01Z",
+            "message": {"role": "user", "content": "earlier record before oversized line"}
+        });
+        let oversized = "x".repeat(MAX_RECORD_BYTES + 32 * 1024);
+        let content = format!("{header}\n{msg}\n{oversized}\n");
+        fs::write(&transcript, &content).unwrap();
+        fs::set_permissions(&transcript, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let report = crate::repository::observe_session_catalog_report(
+            transcript.to_str(),
+            session,
+            "oversized-save-full-test",
+            None,
+        )
+        .unwrap();
+        let (writer, actor) =
+            crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
+        let catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
+        catalog.refresh(&report).await.unwrap();
+        let report = Arc::new(RwLock::new(Some(report)));
+        let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64;
+        admin
+            .handle(
+                RequestId::new_v7(),
+                session,
+                SessionImportAdminAction::QueueImport,
+                now,
+            )
+            .await
+            .unwrap();
+        DeviceKeyStore::new(root.join("keys"))
+            .load_or_create()
+            .unwrap();
+
+        let worker =
+            SessionImportWorker::new(writer.clone(), test_runtime(&root), Arc::clone(&report))
+                .unwrap();
+        let dummy_id = ConfinedFileIdentity {
+            device: 1,
+            inode: 1,
+            size: 1,
+            mtime_seconds: 1,
+            mtime_nanoseconds: 0,
+            ctime_seconds: 1,
+            ctime_nanoseconds: 0,
+        };
+        {
+            let mut scans = worker.oversized_scans.lock().await;
+            for idx in 0..crate::maintenance::PER_LANE_LIMIT {
+                scans.insert(
+                    (format!("session-pi:full-{idx}"), ImportRangeKind::Whole),
+                    OversizedScanState {
+                        source_instance_id: Some(format!("session-pi:full-{idx}")),
+                        source_revision: SourceRevision::parse("rev-dummy").unwrap(),
+                        identity: dummy_id,
+                        line_start: 0,
+                        next_cursor: 1,
+                        scanned_bytes: 1,
+                        tail_anchor: Vec::new(),
+                        touched_at: Instant::now(),
+                    },
+                );
+            }
+        }
+
+        let budget = SessionImportBudget {
+            max_bytes: MAX_RECORD_BYTES + 8 * 1024,
+            max_records: 16,
+            max_work_time: Duration::from_millis(250),
+        };
+        let progress = worker.process_checkpoint(&source, budget).await.unwrap();
+        assert!(!progress.completed);
+        assert!(progress.records > 0);
+        assert!(progress.bytes > 0);
+
+        let after_err = writer
+            .session_import_context(&source)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_err.current.body_state, SessionBodyState::Partial);
+        let prefix_end = format!("{header}\n{msg}\n").len() as u64;
+        assert_eq!(
+            after_err.watermark.as_ref().map(|wm| wm.source_sequence),
+            Some(prefix_end)
+        );
+        assert!(
+            !worker
+                .oversized_scans
+                .lock()
+                .await
+                .contains_key(&(source.clone(), ImportRangeKind::Whole))
+        );
+
+        worker.oversized_scans.lock().await.clear();
+        let mut completed = false;
+        for _ in 0..8 {
+            if worker
+                .process_checkpoint(&source, budget)
+                .await
+                .unwrap()
+                .completed
+            {
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+        assert_eq!(
+            writer
+                .session_import_context(&source)
+                .await
+                .unwrap()
+                .unwrap()
+                .current
+                .body_state,
+            SessionBodyState::Imported
+        );
+
+        writer.shutdown().await.unwrap();
+        actor.await.unwrap().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_file(root.with_extension("maintenance.lock")).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn incomplete_at_eof_oversized_scans_evict_and_never_starve_ordinary_sessions() {
+        use crate::session_import::{
+            SessionCatalogService, SessionImportAdminAction, SessionImportAdminService,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt, time::SystemTime};
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-import-incomplete-evict-{}",
+            RequestId::new_v7()
+        ));
+        let sessions = root.join("sessions/--non-repository--");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(root.join("sessions"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let oversized_ids = [
+            "oversized-01",
+            "oversized-02",
+            "oversized-03",
+            "oversized-04",
+            "oversized-06",
+            "oversized-07",
+            "oversized-08",
+            "oversized-09",
+        ];
+        let ordinary_id = "oversized-05";
+        let write_pi_file = |id: &str, body_line: &str| {
+            let path = sessions.join(format!("2026-08-30T00-00-00-000Z_{id}.jsonl"));
+            let header = serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": id,
+                "timestamp": "2026-08-30T00:00:00Z",
+                "cwd": "/non-repository"
+            });
+            fs::write(&path, format!("{header}\n{body_line}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+
+        let incomplete_tail = "z".repeat(MAX_RECORD_BYTES + 16 * 1024);
+        let mut first_tx = None;
+        for id in oversized_ids {
+            let tx = write_pi_file(id, &incomplete_tail);
+            if first_tx.is_none() {
+                first_tx = Some(tx);
+            }
+        }
+        let first_tx = first_tx.unwrap();
+
+        let report = crate::repository::observe_session_catalog_report(
+            first_tx.to_str(),
+            oversized_ids[0],
+            "incomplete-eof-evict-test",
+            None,
+        )
+        .unwrap();
+        let (writer, actor) =
+            crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
+        let catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
+        catalog.refresh(&report).await.unwrap();
+        let report = Arc::new(RwLock::new(Some(report)));
+        let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64;
+        for id in oversized_ids {
+            admin
+                .handle(
+                    RequestId::new_v7(),
+                    id,
+                    SessionImportAdminAction::QueueImport,
+                    now,
+                )
+                .await
+                .unwrap();
+        }
+        DeviceKeyStore::new(root.join("keys"))
+            .load_or_create()
+            .unwrap();
+
+        let worker =
+            SessionImportWorker::new(writer.clone(), test_runtime(&root), Arc::clone(&report))
+                .unwrap();
+        let budget = SessionImportBudget {
+            max_bytes: MAX_RECORD_BYTES + 4 * 1024,
+            max_records: 16,
+            max_work_time: Duration::from_millis(250),
+        };
+        let (processed, retryable) = worker.process_queued_once(8, budget).await.unwrap();
+        assert_eq!(processed, 8);
+        assert!(retryable);
+        assert_eq!(worker.oversized_scans.lock().await.len(), 8);
+
+        let ordinary_msg = serde_json::json!({
+            "type": "message",
+            "id": "m-ord",
+            "timestamp": "2026-08-30T00:00:01Z",
+            "message": {"role": "user", "content": "ordinary queued session"}
+        });
+        write_pi_file(ordinary_id, &format!("{ordinary_msg}\n"));
+        catalog
+            .refresh(report.read().await.as_ref().unwrap())
+            .await
+            .unwrap();
+        admin
+            .handle(
+                RequestId::new_v7(),
+                ordinary_id,
+                SessionImportAdminAction::QueueImport,
+                now + 1,
+            )
+            .await
+            .unwrap();
+
+        let (_, _) = worker.process_queued_once(8, budget).await.unwrap();
+        let ordinary_ctx = writer
+            .session_import_context(&format!("session-pi:{ordinary_id}"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ordinary_ctx.current.body_state,
+            SessionBodyState::Imported,
+            "ordinary session must not be starved even with 8 active oversized scans"
+        );
+        assert_eq!(
+            worker.oversized_scans.lock().await.len(),
+            1,
+            "the 7 resumed IncompleteAtEof entries must be evicted from oversized_scans"
+        );
+
+        let (_, _) = worker.process_queued_once(8, budget).await.unwrap();
+        assert!(
+            worker.oversized_scans.lock().await.is_empty(),
+            "all IncompleteAtEof entries must be evicted from oversized_scans"
+        );
+        assert_eq!(
+            worker.eof_oversized_scans.lock().await.len(),
+            8,
+            "all 8 EOF cursors must remain preserved in eof_oversized_scans"
+        );
+
+        writer.shutdown().await.unwrap();
+        actor.await.unwrap().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_file(root.with_extension("maintenance.lock")).unwrap();
+    }
+
+    fn test_git(path: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_agy_repo_session(
+        writer: &WriterHandle,
+        repo_ws: &Path,
+        sid: &str,
+        rel: &str,
+        identity: ConfinedFileIdentity,
+        existing_repo: Option<(
+            evertrace_domain::ids::RepositoryId,
+            evertrace_domain::ids::WorktreeId,
+        )>,
+        prospective_origin: Option<evertrace_store::ProspectiveSourceOrigin>,
+        occurred_at_us: i64,
+    ) -> (
+        String,
+        (
+            evertrace_domain::ids::RepositoryId,
+            evertrace_domain::ids::WorktreeId,
+        ),
+    ) {
+        use evertrace_capture::CasDigest;
+        use evertrace_domain::{
+            ids::{RepositoryId, WorktreeId},
+            repository::{
+                GitObjectFormat, GitOperation, GitRegistrationState, PathObservation,
+                RepositoryInstance, SnapshotCaptureStatus, WorktreeInstance, WorktreeKind,
+                WorktreeLifecycle, WorktreeSnapshot,
+            },
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let location = crate::repository::workspace_git_location(repo_ws, deadline)
+            .unwrap()
+            .unwrap();
+        let ws_str = location.worktree_path.to_string_lossy().into_owned();
+        let (repo_id, wt_id, emit_repo) = match existing_repo {
+            Some((repo_id, wt_id)) => (repo_id, wt_id, false),
+            None => (RepositoryId::new_v7(), WorktreeId::new_v7(), true),
+        };
+        let obs_path = |p: String| PathObservation {
+            path: p,
+            first_observed_at_us: occurred_at_us,
+            last_observed_at_us: occurred_at_us,
+            evidence_refs: vec!["agy:test".into()],
+        };
+        let mut payloads = Vec::new();
+        if emit_repo {
+            let repo_inst = RepositoryInstance {
+                repository_id: repo_id,
+                repository_revision: 1,
+                predecessor_revision: None,
+                current_path: ws_str.clone(),
+                path_history: vec![obs_path(ws_str.clone())],
+                git_common_dir_path: Some(location.common_dir.to_string_lossy().into_owned()),
+                common_dir_filesystem: Some(location.common_dir_filesystem),
+                object_format: Some(GitObjectFormat::Sha1),
+                remote_fingerprints: Vec::new(),
+                derived_from: None,
+                identity_evidence_refs: vec!["agy:test".into()],
+                recorded_at_us: occurred_at_us,
+                user_disabled: false,
+                capability_state: None,
+            };
+            let wt_inst = WorktreeInstance {
+                worktree_instance_id: wt_id,
+                worktree_revision: 1,
+                predecessor_revision: None,
+                repository_instance_id: repo_id,
+                kind: WorktreeKind::Main,
+                lifecycle: WorktreeLifecycle::Active,
+                current_path: Some(ws_str.clone()),
+                path_history: vec![obs_path(ws_str.clone())],
+                git_admin_path_history: vec![obs_path(
+                    location.git_dir.to_string_lossy().into_owned(),
+                )],
+                git_registration_state: GitRegistrationState::Registered,
+                current_snapshot_id: prospective_origin
+                    .as_ref()
+                    .map(|origin| origin.snapshot_ref),
+                created_event_ref: "agy:test".into(),
+                terminal_event_ref: None,
+                recreated_from_worktree_instance_id: None,
+                recorded_at_us: occurred_at_us,
+            };
+            payloads.push(JournalPayload::RepositoryInstanceRecorded(Box::new(
+                repo_inst,
+            )));
+            payloads.push(JournalPayload::WorktreeInstanceRecorded(Box::new(wt_inst)));
+        }
+        if let Some(origin) = prospective_origin.as_ref() {
+            let snapshot = WorktreeSnapshot {
+                worktree_snapshot_id: origin.snapshot_ref,
+                worktree_instance_id: wt_id,
+                head_oid: None,
+                tree_oid: None,
+                branch_ref: Some("refs/heads/main".into()),
+                detached_head: false,
+                tracked_diff_digest: None,
+                index_digest: None,
+                untracked_manifest_digest: None,
+                relevant_anchor_digests: Vec::new(),
+                dependency_fingerprints: Vec::new(),
+                toolchain_fingerprint: None,
+                git_operation: GitOperation::None,
+                captured_at_us: occurred_at_us,
+                evidence_refs: vec!["agy:test".into()],
+                capture_status: SnapshotCaptureStatus::Complete,
+                omission_reasons: Vec::new(),
+            };
+            payloads.push(JournalPayload::WorktreeSnapshotRecorded(Box::new(snapshot)));
+        }
+        let source_key = format!("session-agy:{sid}");
+        let rev_str = CasDigest::for_protected_bytes(
+            format!("{}:{}", identity.device, identity.inode).as_bytes(),
+        )
+        .to_string();
+        let mtime_us = identity
+            .mtime_seconds
+            .checked_mul(1_000_000)
+            .unwrap()
+            .checked_add(i64::try_from(identity.mtime_nanoseconds / 1_000).unwrap())
+            .unwrap();
+        let metadata = evertrace_store::SessionMetadata {
+            source_path: rel.to_owned(),
+            source_format: AGY_SOURCE_FORMAT.into(),
+            started_at_us: Some(1_765_184_400_000_000),
+            ended_at_us: None,
+            host: Some("agy".into()),
+            model_profile: None,
+            workspace_hint: Some(ws_str),
+            repository_hint: None,
+            worktree_hint: None,
+            workspace_resolution_kind: WorkspaceResolutionKind::Repository,
+            resolved_repository_instance_id: Some(repo_id),
+            resolved_worktree_instance_id: Some(wt_id),
+            repository_read_restrictions: Some(vec![repo_id]),
+            prospective_origin,
+            file_size: identity.size,
+            file_mtime_us: mtime_us,
+            source_fingerprint: session_source_fingerprint(identity).to_string(),
+            source_revision: SourceRevision::parse(rev_str).unwrap(),
+            parser_version: 1,
+            metadata_state: MetadataState::Indexed,
+        };
+        payloads.push(JournalPayload::SessionImportEventRecorded(Box::new(
+            SessionImportEvent {
+                source_instance_id: Some(source_key.clone()),
+                session_id: sid.to_owned(),
+                revision: 1,
+                predecessor_revision: None,
+                occurred_at_us,
+                event: SessionImportEventKind::MetadataObserved {
+                    metadata: Box::new(metadata),
+                },
+            },
+        )));
+        let events = payloads
+            .into_iter()
+            .map(|payload| JournalEventDraft {
+                occurred_at_us,
+                source_kind: SourceKind::System,
+                scope: EventScope {
+                    session_id: Some(sid.to_owned()),
+                    ..EventScope::default()
+                },
+                causation_id: None,
+                correlation_id: None,
+                effective_config_hash: [28; 32],
+                algorithm_revision: "session_import_test".into(),
+                payload,
+            })
+            .collect();
+        let command = JournalCommand::new(CommandId::new_v7(), events).unwrap();
+        writer.commit(command, occurred_at_us).await.unwrap();
+        (source_key, (repo_id, wt_id))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agy_eof_oversized_scan_waits_without_churn_and_resumes_from_tail_anchor() {
+        use crate::session_import::{
+            SessionCatalogService, SessionImportAdminAction, SessionImportAdminService,
+        };
+        use std::{
+            fs,
+            io::{Seek, SeekFrom, Write},
+            os::unix::fs::PermissionsExt,
+            time::SystemTime,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-import-agy-eof-resume-{}",
+            RequestId::new_v7()
+        ));
+        let repo_ws = root.join("repo");
+        let gem_dir = root.join(".gemini");
+        let app_dir = gem_dir.join("antigravity");
+        let brain = app_dir.join("brain");
+        let config_dir = gem_dir.join("config");
+        let cli_dir = gem_dir.join("antigravity-cli");
+        for dir in [
+            &root,
+            &repo_ws,
+            &gem_dir,
+            &app_dir,
+            &brain,
+            &config_dir,
+            &cli_dir,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        test_git(&repo_ws, &["init", "-q", "-b", "main"]);
+        test_git(&repo_ws, &["commit", "--allow-empty", "-qm", "init"]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let location = crate::repository::workspace_git_location(&repo_ws, deadline)
+            .unwrap()
+            .unwrap();
+        let ws_str = location.worktree_path.to_string_lossy().into_owned();
+        let settings = cli_dir.join("settings.json");
+        fs::write(
+            &settings,
+            serde_json::to_vec(&serde_json::json!({ "trustedWorkspaces": [&ws_str] })).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let sid_a = "66666666-2578-4c43-856c-b2f85c301c23";
+        let logs_a = brain.join(sid_a).join(".system_generated/logs");
+        fs::create_dir_all(&logs_a).unwrap();
+        fs::set_permissions(brain.join(sid_a), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            brain.join(sid_a).join(".system_generated"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(&logs_a, fs::Permissions::from_mode(0o700)).unwrap();
+        let tx_a = logs_a.join("transcript.jsonl");
+        let rel_a = format!("{sid_a}/.system_generated/logs/transcript.jsonl");
+
+        let line0 = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:00Z",
+            "content": "initial agy prompt"
+        })
+        .to_string();
+        let incomplete_tail = format!(
+            "{{\"step_index\":1,\"content\":\"{}TAIL_ANCHOR_MARKER_64",
+            "x".repeat(MAX_RECORD_BYTES + 16 * 1024)
+        );
+        fs::write(&tx_a, format!("{line0}\n{incomplete_tail}")).unwrap();
+        fs::set_permissions(&tx_a, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut report =
+            crate::repository::observe_session_catalog_report(tx_a.to_str(), sid_a, "eof-a", None)
+                .unwrap();
+        report.merge_verified_agy_config_root(&config_dir).unwrap();
+        let confined = ConfinedRoot::open_external_source(&brain).unwrap();
+        let id_a0 = confined
+            .probe_regular_file(Path::new(&rel_a), deadline)
+            .unwrap()
+            .unwrap();
+
+        let (writer, actor) =
+            crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
+        let (source_a, repo_ids) =
+            seed_agy_repo_session(&writer, &repo_ws, sid_a, &rel_a, id_a0, None, None, 1).await;
+        let catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
+        let report = Arc::new(RwLock::new(Some(report)));
+        let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64;
+        admin
+            .handle(
+                RequestId::new_v7(),
+                sid_a,
+                SessionImportAdminAction::QueueImport,
+                now,
+            )
+            .await
+            .unwrap();
+        DeviceKeyStore::new(root.join("keys"))
+            .load_or_create()
+            .unwrap();
+        let worker =
+            SessionImportWorker::new(writer.clone(), test_runtime(&root), Arc::clone(&report))
+                .unwrap();
+        let budget = SessionImportBudget {
+            max_bytes: id_a0.size as usize + 4096,
+            max_records: 16,
+            max_work_time: Duration::from_millis(250),
+        };
+
+        // 1. Checkpoint 1 commits line0 and hits EOF inside incomplete_tail.
+        let p1 = worker.process_checkpoint(&source_a, budget).await.unwrap();
+        assert_eq!(p1.records, 1);
+        assert!(!p1.completed);
+        assert!(worker.oversized_scans.lock().await.is_empty());
+        {
+            let eof_scans = worker.eof_oversized_scans.lock().await;
+            let saved = eof_scans
+                .get(&(source_a.clone(), ImportRangeKind::Whole))
+                .expect("EOF scan cursor must be saved");
+            assert_eq!(saved.next_cursor, id_a0.size);
+            assert_eq!(saved.tail_anchor.len(), OVERSIZED_TAIL_ANCHOR_BYTES);
+            assert!(saved.tail_anchor.ends_with(b"TAIL_ANCHOR_MARKER_64"));
+        }
+
+        // 2. Unchanged EOF: process_queued_once excludes from priority, retryable == false,
+        //    0 journal writes; direct process_checkpoint returns Budget with 0 journal writes.
+        let frontier_before = writer
+            .session_import_context(&source_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .frontier;
+        let (processed, retryable) = worker.process_queued_once(8, budget).await.unwrap();
+        assert_eq!(processed, 0);
+        assert!(!retryable);
+        assert_eq!(
+            writer
+                .session_import_context(&source_a)
+                .await
+                .unwrap()
+                .unwrap()
+                .frontier,
+            frontier_before
+        );
+        let direct_err = worker
+            .process_checkpoint(&source_a, budget)
+            .await
+            .unwrap_err();
+        assert_eq!(direct_err, SessionImportError::Budget);
+        assert_eq!(
+            writer
+                .session_import_context(&source_a)
+                .await
+                .unwrap()
+                .unwrap()
+                .frontier,
+            frontier_before
+        );
+
+        // 3. Append '\n' + valid AGY record, refresh catalog, resume from next_cursor.
+        let line2 = serde_json::json!({
+            "step_index": 2,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:05Z",
+            "content": "resumed after oversized eof"
+        })
+        .to_string();
+        let appended_tail = format!("\n{line2}\n");
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&tx_a).unwrap();
+            f.write_all(appended_tail.as_bytes()).unwrap();
+            f.flush().unwrap();
+        }
+        catalog
+            .refresh(report.read().await.as_ref().unwrap())
+            .await
+            .unwrap();
+        let p2 = worker.process_checkpoint(&source_a, budget).await.unwrap();
+        assert!(p2.completed);
+        assert_eq!(p2.records, 2);
+        assert_eq!(
+            p2.bytes,
+            appended_tail.len(),
+            "checkpoint 2 must read only appended tail from next_cursor"
+        );
+        let ctx_a = writer
+            .session_import_context(&source_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctx_a.current.body_state, SessionBodyState::Imported);
+        assert!(worker.oversized_scans.lock().await.is_empty());
+        assert!(worker.eof_oversized_scans.lock().await.is_empty());
+
+        // 4. Same-inode prefix rewrite inside tail_anchor marks SourceReplaced.
+        let sid_b = "77777777-2578-4c43-856c-b2f85c301c23";
+        let logs_b = brain.join(sid_b).join(".system_generated/logs");
+        fs::create_dir_all(&logs_b).unwrap();
+        fs::set_permissions(brain.join(sid_b), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            brain.join(sid_b).join(".system_generated"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(&logs_b, fs::Permissions::from_mode(0o700)).unwrap();
+        let tx_b = logs_b.join("transcript.jsonl");
+        let rel_b = format!("{sid_b}/.system_generated/logs/transcript.jsonl");
+        fs::write(&tx_b, format!("{line0}\n{incomplete_tail}")).unwrap();
+        fs::set_permissions(&tx_b, fs::Permissions::from_mode(0o600)).unwrap();
+        let id_b0 = confined
+            .probe_regular_file(Path::new(&rel_b), deadline)
+            .unwrap()
+            .unwrap();
+        let (source_b, _) = seed_agy_repo_session(
+            &writer,
+            &repo_ws,
+            sid_b,
+            &rel_b,
+            id_b0,
+            Some(repo_ids),
+            None,
+            2,
+        )
+        .await;
+        admin
+            .handle(
+                RequestId::new_v7(),
+                sid_b,
+                SessionImportAdminAction::QueueImport,
+                now + 1,
+            )
+            .await
+            .unwrap();
+        let pb1 = worker.process_checkpoint(&source_b, budget).await.unwrap();
+        assert_eq!(pb1.records, 1);
+        assert!(
+            worker
+                .eof_oversized_scans
+                .lock()
+                .await
+                .contains_key(&(source_b.clone(), ImportRangeKind::Whole))
+        );
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&tx_b).unwrap();
+            f.seek(SeekFrom::Start(id_b0.size - 16)).unwrap();
+            f.write_all(b"REWRITTEN_PREFIX").unwrap();
+            f.seek(SeekFrom::End(0)).unwrap();
+            f.write_all(appended_tail.as_bytes()).unwrap();
+            f.flush().unwrap();
+        }
+        catalog
+            .refresh(report.read().await.as_ref().unwrap())
+            .await
+            .unwrap();
+        let rewrite_err = worker
+            .process_checkpoint(&source_b, budget)
+            .await
+            .unwrap_err();
+        assert_eq!(rewrite_err, SessionImportError::Changed);
+        let ctx_b = writer
+            .session_import_context(&source_b)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ctx_b.current.body_state, SessionBodyState::SourceReplaced);
+
+        // 5. Verify MAX_EOF_OVERSIZED_SCANS capacity bound evicts oldest touched_at.
+        let now_inst = Instant::now();
+        for idx in 0..=MAX_EOF_OVERSIZED_SCANS {
+            let state = OversizedScanState {
+                source_instance_id: Some(format!("session-agy:evict-{idx}")),
+                source_revision: ctx_b.current.metadata.source_revision.clone(),
+                identity: id_b0,
+                line_start: 0,
+                next_cursor: 10 + idx as u64,
+                scanned_bytes: 10,
+                tail_anchor: vec![b'a'; 8],
+                touched_at: now_inst + Duration::from_millis(idx as u64),
+            };
+            assert!(
+                worker
+                    .save_eof_oversized_scan(
+                        (format!("session-agy:evict-{idx}"), ImportRangeKind::Whole),
+                        state,
+                    )
+                    .await
+            );
+        }
+        let eof_scans = worker.eof_oversized_scans.lock().await;
+        assert_eq!(eof_scans.len(), MAX_EOF_OVERSIZED_SCANS);
+        assert!(!eof_scans.contains_key(&("session-agy:evict-0".into(), ImportRangeKind::Whole)));
+        assert!(eof_scans.contains_key(&(
+            format!("session-agy:evict-{MAX_EOF_OVERSIZED_SCANS}"),
+            ImportRangeKind::Whole,
+        )));
+        drop(eof_scans);
+
+        writer.shutdown().await.unwrap();
+        actor.await.unwrap().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_file(root.with_extension("maintenance.lock")).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_origin_worker_resumes_fence_scan_across_checkpoints_and_preserves_closed_flag()
+    {
+        use crate::session_import::{
+            SessionCatalogService, SessionImportAdminAction, SessionImportAdminService,
+        };
+        use evertrace_domain::ids::WorktreeSnapshotId;
+        use evertrace_store::ProspectiveSourceOrigin;
+        use std::{fs, io::Write, os::unix::fs::PermissionsExt, time::SystemTime};
+
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-import-closed-fence-worker-{}",
+            RequestId::new_v7()
+        ));
+        let repo_ws = root.join("repo");
+        let gem_dir = root.join(".gemini");
+        let app_dir = gem_dir.join("antigravity");
+        let brain = app_dir.join("brain");
+        let config_dir = gem_dir.join("config");
+        let cli_dir = gem_dir.join("antigravity-cli");
+        let sid = "88888888-2578-4c43-856c-b2f85c301c23";
+        let logs = brain.join(sid).join(".system_generated/logs");
+        for dir in [
+            &root,
+            &repo_ws,
+            &gem_dir,
+            &app_dir,
+            &brain,
+            &config_dir,
+            &cli_dir,
+            &brain.join(sid),
+            &brain.join(sid).join(".system_generated"),
+            &logs,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        test_git(&repo_ws, &["init", "-q", "-b", "main"]);
+        test_git(&repo_ws, &["commit", "--allow-empty", "-qm", "init"]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let location = crate::repository::workspace_git_location(&repo_ws, deadline)
+            .unwrap()
+            .unwrap();
+        let ws_str = location.worktree_path.to_string_lossy().into_owned();
+        let settings = cli_dir.join("settings.json");
+        fs::write(
+            &settings,
+            serde_json::to_vec(&serde_json::json!({ "trustedWorkspaces": [&ws_str] })).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let tx = logs.join("transcript.jsonl");
+        let rel = format!("{sid}/.system_generated/logs/transcript.jsonl");
+        let line0 = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:00Z",
+            "content": "prefix record"
+        })
+        .to_string();
+        let partial_span_head = concat!(
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",",
+            "\"status\":\"DONE\",\"created_at\":\"2026-12-08T09:00:01Z\",\"content\":\"head"
+        );
+        fs::write(&tx, format!("{line0}\n{partial_span_head}")).unwrap();
+        fs::set_permissions(&tx, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut report =
+            crate::repository::observe_session_catalog_report(tx.to_str(), sid, "fence-w", None)
+                .unwrap();
+        report.merge_verified_agy_config_root(&config_dir).unwrap();
+        let confined = ConfinedRoot::open_external_source(&brain).unwrap();
+        let id0 = confined
+            .probe_regular_file(Path::new(&rel), deadline)
+            .unwrap()
+            .unwrap();
+        let observed_end = id0.size;
+
+        let (writer, actor) =
+            crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
+        let (source_key, _) = seed_agy_repo_session(
+            &writer,
+            &repo_ws,
+            sid,
+            &rel,
+            id0,
+            None,
+            Some(ProspectiveSourceOrigin {
+                snapshot_ref: WorktreeSnapshotId::new_v7(),
+                observed_end,
+                record_start: None,
+                closed: true,
+            }),
+            1,
+        )
+        .await;
+        let catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
+        let report = Arc::new(RwLock::new(Some(report)));
+        let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64;
+        admin
+            .handle(
+                RequestId::new_v7(),
+                sid,
+                SessionImportAdminAction::QueueImport,
+                now,
+            )
+            .await
+            .unwrap();
+        DeviceKeyStore::new(root.join("keys"))
+            .load_or_create()
+            .unwrap();
+        let worker =
+            SessionImportWorker::new(writer.clone(), test_runtime(&root), Arc::clone(&report))
+                .unwrap();
+        let budget = SessionImportBudget {
+            max_bytes: 256 * 1024,
+            max_records: 16,
+            max_work_time: Duration::from_millis(250),
+        };
+
+        // Checkpoint 1: closed origin with no '\n' after observed_end caches fence progress.
+        let p1 = worker
+            .process_checkpoint(&source_key, budget)
+            .await
+            .unwrap();
+        assert_eq!(
+            p1,
+            SessionImportProgress {
+                records: 0,
+                bytes: 0,
+                completed: false,
+            }
+        );
+        let ctx1 = writer
+            .session_import_context(&source_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let origin1 = ctx1.current.metadata.prospective_origin.unwrap();
+        assert!(origin1.closed);
+        assert_eq!(origin1.record_start, None);
+
+        // Checkpoint 2: append more partial bytes without '\n', refresh catalog, still pending.
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&tx).unwrap();
+            f.write_all(&vec![b'y'; 64 * 1024]).unwrap();
+            f.flush().unwrap();
+        }
+        catalog
+            .refresh(report.read().await.as_ref().unwrap())
+            .await
+            .unwrap();
+        let p2 = worker
+            .process_checkpoint(&source_key, budget)
+            .await
+            .unwrap();
+        assert_eq!(
+            p2,
+            SessionImportProgress {
+                records: 0,
+                bytes: 0,
+                completed: false,
+            }
+        );
+
+        // Checkpoint 3: append closing quote/brace/newline + suffix record, resolving record_start.
+        let line2 = serde_json::json!({
+            "step_index": 2,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-08T09:00:05Z",
+            "content": "suffix record after closed origin"
+        })
+        .to_string();
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&tx).unwrap();
+            f.write_all(b"\"}\n").unwrap();
+            f.flush().unwrap();
+        }
+        let expected_fence = confined
+            .probe_regular_file(Path::new(&rel), deadline)
+            .unwrap()
+            .unwrap()
+            .size;
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&tx).unwrap();
+            f.write_all(format!("{line2}\n").as_bytes()).unwrap();
+            f.flush().unwrap();
+        }
+        catalog
+            .refresh(report.read().await.as_ref().unwrap())
+            .await
+            .unwrap();
+        let p3 = worker
+            .process_checkpoint(&source_key, budget)
+            .await
+            .unwrap();
+        assert_eq!(
+            p3,
+            SessionImportProgress {
+                records: 0,
+                bytes: 0,
+                completed: false,
+            }
+        );
+        let ctx3 = writer
+            .session_import_context(&source_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let origin3 = ctx3.current.metadata.prospective_origin.unwrap();
+        assert!(origin3.closed);
+        assert_eq!(origin3.record_start, Some(expected_fence));
+
+        // Subsequent checkpoints import both HistoricalPrefix and approved AGY ProspectiveSuffix.
+        let mut completed = false;
+        for _ in 0..8 {
+            if worker
+                .process_checkpoint(&source_key, budget)
+                .await
+                .unwrap()
+                .completed
+            {
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+        let final_ctx = writer
+            .session_import_context(&source_key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_ctx.current.body_state, SessionBodyState::Imported);
+        let final_origin = final_ctx.current.metadata.prospective_origin.unwrap();
+        assert!(final_origin.closed);
+        assert_eq!(final_origin.record_start, Some(expected_fence));
+
+        writer.shutdown().await.unwrap();
+        actor.await.unwrap().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_file(root.with_extension("maintenance.lock")).unwrap();
     }
 }

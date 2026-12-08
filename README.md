@@ -1,6 +1,6 @@
 # EverTrace
 
-Local-first memory for coding and research agents. The current host adapter targets Codex.
+Local-first memory for coding and research agents. Current host adapters target Codex, Pi, and Antigravity (AGY).
 
 English | [简体中文](README.zh-CN.md)
 
@@ -109,7 +109,9 @@ Do not overwrite binaries in an existing installation: use the [guarded upgrade 
 
 Do not run the EverTrace installer as root.
 
-Installation changes managed host configuration and may enable a user service; it is a separate, explicit step.
+Installation changes managed host configuration and may enable a user service; it is a separate, explicit step
+(including `--install --host agy` for Antigravity, which installs a standalone native plugin under
+`~/.gemini/config/plugins/evertrace/` without editing `config.json`; see [Getting started](docs/getting-started.md)).
 
 ## What “available” does and does not mean
 

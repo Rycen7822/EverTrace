@@ -154,7 +154,9 @@ pub struct SessionImportPrefixPage {
 }
 
 pub fn is_session_import_source(instance: &str) -> bool {
-    instance.starts_with("session-rollout:") || instance.starts_with("session-pi:")
+    instance.starts_with("session-rollout:")
+        || instance.starts_with("session-pi:")
+        || instance.starts_with("session-agy:")
 }
 
 /// Returns `true` when `(observation, receipt)` is a verified weak session-transcript
@@ -193,6 +195,11 @@ pub fn is_weak_session_import_observation(
                 "pi-session-jsonl-v1",
                 "pi-session-import-v1",
                 "pi-session-import-events-v1",
+            ) | (
+                evertrace_domain::evidence::EvidenceSourceKind::AgySessionJsonl,
+                "agy-transcript-jsonl-v1",
+                "agy-session-import-v1",
+                "agy-session-import-events-v1",
             )
         )
         && receipt.source_ref.strip_prefix("session:") == Some(receipt.source_session_ref.as_str())
@@ -981,11 +988,12 @@ fn valid_source_instance(session: &str, source: Option<&str>) -> bool {
             })
             || source
                 .strip_prefix("session-pi:")
-                .is_some_and(|id| id == session && valid_pi_session_id(id))
+                .or_else(|| source.strip_prefix("session-agy:"))
+                .is_some_and(|id| id == session && valid_native_session_id(id))
     })
 }
 
-fn valid_pi_session_id(value: &str) -> bool {
+fn valid_native_session_id(value: &str) -> bool {
     let bytes = value.as_bytes();
     (1..=128).contains(&bytes.len())
         && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
@@ -1631,8 +1639,31 @@ mod tests {
         assert!(is_session_import_source(
             "session-pi:019d0000-0000-7000-8000-000000000001"
         ));
+        assert!(is_session_import_source(
+            "session-agy:019d0000-0000-7000-8000-000000000001"
+        ));
         assert!(is_session_import_source(TEST_SOURCE_INSTANCE));
         assert!(!is_session_import_source("other:session-a"));
+
+        let agy_id = "019d0000-0000-7000-8000-00000000a001";
+        let agy_source = format!("session-agy:{agy_id}");
+        let mut agy_meta = metadata(&digest, &digest);
+        agy_meta.source_format = "agy_transcript_jsonl_v1".into();
+        agy_meta.source_path = format!("{agy_id}/.system_generated/logs/transcript.jsonl");
+        let agy_observed = SessionImportEvent {
+            source_instance_id: Some(agy_source.clone()),
+            session_id: agy_id.into(),
+            revision: 1,
+            predecessor_revision: None,
+            occurred_at_us: 1,
+            event: SessionImportEventKind::MetadataObserved {
+                metadata: Box::new(agy_meta),
+            },
+        };
+        let agy_current = apply_session_event(None, &agy_observed, 1).unwrap();
+        assert_eq!(agy_current.source_instance(), agy_source);
+        let agy_row = current_row(&agy_current, 1).unwrap();
+        assert_eq!(restore_current(&agy_row).unwrap(), Some(agy_current));
 
         for session_id in [
             "019d0000-0000-7000-8000-000000000001",
@@ -1661,7 +1692,9 @@ mod tests {
 
         for (session_id, source) in [
             ("session-a", "session-pi:session-b"),
+            ("session-a", "session-agy:session-b"),
             ("../bad", "session-pi:../bad"),
+            ("../bad", "session-agy:../bad"),
             ("-leading", "session-pi:-leading"),
             ("trailing-", "session-pi:trailing-"),
         ] {

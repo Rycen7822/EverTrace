@@ -51,10 +51,21 @@ pub async fn system_diagnostics(
     }
 }
 
-pub fn explain_live_host() {
-    eprintln!(
-        "Live Host canary uses normal Host configuration/auth/provider and normal trust. Existing third-party Hook/notify/MCP behavior is not guaranteed side-effect-free; the fixed EverTrace task requests no business writes and changes no trust or installation."
-    );
+pub fn explain_host_check(simulated_local_smoke: bool) {
+    if simulated_local_smoke {
+        eprintln!(concat!(
+            "Antigravity (AGY) host refresh runs a simulated local smoke test by invoking ",
+            "evertrace-hook directly with synthetic AGY events and verifying MCP binding ",
+            "round-trips; it does not start Antigravity or observe live plugin loading/delivery. ",
+            "Start a new Antigravity session to verify actual host delivery."
+        ));
+    } else {
+        eprintln!(concat!(
+            "Live Host canary uses normal Host configuration/auth/provider and normal trust. ",
+            "Existing third-party Hook/notify/MCP behavior is not guaranteed side-effect-free; ",
+            "the fixed EverTrace task requests no business writes and changes no trust or installation."
+        ));
+    }
 }
 
 pub async fn run_host_canary(
@@ -87,6 +98,7 @@ pub async fn run_host_canary(
 pub async fn run_registered_host_canary(
     socket: &Path,
     host_id: &str,
+    host_config: Option<&Path>,
 ) -> Result<evertrace_protocol::dto::HostCanaryDiagnostic, ProtocolError> {
     let mut client = LocalClient::connect(
         socket,
@@ -101,6 +113,7 @@ pub async fn run_registered_host_canary(
             Command::RunRegisteredHostCanary(
                 evertrace_protocol::command::RunRegisteredHostCanaryCommand {
                     host_id: host_id.to_owned(),
+                    host_config: host_config.map(|path| path.to_string_lossy().into_owned()),
                 },
             ),
         )

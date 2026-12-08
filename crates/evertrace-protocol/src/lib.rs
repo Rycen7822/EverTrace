@@ -13,8 +13,11 @@ pub mod mcp;
 pub mod notification;
 pub mod response;
 
+pub const MAX_PENDING_MCP_RETURNS: usize = 64;
+
 #[cfg(feature = "runtime")]
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -327,7 +330,7 @@ where
         options.frame_timeout,
     )
     .await?;
-    let mut pending_mcp_return = None;
+    let mut pending_mcp_returns = VecDeque::new();
     loop {
         let message = tokio::select! {
             result = async {
@@ -394,12 +397,12 @@ where
             let mut context = connection_context.clone();
             let search = matches!(&command.command, Command::McpCall(call) if call.input.action == mcp::McpAction::Search);
             if let Command::McpReturned { request_id } = &command.command {
-                if pending_mcp_return
-                    .as_ref()
-                    .is_some_and(|(sent_id, _)| sent_id == request_id)
-                    && context.client_kind == dto::ClientKind::Mcp
+                if context.client_kind == dto::ClientKind::Mcp
+                    && let Some(pos) = pending_mcp_returns
+                        .iter()
+                        .position(|(sent_id, _)| sent_id == request_id)
                 {
-                    context.mcp_returned = pending_mcp_return.take();
+                    context.mcp_returned = pending_mcp_returns.remove(pos);
                 } else {
                     send_wire_error(
                         &mut stream,
@@ -411,8 +414,8 @@ where
                     .await?;
                     continue;
                 }
-            } else {
-                pending_mcp_return = None;
+            } else if !matches!(&command.command, Command::McpCall(_)) {
+                pending_mcp_returns.clear();
             }
             let durable_web_action = context.client_kind == dto::ClientKind::Web
                 && command.command.is_durable_web_action();
@@ -545,7 +548,12 @@ where
                 options.frame_timeout,
             )
             .await?;
-            pending_mcp_return = returned;
+            if let Some(entry) = returned {
+                if pending_mcp_returns.len() >= MAX_PENDING_MCP_RETURNS {
+                    pending_mcp_returns.pop_front();
+                }
+                pending_mcp_returns.push_back(entry);
+            }
         }
     }
 }

@@ -5,11 +5,11 @@
 
 use std::path::{Path, PathBuf};
 
-use evertrace_codex::inventory::InventoryParseError;
+use evertrace_codex::{binding::normalize_lexical_absolute, inventory::InventoryParseError};
 use evertrace_domain::inventory::{InventoryAssetKind, InventorySourceScope};
 use serde_json::Value;
 
-use crate::trust::{PiProjectTrustEvidence, normalize_lexical_absolute};
+use crate::trust::PiProjectTrustEvidence;
 
 pub const PI_CONTEXT_FILENAMES: &[&str] = &[
     "AGENTS.override.md",

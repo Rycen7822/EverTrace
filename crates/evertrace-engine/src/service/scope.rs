@@ -107,8 +107,12 @@ fn resolve_anchor(
     match (&binding.anchor, binding.mechanism, &binding.workspace) {
         (Some(anchor), McpScopeMechanism::ExactClaim | McpScopeMechanism::ConnectionScoped, _) => {
             anchor.validate().ok()?;
+            let effective_cwd = binding.effective_cwd(client_cwd);
+            if !valid_lexical_absolute_path(effective_cwd) {
+                return None;
+            }
             let active = exact_anchor(snapshot, anchor, binding.mechanism).or_else(|| {
-                let mut read = cwd_anchor(snapshot, client_cwd)?;
+                let mut read = cwd_anchor(snapshot, effective_cwd)?;
                 read.session_id = Some(anchor.session_id.clone());
                 Some(read)
             });
@@ -487,6 +491,7 @@ mod tests {
         McpResolvedScope {
             workspace,
             anchor: None,
+            bound_cwd: None,
             mechanism,
             repository_report: None,
             inventory_host: None,
@@ -751,6 +756,7 @@ mod tests {
         let exact = McpResolvedScope {
             workspace: PublicWorkspace::Active,
             anchor: Some(anchor.clone()),
+            bound_cwd: None,
             mechanism: McpScopeMechanism::ExactClaim,
             repository_report: None,
             inventory_host: None,
@@ -766,6 +772,7 @@ mod tests {
             &McpResolvedScope {
                 workspace: PublicWorkspace::Repository(repository_id),
                 anchor: Some(anchor),
+                bound_cwd: None,
                 mechanism: McpScopeMechanism::ExactClaim,
                 repository_report: None,
                 inventory_host: None,
@@ -786,6 +793,7 @@ mod tests {
             let binding = McpResolvedScope {
                 workspace: PublicWorkspace::Active,
                 anchor: Some(anchor),
+                bound_cwd: None,
                 mechanism: McpScopeMechanism::ExactClaim,
                 repository_report: None,
                 inventory_host: None,
@@ -832,6 +840,7 @@ mod tests {
         let binding = |anchor: BindingAnchor| McpResolvedScope {
             workspace: PublicWorkspace::Active,
             anchor: Some(anchor),
+            bound_cwd: None,
             mechanism: McpScopeMechanism::ExactClaim,
             repository_report: None,
             inventory_host: None,
@@ -876,10 +885,134 @@ mod tests {
         let binding = McpResolvedScope {
             workspace: PublicWorkspace::Active,
             anchor: Some(anchor),
+            bound_cwd: None,
             mechanism: McpScopeMechanism::ExactClaim,
             repository_report: None,
             inventory_host: None,
         };
         assert!(resolve_query_anchor(&snapshot, &binding, "/cwd").is_none());
+    }
+
+    #[test]
+    fn shared_mcp_connection_resolves_consecutive_bound_cwds_without_cross_repo_leakage() {
+        use super::super::{McpBindingAuthority, McpBindingIssue};
+        use evertrace_capture::DeviceKeyStore;
+        use evertrace_codex::binding::{BINDING_PROTOCOL_REVISION, CanonicalBindingCall};
+
+        let key_dir =
+            std::env::temp_dir().join(format!("evertrace-scope-key-{}", RevisionId::new_v7()));
+        let key = DeviceKeyStore::new(&key_dir).load_or_create().unwrap();
+        std::fs::remove_dir_all(key_dir).unwrap();
+        let authority = McpBindingAuthority::new(key);
+
+        let plugin_cwd = "/home/u/.gemini/config/plugins/evertrace";
+        authority.pin_client_cwd("agy-shared", plugin_cwd).unwrap();
+
+        let repo_a = RepositoryId::new_v7();
+        let wt_a = WorktreeId::new_v7();
+        let repo_b = RepositoryId::new_v7();
+        let wt_b = WorktreeId::new_v7();
+        let snapshot = ProjectionSnapshot {
+            frontier: 4,
+            rows: vec![
+                row(
+                    "repo-a",
+                    "repository",
+                    JournalPayload::RepositoryInstanceRecorded(Box::new(repository(
+                        repo_a,
+                        "/workspace/repo-a",
+                    ))),
+                ),
+                row(
+                    "wt-a",
+                    "worktree",
+                    JournalPayload::WorktreeInstanceRecorded(Box::new(worktree(
+                        wt_a,
+                        repo_a,
+                        "/workspace/repo-a",
+                    ))),
+                ),
+                row(
+                    "repo-b",
+                    "repository",
+                    JournalPayload::RepositoryInstanceRecorded(Box::new(repository(
+                        repo_b,
+                        "/workspace/repo-b",
+                    ))),
+                ),
+                row(
+                    "wt-b",
+                    "worktree",
+                    JournalPayload::WorktreeInstanceRecorded(Box::new(worktree(
+                        wt_b,
+                        repo_b,
+                        "/workspace/repo-b",
+                    ))),
+                ),
+            ],
+        };
+
+        let call = |workspace: &str, input: &str| CanonicalBindingCall {
+            action: "search".into(),
+            workspace: workspace.into(),
+            input: input.into(),
+            refs: Vec::new(),
+        };
+        let issue = |session: &str, input: &str, bound_cwd: &str| McpBindingIssue {
+            session_id: session.into(),
+            turn_id: "step-1".into(),
+            tool_use_id: format!("tool-{session}"),
+            agent_id: None,
+            bound_cwd: Some(bound_cwd.into()),
+            action: "search".into(),
+            workspace: "@active".into(),
+            input: input.into(),
+            refs: Vec::new(),
+            launcher_protocol_revision: BINDING_PROTOCOL_REVISION,
+        };
+
+        let unbound = authority.resolve(&call("@active", "before")).unwrap();
+        assert!(resolve_query_anchor(&snapshot, &unbound, plugin_cwd).is_none());
+
+        let grant_a = authority
+            .issue(issue("session-a", "q-a", "/workspace/repo-a/src"))
+            .unwrap();
+        let grant_b = authority
+            .issue(issue("session-b", "q-b", "/workspace/repo-b/pkg"))
+            .unwrap();
+
+        let scope_a = authority
+            .resolve(&call(&grant_a.bound_workspace, "q-a"))
+            .unwrap();
+        let anchor_a = resolve_query_anchor(&snapshot, &scope_a, plugin_cwd).unwrap();
+        assert_eq!(anchor_a.repository_id, Some(repo_a));
+        assert_eq!(anchor_a.worktree_id, Some(wt_a));
+        assert_eq!(anchor_a.session_id.as_deref(), Some("session-a"));
+
+        let scope_b = authority
+            .resolve(&call(&grant_b.bound_workspace, "q-b"))
+            .unwrap();
+        let anchor_b = resolve_query_anchor(&snapshot, &scope_b, plugin_cwd).unwrap();
+        assert_eq!(anchor_b.repository_id, Some(repo_b));
+        assert_eq!(anchor_b.worktree_id, Some(wt_b));
+        assert_eq!(anchor_b.session_id.as_deref(), Some("session-b"));
+
+        let after = authority.resolve(&call("@active", "after")).unwrap();
+        assert!(resolve_query_anchor(&snapshot, &after, plugin_cwd).is_none());
+
+        let conn_scoped = McpResolvedScope {
+            workspace: PublicWorkspace::Active,
+            anchor: Some(BindingAnchor {
+                session_id: "session-a".into(),
+                turn_id: "step-1".into(),
+                tool_use_id: "tool-a".into(),
+                agent_id: None,
+            }),
+            bound_cwd: Some("/workspace/repo-a".into()),
+            mechanism: McpScopeMechanism::ConnectionScoped,
+            repository_report: None,
+            inventory_host: None,
+        };
+        assert!(resolve_query_anchor(&snapshot, &conn_scoped, plugin_cwd).is_none());
     }
 }

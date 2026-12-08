@@ -27,6 +27,11 @@ pub(super) struct PrepareCaptureContext<'a> {
     pub(super) target_path: &'a std::path::Path,
     pub(super) pinned_root: &'a evertrace_capture::ConfinedRoot,
     pub(super) protected_target_paths: Vec<std::path::PathBuf>,
+    pub(super) allow_absent_targets: bool,
+    pub(super) pre_git_protected_targets: Option<(
+        Vec<std::path::PathBuf>,
+        Result<Vec<(std::path::PathBuf, ProtectedTargetState)>, RecoveryError>,
+    )>,
     pub(super) repository_view: &'a evertrace_store::repository::RepositoryCurrentView,
     pub(super) attempt_anchor_ids: Vec<evertrace_domain::ids::AttemptId>,
     pub(super) artifact_refs: Vec<String>,
@@ -48,6 +53,8 @@ pub(super) fn prepare_capture(
         target_path,
         pinned_root,
         protected_target_paths,
+        allow_absent_targets,
+        pre_git_protected_targets,
         repository_view,
         attempt_anchor_ids,
         artifact_refs,
@@ -75,8 +82,16 @@ pub(super) fn prepare_capture(
     {
         return Err(RecoveryError::NotAdmitted);
     }
-    let protected_targets =
-        validate_protected_targets(pinned_root, target_path, &protected_target_paths, deadline)?;
+    let protected_targets = match pre_git_protected_targets {
+        Some((observed_paths, observed)) if observed_paths == protected_target_paths => observed?,
+        _ => validate_protected_targets(
+            pinned_root,
+            target_path,
+            &protected_target_paths,
+            allow_absent_targets,
+            deadline,
+        )?,
+    };
     if deadline.expired() && before.fingerprint.is_none() {
         return Ok(PreparedRecoveryCapture {
             snapshot: None,
@@ -160,11 +175,11 @@ pub(super) fn prepare_capture(
     let key = key_store.load().map_err(|_| RecoveryError::Protection)?;
     let captured_targets = protected_targets
         .into_iter()
-        .map(|(relative, identity)| {
+        .map(|(relative, state)| {
             Ok(CapturedProtectedTargetFence {
                 item_ref: safe_path_ref("target", &relative, &key)?,
                 relative,
-                identity,
+                state,
             })
         })
         .collect::<Result<Vec<_>, RecoveryError>>()?;
@@ -388,18 +403,25 @@ struct CapturedUntrackedFence {
     content_token: [u8; 32],
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ProtectedTargetState {
+    Present(evertrace_capture::ConfinedFileIdentity),
+    Absent,
+}
+
 struct CapturedProtectedTargetFence {
     relative: std::path::PathBuf,
     item_ref: String,
-    identity: evertrace_capture::ConfinedFileIdentity,
+    state: ProtectedTargetState,
 }
 
-fn validate_protected_targets(
+pub(super) fn validate_protected_targets(
     root: &evertrace_capture::ConfinedRoot,
     target_root: &std::path::Path,
     targets: &[std::path::PathBuf],
+    allow_absent: bool,
     deadline: RecoveryDeadline,
-) -> Result<Vec<(std::path::PathBuf, evertrace_capture::ConfinedFileIdentity)>, RecoveryError> {
+) -> Result<Vec<(std::path::PathBuf, ProtectedTargetState)>, RecoveryError> {
     targets
         .iter()
         .map(|target| {
@@ -420,9 +442,18 @@ fn validate_protected_targets(
             {
                 return Err(RecoveryError::NotAdmitted);
             }
-            let metadata = safe_confined_metadata(root, relative, deadline)
-                .ok_or(RecoveryError::NotAdmitted)?;
-            Ok((relative.to_path_buf(), metadata.identity))
+            let state = if allow_absent {
+                match root.probe_regular_file(relative, deadline.0) {
+                    Ok(Some(identity)) => ProtectedTargetState::Present(identity),
+                    Ok(None) => ProtectedTargetState::Absent,
+                    Err(_) => return Err(RecoveryError::NotAdmitted),
+                }
+            } else {
+                let metadata = safe_confined_metadata(root, relative, deadline)
+                    .ok_or(RecoveryError::NotAdmitted)?;
+                ProtectedTargetState::Present(metadata.identity)
+            };
+            Ok((relative.to_path_buf(), state))
         })
         .collect()
 }
@@ -435,12 +466,24 @@ fn verify_protected_targets(
     before
         .iter()
         .map(|target| {
-            let metadata = safe_confined_metadata(root, &target.relative, deadline)
-                .ok_or(RecoveryError::Probe)?;
+            let state = match target.state {
+                ProtectedTargetState::Present(_) => {
+                    let metadata = safe_confined_metadata(root, &target.relative, deadline)
+                        .ok_or(RecoveryError::Probe)?;
+                    ProtectedTargetState::Present(metadata.identity)
+                }
+                ProtectedTargetState::Absent => {
+                    match root.probe_regular_file(&target.relative, deadline.0) {
+                        Ok(None) => ProtectedTargetState::Absent,
+                        Ok(Some(identity)) => ProtectedTargetState::Present(identity),
+                        Err(_) => return Err(RecoveryError::Probe),
+                    }
+                }
+            };
             Ok(CapturedProtectedTargetFence {
                 relative: target.relative.clone(),
                 item_ref: target.item_ref.clone(),
-                identity: metadata.identity,
+                state,
             })
         })
         .collect()
@@ -714,41 +757,48 @@ fn recovery_fence_fingerprint(
         .collect();
     let protected_target_entries = protected_targets
         .iter()
-        .map(|value| {
-            CanonicalValue::Map(vec![
+        .map(|value| match value.state {
+            ProtectedTargetState::Present(identity) => CanonicalValue::Map(vec![
                 (
                     "path_token".into(),
                     CanonicalValue::String(value.item_ref.clone()),
                 ),
                 (
                     "device".into(),
-                    CanonicalValue::Integer(i128::from(value.identity.device)),
+                    CanonicalValue::Integer(i128::from(identity.device)),
                 ),
                 (
                     "inode".into(),
-                    CanonicalValue::Integer(i128::from(value.identity.inode)),
+                    CanonicalValue::Integer(i128::from(identity.inode)),
                 ),
                 (
                     "size".into(),
-                    CanonicalValue::Integer(i128::from(value.identity.size)),
+                    CanonicalValue::Integer(i128::from(identity.size)),
                 ),
                 (
                     "mtime_seconds".into(),
-                    CanonicalValue::Integer(i128::from(value.identity.mtime_seconds)),
+                    CanonicalValue::Integer(i128::from(identity.mtime_seconds)),
                 ),
                 (
                     "mtime_nanoseconds".into(),
-                    CanonicalValue::Integer(i128::from(value.identity.mtime_nanoseconds)),
+                    CanonicalValue::Integer(i128::from(identity.mtime_nanoseconds)),
                 ),
                 (
                     "ctime_seconds".into(),
-                    CanonicalValue::Integer(i128::from(value.identity.ctime_seconds)),
+                    CanonicalValue::Integer(i128::from(identity.ctime_seconds)),
                 ),
                 (
                     "ctime_nanoseconds".into(),
-                    CanonicalValue::Integer(i128::from(value.identity.ctime_nanoseconds)),
+                    CanonicalValue::Integer(i128::from(identity.ctime_nanoseconds)),
                 ),
-            ])
+            ]),
+            ProtectedTargetState::Absent => CanonicalValue::Map(vec![
+                (
+                    "path_token".into(),
+                    CanonicalValue::String(value.item_ref.clone()),
+                ),
+                ("absent".into(), CanonicalValue::Bool(true)),
+            ]),
         })
         .collect();
     let digest = sha256(

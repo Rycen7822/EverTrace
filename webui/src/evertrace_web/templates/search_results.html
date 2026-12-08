@@ -22,7 +22,7 @@
 {% for hit in hits %}
   {% set candidate = candidates.get(hit.candidate_id) %}
   {% set kind = hit.object_kind or 'evidence_surface' %}
-  {% set parsed = candidate.text|human_jsonl if candidate and kind == 'evidence_surface' else none %}
+  {% set parsed = candidate.text|human_jsonl(true) if candidate and kind == 'evidence_surface' else none %}
   {% set cleaned = candidate.text|clean_search_hit if candidate and kind != 'evidence_surface' else none %}
   {% set layer = memory_layer(kind) %}
   {% set raw_label = types.get(kind, kind) %}

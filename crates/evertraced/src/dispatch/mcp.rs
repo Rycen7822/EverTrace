@@ -2,10 +2,7 @@ use std::sync::Arc;
 
 use evertrace_engine::{
     McpBindingIssue, McpServiceAction, McpServiceRequest, RecallCueOutcome,
-    repository::{
-        NativeHostPeer, is_pi_transcript_path, observe_session_catalog_report,
-        observe_verified_pi_hook_config_root,
-    },
+    repository::observe_session_catalog_report,
 };
 use evertrace_protocol::{
     command::{McpBindingIssueCommand, McpCallCommand, RecallCueCommand},
@@ -32,23 +29,16 @@ pub(super) async fn handle_issue_mcp_binding(
         issue.agent_id.as_deref(),
     )
     .ok();
-    if let (Some(report), Some(peer), Some(transcript)) = (
-        observed.as_mut(),
-        req.context.peer_credentials,
-        issue.transcript_path.as_deref(),
-    ) && is_pi_transcript_path(transcript)
-        && let Some(agent_dir) = observe_verified_pi_hook_config_root(
-            NativeHostPeer {
-                pid: peer.pid,
-                uid: peer.uid,
-                gid: peer.gid,
-            },
+    if let (Some(report), Some(transcript)) = (observed.as_mut(), issue.transcript_path.as_deref())
+    {
+        super::ops::merge_verified_hook_config_root(
+            report,
+            req.context.peer_credentials,
+            transcript,
             &req.services.data_dir,
             &req.services.config_path,
             std::time::Instant::now() + std::time::Duration::from_millis(500),
-        )
-    {
-        let _ = report.merge_verified_pi_config_root(&agent_dir);
+        );
     }
     let grant = req
         .services
@@ -59,6 +49,7 @@ pub(super) async fn handle_issue_mcp_binding(
                 turn_id: issue.turn_id,
                 tool_use_id: issue.tool_use_id,
                 agent_id: issue.agent_id,
+                bound_cwd: issue.bound_cwd,
                 action: issue.original_input.action.as_str().into(),
                 workspace: issue.original_input.workspace,
                 input: issue.original_input.input,

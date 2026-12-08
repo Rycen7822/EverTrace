@@ -1539,8 +1539,58 @@ _META_TYPE_LABELS = {
     "compaction": "上下文压缩",
     "branch_summary": "分支摘要",
 }
+_AGY_META_TYPE_LABELS = {
+    "SYSTEM_MESSAGE": "系统消息",
+    "CHECKPOINT": "上下文压缩",
+    "ERROR_MESSAGE": "错误消息",
+}
 _RE_JSON_STR_FIELD = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"((?:\\.|[^"\\])*)"')
-_RE_JSON_TRUNC_FIELD = re.compile(r'"(text|message|output|summary|command)"\s*:\s*"((?:\\.|[^"\\])*)')
+_RE_JSON_TRUNC_FIELD = re.compile(r'"(text|message|output|summary|command|content)"\s*:\s*"((?:\\.|[^"\\])*)')
+_RE_AGY_STRIP_BLOCKS = re.compile(
+    r"<ADDITIONAL_METADATA>.*?(?:</ADDITIONAL_METADATA>|$)|<USER_SETTINGS_CHANGE>.*?(?:</USER_SETTINGS_CHANGE>|$)",
+    re.DOTALL,
+)
+
+
+def _clean_agy_user_content(raw):
+    text = raw or ""
+    open_tag, close_tag = "<USER_REQUEST>", "</USER_REQUEST>"
+    pos = 0
+    while True:
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        matched = False
+        for otag, ctag in (
+            ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+            ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
+        ):
+            if text.startswith(otag, pos):
+                end = text.find(ctag, pos + len(otag))
+                if end != -1:
+                    pos = end + len(ctag)
+                    matched = True
+                    break
+        if not matched:
+            break
+    open_idx = text.find(open_tag, pos)
+    if open_idx != -1:
+        body_start = open_idx + len(open_tag)
+        close_idx = text.rfind(close_tag, body_start)
+        if close_idx != -1:
+            before = _RE_AGY_STRIP_BLOCKS.sub("", text[:open_idx])
+            body = text[body_start:close_idx]
+            after = _RE_AGY_STRIP_BLOCKS.sub("", text[close_idx + len(close_tag):])
+            return f"{before}{body}{after}".strip()
+    text = _RE_AGY_STRIP_BLOCKS.sub("", text)
+    return text.replace(open_tag, "").replace(close_tag, "").strip()
+
+
+def _strip_agy_generic_timestamps(raw):
+    lines = (raw or "").splitlines()
+    idx = 0
+    while idx < len(lines) and (not lines[idx].strip() or lines[idx].startswith(("Created At:", "Completed At:"))):
+        idx += 1
+    return "\n".join(lines[idx:]).strip()
 
 
 def _unescape_json_fragment(raw):
@@ -1563,12 +1613,109 @@ def _first_trunc_field(stripped, name):
     return ""
 
 
-def _parse_truncated_jsonl(stripped):
+def _scan_top_level_json_prefix(stripped):
+    """Depth-aware scanner for top-level keys/strings in a truncated JSON object prefix."""
+    str_fields = {}
+    present = set()
+    n = len(stripped)
+    if not stripped or stripped[0] != "{":
+        return str_fields, present
+
+    def _read_json_string(start):
+        i = start + 1
+        escaped = False
+        while i < n:
+            ch = stripped[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                return stripped[start + 1 : i], i + 1, True
+            i += 1
+        return stripped[start + 1 :], n, False
+
+    i = 1
+    while i < n:
+        while i < n and stripped[i] in " \t\r\n,":
+            i += 1
+        if i >= n or stripped[i] == "}":
+            break
+        if stripped[i] != '"':
+            break
+        raw_key, i, closed = _read_json_string(i)
+        if not closed:
+            break
+        key = _unescape_json_fragment(raw_key)
+        while i < n and stripped[i] in " \t\r\n":
+            i += 1
+        if i >= n or stripped[i] != ":":
+            break
+        i += 1
+        while i < n and stripped[i] in " \t\r\n":
+            i += 1
+        present.add(key)
+        if i >= n:
+            break
+        ch = stripped[i]
+        if ch == '"':
+            raw_val, i, closed = _read_json_string(i)
+            str_fields.setdefault(key, _unescape_json_fragment(raw_val))
+            if not closed:
+                break
+        elif ch in "{[":
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                c = stripped[i]
+                if c == '"':
+                    _, i, closed = _read_json_string(i)
+                    if not closed:
+                        return str_fields, present
+                    continue
+                if c in "{[":
+                    depth += 1
+                elif c in "}]":
+                    depth -= 1
+                i += 1
+            if depth > 0:
+                break
+        else:
+            while i < n and stripped[i] not in ",}":
+                i += 1
+    return str_fields, present
+
+
+def _parse_truncated_jsonl(stripped, sanitized=False):
     """Best-effort parser for byte-truncated JSONL previews (e.g. 512B/2048B windows)."""
     fields = {}
     for m in _RE_JSON_STR_FIELD.finditer(stripped):
         fields.setdefault(m.group(1), _unescape_json_fragment(m.group(2)))
-    top_type, ts = fields.get("type") or "", fields.get("timestamp")
+    top_fields, top_present = _scan_top_level_json_prefix(stripped)
+    top_type = top_fields.get("type") or fields.get("type") or ""
+    ts = top_fields.get("timestamp") or top_fields.get("created_at") or fields.get("timestamp") or fields.get("created_at")
+    if top_type == "USER_INPUT":
+        raw_content = top_fields.get("content") or ""
+        body = raw_content.strip() if sanitized else _clean_agy_user_content(raw_content)
+        return _jsonl_turn("user", "用户", body or "（长消息预览截断，点击查看完整原文）", ts)
+    if top_type == "PLANNER_RESPONSE":
+        body = (top_fields.get("content") or "").strip()
+        err = (top_fields.get("error") or "").strip()
+        if not body and "tool_calls" in top_present:
+            return _jsonl_turn("tool", "工具调用", "（工具调用参数较长，点击查看完整原文）", ts)
+        if not body and err:
+            return _jsonl_turn("assistant", "助手 · 错误", err, ts)
+        if not body and "thinking" in top_present:
+            return _jsonl_turn("system", "助手思考（已过滤）", "（包含较长思考过程，点击查看完整回复）", ts, is_meta=True)
+        return _jsonl_turn("assistant", "助手", body or "（助手回复较长，点击查看完整原文）", ts)
+    if top_type == "GENERIC":
+        err = (top_fields.get("error") or "").strip()
+        body = _strip_agy_generic_timestamps(top_fields.get("content") or "")
+        suffix = " · 失败" if err else ""
+        return _jsonl_turn("tool", f"工具返回{suffix}", body or err or "（长工具输出预览截断）", ts)
+    if top_type in _AGY_META_TYPE_LABELS:
+        body = (top_fields.get("content") or top_fields.get("error") or "").strip() or _AGY_META_TYPE_LABELS[top_type]
+        return _jsonl_turn("system", _AGY_META_TYPE_LABELS[top_type], body, ts, is_meta=True)
     if top_type == "custom" or top_type in _META_TYPE_LABELS:
         ctype = fields.get("customType") or "custom"
         label = f"扩展状态 · {ctype}" if top_type == "custom" else _META_TYPE_LABELS[top_type]
@@ -1598,7 +1745,7 @@ def _parse_truncated_jsonl(stripped):
     return _jsonl_turn("assistant", "助手", text_val or "（助手回复较长，点击查看完整原文）", ts)
 
 
-def _human_jsonl(text):
+def _human_jsonl(text, sanitized=False):
     if not isinstance(text, str) or not text.strip():
         return _jsonl_turn("raw", "原文", "", is_raw=True)
     stripped = text.strip()
@@ -1607,7 +1754,7 @@ def _human_jsonl(text):
     try:
         obj = json.loads(stripped)
     except ValueError:
-        return _parse_truncated_jsonl(stripped) or _jsonl_turn("raw", "原始片段", stripped, is_raw=True)
+        return _parse_truncated_jsonl(stripped, sanitized=sanitized) or _jsonl_turn("raw", "原始片段", stripped, is_raw=True)
     if not isinstance(obj, dict):
         return _jsonl_turn("raw", "原文", stripped, is_raw=True)
     ts, top_type = obj.get("timestamp"), obj.get("type") or ""
@@ -1649,6 +1796,37 @@ def _human_jsonl(text):
         else:
             info = str(obj.get("summary") or ("上下文已压缩" if top_type == "compaction" else ""))
         return _jsonl_turn("system", _META_TYPE_LABELS[top_type], info or stripped, ts, is_raw=not info, is_meta=True)
+    # Antigravity (AGY) transcript JSONL format
+    agy_ts = obj.get("created_at") or ts
+    if top_type == "USER_INPUT":
+        raw_content = str(obj.get("content") or "")
+        body = raw_content.strip() if sanitized else _clean_agy_user_content(raw_content)
+        if not body:
+            return _jsonl_turn("system", "用户输入（仅元数据/附件）", "仅包含上下文元数据或附件，无对话正文。", agy_ts, is_meta=True)
+        return _jsonl_turn("user", "用户", body, agy_ts)
+    if top_type == "PLANNER_RESPONSE":
+        content = str(obj.get("content") or "").strip()
+        err = str(obj.get("error") or "").strip()
+        raw_tool_calls = obj.get("tool_calls")
+        tool_calls = [
+            f"[调用工具 {c.get('name') or 'tool'}] {_compact_tool_args(c.get('args'))}".strip()
+            for c in (raw_tool_calls if isinstance(raw_tool_calls, list) else [])
+            if isinstance(c, dict)
+        ]
+        parts = ([content] if content else []) + tool_calls
+        if not parts:
+            if err:
+                return _jsonl_turn("assistant", "助手 · 错误", err, agy_ts)
+            return _jsonl_turn("system", "助手思考（已过滤）", "仅包含内部思考块，无对外回复或工具调用。", agy_ts, is_meta=True)
+        is_tool_only = not content and bool(tool_calls)
+        return _jsonl_turn("tool" if is_tool_only else "assistant", "工具调用" if is_tool_only else "助手", "\n".join(parts), agy_ts)
+    if top_type == "GENERIC":
+        err = str(obj.get("error") or "").strip()
+        body = _strip_agy_generic_timestamps(str(obj.get("content") or "")) or err
+        return _jsonl_turn("tool", "工具返回 · 失败" if err else "工具返回", body or "（无文本输出）", agy_ts)
+    if top_type in _AGY_META_TYPE_LABELS:
+        body = str(obj.get("content") or obj.get("error") or "").strip()
+        return _jsonl_turn("system", _AGY_META_TYPE_LABELS[top_type], body or _AGY_META_TYPE_LABELS[top_type], agy_ts, is_meta=True)
     # Codex rollout JSONL format
     payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
     ptype = payload.get("type") or top_type

@@ -1,6 +1,6 @@
 # EverTrace
 
-面向 coding agent 和研究型 agent 的本地优先记忆系统。当前宿主适配器面向 Codex。
+面向 coding agent 和研究型 agent 的本地优先记忆系统。当前宿主适配器面向 Codex、Pi 和 Antigravity（AGY）。
 
 [English](README.md) | 简体中文
 
@@ -66,7 +66,9 @@ cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
 
 网页采用独立、可选的 Python 管理应用与服务组件，不内嵌 Rust HTTP 或页面资源，领域后端与单 writer 仍归 Rust。Python、模板和静态资源修改不要求 Cargo；只有显式 `--web` 才启动 Python，打开 Web 不会自动安装依赖。已验证的显式组件组装见[开发说明](docs/development.md#独立-web-工程迁移中--independent-web-component-migration)。
 
-不要以 root 身份运行安装命令。安装会修改受管宿主配置，并可能启用用户服务；它是单独的一步，不包含在上述命令中。
+不要以 root 身份运行安装命令。安装会修改受管宿主配置并可能启用用户服务，属于单独一步；
+接入 Antigravity 时使用 `--install --host agy`，仅写入 `~/.gemini/config/plugins/evertrace/` 原生插件，
+不修改 `config.json`（详见[安装指南](docs/getting-started.md)）。
 
 ## “可用”不意味着所有能力都已验证
 

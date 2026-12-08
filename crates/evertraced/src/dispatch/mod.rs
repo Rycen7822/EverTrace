@@ -92,6 +92,9 @@ pub(super) fn merge_session_catalog_report(
         for root in incoming.verified_pi_config_roots {
             let _ = existing.merge_verified_pi_config_root(std::path::Path::new(&root));
         }
+        for root in incoming.verified_agy_config_roots {
+            let _ = existing.merge_verified_agy_config_root(std::path::Path::new(&root));
+        }
     } else {
         *slot = Some(incoming);
     }

@@ -62,6 +62,8 @@ pub struct RunHostCanaryCommand {
 #[serde(deny_unknown_fields)]
 pub struct RunRegisteredHostCanaryCommand {
     pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_config: Option<String>,
 }
 
 impl Command {
@@ -113,6 +115,8 @@ pub struct McpBindingIssueCommand {
     pub tool_use_id: String,
     pub agent_id: Option<String>,
     pub transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_cwd: Option<String>,
     pub original_input: McpToolInput,
     pub launcher_protocol_revision: u32,
 }
@@ -125,6 +129,8 @@ pub struct ObserveSessionSourceCommand {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_session_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_parent_session: Option<bool>,
 }
 
 impl ObserveSessionSourceCommand {
@@ -260,5 +266,33 @@ mod deep_dream_wire_tests {
             })
         );
         assert_eq!(serde_json::from_value::<Response>(resp_json).unwrap(), resp);
+    }
+
+    #[test]
+    fn mcp_binding_issue_command_bound_cwd_is_optional_and_backward_compatible() {
+        let legacy = serde_json::json!({
+            "session_id": "sess-1",
+            "turn_id": "turn-1",
+            "tool_use_id": "tool-1",
+            "agent_id": null,
+            "transcript_path": null,
+            "original_input": {
+                "action": "search",
+                "workspace": "@active",
+                "input": "needle",
+                "refs": []
+            },
+            "launcher_protocol_revision": 1
+        });
+        let parsed: McpBindingIssueCommand = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.bound_cwd, None);
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(serialized.get("bound_cwd").is_none());
+
+        let mut with_cwd = parsed;
+        with_cwd.bound_cwd = Some("/workspace/repo-a".into());
+        let roundtrip: McpBindingIssueCommand =
+            serde_json::from_value(serde_json::to_value(&with_cwd).unwrap()).unwrap();
+        assert_eq!(roundtrip.bound_cwd.as_deref(), Some("/workspace/repo-a"));
     }
 }

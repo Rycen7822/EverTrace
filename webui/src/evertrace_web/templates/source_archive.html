@@ -80,7 +80,7 @@
   {% if record.default_retrieval_suppressed %}
   <span class="badge">对象已遗忘，原证保留</span>
   {% endif %}
-  {% if parsed and parsed.text %}
+  {% if parsed and parsed.text and not parsed.is_raw %}
   <div class="chat-turn-body memory-prose">
     {%- if parsed.role == 'tool' -%}{{ parsed.text }}{%- else -%}{{ parsed.text|human_prose }}{%- endif -%}
   </div>

@@ -142,11 +142,23 @@ A RecoveryBundle restores a selected worktree. Check the bundle, target and curr
 A Post Hook observing command completion does not prove success. Do not treat `unknown`/`partially_applied` as `applied`, edit state or blindly reapply.
 
 ```sh
+# Remove managed wiring for Codex (default), Pi, Antigravity (AGY), or all hosts
 evertrace --config /absolute/config.toml --uninstall
+evertrace --config /absolute/config.toml --uninstall --host agy
+evertrace --config /absolute/config.toml --uninstall --host all
 ```
 
-卸载移除受管接线并在可用时停止/禁用受管服务，保留数据根；它不代表删除所有配置、备份、密钥或自行添加的 systemd drop-in。若受管文件被外部修改，先审查冲突，不直接覆盖。需要删除保留数据时，应另外明确目标并做好备份，而不是执行宽泛的递归删除。
+卸载移除指定宿主的受管接线；当仍有其他宿主保持接入时保留共享的 `evertraced.service`，仅在最后一个宿主卸载或执行
+`--host all` 时停止/禁用受管服务，并始终保留数据根。卸载 Antigravity（`--host agy`）仅移除
+`~/.gemini/config/plugins/evertrace/` 下的受管文件及空目录，不会改动 `~/.gemini/config/config.json`、
+其他插件或用户自定义文件。若受管文件被外部修改，先审查冲突，不直接覆盖。需要删除保留数据时，应另外明确目标并做好备份，
+而不是执行宽泛的递归删除。
 
-Uninstall removes managed wiring and stops/disables the managed service when available, preserving data. It does not mean every configuration, backup, credential or custom drop-in is deleted.
+Uninstall removes managed wiring for the selected host (`codex` by default, `pi`, `agy`, or `all`). When another
+host remains wired, selective uninstall preserves the shared `evertraced.service`; the service is stopped/disabled
+only when removing the last host or running `--host all`, and the data root is always preserved. Uninstalling
+Antigravity (`--host agy`) removes only EverTrace-managed files and empty directories under
+`~/.gemini/config/plugins/evertrace/`, leaving `~/.gemini/config/config.json`, sibling plugins, and unrelated user
+files untouched.
 
 Review externally modified managed files instead of overwriting them. Any later data deletion should have an explicit narrow target and backup plan.

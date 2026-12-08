@@ -158,6 +158,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "evertrace-agy"
+version = "0.0.0"
+dependencies = [
+ "evertrace-codex",
+ "evertrace-domain",
+ "evertrace-pi",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "evertrace-capture"
 version = "0.0.0"
 dependencies = [
@@ -179,6 +196,7 @@ dependencies = [
 name = "evertrace-cli"
 version = "0.0.0"
 dependencies = [
+ "evertrace-agy",
  "evertrace-codex",
  "evertrace-domain",
  "evertrace-engine",
@@ -224,6 +242,7 @@ dependencies = [
 name = "evertrace-engine"
 version = "0.0.0"
 dependencies = [
+ "evertrace-agy",
  "evertrace-capture",
  "evertrace-codex",
  "evertrace-domain",
@@ -245,11 +264,14 @@ dependencies = [
 name = "evertrace-hook"
 version = "0.0.0"
 dependencies = [
+ "evertrace-agy",
  "evertrace-capture",
  "evertrace-codex",
  "evertrace-domain",
  "evertrace-pi",
  "evertrace-protocol",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -298,6 +320,7 @@ dependencies = [
 name = "evertrace-testkit"
 version = "0.0.0"
 dependencies = [
+ "evertrace-agy",
  "evertrace-capture",
  "evertrace-codex",
  "evertrace-domain",
@@ -317,6 +340,7 @@ dependencies = [
 name = "evertraced"
 version = "0.0.0"
 dependencies = [
+ "evertrace-agy",
  "evertrace-domain",
  "evertrace-engine",
  "evertrace-protocol",

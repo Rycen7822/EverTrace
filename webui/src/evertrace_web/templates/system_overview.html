@@ -201,8 +201,11 @@
       {% if metrics.host_diagnostic %}
       {% set hd = metrics.host_diagnostic %}
       <p class="system-inline-note {{ 'system-inline-note-ok' if hd.is_ok else '' }}" id="host-check-status" role="status">
-        最近检测：{{ hd.status_label }} · 本地通道{{ '已验证' if hd.native_ok else '未观测' }} ·
-        MCP 响应{{ '已验证' if hd.mcp_ok else '未观测' }}{% if hd.capture_ok is not none %} · 采集回执{{ '已入库' if hd.capture_ok else '未观测' }}{% endif %}
+        {% if hd.simulated_local_smoke %}最近模拟冒烟（非实际宿主投递）{% else %}最近检测{% endif %}：{{ hd.status_label }} ·
+        本地通道{{ '已验证' if hd.native_ok else '未观测' }} ·
+        MCP 响应{{ '已验证' if hd.mcp_ok else '未观测' }}
+        {%- if hd.capture_ok is not none %} · 采集回执{{ '已入库' if hd.capture_ok else '未观测' }}{% endif -%}
+        {%- if hd.simulated_local_smoke %}（实际宿主触发需在新 Antigravity 会话中验证）{% endif %}
       </p>
       {% else %}
       <p class="system-inline-note" id="host-check-status" role="status">

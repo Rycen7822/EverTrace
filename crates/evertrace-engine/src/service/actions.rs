@@ -299,6 +299,7 @@ impl McpActionService {
             Ok(scope) => scope,
             Err(McpBindingError::ScopeUnresolved) => return Ok(scope_unresolved(request_id)),
         };
+        let effective_cwd = binding.effective_cwd(&client_cwd).to_owned();
         if binding.mechanism == McpScopeMechanism::ExactClaim
             && let Some((peer, connection)) = &self.native_peer
             && let Ok(data_root) = self.runtime_snapshot.data_dir()
@@ -308,11 +309,12 @@ impl McpActionService {
                 *peer,
                 connection.clone(),
                 data_root,
+                std::path::Path::new(&effective_cwd),
             );
             if let Some(host) = binding
                 .inventory_host
                 .as_ref()
-                .filter(|host| host.cwd == std::path::Path::new(&client_cwd))
+                .filter(|host| host.cwd == std::path::Path::new(&effective_cwd))
                 && let Some(report) = binding.repository_report.as_ref()
             {
                 let observation = evertrace_codex::inventory::InventoryHostObservation {
@@ -328,7 +330,7 @@ impl McpActionService {
                 }
             }
             self.bindings
-                .retain_inventory_report(connection_id, &binding);
+                .retain_inventory_report(connection_id, &effective_cwd, &binding);
         }
         let filtered_search =
             action == McpServiceAction::Search && crate::search::has_search_filter(&input);
@@ -382,7 +384,7 @@ impl McpActionService {
             ));
         }
         if action == McpServiceAction::Search && input != "@due" && !work_search {
-            let request = normal_search_scope_request(&binding, &client_cwd);
+            let request = normal_search_scope_request(&binding, &effective_cwd);
             let context = self
                 .writer
                 .normal_search_current_context(request)
@@ -390,7 +392,8 @@ impl McpActionService {
                 .map_err(|_| McpServiceError::Store)?;
             let deadline_budget = self.normal_search_deadline_budget(declared_mode);
             let deadline = std::time::Instant::now() + deadline_budget;
-            let anchor = super::scope::resolve_search_anchor(&context.scope, &binding, &client_cwd);
+            let anchor =
+                super::scope::resolve_search_anchor(&context.scope, &binding, &effective_cwd);
             let structured_search =
                 filtered_search || exact_operator || work_relation.is_some() || grounded_search;
             let passive_source = !structured_search
@@ -441,13 +444,13 @@ impl McpActionService {
             && input != "@due"
             && !work::has_work_refs(action, &input, &refs)
         {
-            let request = normal_search_scope_request(&binding, &client_cwd);
+            let request = normal_search_scope_request(&binding, &effective_cwd);
             let facts = self
                 .writer
                 .scope_current_context(request)
                 .await
                 .map_err(|_| McpServiceError::Store)?;
-            let anchor = super::scope::resolve_current_anchor(&facts, &binding, &client_cwd);
+            let anchor = super::scope::resolve_current_anchor(&facts, &binding, &effective_cwd);
             if anchor.is_none()
                 || (anchor
                     .as_ref()
@@ -461,8 +464,15 @@ impl McpActionService {
                 .await;
             }
         }
-        Box::pin(self.handle_snapshot_action(request_id, action, binding, &client_cwd, input, refs))
-            .await
+        Box::pin(self.handle_snapshot_action(
+            request_id,
+            action,
+            binding,
+            &effective_cwd,
+            input,
+            refs,
+        ))
+        .await
     }
 
     async fn handle_snapshot_action(

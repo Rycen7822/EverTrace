@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod ingest_and_import {
+    mod agy_session_import;
     mod capture_receipt;
     mod evidence_ingest;
     mod host_probe;

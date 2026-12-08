@@ -51,6 +51,7 @@ fn host_canary_request_and_current_diagnostic_are_closed() {
         native_delivery_observed: true,
         mcp_claim_consumed: false,
         capture_receipt_observed: false,
+        simulated_local_smoke: false,
     };
     assert!(!diagnostic.validate());
     diagnostic.mcp_claim_consumed = true;

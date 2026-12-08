@@ -13,8 +13,8 @@ use evertrace_codex::{CodexCapabilities, SessionCatalogRootKind};
 use evertrace_domain::{
     config::{DreamingConfig, LlmConfig, SessionSegmentationConfig},
     evidence::{
-        CaptureCompleteness, EventTimeProvenance, EvidenceSourceKind, ObservationRole,
-        SourceReceipt, UnsupportedRecordClassification,
+        CaptureCompleteness, EventTimeProvenance, EvidenceByteRange, EvidenceSourceKind,
+        ObservationRole, SourceReceipt, UnsupportedRecordClassification,
     },
     ids::RequestId,
 };
@@ -911,11 +911,13 @@ async fn codex_and_pi_concurrent_multi_root_coexistence_and_episodes() {
     // Pi root + trust.json trusting repo.
     let (_pi_agent, pi_project_dir) = setup_pi_agent_dir(temp.path(), &repo);
     let pi_sid = "019d0000-0000-7000-8000-000000000402";
+    let pi_header = pi_header_line(pi_sid, &repo, None);
+    let pi_header_len = u64::try_from(pi_header.len() + 1).unwrap();
     let pi_transcript = write_pi_session(
         &pi_project_dir,
         "2026-10-18T12-34-56-789Z",
         pi_sid,
-        &[pi_header_line(pi_sid, &repo, None)],
+        &[pi_header],
     );
 
     // Observe Codex & Pi independently, then merge roots via merge_session_root.
@@ -1015,7 +1017,18 @@ async fn codex_and_pi_concurrent_multi_root_coexistence_and_episodes() {
     let codex_receipts = receipts_for_source(&snapshot, &codex_key);
     let pi_receipts = receipts_for_source(&snapshot, &pi_key);
     assert_eq!(codex_receipts.len(), 2);
-    assert_eq!(pi_receipts.len(), 2);
+    assert_eq!(pi_receipts.len(), 3);
+    assert_eq!(pi_receipts[0].observation_role, ObservationRole::StateProbe);
+    assert!(pi_receipts[0].unsupported_record_classification.is_none());
+    assert_eq!(
+        pi_receipts[0].source_byte_range,
+        Some(EvidenceByteRange {
+            start: 0,
+            end: pi_header_len,
+        })
+    );
+    assert_eq!(pi_receipts[1].observation_role, ObservationRole::Message);
+    assert_eq!(pi_receipts[2].observation_role, ObservationRole::Message);
     assert!(
         codex_receipts
             .iter()
@@ -1581,7 +1594,7 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
     assert!(!fresh_path.exists());
     assert!(
         catalog
-            .register_pending_fresh_pi_session(
+            .register_pending_fresh_session(
                 &base_report,
                 fresh_id,
                 fresh_path.to_str().unwrap(),
@@ -1670,7 +1683,7 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
     let race_path = project_dir.join(format!("2026-10-18T12-36-00-000Z_{race_id}.jsonl"));
     assert!(
         catalog
-            .register_pending_fresh_pi_session(
+            .register_pending_fresh_session(
                 &base_report,
                 race_id,
                 race_path.to_str().unwrap(),
@@ -1731,7 +1744,7 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
     );
     assert!(
         !catalog
-            .register_pending_fresh_pi_session(
+            .register_pending_fresh_session(
                 &base_report,
                 resume_id,
                 resume_path.to_str().unwrap(),
@@ -1773,7 +1786,7 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
     let fork_path = project_dir.join(format!("2026-10-18T12-38-00-000Z_{fork_id}.jsonl"));
     assert!(
         catalog
-            .register_pending_fresh_pi_session(
+            .register_pending_fresh_session(
                 &base_report,
                 fork_id,
                 fork_path.to_str().unwrap(),
@@ -1945,12 +1958,9 @@ async fn pi_corrupt_short_line_is_audited_and_subsequent_valid_records_remain_se
     let (_, project_dir) = setup_pi_agent_dir(temp.path(), &repo);
     let sid = "019d0000-0000-7000-8000-00000000c101";
 
-    let transcript = write_pi_session(
-        &project_dir,
-        "2026-10-18T12-34-56-789Z",
-        sid,
-        &[pi_header_line(sid, &repo, None)],
-    );
+    let header = pi_header_line(sid, &repo, None);
+    let header_len = u64::try_from(header.len() + 1).unwrap();
+    let transcript = write_pi_session(&project_dir, "2026-10-18T12-34-56-789Z", sid, &[header]);
     let observed =
         observe_session_catalog_report(transcript.to_str(), sid, "pi-corrupt-line", None).unwrap();
     let report = Arc::new(RwLock::new(Some(observed.clone())));
@@ -2025,17 +2035,34 @@ async fn pi_corrupt_short_line_is_audited_and_subsequent_valid_records_remain_se
     let snapshot = handle.project().await.unwrap();
     let facts = CurrentFacts::try_from(snapshot.clone()).unwrap();
     let receipts = receipts_for_source(&snapshot, &source_key);
-    assert_eq!(receipts.len(), 4);
+    assert_eq!(receipts.len(), 5);
+    assert_eq!(receipts[0].observation_role, ObservationRole::StateProbe);
+    assert!(receipts[0].unsupported_record_classification.is_none());
     assert_eq!(
-        receipts[1].unsupported_record_classification,
-        Some(UnsupportedRecordClassification::UnknownRecordType)
+        receipts[0].source_byte_range,
+        Some(EvidenceByteRange {
+            start: 0,
+            end: header_len,
+        })
     );
-    assert!(receipts[1].source_byte_range.is_some());
     assert!(
         facts
-            .evidence_surface(receipts[1].source_observation_id)
+            .evidence_surface(receipts[0].source_observation_id)
             .is_none()
     );
+    assert_eq!(receipts[1].observation_role, ObservationRole::Message);
+    assert_eq!(
+        receipts[2].unsupported_record_classification,
+        Some(UnsupportedRecordClassification::UnknownRecordType)
+    );
+    assert!(receipts[2].source_byte_range.is_some());
+    assert!(
+        facts
+            .evidence_surface(receipts[2].source_observation_id)
+            .is_none()
+    );
+    assert_eq!(receipts[3].observation_role, ObservationRole::Message);
+    assert_eq!(receipts[4].observation_role, ObservationRole::Message);
 
     let surfaces = surface_texts_for_source(&snapshot, &source_key);
     assert!(surfaces.iter().any(|t| t.contains("BEFORE_CORRUPT_LINE")));

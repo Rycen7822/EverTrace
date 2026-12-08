@@ -72,6 +72,7 @@ pub enum MaxHostResolvedScope {
 pub enum SessionCatalogRootKind {
     CodexSessions,
     PiSessions,
+    AgySessions,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -163,6 +164,8 @@ pub struct CodexCapabilities {
     pub inventory_host: Option<crate::inventory::InventoryHostObservation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_pi_config_roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_agy_config_roots: Vec<String>,
 }
 
 impl CodexCapabilities {
@@ -185,6 +188,7 @@ impl CodexCapabilities {
             project_policy: None,
             inventory_host: None,
             verified_pi_config_roots: Vec::new(),
+            verified_agy_config_roots: Vec::new(),
         }
     }
 
@@ -237,6 +241,7 @@ impl CodexCapabilities {
         if self
             .verified_pi_config_roots
             .iter()
+            .chain(self.verified_agy_config_roots.iter())
             .any(|path| !lexical_absolute(Path::new(path)))
         {
             return Err(CapabilityError::Invalid);
@@ -271,21 +276,15 @@ impl CodexCapabilities {
     }
 
     pub fn merge_verified_pi_config_root(&mut self, path: &Path) -> Result<(), CapabilityError> {
-        let Some(text) = path.to_str() else {
-            return Err(CapabilityError::Invalid);
-        };
-        if !lexical_absolute(path) {
-            return Err(CapabilityError::Invalid);
-        }
-        if !self
-            .verified_pi_config_roots
-            .iter()
-            .any(|existing| existing == text)
-        {
-            self.verified_pi_config_roots.push(text.to_owned());
-            self.verified_pi_config_roots.sort();
-        }
-        Ok(())
+        merge_verified_config_root(&mut self.verified_pi_config_roots, path)
+    }
+
+    pub fn verified_agy_config_roots(&self) -> &[String] {
+        &self.verified_agy_config_roots
+    }
+
+    pub fn merge_verified_agy_config_root(&mut self, path: &Path) -> Result<(), CapabilityError> {
+        merge_verified_config_root(&mut self.verified_agy_config_roots, path)
     }
 
     pub fn merge_session_root(&mut self, root: SessionCatalogRootResult) {
@@ -441,6 +440,7 @@ pub fn qualify_requested_session_root(
     let expected_layout = match root_kind {
         SessionCatalogRootKind::CodexSessions => CODEX_SESSION_LAYOUT_REVISION,
         SessionCatalogRootKind::PiSessions => "pi_session_jsonl_v1",
+        SessionCatalogRootKind::AgySessions => "agy_transcript_jsonl_v1",
     };
     if requested_path != canonical
         || root.layout_revision != expected_layout
@@ -461,6 +461,20 @@ pub fn qualify_requested_session_root(
         inode,
         layout_revision: root.layout_revision.clone(),
     })
+}
+
+fn merge_verified_config_root(roots: &mut Vec<String>, path: &Path) -> Result<(), CapabilityError> {
+    let Some(text) = path.to_str() else {
+        return Err(CapabilityError::Invalid);
+    };
+    if !lexical_absolute(path) {
+        return Err(CapabilityError::Invalid);
+    }
+    if !roots.iter().any(|existing| existing == text) {
+        roots.push(text.to_owned());
+        roots.sort();
+    }
+    Ok(())
 }
 
 fn lexical_absolute(path: &Path) -> bool {
@@ -615,5 +629,43 @@ mod tests {
             transitions.session_catalog_roots(),
             &[codex_root, canary_failed_pi]
         );
+    }
+
+    #[test]
+    fn agy_session_root_and_verified_config_roots_validate_and_merge() {
+        use std::path::Path;
+
+        use super::SessionCatalogRootKind;
+
+        assert_eq!(
+            serde_json::to_string(&SessionCatalogRootKind::AgySessions).unwrap(),
+            "\"agy_sessions\""
+        );
+        let mut caps = CodexCapabilities::unobserved(CODEX_LOCAL_MANIFEST_ID);
+        assert!(caps.verified_agy_config_roots().is_empty());
+        assert!(
+            !serde_json::to_string(&caps)
+                .unwrap()
+                .contains("verified_agy_config_roots")
+        );
+        assert!(
+            caps.merge_verified_agy_config_root(Path::new("relative/path"))
+                .is_err()
+        );
+        assert!(
+            caps.merge_verified_agy_config_root(Path::new("/home/u/../etc"))
+                .is_err()
+        );
+        caps.merge_verified_agy_config_root(Path::new("/home/u/.gemini/config"))
+            .unwrap();
+        caps.merge_verified_agy_config_root(Path::new("/home/u/.gemini/config"))
+            .unwrap();
+        caps.merge_verified_agy_config_root(Path::new("/a/config"))
+            .unwrap();
+        assert_eq!(
+            caps.verified_agy_config_roots(),
+            &["/a/config", "/home/u/.gemini/config"]
+        );
+        caps.validate().unwrap();
     }
 }
