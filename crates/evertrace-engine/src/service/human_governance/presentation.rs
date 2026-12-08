@@ -458,9 +458,16 @@ impl HumanGovernanceService {
         scope: evertrace_domain::semantic::HumanCreationScope,
         frontier: u64,
     ) -> Result<bool, HumanGovernanceError> {
+        let target_ref = match scope {
+            evertrace_domain::semantic::HumanCreationScope::Task { task_id } => {
+                Some(task_id.to_string())
+            }
+            evertrace_domain::semantic::HumanCreationScope::Repository { .. } => None,
+        };
+        let deadline = std::time::Instant::now() + READ_DEADLINE;
         let snapshot = self
             .writer
-            .project_objects()
+            .authoring_snapshot(target_ref, deadline)
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
         Ok(snapshot.frontier == frontier

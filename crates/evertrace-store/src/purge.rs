@@ -1344,7 +1344,10 @@ fn strictly_sorted<T: Ord>(values: &[T]) -> bool {
     values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
-fn ledger_row(event: &ObjectDeletionLedgerEvent, seq: u64) -> Result<ObjectRow, StoreError> {
+pub(crate) fn ledger_row(
+    event: &ObjectDeletionLedgerEvent,
+    seq: u64,
+) -> Result<ObjectRow, StoreError> {
     let row = ObjectRow {
         row_id: format!("projection:object_deletion:{}", event.target.object_ref()),
         row_class: Some(ObjectRowClass::Projection),

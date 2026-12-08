@@ -118,13 +118,35 @@ pub(super) fn compile(
         None,
         None,
     );
-    let jobs = native
-        .objects
-        .as_ref()
-        .and_then(|snapshot| RuntimeSchedulerView::from_snapshot(snapshot).ok());
-    let job_counts = jobs
-        .as_ref()
-        .map(|view| summarize_job_counts(&view.jobs, observed_at_us, scheduler_paused));
+    let summary = native.summary.as_ref();
+    let jobs = if summary.is_none() {
+        native
+            .objects
+            .as_ref()
+            .and_then(|snapshot| RuntimeSchedulerView::from_snapshot(snapshot).ok())
+    } else {
+        None
+    };
+    let job_counts = if let Some(s) = summary {
+        let leased_active = if scheduler_paused {
+            0
+        } else {
+            s.jobs_leased_until_us
+                .iter()
+                .filter(|until| until.is_none_or(|t| t > observed_at_us))
+                .count() as u64
+        };
+        Some(JobDiagnosticCounts {
+            queued: s.jobs_queued,
+            queued_primary: s.jobs_queued_primary,
+            queued_normalization: s.jobs_queued_normalization,
+            leased_active,
+            failed_history: s.jobs_failed_history,
+        })
+    } else {
+        jobs.as_ref()
+            .map(|view| summarize_job_counts(&view.jobs, observed_at_us, scheduler_paused))
+    };
     for (name, present_state, count) in [
         ("jobs_queued", Checked, job_counts.map(|c| c.queued)),
         (
@@ -151,59 +173,69 @@ pub(super) fn compile(
         };
         add(name, state, count, None);
     }
-    for (name, kind) in [
+    let has_jobs_data = summary.is_some() || jobs.is_some();
+    for (name, kind, fast_count) in [
         (
             "backup_create_history",
             evertrace_store::QUIESCED_BACKUP_CREATE_JOB_KIND,
+            summary.map(|s| s.backup_create_completed),
         ),
         (
             "backup_verify_history",
             evertrace_store::QUIESCED_BACKUP_VERIFY_JOB_KIND,
+            summary.map(|s| s.backup_verify_completed),
         ),
     ] {
         add(
             name,
-            if jobs.is_some() {
+            if has_jobs_data {
                 Historical
             } else {
                 Unavailable
             },
-            jobs.as_ref().map(|view| {
-                view.jobs
-                    .iter()
-                    .filter(|job| {
-                        job.kind == kind
-                            && job.state == JobStatus::Succeeded
-                            && job.terminal.as_ref().is_some_and(|terminal| {
-                                terminal.reason == evertrace_store::JobTerminalReason::Completed
-                            })
-                    })
-                    .count() as u64
+            fast_count.or_else(|| {
+                jobs.as_ref().map(|view| {
+                    view.jobs
+                        .iter()
+                        .filter(|job| {
+                            job.kind == kind
+                                && job.state == JobStatus::Succeeded
+                                && job.terminal.as_ref().is_some_and(|terminal| {
+                                    terminal.reason == evertrace_store::JobTerminalReason::Completed
+                                })
+                        })
+                        .count() as u64
+                })
             }),
             None,
         );
     }
     add("backup_content_current", NotChecked, None, None);
-    let sampled_backup = jobs.as_ref().and_then(|view| {
-        view.jobs
-            .iter()
-            .filter(|job| {
-                job.kind == evertrace_store::QUIESCED_BACKUP_CREATE_JOB_KIND
-                    && job.state == JobStatus::Succeeded
-                    && job.terminal.as_ref().is_some_and(|terminal| {
-                        terminal.reason == evertrace_store::JobTerminalReason::Completed
-                    })
-            })
-            .max_by_key(|job| job.job_id)
-    });
-    let backup = sampled_backup.and_then(|job| {
+    let sampled_backup_job_id = if let Some(s) = summary {
+        s.latest_backup_create_job_id
+    } else {
+        jobs.as_ref().and_then(|view| {
+            view.jobs
+                .iter()
+                .filter(|job| {
+                    job.kind == evertrace_store::QUIESCED_BACKUP_CREATE_JOB_KIND
+                        && job.state == JobStatus::Succeeded
+                        && job.terminal.as_ref().is_some_and(|terminal| {
+                            terminal.reason == evertrace_store::JobTerminalReason::Completed
+                        })
+                })
+                .max_by_key(|job| job.job_id)
+                .map(|job| job.job_id)
+        })
+    };
+    let backup = sampled_backup_job_id.and_then(|job_id| {
         runtime
             .and_then(|value| value.data_dir().ok())
-            .and_then(|root| evertrace_store::backup::read_backup_summary(root, job.job_id).ok())
+            .and_then(|root| evertrace_store::backup::read_backup_summary(root, job_id).ok())
     });
     add(
         "backup_manifest_sample",
-        if sampled_backup.is_none() {
+        if sampled_backup_job_id.is_none() {
             NotRun
         } else if backup.is_some() {
             Checked
@@ -223,38 +255,77 @@ pub(super) fn compile(
         backup.as_ref().map(|value| value.total_bytes),
         None,
     );
-    let purge = native
-        .objects
-        .as_ref()
-        .and_then(|snapshot| evertrace_store::ScopePurgeCurrentView::from_snapshot(snapshot).ok());
+    let purge_count = if let Some(s) = summary {
+        Some(s.purge_current_count)
+    } else {
+        native
+            .objects
+            .as_ref()
+            .and_then(|snapshot| {
+                evertrace_store::ScopePurgeCurrentView::from_snapshot(snapshot).ok()
+            })
+            .map(|view| view.events.len() as u64)
+    };
     add(
         "purge_current",
-        if purge.is_some() {
+        if purge_count.is_some() {
             Checked
         } else {
             Unavailable
         },
-        purge.as_ref().map(|view| view.events.len() as u64),
+        purge_count,
         None,
     );
-    let deletion = native.objects.as_ref().and_then(|snapshot| {
-        evertrace_store::ObjectDeletionCurrentView::from_snapshot(snapshot).ok()
-    });
+    let deletion_count = if let Some(s) = summary {
+        Some(s.object_deletion_current_count)
+    } else {
+        native
+            .objects
+            .as_ref()
+            .and_then(|snapshot| {
+                evertrace_store::ObjectDeletionCurrentView::from_snapshot(snapshot).ok()
+            })
+            .map(|view| view.events.len() as u64)
+    };
     add(
         "object_deletion_current",
-        if deletion.is_some() {
+        if deletion_count.is_some() {
             Checked
         } else {
             Unavailable
         },
-        deletion.as_ref().map(|view| view.events.len() as u64),
+        deletion_count,
         None,
     );
     add("native_history_cleanup", Unavailable, None, None);
     let llm = &config.config().llm;
-    let usage = native.objects.as_ref().and_then(|snapshot| {
-        crate::jobs::synthesis::recorded_daily_usage(snapshot, observed_at_us).ok()
-    });
+    let usage = if let Some(s) = summary {
+        if observed_at_us < 0 {
+            None
+        } else {
+            const DAY_US: i64 = 86_400 * 1_000_000;
+            let day = observed_at_us / DAY_US;
+            Some(s.derivation_run_usage.iter().fold(
+                evertrace_domain::semantic::DerivationQuotaUsage::default(),
+                |mut total, (created_at_us, run_usage)| {
+                    if *created_at_us / DAY_US == day {
+                        total.input_tokens =
+                            total.input_tokens.saturating_add(run_usage.input_tokens);
+                        total.output_tokens =
+                            total.output_tokens.saturating_add(run_usage.output_tokens);
+                        total.calls = total.calls.saturating_add(run_usage.calls);
+                        total.wall_time_us =
+                            total.wall_time_us.saturating_add(run_usage.wall_time_us);
+                    }
+                    total
+                },
+            ))
+        }
+    } else {
+        native.objects.as_ref().and_then(|snapshot| {
+            crate::jobs::synthesis::recorded_daily_usage(snapshot, observed_at_us).ok()
+        })
+    };
     for (name, used, limit, unlimited) in [
         (
             "llm_daily_calls",

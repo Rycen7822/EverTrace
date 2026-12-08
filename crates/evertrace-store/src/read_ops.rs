@@ -239,18 +239,31 @@ impl StoreReadHandle {
                     count,
                 )
             };
-            let (objects, objects_data_row_count) = match meta_frontier {
+            let (objects, objects_data_row_count, summary) = match meta_frontier {
                 Some(frontier)
                     if frontier == state.committed_frontier()
                         && has_malformed_object_row_id(connection).ok() == Some(false) =>
                 {
-                    match state.diagnostic_snapshot(frontier) {
-                        Ok(Some((count, snapshot))) => (Some(snapshot), Some(count)),
-                        _ => fallback_objects(frontier),
+                    match state.diagnostic_summary() {
+                        Ok(Some((count, summary))) => (
+                            Some(ProjectionSnapshot {
+                                frontier,
+                                rows: Vec::new(),
+                            }),
+                            Some(count),
+                            Some(summary),
+                        ),
+                        _ => {
+                            let (objs, cnt) = fallback_objects(frontier);
+                            (objs, cnt, None)
+                        }
                     }
                 }
-                Some(frontier) => fallback_objects(frontier),
-                None => (None, None),
+                Some(frontier) => {
+                    let (objs, cnt) = fallback_objects(frontier);
+                    (objs, cnt, None)
+                }
+                None => (None, None, None),
             };
             let fts_index_present = search_fts_present_ro(connection).ok();
             let search_fts_ok = read_search_fts_matches_rows(connection).ok();
@@ -285,6 +298,7 @@ impl StoreReadHandle {
                 fts_index_present,
                 objects,
                 objects_data_row_count,
+                summary,
             })
         })
         .await
@@ -298,6 +312,105 @@ impl StoreReadHandle {
             Some(snapshot) => Ok(snapshot),
             None => self.project().await,
         }
+    }
+
+    pub async fn authoring_snapshot(
+        &self,
+        target_reference: Option<String>,
+        deadline: Instant,
+    ) -> Result<ProjectionSnapshot, StoreError> {
+        let fast = self
+            .read_live_state(move |state, _| {
+                state.authoring_snapshot(target_reference.as_deref(), deadline)
+            })
+            .await?;
+        match fast {
+            Some(snapshot) => Ok(snapshot),
+            None => self.project().await,
+        }
+    }
+
+    pub async fn wake_memory_lookup(
+        &self,
+        kind: crate::vitality::VitalityObjectKind,
+        object_id: String,
+    ) -> Result<crate::WakeMemoryLookup, StoreError> {
+        let lookup_id = object_id.clone();
+        let fast = self
+            .read_live_state(move |state, _| state.wake_memory_lookup(kind, &lookup_id))
+            .await?;
+        if let Some(result) = fast {
+            return Ok(result);
+        }
+        let snapshot = self.project_current().await?;
+        let deletions =
+            crate::ObjectDeletionCurrentView::from_rows(0, snapshot.other_rows().iter())?;
+        let is_deleted = match kind {
+            crate::vitality::VitalityObjectKind::Atom => object_id
+                .parse::<evertrace_domain::ids::AtomId>()
+                .ok()
+                .is_some_and(|atom_id| {
+                    deletions.events.contains_key(
+                        &evertrace_domain::purge::ObjectDeletionTarget::Atom { atom_id },
+                    )
+                }),
+            crate::vitality::VitalityObjectKind::Procedure => object_id
+                .parse::<evertrace_domain::ids::ProcedureId>()
+                .ok()
+                .is_some_and(|procedure_id| {
+                    deletions.events.contains_key(
+                        &evertrace_domain::purge::ObjectDeletionTarget::Procedure { procedure_id },
+                    )
+                }),
+        };
+        if is_deleted {
+            return Ok(crate::WakeMemoryLookup::Forgotten);
+        }
+        let expected_kind = match kind {
+            crate::vitality::VitalityObjectKind::Atom => "atom_revision",
+            crate::vitality::VitalityObjectKind::Procedure => "procedure_revision",
+        };
+        let revision = snapshot
+            .other_data_rows()
+            .filter(|row| {
+                row.object_kind.as_deref() == Some(expected_kind)
+                    && row.object_id.as_deref() == Some(object_id.as_str())
+            })
+            .max_by_key(|row| row.source_event_seq)
+            .and_then(|row| row.current_revision_id.clone());
+        Ok(match revision {
+            Some(rev) => crate::WakeMemoryLookup::Ready(rev),
+            None => crate::WakeMemoryLookup::NotFound,
+        })
+    }
+
+    pub async fn object_forget_lookup(
+        &self,
+        target: evertrace_domain::purge::ObjectDeletionTarget,
+    ) -> Result<crate::StoreObjectForgetLookup, StoreError> {
+        let fast = self
+            .read_live_state(move |state, _| state.object_forget_lookup(target))
+            .await?;
+        if let Some(lookup) = fast {
+            return Ok(lookup);
+        }
+        let snapshot = self.project().await?;
+        let ledger = crate::ObjectDeletionCurrentView::from_snapshot(&snapshot)?;
+        if let Some(event) = ledger.events.get(&target) {
+            return Ok(crate::StoreObjectForgetLookup {
+                frontier: snapshot.frontier,
+                outcome: crate::StoreObjectForgetOutcome::NoDelta(event.clone()),
+            });
+        }
+        let outcome = match crate::object_deletion_preview(&snapshot, target) {
+            Ok(preview) => crate::StoreObjectForgetOutcome::Available(preview),
+            Err(StoreError::InvalidInput) => crate::StoreObjectForgetOutcome::Unavailable,
+            Err(error) => return Err(error),
+        };
+        Ok(crate::StoreObjectForgetLookup {
+            frontier: snapshot.frontier,
+            outcome,
+        })
     }
 
     pub async fn queued_gc_jobs(&self) -> Result<Vec<DurableJob>, StoreError> {
@@ -354,7 +467,7 @@ impl StoreReadHandle {
         let fast = self
             .read_live_wal(|state, connection, cancel, _| {
                 cancel.check()?;
-                if !state.has_no_deletions_or_purges() {
+                if !state.has_no_scope_purges() || !state.has_no_deleted_support_contracts() {
                     return Ok(None);
                 }
                 let frontier = state.committed_frontier();

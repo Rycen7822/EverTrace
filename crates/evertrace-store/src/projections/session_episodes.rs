@@ -83,25 +83,31 @@ impl StoreState {
         }
 
         let deletions = product_deletion_ids(&self.deletions, &self.scenario_core);
-        let has_deletions = self.deletions.events().next().is_some();
-        let has_visibility_filters =
-            !deletions.revision_ids.is_empty() || self.scope_purges.events().next().is_some();
+        let has_source_suppressions = self.has_source_suppressions();
+        let has_scope_purges = !self.has_no_scope_purges();
         let lookup = CandidateSourceLookup::Current {
             observations: &self.source_observations,
             receipts: &self.source_receipts,
             surfaces: &self.evidence_surfaces,
         };
+        let obs_suppressed_cache =
+            std::cell::RefCell::new(std::collections::HashMap::<SourceObservationId, bool>::new());
         let obs_suppressed = |obs_id: SourceObservationId| -> Result<bool, StoreError> {
-            if !has_deletions {
+            if !has_source_suppressions {
                 return Ok(false);
             }
-            Ok(source_suppressed(
+            if let Some(&cached) = obs_suppressed_cache.borrow().get(&obs_id) {
+                return Ok(cached);
+            }
+            let suppressed = source_suppressed(
                 self.deletions.events(),
                 lookup.suppression_refs(obs_id)?.as_ref(),
-            ))
+            );
+            obs_suppressed_cache.borrow_mut().insert(obs_id, suppressed);
+            Ok(suppressed)
         };
         let row_visible = |row: ObjectRow| -> Result<bool, StoreError> {
-            if !has_visibility_filters {
+            if !has_scope_purges {
                 return Ok(true);
             }
             Ok(!filter_product_rows(
@@ -178,25 +184,59 @@ impl StoreState {
             }
         }
 
-        let Some(session_receipts) = self
-            .source_receipts
-            .for_session_episode_summary(session_id, cancelled, deadline)?
-        else {
-            return Ok(O::TooLarge);
-        };
-        let existing_obs = if !has_visibility_filters {
-            let Some(keys) = self.source_observations.existing_keys(
-                session_receipts.iter().map(|r| r.source_observation_id),
-                cancelled,
-                deadline,
-            )?
-            else {
-                return Ok(O::TooLarge);
-            };
-            keys
+        let cache_slot = if !has_scope_purges
+            && self.source_receipts.has_empty_overlay()
+            && self.source_observations.has_empty_overlay()
+        {
+            self.source_receipts.backing().map(|backing| {
+                (
+                    backing,
+                    (
+                        session_id.to_owned(),
+                        self.source_receipts.version(),
+                        self.source_observations.version(),
+                    ),
+                )
+            })
         } else {
-            std::collections::HashSet::new()
+            None
         };
+        let cached_session = match cache_slot
+            .as_ref()
+            .and_then(|(backing, key)| backing.get_cached_session_episodes(key))
+        {
+            Some(hit) => hit,
+            None => {
+                let Some(receipts) = self
+                    .source_receipts
+                    .for_session_episode_summary(session_id, cancelled, deadline)?
+                else {
+                    return Ok(O::TooLarge);
+                };
+                let keys = if !has_scope_purges {
+                    let Some(keys) = self.source_observations.existing_keys(
+                        receipts.iter().map(|r| r.source_observation_id),
+                        cancelled,
+                        deadline,
+                    )?
+                    else {
+                        return Ok(O::TooLarge);
+                    };
+                    keys
+                } else {
+                    std::collections::HashSet::new()
+                };
+                let val = Arc::new((receipts, keys));
+                if let Some((backing, key)) = cache_slot {
+                    backing.put_cached_session_episodes(key, Arc::clone(&val));
+                }
+                val
+            }
+        };
+        let (session_receipts, existing_obs): (
+            &[crate::cold_facts::SessionReceiptSummary],
+            &std::collections::HashSet<SourceObservationId>,
+        ) = (&cached_session.0, &cached_session.1);
         let mut receipts_by_obs: std::collections::HashMap<SourceObservationId, usize> =
             std::collections::HashMap::with_capacity(session_receipts.len());
         let mut receipts_by_id: std::collections::HashMap<SourceReceiptId, usize> =
@@ -216,7 +256,7 @@ impl StoreState {
             if !known_session_sources.contains(sid_str) {
                 known_session_sources.insert(sid_str.to_owned());
             }
-            let loaded_obs = if has_visibility_filters {
+            let loaded_obs = if has_scope_purges {
                 let Some(pair) = self.source_observations.get(&receipt.source_observation_id)
                 else {
                     continue;
@@ -295,7 +335,8 @@ impl StoreState {
             BTreeMap::new();
         let mut committed_obs: std::collections::HashSet<SourceObservationId> =
             std::collections::HashSet::new();
-        let mut hwm_by_source: BTreeMap<(String, SourceRevision), u64> = BTreeMap::new();
+        let mut hwm_by_source: std::collections::HashMap<(String, SourceRevision), u64> =
+            std::collections::HashMap::new();
         let mut has_any_session_episode = false;
 
         for (episode, seq) in self.episodes.values() {
@@ -315,7 +356,7 @@ impl StoreState {
                 episode.worktree_instance_id,
             );
             let mut ep_row = None;
-            if has_visibility_filters {
+            if has_scope_purges {
                 let row = inbox_work_row(
                     &JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone())),
                     *seq,
@@ -477,7 +518,7 @@ impl StoreState {
                     digest.worktree_id,
                 );
                 let mut d_row = None;
-                if has_visibility_filters {
+                if has_scope_purges {
                     let row = synthesis::digest_row(*digest_id, digest.clone(), *digest_seq)?;
                     if !row_visible(row.clone())? {
                         continue;
@@ -530,7 +571,7 @@ impl StoreState {
                     digest.worktree_id,
                 );
                 let mut d_row = None;
-                if has_visibility_filters {
+                if has_scope_purges {
                     let row = synthesis::digest_row(*digest_id, digest.clone(), *digest_seq)?;
                     if !row_visible(row.clone())? {
                         continue;
@@ -564,6 +605,11 @@ impl StoreState {
             return Ok(O::Page(Box::new(context)));
         }
 
+        let hwm_by_source_ref: std::collections::HashMap<(&str, &SourceRevision), u64> =
+            hwm_by_source
+                .iter()
+                .map(|((sid, rev), &seq)| ((sid.as_str(), rev), seq))
+                .collect();
         let mut pending_uncut_count = 0_u32;
         let mut other_uncut_obs = Vec::new();
         for &idx in &visible_session_receipts {
@@ -573,10 +619,10 @@ impl StoreState {
                 || receipt.repository_instance_id.is_none()
                 || receipt.worktree_instance_id.is_none()
                 || committed_obs.contains(&receipt.source_observation_id)
-                || hwm_by_source
+                || hwm_by_source_ref
                     .get(&(
-                        receipt.source_instance_id.as_str().to_owned(),
-                        receipt.source_revision.clone(),
+                        receipt.source_instance_id.as_str(),
+                        &receipt.source_revision,
                     ))
                     .is_some_and(|&hwm| receipt.source_sequence <= hwm)
                 || obs_suppressed(receipt.source_observation_id)?

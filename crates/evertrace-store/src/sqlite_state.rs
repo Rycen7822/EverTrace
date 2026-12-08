@@ -432,6 +432,8 @@ pub(crate) struct IncrementalProjectionDelta<'a> {
     pub(crate) objects: &'a [ObjectRow],
     pub(crate) deleted_object_ids: &'a [String],
     pub(crate) relations: &'a [RelationProjectionRow],
+    pub(crate) deleted_relation_endpoints: &'a [String],
+    pub(crate) deleted_source_seqs: &'a [u64],
     pub(crate) relation_endpoint_bumps: &'a [(String, u64)],
     pub(crate) search: &'a [SearchProjectionRow],
     pub(crate) deleted_search_ids: &'a [String],
@@ -1244,14 +1246,16 @@ impl SqliteState {
         })
     }
 
-    pub(crate) fn commit_incremental_delta_with_before_commit<F>(
+    pub(crate) fn commit_incremental_delta_with_before_commit<F, D>(
         &mut self,
         journal_rows: &[JournalRow],
         delta: &IncrementalProjectionDelta<'_>,
+        mut dirty_endpoint_max_seq: D,
         before_commit: F,
     ) -> Result<(), StoreError>
     where
         F: FnOnce(&[String]) -> Result<(), StoreError>,
+        D: FnMut(&str) -> u64,
     {
         self.ensure_usable()?;
         for row in delta.objects {
@@ -1286,6 +1290,14 @@ impl SqliteState {
             for row in delta.objects {
                 upsert_object_row(connection, row)?;
             }
+            for endpoint in delta.deleted_relation_endpoints {
+                connection
+                    .execute(
+                        "DELETE FROM relation_rows WHERE source_id = ?1 OR target_id = ?1",
+                        params![endpoint],
+                    )
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+            }
             for row in delta.relations {
                 upsert_relation_row(connection, row)?;
             }
@@ -1299,6 +1311,13 @@ impl SqliteState {
                     )
                     .map_err(|_| StoreError::StoreCorrupt)?;
             }
+            if !delta.deleted_source_seqs.is_empty() {
+                repair_deleted_relation_seqs(
+                    connection,
+                    delta.deleted_source_seqs,
+                    &mut dirty_endpoint_max_seq,
+                )?;
+            }
             for row_id in delta.deleted_search_ids {
                 delete_search_row(connection, row_id)?;
             }
@@ -1308,6 +1327,20 @@ impl SqliteState {
             before_commit(delta.deleted_search_ids)?;
             Ok(())
         })
+    }
+
+    pub(crate) fn search_row_ids(&mut self) -> Result<Vec<String>, StoreError> {
+        self.ensure_usable()?;
+        let connection = self.connection.as_ref().ok_or(StoreError::Io)?;
+        let mut stmt = connection
+            .prepare("SELECT row_id FROM search_rows ORDER BY row_id")
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let mut rows = stmt.query([]).map_err(|_| StoreError::StoreCorrupt)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+            out.push(row.get(0).map_err(|_| StoreError::StoreCorrupt)?);
+        }
+        Ok(out)
     }
 
     fn commit_delta_tx<T>(
@@ -2037,6 +2070,205 @@ fn upsert_relation_row(
             ],
         )
         .map_err(|_| StoreError::StoreCorrupt)?;
+    Ok(())
+}
+
+fn decode_seq_blob(seq_blob: Vec<u8>) -> Result<u64, StoreError> {
+    let arr: [u8; 8] = seq_blob.try_into().map_err(|_| StoreError::StoreCorrupt)?;
+    Ok(u64::from_be_bytes(arr))
+}
+
+fn read_object_payload_and_seq_by_id(
+    connection: &Connection,
+    row_id: &str,
+) -> Result<Option<(Option<String>, u64)>, StoreError> {
+    let row = connection
+        .query_row(
+            "SELECT payload_json, source_event_seq FROM object_rows WHERE row_id = ?1",
+            params![row_id],
+            |row| {
+                let payload = match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Null => None,
+                    other => Some(decode_payload_value(other).map_err(|_| {
+                        rusqlite::Error::InvalidColumnType(
+                            0,
+                            "payload_json".into(),
+                            rusqlite::types::Type::Blob,
+                        )
+                    })?),
+                };
+                Ok((payload, row.get::<_, Vec<u8>>(1)?))
+            },
+        )
+        .optional()
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    row.map(|(payload, blob)| Ok((payload, decode_seq_blob(blob)?)))
+        .transpose()
+}
+
+fn max_cold_seq_for_column(
+    connection: &Connection,
+    column: &str,
+    value: &str,
+) -> Result<u64, StoreError> {
+    let sql = format!(
+        "SELECT MAX(source_event_seq) FROM object_rows \
+         WHERE object_kind IN ('source_receipt', 'evidence_surface') AND {column} = ?1"
+    );
+    let seq_blob: Option<Vec<u8>> = connection
+        .query_row(&sql, params![value], |row| row.get(0))
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    seq_blob.map_or(Ok(0), decode_seq_blob)
+}
+
+fn repair_deleted_relation_seqs<D>(
+    connection: &Connection,
+    deleted_source_seqs: &[u64],
+    dirty_endpoint_max_seq: &mut D,
+) -> Result<(), StoreError>
+where
+    D: FnMut(&str) -> u64,
+{
+    let seq_set = deleted_source_seqs.iter().copied().collect::<BTreeSet<_>>();
+    let mut stmt = connection
+        .prepare("SELECT row_id, source_id, target_id, source_event_seq FROM relation_rows")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = stmt.query([]).map_err(|_| StoreError::StoreCorrupt)?;
+    let mut affected = Vec::<(String, String, String)>::new();
+    while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+        if seq_set.contains(&decode_seq_blob(
+            row.get(3).map_err(|_| StoreError::StoreCorrupt)?,
+        )?) {
+            affected.push((
+                row.get(0).map_err(|_| StoreError::StoreCorrupt)?,
+                row.get(1).map_err(|_| StoreError::StoreCorrupt)?,
+                row.get(2).map_err(|_| StoreError::StoreCorrupt)?,
+            ));
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    if affected.is_empty() {
+        return Ok(());
+    }
+    let endpoints: BTreeSet<String> = affected
+        .iter()
+        .flat_map(|(_, src, tgt)| [src.clone(), tgt.clone()])
+        .collect();
+    let mut endpoint_seqs = BTreeMap::<String, u64>::new();
+    let mut bump_seq = |key: String, seq: u64| {
+        if endpoints.contains(&key) {
+            endpoint_seqs
+                .entry(key)
+                .and_modify(|cur| *cur = (*cur).max(seq))
+                .or_insert(seq);
+        }
+    };
+    for row in &read_hot_boot_object_rows(connection)? {
+        if crate::projections::recall_trigger_contract(row)?.is_some()
+            || crate::projections::recall_need(row)?.is_some()
+            || crate::projections::l3_core_projection(row)?.is_some()
+            || crate::session_import::restore_current(row)?.is_some()
+        {
+            continue;
+        }
+        if let Some(wiki) = crate::projections::wiki_projection(row)? {
+            bump_seq(wiki.page_id.to_string(), row.source_event_seq);
+            continue;
+        }
+        for ep in [row.object_id.as_ref(), row.current_revision_id.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            bump_seq(ep.clone(), row.source_event_seq);
+        }
+        if let Some(json) = row.payload_json.as_deref()
+            && endpoints.iter().any(|ep| json.contains(ep.as_str()))
+        {
+            let payload: crate::JournalPayload =
+                serde_json::from_str(json).map_err(|_| StoreError::StoreCorrupt)?;
+            let mut local = BTreeMap::new();
+            crate::query::index_typed_ids(&payload, row.source_event_seq, &mut local)?;
+            for (k, v) in local {
+                bump_seq(k, v);
+            }
+        }
+    }
+    for ep in &endpoints {
+        let mut max_seq = endpoint_seqs
+            .get(ep)
+            .copied()
+            .unwrap_or(0)
+            .max(dirty_endpoint_max_seq(ep));
+        if let Ok(obs_id) = ep.parse::<evertrace_domain::ids::SourceObservationId>() {
+            if let Some((payload_opt, seq)) = read_object_payload_and_seq_by_id(
+                connection,
+                &format!("object:evidence:source_observation:{obs_id}"),
+            )? {
+                max_seq = max_seq.max(seq);
+                if let Some(json) = payload_opt.as_deref()
+                    && let Ok(crate::JournalPayload::SourceObservationRecorded(obs)) =
+                        serde_json::from_str::<crate::JournalPayload>(json)
+                    && let Some((_, rec_seq)) = read_object_payload_and_seq_by_id(
+                        connection,
+                        &format!("object:evidence:source_receipt:{}", obs.source_receipt_ref),
+                    )?
+                {
+                    max_seq = max_seq.max(rec_seq);
+                }
+            }
+            if let Some((_, seq)) = read_object_payload_and_seq_by_id(
+                connection,
+                &format!("projection:evidence_surface:{obs_id}"),
+            )? {
+                max_seq = max_seq.max(seq);
+            }
+        } else if let Ok(rec_id) = ep.parse::<evertrace_domain::ids::SourceReceiptId>() {
+            if let Some((payload_opt, seq)) = read_object_payload_and_seq_by_id(
+                connection,
+                &format!("object:evidence:source_receipt:{rec_id}"),
+            )? {
+                max_seq = max_seq.max(seq);
+                if let Some(json) = payload_opt.as_deref()
+                    && let Ok(crate::JournalPayload::SourceReceiptRecorded(rec)) =
+                        serde_json::from_str::<crate::JournalPayload>(json)
+                    && let Some((_, obs_seq)) = read_object_payload_and_seq_by_id(
+                        connection,
+                        &format!(
+                            "object:evidence:source_observation:{}",
+                            rec.source_observation_id
+                        ),
+                    )?
+                {
+                    max_seq = max_seq.max(obs_seq);
+                }
+            }
+        } else if let Some(col) = if ep.parse::<evertrace_domain::ids::RepositoryId>().is_ok() {
+            Some("repository_id")
+        } else if ep.parse::<evertrace_domain::ids::TaskId>().is_ok() {
+            Some("task_id")
+        } else if ep.parse::<evertrace_domain::ids::WorktreeId>().is_ok() {
+            Some("worktree_id")
+        } else {
+            None
+        } {
+            max_seq = max_seq.max(max_cold_seq_for_column(connection, col, ep)?);
+        }
+        endpoint_seqs.insert(ep.clone(), max_seq);
+    }
+    let mut update = connection
+        .prepare("UPDATE relation_rows SET source_event_seq = ?1 WHERE row_id = ?2")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    for (row_id, src, tgt) in affected {
+        let next_seq = endpoint_seqs
+            .get(&src)
+            .copied()
+            .unwrap_or(0)
+            .max(endpoint_seqs.get(&tgt).copied().unwrap_or(0));
+        update
+            .execute(params![next_seq.to_be_bytes().as_slice(), row_id])
+            .map_err(|_| StoreError::StoreCorrupt)?;
+    }
     Ok(())
 }
 

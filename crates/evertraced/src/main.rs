@@ -315,6 +315,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         maintenance_active: Arc::clone(&maintenance_active),
         dispatch_gate: Arc::clone(&dispatch_gate),
         vitality: Some(Arc::clone(&vitality)),
+        configured: std::sync::RwLock::new(None),
     });
 
     let (recall_worker, background_scheduler_task, ingest_task) = if args.browse_only {

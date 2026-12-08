@@ -941,47 +941,55 @@ impl EngineService {
         } else {
             None
         };
-        let Outcome::Page(current) = writer
-            .read_stored_fields_context(request, cancelled, deadline, effective_config_hash)
-            .await
-            .map_err(|_| ErrorCode::Internal)?
-        else {
-            return Err(ErrorCode::ResourceExhausted);
-        };
-        result.state = current.state.clone();
-        result.selection = fields_metadata(&current)?.selection;
-        if let Err(code) = source_fields_access(&writer, &current, &report, deadline).await {
-            result.content_state = if code == ErrorCode::Untrusted {
-                State::AccessDenied
-            } else {
-                State::Unavailable
+        if let Some(read) = read {
+            let Outcome::Page(current) = writer
+                .read_stored_fields_context(request, cancelled, deadline, effective_config_hash)
+                .await
+                .map_err(|_| ErrorCode::Internal)?
+            else {
+                return Err(ErrorCode::ResourceExhausted);
             };
-        } else if current.selected.is_none() {
-            result.content_state = State::Missing;
-        } else if before.state.data_identity != current.state.data_identity
-            || before.selected != current.selected
-            || before.rows != current.rows
-            || before.source_suppressed != current.source_suppressed
-        {
-            return Ok(Outcome::Conflict(current.state.frontier));
-        } else if matches!(read, Some(Err(_))) {
-            result.content_state = State::Unavailable;
-        } else if matches!(read, Some(Ok((_, false)))) {
-            result.content_state = State::Unsupported;
-        } else {
-            if let (Some(Ok((window, _))), Some(range)) = (read, query.range.as_ref()) {
-                result.window = Some(utf8_window(
-                    window.bytes,
-                    range.offset,
-                    range.length,
-                    window.total_bytes,
-                )?);
+            result.state = current.state.clone();
+            result.selection = fields_metadata(&current)?.selection;
+            if let Err(code) = source_fields_access(&writer, &current, &report, deadline).await {
+                result.content_state = if code == ErrorCode::Untrusted {
+                    State::AccessDenied
+                } else {
+                    State::Unavailable
+                };
+            } else if current.selected.is_none() {
+                result.content_state = State::Missing;
+            } else if before.state.data_identity != current.state.data_identity
+                || before.selected != current.selected
+                || before.rows != current.rows
+                || before.source_suppressed != current.source_suppressed
+            {
+                return Ok(Outcome::Conflict(current.state.frontier));
+            } else {
+                match read {
+                    Err(_) => result.content_state = State::Unavailable,
+                    Ok((_, false)) => result.content_state = State::Unsupported,
+                    Ok((window, true)) => {
+                        if let Some(range) = query.range.as_ref() {
+                            result.window = Some(utf8_window(
+                                window.bytes,
+                                range.offset,
+                                range.length,
+                                window.total_bytes,
+                            )?);
+                        }
+                        result.source = Some(source);
+                        result.default_retrieval_suppressed = current.source_suppressed;
+                        result.content_state = State::Ready;
+                    }
+                }
             }
+        } else {
             if query.field == SourceTextField::Presentation {
                 result.window = presentation;
             }
             result.source = Some(source);
-            result.default_retrieval_suppressed = current.source_suppressed;
+            result.default_retrieval_suppressed = before.source_suppressed;
             result.content_state = State::Ready;
         }
         if !result.validate() {

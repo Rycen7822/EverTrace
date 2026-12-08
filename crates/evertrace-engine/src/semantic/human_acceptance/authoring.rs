@@ -43,9 +43,21 @@ impl HumanAcceptanceService {
                 },
             );
         }
+        let target_ref = match intent.target() {
+            HumanAuthoringTarget::Correct(_, revision) => Some(revision.to_string()),
+            HumanAuthoringTarget::Create(
+                evertrace_domain::semantic::HumanCreationScope::Task { task_id },
+            ) => Some(task_id.to_string()),
+            HumanAuthoringTarget::Create(
+                evertrace_domain::semantic::HumanCreationScope::Repository { .. },
+            ) => None,
+        };
         let snapshot = self
             .writer
-            .project_objects()
+            .authoring_snapshot(
+                target_ref,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
         if snapshot.frontier != frontier {
@@ -174,7 +186,10 @@ impl HumanAcceptanceService {
         };
         let snapshot = self
             .writer
-            .project_objects()
+            .authoring_snapshot(
+                Some(proposal.proposal_revision_id.to_string()),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
         if !service.proposal_accessible(&snapshot, proposal).await? {

@@ -43,6 +43,44 @@ const ALL_DIRTY_KINDS: [DirtyTargetKind; 7] = [
     DirtyTargetKind::RuntimeOutbox,
 ];
 
+type SessionEpisodesCacheKey = (String, u64, u64);
+type SessionEpisodesCacheVal = Arc<(Vec<SessionReceiptSummary>, HashSet<SourceObservationId>)>;
+type ArchiveScopesCacheKey = (String, Option<u64>, Option<u64>, u64);
+type ArchiveScopesCacheVal = (u64, Vec<ReceiptScopeEntry>);
+
+struct BoundedLru<K, V, const CAP: usize>(Mutex<VecDeque<(K, V)>>);
+
+impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
+    fn new() -> Self {
+        Self(Mutex::new(VecDeque::new()))
+    }
+
+    fn clear(&self) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.clear();
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        let mut cache = self.0.lock().ok()?;
+        let pos = cache.iter().position(|(k, _)| k == key)?;
+        let entry = cache.remove(pos)?;
+        let val = entry.1.clone();
+        cache.push_front(entry);
+        Some(val)
+    }
+
+    fn put(&self, key: K, value: V) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.retain(|(k, _)| k != &key);
+            cache.push_front((key, value));
+            while cache.len() > CAP {
+                cache.pop_back();
+            }
+        }
+    }
+}
+
 /// Lazy read-only WAL connection shared by offloaded cold fact maps in `StoreState`.
 /// Keeps RAM $O(\text{working set})$ while preserving single-writer WAL visibility and
 /// closing cleanly before backup WAL truncation checkpoints.
@@ -50,6 +88,8 @@ pub(crate) struct ColdBacking {
     db_path: PathBuf,
     file_identity: (u64, u64),
     conn: Mutex<Option<Connection>>,
+    session_episodes_cache: BoundedLru<SessionEpisodesCacheKey, SessionEpisodesCacheVal, 2>,
+    archive_scopes_cache: BoundedLru<ArchiveScopesCacheKey, ArchiveScopesCacheVal, 16>,
 }
 
 impl ColdBacking {
@@ -58,6 +98,8 @@ impl ColdBacking {
             db_path,
             file_identity,
             conn: Mutex::new(None),
+            session_episodes_cache: BoundedLru::new(),
+            archive_scopes_cache: BoundedLru::new(),
         })
     }
 
@@ -65,6 +107,38 @@ impl ColdBacking {
         if let Ok(mut guard) = self.conn.lock() {
             guard.take();
         }
+        self.session_episodes_cache.clear();
+        self.archive_scopes_cache.clear();
+    }
+
+    pub(crate) fn get_cached_session_episodes(
+        &self,
+        key: &SessionEpisodesCacheKey,
+    ) -> Option<SessionEpisodesCacheVal> {
+        self.session_episodes_cache.get(key)
+    }
+
+    pub(crate) fn put_cached_session_episodes(
+        &self,
+        key: SessionEpisodesCacheKey,
+        value: SessionEpisodesCacheVal,
+    ) {
+        self.session_episodes_cache.put(key, value);
+    }
+
+    pub(crate) fn get_cached_archive_scopes(
+        &self,
+        key: &ArchiveScopesCacheKey,
+    ) -> Option<ArchiveScopesCacheVal> {
+        self.archive_scopes_cache.get(key)
+    }
+
+    pub(crate) fn put_cached_archive_scopes(
+        &self,
+        key: ArchiveScopesCacheKey,
+        value: ArchiveScopesCacheVal,
+    ) {
+        self.archive_scopes_cache.put(key, value);
     }
 
     pub(crate) fn with_conn<T>(
@@ -244,6 +318,14 @@ where
         self.backing.is_some()
     }
 
+    pub(crate) fn backing(&self) -> Option<&Arc<ColdBacking>> {
+        self.backing.as_ref()
+    }
+
+    pub(crate) fn has_empty_overlay(&self) -> bool {
+        self.overlay.is_empty()
+    }
+
     pub(crate) fn version(&self) -> u64 {
         self.version
     }
@@ -331,6 +413,64 @@ where
             })
             .ok()
             .flatten()
+    }
+
+    pub(crate) fn get_many(
+        &self,
+        keys: &[V::Key],
+    ) -> Result<BTreeMap<V::Key, (Arc<V>, u64)>, StoreError> {
+        let mut out = BTreeMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let mut pending = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &key in keys {
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Some(entry) = self.overlay.get(&key) {
+                if let Some((val, seq)) = entry {
+                    out.insert(key, (Arc::clone(val), *seq));
+                }
+            } else if self.backing.is_some() {
+                pending.push(V::row_id(key));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(out);
+        }
+        let Some(backing) = self.backing.as_ref() else {
+            return Ok(out);
+        };
+        pending.sort_unstable();
+        let never_cancel = AtomicBool::new(false);
+        let far_deadline = Instant::now() + Duration::from_secs(60);
+        backing.with_conn(|conn| {
+            query_object_rows_in_chunks(
+                conn,
+                "row_id, payload_json, source_event_seq",
+                &pending,
+                &never_cancel,
+                far_deadline,
+                |row| {
+                    let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+                    let Some(key) = V::parse_row_id(&row_id) else {
+                        return Err(StoreError::StoreCorrupt);
+                    };
+                    let json = decode_payload_value(
+                        row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
+                    )?;
+                    let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
+                    let value = V::decode_payload(&json)?;
+                    let seq = seq_from_blob(&seq_blob)?;
+                    out.insert(key, (Arc::new(value), seq));
+                    Ok(true)
+                },
+            )?;
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     pub(crate) fn contains_key(&self, key: &V::Key) -> bool {
@@ -614,6 +754,7 @@ impl SessionReceiptSummary {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ReceiptScopeEntry {
     pub(crate) repository_id: Option<RepositoryId>,
     pub(crate) task_id: Option<TaskId>,

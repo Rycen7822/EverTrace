@@ -195,6 +195,41 @@ impl WriterHandle {
             .map_err(map_store_error)
     }
 
+    pub async fn authoring_snapshot(
+        &self,
+        target_reference: Option<String>,
+        deadline: std::time::Instant,
+    ) -> Result<evertrace_store::ProjectionSnapshot, WriterActorError> {
+        self.readers()
+            .await?
+            .authoring_snapshot(target_reference, deadline)
+            .await
+            .map_err(map_store_error)
+    }
+
+    pub async fn wake_memory_lookup(
+        &self,
+        kind: evertrace_store::VitalityObjectKind,
+        object_id: String,
+    ) -> Result<evertrace_store::WakeMemoryLookup, WriterActorError> {
+        self.readers()
+            .await?
+            .wake_memory_lookup(kind, object_id)
+            .await
+            .map_err(map_store_error)
+    }
+
+    pub async fn object_forget_lookup(
+        &self,
+        target: evertrace_domain::purge::ObjectDeletionTarget,
+    ) -> Result<evertrace_store::StoreObjectForgetLookup, WriterActorError> {
+        self.readers()
+            .await?
+            .object_forget_lookup(target)
+            .await
+            .map_err(map_store_error)
+    }
+
     pub async fn mark_gc(
         &self,
         runtime: evertrace_capture::RuntimeSnapshot,

@@ -343,10 +343,12 @@ impl StoreState {
             if !scope.includes(query.selection, query.include_global, Some(&scopes)) {
                 continue;
             }
-            if !self.scope_fact_visible(
-                &JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone())),
-                *seq,
-            )? {
+            if !self.has_no_scope_purges()
+                && !self.scope_fact_visible(
+                    &JournalPayload::WorkEpisodeRecorded(Box::new(episode.clone())),
+                    *seq,
+                )?
+            {
                 continue;
             }
             result.work_count += 1;

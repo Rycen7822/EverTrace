@@ -175,11 +175,10 @@ impl StoreState {
                     until_sequence.map_or(Unbounded, Excluded),
                 );
                 let deletions = product_deletion_ids(&self.deletions, &self.scenario_core);
-                let has_deletions = self.deletions.events().next().is_some();
-                let has_visibility_filters = !deletions.revision_ids.is_empty()
-                    || self.scope_purges.events().next().is_some();
+                let has_source_suppressions = self.has_source_suppressions();
+                let has_scope_purges = !self.has_no_scope_purges();
                 let visible = |observation: &SourceObservation, seq| {
-                    if !has_visibility_filters {
+                    if !has_scope_purges {
                         return Ok(true);
                     }
                     filter_product_rows(
@@ -223,7 +222,7 @@ impl StoreState {
                 let build_metadata = |receipt: &SourceReceipt,
                                       observation: &SourceObservation|
                  -> Result<SourceRecordMetadata, StoreError> {
-                    let suppressed = if has_deletions {
+                    let suppressed = if has_source_suppressions {
                         source_suppressed(
                             self.deletions.events(),
                             lookup
@@ -236,50 +235,75 @@ impl StoreState {
                     SourceRecordMetadata::from_records(receipt, observation, suppressed)
                         .ok_or(StoreError::StoreCorrupt)
                 };
-                if !has_visibility_filters {
-                    let mut range_ids = Vec::new();
-                    for (step, (_, ids)) in known.receipt_ids.range(bounds).enumerate() {
-                        if step % 4096 == 0 {
-                            check()?;
-                            if std::time::Instant::now() >= deadline {
+                if !has_scope_purges {
+                    let cache_key = (
+                        source_revision_ref(&instance, source_revision),
+                        *from_sequence,
+                        *until_sequence,
+                        self.source_receipts.version(),
+                    );
+                    let cached_scopes = if self.source_receipts.has_empty_overlay() {
+                        self.source_receipts
+                            .backing()
+                            .and_then(|backing| backing.get_cached_archive_scopes(&cache_key))
+                    } else {
+                        None
+                    };
+                    let (matched_count, found_scopes) = if let Some(hit) = cached_scopes {
+                        hit
+                    } else {
+                        let mut range_ids = Vec::new();
+                        for (step, (_, ids)) in known.receipt_ids.range(bounds).enumerate() {
+                            if step % 4096 == 0 {
+                                check()?;
+                                if std::time::Instant::now() >= deadline {
+                                    return Ok(O::TooLarge);
+                                }
+                            }
+                            range_ids.extend(ids.iter().copied());
+                        }
+                        match self.source_receipts.distinct_scopes_for_ids(
+                            &range_ids,
+                            READ_DEPENDENCY_LIMIT,
+                            cancelled,
+                            deadline,
+                        )? {
+                            crate::cold_facts::DistinctReceiptScopes::TooLarge => {
                                 return Ok(O::TooLarge);
                             }
-                        }
-                        range_ids.extend(ids.iter().copied());
-                    }
-                    match self.source_receipts.distinct_scopes_for_ids(
-                        &range_ids,
-                        READ_DEPENDENCY_LIMIT,
-                        cancelled,
-                        deadline,
-                    )? {
-                        crate::cold_facts::DistinctReceiptScopes::TooLarge => {
-                            return Ok(O::TooLarge);
-                        }
-                        crate::cold_facts::DistinctReceiptScopes::Ready {
-                            matched_count,
-                            scopes: found_scopes,
-                        } => {
-                            if matched_count != range_ids.len() as u64 {
-                                return Err(StoreError::StoreCorrupt);
-                            }
-                            count = matched_count;
-                            for entry in found_scopes {
-                                let scope_key =
-                                    (entry.repository_id, entry.task_id, entry.worktree_id);
-                                scopes.insert(
-                                    scope_key,
-                                    source_receipt_reference_row(
-                                        entry.receipt_id,
-                                        entry.repository_id,
-                                        entry.worktree_id,
-                                        entry.task_id,
-                                        entry.session_id,
-                                        entry.seq,
-                                    ),
-                                );
+                            crate::cold_facts::DistinctReceiptScopes::Ready {
+                                matched_count,
+                                scopes: found_scopes,
+                            } => {
+                                if matched_count != range_ids.len() as u64 {
+                                    return Err(StoreError::StoreCorrupt);
+                                }
+                                if self.source_receipts.has_empty_overlay()
+                                    && let Some(backing) = self.source_receipts.backing()
+                                {
+                                    backing.put_cached_archive_scopes(
+                                        cache_key,
+                                        (matched_count, found_scopes.clone()),
+                                    );
+                                }
+                                (matched_count, found_scopes)
                             }
                         }
+                    };
+                    count = matched_count;
+                    for entry in found_scopes {
+                        let scope_key = (entry.repository_id, entry.task_id, entry.worktree_id);
+                        scopes.insert(
+                            scope_key,
+                            source_receipt_reference_row(
+                                entry.receipt_id,
+                                entry.repository_id,
+                                entry.worktree_id,
+                                entry.task_id,
+                                entry.session_id,
+                                entry.seq,
+                            ),
+                        );
                     }
                     let page_start = match (from_sequence, after) {
                         (
@@ -394,7 +418,7 @@ impl StoreState {
                         .source_observations
                         .get(&receipt.source_observation_id)
                         .ok_or(StoreError::StoreCorrupt)?;
-                    if has_visibility_filters && !visible(&observation, seq)? {
+                    if has_scope_purges && !visible(&observation, seq)? {
                         return Ok(O::Page(Box::new(context)));
                     }
                     let scope_key = (

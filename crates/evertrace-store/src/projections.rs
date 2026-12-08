@@ -2569,10 +2569,32 @@ pub(crate) struct StoreState {
     scope_purges: Box<ScopePurgeState>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WakeMemoryLookup {
+    Ready(String),
+    Forgotten,
+    NotFound,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StoreObjectForgetOutcome {
+    Available(crate::purge::ObjectDeletionPreview),
+    NoDelta(evertrace_domain::purge::ObjectDeletionLedgerEvent),
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoreObjectForgetLookup {
+    pub frontier: u64,
+    pub outcome: StoreObjectForgetOutcome,
+}
+
 pub(crate) struct PreparedIncrementalCommit {
     pub(crate) objects: Vec<ObjectRow>,
     pub(crate) deleted_object_ids: Vec<String>,
     pub(crate) relations: Vec<crate::relations::RelationProjectionRow>,
+    pub(crate) deleted_relation_endpoints: Vec<String>,
+    pub(crate) deleted_source_seqs: Vec<u64>,
     pub(crate) relation_endpoint_bumps: Vec<(String, u64)>,
     pub(crate) search: Vec<crate::SearchProjectionRow>,
     pub(crate) deleted_search_ids: Vec<String>,
@@ -2586,6 +2608,90 @@ pub struct PhysicalNormalizationState {
     pub reconciliation: ReconciliationFrontier,
     pub observation: Option<Arc<SourceObservation>>,
     pub receipt: Option<Arc<SourceReceipt>>,
+}
+
+#[derive(Default)]
+struct SourceDependencyBatch {
+    observations: BTreeMap<SourceObservationId, (Arc<SourceObservation>, u64)>,
+    surfaces: BTreeMap<SourceObservationId, (Arc<EvidenceSurface>, u64)>,
+    receipts: BTreeMap<SourceReceiptId, (Arc<SourceReceipt>, u64)>,
+    obs_fetched: BTreeSet<SourceObservationId>,
+    rec_fetched: BTreeSet<SourceReceiptId>,
+}
+
+impl SourceDependencyBatch {
+    fn prefetch(
+        &mut self,
+        state: &StoreState,
+        pending: &BTreeSet<String>,
+    ) -> Result<(), StoreError> {
+        let need_obs = pending
+            .iter()
+            .filter_map(|r| r.parse::<SourceObservationId>().ok())
+            .filter(|id| !self.obs_fetched.contains(id))
+            .collect::<Vec<_>>();
+        if !need_obs.is_empty() {
+            self.observations
+                .extend(state.source_observations.get_many(&need_obs)?);
+            self.surfaces
+                .extend(state.evidence_surfaces.get_many(&need_obs)?);
+            self.obs_fetched.extend(need_obs);
+        }
+        let need_rec = pending
+            .iter()
+            .filter_map(|r| r.parse::<SourceReceiptId>().ok())
+            .filter(|id| !self.rec_fetched.contains(id))
+            .collect::<Vec<_>>();
+        if !need_rec.is_empty() {
+            self.receipts
+                .extend(state.source_receipts.get_many(&need_rec)?);
+            self.rec_fetched.extend(need_rec);
+        }
+        Ok(())
+    }
+
+    fn suppression_hashes(
+        &self,
+        state: &StoreState,
+        id: SourceObservationId,
+    ) -> Result<Option<BTreeSet<String>>, StoreError> {
+        let Some(obs) = self
+            .observations
+            .get(&id)
+            .map(|(v, _)| Arc::clone(v))
+            .or_else(|| state.source_observations.get(&id).map(|(v, _)| v))
+        else {
+            return Ok(None);
+        };
+        let Some(rec) = self
+            .receipts
+            .get(&obs.source_receipt_ref)
+            .map(|(v, _)| Arc::clone(v))
+            .or_else(|| {
+                state
+                    .source_receipts
+                    .get(&obs.source_receipt_ref)
+                    .map(|(v, _)| v)
+            })
+            .filter(|receipt| receipt.source_observation_id == id)
+        else {
+            return Ok(None);
+        };
+        let Some(surf) = self
+            .surfaces
+            .get(&id)
+            .map(|(v, _)| Arc::clone(v))
+            .or_else(|| state.evidence_surfaces.get(&id).map(|(v, _)| v))
+        else {
+            return Ok(None);
+        };
+        let hash = crate::default_retrieval_suppression_ref_hash(
+            &surf,
+            &rec,
+            crate::DefaultRetrievalSuppressionGeneration::ContentSpanV2,
+        )?;
+        Ok(Some(BTreeSet::from([hash])))
+    }
 }
 
 pub(crate) struct SourceFactsRef<'facts> {
@@ -7346,12 +7452,17 @@ impl StoreState {
         if budget.rows > READ_DEPENDENCY_LIMIT || budget.bytes > READ_DEPENDENCY_BYTES {
             return Ok(Outcome::TooLarge);
         }
-        while let Some(reference) = pending.pop_first() {
+        let mut source_batch = SourceDependencyBatch::default();
+        while !pending.is_empty() {
             if cancelled.load(std::sync::atomic::Ordering::SeqCst)
                 || std::time::Instant::now() >= deadline
             {
                 return Err(StoreError::Io);
             }
+            source_batch.prefetch(self, &pending)?;
+            let Some(reference) = pending.pop_first() else {
+                break;
+            };
             if !visited.insert(reference.clone()) {
                 continue;
             }
@@ -7360,6 +7471,65 @@ impl StoreState {
                 || budget.bytes > READ_DEPENDENCY_BYTES
             {
                 return Ok(Outcome::TooLarge);
+            }
+            let mut push_source_row = |row: ObjectRow, extra_dep: String| -> bool {
+                if rows.contains_key(&row.row_id) {
+                    return true;
+                }
+                for dep in [
+                    row.task_id.as_ref(),
+                    row.worktree_id.as_ref(),
+                    row.repository_id.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    pending.insert(dep.clone());
+                }
+                pending.insert(extra_dep);
+                budget.rows += 1;
+                budget.bytes += row.payload_json.as_ref().map_or(0, |v| v.len()) as u64;
+                if budget.rows >= READ_DEPENDENCY_LIMIT || budget.bytes > READ_DEPENDENCY_BYTES {
+                    return false;
+                }
+                rows.insert(row.row_id.clone(), row);
+                true
+            };
+            if let Ok(id) = reference.parse::<SourceObservationId>() {
+                let mut found_any = false;
+                if let Some((obs, seq)) = source_batch.observations.get(&id) {
+                    found_any = true;
+                    if !push_source_row(
+                        source_observation_row(obs, *seq)?,
+                        obs.source_receipt_ref.to_string(),
+                    ) {
+                        return Ok(Outcome::TooLarge);
+                    }
+                }
+                if let Some((surface, seq)) = source_batch.surfaces.get(&id) {
+                    found_any = true;
+                    if !push_source_row(
+                        surface_row(id, surface, *seq)?,
+                        surface.source_observation_revision_ref.to_string(),
+                    ) {
+                        return Ok(Outcome::TooLarge);
+                    }
+                }
+                context.source_suppressed |= requires_complete_provenance && !found_any;
+                continue;
+            }
+            if let Ok(id) = reference.parse::<SourceReceiptId>() {
+                if let Some((receipt, seq)) = source_batch.receipts.get(&id) {
+                    if !push_source_row(
+                        source_receipt_row(receipt, *seq)?,
+                        receipt.source_observation_id.to_string(),
+                    ) {
+                        return Ok(Outcome::TooLarge);
+                    }
+                } else {
+                    context.source_suppressed |= requires_complete_provenance;
+                }
+                continue;
             }
             let dependencies = self.stored_reference_rows(&reference)?;
             context.source_suppressed |= requires_complete_provenance && dependencies.is_empty();
@@ -7428,16 +7598,14 @@ impl StoreState {
                 rows.insert(row.row_id.clone(), row);
             }
         }
-        let lookup = CandidateSourceLookup::Current {
-            observations: &self.source_observations,
-            receipts: &self.source_receipts,
-            surfaces: &self.evidence_surfaces,
-        };
-        for reference in &visited {
-            if let Ok(id) = reference.parse::<SourceObservationId>() {
-                let hashes = lookup.suppression_refs(id)?;
-                context.source_suppressed |=
-                    source_suppressed(self.deletions.events(), hashes.as_ref());
+        if self.has_source_suppressions() {
+            for reference in &visited {
+                if let Ok(id) = reference.parse::<SourceObservationId>()
+                    && let Some(hashes) = source_batch.suppression_hashes(self, id)?
+                {
+                    context.source_suppressed |=
+                        source_suppressed(self.deletions.events(), Some(&hashes));
+                }
             }
         }
         for row in rows.values_mut() {
@@ -9555,7 +9723,38 @@ fn derive_object_deletion_preview_from_inputs(
     let procedure_impacts = inputs
         .procedure
         .deletion_procedure_impacts(&target_revisions);
-    let other_live_source_refs = other_live_source_observations(&inputs, target, &target_revisions);
+    let mut candidate_obs = Vec::new();
+    let mut candidate_recs = Vec::new();
+    for fact in &revisions {
+        for reference in &fact.source_derivation_refs {
+            if let Ok(id) = reference.parse::<SourceObservationId>() {
+                candidate_obs.push(id);
+            } else if let Ok(id) = reference.parse::<SourceReceiptId>() {
+                candidate_recs.push(id);
+            }
+        }
+    }
+    let mut wanted_receipts = BTreeMap::<SourceReceiptId, SourceObservationId>::new();
+    if !candidate_recs.is_empty() {
+        for (rec_id, (receipt, _)) in inputs.source_receipts.get_many(&candidate_recs)? {
+            candidate_obs.push(receipt.source_observation_id);
+            wanted_receipts.insert(rec_id, receipt.source_observation_id);
+        }
+    }
+    let mut wanted_obs = BTreeSet::<SourceObservationId>::new();
+    if !candidate_obs.is_empty() {
+        for (obs_id, (obs, _)) in inputs.source_observations.get_many(&candidate_obs)? {
+            wanted_obs.insert(obs_id);
+            wanted_receipts.insert(obs.source_receipt_ref, obs_id);
+        }
+    }
+    let other_live_source_refs = other_live_source_observations(
+        &inputs,
+        target,
+        &target_revisions,
+        &wanted_obs,
+        &wanted_receipts,
+    );
     derive_object_deletion_preview(
         target,
         revisions,
@@ -11533,7 +11732,12 @@ fn other_live_source_observations(
     inputs: &ObjectDeletionPreviewInputs<'_>,
     target: ObjectDeletionTarget,
     target_revisions: &BTreeSet<RevisionId>,
+    wanted_obs: &BTreeSet<SourceObservationId>,
+    wanted_receipts: &BTreeMap<SourceReceiptId, SourceObservationId>,
 ) -> BTreeSet<SourceObservationId> {
+    if wanted_obs.is_empty() {
+        return BTreeSet::new();
+    }
     let mut excluded_revisions = target_revisions.clone();
     let mut excluded_atoms = BTreeSet::new();
     let mut excluded_procedures = BTreeSet::new();
@@ -11565,25 +11769,47 @@ fn other_live_source_observations(
     }
 
     let mut refs = BTreeSet::new();
+    macro_rules! add_obs {
+        ($iter:expr) => {
+            for id in $iter {
+                if wanted_obs.contains(&id) {
+                    refs.insert(id);
+                    if refs.len() == wanted_obs.len() {
+                        return refs;
+                    }
+                }
+            }
+        };
+    }
     macro_rules! add_text {
         ($value:expr) => {
-            add_source_reference(
-                $value,
-                inputs.source_observations,
-                inputs.source_receipts,
-                &mut refs,
-            )
+            let value: &str = $value;
+            if let Ok(observation_id) = value.parse::<SourceObservationId>() {
+                if wanted_obs.contains(&observation_id) {
+                    refs.insert(observation_id);
+                    if refs.len() == wanted_obs.len() {
+                        return refs;
+                    }
+                }
+            } else if let Ok(receipt_id) = value.parse::<SourceReceiptId>()
+                && let Some(&observation_id) = wanted_receipts.get(&receipt_id)
+            {
+                refs.insert(observation_id);
+                if refs.len() == wanted_obs.len() {
+                    return refs;
+                }
+            }
         };
     }
     for (occurrence, _) in inputs.host_occurrences.values() {
-        refs.extend(occurrence.source_observation_refs.iter().copied());
+        add_obs!(occurrence.source_observation_refs.iter().copied());
     }
     for (operation, _) in inputs.operations.values() {
-        refs.extend(operation.input_source_observation_refs.iter().copied());
-        refs.extend(operation.result_source_observation_refs.iter().copied());
+        add_obs!(operation.input_source_observation_refs.iter().copied());
+        add_obs!(operation.result_source_observation_refs.iter().copied());
     }
     for (effect, _) in inputs.scope_effects.values() {
-        refs.extend(effect.evidence_refs.iter().copied());
+        add_obs!(effect.evidence_refs.iter().copied());
     }
     for (repository, _) in inputs.repositories.values() {
         for reference in repository.identity_evidence_refs.iter().chain(
@@ -11667,16 +11893,16 @@ fn other_live_source_observations(
     }
     for (burst, _) in inputs.operation_bursts.values() {
         for member in &burst.members {
-            refs.extend(member.source_observation_refs.iter().copied());
+            add_obs!(member.source_observation_refs.iter().copied());
         }
         for reference in burst.target_refs.iter().chain(&burst.worktree_lineage_refs) {
             add_text!(reference);
         }
     }
     for (episode, _) in inputs.episodes.values() {
-        refs.extend(episode.source_observation_refs.iter().copied());
+        add_obs!(episode.source_observation_refs.iter().copied());
         if let Some(candidate) = &episode.boundary_candidate {
-            refs.extend(candidate.evidence_refs.iter().copied());
+            add_obs!(candidate.evidence_refs.iter().copied());
         }
         for reference in episode
             .failure_refs
@@ -11705,30 +11931,30 @@ fn other_live_source_observations(
         }
     }
     for (application, _) in inputs.recovery_applications.values() {
-        refs.extend(application.input_source_observation_ids.iter().copied());
-        refs.extend(application.result_source_observation_ids.iter().copied());
-        refs.extend(
+        add_obs!(application.input_source_observation_ids.iter().copied());
+        add_obs!(application.result_source_observation_ids.iter().copied());
+        add_obs!(
             application
                 .verifier_receipts
                 .iter()
-                .map(|receipt| receipt.result_source_observation_id),
+                .map(|receipt| receipt.result_source_observation_id)
         );
-        refs.extend(
+        add_obs!(
             application
                 .anchor_verifier_receipts
                 .iter()
-                .map(|receipt| receipt.result_source_observation_id),
+                .map(|receipt| receipt.result_source_observation_id)
         );
     }
     for (artifact, _) in inputs.work_artifacts.values() {
-        refs.extend(artifact.revision.source_observation_refs.iter().copied());
+        add_obs!(artifact.revision.source_observation_refs.iter().copied());
     }
     for (atom, _) in inputs.atoms.values() {
         if excluded_atoms.contains(&atom.atom_id) || excluded_revisions.contains(&atom.revision_id)
         {
             continue;
         }
-        refs.extend(atom.source_observation_refs.iter().copied());
+        add_obs!(atom.source_observation_refs.iter().copied());
         for reference in &atom.evidence_refs {
             add_text!(reference);
         }
@@ -11771,7 +11997,7 @@ fn other_live_source_observations(
                 } => None,
             };
             if let Some(observation) = observation {
-                refs.insert(observation);
+                add_obs!(std::iter::once(observation));
             }
         }
     }
@@ -11785,23 +12011,6 @@ fn other_live_source_observations(
         add_text!(reference);
     }
     refs
-}
-
-fn add_source_reference(
-    value: &str,
-    source_observations: &SourceObservationFacts,
-    source_receipts: &SourceReceiptFacts,
-    refs: &mut BTreeSet<SourceObservationId>,
-) {
-    if let Ok(observation_id) = value.parse::<SourceObservationId>()
-        && source_observations.contains_key(&observation_id)
-    {
-        refs.insert(observation_id);
-    } else if let Ok(receipt_id) = value.parse::<SourceReceiptId>()
-        && let Some((receipt, _)) = source_receipts.get(&receipt_id)
-    {
-        refs.insert(receipt.source_observation_id);
-    }
 }
 
 impl StoreState {
@@ -12438,6 +12647,56 @@ impl StoreState {
         self.deletions.events().next().is_none() && self.scope_purges.events().next().is_none()
     }
 
+    pub(crate) fn has_no_scope_purges(&self) -> bool {
+        self.scope_purges.events().next().is_none()
+    }
+
+    pub(crate) fn has_source_suppressions(&self) -> bool {
+        self.deletions
+            .events()
+            .any(|event| !event.default_retrieval_suppression_ref_hashes.is_empty())
+    }
+
+    fn deletion_owned_outbox_ids(&self, contracts: &BTreeSet<RevisionId>) -> BTreeSet<String> {
+        self.outbox
+            .values()
+            .filter(|(outbox, _)| {
+                outbox.dirty.target_kind == DirtyTargetKind::RuntimeJob
+                    && outbox
+                        .dirty
+                        .target_id
+                        .parse::<RevisionId>()
+                        .is_ok_and(|id| contracts.contains(&id))
+            })
+            .map(|(outbox, _)| outbox.outbox_id.clone())
+            .collect()
+    }
+
+    pub(crate) fn has_no_deleted_support_contracts(&self) -> bool {
+        if self.deletions.events().next().is_none() {
+            return true;
+        }
+        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
+        self.scenario_core
+            .deletion_owned_contracts(&deleted.revision_ids, &deleted.membership_ids)
+            .is_empty()
+    }
+
+    pub(crate) fn surviving_dirty_max_seq(
+        &self,
+        endpoint: &str,
+        deleted_object_ids: &[String],
+    ) -> u64 {
+        let mut max_seq = 0_u64;
+        for (key, _, seq) in self.dirty.for_target(endpoint) {
+            let row_id = format!("runtime:dirty:{key}");
+            if !deleted_object_ids.iter().any(|id| id == &row_id) {
+                max_seq = max_seq.max(seq);
+            }
+        }
+        max_seq
+    }
+
     pub(crate) fn source_ingest_watermark(
         &self,
         source_instance: &SourceInstanceId,
@@ -12460,7 +12719,7 @@ impl StoreState {
         &self,
         observation_ids: &[SourceObservationId],
     ) -> Result<Option<ReconciliationFrontier>, StoreError> {
-        if !self.has_no_deletions_or_purges() {
+        if !self.has_no_scope_purges() {
             return Ok(None);
         }
         if observation_ids.is_empty()
@@ -12801,18 +13060,38 @@ impl StoreState {
         retirements: &[crate::JournalEventDraft],
         allow_jobs: bool,
     ) -> bool {
-        if !retirements.is_empty() || !self.has_no_deletions_or_purges() {
+        if !retirements.is_empty() || !self.has_no_scope_purges() {
             return false;
         }
+        if command.events().iter().any(|event| {
+            matches!(
+                event.payload,
+                JournalPayload::ObjectDeletionLedgerRecorded(_)
+            )
+        }) {
+            return allow_jobs
+                && command.events().iter().all(|event| {
+                    matches!(
+                        event.payload,
+                        JournalPayload::ObjectDeletionLedgerRecorded(_)
+                            | JournalPayload::JobState(_)
+                            | JournalPayload::JobLease(_)
+                    )
+                });
+        }
+        let no_deleted_support_contracts = self.has_no_deleted_support_contracts();
         command.events().iter().all(|event| match &event.payload {
-            JournalPayload::DirtyTarget(_)
-            | JournalPayload::OutboxEnqueued(_)
-            | JournalPayload::ConfigAudit(_)
+            JournalPayload::ConfigAudit(_)
             | JournalPayload::SourceIngestWatermark(_)
             | JournalPayload::EvidenceSurfaceRecorded(_)
             | JournalPayload::NormalizationWatermark(_)
             | JournalPayload::SemanticDerivationRunRecorded(_) => true,
-            JournalPayload::JobState(_) | JournalPayload::JobLease(_) => allow_jobs,
+            JournalPayload::DirtyTarget(_) | JournalPayload::OutboxEnqueued(_) => {
+                no_deleted_support_contracts
+            }
+            JournalPayload::JobState(_) | JournalPayload::JobLease(_) => {
+                allow_jobs && no_deleted_support_contracts
+            }
             JournalPayload::SourceReceiptRecorded(receipt) => {
                 receipt.close_watermark.is_none() || self.source_close_reconciliations.is_empty()
             }
@@ -12866,6 +13145,8 @@ impl StoreState {
             BTreeMap::<String, crate::session_import::SessionImportCurrent>::new();
         let mut batch_proposals = Vec::<(&RevisionProposal, &JournalPayload, u64)>::new();
         let mut batch_atoms = Vec::<(&Atom, &JournalPayload, u64)>::new();
+        let mut batch_deletions =
+            Vec::<(&evertrace_domain::purge::ObjectDeletionLedgerEvent, u64)>::new();
         let mut last_seq = self.frontier;
 
         for (command, rows) in items {
@@ -13248,6 +13529,11 @@ impl StoreState {
                         let obj = semantic_atom_row(value.as_ref(), &event.payload, row.seq)?;
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
+                    JournalPayload::ObjectDeletionLedgerRecorded(value) => {
+                        batch_deletions.push((value.as_ref(), row.seq));
+                        let obj = crate::purge::ledger_row(value.as_ref(), row.seq)?;
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
                     _ => return Err(StoreError::InvalidInput),
                 }
             }
@@ -13318,7 +13604,7 @@ impl StoreState {
                 return Err(StoreError::InvalidInput);
             }
         }
-        let (mut deleted_object_ids, relations, relation_endpoint_bumps, deleted_search_ids) =
+        let (mut deleted_object_ids, relations, relation_endpoint_bumps, mut deleted_search_ids) =
             if !batch_proposals.is_empty() || !batch_atoms.is_empty() {
                 self.prepare_incremental_semantic_tail(
                     items,
@@ -13330,11 +13616,26 @@ impl StoreState {
             } else {
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new())
             };
+        let (deleted_relation_endpoints, deleted_source_seqs) = if !batch_deletions.is_empty() {
+            let (del_objs, del_rel_eps, del_seqs, del_search) = self
+                .prepare_incremental_deletion_tail(
+                    &batch_deletions,
+                    &mut objects_by_id,
+                    &mut search_by_id,
+                )?;
+            deleted_object_ids.extend(del_objs);
+            deleted_search_ids.extend(del_search);
+            (del_rel_eps, del_seqs)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         deleted_object_ids.extend(satisfied_dirty_ids);
         Ok(PreparedIncrementalCommit {
             objects: objects_by_id.into_values().collect(),
             deleted_object_ids,
             relations,
+            deleted_relation_endpoints,
+            deleted_source_seqs,
             relation_endpoint_bumps,
             search: search_by_id.into_values().collect(),
             deleted_search_ids,
@@ -13434,11 +13735,11 @@ impl StoreState {
                 &self.procedure,
             )
             .map_err(|_| StoreError::InvalidInput)?;
-        let empty_deleted = BTreeSet::new();
+        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
         let semantic_inputs = semantic::SemanticRelationInputs {
             admission_start: Some(first_seq),
             atom_revisions: &tmp_atom_revisions,
-            deleted_revision_ids: &empty_deleted,
+            deleted_revision_ids: &deleted.revision_ids,
             proposal_revisions: &tmp_proposal_revisions,
             source_observations: &self.source_observations,
             source_receipts: &self.source_receipts,
@@ -13544,7 +13845,9 @@ impl StoreState {
                     ),
                 ] {
                     for &target in refs {
-                        if tmp_atom_revisions.contains_key(&target) {
+                        if tmp_atom_revisions.contains_key(&target)
+                            && !deleted.revision_ids.contains(&target)
+                        {
                             semantic_edges.insert(crate::relations::SemanticRelationRow {
                                 kind,
                                 source_id: atom.revision_id.to_string(),
@@ -13570,10 +13873,20 @@ impl StoreState {
             relations.extend(built);
         }
 
-        let before_derived =
-            self.semantic_derived_rows(&self.atoms, &self.atom_revisions, &self.proposals)?;
-        let after_derived =
-            self.semantic_derived_rows(&tmp_atoms, &tmp_atom_revisions, &tmp_proposals)?;
+        let before_derived = self.live_semantic_derived_rows(
+            &self.atoms,
+            &self.atom_revisions,
+            &self.proposals,
+            &self.proposal_revisions,
+            &deleted,
+        )?;
+        let after_derived = self.live_semantic_derived_rows(
+            &tmp_atoms,
+            &tmp_atom_revisions,
+            &tmp_proposals,
+            &tmp_proposal_revisions,
+            &deleted,
+        )?;
         for (row_id, row) in &before_derived {
             if !after_derived.contains_key(row_id) {
                 deleted_object_ids.push(row_id.clone());
@@ -13591,6 +13904,7 @@ impl StoreState {
                         .map(|atom_id| {
                             tmp_atoms
                                 .get(atom_id)
+                                .filter(|_| !deleted.atom_ids.contains(atom_id))
                                 .map(|(atom, _)| atom)
                                 .ok_or(StoreError::StoreCorrupt)
                         })
@@ -13613,23 +13927,300 @@ impl StoreState {
         ))
     }
 
-    fn semantic_derived_rows(
+    #[allow(clippy::type_complexity)]
+    fn prepare_incremental_deletion_tail(
+        &self,
+        batch_deletions: &[(&evertrace_domain::purge::ObjectDeletionLedgerEvent, u64)],
+        objects_by_id: &mut BTreeMap<String, ObjectRow>,
+        search_by_id: &mut BTreeMap<String, crate::SearchProjectionRow>,
+    ) -> Result<(Vec<String>, Vec<String>, Vec<u64>, Vec<String>), StoreError> {
+        let mut next_deletions = self.deletions.clone();
+        for &(deletion, seq) in batch_deletions {
+            next_deletions.apply(deletion.clone(), seq, StoreError::InvalidInput)?;
+        }
+        let before_deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
+        let after_deleted = product_deletion_ids(&next_deletions, &self.scenario_core);
+        if before_deleted.revision_ids == after_deleted.revision_ids
+            && before_deleted.atom_ids == after_deleted.atom_ids
+            && before_deleted.procedure_ids == after_deleted.procedure_ids
+            && before_deleted.membership_ids == after_deleted.membership_ids
+        {
+            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        }
+
+        let mut deleted_object_ids = BTreeSet::<String>::new();
+        let mut deleted_relation_endpoints = BTreeSet::<String>::new();
+        let mut deleted_source_seqs = BTreeSet::<u64>::new();
+        let mut deleted_search_ids = BTreeSet::<String>::new();
+
+        let before_proposal_ids = proposal_ids_for_deletion(
+            self.proposal_revisions.values().map(|(value, _)| value),
+            &before_deleted,
+        );
+        let after_proposal_ids = proposal_ids_for_deletion(
+            self.proposal_revisions.values().map(|(value, _)| value),
+            &after_deleted,
+        );
+
+        for (revision, (atom, seq)) in &self.atom_revisions {
+            let was_deleted = before_deleted.revision_ids.contains(revision)
+                || before_deleted.atom_ids.contains(&atom.atom_id);
+            let now_deleted = after_deleted.revision_ids.contains(revision)
+                || after_deleted.atom_ids.contains(&atom.atom_id);
+            if !was_deleted && now_deleted {
+                let row_id = format!("object:atom:atom_revision:{revision}");
+                deleted_object_ids.insert(row_id.clone());
+                deleted_search_ids.insert(format!("search:object:{row_id}"));
+                deleted_relation_endpoints.insert(revision.to_string());
+                deleted_relation_endpoints.insert(atom.atom_id.to_string());
+                deleted_source_seqs.insert(*seq);
+            }
+        }
+        for (revision, (proposal, seq)) in &self.proposal_revisions {
+            let was_deleted = before_proposal_ids.contains(&proposal.proposal_id);
+            let now_deleted = after_proposal_ids.contains(&proposal.proposal_id);
+            if !was_deleted && now_deleted {
+                let row_id = format!("{PROPOSAL_REVISION_PREFIX}{revision}");
+                deleted_object_ids.insert(row_id.clone());
+                deleted_search_ids.insert(format!("search:object:{row_id}"));
+                deleted_relation_endpoints.insert(revision.to_string());
+                deleted_relation_endpoints.insert(proposal.proposal_id.to_string());
+                deleted_source_seqs.insert(*seq);
+            }
+        }
+
+        let mut before_core = self.scenario_core.clone();
+        if !before_deleted.revision_ids.is_empty() {
+            before_core.forget(&before_deleted.revision_ids, &before_deleted.membership_ids);
+        }
+        let mut after_core = self.scenario_core.clone();
+        if !after_deleted.revision_ids.is_empty() {
+            after_core.forget(&after_deleted.revision_ids, &after_deleted.membership_ids);
+        }
+
+        let mut before_proc = self.procedure.clone();
+        if !before_deleted.revision_ids.is_empty() {
+            before_proc.forget(&before_deleted.procedure_ids, &before_deleted.revision_ids);
+        }
+        let mut after_proc = self.procedure.clone();
+        if !after_deleted.revision_ids.is_empty() {
+            after_proc.forget(&after_deleted.procedure_ids, &after_deleted.revision_ids);
+        }
+        let before_proc_rows = before_proc
+            .rows(PROJECTION_GENERATION, &before_core)?
+            .into_iter()
+            .map(|row| (row.row_id.clone(), row))
+            .collect::<BTreeMap<_, _>>();
+        let after_proc_rows = after_proc
+            .rows(PROJECTION_GENERATION, &after_core)?
+            .into_iter()
+            .map(|row| (row.row_id.clone(), row))
+            .collect::<BTreeMap<_, _>>();
+        let mut record_removed_row = |row_id: &str, row: &ObjectRow| -> Result<(), StoreError> {
+            deleted_object_ids.insert(row_id.to_owned());
+            deleted_source_seqs.insert(row.source_event_seq);
+            for ep in [row.object_id.as_ref(), row.current_revision_id.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                deleted_relation_endpoints.insert(ep.clone());
+            }
+            if let Some(wiki) = wiki_projection(row)? {
+                deleted_search_ids.insert(format!("search:object:wiki:{}", wiki.page_id));
+                deleted_relation_endpoints.insert(wiki.page_id.to_string());
+            } else if let Some(json) = row.payload_json.as_deref()
+                && let Ok(payload) = serde_json::from_str::<JournalPayload>(json)
+                && let Some(search) = crate::query::exact_identifier_row_with_payload(
+                    row,
+                    &payload,
+                    row.source_event_seq,
+                    true,
+                )?
+            {
+                deleted_search_ids.insert(search.row_id);
+            }
+            Ok(())
+        };
+        for (row_id, row) in &before_proc_rows {
+            if !after_proc_rows.contains_key(row_id) {
+                record_removed_row(row_id, row)?;
+            }
+        }
+        for (row_id, row) in after_proc_rows {
+            if before_proc_rows.get(&row_id) != Some(&row) {
+                objects_by_id.insert(row_id, row);
+            }
+        }
+
+        let before_derived = self.live_semantic_derived_rows(
+            &self.atoms,
+            &self.atom_revisions,
+            &self.proposals,
+            &self.proposal_revisions,
+            &before_deleted,
+        )?;
+        let after_derived = self.live_semantic_derived_rows(
+            &self.atoms,
+            &self.atom_revisions,
+            &self.proposals,
+            &self.proposal_revisions,
+            &after_deleted,
+        )?;
+        for (row_id, row) in &before_derived {
+            if !after_derived.contains_key(row_id) {
+                record_removed_row(row_id, row)?;
+            }
+        }
+        for (row_id, row) in after_derived {
+            if before_derived.get(&row_id) != Some(&row) {
+                if let Some(wiki) = wiki_projection(&row)? {
+                    let source_atoms = wiki
+                        .source_atom_ids
+                        .iter()
+                        .map(|atom_id| {
+                            self.atoms
+                                .get(atom_id)
+                                .filter(|_| !after_deleted.atom_ids.contains(atom_id))
+                                .map(|(atom, _)| atom)
+                                .ok_or(StoreError::StoreCorrupt)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let search = crate::query::wiki_search_row_from_atoms(
+                        &wiki,
+                        &source_atoms,
+                        row.source_event_seq,
+                    )?;
+                    search_by_id.insert(search.row_id.clone(), search);
+                }
+                objects_by_id.insert(row_id, row);
+            }
+        }
+
+        for (revision, (atom, seq)) in &self.atom_revisions {
+            if after_deleted.revision_ids.contains(revision)
+                || after_deleted.atom_ids.contains(&atom.atom_id)
+            {
+                continue;
+            }
+            let before_support = before_core.atom_support_state(*revision);
+            let after_support = after_core.atom_support_state(*revision);
+            if before_support != after_support {
+                let mut row = semantic_atom_row(
+                    atom,
+                    &JournalPayload::AtomRecorded(Box::new(atom.clone())),
+                    *seq,
+                )?;
+                row.support_state = after_support.map(str::to_owned);
+                objects_by_id.insert(row.row_id.clone(), row);
+            }
+        }
+
+        let before_contracts = self
+            .scenario_core
+            .deletion_owned_contracts(&before_deleted.revision_ids, &before_deleted.membership_ids);
+        let after_contracts = self
+            .scenario_core
+            .deletion_owned_contracts(&after_deleted.revision_ids, &after_deleted.membership_ids);
+        if after_contracts != before_contracts {
+            let new_contracts = after_contracts
+                .difference(&before_contracts)
+                .copied()
+                .collect::<BTreeSet<_>>();
+            let owned_outbox_ids = self.deletion_owned_outbox_ids(&new_contracts);
+            let mut retire_runtime_row = |rid: String, seq: u64| {
+                objects_by_id.remove(&rid);
+                deleted_object_ids.insert(rid);
+                deleted_source_seqs.insert(seq);
+            };
+            for outbox_id in &owned_outbox_ids {
+                if let Some((_, seq)) = self.outbox.get(outbox_id) {
+                    retire_runtime_row(format!("runtime:outbox:{outbox_id}"), *seq);
+                }
+            }
+            for (job_id, (job, seq)) in &self.jobs {
+                if owned_outbox_ids.contains(&job.idempotency_key) {
+                    retire_runtime_row(format!("runtime:job:{job_id}"), *seq);
+                }
+            }
+            for contract_id in &new_contracts {
+                for (key, _, seq) in self
+                    .dirty
+                    .for_target_kind(&contract_id.to_string(), DirtyTargetKind::RuntimeJob)
+                {
+                    retire_runtime_row(format!("runtime:dirty:{key}"), seq);
+                }
+            }
+        }
+
+        Ok((
+            deleted_object_ids.into_iter().collect(),
+            deleted_relation_endpoints.into_iter().collect(),
+            deleted_source_seqs.into_iter().collect(),
+            deleted_search_ids.into_iter().collect(),
+        ))
+    }
+
+    fn live_semantic_derived_rows(
         &self,
         atoms: &BTreeMap<AtomId, (Atom, u64)>,
         atom_revisions: &BTreeMap<RevisionId, (Atom, u64)>,
         proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
+        proposal_revisions: &BTreeMap<RevisionId, (RevisionProposal, u64)>,
+        deleted: &ProductDeletionIds,
+    ) -> Result<BTreeMap<String, ObjectRow>, StoreError> {
+        if deleted.revision_ids.is_empty() {
+            return self.semantic_derived_rows_with_core(
+                atoms,
+                atom_revisions,
+                proposals,
+                &self.scenario_core,
+            );
+        }
+        let deleted_proposal_ids =
+            proposal_ids_for_deletion(proposal_revisions.values().map(|(value, _)| value), deleted);
+        let live_atoms = atoms
+            .iter()
+            .filter(|(id, _)| !deleted.atom_ids.contains(id))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let live_atom_revs = atom_revisions
+            .iter()
+            .filter(|(rev, (atom, _))| {
+                !deleted.revision_ids.contains(rev) && !deleted.atom_ids.contains(&atom.atom_id)
+            })
+            .map(|(k, v)| (*k, v.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let live_proposals = proposals
+            .iter()
+            .filter(|(id, _)| !deleted_proposal_ids.contains(id))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let mut live_core = self.scenario_core.clone();
+        live_core.forget(&deleted.revision_ids, &deleted.membership_ids);
+        self.semantic_derived_rows_with_core(
+            &live_atoms,
+            &live_atom_revs,
+            &live_proposals,
+            &live_core,
+        )
+    }
+
+    fn semantic_derived_rows_with_core(
+        &self,
+        atoms: &BTreeMap<AtomId, (Atom, u64)>,
+        atom_revisions: &BTreeMap<RevisionId, (Atom, u64)>,
+        proposals: &BTreeMap<RevisionProposalId, (RevisionProposal, u64)>,
+        scenario_core: &scenario_core::ScenarioCoreState,
     ) -> Result<BTreeMap<String, ObjectRow>, StoreError> {
         let mut conflicted = scenario_core::conflicted_revisions(
             atom_revisions,
             proposals.values().map(|(proposal, _)| proposal),
             |_| true,
         );
-        self.scenario_core
-            .block_conflicted_dependents(&mut conflicted);
+        scenario_core.block_conflicted_dependents(&mut conflicted);
         let mut out = BTreeMap::new();
         for row in recall_projection::rows(atoms, |atom, seq| {
-            self.scenario_core
-                .compile_recall_atom(atom, seq, &conflicted)
+            scenario_core.compile_recall_atom(atom, seq, &conflicted)
         })? {
             out.insert(row.row_id.clone(), row);
         }
@@ -13638,15 +14229,12 @@ impl StoreState {
             proposals,
             &self.episodes,
             &self.synthesis,
-            &self.scenario_core,
+            scenario_core,
             std::iter::empty(),
         )? {
             out.insert(row.row_id.clone(), row);
         }
-        for row in self
-            .scenario_core
-            .rows(atom_revisions, &conflicted, PROJECTION_GENERATION)?
-        {
+        for row in scenario_core.rows(atom_revisions, &conflicted, PROJECTION_GENERATION)? {
             out.insert(row.row_id.clone(), row);
         }
         Ok(out)
@@ -19204,11 +19792,24 @@ impl StoreState {
         expected_frontier: u64,
         deadline: std::time::Instant,
     ) -> Result<Option<ProjectionSnapshot>, StoreError> {
-        if !self.has_no_deletions_or_purges() {
+        if !self.has_no_scope_purges() {
             return Ok(None);
         }
         let frontier = self.committed_frontier();
         if frontier < expected_frontier {
+            return Ok(Some(ProjectionSnapshot {
+                frontier,
+                rows: Vec::new(),
+            }));
+        }
+        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
+        if !deleted.revision_ids.is_empty()
+            && proposal_ids_for_deletion(
+                self.proposal_revisions.values().map(|(value, _)| value),
+                &deleted,
+            )
+            .contains(&id)
+        {
             return Ok(Some(ProjectionSnapshot {
                 frontier,
                 rows: Vec::new(),
@@ -19241,12 +19842,7 @@ impl StoreState {
 
         let mut rows_by_id = BTreeMap::new();
         self.push_semantic_review_base_rows(&mut rows_by_id)?;
-        let mut insert_row = |row: ObjectRow| {
-            rows_by_id.entry(row.row_id.clone()).or_insert(row);
-        };
-
         let mut pending = BTreeSet::new();
-        let mut visited = BTreeSet::new();
         pending.insert(revision.to_string());
         if let Some(base) = proposal.base_revision_id {
             pending.insert(base.to_string());
@@ -19272,32 +19868,59 @@ impl StoreState {
             pending.insert(left.to_string());
             pending.insert(right.to_string());
         }
+        if !self.expand_semantic_review_dependencies(&mut rows_by_id, pending, deadline)? {
+            return Ok(None);
+        }
+        let rows = filter_product_rows(
+            rows_by_id.into_values().collect(),
+            &product_deletion_ids(&self.deletions, &self.scenario_core),
+            &self.scope_purges,
+            self.repository_closures.values(),
+        )?;
+        Ok(Some(ProjectionSnapshot { frontier, rows }))
+    }
+
+    fn expand_semantic_review_dependencies(
+        &self,
+        rows_by_id: &mut BTreeMap<String, ObjectRow>,
+        mut pending: BTreeSet<String>,
+        deadline: std::time::Instant,
+    ) -> Result<bool, StoreError> {
+        let mut insert_row = |row: ObjectRow| {
+            rows_by_id.entry(row.row_id.clone()).or_insert(row);
+        };
+        let mut visited = BTreeSet::new();
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         let mut suppressed = false;
         let mut expanded = 0usize;
-        while let Some(reference) = pending.pop_first() {
+        let mut source_batch = SourceDependencyBatch::default();
+        while !pending.is_empty() {
             if std::time::Instant::now() >= deadline || expanded >= READ_DEPENDENCY_LIMIT {
-                return Ok(None);
+                return Ok(false);
             }
+            source_batch.prefetch(self, &pending)?;
+            let Some(reference) = pending.pop_first() else {
+                break;
+            };
             if !visited.insert(reference.clone()) {
                 continue;
             }
             expanded += 1;
             if let Ok(obs_id) = reference.parse::<SourceObservationId>() {
-                if let Some((obs, seq)) = self.source_observations.get(&obs_id) {
-                    let row = source_observation_row(&obs, seq)?;
+                if let Some((obs, seq)) = source_batch.observations.get(&obs_id) {
+                    let row = source_observation_row(obs, *seq)?;
                     pending.insert(obs.source_receipt_ref.to_string());
                     insert_row(row);
                 }
-                if let Some((surface, seq)) = self.evidence_surfaces.get(&obs_id) {
-                    let row = surface_row(obs_id, &surface, seq)?;
+                if let Some((surface, seq)) = source_batch.surfaces.get(&obs_id) {
+                    let row = surface_row(obs_id, surface, *seq)?;
                     insert_row(row);
                 }
                 continue;
             }
             if let Ok(rec_id) = reference.parse::<SourceReceiptId>() {
-                if let Some((rec, seq)) = self.source_receipts.get(&rec_id) {
-                    let row = source_receipt_row(&rec, seq)?;
+                if let Some((rec, seq)) = source_batch.receipts.get(&rec_id) {
+                    let row = source_receipt_row(rec, *seq)?;
                     pending.insert(rec.source_observation_id.to_string());
                     insert_row(row);
                 }
@@ -19306,7 +19929,7 @@ impl StoreState {
             if let Ok(dig_id) = reference.parse::<evertrace_domain::ids::SemanticDigestId>() {
                 if let Some((digest, _)) = self.synthesis.digests().get(&dig_id) {
                     if digest.source_target.is_some() {
-                        return Ok(None);
+                        return Ok(false);
                     }
                     pending.extend(digest.selected_direct_refs.iter().cloned());
                     if let Some(ep_rev) = digest.episode_revision_id {
@@ -19327,7 +19950,7 @@ impl StoreState {
                     &payload,
                     JournalPayload::SemanticDigestRecorded(d) if d.source_target.is_some()
                 ) {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 if let Some(next_refs) = self.stored_read_dependencies(
                     &row,
@@ -19339,9 +19962,28 @@ impl StoreState {
                 )? {
                     pending.extend(next_refs);
                 } else {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 insert_row(row);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn authoring_snapshot(
+        &self,
+        target_reference: Option<&str>,
+        deadline: std::time::Instant,
+    ) -> Result<Option<ProjectionSnapshot>, StoreError> {
+        if !self.has_no_scope_purges() {
+            return Ok(None);
+        }
+        let mut rows_by_id = BTreeMap::new();
+        self.push_semantic_review_base_rows(&mut rows_by_id)?;
+        if let Some(reference) = target_reference {
+            let pending = BTreeSet::from([reference.to_owned()]);
+            if !self.expand_semantic_review_dependencies(&mut rows_by_id, pending, deadline)? {
+                return Ok(None);
             }
         }
         let rows = filter_product_rows(
@@ -19350,7 +19992,83 @@ impl StoreState {
             &self.scope_purges,
             self.repository_closures.values(),
         )?;
-        Ok(Some(ProjectionSnapshot { frontier, rows }))
+        Ok(Some(ProjectionSnapshot {
+            frontier: self.committed_frontier(),
+            rows,
+        }))
+    }
+
+    pub(crate) fn wake_memory_lookup(
+        &self,
+        kind: crate::vitality::VitalityObjectKind,
+        object_id: &str,
+    ) -> Result<Option<WakeMemoryLookup>, StoreError> {
+        if !self.has_no_scope_purges() {
+            return Ok(None);
+        }
+        let lookup = match kind {
+            crate::vitality::VitalityObjectKind::Atom => {
+                let Ok(atom_id) = object_id.parse::<AtomId>() else {
+                    return Ok(Some(WakeMemoryLookup::NotFound));
+                };
+                if self
+                    .deletions
+                    .current(ObjectDeletionTarget::Atom { atom_id })
+                    .is_some()
+                {
+                    WakeMemoryLookup::Forgotten
+                } else if let Some((atom, _)) = self.atoms.get(&atom_id) {
+                    WakeMemoryLookup::Ready(atom.revision_id.to_string())
+                } else {
+                    WakeMemoryLookup::NotFound
+                }
+            }
+            crate::vitality::VitalityObjectKind::Procedure => {
+                let Ok(procedure_id) = object_id.parse::<ProcedureId>() else {
+                    return Ok(Some(WakeMemoryLookup::NotFound));
+                };
+                if self
+                    .deletions
+                    .current(ObjectDeletionTarget::Procedure { procedure_id })
+                    .is_some()
+                {
+                    WakeMemoryLookup::Forgotten
+                } else if let Some(revision) = self.procedure.current_revision(procedure_id) {
+                    WakeMemoryLookup::Ready(revision.revision_id.to_string())
+                } else {
+                    WakeMemoryLookup::NotFound
+                }
+            }
+        };
+        Ok(Some(lookup))
+    }
+
+    pub(crate) fn object_forget_lookup(
+        &self,
+        target: ObjectDeletionTarget,
+    ) -> Result<Option<StoreObjectForgetLookup>, StoreError> {
+        if !self.has_no_scope_purges() {
+            return Ok(None);
+        }
+        let frontier = self.committed_frontier();
+        if let Some(event) = self.deletions.current(target) {
+            return Ok(Some(StoreObjectForgetLookup {
+                frontier,
+                outcome: StoreObjectForgetOutcome::NoDelta(event.clone()),
+            }));
+        }
+        if frontier == 0 {
+            return Ok(Some(StoreObjectForgetLookup {
+                frontier,
+                outcome: StoreObjectForgetOutcome::Unavailable,
+            }));
+        }
+        let outcome = match self.object_deletion_preview(target) {
+            Ok(preview) => StoreObjectForgetOutcome::Available(preview),
+            Err(StoreError::InvalidInput) => StoreObjectForgetOutcome::Unavailable,
+            Err(error) => return Err(error),
+        };
+        Ok(Some(StoreObjectForgetLookup { frontier, outcome }))
     }
 
     pub(crate) fn snapshot_rows(&self) -> Result<Vec<ObjectRow>, StoreError> {
@@ -19437,38 +20155,123 @@ impl StoreState {
         total as u64
     }
 
-    pub(crate) fn diagnostic_snapshot(
+    pub(crate) fn diagnostic_summary(
         &self,
-        frontier: u64,
-    ) -> Result<Option<(u64, ProjectionSnapshot)>, StoreError> {
-        if !self.has_no_deletions_or_purges() {
+    ) -> Result<Option<(u64, crate::writer::NativeDiagnosticSummary)>, StoreError> {
+        if !self.has_no_scope_purges() {
             return Ok(None);
         }
-        let mut rows = Vec::with_capacity(self.jobs.len() + self.synthesis.object_row_count());
-        for (id, (value, seq)) in &self.jobs {
-            rows.push(runtime_row(
-                format!("runtime:job:{id}"),
-                ObjectRowClass::Runtime,
-                &JournalPayload::JobState(value.clone()),
-                *seq,
-            )?);
+        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
+        let owned_outbox_ids = if deleted.revision_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            let owned_contracts = self
+                .scenario_core
+                .deletion_owned_contracts(&deleted.revision_ids, &deleted.membership_ids);
+            self.deletion_owned_outbox_ids(&owned_contracts)
+        };
+
+        let mut summary = crate::writer::NativeDiagnosticSummary {
+            jobs_queued: 0,
+            jobs_queued_primary: 0,
+            jobs_queued_normalization: 0,
+            jobs_leased_until_us: Vec::new(),
+            jobs_failed_history: 0,
+            backup_create_completed: 0,
+            backup_verify_completed: 0,
+            latest_backup_create_job_id: None,
+            purge_current_count: self.scope_purges.events().count() as u64,
+            object_deletion_current_count: self.deletions.events().count() as u64,
+            derivation_run_usage: self.synthesis.derivation_run_usage(),
+        };
+        for (job, _) in self.jobs.values() {
+            if !owned_outbox_ids.is_empty() && owned_outbox_ids.contains(&job.idempotency_key) {
+                continue;
+            }
+            match job.state {
+                JobStatus::Queued => {
+                    summary.jobs_queued += 1;
+                    if job.kind == "physical_normalization" {
+                        summary.jobs_queued_normalization += 1;
+                    } else {
+                        summary.jobs_queued_primary += 1;
+                    }
+                }
+                JobStatus::Leased => {
+                    summary.jobs_leased_until_us.push(job.lease_until_us);
+                }
+                JobStatus::Failed => {
+                    summary.jobs_failed_history += 1;
+                }
+                JobStatus::Succeeded => {
+                    let completed = job
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|t| t.reason == crate::JobTerminalReason::Completed);
+                    if completed {
+                        if job.kind == crate::QUIESCED_BACKUP_CREATE_JOB_KIND {
+                            summary.backup_create_completed += 1;
+                            summary.latest_backup_create_job_id = Some(
+                                summary
+                                    .latest_backup_create_job_id
+                                    .map_or(job.job_id, |cur| cur.max(job.job_id)),
+                            );
+                        } else if job.kind == crate::QUIESCED_BACKUP_VERIFY_JOB_KIND {
+                            summary.backup_verify_completed += 1;
+                        }
+                    }
+                }
+            }
         }
-        rows.extend(self.synthesis.derivation_run_rows()?);
-        rows.sort_by(|left, right| left.row_id.cmp(&right.row_id));
-        Ok(Some((
-            self.data_row_count(),
-            ProjectionSnapshot { frontier, rows },
-        )))
+        let mut data_count = self.data_row_count();
+        if !deleted.revision_ids.is_empty() {
+            let deleted_proposals = proposal_ids_for_deletion(
+                self.proposal_revisions.values().map(|(v, _)| v),
+                &deleted,
+            );
+            let del_atoms = self
+                .atom_revisions
+                .iter()
+                .filter(|(rev, (atom, _))| {
+                    deleted.revision_ids.contains(rev) || deleted.atom_ids.contains(&atom.atom_id)
+                })
+                .count();
+            let del_props = self
+                .proposal_revisions
+                .values()
+                .filter(|(prop, _)| deleted_proposals.contains(&prop.proposal_id))
+                .count();
+            let mut proc_after = self.procedure.clone();
+            proc_after.forget(&deleted.procedure_ids, &deleted.revision_ids);
+            let del_proc = self
+                .procedure
+                .object_row_count()
+                .saturating_sub(proc_after.object_row_count());
+            let mut core_after = self.scenario_core.clone();
+            core_after.forget(&deleted.revision_ids, &deleted.membership_ids);
+            let del_core = self
+                .scenario_core
+                .object_row_count()
+                .saturating_sub(core_after.object_row_count());
+            data_count =
+                data_count.saturating_sub((del_atoms + del_props + del_proc + del_core) as u64);
+        }
+        Ok(Some((data_count, summary)))
     }
 
     pub(crate) fn repository_access_snapshot(
         &self,
     ) -> Result<Option<ProjectionSnapshot>, StoreError> {
-        if !self.has_no_deletions_or_purges() {
+        if !self.has_no_scope_purges() {
             return Ok(None);
         }
         let mut rows = Vec::with_capacity(
-            self.repositories.len() + self.worktrees.len() + self.inventory.len(),
+            self.repositories.len()
+                + self.worktrees.len()
+                + self.worktree_snapshots.len()
+                + self.worktree_transitions.len()
+                + self.integration_events.len()
+                + self.inventory.len(),
         );
         for (id, (value, seq)) in &self.repositories {
             rows.push(physical_object_row(
@@ -19487,6 +20290,32 @@ impl StoreState {
                 id.to_string(),
                 format!("{}@{}", id, value.worktree_revision),
                 &JournalPayload::WorktreeInstanceRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for (id, (value, seq)) in &self.worktree_snapshots {
+            rows.push(physical_object_row(
+                ObjectFamily::Work,
+                "worktree_snapshot",
+                id.to_string(),
+                id.to_string(),
+                &JournalPayload::WorktreeSnapshotRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for (value, seq) in self.worktree_transitions.values() {
+            rows.push(inbox_work_row(
+                &JournalPayload::WorktreeTransitionRecorded(Box::new(value.clone())),
+                *seq,
+            )?);
+        }
+        for (id, (value, seq)) in &self.integration_events {
+            rows.push(physical_object_row(
+                ObjectFamily::Work,
+                "integration_event",
+                id.to_string(),
+                id.to_string(),
+                &JournalPayload::IntegrationEventRecorded(Box::new(value.clone())),
                 *seq,
             )?);
         }
@@ -19509,11 +20338,21 @@ impl StoreState {
     }
 
     pub(crate) fn has_failed_job(&self) -> bool {
-        if self.deletions.events().next().is_none() && self.scope_purges.events().next().is_none() {
-            return self
-                .jobs
-                .values()
-                .any(|(job, _)| job.state == JobStatus::Failed);
+        if self.has_no_scope_purges() {
+            if self.has_no_deleted_support_contracts() {
+                return self
+                    .jobs
+                    .values()
+                    .any(|(job, _)| job.state == JobStatus::Failed);
+            }
+            let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
+            let owned_contracts = self
+                .scenario_core
+                .deletion_owned_contracts(&deleted.revision_ids, &deleted.membership_ids);
+            let owned_outbox_ids = self.deletion_owned_outbox_ids(&owned_contracts);
+            return self.jobs.values().any(|(job, _)| {
+                job.state == JobStatus::Failed && !owned_outbox_ids.contains(&job.idempotency_key)
+            });
         }
         let mut copy = self.clone();
         copy.close_deleted_product_state();

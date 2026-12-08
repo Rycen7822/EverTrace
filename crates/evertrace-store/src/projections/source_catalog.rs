@@ -371,49 +371,59 @@ impl StoreState {
                     .range(prefix.clone()..)
                     .take_while(|(key, _)| key.starts_with(&prefix))
                 {
-                    for id in ranges.receipt_ids.values().flatten() {
+                    let all_ids = ranges
+                        .receipt_ids
+                        .values()
+                        .flatten()
+                        .copied()
+                        .collect::<Vec<_>>();
+                    for chunk in all_ids.chunks(256) {
                         if !check()? {
                             return Ok(O::TooLarge);
                         }
-                        let receipt = self
-                            .source_receipts
-                            .get(id)
-                            .ok_or(StoreError::StoreCorrupt)?
-                            .0;
-                        if receipt.source_instance_id.as_str() != source {
+                        let receipts = self.source_receipts.get_many(chunk)?;
+                        let mut matched_obs = Vec::new();
+                        for id in chunk {
+                            let receipt = &receipts.get(id).ok_or(StoreError::StoreCorrupt)?.0;
+                            if receipt.source_instance_id.as_str() != source {
+                                continue;
+                            }
+                            let matches = match query.selection {
+                                Selection::Task { task_id } => receipt.task_id == Some(task_id),
+                                Selection::Repository { repository_id } => {
+                                    receipt.repository_instance_id == Some(repository_id)
+                                }
+                                Selection::Worktree { worktree_id } => {
+                                    receipt.worktree_instance_id == Some(worktree_id)
+                                }
+                                Selection::Unassigned => {
+                                    receipt.repository_instance_id.is_some()
+                                        || receipt.worktree_instance_id.is_some()
+                                }
+                                _ => false,
+                            };
+                            if matches {
+                                matched_obs.push(receipt.source_observation_id);
+                            }
+                        }
+                        if matched_obs.is_empty() {
                             continue;
                         }
-                        let matches = match query.selection {
-                            Selection::Task { task_id } => receipt.task_id == Some(task_id),
-                            Selection::Repository { repository_id } => {
-                                receipt.repository_instance_id == Some(repository_id)
+                        let observations = self.source_observations.get_many(&matched_obs)?;
+                        for obs_id in matched_obs {
+                            let (observation, seq) =
+                                observations.get(&obs_id).ok_or(StoreError::StoreCorrupt)?;
+                            if self.source_product_visible(
+                                source_observation_row(observation, *seq)?,
+                                &deletions,
+                            )? {
+                                retained = true;
+                                retained_matches += 1;
+                                if retained_matches > READ_DEPENDENCY_LIMIT {
+                                    return Ok(O::TooLarge);
+                                }
+                                break 'source_records;
                             }
-                            Selection::Worktree { worktree_id } => {
-                                receipt.worktree_instance_id == Some(worktree_id)
-                            }
-                            Selection::Unassigned => {
-                                receipt.repository_instance_id.is_some()
-                                    || receipt.worktree_instance_id.is_some()
-                            }
-                            _ => false,
-                        };
-                        if !matches {
-                            continue;
-                        }
-                        let (observation, seq) = self
-                            .source_observations
-                            .get(&receipt.source_observation_id)
-                            .ok_or(StoreError::StoreCorrupt)?;
-                        if self.source_product_visible(
-                            source_observation_row(&observation, seq)?,
-                            &deletions,
-                        )? {
-                            retained = true;
-                            retained_matches += 1;
-                            if retained_matches > READ_DEPENDENCY_LIMIT {
-                                return Ok(O::TooLarge);
-                            }
-                            break 'source_records;
                         }
                     }
                 }

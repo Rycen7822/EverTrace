@@ -424,23 +424,83 @@ pub(super) fn combine_repository_trust(
     }
 }
 
+type TrustFileStamp = (u64, u64, u64, i64, i64, u32, u32);
+type TrustFileCache =
+    std::sync::Mutex<std::collections::BTreeMap<(PathBuf, &'static str), CachedTrustFile>>;
+
+struct CachedTrustFile {
+    root_stamp: (u64, u64, u32),
+    file_stamp: TrustFileStamp,
+    file: std::sync::Arc<ConfinedFile>,
+}
+
+fn trust_file_stamp(meta: &std::fs::Metadata) -> TrustFileStamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.permissions().mode(),
+        meta.uid(),
+    )
+}
+
+fn trust_file_cache() -> &'static TrustFileCache {
+    static CACHE: std::sync::OnceLock<TrustFileCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn evict_trust_file(key: &(PathBuf, &'static str)) {
+    if let Ok(mut cache) = trust_file_cache().lock() {
+        cache.remove(key);
+    }
+}
+
 fn read_confined_owner_file(
     adapter_root: &Path,
-    file_name: &str,
+    file_name: &'static str,
     deadline: Instant,
-) -> Option<ConfinedFile> {
+) -> Option<std::sync::Arc<ConfinedFile>> {
+    let key = (adapter_root.to_path_buf(), file_name);
+    let root_meta = std::fs::symlink_metadata(adapter_root).ok()?;
+    let file_meta = std::fs::symlink_metadata(adapter_root.join(file_name)).ok()?;
+    if !root_meta.file_type().is_dir()
+        || root_meta.file_type().is_symlink()
+        || !file_meta.file_type().is_file()
+        || file_meta.file_type().is_symlink()
+        || file_meta.permissions().mode() & 0o022 != 0
+    {
+        evict_trust_file(&key);
+        return None;
+    }
+    let root_stamp = (
+        root_meta.dev(),
+        root_meta.ino(),
+        root_meta.permissions().mode(),
+    );
+    let file_stamp = trust_file_stamp(&file_meta);
+    if let Ok(cache) = trust_file_cache().lock()
+        && let Some(hit) = cache.get(&key)
+        && hit.root_stamp == root_stamp
+        && hit.file_stamp == file_stamp
+    {
+        return Some(std::sync::Arc::clone(&hit.file));
+    }
     let confined = ConfinedRoot::open_external_source(adapter_root).ok()?;
-    let file = confined
-        .read(
-            Path::new(file_name),
-            ConfinedReadLimits {
-                single_file_remaining: 256 * 1024,
-                untracked_total_remaining: 256 * 1024,
-                bundle_remaining: 256 * 1024,
-                deadline,
-            },
-        )
-        .ok()?;
+    let file = std::sync::Arc::new(
+        confined
+            .read(
+                Path::new(file_name),
+                ConfinedReadLimits {
+                    single_file_remaining: 256 * 1024,
+                    untracked_total_remaining: 256 * 1024,
+                    bundle_remaining: 256 * 1024,
+                    deadline,
+                },
+            )
+            .ok()?,
+    );
     let metadata = std::fs::symlink_metadata(adapter_root.join(file_name)).ok()?;
     let process = std::fs::metadata("/proc/self").ok()?;
     if !metadata.file_type().is_file()
@@ -452,7 +512,21 @@ fn read_confined_owner_file(
         || metadata.size() != file.identity.size
         || confined.revalidate().is_err()
     {
+        evict_trust_file(&key);
         return None;
+    }
+    if let Ok(mut cache) = trust_file_cache().lock() {
+        if cache.len() >= 16 && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedTrustFile {
+                root_stamp,
+                file_stamp: trust_file_stamp(&metadata),
+                file: std::sync::Arc::clone(&file),
+            },
+        );
     }
     Some(file)
 }

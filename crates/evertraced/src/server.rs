@@ -28,6 +28,17 @@ use tokio::{
 
 use crate::dispatch::{RequestServices, dispatch_command, hex, notify_session_import};
 
+pub(crate) struct ConfiguredServices {
+    pub config_hash: [u8; 32],
+    pub mcp_service: McpActionService,
+    pub recovery_service: RecoveryBarrierService,
+    pub recovery_action_service: RecoveryActionService,
+    pub recall_cue_service: RecallCueService,
+    pub session_import_admin: SessionImportAdminService,
+    pub session_catalog: SessionCatalogService,
+    pub host_canary: HostCanaryService,
+}
+
 pub(crate) struct DaemonServices {
     pub config_path: PathBuf,
     pub data_dir: PathBuf,
@@ -50,6 +61,45 @@ pub(crate) struct DaemonServices {
     pub maintenance_active: Arc<AtomicBool>,
     pub dispatch_gate: Arc<RwLock<()>>,
     pub vitality: Option<Arc<evertrace_store::VitalityStore>>,
+    pub configured: std::sync::RwLock<Option<Arc<ConfiguredServices>>>,
+}
+
+impl DaemonServices {
+    fn configured_for(
+        &self,
+        config: &evertrace_engine::EffectiveConfig,
+    ) -> Result<Arc<ConfiguredServices>, ErrorCode> {
+        let hash = config.hash();
+        if let Ok(guard) = self.configured.read()
+            && let Some(cached) = guard.as_ref()
+            && cached.config_hash == hash
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let built = Arc::new(ConfiguredServices {
+            config_hash: hash,
+            mcp_service: self
+                .mcp_service
+                .for_config(config)
+                .map_err(|_| ErrorCode::Internal)?,
+            recovery_service: self
+                .recovery_service
+                .for_config(config)
+                .map_err(|_| ErrorCode::Internal)?,
+            recovery_action_service: self
+                .recovery_action_service
+                .for_config(config)
+                .map_err(|_| ErrorCode::Internal)?,
+            recall_cue_service: self.recall_cue_service.for_config(config),
+            session_import_admin: self.session_import_admin.for_config(config),
+            session_catalog: self.session_catalog.for_config(config),
+            host_canary: self.host_canary.for_config(config),
+        });
+        if let Ok(mut guard) = self.configured.write() {
+            *guard = Some(Arc::clone(&built));
+        }
+        Ok(built)
+    }
 }
 
 pub(crate) struct RuntimeHandles {
@@ -168,23 +218,15 @@ pub(crate) async fn handle_command(
     }
     .map_err(|_| ErrorCode::MaintenanceMode)?;
 
+    let configured = services.configured_for(&config_snapshot)?;
     let req = RequestServices {
-        mcp_service: services
-            .mcp_service
-            .for_config(&config_snapshot)
-            .map_err(|_| ErrorCode::Internal)?,
-        recovery_service: services
-            .recovery_service
-            .for_config(&config_snapshot)
-            .map_err(|_| ErrorCode::Internal)?,
-        recovery_action_service: services
-            .recovery_action_service
-            .for_config(&config_snapshot)
-            .map_err(|_| ErrorCode::Internal)?,
-        recall_cue_service: services.recall_cue_service.for_config(&config_snapshot),
-        session_import_admin: services.session_import_admin.for_config(&config_snapshot),
-        session_catalog: services.session_catalog.for_config(&config_snapshot),
-        host_canary: services.host_canary.for_config(&config_snapshot),
+        mcp_service: configured.mcp_service.clone(),
+        recovery_service: configured.recovery_service.clone(),
+        recovery_action_service: configured.recovery_action_service.clone(),
+        recall_cue_service: configured.recall_cue_service.clone(),
+        session_import_admin: configured.session_import_admin.clone(),
+        session_catalog: configured.session_catalog.clone(),
+        host_canary: configured.host_canary.clone(),
         config_snapshot,
         context,
         request_id,

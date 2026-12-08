@@ -29,11 +29,26 @@ use crate::{
 };
 
 /// Existing native handles only: no replay, projection repair, or content verification.
+pub struct NativeDiagnosticSummary {
+    pub jobs_queued: u64,
+    pub jobs_queued_primary: u64,
+    pub jobs_queued_normalization: u64,
+    pub jobs_leased_until_us: Vec<Option<i64>>,
+    pub jobs_failed_history: u64,
+    pub backup_create_completed: u64,
+    pub backup_verify_completed: u64,
+    pub latest_backup_create_job_id: Option<evertrace_domain::ids::JobId>,
+    pub purge_current_count: u64,
+    pub object_deletion_current_count: u64,
+    pub derivation_run_usage: Vec<(i64, evertrace_domain::semantic::DerivationQuotaUsage)>,
+}
+
 pub struct NativeDiagnostics {
     pub tables: [NativeDiagnosticTable; 4],
     pub fts_index_present: Option<bool>,
     pub objects: Option<ProjectionSnapshot>,
     pub objects_data_row_count: Option<u64>,
+    pub summary: Option<NativeDiagnosticSummary>,
 }
 
 pub struct NativeDiagnosticTable {
@@ -1167,6 +1182,7 @@ impl JournalWriter {
             fts_index_present,
             objects,
             objects_data_row_count,
+            summary: None,
         }
     }
 
@@ -1343,6 +1359,25 @@ impl JournalWriter {
         live_search_rows: &[crate::SearchProjectionRow],
         hard_purge: bool,
     ) -> Result<(), StoreError> {
+        let live_refs = live_search_rows
+            .iter()
+            .map(|row| row.row_id.as_str())
+            .collect::<Vec<_>>();
+        self.sync_vector_deletions_with_live_refs(
+            deleted_search_rows,
+            purged_target_rows,
+            &live_refs,
+            hard_purge,
+        )
+    }
+
+    fn sync_vector_deletions_with_live_refs(
+        &self,
+        deleted_search_rows: &[String],
+        purged_target_rows: &[String],
+        live_refs: &[&str],
+        hard_purge: bool,
+    ) -> Result<(), StoreError> {
         if !hard_purge && deleted_search_rows.is_empty() && purged_target_rows.is_empty() {
             return Ok(());
         }
@@ -1368,12 +1403,8 @@ impl JournalWriter {
         to_delete.extend(deleted_search_rows.iter().map(String::as_str));
         to_delete.extend(purged_target_rows.iter().map(String::as_str));
         let delete_refs = to_delete.into_iter().collect::<Vec<_>>();
-        let live_refs = live_search_rows
-            .iter()
-            .map(|row| row.row_id.as_str())
-            .collect::<Vec<_>>();
         let index = slot.as_ref().ok_or(StoreError::SearchEngine)?;
-        match index.apply_cleanup(&delete_refs, &live_refs, hard_purge, false)? {
+        match index.apply_cleanup(&delete_refs, live_refs, hard_purge, false)? {
             crate::vector_index::VectorCleanupOutcome::Kept => {
                 crate::vector_index::clear_pending_cleanup(&zvec_path)?;
                 Ok(())
@@ -1794,8 +1825,16 @@ impl JournalWriter {
     ) -> Result<(), StoreError> {
         let incremental = self.state_read()?.prepare_incremental_batch(items)?;
         let zvec_path = self.zvec_path();
+        let mut hard_purge = false;
+        let mut purged_targets_set = BTreeSet::new();
+        for (command, _) in items {
+            let (cmd_hard, cmd_targets) = command_purge_vector_targets(command);
+            hard_purge |= cmd_hard;
+            purged_targets_set.extend(cmd_targets);
+        }
+        let purged_targets = purged_targets_set.into_iter().collect::<Vec<_>>();
         let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
-        let commit_epoch = {
+        let (commit_epoch, live_search_ids) = {
             let mut sqlite = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
             sqlite.commit_incremental_delta_with_before_commit(
                 all_rows,
@@ -1803,33 +1842,53 @@ impl JournalWriter {
                     objects: &incremental.objects,
                     deleted_object_ids: &incremental.deleted_object_ids,
                     relations: &incremental.relations,
+                    deleted_relation_endpoints: &incremental.deleted_relation_endpoints,
+                    deleted_source_seqs: &incremental.deleted_source_seqs,
                     relation_endpoint_bumps: &incremental.relation_endpoint_bumps,
                     search: &incremental.search,
                     deleted_search_ids: &incremental.deleted_search_ids,
                     frontier: incremental.frontier,
                 },
+                |endpoint| {
+                    state_guard.surviving_dirty_max_seq(endpoint, &incremental.deleted_object_ids)
+                },
                 |deleted_search_rows| {
                     crate::vector_index::mark_pending_cleanup_if_needed(
                         &zvec_path,
                         deleted_search_rows,
-                        &[],
-                        false,
+                        &purged_targets,
+                        hard_purge,
                     )
                 },
             )?;
-            sqlite.commit_epoch()
+            let needs_live_ids = (hard_purge
+                || !incremental.deleted_search_ids.is_empty()
+                || !purged_targets.is_empty())
+                && fs::symlink_metadata(&zvec_path).is_ok();
+            let live_ids = if needs_live_ids {
+                Some(sqlite.search_row_ids()?)
+            } else {
+                None
+            };
+            (sqlite.commit_epoch(), live_ids)
         };
         self._lock.validate_held()?;
         self.next_seq = next_seq_after;
         state_guard.apply_incremental_batch_in_place(items)?;
         state_guard.clear_cold_overlays();
         drop(state_guard);
-        if !incremental.deleted_search_ids.is_empty() {
-            self.sync_vector_deletions_after_commit(
+        if hard_purge || !incremental.deleted_search_ids.is_empty() || !purged_targets.is_empty() {
+            let live_refs = live_search_ids
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            self.sync_vector_deletions_with_live_refs(
                 &incremental.deleted_search_ids,
-                &[],
-                &incremental.search,
-                false,
+                &purged_targets,
+                &live_refs,
+                hard_purge,
             )?;
         }
         self.readers.note_commit_epoch(commit_epoch);
@@ -2920,7 +2979,10 @@ impl JournalWriter {
 
     pub async fn project_current(&self, indexes: bool) -> Result<CurrentFacts, StoreError> {
         let live = self.validate_live_state(indexes)?;
-        let fast = self.state_read()?.has_no_deletions_or_purges();
+        let fast = {
+            let guard = self.state_read()?;
+            guard.has_no_scope_purges() && guard.has_no_deleted_support_contracts()
+        };
         if fast {
             let other_rows = self.lock_sqlite()?.hot_boot_object_rows()?;
             let guard = self.state_read()?;

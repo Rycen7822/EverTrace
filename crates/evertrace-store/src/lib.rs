@@ -50,9 +50,9 @@ pub use projections::{
     ReconciliationFrontier, ReconciliationWorkItem, RecoveryEvidenceCurrentView,
     RepositoryReadContext, RuntimeSchedulerView, ScopeCurrentContext, ScopeCurrentRequest,
     SegmentationCurrentState, SegmentationCurrentView, SegmentationReadContext,
-    SemanticCurrentView, SessionCatalogCurrentContext, WorkBindingCurrentView,
-    WorkIdentityCurrentView, object_deletion_preview, reduce_journal,
-    repository_scope_purge_preview,
+    SemanticCurrentView, SessionCatalogCurrentContext, StoreObjectForgetLookup,
+    StoreObjectForgetOutcome, WakeMemoryLookup, WorkBindingCurrentView, WorkIdentityCurrentView,
+    object_deletion_preview, reduce_journal, repository_scope_purge_preview,
 };
 pub use purge::{
     OBJECT_DELETION_ALGORITHM_REVISION, ObjectDeletionCandidateAdmission,
@@ -79,6 +79,6 @@ pub use vitality::{
 };
 pub use writer::{
     ClosedJournalWriter, CommittedCommand, JournalWriter, MAX_COMMITTED_COMMAND_READ,
-    NativeDiagnosticTable, NativeDiagnostics, NormalSearchCandidateRequest,
-    NormalSearchReadContext, SiblingWriterLock, StoreOpenOptions,
+    NativeDiagnosticSummary, NativeDiagnosticTable, NativeDiagnostics,
+    NormalSearchCandidateRequest, NormalSearchReadContext, SiblingWriterLock, StoreOpenOptions,
 };

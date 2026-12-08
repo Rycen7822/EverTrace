@@ -803,6 +803,7 @@ mod deep_dream_tests {
                 maintenance_active: Arc::new(AtomicBool::new(false)),
                 dispatch_gate: Arc::new(RwLock::new(())),
                 vitality: None,
+                configured: std::sync::RwLock::new(None),
             });
             Self {
                 _dir: dir,

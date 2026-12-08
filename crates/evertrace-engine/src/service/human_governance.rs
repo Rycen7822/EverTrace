@@ -72,8 +72,8 @@ use crate::{
         ProcedureUsageCurrentView, request_procedure_revision, review_procedure_negative,
     },
     purge::{
-        ObjectForgetLookup, RepositoryPurgeLookup, pending_object_forget_command,
-        pending_repository_purge_command, select_object_forget, select_repository_purge,
+        RepositoryPurgeLookup, pending_object_forget_command, pending_repository_purge_command,
+        select_repository_purge,
     },
     semantic::{
         ProposalResolution, SupportDeprecateLookup, SupportReplacementLookup,
@@ -156,51 +156,23 @@ impl HumanGovernanceService {
         kind: evertrace_store::VitalityObjectKind,
         object_id: String,
     ) -> Result<HumanActionOutcome, HumanGovernanceError> {
-        let snapshot = self
+        let current_revision_ref = match self
             .writer
-            .project_current(true)
+            .wake_memory_lookup(kind, object_id.clone())
             .await
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let deletions = ObjectDeletionCurrentView::from_rows(0, snapshot.other_rows().iter())
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let is_deleted = match kind {
-            evertrace_store::VitalityObjectKind::Atom => {
-                object_id.parse::<AtomId>().ok().is_some_and(|atom_id| {
-                    deletions
-                        .events
-                        .contains_key(&ObjectDeletionTarget::Atom { atom_id })
-                })
+            .map_err(|_| HumanGovernanceError::Store)?
+        {
+            evertrace_store::WakeMemoryLookup::Ready(revision) => revision,
+            evertrace_store::WakeMemoryLookup::Forgotten => {
+                return Ok(HumanActionOutcome::Unavailable {
+                    reason: "memory_forgotten",
+                });
             }
-            evertrace_store::VitalityObjectKind::Procedure => object_id
-                .parse::<ProcedureId>()
-                .ok()
-                .is_some_and(|procedure_id| {
-                    deletions
-                        .events
-                        .contains_key(&ObjectDeletionTarget::Procedure { procedure_id })
-                }),
-        };
-        if is_deleted {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "memory_forgotten",
-            });
-        }
-        let expected_kind = match kind {
-            evertrace_store::VitalityObjectKind::Atom => "atom_revision",
-            evertrace_store::VitalityObjectKind::Procedure => "procedure_revision",
-        };
-        let current_revision_ref = snapshot
-            .other_data_rows()
-            .filter(|row| {
-                row.object_kind.as_deref() == Some(expected_kind)
-                    && row.object_id.as_deref() == Some(object_id.as_str())
-            })
-            .max_by_key(|row| row.source_event_seq)
-            .and_then(|row| row.current_revision_id.clone());
-        let Some(current_revision_ref) = current_revision_ref else {
-            return Ok(HumanActionOutcome::Unavailable {
-                reason: "memory_not_found",
-            });
+            evertrace_store::WakeMemoryLookup::NotFound => {
+                return Ok(HumanActionOutcome::Unavailable {
+                    reason: "memory_not_found",
+                });
+            }
         };
         let now_us = now_us()?;
         vitality
@@ -436,45 +408,47 @@ impl HumanGovernanceService {
         &self,
         target: ObjectDeletionTarget,
     ) -> Result<HumanDeletionPreview<HumanForgetPreview>, HumanGovernanceError> {
-        let snapshot = self
+        let lookup = self
             .writer
-            .project()
+            .object_forget_lookup(target)
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        match select_object_forget(&snapshot, target).map_err(|_| HumanGovernanceError::Store)? {
-            ObjectForgetLookup::Available(preview) => Ok(HumanDeletionPreview {
-                frontier: snapshot.frontier,
-                status: DeletionPreviewStatus::Available,
-                current_revision_ref: Some(preview.current_revision_id.to_string()),
-                preview: Some(HumanForgetPreview {
-                    target: preview.target,
-                    current_revision_id: preview.current_revision_id,
-                    exact_revision_ids: preview.exact_revision_ids,
-                    deletion_generation: preview.deletion_generation,
-                    shared_source_count: preview.shared_source_count,
-                    suppressed_source_count: preview.suppressed_source_count,
-                    suppression_ref_count: preview.suppression_ref_count,
-                    downstream_support_revalidation_count: u32::try_from(
-                        preview.downstream_support_impacts.len(),
-                    )
-                    .map_err(|_| HumanGovernanceError::Store)?,
-                    dependent_procedure_review_hold_count: u32::try_from(
-                        preview.dependent_procedure_impacts.len(),
-                    )
-                    .map_err(|_| HumanGovernanceError::Store)?,
-                }),
-            }),
-            ObjectForgetLookup::NoDelta(event) => Ok(HumanDeletionPreview {
-                frontier: snapshot.frontier,
+        match lookup.outcome {
+            evertrace_store::StoreObjectForgetOutcome::Available(preview) => {
+                Ok(HumanDeletionPreview {
+                    frontier: lookup.frontier,
+                    status: DeletionPreviewStatus::Available,
+                    current_revision_ref: Some(preview.current_revision_id.to_string()),
+                    preview: Some(HumanForgetPreview {
+                        target: preview.target,
+                        current_revision_id: preview.current_revision_id,
+                        exact_revision_ids: preview.exact_revision_ids,
+                        deletion_generation: preview.deletion_generation,
+                        shared_source_count: preview.shared_source_count,
+                        suppressed_source_count: preview.suppressed_source_count,
+                        suppression_ref_count: preview.suppression_ref_count,
+                        downstream_support_revalidation_count: u32::try_from(
+                            preview.downstream_support_impacts.len(),
+                        )
+                        .map_err(|_| HumanGovernanceError::Store)?,
+                        dependent_procedure_review_hold_count: u32::try_from(
+                            preview.dependent_procedure_impacts.len(),
+                        )
+                        .map_err(|_| HumanGovernanceError::Store)?,
+                    }),
+                })
+            }
+            evertrace_store::StoreObjectForgetOutcome::NoDelta(event) => Ok(HumanDeletionPreview {
+                frontier: lookup.frontier,
                 status: DeletionPreviewStatus::NoDelta,
                 preview: None,
                 current_revision_ref: Some(deletion_revision_ref(&event)),
             }),
-            ObjectForgetLookup::Unavailable => Ok(HumanDeletionPreview {
-                frontier: snapshot.frontier,
+            evertrace_store::StoreObjectForgetOutcome::Unavailable => Ok(HumanDeletionPreview {
+                frontier: lookup.frontier,
                 status: DeletionPreviewStatus::Unavailable,
                 preview: None,
-                current_revision_ref: current_object_deletion_revision(&snapshot, target),
+                current_revision_ref: None,
             }),
         }
     }
@@ -2449,26 +2423,24 @@ impl HumanGovernanceService {
                     .ok_or(HumanGovernanceError::Store)?,
             });
         }
-        let snapshot = self
+        let lookup = self
             .writer
-            .project()
+            .object_forget_lookup(target)
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        if snapshot.frontier != expected_frontier {
+        if lookup.frontier != expected_frontier {
             return Ok(HumanActionOutcome::Conflict {
-                current_revision_ref: current_object_deletion_revision(&snapshot, target),
+                current_revision_ref: forget_lookup_revision_ref(&lookup.outcome),
             });
         }
-        let preview = match select_object_forget(&snapshot, target)
-            .map_err(|_| HumanGovernanceError::Store)?
-        {
-            ObjectForgetLookup::Available(preview) => preview,
-            ObjectForgetLookup::NoDelta(event) => {
+        let preview = match lookup.outcome {
+            evertrace_store::StoreObjectForgetOutcome::Available(preview) => preview,
+            evertrace_store::StoreObjectForgetOutcome::NoDelta(event) => {
                 return Ok(HumanActionOutcome::NoDelta {
                     current_revision_ref: deletion_revision_ref(&event),
                 });
             }
-            ObjectForgetLookup::Unavailable => {
+            evertrace_store::StoreObjectForgetOutcome::Unavailable => {
                 return Ok(HumanActionOutcome::Unavailable {
                     reason: "object_forget_unavailable",
                 });
@@ -2488,7 +2460,7 @@ impl HumanGovernanceService {
             &expected_revision_ids,
             expected_deletion_generation,
             occurred_at_us,
-            snapshot.frontier,
+            lookup.frontier,
             self.effective_config_hash,
         )
         .map_err(|_| HumanGovernanceError::InvalidInput)?;
@@ -2512,18 +2484,18 @@ impl HumanGovernanceService {
         };
         let outcome = match self
             .writer
-            .commit_if_frontier(command, occurred_at_us, snapshot.frontier)
+            .commit_if_frontier(command, occurred_at_us, lookup.frontier)
             .await
         {
             Ok(outcome) => outcome,
             Err(crate::WriterActorError::StaleFrontier) => {
                 let latest = self
                     .writer
-                    .project()
+                    .object_forget_lookup(target)
                     .await
                     .map_err(|_| HumanGovernanceError::Store)?;
                 return Ok(HumanActionOutcome::Conflict {
-                    current_revision_ref: current_object_deletion_revision(&latest, target),
+                    current_revision_ref: forget_lookup_revision_ref(&latest.outcome),
                 });
             }
             Err(_) => return Err(HumanGovernanceError::Store),
@@ -3049,12 +3021,12 @@ impl HumanGovernanceService {
                     .ok_or(HumanGovernanceError::Store)?,
             });
         }
-        let snapshot = self
+        let current_frontier = self
             .writer
-            .project()
+            .sync_frontier()
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        if snapshot.frontier != expected_frontier {
+        if current_frontier != expected_frontier {
             return Ok(HumanActionOutcome::Conflict {
                 current_revision_ref: None,
             });
@@ -3064,7 +3036,7 @@ impl HumanGovernanceService {
             job_id,
             idempotency_key: format!("{kind}:{job_id}"),
             target_revision,
-            target_watermark: snapshot.frontier,
+            target_watermark: current_frontier,
             target_generation: 1,
             kind: kind.into(),
             algorithm_revision: algorithm.into(),
@@ -3101,7 +3073,7 @@ impl HumanGovernanceService {
         .map_err(|_| HumanGovernanceError::InvalidInput)?;
         let outcome = match self
             .writer
-            .commit_if_frontier(command, occurred_at_us, snapshot.frontier)
+            .commit_if_frontier(command, occurred_at_us, current_frontier)
             .await
         {
             Ok(outcome) => outcome,
@@ -3838,14 +3810,17 @@ fn attach_job_outcome(
         .map(|t| map_job_terminal_reason(t.reason));
 }
 
-fn current_object_deletion_revision(
-    snapshot: &ProjectionSnapshot,
-    target: ObjectDeletionTarget,
+fn forget_lookup_revision_ref(
+    outcome: &evertrace_store::StoreObjectForgetOutcome,
 ) -> Option<String> {
-    match select_object_forget(snapshot, target).ok()? {
-        ObjectForgetLookup::Available(preview) => Some(preview.current_revision_id.to_string()),
-        ObjectForgetLookup::NoDelta(event) => Some(deletion_revision_ref(&event)),
-        ObjectForgetLookup::Unavailable => None,
+    match outcome {
+        evertrace_store::StoreObjectForgetOutcome::Available(preview) => {
+            Some(preview.current_revision_id.to_string())
+        }
+        evertrace_store::StoreObjectForgetOutcome::NoDelta(event) => {
+            Some(deletion_revision_ref(event))
+        }
+        evertrace_store::StoreObjectForgetOutcome::Unavailable => None,
     }
 }
 
