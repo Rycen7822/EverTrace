@@ -367,7 +367,7 @@ pub struct LlmConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            data_dir: "~/.local/share/evertrace".to_owned(),
+            data_dir: "~/.evertrace/data".to_owned(),
             log_level: LogLevel::Info,
         }
     }

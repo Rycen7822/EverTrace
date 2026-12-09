@@ -87,9 +87,9 @@ cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
 ./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --config-show
 ```
 
-确认 `llm.enabled = false`。试用数据目录是 `~/.local/share/evertrace-trial`；不要与已有实例混用。`--config-check` 只证明配置合法，不测试模型、宿主或后台任务。
+确认 `llm.enabled = false`。试用数据目录是 `~/.evertrace/data-trial`；不要与已有实例混用。`--config-check` 只证明配置合法，不测试模型、宿主或后台任务。
 
-Confirm `llm.enabled = false`. The trial data directory is `~/.local/share/evertrace-trial`; do not mix it with an existing instance. `--config-check` validates configuration, not provider availability, host support or job completion.
+Confirm `llm.enabled = false`. The trial data directory is `~/.evertrace/data-trial`; do not mix it with an existing instance. `--config-check` validates configuration, not provider availability, host support or job completion.
 
 ## 4. 首次前台启动 / Start in the foreground
 
@@ -161,10 +161,10 @@ Replace the placeholder absolute paths below.
 For a first installation only, when this directory is not already an installation, you can prepare it as follows. Existing installations should use the [upgrade workflow](operations.md), not overwrite running binaries:
 
 ```sh
-mkdir -p "$HOME/.local/lib/evertrace"
+mkdir -p "$HOME/.evertrace/bin"
 install -m 755 target/debug/evertrace target/debug/evertrace-mcp \
-  target/debug/evertraced target/debug/evertrace-hook "$HOME/.local/lib/evertrace/"
-export PATH="$HOME/.local/lib/evertrace:$PATH"
+  target/debug/evertraced target/debug/evertrace-hook "$HOME/.evertrace/bin/"
+export PATH="$HOME/.evertrace/bin:$PATH"
 ```
 
 这个 PATH 设置只作用于当前 shell；其他终端可使用绝对路径，或自行将该目录加入用户 PATH。下面的 `/absolute/evertrace-bin/evertrace` 对应你刚准备的 CLI。宿主路径必须是实际可执行普通文件；若命令发现结果是 symlink，先定位其真实安装文件，不要用伪造 wrapper 绕过类型校验。

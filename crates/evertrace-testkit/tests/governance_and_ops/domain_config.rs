@@ -593,18 +593,12 @@ fn config_unknown_fields_paths_urls_and_names_are_strict() {
     );
     assert!(
         parsed_with(
-            "data_dir = \"~/.local/share/evertrace\"",
+            "data_dir = \"~/.evertrace/data\"",
             "data_dir = \"relative/path\""
         )
         .is_err()
     );
-    assert!(
-        parsed_with(
-            "data_dir = \"~/.local/share/evertrace\"",
-            "data_dir = \"\\u0000\""
-        )
-        .is_err()
-    );
+    assert!(parsed_with("data_dir = \"~/.evertrace/data\"", "data_dir = \"\\u0000\"").is_err());
     for data_dir in [
         "$HOME",
         "$HOME/evertrace",
@@ -613,7 +607,7 @@ fn config_unknown_fields_paths_urls_and_names_are_strict() {
         "${XDG_DATA_HOME}/evertrace",
     ] {
         assert!(
-            parsed_with("~/.local/share/evertrace", data_dir).is_ok(),
+            parsed_with("~/.evertrace/data", data_dir).is_ok(),
             "data_dir: {data_dir}"
         );
     }
@@ -629,7 +623,7 @@ fn config_unknown_fields_paths_urls_and_names_are_strict() {
         "relative/path",
     ] {
         assert!(
-            parsed_with("~/.local/share/evertrace", data_dir).is_err(),
+            parsed_with("~/.evertrace/data", data_dir).is_err(),
             "data_dir: {data_dir}"
         );
     }

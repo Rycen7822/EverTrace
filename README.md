@@ -98,9 +98,9 @@ Keep **all four** from the same build in the same directory; current installatio
 For a **first installation only**, use a stable user-owned directory that is not already an installed package; include the fourth executable omitted by older three-program copy examples:
 
 ```sh
-mkdir -p "$HOME/.local/lib/evertrace"
+mkdir -p "$HOME/.evertrace/bin"
 install -m 755 target/debug/evertrace target/debug/evertrace-mcp \
-  target/debug/evertraced target/debug/evertrace-hook "$HOME/.local/lib/evertrace/"
+  target/debug/evertraced target/debug/evertrace-hook "$HOME/.evertrace/bin/"
 ```
 
 This only copies programs; it does not configure the host or start a service.
