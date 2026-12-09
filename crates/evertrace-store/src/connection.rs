@@ -77,8 +77,12 @@ fn open_read_connection(
     connection
         .busy_timeout(READ_BUSY_TIMEOUT)
         .map_err(|_| crate::StoreError::Io)?;
+    connection.set_prepared_statement_cache_capacity(64);
     connection
-        .execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -16384; PRAGMA mmap_size = 0;")
+        .execute_batch(
+            "PRAGMA query_only = ON; PRAGMA cache_size = -16384; PRAGMA mmap_size = 0; \
+             PRAGMA temp_store = MEMORY;",
+        )
         .map_err(|_| crate::StoreError::Io)?;
     crate::payload_codec::register_payload_functions(&connection)?;
     Ok(connection)
@@ -472,18 +476,59 @@ impl StoreReadHandle {
         let inner = Arc::clone(&self.inner);
         let path = sqlite_path(&inner.data_dir);
         self.read_blocking_bound(move |cancel, identity| {
-            let state = inner
-                .state
-                .read()
-                .map_err(|_| crate::StoreError::StoreCorrupt)?
-                .clone()
-                .ok_or(crate::StoreError::Io)?;
-            let guard = state.read().map_err(|_| crate::StoreError::StoreCorrupt)?;
             let connection = inner.checkout_connection(&path)?;
             install_cancel(&connection, &cancel.0)?;
-            let result = read(&guard, &connection, cancel, identity);
-            let clean = result.is_ok() && !cancel.is_cancelled();
-            inner.return_connection(connection, identity.incarnation, clean);
+            let mut connection = Some(connection);
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+            let mut attempt = 0_u32;
+            let result = loop {
+                if let Err(err) = cancel.check() {
+                    break Err(err);
+                }
+                let state = match inner
+                    .state
+                    .read()
+                    .map_err(|_| crate::StoreError::StoreCorrupt)
+                    .and_then(|guard| guard.clone().ok_or(crate::StoreError::Io))
+                {
+                    Ok(state) => state,
+                    Err(err) => break Err(err),
+                };
+                let conn = connection.as_ref().expect("connection checked out");
+                let wal_tx = match conn.unchecked_transaction() {
+                    Ok(tx) => tx,
+                    Err(_) => break Err(crate::StoreError::Io),
+                };
+                let wal_frontier = match crate::sqlite_state::read_journal_frontier_ro(conn) {
+                    Ok(frontier) => frontier,
+                    Err(err) => break Err(err),
+                };
+                let guard = match state.read() {
+                    Ok(guard) => guard,
+                    Err(_) => break Err(crate::StoreError::StoreCorrupt),
+                };
+                if wal_frontier != guard.committed_frontier() {
+                    drop(guard);
+                    drop(wal_tx);
+                    if std::time::Instant::now() >= wait_deadline {
+                        break Err(crate::StoreError::Io);
+                    }
+                    if attempt < 32 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(250));
+                    }
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+                let res = read(&guard, conn, cancel, identity);
+                drop(wal_tx);
+                break res;
+            };
+            if let Some(conn) = connection.take() {
+                let clean = result.is_ok() && !cancel.is_cancelled();
+                inner.return_connection(conn, identity.incarnation, clean);
+            }
             result
         })
         .await

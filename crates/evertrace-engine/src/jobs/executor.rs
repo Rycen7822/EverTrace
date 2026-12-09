@@ -586,6 +586,18 @@ impl WriterHandle {
             .map_err(map_store_error)
     }
 
+    pub(crate) async fn normal_search_candidate_context(
+        &self,
+        request: &evertrace_store::ScopeCurrentRequest,
+        candidate: &evertrace_store::NormalSearchCandidateRequest,
+    ) -> Result<evertrace_store::NormalSearchReadContext, WriterActorError> {
+        self.readers()
+            .await?
+            .normal_search_candidate_context(request, candidate)
+            .await
+            .map_err(map_store_error)
+    }
+
     pub(crate) async fn passive_source_current_context(
         &self,
         selection: evertrace_store::PassiveSourceSelection,

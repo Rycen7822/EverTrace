@@ -28,7 +28,7 @@ fs2 = "=0.4.3"
 hmac = "=0.12.1"
 reqwest = { version = "=0.12.24", default-features = false, features = ["json", "rustls-tls"] }
 roxmltree = "=0.21.1"
-rusqlite = { version = "=0.40.1", default-features = false, features = ["bundled", "functions", "hooks"] }
+rusqlite = { version = "=0.40.1", default-features = false, features = ["bundled", "cache", "functions", "hooks"] }
 rustix = { version = "=1.1.4", features = ["fs", "net"] }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.149"

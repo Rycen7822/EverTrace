@@ -81,6 +81,214 @@ fn run() -> Result<(), ()> {
     )
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HookPayloadRoute {
+    Agy,
+    CaptureInput,
+    NativeToolUse,
+    NativeSubmission,
+    NativeSessionStart,
+    NativeStop,
+    Fallback,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NativeEventRoute {
+    ToolUse,
+    Submission,
+    SessionStart,
+    Stop,
+    Other,
+}
+
+enum ScanStr {
+    Unescaped(usize, usize),
+    Escaped,
+}
+
+fn probe_skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn probe_scan_raw_string(bytes: &[u8], pos: &mut usize) -> Option<ScanStr> {
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    let start = *pos + 1;
+    *pos = start;
+    let mut has_escape = false;
+    while *pos < bytes.len() {
+        let byte = bytes[*pos];
+        if byte == b'\\' {
+            has_escape = true;
+            *pos += 1;
+            if *pos >= bytes.len() {
+                return None;
+            }
+            *pos += 1;
+            continue;
+        }
+        if byte == b'"' {
+            let end = *pos;
+            *pos += 1;
+            return Some(if has_escape {
+                ScanStr::Escaped
+            } else {
+                ScanStr::Unescaped(start, end)
+            });
+        }
+        *pos += 1;
+    }
+    None
+}
+
+fn probe_skip_json_value(bytes: &[u8], pos: &mut usize) -> bool {
+    let Some(&first) = bytes.get(*pos) else {
+        return false;
+    };
+    match first {
+        b'"' => probe_scan_raw_string(bytes, pos).is_some(),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while *pos < bytes.len() {
+                match bytes[*pos] {
+                    b'"' => {
+                        if probe_scan_raw_string(bytes, pos).is_none() {
+                            return false;
+                        }
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *pos += 1;
+                    }
+                    b'}' | b']' => {
+                        *pos += 1;
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return true;
+                        }
+                    }
+                    _ => *pos += 1,
+                }
+            }
+            false
+        }
+        _ => {
+            let start = *pos;
+            while *pos < bytes.len()
+                && !matches!(bytes[*pos], b',' | b'}' | b']')
+                && !bytes[*pos].is_ascii_whitespace()
+            {
+                *pos += 1;
+            }
+            *pos > start
+        }
+    }
+}
+
+fn probe_hook_payload_route(bytes: &[u8]) -> HookPayloadRoute {
+    let mut pos = 0usize;
+    probe_skip_ws(bytes, &mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return HookPayloadRoute::Fallback;
+    }
+    pos += 1;
+    let mut has_agy_marker = false;
+    let mut has_input_version = false;
+    let mut native_event: Option<NativeEventRoute> = None;
+    let mut expect_comma = false;
+    while pos < bytes.len() {
+        probe_skip_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            Some(b'}') => {
+                pos += 1;
+                probe_skip_ws(bytes, &mut pos);
+                if pos != bytes.len() {
+                    return HookPayloadRoute::Fallback;
+                }
+                return if has_agy_marker {
+                    HookPayloadRoute::Agy
+                } else if has_input_version && native_event.is_none() {
+                    HookPayloadRoute::CaptureInput
+                } else if !has_input_version {
+                    match native_event {
+                        Some(NativeEventRoute::ToolUse) => HookPayloadRoute::NativeToolUse,
+                        Some(NativeEventRoute::Submission) => HookPayloadRoute::NativeSubmission,
+                        Some(NativeEventRoute::SessionStart) => {
+                            HookPayloadRoute::NativeSessionStart
+                        }
+                        Some(NativeEventRoute::Stop) => HookPayloadRoute::NativeStop,
+                        Some(NativeEventRoute::Other) | None => HookPayloadRoute::Fallback,
+                    }
+                } else {
+                    HookPayloadRoute::Fallback
+                };
+            }
+            Some(b',') if expect_comma => {
+                pos += 1;
+                probe_skip_ws(bytes, &mut pos);
+            }
+            _ if expect_comma => return HookPayloadRoute::Fallback,
+            _ => {}
+        }
+        let Some(ScanStr::Unescaped(key_start, key_end)) = probe_scan_raw_string(bytes, &mut pos)
+        else {
+            return HookPayloadRoute::Fallback;
+        };
+        let key = &bytes[key_start..key_end];
+        probe_skip_ws(bytes, &mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return HookPayloadRoute::Fallback;
+        }
+        pos += 1;
+        probe_skip_ws(bytes, &mut pos);
+        match key {
+            b"hookEventName" | b"conversationId" | b"toolCall" => {
+                has_agy_marker = true;
+                if !probe_skip_json_value(bytes, &mut pos) {
+                    return HookPayloadRoute::Fallback;
+                }
+            }
+            b"input_version" => {
+                has_input_version = true;
+                if !probe_skip_json_value(bytes, &mut pos) {
+                    return HookPayloadRoute::Fallback;
+                }
+            }
+            b"hook_event_name" => {
+                if bytes.get(pos) != Some(&b'"') {
+                    native_event = Some(NativeEventRoute::Other);
+                    if !probe_skip_json_value(bytes, &mut pos) {
+                        return HookPayloadRoute::Fallback;
+                    }
+                } else {
+                    let Some(ScanStr::Unescaped(v_start, v_end)) =
+                        probe_scan_raw_string(bytes, &mut pos)
+                    else {
+                        return HookPayloadRoute::Fallback;
+                    };
+                    native_event = Some(match &bytes[v_start..v_end] {
+                        b"PreToolUse" | b"PostToolUse" => NativeEventRoute::ToolUse,
+                        b"UserPromptSubmit" => NativeEventRoute::Submission,
+                        b"SessionStart" => NativeEventRoute::SessionStart,
+                        b"Stop" => NativeEventRoute::Stop,
+                        _ => NativeEventRoute::Other,
+                    });
+                }
+            }
+            _ => {
+                if !probe_skip_json_value(bytes, &mut pos) {
+                    return HookPayloadRoute::Fallback;
+                }
+            }
+        }
+        expect_comma = true;
+    }
+    HookPayloadRoute::Fallback
+}
+
 pub(crate) fn dispatch_to(
     snapshot: RuntimeSnapshot,
     bytes: &[u8],
@@ -90,6 +298,111 @@ pub(crate) fn dispatch_to(
 ) -> Result<(), ()> {
     if oversized {
         return agy::dispatch_agy_fallback(&snapshot, bytes, true, output).unwrap_or(Err(()));
+    }
+    let handle_native_tool_use = |snapshot: RuntimeSnapshot,
+                                  native: NativeToolUse<_>,
+                                  output: &mut _|
+     -> Result<(), ()> {
+        if native.hook_event_name == NativeToolUseEvent::PreToolUse && native.targets_evertrace() {
+            return binding_rewrite(&snapshot, bytes, started, output);
+        }
+        native.validate_host_fields().map_err(|_| ())?;
+        match native.hook_event_name {
+            NativeToolUseEvent::PreToolUse
+                if native.host_kind == NativeHostKind::Pi
+                    && snapshot.recovery_gate == RecoveryGateMode::Active =>
+            {
+                if evertrace_pi::recovery::is_pi_read_only_tool(&native.tool_name) {
+                    let _ = emit_recovery_allow(NativeHostKind::Pi, output);
+                    return Ok(());
+                }
+                let is_bash = native.tool_name == "bash";
+                let native_cwd = std::path::PathBuf::from(&native.cwd);
+                let raw = std::str::from_utf8(bytes).map_err(|_| ())?;
+                let mut normalized =
+                    CaptureHookInput::from_native(native, snapshot.generation).map_err(|_| ())?;
+                normalized.payload = raw.to_owned();
+                blocking_recovery_pretool(
+                    NativeHostKind::Pi,
+                    snapshot,
+                    normalized,
+                    native_cwd,
+                    is_bash,
+                    started,
+                    output,
+                )
+            }
+            NativeToolUseEvent::PostToolUse => {
+                let fresh_cwd = (native.host_kind == NativeHostKind::Pi).then_some(native.cwd);
+                notify_session_source(
+                    &snapshot,
+                    started,
+                    native.session_id,
+                    native.transcript_path,
+                    native.agent_id,
+                    fresh_cwd,
+                    None,
+                )
+            }
+            NativeToolUseEvent::PreToolUse => Ok(()),
+        }
+    };
+    match probe_hook_payload_route(bytes) {
+        HookPayloadRoute::CaptureInput => {
+            if let Ok(input) = CaptureHookInput::from_json(bytes) {
+                return capture(snapshot, input, None, None, started, output);
+            }
+        }
+        HookPayloadRoute::NativeToolUse => {
+            if let Ok(native) = NativeToolUse::from_json(bytes) {
+                return handle_native_tool_use(snapshot, native, output);
+            }
+        }
+        HookPayloadRoute::NativeSubmission => {
+            if let Ok(submission) = NativeInputSubmission::from_json(bytes) {
+                let fresh_cwd =
+                    (submission.host_kind == NativeHostKind::Pi).then_some(submission.cwd);
+                return notify_session_source(
+                    &snapshot,
+                    started,
+                    submission.session_id,
+                    submission.transcript_path,
+                    submission.agent_id,
+                    fresh_cwd,
+                    None,
+                );
+            }
+        }
+        HookPayloadRoute::NativeSessionStart => {
+            if let Ok(session_start) = NativeSessionStart::from_json(bytes) {
+                let fresh_cwd = (session_start.host_kind == NativeHostKind::Pi
+                    && matches!(session_start.source.as_str(), "startup" | "new"))
+                .then_some(session_start.cwd);
+                return notify_session_source(
+                    &snapshot,
+                    started,
+                    session_start.session_id,
+                    session_start.transcript_path,
+                    None,
+                    fresh_cwd,
+                    None,
+                );
+            }
+        }
+        HookPayloadRoute::NativeStop => {
+            if let Ok(stop) = NativeStop::from_json(bytes) {
+                return notify_session_source(
+                    &snapshot,
+                    started,
+                    stop.session_id,
+                    stop.transcript_path,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+        HookPayloadRoute::Agy | HookPayloadRoute::Fallback => {}
     }
     match evertrace_agy::hook_protocol::parse_agy_hook_input(bytes) {
         Ok(agy_event) => {
@@ -109,54 +422,7 @@ pub(crate) fn dispatch_to(
         (Some(input), None, None, None, None) => {
             capture(snapshot, input, None, None, started, output)
         }
-        (None, Some(native), None, None, None)
-            if native.hook_event_name == NativeToolUseEvent::PreToolUse
-                && native.targets_evertrace() =>
-        {
-            binding_rewrite(&snapshot, bytes, started, output)
-        }
-        (None, Some(native), None, None, None) => {
-            native.validate_host_fields().map_err(|_| ())?;
-            match native.hook_event_name {
-                NativeToolUseEvent::PreToolUse
-                    if native.host_kind == NativeHostKind::Pi
-                        && snapshot.recovery_gate == RecoveryGateMode::Active =>
-                {
-                    if evertrace_pi::recovery::is_pi_read_only_tool(&native.tool_name) {
-                        let _ = emit_recovery_allow(NativeHostKind::Pi, output);
-                        return Ok(());
-                    }
-                    let is_bash = native.tool_name == "bash";
-                    let native_cwd = std::path::PathBuf::from(&native.cwd);
-                    let raw = std::str::from_utf8(bytes).map_err(|_| ())?;
-                    let mut normalized = CaptureHookInput::from_native(native, snapshot.generation)
-                        .map_err(|_| ())?;
-                    normalized.payload = raw.to_owned();
-                    blocking_recovery_pretool(
-                        NativeHostKind::Pi,
-                        snapshot,
-                        normalized,
-                        native_cwd,
-                        is_bash,
-                        started,
-                        output,
-                    )
-                }
-                NativeToolUseEvent::PostToolUse => {
-                    let fresh_cwd = (native.host_kind == NativeHostKind::Pi).then_some(native.cwd);
-                    notify_session_source(
-                        &snapshot,
-                        started,
-                        native.session_id,
-                        native.transcript_path,
-                        native.agent_id,
-                        fresh_cwd,
-                        None,
-                    )
-                }
-                NativeToolUseEvent::PreToolUse => Ok(()),
-            }
-        }
+        (None, Some(native), None, None, None) => handle_native_tool_use(snapshot, native, output),
         (None, None, Some(submission), None, None) => {
             let fresh_cwd = (submission.host_kind == NativeHostKind::Pi).then_some(submission.cwd);
             notify_session_source(
@@ -342,7 +608,7 @@ fn read_input() -> Result<(Vec<u8>, bool), ()> {
         .ok()
         .and_then(|value| value.checked_add(1))
         .ok_or(())?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(4096);
     io::stdin()
         .take(limit)
         .read_to_end(&mut bytes)
@@ -1308,5 +1574,97 @@ mod budget_proof {
             }),
             evertrace_domain::recall::PresentationAttemptState::PresentationUnknown
         );
+    }
+
+    #[test]
+    fn probe_hook_payload_route_and_dispatch_handle_adversarial_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = build_test_snapshot(
+            dir.path(),
+            1,
+            "manifest:a",
+            RecoveryGateMode::Disabled,
+            RecallCueGateMode::Disabled,
+        );
+        let run_dispatch = |bytes: &[u8], oversized: bool| -> (Result<(), ()>, Vec<u8>) {
+            let mut out = Vec::new();
+            let res = dispatch_to(snapshot.clone(), bytes, oversized, Instant::now(), &mut out);
+            (res, out)
+        };
+
+        // 1. \u0068ookEventName escaped key falls back safely to full AGY parser.
+        let escaped_agy = concat!(
+            r#"{"\u0068ookEventName":"PreToolUse","conversationId":"c1","#,
+            r#""cwd":"/tmp","stepIdx":1,"toolCall":{"id":"t1","name":"read_file","args":{}}}"#
+        );
+        assert!(probe_hook_payload_route(escaped_agy.as_bytes()) == HookPayloadRoute::Fallback);
+        let (res, out) = run_dispatch(escaped_agy.as_bytes(), false);
+        assert!(res.is_ok());
+        assert_eq!(out, br#"{"decision":"allow"}"#);
+
+        // 2. Nested hook_event_name inside unknown outer object must not route as native hook.
+        let nested_unknown =
+            br#"{"payload":{"hook_event_name":"PreToolUse","toolCall":{"id":"1"}}}"#;
+        assert!(probe_hook_payload_route(nested_unknown) == HookPayloadRoute::Fallback);
+        assert!(run_dispatch(nested_unknown, false).0.is_err());
+
+        // 3. Nested hook_event_name inside AGY toolCall.args routes as AGY.
+        let nested_in_agy = concat!(
+            r#"{"hookEventName":"PreToolUse","conversationId":"c1","cwd":"/tmp","stepIdx":1,"#,
+            r#""toolCall":{"id":"t1","name":"read_file","args":{"hook_event_name":"Stop"}}}"#
+        );
+        assert!(probe_hook_payload_route(nested_in_agy.as_bytes()) == HookPayloadRoute::Agy);
+        let (res, out) = run_dispatch(nested_in_agy.as_bytes(), false);
+        assert!(res.is_ok());
+        assert_eq!(out, br#"{"decision":"allow"}"#);
+
+        // 4. UTF-8 BOM fails closed via Fallback while leading/trailing whitespace routes cleanly.
+        let bom_agy = concat!(
+            "\u{feff}  \n",
+            r#"{"hookEventName":"PreToolUse","conversationId":"c1","cwd":"/tmp","stepIdx":1,"#,
+            r#""toolCall":{"id":"t1","name":"read_file","args":{}}}"#
+        );
+        assert!(probe_hook_payload_route(bom_agy.as_bytes()) == HookPayloadRoute::Fallback);
+        assert!(run_dispatch(bom_agy.as_bytes(), false).0.is_err());
+
+        let bom_native = "\u{feff}{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"s1\"}";
+        assert!(probe_hook_payload_route(bom_native.as_bytes()) == HookPayloadRoute::Fallback);
+        assert!(run_dispatch(bom_native.as_bytes(), false).0.is_err());
+
+        let ws_stop = concat!(
+            "  \n\t ",
+            r#"{"hookEventName":"Stop","conversationId":"c1","cwd":"/tmp","executionNum":0}"#,
+            " \n"
+        );
+        assert!(probe_hook_payload_route(ws_stop.as_bytes()) == HookPayloadRoute::Agy);
+        let (res, out) = run_dispatch(ws_stop.as_bytes(), false);
+        assert!(res.is_ok());
+        assert_eq!(out, br#"{"decision":""}"#);
+
+        // 5. Conflicting AGY + native keys route to AGY without crashing.
+        let conflict = concat!(
+            r#"{"hookEventName":"PreToolUse","hook_event_name":"Stop","conversationId":"c1","#,
+            r#""cwd":"/tmp","stepIdx":1,"toolCall":{"id":"t1","name":"read_file","args":{}}}"#
+        );
+        assert!(probe_hook_payload_route(conflict.as_bytes()) == HookPayloadRoute::Agy);
+        let (res, out) = run_dispatch(conflict.as_bytes(), false);
+        assert!(res.is_ok());
+        assert_eq!(out, br#"{"decision":"allow"}"#);
+
+        // 6. Oversized & malformed fallback behavior.
+        let oversized_pre = format!(
+            r#"{{"hookEventName":"PreToolUse","extra":"{}"}}"#,
+            "A".repeat(4096)
+        );
+        let (res, out) = run_dispatch(oversized_pre.as_bytes(), true);
+        assert!(res.is_ok());
+        assert_eq!(out, br#"{"decision":"allow"}"#);
+
+        assert!(
+            probe_hook_payload_route(b"{\"hookEventName\":\"PreToolUse\",")
+                == HookPayloadRoute::Fallback
+        );
+        assert!(probe_hook_payload_route(b"[1, 2, 3]") == HookPayloadRoute::Fallback);
+        assert!(run_dispatch(b"[1, 2, 3]", false).0.is_err());
     }
 }

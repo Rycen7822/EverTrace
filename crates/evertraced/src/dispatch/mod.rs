@@ -7,7 +7,7 @@ use std::{sync::Arc, time::Instant};
 use evertrace_engine::{
     HostCanaryService, HumanGovernanceError, McpActionService, RecallCueService,
     RecoveryActionService, RecoveryBarrierService,
-    session_import::{SessionCatalogService, SessionImportAdminService, SourceObservationPermit},
+    session_import::{SessionCatalogService, SessionImportAdminService},
 };
 use evertrace_protocol::{
     command::Command as ProtocolCommand,
@@ -33,7 +33,6 @@ pub(crate) struct RequestServices {
     pub request_id: RequestId,
     pub verified_web: bool,
     pub observation_deadline: Option<Instant>,
-    pub observation_permit: Option<SourceObservationPermit>,
 }
 
 pub(crate) async fn dispatch_command(

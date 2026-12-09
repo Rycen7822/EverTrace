@@ -66,48 +66,260 @@ pub async fn run(
     let mut stdout = io::stdout().lock();
     let mut client = None;
     let mut lifecycle = Lifecycle::AwaitInitialize;
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.is_empty() {
+    let mut stdin_lock = stdin.lock();
+    let mut line = String::with_capacity(1024);
+    let mut out_buf = Vec::with_capacity(4096);
+    loop {
+        line.clear();
+        if stdin_lock.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
             continue;
         }
         let mut returned = Vec::new();
-        let response = dispatch_line(
-            &line,
+        out_buf.clear();
+        dispatch_line_fast(
+            trimmed,
             &socket,
             &client_cwd,
             &mut lifecycle,
             &mut client,
             &mut returned,
+            &mut out_buf,
         )
-        .await;
-        if let Some(response) = response {
-            serde_json::to_writer(&mut stdout, &response)?;
-            stdout.write_all(b"\n")?;
+        .await?;
+        if !out_buf.is_empty() {
+            stdout.write_all(&out_buf)?;
             stdout.flush()?;
-            for request_id in returned {
-                let Some(connection) = client.as_mut() else {
-                    break;
-                };
-                match connection
-                    .request(RequestId::new_v7(), Command::McpReturned { request_id })
-                    .await
-                {
-                    // A matched wire error leaves the UDS stream synchronized.
-                    Ok(Response::McpReturned) | Err(ProtocolError::Wire(_)) => {}
-                    // Output is already delivered. An unconfirmed receipt never
-                    // retransmits it or turns that successful write into an error.
-                    Ok(_) | Err(_) => {
-                        client = None;
-                        break;
-                    }
-                }
-            }
+            ack_mcp_returns(&mut client, returned).await;
         }
     }
     Ok(())
 }
 
+async fn ack_mcp_returns(client: &mut Option<LocalClient>, returned: Vec<RequestId>) {
+    for request_id in returned {
+        let Some(connection) = client.as_mut() else {
+            break;
+        };
+        match connection
+            .request(RequestId::new_v7(), Command::McpReturned { request_id })
+            .await
+        {
+            // A matched wire error leaves the UDS stream synchronized.
+            Ok(Response::McpReturned) | Err(ProtocolError::Wire(_)) => {}
+            // Output is already delivered. An unconfirmed receipt never
+            // retransmits it or turns that successful write into an error.
+            Ok(_) | Err(_) => {
+                *client = None;
+                break;
+            }
+        }
+    }
+}
+
+async fn dispatch_line_fast(
+    line: &str,
+    socket: &std::path::Path,
+    client_cwd: &str,
+    lifecycle: &mut Lifecycle,
+    client: &mut Option<LocalClient>,
+    returned: &mut Vec<RequestId>,
+    out_buf: &mut Vec<u8>,
+) -> Result<(), Box<dyn Error>> {
+    let payload: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(_) => {
+            serde_json::to_writer(
+                &mut *out_buf,
+                &error_response(Value::Null, -32700, "parse error"),
+            )?;
+            out_buf.push(b'\n');
+            return Ok(());
+        }
+    };
+    match payload {
+        Value::Array(items) => {
+            if let Some(response) =
+                dispatch_batch(&items, socket, client_cwd, lifecycle, client, returned).await
+            {
+                serde_json::to_writer(&mut *out_buf, &response)?;
+                out_buf.push(b'\n');
+            }
+        }
+        other => {
+            dispatch_single_fast(
+                other, socket, client_cwd, lifecycle, client, returned, out_buf,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn dispatch_single_fast(
+    mut request: Value,
+    socket: &std::path::Path,
+    client_cwd: &str,
+    lifecycle: &mut Lifecycle,
+    client: &mut Option<LocalClient>,
+    returned: &mut Vec<RequestId>,
+    out_buf: &mut Vec<u8>,
+) -> Result<(), Box<dyn Error>> {
+    let write_value = |buf: &mut Vec<u8>, val: &Value| -> Result<(), Box<dyn Error>> {
+        serde_json::to_writer(&mut *buf, val)?;
+        buf.push(b'\n');
+        Ok(())
+    };
+    let is_tools_call = request.get("method").and_then(Value::as_str) == Some("tools/call")
+        && request.get("jsonrpc") == Some(&Value::String("2.0".into()))
+        && request.get("id").is_some();
+    if !is_tools_call || *lifecycle != Lifecycle::Ready {
+        if let Some(response) =
+            dispatch_single(&request, socket, client_cwd, lifecycle, client, returned).await
+        {
+            write_value(out_buf, &response)?;
+        }
+        return Ok(());
+    }
+    let Some(obj) = request.as_object_mut() else {
+        return write_value(
+            out_buf,
+            &error_response(Value::Null, -32600, "invalid request"),
+        );
+    };
+    let id = obj.remove("id").unwrap_or(Value::Null);
+    let mut params = obj.remove("params");
+    let name_ok = params
+        .as_ref()
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str);
+    let Some(name) = name_ok else {
+        return write_value(out_buf, &error_response(id, -32602, "invalid tool call"));
+    };
+    if name != MCP_TOOL_NAME {
+        return write_value(out_buf, &error_response(id, -32602, "unknown tool"));
+    }
+    let Some(arguments) = params
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|map| map.remove("arguments"))
+    else {
+        return write_value(out_buf, &error_response(id, -32602, "missing arguments"));
+    };
+    let input: McpToolInput = match serde_json::from_value::<McpToolInput>(arguments) {
+        Ok(input) if input.validate() => input,
+        _ => return write_value(out_buf, &error_response(id, -32602, "invalid arguments")),
+    };
+    let search = input.action == evertrace_protocol::mcp::McpAction::Search;
+    if search && returned.len() >= evertrace_protocol::MAX_PENDING_MCP_RETURNS {
+        return write_value(
+            out_buf,
+            &error_response(id, -32600, "pending mcp return limit exceeded"),
+        );
+    }
+    if client.is_none() {
+        match LocalClient::connect(
+            socket,
+            env!("CARGO_PKG_VERSION"),
+            ClientKind::Mcp,
+            MCP_FRAME_TIMEOUT,
+        )
+        .await
+        {
+            Ok(connection) => *client = Some(connection),
+            Err(_) => {
+                return write_value(out_buf, &error_response(id, -32603, "daemon unavailable"));
+            }
+        }
+    }
+    let request_id = RequestId::new_v7();
+    let response = client
+        .as_mut()
+        .expect("client was initialized")
+        .request(
+            request_id,
+            Command::McpCall(McpCallCommand {
+                input,
+                client_cwd: client_cwd.into(),
+            }),
+        )
+        .await;
+    let Response::McpResult(envelope) = (match response {
+        Ok(response) => response,
+        Err(ProtocolError::Wire(_)) => {
+            return write_value(
+                out_buf,
+                &error_response(id, -32603, "daemon request failed"),
+            );
+        }
+        Err(_) => {
+            *client = None;
+            returned.clear();
+            return write_value(
+                out_buf,
+                &error_response(id, -32603, "daemon request failed"),
+            );
+        }
+    }) else {
+        *client = None;
+        returned.clear();
+        return write_value(
+            out_buf,
+            &error_response(id, -32603, "unexpected daemon response"),
+        );
+    };
+    let Ok(text) = serde_json::to_string(&envelope) else {
+        return write_value(
+            out_buf,
+            &error_response(id, -32603, "failed to encode tool result"),
+        );
+    };
+    if search && !envelope.items.procedures.is_empty() {
+        returned.push(request_id);
+    }
+    out_buf.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    serde_json::to_writer(&mut *out_buf, &id)?;
+    out_buf.extend_from_slice(br#","result":{"content":[{"type":"text","text":"#);
+    serde_json::to_writer(&mut *out_buf, &text)?;
+    out_buf.extend_from_slice(br#"}],"structuredContent":"#);
+    out_buf.extend_from_slice(text.as_bytes());
+    out_buf.extend_from_slice(br#","isError":false}}"#);
+    out_buf.push(b'\n');
+    Ok(())
+}
+
+async fn dispatch_batch(
+    items: &[Value],
+    socket: &std::path::Path,
+    client_cwd: &str,
+    lifecycle: &mut Lifecycle,
+    client: &mut Option<LocalClient>,
+    returned: &mut Vec<RequestId>,
+) -> Option<Value> {
+    if items.is_empty() {
+        return Some(error_response(Value::Null, -32600, "invalid request"));
+    }
+    let mut responses = Vec::with_capacity(items.len().min(MAX_MCP_BATCH_ITEMS));
+    for (index, item) in items.iter().enumerate() {
+        if index >= MAX_MCP_BATCH_ITEMS {
+            if let Some(error) = batch_overflow_error(item) {
+                responses.push(error);
+            }
+            continue;
+        }
+        if let Some(response) =
+            dispatch_single(item, socket, client_cwd, lifecycle, client, returned).await
+        {
+            responses.push(response);
+        }
+    }
+    (!responses.is_empty()).then_some(Value::Array(responses))
+}
+
+#[cfg(test)]
 async fn dispatch_line(
     line: &str,
     socket: &std::path::Path,
@@ -122,24 +334,7 @@ async fn dispatch_line(
     };
     match payload {
         Value::Array(items) => {
-            if items.is_empty() {
-                return Some(error_response(Value::Null, -32600, "invalid request"));
-            }
-            let mut responses = Vec::with_capacity(items.len().min(MAX_MCP_BATCH_ITEMS));
-            for (index, item) in items.iter().enumerate() {
-                if index >= MAX_MCP_BATCH_ITEMS {
-                    if let Some(error) = batch_overflow_error(item) {
-                        responses.push(error);
-                    }
-                    continue;
-                }
-                if let Some(response) =
-                    dispatch_single(item, socket, client_cwd, lifecycle, client, returned).await
-                {
-                    responses.push(response);
-                }
-            }
-            (!responses.is_empty()).then_some(Value::Array(responses))
+            dispatch_batch(&items, socket, client_cwd, lifecycle, client, returned).await
         }
         other => dispatch_single(&other, socket, client_cwd, lifecycle, client, returned).await,
     }

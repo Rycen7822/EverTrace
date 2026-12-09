@@ -200,6 +200,34 @@ impl ProductionSearch {
             ));
         }
 
+        for attempt in 0..8 {
+            match Box::pin(self.search_with_embedding_once(
+                context.clone(),
+                query_embedding,
+                started,
+                deadline,
+            ))
+            .await
+            {
+                Err(SearchError::Store(StoreError::SearchEngine))
+                    if attempt < 7 && Instant::now() < deadline =>
+                {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                other => return other,
+            }
+        }
+        unreachable!("bounded search retry loop always returns")
+    }
+
+    async fn search_with_embedding_once(
+        &self,
+        mut context: SearchContext,
+        query_embedding: Option<(&str, &[f32])>,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<SearchResult, SearchError> {
         let snapshot = match run_before_deadline(deadline, async {
             match self.validated_frontier {
                 Some(frontier) => self.index.snapshot_after_validated_frontier(frontier).await,
@@ -527,11 +555,16 @@ impl ProductionSearch {
 
         let candidate_ids = candidates
             .iter()
+            .filter(|c| c.object_kind.as_deref() == Some("atom_revision"))
             .map(|c| c.candidate_id.clone())
             .collect::<Vec<_>>();
-        let graph_conflicts = detect_atom_conflicts(&snapshot, &candidate_ids)
-            .await
-            .unwrap_or_default();
+        let graph_conflicts = if candidate_ids.len() >= 2 {
+            detect_atom_conflicts(&snapshot, &candidate_ids)
+                .await
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
         let mut any_conflict = false;
         for candidate in &mut candidates {
             if graph_conflicts.contains(&candidate.candidate_id) {

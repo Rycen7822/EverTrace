@@ -2343,64 +2343,199 @@ fn validate_evidence_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
     {
         return Ok(());
     }
-    if receipts.len() != 1
-        || observations.len() != 1
+    if receipts.len() == 1 {
+        if observations.len() != 1
+            || watermarks.len() != 1
+            || normalization_dirty.len() > 1
+            || surfaces.len() > 1
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        let receipt = receipts[0];
+        let observation = observations[0];
+        let watermark = watermarks[0];
+        let allow_elided_surface_dirty = surfaces.len() == 1
+            && crate::session_import::is_session_import_source(
+                watermark.source_instance_id.as_str(),
+            );
+        if surface_dirty.len() > 1 || (surface_dirty.is_empty() && !allow_elided_surface_dirty) {
+            return Err(StoreError::InvalidInput);
+        }
+        let surface_dirty = surface_dirty.first().copied();
+        let normalization_dirty = normalization_dirty.first().copied();
+        if normalization_dirty.is_none()
+            && !crate::session_import::is_weak_session_import_observation(observation, receipt)
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        let historical_prefix_receipt =
+            crate::session_import::is_session_import_source(watermark.source_instance_id.as_str())
+                && watermark.earlier_prefix.as_ref().is_some_and(|prefix| {
+                    prefix.digest.is_some()
+                        && receipt.source_byte_range.as_ref().is_some_and(|range| {
+                            range.start < range.end
+                                && range.end == receipt.source_sequence
+                                && range.end == prefix.through_byte
+                                && range.end <= prefix.fence_byte
+                        })
+                });
+        if receipt.source_observation_id != observation.source_observation_id
+            || receipt.source_receipt_id != observation.source_receipt_ref
+            || receipt.source_instance_id != observation.source_instance_id
+            || receipt.source_revision != observation.source_revision
+            || receipt.source_record_identity != observation.source_record_identity
+            || receipt.source_instance_id != watermark.source_instance_id
+            || receipt.source_revision != watermark.source_revision
+            || (receipt.source_sequence != watermark.source_sequence && !historical_prefix_receipt)
+            || surface_dirty.is_some_and(|dirty| {
+                dirty.target_id != observation.source_observation_id.to_string()
+                    || dirty.source_watermark != receipt.source_sequence
+            })
+            || normalization_dirty.is_some_and(|dirty| {
+                dirty.target_id != observation.source_observation_id.to_string()
+                    || dirty.source_watermark != receipt.source_sequence
+            })
+            || surfaces.first().is_some_and(|surface| {
+                surface.source_observation_revision_ref != observation.source_observation_id
+            })
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        for revision in events.iter().filter_map(|event| match &event.payload {
+            JournalPayload::SourceRevisionRecorded(value) => Some(value),
+            _ => None,
+        }) {
+            if revision.source_instance_id != receipt.source_instance_id
+                || revision.source_revision != receipt.source_revision
+                || revision.mode != receipt.source_revision_mode
+                || revision.previous_source_revision != receipt.previous_source_revision
+            {
+                return Err(StoreError::InvalidInput);
+            }
+        }
+        return Ok(());
+    }
+
+    if receipts.is_empty()
+        || observations.len() != receipts.len()
         || watermarks.len() != 1
-        || surface_dirty.len() != 1
-        || normalization_dirty.len() > 1
-        || surfaces.len() > 1
+        || surface_dirty.len() > receipts.len()
+        || normalization_dirty.len() > receipts.len()
+        || surfaces.len() > receipts.len()
     {
         return Err(StoreError::InvalidInput);
     }
-    let receipt = receipts[0];
-    let observation = observations[0];
     let watermark = watermarks[0];
-    let surface_dirty = surface_dirty[0];
-    let normalization_dirty = normalization_dirty.first().copied();
-    if normalization_dirty.is_none()
-        && !crate::session_import::is_weak_session_import_observation(observation, receipt)
-    {
+    if !crate::session_import::is_session_import_source(watermark.source_instance_id.as_str()) {
         return Err(StoreError::InvalidInput);
     }
-    let historical_prefix_receipt =
-        crate::session_import::is_session_import_source(watermark.source_instance_id.as_str())
-            && watermark.earlier_prefix.as_ref().is_some_and(|prefix| {
-                prefix.digest.is_some()
-                    && receipt.source_byte_range.as_ref().is_some_and(|range| {
-                        range.start < range.end
-                            && range.end == receipt.source_sequence
-                            && range.end == prefix.through_byte
-                            && range.end <= prefix.fence_byte
-                    })
-            });
-    if receipt.source_observation_id != observation.source_observation_id
-        || receipt.source_receipt_id != observation.source_receipt_ref
-        || receipt.source_instance_id != observation.source_instance_id
-        || receipt.source_revision != observation.source_revision
-        || receipt.source_record_identity != observation.source_record_identity
-        || receipt.source_instance_id != watermark.source_instance_id
-        || receipt.source_revision != watermark.source_revision
-        || (receipt.source_sequence != watermark.source_sequence && !historical_prefix_receipt)
-        || surface_dirty.target_id != observation.source_observation_id.to_string()
-        || surface_dirty.source_watermark != receipt.source_sequence
-        || normalization_dirty.is_some_and(|dirty| {
-            dirty.target_id != observation.source_observation_id.to_string()
-                || dirty.source_watermark != receipt.source_sequence
-        })
-        || surfaces.first().is_some_and(|surface| {
-            surface.source_observation_revision_ref != observation.source_observation_id
-        })
-    {
+    let mut obs_by_id = std::collections::BTreeMap::new();
+    for observation in &observations {
+        if obs_by_id
+            .insert(observation.source_observation_id, *observation)
+            .is_some()
+        {
+            return Err(StoreError::InvalidInput);
+        }
+    }
+    let mut seq_by_obs = std::collections::BTreeMap::new();
+    let mut non_weak_obs = std::collections::BTreeSet::new();
+    let mut prev_end: Option<u64> = None;
+    for receipt in &receipts {
+        let Some(observation) = obs_by_id.get(&receipt.source_observation_id).copied() else {
+            return Err(StoreError::InvalidInput);
+        };
+        let Some(range) = receipt.source_byte_range.as_ref() else {
+            return Err(StoreError::InvalidInput);
+        };
+        if range.start >= range.end
+            || range.end != receipt.source_sequence
+            || prev_end.is_some_and(|prev| range.start != prev)
+            || receipt.source_receipt_id != observation.source_receipt_ref
+            || receipt.source_instance_id != observation.source_instance_id
+            || receipt.source_revision != observation.source_revision
+            || receipt.source_record_identity != observation.source_record_identity
+            || receipt.source_instance_id != watermark.source_instance_id
+            || receipt.source_revision != watermark.source_revision
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        prev_end = Some(range.end);
+        seq_by_obs.insert(observation.source_observation_id, receipt.source_sequence);
+        if !crate::session_import::is_weak_session_import_observation(observation, receipt) {
+            non_weak_obs.insert(observation.source_observation_id);
+        }
+    }
+    let last_receipt = receipts[receipts.len() - 1];
+    let historical_prefix_batch = watermark.earlier_prefix.as_ref().is_some_and(|prefix| {
+        prefix.digest.is_some()
+            && last_receipt.source_sequence == prefix.through_byte
+            && last_receipt.source_sequence <= prefix.fence_byte
+            && receipts[0]
+                .source_byte_range
+                .as_ref()
+                .is_some_and(|first| first.end <= prefix.fence_byte)
+    });
+    if last_receipt.source_sequence != watermark.source_sequence && !historical_prefix_batch {
         return Err(StoreError::InvalidInput);
     }
+    let mut surfaced_obs = std::collections::BTreeSet::new();
+    for surface in &surfaces {
+        if !seq_by_obs.contains_key(&surface.source_observation_revision_ref)
+            || !surfaced_obs.insert(surface.source_observation_revision_ref)
+        {
+            return Err(StoreError::InvalidInput);
+        }
+    }
+    let mut surface_dirty_obs = std::collections::BTreeSet::new();
+    for dirty in &surface_dirty {
+        let Ok(obs_id) = dirty
+            .target_id
+            .parse::<evertrace_domain::ids::SourceObservationId>()
+        else {
+            return Err(StoreError::InvalidInput);
+        };
+        if seq_by_obs.get(&obs_id) != Some(&dirty.source_watermark)
+            || !surface_dirty_obs.insert(obs_id)
+        {
+            return Err(StoreError::InvalidInput);
+        }
+    }
+    for obs_id in seq_by_obs.keys() {
+        if !surfaced_obs.contains(obs_id) && !surface_dirty_obs.contains(obs_id) {
+            return Err(StoreError::InvalidInput);
+        }
+    }
+    let mut norm_dirty_obs = std::collections::BTreeSet::new();
+    for dirty in &normalization_dirty {
+        let Ok(obs_id) = dirty
+            .target_id
+            .parse::<evertrace_domain::ids::SourceObservationId>()
+        else {
+            return Err(StoreError::InvalidInput);
+        };
+        if seq_by_obs.get(&obs_id) != Some(&dirty.source_watermark)
+            || !non_weak_obs.contains(&obs_id)
+            || !norm_dirty_obs.insert(obs_id)
+        {
+            return Err(StoreError::InvalidInput);
+        }
+    }
+    if norm_dirty_obs.len() != non_weak_obs.len() {
+        return Err(StoreError::InvalidInput);
+    }
+    let mut rev_count = 0_usize;
+    let first_receipt = receipts[0];
     for revision in events.iter().filter_map(|event| match &event.payload {
         JournalPayload::SourceRevisionRecorded(value) => Some(value),
         _ => None,
     }) {
-        if revision.source_instance_id != receipt.source_instance_id
-            || revision.source_revision != receipt.source_revision
-            || revision.mode != receipt.source_revision_mode
-            || revision.previous_source_revision != receipt.previous_source_revision
+        rev_count += 1;
+        if rev_count > 1
+            || revision.source_instance_id != first_receipt.source_instance_id
+            || revision.source_revision != first_receipt.source_revision
+            || revision.mode != first_receipt.source_revision_mode
+            || revision.previous_source_revision != first_receipt.previous_source_revision
         {
             return Err(StoreError::InvalidInput);
         }
@@ -2727,5 +2862,224 @@ mod tests {
 
         llm_job.budget.max_calls = None;
         assert_eq!(validate_job(&llm_job), Err(StoreError::InvalidInput));
+    }
+
+    #[test]
+    fn coalesced_session_import_batch_validates_and_rejects_invalid_batches() {
+        use evertrace_domain::evidence::{
+            CaptureCompleteness, ContentTrust, EvidenceByteRange, EvidenceSourceKind,
+            EvidenceSurface, HostCorrelationEvidence, IdentityStrength, InstructionAuthority,
+            ObservationRole, SourceArchiveMode, SourceObservation, SourceReceipt,
+            SourceRecordIdentity, SourceRevisionMode, SourceRole, evidence_span_hash, hex,
+            payload_fingerprint, source_observation_id, source_receipt_id,
+        };
+
+        let build_pair = |instance: &SourceInstanceId,
+                          revision: &SourceRevision,
+                          start: u64,
+                          end: u64,
+                          with_surface: bool| {
+            let record = SourceRecordIdentity::parse(format!("bytes:{start}-{end}")).unwrap();
+            let obs_id = source_observation_id(instance, revision, &record).unwrap();
+            let rec_id = source_receipt_id(instance, revision, &record).unwrap();
+            let text = format!("line {start}-{end}");
+            let cas_ref = hex(&payload_fingerprint(1, text.as_bytes(), None).unwrap());
+            let receipt = SourceReceipt {
+                source_receipt_id: rec_id,
+                source_observation_id: obs_id,
+                source_kind: EvidenceSourceKind::CodexSessionJsonl,
+                identity_domain: "codex-session-jsonl-v1".into(),
+                source_instance_id: instance.clone(),
+                source_revision: revision.clone(),
+                source_revision_mode: SourceRevisionMode::Append,
+                previous_source_revision: None,
+                source_ref: "session:s1".into(),
+                source_session_ref: "s1".into(),
+                source_sequence: end,
+                source_sequence_origin: Some(0),
+                close_watermark: None,
+                source_record_identity: record.clone(),
+                event_time_us: 100,
+                event_time_provenance: None,
+                recorded_at_us: 100,
+                identity_strength: IdentityStrength::StableSourceSequence,
+                capture_completeness: CaptureCompleteness::Complete,
+                observation_role: ObservationRole::Message,
+                cas_ref: cas_ref.clone(),
+                protected_length: text.len() as u64,
+                original_length: text.len() as u64,
+                protected_secret_digest: None,
+                redaction_spans: Vec::new(),
+                protected_presentation: None,
+                archive_mode: SourceArchiveMode::Exact,
+                source_byte_range: Some(EvidenceByteRange { start, end }),
+                spool_byte_range: EvidenceByteRange { start, end },
+                adapter_manifest_ref: "codex-session-import-v1".into(),
+                eligible_event_manifest_ref: "codex-session-import-events-v1".into(),
+                adapter_revision: 1,
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+                protection_key_generation: 1,
+                repository_instance_id: None,
+                worktree_instance_id: None,
+                task_id: None,
+                lifecycle: None,
+                unsupported_record_classification: None,
+            };
+            let obs = SourceObservation {
+                source_observation_id: obs_id,
+                source_receipt_ref: rec_id,
+                source_instance_id: instance.clone(),
+                source_revision: revision.clone(),
+                source_record_identity: record,
+                source_role: SourceRole::Imported,
+                content_trust: ContentTrust::ImportedClaim,
+                identity_strength: IdentityStrength::StableSourceSequence,
+                capture_completeness: CaptureCompleteness::Complete,
+                observation_role: ObservationRole::Message,
+                payload_fingerprint: cas_ref,
+                correlation: HostCorrelationEvidence {
+                    occurrence_schema_version: 1,
+                    host_instance_id: None,
+                    host_trace_lineage_id: None,
+                    host_lane_key: None,
+                    canonical_event_family: None,
+                    native_request_id: None,
+                    physical_execution_ordinal: None,
+                    pairing_role: ObservationRole::Message,
+                    field_provenance: Vec::new(),
+                    adapter_manifest_ref: "codex-session-import-v1".into(),
+                    adapter_revision: 1,
+                    strong_gate_receipt_ref: None,
+                    admission: evertrace_domain::evidence::CorrelationAdmission::Unavailable,
+                    partial_correlation_ref: None,
+                    possible_duplicate_group_id: None,
+                },
+                source_local_evidence: None,
+                scope_effect_claims: Vec::new(),
+                adapter_revision: 1,
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                detector_revision: 1,
+                redaction_revision: 1,
+            };
+            let mut drafts = vec![
+                JournalEventDraft::runtime(
+                    100,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::SourceReceiptRecorded(Box::new(receipt.clone())),
+                ),
+                JournalEventDraft::runtime(
+                    100,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::SourceObservationRecorded(Box::new(obs.clone())),
+                ),
+            ];
+            if !crate::session_import::is_weak_session_import_observation(&obs, &receipt) {
+                drafts.push(JournalEventDraft::runtime(
+                    100,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::DirtyTarget(DirtyTarget {
+                        target_kind: DirtyTargetKind::PhysicalNormalization,
+                        target_id: obs_id.to_string(),
+                        algorithm_revision: "capture-v1".into(),
+                        source_watermark: end,
+                    }),
+                ));
+            }
+            if with_surface {
+                let surface = EvidenceSurface {
+                    source_observation_revision_ref: obs_id,
+                    source_role: SourceRole::Imported,
+                    content_trust: ContentTrust::ImportedClaim,
+                    instruction_authority: InstructionAuthority::None,
+                    task_id: None,
+                    repository_instance_id: None,
+                    worktree_instance_id: None,
+                    event_time_us: 100,
+                    recorded_at_us: 100,
+                    source_sequence: end,
+                    capture_completeness: CaptureCompleteness::Complete,
+                    canonicalization_version: 1,
+                    span_hash: hex(&evidence_span_hash(obs_id, 1, &text).unwrap()),
+                    projection_generation: 1,
+                    protected_text: text,
+                };
+                drafts.push(JournalEventDraft::runtime(
+                    100,
+                    [1; 32],
+                    "capture-v1",
+                    JournalPayload::EvidenceSurfaceRecorded(Box::new(surface)),
+                ));
+            }
+            drafts
+        };
+
+        let rev = SourceRevision::parse("rev-1").unwrap();
+        let sess_inst = SourceInstanceId::parse("session-rollout:s1:s1").unwrap();
+        let mut valid_drafts = build_pair(&sess_inst, &rev, 0, 10, true);
+        valid_drafts.extend(build_pair(&sess_inst, &rev, 10, 22, true));
+        valid_drafts.push(JournalEventDraft::runtime(
+            100,
+            [1; 32],
+            "capture-v1",
+            JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+                source_instance_id: sess_inst.clone(),
+                source_revision: rev.clone(),
+                source_sequence: 22,
+                confirmed_prefix_digest: Some("a".repeat(64)),
+                earlier_prefix: None,
+            }),
+        ));
+        assert!(
+            prepare_command(&JournalCommand::new(CommandId::new_v7(), valid_drafts).unwrap())
+                .is_ok()
+        );
+
+        // Gap in source_byte_range must be rejected.
+        let mut gap_drafts = build_pair(&sess_inst, &rev, 0, 10, true);
+        gap_drafts.extend(build_pair(&sess_inst, &rev, 12, 22, true));
+        gap_drafts.push(JournalEventDraft::runtime(
+            100,
+            [1; 32],
+            "capture-v1",
+            JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+                source_instance_id: sess_inst,
+                source_revision: rev.clone(),
+                source_sequence: 22,
+                confirmed_prefix_digest: Some("a".repeat(64)),
+                earlier_prefix: None,
+            }),
+        ));
+        assert_eq!(
+            prepare_command(&JournalCommand::new(CommandId::new_v7(), gap_drafts).unwrap()).err(),
+            Some(StoreError::InvalidInput)
+        );
+
+        // Non-session-import multi-receipt command must be rejected.
+        let hook_inst = SourceInstanceId::parse("hook-instance:h1").unwrap();
+        let mut hook_drafts = build_pair(&hook_inst, &rev, 0, 10, true);
+        hook_drafts.extend(build_pair(&hook_inst, &rev, 10, 20, true));
+        hook_drafts.push(JournalEventDraft::runtime(
+            100,
+            [1; 32],
+            "capture-v1",
+            JournalPayload::SourceIngestWatermark(SourceIngestWatermark {
+                source_instance_id: hook_inst,
+                source_revision: rev,
+                source_sequence: 20,
+                confirmed_prefix_digest: None,
+                earlier_prefix: None,
+            }),
+        ));
+        assert_eq!(
+            prepare_command(&JournalCommand::new(CommandId::new_v7(), hook_drafts).unwrap()).err(),
+            Some(StoreError::InvalidInput)
+        );
     }
 }

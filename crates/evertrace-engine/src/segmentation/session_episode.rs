@@ -647,7 +647,7 @@ struct SessionScanCache {
     episodes: BTreeMap<WorkEpisodeId, WorkEpisode>,
     bindings: evertrace_store::WorkBindingCurrentView,
     operations: BTreeMap<evertrace_domain::ids::OperationId, evertrace_domain::evidence::Operation>,
-    receipts_by_session: BTreeMap<String, Vec<(std::sync::Arc<SourceReceipt>, u64)>>,
+    candidate_sessions: Vec<String>,
 }
 
 impl SessionScanCache {
@@ -669,16 +669,12 @@ impl SessionScanCache {
         } else {
             current_operations(current)?
         };
-        let mut receipts_by_session: BTreeMap<String, Vec<(std::sync::Arc<SourceReceipt>, u64)>> =
-            BTreeMap::new();
+        let mut candidate_sessions = Vec::new();
         for session_id in current.distinct_receipt_sessions() {
             if session_import_gate_from_views(&import_view, &scheduler_view, &session_id).rejected {
                 continue;
             }
-            let session_receipts = current.source_receipts_for_session_segmentation(&session_id);
-            if !session_receipts.is_empty() {
-                receipts_by_session.insert(session_id, session_receipts);
-            }
+            candidate_sessions.push(session_id);
         }
         Ok(Self {
             import_view,
@@ -686,7 +682,7 @@ impl SessionScanCache {
             episodes,
             bindings,
             operations,
-            receipts_by_session,
+            candidate_sessions,
         })
     }
 
@@ -716,12 +712,16 @@ pub(crate) fn session_candidates(
 ) -> Result<Vec<SessionUncutBuffer>, SessionEpisodeError> {
     let cache = SessionScanCache::from_current(current)?;
     let mut out = Vec::new();
-    for (session_id, session_receipts) in &cache.receipts_by_session {
+    for session_id in &cache.candidate_sessions {
+        let session_receipts = current.source_receipts_for_session_segmentation(session_id);
+        if session_receipts.is_empty() {
+            continue;
+        }
         if let Some(buffer) = derive_session_buffer_with_cache(
             current,
             cas,
             session_id,
-            session_receipts,
+            &session_receipts,
             &cache,
             config,
         )? {
@@ -888,6 +888,29 @@ fn build_session_buffer(
     committed_obs: &BTreeSet<SourceObservationId>,
     config: &SessionSegmentationConfig,
 ) -> Result<Option<SessionUncutBuffer>, SessionEpisodeError> {
+    build_session_buffer_bounded(
+        current,
+        cas,
+        session_id,
+        session_receipts,
+        imported_and_idle,
+        hwm_by_source,
+        committed_obs,
+        config,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_session_buffer_exact(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    session_id: &str,
+    session_receipts: &[(&SourceReceipt, u64)],
+    imported_and_idle: bool,
+    hwm_by_source: &BTreeMap<(SourceInstanceId, SourceRevision), u64>,
+    committed_obs: &BTreeSet<SourceObservationId>,
+    config: &SessionSegmentationConfig,
+) -> Result<Option<SessionUncutBuffer>, SessionEpisodeError> {
     let mut is_final = imported_and_idle;
     let mut candidate_receipts = Vec::new();
     for &(receipt, journal_seq) in session_receipts {
@@ -1023,6 +1046,255 @@ fn build_session_buffer(
             timestamp: crate::provider::format_prompt_timestamp(msg.timestamp_us),
             text: msg.text,
         });
+    }
+    let worktree_id = items
+        .last()
+        .map(|item| item.worktree_id)
+        .ok_or(SessionEpisodeError::InvalidInput)?;
+    let max_source_sequence = items
+        .iter()
+        .map(|item| item.source_sequence)
+        .max()
+        .unwrap_or(0);
+    let worktree_ids = worktree_ids.into_iter().collect();
+
+    Ok(Some(SessionUncutBuffer {
+        session_id: session_id.to_owned(),
+        repository_id,
+        worktree_id,
+        worktree_ids,
+        items,
+        boundary_messages,
+        message_positions,
+        total_uncut_messages,
+        window_truncated_by_cap,
+        is_final,
+        latest_recorded_at_us,
+        max_source_sequence,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_session_buffer_bounded(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    session_id: &str,
+    session_receipts: &[(&SourceReceipt, u64)],
+    imported_and_idle: bool,
+    hwm_by_source: &BTreeMap<(SourceInstanceId, SourceRevision), u64>,
+    committed_obs: &BTreeSet<SourceObservationId>,
+    config: &SessionSegmentationConfig,
+) -> Result<Option<SessionUncutBuffer>, SessionEpisodeError> {
+    let mut is_final = imported_and_idle;
+    let mut eligible = Vec::new();
+    let mut distinct_repos = BTreeSet::new();
+    let mut first_stream: Option<(&SourceInstanceId, &SourceRevision)> = None;
+    let mut multi_stream = false;
+    for &(receipt, journal_seq) in session_receipts {
+        if receipt.close_watermark.is_some()
+            || receipt.lifecycle.as_ref().is_some_and(|lifecycle| {
+                lifecycle.terminal_event_ref.is_some()
+                    || lifecycle.terminal_kind.is_some()
+                    || lifecycle.source_close_ref.is_some()
+                    || lifecycle.parent_session_end_ref.is_some()
+                    || lifecycle.host_final_return
+            })
+        {
+            is_final = true;
+        }
+        if receipt.unsupported_record_classification.is_some()
+            || matches!(
+                receipt.observation_role,
+                ObservationRole::StateProbe | ObservationRole::Lifecycle
+            )
+            || committed_obs.contains(&receipt.source_observation_id)
+            || hwm_by_source
+                .get(&(
+                    receipt.source_instance_id.clone(),
+                    receipt.source_revision.clone(),
+                ))
+                .is_some_and(|&hwm| receipt.source_sequence <= hwm)
+        {
+            continue;
+        }
+        if let (Some(repo_id), Some(_)) =
+            (receipt.repository_instance_id, receipt.worktree_instance_id)
+        {
+            distinct_repos.insert(repo_id);
+            let stream = (&receipt.source_instance_id, &receipt.source_revision);
+            match first_stream {
+                Some(first) if first != stream => multi_stream = true,
+                None => first_stream = Some(stream),
+                _ => {}
+            }
+            eligible.push((receipt, journal_seq));
+        }
+    }
+    if eligible.is_empty() || distinct_repos.is_empty() {
+        return Ok(None);
+    }
+    if distinct_repos.len() > 1 || multi_stream {
+        return build_session_buffer_exact(
+            current,
+            cas,
+            session_id,
+            session_receipts,
+            imported_and_idle,
+            hwm_by_source,
+            committed_obs,
+            config,
+        );
+    }
+    let repository_id = *distinct_repos.iter().next().unwrap();
+    if load_compatible_containers(current, session_id, repository_id)?.is_none() {
+        return Ok(None);
+    }
+
+    eligible.sort_by(|&(ra, ja), &(rb, jb)| {
+        ra.source_sequence
+            .cmp(&rb.source_sequence)
+            .then_with(|| ja.cmp(&jb))
+            .then_with(|| ra.source_observation_id.cmp(&rb.source_observation_id))
+    });
+
+    let max_messages = usize::from(config.max_buffer_messages);
+    let stop_after_messages = max_messages.max(usize::from(config.batch_messages));
+    let mut items = Vec::new();
+    let mut boundary_messages = Vec::new();
+    let mut message_positions = Vec::new();
+    let mut worktree_ids = BTreeSet::new();
+    let mut latest_recorded_at_us = 0_i64;
+    let mut kept_messages = 0_usize;
+    let mut total_uncut_messages = 0_usize;
+    let mut approx_json_bytes = 0_usize;
+    let mut window_full = false;
+    let mut window_truncated_by_cap = false;
+    let mut last_msg: Option<(&'static str, String, bool)> = None;
+
+    'chunks: for (chunk_idx, chunk) in eligible.chunks(ADMISSION_CHUNK_SIZE).enumerate() {
+        let suppressed = suppressed_observation_ids(current, chunk)?;
+        for (item_idx, &(receipt, journal_seq)) in chunk.iter().enumerate() {
+            if suppressed.contains(&receipt.source_observation_id) {
+                continue;
+            }
+            let Some(wt_id) = receipt.worktree_instance_id else {
+                continue;
+            };
+            let Some(kind) = classify_receipt_item(current, cas, receipt) else {
+                continue;
+            };
+            latest_recorded_at_us = latest_recorded_at_us.max(receipt.recorded_at_us);
+            let is_other_role = receipt.observation_role == ObservationRole::Other;
+            if let SessionBufferItemKind::Message { role, text } = &kind {
+                let is_dup = last_msg
+                    .as_ref()
+                    .is_some_and(|(pr, pt, po)| *pr == *role && pt == text && *po != is_other_role);
+                if !is_dup {
+                    last_msg = Some((*role, text.clone(), is_other_role));
+                    total_uncut_messages += 1;
+                    if !window_full {
+                        let entry_bytes = text.len().saturating_add(96);
+                        if kept_messages < max_messages
+                            && (kept_messages == 0
+                                || approx_json_bytes.saturating_add(entry_bytes)
+                                    <= BOUNDARY_WINDOW_MAX_JSON_BYTES)
+                        {
+                            message_positions.push(items.len());
+                            boundary_messages.push(BoundaryMessageInput {
+                                idx: kept_messages as u32,
+                                role,
+                                timestamp: crate::provider::format_prompt_timestamp(
+                                    receipt.event_time_us.max(receipt.recorded_at_us),
+                                ),
+                                text: text.clone(),
+                            });
+                            approx_json_bytes = approx_json_bytes.saturating_add(entry_bytes);
+                            kept_messages += 1;
+                        } else {
+                            window_full = true;
+                            window_truncated_by_cap = true;
+                        }
+                    }
+                }
+            }
+            if !window_full {
+                worktree_ids.insert(wt_id);
+                items.push(SessionBufferItem {
+                    obs_id: receipt.source_observation_id,
+                    source_instance_id: receipt.source_instance_id.clone(),
+                    source_revision: receipt.source_revision.clone(),
+                    source_sequence: receipt.source_sequence,
+                    journal_seq,
+                    event_time_us: receipt.event_time_us,
+                    recorded_at_us: receipt.recorded_at_us,
+                    repository_id,
+                    worktree_id: wt_id,
+                    kind,
+                    is_other_role,
+                });
+            } else {
+                worktree_ids.insert(wt_id);
+            }
+            if window_full && total_uncut_messages >= stop_after_messages {
+                let rest_in_chunk = &chunk[item_idx + 1..];
+                let rest_chunks = eligible
+                    .get((chunk_idx + 1) * ADMISSION_CHUNK_SIZE..)
+                    .unwrap_or(&[]);
+                let mut newer_tail = rest_in_chunk
+                    .iter()
+                    .chain(rest_chunks.iter())
+                    .copied()
+                    .filter(|&(r, _)| r.recorded_at_us > latest_recorded_at_us)
+                    .collect::<Vec<_>>();
+                let mut unseen_wt_tail = rest_in_chunk
+                    .iter()
+                    .chain(rest_chunks.iter())
+                    .copied()
+                    .filter(|&(r, _)| {
+                        r.worktree_instance_id
+                            .is_some_and(|wt| !worktree_ids.contains(&wt))
+                    })
+                    .collect::<Vec<_>>();
+                if !newer_tail.is_empty() || !unseen_wt_tail.is_empty() {
+                    let mut check_batch =
+                        Vec::with_capacity(newer_tail.len().saturating_add(unseen_wt_tail.len()));
+                    check_batch.extend_from_slice(&newer_tail);
+                    check_batch.extend_from_slice(&unseen_wt_tail);
+                    let tail_suppressed = suppressed_observation_ids(current, &check_batch)?;
+                    newer_tail.sort_by(|a, b| b.0.recorded_at_us.cmp(&a.0.recorded_at_us));
+                    for (tail_receipt, _) in newer_tail {
+                        if tail_receipt.recorded_at_us <= latest_recorded_at_us {
+                            break;
+                        }
+                        if tail_suppressed.contains(&tail_receipt.source_observation_id) {
+                            continue;
+                        }
+                        if classify_receipt_item(current, cas, tail_receipt).is_some() {
+                            latest_recorded_at_us = tail_receipt.recorded_at_us;
+                            break;
+                        }
+                    }
+                    for (tail_receipt, _) in unseen_wt_tail.drain(..) {
+                        let Some(wt) = tail_receipt.worktree_instance_id else {
+                            continue;
+                        };
+                        if worktree_ids.contains(&wt)
+                            || tail_suppressed.contains(&tail_receipt.source_observation_id)
+                        {
+                            continue;
+                        }
+                        if classify_receipt_item(current, cas, tail_receipt).is_some() {
+                            worktree_ids.insert(wt);
+                        }
+                    }
+                }
+                break 'chunks;
+            }
+        }
+    }
+
+    if items.is_empty() || (boundary_messages.is_empty() && !is_final) {
+        return Ok(None);
     }
     let worktree_id = items
         .last()
@@ -4339,5 +4611,146 @@ mod tests {
             literal_out,
             "[user] Keep <ADDITIONAL_METADATA>one</ADDITIONAL_METADATA> verbatim"
         );
+    }
+
+    #[test]
+    fn build_session_buffer_bounded_matches_exact_on_capped_single_and_multi_stream() {
+        let repo = RepositoryId::new_v7();
+        let wt = WorktreeId::new_v7();
+        let cfg = SessionSegmentationConfig {
+            batch_messages: 2,
+            max_buffer_messages: 3,
+            ..Default::default()
+        };
+
+        let assert_equiv =
+            |label: &str, current: &CurrentFacts, sid: &str, refs: &[(&SourceReceipt, u64)]| {
+                let hwm = BTreeMap::new();
+                let committed = BTreeSet::new();
+                let exact = build_session_buffer_exact(
+                    current, None, sid, refs, true, &hwm, &committed, &cfg,
+                )
+                .unwrap()
+                .expect("exact buffer");
+                let bounded = build_session_buffer_bounded(
+                    current, None, sid, refs, true, &hwm, &committed, &cfg,
+                )
+                .unwrap()
+                .expect("bounded buffer");
+                assert_eq!(exact.items, bounded.items, "{label} items");
+                assert_eq!(
+                    exact.boundary_messages, bounded.boundary_messages,
+                    "{label} boundary_messages"
+                );
+                assert_eq!(
+                    exact.message_positions, bounded.message_positions,
+                    "{label} message_positions"
+                );
+                assert_eq!(
+                    exact.worktree_id, bounded.worktree_id,
+                    "{label} worktree_id"
+                );
+                assert_eq!(
+                    exact.worktree_ids, bounded.worktree_ids,
+                    "{label} worktree_ids"
+                );
+                assert_eq!(
+                    exact.max_source_sequence, bounded.max_source_sequence,
+                    "{label} max_source_sequence"
+                );
+                assert_eq!(
+                    exact.latest_recorded_at_us, bounded.latest_recorded_at_us,
+                    "{label} latest_recorded_at_us"
+                );
+                assert_eq!(exact.is_final, bounded.is_final, "{label} is_final");
+                assert_eq!(
+                    exact.window_truncated_by_cap, bounded.window_truncated_by_cap,
+                    "{label} window_truncated_by_cap"
+                );
+                assert_eq!(
+                    session_trigger_kind(&exact, &cfg, exact.latest_recorded_at_us + 10),
+                    session_trigger_kind(&bounded, &cfg, bounded.latest_recorded_at_us + 10),
+                    "{label} trigger"
+                );
+                bounded
+            };
+
+        // 1. Single-stream capped window (6 messages with max_buffer_messages = 3).
+        let sid_single = "sess-bounded-single";
+        let src_single = "session-rollout:sess-bounded-single:sess-bounded-single";
+        let mut rows_single = Vec::new();
+        for seq in 1..=6_u64 {
+            let role_txt = if seq % 2 == 1 {
+                format!(
+                    r#"{{"type":"event_msg","payload":{{"type":"user_message","message":"u{seq}"}}}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"type":"event_msg","payload":{{"type":"agent_message","message":"a{seq}"}}}}"#
+                )
+            };
+            rows_single.extend(receipt_and_surface(
+                sid_single,
+                src_single,
+                seq,
+                seq,
+                Some(repo),
+                Some(wt),
+                ObservationRole::Message,
+                None,
+                &role_txt,
+                true,
+                None,
+            ));
+        }
+        let cur_single = CurrentFacts::try_from(ProjectionSnapshot {
+            frontier: 6,
+            rows: rows_single,
+        })
+        .unwrap();
+        let rec_single = cur_single.source_receipts_for_session_segmentation(sid_single);
+        let refs_single: Vec<_> = rec_single.iter().map(|(r, s)| (r.as_ref(), *s)).collect();
+        let b_single = assert_equiv("single-capped", &cur_single, sid_single, &refs_single);
+        assert!(b_single.window_truncated_by_cap);
+        assert_eq!(b_single.boundary_messages.len(), 3);
+
+        // 2. Multi-stream session triggers exact fallback cleanly.
+        let sid_multi = "sess-bounded-multi";
+        let mut rows_multi = Vec::new();
+        for (idx, src) in [
+            "session-rollout:sess-bounded-multi:stream-a",
+            "session-rollout:sess-bounded-multi:stream-b",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = (idx + 1) as u64;
+            let text = format!(
+                r#"{{"type":"event_msg","payload":{{"type":"user_message","message":"m{seq}"}}}}"#
+            );
+            rows_multi.extend(receipt_and_surface(
+                sid_multi,
+                src,
+                seq,
+                seq,
+                Some(repo),
+                Some(wt),
+                ObservationRole::Message,
+                None,
+                &text,
+                true,
+                None,
+            ));
+        }
+        let cur_multi = CurrentFacts::try_from(ProjectionSnapshot {
+            frontier: 2,
+            rows: rows_multi,
+        })
+        .unwrap();
+        let rec_multi = cur_multi.source_receipts_for_session_segmentation(sid_multi);
+        let refs_multi: Vec<_> = rec_multi.iter().map(|(r, s)| (r.as_ref(), *s)).collect();
+        let b_multi = assert_equiv("multi-stream", &cur_multi, sid_multi, &refs_multi);
+        assert!(!b_multi.window_truncated_by_cap);
+        assert_eq!(b_multi.boundary_messages.len(), 2);
     }
 }

@@ -6,9 +6,9 @@ use std::{
 
 use evertrace_agy::hook_protocol::{
     AgyEvertraceCall, AgyHookCommon, AgyHookEvent, AgyPreToolUseOutput, AgyToolCall,
-    detect_agy_event_name, render_empty_output, render_pre_invocation_output, render_stop_output,
+    detect_agy_event_name, render_pre_invocation_output,
 };
-use evertrace_capture::{RecoveryGateMode, RuntimeSnapshot};
+use evertrace_capture::{RecallCueGateMode, RecoveryGateMode, RuntimeSnapshot};
 use evertrace_codex::{
     binding::{BINDING_PROTOCOL_REVISION, CanonicalBindingCall, NativeHostKind, PublicWorkspace},
     hook_input::CaptureHookInput,
@@ -27,6 +27,9 @@ use crate::{
 
 const OVERSIZED_DENY_REASON: &str =
     "Blocked by EverTrace recovery barrier: hook input exceeded size limit.";
+const AGY_ALLOW_OUTPUT: &[u8] = br#"{"decision":"allow"}"#;
+const AGY_EMPTY_OUTPUT: &[u8] = b"{}";
+const AGY_STOP_OUTPUT: &[u8] = br#"{"decision":""}"#;
 
 fn agy_has_parent_session(common: &AgyHookCommon) -> Option<bool> {
     common
@@ -61,21 +64,20 @@ pub(crate) fn dispatch_agy_fallback(
     let event_name = detect_agy_event_name(bytes, oversized)?;
     Some(match event_name {
         "PreToolUse" => {
-            let rendered = if snapshot.recovery_gate == RecoveryGateMode::Active {
-                let reason = if oversized {
-                    OVERSIZED_DENY_REASON
-                } else {
-                    "Blocked by EverTrace recovery barrier: invalid PreToolUse hook payload."
-                };
-                AgyPreToolUseOutput::deny(reason).to_json().ok()
+            if snapshot.recovery_gate != RecoveryGateMode::Active {
+                return Some(write_agy_bytes(output, AGY_ALLOW_OUTPUT));
+            }
+            let reason = if oversized {
+                OVERSIZED_DENY_REASON
             } else {
-                AgyPreToolUseOutput::allow().to_json().ok()
+                "Blocked by EverTrace recovery barrier: invalid PreToolUse hook payload."
             };
+            let rendered = AgyPreToolUseOutput::deny(reason).to_json().ok();
             write_agy_output(output, &rendered)
         }
-        "Stop" => write_agy_bytes(output, &render_stop_output()),
+        "Stop" => write_agy_bytes(output, AGY_STOP_OUTPUT),
         "SessionStart" | "PreInvocation" | "PostToolUse" | "PostInvocation" => {
-            write_agy_bytes(output, &render_empty_output())
+            write_agy_bytes(output, AGY_EMPTY_OUTPUT)
         }
         _ if oversized && snapshot.recovery_gate == RecoveryGateMode::Active => write_agy_output(
             output,
@@ -83,7 +85,7 @@ pub(crate) fn dispatch_agy_fallback(
                 .to_json()
                 .ok(),
         ),
-        _ => write_agy_bytes(output, &render_empty_output()),
+        _ => write_agy_bytes(output, AGY_EMPTY_OUTPUT),
     })
 }
 
@@ -108,7 +110,7 @@ pub(crate) fn dispatch_agy(
                 started,
                 output,
             ),
-            Err(_) => write_agy_output(output, &AgyPreToolUseOutput::allow().to_json().ok()),
+            Err(_) => write_agy_bytes(output, AGY_ALLOW_OUTPUT),
             Ok(None) => {
                 if snapshot.recovery_gate != RecoveryGateMode::Active
                     || evertrace_agy::recovery::is_agy_read_only_tool(
@@ -116,7 +118,7 @@ pub(crate) fn dispatch_agy(
                         Some(&tool_call.args),
                     )
                 {
-                    return write_agy_output(output, &AgyPreToolUseOutput::allow().to_json().ok());
+                    return write_agy_bytes(output, AGY_ALLOW_OUTPUT);
                 }
                 agy_recovery_pretool(
                     snapshot,
@@ -130,7 +132,7 @@ pub(crate) fn dispatch_agy(
         },
         AgyHookEvent::SessionStart { common } => {
             notify_agy_session_source(&snapshot, started, common, true);
-            write_agy_bytes(output, &render_empty_output())
+            write_agy_bytes(output, AGY_EMPTY_OUTPUT)
         }
         AgyHookEvent::PreInvocation {
             common,
@@ -139,30 +141,38 @@ pub(crate) fn dispatch_agy(
         } => {
             if *invocation_num == 0 {
                 let mut stdout_written = false;
-                if let Ok(cue_bytes) = render_pre_invocation_output(Some(RECALL_CUE_MESSAGE)) {
-                    for cue in select_agy_recall_cues(&snapshot, &common.conversation_id) {
-                        let remaining =
-                            Duration::from_millis(250).saturating_sub(started.elapsed());
-                        if remaining < Duration::from_millis(1) {
-                            break;
-                        }
-                        let mut emit_attempted = false;
-                        let _ = request_recall_cue_sync(
-                            &snapshot.recovery_socket_path,
-                            env!("CARGO_PKG_VERSION"),
-                            cue,
-                            remaining,
-                            |_| {
-                                emit_attempted = true;
-                                let state = emit_recall_bytes(&mut *output, &cue_bytes);
-                                if state != PresentationAttemptState::FailedPreEmit {
-                                    stdout_written = true;
-                                }
-                                state
-                            },
-                        );
-                        if emit_attempted {
-                            break;
+                if snapshot.recall_cue_gate == RecallCueGateMode::Active
+                    && !snapshot.recall_cues.is_empty()
+                {
+                    let cues = select_agy_recall_cues(&snapshot, &common.conversation_id);
+                    if !cues.is_empty()
+                        && let Ok(cue_bytes) =
+                            render_pre_invocation_output(Some(RECALL_CUE_MESSAGE))
+                    {
+                        for cue in cues {
+                            let remaining =
+                                Duration::from_millis(250).saturating_sub(started.elapsed());
+                            if remaining < Duration::from_millis(1) {
+                                break;
+                            }
+                            let mut emit_attempted = false;
+                            let _ = request_recall_cue_sync(
+                                &snapshot.recovery_socket_path,
+                                env!("CARGO_PKG_VERSION"),
+                                cue,
+                                remaining,
+                                |_| {
+                                    emit_attempted = true;
+                                    let state = emit_recall_bytes(&mut *output, &cue_bytes);
+                                    if state != PresentationAttemptState::FailedPreEmit {
+                                        stdout_written = true;
+                                    }
+                                    state
+                                },
+                            );
+                            if emit_attempted {
+                                break;
+                            }
                         }
                     }
                 }
@@ -171,7 +181,7 @@ pub(crate) fn dispatch_agy(
                     return Ok(());
                 }
             }
-            write_agy_output(output, &render_pre_invocation_output(None).ok())
+            write_agy_bytes(output, AGY_EMPTY_OUTPUT)
         }
         AgyHookEvent::PostToolUse {
             common, tool_call, ..
@@ -182,12 +192,12 @@ pub(crate) fn dispatch_agy(
             ) {
                 notify_agy_session_source(&snapshot, started, common, false);
             }
-            write_agy_bytes(output, &render_empty_output())
+            write_agy_bytes(output, AGY_EMPTY_OUTPUT)
         }
-        AgyHookEvent::PostInvocation { .. } => write_agy_bytes(output, &render_empty_output()),
+        AgyHookEvent::PostInvocation { .. } => write_agy_bytes(output, AGY_EMPTY_OUTPUT),
         AgyHookEvent::Stop { common, .. } => {
             notify_agy_session_source(&snapshot, started, common, false);
-            write_agy_bytes(output, &render_stop_output())
+            write_agy_bytes(output, AGY_STOP_OUTPUT)
         }
     }
 }
@@ -201,12 +211,11 @@ fn agy_binding_rewrite(
     started: Instant,
     output: &mut impl Write,
 ) -> Result<(), ()> {
-    let fallback_allow = AgyPreToolUseOutput::allow().to_json().ok();
     let Some(original_input) = mcp_tool_input_from_canonical(&evertrace_call.call) else {
-        return write_agy_output(output, &fallback_allow);
+        return write_agy_bytes(output, AGY_ALLOW_OUTPUT);
     };
     let Ok(parsed_workspace) = PublicWorkspace::parse(&original_input.workspace) else {
-        return write_agy_output(output, &fallback_allow);
+        return write_agy_bytes(output, AGY_ALLOW_OUTPUT);
     };
     let fallback = || {
         if parsed_workspace == PublicWorkspace::Active {
@@ -216,7 +225,7 @@ fn agy_binding_rewrite(
             .to_json()
             .ok()
         } else {
-            fallback_allow.clone()
+            Some(AGY_ALLOW_OUTPUT.to_vec())
         }
     };
     let timeout = CHILD_TIMEOUT.saturating_sub(started.elapsed());

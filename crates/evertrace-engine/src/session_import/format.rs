@@ -200,31 +200,33 @@ pub(crate) fn identity_mtime_us(
 }
 
 pub(crate) fn session_source_fingerprint(identity: ConfinedFileIdentity) -> CasDigest {
-    CasDigest::for_protected_bytes(
-        format!(
-            "{}:{}:{}:{}:{}:{}:{}",
-            identity.device,
-            identity.inode,
-            identity.size,
-            identity.mtime_seconds,
-            identity.mtime_nanoseconds,
-            identity.ctime_seconds,
-            identity.ctime_nanoseconds
-        )
-        .as_bytes(),
-    )
+    use std::io::Write;
+    let mut buf = [0_u8; 160];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(
+        cur,
+        "{}:{}:{}:{}:{}:{}:{}",
+        identity.device,
+        identity.inode,
+        identity.size,
+        identity.mtime_seconds,
+        identity.mtime_nanoseconds,
+        identity.ctime_seconds,
+        identity.ctime_nanoseconds
+    );
+    let len = cur.position() as usize;
+    CasDigest::for_protected_bytes(&buf[..len])
 }
 
 pub(super) fn session_source_revision(
     identity: ConfinedFileIdentity,
 ) -> Result<SourceRevision, ()> {
-    SourceRevision::parse(
-        CasDigest::for_protected_bytes(
-            format!("{}:{}", identity.device, identity.inode).as_bytes(),
-        )
-        .to_string(),
-    )
-    .map_err(|_| ())
+    use std::io::Write;
+    let mut buf = [0_u8; 64];
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cur, "{}:{}", identity.device, identity.inode);
+    let len = cur.position() as usize;
+    SourceRevision::parse(CasDigest::for_protected_bytes(&buf[..len]).to_string()).map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -366,12 +368,12 @@ pub(super) fn load_agy_summaries(
     BTreeMap<String, evertrace_agy::session_import::AgyConversationSummary>,
     bool,
 ) {
-    match evertrace_agy::session_import::AgySummaryReader::open_for_brain_root(brain_root) {
+    match evertrace_agy::session_import::fetch_summaries_for_brain_root(
+        brain_root,
+        conversation_ids,
+    ) {
         Ok(None) => (BTreeMap::new(), false),
-        Ok(Some(reader)) => match reader.fetch_summaries(conversation_ids) {
-            Ok(map) => (map, false),
-            Err(_) => (BTreeMap::new(), true),
-        },
+        Ok(Some(map)) => (map, false),
         Err(_) => (BTreeMap::new(), true),
     }
 }

@@ -490,11 +490,15 @@ impl EvidenceIngestor {
         let effective_config_hash = config
             .as_ref()
             .map_or(self.effective_config_hash, |config| config.hash());
-        let repositories = records
-            .iter()
-            .map_while(|(record, _)| canonical_body(record).ok())
-            .filter_map(|body| body.repository_instance_id)
-            .collect();
+        let mut decoded_records = Vec::with_capacity(records.len());
+        let mut repositories = BTreeSet::new();
+        for (record, protected_bytes) in records {
+            let body = canonical_body(record)?;
+            if let Some(repo_id) = body.repository_instance_id {
+                repositories.insert(repo_id);
+            }
+            decoded_records.push((protected_bytes, body));
+        }
         let CapturePurgeScope {
             repositories: purged,
         } = self
@@ -507,8 +511,46 @@ impl EvidenceIngestor {
         let mut prefix_states = BTreeMap::new();
         let mut batch_commands = Vec::with_capacity(records.len());
         let mut batch_surfaces = Vec::with_capacity(records.len());
-        for (record, protected_bytes) in records {
-            let body = canonical_body(record)?;
+
+        struct PendingCoalescedRun {
+            key: (String, String, u8),
+            drafts: Vec<JournalEventDraft>,
+            last_watermark: SourceIngestWatermark,
+            last_scope: EventScope,
+            last_source_kind: SourceKind,
+            last_event_time_us: i64,
+            last_recorded_at_us: i64,
+            surface_count: usize,
+        }
+        let mut pending: Option<PendingCoalescedRun> = None;
+        let flush_pending = |pending: &mut Option<PendingCoalescedRun>,
+                             batch_commands: &mut Vec<(JournalCommand, i64)>,
+                             batch_surfaces: &mut Vec<usize>,
+                             effective_config_hash: [u8; 32],
+                             algorithm_revision: &str|
+         -> Result<(), IngestError> {
+            let Some(mut run) = pending.take() else {
+                return Ok(());
+            };
+            run.drafts.push(JournalEventDraft {
+                occurred_at_us: run.last_event_time_us,
+                source_kind: run.last_source_kind,
+                scope: run.last_scope,
+                causation_id: None,
+                correlation_id: None,
+                effective_config_hash,
+                algorithm_revision: algorithm_revision.to_owned(),
+                payload: JournalPayload::SourceIngestWatermark(run.last_watermark),
+            });
+            let command =
+                JournalCommand::new(evertrace_domain::ids::CommandId::new_v7(), run.drafts)
+                    .map_err(|_| IngestError::InvalidRecord)?;
+            batch_commands.push((command, run.last_recorded_at_us));
+            batch_surfaces.push(run.surface_count);
+            Ok(())
+        };
+
+        for ((record, _), (protected_bytes, body)) in records.iter().zip(decoded_records) {
             if capture_is_purged(&body, &purged) {
                 continue;
             }
@@ -526,6 +568,85 @@ impl EvidenceIngestor {
                     &mut prefix_states,
                 )
                 .await?;
+            if let Some(ref wm) = watermark
+                && evertrace_store::session_import::is_session_import_source(
+                    verified.body.source_instance_id.as_str(),
+                )
+            {
+                let leg = if wm.earlier_prefix.as_ref().is_some_and(|prefix| {
+                    verified
+                        .receipt
+                        .source_byte_range
+                        .as_ref()
+                        .is_some_and(|range| range.end <= prefix.fence_byte)
+                }) {
+                    1_u8
+                } else {
+                    0_u8
+                };
+                let run_key = (
+                    verified.body.source_instance_id.as_str().to_owned(),
+                    verified.body.source_revision.as_str().to_owned(),
+                    leg,
+                );
+                let must_flush = pending.as_ref().is_some_and(|run| {
+                    run.key != run_key
+                        || verified.body.source_revision_mode == SourceRevisionMode::Replacement
+                });
+                if must_flush {
+                    flush_pending(
+                        &mut pending,
+                        &mut batch_commands,
+                        &mut batch_surfaces,
+                        effective_config_hash,
+                        &self.algorithm_revision,
+                    )?;
+                }
+                let emit_surface_dirty = verified.surface.is_none();
+                let drafts = capture_event_drafts_inner(
+                    &verified,
+                    digest,
+                    effective_config_hash,
+                    &self.algorithm_revision,
+                    None,
+                    false,
+                    emit_surface_dirty,
+                )?;
+                let (scope, source_kind) = verified_event_scope_and_kind(&verified);
+                match pending.as_mut() {
+                    Some(run) => {
+                        run.drafts.extend(drafts);
+                        run.last_watermark = wm.clone();
+                        run.last_scope = scope;
+                        run.last_source_kind = source_kind;
+                        run.last_event_time_us = verified.body.event_time_us;
+                        run.last_recorded_at_us = run.last_recorded_at_us.max(recorded_at_us);
+                        run.surface_count += surface_count;
+                    }
+                    None => {
+                        pending = Some(PendingCoalescedRun {
+                            key: run_key,
+                            drafts,
+                            last_watermark: wm.clone(),
+                            last_scope: scope,
+                            last_source_kind: source_kind,
+                            last_event_time_us: verified.body.event_time_us,
+                            last_recorded_at_us: recorded_at_us,
+                            surface_count,
+                        });
+                    }
+                }
+                continue;
+            }
+            if pending.is_some() {
+                flush_pending(
+                    &mut pending,
+                    &mut batch_commands,
+                    &mut batch_surfaces,
+                    effective_config_hash,
+                    &self.algorithm_revision,
+                )?;
+            }
             let command = JournalCommand::new(
                 verified.body.command_id,
                 capture_event_drafts_with_watermark(
@@ -540,6 +661,13 @@ impl EvidenceIngestor {
             batch_commands.push((command, recorded_at_us));
             batch_surfaces.push(surface_count);
         }
+        flush_pending(
+            &mut pending,
+            &mut batch_commands,
+            &mut batch_surfaces,
+            effective_config_hash,
+            &self.algorithm_revision,
+        )?;
         if !batch_commands.is_empty() {
             let outcomes = self
                 .writer
@@ -1055,13 +1183,9 @@ pub(crate) fn capture_event_drafts(
     )
 }
 
-fn capture_event_drafts_with_watermark(
+fn verified_event_scope_and_kind(
     verified: &crate::capture::VerifiedCapture,
-    confirmed_prefix_digest: Option<String>,
-    effective_config_hash: [u8; 32],
-    algorithm_revision: &str,
-    watermark: Option<SourceIngestWatermark>,
-) -> Result<Vec<JournalEventDraft>, IngestError> {
+) -> (EventScope, SourceKind) {
     let scope = EventScope {
         repository_id: verified
             .body
@@ -1081,6 +1205,37 @@ fn capture_event_drafts_with_watermark(
         }
         SourceRole::Imported => SourceKind::Import,
     };
+    (scope, source_kind)
+}
+
+fn capture_event_drafts_with_watermark(
+    verified: &crate::capture::VerifiedCapture,
+    confirmed_prefix_digest: Option<String>,
+    effective_config_hash: [u8; 32],
+    algorithm_revision: &str,
+    watermark: Option<SourceIngestWatermark>,
+) -> Result<Vec<JournalEventDraft>, IngestError> {
+    capture_event_drafts_inner(
+        verified,
+        confirmed_prefix_digest,
+        effective_config_hash,
+        algorithm_revision,
+        watermark,
+        true,
+        true,
+    )
+}
+
+fn capture_event_drafts_inner(
+    verified: &crate::capture::VerifiedCapture,
+    confirmed_prefix_digest: Option<String>,
+    effective_config_hash: [u8; 32],
+    algorithm_revision: &str,
+    watermark: Option<SourceIngestWatermark>,
+    emit_watermark: bool,
+    emit_surface_dirty: bool,
+) -> Result<Vec<JournalEventDraft>, IngestError> {
+    let (scope, source_kind) = verified_event_scope_and_kind(verified);
     let mut payloads = Vec::new();
     if verified.body.source_revision_mode == SourceRevisionMode::Replacement {
         payloads.push(JournalPayload::SourceRevisionRecorded(
@@ -1099,28 +1254,32 @@ fn capture_event_drafts_with_watermark(
     payloads.push(JournalPayload::SourceObservationRecorded(Box::new(
         verified.observation.clone(),
     )));
-    let watermark = watermark.unwrap_or(SourceIngestWatermark {
-        source_instance_id: verified.body.source_instance_id.clone(),
-        source_revision: verified.body.source_revision.clone(),
-        source_sequence: verified.body.source_sequence,
-        confirmed_prefix_digest,
-        earlier_prefix: None,
-    });
-    if watermark.source_instance_id != verified.body.source_instance_id
-        || watermark.source_revision != verified.body.source_revision
-    {
-        return Err(IngestError::InvalidRecord);
+    if emit_watermark {
+        let watermark = watermark.unwrap_or(SourceIngestWatermark {
+            source_instance_id: verified.body.source_instance_id.clone(),
+            source_revision: verified.body.source_revision.clone(),
+            source_sequence: verified.body.source_sequence,
+            confirmed_prefix_digest,
+            earlier_prefix: None,
+        });
+        if watermark.source_instance_id != verified.body.source_instance_id
+            || watermark.source_revision != verified.body.source_revision
+        {
+            return Err(IngestError::InvalidRecord);
+        }
+        payloads.push(JournalPayload::SourceIngestWatermark(watermark));
     }
-    payloads.push(JournalPayload::SourceIngestWatermark(watermark));
     if let Some(surface) = verified.surface.clone() {
         payloads.push(JournalPayload::EvidenceSurfaceRecorded(Box::new(surface)));
     }
-    payloads.push(JournalPayload::DirtyTarget(DirtyTarget {
-        target_kind: DirtyTargetKind::EvidenceSurface,
-        target_id: verified.observation.source_observation_id.to_string(),
-        algorithm_revision: algorithm_revision.to_owned(),
-        source_watermark: verified.body.source_sequence,
-    }));
+    if emit_surface_dirty {
+        payloads.push(JournalPayload::DirtyTarget(DirtyTarget {
+            target_kind: DirtyTargetKind::EvidenceSurface,
+            target_id: verified.observation.source_observation_id.to_string(),
+            algorithm_revision: algorithm_revision.to_owned(),
+            source_watermark: verified.body.source_sequence,
+        }));
+    }
     if !evertrace_store::is_weak_session_import_observation(
         &verified.observation,
         &verified.receipt,
@@ -1512,4 +1671,250 @@ pub enum IngestError {
     Store,
     #[error("sealed segment acknowledgement failed")]
     Acknowledgement,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evertrace_capture::{
+        CaptureRecordInput, DeviceKeyStore, MaintenanceFence, RUNTIME_SNAPSHOT_VERSION,
+        RuntimeSnapshot, SpoolLimits, prepare_external_indexed_record,
+    };
+    use evertrace_domain::{
+        evidence::{
+            CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceByteRange,
+            EvidenceSourceKind, HostCorrelationEvidence, IdentityStrength, ObservationRole,
+            SourceRevisionMode, SourceRole,
+        },
+        ids::CommandId,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    fn test_snapshot(root: &std::path::Path) -> RuntimeSnapshot {
+        let limits = SpoolLimits {
+            high_watermark_bytes: 2 * 1024 * 1024,
+            low_watermark_bytes: 64 * 1024,
+            max_main_files: 16,
+            emergency_slots: 2,
+        };
+        RuntimeSnapshot {
+            snapshot_version: RUNTIME_SNAPSHOT_VERSION,
+            generation: 1,
+            device_key_dir: root.join("keys"),
+            cas_dir: root.join("cas"),
+            spool_dir: root.join("spool"),
+            main_high_watermark_bytes: limits.high_watermark_bytes,
+            main_low_watermark_bytes: limits.low_watermark_bytes,
+            max_main_files: limits.max_main_files,
+            emergency_slots: limits.emergency_slots,
+            recovery_gate: evertrace_capture::RecoveryGateMode::Disabled,
+            recovery_socket_path: root.join("runtime/evertraced-v1.sock"),
+            recovery_preflight_timeout_ms: 250,
+            effective_config_hash: [3; 32],
+            recovery_adapter_manifest_id: None,
+            recovery_classifier_revision: 1,
+            recovery_max_bundle_bytes: 4 << 20,
+            recovery_max_untracked_file_bytes: 1 << 20,
+            recovery_max_untracked_total_bytes: 2 << 20,
+            recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
+            recall_cue_adapter_manifest_id: None,
+            recall_cues: Vec::new(),
+        }
+    }
+
+    fn make_external_batch(
+        snapshot: &RuntimeSnapshot,
+        key: &evertrace_capture::DeviceKey,
+    ) -> Vec<(SpoolRecord, Vec<u8>)> {
+        let mut out = Vec::new();
+        for idx in 0..4_u64 {
+            let start = idx * 30;
+            let end = start + 30;
+            let surface_eligible = idx != 2;
+            let role = if surface_eligible {
+                ObservationRole::Message
+            } else {
+                ObservationRole::Other
+            };
+            let payload = format!(
+                r#"{{"type":"event_msg","payload":{{"type":"user_message","message":"msg-{idx}"}}}}"#
+            );
+            let input = CaptureRecordInput {
+                source_local_evidence: None,
+                spool_record_id: Some(format!("ext-{idx}")),
+                source_observation_id_hint: None,
+                source_instance_id: "session-rollout:s-ing:s-ing".into(),
+                source_revision: "rev-1".into(),
+                source_record_identity: Some(format!("bytes:{start}-{end}")),
+                identity_strength: Some(IdentityStrength::StableSourceSequence),
+                source_kind: EvidenceSourceKind::CodexSessionJsonl,
+                identity_domain: "codex-session-jsonl-v1".into(),
+                source_ref: "session:s-ing".into(),
+                session_ref: "s-ing".into(),
+                turn_ref: None,
+                tool_ref: None,
+                source_sequence: end,
+                source_sequence_origin: Some(0),
+                task_id: None,
+                repository_instance_id: None,
+                worktree_instance_id: None,
+                source_byte_range: Some(EvidenceByteRange { start, end }),
+                source_revision_mode: SourceRevisionMode::Append,
+                previous_source_revision: None,
+                close_watermark: None,
+                observation_role: role,
+                correlation: HostCorrelationEvidence {
+                    occurrence_schema_version: 1,
+                    host_instance_id: None,
+                    host_trace_lineage_id: None,
+                    host_lane_key: None,
+                    canonical_event_family: None,
+                    native_request_id: None,
+                    physical_execution_ordinal: None,
+                    pairing_role: role,
+                    field_provenance: Vec::new(),
+                    adapter_manifest_ref: "codex-session-import-v1".into(),
+                    adapter_revision: 1,
+                    strong_gate_receipt_ref: None,
+                    admission: CorrelationAdmission::Unavailable,
+                    partial_correlation_ref: None,
+                    possible_duplicate_group_id: None,
+                },
+                scope_effect_claims: Vec::new(),
+                lifecycle: None,
+                unsupported_record_classification: None,
+                source_role: SourceRole::Imported,
+                content_trust: ContentTrust::ImportedClaim,
+                capture_completeness: CaptureCompleteness::Complete,
+                surface_eligible,
+                adapter_revision: 1,
+                adapter_manifest_ref: "codex-session-import-v1".into(),
+                eligible_event_manifest_ref: "codex-session-import-events-v1".into(),
+                parser_revision: 2,
+                canonicalization_revision: 1,
+                event_time_us: Some(1_000 + idx as i64),
+                event_time_provenance: None,
+                raw_payload: payload.into_bytes(),
+            };
+            out.push(
+                prepare_external_indexed_record(snapshot, key, input, CommandId::new_v7()).unwrap(),
+            );
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn direct_external_coalesced_batch_ingest_midstream_resume_and_surface_elision() {
+        let dir_all =
+            std::env::temp_dir().join(format!("evertrace-ing-all-{}", CommandId::new_v7()));
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&dir_all)
+            .unwrap();
+        let data_all = dir_all.join("data");
+        std::fs::create_dir_all(&data_all).unwrap();
+        std::fs::set_permissions(&data_all, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let snap_all = test_snapshot(&data_all);
+        evertrace_capture::CasStore::open(snap_all.cas_dir.clone()).unwrap();
+        let key_all = DeviceKeyStore::new(snap_all.device_key_dir.clone())
+            .load_or_create()
+            .unwrap();
+        let records = make_external_batch(&snap_all, &key_all);
+        let (writer_all, task_all) =
+            crate::spawn_writer(crate::open_writer(&data_all).await.unwrap(), 8).unwrap();
+        let fence_all = MaintenanceFence::open(&data_all).unwrap();
+        let guard_all = fence_all.shared().unwrap();
+        let ing_all =
+            EvidenceIngestor::new(snap_all, writer_all.clone(), [3; 32], "ing-v1").unwrap();
+        let prog_all = ing_all
+            .ingest_direct_external_records(&records, &guard_all)
+            .await
+            .unwrap();
+        assert_eq!(prog_all.committed_frames, 1);
+        assert_eq!(prog_all.projected_surfaces, 3);
+        drop(guard_all);
+
+        let wm_all = writer_all
+            .source_ingest_watermark(
+                SourceInstanceId::parse("session-rollout:s-ing:s-ing").unwrap(),
+                SourceRevision::parse("rev-1").unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wm_all.source_sequence, 120);
+        writer_all.shutdown().await.unwrap();
+        task_all.await.unwrap().unwrap();
+
+        // Verify EvidenceSurface DirtyTarget was elided for the 3 surfaced records and emitted
+        // only for the 1 unsurfaced record (idx = 2).
+        let journal_all = evertrace_store::JournalWriter::open(&data_all)
+            .await
+            .unwrap()
+            .journal_rows()
+            .await
+            .unwrap();
+        let surface_dirty_count = journal_all
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.payload(),
+                    Ok(JournalPayload::DirtyTarget(d)) if d.target_kind == DirtyTargetKind::EvidenceSurface
+                )
+            })
+            .count();
+        assert_eq!(surface_dirty_count, 1);
+
+        // Mid-stream resume across two fresh EvidenceIngestor instances must yield identical watermark.
+        let dir_split =
+            std::env::temp_dir().join(format!("evertrace-ing-split-{}", CommandId::new_v7()));
+        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&dir_split)
+            .unwrap();
+        let data_split = dir_split.join("data");
+        std::fs::create_dir_all(&data_split).unwrap();
+        std::fs::set_permissions(&data_split, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let snap_split = test_snapshot(&data_split);
+        evertrace_capture::CasStore::open(snap_split.cas_dir.clone()).unwrap();
+        let (writer_split, task_split) =
+            crate::spawn_writer(crate::open_writer(&data_split).await.unwrap(), 8).unwrap();
+        let fence_split = MaintenanceFence::open(&data_split).unwrap();
+        let guard_split = fence_split.shared().unwrap();
+        let ing_1 =
+            EvidenceIngestor::new(snap_split.clone(), writer_split.clone(), [3; 32], "ing-v1")
+                .unwrap();
+        assert_eq!(
+            ing_1
+                .ingest_direct_external_records(&records[..2], &guard_split)
+                .await
+                .unwrap()
+                .committed_frames,
+            1
+        );
+        let ing_2 =
+            EvidenceIngestor::new(snap_split, writer_split.clone(), [3; 32], "ing-v1").unwrap();
+        assert_eq!(
+            ing_2
+                .ingest_direct_external_records(&records[2..], &guard_split)
+                .await
+                .unwrap()
+                .committed_frames,
+            1
+        );
+        drop(guard_split);
+
+        let wm_split = writer_split
+            .source_ingest_watermark(
+                SourceInstanceId::parse("session-rollout:s-ing:s-ing").unwrap(),
+                SourceRevision::parse("rev-1").unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wm_all, wm_split);
+
+        writer_split.shutdown().await.unwrap();
+        task_split.await.unwrap().unwrap();
+        std::fs::remove_dir_all(&dir_all).unwrap();
+        std::fs::remove_dir_all(&dir_split).unwrap();
+    }
 }

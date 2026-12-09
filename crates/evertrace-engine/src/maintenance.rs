@@ -105,6 +105,13 @@ const OBSERVATION_DEBOUNCE_RECHECK: Duration = Duration::from_secs(1);
 const ACTIVE_SESSION_POLL_INTERVAL: Duration = Duration::from_secs(20);
 const PROCEDURE_PROMOTION_JOB_KIND: &str = "procedure_cohort_promotion_v1";
 
+fn has_active_import_job(view: &RuntimeSchedulerView) -> bool {
+    view.jobs.iter().any(|job| {
+        job.kind == "session_import_v1"
+            && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+    })
+}
+
 fn procedure_promotion_budget() -> JobBudget {
     JobBudget {
         max_items: crate::procedure::PROMOTION_USAGE_LIMIT as u32,
@@ -810,6 +817,7 @@ pub struct BackgroundScheduler {
     capture_cursor: Arc<tokio::sync::Mutex<CaptureScan>>,
     idle: Arc<tokio::sync::Mutex<SynthesisIdle>>,
     session_candidates_cache: Arc<tokio::sync::Mutex<Option<CachedSessionCandidates>>>,
+    last_import_seg_plan: Arc<tokio::sync::Mutex<Option<Instant>>>,
     segmentation_after: Arc<tokio::sync::Mutex<u64>>,
     artifact_scan: Arc<tokio::sync::Mutex<(tokio::time::Instant, u64, bool)>>,
     dispatch: Option<Arc<RwLock<()>>>,
@@ -851,6 +859,7 @@ impl BackgroundScheduler {
             capture_cursor: Arc::new(tokio::sync::Mutex::new(CaptureScan::default())),
             idle: Arc::new(tokio::sync::Mutex::new(SynthesisIdle::default())),
             session_candidates_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            last_import_seg_plan: Arc::new(tokio::sync::Mutex::new(None)),
             segmentation_after: Arc::default(),
             artifact_scan: Arc::new(tokio::sync::Mutex::new((
                 tokio::time::Instant::now(),
@@ -999,7 +1008,14 @@ impl BackgroundScheduler {
             let report = self.report.read().await.clone();
             if let Some(report) = report.as_ref() {
                 let refresh = if self.import_settings.historical_metadata_backfill {
-                    self.catalog.refresh(report).await
+                    match self.catalog.refresh_active(report).await {
+                        Ok(0) => self.catalog.refresh(report).await,
+                        Ok(changed) => {
+                            retryable = true;
+                            Ok(changed)
+                        }
+                        Err(error) => Err(error),
+                    }
                 } else {
                     self.catalog.refresh_active(report).await
                 };
@@ -1065,7 +1081,9 @@ impl BackgroundScheduler {
                     view =
                         RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
                             .map_err(|_| BackgroundSchedulerError::Store)?;
-                    idle.refresh_async(&snapshot, &view).await?;
+                    if !has_active_import_job(&view) {
+                        idle.refresh_async(&snapshot, &view).await?;
+                    }
                 }
             }
         }
@@ -1128,7 +1146,9 @@ impl BackgroundScheduler {
                     view =
                         RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
                             .map_err(|_| BackgroundSchedulerError::Store)?;
-                    idle.refresh_async(&snapshot, &view).await?;
+                    if !has_active_import_job(&view) {
+                        idle.refresh_async(&snapshot, &view).await?;
+                    }
                 }
                 Err(WriterActorError::StaleFrontier) => {
                     if had_capture {
@@ -1216,6 +1236,9 @@ impl BackgroundScheduler {
         drop(snapshot);
         drop(view);
         if !selected.is_empty() {
+            let had_import = selected
+                .iter()
+                .any(|item| item.lane == BackgroundLane::Import);
             progress = Box::pin(self.dispatch_selected(
                 &selected,
                 &mut idle,
@@ -1224,6 +1247,10 @@ impl BackgroundScheduler {
                 progress,
             ))
             .await?;
+            if had_import && !progress.retryable && self.last_import_seg_plan.lock().await.is_some()
+            {
+                progress.retryable = true;
+            }
         }
         let mut next_wake_at = next_wake_at;
         if optional_allowed && self.embedding.enabled {
@@ -1348,21 +1375,23 @@ impl BackgroundScheduler {
         if optional_allowed && self.enqueue_procedure_consumers(snapshot, view).await? {
             self.refresh_snapshot_and_view(snapshot, view).await?;
         }
-        idle.refresh_async(snapshot, view).await?;
-        if optional_allowed && self.dreaming.idle_enabled {
-            let ready = idle.ready_episode_ids(&self.dreaming, now_us()?).collect();
-            let checkpoint = crate::segmentation::advance_idle_checkpoints(
-                &self.writer,
-                snapshot,
-                &self.runtime,
-                ready,
-            )
-            .await?;
-            retryable |= checkpoint.retryable;
-            completed += checkpoint.completed;
-            if checkpoint.completed != 0 {
-                self.refresh_snapshot_and_view(snapshot, view).await?;
-                idle.refresh_async(snapshot, view).await?;
+        if !has_active_import_job(view) {
+            idle.refresh_async(snapshot, view).await?;
+            if optional_allowed && self.dreaming.idle_enabled {
+                let ready = idle.ready_episode_ids(&self.dreaming, now_us()?).collect();
+                let checkpoint = crate::segmentation::advance_idle_checkpoints(
+                    &self.writer,
+                    snapshot,
+                    &self.runtime,
+                    ready,
+                )
+                .await?;
+                retryable |= checkpoint.retryable;
+                completed += checkpoint.completed;
+                if checkpoint.completed != 0 {
+                    self.refresh_snapshot_and_view(snapshot, view).await?;
+                    idle.refresh_async(snapshot, view).await?;
+                }
             }
         }
         Ok(BackgroundProgress {
@@ -1916,6 +1945,20 @@ impl BackgroundScheduler {
         if !self.dreaming.idle_enabled || self.dreaming.max_llm_tasks_per_run == 0 {
             return Ok(());
         }
+        {
+            let mut last = self.last_import_seg_plan.lock().await;
+            if has_active_import_job(view) {
+                let now_inst = Instant::now();
+                if last.is_some_and(|prev| {
+                    now_inst.saturating_duration_since(prev) < Duration::from_secs(10)
+                }) {
+                    return Ok(());
+                }
+                *last = Some(now_inst);
+            } else {
+                *last = None;
+            }
+        }
         let candidates = self
             .cached_session_candidates(snapshot, view, &self.segmentation)
             .await?;
@@ -2277,15 +2320,9 @@ impl BackgroundScheduler {
             let max_items = usize::try_from(import_job.job.budget.max_items)
                 .unwrap_or(usize::MAX)
                 .min(PER_LANE_LIMIT);
-            let max_bytes = import_job
-                .job
-                .budget
-                .max_bytes
-                .and_then(|value| usize::try_from(value).ok())
-                .unwrap_or(256 * 1024)
-                .min(256 * 1024);
-            let wall_time_ms = import_job.job.budget.max_wall_time_ms.min(250);
-            let max_records = import_job.job.budget.max_items.min(16) as usize;
+            let max_bytes = 4 * 1024 * 1024;
+            let wall_time_ms = 1_000;
+            let max_records = 256;
             let import_deadline = Instant::now() + Duration::from_millis(8_000);
             loop {
                 match self
@@ -2815,6 +2852,7 @@ impl BackgroundScheduler {
             }
         }
 
+        let claimed_frontier = claimed_current.frontier();
         drop(claimed_current);
 
         let decision = if use_llm {
@@ -2957,17 +2995,24 @@ impl BackgroundScheduler {
             if !view.jobs.iter().any(|current| current == &job) {
                 return Ok(BackgroundProgress::default());
             }
-            let current_buffer = seg::derive_session_buffer(
-                &snapshot,
-                cas.as_ref(),
-                &job.target_revision,
-                &self.segmentation,
-            )
-            .map_err(|_| BackgroundSchedulerError::Store)?;
-            let Some(current_buffer) = current_buffer.filter(|b| {
-                b.max_journal_seq() == job.target_watermark
-                    && b.items.first().map(|i| i.obs_id) == buffer.items.first().map(|i| i.obs_id)
-            }) else {
+            let current_buffer_owned;
+            let current_buffer = if snapshot.frontier() == claimed_frontier {
+                Some(&buffer)
+            } else {
+                current_buffer_owned = seg::derive_session_buffer(
+                    &snapshot,
+                    cas.as_ref(),
+                    &job.target_revision,
+                    &self.segmentation,
+                )
+                .map_err(|_| BackgroundSchedulerError::Store)?;
+                current_buffer_owned.as_ref().filter(|b| {
+                    b.max_journal_seq() == job.target_watermark
+                        && b.items.first().map(|i| i.obs_id)
+                            == buffer.items.first().map(|i| i.obs_id)
+                })
+            };
+            let Some(current_buffer) = current_buffer else {
                 let progress = self
                     .finish_job(
                         &job,
@@ -3884,6 +3929,12 @@ impl BackgroundScheduler {
                         result = async {
                             if let Some(wake_at) = next_wake_at {
                                 Ok::<_, BackgroundSchedulerError>(wake_at)
+                            } else if progress.retryable {
+                                Ok(if progress.completed > 0 {
+                                    tokio::time::Instant::now()
+                                } else {
+                                    tokio::time::Instant::now() + RETRY_DELAY
+                                })
                             } else {
                                 self.next_wake_after(progress.retryable).await
                             }
@@ -3911,6 +3962,16 @@ impl BackgroundScheduler {
         );
         let view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
             .map_err(|_| BackgroundSchedulerError::Store)?;
+        if has_active_import_job(&view) {
+            return Ok(if retryable {
+                tokio::time::Instant::now()
+            } else {
+                tokio::time::Instant::now() + RETRY_DELAY
+            });
+        }
+        if self.last_import_seg_plan.lock().await.is_some() {
+            return Ok(tokio::time::Instant::now());
+        }
         let dreaming = self.dreaming_for_wake().await?;
         let wake_at = tokio::time::Instant::now();
         let wake_now = now_us()?;

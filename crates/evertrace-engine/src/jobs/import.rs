@@ -54,8 +54,8 @@ use self::{
     pi_fork::{PiForkPrefixState, load_pi_fork_prefix_state},
 };
 
-const CHUNK_BYTES: usize = 16 * 1024;
-const MAX_RECORDS: usize = 16;
+const CHUNK_BYTES: usize = 128 * 1024;
+const MAX_RECORDS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionImportBudget {
@@ -103,6 +103,8 @@ pub struct SessionImportWorker {
     next_session: Arc<Mutex<Option<String>>>,
     operation_config: Option<Arc<evertrace_domain::config::EffectiveConfig>>,
     config: Option<Arc<crate::ConfigReloadService>>,
+    cached_device_key: Arc<std::sync::OnceLock<DeviceKey>>,
+    cas_initialized: Arc<std::sync::OnceLock<()>>,
     #[cfg(test)]
     terminal_handoff_pause: Option<Arc<tokio::sync::Notify>>,
 }
@@ -153,6 +155,7 @@ struct CheckpointScanOutput {
 
 struct CheckpointScanner<'a> {
     root: &'a ConfinedRoot,
+    range_reader: &'a evertrace_capture::confined_read::ConfinedRangeReader<'a>,
     relative: &'a Path,
     identity: ConfinedFileIdentity,
     current: &'a SessionImportCurrent,
@@ -292,14 +295,8 @@ impl CheckpointScanner<'_> {
                         .map_err(|_| SessionImportError::Budget)?,
                 );
                 let chunk = self
-                    .root
-                    .read_range(
-                        self.relative,
-                        self.identity,
-                        self.cursor,
-                        max_len,
-                        self.deadline,
-                    )
+                    .range_reader
+                    .read_range(self.cursor, max_len, self.deadline)
                     .map_err(map_source_read)?;
                 if chunk.bytes.is_empty() && !chunk.eof {
                     return Err(SessionImportError::Changed);
@@ -312,10 +309,12 @@ impl CheckpointScanner<'_> {
                 }
             }
             let mut used = 0_usize;
+            let mut line_checks = 0_u32;
             while !self.batch.is_full() {
-                if Instant::now() >= self.deadline {
+                if (line_checks & 63) == 0 && Instant::now() >= self.deadline {
                     break;
                 }
+                line_checks = line_checks.wrapping_add(1);
                 let Some(relative_end) =
                     self.pending[used..].iter().position(|byte| *byte == b'\n')
                 else {
@@ -436,8 +435,8 @@ impl CheckpointScanner<'_> {
                 && Instant::now() < self.deadline
             {
                 let probe = self
-                    .root
-                    .read_range(self.relative, self.identity, self.cursor, 1, self.deadline)
+                    .range_reader
+                    .read_range(self.cursor, 1, self.deadline)
                     .map_err(map_source_read)?;
                 if probe.bytes.is_empty() && !probe.eof {
                     return Err(SessionImportError::Changed);
@@ -550,7 +549,34 @@ impl SessionImportWorker {
             next_session: Arc::new(Mutex::new(None)),
             operation_config: None,
             config: None,
+            cached_device_key: Arc::new(std::sync::OnceLock::new()),
+            cas_initialized: Arc::new(std::sync::OnceLock::new()),
         })
+    }
+
+    fn load_device_key(&self) -> Result<DeviceKey, SessionImportError> {
+        if let Some(key) = self.cached_device_key.get() {
+            return Ok(key.clone());
+        }
+        let key = DeviceKeyStore::new(self.runtime.device_key_dir.clone())
+            .load()
+            .map_err(|_| SessionImportError::Persistence)?;
+        let _ = self.cached_device_key.set(key.clone());
+        Ok(key)
+    }
+
+    fn new_ingestor(&self) -> Result<EvidenceIngestor, SessionImportError> {
+        let mut ingestor = EvidenceIngestor::new(
+            self.runtime.clone(),
+            self.writer.clone(),
+            self.runtime.effective_config_hash,
+            "session_import_v1",
+        )
+        .map_err(|_| SessionImportError::Persistence)?;
+        if let Some(config) = &self.operation_config {
+            ingestor = ingestor.with_operation_config(Arc::clone(config));
+        }
+        Ok(ingestor)
     }
 
     pub async fn process_checkpoint(
@@ -581,7 +607,7 @@ impl SessionImportWorker {
             return Err(SessionImportError::Budget);
         }
         let budget = SessionImportBudget {
-            max_work_time: budget.max_work_time.min(Duration::from_millis(250)),
+            max_work_time: budget.max_work_time.min(Duration::from_millis(1000)),
             ..budget
         };
         let context = match context {
@@ -642,9 +668,7 @@ impl SessionImportWorker {
                 return Err(error);
             }
         };
-        let key = DeviceKeyStore::new(self.runtime.device_key_dir.clone())
-            .load()
-            .map_err(|_| SessionImportError::Persistence)?;
+        let key = self.load_device_key()?;
         let import_range = if pending_ranges.is_empty() {
             None
         } else {
@@ -673,12 +697,15 @@ impl SessionImportWorker {
                 .await;
             return Ok(CheckpointOutcome::WaitingAtEof);
         }
+        let reader = root
+            .open_range_reader(&relative, identity, deadline)
+            .map_err(map_source_read)?;
         // O(1) boundary check when resuming after a previously committed JSONL
         // line: every committed record ended with `\n`, so a missing newline at
         // `offset - 1` proves an in-place rewrite shifted byte offsets.
         if offset > 0 {
-            let boundary = root
-                .read_range(&relative, identity, offset - 1, 1, deadline)
+            let boundary = reader
+                .read_range(offset - 1, 1, deadline)
                 .map_err(map_source_read)?;
             if boundary.bytes.as_slice() != b"\n" {
                 self.mark_source_replaced(current, identity).await?;
@@ -710,37 +737,20 @@ impl SessionImportWorker {
         } else {
             None
         };
-        let lease = self.claim_job(&context).await?;
+        let lease = self.claim_job_and_start(&context).await?;
         let previous_revision = context.previous_revision.clone();
-        if matches!(
-            current.body_state,
-            SessionBodyState::Queued | SessionBodyState::Partial
-        ) {
-            self.advance(
-                current,
-                SessionBodyState::Importing,
-                BodyStateReason::Started,
-            )
-            .await?;
-        }
-        let mut ingestor = EvidenceIngestor::new(
-            self.runtime.clone(),
-            self.writer.clone(),
-            self.runtime.effective_config_hash,
-            "session_import_v1",
-        )
-        .map_err(|_| SessionImportError::Persistence)?;
-        if let Some(config) = &self.operation_config {
-            ingestor = ingestor.with_operation_config(Arc::clone(config));
-        }
+        let mut ingestor = self.new_ingestor()?;
         let data_dir = self
             .runtime
             .data_dir()
             .map_err(|_| SessionImportError::Persistence)?;
         let fence =
             MaintenanceFence::open(data_dir).map_err(|_| SessionImportError::Persistence)?;
-        CasStore::open(self.runtime.cas_dir.clone())
-            .map_err(|_| SessionImportError::Persistence)?;
+        if self.cas_initialized.get().is_none() {
+            CasStore::open(self.runtime.cas_dir.clone())
+                .map_err(|_| SessionImportError::Persistence)?;
+            let _ = self.cas_initialized.set(());
+        }
         let maintenance = fence
             .shared()
             .map_err(|_| SessionImportError::Persistence)?;
@@ -761,8 +771,16 @@ impl SessionImportWorker {
         };
         self.consume_body_turn(&context, import_range.kind, &pending_ranges)
             .await;
+        let cached_scope = import_scope_for_range(
+            &context,
+            &EvidenceByteRange {
+                start: import_range.start,
+                end: import_range.end,
+            },
+        )?;
         let mut scanner = CheckpointScanner {
             root: &root,
+            range_reader: &reader,
             relative: &relative,
             identity,
             current,
@@ -781,7 +799,8 @@ impl SessionImportWorker {
                 context: &context,
                 previous_revision: previous_revision.as_ref(),
                 max_records: budget.max_records,
-                records: Vec::new(),
+                records: Vec::with_capacity(budget.max_records.min(512)),
+                cached_scope,
             },
             fork_prefix,
             skipped_span: None,
@@ -805,6 +824,7 @@ impl SessionImportWorker {
         }
         scanner.scan_loop()?;
         let scanned = scanner.finish()?;
+        drop(reader);
         if scanned.records.is_empty() {
             drop(maintenance);
             return self
@@ -857,18 +877,7 @@ impl SessionImportWorker {
             }));
         }
         let current = &context.current;
-        let lease = self.claim_job(context).await?;
-        if matches!(
-            current.body_state,
-            SessionBodyState::Queued | SessionBodyState::Partial
-        ) {
-            self.advance(
-                current,
-                SessionBodyState::Importing,
-                BodyStateReason::Started,
-            )
-            .await?;
-        }
+        let lease = self.claim_job_and_start(context).await?;
         self.finish_import_handoff(
             current,
             (relative, identity),
@@ -1438,17 +1447,17 @@ impl SessionImportWorker {
             .map_err(|_| SessionImportError::Persistence)
     }
 
-    async fn claim_job(
+    async fn claim_job_and_start(
         &self,
         context: &SessionImportContext,
     ) -> Result<ClaimedImportLease, SessionImportError> {
         let current = &context.current;
         if let Some(config) = &self.config {
-            let current = config
+            let admitted = config
                 .admit()
                 .await
                 .map_err(|_| SessionImportError::Unavailable)?;
-            if current.hash() != self.runtime.effective_config_hash {
+            if admitted.hash() != self.runtime.effective_config_hash {
                 return Err(SessionImportError::Unavailable);
             }
         }
@@ -1475,11 +1484,26 @@ impl SessionImportWorker {
             attempt,
             lease_until_us,
         };
-        let command = self.import_command(
-            &current.session_id,
-            now,
-            vec![JournalPayload::JobLease(lease.clone())],
-        )?;
+        let mut payloads = vec![JournalPayload::JobLease(lease.clone())];
+        if matches!(
+            current.body_state,
+            SessionBodyState::Queued | SessionBodyState::Partial
+        ) {
+            payloads.push(JournalPayload::SessionImportEventRecorded(Box::new(
+                SessionImportEvent {
+                    source_instance_id: current.source_instance_id.clone(),
+                    session_id: current.session_id.clone(),
+                    revision: current.revision + 1,
+                    predecessor_revision: Some(current.revision),
+                    occurred_at_us: now,
+                    event: SessionImportEventKind::BodyStateAdvanced {
+                        body_state: SessionBodyState::Importing,
+                        reason: BodyStateReason::Started,
+                    },
+                },
+            )));
+        }
+        let command = self.import_command(&current.session_id, now, payloads)?;
         self.writer
             .commit_if_frontier(command, now, context.frontier)
             .await
@@ -2032,6 +2056,7 @@ struct ImportRecordBuilder<'a> {
     previous_revision: Option<&'a SourceRevision>,
     max_records: usize,
     records: Vec<(SpoolRecord, Vec<u8>)>,
+    cached_scope: (Option<String>, Option<String>),
 }
 
 impl ImportRecordBuilder<'_> {
@@ -2058,12 +2083,7 @@ impl ImportRecordBuilder<'_> {
         } else {
             SourceRevisionMode::Append
         };
-        let byte_range = EvidenceByteRange {
-            start: line_start,
-            end: line_end,
-        };
-        let (repository_instance_id, worktree_instance_id) =
-            import_scope_for_range(self.context, &byte_range)?;
+        let (repository_instance_id, worktree_instance_id) = self.cached_scope.clone();
         let mut input = capture_input(
             &self.context.current,
             line,

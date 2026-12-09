@@ -271,11 +271,12 @@ fn verify_capture_record_inner(
         || (matches!(
             body.archive_mode,
             SourceArchiveMode::Redacted | SourceArchiveMode::ExternalIndexed
-        ) && protected
-            .windows(b"[REDACTED]".len())
-            .filter(|window| *window == b"[REDACTED]")
-            .count()
-            < body.redaction_spans.len())
+        ) && !body.redaction_spans.is_empty()
+            && protected
+                .windows(b"[REDACTED]".len())
+                .filter(|window| *window == b"[REDACTED]")
+                .count()
+                < body.redaction_spans.len())
     {
         return Err(IngestError::CasMismatch);
     }
@@ -314,17 +315,25 @@ fn verify_capture_record_inner(
         &body.source_record_identity,
     )
     .map_err(|_| IngestError::InvalidRecord)?;
-    let surface_filtered = match body.source_kind {
-        evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl => {
-            sanitize_pi_payload_for_surface(&protected)
+    let skip_surface_sanitize = body.archive_mode == SourceArchiveMode::ExternalIndexed
+        && (!body.surface_eligible
+            || body.unsupported_record_classification.is_some()
+            || !body.redaction_spans.is_empty());
+    let surface_filtered = if skip_surface_sanitize {
+        None
+    } else {
+        match body.source_kind {
+            evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl => {
+                sanitize_pi_payload_for_surface(&protected)
+            }
+            evertrace_domain::evidence::EvidenceSourceKind::AgySessionJsonl => {
+                evertrace_agy::session_import::sanitize_agy_payload_for_surface_bounded(
+                    &protected,
+                    evertrace_domain::evidence::MAX_EVIDENCE_SURFACE_BYTES,
+                )
+            }
+            _ => None,
         }
-        evertrace_domain::evidence::EvidenceSourceKind::AgySessionJsonl => {
-            evertrace_agy::session_import::sanitize_agy_payload_for_surface_bounded(
-                &protected,
-                evertrace_domain::evidence::MAX_EVIDENCE_SURFACE_BYTES,
-            )
-        }
-        _ => None,
     };
     let display_bytes = surface_filtered.as_deref().unwrap_or(&protected);
     let receipt = SourceReceipt {

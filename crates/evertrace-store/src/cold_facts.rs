@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs,
     hash::Hash,
     os::unix::fs::MetadataExt as _,
@@ -7,7 +7,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -47,6 +47,78 @@ type SessionEpisodesCacheKey = (String, u64, u64);
 type SessionEpisodesCacheVal = Arc<(Vec<SessionReceiptSummary>, HashSet<SourceObservationId>)>;
 type ArchiveScopesCacheKey = (String, Option<u64>, Option<u64>, u64);
 type ArchiveScopesCacheVal = (u64, Vec<ReceiptScopeEntry>);
+type SegReceiptsCacheKey = String;
+
+const MAX_IDLE_SUMMARY_CACHE_RECEIPTS: usize = 250_000;
+
+struct SegReceiptsCacheVal {
+    max_db_seq: u64,
+    receipts: BTreeMap<SourceReceiptId, (Arc<SourceReceipt>, u64)>,
+}
+
+#[derive(Clone)]
+struct CompactIdleReceipt {
+    repo: Option<RepositoryId>,
+    wt: Option<WorktreeId>,
+    obs_id: SourceObservationId,
+    recorded_at_us: i64,
+    is_msg: bool,
+}
+
+#[derive(Default)]
+struct IdleSummaryDbCache {
+    max_db_seq: u64,
+    by_receipt: HashMap<SourceReceiptId, CompactIdleReceipt>,
+    summary: SourceReceiptIdleSummary,
+    obs_times: HashMap<SourceObservationId, i64>,
+}
+
+impl IdleSummaryDbCache {
+    fn fold_item(
+        summary: &mut SourceReceiptIdleSummary,
+        obs_times: &mut HashMap<SourceObservationId, i64>,
+        item: &CompactIdleReceipt,
+    ) {
+        if (item.repo, item.wt) != (None, None) {
+            summary
+                .scoped
+                .entry((item.repo, item.wt))
+                .and_modify(|t| *t = (*t).max(item.recorded_at_us))
+                .or_insert(item.recorded_at_us);
+        }
+        if let Some(r) = item.repo {
+            summary
+                .repositories
+                .entry(r)
+                .and_modify(|t| *t = (*t).max(item.recorded_at_us))
+                .or_insert(item.recorded_at_us);
+        }
+        if let Some(w) = item.wt {
+            summary
+                .worktrees
+                .entry(w)
+                .and_modify(|t| *t = (*t).max(item.recorded_at_us))
+                .or_insert(item.recorded_at_us);
+        }
+        if item.is_msg
+            && let (Some(r), Some(w)) = (item.repo, item.wt)
+        {
+            summary.source_scopes.insert((r, w));
+        }
+        obs_times
+            .entry(item.obs_id)
+            .and_modify(|t| *t = (*t).max(item.recorded_at_us))
+            .or_insert(item.recorded_at_us);
+    }
+
+    fn recompute_aggregates(&mut self) {
+        self.summary = SourceReceiptIdleSummary::default();
+        self.obs_times.clear();
+        for item in self.by_receipt.values() {
+            Self::fold_item(&mut self.summary, &mut self.obs_times, item);
+        }
+    }
+}
 
 struct BoundedLru<K, V, const CAP: usize>(Mutex<VecDeque<(K, V)>>);
 
@@ -79,6 +151,18 @@ impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
             }
         }
     }
+
+    fn put_if_epoch(&self, key: K, value: V, cache_epoch: &AtomicU64, expected_epoch: u64) {
+        if let Ok(mut cache) = self.0.lock()
+            && cache_epoch.load(Ordering::Acquire) == expected_epoch
+        {
+            cache.retain(|(k, _)| k != &key);
+            cache.push_front((key, value));
+            while cache.len() > CAP {
+                cache.pop_back();
+            }
+        }
+    }
 }
 
 /// Lazy read-only WAL connection shared by offloaded cold fact maps in `StoreState`.
@@ -88,8 +172,11 @@ pub(crate) struct ColdBacking {
     db_path: PathBuf,
     file_identity: (u64, u64),
     conn: Mutex<Option<Connection>>,
+    cache_epoch: AtomicU64,
     session_episodes_cache: BoundedLru<SessionEpisodesCacheKey, SessionEpisodesCacheVal, 2>,
     archive_scopes_cache: BoundedLru<ArchiveScopesCacheKey, ArchiveScopesCacheVal, 16>,
+    seg_receipts_cache: BoundedLru<SegReceiptsCacheKey, Arc<Mutex<SegReceiptsCacheVal>>, 32>,
+    idle_summary_cache: Mutex<Option<IdleSummaryDbCache>>,
 }
 
 impl ColdBacking {
@@ -98,17 +185,29 @@ impl ColdBacking {
             db_path,
             file_identity,
             conn: Mutex::new(None),
+            cache_epoch: AtomicU64::new(0),
             session_episodes_cache: BoundedLru::new(),
             archive_scopes_cache: BoundedLru::new(),
+            seg_receipts_cache: BoundedLru::new(),
+            idle_summary_cache: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn invalidate_scan_caches(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::SeqCst);
+        self.session_episodes_cache.clear();
+        self.archive_scopes_cache.clear();
+        self.seg_receipts_cache.clear();
+        if let Ok(mut guard) = self.idle_summary_cache.lock() {
+            *guard = None;
+        }
     }
 
     pub(crate) fn close_connection(&self) {
         if let Ok(mut guard) = self.conn.lock() {
             guard.take();
         }
-        self.session_episodes_cache.clear();
-        self.archive_scopes_cache.clear();
+        self.invalidate_scan_caches();
     }
 
     pub(crate) fn get_cached_session_episodes(
@@ -161,8 +260,10 @@ impl ColdBacking {
             .map_err(|_| StoreError::Io)?;
             conn.busy_timeout(COLD_READ_BUSY_TIMEOUT)
                 .map_err(|_| StoreError::Io)?;
+            conn.set_prepared_statement_cache_capacity(64);
             conn.execute_batch(
-                "PRAGMA query_only = ON; PRAGMA cache_size = -4096; PRAGMA mmap_size = 0;",
+                "PRAGMA query_only = ON; PRAGMA cache_size = -8192; \
+                 PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;",
             )
             .map_err(|_| StoreError::Io)?;
             register_payload_functions(&conn)?;
@@ -390,18 +491,19 @@ where
         let row_id = V::row_id(*key);
         backing
             .with_conn(|conn| {
-                let row: Option<(String, Vec<u8>)> = conn
-                    .query_row(
+                let mut stmt = conn
+                    .prepare_cached(
                         "SELECT payload_json, source_event_seq FROM object_rows WHERE row_id = ?1",
-                        params![row_id],
-                        |row| {
-                            let json = decode_payload_value(
-                                row.get_ref(0).map_err(|_| rusqlite::Error::InvalidQuery)?,
-                            )
-                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                            Ok((json, row.get(1)?))
-                        },
                     )
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let row: Option<(String, Vec<u8>)> = stmt
+                    .query_row(params![row_id], |row| {
+                        let json = decode_payload_value(
+                            row.get_ref(0).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        )
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                        Ok((json, row.get(1)?))
+                    })
                     .optional()
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 let Some((json, seq_blob)) = row else {
@@ -483,12 +585,13 @@ where
         let row_id = V::row_id(*key);
         backing
             .with_conn(|conn| {
-                let exists: bool = conn
-                    .query_row(
+                let mut stmt = conn
+                    .prepare_cached(
                         "SELECT EXISTS(SELECT 1 FROM object_rows WHERE row_id = ?1 LIMIT 1)",
-                        params![row_id],
-                        |row| row.get(0),
                     )
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let exists: bool = stmt
+                    .query_row(params![row_id], |row| row.get(0))
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 Ok(exists)
             })
@@ -505,12 +608,14 @@ where
         if self.overlay.is_empty() {
             return backing
                 .with_conn(|conn| {
-                    let exists: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM object_rows WHERE row_id >= ?1 AND row_id < ?2 LIMIT 1)",
-                            params![V::ROW_ID_PREFIX, V::ROW_ID_END],
-                            |row| row.get(0),
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM object_rows \
+                             WHERE row_id >= ?1 AND row_id < ?2 LIMIT 1)",
                         )
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                    let exists: bool = stmt
+                        .query_row(params![V::ROW_ID_PREFIX, V::ROW_ID_END], |row| row.get(0))
                         .map_err(|_| StoreError::StoreCorrupt)?;
                     Ok(!exists)
                 })
@@ -529,12 +634,13 @@ where
         };
         let db_count = backing
             .with_conn(|conn| {
-                let count: i64 = conn
-                    .query_row(
+                let mut stmt = conn
+                    .prepare_cached(
                         "SELECT COUNT(*) FROM object_rows WHERE row_id >= ?1 AND row_id < ?2",
-                        params![V::ROW_ID_PREFIX, V::ROW_ID_END],
-                        |row| row.get(0),
                     )
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let count: i64 = stmt
+                    .query_row(params![V::ROW_ID_PREFIX, V::ROW_ID_END], |row| row.get(0))
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 Ok(usize::try_from(count).unwrap_or(0))
             })
@@ -545,7 +651,9 @@ where
         let mut adjusted = db_count as isize;
         let _ = backing.with_conn(|conn| {
             let mut stmt = conn
-                .prepare("SELECT EXISTS(SELECT 1 FROM object_rows WHERE row_id = ?1 LIMIT 1)")
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM object_rows WHERE row_id = ?1 LIMIT 1)",
+                )
                 .map_err(|_| StoreError::StoreCorrupt)?;
             for (key, entry) in &self.overlay {
                 let row_id = V::row_id(*key);
@@ -605,7 +713,7 @@ where
         if let Some(backing) = &self.backing {
             let _ = backing.with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT task_id, MAX(source_event_seq) FROM object_rows \
                          WHERE object_kind = ?1 AND task_id IS NOT NULL GROUP BY task_id",
                     )
@@ -783,7 +891,7 @@ impl ColdFactMap<SourceReceipt> {
         if let Some(backing) = &self.backing {
             let _ = backing.with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT row_id, payload_json, source_event_seq FROM object_rows \
                          WHERE object_kind = 'source_receipt' AND session_id = ?1",
                     )
@@ -861,7 +969,7 @@ impl ColdFactMap<SourceReceipt> {
             let mut timed_out = false;
             backing.with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT row_id, payload_json, source_event_seq FROM object_rows \
                          WHERE object_kind = 'source_receipt' AND session_id = ?1",
                     )
@@ -1065,7 +1173,7 @@ impl ColdFactMap<SourceReceipt> {
         if let Some(backing) = &self.backing {
             let _ = backing.with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT DISTINCT session_id FROM object_rows \
                          WHERE object_kind = 'source_receipt' AND session_id IS NOT NULL",
                     )
@@ -1102,7 +1210,7 @@ impl ColdFactMap<SourceReceipt> {
         if let Some(backing) = &self.backing {
             let _ = backing.with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT DISTINCT repository_id FROM object_rows \
                          WHERE object_kind = 'source_receipt' AND repository_id IS NOT NULL",
                     )
@@ -1131,6 +1239,18 @@ impl ColdFactMap<SourceReceipt> {
         &self,
         session_id: &str,
     ) -> Vec<(Arc<SourceReceipt>, u64)> {
+        #[derive(Deserialize)]
+        struct SegProbeValue {
+            observation_role: ObservationRole,
+            #[serde(default)]
+            close_watermark: Option<serde::de::IgnoredAny>,
+            #[serde(default)]
+            lifecycle: Option<serde::de::IgnoredAny>,
+        }
+        #[derive(Deserialize)]
+        struct SegProbeEnvelope {
+            value: SegProbeValue,
+        }
         let keep_for_seg = |receipt: &SourceReceipt| {
             receipt.source_session_ref == session_id
                 && receipt.task_id.is_none()
@@ -1138,23 +1258,28 @@ impl ColdFactMap<SourceReceipt> {
                     && receipt.close_watermark.is_none()
                     && receipt.lifecycle.is_none())
         };
+        let is_skipped_state_probe = |json: &str| -> Result<bool, StoreError> {
+            if !json.contains("\"state_probe\"") {
+                return Ok(false);
+            }
+            let probe: SegProbeEnvelope =
+                serde_json::from_str(json).map_err(|_| StoreError::StoreCorrupt)?;
+            Ok(probe.value.observation_role == ObservationRole::StateProbe
+                && probe.value.close_watermark.is_none()
+                && probe.value.lifecycle.is_none())
+        };
         let mut merged = BTreeMap::<SourceReceiptId, (Arc<SourceReceipt>, u64)>::new();
         if let Some(backing) = &self.backing {
-            #[derive(Deserialize)]
-            struct SegProbeValue {
-                observation_role: ObservationRole,
-                #[serde(default)]
-                close_watermark: Option<serde_json::Value>,
-                #[serde(default)]
-                lifecycle: Option<serde_json::Value>,
-            }
-            #[derive(Deserialize)]
-            struct SegProbeEnvelope {
-                value: SegProbeValue,
-            }
-            let _ = backing.with_conn(|conn| {
+            let key = session_id.to_owned();
+            let epoch = backing.cache_epoch.load(Ordering::SeqCst);
+            let cached = backing.seg_receipts_cache.get(&key);
+            let full_scan = |conn: &Connection| -> Result<SegReceiptsCacheVal, StoreError> {
+                let mut entry = SegReceiptsCacheVal {
+                    max_db_seq: 0,
+                    receipts: BTreeMap::new(),
+                };
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT row_id, payload_json, source_event_seq FROM object_rows \
                          WHERE object_kind = 'source_receipt' AND session_id = ?1 \
                            AND task_id IS NULL",
@@ -1165,25 +1290,82 @@ impl ColdFactMap<SourceReceipt> {
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
                     let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+                    let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
+                    let seq = seq_from_blob(&seq_blob)?;
+                    entry.max_db_seq = entry.max_db_seq.max(seq);
                     let json = decode_payload_value(
                         row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
                     )?;
-                    let probe: SegProbeEnvelope =
-                        serde_json::from_str(&json).map_err(|_| StoreError::StoreCorrupt)?;
-                    if probe.value.observation_role == ObservationRole::StateProbe
-                        && probe.value.close_watermark.is_none()
-                        && probe.value.lifecycle.is_none()
-                    {
+                    if is_skipped_state_probe(&json)? {
                         continue;
                     }
-                    let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
                     if let Some(id) = SourceReceipt::parse_row_id(&row_id) {
                         let receipt = SourceReceipt::decode_payload(&json)?;
-                        let seq = seq_from_blob(&seq_blob)?;
                         if keep_for_seg(&receipt) {
-                            merged.insert(id, (Arc::new(receipt), seq));
+                            entry.receipts.insert(id, (Arc::new(receipt), seq));
                         }
                     }
+                }
+                Ok(entry)
+            };
+            let _ = backing.with_conn(|conn| {
+                if let Some(entry_arc) = cached
+                    && backing.cache_epoch.load(Ordering::SeqCst) == epoch
+                {
+                    let mut entry = entry_arc.lock().map_err(|_| StoreError::StoreCorrupt)?;
+                    let since_seq = entry.max_db_seq;
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT row_id, payload_json, source_event_seq FROM object_rows \
+                             WHERE object_kind = 'source_receipt' AND session_id = ?1 \
+                               AND task_id IS NULL AND source_event_seq > ?2",
+                        )
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                    let since_bytes = since_seq.to_be_bytes();
+                    let mut rows = stmt
+                        .query(params![session_id, since_bytes.as_slice()])
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                    let mut updated_receipts = entry.receipts.clone();
+                    let mut max_seq = entry.max_db_seq;
+                    while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+                        let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+                        let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
+                        let seq = seq_from_blob(&seq_blob)?;
+                        max_seq = max_seq.max(seq);
+                        let json = decode_payload_value(
+                            row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
+                        )?;
+                        if is_skipped_state_probe(&json)? {
+                            if let Some(id) = SourceReceipt::parse_row_id(&row_id) {
+                                updated_receipts.remove(&id);
+                            }
+                            continue;
+                        }
+                        if let Some(id) = SourceReceipt::parse_row_id(&row_id) {
+                            let receipt = SourceReceipt::decode_payload(&json)?;
+                            if keep_for_seg(&receipt) {
+                                updated_receipts.insert(id, (Arc::new(receipt), seq));
+                            } else {
+                                updated_receipts.remove(&id);
+                            }
+                        }
+                    }
+                    if backing.cache_epoch.load(Ordering::SeqCst) == epoch {
+                        entry.max_db_seq = max_seq;
+                        entry.receipts = updated_receipts.clone();
+                        merged = updated_receipts;
+                    } else {
+                        merged = full_scan(conn)?.receipts;
+                    }
+                } else {
+                    let entry = full_scan(conn)?;
+                    merged = entry.receipts.clone();
+                    backing.seg_receipts_cache.put_if_epoch(
+                        key,
+                        Arc::new(Mutex::new(entry)),
+                        &backing.cache_epoch,
+                        epoch,
+                    );
                 }
                 Ok(())
             });
@@ -1286,13 +1468,125 @@ impl ColdFactMap<SourceReceipt> {
             value: ReceiptIdleFields,
         }
         let backing = self.backing.as_ref().ok_or(StoreError::StoreCorrupt)?;
+        let epoch = backing.cache_epoch.load(Ordering::SeqCst);
+        let mut cached_summary: Option<SourceReceiptIdleSummary> = None;
+        let fall_back_uncached = backing.with_conn(|conn| {
+            if backing.cache_epoch.load(Ordering::SeqCst) != epoch {
+                return Ok(true);
+            }
+            let mut guard = backing
+                .idle_summary_cache
+                .lock()
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            if guard
+                .as_ref()
+                .is_some_and(|c| c.by_receipt.len() >= MAX_IDLE_SUMMARY_CACHE_RECEIPTS)
+            {
+                *guard = None;
+                return Ok(true);
+            }
+            let cache = guard.get_or_insert_with(IdleSummaryDbCache::default);
+            let since_seq =
+                (cache.max_db_seq > 0 || !cache.by_receipt.is_empty()).then_some(cache.max_db_seq);
+            let mut stmt = if since_seq.is_some() {
+                conn.prepare_cached(
+                    "SELECT row_id, repository_id, worktree_id, payload_json, source_event_seq \
+                     FROM object_rows WHERE row_id >= ?1 AND row_id < ?2 \
+                       AND source_event_seq > ?3",
+                )
+            } else {
+                conn.prepare_cached(
+                    "SELECT row_id, repository_id, worktree_id, payload_json, source_event_seq \
+                     FROM object_rows WHERE row_id >= ?1 AND row_id < ?2",
+                )
+            }
+            .map_err(|_| StoreError::StoreCorrupt)?;
+            let since_bytes = since_seq.unwrap_or(0).to_be_bytes();
+            let mut rows = if since_seq.is_some() {
+                stmt.query(params![
+                    SourceReceipt::ROW_ID_PREFIX,
+                    SourceReceipt::ROW_ID_END,
+                    since_bytes.as_slice()
+                ])
+            } else {
+                stmt.query(params![
+                    SourceReceipt::ROW_ID_PREFIX,
+                    SourceReceipt::ROW_ID_END
+                ])
+            }
+            .map_err(|_| StoreError::StoreCorrupt)?;
+            let mut cached_repo: (Option<String>, Option<RepositoryId>) = (None, None);
+            let mut cached_wt: (Option<String>, Option<WorktreeId>) = (None, None);
+            let mut needs_recompute = false;
+            while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+                let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+                let receipt_id =
+                    SourceReceipt::parse_row_id(&row_id).ok_or(StoreError::StoreCorrupt)?;
+                let repo_str: Option<String> = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                let wt_str: Option<String> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
+                let json =
+                    decode_payload_value(row.get_ref(3).map_err(|_| StoreError::StoreCorrupt)?)?;
+                let seq_blob: Vec<u8> = row.get(4).map_err(|_| StoreError::StoreCorrupt)?;
+                let seq = seq_from_blob(&seq_blob)?;
+                cache.max_db_seq = cache.max_db_seq.max(seq);
+                let fields = serde_json::from_str::<ReceiptIdleEnvelope>(&json)
+                    .map_err(|_| StoreError::StoreCorrupt)?
+                    .value;
+                let repo = parse_cached_opt_id(&mut cached_repo, repo_str)?;
+                let wt = parse_cached_opt_id(&mut cached_wt, wt_str)?;
+                let obs_id = SourceObservationId::from_str(&fields.source_observation_id)
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let is_msg = matches!(
+                    fields.source_kind.as_str(),
+                    "codex_session_jsonl" | "pi_session_jsonl" | "agy_session_jsonl"
+                ) && fields.observation_role == "message";
+                let item = CompactIdleReceipt {
+                    repo,
+                    wt,
+                    obs_id,
+                    recorded_at_us: fields.recorded_at_us,
+                    is_msg,
+                };
+                if cache.by_receipt.insert(receipt_id, item.clone()).is_some() {
+                    needs_recompute = true;
+                } else if !needs_recompute {
+                    IdleSummaryDbCache::fold_item(&mut cache.summary, &mut cache.obs_times, &item);
+                }
+                if cache.by_receipt.len() > MAX_IDLE_SUMMARY_CACHE_RECEIPTS {
+                    *guard = None;
+                    return Ok(true);
+                }
+            }
+            if backing.cache_epoch.load(Ordering::SeqCst) != epoch {
+                *guard = None;
+                return Ok(true);
+            }
+            if needs_recompute {
+                cache.recompute_aggregates();
+            }
+            let mut out = cache.summary.clone();
+            for &obs_id in wanted_observations {
+                if let Some(&ts) = cache.obs_times.get(&obs_id) {
+                    out.local_obs_times.insert(obs_id, ts);
+                }
+            }
+            cached_summary = Some(out);
+            Ok(false)
+        })?;
+        if !fall_back_uncached && let Some(out) = cached_summary {
+            summary = out;
+            for (receipt, _) in self.overlay.values().flatten() {
+                record_receipt(&mut summary, receipt)?;
+            }
+            return Ok(summary);
+        }
         let wanted_strings = wanted_observations
             .iter()
             .map(ToString::to_string)
             .collect::<HashSet<_>>();
         backing.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT repository_id, worktree_id, payload_json FROM object_rows \
                      WHERE row_id >= ?1 AND row_id < ?2",
                 )
@@ -1382,7 +1676,7 @@ where
         let stmt = if chunk.len() == COLD_IN_CHUNK_SIZE {
             if full_stmt.is_none() {
                 full_stmt = Some(
-                    conn.prepare(&full_sql)
+                    conn.prepare_cached(&full_sql)
                         .map_err(|_| StoreError::StoreCorrupt)?,
                 );
             }
@@ -1392,7 +1686,9 @@ where
                 "SELECT {select_cols} FROM object_rows WHERE row_id IN ({})",
                 in_placeholders(chunk.len())
             );
-            tail_stmt = conn.prepare(&sql).map_err(|_| StoreError::StoreCorrupt)?;
+            tail_stmt = conn
+                .prepare_cached(&sql)
+                .map_err(|_| StoreError::StoreCorrupt)?;
             &mut tail_stmt
         };
         let mut rows = stmt
@@ -1459,7 +1755,9 @@ where
                     V::ROW_ID_PREFIX,
                 ),
             };
-            let mut stmt = conn.prepare(sql).map_err(|_| StoreError::StoreCorrupt)?;
+            let mut stmt = conn
+                .prepare_cached(sql)
+                .map_err(|_| StoreError::StoreCorrupt)?;
             let mut rows = stmt
                 .query(params![bound_start, V::ROW_ID_END, COLD_SCAN_CHUNK_SIZE])
                 .map_err(|_| StoreError::StoreCorrupt)?;
@@ -1624,7 +1922,9 @@ impl ColdDirtyMap {
                         start,
                     ),
                 };
-                let mut stmt = conn.prepare(sql).map_err(|_| StoreError::StoreCorrupt)?;
+                let mut stmt = conn
+                    .prepare_cached(sql)
+                    .map_err(|_| StoreError::StoreCorrupt)?;
                 let mut rows = stmt
                     .query(params![bound_start, end, COLD_SCAN_CHUNK_SIZE])
                     .map_err(|_| StoreError::StoreCorrupt)?;
@@ -1692,17 +1992,20 @@ impl ColdDirtyMap {
         let obs_start = format!("{base}68:");
         let obs_end = format!("{base}68;");
         let hi_end = format!("{base}:");
-        let exists: bool = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT EXISTS(\
                    SELECT 1 FROM object_rows WHERE row_id >= ?1 AND row_id < ?2 \
                    UNION ALL \
                    SELECT 1 FROM object_rows WHERE row_id >= ?3 AND row_id < ?4 \
                    LIMIT 1\
                  )",
-                params![lo_start, obs_start, obs_end, hi_end],
-                |row| row.get(0),
             )
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let exists: bool = stmt
+            .query_row(params![lo_start, obs_start, obs_end, hi_end], |row| {
+                row.get(0)
+            })
             .map_err(|_| StoreError::StoreCorrupt)?;
         Ok(exists)
     }
@@ -1730,7 +2033,7 @@ impl ColdDirtyMap {
         let chunk = (limit.max(16) * 2).min(256) as i64;
         loop {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT row_id, payload_json FROM object_rows \
                      WHERE row_id >= ?1 AND row_id < ?2 ORDER BY row_id LIMIT ?3",
                 )
@@ -1901,7 +2204,7 @@ impl ColdDirtyMap {
             let (start, end) = dirty_target_prefix_bounds(kind, target_id);
             let _ = backing.with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT row_id, payload_json, source_event_seq FROM object_rows \
                          WHERE row_id >= ?1 AND row_id < ?2 ORDER BY row_id",
                     )

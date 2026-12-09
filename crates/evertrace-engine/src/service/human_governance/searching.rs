@@ -307,6 +307,8 @@ impl HumanGovernanceService {
         let authority = crate::repository::RepositoryReadAuthority::retained(report);
         let mut authorized = Vec::with_capacity(candidates.len());
         let mut restricted = false;
+        let mut per_candidate_rows = Vec::with_capacity(candidates.len());
+        let mut unique_matched = BTreeMap::<&str, &ObjectRow>::new();
         for candidate in candidates {
             let target_ref = match candidate.row_variant {
                 SearchCandidateVariant::EvidenceSurface => candidate.source_ref.as_str(),
@@ -325,24 +327,38 @@ impl HumanGovernanceService {
                     matched_by_id.insert(row.row_id.as_str(), row);
                 }
             }
-            let matched_rows = matched_by_id.into_values().collect::<Vec<_>>();
+            for (&row_id, &row) in &matched_by_id {
+                unique_matched.insert(row_id, row);
+            }
+            per_candidate_rows.push((candidate, matched_by_id.into_values().collect::<Vec<_>>()));
+        }
+        let union_rows = unique_matched.into_values().collect::<Vec<_>>();
+        let batch = crate::search::detail::assess_source_access_batch(
+            &self.writer,
+            &authority,
+            &rows,
+            &union_rows,
+            &index,
+            deadline,
+        )
+        .await
+        .map_err(|_| HumanGovernanceError::Store)?;
+        for (candidate, matched_rows) in per_candidate_rows {
             if matched_rows.is_empty() {
                 restricted = true;
                 continue;
             }
-            match crate::search::detail::check_source_access_split(
-                &self.writer,
-                &authority,
-                &rows,
-                &matched_rows,
-                &matched_rows,
-                Some(&index),
-                deadline,
-            )
-            .await
-            {
-                Ok(()) => authorized.push(candidate.clone()),
-                Err(_) => restricted = true,
+            let is_blocked = matched_rows.iter().any(|row| {
+                batch.blocked_source_rows.contains(&row.row_id)
+                    || batch
+                        .row_scopes
+                        .get(&row.row_id)
+                        .is_some_and(|repos| !repos.is_disjoint(&batch.blocked_repositories))
+            });
+            if is_blocked {
+                restricted = true;
+            } else {
+                authorized.push(candidate.clone());
             }
         }
         Ok((authorized, restricted))

@@ -81,17 +81,35 @@ fn decoder_dict_v1() -> &'static DecoderDictionary<'static> {
 
 thread_local! {
     static DICT_V1_COMPRESSOR: RefCell<Option<Compressor<'static>>> = const { RefCell::new(None) };
+    static DICT_V1_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static DICT_V1_DECOMPRESSOR: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
     static PLAIN_DECOMPRESSOR: RefCell<Option<Decompressor<'static>>> = const { RefCell::new(None) };
 }
 
-fn compress_dict_v1(raw: &[u8]) -> Option<Vec<u8>> {
+fn encode_dict_v1_fast(raw: &[u8], raw_len: u32) -> Option<Vec<u8>> {
     DICT_V1_COMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
             *slot = Compressor::with_prepared_dictionary(encoder_dict_v1()).ok();
         }
-        slot.as_mut()?.compress(raw).ok()
+        let compressor = slot.as_mut()?;
+        DICT_V1_SCRATCH.with(|buf_cell| {
+            let mut scratch = buf_cell.borrow_mut();
+            scratch.clear();
+            let bound = raw.len().saturating_add(raw.len() >> 6).saturating_add(128);
+            if scratch.capacity() < bound {
+                scratch.reserve(bound);
+            }
+            compressor.compress_to_buffer(raw, &mut *scratch).ok()?;
+            if HEADER_LEN + scratch.len() >= raw.len() {
+                return None;
+            }
+            let mut blob = Vec::with_capacity(HEADER_LEN + scratch.len());
+            blob.push(TAG_ZSTD_DICT_V1);
+            blob.extend_from_slice(&raw_len.to_le_bytes());
+            blob.extend_from_slice(&scratch);
+            Some(blob)
+        })
     })
 }
 
@@ -142,13 +160,8 @@ pub(crate) fn encode_payload_json(json: &str) -> Value {
         return Value::Text(json.to_owned());
     };
     if raw.len() > HEADER_LEN
-        && let Some(compressed) = compress_dict_v1(raw)
-        && HEADER_LEN + compressed.len() < raw.len()
+        && let Some(blob) = encode_dict_v1_fast(raw, raw_len)
     {
-        let mut blob = Vec::with_capacity(HEADER_LEN + compressed.len());
-        blob.push(TAG_ZSTD_DICT_V1);
-        blob.extend_from_slice(&raw_len.to_le_bytes());
-        blob.extend_from_slice(&compressed);
         return Value::Blob(blob);
     }
     Value::Text(json.to_owned())
@@ -350,5 +363,42 @@ mod tests {
                 ("obs:abc".to_owned(), json.len() as i64),
             ]
         );
+    }
+
+    #[test]
+    fn codec_scratch_roundtrips_small_incompressible_and_varying_sizes() {
+        // Below HEADER_LEN (5 B) and exact 5 B boundary stay Text unless smaller when compressed.
+        for small in ["", "abcd", "abcde"] {
+            let encoded = encode_payload_json(small);
+            assert_eq!(encoded, Value::Text(small.to_owned()));
+            assert_eq!(
+                decode_payload_value(ValueRef::Text(small.as_bytes())).unwrap(),
+                small
+            );
+        }
+
+        // Short high-entropy JSON (> HEADER_LEN = 5 B) that cannot shrink under zstd falls back to Text.
+        let incompressible = r#"{"k":"9xQ!mK2#zP7@vL4$wR"}"#;
+        assert!(incompressible.len() > HEADER_LEN);
+        let inc_val = encode_payload_json(incompressible);
+        assert_eq!(inc_val, Value::Text(incompressible.to_owned()));
+
+        let compressible = format!(
+            r#"{{"kind":"source_receipt_recorded","padding":"{}"}}"#,
+            "evertrace_".repeat(120)
+        );
+        for sample in ["ab", compressible.as_str(), incompressible, "xyz"] {
+            let encoded = encode_payload_json(sample);
+            let decoded = match &encoded {
+                Value::Text(text) => decode_payload_value(ValueRef::Text(text.as_bytes())).unwrap(),
+                Value::Blob(blob) => {
+                    assert_eq!(blob[0], TAG_ZSTD_DICT_V1);
+                    assert!(blob.len() < sample.len());
+                    decode_payload_value(ValueRef::Blob(blob)).unwrap()
+                }
+                _ => panic!("unexpected Value variant"),
+            };
+            assert_eq!(decoded, sample);
+        }
     }
 }

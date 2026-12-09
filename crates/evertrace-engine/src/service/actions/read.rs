@@ -90,16 +90,95 @@ impl McpActionService {
             .is_ok_and(|(_, parsed)| parsed == Some(expected)))
     }
 
+    async fn load_normal_search_candidate_rows(
+        &self,
+        scope: &NormalSearchScope,
+        candidates: &[SearchCandidate],
+    ) -> Result<(u64, Vec<ObjectRow>), McpServiceError> {
+        if candidates.is_empty() {
+            return Ok((scope.context.frontier, Vec::new()));
+        }
+        let mut seen = BTreeSet::new();
+        let mut identifiers = Vec::with_capacity(candidates.len());
+        let mut include_procedure_route = false;
+        let mut include_derived_candidate_rows = false;
+        for candidate in candidates {
+            if candidate.object_kind.as_deref() == Some("procedure_revision") {
+                include_procedure_route = true;
+            }
+            if matches!(
+                candidate.object_kind.as_deref(),
+                Some("operation" | "scope_effect" | "work_binding" | "attempt" | "result_evidence")
+            ) {
+                include_derived_candidate_rows = true;
+            }
+            let identifier = match candidate.row_variant {
+                SearchCandidateVariant::EvidenceSurface => candidate.source_ref.as_str(),
+                SearchCandidateVariant::Object => candidate.candidate_id.as_str(),
+            };
+            if !identifier.is_empty() && seen.insert(identifier) {
+                identifiers.push(identifier.to_owned());
+            }
+        }
+        if identifiers.is_empty() || identifiers.len() > 65 {
+            let object_snapshot = self
+                .writer
+                .project_objects()
+                .await
+                .map_err(|_| McpServiceError::Store)?;
+            return Ok((object_snapshot.frontier, object_snapshot.rows));
+        }
+        let mut scope_request = evertrace_store::ScopeCurrentRequest {
+            session: scope
+                .binding
+                .anchor
+                .as_ref()
+                .map(|anchor| anchor.session_id.clone()),
+            agent: scope
+                .binding
+                .anchor
+                .as_ref()
+                .and_then(|anchor| anchor.agent_id.clone()),
+            ..Default::default()
+        };
+        match &scope.binding.workspace {
+            evertrace_codex::binding::PublicWorkspace::Repository(id) => {
+                scope_request.repository = Some(*id);
+            }
+            evertrace_codex::binding::PublicWorkspace::Worktree(id) => {
+                scope_request.worktree = Some(*id);
+            }
+            evertrace_codex::binding::PublicWorkspace::PathHint(path) => {
+                scope_request.paths.push(path.clone());
+            }
+            evertrace_codex::binding::PublicWorkspace::Active => {}
+        }
+        let request = evertrace_store::NormalSearchCandidateRequest {
+            identifiers,
+            task_id: scope.anchor.task_id,
+            repository_id: scope.anchor.repository_id,
+            worktree_id: scope.anchor.worktree_id,
+            include_procedure_route,
+            include_derived_candidate_rows,
+        };
+        self.writer
+            .normal_search_candidate_context(&scope_request, &request)
+            .await
+            .map(|ctx| (ctx.frontier, ctx.rows))
+            .map_err(|_| McpServiceError::Store)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn expand_deep_round2(
         &self,
+        scope: &NormalSearchScope,
         search: &ProductionSearch,
         context: &SearchContext,
         llm_cfg: &evertrace_domain::config::LlmConfig,
         search_cfg: &evertrace_domain::config::SearchConfig,
         embedding_cfg: &evertrace_domain::config::EmbeddingConfig,
         repository_report: Option<&evertrace_codex::CodexCapabilities>,
-        rows: &[ObjectRow],
+        rows: &mut Vec<ObjectRow>,
         repository_context: Option<RepositoryId>,
         deadline: std::time::Instant,
         authorized_candidates: Vec<SearchCandidate>,
@@ -177,6 +256,20 @@ impl McpActionService {
             }
             let mut r2_omitted = BTreeSet::new();
             let mut r2_blocked = BTreeSet::new();
+            if let Ok((_, r2_rows)) = self
+                .load_normal_search_candidate_rows(scope, &r2_found.candidates)
+                .await
+            {
+                let mut seen_ids = rows
+                    .iter()
+                    .map(|row| row.row_id.clone())
+                    .collect::<BTreeSet<_>>();
+                for row in r2_rows {
+                    if seen_ids.insert(row.row_id.clone()) {
+                        rows.push(row);
+                    }
+                }
+            }
             let Ok(r2_authorized) = self
                 .authorize_search_candidates(
                     repository_report,
@@ -715,20 +808,16 @@ impl McpActionService {
             && found.completeness != evertrace_domain::query::RetrievalCompleteness::Unknown;
 
         if !found.candidates.is_empty() || deep_allowed {
-            let object_snapshot = self
-                .writer
-                .project_objects()
-                .await
-                .map_err(|_| McpServiceError::Store)?;
-            let frontier = object_snapshot.frontier;
-            let rows = &object_snapshot.rows;
+            let (frontier, mut rows_vec) = self
+                .load_normal_search_candidate_rows(&scope, &found.candidates)
+                .await?;
 
             // Strictly authorize Round-1 candidates before any external LLM rewrite or rerank call.
             let round1_candidates = std::mem::take(&mut found.candidates);
             let mut authorized_candidates = self
                 .authorize_search_candidates(
                     repository_report,
-                    rows,
+                    &rows_vec,
                     scope.anchor.repository_id,
                     scope.deadline,
                     round1_candidates,
@@ -740,13 +829,14 @@ impl McpActionService {
             if deep_allowed {
                 authorized_candidates = self
                     .expand_deep_round2(
+                        &scope,
                         &search,
                         &context,
                         &llm_cfg,
                         &search_cfg,
                         &embedding_cfg,
                         repository_report,
-                        rows,
+                        &mut rows_vec,
                         scope.anchor.repository_id,
                         scope.deadline,
                         authorized_candidates,
@@ -757,6 +847,7 @@ impl McpActionService {
                     )
                     .await;
             }
+            let rows = &rows_vec;
 
             crate::search::query::rerank_authorized_candidates(
                 &rerank_cfg,
@@ -920,17 +1011,15 @@ impl McpActionService {
                 .await
                 && !fallback_found.candidates.is_empty()
             {
-                let object_snapshot = self
-                    .writer
-                    .project_objects()
-                    .await
-                    .map_err(|_| McpServiceError::Store)?;
+                let (_, fallback_rows) = self
+                    .load_normal_search_candidate_rows(&scope, &fallback_found.candidates)
+                    .await?;
                 let mut fb_omitted = BTreeSet::new();
                 let mut fb_blocked = BTreeSet::new();
                 let mut authorized = self
                     .authorize_search_candidates(
                         repository_report,
-                        &object_snapshot.rows,
+                        &fallback_rows,
                         scope.anchor.repository_id,
                         scope.deadline,
                         fallback_found.candidates,
@@ -941,12 +1030,9 @@ impl McpActionService {
                 let fb_keep = usize::try_from(final_limit).unwrap_or(3).min(3);
                 authorized.truncate(fb_keep);
                 for candidate in &authorized {
-                    if let Some(mut item) = classify_search_candidate_rows(
-                        &object_snapshot.rows,
-                        &label,
-                        candidate,
-                        now,
-                    ) {
+                    if let Some(mut item) =
+                        classify_search_candidate_rows(&fallback_rows, &label, candidate, now)
+                    {
                         item.applicability = Some("dormant_fallback".into());
                         items.push(item);
                     }

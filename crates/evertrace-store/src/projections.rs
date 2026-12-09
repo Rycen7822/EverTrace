@@ -5855,6 +5855,8 @@ impl StoreState {
         let matches = |id: &str| references.contains(id);
         let mut rows = Vec::new();
 
+        let mut wanted_receipts = Vec::new();
+        let mut wanted_obs = Vec::new();
         let mut episode_revisions = BTreeSet::new();
         for reference in references {
             if matches!(
@@ -5882,18 +5884,32 @@ impl StoreState {
                     *seq,
                 )?);
             }
-            if let Ok(id) = reference.parse::<SourceReceiptId>()
-                && let Some((value, seq)) = self.source_receipts.get(&id)
+            if let Ok(id) = reference.parse::<SourceReceiptId>() {
+                wanted_receipts.push(id);
+            }
+            if let Ok(id) = reference.parse::<SourceObservationId>() {
+                wanted_obs.push(id);
+            }
+        }
+        if !wanted_receipts.is_empty() {
+            for (value, seq) in self
+                .source_receipts
+                .get_many(&wanted_receipts)?
+                .into_values()
             {
                 rows.push(source_receipt_row(value.as_ref(), seq)?);
             }
-            if let Ok(id) = reference.parse::<SourceObservationId>() {
-                if let Some((value, seq)) = self.source_observations.get(&id) {
-                    rows.push(source_observation_row(value.as_ref(), seq)?);
-                }
-                if let Some((value, seq)) = self.evidence_surfaces.get(&id) {
-                    rows.push(surface_row(id, value.as_ref(), seq)?);
-                }
+        }
+        if !wanted_obs.is_empty() {
+            for (value, seq) in self
+                .source_observations
+                .get_many(&wanted_obs)?
+                .into_values()
+            {
+                rows.push(source_observation_row(value.as_ref(), seq)?);
+            }
+            for (id, (value, seq)) in self.evidence_surfaces.get_many(&wanted_obs)? {
+                rows.push(surface_row(id, value.as_ref(), seq)?);
             }
         }
         for (id, (value, seq)) in &self.repositories {
@@ -12863,11 +12879,15 @@ impl StoreState {
     /// (the candidate rows plus their referenced `source_observation`, `source_receipt`,
     /// `session_import_current`, `task`, `worktree`, and `repository` rows), so WebUI
     /// `/api/search` point-fetches ~20–120 rows instead of scanning all 339K `object_rows`.
-    pub(crate) fn web_search_candidate_row_ids(&self, references: &[String]) -> Vec<String> {
+    pub(crate) fn web_search_candidate_row_ids(
+        &self,
+        references: &[String],
+    ) -> Result<Vec<String>, StoreError> {
         let mut row_ids = BTreeSet::<String>::new();
         let mut obs_ids = BTreeSet::<SourceObservationId>::new();
         let mut rec_ids = BTreeSet::<SourceReceiptId>::new();
         let mut task_ids = BTreeSet::<TaskId>::new();
+        let mut need_obs_receipts = false;
 
         for current in self.session_imports.values() {
             row_ids.insert(format!(
@@ -12959,6 +12979,9 @@ impl StoreState {
                 && let Some((digest, _)) = self.synthesis.digests.get(&digest_id)
             {
                 row_ids.insert(format!("object:work:semantic_digest:{digest_id}"));
+                if digest.source_target.is_some() {
+                    need_obs_receipts = true;
+                }
                 for r in &digest.selected_direct_refs {
                     if let Ok(oid) = r.parse::<SourceObservationId>() {
                         obs_ids.insert(oid);
@@ -13021,24 +13044,32 @@ impl StoreState {
             }
         }
 
-        for obs_id in obs_ids {
+        let obs_vec = obs_ids.iter().copied().collect::<Vec<_>>();
+        for obs_id in &obs_vec {
             row_ids.insert(format!("object:evidence:source_observation:{obs_id}"));
-            if let Some((obs, _)) = self.source_observations.get(&obs_id) {
+        }
+        if need_obs_receipts && !obs_vec.is_empty() {
+            let obs_map = self.source_observations.get_many(&obs_vec)?;
+            for (obs, _) in obs_map.values() {
                 rec_ids.insert(obs.source_receipt_ref);
             }
         }
-        for rec_id in rec_ids {
-            row_ids.insert(format!("object:evidence:source_receipt:{rec_id}"));
-            if let Some((rec, _)) = self.source_receipts.get(&rec_id)
-                && let Some(tid) = rec.task_id
-            {
-                task_ids.insert(tid);
+        if !rec_ids.is_empty() {
+            let rec_vec = rec_ids.iter().copied().collect::<Vec<_>>();
+            for rec_id in &rec_vec {
+                row_ids.insert(format!("object:evidence:source_receipt:{rec_id}"));
+            }
+            let rec_map = self.source_receipts.get_many(&rec_vec)?;
+            for (rec, _) in rec_map.values() {
+                if let Some(tid) = rec.task_id {
+                    task_ids.insert(tid);
+                }
             }
         }
         for task_id in task_ids {
             row_ids.insert(format!("object:work:task:{task_id}"));
         }
-        row_ids.into_iter().collect()
+        Ok(row_ids.into_iter().collect())
     }
 
     pub(crate) fn can_commit_incrementally(
@@ -13296,7 +13327,7 @@ impl StoreState {
                                 .get(value.source_instance_id.as_str())
                                 .and_then(|values| values.revisions.get(&value.source_revision))
                         });
-                        let mut receipt: Option<&SourceReceipt> = None;
+                        let mut receipts = Vec::new();
                         for cmd_event in command.events() {
                             let JournalPayload::SourceReceiptRecorded(rec) = &cmd_event.payload
                             else {
@@ -13304,25 +13335,21 @@ impl StoreState {
                             };
                             if rec.source_instance_id == value.source_instance_id
                                 && rec.source_revision == value.source_revision
-                                && receipt.replace(rec.as_ref()).is_some()
                             {
-                                return Err(StoreError::InvalidInput);
+                                receipts.push(rec.as_ref());
                             }
                         }
                         let metadata = session_import_current_for_source(
                             &self.session_imports,
                             value.source_instance_id.as_str(),
                         );
-                        validate_split_receipt_scope(
+                        validate_source_ingest_watermark_batch(
                             value,
-                            receipt,
+                            &receipts,
+                            current,
                             metadata,
                             &self.worktree_snapshots,
                             &self.worktrees,
-                        )
-                        .map_err(|_| StoreError::InvalidInput)?;
-                        validate_source_ingest_watermark_transition(
-                            current, value, receipt, metadata,
                         )
                         .map_err(|_| StoreError::InvalidInput)?;
                         let replace = current_raw.is_none_or(|curr| {
@@ -17293,30 +17320,212 @@ fn validate_source_ingest_watermark(
                 .get(watermark.source_instance_id.as_str())
                 .and_then(|values| values.revisions.get(&watermark.source_revision))
         });
-    let mut receipt = None;
+    let mut receipts = Vec::new();
     for row in command {
         let JournalPayload::SourceReceiptRecorded(value) = row.payload()? else {
             continue;
         };
         if value.source_instance_id == watermark.source_instance_id
             && value.source_revision == watermark.source_revision
-            && receipt.replace(*value).is_some()
         {
-            return Err(StoreError::StoreCorrupt);
+            receipts.push(value);
         }
     }
+    let receipt_refs = receipts
+        .iter()
+        .map(|value| value.as_ref())
+        .collect::<Vec<_>>();
     let metadata = session_import_current_for_source(
         &state.session_imports,
         watermark.source_instance_id.as_str(),
     );
-    validate_split_receipt_scope(
+    validate_source_ingest_watermark_batch(
         watermark,
-        receipt.as_ref(),
+        &receipt_refs,
+        current,
         metadata,
         &state.worktree_snapshots,
         &state.worktrees,
-    )?;
-    validate_source_ingest_watermark_transition(current, watermark, receipt.as_ref(), metadata)
+    )
+}
+
+fn validate_source_ingest_watermark_batch(
+    watermark: &SourceIngestWatermark,
+    receipts: &[&SourceReceipt],
+    current: Option<&SourceIngestWatermark>,
+    metadata: Option<&crate::session_import::SessionImportCurrent>,
+    snapshots: &BTreeMap<WorktreeSnapshotId, (WorktreeSnapshot, u64)>,
+    worktrees: &BTreeMap<WorktreeId, (WorktreeInstance, u64)>,
+) -> Result<(), StoreError> {
+    if receipts.len() <= 1 {
+        let receipt = receipts.first().copied();
+        validate_split_receipt_scope(watermark, receipt, metadata, snapshots, worktrees)?;
+        return validate_source_ingest_watermark_transition(current, watermark, receipt, metadata);
+    }
+    let codex = validate_confirmed_session_prefix(watermark)?;
+    if !codex {
+        return Err(StoreError::StoreCorrupt);
+    }
+    if let Some(current) = current {
+        validate_confirmed_session_prefix(current)?;
+        if current.source_instance_id != watermark.source_instance_id
+            || current.source_revision != watermark.source_revision
+            || watermark.source_sequence < current.source_sequence
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+    }
+    let mut prev_end: Option<u64> = None;
+    for &receipt in receipts {
+        if receipt.source_instance_id != watermark.source_instance_id
+            || receipt.source_revision != watermark.source_revision
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+        let range = receipt
+            .source_byte_range
+            .as_ref()
+            .ok_or(StoreError::StoreCorrupt)?;
+        if receipt.source_sequence != range.end
+            || range.end <= range.start
+            || prev_end.is_some_and(|prev| range.start != prev)
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+        prev_end = Some(range.end);
+        validate_split_receipt_scope(watermark, Some(receipt), metadata, snapshots, worktrees)?;
+    }
+    let first_range = receipts[0]
+        .source_byte_range
+        .as_ref()
+        .ok_or(StoreError::StoreCorrupt)?;
+    let last_range = receipts[receipts.len() - 1]
+        .source_byte_range
+        .as_ref()
+        .ok_or(StoreError::StoreCorrupt)?;
+    let source_is_current =
+        metadata.is_some_and(|value| value.metadata.source_revision == watermark.source_revision);
+    let origin = metadata
+        .filter(|value| value.metadata.source_revision == watermark.source_revision)
+        .and_then(|value| value.metadata.prospective_origin.as_ref());
+    let (previous_digest, expected_digest) = match (
+        &watermark.earlier_prefix,
+        current.and_then(|value| value.earlier_prefix.as_ref()),
+    ) {
+        (None, None) => {
+            if origin.is_some() || current.is_some_and(|value| value.earlier_prefix.is_some()) {
+                return Err(StoreError::StoreCorrupt);
+            }
+            let previous = if let Some(current) = current {
+                if first_range.start != current.source_sequence {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                Some(
+                    current
+                        .confirmed_prefix_digest
+                        .clone()
+                        .ok_or(StoreError::StoreCorrupt)?,
+                )
+            } else {
+                if first_range.start != 0 {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                None
+            };
+            if last_range.end != watermark.source_sequence {
+                return Err(StoreError::StoreCorrupt);
+            }
+            (previous, watermark.confirmed_prefix_digest.as_deref())
+        }
+        (Some(prefix), None) => {
+            if current.is_some()
+                || !source_is_current
+                || !origin.is_some_and(|value| value.record_start == Some(prefix.fence_byte))
+            {
+                return Err(StoreError::StoreCorrupt);
+            }
+            if first_range.start == prefix.fence_byte && last_range.end > first_range.start {
+                if prefix.through_byte != 0
+                    || prefix.digest.is_some()
+                    || watermark.source_sequence != last_range.end
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                (None, watermark.confirmed_prefix_digest.as_deref())
+            } else if first_range.start == 0 && last_range.end <= prefix.fence_byte {
+                if watermark.source_sequence != prefix.fence_byte
+                    || prefix.through_byte != last_range.end
+                    || prefix.digest.is_none()
+                    || watermark.confirmed_prefix_digest.is_some()
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                (None, prefix.digest.as_deref())
+            } else {
+                return Err(StoreError::StoreCorrupt);
+            }
+        }
+        (Some(next_prefix), Some(previous_prefix)) => {
+            if !source_is_current
+                || !origin
+                    .is_some_and(|value| value.record_start == Some(previous_prefix.fence_byte))
+                || next_prefix.fence_byte != previous_prefix.fence_byte
+            {
+                return Err(StoreError::StoreCorrupt);
+            }
+            let curr = current.ok_or(StoreError::StoreCorrupt)?;
+            let suffix_advanced = watermark.source_sequence > curr.source_sequence;
+            let prefix_advanced = next_prefix.through_byte > previous_prefix.through_byte;
+            if suffix_advanced == prefix_advanced {
+                return Err(StoreError::StoreCorrupt);
+            }
+            if suffix_advanced {
+                if first_range.start != curr.source_sequence
+                    || first_range.start < previous_prefix.fence_byte
+                    || last_range.end != watermark.source_sequence
+                    || next_prefix.through_byte != previous_prefix.through_byte
+                    || next_prefix.digest != previous_prefix.digest
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                (
+                    curr.confirmed_prefix_digest.clone(),
+                    watermark.confirmed_prefix_digest.as_deref(),
+                )
+            } else {
+                if first_range.start != previous_prefix.through_byte
+                    || last_range.end != next_prefix.through_byte
+                    || last_range.end > previous_prefix.fence_byte
+                    || watermark.source_sequence != curr.source_sequence
+                    || watermark.confirmed_prefix_digest != curr.confirmed_prefix_digest
+                {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                (
+                    previous_prefix.digest.clone(),
+                    next_prefix.digest.as_deref(),
+                )
+            }
+        }
+        (None, Some(_)) => return Err(StoreError::StoreCorrupt),
+    };
+    let mut rolling = previous_digest;
+    for &receipt in receipts {
+        let range = receipt
+            .source_byte_range
+            .as_ref()
+            .ok_or(StoreError::StoreCorrupt)?;
+        rolling = Some(session_import_prefix_digest(
+            watermark,
+            range,
+            rolling,
+            &receipt.cas_ref,
+        )?);
+    }
+    if expected_digest != rolling.as_deref() {
+        return Err(StoreError::StoreCorrupt);
+    }
+    Ok(())
 }
 
 fn validate_source_ingest_watermark_transition(

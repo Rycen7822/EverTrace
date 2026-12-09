@@ -84,6 +84,85 @@ struct OpenListingDir<'a> {
     before: ConfinedFileIdentity,
 }
 
+pub struct ConfinedRangeReader<'a> {
+    root: &'a ConfinedRoot,
+    parent: OwnedFd,
+    leaf: &'a OsStr,
+    parents: Vec<&'a OsStr>,
+    identities: Vec<ConfinedFileIdentity>,
+    fd: OwnedFd,
+    expected: ConfinedFileIdentity,
+}
+
+impl ConfinedRangeReader<'_> {
+    pub fn read_range(
+        &self,
+        offset: u64,
+        max_bytes: usize,
+        deadline: Instant,
+    ) -> Result<ConfinedFileRange, ConfinedReadError> {
+        if max_bytes == 0 {
+            return Err(ConfinedReadError::InvalidPath);
+        }
+        check_deadline(deadline)?;
+        if offset > self.expected.size {
+            return Err(ConfinedReadError::Changed);
+        }
+        let remaining = self.expected.size - offset;
+        if remaining == 0 {
+            if self.root.external_source {
+                self.check_open_file()?;
+            }
+            return Ok(ConfinedFileRange {
+                bytes: Vec::new(),
+                identity: self.expected,
+                next_offset: offset,
+                eof: true,
+            });
+        }
+        let allocation = usize::try_from(remaining.min(max_bytes as u64))
+            .map_err(|_| ConfinedReadError::Arithmetic)?;
+        let mut bytes = vec![0_u8; allocation];
+        let read =
+            rustix::io::pread(&self.fd, &mut bytes, offset).map_err(|_| ConfinedReadError::Io)?;
+        if read == 0 {
+            return Err(ConfinedReadError::Changed);
+        }
+        bytes.truncate(read);
+        check_deadline(deadline)?;
+        self.check_open_file()?;
+        let next_offset = offset
+            .checked_add(u64::try_from(read).map_err(|_| ConfinedReadError::Arithmetic)?)
+            .ok_or(ConfinedReadError::Arithmetic)?;
+        Ok(ConfinedFileRange {
+            bytes,
+            identity: self.expected,
+            next_offset,
+            eof: next_offset == self.expected.size,
+        })
+    }
+
+    pub fn revalidate(&self, deadline: Instant) -> Result<(), ConfinedReadError> {
+        check_deadline(deadline)?;
+        self.check_open_file()?;
+        self.root
+            .validate_directory_chain(&self.parents, &self.identities, deadline)?;
+        self.root.revalidate()
+    }
+
+    fn check_open_file(&self) -> Result<(), ConfinedReadError> {
+        let after = fstat(&self.fd).map_err(|_| ConfinedReadError::Io)?;
+        let entry = statat(&self.parent, self.leaf, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| ConfinedReadError::Io)?;
+        self.root.validate_external_entry(&after)?;
+        self.root.validate_external_entry(&entry)?;
+        if identity(&after)? != self.expected || identity(&entry)? != self.expected {
+            return Err(ConfinedReadError::Changed);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Eq, PartialEq)]
 pub struct ConfinedFileRange {
     pub bytes: Vec<u8>,
@@ -638,6 +717,41 @@ impl ConfinedRoot {
             }
             bytes.extend_from_slice(&chunk.bytes);
         }
+    }
+
+    pub fn open_range_reader<'a>(
+        &'a self,
+        relative: &'a Path,
+        expected: ConfinedFileIdentity,
+        deadline: Instant,
+    ) -> Result<ConfinedRangeReader<'a>, ConfinedReadError> {
+        check_deadline(deadline)?;
+        let mut parents = strict_components(relative)?;
+        let leaf = parents.pop().ok_or(ConfinedReadError::InvalidPath)?;
+        let (parent, identities) = self.open_directory_chain(&parents, deadline)?;
+        let fd = openat(
+            &parent,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_open_error)?;
+        let before = fstat(&fd).map_err(|_| ConfinedReadError::Io)?;
+        self.validate_external_entry(&before)?;
+        if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile
+            || identity(&before)? != expected
+        {
+            return Err(ConfinedReadError::Changed);
+        }
+        Ok(ConfinedRangeReader {
+            root: self,
+            parent,
+            leaf,
+            parents,
+            identities,
+            fd,
+            expected,
+        })
     }
 
     pub fn read_range(

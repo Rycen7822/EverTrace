@@ -548,6 +548,7 @@ impl SqliteState {
         connection
             .busy_timeout(BUSY_TIMEOUT)
             .map_err(|_| StoreError::Io)?;
+        connection.set_prepared_statement_cache_capacity(64);
         register_payload_functions(&connection)?;
         let mut migrate_from: Option<i64> = None;
         if !fresh_file {
@@ -604,7 +605,11 @@ impl SqliteState {
             return Err(StoreError::StoreCorrupt);
         }
         connection
-            .execute_batch("PRAGMA cache_size = -16384; PRAGMA mmap_size = 0;")
+            .execute_batch(
+                "PRAGMA cache_size = -65536; PRAGMA mmap_size = 0; \
+                 PRAGMA wal_autocheckpoint = 4000; PRAGMA temp_store = MEMORY; \
+                 PRAGMA journal_size_limit = 67108864;",
+            )
             .map_err(|_| StoreError::Io)?;
         if fresh_file {
             let transaction = connection
@@ -918,7 +923,7 @@ impl SqliteState {
     ) -> Result<Option<evertrace_domain::ids::SourceObservationId>, StoreError> {
         self.with_connection(|connection| {
             let mut statement = connection
-                .prepare(
+                .prepare_cached(
                     "SELECT json_extract(ev_json(payload_json), '$.value.source_observation_id')
                  FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
                      WHERE seq=?1 AND event_type='source_revision_recorded_v1')
@@ -952,6 +957,56 @@ impl SqliteState {
         self.with_connection(|connection| read_committed_rows(connection, command_id))
     }
 
+    pub(crate) fn existing_command_ids(
+        &self,
+        command_ids: &[CommandId],
+    ) -> Result<BTreeSet<CommandId>, StoreError> {
+        if command_ids.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        self.with_connection(|connection| {
+            let mut found = BTreeSet::new();
+            let id_strings = command_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            for chunk in id_strings.chunks(256) {
+                let width = match chunk.len() {
+                    1 => 1,
+                    2..=4 => 4,
+                    5..=16 => 16,
+                    17..=64 => 64,
+                    _ => 256,
+                };
+                let placeholders = (1..=width)
+                    .map(|idx| format!("?{idx}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT DISTINCT command_id FROM journal_events \
+                     WHERE command_id IN ({placeholders})"
+                );
+                let mut stmt = connection
+                    .prepare_cached(&sql)
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let iter = chunk
+                    .iter()
+                    .map(String::as_str)
+                    .chain(std::iter::repeat(chunk[0].as_str()))
+                    .take(width);
+                let mut rows = stmt
+                    .query(rusqlite::params_from_iter(iter))
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+                    let raw: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+                    let parsed = raw.parse().map_err(|_| StoreError::StoreCorrupt)?;
+                    found.insert(parsed);
+                }
+            }
+            Ok(found)
+        })
+    }
+
     pub(crate) fn historical_revision(
         &self,
         revision: &str,
@@ -979,7 +1034,7 @@ impl SqliteState {
     ) -> Result<Vec<JournalRow>, StoreError> {
         self.with_connection(|connection| {
             let mut statement = connection
-                .prepare(SELECT_ROWS_PAGE)
+                .prepare_cached(SELECT_ROWS_PAGE)
                 .map_err(|_| StoreError::StoreCorrupt)?;
             let mut queried = statement
                 .query(params![
@@ -1282,34 +1337,40 @@ impl SqliteState {
             }
         }
         self.commit_delta_tx(journal_rows, delta.frontier, None, |connection| {
-            for row_id in delta.deleted_object_ids {
-                connection
-                    .execute("DELETE FROM object_rows WHERE row_id = ?1", params![row_id])
+            if !delta.deleted_object_ids.is_empty() {
+                let mut stmt = connection
+                    .prepare_cached("DELETE FROM object_rows WHERE row_id = ?1")
                     .map_err(|_| StoreError::StoreCorrupt)?;
+                for row_id in delta.deleted_object_ids {
+                    stmt.execute(params![row_id])
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                }
             }
-            for row in delta.objects {
-                upsert_object_row(connection, row)?;
-            }
-            for endpoint in delta.deleted_relation_endpoints {
-                connection
-                    .execute(
+            upsert_object_rows_batch(connection, delta.objects)?;
+            if !delta.deleted_relation_endpoints.is_empty() {
+                let mut stmt = connection
+                    .prepare_cached(
                         "DELETE FROM relation_rows WHERE source_id = ?1 OR target_id = ?1",
-                        params![endpoint],
                     )
                     .map_err(|_| StoreError::StoreCorrupt)?;
+                for endpoint in delta.deleted_relation_endpoints {
+                    stmt.execute(params![endpoint])
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                }
             }
-            for row in delta.relations {
-                upsert_relation_row(connection, row)?;
-            }
-            for (endpoint, seq) in delta.relation_endpoint_bumps {
-                let seq_bytes = seq.to_be_bytes();
-                connection
-                    .execute(
+            upsert_relation_rows_batch(connection, delta.relations)?;
+            if !delta.relation_endpoint_bumps.is_empty() {
+                let mut stmt = connection
+                    .prepare_cached(
                         "UPDATE relation_rows SET source_event_seq = ?1 \
                          WHERE (source_id = ?2 OR target_id = ?2) AND source_event_seq < ?1",
-                        params![seq_bytes.as_slice(), endpoint],
                     )
                     .map_err(|_| StoreError::StoreCorrupt)?;
+                for (endpoint, seq) in delta.relation_endpoint_bumps {
+                    let seq_bytes = seq.to_be_bytes();
+                    stmt.execute(params![seq_bytes.as_slice(), endpoint])
+                        .map_err(|_| StoreError::StoreCorrupt)?;
+                }
             }
             if !delta.deleted_source_seqs.is_empty() {
                 repair_deleted_relation_seqs(
@@ -1318,12 +1379,8 @@ impl SqliteState {
                     &mut dirty_endpoint_max_seq,
                 )?;
             }
-            for row_id in delta.deleted_search_ids {
-                delete_search_row(connection, row_id)?;
-            }
-            for row in delta.search {
-                upsert_search_row(connection, row)?;
-            }
+            delete_search_rows_batch(connection, delta.deleted_search_ids)?;
+            upsert_search_rows_batch(connection, delta.search)?;
             before_commit(delta.deleted_search_ids)?;
             Ok(())
         })
@@ -1402,21 +1459,23 @@ impl SqliteState {
             if !data_version_known || observed != data_version {
                 return Err(StoreError::StoreCorrupt);
             }
-            for (index, row) in journal_rows.iter().enumerate() {
-                #[cfg(test)]
-                let injected = index == 0 && fail_after_first_insert;
-                #[cfg(not(test))]
-                let injected = {
-                    let _ = index;
-                    false
-                };
-                if injected {
-                    return Err(StoreError::Io);
-                }
-                connection
-                    .execute(
-                        INSERT_EVENT,
-                        params![
+            if !journal_rows.is_empty() {
+                let mut insert_event = connection
+                    .prepare_cached(INSERT_EVENT)
+                    .map_err(precommit_error)?;
+                for (index, row) in journal_rows.iter().enumerate() {
+                    #[cfg(test)]
+                    let injected = index == 0 && fail_after_first_insert;
+                    #[cfg(not(test))]
+                    let injected = {
+                        let _ = index;
+                        false
+                    };
+                    if injected {
+                        return Err(StoreError::Io);
+                    }
+                    insert_event
+                        .execute(params![
                             row.seq.to_be_bytes().as_slice(),
                             row.event_id,
                             row.command_id.to_string(),
@@ -1442,20 +1501,24 @@ impl SqliteState {
                             row.correlation_id,
                             row.effective_config_hash.as_slice(),
                             row.algorithm_revision,
-                        ],
+                        ])
+                        .map_err(precommit_error)?;
+                }
+            }
+            let updated = {
+                let mut stmt = connection
+                    .prepare_cached(
+                        "UPDATE store_meta SET frontier = ?1, projection_digest = ?2, \
+                         last_event_hash = ?3 WHERE id = 1",
                     )
                     .map_err(precommit_error)?;
-            }
-            let updated = connection
-                .execute(
-                    "UPDATE store_meta SET frontier = ?1, projection_digest = ?2, last_event_hash = ?3 WHERE id = 1",
-                    params![
-                        frontier.to_be_bytes().as_slice(),
-                        next_digest.as_slice(),
-                        next_tip.as_slice(),
-                    ],
-                )
-                .map_err(precommit_error)?;
+                stmt.execute(params![
+                    frontier.to_be_bytes().as_slice(),
+                    next_digest.as_slice(),
+                    next_tip.as_slice(),
+                ])
+                .map_err(precommit_error)?
+            };
             if updated != 1 {
                 return Err(StoreError::StoreCorrupt);
             }
@@ -1679,40 +1742,8 @@ impl SqliteState {
         repository_id: Option<evertrace_domain::ids::RepositoryId>,
         worktree_id: Option<evertrace_domain::ids::WorktreeId>,
     ) -> Result<Vec<ObjectRow>, StoreError> {
-        let task = task_id.map(|id| id.to_string());
-        let repository = repository_id.map(|id| id.to_string());
-        let worktree = worktree_id.map(|id| id.to_string());
-        if task.is_none() && repository.is_none() && worktree.is_none() {
-            return Ok(Vec::new());
-        }
         self.with_connection(|connection| {
-            let mut statement = connection
-                .prepare(SELECT_ROUTE_SCOPE_OBJECTS)
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut queried = statement
-                .query(params![
-                    NORMAL_SEARCH_ROUTE_SCOPE_KINDS[0],
-                    NORMAL_SEARCH_ROUTE_SCOPE_KINDS[1],
-                    NORMAL_SEARCH_ROUTE_SCOPE_KINDS[2],
-                    NORMAL_SEARCH_ROUTE_SCOPE_KINDS[3],
-                    NORMAL_SEARCH_ROUTE_SCOPE_KINDS[4],
-                    NORMAL_SEARCH_ROUTE_SCOPE_KINDS[5],
-                    NORMAL_SEARCH_ROUTE_SCOPE_KINDS[6],
-                    NORMAL_SEARCH_ROUTE_SCOPE_KINDS[7],
-                    NORMAL_SEARCH_ROUTE_SCOPE_KINDS[8],
-                    task,
-                    repository,
-                    worktree,
-                    NORMAL_SEARCH_ROUTE_GLOBAL_KIND,
-                ])
-                .map_err(|_| StoreError::StoreCorrupt)?;
-            let mut rows = Vec::new();
-            while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
-                let row = object_row_from_sql(sql_row)?;
-                row.validate()?;
-                rows.push(row);
-            }
-            Ok(rows)
+            read_normal_search_route_scope_rows(connection, task_id, repository_id, worktree_id)
         })
     }
 
@@ -2006,46 +2037,119 @@ fn sync_search_rows(
     Ok(deleted)
 }
 
-fn upsert_object_row(transaction: &Connection, row: &ObjectRow) -> Result<(), StoreError> {
-    transaction
-        .execute(
-            "INSERT INTO object_rows (row_id, row_class, object_family, object_kind, object_id, \
-             current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, \
-             project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, \
-             source_event_seq, projection_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
-            ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20) \
-             ON CONFLICT(row_id) DO UPDATE SET row_class = excluded.row_class, \
-             object_family = excluded.object_family, object_kind = excluded.object_kind, object_id = excluded.object_id, \
-             current_revision_id = excluded.current_revision_id, lifecycle = excluded.lifecycle, epistemic = excluded.epistemic, \
-             authority = excluded.authority, publication_state = excluded.publication_state, support_state = excluded.support_state, \
-             project_id = excluded.project_id, repository_id = excluded.repository_id, worktree_id = excluded.worktree_id, \
-             task_id = excluded.task_id, workstream_id = excluded.workstream_id, session_id = excluded.session_id, \
-             payload_json = excluded.payload_json, source_event_seq = excluded.source_event_seq, \
-             projection_generation = excluded.projection_generation",
-            params![
-                row.row_id,
-                row.row_class.map(ObjectRowClass::as_str),
-                row.object_family.map(ObjectFamily::as_str),
-                row.object_kind,
-                row.object_id,
-                row.current_revision_id,
-                row.lifecycle,
-                row.epistemic,
-                row.authority,
-                row.publication_state,
-                row.support_state,
-                row.project_id,
-                row.repository_id,
-                row.worktree_id,
-                row.task_id,
-                row.workstream_id,
-                row.session_id,
-                row.payload_json.as_deref().map(encode_payload_json),
-                row.source_event_seq.to_be_bytes().as_slice(),
-                row.projection_generation.to_be_bytes().as_slice(),
-            ],
-        )
+const UPSERT_OBJECT_ROW_SQL: &str = "INSERT INTO object_rows (row_id, row_class, object_family, object_kind, object_id, \
+     current_revision_id, lifecycle, epistemic, authority, publication_state, support_state, \
+     project_id, repository_id, worktree_id, task_id, workstream_id, session_id, payload_json, \
+     source_event_seq, projection_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
+     ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20) \
+     ON CONFLICT(row_id) DO UPDATE SET row_class = excluded.row_class, \
+     object_family = excluded.object_family, object_kind = excluded.object_kind, \
+     object_id = excluded.object_id, current_revision_id = excluded.current_revision_id, \
+     lifecycle = excluded.lifecycle, epistemic = excluded.epistemic, \
+     authority = excluded.authority, publication_state = excluded.publication_state, \
+     support_state = excluded.support_state, project_id = excluded.project_id, \
+     repository_id = excluded.repository_id, worktree_id = excluded.worktree_id, \
+     task_id = excluded.task_id, workstream_id = excluded.workstream_id, \
+     session_id = excluded.session_id, payload_json = excluded.payload_json, \
+     source_event_seq = excluded.source_event_seq, \
+     projection_generation = excluded.projection_generation";
+
+const UPSERT_RELATION_ROW_SQL: &str = "INSERT INTO relation_rows (row_id, relation_kind, source_id, target_id, source_event_seq, \
+     projection_generation) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+     ON CONFLICT(row_id) DO UPDATE SET relation_kind = excluded.relation_kind, \
+     source_id = excluded.source_id, target_id = excluded.target_id, \
+     source_event_seq = excluded.source_event_seq, \
+     projection_generation = excluded.projection_generation";
+
+fn upsert_object_rows_batch(
+    transaction: &Connection,
+    rows: &[ObjectRow],
+) -> Result<(), StoreError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = transaction
+        .prepare_cached(UPSERT_OBJECT_ROW_SQL)
         .map_err(|_| StoreError::StoreCorrupt)?;
+    for row in rows {
+        stmt.execute(params![
+            row.row_id,
+            row.row_class.map(ObjectRowClass::as_str),
+            row.object_family.map(ObjectFamily::as_str),
+            row.object_kind,
+            row.object_id,
+            row.current_revision_id,
+            row.lifecycle,
+            row.epistemic,
+            row.authority,
+            row.publication_state,
+            row.support_state,
+            row.project_id,
+            row.repository_id,
+            row.worktree_id,
+            row.task_id,
+            row.workstream_id,
+            row.session_id,
+            row.payload_json.as_deref().map(encode_payload_json),
+            row.source_event_seq.to_be_bytes().as_slice(),
+            row.projection_generation.to_be_bytes().as_slice(),
+        ])
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    }
+    Ok(())
+}
+
+fn upsert_object_row(transaction: &Connection, row: &ObjectRow) -> Result<(), StoreError> {
+    let mut stmt = transaction
+        .prepare_cached(UPSERT_OBJECT_ROW_SQL)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    stmt.execute(params![
+        row.row_id,
+        row.row_class.map(ObjectRowClass::as_str),
+        row.object_family.map(ObjectFamily::as_str),
+        row.object_kind,
+        row.object_id,
+        row.current_revision_id,
+        row.lifecycle,
+        row.epistemic,
+        row.authority,
+        row.publication_state,
+        row.support_state,
+        row.project_id,
+        row.repository_id,
+        row.worktree_id,
+        row.task_id,
+        row.workstream_id,
+        row.session_id,
+        row.payload_json.as_deref().map(encode_payload_json),
+        row.source_event_seq.to_be_bytes().as_slice(),
+        row.projection_generation.to_be_bytes().as_slice(),
+    ])
+    .map_err(|_| StoreError::StoreCorrupt)?;
+    Ok(())
+}
+
+fn upsert_relation_rows_batch(
+    transaction: &Connection,
+    rows: &[RelationProjectionRow],
+) -> Result<(), StoreError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = transaction
+        .prepare_cached(UPSERT_RELATION_ROW_SQL)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    for row in rows {
+        stmt.execute(params![
+            row.row_id,
+            row.relation_kind,
+            row.source_id,
+            row.target_id,
+            row.source_event_seq.to_be_bytes().as_slice(),
+            row.projection_generation.to_be_bytes().as_slice(),
+        ])
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    }
     Ok(())
 }
 
@@ -2053,23 +2157,18 @@ fn upsert_relation_row(
     transaction: &Connection,
     row: &RelationProjectionRow,
 ) -> Result<(), StoreError> {
-    transaction
-        .execute(
-            "INSERT INTO relation_rows (row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(row_id) DO UPDATE SET relation_kind = excluded.relation_kind, source_id = excluded.source_id, \
-             target_id = excluded.target_id, source_event_seq = excluded.source_event_seq, \
-             projection_generation = excluded.projection_generation",
-            params![
-                row.row_id,
-                row.relation_kind,
-                row.source_id,
-                row.target_id,
-                row.source_event_seq.to_be_bytes().as_slice(),
-                row.projection_generation.to_be_bytes().as_slice(),
-            ],
-        )
+    let mut stmt = transaction
+        .prepare_cached(UPSERT_RELATION_ROW_SQL)
         .map_err(|_| StoreError::StoreCorrupt)?;
+    stmt.execute(params![
+        row.row_id,
+        row.relation_kind,
+        row.source_id,
+        row.target_id,
+        row.source_event_seq.to_be_bytes().as_slice(),
+        row.projection_generation.to_be_bytes().as_slice(),
+    ])
+    .map_err(|_| StoreError::StoreCorrupt)?;
     Ok(())
 }
 
@@ -2272,21 +2371,152 @@ where
     Ok(())
 }
 
+const UPSERT_SEARCH_ROW_SQL: &str = "INSERT INTO search_rows (row_id, row_variant, candidate_id, source_ref, source_kind, \
+     text, source_role, content_trust, capture_completeness, instruction_authority, \
+     object_kind, currentness, lifecycle, epistemic, authority, task_id, repository_id, \
+     worktree_id, event_time_us, recorded_at_us, source_sequence, time_domain, \
+     retrieval_completeness, suppression_ref_hash, source_event_seq, projection_generation) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26) \
+     ON CONFLICT(row_id) DO UPDATE SET row_variant = excluded.row_variant, \
+     candidate_id = excluded.candidate_id, source_ref = excluded.source_ref, \
+     source_kind = excluded.source_kind, text = excluded.text, \
+     source_role = excluded.source_role, content_trust = excluded.content_trust, \
+     capture_completeness = excluded.capture_completeness, \
+     instruction_authority = excluded.instruction_authority, \
+     object_kind = excluded.object_kind, currentness = excluded.currentness, \
+     lifecycle = excluded.lifecycle, epistemic = excluded.epistemic, \
+     authority = excluded.authority, task_id = excluded.task_id, \
+     repository_id = excluded.repository_id, worktree_id = excluded.worktree_id, \
+     event_time_us = excluded.event_time_us, recorded_at_us = excluded.recorded_at_us, \
+     source_sequence = excluded.source_sequence, time_domain = excluded.time_domain, \
+     retrieval_completeness = excluded.retrieval_completeness, \
+     suppression_ref_hash = excluded.suppression_ref_hash, \
+     source_event_seq = excluded.source_event_seq, \
+     projection_generation = excluded.projection_generation \
+     RETURNING rowid";
+
+fn delete_search_rows_batch(
+    transaction: &Connection,
+    row_ids: &[String],
+) -> Result<(), StoreError> {
+    if row_ids.is_empty() {
+        return Ok(());
+    }
+    let mut select_stmt = transaction
+        .prepare_cached("SELECT rowid FROM search_rows WHERE row_id = ?1")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut del_fts = transaction
+        .prepare_cached("DELETE FROM search_fts WHERE rowid = ?1")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut del_row = transaction
+        .prepare_cached("DELETE FROM search_rows WHERE rowid = ?1")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    for row_id in row_ids {
+        let existing: Option<i64> = select_stmt
+            .query_row(params![row_id], |row| row.get(0))
+            .optional()
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        if let Some(rowid) = existing {
+            del_fts
+                .execute(params![rowid])
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            del_row
+                .execute(params![rowid])
+                .map_err(|_| StoreError::StoreCorrupt)?;
+        }
+    }
+    Ok(())
+}
+
 fn delete_search_row(transaction: &Connection, row_id: &str) -> Result<(), StoreError> {
-    let existing: Option<i64> = transaction
-        .query_row(
-            "SELECT rowid FROM search_rows WHERE row_id = ?1",
-            params![row_id],
-            |row| row.get(0),
-        )
+    let mut select_stmt = transaction
+        .prepare_cached("SELECT rowid FROM search_rows WHERE row_id = ?1")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let existing: Option<i64> = select_stmt
+        .query_row(params![row_id], |row| row.get(0))
         .optional()
         .map_err(|_| StoreError::StoreCorrupt)?;
     if let Some(rowid) = existing {
         transaction
-            .execute("DELETE FROM search_fts WHERE rowid = ?1", params![rowid])
+            .prepare_cached("DELETE FROM search_fts WHERE rowid = ?1")
+            .map_err(|_| StoreError::StoreCorrupt)?
+            .execute(params![rowid])
             .map_err(|_| StoreError::StoreCorrupt)?;
         transaction
-            .execute("DELETE FROM search_rows WHERE rowid = ?1", params![rowid])
+            .prepare_cached("DELETE FROM search_rows WHERE rowid = ?1")
+            .map_err(|_| StoreError::StoreCorrupt)?
+            .execute(params![rowid])
+            .map_err(|_| StoreError::StoreCorrupt)?;
+    }
+    Ok(())
+}
+
+fn upsert_search_rows_batch(
+    transaction: &Connection,
+    rows: &[SearchProjectionRow],
+) -> Result<(), StoreError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut select_stmt = transaction
+        .prepare_cached("SELECT rowid FROM search_rows WHERE row_id = ?1")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut del_fts = transaction
+        .prepare_cached("DELETE FROM search_fts WHERE rowid = ?1")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut upsert_stmt = transaction
+        .prepare_cached(UPSERT_SEARCH_ROW_SQL)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut ins_fts = transaction
+        .prepare_cached("INSERT INTO search_fts (rowid, text_fts) VALUES (?1, ?2)")
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    for row in rows {
+        let existing: Option<i64> = select_stmt
+            .query_row(params![&row.row_id], |row| row.get(0))
+            .optional()
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        if let Some(old_rowid) = existing {
+            del_fts
+                .execute(params![old_rowid])
+                .map_err(|_| StoreError::StoreCorrupt)?;
+        }
+        let rowid: i64 = upsert_stmt
+            .query_row(
+                params![
+                    row.row_id,
+                    row.row_variant,
+                    row.candidate_id,
+                    row.source_ref,
+                    row.source_kind,
+                    row.text,
+                    row.source_role,
+                    row.content_trust,
+                    row.capture_completeness,
+                    row.instruction_authority,
+                    row.object_kind,
+                    row.currentness,
+                    row.lifecycle,
+                    row.epistemic,
+                    row.authority,
+                    row.task_id,
+                    row.repository_id,
+                    row.worktree_id,
+                    row.event_time_us,
+                    row.recorded_at_us,
+                    row.source_sequence.to_be_bytes().as_slice(),
+                    row.time_domain,
+                    row.retrieval_completeness,
+                    row.suppression_ref_hash,
+                    row.source_event_seq.to_be_bytes().as_slice(),
+                    row.projection_generation.to_be_bytes().as_slice(),
+                ],
+                |sql_row| sql_row.get(0),
+            )
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let normalized = crate::fts::normalize_index_text(&row.text);
+        ins_fts
+            .execute(params![rowid, normalized])
             .map_err(|_| StoreError::StoreCorrupt)?;
     }
     Ok(())
@@ -2297,47 +2527,22 @@ fn upsert_search_row(
     row: &SearchProjectionRow,
 ) -> Result<(), StoreError> {
     let existing: Option<i64> = transaction
-        .query_row(
-            "SELECT rowid FROM search_rows WHERE row_id = ?1",
-            params![&row.row_id],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT rowid FROM search_rows WHERE row_id = ?1")
+        .map_err(|_| StoreError::StoreCorrupt)?
+        .query_row(params![&row.row_id], |row| row.get(0))
         .optional()
         .map_err(|_| StoreError::StoreCorrupt)?;
     if let Some(old_rowid) = existing {
         transaction
-            .execute(
-                "DELETE FROM search_fts WHERE rowid = ?1",
-                params![old_rowid],
-            )
+            .prepare_cached("DELETE FROM search_fts WHERE rowid = ?1")
+            .map_err(|_| StoreError::StoreCorrupt)?
+            .execute(params![old_rowid])
             .map_err(|_| StoreError::StoreCorrupt)?;
     }
     let rowid: i64 = transaction
+        .prepare_cached(UPSERT_SEARCH_ROW_SQL)
+        .map_err(|_| StoreError::StoreCorrupt)?
         .query_row(
-            "INSERT INTO search_rows (row_id, row_variant, candidate_id, source_ref, source_kind, \
-             text, source_role, content_trust, capture_completeness, instruction_authority, \
-             object_kind, currentness, lifecycle, epistemic, authority, task_id, repository_id, \
-             worktree_id, event_time_us, recorded_at_us, source_sequence, time_domain, \
-             retrieval_completeness, suppression_ref_hash, source_event_seq, projection_generation) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26) \
-             ON CONFLICT(row_id) DO UPDATE SET row_variant = excluded.row_variant, \
-             candidate_id = excluded.candidate_id, source_ref = excluded.source_ref, \
-             source_kind = excluded.source_kind, text = excluded.text, \
-             source_role = excluded.source_role, content_trust = excluded.content_trust, \
-             capture_completeness = excluded.capture_completeness, \
-             instruction_authority = excluded.instruction_authority, \
-             object_kind = excluded.object_kind, currentness = excluded.currentness, \
-             lifecycle = excluded.lifecycle, epistemic = excluded.epistemic, \
-             authority = excluded.authority, task_id = excluded.task_id, \
-             repository_id = excluded.repository_id, worktree_id = excluded.worktree_id, \
-             event_time_us = excluded.event_time_us, recorded_at_us = excluded.recorded_at_us, \
-             source_sequence = excluded.source_sequence, time_domain = excluded.time_domain, \
-             retrieval_completeness = excluded.retrieval_completeness, \
-             suppression_ref_hash = excluded.suppression_ref_hash, \
-             source_event_seq = excluded.source_event_seq, \
-             projection_generation = excluded.projection_generation \
-             RETURNING rowid",
             params![
                 row.row_id,
                 row.row_variant,
@@ -2371,10 +2576,9 @@ fn upsert_search_row(
         .map_err(|_| StoreError::StoreCorrupt)?;
     let normalized = crate::fts::normalize_index_text(&row.text);
     transaction
-        .execute(
-            "INSERT INTO search_fts (rowid, text_fts) VALUES (?1, ?2)",
-            params![rowid, normalized],
-        )
+        .prepare_cached("INSERT INTO search_fts (rowid, text_fts) VALUES (?1, ?2)")
+        .map_err(|_| StoreError::StoreCorrupt)?
+        .execute(params![rowid, normalized])
         .map_err(|_| StoreError::StoreCorrupt)?;
     Ok(())
 }
@@ -2556,7 +2760,7 @@ pub(crate) fn fold_projection_digest(
 
 pub(crate) fn read_store_meta(connection: &Connection) -> Result<StoreMetaRow, StoreError> {
     let mut statement = connection
-        .prepare(
+        .prepare_cached(
             "SELECT frontier, schema_version, projection_digest, last_event_hash \
              FROM store_meta WHERE id = 1",
         )
@@ -2615,12 +2819,13 @@ fn table_row_count(connection: &Connection, table: &str) -> Result<u64, StoreErr
 }
 
 pub(crate) fn search_fts_present_ro(connection: &Connection) -> Result<bool, StoreError> {
-    let sql: Option<String> = connection
-        .query_row(
+    let mut stmt = connection
+        .prepare_cached(
             "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'search_fts'",
-            [],
-            |row| row.get(0),
         )
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let sql: Option<String> = stmt
+        .query_row([], |row| row.get(0))
         .optional()
         .map_err(|_| StoreError::StoreCorrupt)?;
     Ok(sql.as_deref() == Some(CREATE_SEARCH_FTS_TABLE))
@@ -2632,6 +2837,17 @@ pub(crate) fn read_search_frontier_ro(connection: &Connection) -> Result<u64, St
         return Err(StoreError::StoreCorrupt);
     }
     read_persisted_frontier(connection)
+}
+
+pub(crate) fn read_search_snapshot_atomic_ro(
+    connection: &Connection,
+    cancel: &crate::connection::ReadCancel,
+) -> Result<u64, StoreError> {
+    cancel.check()?;
+    let _transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| StoreError::Io)?;
+    read_search_frontier_ro(connection)
 }
 
 pub(crate) fn read_all_search_rows_ro(
@@ -2764,7 +2980,7 @@ pub(crate) fn query_search_scalar_ro(
         }
     };
     let mut statement = connection
-        .prepare(&sql)
+        .prepare_cached(&sql)
         .map_err(|_| StoreError::SearchEngine)?;
     let mut queried = statement
         .query(params![limit_sql])
@@ -2819,7 +3035,7 @@ pub(crate) fn query_search_fts_ro(
          WHERE {where_clause} ORDER BY bm25(search_fts) ASC, s.row_id ASC LIMIT ?2"
     );
     let mut statement = connection
-        .prepare(&sql)
+        .prepare_cached(&sql)
         .map_err(|_| StoreError::SearchEngine)?;
     let mut queried = statement
         .query(params![match_expr, limit_sql])
@@ -2942,16 +3158,21 @@ pub(crate) fn read_recall_ledger_page(
     Ok(Some((records, next)))
 }
 
+pub(crate) fn read_journal_frontier_ro(connection: &Connection) -> Result<u64, StoreError> {
+    let mut stmt = connection
+        .prepare_cached(SELECT_PERSISTED_FRONTIER)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let blob = stmt
+        .query_row([], |row| row.get::<_, Vec<u8>>(0))
+        .optional()
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    Ok(blob.as_deref().map(seq_from_blob).transpose()?.unwrap_or(0))
+}
+
 pub(crate) fn read_persisted_frontier(connection: &Connection) -> Result<u64, StoreError> {
     validate_read_header(connection)?;
     let meta = read_store_meta_frontier(connection)?;
-    let blob = connection
-        .query_row(SELECT_PERSISTED_FRONTIER, [], |row| {
-            row.get::<_, Vec<u8>>(0)
-        })
-        .optional()
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let journal = blob.as_deref().map(seq_from_blob).transpose()?.unwrap_or(0);
+    let journal = read_journal_frontier_ro(connection)?;
     if meta != journal {
         return Err(StoreError::StoreCorrupt);
     }
@@ -3089,7 +3310,7 @@ pub(crate) fn read_with_memory_journal_times<T>(
     read: impl FnOnce(&mut JournalTimeReader<'_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
     let mut statement = connection
-        .prepare("SELECT occurred_at_us, ingested_at_us FROM journal_events WHERE seq=?1")
+        .prepare_cached("SELECT occurred_at_us, ingested_at_us FROM journal_events WHERE seq=?1")
         .map_err(|_| StoreError::StoreCorrupt)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     read(&mut |seq| {
@@ -3140,16 +3361,17 @@ pub(crate) fn read_admission_command_end(
     connection: &Connection,
     seq: u64,
 ) -> Result<u64, StoreError> {
-    let end: Vec<u8> = connection
-        .query_row(
+    let mut stmt = connection
+        .prepare_cached(
             "SELECT seq FROM journal_events WHERE command_id=(SELECT command_id FROM journal_events
                  WHERE seq=?1 AND event_type IN ('attempt_recorded_v1',
                      'result_evidence_recorded_v1','segmentation_correction_recorded_v1','operation_derived_v1',
                      'execution_lane_recorded_v1','capture_receipt_recorded_v1','procedure_negative_evidence_recorded_v1'))
              ORDER BY ordinal DESC LIMIT 1",
-            [seq.to_be_bytes().as_slice()],
-            |row| row.get(0),
         )
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let end: Vec<u8> = stmt
+        .query_row([seq.to_be_bytes().as_slice()], |row| row.get(0))
         .map_err(|_| StoreError::StoreCorrupt)?;
     seq_from_blob(&end)
 }
@@ -3159,7 +3381,7 @@ pub(crate) fn read_committed_rows(
     command_id: CommandId,
 ) -> Result<Vec<JournalRow>, StoreError> {
     let mut statement = connection
-        .prepare(SELECT_COMMAND_ROWS)
+        .prepare_cached(SELECT_COMMAND_ROWS)
         .map_err(|_| StoreError::StoreCorrupt)?;
     let mut queried = statement
         .query(params![command_id.to_string()])
@@ -3206,7 +3428,7 @@ pub(crate) fn read_compiled_object_page(
         K::Core => ("projection:core:", "projection:core;"),
     };
     let mut statement = connection
-        .prepare(SELECT_PROJECTION_OBJECTS)
+        .prepare_cached(SELECT_PROJECTION_OBJECTS)
         .map_err(|_| StoreError::StoreCorrupt)?;
     let mut queried = statement
         .query(rusqlite::params![
@@ -3357,6 +3579,47 @@ pub(crate) fn read_object_rows(connection: &Connection) -> Result<Vec<ObjectRow>
     read_object_rows_query(connection, SELECT_OBJECT_ROWS, || Ok(()))
 }
 
+pub(crate) fn read_normal_search_route_scope_rows(
+    connection: &Connection,
+    task_id: Option<evertrace_domain::ids::TaskId>,
+    repository_id: Option<evertrace_domain::ids::RepositoryId>,
+    worktree_id: Option<evertrace_domain::ids::WorktreeId>,
+) -> Result<Vec<ObjectRow>, StoreError> {
+    let task = task_id.map(|id| id.to_string());
+    let repository = repository_id.map(|id| id.to_string());
+    let worktree = worktree_id.map(|id| id.to_string());
+    if task.is_none() && repository.is_none() && worktree.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection
+        .prepare_cached(SELECT_ROUTE_SCOPE_OBJECTS)
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut queried = statement
+        .query(params![
+            NORMAL_SEARCH_ROUTE_SCOPE_KINDS[0],
+            NORMAL_SEARCH_ROUTE_SCOPE_KINDS[1],
+            NORMAL_SEARCH_ROUTE_SCOPE_KINDS[2],
+            NORMAL_SEARCH_ROUTE_SCOPE_KINDS[3],
+            NORMAL_SEARCH_ROUTE_SCOPE_KINDS[4],
+            NORMAL_SEARCH_ROUTE_SCOPE_KINDS[5],
+            NORMAL_SEARCH_ROUTE_SCOPE_KINDS[6],
+            NORMAL_SEARCH_ROUTE_SCOPE_KINDS[7],
+            NORMAL_SEARCH_ROUTE_SCOPE_KINDS[8],
+            task,
+            repository,
+            worktree,
+            NORMAL_SEARCH_ROUTE_GLOBAL_KIND,
+        ])
+        .map_err(|_| StoreError::StoreCorrupt)?;
+    let mut rows = Vec::new();
+    while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+        let row = object_row_from_sql(sql_row)?;
+        row.validate()?;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 /// O(log N) PK range probes verifying no object_rows key falls outside the three valid prefixes.
 pub(crate) fn has_malformed_object_row_id(connection: &Connection) -> Result<bool, StoreError> {
     const CHECKS: [&str; 4] = [
@@ -3389,7 +3652,7 @@ pub(crate) fn read_non_source_data_object_rows(
     read_object_rows_query(connection, SELECT_NON_SOURCE_DATA_OBJECT_ROWS, || Ok(()))
 }
 
-/// Point-reads a small set of `object_rows` by exact `row_id`.
+/// Point-reads `object_rows` by exact `row_id`.
 pub(crate) fn read_object_rows_by_ids(
     connection: &Connection,
     row_ids: &[String],
@@ -3397,20 +3660,39 @@ pub(crate) fn read_object_rows_by_ids(
     if row_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut statement = connection
-        .prepare(&format!(
-            "SELECT {OBJECT_ROW_SELECT_COLUMNS} FROM object_rows WHERE row_id = ?1"
-        ))
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let mut rows = Vec::with_capacity(row_ids.len());
+    let mut unique = row_ids.iter().map(String::as_str).collect::<Vec<_>>();
+    unique.sort_unstable();
+    unique.dedup();
+    let mut rows = Vec::with_capacity(unique.len());
     let mut payload_blocks = crate::objects::RowPayloadBlockBuilder::default();
-    for id in row_ids {
-        if let Some(row) = statement
-            .query_row([id.as_str()], |sql_row| Ok(object_row_from_sql(sql_row)))
-            .optional()
-            .map_err(|_| StoreError::StoreCorrupt)?
-        {
-            payload_blocks.push_row(&mut rows, row?)?;
+    for chunk in unique.chunks(256) {
+        let width = match chunk.len() {
+            1 => 1,
+            2..=4 => 4,
+            5..=16 => 16,
+            17..=64 => 64,
+            _ => 256,
+        };
+        let placeholders = (1..=width)
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {OBJECT_ROW_SELECT_COLUMNS} FROM object_rows WHERE row_id IN ({placeholders})"
+        );
+        let mut statement = connection
+            .prepare_cached(&sql)
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        let iter = chunk
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(chunk[0]))
+            .take(width);
+        let mut queried = statement
+            .query(rusqlite::params_from_iter(iter))
+            .map_err(|_| StoreError::StoreCorrupt)?;
+        while let Some(sql_row) = queried.next().map_err(|_| StoreError::StoreCorrupt)? {
+            payload_blocks.push_row(&mut rows, object_row_from_sql(sql_row)?)?;
         }
     }
     payload_blocks.finish(&mut rows)?;
@@ -3424,7 +3706,7 @@ fn read_object_rows_query(
     check: impl Fn() -> Result<(), StoreError>,
 ) -> Result<Vec<ObjectRow>, StoreError> {
     let mut statement = connection
-        .prepare(query)
+        .prepare_cached(query)
         .map_err(|_| StoreError::StoreCorrupt)?;
     let mut queried = statement.query([]).map_err(|_| StoreError::StoreCorrupt)?;
     let mut rows = Vec::new();
@@ -3653,7 +3935,7 @@ pub(crate) fn read_relation_neighbours(
         i64::try_from(limit).map_err(|_| StoreError::InvalidInput)?,
     ));
     let mut statement = connection
-        .prepare(&sql)
+        .prepare_cached(&sql)
         .map_err(|_| StoreError::StoreCorrupt)?;
     let mut queried = statement
         .query(rusqlite::params_from_iter(values))

@@ -157,19 +157,8 @@ pub(crate) async fn handle_command(
         }
         _ => None,
     };
-    let observation_permit = if let Some(deadline) = observation_deadline {
-        Some(
-            services
-                .session_catalog
-                .acquire_source_observation_permit(deadline)
-                .await
-                .map_err(|_| ErrorCode::Untrusted)?,
-        )
-    } else {
-        None
-    };
 
-    if observation_permit.is_none() && services.maintenance_active.load(Ordering::Acquire) {
+    if observation_deadline.is_none() && services.maintenance_active.load(Ordering::Acquire) {
         if !matches!(&command, ProtocolCommand::Health) {
             return Err(ErrorCode::MaintenanceMode);
         }
@@ -232,7 +221,6 @@ pub(crate) async fn handle_command(
         request_id,
         verified_web,
         observation_deadline,
-        observation_permit,
         services,
     };
     dispatch_command(req, command).await

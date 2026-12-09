@@ -14,9 +14,65 @@ use std::collections::BTreeSet;
 const MAX_QUERY_TERMS: usize = 64;
 
 pub fn normalize_index_text(input: &str) -> String {
-    let mut terms = Vec::new();
-    collect_terms(input, true, false, &mut terms);
-    terms.join(" ")
+    let mut out = String::with_capacity(input.len() + input.len() / 2);
+    let mut word = String::with_capacity(32);
+    let mut cjk = Vec::<char>::new();
+
+    let push_word = |word: &mut String, out: &mut String| {
+        let trimmed = word.trim();
+        if !trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(trimmed);
+        }
+        word.clear();
+    };
+    let push_cjk = |run: &mut Vec<char>, out: &mut String| {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(run[0]);
+        } else {
+            for pair in run.windows(2) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push(pair[0]);
+                out.push(pair[1]);
+            }
+            for &ch in run.iter() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push(ch);
+            }
+        }
+        run.clear();
+    };
+
+    for ch in input.chars() {
+        if is_cjk(ch) {
+            push_word(&mut word, &mut out);
+            cjk.push(ch);
+        } else {
+            push_cjk(&mut cjk, &mut out);
+            for folded in fold_char(ch) {
+                if folded.is_alphanumeric() {
+                    word.push(folded);
+                } else {
+                    push_word(&mut word, &mut out);
+                }
+            }
+        }
+    }
+    push_word(&mut word, &mut out);
+    push_cjk(&mut cjk, &mut out);
+    out
 }
 
 /// Build a safe SQLite FTS5 `MATCH` expression from a user/system lexical query.
@@ -214,5 +270,34 @@ mod tests {
         assert_eq!(canary_hits.len(), 1);
         assert_eq!(canary_hits[0].0, "id");
         assert!(query("S19_ABSENT_CANARY_token").is_empty());
+    }
+
+    #[test]
+    fn normalizer_matches_golden_cjk_and_folding_cases() {
+        let cases = [
+            ("", ""),
+            ("   \t\n  ", ""),
+            (
+                "Hello, EverTrace! v1.2_3: café naïve",
+                "hello evertrace v1 2 3 cafe naive",
+            ),
+            ("中文记忆检索", "中文 文记 记忆 忆检 检索 中 文 记 忆 检 索"),
+            ("单", "单"),
+            (
+                "中文A混合token_123日本語カナ",
+                "中文 中 文 a 混合 混 合 token 123 日本 本語 語カ カナ 日 本 語 カ ナ",
+            ),
+            (
+                "S19_SECRET_CANARY_external_reference / path/to/file.rs:42",
+                "s19 secret canary external reference path to file rs 42",
+            ),
+        ];
+        for (sample, expected) in cases {
+            assert_eq!(
+                normalize_index_text(sample),
+                expected,
+                "mismatch on {sample:?}"
+            );
+        }
     }
 }

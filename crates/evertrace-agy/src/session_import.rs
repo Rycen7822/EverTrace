@@ -3,10 +3,13 @@
 //! classification, surface sanitization, and namespace witness construction.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsStr,
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 
@@ -20,7 +23,10 @@ use evertrace_domain::evidence::{
     SourceLocalProfile, UnsupportedRecordClassification,
 };
 use rusqlite::{Connection, OpenFlags, params_from_iter};
-use serde::Deserialize;
+use serde::{
+    Deserialize,
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::Value;
 
 use crate::{
@@ -35,6 +41,7 @@ const SUMMARY_BATCH_SIZE: usize = 200;
 const MAX_PROJECT_ID_BYTES: usize = 128;
 const MAX_PROJECT_FILE_BYTES: u64 = 1024 * 1024;
 const WORKTREE_APP_DIRS: [&str; 3] = ["antigravity", "antigravity-cli", "antigravity-ide"];
+const SUMMARY_POOL_CAPACITY: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SummaryReaderError {
@@ -69,7 +76,12 @@ pub struct AgyRecordClassification {
 }
 
 pub fn valid_conversation_uuid(value: &str) -> bool {
-    uuid::Uuid::parse_str(value).is_ok_and(|parsed| parsed.to_string() == value)
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(idx, &byte)| match idx {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+        })
 }
 
 fn parse_agy_transcript_layout(
@@ -207,6 +219,84 @@ pub fn namespace_from_transcript(
     Ok(witness)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SummaryFileSnapshot {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl SummaryFileSnapshot {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+struct CachedSummaryReader {
+    db_path: PathBuf,
+    db_snap: SummaryFileSnapshot,
+    wal_snap: Option<SummaryFileSnapshot>,
+    shm_snap: Option<SummaryFileSnapshot>,
+    reader: AgySummaryReader,
+}
+
+struct ValidatedSummaryDb {
+    normalized: PathBuf,
+    db_snap: SummaryFileSnapshot,
+    wal_snap: Option<SummaryFileSnapshot>,
+    shm_snap: Option<SummaryFileSnapshot>,
+}
+
+fn summary_reader_pool() -> &'static Mutex<VecDeque<CachedSummaryReader>> {
+    static POOL: OnceLock<Mutex<VecDeque<CachedSummaryReader>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(VecDeque::with_capacity(SUMMARY_POOL_CAPACITY)))
+}
+
+fn evict_pooled_summary_reader(db_path: &Path) {
+    if let Ok(mut pool) = summary_reader_pool().lock() {
+        pool.retain(|entry| entry.db_path != db_path);
+    }
+}
+
+fn validate_summary_db_paths(db_path: &Path) -> Result<ValidatedSummaryDb, SummaryReaderError> {
+    let db_str = db_path.to_str().ok_or(SummaryReaderError::UnsafePath)?;
+    let normalized = normalize_lexical_absolute(db_str).ok_or(SummaryReaderError::UnsafePath)?;
+    let parent = normalized.parent().ok_or(SummaryReaderError::UnsafePath)?;
+    if !ancestors_are_real_dirs(parent, false).map_err(|_| SummaryReaderError::Io)? {
+        return Err(SummaryReaderError::UnsafePath);
+    }
+    let uid = current_uid().map_err(|_| SummaryReaderError::Io)?;
+    check_safe_dir(parent, &[uid]).map_err(map_summary_meta_err)?;
+    let db_meta = check_safe_file(&normalized, &[uid]).map_err(map_summary_meta_err)?;
+    let mut sidecars = [None, None];
+    for (idx, suffix) in ["-wal", "-shm"].iter().enumerate() {
+        let sidecar = PathBuf::from(format!("{}{suffix}", normalized.to_string_lossy()));
+        match check_safe_file(&sidecar, &[uid]) {
+            Ok(meta) => sidecars[idx] = Some(SummaryFileSnapshot::from_meta(&meta)),
+            Err(SafeMetaError::NotFound) => {}
+            Err(error) => return Err(map_summary_meta_err(error)),
+        }
+    }
+    Ok(ValidatedSummaryDb {
+        normalized,
+        db_snap: SummaryFileSnapshot::from_meta(&db_meta),
+        wal_snap: sidecars[0],
+        shm_snap: sidecars[1],
+    })
+}
+
 /// Read-only batched reader for `<app_data_dir>/conversation_summaries.db`.
 pub struct AgySummaryReader {
     conn: Connection,
@@ -215,11 +305,7 @@ pub struct AgySummaryReader {
 impl AgySummaryReader {
     /// Opens `<brain_root>/../conversation_summaries.db` read-only if present.
     pub fn open_for_brain_root(brain_root: &Path) -> Result<Option<Self>, SummaryReaderError> {
-        let brain_str = brain_root.to_str().ok_or(SummaryReaderError::UnsafePath)?;
-        let normalized =
-            normalize_lexical_absolute(brain_str).ok_or(SummaryReaderError::UnsafePath)?;
-        let app_dir = normalized.parent().ok_or(SummaryReaderError::UnsafePath)?;
-        let db_path = app_dir.join("conversation_summaries.db");
+        let db_path = summary_db_path_for_brain_root(brain_root)?;
         match fs::symlink_metadata(&db_path) {
             Ok(_) => Self::open(&db_path).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -230,29 +316,19 @@ impl AgySummaryReader {
     /// Opens an AGY `conversation_summaries.db` strictly read-only after validating
     /// ownership, non-symlink ancestors/sidecars, and `mode & 0o022 == 0`.
     pub fn open(db_path: &Path) -> Result<Self, SummaryReaderError> {
-        let db_str = db_path.to_str().ok_or(SummaryReaderError::UnsafePath)?;
-        let normalized =
-            normalize_lexical_absolute(db_str).ok_or(SummaryReaderError::UnsafePath)?;
-        let parent = normalized.parent().ok_or(SummaryReaderError::UnsafePath)?;
-        if !ancestors_are_real_dirs(parent, false).map_err(|_| SummaryReaderError::Io)? {
-            return Err(SummaryReaderError::UnsafePath);
-        }
-        let uid = current_uid().map_err(|_| SummaryReaderError::Io)?;
-        check_safe_dir(parent, &[uid]).map_err(map_summary_meta_err)?;
-        check_safe_file(&normalized, &[uid]).map_err(map_summary_meta_err)?;
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = PathBuf::from(format!("{}{suffix}", normalized.to_string_lossy()));
-            match check_safe_file(&sidecar, &[uid]) {
-                Ok(_) | Err(SafeMetaError::NotFound) => {}
-                Err(error) => return Err(map_summary_meta_err(error)),
-            }
-        }
+        let validated = validate_summary_db_paths(db_path)?;
+        Self::open_validated(&validated.normalized)
+    }
 
+    fn open_validated(normalized: &Path) -> Result<Self, SummaryReaderError> {
         let conn = Connection::open_with_flags(
-            &normalized,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            normalized,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|_| SummaryReaderError::Database)?;
+        conn.set_prepared_statement_cache_capacity(32);
         conn.busy_timeout(SUMMARY_BUSY_TIMEOUT)
             .map_err(|_| SummaryReaderError::Database)?;
         conn.execute_batch("PRAGMA query_only = ON;")
@@ -265,6 +341,13 @@ impl AgySummaryReader {
         &self,
         conversation_ids: &[&str],
     ) -> Result<BTreeMap<String, AgyConversationSummary>, SummaryReaderError> {
+        if conversation_ids.len() == 1 {
+            let id = conversation_ids[0];
+            if !valid_conversation_uuid(id) {
+                return Ok(BTreeMap::new());
+            }
+            return self.fetch_summaries_chunk(&[id]);
+        }
         let valid_ids: Vec<&str> = conversation_ids
             .iter()
             .copied()
@@ -274,49 +357,165 @@ impl AgySummaryReader {
             .collect();
         let mut results = BTreeMap::new();
         for chunk in valid_ids.chunks(SUMMARY_BATCH_SIZE) {
-            let placeholders = (1..=chunk.len())
-                .map(|idx| format!("?{idx}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                concat!(
-                    "SELECT conversation_id, workspace_uris, project_id, ",
-                    "parent_conversation_id, nesting_depth ",
-                    "FROM conversation_summaries WHERE conversation_id IN ({})"
-                ),
-                placeholders
-            );
-            let mut stmt = self
-                .conn
-                .prepare(&sql)
-                .map_err(|_| SummaryReaderError::Database)?;
-            let rows = stmt
-                .query_map(params_from_iter(chunk.iter().copied()), |row| {
-                    let conversation_id: String = row.get(0)?;
-                    let workspace_uris_raw: Option<String> = row.get(1)?;
-                    let project_id: Option<String> = row.get(2)?;
-                    let parent_id: Option<String> = row.get(3)?;
-                    let nesting_depth: Option<i64> = row.get(4)?;
-                    Ok(AgyConversationSummary {
-                        conversation_id,
-                        workspace_uris: parse_workspace_uris_json(
-                            workspace_uris_raw.as_deref().unwrap_or(""),
-                        ),
-                        project_id: non_empty(project_id),
-                        parent_conversation_id: non_empty(parent_id),
-                        nesting_depth: nesting_depth
-                            .and_then(|v| u32::try_from(v).ok())
-                            .unwrap_or(0),
-                    })
-                })
-                .map_err(|_| SummaryReaderError::Database)?;
-            for row in rows {
-                let summary = row.map_err(|_| SummaryReaderError::Database)?;
-                results.insert(summary.conversation_id.clone(), summary);
-            }
+            let chunk_map = self.fetch_summaries_chunk(chunk)?;
+            results.extend(chunk_map);
         }
         Ok(results)
     }
+
+    fn fetch_summaries_chunk(
+        &self,
+        chunk: &[&str],
+    ) -> Result<BTreeMap<String, AgyConversationSummary>, SummaryReaderError> {
+        let mut results = BTreeMap::new();
+        if chunk.is_empty() {
+            return Ok(results);
+        }
+        let width = match chunk.len() {
+            1 => 1,
+            2..=4 => 4,
+            5..=16 => 16,
+            17..=64 => 64,
+            _ => SUMMARY_BATCH_SIZE,
+        };
+        let placeholders = (1..=width)
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            concat!(
+                "SELECT conversation_id, workspace_uris, project_id, ",
+                "parent_conversation_id, nesting_depth ",
+                "FROM conversation_summaries WHERE conversation_id IN ({})"
+            ),
+            placeholders
+        );
+        let mut stmt = self
+            .conn
+            .prepare_cached(&sql)
+            .map_err(|_| SummaryReaderError::Database)?;
+        Self::collect_summary_rows(&mut stmt, chunk, width, &mut results)?;
+        Ok(results)
+    }
+
+    fn collect_summary_rows(
+        stmt: &mut rusqlite::Statement<'_>,
+        chunk: &[&str],
+        width: usize,
+        results: &mut BTreeMap<String, AgyConversationSummary>,
+    ) -> Result<(), SummaryReaderError> {
+        let params = chunk
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(chunk[0]))
+            .take(width);
+        let rows = stmt
+            .query_map(params_from_iter(params), |row| {
+                let conversation_id: String = row.get(0)?;
+                let workspace_uris_raw: Option<String> = row.get(1)?;
+                let project_id: Option<String> = row.get(2)?;
+                let parent_id: Option<String> = row.get(3)?;
+                let nesting_depth: Option<i64> = row.get(4)?;
+                Ok(AgyConversationSummary {
+                    conversation_id,
+                    workspace_uris: parse_workspace_uris_json(
+                        workspace_uris_raw.as_deref().unwrap_or(""),
+                    ),
+                    project_id: non_empty(project_id),
+                    parent_conversation_id: non_empty(parent_id),
+                    nesting_depth: nesting_depth
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0),
+                })
+            })
+            .map_err(|_| SummaryReaderError::Database)?;
+        for row in rows {
+            let summary = row.map_err(|_| SummaryReaderError::Database)?;
+            results.insert(summary.conversation_id.clone(), summary);
+        }
+        Ok(())
+    }
+}
+
+fn summary_db_path_for_brain_root(brain_root: &Path) -> Result<PathBuf, SummaryReaderError> {
+    let brain_str = brain_root.to_str().ok_or(SummaryReaderError::UnsafePath)?;
+    let normalized = normalize_lexical_absolute(brain_str).ok_or(SummaryReaderError::UnsafePath)?;
+    let app_dir = normalized.parent().ok_or(SummaryReaderError::UnsafePath)?;
+    Ok(app_dir.join("conversation_summaries.db"))
+}
+
+/// Fetches AGY summaries for `<brain_root>/../conversation_summaries.db`, pooling and
+/// revalidating the read-only SQLite connection across calls.
+pub fn fetch_summaries_for_brain_root(
+    brain_root: &Path,
+    conversation_ids: &[&str],
+) -> Result<Option<BTreeMap<String, AgyConversationSummary>>, SummaryReaderError> {
+    let db_path = summary_db_path_for_brain_root(brain_root)?;
+    let norm_opt = db_path.to_str().and_then(normalize_lexical_absolute);
+    match fs::symlink_metadata(&db_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(norm) = norm_opt.as_deref() {
+                evict_pooled_summary_reader(norm);
+            }
+            return Ok(None);
+        }
+        Err(_) => {
+            if let Some(norm) = norm_opt.as_deref() {
+                evict_pooled_summary_reader(norm);
+            }
+            return Err(SummaryReaderError::Io);
+        }
+    }
+    let validated = match validate_summary_db_paths(&db_path) {
+        Ok(validated) => validated,
+        Err(error) => {
+            if let Some(norm) = norm_opt.as_deref() {
+                evict_pooled_summary_reader(norm);
+            }
+            return Err(error);
+        }
+    };
+    let checked_out = summary_reader_pool().lock().ok().and_then(|mut pool| {
+        let pos = pool
+            .iter()
+            .position(|entry| entry.db_path == validated.normalized)?;
+        pool.remove(pos)
+    });
+    if let Some(cached) = checked_out
+        && cached.db_snap == validated.db_snap
+        && cached.wal_snap == validated.wal_snap
+        && cached.shm_snap == validated.shm_snap
+    {
+        match cached.reader.fetch_summaries(conversation_ids) {
+            Ok(map) => {
+                if let Ok(mut pool) = summary_reader_pool().lock() {
+                    if pool.len() >= SUMMARY_POOL_CAPACITY {
+                        pool.pop_front();
+                    }
+                    pool.push_back(cached);
+                }
+                return Ok(Some(map));
+            }
+            Err(SummaryReaderError::Database) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let reader = AgySummaryReader::open_validated(&validated.normalized)?;
+    let map = reader.fetch_summaries(conversation_ids)?;
+    if let Ok(mut pool) = summary_reader_pool().lock() {
+        if pool.len() >= SUMMARY_POOL_CAPACITY {
+            pool.pop_front();
+        }
+        pool.push_back(CachedSummaryReader {
+            db_path: validated.normalized,
+            db_snap: validated.db_snap,
+            wal_snap: validated.wal_snap,
+            shm_snap: validated.shm_snap,
+            reader,
+        });
+    }
+    Ok(Some(map))
 }
 
 /// Returns true when `path` points inside an ephemeral AGY worktree directory
@@ -380,6 +579,22 @@ pub fn resolve_summary_workspace_paths(
     summary: &AgyConversationSummary,
     gemini_config_dir: Option<&Path>,
 ) -> Vec<PathBuf> {
+    resolve_summary_workspace_paths_impl(summary, gemini_config_dir, None)
+}
+
+pub fn resolve_summary_workspace_paths_cached(
+    summary: &AgyConversationSummary,
+    gemini_config_dir: Option<&Path>,
+    project_cache: &mut BTreeMap<String, Vec<PathBuf>>,
+) -> Vec<PathBuf> {
+    resolve_summary_workspace_paths_impl(summary, gemini_config_dir, Some(project_cache))
+}
+
+fn resolve_summary_workspace_paths_impl(
+    summary: &AgyConversationSummary,
+    gemini_config_dir: Option<&Path>,
+    project_cache: Option<&mut BTreeMap<String, Vec<PathBuf>>>,
+) -> Vec<PathBuf> {
     let mut non_ephemeral = BTreeSet::new();
     let mut ephemeral = BTreeSet::new();
     for raw_uri in &summary.workspace_uris {
@@ -396,69 +611,287 @@ pub fn resolve_summary_workspace_paths(
         return non_ephemeral.into_iter().collect();
     }
     if let (Some(config_dir), Some(project_id)) = (gemini_config_dir, summary.project_id.as_deref())
-        && let Ok(fallback) = resolve_project_folder_uri(config_dir, project_id)
-        && !fallback.is_empty()
     {
-        return fallback
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        if let Some(cache) = project_cache {
+            if let Some(cached) = cache.get(project_id) {
+                if !cached.is_empty() {
+                    return cached.clone();
+                }
+            } else if let Ok(fallback) = resolve_project_folder_uri(config_dir, project_id) {
+                let deduped: Vec<PathBuf> = fallback
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                cache.insert(project_id.to_owned(), deduped.clone());
+                if !deduped.is_empty() {
+                    return deduped;
+                }
+            }
+        } else if let Ok(fallback) = resolve_project_folder_uri(config_dir, project_id)
+            && !fallback.is_empty()
+        {
+            return fallback
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+        }
     }
     ephemeral.into_iter().collect()
 }
 
-/// Reads the fixed `created_at` RFC3339 timestamp field from an AGY `transcript.jsonl` record.
-pub fn agy_record_source_timestamp(bytes: &[u8]) -> Option<ParsedSourceTimestamp> {
-    #[derive(Deserialize)]
-    struct AgyTimestamp {
-        created_at: Option<String>,
+#[derive(Default)]
+struct LenientOptStr<'de>(Option<Cow<'de, str>>);
+
+impl<'de> Deserialize<'de> for LenientOptStr<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientOptStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientOptStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientOptStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientOptStr(None))
+            }
+        }
+        deserializer.deserialize_any(V)
     }
-    let record: AgyTimestamp = serde_json::from_slice(bytes).ok()?;
-    parse_source_timestamp(record.created_at.as_deref()?)
 }
 
-/// Classifies a single AGY `transcript.jsonl` record for EverTrace ingest & FTS eligibility.
-pub fn classify_agy_record(bytes: &[u8]) -> Result<AgyRecordClassification, SessionMetadataError> {
-    let record: Value = serde_json::from_slice(bytes).map_err(|_| SessionMetadataError)?;
-    let obj = record.as_object().ok_or(SessionMetadataError)?;
-    let record_type = obj
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or(SessionMetadataError)?;
-    let source_time = obj
-        .get("created_at")
-        .and_then(Value::as_str)
-        .and_then(parse_source_timestamp);
-    let has_non_empty_str = |key: &str| {
-        obj.get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|text| !text.trim().is_empty())
-    };
+struct LenientHasNonEmptyStr(bool);
+
+impl<'de> Deserialize<'de> for LenientHasNonEmptyStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientHasNonEmptyStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientHasNonEmptyStr(!v.trim().is_empty()))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientHasNonEmptyStr(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientHasNonEmptyStr(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientHasNonEmptyStr(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientHasNonEmptyStr(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientHasNonEmptyStr(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientHasNonEmptyStr(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientHasNonEmptyStr(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientHasNonEmptyStr(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientNonEmptyArray(bool);
+
+impl<'de> Deserialize<'de> for LenientNonEmptyArray {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientNonEmptyArray;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientNonEmptyArray(false))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientNonEmptyArray(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientNonEmptyArray(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientNonEmptyArray(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientNonEmptyArray(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientNonEmptyArray(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientNonEmptyArray(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let non_empty = seq.next_element::<IgnoredAny>()?.is_some();
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientNonEmptyArray(non_empty))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientNonEmptyArray(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+fn agy_user_input_has_tags(text: &str) -> bool {
+    text.contains("<USER_REQUEST>")
+        || text.contains("</USER_REQUEST>")
+        || text.contains("<ADDITIONAL_METADATA>")
+        || text.contains("<USER_SETTINGS_CHANGE>")
+}
+
+struct LenientHasAgyTags(bool);
+
+impl<'de> Deserialize<'de> for LenientHasAgyTags {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientHasAgyTags;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientHasAgyTags(agy_user_input_has_tags(v)))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientHasAgyTags(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientHasAgyTags(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientHasAgyTags(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientHasAgyTags(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientHasAgyTags(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientHasAgyTags(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientHasAgyTags(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientHasAgyTags(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Reads the fixed `created_at` RFC3339 timestamp field from an AGY `transcript.jsonl` record.
+pub fn agy_record_source_timestamp(bytes: &[u8]) -> Option<ParsedSourceTimestamp> {
+    struct AgyTimestamp(Option<ParsedSourceTimestamp>);
+    impl<'de> Deserialize<'de> for AgyTimestamp {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct TsVisitor;
+            impl<'de> Visitor<'de> for TsVisitor {
+                type Value = AgyTimestamp;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("AGY transcript JSON object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut created_at: Option<Cow<'de, str>> = None;
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key.as_ref() == "created_at" {
+                            created_at = map.next_value::<LenientOptStr<'de>>()?.0;
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(AgyTimestamp(
+                        created_at.as_deref().and_then(parse_source_timestamp),
+                    ))
+                }
+            }
+            deserializer.deserialize_map(TsVisitor)
+        }
+    }
+    serde_json::from_slice::<AgyTimestamp>(bytes)
+        .ok()
+        .and_then(|record| record.0)
+}
+
+fn classify_agy_fields(
+    record_type: &str,
+    source_time: Option<ParsedSourceTimestamp>,
+    user_content: Option<&str>,
+    has_content: bool,
+    has_tool_calls: bool,
+    has_thinking: bool,
+    has_error: bool,
+) -> AgyRecordClassification {
     let (role, unsupported, surface_eligible) = match record_type {
         "USER_INPUT" => {
-            let eligible = obj
-                .get("content")
-                .and_then(Value::as_str)
-                .is_some_and(|raw| !normalize_agy_user_input(raw).trim().is_empty());
+            let eligible =
+                user_content.is_some_and(|raw| !normalize_agy_user_input(raw).trim().is_empty());
             (ObservationRole::Message, None, eligible)
         }
         "PLANNER_RESPONSE" => {
-            let has_tool_calls = obj
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty());
-            if has_non_empty_str("content") {
+            if has_content {
                 (ObservationRole::Message, None, true)
             } else if has_tool_calls {
                 (ObservationRole::Intent, None, true)
-            } else if has_non_empty_str("thinking") {
+            } else if has_thinking {
                 (
                     ObservationRole::Other,
                     Some(UnsupportedRecordClassification::Reasoning),
                     false,
                 )
-            } else if has_non_empty_str("error") {
+            } else if has_error {
                 (ObservationRole::Lifecycle, None, false)
             } else {
                 (
@@ -477,12 +910,92 @@ pub fn classify_agy_record(bytes: &[u8]) -> Result<AgyRecordClassification, Sess
             false,
         ),
     };
-    Ok(AgyRecordClassification {
+    AgyRecordClassification {
         source_time,
         role,
         unsupported,
         surface_eligible,
-    })
+    }
+}
+
+/// Classifies a single AGY `transcript.jsonl` record for EverTrace ingest & FTS eligibility.
+pub fn classify_agy_record(bytes: &[u8]) -> Result<AgyRecordClassification, SessionMetadataError> {
+    struct AgyClassifyWrapper(AgyRecordClassification);
+    impl<'de> Deserialize<'de> for AgyClassifyWrapper {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct AgyClassifyVisitor;
+            impl<'de> Visitor<'de> for AgyClassifyVisitor {
+                type Value = AgyClassifyWrapper;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("AGY transcript JSON object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut record_type: Option<Cow<'de, str>> = None;
+                    let mut created_at: Option<Cow<'de, str>> = None;
+                    let mut has_content = false;
+                    let mut user_content: Option<Cow<'de, str>> = None;
+                    let mut has_thinking = false;
+                    let mut has_error = false;
+                    let mut has_tool_calls = false;
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        match key.as_ref() {
+                            "type" => {
+                                record_type = map.next_value::<LenientOptStr<'de>>()?.0;
+                            }
+                            "created_at" => {
+                                created_at = map.next_value::<LenientOptStr<'de>>()?.0;
+                            }
+                            "thinking" => {
+                                has_thinking = map.next_value::<LenientHasNonEmptyStr>()?.0;
+                            }
+                            "error" => {
+                                has_error = map.next_value::<LenientHasNonEmptyStr>()?.0;
+                            }
+                            "tool_calls" => {
+                                has_tool_calls = map.next_value::<LenientNonEmptyArray>()?.0;
+                            }
+                            "content" => match record_type.as_deref() {
+                                Some("PLANNER_RESPONSE") => {
+                                    has_content = map.next_value::<LenientHasNonEmptyStr>()?.0;
+                                }
+                                Some(
+                                    "GENERIC" | "SYSTEM_MESSAGE" | "CHECKPOINT" | "ERROR_MESSAGE",
+                                ) => {
+                                    map.next_value::<IgnoredAny>()?;
+                                }
+                                _ => {
+                                    let val = map.next_value::<LenientOptStr<'de>>()?.0;
+                                    has_content =
+                                        val.as_deref().is_some_and(|s| !s.trim().is_empty());
+                                    user_content = val;
+                                }
+                            },
+                            _ => {
+                                map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    let Some(record_type) = record_type else {
+                        return Err(serde::de::Error::custom("missing type"));
+                    };
+                    let source_time = created_at.as_deref().and_then(parse_source_timestamp);
+                    Ok(AgyClassifyWrapper(classify_agy_fields(
+                        record_type.as_ref(),
+                        source_time,
+                        user_content.as_deref(),
+                        has_content,
+                        has_tool_calls,
+                        has_thinking,
+                        has_error,
+                    )))
+                }
+            }
+            deserializer.deserialize_map(AgyClassifyVisitor)
+        }
+    }
+    serde_json::from_slice::<AgyClassifyWrapper>(bytes)
+        .map(|wrapper| wrapper.0)
+        .map_err(|_| SessionMetadataError)
 }
 
 /// Strips AGY's `<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>`,
@@ -513,15 +1026,109 @@ pub fn sanitize_agy_payload_for_surface_bounded(
     protected: &[u8],
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let mut value: Value = serde_json::from_slice(protected).ok()?;
-    let root = value.as_object_mut()?;
-    let mut changed = false;
-
-    for key in ["thinking", "media"] {
-        if root.remove(key).is_some() {
-            changed = true;
+    if protected.len().saturating_add(1024) <= max_bytes {
+        struct SurfaceProbe {
+            has_thinking: bool,
+            has_media: bool,
+            is_user_input: bool,
+            content_has_tags: bool,
+        }
+        struct SurfaceProbeWrapper(SurfaceProbe);
+        impl<'de> Deserialize<'de> for SurfaceProbeWrapper {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct ProbeVisitor;
+                impl<'de> Visitor<'de> for ProbeVisitor {
+                    type Value = SurfaceProbeWrapper;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("AGY transcript JSON object")
+                    }
+                    fn visit_map<A: MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut has_thinking = false;
+                        let mut has_media = false;
+                        let mut is_user_input = false;
+                        let mut content_has_tags = false;
+                        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                            match key.as_ref() {
+                                "thinking" => {
+                                    map.next_value::<IgnoredAny>()?;
+                                    has_thinking = true;
+                                }
+                                "media" => {
+                                    map.next_value::<IgnoredAny>()?;
+                                    has_media = true;
+                                }
+                                "type" => {
+                                    let val = map.next_value::<LenientOptStr<'de>>()?.0;
+                                    is_user_input = val.as_deref() == Some("USER_INPUT");
+                                }
+                                "content" => {
+                                    content_has_tags = map.next_value::<LenientHasAgyTags>()?.0;
+                                }
+                                _ => {
+                                    map.next_value::<IgnoredAny>()?;
+                                }
+                            }
+                        }
+                        Ok(SurfaceProbeWrapper(SurfaceProbe {
+                            has_thinking,
+                            has_media,
+                            is_user_input,
+                            content_has_tags,
+                        }))
+                    }
+                }
+                deserializer.deserialize_map(ProbeVisitor)
+            }
+        }
+        let probe = serde_json::from_slice::<SurfaceProbeWrapper>(protected)
+            .ok()?
+            .0;
+        if !probe.has_thinking
+            && !probe.has_media
+            && !(probe.is_user_input && probe.content_has_tags)
+        {
+            return None;
         }
     }
+
+    struct FilteredAgyRoot {
+        root: serde_json::Map<String, Value>,
+        changed: bool,
+    }
+    impl<'de> Deserialize<'de> for FilteredAgyRoot {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct RootVisitor;
+            impl<'de> Visitor<'de> for RootVisitor {
+                type Value = FilteredAgyRoot;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("AGY transcript JSON object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut root = serde_json::Map::new();
+                    let mut changed = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if matches!(key.as_str(), "thinking" | "media") {
+                            map.next_value::<IgnoredAny>()?;
+                            changed = true;
+                        } else {
+                            let val = map.next_value::<Value>()?;
+                            root.insert(key, val);
+                        }
+                    }
+                    Ok(FilteredAgyRoot { root, changed })
+                }
+            }
+            deserializer.deserialize_map(RootVisitor)
+        }
+    }
+
+    let FilteredAgyRoot {
+        mut root,
+        mut changed,
+    } = serde_json::from_slice::<FilteredAgyRoot>(protected).ok()?;
     if root.get("type").and_then(Value::as_str) == Some("USER_INPUT")
         && let Some(content) = root.get("content").and_then(Value::as_str)
     {
@@ -531,11 +1138,11 @@ pub fn sanitize_agy_payload_for_surface_bounded(
             changed = true;
         }
     }
-    let serialized = serde_json::to_vec(root).ok()?;
+    let serialized = serde_json::to_vec(&root).ok()?;
     if serialized.len() <= max_bytes {
         return (changed || protected.len() > max_bytes).then_some(serialized);
     }
-    compact_agy_surface_object(root, max_bytes)
+    compact_agy_surface_object(&root, max_bytes)
 }
 
 fn compact_agy_surface_object(
@@ -1153,5 +1760,199 @@ mod tests {
         let text = parsed_redacted["content"].as_str().unwrap();
         assert_eq!(text, format!("prefix \"quoted\"\n{}...", "x".repeat(60)));
         assert!(!text.contains("[REDACT"));
+    }
+
+    #[test]
+    fn sanitize_agy_payload_near_16k_float_expansion_and_adversarial_json_match_dom() {
+        let mut float_arr = String::from(r#"{"type":"PLANNER_RESPONSE","nums":["#);
+        while float_arr.len() < 16_000 {
+            float_arr.push_str("1e1,");
+        }
+        float_arr.push_str(r#"1e1],"content":"ok"}"#);
+        let float_bytes = float_arr.as_bytes();
+        assert!(
+            (16_020..=16_023).contains(&float_bytes.len()),
+            "unexpected float array len: {}",
+            float_bytes.len()
+        );
+        let sanitized_float =
+            sanitize_agy_payload_for_surface_bounded(float_bytes, 16 * 1024).unwrap();
+        assert!(sanitized_float.len() <= 16 * 1024);
+        let parsed_float: Value = serde_json::from_slice(&sanitized_float).unwrap();
+        assert_eq!(parsed_float["type"], "PLANNER_RESPONSE");
+        assert_eq!(parsed_float["content"], "ok");
+        assert!(parsed_float.get("nums").is_none());
+
+        assert!(
+            sanitize_agy_payload_for_surface_bounded(float_bytes, 512)
+                .unwrap()
+                .len()
+                <= 512
+        );
+        let small = br#"{"type":"PLANNER_RESPONSE","content":"hi"}"#;
+        assert!(sanitize_agy_payload_for_surface_bounded(small, usize::MAX).is_none());
+
+        let escaped = concat!(
+            r#"{"\u0074ype":"PLANNER_RESPONSE","\u0063reated_at":"2026-12-08T01:00:06Z","#,
+            r#""\u0074hinking":"secret","\u006dedia":[1],"\u0063ontent":"ok [REDACTED]"}"#
+        );
+        let cls = classify_agy_record(escaped.as_bytes()).unwrap();
+        assert_eq!(cls.role, ObservationRole::Message);
+        assert!(cls.surface_eligible);
+        assert!(agy_record_source_timestamp(escaped.as_bytes()).is_some());
+        let san_esc =
+            sanitize_agy_payload_for_surface_bounded(escaped.as_bytes(), 16 * 1024).unwrap();
+        let val_esc: Value = serde_json::from_slice(&san_esc).unwrap();
+        assert!(val_esc.get("thinking").is_none());
+        assert!(val_esc.get("media").is_none());
+        assert_eq!(val_esc["content"], "ok [REDACTED]");
+
+        let dup = concat!(
+            r#"{"type":"USER_INPUT","content":"<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>hi","#,
+            r#""type":"PLANNER_RESPONSE"}"#
+        );
+        assert_eq!(
+            classify_agy_record(dup.as_bytes()).unwrap().role,
+            ObservationRole::Message
+        );
+        assert!(sanitize_agy_payload_for_surface_bounded(dup.as_bytes(), 16 * 1024).is_none());
+
+        let shuffled_user =
+            br#"{"content":"<ADDITIONAL_METADATA>m</ADDITIONAL_METADATA>hi","type":"USER_INPUT"}"#;
+        let san_user = sanitize_agy_payload_for_surface_bounded(shuffled_user, 16 * 1024).unwrap();
+        let val_user: Value = serde_json::from_slice(&san_user).unwrap();
+        assert_eq!(val_user["content"], "hi");
+
+        let shuffled_planner = concat!(
+            r#"{"content":"   ","tool_calls":[{"name":"read_file"}],"#,
+            r#""thinking":"secret","type":"PLANNER_RESPONSE"}"#
+        );
+        let san_pl =
+            sanitize_agy_payload_for_surface_bounded(shuffled_planner.as_bytes(), 16 * 1024)
+                .unwrap();
+        let val_pl: Value = serde_json::from_slice(&san_pl).unwrap();
+        assert!(val_pl.get("thinking").is_none());
+        assert_eq!(val_pl["tool_calls"][0]["name"], "read_file");
+
+        let esc_tags = concat!(
+            r#"{"type":"USER_INPUT","content":"\u003cADDITIONAL_METADATA\u003ex"#,
+            r#"\u003c/ADDITIONAL_METADATA\u003e\u003cUSER_REQUEST\u003eHi\u003c/USER_REQUEST\u003e"}"#
+        );
+        let san_tags =
+            sanitize_agy_payload_for_surface_bounded(esc_tags.as_bytes(), 16 * 1024).unwrap();
+        let val_tags: Value = serde_json::from_slice(&san_tags).unwrap();
+        assert_eq!(val_tags["content"], "Hi");
+    }
+
+    #[test]
+    fn summary_pool_invalidates_on_wal_append_truncate_and_fails_closed_on_unsafe_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let app = dir.path().join("antigravity");
+        let brain = app.join("brain");
+        mkdir_700(&app);
+        mkdir_700(&brain);
+
+        let db_path = app.join("conversation_summaries.db");
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE conversation_summaries (
+                    conversation_id text PRIMARY KEY,
+                    workspace_uris text NOT NULL,
+                    project_id text NOT NULL DEFAULT '',
+                    parent_conversation_id text NOT NULL DEFAULT '',
+                    nesting_depth integer NOT NULL DEFAULT 0
+                 );",
+            )
+            .unwrap();
+        let conv_c = "66696d41-aaed-438c-ae68-69543d44cdcb";
+        writer
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5)",
+                (CONV_A, r#"["file:///work/r"]"#, "", "", 0_i64),
+            )
+            .unwrap();
+        writer
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
+            if sidecar.exists() {
+                fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+
+        let m0 = fetch_summaries_for_brain_root(&brain, &[CONV_A, CONV_B])
+            .unwrap()
+            .unwrap();
+        assert!(m0.contains_key(CONV_A));
+        assert!(!m0.contains_key(CONV_B));
+
+        writer
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5)",
+                (CONV_B, r#"["file:///work/r"]"#, "", CONV_A, 1_i64),
+            )
+            .unwrap();
+        let m1 = fetch_summaries_for_brain_root(&brain, &[CONV_A, CONV_B])
+            .unwrap()
+            .unwrap();
+        assert!(m1.get(CONV_B).is_some_and(|s| s.has_parent_session()));
+
+        writer
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5)",
+                (conv_c, r#"["file:///work/r"]"#, "", CONV_A, 2_i64),
+            )
+            .unwrap();
+        let m2 = fetch_summaries_for_brain_root(&brain, &[CONV_A, CONV_B, conv_c])
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2.len(), 3);
+        assert!(m2.get(conv_c).is_some_and(|s| s.has_parent_session()));
+
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o620)).unwrap();
+        assert_eq!(
+            fetch_summaries_for_brain_root(&brain, &[CONV_A]),
+            Err(SummaryReaderError::UnsafePath)
+        );
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            fetch_summaries_for_brain_root(&brain, &[CONV_A])
+                .unwrap()
+                .is_some()
+        );
+
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+        fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o620)).unwrap();
+        assert_eq!(
+            fetch_summaries_for_brain_root(&brain, &[CONV_A]),
+            Err(SummaryReaderError::UnsafePath)
+        );
+        fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let wal_bak = app.join("wal.bak");
+        fs::rename(&wal_path, &wal_bak).unwrap();
+        symlink(&wal_bak, &wal_path).unwrap();
+        assert_eq!(
+            fetch_summaries_for_brain_root(&brain, &[CONV_A]),
+            Err(SummaryReaderError::UnsafePath)
+        );
+        fs::remove_file(&wal_path).unwrap();
+        fs::rename(&wal_bak, &wal_path).unwrap();
+        drop(writer);
+
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            fetch_summaries_for_brain_root(&brain, &[CONV_A]),
+            Err(SummaryReaderError::UnsafePath)
+        );
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

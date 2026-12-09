@@ -7,7 +7,7 @@ use std::{
 use evertrace_domain::{
     canonical::{CanonicalValue, sha256},
     error::ErrorCode,
-    ids::{TaskId, WorkstreamId},
+    ids::{RepositoryId, TaskId, WorkstreamId},
     query::{
         ExactFieldsQuery, ExactReadQuery, ExactRecordQuery, ExactRecordRef, MetadataReadOutcome,
     },
@@ -248,6 +248,87 @@ impl SearchReadAccess<'_> {
             .await
             .map_err(|_| ErrorCode::ResourceExhausted)?
     }
+}
+
+pub(crate) struct BatchSourceAccessResult {
+    pub(crate) blocked_source_rows: BTreeSet<String>,
+    pub(crate) blocked_repositories: BTreeSet<RepositoryId>,
+    pub(crate) row_scopes: BTreeMap<String, BTreeSet<RepositoryId>>,
+}
+
+pub(crate) async fn assess_source_access_batch(
+    writer: &WriterHandle,
+    authority: &RepositoryReadAuthority<'_>,
+    all_rows: &[ObjectRow],
+    rows: &[&ObjectRow],
+    index: &BTreeMap<&str, Vec<&ObjectRow>>,
+    deadline: Instant,
+) -> Result<BatchSourceAccessResult, ErrorCode> {
+    if Instant::now() >= deadline {
+        return Err(ErrorCode::ResourceExhausted);
+    }
+    let mut blocked_source_rows = BTreeSet::new();
+    if !rows.is_empty() {
+        let needs_obs_lookup = rows.iter().any(|row| {
+            matches!(
+                row.object_kind.as_deref(),
+                Some("evidence_surface" | "work_episode" | "semantic_digest")
+            )
+        });
+        let obs_lookup = if needs_obs_lookup {
+            all_rows
+                .iter()
+                .filter(|row| row.object_kind.as_deref() == Some("source_observation"))
+                .map(|row| (row.row_id.as_str(), row))
+                .collect::<BTreeMap<_, _>>()
+        } else {
+            BTreeMap::new()
+        };
+        blocked_source_rows = crate::session_import::source_rows_read_assessment(
+            writer,
+            authority,
+            all_rows,
+            rows,
+            Some(&obs_lookup),
+            Some(deadline),
+        )
+        .await
+        .map_err(|_| ErrorCode::StoreCorrupt)?
+        .0;
+    }
+    use crate::repository::row_repository_contexts_from_scopes;
+    let requested = rows
+        .iter()
+        .flat_map(|row| [row.task_id.as_deref(), row.worktree_id.as_deref()])
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    let scope_rows = requested.into_iter().flat_map(|reference| {
+        index
+            .get(reference)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |row| row.object_id.as_deref() == Some(reference))
+    });
+    let scopes = row_repository_contexts_from_scopes(scope_rows, rows)
+        .map_err(|_| ErrorCode::StoreCorrupt)?;
+    let blocked_repositories = crate::repository::repository_read_assessment(
+        writer,
+        scopes.values().flatten().copied().collect(),
+        authority,
+        deadline,
+    )
+    .await
+    .map_err(|_| ErrorCode::StoreCorrupt)?
+    .0;
+    if Instant::now() >= deadline {
+        return Err(ErrorCode::ResourceExhausted);
+    }
+    Ok(BatchSourceAccessResult {
+        blocked_source_rows,
+        blocked_repositories,
+        row_scopes: scopes.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+    })
 }
 
 pub(crate) async fn check_source_access(

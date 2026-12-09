@@ -109,7 +109,9 @@ pub(super) async fn handle_mcp_call(
         )
         .await
         .map_err(|_| ErrorCode::Internal)?;
-    notify_session_import(&req.services.session_import_wakeup);
+    if matches!(output_action, McpAction::Add | McpAction::Organize) {
+        notify_session_import(&req.services.session_import_wakeup);
+    }
     let target_bytes = match output_action {
         McpAction::Search => req.config_snapshot.config().search.search_token_budget as usize * 4,
         McpAction::Get => req.config_snapshot.config().search.get_token_budget as usize * 4,

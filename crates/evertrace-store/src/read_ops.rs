@@ -43,13 +43,14 @@ use crate::{
     sqlite_state::{
         JournalTimeReader, has_malformed_object_row_id, read_admission_command_end,
         read_checkpoint_tool_revisions, read_committed_rows, read_compiled_object_page,
-        read_historical_revision, read_hot_boot_object_rows, read_object_row, read_object_rows,
-        read_persisted_frontier, read_rows_until, read_search_fts_matches_rows,
-        read_store_meta_frontier, read_with_memory_journal_times, search_fts_present_ro,
+        read_historical_revision, read_hot_boot_object_rows, read_normal_search_route_scope_rows,
+        read_object_row, read_object_rows, read_persisted_frontier, read_rows_until,
+        read_search_fts_matches_rows, read_store_meta_frontier, read_with_memory_journal_times,
+        search_fts_present_ro,
     },
     writer::{
         decode_committed_command, normal_search_dedup_rows, normal_search_expand_dependencies,
-        normal_search_permission_scope_references,
+        normal_search_permission_scope_references, normal_search_validate_candidate_request,
     },
 };
 
@@ -505,8 +506,7 @@ impl StoreReadHandle {
     pub async fn deletion_current_view(
         &self,
     ) -> Result<(u64, crate::purge::ObjectDeletionCurrentView), StoreError> {
-        self.read_live_wal(|state, _connection, cancel, _| {
-            cancel.check()?;
+        self.read_live_state(|state, _| {
             Ok((state.committed_frontier(), state.deletion_current_view()))
         })
         .await
@@ -527,7 +527,7 @@ impl StoreReadHandle {
     ) -> Result<Vec<ObjectRow>, StoreError> {
         self.read_live_wal(move |state, connection, cancel, _| {
             cancel.check()?;
-            let row_ids = state.web_search_candidate_row_ids(&references);
+            let row_ids = state.web_search_candidate_row_ids(&references)?;
             crate::sqlite_state::read_object_rows_by_ids(connection, &row_ids)
         })
         .await
@@ -787,6 +787,47 @@ impl StoreReadHandle {
             normal_search_dedup_rows(&mut rows)?;
             normal_search_expand_dependencies(state, &mut rows, None)?;
             let scope_references = normal_search_permission_scope_references(&rows, None);
+            rows.extend(state.normal_search_reference_rows(&scope_references, false)?);
+            normal_search_dedup_rows(&mut rows)?;
+            Ok(NormalSearchReadContext {
+                frontier,
+                scope,
+                rows,
+            })
+        })
+        .await
+    }
+
+    pub async fn normal_search_candidate_context(
+        &self,
+        request: &ScopeCurrentRequest,
+        candidate: &crate::NormalSearchCandidateRequest,
+    ) -> Result<NormalSearchReadContext, StoreError> {
+        normal_search_validate_candidate_request(candidate)?;
+        let request = request.clone();
+        let candidate = candidate.clone();
+        self.read_live_wal(move |state, connection, cancel, _| {
+            cancel.check()?;
+            let frontier = state.committed_frontier();
+            let scope = state.scope_current_context(&request)?;
+            let mut rows = state.normal_search_control_rows()?;
+            let references = candidate.identifiers.iter().cloned().collect();
+            rows.extend(state.normal_search_reference_rows(
+                &references,
+                candidate.include_derived_candidate_rows,
+            )?);
+            if candidate.include_procedure_route {
+                rows.extend(read_normal_search_route_scope_rows(
+                    connection,
+                    candidate.task_id,
+                    candidate.repository_id,
+                    candidate.worktree_id,
+                )?);
+            }
+            normal_search_dedup_rows(&mut rows)?;
+            normal_search_expand_dependencies(state, &mut rows, Some(&candidate))?;
+            let scope_references =
+                normal_search_permission_scope_references(&rows, Some(&candidate));
             rows.extend(state.normal_search_reference_rows(&scope_references, false)?);
             normal_search_dedup_rows(&mut rows)?;
             Ok(NormalSearchReadContext {

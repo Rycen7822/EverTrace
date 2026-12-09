@@ -253,82 +253,55 @@ impl SearchIndex {
     }
 
     pub async fn snapshot(&self) -> Result<SearchSnapshot, StoreError> {
-        self.snapshot_validated(None).await
+        self.snapshot_validated().await
     }
 
     /// Use a frontier freshly validated by the caller's current projection.
     ///
-    /// The post-pin journal read remains authoritative. A mismatch falls back
-    /// to the ordinary bounded before/pin/after validation rather than trusting
-    /// the supplied value as a cache.
+    /// The post-pin journal read remains authoritative.
     pub async fn snapshot_after_validated_frontier(
         &self,
-        validated_frontier: u64,
+        _validated_frontier: u64,
     ) -> Result<SearchSnapshot, StoreError> {
-        self.snapshot_validated(Some(validated_frontier)).await
+        self.snapshot_validated().await
     }
 
-    async fn snapshot_validated(
-        &self,
-        validated_frontier: Option<u64>,
-    ) -> Result<SearchSnapshot, StoreError> {
-        for attempt in 0..2 {
+    async fn snapshot_validated(&self) -> Result<SearchSnapshot, StoreError> {
+        evertrace_capture::ConfinedRoot::open_owned_private(&crate::connection::native_root(
+            &self.data_dir,
+        ))
+        .map_err(|_| StoreError::StoreCorrupt)?;
+        for attempt in 0..8 {
             let lease = self.readers.search_lease().await?;
-            let before = self.authoritative_frontier(&lease).await?;
-            let (version, frontier) = self.pinned_snapshot(&lease).await?;
-            let after = self.authoritative_frontier(&lease).await?;
-            if before == after || after == validated_frontier.unwrap_or(u64::MAX) || attempt == 1 {
-                if frontier > after {
-                    return Err(StoreError::StoreCorrupt);
+            match self
+                .readers
+                .lease_read(&lease, |connection, cancel| {
+                    crate::sqlite_state::read_search_snapshot_atomic_ro(connection, cancel)
+                })
+                .await
+            {
+                Ok(frontier) => {
+                    let version = self
+                        .readers
+                        .writer_commit_epoch(&lease)?
+                        .unwrap_or(frontier.max(1));
+                    return Ok(SearchSnapshot {
+                        version,
+                        frontier,
+                        authoritative_frontier: frontier,
+                        readers: self.readers.clone(),
+                        canonical_sources: Vec::new(),
+                        _lease: lease,
+                    });
                 }
-                return Ok(SearchSnapshot {
-                    version,
-                    frontier,
-                    authoritative_frontier: after,
-                    readers: self.readers.clone(),
-                    canonical_sources: Vec::new(),
-                    _lease: lease,
-                });
+                Err(StoreError::SearchEngine) if attempt < 7 => {
+                    std::thread::yield_now();
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
         unreachable!("bounded snapshot loop always returns")
-    }
-
-    async fn pinned_snapshot(
-        &self,
-        lease: &crate::connection::StoreReadLease,
-    ) -> Result<(u64, u64), StoreError> {
-        evertrace_capture::ConfinedRoot::open_owned_private(&crate::connection::native_root(
-            &self.data_dir,
-        ))
-        .map_err(|_| StoreError::StoreCorrupt)?;
-        let frontier = self
-            .readers
-            .lease_read(lease, |connection, cancel| {
-                cancel.check()?;
-                crate::sqlite_state::read_search_frontier_ro(connection)
-            })
-            .await?;
-        let version = self
-            .readers
-            .writer_commit_epoch(lease)?
-            .unwrap_or(frontier.max(1));
-        Ok((version, frontier))
-    }
-
-    async fn authoritative_frontier(
-        &self,
-        lease: &crate::connection::StoreReadLease,
-    ) -> Result<u64, StoreError> {
-        evertrace_capture::ConfinedRoot::open_owned_private(&crate::connection::native_root(
-            &self.data_dir,
-        ))
-        .map_err(|_| StoreError::StoreCorrupt)?;
-        self.readers
-            .lease_read(lease, |connection, _| {
-                crate::sqlite_state::read_persisted_frontier(connection)
-            })
-            .await
     }
 }
 
@@ -1497,6 +1470,9 @@ pub fn build_evidence_surface(
 }
 
 fn canonicalize_text(value: &str) -> String {
+    if !value.contains('\r') {
+        return value.to_owned();
+    }
     value.replace("\r\n", "\n").replace('\r', "\n")
 }
 

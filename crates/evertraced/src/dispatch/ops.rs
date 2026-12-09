@@ -6,7 +6,7 @@ use evertrace_engine::{
     jobs::deep_dream,
     repository::{NativeHostPeer, observe_session_source_report, resolve_disk_transcript_path},
     semantic::SemanticServiceError,
-    session_import::SessionImportAdminOutcome,
+    session_import::{SessionImportAdminOutcome, SessionImportServiceError},
 };
 use evertrace_protocol::{
     command::{
@@ -164,7 +164,7 @@ pub(super) fn merge_verified_hook_config_root(
 }
 
 pub(super) async fn handle_observe_session_source(
-    mut req: RequestServices,
+    req: RequestServices,
     observation: ObserveSessionSourceCommand,
 ) -> Result<Response, ErrorCode> {
     let deadline = req.observation_deadline.ok_or(ErrorCode::Internal)?;
@@ -243,7 +243,11 @@ pub(super) async fn handle_observe_session_source(
                             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
                 {
                     let fresh_cwd = observation.fresh_session_cwd.as_deref().unwrap_or("");
-                    let mut permit = req.observation_permit.take().ok_or(ErrorCode::Internal)?;
+                    let mut permit = req
+                        .session_catalog
+                        .acquire_source_observation_permit(deadline)
+                        .await
+                        .map_err(|_| ErrorCode::Untrusted)?;
                     req.session_catalog
                         .register_pending_fresh_session_with_permit(
                             &base_report,
@@ -268,7 +272,11 @@ pub(super) async fn handle_observe_session_source(
             for root in observed.session_catalog_roots {
                 effective_report.merge_session_root(root);
             }
-            let permit = req.observation_permit.take().ok_or(ErrorCode::Internal)?;
+            let permit = req
+                .session_catalog
+                .acquire_source_observation_permit(deadline)
+                .await
+                .map_err(|_| ErrorCode::Untrusted)?;
             let changed = req
                 .session_catalog
                 .observe_native_session_source_with_permit(
@@ -363,6 +371,8 @@ pub(super) async fn handle_config_reload(req: RequestServices) -> Result<Respons
     Ok(map_config_reload(result))
 }
 
+const MAX_SESSION_IMPORT_ADMIN_ATTEMPTS: usize = 4;
+
 pub(super) async fn handle_session_import_admin(
     req: RequestServices,
     command: SessionImportAdminCommand,
@@ -375,16 +385,31 @@ pub(super) async fn handle_session_import_admin(
         .ok()
         .and_then(|value| i64::try_from(value.as_micros()).ok())
         .ok_or(ErrorCode::Internal)?;
-    let outcome = req
-        .session_import_admin
-        .handle(
-            req.request_id,
-            &command.session_id,
-            command.action,
-            occurred_at_us,
-        )
-        .await
-        .map_err(|_| ErrorCode::InvalidInput)?;
+    let mut outcome = None;
+    for _ in 0..MAX_SESSION_IMPORT_ADMIN_ATTEMPTS {
+        match req
+            .session_import_admin
+            .handle(
+                req.request_id,
+                &command.session_id,
+                command.action,
+                occurred_at_us,
+            )
+            .await
+        {
+            Ok(result) => {
+                outcome = Some(result);
+                break;
+            }
+            Err(SessionImportServiceError::StaleFrontier) => continue,
+            Err(SessionImportServiceError::Corrupt) => return Err(ErrorCode::StoreCorrupt),
+            Err(SessionImportServiceError::Writer) => return Err(ErrorCode::Internal),
+            Err(
+                SessionImportServiceError::Unavailable | SessionImportServiceError::InvalidCommand,
+            ) => return Err(ErrorCode::InvalidInput),
+        }
+    }
+    let outcome = outcome.ok_or(ErrorCode::Conflict)?;
     if matches!(
         outcome,
         SessionImportAdminOutcome::Queued | SessionImportAdminOutcome::Partial { changed: 1.., .. }
