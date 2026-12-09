@@ -1925,7 +1925,12 @@ impl JournalWriter {
                 hard_purge,
             )?;
         }
-        self.readers.note_commit_epoch(commit_epoch);
+        self.readers.note_incremental_commit_epoch(
+            commit_epoch,
+            incremental.frontier,
+            &incremental.objects,
+            &incremental.deleted_object_ids,
+        );
         Ok(())
     }
 
@@ -5580,6 +5585,201 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn job_state_and_lease_target_revision_keep_l0002_relation_hash_parity() {
+        use crate::{DurableJob, JobBudget, JobLease, JobStatus};
+        use evertrace_domain::{
+            ids::{JobId, TaskId, WorkEpisodeId, WorkstreamId},
+            revision::RevisionId,
+            work::{
+                PhaseContract, PhaseKind, Task, TaskIdentityConfidence, TaskLifecycle, WorkEpisode,
+                Workstream, WorkstreamStatus,
+            },
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = private_store_root(&temp);
+        chmod_private(temp.path());
+        let mut writer = JournalWriter::open(&root).await.unwrap();
+
+        let task_id = TaskId::new_v7();
+        let ws_id = WorkstreamId::new_v7();
+        let ep_id = WorkEpisodeId::new_v7();
+        let task = Task {
+            task_id,
+            revision_id: RevisionId::new_v7(),
+            predecessor_revision_id: None,
+            request_root_refs: vec!["req:1".into()],
+            canonical_goal: "verify episode job endpoint parity".into(),
+            scope_memberships: Vec::new(),
+            identity_confidence: TaskIdentityConfidence::Explicit,
+            lifecycle: TaskLifecycle::Active,
+            continuation_of_task_id: None,
+            split_from_task_id: None,
+            split_into_task_ids: Vec::new(),
+            merged_from_task_ids: Vec::new(),
+            merged_into_task_id: None,
+            created_at_us: 1_000,
+            closed_at_us: None,
+            source_watermark: 1,
+        };
+        let phase = PhaseContract {
+            local_goal: "segment session".into(),
+            phase_kind: PhaseKind::Implement,
+            phase_label: "implement".into(),
+            primary_targets: vec!["store".into()],
+            entry_conditions: Vec::new(),
+            acceptance_boundary: "relation hash parity".into(),
+            expected_state_transition: "queued -> leased".into(),
+        };
+        let ws_rev1 = RevisionId::new_v7();
+        let workstream = Workstream {
+            workstream_id: ws_id,
+            revision_id: ws_rev1,
+            predecessor_revision_id: None,
+            task_id,
+            repository_instance_id: None,
+            worktree_instance_ids: Vec::new(),
+            active_worktree_instance_id: None,
+            worktree_lineage_refs: Vec::new(),
+            parent_workstream_id: None,
+            dependency_workstream_ids: Vec::new(),
+            status: WorkstreamStatus::Active,
+            root_goal: task.canonical_goal.clone(),
+            workstream_goal: "check incremental bumps".into(),
+            target_family: "store".into(),
+            hypothesis_or_failure_family: "endpoint seq".into(),
+            acceptance_boundary: "verify native store".into(),
+            phase_contract: phase,
+            active_episode_id: None,
+            execution_lane_ids: Vec::new(),
+            source_watermark: 1,
+        };
+        let episode = WorkEpisode::start(ep_id, RevisionId::new_v7(), &workstream, None, 2)
+            .expect("episode start");
+        let mut workstream_v2 = workstream.clone();
+        workstream_v2.predecessor_revision_id = Some(ws_rev1);
+        workstream_v2.revision_id = RevisionId::new_v7();
+        workstream_v2.active_episode_id = Some(ep_id);
+        workstream_v2.source_watermark = 2;
+
+        let setup_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![
+                JournalEventDraft::runtime(
+                    2_000,
+                    [1u8; 32],
+                    "seg-v1",
+                    JournalPayload::TaskRecorded(Box::new(task)),
+                ),
+                JournalEventDraft::runtime(
+                    2_000,
+                    [1u8; 32],
+                    "seg-v1",
+                    JournalPayload::WorkstreamRecorded(Box::new(workstream)),
+                ),
+            ],
+        )
+        .unwrap();
+        writer.commit(&setup_cmd, 2_000).await.unwrap();
+
+        let work_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![
+                JournalEventDraft::runtime(
+                    2_100,
+                    [1u8; 32],
+                    "seg-v1",
+                    JournalPayload::WorkstreamRecorded(Box::new(workstream_v2)),
+                ),
+                JournalEventDraft::runtime(
+                    2_100,
+                    [1u8; 32],
+                    "seg-v1",
+                    JournalPayload::WorkEpisodeRecorded(Box::new(episode)),
+                ),
+            ],
+        )
+        .unwrap();
+        writer.commit(&work_cmd, 2_100).await.unwrap();
+
+        let job_id = JobId::new_v7();
+        let job = DurableJob {
+            job_id,
+            idempotency_key: format!("semantic_synthesis_v1:{ep_id}"),
+            target_revision: ep_id.to_string(),
+            target_watermark: 1,
+            target_generation: 1,
+            kind: "semantic_synthesis_v1".into(),
+            algorithm_revision: "sem-v1".into(),
+            model_id: Some("test-model".into()),
+            priority: 0,
+            state: JobStatus::Queued,
+            attempt: 1,
+            backoff_until_us: None,
+            config_hash: [1u8; 32],
+            budget: JobBudget {
+                max_items: 1,
+                max_bytes: Some(4_096),
+                max_wall_time_ms: 5_000,
+                max_input_tokens: Some(1_000),
+                max_output_tokens: Some(500),
+                max_calls: Some(2),
+            },
+            terminal: None,
+            lease_until_us: None,
+        };
+        let queue_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                3_000,
+                [1u8; 32],
+                "sem-v1",
+                JournalPayload::JobState(job.clone()),
+            )],
+        )
+        .unwrap();
+        writer.commit(&queue_cmd, 3_000).await.unwrap();
+
+        let lease_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                3_100,
+                [1u8; 32],
+                "sem-v1",
+                JournalPayload::JobLease(JobLease {
+                    job_id,
+                    target_generation: job.target_generation,
+                    attempt: 2,
+                    lease_until_us: 9_000,
+                }),
+            )],
+        )
+        .unwrap();
+        writer.commit(&lease_cmd, 3_100).await.unwrap();
+
+        let persisted_objects = writer.project().await.unwrap();
+        let replayed_objects = writer.full_projection().await.unwrap();
+        assert_eq!(persisted_objects, replayed_objects);
+        let expected_l0002 = crate::query::derive_l0002_projections(&replayed_objects).unwrap();
+        let actual_relations = writer.relation_rows().await.unwrap();
+        assert_eq!(actual_relations, expected_l0002.relations);
+        let actual_l0002 = crate::query::L0002ProjectionSnapshot {
+            frontier: expected_l0002.frontier,
+            relations: actual_relations,
+            search: writer.search_rows().await.unwrap(),
+        };
+        assert_eq!(
+            actual_l0002.relation_hash().unwrap(),
+            expected_l0002.relation_hash().unwrap()
+        );
+        writer.shutdown().await.unwrap();
+
+        crate::restore::verify_native_store_tables(&crate::connection::native_root(&root))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn v4_and_v5_to_v6_auto_migration_fast_boot_and_tampered_digest_fallback() {
         use crate::command::{
             DirtyTarget, DirtyTargetKind, JournalEventDraft, JournalPayload, OutboxEntry,
@@ -5815,6 +6015,24 @@ mod tests {
                 "expected zstd-compressed BLOB payloads in v6"
             );
         }
+
+        // 3b. Downgrade USER_VERSION = 7 -> 6 (drop journal_events_event_type_idx)
+        //     and verify automatic atomic in-place v6 -> v7 migration preserves state & fast-boot.
+        {
+            let db_path = crate::connection::sqlite_path(&root);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(concat!(
+                "BEGIN IMMEDIATE;\n",
+                "DROP INDEX journal_events_event_type_idx;\n",
+                "UPDATE store_meta SET schema_version = 6 WHERE id = 1;\n",
+                "COMMIT;",
+            ))
+            .unwrap();
+            conn.pragma_update(None, "user_version", 6_i64).unwrap();
+        }
+        let migrated_v6 = JournalWriter::open(&root).await.unwrap();
+        assert_eq!(migrated_v6.project().await.unwrap(), expected_objects);
+        migrated_v6.shutdown().await.unwrap();
 
         // 4. Downgrade physical schema to USER_VERSION = 5 (WITHOUT ROWID + plain TEXT payloads)
         //    and verify automatic atomic in-place v5 -> v6 migration preserves sealed fast-boot.

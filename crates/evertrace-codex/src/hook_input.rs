@@ -96,13 +96,11 @@ impl CaptureHookInput {
             EvidenceSourceKind::AgyHook => crate::binding::NativeHostKind::Agy,
             _ => return None,
         };
-        let raw =
-            crate::binding::NativeToolUse::<serde_json::Value>::from_json(self.payload.as_bytes())
-                .ok()?;
+        let raw = crate::binding::NativeToolUseSummary::from_json(self.payload.as_bytes()).ok()?;
         if raw.host_kind != expected_host {
             return None;
         }
-        let call = native_call_from_parsed(raw, self.correlation.pairing_role)?;
+        let call = native_call_from_summary(raw, self.correlation.pairing_role)?;
         if call.session_id != self.session_id
             || Some(&call.turn_id) != self.turn_id.as_ref()
             || Some(&call.request_id) != self.tool_use_id.as_ref()
@@ -117,12 +115,12 @@ pub fn native_call_from_raw(
     bytes: &[u8],
     role: evertrace_domain::evidence::ObservationRole,
 ) -> Option<evertrace_domain::evidence::SourceLocalNativeCall> {
-    let raw = crate::binding::NativeToolUse::<serde_json::Value>::from_json(bytes).ok()?;
-    native_call_from_parsed(raw, role)
+    let raw = crate::binding::NativeToolUseSummary::from_json(bytes).ok()?;
+    native_call_from_summary(raw, role)
 }
 
-fn native_call_from_parsed(
-    raw: crate::binding::NativeToolUse<serde_json::Value>,
+fn native_call_from_summary(
+    raw: crate::binding::NativeToolUseSummary,
     role: evertrace_domain::evidence::ObservationRole,
 ) -> Option<evertrace_domain::evidence::SourceLocalNativeCall> {
     raw.validate_host_fields().ok()?;
@@ -172,6 +170,29 @@ impl CaptureHookInput {
         let payload = serde_json::to_string(&input).map_err(|_| HookInputError::Invalid)?;
         Self::native_delivery(
             host_kind,
+            input.session_id,
+            Some(input.turn_id),
+            Some(input.tool_use_id),
+            event_kind,
+            payload,
+            generation,
+        )
+    }
+
+    pub fn from_native_summary(
+        input: crate::binding::NativeToolUseSummary,
+        payload: String,
+        generation: u64,
+    ) -> Result<Self, HookInputError> {
+        input
+            .validate_host_fields()
+            .map_err(|_| HookInputError::Invalid)?;
+        let event_kind = match input.hook_event_name {
+            crate::binding::NativeToolUseEvent::PreToolUse => HookEventKind::PreToolUse,
+            crate::binding::NativeToolUseEvent::PostToolUse => HookEventKind::PostToolUse,
+        };
+        Self::native_delivery(
+            input.host_kind,
             input.session_id,
             Some(input.turn_id),
             Some(input.tool_use_id),

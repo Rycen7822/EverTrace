@@ -641,6 +641,23 @@ pub(crate) async fn plan_jobs_from_candidates(
     Ok(planned)
 }
 
+type SessionCandidateItemKey = (
+    u64,
+    u64,
+    Vec<(String, u64)>,
+    Vec<(JobId, u8, u64)>,
+    Vec<(WorkEpisodeId, u64)>,
+    Option<u64>,
+    Option<u64>,
+);
+
+#[derive(Clone, Default)]
+pub(crate) struct SessionCandidateCache {
+    global_key: Vec<(String, u64)>,
+    config: Option<SessionSegmentationConfig>,
+    per_session: BTreeMap<String, (SessionCandidateItemKey, Option<SessionUncutBuffer>)>,
+}
+
 struct SessionScanCache {
     import_view: SessionImportCurrentView,
     scheduler_view: RuntimeSchedulerView,
@@ -710,23 +727,166 @@ pub(crate) fn session_candidates(
     cas: Option<&CasStore>,
     config: &SessionSegmentationConfig,
 ) -> Result<Vec<SessionUncutBuffer>, SessionEpisodeError> {
+    let mut incremental = SessionCandidateCache::default();
+    session_candidates_incremental(current, cas, config, &mut incremental)
+}
+
+fn candidate_job_status_tag(state: JobStatus) -> u8 {
+    match state {
+        JobStatus::Queued => 0,
+        JobStatus::Leased => 1,
+        JobStatus::Succeeded => 2,
+        JobStatus::Failed => 3,
+    }
+}
+
+pub(crate) fn session_candidates_incremental(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    config: &SessionSegmentationConfig,
+    incremental: &mut SessionCandidateCache,
+) -> Result<Vec<SessionUncutBuffer>, SessionEpisodeError> {
     let cache = SessionScanCache::from_current(current)?;
+    let has_bindings = !cache.bindings.bindings.is_empty();
+    let mut global_key = Vec::new();
+    let mut import_row_seqs = BTreeMap::<String, u64>::new();
+    let mut task_row_seqs = BTreeMap::<String, u64>::new();
+    let mut ws_row_seqs = BTreeMap::<String, u64>::new();
+    for row in current.other_data_rows() {
+        match row.object_kind.as_deref() {
+            Some(
+                "repository" | "worktree" | "worktree_snapshot" | "work_binding" | "operation"
+                | "object_deletion" | "scope_purge",
+            ) => global_key.push((row.row_id.clone(), row.source_event_seq)),
+            Some("work_episode") if has_bindings => {
+                global_key.push((row.row_id.clone(), row.source_event_seq));
+            }
+            Some("session_import_current") => {
+                if let Some(key) = row.row_id.strip_prefix("runtime:session_import:") {
+                    import_row_seqs.insert(key.to_owned(), row.source_event_seq);
+                }
+            }
+            Some("task") => {
+                if let Some(id) = row.object_id.as_ref() {
+                    task_row_seqs.insert(id.clone(), row.source_event_seq);
+                }
+            }
+            Some("workstream") => {
+                if let Some(id) = row.object_id.as_ref() {
+                    ws_row_seqs.insert(id.clone(), row.source_event_seq);
+                }
+            }
+            _ => {}
+        }
+    }
+    if incremental.global_key != global_key || incremental.config.as_ref() != Some(config) {
+        incremental.per_session.clear();
+        incremental.global_key = global_key;
+        incremental.config = Some(config.clone());
+    }
+
+    let mut imports_by_session = BTreeMap::<String, Vec<(String, u64)>>::new();
+    for entry in cache.import_view.sessions.values() {
+        let source_key = entry.source_key();
+        let seq = import_row_seqs.get(&source_key).copied().unwrap_or(0);
+        imports_by_session
+            .entry(entry.session_id.clone())
+            .or_default()
+            .push((source_key, seq));
+    }
+    for entries in imports_by_session.values_mut() {
+        entries.sort();
+    }
+
+    let mut import_jobs_by_session = BTreeMap::<String, Vec<(JobId, u8, u64)>>::new();
+    for job in &cache.scheduler_view.jobs {
+        if job.kind == "session_import_v1" {
+            let sid = job
+                .target_revision
+                .strip_prefix("session_import:")
+                .unwrap_or(job.target_revision.as_str())
+                .to_owned();
+            import_jobs_by_session.entry(sid).or_default().push((
+                job.job_id,
+                candidate_job_status_tag(job.state),
+                job.target_watermark,
+            ));
+        }
+    }
+    for jobs in import_jobs_by_session.values_mut() {
+        jobs.sort();
+    }
+
+    let mut episodes_by_session = BTreeMap::<String, Vec<(WorkEpisodeId, u64)>>::new();
+    for episode in cache.episodes.values() {
+        for sid in &episode.session_ids {
+            episodes_by_session
+                .entry(sid.clone())
+                .or_default()
+                .push((episode.episode_id, episode.revision_generation));
+        }
+    }
+    for eps in episodes_by_session.values_mut() {
+        eps.sort();
+    }
+
+    let receipts_version = current.source_receipts_version();
+    let surfaces_version = current.evidence_surfaces_version();
+    let active_sessions: BTreeSet<&str> = cache
+        .candidate_sessions
+        .iter()
+        .map(String::as_str)
+        .collect();
+    incremental
+        .per_session
+        .retain(|sid, _| active_sessions.contains(sid.as_str()));
+
     let mut out = Vec::new();
     for session_id in &cache.candidate_sessions {
-        let session_receipts = current.source_receipts_for_session_segmentation(session_id);
-        if session_receipts.is_empty() {
+        let task_seq = deterministic_session_task_id(session_id)
+            .ok()
+            .and_then(|id| task_row_seqs.get(&id.to_string()).copied());
+        let ws_seq = deterministic_session_workstream_id(session_id)
+            .ok()
+            .and_then(|id| ws_row_seqs.get(&id.to_string()).copied());
+        let item_key: SessionCandidateItemKey = (
+            receipts_version,
+            surfaces_version,
+            imports_by_session.remove(session_id).unwrap_or_default(),
+            import_jobs_by_session
+                .remove(session_id)
+                .unwrap_or_default(),
+            episodes_by_session.remove(session_id).unwrap_or_default(),
+            task_seq,
+            ws_seq,
+        );
+        if let Some((cached_key, cached_buf)) = incremental.per_session.get(session_id)
+            && cached_key == &item_key
+        {
+            if let Some(buffer) = cached_buf {
+                out.push(buffer.clone());
+            }
             continue;
         }
-        if let Some(buffer) = derive_session_buffer_with_cache(
-            current,
-            cas,
-            session_id,
-            &session_receipts,
-            &cache,
-            config,
-        )? {
-            out.push(buffer);
+        let session_receipts = current.source_receipts_for_session_segmentation(session_id);
+        let derived = if session_receipts.is_empty() {
+            None
+        } else {
+            derive_session_buffer_with_cache(
+                current,
+                cas,
+                session_id,
+                &session_receipts,
+                &cache,
+                config,
+            )?
+        };
+        if let Some(buffer) = &derived {
+            out.push(buffer.clone());
         }
+        incremental
+            .per_session
+            .insert(session_id.clone(), (item_key, derived));
     }
     Ok(out)
 }

@@ -103,7 +103,7 @@ struct SessionCaptureCmd {
     watermark: SourceIngestWatermark,
     watermark_draft: JournalEventDraft,
     surface_draft: Option<JournalEventDraft>,
-    surface_dirty_draft: JournalEventDraft,
+    surface_dirty_draft: Option<JournalEventDraft>,
     norm_dirty_draft: Option<JournalEventDraft>,
     revision_draft: Option<JournalEventDraft>,
 }
@@ -125,7 +125,7 @@ struct PendingNoiseSpan {
     first_obs_draft: JournalEventDraft,
     first_watermark: SourceIngestWatermark,
     first_watermark_draft: JournalEventDraft,
-    first_surface_dirty_draft: JournalEventDraft,
+    first_surface_dirty_draft: Option<JournalEventDraft>,
     first_norm_dirty_draft: Option<JournalEventDraft>,
 }
 
@@ -395,7 +395,7 @@ fn classify_capture_command(parsed: &[(JournalPayload, u64, i64)]) -> Option<Cap
     if receipts != 1
         || observations != 1
         || watermarks != 1
-        || surface_dirty != 1
+        || surface_dirty > 1
         || norm_dirty > 1
         || surfaces > 1
         || revisions > 1
@@ -492,7 +492,7 @@ fn extract_session_capture(
         watermark: watermark.ok_or(StoreError::StoreCorrupt)?,
         watermark_draft: watermark_draft.ok_or(StoreError::StoreCorrupt)?,
         surface_draft,
-        surface_dirty_draft: surface_dirty_draft.ok_or(StoreError::StoreCorrupt)?,
+        surface_dirty_draft,
         norm_dirty_draft,
         revision_draft,
     })
@@ -811,7 +811,9 @@ fn emit_kept_session_capture(
     if let Some(surface) = cap.surface_draft {
         drafts.push(surface);
     }
-    drafts.push(cap.surface_dirty_draft);
+    if let Some(surface_dirty) = cap.surface_dirty_draft {
+        drafts.push(surface_dirty);
+    }
     if let Some(norm_dirty) = cap.norm_dirty_draft {
         drafts.push(norm_dirty);
     }
@@ -915,7 +917,9 @@ fn flush_pending_noise(pass: &mut CompactPass) -> Result<(), StoreError> {
     receipt_draft.payload = JournalPayload::SourceReceiptRecorded(Box::new(receipt));
     obs_draft.payload = JournalPayload::SourceObservationRecorded(Box::new(obs));
     wm_draft.payload = JournalPayload::SourceIngestWatermark(next_watermark);
-    if let JournalPayload::DirtyTarget(ref mut dirty) = surf_dirty_draft.payload {
+    if let Some(ref mut surf_dirty) = surf_dirty_draft
+        && let JournalPayload::DirtyTarget(ref mut dirty) = surf_dirty.payload
+    {
         dirty.target_id = target_id.clone();
         dirty.source_watermark = seq_wm;
     }
@@ -926,7 +930,10 @@ fn flush_pending_noise(pass: &mut CompactPass) -> Result<(), StoreError> {
         dirty.source_watermark = seq_wm;
     }
 
-    let mut drafts = vec![receipt_draft, obs_draft, wm_draft, surf_dirty_draft];
+    let mut drafts = vec![receipt_draft, obs_draft, wm_draft];
+    if let Some(surf_dirty) = surf_dirty_draft {
+        drafts.push(surf_dirty);
+    }
     if let Some(norm_draft) = norm_dirty_draft {
         drafts.push(norm_draft);
     }

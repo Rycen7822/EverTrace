@@ -49,9 +49,10 @@ use super::{
     },
     map_writer, now_us,
     tail_probe::{
-        MAX_LIVE_TAIL_PROBES, NewlineProbeCache, TailProbeKind, fill_prospective_record_start,
-        is_active_prospective_session, is_single_step_zero_agy_transcript,
-        prospective_record_start, should_queue_live_append,
+        MAX_LIVE_TAIL_PROBES, NewlineProbeCache, TailProbeKind,
+        fill_prospective_record_start_with_identity, is_active_prospective_session,
+        is_single_step_zero_agy_transcript, prospective_record_start,
+        should_queue_live_append_with_identity,
     },
     workspace::{
         RepositoryDiscoveryContext, RepositoryDiscoverySourceObservation,
@@ -63,6 +64,7 @@ use super::{
 };
 
 const MAX_PENDING_FRESH_SESSIONS: usize = 64;
+const MAX_CACHED_WORKSPACE_LOCATIONS: usize = 256;
 pub(super) const PENDING_FRESH_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone)]
@@ -105,6 +107,41 @@ pub(super) struct PendingFreshSession {
     pub(super) registered_at: Instant,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PathStatStamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    ctime: i64,
+    ctime_nsec: i64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl PathStatStamp {
+    fn from_path(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CachedWorkspaceLocation {
+    location: crate::repository::WorkspaceGitLocation,
+    hint_stamp: Option<PathStatStamp>,
+    git_dir_stamp: Option<PathStatStamp>,
+    last_refresh_gen: u64,
+}
+
 #[derive(Clone)]
 pub(super) struct CatalogCursor {
     roots: BTreeMap<(SessionCatalogRootKind, PathBuf), RootCatalogCursor>,
@@ -112,6 +149,9 @@ pub(super) struct CatalogCursor {
     pub(super) pending_fresh:
         BTreeMap<(SessionCatalogRootKind, String, String), PendingFreshSession>,
     pub(super) live_tail_probes: NewlineProbeCache<(String, TailProbeKind)>,
+    pub(super) workspace_locations: BTreeMap<String, CachedWorkspaceLocation>,
+    workspace_refresh_gen: u64,
+    pub(super) pi_header_parents: BTreeMap<String, (String, bool)>,
 }
 
 impl Default for CatalogCursor {
@@ -121,6 +161,9 @@ impl Default for CatalogCursor {
             live_after: None,
             pending_fresh: BTreeMap::new(),
             live_tail_probes: NewlineProbeCache::new(MAX_LIVE_TAIL_PROBES),
+            workspace_locations: BTreeMap::new(),
+            workspace_refresh_gen: 0,
+            pi_header_parents: BTreeMap::new(),
         }
     }
 }
@@ -1227,7 +1270,7 @@ impl SessionCatalogService {
         let agy_fresh_cwds = next_cursor.agy_fresh_cwds();
         for (root_kind, path) in roots {
             let root_key = (root_kind, path.clone());
-            let root_cursor = next_cursor.root_mut(root_kind, &path);
+            let root_after = next_cursor.root_mut(root_kind, &path).after.clone();
             let Ok(mut page) = catalog_sessions_after_with_current(
                 report,
                 root_kind,
@@ -1235,12 +1278,13 @@ impl SessionCatalogService {
                 &repositories,
                 &agy_fresh_cwds,
                 Some(&current),
+                Some(&mut next_cursor.pi_header_parents),
                 SessionCatalogBudget {
                     max_entries: 4096,
                     max_metadata_bytes: 4 * 1024 * 1024,
                     deadline: Instant::now() + Duration::from_millis(250),
                 },
-                root_cursor.after.as_deref(),
+                root_after.as_deref(),
                 64,
             ) else {
                 cursor.invalidate_root(root_kind, &path);
@@ -1248,6 +1292,7 @@ impl SessionCatalogService {
                 any_unavailable = true;
                 continue;
             };
+            let root_cursor = next_cursor.root_mut(root_kind, &path);
             let Ok(root_updates) =
                 reconcile_catalog_page(&mut page, &repositories, &current, root_cursor)
             else {
@@ -1275,20 +1320,25 @@ impl SessionCatalogService {
         let occurred_at_us = now_us().map_err(|_| SessionImportServiceError::Corrupt)?;
         let mut payloads = Vec::new();
         let preflight_deadline = Instant::now() + Duration::from_millis(250);
-        let mut location_cache: BTreeMap<String, Option<crate::repository::WorkspaceGitLocation>> =
-            BTreeMap::new();
+        next_cursor.workspace_refresh_gen = next_cursor.workspace_refresh_gen.wrapping_add(1);
+        let refresh_gen = next_cursor.workspace_refresh_gen;
         for (root_key, source_key, mut item) in updates {
             let page = pages
                 .get(&root_key)
                 .ok_or(SessionImportServiceError::Unavailable)?;
+            let probed_identity = page.identities.get(&item.metadata.source_path).copied();
             let old = current.sessions.get(&source_key);
             if let Some(old) = old
-                && old.metadata.source_format == AGY_SOURCE_FORMAT
                 && old
                     .metadata
                     .prospective_origin
                     .as_ref()
-                    .is_none_or(|origin| origin.closed)
+                    .is_none_or(|origin| {
+                        origin.closed
+                            || (old.metadata.source_format != AGY_SOURCE_FORMAT
+                                && origin.record_start.is_some()
+                                && old.body_state == SessionBodyState::Imported)
+                    })
                 && (old.metadata.prospective_origin.is_none()
                     || (old.metadata.workspace_resolution_kind
                         == WorkspaceResolutionKind::Repository
@@ -1306,7 +1356,8 @@ impl SessionCatalogService {
                 && old.metadata.metadata_state == item.metadata.metadata_state
             {
                 let location = cached_workspace_location(
-                    &mut location_cache,
+                    &mut next_cursor.workspace_locations,
+                    refresh_gen,
                     &item.metadata,
                     preflight_deadline,
                 );
@@ -1343,6 +1394,7 @@ impl SessionCatalogService {
                         &source_key,
                         old,
                         &mut item,
+                        probed_identity,
                         &repositories,
                         report,
                         false,
@@ -1357,8 +1409,12 @@ impl SessionCatalogService {
                     next_cursor.clear_source_tail_probes(&source_key);
                 }
             }
-            let location =
-                cached_workspace_location(&mut location_cache, &item.metadata, preflight_deadline);
+            let location = cached_workspace_location(
+                &mut next_cursor.workspace_locations,
+                refresh_gen,
+                &item.metadata,
+                preflight_deadline,
+            );
             discover_source_repository(
                 &item.metadata,
                 &item.source_instance_id,
@@ -1402,6 +1458,7 @@ impl SessionCatalogService {
                 &source_key,
                 old,
                 item,
+                probed_identity,
                 existing_context.as_ref(),
                 agy_authority_ok,
                 &mut next_cursor,
@@ -1465,44 +1522,25 @@ impl SessionCatalogService {
             .map_err(map_writer)?;
         let frontier = catalog.frontier;
         let deadline = Instant::now() + Duration::from_millis(250);
-        let mut pages: Vec<(
-            SessionCatalogRootKind,
-            QualifiedSessionCatalogRoot,
-            CatalogPage,
-        )> = Vec::new();
-        let agy_fresh_cwds = cursor.agy_fresh_cwds();
-        for root in report
+        let qualified_roots: Vec<(SessionCatalogRootKind, QualifiedSessionCatalogRoot)> = report
             .session_catalog_roots()
             .iter()
             .filter(|root| root.state == SessionCatalogRootState::Ready)
-        {
-            let Some(root_path) = root.canonical_absolute_path.as_deref() else {
-                continue;
-            };
-            let Ok(qualified) =
-                qualify_requested_session_root(report, root.root_kind, Path::new(root_path))
-            else {
-                continue;
-            };
-            let Ok(page) = CatalogPage::open(
-                report,
-                root.root_kind,
-                qualified.path().to_path_buf(),
-                agy_fresh_cwds.clone(),
-                SessionCatalogBudget {
-                    max_entries: 4096,
-                    max_metadata_bytes: 4 * 1024 * 1024,
-                    deadline,
-                },
-            ) else {
-                continue;
-            };
-            pages.push((root.root_kind, qualified, page));
-        }
-        if pages.is_empty() {
+            .filter_map(|root| {
+                let root_path = root.canonical_absolute_path.as_deref()?;
+                let qualified =
+                    qualify_requested_session_root(report, root.root_kind, Path::new(root_path))
+                        .ok()?;
+                Some((root.root_kind, qualified))
+            })
+            .collect();
+        if qualified_roots.is_empty() {
             return Err(SessionImportServiceError::Unavailable);
         }
-        let ready_kinds = pages.iter().map(|(kind, _, _)| *kind).collect::<Vec<_>>();
+        let ready_kinds = qualified_roots
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect::<Vec<_>>();
         let eligible = catalog
             .sessions
             .sessions
@@ -1518,6 +1556,41 @@ impl SessionCatalogService {
             .take(64)
             .map(|(key, current)| (key.clone(), current.clone()))
             .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Ok(0);
+        }
+        let needed_kinds = selected
+            .iter()
+            .filter_map(|(_, old)| session_root_kind_for_format(&old.metadata.source_format))
+            .collect::<BTreeSet<_>>();
+        let mut pages: Vec<(
+            SessionCatalogRootKind,
+            QualifiedSessionCatalogRoot,
+            CatalogPage,
+        )> = Vec::new();
+        let agy_fresh_cwds = cursor.agy_fresh_cwds();
+        for (root_kind, qualified) in qualified_roots {
+            if !needed_kinds.contains(&root_kind) {
+                continue;
+            }
+            let Ok(page) = CatalogPage::open(
+                report,
+                root_kind,
+                qualified.path().to_path_buf(),
+                agy_fresh_cwds.clone(),
+                SessionCatalogBudget {
+                    max_entries: 4096,
+                    max_metadata_bytes: 4 * 1024 * 1024,
+                    deadline,
+                },
+            ) else {
+                continue;
+            };
+            pages.push((root_kind, qualified, page));
+        }
+        if pages.is_empty() {
+            return Err(SessionImportServiceError::Unavailable);
+        }
         let mut page_payloads: Vec<Vec<JournalPayload>> = vec![Vec::new(); pages.len()];
         let occurred_at_us = now_us().map_err(|_| SessionImportServiceError::Corrupt)?;
         for (source_key, old) in selected {
@@ -1567,6 +1640,7 @@ impl SessionCatalogService {
                 continue;
             };
             let page = &mut pages[page_idx].2;
+            let probed_identity = page.identities.get(&item.metadata.source_path).copied();
             reconcile_source_revision(&old.metadata, &mut item.metadata)
                 .map_err(|_| SessionImportServiceError::Unavailable)?;
             let same_revision = old.metadata.source_revision == item.metadata.source_revision;
@@ -1577,6 +1651,7 @@ impl SessionCatalogService {
                     &source_key,
                     &old,
                     &mut item,
+                    probed_identity,
                     &catalog.repositories,
                     report,
                     true,
@@ -1601,6 +1676,7 @@ impl SessionCatalogService {
                 &source_key,
                 Some(&old),
                 item,
+                probed_identity,
                 Some(&context),
                 same_revision && agy_authority_ok,
                 &mut cursor,
@@ -1653,6 +1729,7 @@ fn emit_reconciled_item_events(
     source_key: &str,
     old: Option<&SessionImportCurrent>,
     item: CatalogedSession,
+    probed_identity: Option<ConfinedFileIdentity>,
     existing_context: Option<&SessionImportContext>,
     allow_live_append: bool,
     cursor: &mut CatalogCursor,
@@ -1662,10 +1739,11 @@ fn emit_reconciled_item_events(
 ) -> Result<(), SessionImportServiceError> {
     let queue_live = allow_live_append
         && old.is_some_and(|old| {
-            should_queue_live_append(
+            should_queue_live_append_with_identity(
                 root,
                 old,
                 &item.metadata,
+                probed_identity,
                 existing_context,
                 &mut cursor.live_tail_probes,
                 deadline,
@@ -1734,6 +1812,7 @@ pub(super) struct CatalogPage {
     agy_fresh_cwds: BTreeMap<String, String>,
     pub(super) root: ConfinedRoot,
     pub(super) sessions: Vec<CatalogedSession>,
+    pub(super) identities: BTreeMap<String, ConfinedFileIdentity>,
     pub(super) last_scanned: Option<String>,
     pub(super) has_more: bool,
     pub(super) unavailable: bool,
@@ -1763,6 +1842,7 @@ impl CatalogPage {
             },
             root,
             sessions: Vec::new(),
+            identities: BTreeMap::new(),
             last_scanned: None,
             has_more: false,
             unavailable: false,
@@ -1795,11 +1875,13 @@ impl CatalogPage {
             root: &self.root,
             repositories,
             current_sessions: None,
+            pi_header_parents: None,
             agy_project_cache: BTreeMap::new(),
             budget: self.remaining,
             seen_entries: 0,
             read_bytes: 0,
             sessions: Vec::new(),
+            identities: BTreeMap::new(),
             after: None,
             max_sessions: 1,
             last_scanned: None,
@@ -1808,6 +1890,10 @@ impl CatalogPage {
         };
         let result = reader.read_header(PathBuf::from(relative), identity);
         self.remaining.max_metadata_bytes -= reader.read_bytes;
+        if let Ok(ref session) = result {
+            self.identities
+                .insert(session.metadata.source_path.clone(), identity);
+        }
         result.map(Some)
     }
 }
@@ -1853,6 +1939,7 @@ pub(super) fn catalog_sessions_after(
         repositories,
         agy_fresh_cwds,
         None,
+        None,
         budget,
         after,
         max_sessions,
@@ -1867,6 +1954,7 @@ fn catalog_sessions_after_with_current(
     repositories: &RepositoryCurrentView,
     agy_fresh_cwds: &BTreeMap<String, String>,
     current_sessions: Option<&SessionImportCurrentView>,
+    pi_header_parents: Option<&mut BTreeMap<String, (String, bool)>>,
     budget: SessionCatalogBudget,
     after: Option<&str>,
     max_sessions: usize,
@@ -1889,11 +1977,13 @@ fn catalog_sessions_after_with_current(
         root: &root,
         repositories,
         current_sessions,
+        pi_header_parents,
         agy_project_cache: BTreeMap::new(),
         budget,
         seen_entries: 0,
         read_bytes: 0,
         sessions: Vec::new(),
+        identities: BTreeMap::new(),
         after,
         max_sessions,
         last_scanned: None,
@@ -1904,6 +1994,7 @@ fn catalog_sessions_after_with_current(
     qualified.revalidate().map_err(map_root)?;
     let CatalogReader {
         mut sessions,
+        identities,
         seen_entries,
         read_bytes,
         last_scanned,
@@ -1922,6 +2013,7 @@ fn catalog_sessions_after_with_current(
             BTreeMap::new()
         },
         sessions,
+        identities,
         last_scanned,
         has_more,
         unavailable,
@@ -1942,11 +2034,13 @@ struct CatalogReader<'a> {
     root: &'a ConfinedRoot,
     repositories: &'a RepositoryCurrentView,
     current_sessions: Option<&'a SessionImportCurrentView>,
+    pi_header_parents: Option<&'a mut BTreeMap<String, (String, bool)>>,
     agy_project_cache: BTreeMap<String, Vec<PathBuf>>,
     budget: SessionCatalogBudget,
     seen_entries: usize,
     read_bytes: usize,
     sessions: Vec<CatalogedSession>,
+    identities: BTreeMap<String, ConfinedFileIdentity>,
     after: Option<&'a str>,
     max_sessions: usize,
     last_scanned: Option<String>,
@@ -1955,17 +2049,48 @@ struct CatalogReader<'a> {
 }
 
 fn cached_workspace_location(
-    cache: &mut BTreeMap<String, Option<crate::repository::WorkspaceGitLocation>>,
+    cache: &mut BTreeMap<String, CachedWorkspaceLocation>,
+    refresh_gen: u64,
     metadata: &SessionMetadata,
     deadline: Instant,
 ) -> Option<crate::repository::WorkspaceGitLocation> {
     let hint = metadata.workspace_hint.as_deref()?;
-    if let Some(cached) = cache.get(hint) {
-        return cached.clone();
+    if let Some(entry) = cache.get_mut(hint) {
+        if entry.last_refresh_gen == refresh_gen {
+            return Some(entry.location.clone());
+        }
+        let hint_path = Path::new(hint);
+        let valid = entry.location.worktree_path == hint_path
+            && entry.hint_stamp.is_some()
+            && PathStatStamp::from_path(hint_path) == entry.hint_stamp
+            && PathStatStamp::from_path(&entry.location.git_dir) == entry.git_dir_stamp;
+        if valid {
+            entry.last_refresh_gen = refresh_gen;
+            return Some(entry.location.clone());
+        }
     }
-    let resolved = workspace_location(metadata, deadline).ok().flatten();
-    cache.insert(hint.to_owned(), resolved.clone());
-    resolved
+    let resolved = workspace_location(metadata, deadline).ok().flatten()?;
+    if !cache.contains_key(hint)
+        && cache.len() >= MAX_CACHED_WORKSPACE_LOCATIONS
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_refresh_gen)
+            .map(|(key, _)| key.clone())
+    {
+        cache.remove(&oldest);
+    }
+    let hint_stamp = PathStatStamp::from_path(Path::new(hint));
+    let git_dir_stamp = PathStatStamp::from_path(&resolved.git_dir);
+    cache.insert(
+        hint.to_owned(),
+        CachedWorkspaceLocation {
+            location: resolved.clone(),
+            hint_stamp,
+            git_dir_stamp,
+            last_refresh_gen: refresh_gen,
+        },
+    );
+    Some(resolved)
 }
 
 fn current_catalog_source_by_ids<'a>(
@@ -2240,6 +2365,7 @@ fn reconcile_same_revision_item(
     source_key: &str,
     old: &SessionImportCurrent,
     item: &mut CatalogedSession,
+    probed_identity: Option<ConfinedFileIdentity>,
     repositories: &RepositoryCurrentView,
     report: &CodexCapabilities,
     active_live_only: bool,
@@ -2277,10 +2403,11 @@ fn reconcile_same_revision_item(
     if close_prospective {
         cursor.clear_source_tail_probes(source_key);
     } else {
-        fill_prospective_record_start(
+        fill_prospective_record_start_with_identity(
             root,
             source_key,
             &mut item.metadata,
+            probed_identity,
             &mut cursor.live_tail_probes,
             deadline,
         )?;
@@ -2603,32 +2730,64 @@ impl CatalogReader<'_> {
         let (session_id, source_instance_id) = source_ids_from_relative(self.root_kind, &relative)?;
         let file_mtime_us = identity_mtime_us(identity)?;
         let relative_str = relative.to_string_lossy();
-        let cached_header = if self.root_kind == SessionCatalogRootKind::AgySessions {
+        let expected_format = match self.root_kind {
+            SessionCatalogRootKind::CodexSessions => SOURCE_FORMAT,
+            SessionCatalogRootKind::PiSessions => PI_SOURCE_FORMAT,
+            SessionCatalogRootKind::AgySessions => AGY_SOURCE_FORMAT,
+        };
+        let fp = session_source_fingerprint(identity).to_string();
+        let pi_cached_has_parent = (self.root_kind == SessionCatalogRootKind::PiSessions)
+            .then(|| {
+                self.pi_header_parents
+                    .as_deref()
+                    .and_then(|map| map.get(&source_instance_id))
+                    .filter(|(cached_fp, _)| cached_fp == &fp)
+                    .map(|(_, has_parent)| *has_parent)
+            })
+            .flatten();
+        let cached_header =
             self.current_sessions.and_then(|current| {
                 let old = current_catalog_source_by_ids(current, &session_id, &source_instance_id)?;
-                if old.metadata.source_format == AGY_SOURCE_FORMAT
-                    && old.metadata.parser_version == 1
-                    && old.metadata.started_at_us.is_some()
-                    && old.metadata.source_path == relative_str.as_ref()
-                    && old.metadata.file_size == identity.size
-                    && old.metadata.file_mtime_us == file_mtime_us
+                if old.metadata.source_format != expected_format
+                    || old.metadata.parser_version != 1
+                    || old.metadata.started_at_us.is_none()
+                    || old.metadata.source_path != relative_str.as_ref()
+                    || old.metadata.file_size != identity.size
+                    || old.metadata.file_mtime_us != file_mtime_us
+                    || old.metadata.source_fingerprint != fp
                 {
-                    let fp = session_source_fingerprint(identity).to_string();
-                    (old.metadata.source_fingerprint == fp).then(|| {
-                        (
-                            fp,
-                            old.metadata.started_at_us,
-                            old.metadata.host.clone(),
-                            old.metadata.model_profile.clone(),
-                        )
-                    })
-                } else {
-                    None
+                    return None;
                 }
-            })
-        } else {
-            None
-        };
+                let reusable =
+                    match self.root_kind {
+                        SessionCatalogRootKind::AgySessions => true,
+                        SessionCatalogRootKind::PiSessions => {
+                            old.metadata.workspace_hint.is_some() && pi_cached_has_parent.is_some()
+                        }
+                        SessionCatalogRootKind::CodexSessions => {
+                            old.metadata.workspace_hint.is_some()
+                                && match old.metadata.workspace_resolution_kind {
+                                    WorkspaceResolutionKind::Repository => {
+                                        old.metadata.resolved_repository_instance_id.is_some_and(
+                                            |id| self.repositories.repositories.contains_key(&id),
+                                        ) && old.metadata.resolved_worktree_instance_id.is_some_and(
+                                            |id| self.repositories.worktrees.contains_key(&id),
+                                        )
+                                    }
+                                    WorkspaceResolutionKind::Ambiguous => {
+                                        !has_matching_snapshot_for_source(
+                                            self.repositories,
+                                            &source_instance_id,
+                                            old.metadata.started_at_us,
+                                        )
+                                    }
+                                    WorkspaceResolutionKind::Unavailable
+                                    | WorkspaceResolutionKind::NonRepository => false,
+                                }
+                        }
+                    };
+                reusable.then(|| old)
+            });
         let (
             fingerprint_str,
             started_at_us,
@@ -2637,15 +2796,22 @@ impl CatalogReader<'_> {
             header_cwd,
             header_git,
             header_has_parent,
-        ) = if let Some((fp, started_at_us, originator, model_provider)) = cached_header {
+            cached_codex_resolution,
+        ) = if let Some(old) = cached_header {
+            let codex_res = (self.root_kind == SessionCatalogRootKind::CodexSessions).then_some((
+                old.metadata.workspace_resolution_kind,
+                old.metadata.resolved_repository_instance_id,
+                old.metadata.resolved_worktree_instance_id,
+            ));
             (
                 fp,
-                started_at_us,
-                originator,
-                model_provider,
-                None,
+                old.metadata.started_at_us,
+                old.metadata.host.clone(),
+                old.metadata.model_profile.clone(),
+                old.metadata.workspace_hint.clone(),
                 evertrace_codex::session_import::SessionGit::default(),
-                false,
+                pi_cached_has_parent.unwrap_or(false),
+                codex_res,
             )
         } else {
             let mut remaining = self
@@ -2664,15 +2830,27 @@ impl CatalogReader<'_> {
             );
             self.read_bytes = self.budget.max_metadata_bytes - remaining;
             let header = result?;
+            if self.root_kind == SessionCatalogRootKind::PiSessions
+                && let Some(cache) = self.pi_header_parents.as_deref_mut()
+            {
+                if !cache.contains_key(&source_instance_id) && cache.len() >= 512 {
+                    cache.pop_first();
+                }
+                cache.insert(
+                    source_instance_id.clone(),
+                    (fp.clone(), header.has_parent_session),
+                );
+            }
             let started_at_us = source_timestamp_us(&header.timestamp);
             (
-                session_source_fingerprint(identity).to_string(),
+                fp,
                 started_at_us,
                 header.originator,
                 header.model_provider,
                 header.cwd,
                 header.git,
                 header.has_parent_session,
+                None,
             )
         };
         let (
@@ -2687,12 +2865,15 @@ impl CatalogReader<'_> {
         ) = match self.root_kind {
             SessionCatalogRootKind::CodexSessions => {
                 let workspace = header_cwd.as_deref();
-                let (resolution, repository_id, worktree_id) = resolve_workspace(
-                    workspace,
-                    &header_git,
-                    started_at_us.map(|time| (source_instance_id.as_str(), time)),
-                    self.repositories,
-                )?;
+                let (resolution, repository_id, worktree_id) = match cached_codex_resolution {
+                    Some(cached) => cached,
+                    None => resolve_workspace(
+                        workspace,
+                        &header_git,
+                        started_at_us.map(|time| (source_instance_id.as_str(), time)),
+                        self.repositories,
+                    )?,
+                };
                 (
                     SOURCE_FORMAT,
                     header_has_parent,
@@ -2763,12 +2944,14 @@ impl CatalogReader<'_> {
         };
         let source_revision =
             session_source_revision(identity).map_err(|_| SessionCatalogError::Unsupported)?;
+        let source_path = relative_str.into_owned();
+        self.identities.insert(source_path.clone(), identity);
         Ok(CatalogedSession {
             source_instance_id,
             session_id,
             has_parent_session,
             metadata: SessionMetadata {
-                source_path: relative_str.into_owned(),
+                source_path,
                 source_format: source_format.into(),
                 started_at_us,
                 ended_at_us: None,
@@ -2791,4 +2974,21 @@ impl CatalogReader<'_> {
             },
         })
     }
+}
+
+fn has_matching_snapshot_for_source(
+    repositories: &RepositoryCurrentView,
+    source_instance_id: &str,
+    started_at_us: Option<i64>,
+) -> bool {
+    let Some(at) = started_at_us else {
+        return false;
+    };
+    repositories.snapshots.values().any(|snapshot| {
+        snapshot.captured_at_us == at
+            && snapshot
+                .evidence_refs
+                .iter()
+                .any(|reference| reference == source_instance_id)
+    })
 }

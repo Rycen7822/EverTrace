@@ -31,7 +31,8 @@ const WAL_FILE_SUFFIX: &str = "-wal";
 const SHM_FILE_SUFFIX: &str = "-shm";
 /// "EVSJ" identifies this physical format in the SQLite header.
 const APPLICATION_ID: i64 = 0x4556_534A;
-pub(crate) const USER_VERSION: i64 = 6;
+pub(crate) const USER_VERSION: i64 = 7;
+pub(crate) const PREVIOUS_USER_VERSION_V6: i64 = 6;
 pub(crate) const PREVIOUS_USER_VERSION_V5: i64 = 5;
 pub(crate) const PREVIOUS_USER_VERSION_V4: i64 = 4;
 pub(crate) const EMPTY_DIGEST: [u8; 32] = [0_u8; 32];
@@ -234,6 +235,8 @@ WHERE session_id IS NOT NULL";
 const CREATE_OBJECTS_KIND_REPO_INDEX: &str = "\
 CREATE INDEX object_rows_kind_repo_idx ON object_rows (object_kind, repository_id) \
 WHERE object_kind IN ('source_receipt', 'evidence_surface')";
+const CREATE_JOURNAL_EVENT_TYPE_INDEX: &str = "\
+CREATE INDEX journal_events_event_type_idx ON journal_events (event_type)";
 
 const SEARCH_SELECT_COLUMNS: &str = "row_id, row_variant, candidate_id, source_ref, source_kind, \
 text, source_role, content_trust, capture_completeness, instruction_authority, object_kind, \
@@ -572,7 +575,7 @@ impl SqliteState {
             } else if application_id == APPLICATION_ID
                 && matches!(
                     user_version,
-                    PREVIOUS_USER_VERSION_V4 | PREVIOUS_USER_VERSION_V5
+                    PREVIOUS_USER_VERSION_V4 | PREVIOUS_USER_VERSION_V5 | PREVIOUS_USER_VERSION_V6
                 )
             {
                 migrate_from = Some(user_version);
@@ -606,8 +609,8 @@ impl SqliteState {
         }
         connection
             .execute_batch(
-                "PRAGMA cache_size = -65536; PRAGMA mmap_size = 0; \
-                 PRAGMA wal_autocheckpoint = 4000; PRAGMA temp_store = MEMORY; \
+                "PRAGMA cache_size = -131072; PRAGMA mmap_size = 0; \
+                 PRAGMA wal_autocheckpoint = 8000; PRAGMA temp_store = MEMORY; \
                  PRAGMA journal_size_limit = 67108864;",
             )
             .map_err(|_| StoreError::Io)?;
@@ -666,9 +669,12 @@ impl SqliteState {
             transaction
                 .execute(CREATE_OBJECTS_KIND_REPO_INDEX, [])
                 .map_err(|_| StoreError::Io)?;
+            transaction
+                .execute(CREATE_JOURNAL_EVENT_TYPE_INDEX, [])
+                .map_err(|_| StoreError::Io)?;
             transaction.commit().map_err(|_| StoreError::Io)?;
         } else if let Some(from_version) = migrate_from {
-            migrate_to_v6(&connection, from_version)?;
+            migrate_to_v7(&connection, from_version)?;
             validate_physical_schema(&connection)?;
         } else {
             validate_physical_schema(&connection)?;
@@ -2759,6 +2765,13 @@ pub(crate) fn fold_projection_digest(
 }
 
 pub(crate) fn read_store_meta(connection: &Connection) -> Result<StoreMetaRow, StoreError> {
+    read_store_meta_for_version(connection, USER_VERSION)
+}
+
+fn read_store_meta_for_version(
+    connection: &Connection,
+    expected_version: i64,
+) -> Result<StoreMetaRow, StoreError> {
     let mut statement = connection
         .prepare_cached(
             "SELECT frontier, schema_version, projection_digest, last_event_hash \
@@ -2774,7 +2787,7 @@ pub(crate) fn read_store_meta(connection: &Connection) -> Result<StoreMetaRow, S
     let schema_version: i64 = sql_value(row, 1)?;
     let digest_blob: Vec<u8> = sql_value(row, 2)?;
     let tip_blob: Vec<u8> = sql_value(row, 3)?;
-    if schema_version != USER_VERSION {
+    if schema_version != expected_version {
         return Err(StoreError::StoreCorrupt);
     }
     if rows.next().map_err(|_| StoreError::StoreCorrupt)?.is_some() {
@@ -3029,28 +3042,56 @@ pub(crate) fn query_search_fts_ro(
         Some(clause) => format!("search_fts MATCH ?1 AND ({clause})"),
         None => "search_fts MATCH ?1".to_owned(),
     };
-    let sql = format!(
-        "SELECT {qualified_columns}, -bm25(search_fts) AS _score \
+    let collect_fts_rows =
+        |sql: &str, row_limit: i64| -> Result<Vec<(f64, SearchProjectionRow)>, StoreError> {
+            let mut statement = connection
+                .prepare_cached(sql)
+                .map_err(|_| StoreError::SearchEngine)?;
+            let mut queried = statement
+                .query(params![match_expr, row_limit])
+                .map_err(|_| StoreError::SearchEngine)?;
+            let mut out = Vec::new();
+            while let Some(sql_row) = queried.next().map_err(|_| StoreError::SearchEngine)? {
+                cancel.check()?;
+                let score: f64 = sql_value(sql_row, 26)?;
+                if !score.is_finite() {
+                    return Err(StoreError::StoreCorrupt);
+                }
+                let row = search_row_from_sql(sql_row)?;
+                row.validate()?;
+                out.push((score, row));
+            }
+            Ok(out)
+        };
+    let fast_limit =
+        i64::try_from(limit.saturating_add(1)).map_err(|_| StoreError::InvalidInput)?;
+    let fast_sql = format!(
+        "SELECT {qualified_columns}, -search_fts.rank AS _score \
          FROM search_fts JOIN search_rows s ON s.rowid = search_fts.rowid \
-         WHERE {where_clause} ORDER BY bm25(search_fts) ASC, s.row_id ASC LIMIT ?2"
+         WHERE {where_clause} ORDER BY search_fts.rank ASC LIMIT ?2"
     );
-    let mut statement = connection
-        .prepare_cached(&sql)
-        .map_err(|_| StoreError::SearchEngine)?;
-    let mut queried = statement
-        .query(params![match_expr, limit_sql])
-        .map_err(|_| StoreError::SearchEngine)?;
-    let mut rows = Vec::new();
-    while let Some(sql_row) = queried.next().map_err(|_| StoreError::SearchEngine)? {
-        cancel.check()?;
-        let score: f64 = sql_value(sql_row, 26)?;
-        if !score.is_finite() {
-            return Err(StoreError::StoreCorrupt);
-        }
-        let row = search_row_from_sql(sql_row)?;
-        row.validate()?;
-        rows.push(row);
-    }
+    let mut scored_rows = collect_fts_rows(&fast_sql, fast_limit)?;
+    let tie_at_limit =
+        limit > 0 && scored_rows.len() > limit && scored_rows[limit - 1].0 == scored_rows[limit].0;
+    let rows: Vec<SearchProjectionRow> = if tie_at_limit {
+        let fallback_sql = format!(
+            "SELECT {qualified_columns}, -bm25(search_fts) AS _score \
+             FROM search_fts JOIN search_rows s ON s.rowid = search_fts.rowid \
+             WHERE {where_clause} ORDER BY bm25(search_fts) ASC, s.row_id ASC LIMIT ?2"
+        );
+        collect_fts_rows(&fallback_sql, limit_sql)?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect()
+    } else {
+        scored_rows.truncate(limit);
+        scored_rows.sort_by(|(a_score, a_row), (b_score, b_row)| {
+            (-a_score)
+                .total_cmp(&(-b_score))
+                .then_with(|| a_row.row_id.cmp(&b_row.row_id))
+        });
+        scored_rows.into_iter().map(|(_, row)| row).collect()
+    };
     let mut ids = rows
         .iter()
         .map(|row| row.row_id.as_str())
@@ -4686,14 +4727,41 @@ fn validate_physical_schema_legacy(
     Ok(())
 }
 
-/// Atomic in-place `USER_VERSION = 4|5 -> 6` migration:
+/// Atomic in-place `USER_VERSION = 4|5|6 -> 7` migration:
+/// - For `v6 -> v7`: creates `journal_events_event_type_idx` and advances `user_version`/`schema_version`.
+/// - For `v4|5 -> v7`: performs the `v6` ROWID + zstd compression rewrite and creates `journal_events_event_type_idx`.
+fn migrate_to_v7(connection: &Connection, from_version: i64) -> Result<(), StoreError> {
+    if from_version == PREVIOUS_USER_VERSION_V6 {
+        validate_physical_schema_version(connection, false, PREVIOUS_USER_VERSION_V6)?;
+        let transaction = connection
+            .unchecked_transaction()
+            .map_err(|_| StoreError::Io)?;
+        transaction
+            .execute(
+                "UPDATE store_meta SET schema_version = ?1 WHERE id = 1",
+                params![USER_VERSION],
+            )
+            .map_err(|_| StoreError::Io)?;
+        transaction
+            .execute(CREATE_JOURNAL_EVENT_TYPE_INDEX, [])
+            .map_err(|_| StoreError::Io)?;
+        transaction
+            .pragma_update(None, "user_version", USER_VERSION)
+            .map_err(|_| StoreError::Io)?;
+        transaction.commit().map_err(|_| StoreError::Io)?;
+        return Ok(());
+    }
+    migrate_to_v6_tables(connection, from_version)
+}
+
+/// Atomic in-place `USER_VERSION = 4|5 -> 7` table rewrite:
 /// - Converts `journal_events` and `object_rows` from `WITHOUT ROWID` to standard ROWID tables
 ///   (eliminating 4 KiB overflow-page slack).
 /// - Compresses all `payload_json` cells via `ev_json_encode` (schema-dict zstd v1).
 /// - When migrating from v4, upgrades `store_meta` (zeroed digest so first boot seals it),
 ///   backfills `object_rows.session_id` on `source_receipt`, and creates cold partial indexes.
 /// - Reclaims freed pages with `VACUUM; PRAGMA wal_checkpoint(TRUNCATE);` immediately after commit.
-fn migrate_to_v6(connection: &Connection, from_version: i64) -> Result<(), StoreError> {
+fn migrate_to_v6_tables(connection: &Connection, from_version: i64) -> Result<(), StoreError> {
     validate_physical_schema_legacy(connection, from_version)?;
     let (frontier_blob, digest_blob, tip_blob): (Vec<u8>, Vec<u8>, Vec<u8>) =
         if from_version == PREVIOUS_USER_VERSION_V4 {
@@ -4826,6 +4894,9 @@ fn migrate_to_v6(connection: &Connection, from_version: i64) -> Result<(), Store
         .map_err(|_| StoreError::Io)?;
 
     transaction
+        .execute(CREATE_JOURNAL_EVENT_TYPE_INDEX, [])
+        .map_err(|_| StoreError::Io)?;
+    transaction
         .pragma_update(None, "user_version", USER_VERSION)
         .map_err(|_| StoreError::Io)?;
     transaction.commit().map_err(|_| StoreError::Io)?;
@@ -4837,7 +4908,15 @@ fn migrate_to_v6(connection: &Connection, from_version: i64) -> Result<(), Store
 }
 
 fn validate_physical_schema(connection: &Connection) -> Result<(), StoreError> {
-    for (object_type, name, expected) in [
+    validate_physical_schema_version(connection, true, USER_VERSION)
+}
+
+fn validate_physical_schema_version(
+    connection: &Connection,
+    include_v7_index: bool,
+    expected_meta_version: i64,
+) -> Result<(), StoreError> {
+    let mut expected_items = vec![
         ("table", "store_meta", CREATE_STORE_META_TABLE),
         ("table", "journal_events", CREATE_JOURNAL_TABLE),
         ("table", "object_rows", CREATE_OBJECTS_TABLE),
@@ -4869,7 +4948,15 @@ fn validate_physical_schema(connection: &Connection) -> Result<(), StoreError> {
             "object_rows_kind_repo_idx",
             CREATE_OBJECTS_KIND_REPO_INDEX,
         ),
-    ] {
+    ];
+    if include_v7_index {
+        expected_items.push((
+            "index",
+            "journal_events_event_type_idx",
+            CREATE_JOURNAL_EVENT_TYPE_INDEX,
+        ));
+    }
+    for (object_type, name, expected) in expected_items {
         let schema: String = connection
             .query_row(
                 "SELECT sql FROM sqlite_schema WHERE type = ?1 AND name = ?2",
@@ -4881,21 +4968,27 @@ fn validate_physical_schema(connection: &Connection) -> Result<(), StoreError> {
             return Err(StoreError::StoreCorrupt);
         }
     }
+    let unexpected_sql = if include_v7_index {
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT IN (\
+         'store_meta', 'journal_events', 'object_rows', 'relation_rows', 'search_rows', 'search_fts', \
+         'search_fts_data', 'search_fts_idx', 'search_fts_content', 'search_fts_docsize', \
+         'search_fts_config', 'search_rows_candidate_id_idx', 'search_rows_source_ref_idx', \
+         'search_rows_object_scope_idx', 'object_rows_kind_session_idx', 'object_rows_kind_repo_idx', \
+         'journal_events_event_type_idx'))"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT IN (\
+         'store_meta', 'journal_events', 'object_rows', 'relation_rows', 'search_rows', 'search_fts', \
+         'search_fts_data', 'search_fts_idx', 'search_fts_content', 'search_fts_docsize', \
+         'search_fts_config', 'search_rows_candidate_id_idx', 'search_rows_source_ref_idx', \
+         'search_rows_object_scope_idx', 'object_rows_kind_session_idx', 'object_rows_kind_repo_idx'))"
+    };
     let unexpected: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT IN (\
-             'store_meta', 'journal_events', 'object_rows', 'relation_rows', 'search_rows', 'search_fts', \
-             'search_fts_data', 'search_fts_idx', 'search_fts_content', 'search_fts_docsize', \
-             'search_fts_config', 'search_rows_candidate_id_idx', 'search_rows_source_ref_idx', \
-             'search_rows_object_scope_idx', 'object_rows_kind_session_idx', 'object_rows_kind_repo_idx'))",
-            [],
-            |row| row.get(0),
-        )
+        .query_row(unexpected_sql, [], |row| row.get(0))
         .map_err(|_| StoreError::StoreCorrupt)?;
     if unexpected {
         return Err(StoreError::StoreCorrupt);
     }
-    let _ = read_store_meta_frontier(connection)?;
+    let _ = read_store_meta_for_version(connection, expected_meta_version)?;
     Ok(())
 }
 

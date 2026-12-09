@@ -10,6 +10,10 @@ use evertrace_codex::{
         NativeToolUseEvent, validated_bound_workspace,
     },
     hook_input::{MAX_CAPTURE_HOOK_INPUT, valid_ref, valid_tool_ref},
+    json_scan::{
+        TopLevelFieldStep, decode_json_str, scan_json_str, scan_top_level_json_object,
+        skip_json_field_value,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -417,149 +421,69 @@ struct TopLevelAgyScan {
     has_artifact_dir: bool,
 }
 
-fn skip_ws(bytes: &[u8], pos: &mut usize) {
-    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
-        *pos += 1;
-    }
-}
-
-fn skip_json_string(bytes: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
-    if bytes.get(*pos) != Some(&b'"') {
-        return None;
-    }
-    let start = *pos;
-    *pos += 1;
-    let mut escaped = false;
-    while *pos < bytes.len() {
-        let byte = bytes[*pos];
-        *pos += 1;
-        if escaped {
-            escaped = false;
-        } else if byte == b'\\' {
-            escaped = true;
-        } else if byte == b'"' {
-            return Some((start, *pos));
-        }
-    }
-    None
-}
-
 fn scan_json_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
-    let (start, end) = skip_json_string(bytes, pos)?;
-    serde_json::from_slice::<String>(&bytes[start..end]).ok()
-}
-
-fn skip_json_value(bytes: &[u8], pos: &mut usize) {
-    let Some(&first) = bytes.get(*pos) else {
-        return;
-    };
-    match first {
-        b'"' => {
-            let _ = skip_json_string(bytes, pos);
-        }
-        b'{' | b'[' => {
-            let mut depth = 0usize;
-            while *pos < bytes.len() {
-                match bytes[*pos] {
-                    b'"' => {
-                        if skip_json_string(bytes, pos).is_none() {
-                            break;
-                        }
-                    }
-                    b'{' | b'[' => {
-                        depth += 1;
-                        *pos += 1;
-                    }
-                    b'}' | b']' => {
-                        *pos += 1;
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => *pos += 1,
-                }
-            }
-        }
-        _ => {
-            while *pos < bytes.len()
-                && !matches!(bytes[*pos], b',' | b'}' | b']')
-                && !bytes[*pos].is_ascii_whitespace()
-            {
-                *pos += 1;
-            }
-        }
-    }
+    let span = scan_json_str(bytes, pos)?;
+    decode_json_str(bytes, span).map(std::borrow::Cow::into_owned)
 }
 
 fn scan_top_level_agy_fields(bytes: &[u8]) -> TopLevelAgyScan {
     let mut scan = TopLevelAgyScan::default();
-    let mut pos = 0usize;
-    skip_ws(bytes, &mut pos);
-    if bytes.get(pos) != Some(&b'{') {
-        return scan;
-    }
-    pos += 1;
-    while pos < bytes.len() {
-        skip_ws(bytes, &mut pos);
-        match bytes.get(pos) {
-            Some(b'}') | None => break,
-            Some(b',') => {
-                pos += 1;
-                skip_ws(bytes, &mut pos);
-            }
-            _ => {}
-        }
-        let Some(key) = scan_json_string(bytes, &mut pos) else {
-            break;
+    scan_top_level_json_object(bytes, |key_span, bytes, pos| {
+        let Some(key) = decode_json_str(bytes, key_span) else {
+            return if *pos >= bytes.len() {
+                TopLevelFieldStep::Stop
+            } else {
+                TopLevelFieldStep::Abort
+            };
         };
-        skip_ws(bytes, &mut pos);
-        if bytes.get(pos) != Some(&b':') {
-            break;
-        }
-        pos += 1;
-        skip_ws(bytes, &mut pos);
-        match key.as_str() {
+        match key.as_ref() {
             "hook_event_name" | "event_kind" | "tool_name" | "tool_input" | "session_id" => {
                 scan.has_foreign_snake = true;
-                skip_json_value(bytes, &mut pos);
+                skip_json_field_value(bytes, pos)
             }
             "hookEventName" => {
                 scan.has_hook_event_key = true;
-                if bytes.get(pos) == Some(&b'"') {
-                    scan.hook_event_name = scan_json_string(bytes, &mut pos);
+                if bytes.get(*pos) == Some(&b'"') {
+                    scan.hook_event_name = scan_json_string(bytes, pos);
+                    if scan.hook_event_name.is_some() {
+                        TopLevelFieldStep::Continue
+                    } else if *pos >= bytes.len() {
+                        TopLevelFieldStep::Stop
+                    } else {
+                        TopLevelFieldStep::Abort
+                    }
                 } else {
-                    skip_json_value(bytes, &mut pos);
+                    skip_json_field_value(bytes, pos)
                 }
             }
             "toolCall" => {
-                if bytes.get(pos) == Some(&b'{') {
+                if bytes.get(*pos) == Some(&b'{') {
                     scan.has_tool_call_obj = true;
                 }
-                skip_json_value(bytes, &mut pos);
+                skip_json_field_value(bytes, pos)
             }
             "result" => {
                 scan.has_result = true;
-                skip_json_value(bytes, &mut pos);
+                skip_json_field_value(bytes, pos)
             }
             "conversationId" => {
                 scan.has_agy_marker = true;
                 scan.has_conversation_id = true;
-                skip_json_value(bytes, &mut pos);
+                skip_json_field_value(bytes, pos)
             }
             "artifactDirectoryPath" => {
                 scan.has_agy_marker = true;
                 scan.has_artifact_dir = true;
-                skip_json_value(bytes, &mut pos);
+                skip_json_field_value(bytes, pos)
             }
             "workspacePaths" | "transcriptPath" | "lastUserInput" | "stepIdx" | "invocationNum"
             | "executionNum" => {
                 scan.has_agy_marker = true;
-                skip_json_value(bytes, &mut pos);
+                skip_json_field_value(bytes, pos)
             }
-            _ => skip_json_value(bytes, &mut pos),
+            _ => skip_json_field_value(bytes, pos),
         }
-    }
+    });
     scan
 }
 

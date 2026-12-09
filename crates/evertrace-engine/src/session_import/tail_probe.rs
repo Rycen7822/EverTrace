@@ -285,9 +285,19 @@ pub(super) fn scan_for_newline(
     if let Some(cap) = max_scan_bytes {
         remaining = remaining.min(cap);
     }
+    if remaining == 0 || Instant::now() >= deadline {
+        return Ok(NewlineScan::Pending { scanned_to: offset });
+    }
+    let reader = match root.open_range_reader(Path::new(relative), identity, deadline) {
+        Ok(reader) => reader,
+        Err(ConfinedReadError::Deadline) => {
+            return Ok(NewlineScan::Pending { scanned_to: offset });
+        }
+        Err(_) => return Err(SessionImportServiceError::Unavailable),
+    };
     while remaining > 0 && Instant::now() < deadline {
         let count = remaining.min(TAIL_SCAN_CHUNK_BYTES);
-        let chunk = match root.read_range(Path::new(relative), identity, offset, count, deadline) {
+        let chunk = match reader.read_range(offset, count, deadline) {
             Ok(chunk) => chunk,
             Err(ConfinedReadError::Deadline) => {
                 return Ok(NewlineScan::Pending { scanned_to: offset });
@@ -300,6 +310,9 @@ pub(super) fn scan_for_newline(
                     u64::try_from(index + 1).map_err(|_| SessionImportServiceError::Corrupt)?,
                 )
                 .ok_or(SessionImportServiceError::Corrupt)?;
+            reader
+                .revalidate(deadline)
+                .map_err(|_| SessionImportServiceError::Unavailable)?;
             return Ok(NewlineScan::Found { newline_end });
         }
         if chunk.bytes.is_empty() {
@@ -382,10 +395,22 @@ pub(super) fn has_complete_record_after(
     )
 }
 
+#[cfg(test)]
 pub(super) fn fill_prospective_record_start(
     root: &ConfinedRoot,
     source_key: &str,
     metadata: &mut SessionMetadata,
+    probes: &mut NewlineProbeCache<(String, TailProbeKind)>,
+    deadline: Instant,
+) -> Result<(), ()> {
+    fill_prospective_record_start_with_identity(root, source_key, metadata, None, probes, deadline)
+}
+
+pub(super) fn fill_prospective_record_start_with_identity(
+    root: &ConfinedRoot,
+    source_key: &str,
+    metadata: &mut SessionMetadata,
+    probed_identity: Option<ConfinedFileIdentity>,
     probes: &mut NewlineProbeCache<(String, TailProbeKind)>,
     deadline: Instant,
 ) -> Result<(), ()> {
@@ -395,11 +420,14 @@ pub(super) fn fill_prospective_record_start(
     if origin.closed || origin.record_start.is_some() {
         return Ok(());
     }
-    let identity = root
-        .probe_regular_file(Path::new(&metadata.source_path), deadline)
-        .ok()
-        .flatten()
-        .ok_or(())?;
+    let identity = match probed_identity {
+        Some(identity) => identity,
+        None => root
+            .probe_regular_file(Path::new(&metadata.source_path), deadline)
+            .ok()
+            .flatten()
+            .ok_or(())?,
+    };
     let target = NewlineProbeTarget {
         root,
         relative: &metadata.source_path,
@@ -423,10 +451,31 @@ pub(super) fn fill_prospective_record_start(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn should_queue_live_append(
     root: &ConfinedRoot,
     old: &SessionImportCurrent,
     metadata: &SessionMetadata,
+    existing_context: Option<&SessionImportContext>,
+    probes: &mut NewlineProbeCache<(String, TailProbeKind)>,
+    deadline: Instant,
+) -> bool {
+    should_queue_live_append_with_identity(
+        root,
+        old,
+        metadata,
+        None,
+        existing_context,
+        probes,
+        deadline,
+    )
+}
+
+pub(super) fn should_queue_live_append_with_identity(
+    root: &ConfinedRoot,
+    old: &SessionImportCurrent,
+    metadata: &SessionMetadata,
+    probed_identity: Option<ConfinedFileIdentity>,
     existing_context: Option<&SessionImportContext>,
     probes: &mut NewlineProbeCache<(String, TailProbeKind)>,
     deadline: Instant,
@@ -443,6 +492,7 @@ pub(super) fn should_queue_live_append(
         root,
         old,
         metadata,
+        probed_identity,
         watermark,
         initial_ready,
         probes,
@@ -450,10 +500,12 @@ pub(super) fn should_queue_live_append(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn has_complete_live_append(
     root: &ConfinedRoot,
     old: &SessionImportCurrent,
     metadata: &SessionMetadata,
+    probed_identity: Option<ConfinedFileIdentity>,
     watermark: Option<&SourceIngestWatermark>,
     initial_ready: bool,
     probes: &mut NewlineProbeCache<(String, TailProbeKind)>,
@@ -497,9 +549,16 @@ fn has_complete_live_append(
     if metadata.file_size <= min_size {
         return false;
     }
-    let Ok(Some(identity)) = root.probe_regular_file(Path::new(&metadata.source_path), deadline)
-    else {
-        return false;
+    let identity = match probed_identity {
+        Some(identity) => identity,
+        None => {
+            let Ok(Some(identity)) =
+                root.probe_regular_file(Path::new(&metadata.source_path), deadline)
+            else {
+                return false;
+            };
+            identity
+        }
     };
     metadata.file_size == identity.size
         && has_complete_record_after(

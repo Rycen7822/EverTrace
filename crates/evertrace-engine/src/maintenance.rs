@@ -791,6 +791,7 @@ const CAPTURE_UNADMITTABLE_BUDGET: usize = 256;
 
 type SessionCandidateKey = (
     u64,
+    u64,
     Vec<(String, u64)>,
     Vec<(JobId, u8, u64)>,
     evertrace_domain::config::SessionSegmentationConfig,
@@ -798,6 +799,7 @@ type SessionCandidateKey = (
 
 struct CachedSessionCandidates {
     key: SessionCandidateKey,
+    incremental: crate::segmentation::session_episode::SessionCandidateCache,
     candidates: Arc<Vec<crate::segmentation::session_episode::SessionUncutBuffer>>,
 }
 
@@ -1895,38 +1897,58 @@ impl BackgroundScheduler {
             .collect::<Vec<_>>();
         let key: SessionCandidateKey = (
             snapshot.source_receipts_version(),
+            snapshot.evidence_surfaces_version(),
             seg_rows,
             import_jobs,
             config.clone(),
         );
-        {
+        let mut incremental = {
             let guard = self.session_candidates_cache.lock().await;
-            if let Some(cached) = guard.as_ref()
-                && cached.key == key
-            {
-                return Ok(Arc::clone(&cached.candidates));
+            if let Some(cached) = guard.as_ref() {
+                if cached.key == key {
+                    return Ok(Arc::clone(&cached.candidates));
+                }
+                cached.incremental.clone()
+            } else {
+                crate::segmentation::session_episode::SessionCandidateCache::default()
             }
-        }
+        };
         let cas_dir = self.runtime.cas_dir.clone();
-        let candidates = if snapshot.is_cold_backed() {
+        let (candidates, incremental) = if snapshot.is_cold_backed() {
             let snap = Arc::clone(snapshot);
             let cfg = config.clone();
             tokio::task::spawn_blocking(move || {
                 let cas = evertrace_capture::CasStore::open_existing(cas_dir).ok();
-                crate::segmentation::session_episode::session_candidates(&snap, cas.as_ref(), &cfg)
+                let res = crate::segmentation::session_episode::session_candidates_incremental(
+                    &snap,
+                    cas.as_ref(),
+                    &cfg,
+                    &mut incremental,
+                )?;
+                Ok::<_, crate::segmentation::session_episode::SessionEpisodeError>((
+                    res,
+                    incremental,
+                ))
             })
             .await
             .map_err(|_| BackgroundSchedulerError::Store)?
             .map_err(|_| BackgroundSchedulerError::Store)?
         } else {
             let cas = evertrace_capture::CasStore::open_existing(cas_dir).ok();
-            crate::segmentation::session_episode::session_candidates(snapshot, cas.as_ref(), config)
-                .map_err(|_| BackgroundSchedulerError::Store)?
+            let res = crate::segmentation::session_episode::session_candidates_incremental(
+                snapshot,
+                cas.as_ref(),
+                config,
+                &mut incremental,
+            )
+            .map_err(|_| BackgroundSchedulerError::Store)?;
+            (res, incremental)
         };
         let candidates = Arc::new(candidates);
         let mut guard = self.session_candidates_cache.lock().await;
         *guard = Some(CachedSessionCandidates {
             key,
+            incremental,
             candidates: Arc::clone(&candidates),
         });
         Ok(candidates)
@@ -2769,13 +2791,17 @@ impl BackgroundScheduler {
             report: claim_report,
         } = claimed;
         drop(claim_report);
-        let cas = evertrace_capture::CasStore::open_existing(self.runtime.cas_dir.clone()).ok();
-        let Some(buffer) = seg::derive_session_buffer(
-            &claimed_current,
-            cas.as_ref(),
-            &job.target_revision,
-            &self.segmentation,
-        )
+        let claimed_current = Arc::new(claimed_current);
+        let cas_dir = self.runtime.cas_dir.clone();
+        let target_revision = job.target_revision.clone();
+        let seg_cfg = self.segmentation.clone();
+        let cur_for_buf = Arc::clone(&claimed_current);
+        let Some(buffer) = tokio::task::spawn_blocking(move || {
+            let cas = evertrace_capture::CasStore::open_existing(cas_dir).ok();
+            seg::derive_session_buffer(&cur_for_buf, cas.as_ref(), &target_revision, &seg_cfg)
+        })
+        .await
+        .map_err(|_| BackgroundSchedulerError::Store)?
         .map_err(|_| BackgroundSchedulerError::Store)?
         else {
             return self
@@ -2855,6 +2881,7 @@ impl BackgroundScheduler {
         let claimed_frontier = claimed_current.frontier();
         drop(claimed_current);
 
+        let buffer = Arc::new(buffer);
         let decision = if use_llm {
             let provider = self
                 .synthesis
@@ -2870,28 +2897,37 @@ impl BackgroundScheduler {
             let wall = remaining.min(Duration::from_millis(job.budget.max_wall_time_ms));
             let repo_id = buffer.repository_id;
             let job_ref = &job;
-            let cas_ref = cas.as_ref();
+            let cas_dir = self.runtime.cas_dir.clone();
             let admission = || {
                 let obs = all_obs.clone();
+                let cas_dir = cas_dir.clone();
                 async move {
-                    let current = self
-                        .writer
-                        .project_current(true)
-                        .await
-                        .map_err(|_| crate::provider::ProviderError::Transport)?;
+                    let current = Arc::new(
+                        self.writer
+                            .project_current(true)
+                            .await
+                            .map_err(|_| crate::provider::ProviderError::Transport)?,
+                    );
                     let lease_current =
                         RuntimeSchedulerView::from_rows(current.frontier(), current.other_rows())
                             .is_ok_and(|view| view.jobs.iter().any(|cur| cur == job_ref));
-                    if !lease_current
-                        || !seg::job_target_is_current(
-                            &current,
-                            cas_ref,
-                            job_ref,
-                            &self.segmentation,
-                            job_ref.config_hash,
+                    let cur_for_check = Arc::clone(&current);
+                    let job_clone = job_ref.clone();
+                    let seg_cfg = self.segmentation.clone();
+                    let target_current = tokio::task::spawn_blocking(move || {
+                        let cas = evertrace_capture::CasStore::open_existing(cas_dir).ok();
+                        seg::job_target_is_current(
+                            &cur_for_check,
+                            cas.as_ref(),
+                            &job_clone,
+                            &seg_cfg,
+                            job_clone.config_hash,
                         )
                         .unwrap_or(false)
-                    {
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !lease_current || !target_current {
                         return Err(crate::provider::ProviderError::Disabled);
                     }
                     let report = self.report.read().await.clone();
@@ -2981,36 +3017,43 @@ impl BackgroundScheduler {
             seg::deterministic_boundary_decision(&buffer, &self.segmentation)
         };
 
-        let slices =
-            seg::apply_cuts(&buffer, &decision).map_err(|_| BackgroundSchedulerError::Store)?;
+        let slices = Arc::new(
+            seg::apply_cuts(&buffer, &decision).map_err(|_| BackgroundSchedulerError::Store)?,
+        );
 
         for _ in 0..16 {
-            let snapshot = self
-                .writer
-                .project_current(true)
-                .await
-                .map_err(map_writer)?;
+            let snapshot = Arc::new(
+                self.writer
+                    .project_current(true)
+                    .await
+                    .map_err(map_writer)?,
+            );
             let view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
                 .map_err(|_| BackgroundSchedulerError::Store)?;
             if !view.jobs.iter().any(|current| current == &job) {
                 return Ok(BackgroundProgress::default());
             }
-            let current_buffer_owned;
             let current_buffer = if snapshot.frontier() == claimed_frontier {
-                Some(&buffer)
+                Some(Arc::clone(&buffer))
             } else {
-                current_buffer_owned = seg::derive_session_buffer(
-                    &snapshot,
-                    cas.as_ref(),
-                    &job.target_revision,
-                    &self.segmentation,
-                )
-                .map_err(|_| BackgroundSchedulerError::Store)?;
-                current_buffer_owned.as_ref().filter(|b| {
-                    b.max_journal_seq() == job.target_watermark
-                        && b.items.first().map(|i| i.obs_id)
-                            == buffer.items.first().map(|i| i.obs_id)
+                let snap_for_buf = Arc::clone(&snapshot);
+                let cas_dir = self.runtime.cas_dir.clone();
+                let target_rev = job.target_revision.clone();
+                let seg_cfg = self.segmentation.clone();
+                let derived = tokio::task::spawn_blocking(move || {
+                    let cas = evertrace_capture::CasStore::open_existing(cas_dir).ok();
+                    seg::derive_session_buffer(&snap_for_buf, cas.as_ref(), &target_rev, &seg_cfg)
                 })
+                .await
+                .map_err(|_| BackgroundSchedulerError::Store)?
+                .map_err(|_| BackgroundSchedulerError::Store)?;
+                derived
+                    .filter(|b| {
+                        b.max_journal_seq() == job.target_watermark
+                            && b.items.first().map(|i| i.obs_id)
+                                == buffer.items.first().map(|i| i.obs_id)
+                    })
+                    .map(Arc::new)
             };
             let Some(current_buffer) = current_buffer else {
                 let progress = self
@@ -3055,14 +3098,22 @@ impl BackgroundScheduler {
             let (mut events, episodes) = if slices.is_empty() {
                 (Vec::new(), Vec::new())
             } else {
-                seg::build_session_episodes_events(
-                    &snapshot,
-                    &current_buffer,
-                    &slices,
-                    now,
-                    job.config_hash,
-                    seg::KIND,
-                )
+                let snap_for_ev = Arc::clone(&snapshot);
+                let buf_for_ev = Arc::clone(&current_buffer);
+                let slices_for_ev = Arc::clone(&slices);
+                let cfg_hash = job.config_hash;
+                tokio::task::spawn_blocking(move || {
+                    seg::build_session_episodes_events(
+                        &snap_for_ev,
+                        &buf_for_ev,
+                        &slices_for_ev,
+                        now,
+                        cfg_hash,
+                        seg::KIND,
+                    )
+                })
+                .await
+                .map_err(|_| BackgroundSchedulerError::Store)?
                 .map_err(|_| BackgroundSchedulerError::Store)?
             };
             let mut terminal = job.clone();

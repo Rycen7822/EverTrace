@@ -24,15 +24,16 @@ pub use evertrace_protocol::response::SessionImportAdminResponse as SessionImpor
 
 pub(crate) use access::{
     blocked_source_instances, blocked_source_observations, blocked_source_rows_from_rows_before,
-    preflight_import_context_with_fence_scans, source_ingest_read_allowed,
-    source_instance_read_assessment, source_observations_read_assessment, source_read_allowed,
-    source_rows_read_assessment, source_summary_receipts, validate_source_summary_receipts,
+    preflight_import_context_with_fence_scans, source_header_current_in_root,
+    source_ingest_read_allowed_with_header, source_instance_read_assessment,
+    source_observations_read_assessment, source_read_allowed, source_rows_read_assessment,
+    source_summary_receipts, validate_source_summary_receipts,
 };
 pub(crate) use admin::session_import_job_budget;
 pub(crate) use evertrace_codex::session_import::MAX_RECORD_BYTES;
 pub(crate) use format::{
-    ExternalSliceError, agy_config_dir_from_brain_root, identity_mtime_us, parse_transcript_path,
-    qualified_roots_for_kind, read_external_indexed_protected_bytes,
+    ExternalSliceError, NormalizedSessionHeader, agy_config_dir_from_brain_root, identity_mtime_us,
+    parse_transcript_path, qualified_roots_for_kind, read_external_indexed_protected_bytes,
     read_normalized_session_header, session_root_kind_for_format, session_source_fingerprint,
     source_ids_from_relative,
 };

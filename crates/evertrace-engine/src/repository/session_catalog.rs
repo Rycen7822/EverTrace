@@ -7,7 +7,7 @@ use std::{
 };
 
 use evertrace_agy::trust::{AgyTrustDecision, AgyTrustStamp, AgyTrustStore, probe_trust_stamp};
-use evertrace_capture::{ConfinedFile, ConfinedReadError, ConfinedReadLimits, ConfinedRoot};
+use evertrace_capture::{ConfinedFile, ConfinedReadLimits, ConfinedRoot};
 use evertrace_codex::{
     CODEX_SESSION_LAYOUT_REVISION, CodexCapabilities, NativeHostKind, SessionCatalogRootKind,
     SessionCatalogRootResult, SessionCatalogRootState,
@@ -34,19 +34,7 @@ pub(crate) fn freeze_native_namespace(
         (root, relative)
     };
     let root = ConfinedRoot::open_external_source(&root).ok()?;
-    let identity = match root.read(
-        &relative,
-        ConfinedReadLimits {
-            single_file_remaining: 0,
-            untracked_total_remaining: 0,
-            bundle_remaining: 0,
-            deadline,
-        },
-    ) {
-        Ok(file) => file.identity,
-        Err(ConfinedReadError::LimitExceeded { metadata, .. }) => metadata.identity,
-        Err(_) => return None,
-    };
+    let identity = root.probe_regular_file(&relative, deadline).ok()??;
     if root_kind == SessionCatalogRootKind::AgySessions {
         return evertrace_agy::session_import::namespace_from_transcript(
             call,
@@ -191,19 +179,10 @@ fn observe_session_source_root_at(
         .map_err(|_| SessionCatalogObservationError::UnsupportedLayout)?;
     let confined = ConfinedRoot::open_external_source(&root)
         .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?;
-    let observed_identity = match confined.read(
-        &relative,
-        ConfinedReadLimits {
-            single_file_remaining: 0,
-            untracked_total_remaining: 0,
-            bundle_remaining: 0,
-            deadline,
-        },
-    ) {
-        Ok(file) => file.identity,
-        Err(ConfinedReadError::LimitExceeded { metadata, .. }) => metadata.identity,
-        Err(_) => return Err(SessionCatalogObservationError::UnsafeIdentity),
-    };
+    let observed_identity = confined
+        .probe_regular_file(&relative, deadline)
+        .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?
+        .ok_or(SessionCatalogObservationError::UnsafeIdentity)?;
     let canonical_transcript = root.join(&relative);
     let transcript_metadata = std::fs::symlink_metadata(&canonical_transcript)
         .map_err(|_| SessionCatalogObservationError::UnsafeIdentity)?;

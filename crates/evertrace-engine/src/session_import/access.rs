@@ -6,8 +6,8 @@ use std::{
 
 use evertrace_capture::{ConfinedFileIdentity, ConfinedRoot};
 use evertrace_codex::{
-    CodexCapabilities, policy::RepositoryTrustState, session_import::SessionGit,
-    source_time::source_timestamp_us,
+    CodexCapabilities, SessionCatalogRootKind, policy::RepositoryTrustState,
+    session_import::SessionGit, source_time::source_timestamp_us,
 };
 use evertrace_domain::{
     evidence::{SourceObservation, SourceReceipt},
@@ -51,9 +51,22 @@ pub(crate) fn source_read_allowed(
     context: &SessionImportContext,
     deadline: Instant,
 ) -> bool {
-    source_read_decision(
+    let Ok(location) = workspace_location(&context.current.metadata, deadline) else {
+        return false;
+    };
+    source_read_allowed_with_location(report, context, location.as_ref(), deadline)
+}
+
+fn source_read_allowed_with_location(
+    report: &CodexCapabilities,
+    context: &SessionImportContext,
+    location: Option<&crate::repository::WorkspaceGitLocation>,
+    deadline: Instant,
+) -> bool {
+    source_read_decision_with_location(
         &crate::repository::RepositoryReadAuthority::observed(Some(report)),
         context,
+        location,
         deadline,
     )
     .0
@@ -64,15 +77,24 @@ fn source_read_decision(
     context: &SessionImportContext,
     deadline: Instant,
 ) -> (bool, Vec<RepositoryInstance>) {
+    let Ok(location) = workspace_location(&context.current.metadata, deadline) else {
+        return (false, Vec::new());
+    };
+    source_read_decision_with_location(authority, context, location.as_ref(), deadline)
+}
+
+fn source_read_decision_with_location(
+    authority: &crate::repository::RepositoryReadAuthority<'_>,
+    context: &SessionImportContext,
+    location: Option<&crate::repository::WorkspaceGitLocation>,
+    deadline: Instant,
+) -> (bool, Vec<RepositoryInstance>) {
     let current = &context.current;
     let restrictions = current
         .metadata
         .read_restrictions()
         .collect::<BTreeSet<_>>();
-    let Ok(location) = workspace_location(&current.metadata, deadline) else {
-        return (false, Vec::new());
-    };
-    let owner = location.as_ref().and_then(|location| {
+    let owner = location.and_then(|location| {
         let mut matches = context.read_repositories.iter().filter(|repository| {
             workspace_registered(location, repository, context.read_worktrees.iter())
         });
@@ -85,7 +107,7 @@ fn source_read_decision(
     let mut revoked = Vec::new();
     for repository in context.read_repositories.iter().filter(|repository| {
         restrictions.contains(&repository.repository_id)
-            || repository_candidate_at(&current.metadata, repository, location.as_ref())
+            || repository_candidate_at(&current.metadata, repository, location)
             || (location.is_none()
                 && context.read_worktrees.iter().any(|worktree| {
                     worktree.repository_instance_id == repository.repository_id
@@ -98,7 +120,7 @@ fn source_read_decision(
         let trust_path = repository_trust_path(
             &current.metadata,
             repository,
-            location.as_ref(),
+            location,
             context.read_worktrees.iter(),
         );
         let trust = authority.trust(Some(trust_path), deadline).state;
@@ -121,9 +143,19 @@ fn source_read_decision(
     (allowed && Instant::now() < deadline, revoked)
 }
 
-pub(crate) fn source_ingest_read_allowed(
+#[cfg(test)]
+pub(super) fn source_ingest_read_allowed(
     report: &CodexCapabilities,
     context: &SessionImportContext,
+    deadline: Instant,
+) -> bool {
+    source_ingest_read_allowed_with_header(report, context, None, deadline)
+}
+
+pub(crate) fn source_ingest_read_allowed_with_header(
+    report: &CodexCapabilities,
+    context: &SessionImportContext,
+    header: Option<&NormalizedSessionHeader>,
     deadline: Instant,
 ) -> bool {
     let current = &context.current;
@@ -139,8 +171,13 @@ pub(crate) fn source_ingest_read_allowed(
                 .prospective_origin
                 .as_ref()
                 .is_some_and(|origin| !origin.closed && origin.record_start.is_some()))
-        || !source_read_allowed(report, context, deadline)
     {
+        return false;
+    }
+    let Ok(location) = workspace_location(&current.metadata, deadline) else {
+        return false;
+    };
+    if !source_read_allowed_with_location(report, context, location.as_ref(), deadline) {
         return false;
     }
     if current
@@ -149,12 +186,12 @@ pub(crate) fn source_ingest_read_allowed(
         .as_ref()
         .is_some_and(|origin| !origin.closed)
     {
-        let Ok(Some(location)) = workspace_location(&current.metadata, deadline) else {
+        let Some(location) = location.as_ref() else {
             return false;
         };
         if prospective_origin_matches_current_instance(
             &current.metadata,
-            &location,
+            location,
             |id| {
                 context
                     .read_repositories
@@ -179,9 +216,36 @@ pub(crate) fn source_ingest_read_allowed(
             return false;
         }
     }
-    source_header_current(report, current, deadline).is_some_and(|header| {
-        !matches!(header.git, SessionGit::Object(_)) || !context.read_repositories.is_empty()
-    })
+    let check_header = |hdr: &NormalizedSessionHeader| {
+        !matches!(hdr.git, SessionGit::Object(_)) || !context.read_repositories.is_empty()
+    };
+    match header {
+        Some(hdr) => check_header(hdr),
+        None => {
+            source_header_current(report, current, deadline).is_some_and(|hdr| check_header(&hdr))
+        }
+    }
+}
+
+pub(crate) fn source_header_current_in_root(
+    root_kind: SessionCatalogRootKind,
+    root: &ConfinedRoot,
+    current: &SessionImportCurrent,
+    identity: ConfinedFileIdentity,
+    deadline: Instant,
+) -> Option<NormalizedSessionHeader> {
+    let relative = Path::new(&current.metadata.source_path);
+    let mut remaining = MAX_RECORD_BYTES;
+    let header = read_normalized_session_header(
+        root_kind,
+        root,
+        relative,
+        identity,
+        &mut remaining,
+        deadline,
+    )
+    .ok()?;
+    (header.id == current.session_id && Instant::now() < deadline).then_some(header)
 }
 
 fn open_matching_session_source(
@@ -202,20 +266,11 @@ fn open_matching_session_source(
         if session_source_fingerprint(identity).to_string() != current.metadata.source_fingerprint {
             continue;
         }
-        let mut remaining = MAX_RECORD_BYTES;
-        let Ok(header) = read_normalized_session_header(
-            root_kind,
-            &root,
-            relative,
-            identity,
-            &mut remaining,
-            deadline,
-        ) else {
+        let Some(header) =
+            source_header_current_in_root(root_kind, &root, current, identity, deadline)
+        else {
             continue;
         };
-        if header.id != current.session_id || Instant::now() >= deadline {
-            continue;
-        }
         if matched.is_some() {
             return None;
         }
@@ -284,9 +339,10 @@ pub(crate) async fn preflight_import_context_with_fence_scans(
     let context = located_context.as_ref().unwrap_or(context);
     let current = &context.current;
     let source_key = current.source_key();
-    let (_, revoked) = source_read_decision(
+    let (_, revoked) = source_read_decision_with_location(
         &crate::repository::RepositoryReadAuthority::observed(Some(report)),
         context,
+        location.as_ref(),
         Instant::now() + allowance.saturating_sub(preparation_time),
     );
     if crate::repository::record_trust_revocations(writer, revoked, config_hash)
@@ -333,7 +389,7 @@ pub(crate) async fn preflight_import_context_with_fence_scans(
     let has_historical_permission = (current.metadata.workspace_resolution_kind
         == WorkspaceResolutionKind::Repository
         || current.access_decision == Some(SessionAccessDecision::Approved))
-        && source_read_allowed(report, context, deadline);
+        && source_read_allowed_with_location(report, context, location.as_ref(), deadline);
     let resolve_closed_fence = has_historical_permission
         && metadata
             .prospective_origin

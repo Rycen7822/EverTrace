@@ -69,6 +69,35 @@ pub(super) struct ScenarioCoreState {
 }
 
 impl ScenarioCoreState {
+    pub(super) fn scenario(&self, id: ScenarioId) -> Option<&(Scenario, u64)> {
+        self.scenarios.get(&id)
+    }
+
+    pub(super) fn has_scenario_revision(&self, revision: RevisionId) -> bool {
+        self.scenario_revisions.contains_key(&revision)
+    }
+
+    pub(super) fn scenario_row(
+        value: &Scenario,
+        seq: u64,
+        generation: u64,
+    ) -> Result<ObjectRow, StoreError> {
+        object_row(
+            format!("object:work:scenario:{}", value.revision_id),
+            ObjectFamily::Work,
+            "scenario",
+            value.scenario_id.to_string(),
+            value.revision_id.to_string(),
+            scenario_lifecycle(value),
+            Some(value.scope.task_id.to_string()),
+            value.scope.repository_instance_id.map(|id| id.to_string()),
+            value.scope.worktree_instance_id.map(|id| id.to_string()),
+            &JournalPayload::ScenarioRecorded(Box::new(value.clone())),
+            seq,
+            generation,
+        )
+    }
+
     pub(super) fn validation_entries(
         &self,
     ) -> impl Iterator<Item = (&GlobalSupportValidationEvent, u64)> {

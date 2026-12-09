@@ -2095,6 +2095,10 @@ impl CurrentFacts {
         self.source_receipts.version()
     }
 
+    pub fn evidence_surfaces_version(&self) -> u64 {
+        self.evidence_surfaces.version()
+    }
+
     pub fn distinct_receipt_sessions(&self) -> Vec<String> {
         self.source_receipts.distinct_sessions()
     }
@@ -13134,8 +13138,81 @@ impl StoreState {
                         .atom_support_state(atom.revision_id)
                         .is_none()
             }
+            JournalPayload::TaskRecorded(task) => {
+                no_deleted_support_contracts
+                    && !(self.tasks.contains_key(&task.task_id)
+                        && (!self.work_bindings.is_empty()
+                            || !self.attempts.is_empty()
+                            || !self.result_evidence.is_empty()
+                            || !self.work_artifacts.is_empty()))
+            }
+            JournalPayload::WorkstreamRecorded(ws) => {
+                no_deleted_support_contracts
+                    && self
+                        .workstreams
+                        .get(&ws.workstream_id)
+                        .is_none_or(|(prev, _)| {
+                            ws.parent_workstream_id == prev.parent_workstream_id
+                                && prev
+                                    .dependency_workstream_ids
+                                    .iter()
+                                    .all(|id| ws.dependency_workstream_ids.contains(id))
+                                && self.work_bindings.is_empty()
+                                && self.attempts.is_empty()
+                        })
+            }
+            JournalPayload::WorkEpisodeRecorded(ep) => {
+                no_deleted_support_contracts
+                    && self.episodes.get(&ep.episode_id).is_none_or(|(prev, _)| {
+                        prev.attempt_ids
+                            .iter()
+                            .all(|id| ep.attempt_ids.contains(id))
+                            && self.work_bindings.is_empty()
+                            && self.attempts.is_empty()
+                    })
+                    && !((!self.atoms.is_empty() || !self.proposals.is_empty())
+                        && self
+                            .synthesis
+                            .digests()
+                            .values()
+                            .any(|(d, _)| d.episode_id == Some(ep.episode_id)))
+            }
+            JournalPayload::WorkCheckpointRecorded(_) | JournalPayload::ScenarioRecorded(_) => {
+                no_deleted_support_contracts
+            }
             _ => false,
         })
+    }
+
+    fn note_endpoint_seq(endpoint_seqs: &mut BTreeMap<String, u64>, key: &str, seq: u64) {
+        if let Some(current) = endpoint_seqs.get_mut(key) {
+            *current = (*current).max(seq);
+        } else {
+            endpoint_seqs.insert(key.to_owned(), seq);
+        }
+    }
+
+    fn row_base_endpoints(row: &ObjectRow) -> Vec<String> {
+        [row.object_id.as_ref(), row.current_revision_id.as_ref()]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    fn collect_row_endpoints(
+        row: &ObjectRow,
+        payload: &JournalPayload,
+    ) -> Result<(u64, Vec<String>), StoreError> {
+        let mut endpoint_seqs = BTreeMap::<String, u64>::new();
+        for endpoint in [row.object_id.as_ref(), row.current_revision_id.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            endpoint_seqs.insert(endpoint.clone(), row.source_event_seq);
+        }
+        crate::query::index_typed_ids(payload, row.source_event_seq, &mut endpoint_seqs)?;
+        Ok((row.source_event_seq, endpoint_seqs.into_keys().collect()))
     }
 
     pub(crate) fn prepare_incremental_batch(
@@ -13146,6 +13223,7 @@ impl StoreState {
             return Err(StoreError::InvalidInput);
         }
         let mut objects_by_id = BTreeMap::<String, ObjectRow>::new();
+        let mut batch_row_endpoints = BTreeMap::<String, (u64, Vec<String>)>::new();
         let mut search_by_id = BTreeMap::<String, crate::SearchProjectionRow>::new();
         let mut satisfied_dirty_ids = Vec::<String>::new();
         let mut batch_dirty = BTreeMap::<(DirtyTargetKind, String), Vec<String>>::new();
@@ -13165,6 +13243,11 @@ impl StoreState {
         let mut batch_atoms = Vec::<(&Atom, &JournalPayload, u64)>::new();
         let mut batch_deletions =
             Vec::<(&evertrace_domain::purge::ObjectDeletionLedgerEvent, u64)>::new();
+        let mut batch_tasks = Vec::<(&Task, u64)>::new();
+        let mut batch_workstreams = Vec::<(&Workstream, u64)>::new();
+        let mut batch_episodes = Vec::<(&WorkEpisode, u64)>::new();
+        let mut batch_checkpoints = Vec::<(&WorkCheckpoint, u64)>::new();
+        let mut batch_scenarios = Vec::<(&evertrace_domain::semantic::Scenario, u64)>::new();
         let mut last_seq = self.frontier;
 
         for (command, rows) in items {
@@ -13203,6 +13286,14 @@ impl StoreState {
                                 &event.payload,
                                 row.seq,
                             )?;
+                            let mut endpoints = Self::row_base_endpoints(&obj);
+                            if crate::query::is_typed_id_str(&value.target_id) {
+                                endpoints.push(value.target_id.clone());
+                            }
+                            if crate::query::is_typed_id_str(&value.algorithm_revision) {
+                                endpoints.push(value.algorithm_revision.clone());
+                            }
+                            batch_row_endpoints.insert(row_id.clone(), (row.seq, endpoints));
                             batch_dirty
                                 .entry((value.target_kind, value.target_id.clone()))
                                 .or_default()
@@ -13225,6 +13316,10 @@ impl StoreState {
                             &event.payload,
                             row.seq,
                         )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     JournalPayload::JobState(value) => {
@@ -13235,6 +13330,10 @@ impl StoreState {
                             &event.payload,
                             row.seq,
                         )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     JournalPayload::JobLease(value) => {
@@ -13246,12 +13345,17 @@ impl StoreState {
                         job.state = JobStatus::Leased;
                         job.attempt = value.attempt;
                         job.lease_until_us = Some(value.lease_until_us);
+                        let job_payload = JournalPayload::JobState(job.clone());
                         let obj = runtime_row(
                             format!("runtime:job:{}", value.job_id),
                             ObjectRowClass::Runtime,
-                            &JournalPayload::JobState(job.clone()),
+                            &job_payload,
                             row.seq,
                         )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &job_payload)?,
+                        );
                         batch_jobs.insert(value.job_id, job);
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
@@ -13303,6 +13407,12 @@ impl StoreState {
                         batch_ranges.insert(source_ref, (next_origin, next_close, next_last));
                         batch_receipts.insert(value.source_receipt_id, value.as_ref());
                         let obj = source_receipt_row(value.as_ref(), row.seq)?;
+                        let mut endpoints = Self::row_base_endpoints(&obj);
+                        endpoints.push(value.source_observation_id.to_string());
+                        endpoints.extend(value.task_id.map(|id| id.to_string()));
+                        endpoints.extend(value.repository_instance_id.map(|id| id.to_string()));
+                        endpoints.extend(value.worktree_instance_id.map(|id| id.to_string()));
+                        batch_row_endpoints.insert(obj.row_id.clone(), (row.seq, endpoints));
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     JournalPayload::SourceObservationRecorded(value) => {
@@ -13315,6 +13425,9 @@ impl StoreState {
                         }
                         batch_observations.insert(value.source_observation_id, value.as_ref());
                         let obj = source_observation_row(value.as_ref(), row.seq)?;
+                        let mut endpoints = Self::row_base_endpoints(&obj);
+                        endpoints.push(value.source_receipt_ref.to_string());
+                        batch_row_endpoints.insert(obj.row_id.clone(), (row.seq, endpoints));
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     JournalPayload::SourceIngestWatermark(value) => {
@@ -13363,6 +13476,10 @@ impl StoreState {
                                 &event.payload,
                                 row.seq,
                             )?;
+                            batch_row_endpoints.insert(
+                                obj.row_id.clone(),
+                                Self::collect_row_endpoints(&obj, &event.payload)?,
+                            );
                             objects_by_id.insert(obj.row_id.clone(), obj);
                         }
                     }
@@ -13379,6 +13496,7 @@ impl StoreState {
                             .remove(&(DirtyTargetKind::EvidenceSurface, target_id.clone()))
                         {
                             for dirty_row_id in in_batch {
+                                batch_row_endpoints.remove(&dirty_row_id);
                                 objects_by_id.remove(&dirty_row_id);
                             }
                         }
@@ -13389,6 +13507,11 @@ impl StoreState {
                             satisfied_dirty_ids.push(format!("runtime:dirty:{key}"));
                         }
                         let obj = surface_row(id, value.as_ref(), row.seq)?;
+                        let mut endpoints = Self::row_base_endpoints(&obj);
+                        endpoints.extend(value.task_id.map(|id| id.to_string()));
+                        endpoints.extend(value.repository_instance_id.map(|id| id.to_string()));
+                        endpoints.extend(value.worktree_instance_id.map(|id| id.to_string()));
+                        batch_row_endpoints.insert(obj.row_id.clone(), (row.seq, endpoints));
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     JournalPayload::HostOccurrenceNormalized(value) => {
@@ -13432,6 +13555,10 @@ impl StoreState {
                                     "object:evidence:host_occurrence:{}@{}",
                                     value.host_occurrence_id, value.normalization_revision
                                 );
+                                batch_row_endpoints.insert(
+                                    obj.row_id.clone(),
+                                    Self::collect_row_endpoints(&obj, &event.payload)?,
+                                );
                                 objects_by_id.insert(obj.row_id.clone(), obj);
                             }
                             Some(existing) if existing == value.as_ref() => {}
@@ -13460,6 +13587,7 @@ impl StoreState {
                             .remove(&(DirtyTargetKind::PhysicalNormalization, target_id.clone()))
                         {
                             for dirty_row_id in in_batch {
+                                batch_row_endpoints.remove(&dirty_row_id);
                                 objects_by_id.remove(&dirty_row_id);
                             }
                         }
@@ -13475,6 +13603,10 @@ impl StoreState {
                             &event.payload,
                             row.seq,
                         )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     JournalPayload::SessionImportEventRecorded(value) => {
@@ -13504,6 +13636,10 @@ impl StoreState {
                         }
                         batch_proposals.push((value.as_ref(), &event.payload, row.seq));
                         let obj = semantic_proposal_row(value.as_ref(), &event.payload, row.seq)?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     JournalPayload::ConfigAudit(value) => {
@@ -13514,6 +13650,10 @@ impl StoreState {
                                 &event.payload,
                                 row.seq,
                             )?;
+                            batch_row_endpoints.insert(
+                                obj.row_id.clone(),
+                                Self::collect_row_endpoints(&obj, &event.payload)?,
+                            );
                             objects_by_id.insert(obj.row_id.clone(), obj);
                         }
                         if value.reload.is_some() {
@@ -13523,11 +13663,19 @@ impl StoreState {
                                 &event.payload,
                                 row.seq,
                             )?;
+                            batch_row_endpoints.insert(
+                                obj.row_id.clone(),
+                                Self::collect_row_endpoints(&obj, &event.payload)?,
+                            );
                             objects_by_id.insert(obj.row_id.clone(), obj);
                         }
                     }
                     JournalPayload::SemanticDerivationRunRecorded(value) => {
                         let obj = synthesis::run_row(value.as_ref(), &event.payload, row.seq)?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     JournalPayload::AtomRecorded(value) => {
@@ -13541,11 +13689,106 @@ impl StoreState {
                         }
                         batch_atoms.push((value.as_ref(), &event.payload, row.seq));
                         let obj = semantic_atom_row(value.as_ref(), &event.payload, row.seq)?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     JournalPayload::ObjectDeletionLedgerRecorded(value) => {
                         batch_deletions.push((value.as_ref(), row.seq));
                         let obj = crate::purge::ledger_row(value.as_ref(), row.seq)?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::TaskRecorded(value) => {
+                        let task = value.as_ref();
+                        batch_tasks.push((task, row.seq));
+                        let obj = work_identity_row(
+                            "task",
+                            task.task_id.to_string(),
+                            task.revision_id.to_string(),
+                            task.lifecycle.as_str(),
+                            Some(task.task_id.to_string()),
+                            None,
+                            None,
+                            None,
+                            &event.payload,
+                            row.seq,
+                        )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::WorkstreamRecorded(value) => {
+                        let ws = value.as_ref();
+                        batch_workstreams.push((ws, row.seq));
+                        let obj = work_identity_row(
+                            "workstream",
+                            ws.workstream_id.to_string(),
+                            ws.revision_id.to_string(),
+                            ws.status.as_str(),
+                            Some(ws.task_id.to_string()),
+                            Some(ws.workstream_id.to_string()),
+                            ws.repository_instance_id.map(|id| id.to_string()),
+                            ws.active_worktree_instance_id.map(|id| id.to_string()),
+                            &event.payload,
+                            row.seq,
+                        )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::WorkEpisodeRecorded(value) => {
+                        let ep = value.as_ref();
+                        batch_episodes.push((ep, row.seq));
+                        let obj = inbox_work_row(&event.payload, row.seq)?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::WorkCheckpointRecorded(value) => {
+                        let cp = value.as_ref();
+                        batch_checkpoints.push((cp, row.seq));
+                        let obj = work_identity_row(
+                            "work_checkpoint",
+                            cp.stable_key(),
+                            cp.episode_revision_id.to_string(),
+                            "derived",
+                            None,
+                            None,
+                            None,
+                            None,
+                            &event.payload,
+                            row.seq,
+                        )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::ScenarioRecorded(value) => {
+                        let sc = value.as_ref();
+                        batch_scenarios.push((sc, row.seq));
+                        let obj = scenario_core::ScenarioCoreState::scenario_row(
+                            sc,
+                            row.seq,
+                            PROJECTION_GENERATION,
+                        )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     _ => return Err(StoreError::InvalidInput),
@@ -13618,18 +13861,55 @@ impl StoreState {
                 return Err(StoreError::InvalidInput);
             }
         }
-        let (mut deleted_object_ids, relations, relation_endpoint_bumps, mut deleted_search_ids) =
-            if !batch_proposals.is_empty() || !batch_atoms.is_empty() {
-                self.prepare_incremental_semantic_tail(
-                    items,
-                    &batch_proposals,
-                    &batch_atoms,
-                    &mut objects_by_id,
-                    &mut search_by_id,
-                )?
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
+        let mut endpoint_seqs = BTreeMap::<String, u64>::new();
+        for (seq, endpoints) in batch_row_endpoints.into_values() {
+            for endpoint in endpoints {
+                Self::note_endpoint_seq(&mut endpoint_seqs, &endpoint, seq);
+            }
+        }
+        let has_semantic = !batch_proposals.is_empty() || !batch_atoms.is_empty();
+        let has_work = !batch_tasks.is_empty()
+            || !batch_workstreams.is_empty()
+            || !batch_episodes.is_empty()
+            || !batch_checkpoints.is_empty()
+            || !batch_scenarios.is_empty();
+        let mut relations = Vec::new();
+        let (updated_tasks, updated_scenario_core) = if has_work {
+            self.prepare_incremental_work_tail(
+                &batch_tasks,
+                &batch_workstreams,
+                &batch_episodes,
+                &batch_checkpoints,
+                &batch_scenarios,
+                has_semantic,
+                &endpoint_seqs,
+                &objects_by_id,
+                &mut search_by_id,
+                &mut relations,
+            )?
+        } else {
+            (None, None)
+        };
+        let (mut deleted_object_ids, mut deleted_search_ids) = if has_semantic {
+            let tasks_ref = updated_tasks.as_ref().unwrap_or(&self.tasks);
+            let scenario_core_ref = updated_scenario_core
+                .as_ref()
+                .unwrap_or(&self.scenario_core);
+            let (del_objs, sem_relations, del_search) = self.prepare_incremental_semantic_tail(
+                items,
+                &batch_proposals,
+                &batch_atoms,
+                tasks_ref,
+                scenario_core_ref,
+                &endpoint_seqs,
+                &mut objects_by_id,
+                &mut search_by_id,
+            )?;
+            relations.extend(sem_relations);
+            (del_objs, del_search)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let (deleted_relation_endpoints, deleted_source_seqs) = if !batch_deletions.is_empty() {
             let (del_objs, del_rel_eps, del_seqs, del_search) = self
                 .prepare_incremental_deletion_tail(
@@ -13643,6 +13923,7 @@ impl StoreState {
         } else {
             (Vec::new(), Vec::new())
         };
+        let relation_endpoint_bumps = endpoint_seqs.into_iter().collect();
         deleted_object_ids.extend(satisfied_dirty_ids);
         Ok(PreparedIncrementalCommit {
             objects: objects_by_id.into_values().collect(),
@@ -13657,19 +13938,343 @@ impl StoreState {
         })
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn prepare_incremental_work_tail(
+        &self,
+        batch_tasks: &[(&Task, u64)],
+        batch_workstreams: &[(&Workstream, u64)],
+        batch_episodes: &[(&WorkEpisode, u64)],
+        batch_checkpoints: &[(&WorkCheckpoint, u64)],
+        batch_scenarios: &[(&evertrace_domain::semantic::Scenario, u64)],
+        need_updated_views: bool,
+        endpoint_seqs: &BTreeMap<String, u64>,
+        objects_by_id: &BTreeMap<String, ObjectRow>,
+        search_by_id: &mut BTreeMap<String, crate::SearchProjectionRow>,
+        relations: &mut Vec<crate::relations::RelationProjectionRow>,
+    ) -> Result<
+        (
+            Option<BTreeMap<TaskId, (Task, u64)>>,
+            Option<scenario_core::ScenarioCoreState>,
+        ),
+        StoreError,
+    > {
+        let mut tmp_tasks = self.tasks.clone();
+        let mut touched_tasks = BTreeSet::new();
+        for &(task, seq) in batch_tasks {
+            replace_task(&mut tmp_tasks, task.clone(), seq)
+                .map_err(|_| StoreError::InvalidInput)?;
+            touched_tasks.insert(task.task_id);
+        }
+        let mut tmp_workstreams = self.workstreams.clone();
+        let mut touched_workstreams = BTreeSet::new();
+        for &(ws, seq) in batch_workstreams {
+            replace_workstream(&mut tmp_workstreams, ws.clone(), seq)
+                .map_err(|_| StoreError::InvalidInput)?;
+            touched_workstreams.insert(ws.workstream_id);
+        }
+        let mut tmp_episodes = self.episodes.clone();
+        let mut tmp_episode_revs = self.episode_revisions.clone();
+        let mut touched_episodes = BTreeSet::new();
+        for &(ep, seq) in batch_episodes {
+            record_episode(&mut tmp_episodes, &mut tmp_episode_revs, ep.clone(), seq)
+                .map_err(|_| StoreError::InvalidInput)?;
+            touched_episodes.insert(ep.episode_id);
+        }
+        let mut tmp_checkpoints = self.checkpoints.clone();
+        for &(cp, seq) in batch_checkpoints {
+            record_checkpoint(&mut tmp_checkpoints, cp.clone(), seq)
+                .map_err(|_| StoreError::InvalidInput)?;
+        }
+        if !touched_tasks.is_empty() || !touched_workstreams.is_empty() {
+            validate_work_identity_relations(
+                &tmp_tasks,
+                &tmp_workstreams,
+                &self.repositories,
+                &self.worktrees,
+            )
+            .map_err(|_| StoreError::InvalidInput)?;
+        }
+        if !touched_tasks.is_empty()
+            || !touched_workstreams.is_empty()
+            || !touched_episodes.is_empty()
+            || !batch_checkpoints.is_empty()
+        {
+            validate_episode_relations(
+                &tmp_episodes,
+                &tmp_episode_revs,
+                &tmp_checkpoints,
+                &self.corrections,
+                &tmp_tasks,
+                &tmp_workstreams,
+                &self.attempts,
+                &self.attempt_revisions,
+                &self.competing_groups,
+                &self.work_bindings,
+                &self.operation_bursts,
+                &self.operation_burst_revisions,
+                &self.operation_revisions,
+                &self.host_occurrence_revisions,
+                &self.source_observations,
+                &self.scope_effects,
+                &self.execution_lanes,
+                &self.capture_receipt_revisions,
+                &self.capture_gaps,
+                &self.capture_outages,
+                &self.worktree_snapshots,
+                &self.worktree_transitions,
+                &self.integration_events,
+            )
+            .map_err(|_| StoreError::InvalidInput)?;
+        }
+
+        let mut tmp_scenarios = BTreeMap::<
+            evertrace_domain::ids::ScenarioId,
+            (&evertrace_domain::semantic::Scenario, u64),
+        >::new();
+        let mut seen_scenario_revs = BTreeSet::new();
+        let mut touched_scenarios = BTreeSet::new();
+        for &(sc, seq) in batch_scenarios {
+            if self.scenario_core.has_scenario_revision(sc.revision_id)
+                || !seen_scenario_revs.insert(sc.revision_id)
+            {
+                return Err(StoreError::InvalidInput);
+            }
+            if let Some((current, _)) = tmp_scenarios.get(&sc.scenario_id).copied().or_else(|| {
+                self.scenario_core
+                    .scenario(sc.scenario_id)
+                    .map(|(s, seq)| (s, *seq))
+            }) {
+                current
+                    .validate_successor(sc)
+                    .map_err(|_| StoreError::InvalidInput)?;
+            } else if sc.predecessor_revision_id.is_some() || sc.revision_generation != 1 {
+                return Err(StoreError::InvalidInput);
+            }
+            tmp_scenarios.insert(sc.scenario_id, (sc, seq));
+            touched_scenarios.insert(sc.scenario_id);
+        }
+
+        let lookup_seq = |id: &str| -> u64 {
+            if let Some(&seq) = endpoint_seqs.get(id) {
+                return seq;
+            }
+            if let Ok(task_id) = id.parse()
+                && let Some((_, seq)) = tmp_tasks.get(&task_id)
+            {
+                return *seq;
+            }
+            if let Ok(ws_id) = id.parse()
+                && let Some((_, seq)) = tmp_workstreams.get(&ws_id)
+            {
+                return *seq;
+            }
+            if let Ok(ep_id) = id.parse()
+                && let Some((_, seq)) = tmp_episodes.get(&ep_id)
+            {
+                return *seq;
+            }
+            if let Ok(att_id) = id.parse()
+                && let Some((_, seq)) = self.attempts.get(&att_id)
+            {
+                return *seq;
+            }
+            0
+        };
+        let causal_seq = |src: &str, tgt: &str| lookup_seq(src).max(lookup_seq(tgt));
+
+        for &task_id in &touched_tasks {
+            let (task, seq) = &tmp_tasks[&task_id];
+            let payload = JournalPayload::TaskRecorded(Box::new(task.clone()));
+            let row = objects_by_id
+                .get(&format!("object:work:task:{task_id}"))
+                .ok_or(StoreError::StoreCorrupt)?;
+            if let Some(search) =
+                crate::query::exact_identifier_row_with_payload(row, &payload, *seq, true)?
+            {
+                search_by_id.insert(search.row_id.clone(), search);
+            }
+        }
+        for &ws_id in &touched_workstreams {
+            let (ws, seq) = &tmp_workstreams[&ws_id];
+            let payload = JournalPayload::WorkstreamRecorded(Box::new(ws.clone()));
+            let row = objects_by_id
+                .get(&format!("object:work:workstream:{ws_id}"))
+                .ok_or(StoreError::StoreCorrupt)?;
+            if let Some(search) =
+                crate::query::exact_identifier_row_with_payload(row, &payload, *seq, true)?
+            {
+                search_by_id.insert(search.row_id.clone(), search);
+            }
+            let src = ws.workstream_id.to_string();
+            let task_str = ws.task_id.to_string();
+            relations.push(crate::relations::RelationProjectionRow::edge(
+                "task_contains_workstream",
+                causal_seq(&task_str, &src),
+                task_str,
+                src.clone(),
+            ));
+            if let Some(parent) = ws.parent_workstream_id {
+                let tgt = parent.to_string();
+                relations.push(crate::relations::RelationProjectionRow::edge(
+                    "workstream_parent",
+                    causal_seq(&src, &tgt),
+                    src.clone(),
+                    tgt,
+                ));
+            }
+            for dep in &ws.dependency_workstream_ids {
+                let tgt = dep.to_string();
+                relations.push(crate::relations::RelationProjectionRow::edge(
+                    "workstream_dependency",
+                    causal_seq(&src, &tgt),
+                    src.clone(),
+                    tgt,
+                ));
+            }
+        }
+
+        let digests_by_id = self
+            .synthesis
+            .digests()
+            .values()
+            .map(|(digest, _)| (digest.semantic_digest_id, digest))
+            .collect::<BTreeMap<_, _>>();
+        let resolve_ep_digests = |ep: &WorkEpisode| -> Result<
+            Vec<&evertrace_domain::semantic::SemanticDigest>,
+            StoreError,
+        > {
+            ep.semantic_digest_refs
+                .iter()
+                .map(|reference| {
+                    let id = reference.parse().map_err(|_| StoreError::InvalidInput)?;
+                    digests_by_id
+                        .get(&id)
+                        .copied()
+                        .ok_or(StoreError::InvalidInput)
+                })
+                .collect()
+        };
+
+        for &ep_id in &touched_episodes {
+            let current_rev = tmp_episodes[&ep_id].0.revision_id;
+            if let Some((prev_ep, prev_seq)) = self.episodes.get(&ep_id)
+                && prev_ep.revision_id != current_rev
+                && prev_ep.lifecycle_status == evertrace_domain::work::EpisodeLifecycle::Closed
+            {
+                let prev_obj = inbox_work_row(
+                    &JournalPayload::WorkEpisodeRecorded(Box::new(prev_ep.clone())),
+                    *prev_seq,
+                )?;
+                let digests = resolve_ep_digests(prev_ep)?;
+                let search =
+                    crate::query::closed_episode_search_row(&prev_obj, prev_ep, &digests, false)?;
+                search_by_id.insert(search.row_id.clone(), search);
+            }
+            let (curr_ep, _) = &tmp_episodes[&ep_id];
+            let src = curr_ep.episode_id.to_string();
+            let task_tgt = curr_ep.task_id.to_string();
+            relations.push(crate::relations::RelationProjectionRow::edge(
+                "episode_to_task",
+                causal_seq(&src, &task_tgt),
+                src.clone(),
+                task_tgt,
+            ));
+            let ws_tgt = curr_ep.workstream_id.to_string();
+            relations.push(crate::relations::RelationProjectionRow::edge(
+                "episode_to_workstream",
+                causal_seq(&src, &ws_tgt),
+                src.clone(),
+                ws_tgt,
+            ));
+            for attempt_id in &curr_ep.attempt_ids {
+                let att_tgt = attempt_id.to_string();
+                relations.push(crate::relations::RelationProjectionRow::edge(
+                    "episode_to_attempt",
+                    causal_seq(&src, &att_tgt),
+                    src.clone(),
+                    att_tgt,
+                ));
+            }
+        }
+        for &(ep, _) in batch_episodes {
+            if ep.lifecycle_status != evertrace_domain::work::EpisodeLifecycle::Closed {
+                continue;
+            }
+            let is_current = tmp_episodes
+                .get(&ep.episode_id)
+                .is_some_and(|(curr, _)| curr.revision_id == ep.revision_id);
+            let row = objects_by_id
+                .get(&format!("object:work:work_episode:{}", ep.revision_id))
+                .ok_or(StoreError::StoreCorrupt)?;
+            let digests = resolve_ep_digests(ep)?;
+            let search = crate::query::closed_episode_search_row(row, ep, &digests, is_current)?;
+            search_by_id.insert(search.row_id.clone(), search);
+        }
+
+        for &sc_id in &touched_scenarios {
+            let current_rev = tmp_scenarios[&sc_id].0.revision_id;
+            if let Some((prev_sc, prev_seq)) = self.scenario_core.scenario(sc_id)
+                && prev_sc.revision_id != current_rev
+            {
+                let prev_obj = scenario_core::ScenarioCoreState::scenario_row(
+                    prev_sc,
+                    *prev_seq,
+                    PROJECTION_GENERATION,
+                )?;
+                let prev_payload = JournalPayload::ScenarioRecorded(Box::new(prev_sc.clone()));
+                if let Some(search) = crate::query::exact_identifier_row_with_payload(
+                    &prev_obj,
+                    &prev_payload,
+                    *prev_seq,
+                    false,
+                )? {
+                    search_by_id.insert(search.row_id.clone(), search);
+                }
+            }
+        }
+        for &(sc, seq) in batch_scenarios {
+            let is_current = tmp_scenarios
+                .get(&sc.scenario_id)
+                .is_some_and(|(curr, _)| curr.revision_id == sc.revision_id);
+            let row = objects_by_id
+                .get(&format!("object:work:scenario:{}", sc.revision_id))
+                .ok_or(StoreError::StoreCorrupt)?;
+            let payload = JournalPayload::ScenarioRecorded(Box::new(sc.clone()));
+            if let Some(search) =
+                crate::query::exact_identifier_row_with_payload(row, &payload, seq, is_current)?
+            {
+                search_by_id.insert(search.row_id.clone(), search);
+            }
+        }
+
+        let updated_tasks = (need_updated_views && !batch_tasks.is_empty()).then_some(tmp_tasks);
+        let updated_scenario_core = if need_updated_views && !batch_scenarios.is_empty() {
+            let mut next_sc = self.scenario_core.clone();
+            for &(sc, seq) in batch_scenarios {
+                next_sc.apply(JournalPayload::ScenarioRecorded(Box::new(sc.clone())), seq)?;
+            }
+            Some(next_sc)
+        } else {
+            None
+        };
+        Ok((updated_tasks, updated_scenario_core))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn prepare_incremental_semantic_tail(
         &self,
         items: &[(&JournalCommand, &[JournalRow])],
         batch_proposals: &[(&RevisionProposal, &JournalPayload, u64)],
         batch_atoms: &[(&Atom, &JournalPayload, u64)],
+        tasks: &BTreeMap<TaskId, (Task, u64)>,
+        scenario_core: &scenario_core::ScenarioCoreState,
+        endpoint_seqs: &BTreeMap<String, u64>,
         objects_by_id: &mut BTreeMap<String, ObjectRow>,
         search_by_id: &mut BTreeMap<String, crate::SearchProjectionRow>,
     ) -> Result<
         (
             Vec<String>,
             Vec<crate::relations::RelationProjectionRow>,
-            Vec<(String, u64)>,
             Vec<String>,
         ),
         StoreError,
@@ -13688,7 +14293,6 @@ impl StoreState {
         let mut tmp_proposal_revisions = self.proposal_revisions.clone();
         let mut extra_receipts = SourceReceiptFacts::new();
         let mut extra_observations = SourceObservationFacts::new();
-        let mut endpoint_seqs = BTreeMap::<String, u64>::new();
         for (command, rows) in items {
             for (event, row) in command.events().iter().zip(*rows) {
                 match &event.payload {
@@ -13725,31 +14329,19 @@ impl StoreState {
                     }
                     _ => {}
                 }
-                crate::query::index_typed_ids(&event.payload, row.seq, &mut endpoint_seqs)?;
-            }
-        }
-        for row in objects_by_id.values() {
-            for endpoint in [row.object_id.as_ref(), row.current_revision_id.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                endpoint_seqs
-                    .entry(endpoint.clone())
-                    .and_modify(|current| *current = (*current).max(row.source_event_seq))
-                    .or_insert(row.source_event_seq);
             }
         }
         self.inventory
             .validate_procedure_refs(batch_proposals.iter().map(|(proposal, _, _)| *proposal))
             .map_err(|_| StoreError::InvalidInput)?;
-        self.scenario_core
+        scenario_core
             .validate(
                 &tmp_atom_revisions,
                 &tmp_proposal_revisions,
                 &self.procedure,
             )
             .map_err(|_| StoreError::InvalidInput)?;
-        let deleted = product_deletion_ids(&self.deletions, &self.scenario_core);
+        let deleted = product_deletion_ids(&self.deletions, scenario_core);
         let semantic_inputs = semantic::SemanticRelationInputs {
             admission_start: Some(first_seq),
             atom_revisions: &tmp_atom_revisions,
@@ -13760,13 +14352,13 @@ impl StoreState {
             extra_source_observations: (!extra_observations.is_empty())
                 .then_some(&extra_observations),
             extra_source_receipts: (!extra_receipts.is_empty()).then_some(&extra_receipts),
-            tasks: &self.tasks,
+            tasks,
             repositories: &self.repositories,
             worktrees: &self.worktrees,
             results: &self.result_evidence,
             artifacts: &self.work_artifacts,
             procedure: &self.procedure,
-            scenario_core: &self.scenario_core,
+            scenario_core,
             semantic_digests: self.synthesis.digests(),
             deletions: &self.deletions,
         };
@@ -13882,7 +14474,7 @@ impl StoreState {
             crate::query::add_semantic(
                 &mut built,
                 semantic_edges.into_iter().collect(),
-                &endpoint_seqs,
+                endpoint_seqs,
             );
             relations.extend(built);
         }
@@ -13933,12 +14525,7 @@ impl StoreState {
                 objects_by_id.insert(row_id, row);
             }
         }
-        Ok((
-            deleted_object_ids,
-            relations,
-            endpoint_seqs.into_iter().collect(),
-            deleted_search_ids,
-        ))
+        Ok((deleted_object_ids, relations, deleted_search_ids))
     }
 
     #[allow(clippy::type_complexity)]
@@ -14741,7 +15328,11 @@ impl StoreState {
                 | JournalPayload::NormalizationWatermark(_)
                 | JournalPayload::SemanticDerivationRunRecorded(_)
                 | JournalPayload::SemanticDigestRecorded(_)
-                | JournalPayload::WorkEpisodeRecorded(_) => true,
+                | JournalPayload::WorkEpisodeRecorded(_)
+                | JournalPayload::TaskRecorded(_)
+                | JournalPayload::WorkstreamRecorded(_)
+                | JournalPayload::WorkCheckpointRecorded(_)
+                | JournalPayload::ScenarioRecorded(_) => true,
                 JournalPayload::RevisionProposalRecorded(proposal) => {
                     proposal.core_conflict_declaration().is_none()
                         && proposal.target_kind
@@ -14776,6 +15367,8 @@ impl StoreState {
         let mut added_occurrences = Vec::new();
         let mut added_norm_watermarks = Vec::new();
         let mut has_added_episodes = false;
+        let mut has_added_work_identity = false;
+        let mut has_added_scenarios = false;
         let mut added_proposal_revs = Vec::new();
         let mut added_atom_revs = Vec::new();
         if incremental_relations {
@@ -14793,8 +15386,16 @@ impl StoreState {
                     JournalPayload::NormalizationWatermark(wm) => {
                         added_norm_watermarks.push(wm.source_observation_id);
                     }
-                    JournalPayload::WorkEpisodeRecorded(_) => {
+                    JournalPayload::WorkEpisodeRecorded(_)
+                    | JournalPayload::WorkCheckpointRecorded(_) => {
                         has_added_episodes = true;
+                    }
+                    JournalPayload::TaskRecorded(_) | JournalPayload::WorkstreamRecorded(_) => {
+                        has_added_work_identity = true;
+                        has_added_episodes = true;
+                    }
+                    JournalPayload::ScenarioRecorded(_) => {
+                        has_added_scenarios = true;
                     }
                     JournalPayload::RevisionProposalRecorded(proposal) => {
                         added_proposal_revs.push(proposal.proposal_revision_id);
@@ -14862,6 +15463,47 @@ impl StoreState {
                 if !next.source_observations.contains_key(&id) {
                     return Err(StoreError::StoreCorrupt);
                 }
+            }
+            if has_added_work_identity {
+                validate_work_identity_relations(
+                    &next.tasks,
+                    &next.workstreams,
+                    &next.repositories,
+                    &next.worktrees,
+                )?;
+                if !next.work_bindings.is_empty() {
+                    validate_work_binding_relations(
+                        &next.work_bindings,
+                        &next.operations,
+                        &next.scope_effects,
+                        &next.tasks,
+                        &next.workstreams,
+                        &next.attempts,
+                        &next.competing_groups,
+                        &next.episodes,
+                    )?;
+                }
+                if !next.attempts.is_empty() {
+                    validate_attempt_relations(
+                        &next.attempts,
+                        &next.attempt_revisions,
+                        &next.competing_groups,
+                        &next.tasks,
+                        &next.workstreams,
+                        &next.execution_lanes,
+                        &next.worktree_snapshots,
+                        &next.worktree_transitions,
+                        &next.integration_events,
+                        &next.work_bindings,
+                    )?;
+                }
+            }
+            if has_added_scenarios {
+                next.scenario_core.validate(
+                    &next.atom_revisions,
+                    &next.proposal_revisions,
+                    &next.procedure,
+                )?;
             }
             if has_added_episodes {
                 validate_episode_relations(

@@ -1,8 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use evertrace_codex::binding::normalize_lexical_absolute;
+use evertrace_codex::json_scan::{LenientOptI64, LenientOptStr, skip_seq};
 pub use evertrace_codex::session_import::{MAX_RECORD_BYTES, SessionMetadataError};
+use evertrace_codex::source_time::{
+    ParsedSourceTimestamp, parse_epoch_millis_timestamp, parse_source_timestamp,
+};
 use serde::Deserialize;
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 const MAX_SESSION_ID_BYTES: usize = 128;
 const MAX_ENCODED_CWD_BYTES: usize = 512;
@@ -169,19 +174,19 @@ pub fn namespace_from_header(
 }
 
 #[derive(Deserialize)]
-struct EntryIdRecord {
-    #[serde(rename = "type")]
-    record_type: String,
-    #[serde(default)]
-    id: Option<String>,
+struct EntryIdRecord<'a> {
+    #[serde(borrow, rename = "type")]
+    record_type: std::borrow::Cow<'a, str>,
+    #[serde(borrow, default)]
+    id: Option<std::borrow::Cow<'a, str>>,
 }
 
-/// Extracts the non-header entry `id` from a Pi JSONL record for `/fork` prefix deduplication.
-pub fn extract_entry_id(line: &[u8]) -> Option<String> {
+/// Extracts the non-header entry `id` from a Pi JSONL record without allocating for unescaped fields.
+pub fn extract_entry_id_cow(line: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
     if line.is_empty() {
         return None;
     }
-    let record: EntryIdRecord = serde_json::from_slice(line).ok()?;
+    let record: EntryIdRecord<'_> = serde_json::from_slice(line).ok()?;
     if record.record_type == "session" {
         return None;
     }
@@ -190,6 +195,104 @@ pub fn extract_entry_id(line: &[u8]) -> Option<String> {
         return None;
     }
     Some(id)
+}
+
+/// Extracts the non-header entry `id` from a Pi JSONL record for `/fork` prefix deduplication.
+pub fn extract_entry_id(line: &[u8]) -> Option<String> {
+    extract_entry_id_cow(line).map(std::borrow::Cow::into_owned)
+}
+
+struct LenientMessageTimestamp(Option<i64>);
+
+impl<'de> Deserialize<'de> for LenientMessageTimestamp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientMessageTimestamp;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientMessageTimestamp(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientMessageTimestamp(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientMessageTimestamp(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientMessageTimestamp(None))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientMessageTimestamp(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientMessageTimestamp(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientMessageTimestamp(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                skip_seq(seq)?;
+                Ok(LenientMessageTimestamp(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut ts = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key.as_ref() == "timestamp" {
+                        ts = map.next_value::<LenientOptI64>()?.0;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(LenientMessageTimestamp(ts))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Extracts a Pi record's RFC3339 `timestamp` or `message.timestamp` (epoch ms) in one zero-DOM pass.
+pub fn pi_record_source_timestamp(bytes: &[u8]) -> Option<ParsedSourceTimestamp> {
+    struct PiTimestampWrapper(Option<ParsedSourceTimestamp>);
+    impl<'de> Deserialize<'de> for PiTimestampWrapper {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = PiTimestampWrapper;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("Pi JSONL object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut root_ts: Option<std::borrow::Cow<'de, str>> = None;
+                    let mut msg_ts_ms: Option<i64> = None;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        match key.as_ref() {
+                            "timestamp" => {
+                                root_ts = map.next_value::<LenientOptStr<'de>>()?.0;
+                            }
+                            "message" => {
+                                msg_ts_ms = map.next_value::<LenientMessageTimestamp>()?.0;
+                            }
+                            _ => {
+                                map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    let parsed = root_ts
+                        .as_deref()
+                        .and_then(parse_source_timestamp)
+                        .or_else(|| msg_ts_ms.and_then(parse_epoch_millis_timestamp));
+                    Ok(PiTimestampWrapper(parsed))
+                }
+            }
+            deserializer.deserialize_map(V)
+        }
+    }
+    serde_json::from_slice::<PiTimestampWrapper>(bytes)
+        .ok()
+        .and_then(|wrapper| wrapper.0)
 }
 
 fn strict_lexical_absolute_path(value: &str) -> bool {
@@ -363,5 +466,43 @@ mod tests {
         );
         assert_eq!(extract_entry_id(br#"{"type":"message","id":""}"#), None);
         assert_eq!(extract_entry_id(b"not-json"), None);
+    }
+
+    #[test]
+    fn pi_record_source_timestamp_extracts_rfc3339_and_message_epoch_ms_in_one_pass() {
+        let rfc = br#"{"type":"message","id":"m1","timestamp":"2026-12-08T09:00:00.250Z","message":{"role":"assistant","timestamp":1700000000000}}"#;
+        assert_eq!(
+            pi_record_source_timestamp(rfc).unwrap().timestamp_us,
+            1_796_720_400_250_000
+        );
+
+        let fallback = concat!(
+            r#"{"type":"message","id":"m2","timestamp":"not-a-timestamp","#,
+            r#""message":{"role":"user","timestamp":1700000000123,"content":[{"type":"text","text":"hi"}]}}"#
+        )
+        .as_bytes();
+        assert_eq!(
+            pi_record_source_timestamp(fallback).unwrap().timestamp_us,
+            1_700_000_000_123_000
+        );
+
+        let non_str_ts =
+            br#"{"type":"message","timestamp":123,"message":{"timestamp":1700000000123}}"#;
+        assert_eq!(
+            pi_record_source_timestamp(non_str_ts).unwrap().timestamp_us,
+            1_700_000_000_123_000
+        );
+
+        assert!(
+            pi_record_source_timestamp(br#"{"type":"message","message":{"timestamp":-1}}"#)
+                .is_none()
+        );
+        assert!(pi_record_source_timestamp(br#"{"type":"message","message":"invalid"}"#).is_none());
+        assert!(
+            pi_record_source_timestamp(
+                br#"{"type":"message","timestamp":"2026-12-08T09:00:00Z","message":{bad"#
+            )
+            .is_none()
+        );
     }
 }

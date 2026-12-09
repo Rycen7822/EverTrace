@@ -45,64 +45,369 @@ pub(crate) struct VerifiedCapture {
     pub native_call: Option<evertrace_domain::evidence::SourceLocalNativeCall>,
 }
 
-fn sanitize_pi_content_blocks(blocks: &mut Vec<serde_json::Value>) -> bool {
-    let mut changed = false;
-    let before = blocks.len();
-    blocks.retain(|block| {
-        !matches!(
-            block.get("type").and_then(serde_json::Value::as_str),
-            Some("thinking" | "redacted_thinking")
-        )
-    });
-    if blocks.len() != before {
-        changed = true;
-    }
-    for block in blocks.iter_mut() {
-        let Some(obj) = block.as_object_mut() else {
-            continue;
-        };
-        for key in ["thinking", "thinkingSignature", "signature"] {
-            if obj.remove(key).is_some() {
-                changed = true;
-            }
-        }
-        if obj.get("type").and_then(serde_json::Value::as_str) == Some("image")
-            && obj.remove("data").is_some()
-        {
-            changed = true;
-        }
-    }
-    changed
-}
-
 fn sanitize_pi_payload_for_surface(protected: &[u8]) -> Option<Vec<u8>> {
-    let mut value: serde_json::Value = serde_json::from_slice(protected).ok()?;
-    let mut changed = false;
-    if let Some(root) = value.as_object_mut() {
-        if let Some(blocks) = root
-            .get_mut("content")
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            changed |= sanitize_pi_content_blocks(blocks);
-        }
-        if let Some(message) = root
-            .get_mut("message")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            for key in ["thinking", "thinkingSignature", "signature"] {
-                if message.remove(key).is_some() {
-                    changed = true;
+    use evertrace_codex::json_scan::LenientOptStr;
+    use serde::Deserialize;
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use serde_json::{Map, Value};
+    use std::borrow::Cow;
+
+    macro_rules! pi_probe_deser {
+        ($ty:ident, $kind:ident; $method:item) => {
+            impl<'de> Deserialize<'de> for $ty {
+                fn deserialize<D: serde::Deserializer<'de>>(
+                    deserializer: D,
+                ) -> Result<Self, D::Error> {
+                    struct V;
+                    impl<'de> Visitor<'de> for V {
+                        type Value = $ty;
+                        fn expecting(
+                            &self,
+                            f: &mut std::fmt::Formatter<'_>,
+                        ) -> std::fmt::Result {
+                            f.write_str("any JSON value")
+                        }
+                        $method
+                        evertrace_codex::lenient_visitor_fallbacks!($ty(false); $kind);
+                    }
+                    deserializer.deserialize_any(V)
                 }
             }
-            if let Some(blocks) = message
-                .get_mut("content")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                changed |= sanitize_pi_content_blocks(blocks);
+        };
+    }
+
+    struct PiBlockProbe(bool);
+    pi_probe_deser!(PiBlockProbe, non_map;
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut is_thinking_block = false;
+            let mut is_image = false;
+            let mut has_data = false;
+            let mut has_stripped_key = false;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "type" => {
+                        let val = map.next_value::<LenientOptStr<'de>>()?.0;
+                        is_thinking_block = matches!(
+                            val.as_deref(),
+                            Some("thinking" | "redacted_thinking")
+                        );
+                        is_image = val.as_deref() == Some("image");
+                    }
+                    "thinking" | "thinkingSignature" | "signature" => {
+                        map.next_value::<IgnoredAny>()?;
+                        has_stripped_key = true;
+                    }
+                    "data" => {
+                        map.next_value::<IgnoredAny>()?;
+                        has_data = true;
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
             }
+            Ok(PiBlockProbe(
+                is_thinking_block || has_stripped_key || (is_image && has_data),
+            ))
+        }
+    );
+
+    struct PiContentArrayProbe(bool);
+    pi_probe_deser!(PiContentArrayProbe, non_seq;
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut needs = false;
+            while let Some(elem) = seq.next_element::<PiBlockProbe>()? {
+                needs |= elem.0;
+            }
+            Ok(PiContentArrayProbe(needs))
+        }
+    );
+
+    struct PiMessageProbe(bool);
+    pi_probe_deser!(PiMessageProbe, non_map;
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut needs = false;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "thinking" | "thinkingSignature" | "signature" => {
+                        map.next_value::<IgnoredAny>()?;
+                        needs = true;
+                    }
+                    "content" => needs |= map.next_value::<PiContentArrayProbe>()?.0,
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(PiMessageProbe(needs))
+        }
+    );
+
+    struct PiSurfaceProbe(bool);
+    pi_probe_deser!(PiSurfaceProbe, non_map;
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut needs = false;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "content" => needs |= map.next_value::<PiContentArrayProbe>()?.0,
+                    "message" => needs |= map.next_value::<PiMessageProbe>()?.0,
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(PiSurfaceProbe(needs))
+        }
+    );
+
+    if !serde_json::from_slice::<PiSurfaceProbe>(protected).ok()?.0 {
+        return None;
+    }
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum BlockKind {
+        Thinking,
+        Image,
+        Other,
+    }
+
+    macro_rules! filtered_pi_fallbacks {
+        ($wrap:expr; $($kind:ident),+ $(,)?) => {
+            $(filtered_pi_fallbacks!(@arm $wrap; $kind);)+
+        };
+        (@arm $wrap:expr; scalars) => {
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok($wrap(Value::Bool(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok($wrap(Value::from(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok($wrap(Value::from(v)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok($wrap(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok($wrap(Value::String(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok($wrap(Value::String(v)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok($wrap(Value::Null))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok($wrap(Value::Null))
+            }
+        };
+        (@arm $wrap:expr; seq) => {
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                let arr =
+                    Vec::<Value>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+                Ok($wrap(Value::Array(arr)))
+            }
+        };
+        (@arm $wrap:expr; map) => {
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let obj = Map::<String, Value>::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok($wrap(Value::Object(obj)))
+            }
+        };
+    }
+
+    struct FilteredPiBlock {
+        value: Option<Value>,
+        changed: bool,
+    }
+    impl<'de> Deserialize<'de> for FilteredPiBlock {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = FilteredPiBlock;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut obj = Map::new();
+                    let mut kind: Option<BlockKind> = None;
+                    let mut changed = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "thinking" | "thinkingSignature" | "signature" => {
+                                map.next_value::<IgnoredAny>()?;
+                                changed = true;
+                            }
+                            "data" if kind == Some(BlockKind::Image) => {
+                                map.next_value::<IgnoredAny>()?;
+                                changed = true;
+                            }
+                            "type" => {
+                                let val = map.next_value::<Value>()?;
+                                kind = match val.as_str() {
+                                    Some("thinking" | "redacted_thinking") => {
+                                        Some(BlockKind::Thinking)
+                                    }
+                                    Some("image") => Some(BlockKind::Image),
+                                    _ => Some(BlockKind::Other),
+                                };
+                                obj.insert(key, val);
+                            }
+                            _ => {
+                                let val = map.next_value::<Value>()?;
+                                obj.insert(key, val);
+                            }
+                        }
+                    }
+                    if kind == Some(BlockKind::Thinking) {
+                        return Ok(FilteredPiBlock {
+                            value: None,
+                            changed: true,
+                        });
+                    }
+                    if kind == Some(BlockKind::Image) && obj.remove("data").is_some() {
+                        changed = true;
+                    }
+                    Ok(FilteredPiBlock {
+                        value: Some(Value::Object(obj)),
+                        changed,
+                    })
+                }
+                filtered_pi_fallbacks!(
+                    |value| FilteredPiBlock { value: Some(value), changed: false };
+                    scalars, seq
+                );
+            }
+            deserializer.deserialize_any(V)
         }
     }
-    changed.then(|| serde_json::to_vec(&value).ok()).flatten()
+
+    struct FilteredPiContent {
+        value: Value,
+        changed: bool,
+    }
+    impl<'de> Deserialize<'de> for FilteredPiContent {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = FilteredPiContent;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    let mut changed = false;
+                    while let Some(block) = seq.next_element::<FilteredPiBlock>()? {
+                        changed |= block.changed;
+                        if let Some(val) = block.value {
+                            out.push(val);
+                        }
+                    }
+                    Ok(FilteredPiContent {
+                        value: Value::Array(out),
+                        changed,
+                    })
+                }
+                filtered_pi_fallbacks!(
+                    |value| FilteredPiContent { value, changed: false };
+                    scalars, map
+                );
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    struct FilteredPiMessage {
+        value: Value,
+        changed: bool,
+    }
+    impl<'de> Deserialize<'de> for FilteredPiMessage {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = FilteredPiMessage;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut obj = Map::new();
+                    let mut changed = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "thinking" | "thinkingSignature" | "signature" => {
+                                map.next_value::<IgnoredAny>()?;
+                                changed = true;
+                            }
+                            "content" => {
+                                let content = map.next_value::<FilteredPiContent>()?;
+                                changed |= content.changed;
+                                obj.insert(key, content.value);
+                            }
+                            _ => {
+                                let val = map.next_value::<Value>()?;
+                                obj.insert(key, val);
+                            }
+                        }
+                    }
+                    Ok(FilteredPiMessage {
+                        value: Value::Object(obj),
+                        changed,
+                    })
+                }
+                filtered_pi_fallbacks!(
+                    |value| FilteredPiMessage { value, changed: false };
+                    scalars, seq
+                );
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    struct FilteredPiRoot {
+        root: Map<String, Value>,
+        changed: bool,
+    }
+    impl<'de> Deserialize<'de> for FilteredPiRoot {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = FilteredPiRoot;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("Pi JSONL object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut root = Map::new();
+                    let mut changed = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "content" => {
+                                let content = map.next_value::<FilteredPiContent>()?;
+                                changed |= content.changed;
+                                root.insert(key, content.value);
+                            }
+                            "message" => {
+                                let message = map.next_value::<FilteredPiMessage>()?;
+                                changed |= message.changed;
+                                root.insert(key, message.value);
+                            }
+                            _ => {
+                                let val = map.next_value::<Value>()?;
+                                root.insert(key, val);
+                            }
+                        }
+                    }
+                    Ok(FilteredPiRoot { root, changed })
+                }
+            }
+            deserializer.deserialize_map(V)
+        }
+    }
+
+    let FilteredPiRoot { root, changed } =
+        serde_json::from_slice::<FilteredPiRoot>(protected).ok()?;
+    changed.then(|| serde_json::to_vec(&root).ok()).flatten()
 }
 
 fn protected_presentation(
@@ -280,16 +585,21 @@ fn verify_capture_record_inner(
     {
         return Err(IngestError::CasMismatch);
     }
-    if matches!(
-        body.event_time_provenance,
-        Some(evertrace_domain::evidence::EventTimeProvenance::SourceTimestamp { .. })
-    ) {
+    let skip_timestamp_reparse = in_memory_protected.is_some()
+        && body.archive_mode == SourceArchiveMode::ExternalIndexed
+        && body.redaction_spans.is_empty();
+    if !skip_timestamp_reparse
+        && matches!(
+            body.event_time_provenance,
+            Some(evertrace_domain::evidence::EventTimeProvenance::SourceTimestamp { .. })
+        )
+    {
         let timestamp = match body.source_kind {
             evertrace_domain::evidence::EvidenceSourceKind::CodexSessionJsonl => {
                 evertrace_codex::source_time::record_source_timestamp(&protected)
             }
             evertrace_domain::evidence::EvidenceSourceKind::PiSessionJsonl => {
-                pi_record_source_timestamp(&protected)
+                evertrace_pi::session_import::pi_record_source_timestamp(&protected)
             }
             evertrace_domain::evidence::EvidenceSourceKind::AgySessionJsonl => {
                 evertrace_agy::session_import::agy_record_source_timestamp(&protected)
@@ -555,37 +865,6 @@ fn effective_import_completeness(
     } else {
         body.capture_completeness
     }
-}
-
-pub(crate) fn pi_record_source_timestamp(
-    bytes: &[u8],
-) -> Option<evertrace_codex::source_time::ParsedSourceTimestamp> {
-    if let Some(parsed) = evertrace_codex::source_time::record_source_timestamp(bytes) {
-        return Some(parsed);
-    }
-    #[derive(serde::Deserialize)]
-    struct PiMessageTimestampRecord {
-        #[serde(default)]
-        message: Option<PiMessageTimestamp>,
-    }
-    #[derive(serde::Deserialize)]
-    struct PiMessageTimestamp {
-        #[serde(default)]
-        timestamp: Option<i64>,
-    }
-    let ms = serde_json::from_slice::<PiMessageTimestampRecord>(bytes)
-        .ok()?
-        .message?
-        .timestamp?;
-    let timestamp_us = ms.checked_mul(1_000)?;
-    (timestamp_us >= 0).then_some(evertrace_codex::source_time::ParsedSourceTimestamp {
-        timestamp_us,
-        provenance: evertrace_domain::evidence::EventTimeProvenance::SourceTimestamp {
-            utc_offset_seconds: 0,
-            precision_us: 1_000,
-            uncertainty_us: None,
-        },
-    })
 }
 
 fn parse_digest(value: &str) -> Result<[u8; 32], IngestError> {
@@ -3688,6 +3967,179 @@ mod tests {
         assert!(!user_surface.protected_text.contains("SECRET_META_TIME"));
         assert!(!user_surface.protected_text.contains("INLINE_MEDIA_BLOB"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_pi_payload_for_surface_matches_dom_and_preserves_16k_none_bound() {
+        use evertrace_capture::{
+            CaptureRecordInput, DeviceKeyStore, RUNTIME_SNAPSHOT_VERSION, RuntimeSnapshot,
+            SpoolLimits, prepare_external_indexed_record,
+        };
+        use evertrace_domain::{
+            evidence::{
+                CaptureCompleteness, ContentTrust, CorrelationAdmission, EvidenceSourceKind,
+                HostCorrelationEvidence, IdentityStrength, MAX_EVIDENCE_SURFACE_BYTES,
+                ObservationRole, SourceRevisionMode, SourceRole,
+            },
+            ids::CommandId,
+        };
+
+        // 1. Unchanged record returns None without building a DOM.
+        let clean = br#"{"type":"message","id":"m0","message":{"role":"user","content":[{"type":"text","text":"plain"}]}}"#;
+        assert!(sanitize_pi_payload_for_surface(clean).is_none());
+
+        // 2. Strips thinking/redacted_thinking blocks, thinking/thinkingSignature/signature keys,
+        // and image.data (even when "data" precedes "type":"image"), plus non-object blocks kept.
+        let dirty = concat!(
+            r#"{"type":"message","id":"m1","content":[{"type":"redacted_thinking","data":"X"},"keep"],"#,
+            r#""message":{"role":"assistant","thinking":"SECRET_TOP","thinkingSignature":"SIG1","signature":"SIG2","#,
+            r#""content":[{"type":"thinking","thinking":"SECRET_BLK","signature":"SIG3"},"#,
+            r#"{"data":"BASE64_IMG_BLOB","mimeType":"image/png","type":"image"},"#,
+            r#"{"type":"text","text":"Visible answer.","signature":"SIG4"}]}}"#
+        );
+        let sanitized = sanitize_pi_payload_for_surface(dirty.as_bytes()).expect("must sanitize");
+        let sanitized_str = std::str::from_utf8(&sanitized).unwrap();
+        assert!(sanitized_str.contains("Visible answer."));
+        assert!(sanitized_str.contains("keep"));
+        assert!(!sanitized_str.contains("SECRET_TOP"));
+        assert!(!sanitized_str.contains("SECRET_BLK"));
+        assert!(!sanitized_str.contains("SIG1"));
+        assert!(!sanitized_str.contains("SIG2"));
+        assert!(!sanitized_str.contains("SIG3"));
+        assert!(!sanitized_str.contains("SIG4"));
+        assert!(!sanitized_str.contains("BASE64_IMG_BLOB"));
+        assert!(!sanitized_str.contains("redacted_thinking"));
+        let parsed: serde_json::Value = serde_json::from_slice(&sanitized).unwrap();
+        assert_eq!(parsed["message"]["content"].as_array().unwrap().len(), 2);
+
+        // 3. Critical invariant: if a record remains > 16,384 B after stripping thinking,
+        // sanitize_pi_payload_for_surface does NOT compact it and build_evidence_surface returns None.
+        let root = std::env::temp_dir().join(format!(
+            "evertrace-pi-16k-bound-test-{}",
+            CommandId::new_v7()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let key = DeviceKeyStore::new(root.join("keys"))
+            .load_or_create()
+            .unwrap();
+        let big_text = "x".repeat(MAX_EVIDENCE_SURFACE_BYTES + 256);
+        let big_line = format!(
+            concat!(
+                r#"{{"type":"message","id":"m2","timestamp":"2026-12-08T09:00:00Z","#,
+                r#""message":{{"role":"assistant","content":[{{"type":"thinking","thinking":"SECRET_LARGE"}},"#,
+                r#"{{"type":"text","text":"{big_text}"}}]}}}}"#
+            ),
+            big_text = big_text
+        );
+        let sanitized_big =
+            sanitize_pi_payload_for_surface(big_line.as_bytes()).expect("thinking must strip");
+        assert!(sanitized_big.len() > MAX_EVIDENCE_SURFACE_BYTES);
+        assert!(
+            !std::str::from_utf8(&sanitized_big)
+                .unwrap()
+                .contains("SECRET_LARGE")
+        );
+
+        let limits = SpoolLimits {
+            high_watermark_bytes: 2 * 1024 * 1024,
+            low_watermark_bytes: 64 * 1024,
+            max_main_files: 16,
+            emergency_slots: 2,
+        };
+        let snapshot = RuntimeSnapshot {
+            snapshot_version: RUNTIME_SNAPSHOT_VERSION,
+            generation: 1,
+            device_key_dir: root.join("keys"),
+            cas_dir: root.join("cas"),
+            spool_dir: root.join("spool"),
+            main_high_watermark_bytes: limits.high_watermark_bytes,
+            main_low_watermark_bytes: limits.low_watermark_bytes,
+            max_main_files: limits.max_main_files,
+            emergency_slots: limits.emergency_slots,
+            recovery_gate: evertrace_capture::RecoveryGateMode::Disabled,
+            recovery_socket_path: root.join("runtime/evertraced-v1.sock"),
+            recovery_preflight_timeout_ms: 250,
+            effective_config_hash: [3; 32],
+            recovery_adapter_manifest_id: None,
+            recovery_classifier_revision: 1,
+            recovery_max_bundle_bytes: 4 << 20,
+            recovery_max_untracked_file_bytes: 1 << 20,
+            recovery_max_untracked_total_bytes: 2 << 20,
+            recall_cue_gate: evertrace_capture::RecallCueGateMode::Disabled,
+            recall_cue_adapter_manifest_id: None,
+            recall_cues: Vec::new(),
+        };
+        let parsed_ts =
+            evertrace_pi::session_import::pi_record_source_timestamp(big_line.as_bytes()).unwrap();
+        let input = CaptureRecordInput {
+            source_local_evidence: None,
+            spool_record_id: Some("rec-big".into()),
+            source_observation_id_hint: None,
+            source_instance_id: "pi-session:big-test".into(),
+            source_revision: "rev-1".into(),
+            source_record_identity: Some(format!("bytes:0-{}", big_line.len())),
+            identity_strength: Some(IdentityStrength::StableSourceSequence),
+            source_kind: EvidenceSourceKind::PiSessionJsonl,
+            identity_domain: evertrace_pi::PI_IDENTITY_DOMAIN.into(),
+            source_ref: "session:big-test".into(),
+            session_ref: "big-test".into(),
+            turn_ref: None,
+            tool_ref: None,
+            source_sequence: big_line.len() as u64,
+            source_sequence_origin: Some(0),
+            task_id: None,
+            repository_instance_id: None,
+            worktree_instance_id: None,
+            source_byte_range: Some(EvidenceByteRange {
+                start: 0,
+                end: big_line.len() as u64,
+            }),
+            source_revision_mode: SourceRevisionMode::Append,
+            previous_source_revision: None,
+            close_watermark: None,
+            observation_role: ObservationRole::Message,
+            correlation: HostCorrelationEvidence {
+                occurrence_schema_version: 1,
+                host_instance_id: None,
+                host_trace_lineage_id: None,
+                host_lane_key: None,
+                canonical_event_family: None,
+                native_request_id: None,
+                physical_execution_ordinal: None,
+                pairing_role: ObservationRole::Message,
+                field_provenance: Vec::new(),
+                adapter_manifest_ref: "pi-session-import-v1".into(),
+                adapter_revision: 1,
+                strong_gate_receipt_ref: None,
+                admission: CorrelationAdmission::Unavailable,
+                partial_correlation_ref: None,
+                possible_duplicate_group_id: None,
+            },
+            scope_effect_claims: Vec::new(),
+            lifecycle: None,
+            unsupported_record_classification: None,
+            source_role: SourceRole::Imported,
+            content_trust: ContentTrust::ImportedClaim,
+            capture_completeness: CaptureCompleteness::Complete,
+            surface_eligible: true,
+            adapter_revision: 1,
+            adapter_manifest_ref: "pi-session-import-v1".into(),
+            eligible_event_manifest_ref: "pi-session-import-events-v1".into(),
+            parser_revision: 2,
+            canonicalization_revision: 1,
+            event_time_us: Some(parsed_ts.timestamp_us),
+            event_time_provenance: Some(parsed_ts.provenance),
+            raw_payload: big_line.into_bytes(),
+        };
+        let (spool, protected_bytes) =
+            prepare_external_indexed_record(&snapshot, &key, input, CommandId::new_v7()).unwrap();
+        let verified = verify_capture_external_record_presented(&spool, &protected_bytes, None)
+            .expect("oversized >16K Pi record must verify cleanly");
+        assert!(
+            verified.surface.is_none(),
+            ">16 KiB Pi record after stripping must not produce a compacted EvidenceSurface"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

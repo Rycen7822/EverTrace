@@ -81,7 +81,9 @@ pub enum RestoreError {
         cause: Box<RestoreError>,
     },
     #[error(
-        "restore rollback failed; inspect active root {active}, preserved root {rollback}, candidate locator {candidate}, and configuration staging locators {config_staging:?}: {cause}"
+        "restore rollback failed; inspect active root {active}, preserved root {rollback}, \
+         candidate locator {candidate}, and configuration staging locators {config_staging:?}: \
+         {cause}"
     )]
     RollbackFailed {
         active: PathBuf,
@@ -571,6 +573,7 @@ fn current_store_format(data_dir: &Path) -> Result<CurrentStoreFormat, RestoreEr
     match crate::sqlite_state::inspect_sqlite_user_version(&canonical)? {
         Some(
             crate::sqlite_state::USER_VERSION
+            | crate::sqlite_state::PREVIOUS_USER_VERSION_V6
             | crate::sqlite_state::PREVIOUS_USER_VERSION_V5
             | crate::sqlite_state::PREVIOUS_USER_VERSION_V4,
         ) => Ok(CurrentStoreFormat::Current),

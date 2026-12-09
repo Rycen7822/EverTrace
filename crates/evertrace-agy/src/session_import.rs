@@ -16,7 +16,8 @@ use std::{
 pub use evertrace_codex::session_import::SessionMetadataError;
 use evertrace_codex::{
     install::current_uid,
-    source_time::{ParsedSourceTimestamp, parse_source_timestamp},
+    json_scan::{LenientHasNonEmptyStr, LenientNonEmptyArray, LenientOptStr, LenientStrMatches},
+    source_time::{ParsedSourceTimestamp, parse_source_timestamp, record_source_timestamp_field},
 };
 use evertrace_domain::evidence::{
     ObservationRole, SourceLocalNamespace, SourceLocalNamespaceWitness, SourceLocalNativeCall,
@@ -25,7 +26,7 @@ use evertrace_domain::evidence::{
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use serde::{
     Deserialize,
-    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::Value;
 
@@ -641,146 +642,6 @@ fn resolve_summary_workspace_paths_impl(
     ephemeral.into_iter().collect()
 }
 
-#[derive(Default)]
-struct LenientOptStr<'de>(Option<Cow<'de, str>>);
-
-impl<'de> Deserialize<'de> for LenientOptStr<'de> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = LenientOptStr<'de>;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_borrowed_str<E: serde::de::Error>(
-                self,
-                v: &'de str,
-            ) -> Result<Self::Value, E> {
-                Ok(LenientOptStr(Some(Cow::Borrowed(v))))
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(LenientOptStr(Some(Cow::Owned(v.to_owned()))))
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(LenientOptStr(None))
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(LenientOptStr(None))
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(LenientOptStr(None))
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(LenientOptStr(None))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientOptStr(None))
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientOptStr(None))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(LenientOptStr(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(LenientOptStr(None))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
-struct LenientHasNonEmptyStr(bool);
-
-impl<'de> Deserialize<'de> for LenientHasNonEmptyStr {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = LenientHasNonEmptyStr;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(LenientHasNonEmptyStr(!v.trim().is_empty()))
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(LenientHasNonEmptyStr(false))
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(LenientHasNonEmptyStr(false))
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(LenientHasNonEmptyStr(false))
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(LenientHasNonEmptyStr(false))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientHasNonEmptyStr(false))
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientHasNonEmptyStr(false))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(LenientHasNonEmptyStr(false))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(LenientHasNonEmptyStr(false))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
-struct LenientNonEmptyArray(bool);
-
-impl<'de> Deserialize<'de> for LenientNonEmptyArray {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = LenientNonEmptyArray;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(LenientNonEmptyArray(false))
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(LenientNonEmptyArray(false))
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(LenientNonEmptyArray(false))
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(LenientNonEmptyArray(false))
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(LenientNonEmptyArray(false))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientNonEmptyArray(false))
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientNonEmptyArray(false))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let non_empty = seq.next_element::<IgnoredAny>()?.is_some();
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(LenientNonEmptyArray(non_empty))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(LenientNonEmptyArray(false))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
 fn agy_user_input_has_tags(text: &str) -> bool {
     text.contains("<USER_REQUEST>")
         || text.contains("</USER_REQUEST>")
@@ -788,81 +649,9 @@ fn agy_user_input_has_tags(text: &str) -> bool {
         || text.contains("<USER_SETTINGS_CHANGE>")
 }
 
-struct LenientHasAgyTags(bool);
-
-impl<'de> Deserialize<'de> for LenientHasAgyTags {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = LenientHasAgyTags;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(LenientHasAgyTags(agy_user_input_has_tags(v)))
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(LenientHasAgyTags(false))
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(LenientHasAgyTags(false))
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(LenientHasAgyTags(false))
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(LenientHasAgyTags(false))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientHasAgyTags(false))
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(LenientHasAgyTags(false))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(LenientHasAgyTags(false))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(LenientHasAgyTags(false))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
 /// Reads the fixed `created_at` RFC3339 timestamp field from an AGY `transcript.jsonl` record.
 pub fn agy_record_source_timestamp(bytes: &[u8]) -> Option<ParsedSourceTimestamp> {
-    struct AgyTimestamp(Option<ParsedSourceTimestamp>);
-    impl<'de> Deserialize<'de> for AgyTimestamp {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct TsVisitor;
-            impl<'de> Visitor<'de> for TsVisitor {
-                type Value = AgyTimestamp;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("AGY transcript JSON object")
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                    let mut created_at: Option<Cow<'de, str>> = None;
-                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                        if key.as_ref() == "created_at" {
-                            created_at = map.next_value::<LenientOptStr<'de>>()?.0;
-                        } else {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                    Ok(AgyTimestamp(
-                        created_at.as_deref().and_then(parse_source_timestamp),
-                    ))
-                }
-            }
-            deserializer.deserialize_map(TsVisitor)
-        }
-    }
-    serde_json::from_slice::<AgyTimestamp>(bytes)
-        .ok()
-        .and_then(|record| record.0)
+    record_source_timestamp_field(bytes, "created_at")
 }
 
 fn classify_agy_fields(
@@ -1065,7 +854,9 @@ pub fn sanitize_agy_payload_for_surface_bounded(
                                     is_user_input = val.as_deref() == Some("USER_INPUT");
                                 }
                                 "content" => {
-                                    content_has_tags = map.next_value::<LenientHasAgyTags>()?.0;
+                                    content_has_tags = map.next_value_seed(LenientStrMatches(
+                                        agy_user_input_has_tags,
+                                    ))?;
                                 }
                                 _ => {
                                     map.next_value::<IgnoredAny>()?;

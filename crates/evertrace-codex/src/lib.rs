@@ -8,6 +8,7 @@ pub mod capabilities;
 pub mod hook_input;
 pub mod install;
 pub mod inventory;
+pub mod json_scan;
 pub mod policy;
 pub mod recovery;
 pub mod session_import;

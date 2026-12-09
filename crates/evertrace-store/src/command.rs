@@ -2354,10 +2354,11 @@ fn validate_evidence_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
         let receipt = receipts[0];
         let observation = observations[0];
         let watermark = watermarks[0];
-        let allow_elided_surface_dirty = surfaces.len() == 1
+        let allow_elided_surface_dirty = (surfaces.len() == 1
             && crate::session_import::is_session_import_source(
                 watermark.source_instance_id.as_str(),
-            );
+            ))
+            || crate::session_import::is_weak_session_import_observation(observation, receipt);
         if surface_dirty.len() > 1 || (surface_dirty.is_empty() && !allow_elided_surface_dirty) {
             return Err(StoreError::InvalidInput);
         }
@@ -2502,7 +2503,10 @@ fn validate_evidence_command(events: &[JournalEventDraft]) -> Result<(), StoreEr
         }
     }
     for obs_id in seq_by_obs.keys() {
-        if !surfaced_obs.contains(obs_id) && !surface_dirty_obs.contains(obs_id) {
+        if non_weak_obs.contains(obs_id)
+            && !surfaced_obs.contains(obs_id)
+            && !surface_dirty_obs.contains(obs_id)
+        {
             return Err(StoreError::InvalidInput);
         }
     }

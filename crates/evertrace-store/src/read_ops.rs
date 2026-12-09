@@ -465,15 +465,21 @@ impl StoreReadHandle {
     }
 
     pub async fn project_current(&self) -> Result<CurrentFacts, StoreError> {
+        if let Some(facts) = self.try_cached_project_current().await? {
+            return Ok(facts);
+        }
+        let handle = self.clone();
         let fast = self
-            .read_live_wal(|state, connection, cancel, _| {
+            .read_live_wal(move |state, connection, cancel, identity| {
                 cancel.check()?;
                 if !state.has_no_scope_purges() || !state.has_no_deleted_support_contracts() {
                     return Ok(None);
                 }
                 let frontier = state.committed_frontier();
                 let other_rows = read_hot_boot_object_rows(connection)?;
-                let facts = CurrentFacts::from_state_and_other_rows(frontier, other_rows, state)?;
+                let facts =
+                    CurrentFacts::from_state_and_other_rows(frontier, other_rows.clone(), state)?;
+                handle.store_hot_boot_cache(identity, frontier, other_rows);
                 Ok(Some(facts))
             })
             .await?;

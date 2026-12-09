@@ -268,9 +268,19 @@ pub(super) async fn handle_observe_session_source(
                 }
                 Err(_) => return Err(ErrorCode::Untrusted),
             };
+            let prev_roots = base_report.session_catalog_roots().len();
             let mut effective_report = base_report;
             for root in observed.session_catalog_roots {
                 effective_report.merge_session_root(root);
+            }
+            if learned_hook_root
+                || !has_current
+                || effective_report.session_catalog_roots().len() > prev_roots
+            {
+                let mut slot = req.services.session_catalog_report.write().await;
+                super::merge_session_catalog_report(&mut slot, effective_report.clone());
+                drop(slot);
+                notify_session_import(&req.services.session_import_wakeup);
             }
             let permit = req
                 .session_catalog

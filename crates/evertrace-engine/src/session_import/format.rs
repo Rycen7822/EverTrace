@@ -28,6 +28,7 @@ pub(crate) struct NormalizedSessionHeader {
     pub model_provider: Option<String>,
     pub git: SessionGit,
     pub has_parent_session: bool,
+    pub parent_session: Option<String>,
 }
 
 pub(crate) fn session_root_kind_for_format(format: &str) -> Option<SessionCatalogRootKind> {
@@ -270,6 +271,7 @@ pub(crate) fn read_normalized_session_header(
                 model_provider: header.payload.model_provider,
                 git: header.payload.git,
                 has_parent_session: false,
+                parent_session: None,
             })
         }
         SessionCatalogRootKind::PiSessions => {
@@ -288,6 +290,7 @@ pub(crate) fn read_normalized_session_header(
                 model_provider: None,
                 git: SessionGit::Missing,
                 has_parent_session: header.parent_session.is_some(),
+                parent_session: header.parent_session,
             })
         }
         SessionCatalogRootKind::AgySessions => {
@@ -302,6 +305,7 @@ pub(crate) fn read_normalized_session_header(
                 model_provider: None,
                 git: SessionGit::Missing,
                 has_parent_session: false,
+                parent_session: None,
             })
         }
     }

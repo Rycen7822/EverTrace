@@ -412,7 +412,7 @@ fn canonical_work_episode_source_with_payload(
     object_identifier_row(row, payload, is_current, fields, 0, row.source_event_seq)
 }
 
-pub(super) fn closed_episode_search_row(
+pub(crate) fn closed_episode_search_row(
     row: &crate::ObjectRow,
     episode: &evertrace_domain::work::WorkEpisode,
     digests: &[&SemanticDigest],

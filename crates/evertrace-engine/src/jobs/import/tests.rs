@@ -1192,12 +1192,11 @@ fn agy_classify_and_capture_input_map_roles_timestamps_and_byte_ranges() {
     let rel = Path::new("huge.jsonl");
     let deadline = Instant::now() + Duration::from_secs(5);
     let id = root.probe_regular_file(rel, deadline).unwrap().unwrap();
+    let reader = root.open_range_reader(rel, id, deadline).unwrap();
     let mut pi_consumed = 0usize;
     assert!(matches!(
         scan_oversized_line_end(
-            &root,
-            rel,
-            id,
+            &reader,
             0,
             0,
             0,
@@ -1212,9 +1211,7 @@ fn agy_classify_and_capture_input_map_roles_timestamps_and_byte_ranges() {
     ));
     let mut agy_consumed = 0usize;
     let found = scan_oversized_line_end(
-        &root,
-        rel,
-        id,
+        &reader,
         0,
         0,
         0,
@@ -2147,4 +2144,812 @@ fn closed_prospective_origin_manual_suffix_import_is_scoped_to_approved_indexed_
             .any(|range| range.kind == ImportRangeKind::ProspectiveSuffix);
         assert_eq!(has_suffix, expected_allowed);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_chunk_exceeding_max_record_bytes_with_valid_lines_imports_cleanly() {
+    let root = TempTestDir::new("evertrace-import-codex-chunk-pending");
+    let dated = mkdir_tree_700(&root, "sessions/2026/08/30");
+    let session = "019d0000-0000-7000-8000-00000000007b";
+    let source = format!("session-rollout:{session}:{session}");
+    let transcript = dated.join(format!("rollout-2026-08-30T00-00-00-{session}.jsonl"));
+    let header = serde_json::json!({
+        "timestamp": "2026-08-30T00:00:00Z",
+        "type": "session_meta",
+        "payload": {
+            "id": session,
+            "session_id": session,
+            "originator": "codex_cli_rs",
+            "model_provider": "openai",
+            "cwd": "/non-repository",
+            "git": null
+        }
+    });
+    let pad = "a".repeat(300);
+    let mut lines = vec![header.to_string()];
+    for idx in 0..320_usize {
+        lines.push(
+            serde_json::json!({
+                "timestamp": "2026-08-30T00:00:01Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "thread_id": session,
+                    "turn_id": format!("t-{idx:03}"),
+                    "item": {
+                        "type": "UserMessage",
+                        "id": format!("m-{idx:03}"),
+                        "content": [{"type": "text", "text": format!("msg-{idx:03}-{pad}")}]
+                    }
+                }
+            })
+            .to_string(),
+        );
+    }
+    write_600(&transcript, format!("{}\n", lines.join("\n")));
+
+    let report = crate::repository::observe_session_catalog_report(
+        transcript.to_str(),
+        session,
+        "codex-chunk-pending-test",
+        None,
+    )
+    .unwrap();
+    let (writer, actor) =
+        crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
+    let catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
+    catalog.refresh(&report).await.unwrap();
+    let report = Arc::new(RwLock::new(Some(report)));
+    let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    admin
+        .handle(
+            RequestId::new_v7(),
+            session,
+            SessionImportAdminAction::QueueImport,
+            now,
+        )
+        .await
+        .unwrap();
+
+    let worker = SessionImportWorker::new(
+        writer.clone(),
+        make_test_runtime(&root, [28; 32]),
+        Arc::clone(&report),
+    )
+    .unwrap();
+    let budget = SessionImportBudget {
+        max_bytes: 256 * 1024,
+        max_records: 64,
+        max_work_time: Duration::from_millis(500),
+    };
+    let mut completed = false;
+    for _ in 0..10 {
+        let progress = worker.process_checkpoint(&source, budget).await.unwrap();
+        if progress.completed {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed);
+    let ctx = writer
+        .session_import_context(&source)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ctx.current.body_state, SessionBodyState::Imported);
+    let receipt_count = writer
+        .project()
+        .await
+        .unwrap()
+        .data_rows()
+        .filter_map(|row| serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok())
+        .filter(|payload| {
+            matches!(
+                payload,
+                JournalPayload::SourceReceiptRecorded(receipt)
+                    if receipt.source_instance_id.as_str() == source
+            )
+        })
+        .count();
+    assert_eq!(receipt_count, 321);
+
+    writer.shutdown().await.unwrap();
+    actor.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_oversized_line_ending_in_chunk_followed_by_valid_lines_preserves_trailing_records() {
+    let root = TempTestDir::new("evertrace-import-pi-oversized-in-chunk");
+    let sessions = mkdir_tree_700(&root, "sessions/--non-repository--");
+    let session = "pi-oversized-in-chunk-1";
+    let source = format!("session-pi:{session}");
+    let transcript = sessions.join(format!("2026-08-30T00-00-00-000Z_{session}.jsonl"));
+    let header = serde_json::json!({
+        "type": "session",
+        "version": 3,
+        "id": session,
+        "timestamp": "2026-08-30T00:00:00Z",
+        "cwd": "/non-repository"
+    });
+    let mk_msg = |id: &str, text: &str| {
+        serde_json::json!({
+            "type": "message",
+            "id": id,
+            "timestamp": "2026-08-30T00:00:01Z",
+            "message": {"role": "user", "content": text}
+        })
+        .to_string()
+    };
+    let m1 = mk_msg("m1", "first valid message");
+    let big = serde_json::json!({
+        "type": "message",
+        "id": "m-big",
+        "timestamp": "2026-08-30T00:00:02Z",
+        "message": {"role": "user", "content": "x".repeat(MAX_RECORD_BYTES + 6 * 1024)}
+    })
+    .to_string();
+    let m2 = mk_msg("m2", "trailing message one");
+    let m3 = mk_msg("m3", "trailing message two");
+    let m4 = mk_msg("m4", "trailing message three");
+    write_600(
+        &transcript,
+        format!("{header}\n{m1}\n{big}\n{m2}\n{m3}\n{m4}\n"),
+    );
+
+    let report = crate::repository::observe_session_catalog_report(
+        transcript.to_str(),
+        session,
+        "pi-oversized-in-chunk-test",
+        None,
+    )
+    .unwrap();
+    let (writer, actor) =
+        crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
+    let catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
+    catalog.refresh(&report).await.unwrap();
+    let report = Arc::new(RwLock::new(Some(report)));
+    let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    admin
+        .handle(
+            RequestId::new_v7(),
+            session,
+            SessionImportAdminAction::QueueImport,
+            now,
+        )
+        .await
+        .unwrap();
+
+    let worker = SessionImportWorker::new(
+        writer.clone(),
+        make_test_runtime(&root, [28; 32]),
+        Arc::clone(&report),
+    )
+    .unwrap();
+    let budget = SessionImportBudget {
+        max_bytes: 256 * 1024,
+        max_records: 2,
+        max_work_time: Duration::from_millis(500),
+    };
+    let mut completed = false;
+    for _ in 0..8 {
+        let progress = worker.process_checkpoint(&source, budget).await.unwrap();
+        if progress.completed {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed);
+    let ctx = writer
+        .session_import_context(&source)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ctx.current.body_state, SessionBodyState::Imported);
+    let receipts = writer
+        .project()
+        .await
+        .unwrap()
+        .data_rows()
+        .filter_map(|row| serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok())
+        .filter_map(|payload| match payload {
+            JournalPayload::SourceReceiptRecorded(receipt)
+                if receipt.source_instance_id.as_str() == source =>
+            {
+                Some(receipt)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 6);
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|r| r.unsupported_record_classification.is_some())
+            .count(),
+        1
+    );
+
+    writer.shutdown().await.unwrap();
+    actor.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_fork_prefix_cache_skips_rescans_across_mid_and_post_prefix_checkpoints() {
+    let root = TempTestDir::new("evertrace-import-pi-fork-cache");
+    let sessions = mkdir_tree_700(&root, "sessions/--non-repository--");
+    let parent_id = "019d0000-0000-7000-8000-000000000501";
+    let fork_id = "019d0000-0000-7000-8000-000000000502";
+    let standalone_id = "019d0000-0000-7000-8000-000000000503";
+    let parent_source = format!("session-pi:{parent_id}");
+    let fork_source = format!("session-pi:{fork_id}");
+    let standalone_source = format!("session-pi:{standalone_id}");
+
+    let parent_path = sessions.join(format!("2026-08-30T00-00-00-000Z_{parent_id}.jsonl"));
+    let fork_path = sessions.join(format!("2026-08-30T00-05-00-000Z_{fork_id}.jsonl"));
+    let standalone_path = sessions.join(format!("2026-08-30T00-10-00-000Z_{standalone_id}.jsonl"));
+
+    let mk_header = |sid: &str, parent: Option<&Path>| {
+        let mut obj = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": sid,
+            "timestamp": "2026-08-30T00:00:00Z",
+            "cwd": "/non-repository"
+        });
+        if let Some(p) = parent {
+            obj["parentSession"] = serde_json::json!(p.to_str().unwrap());
+        }
+        obj.to_string()
+    };
+    let pad = "p".repeat(320);
+    let mk_msg = |id: &str, text: &str| {
+        serde_json::json!({
+            "type": "message",
+            "id": id,
+            "timestamp": "2026-08-30T00:00:01Z",
+            "message": {"role": "user", "content": format!("{text}-{pad}")}
+        })
+        .to_string()
+    };
+
+    let shared_lines: Vec<String> = (1..=10)
+        .map(|i| mk_msg(&format!("s-{i:02}"), &format!("shared-{i:02}")))
+        .collect();
+    let child_only_lines: Vec<String> = (1..=6)
+        .map(|i| mk_msg(&format!("c-{i:02}"), &format!("child-only-{i:02}")))
+        .collect();
+
+    let mut parent_all = vec![mk_header(parent_id, None)];
+    parent_all.extend(shared_lines.iter().cloned());
+    write_600(&parent_path, format!("{}\n", parent_all.join("\n")));
+
+    let mut fork_all = vec![mk_header(fork_id, Some(&parent_path))];
+    fork_all.extend(shared_lines.iter().cloned());
+    fork_all.extend(child_only_lines.iter().cloned());
+    write_600(&fork_path, format!("{}\n", fork_all.join("\n")));
+
+    let mut standalone_all = vec![mk_header(standalone_id, None)];
+    standalone_all.extend(child_only_lines.iter().cloned());
+    write_600(&standalone_path, format!("{}\n", standalone_all.join("\n")));
+
+    let observed = crate::repository::observe_session_catalog_report(
+        parent_path.to_str(),
+        parent_id,
+        "pi-fork-cache-test",
+        None,
+    )
+    .unwrap();
+    let (writer, actor) =
+        crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 32).unwrap();
+    let catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
+    assert_eq!(catalog.refresh(&observed).await.unwrap(), 3);
+    let report = Arc::new(RwLock::new(Some(observed)));
+    let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    for sid in [parent_id, fork_id, standalone_id] {
+        admin
+            .handle(
+                RequestId::new_v7(),
+                sid,
+                SessionImportAdminAction::QueueImport,
+                now,
+            )
+            .await
+            .unwrap();
+    }
+
+    let worker = SessionImportWorker::new(
+        writer.clone(),
+        make_test_runtime(&root, [28; 32]),
+        Arc::clone(&report),
+    )
+    .unwrap();
+    let fast_budget = SessionImportBudget {
+        max_bytes: 256 * 1024,
+        max_records: 64,
+        max_work_time: Duration::from_millis(500),
+    };
+    while !worker
+        .process_checkpoint(&parent_source, fast_budget)
+        .await
+        .unwrap()
+        .completed
+    {}
+    while !worker
+        .process_checkpoint(&standalone_source, fast_budget)
+        .await
+        .unwrap()
+        .completed
+    {}
+    assert_eq!(worker.pi_fork_cache.lock().await.snapshot_counts(), (0, 0));
+
+    let mid_budget = SessionImportBudget {
+        max_bytes: 2048,
+        max_records: 2,
+        max_work_time: Duration::from_millis(500),
+    };
+    let p1 = worker
+        .process_checkpoint(&fork_source, mid_budget)
+        .await
+        .unwrap();
+    assert!(!p1.completed);
+    assert_eq!(worker.pi_fork_cache.lock().await.snapshot_counts(), (1, 0));
+    let (verified_1, ended_1) = worker
+        .pi_fork_cache
+        .lock()
+        .await
+        .cached_prefix_bounds(&fork_source)
+        .unwrap();
+    assert!(verified_1 > 0);
+    assert_eq!(ended_1, None);
+
+    let mut checkpoints = 1_usize;
+    let mut saw_post_prefix = false;
+    loop {
+        let progress = worker
+            .process_checkpoint(&fork_source, mid_budget)
+            .await
+            .unwrap();
+        checkpoints += 1;
+        if progress.completed {
+            break;
+        }
+        if let Some((_, Some(_))) = worker
+            .pi_fork_cache
+            .lock()
+            .await
+            .cached_prefix_bounds(&fork_source)
+        {
+            saw_post_prefix = true;
+        }
+        assert!(checkpoints < 20);
+    }
+    assert!(checkpoints >= 4);
+    assert!(saw_post_prefix);
+    assert_eq!(worker.pi_fork_cache.lock().await.snapshot_counts(), (1, 0));
+
+    let ctx = writer
+        .session_import_context(&fork_source)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ctx.current.body_state, SessionBodyState::Imported);
+    let snap = writer.project().await.unwrap();
+    let mut receipts: Vec<_> = snap
+        .data_rows()
+        .filter_map(|row| serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok())
+        .filter_map(|payload| match payload {
+            JournalPayload::SourceReceiptRecorded(receipt)
+                if receipt.source_instance_id.as_str() == fork_source =>
+            {
+                Some(receipt)
+            }
+            _ => None,
+        })
+        .collect();
+    receipts.sort_by_key(|r| r.source_sequence);
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|r| r.observation_role == ObservationRole::Message)
+            .count(),
+        6
+    );
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|r| r.observation_role == ObservationRole::StateProbe)
+            .count(),
+        4
+    );
+    for w in receipts.windows(2) {
+        assert_eq!(
+            w[0].source_byte_range.as_ref().unwrap().end,
+            w[1].source_byte_range.as_ref().unwrap().start
+        );
+    }
+
+    writer.shutdown().await.unwrap();
+    actor.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_fork_prefix_cache_invalidates_when_parent_grows() {
+    let root = TempTestDir::new("evertrace-import-pi-fork-invalidate");
+    let sessions = mkdir_tree_700(&root, "sessions/--non-repository--");
+    let parent_id = "019d0000-0000-7000-8000-000000000511";
+    let fork_id = "019d0000-0000-7000-8000-000000000512";
+    let parent_source = format!("session-pi:{parent_id}");
+    let fork_source = format!("session-pi:{fork_id}");
+    let parent_path = sessions.join(format!("2026-08-30T00-00-00-000Z_{parent_id}.jsonl"));
+    let fork_path = sessions.join(format!("2026-08-30T00-05-00-000Z_{fork_id}.jsonl"));
+
+    let parent_hdr = serde_json::json!({
+        "type": "session",
+        "version": 3,
+        "id": parent_id,
+        "timestamp": "2026-08-30T00:00:00Z",
+        "cwd": "/non-repository"
+    })
+    .to_string();
+    let fork_hdr = serde_json::json!({
+        "type": "session",
+        "version": 3,
+        "id": fork_id,
+        "timestamp": "2026-08-30T00:05:00Z",
+        "cwd": "/non-repository",
+        "parentSession": parent_path.to_str().unwrap()
+    })
+    .to_string();
+    let pad = "q".repeat(320);
+    let mk_msg = |id: &str| {
+        serde_json::json!({
+            "type": "message",
+            "id": id,
+            "timestamp": "2026-08-30T00:00:01Z",
+            "message": {"role": "user", "content": format!("msg-{id}-{pad}")}
+        })
+        .to_string()
+    };
+
+    let initial_parent = [
+        parent_hdr,
+        mk_msg("p1"),
+        mk_msg("p2"),
+        mk_msg("p3"),
+        mk_msg("p4"),
+    ];
+    write_600(&parent_path, format!("{}\n", initial_parent.join("\n")));
+    let fork_lines = [
+        fork_hdr,
+        mk_msg("p1"),
+        mk_msg("p2"),
+        mk_msg("p3"),
+        mk_msg("p4"),
+        mk_msg("p5"),
+        mk_msg("p6"),
+        mk_msg("child-1"),
+    ];
+    write_600(&fork_path, format!("{}\n", fork_lines.join("\n")));
+
+    let observed = crate::repository::observe_session_catalog_report(
+        parent_path.to_str(),
+        parent_id,
+        "pi-fork-invalidate-test",
+        None,
+    )
+    .unwrap();
+    let (writer, actor) =
+        crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 32).unwrap();
+    let catalog = SessionCatalogService::new(writer.clone(), [28; 32]);
+    assert_eq!(catalog.refresh(&observed).await.unwrap(), 2);
+    let report = Arc::new(RwLock::new(Some(observed)));
+    let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [28; 32]);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    for sid in [parent_id, fork_id] {
+        admin
+            .handle(
+                RequestId::new_v7(),
+                sid,
+                SessionImportAdminAction::QueueImport,
+                now,
+            )
+            .await
+            .unwrap();
+    }
+
+    let worker = SessionImportWorker::new(
+        writer.clone(),
+        make_test_runtime(&root, [28; 32]),
+        Arc::clone(&report),
+    )
+    .unwrap();
+    let full_budget = SessionImportBudget {
+        max_bytes: 256 * 1024,
+        max_records: 64,
+        max_work_time: Duration::from_millis(500),
+    };
+    while !worker
+        .process_checkpoint(&parent_source, full_budget)
+        .await
+        .unwrap()
+        .completed
+    {}
+
+    let small_budget = SessionImportBudget {
+        max_bytes: 1600,
+        max_records: 4,
+        max_work_time: Duration::from_millis(500),
+    };
+    let p1 = worker
+        .process_checkpoint(&fork_source, small_budget)
+        .await
+        .unwrap();
+    assert!(!p1.completed);
+    assert_eq!(worker.pi_fork_cache.lock().await.snapshot_counts(), (1, 0));
+
+    append_bytes(
+        &parent_path,
+        format!("{}\n{}\n", mk_msg("p5"), mk_msg("p6")).as_bytes(),
+    );
+    let observed_2 = crate::repository::observe_session_catalog_report(
+        parent_path.to_str(),
+        parent_id,
+        "pi-fork-invalidate-test",
+        None,
+    )
+    .unwrap();
+    catalog.refresh(&observed_2).await.unwrap();
+    *report.write().await = Some(observed_2);
+    admin
+        .handle(
+            RequestId::new_v7(),
+            parent_id,
+            SessionImportAdminAction::QueueImport,
+            now + 10,
+        )
+        .await
+        .unwrap();
+    while !worker
+        .process_checkpoint(&parent_source, full_budget)
+        .await
+        .unwrap()
+        .completed
+    {}
+
+    while !worker
+        .process_checkpoint(&fork_source, full_budget)
+        .await
+        .unwrap()
+        .completed
+    {}
+    let (parent_scans, child_rescans) = worker.pi_fork_cache.lock().await.snapshot_counts();
+    assert_eq!(parent_scans, 2);
+    assert_eq!(child_rescans, 1);
+
+    let snap = writer.project().await.unwrap();
+    let msg_receipts: usize = snap
+        .data_rows()
+        .filter_map(|row| serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok())
+        .filter(|payload| {
+            matches!(
+                payload,
+                JournalPayload::SourceReceiptRecorded(r)
+                    if r.source_instance_id.as_str() == fork_source
+                        && r.observation_role == ObservationRole::Message
+            )
+        })
+        .count();
+    assert_eq!(msg_receipts, 1);
+
+    writer.shutdown().await.unwrap();
+    actor.await.unwrap().unwrap();
+}
+
+#[test]
+fn oversized_scan_with_confined_range_reader_pauses_resumes_and_handles_eof() {
+    let dir = TempTestDir::new("evertrace-oversized-reader-scan");
+    let rel = Path::new("oversized.jsonl");
+    let file = dir.join("oversized.jsonl");
+    let line_len = 200_usize;
+    let mut bytes = vec![b'z'; line_len];
+    bytes.push(b'\n');
+    bytes.extend_from_slice(b"{\"type\":\"message\"}\n");
+    write_600(&file, &bytes);
+
+    let root = ConfinedRoot::open_external_source(&dir).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let id = root.probe_regular_file(rel, deadline).unwrap().unwrap();
+    let reader = root.open_range_reader(rel, id, deadline).unwrap();
+
+    let mut consumed = 0_usize;
+    let paused = scan_oversized_line_end(
+        &reader,
+        0,
+        0,
+        0,
+        id.size,
+        Some(1024),
+        Vec::new(),
+        &mut consumed,
+        120,
+        deadline,
+    )
+    .unwrap();
+    let (next_cursor, scanned_bytes, tail_anchor) = match paused {
+        OversizedLineScan::Paused {
+            next_cursor,
+            scanned_bytes,
+            tail_anchor,
+        } => (next_cursor, scanned_bytes, tail_anchor),
+        _ => panic!("expected Paused"),
+    };
+    assert_eq!(next_cursor, 120);
+    assert_eq!(scanned_bytes, 120);
+    assert_eq!(tail_anchor.len(), OVERSIZED_TAIL_ANCHOR_BYTES);
+
+    let mut resumed_consumed = 0_usize;
+    let found = scan_oversized_line_end(
+        &reader,
+        0,
+        scanned_bytes,
+        next_cursor,
+        id.size,
+        Some(1024),
+        tail_anchor,
+        &mut resumed_consumed,
+        512,
+        deadline,
+    )
+    .unwrap();
+    match found {
+        OversizedLineScan::Found {
+            line_end,
+            leftover,
+            next_cursor,
+        } => {
+            assert_eq!(line_end, (line_len + 1) as u64);
+            assert_eq!(leftover, b"{\"type\":\"message\"}\n");
+            assert_eq!(next_cursor, id.size);
+        }
+        _ => panic!("expected Found"),
+    }
+
+    let eof_rel = Path::new("incomplete.jsonl");
+    write_600(&dir.join("incomplete.jsonl"), vec![b'a'; 150]);
+    let eof_id = root.probe_regular_file(eof_rel, deadline).unwrap().unwrap();
+    let eof_reader = root.open_range_reader(eof_rel, eof_id, deadline).unwrap();
+    let mut eof_consumed = 0_usize;
+    let eof = scan_oversized_line_end(
+        &eof_reader,
+        0,
+        0,
+        0,
+        eof_id.size,
+        Some(1024),
+        Vec::new(),
+        &mut eof_consumed,
+        512,
+        deadline,
+    )
+    .unwrap();
+    assert!(matches!(
+        eof,
+        OversizedLineScan::IncompleteAtEof {
+            next_cursor: 150,
+            scanned_bytes: 150,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn zero_dom_codex_and_pi_classification_handles_edge_cases_and_out_of_order_keys() {
+    // Pi: malformed type / non-object / trailing garbage -> Err(Unsupported)
+    for bad in [
+        b"[]".as_slice(),
+        b"{}",
+        br#"{"type":123}"#,
+        br#"{"type":"session"} extra"#,
+        b"\xff\xfe",
+    ] {
+        assert!(matches!(
+            classify_record_for_format(PI_SOURCE_FORMAT, bad),
+            Err(SessionImportError::Unsupported)
+        ));
+    }
+
+    // Pi: empty vs non-empty, thinking-only, toolCall, bashExecution, out-of-order message before type
+    let pi_thinking = concat!(
+        r#"{"message":{"role":"assistant","timestamp":1700000000000,"#,
+        r#""content":[{"type":"thinking","thinking":"deep"}]},"type":"message"}"#
+    )
+    .as_bytes();
+    let vis = classify_record_for_format(PI_SOURCE_FORMAT, pi_thinking).unwrap();
+    assert_eq!(vis.role, ObservationRole::Other);
+    assert_eq!(
+        vis.unsupported,
+        Some(UnsupportedRecordClassification::Reasoning)
+    );
+    assert!(!vis.surface_eligible);
+    assert_eq!(vis.source_time.unwrap().timestamp_us, 1_700_000_000_000_000);
+
+    let pi_tool_and_text = concat!(
+        r#"{"type":"message","timestamp":"2026-12-08T09:00:00Z","#,
+        r#""message":{"role":"assistant","content":[{"type":"thinking","thinking":"x"},"#,
+        r#"{"type":"toolCall","name":"read"},{"text":"  hi  ","type":"text"}]}}"#
+    )
+    .as_bytes();
+    let vis = classify_record_for_format(PI_SOURCE_FORMAT, pi_tool_and_text).unwrap();
+    assert_eq!(vis.role, ObservationRole::Message);
+    assert!(vis.surface_eligible && vis.unsupported.is_none());
+
+    let pi_tool_only = br#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"read"}]}}"#;
+    let vis = classify_record_for_format(PI_SOURCE_FORMAT, pi_tool_only).unwrap();
+    assert_eq!(vis.role, ObservationRole::Intent);
+    assert!(vis.surface_eligible);
+
+    let pi_bash_non_bool =
+        br#"{"type":"message","message":{"role":"bashExecution","excludeFromContext":"true"}}"#;
+    let vis = classify_record_for_format(PI_SOURCE_FORMAT, pi_bash_non_bool).unwrap();
+    assert_eq!(vis.role, ObservationRole::Result);
+    assert!(vis.surface_eligible);
+
+    let pi_bash_excluded =
+        br#"{"type":"message","message":{"role":"bashExecution","excludeFromContext":true}}"#;
+    let vis = classify_record_for_format(PI_SOURCE_FORMAT, pi_bash_excluded).unwrap();
+    assert_eq!(vis.role, ObservationRole::Result);
+    assert!(!vis.surface_eligible);
+
+    let pi_empty_branch = br#"{"type":"branch_summary","summary":"   \n\t"}"#;
+    let vis = classify_record_for_format(PI_SOURCE_FORMAT, pi_empty_branch).unwrap();
+    assert_eq!(vis.role, ObservationRole::Other);
+    assert!(!vis.surface_eligible);
+
+    let pi_custom_msg = br#"{"type":"custom_message","content":[{"type":"text","text":"note"}]}"#;
+    let vis = classify_record_for_format(PI_SOURCE_FORMAT, pi_custom_msg).unwrap();
+    assert_eq!(vis.role, ObservationRole::Other);
+    assert!(vis.surface_eligible);
+
+    // Codex: out-of-order item before type, Reasoning item with missing thread_id, bulky function_call_output
+    let codex_ooo = concat!(
+        r#"{"payload":{"item":{"content":[{"text":"hello","type":"text"}],"#,
+        r#""type":"UserMessage","id":"u1"},"turn_id":"t1","thread_id":"th1","type":"item_completed"},"#,
+        r#""type":"event_msg","timestamp":"2026-12-08T09:00:00Z"}"#
+    )
+    .as_bytes();
+    let vis = classify_record(codex_ooo).unwrap();
+    assert_eq!(vis.role, ObservationRole::Message);
+    assert!(vis.surface_eligible && vis.unsupported.is_none());
+    assert_eq!(vis.source_time.unwrap().timestamp_us, 1_796_720_400_000_000);
+
+    let codex_reasoning_missing_thread = br#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning","summary":"x"}}}"#;
+    let vis = classify_record(codex_reasoning_missing_thread).unwrap();
+    assert_eq!(
+        vis.unsupported,
+        Some(UnsupportedRecordClassification::Reasoning)
+    );
+    assert!(!vis.surface_eligible);
+
+    let codex_fco = format!(
+        r#"{{"type":"response_item","payload":{{"type":"function_call_output","call_id":"c1","output":"{}"}}}}"#,
+        "a".repeat(8192)
+    );
+    let vis = classify_record(codex_fco.as_bytes()).unwrap();
+    assert_eq!(vis.role, ObservationRole::Result);
+    assert!(!vis.surface_eligible);
 }

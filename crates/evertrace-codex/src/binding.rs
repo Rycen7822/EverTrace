@@ -4,7 +4,7 @@ use std::{
 };
 
 use evertrace_domain::ids::{RepositoryId, WorktreeId};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use thiserror::Error;
 
 pub const BINDING_PROTOCOL_REVISION: u32 = 1;
@@ -386,20 +386,118 @@ fn validate_native_host_fields(
     }
 }
 
-impl<T> NativeToolUse<T>
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeToolUseSummary {
+    pub host_kind: NativeHostKind,
+    pub cwd: String,
+    pub hook_event_name: NativeToolUseEvent,
+    pub model: String,
+    pub permission_mode: NativePermissionMode,
+    pub session_id: String,
+    pub tool_name: String,
+    pub tool_use_id: String,
+    pub transcript_path: Option<String>,
+    pub turn_id: String,
+    pub agent_id: Option<String>,
+    pub agent_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "T: Deserialize<'de>, R: Deserialize<'de>")
+)]
+struct NativeToolUseWire<T, R> {
+    #[serde(default)]
+    host_kind: NativeHostKind,
+    cwd: String,
+    hook_event_name: NativeToolUseEvent,
+    model: String,
+    permission_mode: NativePermissionMode,
+    session_id: String,
+    tool_input: T,
+    #[serde(default = "default_none", deserialize_with = "deserialize_present_opt")]
+    tool_response: Option<R>,
+    tool_name: String,
+    tool_use_id: String,
+    transcript_path: Option<String>,
+    turn_id: String,
+    agent_id: Option<String>,
+    agent_type: Option<String>,
+}
+
+fn default_none<R>() -> Option<R> {
+    None
+}
+
+fn deserialize_present_opt<'de, D, R>(deserializer: D) -> Result<Option<R>, D::Error>
+where
+    D: Deserializer<'de>,
+    R: Deserialize<'de>,
+{
+    R::deserialize(deserializer).map(Some)
+}
+
+fn parse_native_tool_use_wire<T, R>(input: &[u8]) -> Result<NativeToolUseWire<T, R>, BindingError>
 where
     T: for<'de> Deserialize<'de>,
+    R: for<'de> Deserialize<'de>,
 {
+    let wire: NativeToolUseWire<T, R> =
+        serde_json::from_slice(input).map_err(|_| BindingError::InvalidCall)?;
+    if matches!(wire.hook_event_name, NativeToolUseEvent::PostToolUse)
+        != wire.tool_response.is_some()
+    {
+        return Err(BindingError::InvalidCall);
+    }
+    Ok(wire)
+}
+
+fn validate_tool_use_fields(
+    cwd: &str,
+    model: &str,
+    session_id: &str,
+    turn_id: &str,
+    transcript_path: Option<&str>,
+    tool_use_id: &str,
+) -> Result<(), BindingError> {
+    validate_native_host_fields(cwd, model, session_id, turn_id, transcript_path)?;
+    if tool_use_id.is_empty()
+        || tool_use_id.len() > 512
+        || tool_use_id.chars().any(char::is_control)
+    {
+        Err(BindingError::InvalidAnchor)
+    } else {
+        Ok(())
+    }
+}
+
+impl NativeToolUseSummary {
     pub fn from_json(input: &[u8]) -> Result<Self, BindingError> {
-        let raw: serde_json::Value =
-            serde_json::from_slice(input).map_err(|_| BindingError::InvalidCall)?;
-        let response = raw.get("tool_response").cloned();
-        let mut value: Self = serde_json::from_value(raw).map_err(|_| BindingError::InvalidCall)?;
-        if matches!(value.hook_event_name, NativeToolUseEvent::PostToolUse) != response.is_some() {
-            return Err(BindingError::InvalidCall);
-        }
-        value.tool_response = response;
-        Ok(value)
+        let (summary, _) = Self::from_json_with_input::<IgnoredAny>(input)?;
+        Ok(summary)
+    }
+
+    pub fn from_json_with_input<T>(input: &[u8]) -> Result<(Self, T), BindingError>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        let wire = parse_native_tool_use_wire::<T, IgnoredAny>(input)?;
+        let summary = Self {
+            host_kind: wire.host_kind,
+            cwd: wire.cwd,
+            hook_event_name: wire.hook_event_name,
+            model: wire.model,
+            permission_mode: wire.permission_mode,
+            session_id: wire.session_id,
+            tool_name: wire.tool_name,
+            tool_use_id: wire.tool_use_id,
+            transcript_path: wire.transcript_path,
+            turn_id: wire.turn_id,
+            agent_id: wire.agent_id,
+            agent_type: wire.agent_type,
+        };
+        Ok((summary, wire.tool_input))
     }
 
     pub fn targets_evertrace(&self) -> bool {
@@ -408,21 +506,55 @@ where
     }
 
     pub fn validate_host_fields(&self) -> Result<(), BindingError> {
-        validate_native_host_fields(
+        validate_tool_use_fields(
             &self.cwd,
             &self.model,
             &self.session_id,
             &self.turn_id,
             self.transcript_path.as_deref(),
-        )?;
-        if self.tool_use_id.is_empty()
-            || self.tool_use_id.len() > 512
-            || self.tool_use_id.chars().any(char::is_control)
-        {
-            Err(BindingError::InvalidAnchor)
-        } else {
-            Ok(())
-        }
+            &self.tool_use_id,
+        )
+    }
+}
+
+impl<T> NativeToolUse<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    pub fn from_json(input: &[u8]) -> Result<Self, BindingError> {
+        let wire = parse_native_tool_use_wire::<T, serde_json::Value>(input)?;
+        Ok(Self {
+            host_kind: wire.host_kind,
+            cwd: wire.cwd,
+            hook_event_name: wire.hook_event_name,
+            model: wire.model,
+            permission_mode: wire.permission_mode,
+            session_id: wire.session_id,
+            tool_input: wire.tool_input,
+            tool_response: wire.tool_response,
+            tool_name: wire.tool_name,
+            tool_use_id: wire.tool_use_id,
+            transcript_path: wire.transcript_path,
+            turn_id: wire.turn_id,
+            agent_id: wire.agent_id,
+            agent_type: wire.agent_type,
+        })
+    }
+
+    pub fn targets_evertrace(&self) -> bool {
+        self.hook_event_name == NativeToolUseEvent::PreToolUse
+            && self.tool_name == CODEX_EVERTRACE_TOOL_NAME
+    }
+
+    pub fn validate_host_fields(&self) -> Result<(), BindingError> {
+        validate_tool_use_fields(
+            &self.cwd,
+            &self.model,
+            &self.session_id,
+            &self.turn_id,
+            self.transcript_path.as_deref(),
+            &self.tool_use_id,
+        )
     }
 }
 
@@ -750,5 +882,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stop.host_kind, NativeHostKind::Agy);
+    }
+
+    #[test]
+    fn native_tool_use_summary_skips_tool_response_dom_and_enforces_presence_rules() {
+        let post = serde_json::to_vec(&serde_json::json!({
+            "host_kind": "pi",
+            "cwd": "/workspace/project",
+            "hook_event_name": "PostToolUse",
+            "model": "claude-sonnet-4-5",
+            "permission_mode": "default",
+            "session_id": "019d0000-0000-7000-8000-000000000001",
+            "tool_input": {"command": "cargo test", "nested": [1, 2, {"a": true}]},
+            "tool_response": {"ok": true, "lines": ["a", "b"], "blob": "x".repeat(4096)},
+            "tool_name": "bash",
+            "tool_use_id": "call_1",
+            "transcript_path": "/tmp/transcript.jsonl",
+            "turn_id": "turn-1",
+            "agent_id": "agent-1",
+            "agent_type": null
+        }))
+        .unwrap();
+        let summary = NativeToolUseSummary::from_json(&post).unwrap();
+        summary.validate_host_fields().unwrap();
+        assert_eq!(summary.host_kind, NativeHostKind::Pi);
+        assert_eq!(summary.hook_event_name, NativeToolUseEvent::PostToolUse);
+        assert_eq!(summary.agent_id.as_deref(), Some("agent-1"));
+
+        let full = NativeToolUse::<serde_json::Value>::from_json(&post).unwrap();
+        assert!(full.tool_response.is_some());
+
+        // Null tool_response counts as present for PostToolUse and is forbidden on PreToolUse.
+        let mut post_null = serde_json::from_slice::<serde_json::Value>(&post).unwrap();
+        post_null["tool_response"] = serde_json::Value::Null;
+        let post_null_bytes = serde_json::to_vec(&post_null).unwrap();
+        assert!(NativeToolUseSummary::from_json(&post_null_bytes).is_ok());
+        assert_eq!(
+            NativeToolUse::<serde_json::Value>::from_json(&post_null_bytes)
+                .unwrap()
+                .tool_response,
+            Some(serde_json::Value::Null)
+        );
+
+        let mut post_missing = serde_json::from_slice::<serde_json::Value>(&post).unwrap();
+        post_missing
+            .as_object_mut()
+            .unwrap()
+            .remove("tool_response");
+        let post_missing_bytes = serde_json::to_vec(&post_missing).unwrap();
+        assert!(NativeToolUseSummary::from_json(&post_missing_bytes).is_err());
+        assert!(NativeToolUse::<serde_json::Value>::from_json(&post_missing_bytes).is_err());
+
+        let mut pre_with_null_resp = post_null;
+        pre_with_null_resp["hook_event_name"] = "PreToolUse".into();
+        let pre_with_null_bytes = serde_json::to_vec(&pre_with_null_resp).unwrap();
+        assert!(NativeToolUseSummary::from_json(&pre_with_null_bytes).is_err());
+        assert!(NativeToolUse::<serde_json::Value>::from_json(&pre_with_null_bytes).is_err());
+
+        // Single-pass summary + typed tool_input extraction.
+        let mcp = serde_json::to_vec(&serde_json::json!({
+            "cwd": "/workspace/project",
+            "hook_event_name": "PreToolUse",
+            "model": "gpt-5",
+            "permission_mode": "default",
+            "session_id": "session-a",
+            "tool_input": {"action":"search","workspace":"@active","input":"needle","refs":["atom:a"]},
+            "tool_name": CODEX_EVERTRACE_TOOL_NAME,
+            "tool_use_id": "tool-a",
+            "transcript_path": null,
+            "turn_id": "turn-a"
+        }))
+        .unwrap();
+        let (mcp_summary, input) =
+            NativeToolUseSummary::from_json_with_input::<TestToolInput>(&mcp).unwrap();
+        assert!(mcp_summary.targets_evertrace());
+        assert_eq!(input.action, "search");
+        assert_eq!(input.workspace, "@active");
     }
 }

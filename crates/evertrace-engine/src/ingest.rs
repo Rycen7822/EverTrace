@@ -602,7 +602,11 @@ impl EvidenceIngestor {
                         &self.algorithm_revision,
                     )?;
                 }
-                let emit_surface_dirty = verified.surface.is_none();
+                let emit_surface_dirty = verified.surface.is_none()
+                    && !evertrace_store::is_weak_session_import_observation(
+                        &verified.observation,
+                        &verified.receipt,
+                    );
                 let drafts = capture_event_drafts_inner(
                     &verified,
                     digest,
@@ -1845,8 +1849,8 @@ mod tests {
         writer_all.shutdown().await.unwrap();
         task_all.await.unwrap().unwrap();
 
-        // Verify EvidenceSurface DirtyTarget was elided for the 3 surfaced records and emitted
-        // only for the 1 unsurfaced record (idx = 2).
+        // Verify EvidenceSurface DirtyTarget was elided for all weak session-import records,
+        // including the unsurfaced record (idx = 2, surface_eligible = false).
         let journal_all = evertrace_store::JournalWriter::open(&data_all)
             .await
             .unwrap()
@@ -1862,7 +1866,7 @@ mod tests {
                 )
             })
             .count();
-        assert_eq!(surface_dirty_count, 1);
+        assert_eq!(surface_dirty_count, 0);
 
         // Mid-stream resume across two fresh EvidenceIngestor instances must yield identical watermark.
         let dir_split =

@@ -29,13 +29,13 @@ function truncateUtf8(text: string, maxBytes: number): string {
   if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end -= 1;
   return text.slice(0, end);
 }
-function boundJsonValue(value: unknown, maxBytes: number): unknown {
+function serializeBoundedToolInput(value: unknown, maxBytes: number): string {
   const safe = value === undefined ? {} : value;
   try {
     const serialized = JSON.stringify(safe);
-    if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") <= maxBytes) return safe;
-    return { _truncated: true, preview: truncateUtf8(serialized ?? "", Math.max(0, maxBytes - 128)) };
-  } catch { return { _truncated: true }; }
+    if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") <= maxBytes) return serialized;
+    return JSON.stringify({ _truncated: true, preview: truncateUtf8(serialized ?? "", Math.max(0, maxBytes - 128)) });
+  } catch { return '{"_truncated":true}'; }
 }
 function readRecoveryPolicy(): { active: boolean; timeoutMs: number } {
   const inactive = { active: false, timeoutMs: 0 };
@@ -164,7 +164,8 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
       }
       payload = serialized;
     } else {
-      payload = { ...envelope, tool_input: boundJsonValue(event.input, MAX_TOOL_INPUT_BYTES) };
+      const toolInputJson = serializeBoundedToolInput(event.input, MAX_TOOL_INPUT_BYTES);
+      payload = `${JSON.stringify(envelope).slice(0, -1)},"tool_input":${toolInputJson}}`;
     }
     return recoveryDecision(invokeHook(payload, timeoutMs)) ?? undefined;
   });

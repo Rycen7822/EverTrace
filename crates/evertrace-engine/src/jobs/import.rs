@@ -13,7 +13,8 @@ use std::{
 
 use evertrace_capture::{
     CasStore, ConfinedFileIdentity, ConfinedReadError, ConfinedRoot, DeviceKey, DeviceKeyStore,
-    MaintenanceFence, RuntimeSnapshot, SpoolRecord, prepare_external_indexed_record,
+    MaintenanceFence, RuntimeSnapshot, SpoolRecord, confined_read::ConfinedRangeReader,
+    prepare_external_indexed_record,
 };
 use evertrace_codex::CodexCapabilities;
 use evertrace_domain::{
@@ -36,10 +37,11 @@ use crate::{
     EvidenceIngestor, WriterHandle,
     repository::SESSION_ROOT_PROBE_BUDGET,
     session_import::{
-        AGY_SOURCE_FORMAT, ClosedFenceScanCache, MAX_RECORD_BYTES, PI_SOURCE_FORMAT,
-        ProspectiveWatermarkState, identity_mtime_us, preflight_import_context_with_fence_scans,
-        qualified_roots_for_kind, session_root_kind_for_format, session_source_fingerprint,
-        source_ids_from_relative, source_ingest_read_allowed,
+        AGY_SOURCE_FORMAT, ClosedFenceScanCache, MAX_RECORD_BYTES, NormalizedSessionHeader,
+        PI_SOURCE_FORMAT, ProspectiveWatermarkState, identity_mtime_us,
+        preflight_import_context_with_fence_scans, qualified_roots_for_kind,
+        session_root_kind_for_format, session_source_fingerprint, source_header_current_in_root,
+        source_ids_from_relative, source_ingest_read_allowed_with_header,
     },
 };
 
@@ -51,7 +53,7 @@ use self::{
         MAX_OVERSIZED_PI_RECORD_BYTES, OversizedLineScan, OversizedScanState, OversizedScanTracker,
         ResumedOversizedScan, scan_oversized_line_end, tail_anchor_slice,
     },
-    pi_fork::{PiForkPrefixState, load_pi_fork_prefix_state},
+    pi_fork::{PiForkPrefixCache, PiForkPrefixState, load_pi_fork_prefix_state},
 };
 
 const CHUNK_BYTES: usize = 128 * 1024;
@@ -100,6 +102,7 @@ pub struct SessionImportWorker {
     next_body: Arc<Mutex<BTreeMap<String, ImportRangeKind>>>,
     oversized: Arc<Mutex<OversizedScanTracker>>,
     closed_fence_scans: Arc<Mutex<ClosedFenceScanCache>>,
+    pi_fork_cache: Arc<Mutex<PiForkPrefixCache>>,
     next_session: Arc<Mutex<Option<String>>>,
     operation_config: Option<Arc<evertrace_domain::config::EffectiveConfig>>,
     config: Option<Arc<crate::ConfigReloadService>>,
@@ -151,12 +154,12 @@ struct CheckpointScanOutput {
     eof: bool,
     pending_oversized: Option<OversizedScanState>,
     eof_oversized: Option<OversizedScanState>,
+    fork_verified_until: Option<u64>,
+    fork_exited_at: Option<u64>,
 }
 
 struct CheckpointScanner<'a> {
-    root: &'a ConfinedRoot,
-    range_reader: &'a evertrace_capture::confined_read::ConfinedRangeReader<'a>,
-    relative: &'a Path,
+    range_reader: &'a ConfinedRangeReader<'a>,
     identity: ConfinedFileIdentity,
     current: &'a SessionImportCurrent,
     import_range_end: u64,
@@ -205,9 +208,7 @@ impl CheckpointScanner<'_> {
         tail_anchor: Vec<u8>,
     ) -> Result<bool, SessionImportError> {
         match scan_oversized_line_end(
-            self.root,
-            self.relative,
-            self.identity,
+            self.range_reader,
             line_start,
             buffered_len,
             scan_cursor,
@@ -265,6 +266,7 @@ impl CheckpointScanner<'_> {
 
     fn resume_oversized(&mut self, saved: OversizedScanState) -> Result<(), SessionImportError> {
         if let Some(prefix) = self.fork_prefix.as_mut() {
+            prefix.exited_at.get_or_insert(saved.line_start);
             prefix.in_prefix = false;
         }
         if self.run_oversized_scan(
@@ -335,6 +337,7 @@ impl CheckpointScanner<'_> {
                         return Err(SessionImportError::Unsupported);
                     }
                     if let Some(prefix) = self.fork_prefix.as_mut() {
+                        prefix.exited_at.get_or_insert(line_start);
                         prefix.in_prefix = false;
                     }
                     if self
@@ -360,8 +363,8 @@ impl CheckpointScanner<'_> {
                     && let Some(prefix) = self.fork_prefix.as_mut()
                     && prefix.in_prefix
                 {
-                    if evertrace_pi::session_import::extract_entry_id(line)
-                        .is_some_and(|id| prefix.parent_ids.contains(&id))
+                    if evertrace_pi::session_import::extract_entry_id_cow(line)
+                        .is_some_and(|id| prefix.parent_ids.contains(id.as_ref()))
                     {
                         if self
                             .batch
@@ -369,11 +372,13 @@ impl CheckpointScanner<'_> {
                         {
                             break;
                         }
+                        prefix.verified_until = line_end;
                         extend_span(&mut self.skipped_span, line_start, line_end);
                         used = end + 1;
                         continue;
                     }
                     prefix.in_prefix = false;
+                    prefix.exited_at.get_or_insert(line_start);
                     if self
                         .batch
                         .flush_skipped_span(&mut self.skipped_span, "fork_prefix_dedup")?
@@ -399,6 +404,12 @@ impl CheckpointScanner<'_> {
                         }
                         self.batch
                             .push_record(line, line_start, line_end, visibility)?;
+                        if line_start == 0
+                            && let Some(prefix) = self.fork_prefix.as_mut()
+                            && prefix.in_prefix
+                        {
+                            prefix.verified_until = prefix.verified_until.max(line_end);
+                        }
                     }
                     Err(SessionImportError::Unsupported)
                         if self.allow_record_gaps && line_start > 0 =>
@@ -448,11 +459,16 @@ impl CheckpointScanner<'_> {
                     continue;
                 }
             }
-            if self.pending.len() > MAX_RECORD_BYTES {
+            while !self.batch.is_full()
+                && Instant::now() < self.deadline
+                && self.pending.len() > MAX_RECORD_BYTES
+                && !self.pending[..=MAX_RECORD_BYTES].contains(&b'\n')
+            {
                 if !self.allow_record_gaps {
                     return Err(SessionImportError::Unsupported);
                 }
                 if let Some(prefix) = self.fork_prefix.as_mut() {
+                    prefix.exited_at.get_or_insert(self.pending_start);
                     prefix.in_prefix = false;
                 }
                 if self
@@ -464,13 +480,45 @@ impl CheckpointScanner<'_> {
                 {
                     break;
                 }
-                let line_start = self.pending_start;
-                let buffered_len =
-                    u64::try_from(self.pending.len()).map_err(|_| SessionImportError::Budget)?;
-                let initial_tail = tail_anchor_slice(&self.pending);
-                self.pending.clear();
-                if !self.run_oversized_scan(line_start, buffered_len, self.cursor, initial_tail)? {
-                    break;
+                if let Some(rel_end) = self.pending[MAX_RECORD_BYTES + 1..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                {
+                    let end = MAX_RECORD_BYTES + 1 + rel_end;
+                    let line_start = self.pending_start;
+                    let line_end = line_start
+                        .checked_add(
+                            u64::try_from(end + 1).map_err(|_| SessionImportError::Budget)?,
+                        )
+                        .ok_or(SessionImportError::Budget)?;
+                    if self
+                        .oversized_record_cap
+                        .is_some_and(|cap| line_end.saturating_sub(line_start) > cap)
+                    {
+                        return Err(SessionImportError::Unsupported);
+                    }
+                    self.batch.push_record_gap(
+                        line_start,
+                        line_end,
+                        "oversized_record",
+                        UnsupportedRecordClassification::Binary,
+                    )?;
+                    self.pending.drain(..=end);
+                    self.pending_start = line_end;
+                } else {
+                    let line_start = self.pending_start;
+                    let buffered_len = u64::try_from(self.pending.len())
+                        .map_err(|_| SessionImportError::Budget)?;
+                    let initial_tail = tail_anchor_slice(&self.pending);
+                    self.pending.clear();
+                    if !self.run_oversized_scan(
+                        line_start,
+                        buffered_len,
+                        self.cursor,
+                        initial_tail,
+                    )? {
+                        break;
+                    }
                 }
             }
             self.eof = self.cursor == self.import_range_end && !self.pending.contains(&b'\n');
@@ -488,6 +536,10 @@ impl CheckpointScanner<'_> {
         let _ = self
             .batch
             .flush_skipped_span(&mut self.noise_span, "indexed_noise_span")?;
+        let (fork_verified_until, fork_exited_at) = match self.fork_prefix {
+            Some(prefix) => (Some(prefix.verified_until), prefix.exited_at),
+            None => (None, None),
+        };
         Ok(CheckpointScanOutput {
             records: self.batch.records,
             pending_start: self.pending_start,
@@ -496,6 +548,8 @@ impl CheckpointScanner<'_> {
             eof: self.eof,
             pending_oversized: self.pending_oversized,
             eof_oversized: self.eof_oversized,
+            fork_verified_until,
+            fork_exited_at,
         })
     }
 }
@@ -544,6 +598,7 @@ impl SessionImportWorker {
             next_body: Arc::new(Mutex::new(BTreeMap::new())),
             oversized: Arc::new(Mutex::new(OversizedScanTracker::default())),
             closed_fence_scans: Arc::new(Mutex::new(ClosedFenceScanCache::default())),
+            pi_fork_cache: Arc::new(Mutex::new(PiForkPrefixCache::default())),
             #[cfg(test)]
             terminal_handoff_pause: None,
             next_session: Arc::new(Mutex::new(None)),
@@ -646,7 +701,7 @@ impl SessionImportWorker {
                 completed: false,
             }));
         }
-        let (root, relative, identity) = match self.authorized_source(
+        let (root, relative, identity, header) = match self.authorized_source(
             &report,
             &context,
             Instant::now() + SESSION_ROOT_PROBE_BUDGET,
@@ -665,6 +720,7 @@ impl SessionImportWorker {
                 self.next_body.lock().await.remove(session_id);
                 self.oversized.lock().await.clear_session(session_id);
                 self.clear_closed_fence_scan(session_id).await;
+                self.pi_fork_cache.lock().await.clear_session(session_id);
                 return Err(error);
             }
         };
@@ -719,6 +775,7 @@ impl SessionImportWorker {
                     current,
                     &root,
                     &relative,
+                    &reader,
                     identity,
                     offset,
                     import_range.end,
@@ -754,16 +811,20 @@ impl SessionImportWorker {
         let maintenance = fence
             .shared()
             .map_err(|_| SessionImportError::Persistence)?;
-        let fork_prefix = if is_pi {
+        let fork_prefix = if is_pi && header.has_parent_session && resumed_scan.is_none() {
             load_pi_fork_prefix_state(
                 &self.writer,
                 &report,
                 &context,
                 &root,
                 &relative,
+                &reader,
                 identity,
+                &header,
+                &scan_key,
                 offset,
                 deadline,
+                &self.pi_fork_cache,
             )
             .await
         } else {
@@ -779,9 +840,7 @@ impl SessionImportWorker {
             },
         )?;
         let mut scanner = CheckpointScanner {
-            root: &root,
             range_reader: &reader,
-            relative: &relative,
             identity,
             current,
             import_range_end: import_range.end,
@@ -1018,6 +1077,14 @@ impl SessionImportWorker {
         if confirmed_end != scanned.pending_start || confirmed_digest.is_none() {
             return Err(SessionImportError::Persistence);
         }
+        if scanned.fork_verified_until.is_some() || scanned.fork_exited_at.is_some() {
+            self.pi_fork_cache.lock().await.record_progress(
+                &scan_key,
+                confirmed_end,
+                scanned.fork_verified_until,
+                scanned.fork_exited_at,
+            );
+        }
         if allow_record_gaps {
             self.oversized.lock().await.remove(&scan_key);
         }
@@ -1106,6 +1173,7 @@ impl SessionImportWorker {
                 Ok(_) => {
                     self.oversized.lock().await.clear_session(&sid);
                     self.clear_closed_fence_scan(&sid).await;
+                    self.pi_fork_cache.lock().await.clear_session(&sid);
                 }
                 Err(_) => return Err(SessionImportError::Persistence),
             }
@@ -1140,7 +1208,7 @@ impl SessionImportWorker {
                                         &ctx,
                                         Instant::now() + SESSION_ROOT_PROBE_BUDGET,
                                     )
-                                    .is_ok_and(|(_, _, current_id)| current_id != state.identity)
+                                    .is_ok_and(|(_, _, current_id, _)| current_id != state.identity)
                                 });
                             if changed && seen_sessions.insert(sid) {
                                 contexts.push((ctx, false));
@@ -1149,6 +1217,7 @@ impl SessionImportWorker {
                         Ok(_) => {
                             self.oversized.lock().await.clear_session(&sid);
                             self.clear_closed_fence_scan(&sid).await;
+                            self.pi_fork_cache.lock().await.clear_session(&sid);
                         }
                         Err(_) => return Err(SessionImportError::Persistence),
                     }
@@ -1341,7 +1410,7 @@ impl SessionImportWorker {
         {
             return Err(SessionImportError::Changed);
         }
-        let (root, fresh_relative, fresh_identity) = self.authorized_source(
+        let (root, fresh_relative, fresh_identity, _) = self.authorized_source(
             &report,
             &checked,
             lease
@@ -1374,6 +1443,10 @@ impl SessionImportWorker {
             .await
             .clear_session(&expected.source_key());
         self.clear_closed_fence_scan(&expected.source_key()).await;
+        self.pi_fork_cache
+            .lock()
+            .await
+            .clear_session(&expected.source_key());
         root.revalidate_file(&fresh_relative, fresh_identity)
             .map_err(map_source_read)?;
         Ok(())
@@ -1576,6 +1649,10 @@ impl SessionImportWorker {
             .await
             .clear_session(&current.source_key());
         self.clear_closed_fence_scan(&current.source_key()).await;
+        self.pi_fork_cache
+            .lock()
+            .await
+            .clear_session(&current.source_key());
         Ok(())
     }
 
@@ -1590,6 +1667,7 @@ impl SessionImportWorker {
         current: &SessionImportCurrent,
         root: &ConfinedRoot,
         relative: &Path,
+        reader: &ConfinedRangeReader<'_>,
         identity: ConfinedFileIdentity,
         offset: u64,
         range_end: u64,
@@ -1618,15 +1696,10 @@ impl SessionImportWorker {
                     .next_cursor
                     .checked_sub(state.tail_anchor.len() as u64)
                     .ok_or(SessionImportError::Changed)?;
-                let anchor = root
-                    .read_range(
-                        relative,
-                        identity,
-                        anchor_start,
-                        state.tail_anchor.len(),
-                        deadline,
-                    )
+                let anchor = reader
+                    .read_range(anchor_start, state.tail_anchor.len(), deadline)
                     .map_err(map_source_read)?;
+                reader.revalidate(deadline).map_err(map_source_read)?;
                 if anchor.bytes != state.tail_anchor {
                     self.mark_source_replaced(current, identity).await?;
                     return Err(SessionImportError::Changed);
@@ -1700,6 +1773,10 @@ impl SessionImportWorker {
                 .await
                 .clear_session(&current.source_key());
             self.clear_closed_fence_scan(&current.source_key()).await;
+            self.pi_fork_cache
+                .lock()
+                .await
+                .clear_session(&current.source_key());
         }
         Ok(())
     }
@@ -1788,7 +1865,15 @@ impl SessionImportWorker {
         report: &CodexCapabilities,
         context: &SessionImportContext,
         deadline: Instant,
-    ) -> Result<(ConfinedRoot, PathBuf, ConfinedFileIdentity), SessionImportError> {
+    ) -> Result<
+        (
+            ConfinedRoot,
+            PathBuf,
+            ConfinedFileIdentity,
+            NormalizedSessionHeader,
+        ),
+        SessionImportError,
+    > {
         let current = &context.current;
         if context.repository_purged
             || !matches!(
@@ -1849,10 +1934,12 @@ impl SessionImportWorker {
             0 => return Err(saw_other_error.unwrap_or(SessionImportError::Changed)),
             _ => return Err(SessionImportError::Changed),
         };
-        if !source_ingest_read_allowed(report, context, deadline) {
+        let header = source_header_current_in_root(root_kind, &root, current, identity, deadline)
+            .ok_or(SessionImportError::Unavailable)?;
+        if !source_ingest_read_allowed_with_header(report, context, Some(&header), deadline) {
             return Err(SessionImportError::Unavailable);
         }
-        Ok((root, relative, identity))
+        Ok((root, relative, identity, header))
     }
 }
 

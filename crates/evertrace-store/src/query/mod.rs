@@ -10,9 +10,9 @@ pub use derive::{
     scoped_procedure_usage_root, scoped_research_source,
 };
 pub(crate) use derive::{
-    exact_identifier_row_with_payload, should_index_surface_for_search, surface_row,
-    wiki_search_row_from_atoms,
+    closed_episode_search_row, exact_identifier_row_with_payload, should_index_surface_for_search,
+    surface_row, wiki_search_row_from_atoms,
 };
 pub(crate) use projection::derive_l0002_from_store_state;
 pub use projection::{L0002ProjectionSnapshot, derive_l0002_projections, object_projection_hash};
-pub(crate) use relation_assembly::{add_semantic, index_typed_ids};
+pub(crate) use relation_assembly::{add_semantic, index_typed_ids, is_typed_id_str};

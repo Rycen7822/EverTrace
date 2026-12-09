@@ -175,8 +175,9 @@ pub(crate) struct ColdBacking {
     cache_epoch: AtomicU64,
     session_episodes_cache: BoundedLru<SessionEpisodesCacheKey, SessionEpisodesCacheVal, 2>,
     archive_scopes_cache: BoundedLru<ArchiveScopesCacheKey, ArchiveScopesCacheVal, 16>,
-    seg_receipts_cache: BoundedLru<SegReceiptsCacheKey, Arc<Mutex<SegReceiptsCacheVal>>, 32>,
+    seg_receipts_cache: BoundedLru<SegReceiptsCacheKey, Arc<Mutex<SegReceiptsCacheVal>>, 512>,
     idle_summary_cache: Mutex<Option<IdleSummaryDbCache>>,
+    distinct_sessions_cache: Mutex<Option<(u64, u64, Vec<String>)>>,
 }
 
 impl ColdBacking {
@@ -190,6 +191,7 @@ impl ColdBacking {
             archive_scopes_cache: BoundedLru::new(),
             seg_receipts_cache: BoundedLru::new(),
             idle_summary_cache: Mutex::new(None),
+            distinct_sessions_cache: Mutex::new(None),
         })
     }
 
@@ -199,6 +201,9 @@ impl ColdBacking {
         self.archive_scopes_cache.clear();
         self.seg_receipts_cache.clear();
         if let Ok(mut guard) = self.idle_summary_cache.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.distinct_sessions_cache.lock() {
             *guard = None;
         }
     }
@@ -262,7 +267,7 @@ impl ColdBacking {
                 .map_err(|_| StoreError::Io)?;
             conn.set_prepared_statement_cache_capacity(64);
             conn.execute_batch(
-                "PRAGMA query_only = ON; PRAGMA cache_size = -8192; \
+                "PRAGMA query_only = ON; PRAGMA cache_size = -32768; \
                  PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;",
             )
             .map_err(|_| StoreError::Io)?;
@@ -1171,6 +1176,19 @@ impl ColdFactMap<SourceReceipt> {
             return sessions.into_iter().collect();
         }
         if let Some(backing) = &self.backing {
+            let epoch = backing.cache_epoch.load(Ordering::SeqCst);
+            let version = self.version();
+            let cached = backing
+                .distinct_sessions_cache
+                .lock()
+                .ok()
+                .and_then(|guard| match guard.as_ref() {
+                    Some((ep, ver, vals)) if *ep == epoch && *ver == version => Some(vals.clone()),
+                    _ => None,
+                });
+            if let Some(cached_sessions) = cached {
+                return cached_sessions;
+            }
             let _ = backing.with_conn(|conn| {
                 let mut stmt = conn
                     .prepare_cached(
@@ -1187,6 +1205,18 @@ impl ColdFactMap<SourceReceipt> {
                 }
                 Ok(())
             });
+            for (receipt, _) in self.overlay.values().flatten() {
+                if !receipt.source_session_ref.trim().is_empty() {
+                    sessions.insert(receipt.source_session_ref.clone());
+                }
+            }
+            let list: Vec<String> = sessions.into_iter().collect();
+            if backing.cache_epoch.load(Ordering::SeqCst) == epoch
+                && let Ok(mut guard) = backing.distinct_sessions_cache.lock()
+            {
+                *guard = Some((epoch, version, list.clone()));
+            }
+            return list;
         }
         for (receipt, _) in self.overlay.values().flatten() {
             if !receipt.source_session_ref.trim().is_empty() {

@@ -22,6 +22,11 @@ fn causal_seq(endpoint_seqs: &BTreeMap<String, u64>, source: &str, target: &str)
         .unwrap_or(0)
 }
 
+pub(crate) fn is_typed_id_str(value: &str) -> bool {
+    evertrace_domain::ids::AnyPublicId::from_str(value).is_ok()
+        || evertrace_domain::revision::RevisionId::from_str(value).is_ok()
+}
+
 pub(crate) fn index_typed_ids<T: serde::Serialize + ?Sized>(
     payload: &T,
     source_event_seq: u64,
@@ -29,10 +34,7 @@ pub(crate) fn index_typed_ids<T: serde::Serialize + ?Sized>(
 ) -> Result<(), StoreError> {
     fn visit(value: &serde_json::Value, seq: u64, out: &mut BTreeMap<String, u64>) {
         match value {
-            serde_json::Value::String(value)
-                if evertrace_domain::ids::AnyPublicId::from_str(value).is_ok()
-                    || evertrace_domain::revision::RevisionId::from_str(value).is_ok() =>
-            {
+            serde_json::Value::String(value) if is_typed_id_str(value) => {
                 out.entry(value.clone())
                     .and_modify(|current| *current = (*current).max(seq))
                     .or_insert(seq);

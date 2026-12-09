@@ -1,6 +1,8 @@
-use std::{collections::BTreeMap, path::Path, time::Instant};
+use std::{collections::BTreeMap, time::Instant};
 
-use evertrace_capture::{ConfinedFileIdentity, ConfinedReadError, ConfinedRoot};
+use evertrace_capture::{
+    ConfinedFileIdentity, ConfinedReadError, confined_read::ConfinedRangeReader,
+};
 use evertrace_domain::evidence::SourceRevision;
 use evertrace_store::SessionImportCurrent;
 
@@ -223,9 +225,7 @@ fn update_tail_anchor(tail_anchor: &mut Vec<u8>, chunk: &[u8]) {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn scan_oversized_line_end(
-    root: &ConfinedRoot,
-    relative: &Path,
-    identity: ConfinedFileIdentity,
+    reader: &ConfinedRangeReader<'_>,
     line_start: u64,
     buffered_len: u64,
     mut cursor: u64,
@@ -253,7 +253,7 @@ pub(super) fn scan_oversized_line_end(
             .min(budget_remaining)
             .min(usize::try_from(range_end - cursor).map_err(|_| SessionImportError::Budget)?);
         let chunk_start = cursor;
-        let chunk = match root.read_range(relative, identity, cursor, max_len, deadline) {
+        let chunk = match reader.read_range(cursor, max_len, deadline) {
             Ok(chunk) => chunk,
             Err(ConfinedReadError::Deadline) => {
                 return Ok(OversizedLineScan::Paused {
@@ -274,6 +274,16 @@ pub(super) fn scan_oversized_line_end(
                 .ok_or(SessionImportError::Budget)?;
             if max_record_bytes.is_some_and(|limit| line_end.saturating_sub(line_start) > limit) {
                 return Err(SessionImportError::Unsupported);
+            }
+            if let Err(error) = reader.revalidate(deadline) {
+                if matches!(error, ConfinedReadError::Deadline) {
+                    return Ok(OversizedLineScan::Paused {
+                        next_cursor: chunk_start,
+                        scanned_bytes: total_len,
+                        tail_anchor,
+                    });
+                }
+                return Err(map_source_read(error));
             }
             return Ok(OversizedLineScan::Found {
                 line_end,

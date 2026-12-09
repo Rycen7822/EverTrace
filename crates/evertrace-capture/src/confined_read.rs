@@ -325,12 +325,27 @@ impl ConfinedRoot {
         if components.is_empty() {
             return Err(ConfinedReadError::InvalidPath);
         }
+        let process_fd = open(
+            "/proc/self",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| ConfinedReadError::Io)?;
+        let process = fstat(&process_fd).map_err(|_| ConfinedReadError::Io)?;
         let mut current = open(
             "/",
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|_| ConfinedReadError::Io)?;
+        let mut private = false;
+        if external_source {
+            validate_external_ancestor(
+                &fstat(&current).map_err(|_| ConfinedReadError::Io)?,
+                process.st_uid,
+                &mut private,
+            )?;
+        }
         let mut locator_chain = Vec::with_capacity(components.len());
         for component in &components {
             let next = openat(
@@ -344,21 +359,18 @@ impl ConfinedRoot {
             if FileType::from_raw_mode(opened.st_mode) != FileType::Directory {
                 return Err(ConfinedReadError::UnsupportedType);
             }
+            if external_source {
+                validate_external_ancestor(&opened, process.st_uid, &mut private)?;
+            }
             locator_chain.push((component.clone(), identity(&opened)?));
             current = next;
         }
         let fd = current;
         let opened = fstat(&fd).map_err(|_| ConfinedReadError::Io)?;
-        let process_fd = open(
-            "/proc/self",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| ConfinedReadError::Io)?;
-        let process = fstat(&process_fd).map_err(|_| ConfinedReadError::Io)?;
         if FileType::from_raw_mode(opened.st_mode) != FileType::Directory
             || opened.st_uid != process.st_uid
             || opened.st_mode & 0o022 != 0
+            || (external_source && !private)
         {
             return Err(ConfinedReadError::UnsupportedType);
         }
@@ -372,7 +384,11 @@ impl ConfinedRoot {
             external_source,
         };
         if external_source {
-            result.revalidate_stable()?;
+            let current = statat(CWD, &result.locator, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| ConfinedReadError::Io)?;
+            if !result.matches_root(&current)? {
+                return Err(ConfinedReadError::Changed);
+            }
         }
         Ok(result)
     }
@@ -684,6 +700,13 @@ impl ConfinedRoot {
         let bound = max_record_bytes
             .checked_add(1)
             .ok_or(ConfinedReadError::Arithmetic)?;
+        if *remaining == 0 {
+            return Err(ConfinedReadError::LimitExceeded {
+                kind: ConfinedLimitKind::Bundle,
+                metadata: ConfinedFileMetadata { identity: expected },
+            });
+        }
+        let reader = self.open_range_reader(relative, expected, deadline)?;
         let mut bytes = Vec::new();
         loop {
             let record_remaining = bound - bytes.len();
@@ -699,11 +722,11 @@ impl ConfinedRoot {
                     metadata: ConfinedFileMetadata { identity: expected },
                 });
             }
-            let chunk = self.read_range(relative, expected, bytes.len() as u64, limit, deadline)?;
+            let chunk = reader.read_range(bytes.len() as u64, limit, deadline)?;
             *remaining -= chunk.bytes.len();
             if let Some(newline) = chunk.bytes.iter().position(|byte| *byte == b'\n') {
                 bytes.extend_from_slice(&chunk.bytes[..newline]);
-                check_deadline(deadline)?;
+                reader.revalidate(deadline)?;
                 return Ok(bytes);
             }
             if bytes.len() + chunk.bytes.len() > max_record_bytes {
@@ -918,8 +941,6 @@ impl ConfinedRoot {
         let mut opened = Vec::with_capacity(components.len());
         for (index, component) in components.iter().enumerate() {
             check_deadline(deadline)?;
-            let entry = statat(current, *component, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|_| ConfinedReadError::Io)?;
             let next = openat(
                 current,
                 *component,
@@ -928,9 +949,8 @@ impl ConfinedRoot {
             )
             .map_err(map_open_error)?;
             let stat = fstat(&next).map_err(|_| ConfinedReadError::Io)?;
-            self.validate_external_entry(&entry)?;
             self.validate_external_entry(&stat)?;
-            if identity(&entry)? != identities[index] || identity(&stat)? != identities[index] {
+            if identity(&stat)? != identities[index] {
                 return Err(ConfinedReadError::Changed);
             }
             opened.push(next);
@@ -1144,8 +1164,6 @@ impl ConfinedRoot {
             )?;
         }
         for (component, expected_identity) in expected {
-            let entry = statat(&current, component, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|_| ConfinedReadError::Io)?;
             let next = openat(
                 &current,
                 component,
@@ -1155,12 +1173,9 @@ impl ConfinedRoot {
             .map_err(map_open_error)?;
             let opened = fstat(&next).map_err(|_| ConfinedReadError::Io)?;
             if self.external_source {
-                validate_external_ancestor(&entry, self.owner, &mut private)?;
                 validate_external_ancestor(&opened, self.owner, &mut private)?;
             }
-            if !same_file_identity(&identity(&entry)?, expected_identity)
-                || !same_file_identity(&identity(&opened)?, expected_identity)
-            {
+            if !same_file_identity(&identity(&opened)?, expected_identity) {
                 return Err(ConfinedReadError::Changed);
             }
             current = next;

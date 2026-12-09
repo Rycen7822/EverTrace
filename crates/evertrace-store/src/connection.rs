@@ -176,14 +176,32 @@ struct ReadHandleInner {
     vector_index: std::sync::RwLock<Option<SharedVectorIndex>>,
     standalone_vector_index: std::sync::RwLock<Option<crate::vector_index::ZvecVectorIndex>>,
     pool: Mutex<Vec<SqliteConnection>>,
+    hot_boot_cache: Mutex<Option<HotBootCache>>,
     incarnation: AtomicU64,
     commit_epoch: AtomicU64,
+}
+
+struct HotBootCache {
+    incarnation: u64,
+    commit_epoch: u64,
+    frontier: u64,
+    rows_by_id: std::collections::BTreeMap<String, crate::ObjectRow>,
+}
+
+fn is_hot_boot_row_id(row_id: &str) -> bool {
+    !row_id.starts_with("object:evidence:source_observation:")
+        && !row_id.starts_with("object:evidence:source_receipt:")
+        && !row_id.starts_with("projection:evidence_surface:")
+        && !row_id.starts_with("runtime:dirty:")
 }
 
 impl ReadHandleInner {
     fn drain_pool(&self) {
         if let Ok(mut pool) = self.pool.lock() {
             pool.clear();
+        }
+        if let Ok(mut cache) = self.hot_boot_cache.lock() {
+            *cache = None;
         }
     }
 
@@ -348,6 +366,7 @@ impl StoreReadHandle {
                 vector_index: std::sync::RwLock::new(None),
                 standalone_vector_index: std::sync::RwLock::new(None),
                 pool: Mutex::new(Vec::with_capacity(READ_POOL_CAP)),
+                hot_boot_cache: Mutex::new(None),
                 incarnation: AtomicU64::new(0),
                 commit_epoch: AtomicU64::new(0),
             }),
@@ -417,9 +436,133 @@ impl StoreReadHandle {
     }
 
     pub(crate) fn note_commit_epoch(&self, commit_epoch: u64) {
+        if let Ok(mut cache) = self.inner.hot_boot_cache.lock() {
+            *cache = None;
+        }
         self.inner
             .commit_epoch
             .store(commit_epoch, Ordering::SeqCst);
+    }
+
+    pub(crate) fn note_incremental_commit_epoch(
+        &self,
+        commit_epoch: u64,
+        frontier: u64,
+        objects: &[crate::ObjectRow],
+        deleted_object_ids: &[String],
+    ) {
+        if let Ok(mut cache) = self.inner.hot_boot_cache.lock() {
+            let incarnation = self.inner.incarnation.load(Ordering::SeqCst);
+            if let Some(entry) = cache.as_mut()
+                && entry.incarnation == incarnation
+                && entry.frontier < frontier
+            {
+                for row_id in deleted_object_ids {
+                    if is_hot_boot_row_id(row_id) {
+                        entry.rows_by_id.remove(row_id);
+                    }
+                }
+                for obj in objects {
+                    if is_hot_boot_row_id(&obj.row_id) {
+                        entry.rows_by_id.insert(obj.row_id.clone(), obj.clone());
+                    }
+                }
+                entry.commit_epoch = commit_epoch;
+                entry.frontier = frontier;
+            } else {
+                *cache = None;
+            }
+        }
+        self.inner
+            .commit_epoch
+            .store(commit_epoch, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn try_cached_project_current(
+        &self,
+    ) -> Result<Option<crate::projections::CurrentFacts>, crate::StoreError> {
+        let _fence = Arc::clone(&self.inner.fence).read_owned().await;
+        let identity = self.bound_identity()?;
+        if !identity.writer_bound {
+            return Ok(None);
+        }
+        let epoch_before = self.inner.commit_epoch.load(Ordering::SeqCst);
+        let state_arc = self
+            .inner
+            .state
+            .read()
+            .map_err(|_| crate::StoreError::StoreCorrupt)?
+            .clone();
+        let Some(state_arc) = state_arc else {
+            return Ok(None);
+        };
+        let guard = state_arc
+            .read()
+            .map_err(|_| crate::StoreError::StoreCorrupt)?;
+        if !guard.has_no_scope_purges() || !guard.has_no_deleted_support_contracts() {
+            return Ok(None);
+        }
+        let frontier = guard.committed_frontier();
+        let cached_rows = {
+            let cache = self
+                .inner
+                .hot_boot_cache
+                .lock()
+                .map_err(|_| crate::StoreError::StoreCorrupt)?;
+            match cache.as_ref() {
+                Some(entry)
+                    if entry.incarnation == identity.incarnation
+                        && entry.commit_epoch == epoch_before
+                        && entry.frontier == frontier =>
+                {
+                    Some(entry.rows_by_id.values().cloned().collect::<Vec<_>>())
+                }
+                _ => None,
+            }
+        };
+        let Some(rows) = cached_rows else {
+            return Ok(None);
+        };
+        let epoch_after = self.inner.commit_epoch.load(Ordering::SeqCst);
+        if epoch_before != epoch_after
+            || self.inner.incarnation.load(Ordering::SeqCst) != identity.incarnation
+        {
+            return Ok(None);
+        }
+        crate::projections::CurrentFacts::from_state_and_other_rows(frontier, rows, &guard)
+            .map(Some)
+    }
+
+    pub(crate) fn store_hot_boot_cache(
+        &self,
+        identity: ReadBinding,
+        frontier: u64,
+        rows: Vec<crate::ObjectRow>,
+    ) {
+        if !identity.writer_bound {
+            return;
+        }
+        let epoch = self.inner.commit_epoch.load(Ordering::SeqCst);
+        if self.inner.incarnation.load(Ordering::SeqCst) != identity.incarnation {
+            return;
+        }
+        if let Ok(mut cache) = self.inner.hot_boot_cache.lock() {
+            if cache.as_ref().is_some_and(|entry| {
+                entry.incarnation == identity.incarnation && entry.frontier >= frontier
+            }) {
+                return;
+            }
+            let rows_by_id = rows
+                .into_iter()
+                .map(|row| (row.row_id.clone(), row))
+                .collect();
+            *cache = Some(HotBootCache {
+                incarnation: identity.incarnation,
+                commit_epoch: epoch,
+                frontier,
+                rows_by_id,
+            });
+        }
     }
 
     pub(crate) fn revoke(&self) {

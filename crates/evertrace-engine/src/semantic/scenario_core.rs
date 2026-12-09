@@ -660,19 +660,30 @@ impl ScenarioCompiler {
         scope: ScenarioScope,
         previous: Option<&Scenario>,
     ) -> Result<Option<Scenario>, SemanticServiceError> {
+        let view = ScenarioView::from_rows(rows)?;
+        Self::compile_from_view(frontier, &view, scope, previous)
+    }
+
+    fn compile_from_view(
+        frontier: u64,
+        view: &ScenarioView,
+        scope: ScenarioScope,
+        previous: Option<&Scenario>,
+    ) -> Result<Option<Scenario>, SemanticServiceError> {
         scope
             .validate()
             .map_err(|_| SemanticServiceError::InvalidInput)?;
-        let view = ScenarioView::from_rows(rows)?;
         let task = view
             .tasks
             .get(&scope.task_id)
             .map(|value| &value.0)
             .ok_or(SemanticServiceError::InvalidInput)?;
         let mut workstreams = view
-            .workstreams
-            .values()
-            .map(|value| &value.0)
+            .workstreams_by_task
+            .get(&scope.task_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| view.workstreams.get(id).map(|value| &value.0))
             .filter(|value| workstream_in_scope(value, &scope))
             .collect::<Vec<_>>();
         workstreams.sort_by_key(|value| value.workstream_id);
@@ -680,18 +691,16 @@ impl ScenarioCompiler {
             .iter()
             .map(|value| value.workstream_id)
             .collect::<BTreeSet<_>>();
-        let mut episodes = view
-            .episodes
-            .values()
-            .map(|value| &value.0)
-            .filter(|value| workstream_ids.contains(&value.workstream_id))
+        let mut episodes = workstream_ids
+            .iter()
+            .flat_map(|ws_id| view.episodes_by_workstream.get(ws_id).into_iter().flatten())
+            .filter_map(|id| view.episodes.get(id).map(|value| &value.0))
             .collect::<Vec<_>>();
         episodes.sort_by_key(|value| value.revision_id);
-        let mut attempts = view
-            .attempts
-            .values()
-            .map(|value| &value.0)
-            .filter(|value| workstream_ids.contains(&value.workstream_id))
+        let mut attempts = workstream_ids
+            .iter()
+            .flat_map(|ws_id| view.attempts_by_workstream.get(ws_id).into_iter().flatten())
+            .filter_map(|id| view.attempts.get(id).map(|value| &value.0))
             .collect::<Vec<_>>();
         attempts.sort_by_key(|value| value.attempt_id);
         let active_attempts = attempts
@@ -896,86 +905,53 @@ impl ScenarioCompiler {
 
 pub(crate) async fn advance_scenarios(
     writer: &crate::WriterHandle,
-    current: &evertrace_store::CurrentFacts,
+    current: &std::sync::Arc<evertrace_store::CurrentFacts>,
     runtime: &evertrace_capture::RuntimeSnapshot,
 ) -> Result<crate::maintenance::BackgroundProgress, crate::maintenance::BackgroundSchedulerError> {
     use crate::maintenance::{BackgroundProgress, BackgroundSchedulerError as Error};
-    let scope_key = |scope: &ScenarioScope| {
-        (
-            scope.task_id,
-            scope.repository_instance_id,
-            scope.worktree_instance_id,
-        )
-    };
-    let mut tasks = BTreeSet::new();
-    let mut workstreams: BTreeMap<evertrace_domain::ids::WorkstreamId, (Workstream, u64)> =
-        BTreeMap::new();
-    let mut scenarios: BTreeMap<_, Scenario> = BTreeMap::new();
-    for row in current.other_data_rows() {
-        let Some(kind) = row.object_kind.as_deref() else {
-            continue;
+    let frontier = current.frontier();
+    let current_arc = std::sync::Arc::clone(current);
+    let next = tokio::task::spawn_blocking(move || {
+        let scope_key = |scope: &ScenarioScope| {
+            (
+                scope.task_id,
+                scope.repository_instance_id,
+                scope.worktree_instance_id,
+            )
         };
-        if !matches!(kind, "task" | "workstream" | "scenario") {
-            continue;
-        }
-        let Some(json) = row.payload_json.as_deref() else {
-            return Err(Error::Store);
-        };
-        let payload: JournalPayload = serde_json::from_str(json).map_err(|_| Error::Store)?;
-        match payload {
-            JournalPayload::TaskRecorded(task) => {
-                tasks.insert(task.task_id);
+        let (view, scenarios) = ScenarioView::from_rows_with_scenarios(current_arc.other_rows())
+            .map_err(|_| Error::Store)?;
+        let mut scopes = BTreeMap::new();
+        for (stream, _) in view.workstreams.values() {
+            if view.tasks.contains_key(&stream.task_id) {
+                let scope = ScenarioScope {
+                    task_id: stream.task_id,
+                    repository_instance_id: stream.repository_instance_id,
+                    worktree_instance_id: stream.active_worktree_instance_id,
+                };
+                scopes.insert(scope_key(&scope), scope);
             }
-            JournalPayload::WorkstreamRecorded(stream) => {
-                replace_seq(
-                    &mut workstreams,
-                    stream.workstream_id,
-                    *stream,
-                    row.source_event_seq,
-                );
-            }
-            JournalPayload::ScenarioRecorded(scenario) => {
-                let key = scope_key(&scenario.scope);
-                let replace = scenarios
-                    .get(&key)
-                    .is_none_or(|old| old.revision_generation < scenario.revision_generation);
-                if replace {
-                    scenarios.insert(key, *scenario);
-                }
-            }
-            _ => return Err(Error::Store),
         }
-    }
-    let mut scopes = BTreeMap::new();
-    for (stream, _) in workstreams.values() {
-        if tasks.contains(&stream.task_id) {
-            let scope = ScenarioScope {
-                task_id: stream.task_id,
-                repository_instance_id: stream.repository_instance_id,
-                worktree_instance_id: stream.active_worktree_instance_id,
-            };
-            scopes.insert(scope_key(&scope), scope);
-        }
-    }
-    for (key, scenario) in &scenarios {
-        if tasks.contains(&key.0) {
-            scopes.entry(*key).or_insert_with(|| scenario.scope.clone());
-        }
-    }
-    for (key, scope) in scopes {
-        let next = match ScenarioCompiler::compile_rows(
-            current.frontier(),
-            current.other_rows(),
-            scope,
-            scenarios.get(&key),
-        ) {
-            Ok(Some(scenario)) => scenario,
-            Ok(None)
-            | Err(SemanticServiceError::ImmutableConflict | SemanticServiceError::InvalidInput) => {
-                continue;
+        for (key, scenario) in &scenarios {
+            if view.tasks.contains_key(&key.0) {
+                scopes.entry(*key).or_insert_with(|| scenario.scope.clone());
             }
-            Err(_) => return Err(Error::Store),
-        };
+        }
+        for (key, scope) in scopes {
+            match ScenarioCompiler::compile_from_view(frontier, &view, scope, scenarios.get(&key)) {
+                Ok(Some(scenario)) => return Ok(Some(scenario)),
+                Ok(None)
+                | Err(
+                    SemanticServiceError::ImmutableConflict | SemanticServiceError::InvalidInput,
+                ) => continue,
+                Err(_) => return Err(Error::Store),
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|_| Error::Store)??;
+    if let Some(next) = next {
         let occurred_at_us = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
@@ -989,7 +965,7 @@ pub(crate) async fn advance_scenarios(
         )
         .map_err(|_| Error::Store)?;
         return match writer
-            .commit_if_frontier(command, occurred_at_us, current.frontier())
+            .commit_if_frontier(command, occurred_at_us, frontier)
             .await
         {
             Ok(_) => Ok(BackgroundProgress {
@@ -1631,15 +1607,40 @@ struct ScenarioView {
     attempts: BTreeMap<evertrace_domain::ids::AttemptId, (Attempt, u64)>,
     atoms: BTreeMap<evertrace_domain::ids::AtomId, (Atom, u64)>,
     artifacts: BTreeMap<evertrace_domain::ids::WorkArtifactId, (WorkArtifact, u64)>,
+    workstreams_by_task:
+        BTreeMap<evertrace_domain::ids::TaskId, Vec<evertrace_domain::ids::WorkstreamId>>,
+    episodes_by_workstream:
+        BTreeMap<evertrace_domain::ids::WorkstreamId, Vec<evertrace_domain::ids::WorkEpisodeId>>,
+    attempts_by_workstream:
+        BTreeMap<evertrace_domain::ids::WorkstreamId, Vec<evertrace_domain::ids::AttemptId>>,
 }
+type ScenarioMapKey = (
+    evertrace_domain::ids::TaskId,
+    Option<evertrace_domain::ids::RepositoryId>,
+    Option<evertrace_domain::ids::WorktreeId>,
+);
 impl ScenarioView {
     fn from_rows(rows: &[evertrace_store::ObjectRow]) -> Result<Self, StoreError> {
+        Self::parse_rows(rows, false).map(|(view, _)| view)
+    }
+
+    fn from_rows_with_scenarios(
+        rows: &[evertrace_store::ObjectRow],
+    ) -> Result<(Self, BTreeMap<ScenarioMapKey, Scenario>), StoreError> {
+        Self::parse_rows(rows, true)
+    }
+
+    fn parse_rows(
+        rows: &[evertrace_store::ObjectRow],
+        include_scenarios: bool,
+    ) -> Result<(Self, BTreeMap<ScenarioMapKey, Scenario>), StoreError> {
         let mut view = Self::default();
+        let mut scenarios: BTreeMap<ScenarioMapKey, Scenario> = BTreeMap::new();
         for row in rows {
             let Some(kind) = row.object_kind.as_deref() else {
                 continue;
             };
-            if !matches!(
+            let wanted = matches!(
                 kind,
                 "task"
                     | "workstream"
@@ -1647,7 +1648,8 @@ impl ScenarioView {
                     | "attempt"
                     | "atom_revision"
                     | "work_artifact"
-            ) {
+            ) || (include_scenarios && kind == "scenario");
+            if !wanted {
                 continue;
             }
             let payload: JournalPayload = serde_json::from_str(
@@ -1697,10 +1699,41 @@ impl ScenarioView {
                         row.source_event_seq,
                     );
                 }
+                JournalPayload::ScenarioRecorded(scenario) if include_scenarios => {
+                    let key = (
+                        scenario.scope.task_id,
+                        scenario.scope.repository_instance_id,
+                        scenario.scope.worktree_instance_id,
+                    );
+                    let replace = scenarios
+                        .get(&key)
+                        .is_none_or(|old| old.revision_generation < scenario.revision_generation);
+                    if replace {
+                        scenarios.insert(key, *scenario);
+                    }
+                }
                 _ => return Err(StoreError::StoreCorrupt),
             }
         }
-        Ok(view)
+        for (&id, (stream, _)) in &view.workstreams {
+            view.workstreams_by_task
+                .entry(stream.task_id)
+                .or_default()
+                .push(id);
+        }
+        for (&id, (episode, _)) in &view.episodes {
+            view.episodes_by_workstream
+                .entry(episode.workstream_id)
+                .or_default()
+                .push(id);
+        }
+        for (&id, (attempt, _)) in &view.attempts {
+            view.attempts_by_workstream
+                .entry(attempt.workstream_id)
+                .or_default()
+                .push(id);
+        }
+        Ok((view, scenarios))
     }
 }
 fn replace_seq<K: Ord, V>(map: &mut BTreeMap<K, (V, u64)>, key: K, value: V, seq: u64) {
