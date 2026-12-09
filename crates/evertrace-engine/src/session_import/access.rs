@@ -805,6 +805,21 @@ pub(crate) async fn source_rows_read_assessment(
     lookup: Option<&BTreeMap<&str, &ObjectRow>>,
     deadline: Option<Instant>,
 ) -> Result<(BTreeSet<String>, Vec<RepositoryInstance>), SessionImportServiceError> {
+    source_rows_read_assessment_with_episode_auth(
+        writer, authority, all_rows, rows, lookup, None, deadline,
+    )
+    .await
+}
+
+pub(crate) async fn source_rows_read_assessment_with_episode_auth(
+    writer: &WriterHandle,
+    authority: &crate::repository::RepositoryReadAuthority<'_>,
+    all_rows: &[ObjectRow],
+    rows: &[&ObjectRow],
+    lookup: Option<&BTreeMap<&str, &ObjectRow>>,
+    episode_obs_auth: Option<&BTreeMap<String, evertrace_store::EpisodeObsAuth>>,
+    deadline: Option<Instant>,
+) -> Result<(BTreeSet<String>, Vec<RepositoryInstance>), SessionImportServiceError> {
     let mut row_sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut surface_observations: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut derived_observations: BTreeMap<String, Vec<(SourceObservationId, bool)>> =
@@ -862,7 +877,16 @@ pub(crate) async fn source_rows_read_assessment(
                 }
             }
             JournalPayload::WorkEpisodeRecorded(episode) => {
-                if !episode.source_observation_refs.is_empty() {
+                if let Some(auth) = episode_obs_auth.and_then(|map| map.get(&row.row_id)) {
+                    if auth.missing_any {
+                        blocked.insert(row.row_id.clone());
+                    } else if !auth.source_instances.is_empty() {
+                        row_sources
+                            .entry(row.row_id.clone())
+                            .or_default()
+                            .extend(auth.source_instances.iter().cloned());
+                    }
+                } else if !episode.source_observation_refs.is_empty() {
                     let entry = derived_observations.entry(row.row_id.clone()).or_default();
                     let phys = physical_sources.entry(row.row_id.clone()).or_default();
                     for obs_id in episode.source_observation_refs {
@@ -939,14 +963,29 @@ pub(crate) async fn source_rows_read_assessment(
         for (row_id, ep_id, direct_refs) in episode_digests {
             let mut ep_obs = BTreeSet::new();
             let mut is_session_episode = false;
+            let mut resolved_via_auth = false;
             if let Some(episode) = episode_by_id.get(&ep_id)
                 && !episode.source_observation_refs.is_empty()
             {
                 is_session_episode = true;
                 ep_obs.extend(episode.source_observation_refs.iter().copied());
+                let ep_row_id = format!("object:work:work_episode:{}", episode.revision_id);
+                if let Some(auth) = episode_obs_auth.and_then(|map| map.get(&ep_row_id)) {
+                    resolved_via_auth = true;
+                    if auth.missing_any {
+                        blocked.insert(row_id.clone());
+                        continue;
+                    }
+                    if !auth.source_instances.is_empty() {
+                        row_sources
+                            .entry(row_id.clone())
+                            .or_default()
+                            .extend(auth.source_instances.iter().cloned());
+                    }
+                }
             }
             let entry = derived_observations.entry(row_id.clone()).or_default();
-            if is_session_episode {
+            if is_session_episode && !resolved_via_auth {
                 let phys = physical_sources.entry(row_id.clone()).or_default();
                 for obs_id in &ep_obs {
                     entry.push((*obs_id, true));
@@ -1090,45 +1129,49 @@ pub(crate) async fn source_rows_read_assessment(
             blocked.insert(denied_key);
         }
     }
-    let physical = physical_sources
-        .values()
-        .flatten()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let mut combined_scopes = ObservationRepositoryScopes::new();
-    let mut repo_ids = BTreeSet::new();
-    for ids in physical.chunks(usize::from(METADATA_READ_LIMIT)) {
-        let scopes = writer
-            .observation_repository_scopes(ids.iter().copied().collect(), deadline)
-            .await
-            .map_err(map_writer)?
-            .ok_or(SessionImportServiceError::Unavailable)?;
-        for (obs_id, repos) in scopes {
-            repo_ids.extend(repos.iter().copied());
-            combined_scopes.entry(obs_id).or_default().extend(repos);
+    if !physical_sources.is_empty() && writer.has_operations().await.map_err(map_writer)? {
+        let physical = physical_sources
+            .values()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut combined_scopes = ObservationRepositoryScopes::new();
+        let mut repo_ids = BTreeSet::new();
+        for ids in physical.chunks(usize::from(METADATA_READ_LIMIT)) {
+            let scopes = writer
+                .observation_repository_scopes(ids.iter().copied().collect(), deadline)
+                .await
+                .map_err(map_writer)?
+                .ok_or(SessionImportServiceError::Unavailable)?;
+            for (obs_id, repos) in scopes {
+                repo_ids.extend(repos.iter().copied());
+                combined_scopes.entry(obs_id).or_default().extend(repos);
+            }
         }
-    }
-    if !repo_ids.is_empty() {
-        let (denied_repositories, observations) =
-            crate::repository::repository_read_assessment(writer, repo_ids, authority, deadline)
+        if !repo_ids.is_empty() {
+            let (denied_repositories, observations) =
+                crate::repository::repository_read_assessment(
+                    writer, repo_ids, authority, deadline,
+                )
                 .await
                 .map_err(map_writer)?;
-        revoked.extend(observations);
-        if !denied_repositories.is_empty() {
-            blocked.extend(
-                physical_sources
-                    .iter()
-                    .filter(|(_, obs_ids)| {
-                        obs_ids.iter().any(|id| {
-                            combined_scopes
-                                .get(id)
-                                .is_some_and(|ids| !ids.is_disjoint(&denied_repositories))
+            revoked.extend(observations);
+            if !denied_repositories.is_empty() {
+                blocked.extend(
+                    physical_sources
+                        .iter()
+                        .filter(|(_, obs_ids)| {
+                            obs_ids.iter().any(|id| {
+                                combined_scopes
+                                    .get(id)
+                                    .is_some_and(|ids| !ids.is_disjoint(&denied_repositories))
+                            })
                         })
-                    })
-                    .map(|(row, _)| row.clone()),
-            );
+                        .map(|(row, _)| row.clone()),
+                );
+            }
         }
     }
     Ok((blocked, revoked))
@@ -1169,7 +1212,7 @@ pub(crate) async fn source_instance_read_assessment(
             continue;
         }
         let context = writer
-            .session_import_context(source)
+            .session_import_read_access_context(source)
             .await
             .map_err(map_writer)?;
         contexts.insert(source.clone(), context);

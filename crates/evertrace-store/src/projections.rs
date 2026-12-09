@@ -2118,8 +2118,20 @@ impl CurrentFacts {
     pub fn source_receipts_for_session_segmentation(
         &self,
         session_id: &str,
-    ) -> Vec<(Arc<SourceReceipt>, u64)> {
+    ) -> Arc<Vec<crate::cold_facts::SessionReceiptSummary>> {
         self.source_receipts.for_session_segmentation(session_id)
+    }
+
+    pub fn source_receipts_by_ids(
+        &self,
+        ids: &[SourceReceiptId],
+    ) -> Result<BTreeMap<SourceReceiptId, Arc<SourceReceipt>>, StoreError> {
+        Ok(self
+            .source_receipts
+            .get_many(ids)?
+            .into_iter()
+            .map(|(id, (receipt, _))| (id, receipt))
+            .collect())
     }
 
     pub fn source_receipt_idle_summary(
@@ -8810,7 +8822,15 @@ impl StoreState {
         frontier: u64,
         source: &str,
     ) -> Result<Option<crate::SessionImportContext>, StoreError> {
-        self.session_import_context_with_repository(frontier, source, None)
+        self.session_import_context_inner(frontier, source, None, true)
+    }
+
+    pub(crate) fn session_import_read_access_context(
+        &self,
+        frontier: u64,
+        source: &str,
+    ) -> Result<Option<crate::SessionImportContext>, StoreError> {
+        self.session_import_context_inner(frontier, source, None, false)
     }
 
     pub(crate) fn session_import_context_with_repository(
@@ -8818,6 +8838,16 @@ impl StoreState {
         frontier: u64,
         source: &str,
         repository_locator: Option<(evertrace_domain::repository::FilesystemIdentity, &str)>,
+    ) -> Result<Option<crate::SessionImportContext>, StoreError> {
+        self.session_import_context_inner(frontier, source, repository_locator, true)
+    }
+
+    fn session_import_context_inner(
+        &self,
+        frontier: u64,
+        source: &str,
+        repository_locator: Option<(evertrace_domain::repository::FilesystemIdentity, &str)>,
+        include_recorded_prefix_end: bool,
     ) -> Result<Option<crate::SessionImportContext>, StoreError> {
         let Some(current) = self.session_imports.get(source) else {
             return Ok(None);
@@ -8862,11 +8892,9 @@ impl StoreState {
         } else {
             None
         };
-        let source_ref = source_revision_ref(
-            &evertrace_domain::evidence::SourceInstanceId::parse(current.source_instance())
-                .map_err(|_| StoreError::StoreCorrupt)?,
-            &current.metadata.source_revision,
-        );
+        let source_instance_id =
+            evertrace_domain::evidence::SourceInstanceId::parse(current.source_instance())
+                .map_err(|_| StoreError::StoreCorrupt)?;
         validate_prospective_origin_context(
             &current.metadata,
             &self.worktree_snapshots,
@@ -9042,10 +9070,16 @@ impl StoreState {
             job,
             watermark,
             previous_revision,
-            recorded_prefix_end: self
-                .source_ranges_ref()
-                .get(&source_ref)
-                .and_then(KnownSourceRange::last_sequence),
+            recorded_prefix_end: if include_recorded_prefix_end {
+                self.source_range_bounds_for(
+                    Some(current.session_id.as_str()),
+                    &source_instance_id,
+                    &current.metadata.source_revision,
+                )?
+                .last_sequence
+            } else {
+                None
+            },
             repository,
             worktree,
             repository_purged,
@@ -9070,12 +9104,27 @@ impl StoreState {
         source: &SourceInstanceId,
         revision: &SourceRevision,
     ) -> bool {
-        session_import_revision_has_facts(
-            &self.source_watermarks,
-            self.source_ranges_ref(),
-            source,
-            revision,
-        )
+        if self
+            .source_watermarks
+            .get(source.as_str())
+            .is_some_and(|state| state.revisions.contains_key(revision))
+        {
+            return true;
+        }
+        let session_hint = self
+            .session_imports
+            .get(source.as_str())
+            .map(|c| c.session_id.as_str());
+        self.source_range_bounds_for(session_hint, source, revision)
+            .map(|bounds| bounds.last_sequence.is_some())
+            .unwrap_or_else(|_| {
+                session_import_revision_has_facts(
+                    &self.source_watermarks,
+                    self.source_ranges_ref(),
+                    source,
+                    revision,
+                )
+            })
     }
 
     pub(crate) fn archived_revision_witness_refs(
@@ -9123,12 +9172,17 @@ impl StoreState {
                 .get(expected.source_instance_id.as_str())
                 .and_then(|state| state.revisions.get(&expected.source_revision))
                 .cloned();
-            let source_ref =
-                source_revision_ref(&expected.source_instance_id, &expected.source_revision);
+            let session_hint = self
+                .session_imports
+                .get(expected.source_instance_id.as_str())
+                .map(|c| c.session_id.as_str());
             let recorded_prefix_end = self
-                .source_ranges_ref()
-                .get(&source_ref)
-                .and_then(KnownSourceRange::last_sequence);
+                .source_range_bounds_for(
+                    session_hint,
+                    &expected.source_instance_id,
+                    &expected.source_revision,
+                )?
+                .last_sequence;
             if current != expected.watermark || recorded_prefix_end != expected.recorded_prefix_end
             {
                 return Ok(false);
@@ -12370,6 +12424,10 @@ impl StoreState {
         }
     }
 
+    pub(crate) fn has_operations(&self) -> bool {
+        !self.operations.is_empty()
+    }
+
     pub(crate) fn observation_repository_scopes(
         &self,
         sources: &BTreeSet<SourceObservationId>,
@@ -12881,30 +12939,58 @@ impl StoreState {
 
     /// Resolves only the exact `row_id`s needed to authorize the ≤32 search candidates
     /// (the candidate rows plus their referenced `source_observation`, `source_receipt`,
-    /// `session_import_current`, `task`, `worktree`, and `repository` rows), so WebUI
-    /// `/api/search` point-fetches ~20–120 rows instead of scanning all 339K `object_rows`.
-    pub(crate) fn web_search_candidate_row_ids(
+    /// `task`, `worktree`, and `repository` rows). When `operations` and object deletions are
+    /// empty on a cold-backed store, `work_episode` observation refs are returned as a slim
+    /// episode-auth list so the caller resolves them via `ColdBacking` instead of fetching
+    /// thousands of full `source_observation` `ObjectRow`s.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn web_search_candidate_plan(
         &self,
         references: &[String],
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<
+        (
+            Vec<String>,
+            Vec<(String, RevisionId, Vec<SourceObservationId>)>,
+        ),
+        StoreError,
+    > {
         let mut row_ids = BTreeSet::<String>::new();
         let mut obs_ids = BTreeSet::<SourceObservationId>::new();
         let mut rec_ids = BTreeSet::<SourceReceiptId>::new();
         let mut task_ids = BTreeSet::<TaskId>::new();
+        let mut episode_obs_refs =
+            BTreeMap::<String, (RevisionId, Vec<SourceObservationId>)>::new();
         let mut need_obs_receipts = false;
+        let slim_episode_obs = self.operations.is_empty()
+            && self.deletions.events().next().is_none()
+            && self.source_observations.is_backed()
+            && self.source_observations.has_empty_overlay();
 
-        for current in self.session_imports.values() {
-            row_ids.insert(format!(
-                "{}{}",
-                crate::session_import::SESSION_IMPORT_ROW_PREFIX,
-                current.source_key()
-            ));
-        }
         for id in self.repositories.keys() {
             row_ids.insert(format!("{}{id}", crate::repository::REPOSITORY_ROW_PREFIX));
         }
         for id in self.worktrees.keys() {
             row_ids.insert(format!("{}{id}", crate::repository::WORKTREE_ROW_PREFIX));
+        }
+
+        fn record_episode_candidate(
+            episode: &WorkEpisode,
+            slim_episode_obs: bool,
+            row_ids: &mut BTreeSet<String>,
+            obs_ids: &mut BTreeSet<SourceObservationId>,
+            task_ids: &mut BTreeSet<TaskId>,
+            episode_obs_refs: &mut BTreeMap<String, (RevisionId, Vec<SourceObservationId>)>,
+        ) {
+            let ep_row_id = format!("object:work:work_episode:{}", episode.revision_id);
+            row_ids.insert(ep_row_id.clone());
+            if slim_episode_obs && !episode.source_observation_refs.is_empty() {
+                episode_obs_refs.entry(ep_row_id).or_insert_with(|| {
+                    (episode.revision_id, episode.source_observation_refs.clone())
+                });
+            } else {
+                obs_ids.extend(episode.source_observation_refs.iter().copied());
+            }
+            task_ids.insert(episode.task_id);
         }
 
         for reference in references {
@@ -12954,9 +13040,14 @@ impl StoreState {
                     continue;
                 }
                 if let Some((episode, _)) = self.episode_revisions.get(&rev_id) {
-                    row_ids.insert(format!("object:work:work_episode:{rev_id}"));
-                    obs_ids.extend(episode.source_observation_refs.iter().copied());
-                    task_ids.insert(episode.task_id);
+                    record_episode_candidate(
+                        episode,
+                        slim_episode_obs,
+                        &mut row_ids,
+                        &mut obs_ids,
+                        &mut task_ids,
+                        &mut episode_obs_refs,
+                    );
                     continue;
                 }
                 if let Some(proc_rev) = self.procedure.current_revision_by_id(rev_id) {
@@ -13001,9 +13092,14 @@ impl StoreState {
             if let Ok(ep_id) = reference.parse::<WorkEpisodeId>()
                 && let Some((episode, _)) = self.episodes.get(&ep_id)
             {
-                row_ids.insert(format!("object:work:work_episode:{}", episode.revision_id));
-                obs_ids.extend(episode.source_observation_refs.iter().copied());
-                task_ids.insert(episode.task_id);
+                record_episode_candidate(
+                    episode,
+                    slim_episode_obs,
+                    &mut row_ids,
+                    &mut obs_ids,
+                    &mut task_ids,
+                    &mut episode_obs_refs,
+                );
                 continue;
             }
             if let Ok(atom_id) = reference.parse::<AtomId>()
@@ -13073,7 +13169,15 @@ impl StoreState {
         for task_id in task_ids {
             row_ids.insert(format!("object:work:task:{task_id}"));
         }
-        Ok(row_ids.into_iter().collect())
+        let pending_episodes = episode_obs_refs
+            .into_iter()
+            .map(|(row_id, (rev_id, obs))| (row_id, rev_id, obs))
+            .collect();
+        Ok((row_ids.into_iter().collect(), pending_episodes))
+    }
+
+    pub(crate) fn cold_backing(&self) -> Option<&Arc<crate::cold_facts::ColdBacking>> {
+        self.source_observations.backing()
     }
 
     pub(crate) fn can_commit_incrementally(
@@ -13174,9 +13278,11 @@ impl StoreState {
                             .values()
                             .any(|(d, _)| d.episode_id == Some(ep.episode_id)))
             }
-            JournalPayload::WorkCheckpointRecorded(_) | JournalPayload::ScenarioRecorded(_) => {
-                no_deleted_support_contracts
-            }
+            JournalPayload::WorkCheckpointRecorded(_)
+            | JournalPayload::ScenarioRecorded(_)
+            | JournalPayload::RepositoryInstanceRecorded(_)
+            | JournalPayload::WorktreeInstanceRecorded(_)
+            | JournalPayload::WorktreeSnapshotRecorded(_) => no_deleted_support_contracts,
             _ => false,
         })
     }
@@ -13245,6 +13351,9 @@ impl StoreState {
         let mut batch_episodes = Vec::<(&WorkEpisode, u64)>::new();
         let mut batch_checkpoints = Vec::<(&WorkCheckpoint, u64)>::new();
         let mut batch_scenarios = Vec::<(&evertrace_domain::semantic::Scenario, u64)>::new();
+        let mut tmp_repositories: Option<BTreeMap<RepositoryId, (RepositoryInstance, u64)>> = None;
+        let mut tmp_worktrees: Option<BTreeMap<WorktreeId, (WorktreeInstance, u64)>> = None;
+        let mut tmp_snapshots: Option<BTreeMap<WorktreeSnapshotId, (WorktreeSnapshot, u64)>> = None;
         let mut last_seq = self.frontier;
 
         for (command, rows) in items {
@@ -13366,18 +13475,26 @@ impl StoreState {
                         let source_ref =
                             source_revision_ref(&value.source_instance_id, &value.source_revision);
                         let (seq_origin, close_wm, last_seen) =
-                            *batch_ranges.entry(source_ref.clone()).or_insert_with(|| {
-                                self.source_ranges_ref().get(&source_ref).map_or(
-                                    (value.source_sequence_origin, value.close_watermark, None),
-                                    |range| {
-                                        (
-                                            range.sequence_origin,
-                                            range.close_watermark,
-                                            range.last_sequence(),
-                                        )
-                                    },
-                                )
-                            });
+                            if let Some(existing) = batch_ranges.get(&source_ref).copied() {
+                                existing
+                            } else {
+                                let bounds = self.source_range_bounds_for(
+                                    Some(value.source_session_ref.as_str()),
+                                    &value.source_instance_id,
+                                    &value.source_revision,
+                                )?;
+                                let initial = if bounds.last_sequence.is_some() {
+                                    (
+                                        bounds.sequence_origin,
+                                        bounds.close_watermark,
+                                        bounds.last_sequence,
+                                    )
+                                } else {
+                                    (value.source_sequence_origin, value.close_watermark, None)
+                                };
+                                batch_ranges.insert(source_ref.clone(), initial);
+                                initial
+                            };
                         let next_last = Some(last_seen.map_or(value.source_sequence, |prev| {
                             prev.max(value.source_sequence)
                         }));
@@ -13631,7 +13748,10 @@ impl StoreState {
                                                 && wm.source_revision == metadata.source_revision
                                         })
                                     });
-                            self.validate_session_import_metadata_observed(
+                            self.validate_session_import_metadata_observed_with(
+                                tmp_repositories.as_ref().unwrap_or(&self.repositories),
+                                tmp_worktrees.as_ref().unwrap_or(&self.worktrees),
+                                tmp_snapshots.as_ref().unwrap_or(&self.worktree_snapshots),
                                 value,
                                 current,
                                 metadata,
@@ -13809,6 +13929,74 @@ impl StoreState {
                         );
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
+                    JournalPayload::RepositoryInstanceRecorded(value) => {
+                        let repos =
+                            tmp_repositories.get_or_insert_with(|| self.repositories.clone());
+                        crate::repository::replace_repository(
+                            repos,
+                            value.as_ref().clone(),
+                            row.seq,
+                        )
+                        .map_err(|_| StoreError::InvalidInput)?;
+                        let obj = physical_object_row(
+                            ObjectFamily::Work,
+                            "repository",
+                            value.repository_id.to_string(),
+                            format!("{}@{}", value.repository_id, value.repository_revision),
+                            &event.payload,
+                            row.seq,
+                        )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::WorktreeInstanceRecorded(value) => {
+                        let worktrees = tmp_worktrees.get_or_insert_with(|| self.worktrees.clone());
+                        crate::repository::replace_worktree(
+                            worktrees,
+                            value.as_ref().clone(),
+                            row.seq,
+                        )
+                        .map_err(|_| StoreError::InvalidInput)?;
+                        let obj = physical_object_row(
+                            ObjectFamily::Work,
+                            "worktree",
+                            value.worktree_instance_id.to_string(),
+                            format!("{}@{}", value.worktree_instance_id, value.worktree_revision),
+                            &event.payload,
+                            row.seq,
+                        )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
+                    JournalPayload::WorktreeSnapshotRecorded(value) => {
+                        let snapshots =
+                            tmp_snapshots.get_or_insert_with(|| self.worktree_snapshots.clone());
+                        crate::repository::replace_snapshot(
+                            snapshots,
+                            value.as_ref().clone(),
+                            row.seq,
+                        )
+                        .map_err(|_| StoreError::InvalidInput)?;
+                        let obj = physical_object_row(
+                            ObjectFamily::Work,
+                            "worktree_snapshot",
+                            value.worktree_snapshot_id.to_string(),
+                            value.worktree_snapshot_id.to_string(),
+                            &event.payload,
+                            row.seq,
+                        )?;
+                        batch_row_endpoints.insert(
+                            obj.row_id.clone(),
+                            Self::collect_row_endpoints(&obj, &event.payload)?,
+                        );
+                        objects_by_id.insert(obj.row_id.clone(), obj);
+                    }
                     _ => return Err(StoreError::InvalidInput),
                 }
             }
@@ -13885,6 +14073,75 @@ impl StoreState {
                 Self::note_endpoint_seq(&mut endpoint_seqs, &endpoint, seq);
             }
         }
+        let has_repo_state =
+            tmp_repositories.is_some() || tmp_worktrees.is_some() || tmp_snapshots.is_some();
+        let repos_ref = tmp_repositories.as_ref().unwrap_or(&self.repositories);
+        let worktrees_ref = tmp_worktrees.as_ref().unwrap_or(&self.worktrees);
+        let snapshots_ref = tmp_snapshots.as_ref().unwrap_or(&self.worktree_snapshots);
+        if has_repo_state {
+            self.inventory
+                .validate_relations(repos_ref, worktrees_ref)
+                .map_err(|_| StoreError::InvalidInput)?;
+            for (key, current) in &self.session_imports {
+                if !batch_session_imports.contains_key(key) {
+                    validate_prospective_origin_context(
+                        &current.metadata,
+                        snapshots_ref,
+                        worktrees_ref,
+                        repos_ref,
+                    )
+                    .map_err(|_| StoreError::InvalidInput)?;
+                }
+            }
+            for current in batch_session_imports.values() {
+                validate_prospective_origin_context(
+                    &current.metadata,
+                    snapshots_ref,
+                    worktrees_ref,
+                    repos_ref,
+                )
+                .map_err(|_| StoreError::InvalidInput)?;
+            }
+            crate::repository::validate_repository_relations(
+                repos_ref,
+                worktrees_ref,
+                snapshots_ref,
+                &self.worktree_transitions,
+                &self.integration_events,
+            )
+            .map_err(|_| StoreError::InvalidInput)?;
+            if !self.tasks.is_empty() || !self.workstreams.is_empty() {
+                validate_work_identity_relations(
+                    &self.tasks,
+                    &self.workstreams,
+                    repos_ref,
+                    worktrees_ref,
+                )
+                .map_err(|_| StoreError::InvalidInput)?;
+            }
+            if !self.recovery_requests.is_empty()
+                || !self.recovery_bundles.is_empty()
+                || !self.recovery_applications.is_empty()
+            {
+                recovery::validate_relations(recovery::RecoveryRelationInputs {
+                    requests: &self.recovery_requests,
+                    bundles: &self.recovery_bundles,
+                    applications: &self.recovery_applications,
+                    application_revisions: &self.recovery_application_revisions,
+                    worktrees: worktrees_ref,
+                    snapshots: snapshots_ref,
+                    operation_revisions: &self.operation_revisions,
+                    execution_lane_revisions: &self.execution_lane_revisions,
+                    capture_receipt_revisions: &self.capture_receipt_revisions,
+                    scope_effects: &self.scope_effects,
+                    source_observations: &self.source_observations,
+                    source_receipts: &self.source_receipts,
+                    attempt_revisions: &self.attempt_revisions,
+                    competing_group_revisions: &self.competing_group_revisions,
+                })
+                .map_err(|_| StoreError::InvalidInput)?;
+            }
+        }
         let has_semantic = !batch_proposals.is_empty() || !batch_atoms.is_empty();
         let has_work = !batch_tasks.is_empty()
             || !batch_workstreams.is_empty()
@@ -13899,6 +14156,9 @@ impl StoreState {
                 &batch_episodes,
                 &batch_checkpoints,
                 &batch_scenarios,
+                repos_ref,
+                worktrees_ref,
+                snapshots_ref,
                 has_semantic,
                 &endpoint_seqs,
                 &objects_by_id,
@@ -13918,6 +14178,8 @@ impl StoreState {
                 &batch_proposals,
                 &batch_atoms,
                 tasks_ref,
+                repos_ref,
+                worktrees_ref,
                 scenario_core_ref,
                 &endpoint_seqs,
                 &mut objects_by_id,
@@ -13964,6 +14226,9 @@ impl StoreState {
         batch_episodes: &[(&WorkEpisode, u64)],
         batch_checkpoints: &[(&WorkCheckpoint, u64)],
         batch_scenarios: &[(&evertrace_domain::semantic::Scenario, u64)],
+        repositories: &BTreeMap<RepositoryId, (RepositoryInstance, u64)>,
+        worktrees: &BTreeMap<WorktreeId, (WorktreeInstance, u64)>,
+        worktree_snapshots: &BTreeMap<WorktreeSnapshotId, (WorktreeSnapshot, u64)>,
         need_updated_views: bool,
         endpoint_seqs: &BTreeMap<String, u64>,
         objects_by_id: &BTreeMap<String, ObjectRow>,
@@ -14004,13 +14269,8 @@ impl StoreState {
                 .map_err(|_| StoreError::InvalidInput)?;
         }
         if !touched_tasks.is_empty() || !touched_workstreams.is_empty() {
-            validate_work_identity_relations(
-                &tmp_tasks,
-                &tmp_workstreams,
-                &self.repositories,
-                &self.worktrees,
-            )
-            .map_err(|_| StoreError::InvalidInput)?;
+            validate_work_identity_relations(&tmp_tasks, &tmp_workstreams, repositories, worktrees)
+                .map_err(|_| StoreError::InvalidInput)?;
         }
         if !touched_tasks.is_empty()
             || !touched_workstreams.is_empty()
@@ -14038,7 +14298,7 @@ impl StoreState {
                 &self.capture_receipt_revisions,
                 &self.capture_gaps,
                 &self.capture_outages,
-                &self.worktree_snapshots,
+                worktree_snapshots,
                 &self.worktree_transitions,
                 &self.integration_events,
             )
@@ -14285,6 +14545,8 @@ impl StoreState {
         batch_proposals: &[(&RevisionProposal, &JournalPayload, u64)],
         batch_atoms: &[(&Atom, &JournalPayload, u64)],
         tasks: &BTreeMap<TaskId, (Task, u64)>,
+        repositories: &BTreeMap<RepositoryId, (RepositoryInstance, u64)>,
+        worktrees: &BTreeMap<WorktreeId, (WorktreeInstance, u64)>,
         scenario_core: &scenario_core::ScenarioCoreState,
         endpoint_seqs: &BTreeMap<String, u64>,
         objects_by_id: &mut BTreeMap<String, ObjectRow>,
@@ -14371,8 +14633,8 @@ impl StoreState {
                 .then_some(&extra_observations),
             extra_source_receipts: (!extra_receipts.is_empty()).then_some(&extra_receipts),
             tasks,
-            repositories: &self.repositories,
-            worktrees: &self.worktrees,
+            repositories,
+            worktrees,
             results: &self.result_evidence,
             artifacts: &self.work_artifacts,
             procedure: &self.procedure,
@@ -14874,6 +15136,13 @@ impl StoreState {
                                 record_known_source(&mut self.source_ranges, value)?;
                             } else if self.source_ranges_lazy.get().is_some() {
                                 record_known_source(self.ensure_source_ranges_mut()?, value)?;
+                            }
+                            if let Some(backing) = self.source_receipts.backing() {
+                                let source_ref = source_revision_ref(
+                                    &value.source_instance_id,
+                                    &value.source_revision,
+                                );
+                                backing.note_source_receipt_bounds(&source_ref, value, row.seq);
                             }
                             Arc::make_mut(&mut self.source_receipts).bump_version();
                             continue;
@@ -17067,19 +17336,36 @@ impl StoreState {
         metadata: &crate::session_import::SessionMetadata,
         in_batch_has_facts: bool,
     ) -> Result<(), StoreError> {
+        self.validate_session_import_metadata_observed_with(
+            &self.repositories,
+            &self.worktrees,
+            &self.worktree_snapshots,
+            value,
+            current,
+            metadata,
+            in_batch_has_facts,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_session_import_metadata_observed_with(
+        &self,
+        repositories: &BTreeMap<RepositoryId, (RepositoryInstance, u64)>,
+        worktrees: &BTreeMap<WorktreeId, (WorktreeInstance, u64)>,
+        worktree_snapshots: &BTreeMap<WorktreeSnapshotId, (WorktreeSnapshot, u64)>,
+        value: &crate::SessionImportEvent,
+        current: Option<&crate::session_import::SessionImportCurrent>,
+        metadata: &crate::session_import::SessionMetadata,
+        in_batch_has_facts: bool,
+    ) -> Result<(), StoreError> {
         if metadata
             .repository_read_restrictions
             .as_ref()
-            .is_some_and(|ids| ids.iter().any(|id| !self.repositories.contains_key(id)))
+            .is_some_and(|ids| ids.iter().any(|id| !repositories.contains_key(id)))
         {
             return Err(StoreError::InvalidInput);
         }
-        validate_prospective_origin_context(
-            metadata,
-            &self.worktree_snapshots,
-            &self.worktrees,
-            &self.repositories,
-        )?;
+        validate_prospective_origin_context(metadata, worktree_snapshots, worktrees, repositories)?;
         if prospective_origin_is_new_for_revision(current, metadata) {
             let source = session_import_source_instance(value)?;
             if in_batch_has_facts
@@ -19489,6 +19775,42 @@ impl StoreState {
         Ok(state)
     }
 
+    fn source_range_bounds_for(
+        &self,
+        session_id_hint: Option<&str>,
+        source: &SourceInstanceId,
+        revision: &SourceRevision,
+    ) -> Result<crate::cold_facts::SourceRangeBounds, StoreError> {
+        let from_known = |range: &KnownSourceRange| crate::cold_facts::SourceRangeBounds {
+            sequence_origin: range.sequence_origin,
+            close_watermark: range.close_watermark,
+            last_sequence: range.last_sequence(),
+        };
+        let key = source_revision_ref(source, revision);
+        if !self.source_ranges_deferred {
+            return Ok(self
+                .source_ranges
+                .get(&key)
+                .map(from_known)
+                .unwrap_or_default());
+        }
+        if let Some(loaded) = self.source_ranges_lazy.get() {
+            return Ok(loaded.get(&key).map(from_known).unwrap_or_default());
+        }
+        if let Some(session_id) = session_id_hint.filter(|sid| !sid.is_empty())
+            && self.source_receipts.is_backed()
+        {
+            return self
+                .source_receipts
+                .range_bounds_for_session(session_id, source, revision);
+        }
+        Ok(self
+            .source_ranges_ref()
+            .get(&key)
+            .map(from_known)
+            .unwrap_or_default())
+    }
+
     fn source_ranges_ref(&self) -> &BTreeMap<String, KnownSourceRange> {
         if self.source_ranges_deferred {
             self.source_ranges_lazy
@@ -20948,6 +21270,12 @@ impl StoreState {
         let objects = self.snapshot_rows()?;
         let l0002 = crate::query::derive_l0002_from_store_state(self, frontier, &objects)?;
         Ok((objects, l0002))
+    }
+
+    pub(crate) fn has_cold_backing(&self) -> bool {
+        self.source_receipts.is_backed()
+            || self.source_observations.is_backed()
+            || self.evidence_surfaces.is_backed()
     }
 
     pub(crate) fn cached_source_receipt(&self, id: SourceReceiptId) -> Option<Arc<SourceReceipt>> {

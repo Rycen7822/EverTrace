@@ -185,7 +185,12 @@ fn derive_l0002_projection_rows_inner(
         {
             note_endpoint(&mut endpoint_seqs, endpoint.clone(), row.source_event_seq);
         }
-        if let Some(store_state) = state {
+        // Only bypass JSON decoding when cold facts are already resident in RAM; when cold-backed,
+        // `row.payload_json` is already loaded in `rows` and calling `cached_*` would fire 1 SQLite
+        // point query per row (~200k queries on non-incremental commits).
+        if let Some(store_state) = state
+            && !store_state.has_cold_backing()
+        {
             match row.object_kind.as_deref() {
                 Some("source_receipt") => {
                     if let Some(id) = row

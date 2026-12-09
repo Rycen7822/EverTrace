@@ -33,7 +33,7 @@ pub use backup::{
     QUIESCED_BACKUP_ALGORITHM_REVISION, QUIESCED_BACKUP_CREATE_JOB_KIND,
     QUIESCED_BACKUP_VERIFY_JOB_KIND, verify_backup,
 };
-pub use cold_facts::SourceReceiptIdleSummary;
+pub use cold_facts::{EpisodeObsAuth, SessionReceiptSummary, SourceReceiptIdleSummary};
 pub use command::*;
 pub use compact::{CompactSummary, compact_externalized_sessions};
 pub use connection::StoreReadHandle;
@@ -67,6 +67,7 @@ pub use query::{
     DefaultRetrievalSuppressionGeneration, L0002ProjectionSnapshot,
     default_retrieval_suppression_ref_hash, derive_l0002_projections, object_projection_hash,
 };
+pub use read_ops::WebSearchCandidateContext;
 pub use relations::{RELATIONS_TABLE, RelationProjectionRow};
 pub use search::{
     SEARCH_PROJECTION_GENERATION, SEARCH_TABLE, SearchHardFilter, SearchIndex, SearchProjectionRow,

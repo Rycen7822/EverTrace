@@ -335,16 +335,15 @@ pub(crate) fn job_target_is_current(
     let session_receipts = current.source_receipts_for_session_segmentation(&job.target_revision);
     let receipt_by_obs = session_receipts
         .iter()
-        .map(|(receipt, _)| (receipt.source_observation_id, receipt.as_ref()))
-        .collect::<BTreeMap<_, _>>();
+        .map(|receipt| (receipt.source_observation_id, receipt))
+        .collect::<std::collections::HashMap<_, _>>();
     let (hwm_by_source, committed_obs) =
         session_hwms(current, &job.target_revision, &receipt_by_obs)?;
     let mut has_expected_first = false;
     let mut max_seq = 0_u64;
-    for (receipt, seq) in &session_receipts {
-        let receipt = receipt.as_ref();
-        let seq = *seq;
-        if receipt.unsupported_record_classification.is_some()
+    for receipt in session_receipts.iter() {
+        let seq = receipt.seq;
+        if receipt.has_unsupported_classification
             || matches!(
                 receipt.observation_role,
                 ObservationRole::StateProbe | ObservationRole::Lifecycle
@@ -352,8 +351,8 @@ pub(crate) fn job_target_is_current(
             || committed_obs.contains(&receipt.source_observation_id)
             || hwm_by_source
                 .get(&(
-                    receipt.source_instance_id.clone(),
-                    receipt.source_revision.clone(),
+                    (*receipt.source_instance_id).clone(),
+                    (*receipt.source_revision).clone(),
                 ))
                 .is_some_and(|&hwm| receipt.source_sequence <= hwm)
         {
@@ -710,7 +709,10 @@ impl SessionScanCache {
     fn hwms(
         &self,
         session_id: &str,
-        receipt_by_obs: &BTreeMap<SourceObservationId, &SourceReceipt>,
+        receipt_by_obs: &std::collections::HashMap<
+            SourceObservationId,
+            &evertrace_store::SessionReceiptSummary,
+        >,
     ) -> SessionHwm {
         session_hwms_from_views(
             &self.episodes,
@@ -908,20 +910,16 @@ pub(crate) fn derive_session_buffer(
     if session_receipts.is_empty() {
         return Ok(None);
     }
-    let session_receipt_refs = session_receipts
+    let receipt_by_obs = session_receipts
         .iter()
-        .map(|(receipt, seq)| (receipt.as_ref(), *seq))
-        .collect::<Vec<_>>();
-    let receipt_by_obs = session_receipt_refs
-        .iter()
-        .map(|&(receipt, _)| (receipt.source_observation_id, receipt))
-        .collect::<BTreeMap<_, _>>();
+        .map(|receipt| (receipt.source_observation_id, receipt))
+        .collect::<std::collections::HashMap<_, _>>();
     let (hwm_by_source, committed_obs) = session_hwms(current, session_id, &receipt_by_obs)?;
     build_session_buffer(
         current,
         cas,
         session_id,
-        &session_receipt_refs,
+        &session_receipts,
         import_state.imported_and_idle,
         &hwm_by_source,
         &committed_obs,
@@ -933,7 +931,7 @@ fn derive_session_buffer_with_cache(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
     session_id: &str,
-    session_receipts: &[(std::sync::Arc<SourceReceipt>, u64)],
+    session_receipts: &[evertrace_store::SessionReceiptSummary],
     cache: &SessionScanCache,
     config: &SessionSegmentationConfig,
 ) -> Result<Option<SessionUncutBuffer>, SessionEpisodeError> {
@@ -944,20 +942,16 @@ fn derive_session_buffer_with_cache(
     if import_state.rejected {
         return Ok(None);
     }
-    let session_receipt_refs = session_receipts
+    let receipt_by_obs = session_receipts
         .iter()
-        .map(|(receipt, seq)| (receipt.as_ref(), *seq))
-        .collect::<Vec<_>>();
-    let receipt_by_obs = session_receipt_refs
-        .iter()
-        .map(|&(receipt, _)| (receipt.source_observation_id, receipt))
-        .collect::<BTreeMap<_, _>>();
+        .map(|receipt| (receipt.source_observation_id, receipt))
+        .collect::<std::collections::HashMap<_, _>>();
     let (hwm_by_source, committed_obs) = cache.hwms(session_id, &receipt_by_obs);
     build_session_buffer(
         current,
         cas,
         session_id,
-        &session_receipt_refs,
+        session_receipts,
         import_state.imported_and_idle,
         &hwm_by_source,
         &committed_obs,
@@ -1042,7 +1036,7 @@ fn build_session_buffer(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
     session_id: &str,
-    session_receipts: &[(&SourceReceipt, u64)],
+    session_receipts: &[evertrace_store::SessionReceiptSummary],
     imported_and_idle: bool,
     hwm_by_source: &BTreeMap<(SourceInstanceId, SourceRevision), u64>,
     committed_obs: &BTreeSet<SourceObservationId>,
@@ -1065,7 +1059,7 @@ fn build_session_buffer_exact(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
     session_id: &str,
-    session_receipts: &[(&SourceReceipt, u64)],
+    session_receipts: &[evertrace_store::SessionReceiptSummary],
     imported_and_idle: bool,
     hwm_by_source: &BTreeMap<(SourceInstanceId, SourceRevision), u64>,
     committed_obs: &BTreeSet<SourceObservationId>,
@@ -1073,19 +1067,11 @@ fn build_session_buffer_exact(
 ) -> Result<Option<SessionUncutBuffer>, SessionEpisodeError> {
     let mut is_final = imported_and_idle;
     let mut candidate_receipts = Vec::new();
-    for &(receipt, journal_seq) in session_receipts {
-        if receipt.close_watermark.is_some()
-            || receipt.lifecycle.as_ref().is_some_and(|lifecycle| {
-                lifecycle.terminal_event_ref.is_some()
-                    || lifecycle.terminal_kind.is_some()
-                    || lifecycle.source_close_ref.is_some()
-                    || lifecycle.parent_session_end_ref.is_some()
-                    || lifecycle.host_final_return
-            })
-        {
+    for receipt in session_receipts {
+        if receipt.has_final_marker {
             is_final = true;
         }
-        if receipt.unsupported_record_classification.is_some()
+        if receipt.has_unsupported_classification
             || matches!(
                 receipt.observation_role,
                 ObservationRole::StateProbe | ObservationRole::Lifecycle
@@ -1093,26 +1079,38 @@ fn build_session_buffer_exact(
             || committed_obs.contains(&receipt.source_observation_id)
             || hwm_by_source
                 .get(&(
-                    receipt.source_instance_id.clone(),
-                    receipt.source_revision.clone(),
+                    (*receipt.source_instance_id).clone(),
+                    (*receipt.source_revision).clone(),
                 ))
                 .is_some_and(|&hwm| receipt.source_sequence <= hwm)
         {
             continue;
         }
-        candidate_receipts.push((receipt, journal_seq));
+        candidate_receipts.push(receipt);
     }
     if candidate_receipts.is_empty() {
         return Ok(None);
     }
 
     let suppressed = suppressed_observation_ids(current, &candidate_receipts)?;
+    let needed_ids = candidate_receipts
+        .iter()
+        .filter(|r| {
+            !suppressed.contains(&r.source_observation_id)
+                && r.repository_instance_id.is_some()
+                && r.worktree_instance_id.is_some()
+        })
+        .map(|r| r.source_receipt_id)
+        .collect::<Vec<_>>();
+    let full_receipts = current
+        .source_receipts_by_ids(&needed_ids)
+        .map_err(|_| SessionEpisodeError::Store)?;
     let mut items = Vec::new();
     let mut repository_id = None;
     let mut worktree_ids = BTreeSet::new();
     let mut latest_recorded_at_us = 0_i64;
 
-    for (receipt, journal_seq) in candidate_receipts {
+    for receipt in candidate_receipts {
         if suppressed.contains(&receipt.source_observation_id) {
             continue;
         }
@@ -1129,17 +1127,20 @@ fn build_session_buffer_exact(
             repository_id = Some(repo_id);
         }
 
-        let Some(kind) = classify_receipt_item(current, cas, receipt) else {
+        let Some(full_receipt) = full_receipts.get(&receipt.source_receipt_id) else {
+            continue;
+        };
+        let Some(kind) = classify_receipt_item(current, cas, full_receipt) else {
             continue;
         };
         worktree_ids.insert(wt_id);
         latest_recorded_at_us = latest_recorded_at_us.max(receipt.recorded_at_us);
         items.push(SessionBufferItem {
             obs_id: receipt.source_observation_id,
-            source_instance_id: receipt.source_instance_id.clone(),
-            source_revision: receipt.source_revision.clone(),
+            source_instance_id: (*receipt.source_instance_id).clone(),
+            source_revision: (*receipt.source_revision).clone(),
             source_sequence: receipt.source_sequence,
-            journal_seq,
+            journal_seq: receipt.seq,
             event_time_us: receipt.event_time_us,
             recorded_at_us: receipt.recorded_at_us,
             repository_id: repo_id,
@@ -1239,7 +1240,7 @@ fn build_session_buffer_bounded(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
     session_id: &str,
-    session_receipts: &[(&SourceReceipt, u64)],
+    session_receipts: &[evertrace_store::SessionReceiptSummary],
     imported_and_idle: bool,
     hwm_by_source: &BTreeMap<(SourceInstanceId, SourceRevision), u64>,
     committed_obs: &BTreeSet<SourceObservationId>,
@@ -1250,19 +1251,11 @@ fn build_session_buffer_bounded(
     let mut distinct_repos = BTreeSet::new();
     let mut first_stream: Option<(&SourceInstanceId, &SourceRevision)> = None;
     let mut multi_stream = false;
-    for &(receipt, journal_seq) in session_receipts {
-        if receipt.close_watermark.is_some()
-            || receipt.lifecycle.as_ref().is_some_and(|lifecycle| {
-                lifecycle.terminal_event_ref.is_some()
-                    || lifecycle.terminal_kind.is_some()
-                    || lifecycle.source_close_ref.is_some()
-                    || lifecycle.parent_session_end_ref.is_some()
-                    || lifecycle.host_final_return
-            })
-        {
+    for receipt in session_receipts {
+        if receipt.has_final_marker {
             is_final = true;
         }
-        if receipt.unsupported_record_classification.is_some()
+        if receipt.has_unsupported_classification
             || matches!(
                 receipt.observation_role,
                 ObservationRole::StateProbe | ObservationRole::Lifecycle
@@ -1270,8 +1263,8 @@ fn build_session_buffer_bounded(
             || committed_obs.contains(&receipt.source_observation_id)
             || hwm_by_source
                 .get(&(
-                    receipt.source_instance_id.clone(),
-                    receipt.source_revision.clone(),
+                    (*receipt.source_instance_id).clone(),
+                    (*receipt.source_revision).clone(),
                 ))
                 .is_some_and(|&hwm| receipt.source_sequence <= hwm)
         {
@@ -1281,13 +1274,16 @@ fn build_session_buffer_bounded(
             (receipt.repository_instance_id, receipt.worktree_instance_id)
         {
             distinct_repos.insert(repo_id);
-            let stream = (&receipt.source_instance_id, &receipt.source_revision);
+            let stream = (
+                receipt.source_instance_id.as_ref(),
+                receipt.source_revision.as_ref(),
+            );
             match first_stream {
                 Some(first) if first != stream => multi_stream = true,
                 None => first_stream = Some(stream),
                 _ => {}
             }
-            eligible.push((receipt, journal_seq));
+            eligible.push(receipt);
         }
     }
     if eligible.is_empty() || distinct_repos.is_empty() {
@@ -1310,10 +1306,10 @@ fn build_session_buffer_bounded(
         return Ok(None);
     }
 
-    eligible.sort_by(|&(ra, ja), &(rb, jb)| {
+    eligible.sort_by(|ra, rb| {
         ra.source_sequence
             .cmp(&rb.source_sequence)
-            .then_with(|| ja.cmp(&jb))
+            .then_with(|| ra.seq.cmp(&rb.seq))
             .then_with(|| ra.source_observation_id.cmp(&rb.source_observation_id))
     });
 
@@ -1333,14 +1329,27 @@ fn build_session_buffer_bounded(
 
     'chunks: for (chunk_idx, chunk) in eligible.chunks(ADMISSION_CHUNK_SIZE).enumerate() {
         let suppressed = suppressed_observation_ids(current, chunk)?;
-        for (item_idx, &(receipt, journal_seq)) in chunk.iter().enumerate() {
+        let chunk_ids = chunk
+            .iter()
+            .filter(|r| {
+                !suppressed.contains(&r.source_observation_id) && r.worktree_instance_id.is_some()
+            })
+            .map(|r| r.source_receipt_id)
+            .collect::<Vec<_>>();
+        let chunk_full = current
+            .source_receipts_by_ids(&chunk_ids)
+            .map_err(|_| SessionEpisodeError::Store)?;
+        for (item_idx, &receipt) in chunk.iter().enumerate() {
             if suppressed.contains(&receipt.source_observation_id) {
                 continue;
             }
             let Some(wt_id) = receipt.worktree_instance_id else {
                 continue;
             };
-            let Some(kind) = classify_receipt_item(current, cas, receipt) else {
+            let Some(full_receipt) = chunk_full.get(&receipt.source_receipt_id) else {
+                continue;
+            };
+            let Some(kind) = classify_receipt_item(current, cas, full_receipt) else {
                 continue;
             };
             latest_recorded_at_us = latest_recorded_at_us.max(receipt.recorded_at_us);
@@ -1381,10 +1390,10 @@ fn build_session_buffer_bounded(
                 worktree_ids.insert(wt_id);
                 items.push(SessionBufferItem {
                     obs_id: receipt.source_observation_id,
-                    source_instance_id: receipt.source_instance_id.clone(),
-                    source_revision: receipt.source_revision.clone(),
+                    source_instance_id: (*receipt.source_instance_id).clone(),
+                    source_revision: (*receipt.source_revision).clone(),
                     source_sequence: receipt.source_sequence,
-                    journal_seq,
+                    journal_seq: receipt.seq,
                     event_time_us: receipt.event_time_us,
                     recorded_at_us: receipt.recorded_at_us,
                     repository_id,
@@ -1404,13 +1413,13 @@ fn build_session_buffer_bounded(
                     .iter()
                     .chain(rest_chunks.iter())
                     .copied()
-                    .filter(|&(r, _)| r.recorded_at_us > latest_recorded_at_us)
+                    .filter(|r| r.recorded_at_us > latest_recorded_at_us)
                     .collect::<Vec<_>>();
                 let mut unseen_wt_tail = rest_in_chunk
                     .iter()
                     .chain(rest_chunks.iter())
                     .copied()
-                    .filter(|&(r, _)| {
+                    .filter(|r| {
                         r.worktree_instance_id
                             .is_some_and(|wt| !worktree_ids.contains(&wt))
                     })
@@ -1421,20 +1430,23 @@ fn build_session_buffer_bounded(
                     check_batch.extend_from_slice(&newer_tail);
                     check_batch.extend_from_slice(&unseen_wt_tail);
                     let tail_suppressed = suppressed_observation_ids(current, &check_batch)?;
-                    newer_tail.sort_by(|a, b| b.0.recorded_at_us.cmp(&a.0.recorded_at_us));
-                    for (tail_receipt, _) in newer_tail {
+                    newer_tail.sort_by(|a, b| b.recorded_at_us.cmp(&a.recorded_at_us));
+                    for tail_receipt in newer_tail {
                         if tail_receipt.recorded_at_us <= latest_recorded_at_us {
                             break;
                         }
                         if tail_suppressed.contains(&tail_receipt.source_observation_id) {
                             continue;
                         }
-                        if classify_receipt_item(current, cas, tail_receipt).is_some() {
+                        if let Some((full_tail, _)) =
+                            current.source_receipt(tail_receipt.source_receipt_id)
+                            && classify_receipt_item(current, cas, &full_tail).is_some()
+                        {
                             latest_recorded_at_us = tail_receipt.recorded_at_us;
                             break;
                         }
                     }
-                    for (tail_receipt, _) in unseen_wt_tail.drain(..) {
+                    for tail_receipt in unseen_wt_tail.drain(..) {
                         let Some(wt) = tail_receipt.worktree_instance_id else {
                             continue;
                         };
@@ -1443,7 +1455,10 @@ fn build_session_buffer_bounded(
                         {
                             continue;
                         }
-                        if classify_receipt_item(current, cas, tail_receipt).is_some() {
+                        if let Some((full_tail, _)) =
+                            current.source_receipt(tail_receipt.source_receipt_id)
+                            && classify_receipt_item(current, cas, &full_tail).is_some()
+                        {
                             worktree_ids.insert(wt);
                         }
                     }
@@ -2163,7 +2178,10 @@ fn current_operations(
 fn session_hwms(
     current: &CurrentFacts,
     session_id: &str,
-    receipt_by_obs: &BTreeMap<SourceObservationId, &SourceReceipt>,
+    receipt_by_obs: &std::collections::HashMap<
+        SourceObservationId,
+        &evertrace_store::SessionReceiptSummary,
+    >,
 ) -> Result<SessionHwm, SessionEpisodeError> {
     let episodes = current_non_superseded_episodes(current)?;
     let bindings = evertrace_store::WorkBindingCurrentView::from_rows(
@@ -2193,15 +2211,18 @@ fn session_hwms_from_views(
         evertrace_domain::evidence::Operation,
     >,
     session_id: &str,
-    receipt_by_obs: &BTreeMap<SourceObservationId, &SourceReceipt>,
+    receipt_by_obs: &std::collections::HashMap<
+        SourceObservationId,
+        &evertrace_store::SessionReceiptSummary,
+    >,
 ) -> SessionHwm {
     let mut hwm = BTreeMap::<(SourceInstanceId, SourceRevision), u64>::new();
     let mut committed = BTreeSet::new();
     let mut record_hwm = |obs_id: SourceObservationId| {
         if let Some(receipt) = receipt_by_obs.get(&obs_id) {
             let key = (
-                receipt.source_instance_id.clone(),
-                receipt.source_revision.clone(),
+                (*receipt.source_instance_id).clone(),
+                (*receipt.source_revision).clone(),
             );
             let entry = hwm.entry(key).or_insert(0);
             *entry = (*entry).max(receipt.source_sequence);
@@ -2245,12 +2266,12 @@ fn session_hwms_from_views(
 
 fn suppressed_observation_ids(
     current: &CurrentFacts,
-    receipts: &[(&SourceReceipt, u64)],
+    receipts: &[&evertrace_store::SessionReceiptSummary],
 ) -> Result<BTreeSet<SourceObservationId>, SessionEpisodeError> {
     let mut suppressed = BTreeSet::new();
     let mut refs = receipts
         .iter()
-        .map(|(receipt, _)| receipt.source_observation_id.to_string())
+        .map(|receipt| receipt.source_observation_id.to_string())
         .collect::<Vec<_>>();
     refs.sort();
     refs.dedup();
@@ -4784,7 +4805,10 @@ mod tests {
         };
 
         let assert_equiv =
-            |label: &str, current: &CurrentFacts, sid: &str, refs: &[(&SourceReceipt, u64)]| {
+            |label: &str,
+             current: &CurrentFacts,
+             sid: &str,
+             refs: &[evertrace_store::SessionReceiptSummary]| {
                 let hwm = BTreeMap::new();
                 let committed = BTreeSet::new();
                 let exact = build_session_buffer_exact(
@@ -4869,8 +4893,7 @@ mod tests {
         })
         .unwrap();
         let rec_single = cur_single.source_receipts_for_session_segmentation(sid_single);
-        let refs_single: Vec<_> = rec_single.iter().map(|(r, s)| (r.as_ref(), *s)).collect();
-        let b_single = assert_equiv("single-capped", &cur_single, sid_single, &refs_single);
+        let b_single = assert_equiv("single-capped", &cur_single, sid_single, &rec_single);
         assert!(b_single.window_truncated_by_cap);
         assert_eq!(b_single.boundary_messages.len(), 3);
 
@@ -4908,8 +4931,7 @@ mod tests {
         })
         .unwrap();
         let rec_multi = cur_multi.source_receipts_for_session_segmentation(sid_multi);
-        let refs_multi: Vec<_> = rec_multi.iter().map(|(r, s)| (r.as_ref(), *s)).collect();
-        let b_multi = assert_equiv("multi-stream", &cur_multi, sid_multi, &refs_multi);
+        let b_multi = assert_equiv("multi-stream", &cur_multi, sid_multi, &rec_multi);
         assert!(!b_multi.window_truncated_by_cap);
         assert_eq!(b_multi.boundary_messages.len(), 2);
     }

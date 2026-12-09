@@ -1903,11 +1903,10 @@ impl JournalWriter {
             let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
             state_guard.apply_incremental_batch_in_place(items)?;
             state_guard.clear_cold_overlays();
-            if incremental
-                .deleted_object_ids
-                .iter()
-                .any(|id| id.starts_with("object:evidence:source_receipt:"))
-            {
+            if incremental.deleted_object_ids.iter().any(|id| {
+                id.starts_with("object:evidence:source_receipt:")
+                    || id.starts_with("object:evidence:source_observation:")
+            }) {
                 self.cold_backing.invalidate_scan_caches();
             }
         }
@@ -5689,6 +5688,12 @@ mod tests {
             ],
         )
         .unwrap();
+        assert!(
+            writer
+                .state_read()
+                .unwrap()
+                .can_commit_incrementally(&setup_cmd, &[], true)
+        );
         writer.commit(&setup_cmd, 1_000).await.unwrap();
 
         let readers = writer.read_handle();
@@ -6060,6 +6065,111 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+
+        // Worktree snapshot + worktree rev 2 must also commit incrementally and preserve hot_boot_cache.
+        let snapshot_2_id = WorktreeSnapshotId::new_v7();
+        let wt_update_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![
+                JournalEventDraft::runtime(
+                    2_500,
+                    [1u8; 32],
+                    "repo-v1",
+                    JournalPayload::WorktreeSnapshotRecorded(Box::new(WorktreeSnapshot {
+                        worktree_snapshot_id: snapshot_2_id,
+                        worktree_instance_id: worktree_id,
+                        head_oid: None,
+                        tree_oid: None,
+                        branch_ref: None,
+                        detached_head: false,
+                        tracked_diff_digest: None,
+                        index_digest: None,
+                        untracked_manifest_digest: None,
+                        relevant_anchor_digests: Vec::new(),
+                        dependency_fingerprints: Vec::new(),
+                        toolchain_fingerprint: None,
+                        git_operation: GitOperation::None,
+                        captured_at_us: 2_500,
+                        evidence_refs: vec!["ref:meta-inc-2".into()],
+                        capture_status: SnapshotCaptureStatus::Complete,
+                        omission_reasons: Vec::new(),
+                    })),
+                ),
+                JournalEventDraft::runtime(
+                    2_500,
+                    [1u8; 32],
+                    "repo-v1",
+                    JournalPayload::WorktreeInstanceRecorded(Box::new(WorktreeInstance {
+                        worktree_instance_id: worktree_id,
+                        worktree_revision: 2,
+                        predecessor_revision: Some(1),
+                        repository_instance_id: repository_id,
+                        kind: WorktreeKind::Main,
+                        lifecycle: WorktreeLifecycle::Active,
+                        current_path: Some("/repo".into()),
+                        path_history: vec![obs_path("/repo")],
+                        git_admin_path_history: vec![obs_path("/repo/.git")],
+                        git_registration_state: GitRegistrationState::Registered,
+                        current_snapshot_id: Some(snapshot_2_id),
+                        created_event_ref: "ref:meta-inc".into(),
+                        terminal_event_ref: None,
+                        recreated_from_worktree_instance_id: None,
+                        recorded_at_us: 2_500,
+                    })),
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(
+            writer
+                .state_read()
+                .unwrap()
+                .can_commit_incrementally(&wt_update_cmd, &[], true)
+        );
+        writer.commit(&wt_update_cmd, 2_500).await.unwrap();
+        assert!(
+            readers
+                .try_cached_project_current()
+                .await
+                .unwrap()
+                .is_some(),
+            "incremental WorktreeSnapshot/WorktreeInstance must preserve hot_boot_cache"
+        );
+        let bad_wt_snapshot_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![JournalEventDraft::runtime(
+                2_600,
+                [1u8; 32],
+                "repo-v1",
+                JournalPayload::WorktreeSnapshotRecorded(Box::new(WorktreeSnapshot {
+                    worktree_snapshot_id: WorktreeSnapshotId::new_v7(),
+                    worktree_instance_id: WorktreeId::new_v7(),
+                    head_oid: None,
+                    tree_oid: None,
+                    branch_ref: None,
+                    detached_head: false,
+                    tracked_diff_digest: None,
+                    index_digest: None,
+                    untracked_manifest_digest: None,
+                    relevant_anchor_digests: Vec::new(),
+                    dependency_fingerprints: Vec::new(),
+                    toolchain_fingerprint: None,
+                    git_operation: GitOperation::None,
+                    captured_at_us: 2_600,
+                    evidence_refs: vec!["ref:bad-wt".into()],
+                    capture_status: SnapshotCaptureStatus::Complete,
+                    omission_reasons: Vec::new(),
+                })),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            writer
+                .commit(&bad_wt_snapshot_cmd, 2_600)
+                .await
+                .unwrap_err(),
+            StoreError::InvalidInput
         );
 
         let persisted_objects = writer.project().await.unwrap();
@@ -6510,14 +6620,40 @@ mod tests {
             );
         }
 
-        // 3b. Downgrade USER_VERSION = 7 -> 6 (drop journal_events_event_type_idx)
-        //     and verify automatic atomic in-place v6 -> v7 migration preserves state & fast-boot.
+        // 3b. Downgrade USER_VERSION = 8 -> 7 (revert v8 indexes) and verify atomic v7 -> v8.
+        {
+            let db_path = crate::connection::sqlite_path(&root);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(concat!(
+                "BEGIN IMMEDIATE;\n",
+                "DROP INDEX object_rows_kind_session_idx;\n",
+                "DROP INDEX object_rows_kind_task_seq_idx;\n",
+                "DROP INDEX object_rows_receipt_seq_idx;\n",
+                "CREATE INDEX object_rows_kind_session_idx ON object_rows (object_kind, session_id) \
+                 WHERE session_id IS NOT NULL;\n",
+                "UPDATE store_meta SET schema_version = 7 WHERE id = 1;\n",
+                "COMMIT;",
+            ))
+            .unwrap();
+            conn.pragma_update(None, "user_version", 7_i64).unwrap();
+        }
+        let migrated_v7 = JournalWriter::open(&root).await.unwrap();
+        assert_eq!(migrated_v7.project().await.unwrap(), expected_objects);
+        migrated_v7.shutdown().await.unwrap();
+
+        // 3c. Downgrade USER_VERSION = 8 -> 6 (also drop journal_events_event_type_idx)
+        //     and verify automatic atomic in-place v6 -> v8 migration preserves state & fast-boot.
         {
             let db_path = crate::connection::sqlite_path(&root);
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(concat!(
                 "BEGIN IMMEDIATE;\n",
                 "DROP INDEX journal_events_event_type_idx;\n",
+                "DROP INDEX object_rows_kind_session_idx;\n",
+                "DROP INDEX object_rows_kind_task_seq_idx;\n",
+                "DROP INDEX object_rows_receipt_seq_idx;\n",
+                "CREATE INDEX object_rows_kind_session_idx ON object_rows (object_kind, session_id) \
+                 WHERE session_id IS NOT NULL;\n",
                 "UPDATE store_meta SET schema_version = 6 WHERE id = 1;\n",
                 "COMMIT;",
             ))

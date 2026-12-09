@@ -314,6 +314,17 @@ impl WriterHandle {
             .map_err(map_store_error)
     }
 
+    pub async fn session_import_read_access_context(
+        &self,
+        source: &str,
+    ) -> Result<Option<SessionImportContext>, WriterActorError> {
+        self.readers()
+            .await?
+            .session_import_read_access_context(source.to_owned())
+            .await
+            .map_err(map_store_error)
+    }
+
     pub async fn session_import_context(
         &self,
         source: &str,
@@ -390,6 +401,14 @@ impl WriterHandle {
         self.readers()
             .await?
             .physical_normalization_state(job_id, observation_id)
+            .await
+            .map_err(map_store_error)
+    }
+
+    pub async fn has_operations(&self) -> Result<bool, WriterActorError> {
+        self.readers()
+            .await?
+            .has_operations()
             .await
             .map_err(map_store_error)
     }

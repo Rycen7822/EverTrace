@@ -222,6 +222,11 @@ fn stored_fields_at_state_wal(
     }
 }
 
+pub struct WebSearchCandidateContext {
+    pub rows: Vec<ObjectRow>,
+    pub episode_obs_auth: BTreeMap<String, crate::EpisodeObsAuth>,
+}
+
 impl StoreReadHandle {
     pub async fn read_diagnostics(&self) -> Result<NativeDiagnostics, StoreError> {
         self.read_live_wal(|state, connection, cancel, _| {
@@ -527,14 +532,63 @@ impl StoreReadHandle {
         .await
     }
 
-    pub async fn web_search_candidate_rows(
+    pub async fn web_search_candidate_context(
         &self,
         references: Vec<String>,
-    ) -> Result<Vec<ObjectRow>, StoreError> {
+    ) -> Result<WebSearchCandidateContext, StoreError> {
         self.read_live_wal(move |state, connection, cancel, _| {
             cancel.check()?;
-            let row_ids = state.web_search_candidate_row_ids(&references)?;
-            crate::sqlite_state::read_object_rows_by_ids(connection, &row_ids)
+            let (row_ids, pending_episodes) = state.web_search_candidate_plan(&references)?;
+            let rows = crate::sqlite_state::read_object_rows_by_ids(connection, &row_ids)?;
+            let mut episode_obs_auth = BTreeMap::new();
+            if !pending_episodes.is_empty() {
+                let backing = state.cold_backing();
+                let epoch = backing.map(|b| b.cache_epoch()).unwrap_or(0);
+                let mut uncached = Vec::new();
+                let mut needed_obs = Vec::new();
+                for (ep_row_id, rev_id, obs_refs) in pending_episodes {
+                    if let Some(auth) = backing.and_then(|b| b.get_cached_episode_obs_auth(&rev_id))
+                    {
+                        episode_obs_auth.insert(ep_row_id, auth);
+                    } else {
+                        needed_obs.extend(obs_refs.iter().copied());
+                        uncached.push((ep_row_id, rev_id, obs_refs));
+                    }
+                }
+                if !uncached.is_empty() {
+                    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+                    let obs_map = crate::cold_facts::query_observation_source_instances(
+                        connection,
+                        &needed_obs,
+                        cancel.flag(),
+                        deadline,
+                    )?;
+                    for (ep_row_id, rev_id, obs_refs) in uncached {
+                        let mut auth = crate::EpisodeObsAuth::default();
+                        for obs_id in obs_refs {
+                            match obs_map.get(&obs_id) {
+                                Some(instance_id) => {
+                                    auth.source_instances.insert(instance_id.clone());
+                                }
+                                None => {
+                                    auth.missing_any = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !auth.missing_any
+                            && let Some(b) = backing
+                        {
+                            b.put_cached_episode_obs_auth(rev_id, auth.clone(), epoch);
+                        }
+                        episode_obs_auth.insert(ep_row_id, auth);
+                    }
+                }
+            }
+            Ok(WebSearchCandidateContext {
+                rows,
+                episode_obs_auth,
+            })
         })
         .await
     }
@@ -591,6 +645,11 @@ impl StoreReadHandle {
         .await
     }
 
+    pub async fn has_operations(&self) -> Result<bool, StoreError> {
+        self.read_live_state(|state, _| Ok(state.has_operations()))
+            .await
+    }
+
     pub async fn observation_repository_scopes(
         &self,
         sources: BTreeSet<SourceObservationId>,
@@ -637,6 +696,16 @@ impl StoreReadHandle {
     ) -> Result<InventoryCurrentContext, StoreError> {
         self.read_live_state(move |state, _| state.inventory_context(&context, job_id))
             .await
+    }
+
+    pub async fn session_import_read_access_context(
+        &self,
+        source: String,
+    ) -> Result<Option<SessionImportContext>, StoreError> {
+        self.read_live_state(move |state, _| {
+            state.session_import_read_access_context(state.committed_frontier(), &source)
+        })
+        .await
     }
 
     pub async fn session_import_context(

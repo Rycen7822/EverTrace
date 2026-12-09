@@ -288,12 +288,14 @@ impl HumanGovernanceService {
                 }
             }
         }
-        let rows = self
+        let ctx = self
             .writer
             .read_handle()
-            .web_search_candidate_rows(refs.into_iter().collect())
+            .web_search_candidate_context(refs.into_iter().collect())
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
+        let rows = ctx.rows;
+        let episode_obs_auth = ctx.episode_obs_auth;
         let mut index = BTreeMap::<&str, Vec<&ObjectRow>>::new();
         for row in &rows {
             index.entry(row.row_id.as_str()).or_default().push(row);
@@ -339,6 +341,7 @@ impl HumanGovernanceService {
             &rows,
             &union_rows,
             &index,
+            (!episode_obs_auth.is_empty()).then_some(&episode_obs_auth),
             deadline,
         )
         .await

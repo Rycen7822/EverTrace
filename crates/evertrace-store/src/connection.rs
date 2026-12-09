@@ -102,6 +102,10 @@ pub(crate) struct ReadBinding {
 pub struct ReadCancel(Arc<AtomicBool>);
 
 impl ReadCancel {
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.0
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }

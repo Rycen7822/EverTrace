@@ -262,6 +262,7 @@ pub(crate) async fn assess_source_access_batch(
     all_rows: &[ObjectRow],
     rows: &[&ObjectRow],
     index: &BTreeMap<&str, Vec<&ObjectRow>>,
+    episode_obs_auth: Option<&BTreeMap<String, evertrace_store::EpisodeObsAuth>>,
     deadline: Instant,
 ) -> Result<BatchSourceAccessResult, ErrorCode> {
     if Instant::now() >= deadline {
@@ -284,12 +285,13 @@ pub(crate) async fn assess_source_access_batch(
         } else {
             BTreeMap::new()
         };
-        blocked_source_rows = crate::session_import::source_rows_read_assessment(
+        blocked_source_rows = crate::session_import::source_rows_read_assessment_with_episode_auth(
             writer,
             authority,
             all_rows,
             rows,
             Some(&obs_lookup),
+            episode_obs_auth,
             Some(deadline),
         )
         .await

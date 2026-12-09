@@ -18,6 +18,7 @@ use evertrace_domain::{
         SourceRevision,
     },
     ids::{RepositoryId, SourceObservationId, SourceReceiptId, TaskId, WorktreeId},
+    revision::RevisionId,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::Deserialize;
@@ -44,136 +45,339 @@ const ALL_DIRTY_KINDS: [DirtyTargetKind; 7] = [
 ];
 
 type SessionEpisodesCacheKey = (String, u64, u64);
-type SessionEpisodesCacheVal = Arc<(Vec<SessionReceiptSummary>, HashSet<SourceObservationId>)>;
+type SessionEpisodesCacheVal = Arc<SessionEpisodesCacheEntry>;
 type ArchiveScopesCacheKey = (String, Option<u64>, Option<u64>, u64);
 type ArchiveScopesCacheVal = (u64, Vec<ReceiptScopeEntry>);
 type SegReceiptsCacheKey = String;
 
-const MAX_IDLE_SUMMARY_CACHE_RECEIPTS: usize = 250_000;
 const MAX_SEG_RECEIPTS_CACHE_SESSIONS: usize = 32;
-const MAX_SEG_RECEIPTS_CACHE_TOTAL: usize = 16_384;
+const MAX_SEG_RECEIPTS_CACHE_TOTAL: usize = 131_072;
+const MAX_SESSION_EPISODES_CACHE_SESSIONS: usize = 2;
+const MAX_SESSION_EPISODES_CACHE_RECEIPTS: usize = 80_000;
+const MAX_SOURCE_RANGE_BOUNDS_ENTRIES: usize = 4_096;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SourceRangeBounds {
+    pub(crate) sequence_origin: Option<u64>,
+    pub(crate) close_watermark: Option<u64>,
+    pub(crate) last_sequence: Option<u64>,
+}
+
+impl SourceRangeBounds {
+    pub(crate) fn fold(
+        &mut self,
+        sequence: u64,
+        sequence_origin: Option<u64>,
+        close_watermark: Option<u64>,
+    ) {
+        if let Some(origin) = sequence_origin {
+            self.sequence_origin =
+                Some(self.sequence_origin.map_or(origin, |prev| prev.min(origin)));
+        }
+        if let Some(close) = close_watermark {
+            self.close_watermark = Some(self.close_watermark.map_or(close, |prev| prev.max(close)));
+        }
+        self.last_sequence = Some(
+            self.last_sequence
+                .map_or(sequence, |prev| prev.max(sequence)),
+        );
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EpisodeObsAuth {
+    pub missing_any: bool,
+    pub source_instances: BTreeSet<String>,
+}
+
+pub(crate) struct SessionEpisodesScopeEntry {
+    pub(crate) source_instance_id: Arc<SourceInstanceId>,
+    pub(crate) repository_instance_id: Option<RepositoryId>,
+    pub(crate) task_id: Option<TaskId>,
+    pub(crate) worktree_instance_id: Option<WorktreeId>,
+    pub(crate) first_receipt_id: SourceReceiptId,
+    pub(crate) first_source_session_ref: Arc<str>,
+    pub(crate) first_seq: u64,
+}
+
+pub(crate) struct SessionEpisodesCacheEntry {
+    pub(crate) receipts: Vec<SessionReceiptSummary>,
+    pub(crate) by_obs: Vec<(SourceObservationId, u32)>,
+    pub(crate) known_sources: Vec<Arc<SourceInstanceId>>,
+    pub(crate) scopes: Vec<SessionEpisodesScopeEntry>,
+    pub(crate) eligible_by_stream: BTreeMap<(Arc<SourceInstanceId>, Arc<SourceRevision>), Vec<u32>>,
+}
+
+impl SessionEpisodesCacheEntry {
+    pub(crate) fn from_receipts(mut receipts: Vec<SessionReceiptSummary>) -> Self {
+        receipts.shrink_to_fit();
+        let mut by_obs = Vec::with_capacity(receipts.len());
+        let mut known_sources_set: HashSet<Arc<SourceInstanceId>> = HashSet::new();
+        let mut known_sources = Vec::new();
+        let mut seen_scopes: HashSet<(
+            Arc<SourceInstanceId>,
+            Option<RepositoryId>,
+            Option<TaskId>,
+            Option<WorktreeId>,
+        )> = HashSet::new();
+        let mut scopes = Vec::new();
+        let mut eligible_by_stream: BTreeMap<
+            (Arc<SourceInstanceId>, Arc<SourceRevision>),
+            Vec<u32>,
+        > = BTreeMap::new();
+        for (idx, receipt) in receipts.iter().enumerate() {
+            let idx_u32 = idx as u32;
+            by_obs.push((receipt.source_observation_id, idx_u32));
+            if known_sources_set.insert(Arc::clone(&receipt.source_instance_id)) {
+                known_sources.push(Arc::clone(&receipt.source_instance_id));
+            }
+            let scope_key = (
+                Arc::clone(&receipt.source_instance_id),
+                receipt.repository_instance_id,
+                receipt.task_id,
+                receipt.worktree_instance_id,
+            );
+            if seen_scopes.insert(scope_key) {
+                scopes.push(SessionEpisodesScopeEntry {
+                    source_instance_id: Arc::clone(&receipt.source_instance_id),
+                    repository_instance_id: receipt.repository_instance_id,
+                    task_id: receipt.task_id,
+                    worktree_instance_id: receipt.worktree_instance_id,
+                    first_receipt_id: receipt.source_receipt_id,
+                    first_source_session_ref: Arc::clone(&receipt.source_session_ref),
+                    first_seq: receipt.seq,
+                });
+            }
+            if receipt.task_id.is_none()
+                && !receipt.has_unsupported_classification
+                && receipt.repository_instance_id.is_some()
+                && receipt.worktree_instance_id.is_some()
+                && !matches!(
+                    receipt.observation_role,
+                    ObservationRole::StateProbe | ObservationRole::Lifecycle
+                )
+            {
+                eligible_by_stream
+                    .entry((
+                        Arc::clone(&receipt.source_instance_id),
+                        Arc::clone(&receipt.source_revision),
+                    ))
+                    .or_default()
+                    .push(idx_u32);
+            }
+        }
+        by_obs.sort_unstable_by_key(|&(obs_id, _)| obs_id);
+        for indices in eligible_by_stream.values_mut() {
+            indices.sort_unstable_by_key(|&idx| receipts[idx as usize].source_sequence);
+            indices.shrink_to_fit();
+        }
+        Self {
+            receipts,
+            by_obs,
+            known_sources,
+            scopes,
+            eligible_by_stream,
+        }
+    }
+
+    pub(crate) fn find_by_obs(
+        &self,
+        obs_id: SourceObservationId,
+    ) -> Option<&SessionReceiptSummary> {
+        let pos = self
+            .by_obs
+            .binary_search_by_key(&obs_id, |&(id, _)| id)
+            .ok()?;
+        self.receipts.get(self.by_obs[pos].1 as usize)
+    }
+
+    pub(crate) fn find_by_id(&self, rec_id: SourceReceiptId) -> Option<&SessionReceiptSummary> {
+        let pos = self
+            .receipts
+            .binary_search_by_key(&rec_id, |r| r.source_receipt_id)
+            .ok()?;
+        self.receipts.get(pos)
+    }
+}
+
+#[derive(Default)]
+struct ReceiptSummaryInterner {
+    instances: HashMap<String, Arc<SourceInstanceId>>,
+    sessions: HashMap<String, Arc<str>>,
+    revisions: HashMap<String, Arc<SourceRevision>>,
+}
+
+impl ReceiptSummaryInterner {
+    fn intern_arc<T>(map: &mut HashMap<String, Arc<T>>, key: &str, value: T) -> Arc<T> {
+        if let Some(existing) = map.get(key) {
+            return Arc::clone(existing);
+        }
+        let arc = Arc::new(value);
+        map.insert(key.to_owned(), Arc::clone(&arc));
+        arc
+    }
+
+    fn intern_instance(&mut self, value: SourceInstanceId) -> Arc<SourceInstanceId> {
+        let key = value.as_str().to_owned();
+        Self::intern_arc(&mut self.instances, &key, value)
+    }
+
+    fn intern_session(&mut self, value: String) -> Arc<str> {
+        if let Some(existing) = self.sessions.get(value.as_str()) {
+            return Arc::clone(existing);
+        }
+        let arc: Arc<str> = Arc::from(value.as_str());
+        self.sessions.insert(value, Arc::clone(&arc));
+        arc
+    }
+
+    fn intern_revision(&mut self, value: SourceRevision) -> Arc<SourceRevision> {
+        let key = value.as_str().to_owned();
+        Self::intern_arc(&mut self.revisions, &key, value)
+    }
+}
 
 struct SegReceiptsCacheVal {
     max_db_seq: u64,
-    receipts: BTreeMap<SourceReceiptId, (Arc<SourceReceipt>, u64)>,
-}
-
-#[derive(Clone)]
-struct CompactIdleReceipt {
-    repo: Option<RepositoryId>,
-    wt: Option<WorktreeId>,
-    obs_id: SourceObservationId,
-    recorded_at_us: i64,
-    is_msg: bool,
+    interner: ReceiptSummaryInterner,
+    receipts: Arc<Vec<SessionReceiptSummary>>,
 }
 
 #[derive(Default)]
 struct IdleSummaryDbCache {
     max_db_seq: u64,
-    by_receipt: HashMap<SourceReceiptId, CompactIdleReceipt>,
+    initialized: bool,
     summary: SourceReceiptIdleSummary,
-    obs_times: HashMap<SourceObservationId, i64>,
+    obs_times: Vec<(SourceObservationId, i64)>,
 }
 
 impl IdleSummaryDbCache {
-    fn fold_item(
+    fn fold_summary(
         summary: &mut SourceReceiptIdleSummary,
-        obs_times: &mut HashMap<SourceObservationId, i64>,
-        item: &CompactIdleReceipt,
+        repo: Option<RepositoryId>,
+        wt: Option<WorktreeId>,
+        recorded_at_us: i64,
+        is_msg: bool,
     ) {
-        if (item.repo, item.wt) != (None, None) {
+        if (repo, wt) != (None, None) {
             summary
                 .scoped
-                .entry((item.repo, item.wt))
-                .and_modify(|t| *t = (*t).max(item.recorded_at_us))
-                .or_insert(item.recorded_at_us);
+                .entry((repo, wt))
+                .and_modify(|t| *t = (*t).max(recorded_at_us))
+                .or_insert(recorded_at_us);
         }
-        if let Some(r) = item.repo {
+        if let Some(r) = repo {
             summary
                 .repositories
                 .entry(r)
-                .and_modify(|t| *t = (*t).max(item.recorded_at_us))
-                .or_insert(item.recorded_at_us);
+                .and_modify(|t| *t = (*t).max(recorded_at_us))
+                .or_insert(recorded_at_us);
         }
-        if let Some(w) = item.wt {
+        if let Some(w) = wt {
             summary
                 .worktrees
                 .entry(w)
-                .and_modify(|t| *t = (*t).max(item.recorded_at_us))
-                .or_insert(item.recorded_at_us);
+                .and_modify(|t| *t = (*t).max(recorded_at_us))
+                .or_insert(recorded_at_us);
         }
-        if item.is_msg
-            && let (Some(r), Some(w)) = (item.repo, item.wt)
-        {
+        if is_msg && let (Some(r), Some(w)) = (repo, wt) {
             summary.source_scopes.insert((r, w));
         }
-        obs_times
-            .entry(item.obs_id)
-            .and_modify(|t| *t = (*t).max(item.recorded_at_us))
-            .or_insert(item.recorded_at_us);
     }
 
-    fn recompute_aggregates(&mut self) {
-        self.summary = SourceReceiptIdleSummary::default();
-        self.obs_times.clear();
-        for item in self.by_receipt.values() {
-            Self::fold_item(&mut self.summary, &mut self.obs_times, item);
+    fn compact_obs_times(pairs: &mut Vec<(SourceObservationId, i64)>) {
+        if pairs.len() <= 1 {
+            return;
+        }
+        pairs.sort_unstable_by_key(|&(id, _)| id);
+        let mut write = 0_usize;
+        for read in 1..pairs.len() {
+            if pairs[write].0 == pairs[read].0 {
+                pairs[write].1 = pairs[write].1.max(pairs[read].1);
+            } else {
+                write += 1;
+                pairs[write] = pairs[read];
+            }
+        }
+        pairs.truncate(write + 1);
+    }
+
+    fn merge_obs_times(&mut self, mut added: Vec<(SourceObservationId, i64)>) {
+        if added.is_empty() {
+            return;
+        }
+        if self.obs_times.is_empty() {
+            Self::compact_obs_times(&mut added);
+            added.shrink_to_fit();
+            self.obs_times = added;
+            return;
+        }
+        Self::compact_obs_times(&mut added);
+        let mut extra = Vec::new();
+        for (obs_id, ts) in added {
+            match self.obs_times.binary_search_by_key(&obs_id, |&(id, _)| id) {
+                Ok(pos) => self.obs_times[pos].1 = self.obs_times[pos].1.max(ts),
+                Err(_) => extra.push((obs_id, ts)),
+            }
+        }
+        if !extra.is_empty() {
+            self.obs_times.extend(extra);
+            self.obs_times.sort_unstable_by_key(|&(id, _)| id);
         }
     }
-}
 
-struct BoundedLru<K, V, const CAP: usize>(Mutex<VecDeque<(K, V)>>);
-
-impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
-    fn new() -> Self {
-        Self(Mutex::new(VecDeque::new()))
-    }
-
-    fn clear(&self) {
-        if let Ok(mut cache) = self.0.lock() {
-            cache.clear();
+    fn fill_wanted_obs_times(
+        &self,
+        wanted: &BTreeSet<SourceObservationId>,
+        out: &mut BTreeMap<SourceObservationId, i64>,
+    ) {
+        if wanted.is_empty() || self.obs_times.is_empty() {
+            return;
         }
-    }
-
-    fn get(&self, key: &K) -> Option<V> {
-        let mut cache = self.0.lock().ok()?;
-        let pos = cache.iter().position(|(k, _)| k == key)?;
-        let entry = cache.remove(pos)?;
-        let val = entry.1.clone();
-        cache.push_front(entry);
-        Some(val)
-    }
-
-    fn put(&self, key: K, value: V) {
-        if let Ok(mut cache) = self.0.lock() {
-            cache.retain(|(k, _)| k != &key);
-            cache.push_front((key, value));
-            while cache.len() > CAP {
-                cache.pop_back();
+        if wanted.len().saturating_mul(16) < self.obs_times.len() {
+            for &obs_id in wanted {
+                if let Ok(pos) = self.obs_times.binary_search_by_key(&obs_id, |&(id, _)| id) {
+                    out.insert(obs_id, self.obs_times[pos].1);
+                }
+            }
+            return;
+        }
+        let mut idx = 0_usize;
+        let len = self.obs_times.len();
+        for &obs_id in wanted {
+            while idx < len && self.obs_times[idx].0 < obs_id {
+                idx += 1;
+            }
+            if idx == len {
+                break;
+            }
+            if self.obs_times[idx].0 == obs_id {
+                out.insert(obs_id, self.obs_times[idx].1);
+                idx += 1;
             }
         }
     }
 }
 
-struct SegReceiptsCacheInner {
-    entries: VecDeque<(SegReceiptsCacheKey, usize, Arc<Mutex<SegReceiptsCacheVal>>)>,
-    total_receipts: usize,
+struct WeightedLruInner<K, V> {
+    entries: VecDeque<(K, usize, V)>,
+    total_weight: usize,
 }
 
-struct SegReceiptsCache {
-    max_sessions: usize,
-    max_total_receipts: usize,
-    inner: Mutex<SegReceiptsCacheInner>,
+struct WeightedLru<K, V> {
+    max_entries: usize,
+    max_total_weight: usize,
+    inner: Mutex<WeightedLruInner<K, V>>,
 }
 
-impl SegReceiptsCache {
-    fn new(max_sessions: usize, max_total_receipts: usize) -> Self {
+impl<K: PartialEq, V: Clone> WeightedLru<K, V> {
+    fn new(max_entries: usize, max_total_weight: usize) -> Self {
         Self {
-            max_sessions,
-            max_total_receipts,
-            inner: Mutex::new(SegReceiptsCacheInner {
+            max_entries,
+            max_total_weight,
+            inner: Mutex::new(WeightedLruInner {
                 entries: VecDeque::new(),
-                total_receipts: 0,
+                total_weight: 0,
             }),
         }
     }
@@ -181,78 +385,103 @@ impl SegReceiptsCache {
     fn clear(&self) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.entries.clear();
-            inner.total_receipts = 0;
+            inner.total_weight = 0;
         }
     }
 
-    fn get(&self, key: &str) -> Option<Arc<Mutex<SegReceiptsCacheVal>>> {
+    fn get<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: PartialEq + ?Sized,
+    {
         let mut inner = self.inner.lock().ok()?;
-        let pos = inner.entries.iter().position(|(k, _, _)| k == key)?;
+        let pos = inner
+            .entries
+            .iter()
+            .position(|(k, _, _)| k.borrow() == key)?;
         let entry = inner.entries.remove(pos)?;
-        let val = Arc::clone(&entry.2);
+        let val = entry.2.clone();
         inner.entries.push_front(entry);
         Some(val)
     }
 
-    fn remove_locked(inner: &mut SegReceiptsCacheInner, key: &str) {
-        if let Some(pos) = inner.entries.iter().position(|(k, _, _)| k == key)
-            && let Some((_, count, _)) = inner.entries.remove(pos)
+    fn remove_locked<Q>(inner: &mut WeightedLruInner<K, V>, key: &Q)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: PartialEq + ?Sized,
+    {
+        if let Some(pos) = inner.entries.iter().position(|(k, _, _)| k.borrow() == key)
+            && let Some((_, weight, _)) = inner.entries.remove(pos)
         {
-            inner.total_receipts = inner.total_receipts.saturating_sub(count);
+            inner.total_weight = inner.total_weight.saturating_sub(weight);
         }
     }
 
-    fn trim_locked(&self, inner: &mut SegReceiptsCacheInner) {
-        while inner.entries.len() > self.max_sessions
-            || inner.total_receipts > self.max_total_receipts
-        {
-            let Some((_, count, _)) = inner.entries.pop_back() else {
-                inner.total_receipts = 0;
+    fn trim_locked(&self, inner: &mut WeightedLruInner<K, V>) {
+        while inner.entries.len() > self.max_entries || inner.total_weight > self.max_total_weight {
+            let Some((_, weight, _)) = inner.entries.pop_back() else {
+                inner.total_weight = 0;
                 break;
             };
-            inner.total_receipts = inner.total_receipts.saturating_sub(count);
+            inner.total_weight = inner.total_weight.saturating_sub(weight);
         }
     }
 
-    fn update_count(&self, key: &str, new_count: usize) {
+    fn update_weight<Q>(&self, key: &Q, new_weight: usize)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: PartialEq + ?Sized,
+    {
         if let Ok(mut inner) = self.inner.lock() {
-            if new_count > self.max_total_receipts {
+            if new_weight > self.max_total_weight {
                 Self::remove_locked(&mut inner, key);
                 return;
             }
-            if let Some((_, old_count, _)) = inner.entries.iter_mut().find(|(k, _, _)| k == key) {
-                let prev = *old_count;
-                *old_count = new_count;
-                inner.total_receipts = inner
-                    .total_receipts
+            if let Some((_, old_weight, _)) =
+                inner.entries.iter_mut().find(|(k, _, _)| k.borrow() == key)
+            {
+                let prev = *old_weight;
+                *old_weight = new_weight;
+                inner.total_weight = inner
+                    .total_weight
                     .saturating_sub(prev)
-                    .saturating_add(new_count);
+                    .saturating_add(new_weight);
                 self.trim_locked(&mut inner);
             }
         }
     }
 
+    fn put(&self, key: K, weight: usize, value: V) {
+        self.put_inner(key, weight, value, None);
+    }
+
     fn put_if_epoch(
         &self,
-        key: SegReceiptsCacheKey,
-        count: usize,
-        value: Arc<Mutex<SegReceiptsCacheVal>>,
+        key: K,
+        weight: usize,
+        value: V,
         cache_epoch: &AtomicU64,
         expected_epoch: u64,
     ) {
-        if count > self.max_total_receipts {
+        self.put_inner(key, weight, value, Some((cache_epoch, expected_epoch)));
+    }
+
+    fn put_inner(&self, key: K, weight: usize, value: V, epoch_guard: Option<(&AtomicU64, u64)>) {
+        if weight > self.max_total_weight {
             return;
         }
         if let Ok(mut inner) = self.inner.lock()
-            && cache_epoch.load(Ordering::Acquire) == expected_epoch
+            && epoch_guard.is_none_or(|(epoch, expected)| epoch.load(Ordering::Acquire) == expected)
         {
             Self::remove_locked(&mut inner, &key);
-            inner.entries.push_front((key, count, value));
-            inner.total_receipts = inner.total_receipts.saturating_add(count);
+            inner.entries.push_front((key, weight, value));
+            inner.total_weight = inner.total_weight.saturating_add(weight);
             self.trim_locked(&mut inner);
         }
     }
 }
+
+type SegReceiptsCache = WeightedLru<SegReceiptsCacheKey, Arc<Mutex<SegReceiptsCacheVal>>>;
 
 /// Lazy read-only WAL connection shared by offloaded cold fact maps in `StoreState`.
 /// Keeps RAM $O(\text{working set})$ while preserving single-writer WAL visibility and
@@ -262,11 +491,13 @@ pub(crate) struct ColdBacking {
     file_identity: (u64, u64),
     conn: Mutex<Option<Connection>>,
     cache_epoch: AtomicU64,
-    session_episodes_cache: BoundedLru<SessionEpisodesCacheKey, SessionEpisodesCacheVal, 2>,
-    archive_scopes_cache: BoundedLru<ArchiveScopesCacheKey, ArchiveScopesCacheVal, 16>,
+    session_episodes_cache: WeightedLru<SessionEpisodesCacheKey, SessionEpisodesCacheVal>,
+    archive_scopes_cache: WeightedLru<ArchiveScopesCacheKey, ArchiveScopesCacheVal>,
     seg_receipts_cache: SegReceiptsCache,
     idle_summary_cache: Mutex<Option<IdleSummaryDbCache>>,
     distinct_sessions_cache: Mutex<Option<(u64, u64, Vec<String>)>>,
+    source_range_bounds_cache: Mutex<HashMap<String, (u64, SourceRangeBounds)>>,
+    episode_obs_auth_cache: WeightedLru<RevisionId, EpisodeObsAuth>,
 }
 
 impl ColdBacking {
@@ -276,14 +507,19 @@ impl ColdBacking {
             file_identity,
             conn: Mutex::new(None),
             cache_epoch: AtomicU64::new(0),
-            session_episodes_cache: BoundedLru::new(),
-            archive_scopes_cache: BoundedLru::new(),
+            session_episodes_cache: WeightedLru::new(
+                MAX_SESSION_EPISODES_CACHE_SESSIONS,
+                MAX_SESSION_EPISODES_CACHE_RECEIPTS,
+            ),
+            archive_scopes_cache: WeightedLru::new(16, 16),
             seg_receipts_cache: SegReceiptsCache::new(
                 MAX_SEG_RECEIPTS_CACHE_SESSIONS,
                 MAX_SEG_RECEIPTS_CACHE_TOTAL,
             ),
             idle_summary_cache: Mutex::new(None),
             distinct_sessions_cache: Mutex::new(None),
+            source_range_bounds_cache: Mutex::new(HashMap::new()),
+            episode_obs_auth_cache: WeightedLru::new(256, 256),
         })
     }
 
@@ -292,11 +528,87 @@ impl ColdBacking {
         self.session_episodes_cache.clear();
         self.archive_scopes_cache.clear();
         self.seg_receipts_cache.clear();
+        self.episode_obs_auth_cache.clear();
         if let Ok(mut guard) = self.idle_summary_cache.lock() {
             *guard = None;
         }
         if let Ok(mut guard) = self.distinct_sessions_cache.lock() {
             *guard = None;
+        }
+        if let Ok(mut guard) = self.source_range_bounds_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    pub(crate) fn cache_epoch(&self) -> u64 {
+        self.cache_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn get_cached_episode_obs_auth(
+        &self,
+        rev_id: &RevisionId,
+    ) -> Option<EpisodeObsAuth> {
+        self.episode_obs_auth_cache.get(rev_id)
+    }
+
+    pub(crate) fn put_cached_episode_obs_auth(
+        &self,
+        rev_id: RevisionId,
+        auth: EpisodeObsAuth,
+        expected_epoch: u64,
+    ) {
+        self.episode_obs_auth_cache.put_if_epoch(
+            rev_id,
+            1,
+            auth,
+            &self.cache_epoch,
+            expected_epoch,
+        );
+    }
+
+    fn cache_source_range_bounds(
+        &self,
+        expected_epoch: u64,
+        max_seq: u64,
+        entries: HashMap<String, SourceRangeBounds>,
+        ensure_key: Option<(&str, SourceRangeBounds)>,
+    ) {
+        if entries.is_empty() && ensure_key.is_none() {
+            return;
+        }
+        if self.cache_epoch.load(Ordering::SeqCst) == expected_epoch
+            && let Ok(mut guard) = self.source_range_bounds_cache.lock()
+        {
+            let added = entries
+                .len()
+                .saturating_add(usize::from(ensure_key.is_some()));
+            if guard.len().saturating_add(added) > MAX_SOURCE_RANGE_BOUNDS_ENTRIES {
+                guard.clear();
+            }
+            for (key, value) in entries {
+                guard.insert(key, (max_seq, value));
+            }
+            if let Some((key, value)) = ensure_key {
+                guard.entry(key.to_owned()).or_insert((max_seq, value));
+            }
+        }
+    }
+
+    pub(crate) fn note_source_receipt_bounds(
+        &self,
+        source_ref: &str,
+        receipt: &SourceReceipt,
+        seq: u64,
+    ) {
+        if let Ok(mut guard) = self.source_range_bounds_cache.lock()
+            && let Some((max_seq, bounds)) = guard.get_mut(source_ref)
+        {
+            *max_seq = (*max_seq).max(seq);
+            bounds.fold(
+                receipt.source_sequence,
+                receipt.source_sequence_origin,
+                receipt.close_watermark,
+            );
         }
     }
 
@@ -317,9 +629,10 @@ impl ColdBacking {
     pub(crate) fn put_cached_session_episodes(
         &self,
         key: SessionEpisodesCacheKey,
+        receipt_count: usize,
         value: SessionEpisodesCacheVal,
     ) {
-        self.session_episodes_cache.put(key, value);
+        self.session_episodes_cache.put(key, receipt_count, value);
     }
 
     pub(crate) fn get_cached_archive_scopes(
@@ -334,7 +647,7 @@ impl ColdBacking {
         key: ArchiveScopesCacheKey,
         value: ArchiveScopesCacheVal,
     ) {
-        self.archive_scopes_cache.put(key, value);
+        self.archive_scopes_cache.put(key, 1, value);
     }
 
     pub(crate) fn with_conn<T>(
@@ -918,37 +1231,54 @@ where
     }
 }
 
-/// Slim metadata view of a `SourceReceipt` used by session-episode timeline reads without
-/// allocating unused fields (redaction spans, CAS refs, manifest strings, etc.).
+/// Slim metadata view of a `SourceReceipt` shared by session-episode timeline reads and
+/// session segmentation without allocating unused fields (redaction spans, CAS refs, manifest strings,
+/// inline previews, etc.). Repeated session strings are interned via `Arc`.
 #[derive(Clone, Debug)]
-pub(crate) struct SessionReceiptSummary {
-    pub(crate) source_receipt_id: SourceReceiptId,
-    pub(crate) source_observation_id: SourceObservationId,
-    pub(crate) source_instance_id: SourceInstanceId,
-    pub(crate) source_session_ref: String,
-    pub(crate) source_revision: SourceRevision,
-    pub(crate) source_sequence: u64,
-    pub(crate) observation_role: ObservationRole,
-    pub(crate) has_unsupported_classification: bool,
-    pub(crate) task_id: Option<TaskId>,
-    pub(crate) repository_instance_id: Option<RepositoryId>,
-    pub(crate) worktree_instance_id: Option<WorktreeId>,
-    pub(crate) event_time_us: i64,
-    pub(crate) recorded_at_us: i64,
-    pub(crate) seq: u64,
+pub struct SessionReceiptSummary {
+    pub source_receipt_id: SourceReceiptId,
+    pub source_observation_id: SourceObservationId,
+    pub source_instance_id: Arc<SourceInstanceId>,
+    pub source_session_ref: Arc<str>,
+    pub source_revision: Arc<SourceRevision>,
+    pub source_sequence: u64,
+    pub observation_role: ObservationRole,
+    pub has_unsupported_classification: bool,
+    pub has_final_marker: bool,
+    pub task_id: Option<TaskId>,
+    pub repository_instance_id: Option<RepositoryId>,
+    pub worktree_instance_id: Option<WorktreeId>,
+    pub event_time_us: i64,
+    pub recorded_at_us: i64,
+    pub seq: u64,
 }
 
 impl SessionReceiptSummary {
-    pub(crate) fn from_receipt(receipt: &SourceReceipt, seq: u64) -> Self {
+    fn from_receipt_parts(
+        receipt: &SourceReceipt,
+        seq: u64,
+        source_instance_id: Arc<SourceInstanceId>,
+        source_session_ref: Arc<str>,
+        source_revision: Arc<SourceRevision>,
+    ) -> Self {
+        let has_final_marker = receipt.close_watermark.is_some()
+            || receipt.lifecycle.as_ref().is_some_and(|lifecycle| {
+                lifecycle.terminal_event_ref.is_some()
+                    || lifecycle.terminal_kind.is_some()
+                    || lifecycle.source_close_ref.is_some()
+                    || lifecycle.parent_session_end_ref.is_some()
+                    || lifecycle.host_final_return
+            });
         Self {
             source_receipt_id: receipt.source_receipt_id,
             source_observation_id: receipt.source_observation_id,
-            source_instance_id: receipt.source_instance_id.clone(),
-            source_session_ref: receipt.source_session_ref.clone(),
-            source_revision: receipt.source_revision.clone(),
+            source_instance_id,
+            source_session_ref,
+            source_revision,
             source_sequence: receipt.source_sequence,
             observation_role: receipt.observation_role,
             has_unsupported_classification: receipt.unsupported_record_classification.is_some(),
+            has_final_marker,
             task_id: receipt.task_id,
             repository_instance_id: receipt.repository_instance_id,
             worktree_instance_id: receipt.worktree_instance_id,
@@ -956,6 +1286,149 @@ impl SessionReceiptSummary {
             recorded_at_us: receipt.recorded_at_us,
             seq,
         }
+    }
+
+    pub fn from_receipt(receipt: &SourceReceipt, seq: u64) -> Self {
+        Self::from_receipt_parts(
+            receipt,
+            seq,
+            Arc::new(receipt.source_instance_id.clone()),
+            Arc::from(receipt.source_session_ref.as_str()),
+            Arc::new(receipt.source_revision.clone()),
+        )
+    }
+
+    fn from_receipt_interned(
+        receipt: &SourceReceipt,
+        seq: u64,
+        interner: &mut ReceiptSummaryInterner,
+    ) -> Self {
+        Self::from_receipt_parts(
+            receipt,
+            seq,
+            interner.intern_instance(receipt.source_instance_id.clone()),
+            interner.intern_session(receipt.source_session_ref.clone()),
+            interner.intern_revision(receipt.source_revision.clone()),
+        )
+    }
+}
+
+fn parse_session_receipt_summary(
+    json: &str,
+    seq: u64,
+    interner: &mut ReceiptSummaryInterner,
+) -> Result<(SessionReceiptSummary, bool, Option<u64>, Option<u64>), StoreError> {
+    #[derive(Deserialize)]
+    struct RawLifecycleMarker {
+        #[serde(default)]
+        terminal_event_ref: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        terminal_kind: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        source_close_ref: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        parent_session_end_ref: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        host_final_return: bool,
+    }
+    #[derive(Deserialize)]
+    struct RawSummary {
+        source_receipt_id: SourceReceiptId,
+        source_observation_id: SourceObservationId,
+        source_instance_id: SourceInstanceId,
+        source_session_ref: String,
+        source_revision: SourceRevision,
+        source_sequence: u64,
+        #[serde(default)]
+        source_sequence_origin: Option<u64>,
+        observation_role: ObservationRole,
+        #[serde(default)]
+        unsupported_record_classification: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        close_watermark: Option<u64>,
+        #[serde(default)]
+        lifecycle: Option<RawLifecycleMarker>,
+        #[serde(default)]
+        task_id: Option<TaskId>,
+        #[serde(default)]
+        repository_instance_id: Option<RepositoryId>,
+        #[serde(default)]
+        worktree_instance_id: Option<WorktreeId>,
+        event_time_us: i64,
+        recorded_at_us: i64,
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        kind: String,
+        value: RawSummary,
+    }
+
+    let parsed: Envelope = serde_json::from_str(json).map_err(|_| StoreError::StoreCorrupt)?;
+    if parsed.kind != SourceReceipt::PAYLOAD_KIND {
+        return Err(StoreError::StoreCorrupt);
+    }
+    let v = parsed.value;
+    let has_close_or_lifecycle = v.close_watermark.is_some() || v.lifecycle.is_some();
+    let has_final_marker = v.close_watermark.is_some()
+        || v.lifecycle.as_ref().is_some_and(|l| {
+            l.terminal_event_ref.is_some()
+                || l.terminal_kind.is_some()
+                || l.source_close_ref.is_some()
+                || l.parent_session_end_ref.is_some()
+                || l.host_final_return
+        });
+    Ok((
+        SessionReceiptSummary {
+            source_receipt_id: v.source_receipt_id,
+            source_observation_id: v.source_observation_id,
+            source_instance_id: interner.intern_instance(v.source_instance_id),
+            source_session_ref: interner.intern_session(v.source_session_ref),
+            source_revision: interner.intern_revision(v.source_revision),
+            source_sequence: v.source_sequence,
+            observation_role: v.observation_role,
+            has_unsupported_classification: v.unsupported_record_classification.is_some(),
+            has_final_marker,
+            task_id: v.task_id,
+            repository_instance_id: v.repository_instance_id,
+            worktree_instance_id: v.worktree_instance_id,
+            event_time_us: v.event_time_us,
+            recorded_at_us: v.recorded_at_us,
+            seq,
+        },
+        has_close_or_lifecycle,
+        v.source_sequence_origin,
+        v.close_watermark,
+    ))
+}
+
+fn apply_summary_deltas(
+    receipts: &mut Vec<SessionReceiptSummary>,
+    deltas: Vec<(SourceReceiptId, Option<SessionReceiptSummary>)>,
+) {
+    let mut needs_sort = false;
+    let mut removed_any = false;
+    let mut removed_ids = HashSet::new();
+    for (id, change) in deltas {
+        match change {
+            Some(summary) => match receipts.binary_search_by_key(&id, |r| r.source_receipt_id) {
+                Ok(pos) => receipts[pos] = summary,
+                Err(_) => {
+                    receipts.push(summary);
+                    needs_sort = true;
+                }
+            },
+            None => {
+                removed_ids.insert(id);
+                removed_any = true;
+            }
+        }
+    }
+    if removed_any {
+        receipts.retain(|r| !removed_ids.contains(&r.source_receipt_id));
+    }
+    if needs_sort {
+        receipts.sort_by_key(|r| r.source_receipt_id);
+        receipts.dedup_by_key(|r| r.source_receipt_id);
     }
 }
 
@@ -1035,33 +1508,8 @@ impl ColdFactMap<SourceReceipt> {
         cancelled: &AtomicBool,
         deadline: Instant,
     ) -> Result<Option<Vec<SessionReceiptSummary>>, StoreError> {
-        #[derive(Deserialize)]
-        struct RawSummary {
-            source_receipt_id: SourceReceiptId,
-            source_observation_id: SourceObservationId,
-            source_instance_id: SourceInstanceId,
-            source_session_ref: String,
-            source_revision: SourceRevision,
-            source_sequence: u64,
-            observation_role: ObservationRole,
-            #[serde(default)]
-            unsupported_record_classification: Option<serde::de::IgnoredAny>,
-            #[serde(default)]
-            task_id: Option<TaskId>,
-            #[serde(default)]
-            repository_instance_id: Option<RepositoryId>,
-            #[serde(default)]
-            worktree_instance_id: Option<WorktreeId>,
-            event_time_us: i64,
-            recorded_at_us: i64,
-        }
-        #[derive(Deserialize)]
-        struct Envelope {
-            kind: String,
-            value: RawSummary,
-        }
-
-        let mut merged = BTreeMap::<SourceReceiptId, SessionReceiptSummary>::new();
+        let mut interner = ReceiptSummaryInterner::default();
+        let mut merged = Vec::<SessionReceiptSummary>::new();
         if let Some(backing) = &self.backing {
             let mut timed_out = false;
             backing.with_conn(|conn| {
@@ -1091,55 +1539,41 @@ impl ColdFactMap<SourceReceipt> {
                         row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
                     )?;
                     let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
-                    let Some(id) = SourceReceipt::parse_row_id(&row_id) else {
+                    if SourceReceipt::parse_row_id(&row_id).is_none() {
                         continue;
-                    };
-                    let parsed: Envelope =
-                        serde_json::from_str(&json).map_err(|_| StoreError::StoreCorrupt)?;
-                    if parsed.kind != SourceReceipt::PAYLOAD_KIND {
-                        return Err(StoreError::StoreCorrupt);
                     }
-                    let v = parsed.value;
                     let seq = seq_from_blob(&seq_blob)?;
-                    merged.insert(
-                        id,
-                        SessionReceiptSummary {
-                            source_receipt_id: v.source_receipt_id,
-                            source_observation_id: v.source_observation_id,
-                            source_instance_id: v.source_instance_id,
-                            source_session_ref: v.source_session_ref,
-                            source_revision: v.source_revision,
-                            source_sequence: v.source_sequence,
-                            observation_role: v.observation_role,
-                            has_unsupported_classification: v
-                                .unsupported_record_classification
-                                .is_some(),
-                            task_id: v.task_id,
-                            repository_instance_id: v.repository_instance_id,
-                            worktree_instance_id: v.worktree_instance_id,
-                            event_time_us: v.event_time_us,
-                            recorded_at_us: v.recorded_at_us,
-                            seq,
-                        },
-                    );
+                    let (summary, _, _, _) =
+                        parse_session_receipt_summary(&json, seq, &mut interner)?;
+                    merged.push(summary);
                 }
                 Ok(())
             })?;
             if timed_out {
                 return Ok(None);
             }
+            merged.sort_unstable_by_key(|r| r.source_receipt_id);
         }
-        for (id, entry) in &self.overlay {
-            match entry {
-                Some((receipt, seq)) if receipt.source_session_ref == session_id => {
-                    merged.insert(*id, SessionReceiptSummary::from_receipt(receipt, *seq));
-                }
-                _ => {
-                    merged.remove(id);
+        if !self.overlay.is_empty() {
+            let mut deltas = Vec::with_capacity(self.overlay.len());
+            for (id, entry) in &self.overlay {
+                match entry {
+                    Some((receipt, seq)) if receipt.source_session_ref == session_id => {
+                        deltas.push((
+                            *id,
+                            Some(SessionReceiptSummary::from_receipt_interned(
+                                receipt,
+                                *seq,
+                                &mut interner,
+                            )),
+                        ));
+                    }
+                    _ => deltas.push((*id, None)),
                 }
             }
+            apply_summary_deltas(&mut merged, deltas);
         }
-        Ok(Some(merged.into_values().collect()))
+        Ok(Some(merged))
     }
 
     /// Collects exact distinct `(repository_id, task_id, worktree_id)` scopes and matched row
@@ -1334,7 +1768,8 @@ impl ColdFactMap<SourceReceipt> {
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT DISTINCT repository_id FROM object_rows \
-                         WHERE object_kind = 'source_receipt' AND repository_id IS NOT NULL",
+                         WHERE object_kind IN ('source_receipt', 'evidence_surface') \
+                           AND object_kind = 'source_receipt' AND repository_id IS NOT NULL",
                     )
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 let mut rows = stmt.query([]).map_err(|_| StoreError::StoreCorrupt)?;
@@ -1355,56 +1790,40 @@ impl ColdFactMap<SourceReceipt> {
         ids
     }
 
-    /// Indexed lookup of session receipts relevant to session episode segmentation
+    /// Indexed lookup of session receipt summaries relevant to session episode segmentation
     /// (`task_id IS NULL`, skipping plain `state_probe` rows without close/lifecycle markers).
     pub(crate) fn for_session_segmentation(
         &self,
         session_id: &str,
-    ) -> Vec<(Arc<SourceReceipt>, u64)> {
-        #[derive(Deserialize)]
-        struct SegProbeValue {
-            observation_role: ObservationRole,
-            #[serde(default)]
-            close_watermark: Option<serde::de::IgnoredAny>,
-            #[serde(default)]
-            lifecycle: Option<serde::de::IgnoredAny>,
-        }
-        #[derive(Deserialize)]
-        struct SegProbeEnvelope {
-            value: SegProbeValue,
-        }
-        let keep_for_seg = |receipt: &SourceReceipt| {
+    ) -> Arc<Vec<SessionReceiptSummary>> {
+        let keep_summary = |summary: &SessionReceiptSummary, has_close_or_lifecycle: bool| {
+            summary.source_session_ref.as_ref() == session_id
+                && summary.task_id.is_none()
+                && !(summary.observation_role == ObservationRole::StateProbe
+                    && !has_close_or_lifecycle)
+        };
+        let keep_receipt = |receipt: &SourceReceipt| {
             receipt.source_session_ref == session_id
                 && receipt.task_id.is_none()
                 && !(receipt.observation_role == ObservationRole::StateProbe
                     && receipt.close_watermark.is_none()
                     && receipt.lifecycle.is_none())
         };
-        let is_skipped_state_probe = |json: &str| -> Result<bool, StoreError> {
-            if !json.contains("\"state_probe\"") {
-                return Ok(false);
-            }
-            let probe: SegProbeEnvelope =
-                serde_json::from_str(json).map_err(|_| StoreError::StoreCorrupt)?;
-            Ok(probe.value.observation_role == ObservationRole::StateProbe
-                && probe.value.close_watermark.is_none()
-                && probe.value.lifecycle.is_none())
-        };
-        let mut merged = BTreeMap::<SourceReceiptId, (Arc<SourceReceipt>, u64)>::new();
+        let mut merged = Vec::<SessionReceiptSummary>::new();
+        let mut fallback_interner = ReceiptSummaryInterner::default();
         if let Some(backing) = &self.backing {
             let key = session_id.to_owned();
             let epoch = backing.cache_epoch.load(Ordering::SeqCst);
             let cached = backing.seg_receipts_cache.get(&key);
             let full_scan = |conn: &Connection| -> Result<SegReceiptsCacheVal, StoreError> {
-                let mut entry = SegReceiptsCacheVal {
-                    max_db_seq: 0,
-                    receipts: BTreeMap::new(),
-                };
+                let mut max_db_seq = 0_u64;
+                let mut interner = ReceiptSummaryInterner::default();
+                let mut receipts = Vec::<SessionReceiptSummary>::new();
+                let mut bounds_by_ref = HashMap::<String, SourceRangeBounds>::new();
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT row_id, payload_json, source_event_seq FROM object_rows \
-                         WHERE object_kind = 'source_receipt' AND session_id = ?1 \
-                           AND task_id IS NULL",
+                         WHERE object_kind = 'source_receipt' AND session_id = ?1",
                     )
                     .map_err(|_| StoreError::StoreCorrupt)?;
                 let mut rows = stmt
@@ -1414,23 +1833,39 @@ impl ColdFactMap<SourceReceipt> {
                     let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
                     let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
                     let seq = seq_from_blob(&seq_blob)?;
-                    entry.max_db_seq = entry.max_db_seq.max(seq);
+                    max_db_seq = max_db_seq.max(seq);
+                    if SourceReceipt::parse_row_id(&row_id).is_none() {
+                        continue;
+                    }
                     let json = decode_payload_value(
                         row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
                     )?;
-                    if is_skipped_state_probe(&json)? {
-                        continue;
-                    }
-                    if let Some(id) = SourceReceipt::parse_row_id(&row_id) {
-                        let receipt = SourceReceipt::decode_payload(&json)?;
-                        if keep_for_seg(&receipt) {
-                            entry.receipts.insert(id, (Arc::new(receipt), seq));
-                        }
+                    let (summary, has_close_or_lifecycle, seq_origin, close_wm) =
+                        parse_session_receipt_summary(&json, seq, &mut interner)?;
+                    let bounds_key = format!(
+                        "{}@{}",
+                        summary.source_instance_id.as_str(),
+                        summary.source_revision.as_str()
+                    );
+                    bounds_by_ref.entry(bounds_key).or_default().fold(
+                        summary.source_sequence,
+                        seq_origin,
+                        close_wm,
+                    );
+                    if keep_summary(&summary, has_close_or_lifecycle) {
+                        receipts.push(summary);
                     }
                 }
-                Ok(entry)
+                backing.cache_source_range_bounds(epoch, max_db_seq, bounds_by_ref, None);
+                receipts.sort_unstable_by_key(|r| r.source_receipt_id);
+                receipts.shrink_to_fit();
+                Ok(SegReceiptsCacheVal {
+                    max_db_seq,
+                    interner,
+                    receipts: Arc::new(receipts),
+                })
             };
-            let direct_result = backing.with_conn(|conn| {
+            if let Ok(db_receipts) = backing.with_conn(|conn| {
                 if let Some(entry_arc) = cached
                     && backing.cache_epoch.load(Ordering::SeqCst) == epoch
                 {
@@ -1447,64 +1882,47 @@ impl ColdFactMap<SourceReceipt> {
                     let mut rows = stmt
                         .query(params![session_id, since_bytes.as_slice()])
                         .map_err(|_| StoreError::StoreCorrupt)?;
-                    let mut deltas =
-                        Vec::<(SourceReceiptId, Option<(Arc<SourceReceipt>, u64)>)>::new();
+                    let mut deltas = Vec::<(SourceReceiptId, Option<SessionReceiptSummary>)>::new();
                     let mut max_seq = entry.max_db_seq;
                     while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
                         let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
                         let seq_blob: Vec<u8> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
                         let seq = seq_from_blob(&seq_blob)?;
                         max_seq = max_seq.max(seq);
-                        let json = decode_payload_value(
-                            row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
-                        )?;
                         if let Some(id) = SourceReceipt::parse_row_id(&row_id) {
-                            let next = if is_skipped_state_probe(&json)? {
-                                None
-                            } else {
-                                let receipt = SourceReceipt::decode_payload(&json)?;
-                                keep_for_seg(&receipt).then(|| (Arc::new(receipt), seq))
-                            };
+                            let json = decode_payload_value(
+                                row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
+                            )?;
+                            let (summary, has_close_or_lifecycle, _, _) =
+                                parse_session_receipt_summary(&json, seq, &mut entry.interner)?;
+                            let next =
+                                keep_summary(&summary, has_close_or_lifecycle).then_some(summary);
                             deltas.push((id, next));
                         }
                     }
                     if backing.cache_epoch.load(Ordering::SeqCst) == epoch {
                         entry.max_db_seq = max_seq;
-                        for (id, change) in deltas {
-                            match change {
-                                Some(item) => {
-                                    entry.receipts.insert(id, item);
-                                }
-                                None => {
-                                    entry.receipts.remove(&id);
-                                }
+                        if !deltas.is_empty() {
+                            let vec = Arc::make_mut(&mut entry.receipts);
+                            apply_summary_deltas(vec, deltas);
+                            let next_len = vec.len();
+                            backing.seg_receipts_cache.update_weight(&key, next_len);
+                            if next_len > MAX_SEG_RECEIPTS_CACHE_TOTAL {
+                                return Ok(std::mem::replace(
+                                    &mut entry.receipts,
+                                    Arc::new(Vec::new()),
+                                ));
                             }
                         }
-                        let next_len = entry.receipts.len();
-                        backing.seg_receipts_cache.update_count(&key, next_len);
-                        if next_len > MAX_SEG_RECEIPTS_CACHE_TOTAL {
-                            merged = std::mem::take(&mut entry.receipts);
-                        } else if self.overlay.is_empty() {
-                            return Ok(Some(entry.receipts.values().cloned().collect::<Vec<_>>()));
-                        } else {
-                            merged = entry.receipts.clone();
-                        }
+                        Ok(Arc::clone(&entry.receipts))
                     } else {
-                        merged = full_scan(conn)?.receipts;
+                        Ok(full_scan(conn)?.receipts)
                     }
                 } else {
                     let entry = full_scan(conn)?;
                     let count = entry.receipts.len();
-                    if count > MAX_SEG_RECEIPTS_CACHE_TOTAL {
-                        merged = entry.receipts;
-                    } else {
-                        let direct = self
-                            .overlay
-                            .is_empty()
-                            .then(|| entry.receipts.values().cloned().collect::<Vec<_>>());
-                        if direct.is_none() {
-                            merged = entry.receipts.clone();
-                        }
+                    let receipts = Arc::clone(&entry.receipts);
+                    if count <= MAX_SEG_RECEIPTS_CACHE_TOTAL {
                         backing.seg_receipts_cache.put_if_epoch(
                             key,
                             count,
@@ -1512,28 +1930,175 @@ impl ColdFactMap<SourceReceipt> {
                             &backing.cache_epoch,
                             epoch,
                         );
-                        if let Some(result) = direct {
-                            return Ok(Some(result));
-                        }
+                    }
+                    Ok(receipts)
+                }
+            }) {
+                if self.overlay.is_empty() {
+                    return db_receipts;
+                }
+                merged = (*db_receipts).clone();
+            }
+        }
+        if !self.overlay.is_empty() {
+            let mut deltas = Vec::with_capacity(self.overlay.len());
+            for (id, entry) in &self.overlay {
+                match entry {
+                    Some((receipt, seq)) if keep_receipt(receipt) => {
+                        deltas.push((
+                            *id,
+                            Some(SessionReceiptSummary::from_receipt_interned(
+                                receipt,
+                                *seq,
+                                &mut fallback_interner,
+                            )),
+                        ));
+                    }
+                    _ => deltas.push((*id, None)),
+                }
+            }
+            apply_summary_deltas(&mut merged, deltas);
+        }
+        Arc::new(merged)
+    }
+
+    /// Indexed lookup of lightweight `(sequence_origin, close_watermark, last_sequence)` bounds
+    /// for one `(source_instance_id, source_revision)` scoped to `session_id`, cached in
+    /// `ColdBacking` so callers never materialize the full 66k-receipt `source_ranges_lazy` map.
+    pub(crate) fn range_bounds_for_session(
+        &self,
+        session_id: &str,
+        source_instance: &SourceInstanceId,
+        source_revision: &SourceRevision,
+    ) -> Result<SourceRangeBounds, StoreError> {
+        #[derive(Deserialize)]
+        struct RawBounds {
+            source_instance_id: String,
+            source_revision: String,
+            source_sequence: u64,
+            #[serde(default)]
+            source_sequence_origin: Option<u64>,
+            #[serde(default)]
+            close_watermark: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            value: RawBounds,
+        }
+
+        let target_key = format!("{}@{}", source_instance.as_str(), source_revision.as_str());
+        if self.backing.is_none() || self.overlay.values().any(Option::is_none) {
+            let mut bounds = SourceRangeBounds::default();
+            for (receipt, _) in self.values() {
+                if &receipt.source_instance_id == source_instance
+                    && &receipt.source_revision == source_revision
+                {
+                    bounds.fold(
+                        receipt.source_sequence,
+                        receipt.source_sequence_origin,
+                        receipt.close_watermark,
+                    );
+                }
+            }
+            return Ok(bounds);
+        }
+
+        let backing = self.backing.as_ref().ok_or(StoreError::StoreCorrupt)?;
+        let epoch = backing.cache_epoch.load(Ordering::SeqCst);
+        let cached = backing
+            .source_range_bounds_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&target_key).copied());
+        let mut bounds = backing.with_conn(|conn| {
+            if let Some((since_seq, mut entry)) = cached
+                && backing.cache_epoch.load(Ordering::SeqCst) == epoch
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT payload_json, source_event_seq FROM object_rows \
+                         WHERE object_kind = 'source_receipt' AND session_id = ?1 \
+                           AND source_event_seq > ?2",
+                    )
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let since_bytes = since_seq.to_be_bytes();
+                let mut rows = stmt
+                    .query(params![session_id, since_bytes.as_slice()])
+                    .map_err(|_| StoreError::StoreCorrupt)?;
+                let mut max_seq = since_seq;
+                while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+                    let json = decode_payload_value(
+                        row.get_ref(0).map_err(|_| StoreError::StoreCorrupt)?,
+                    )?;
+                    let seq_blob: Vec<u8> = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                    let seq = seq_from_blob(&seq_blob)?;
+                    max_seq = max_seq.max(seq);
+                    let v = serde_json::from_str::<Envelope>(&json)
+                        .map_err(|_| StoreError::StoreCorrupt)?
+                        .value;
+                    if v.source_instance_id == source_instance.as_str()
+                        && v.source_revision == source_revision.as_str()
+                    {
+                        entry.fold(
+                            v.source_sequence,
+                            v.source_sequence_origin,
+                            v.close_watermark,
+                        );
                     }
                 }
-                Ok(None)
-            });
-            if let Ok(Some(direct)) = direct_result {
-                return direct;
+                if max_seq > since_seq
+                    && backing.cache_epoch.load(Ordering::SeqCst) == epoch
+                    && let Ok(mut guard) = backing.source_range_bounds_cache.lock()
+                {
+                    guard.insert(target_key.clone(), (max_seq, entry));
+                }
+                return Ok(entry);
+            }
+
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT payload_json, source_event_seq FROM object_rows \
+                     WHERE object_kind = 'source_receipt' AND session_id = ?1",
+                )
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let mut rows = stmt
+                .query(params![session_id])
+                .map_err(|_| StoreError::StoreCorrupt)?;
+            let mut max_seq = 0_u64;
+            let mut by_ref = HashMap::<String, SourceRangeBounds>::new();
+            while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
+                let json =
+                    decode_payload_value(row.get_ref(0).map_err(|_| StoreError::StoreCorrupt)?)?;
+                let seq_blob: Vec<u8> = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
+                let seq = seq_from_blob(&seq_blob)?;
+                max_seq = max_seq.max(seq);
+                let v = serde_json::from_str::<Envelope>(&json)
+                    .map_err(|_| StoreError::StoreCorrupt)?
+                    .value;
+                let key = format!("{}@{}", v.source_instance_id, v.source_revision);
+                by_ref.entry(key).or_default().fold(
+                    v.source_sequence,
+                    v.source_sequence_origin,
+                    v.close_watermark,
+                );
+            }
+            let result = by_ref.get(&target_key).copied().unwrap_or_default();
+            backing.cache_source_range_bounds(epoch, max_seq, by_ref, Some((&target_key, result)));
+            Ok(result)
+        })?;
+
+        for (receipt, _) in self.overlay.values().flatten() {
+            if &receipt.source_instance_id == source_instance
+                && &receipt.source_revision == source_revision
+            {
+                bounds.fold(
+                    receipt.source_sequence,
+                    receipt.source_sequence_origin,
+                    receipt.close_watermark,
+                );
             }
         }
-        for (id, entry) in &self.overlay {
-            match entry {
-                Some((receipt, seq)) if keep_for_seg(receipt) => {
-                    merged.insert(*id, (Arc::clone(receipt), *seq));
-                }
-                _ => {
-                    merged.remove(id);
-                }
-            }
-        }
-        merged.into_values().collect()
+        Ok(bounds)
     }
 
     /// Computes synthesis-idle scope timestamps and selected observation timestamps in a
@@ -1549,30 +2114,7 @@ impl ColdFactMap<SourceReceipt> {
                            obs: Option<SourceObservationId>,
                            recorded_at_us: i64,
                            is_session_message: bool| {
-            if (repo, wt) != (None, None) {
-                summary
-                    .scoped
-                    .entry((repo, wt))
-                    .and_modify(|t| *t = (*t).max(recorded_at_us))
-                    .or_insert(recorded_at_us);
-            }
-            if let Some(r) = repo {
-                summary
-                    .repositories
-                    .entry(r)
-                    .and_modify(|t| *t = (*t).max(recorded_at_us))
-                    .or_insert(recorded_at_us);
-            }
-            if let Some(w) = wt {
-                summary
-                    .worktrees
-                    .entry(w)
-                    .and_modify(|t| *t = (*t).max(recorded_at_us))
-                    .or_insert(recorded_at_us);
-            }
-            if is_session_message && let (Some(r), Some(w)) = (repo, wt) {
-                summary.source_scopes.insert((r, w));
-            }
+            IdleSummaryDbCache::fold_summary(summary, repo, wt, recorded_at_us, is_session_message);
             if let Some(obs_id) = obs {
                 summary
                     .local_obs_times
@@ -1631,36 +2173,24 @@ impl ColdFactMap<SourceReceipt> {
                 .idle_summary_cache
                 .lock()
                 .map_err(|_| StoreError::StoreCorrupt)?;
-            if guard
-                .as_ref()
-                .is_some_and(|c| c.by_receipt.len() >= MAX_IDLE_SUMMARY_CACHE_RECEIPTS)
-            {
-                *guard = None;
-                return Ok(true);
-            }
             let cache = guard.get_or_insert_with(IdleSummaryDbCache::default);
-            let since_seq =
-                (cache.max_db_seq > 0 || !cache.by_receipt.is_empty()).then_some(cache.max_db_seq);
-            let mut stmt = if since_seq.is_some() {
+            let incremental = cache.initialized;
+            let mut stmt = if incremental {
                 conn.prepare_cached(
-                    "SELECT row_id, repository_id, worktree_id, payload_json, source_event_seq \
-                     FROM object_rows WHERE row_id >= ?1 AND row_id < ?2 \
-                       AND source_event_seq > ?3",
+                    "SELECT repository_id, worktree_id, payload_json, source_event_seq \
+                     FROM object_rows WHERE object_kind = 'source_receipt' \
+                       AND source_event_seq > ?1",
                 )
             } else {
                 conn.prepare_cached(
-                    "SELECT row_id, repository_id, worktree_id, payload_json, source_event_seq \
+                    "SELECT repository_id, worktree_id, payload_json, source_event_seq \
                      FROM object_rows WHERE row_id >= ?1 AND row_id < ?2",
                 )
             }
             .map_err(|_| StoreError::StoreCorrupt)?;
-            let since_bytes = since_seq.unwrap_or(0).to_be_bytes();
-            let mut rows = if since_seq.is_some() {
-                stmt.query(params![
-                    SourceReceipt::ROW_ID_PREFIX,
-                    SourceReceipt::ROW_ID_END,
-                    since_bytes.as_slice()
-                ])
+            let since_bytes = cache.max_db_seq.to_be_bytes();
+            let mut rows = if incremental {
+                stmt.query(params![since_bytes.as_slice()])
             } else {
                 stmt.query(params![
                     SourceReceipt::ROW_ID_PREFIX,
@@ -1670,16 +2200,13 @@ impl ColdFactMap<SourceReceipt> {
             .map_err(|_| StoreError::StoreCorrupt)?;
             let mut cached_repo: (Option<String>, Option<RepositoryId>) = (None, None);
             let mut cached_wt: (Option<String>, Option<WorktreeId>) = (None, None);
-            let mut needs_recompute = false;
+            let mut added_obs = Vec::<(SourceObservationId, i64)>::new();
             while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
-                let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
-                let receipt_id =
-                    SourceReceipt::parse_row_id(&row_id).ok_or(StoreError::StoreCorrupt)?;
-                let repo_str: Option<String> = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
-                let wt_str: Option<String> = row.get(2).map_err(|_| StoreError::StoreCorrupt)?;
+                let repo_str: Option<String> = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+                let wt_str: Option<String> = row.get(1).map_err(|_| StoreError::StoreCorrupt)?;
                 let json =
-                    decode_payload_value(row.get_ref(3).map_err(|_| StoreError::StoreCorrupt)?)?;
-                let seq_blob: Vec<u8> = row.get(4).map_err(|_| StoreError::StoreCorrupt)?;
+                    decode_payload_value(row.get_ref(2).map_err(|_| StoreError::StoreCorrupt)?)?;
+                let seq_blob: Vec<u8> = row.get(3).map_err(|_| StoreError::StoreCorrupt)?;
                 let seq = seq_from_blob(&seq_blob)?;
                 cache.max_db_seq = cache.max_db_seq.max(seq);
                 let fields = serde_json::from_str::<ReceiptIdleEnvelope>(&json)
@@ -1693,36 +2220,23 @@ impl ColdFactMap<SourceReceipt> {
                     fields.source_kind.as_str(),
                     "codex_session_jsonl" | "pi_session_jsonl" | "agy_session_jsonl"
                 ) && fields.observation_role == "message";
-                let item = CompactIdleReceipt {
+                IdleSummaryDbCache::fold_summary(
+                    &mut cache.summary,
                     repo,
                     wt,
-                    obs_id,
-                    recorded_at_us: fields.recorded_at_us,
+                    fields.recorded_at_us,
                     is_msg,
-                };
-                if cache.by_receipt.insert(receipt_id, item.clone()).is_some() {
-                    needs_recompute = true;
-                } else if !needs_recompute {
-                    IdleSummaryDbCache::fold_item(&mut cache.summary, &mut cache.obs_times, &item);
-                }
-                if cache.by_receipt.len() > MAX_IDLE_SUMMARY_CACHE_RECEIPTS {
-                    *guard = None;
-                    return Ok(true);
-                }
+                );
+                added_obs.push((obs_id, fields.recorded_at_us));
             }
             if backing.cache_epoch.load(Ordering::SeqCst) != epoch {
                 *guard = None;
                 return Ok(true);
             }
-            if needs_recompute {
-                cache.recompute_aggregates();
-            }
+            cache.initialized = true;
+            cache.merge_obs_times(added_obs);
             let mut out = cache.summary.clone();
-            for &obs_id in wanted_observations {
-                if let Some(&ts) = cache.obs_times.get(&obs_id) {
-                    out.local_obs_times.insert(obs_id, ts);
-                }
-            }
+            cache.fill_wanted_obs_times(wanted_observations, &mut out.local_obs_times);
             cached_summary = Some(out);
             Ok(false)
         })?;
@@ -1786,6 +2300,57 @@ impl ColdFactMap<SourceReceipt> {
         }
         Ok(summary)
     }
+}
+
+/// Resolves only `source_instance_id` for a set of `source_observation` IDs directly on an
+/// open SQLite read connection without constructing full `ObjectRow`s or parsing correlation
+/// arrays. Used by WebUI search authorization to resolve `WorkEpisode` observation sets.
+pub(crate) fn query_observation_source_instances(
+    conn: &Connection,
+    obs_ids: &[SourceObservationId],
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<HashMap<SourceObservationId, String>, StoreError> {
+    #[derive(Deserialize)]
+    struct RawObsSource {
+        source_instance_id: String,
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        value: RawObsSource,
+    }
+
+    let mut out = HashMap::with_capacity(obs_ids.len());
+    if obs_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut pending = obs_ids
+        .iter()
+        .map(|id| SourceObservation::row_id(*id))
+        .collect::<Vec<_>>();
+    pending.sort_unstable();
+    pending.dedup();
+    let completed = query_object_rows_in_chunks(
+        conn,
+        "row_id, payload_json",
+        &pending,
+        cancelled,
+        deadline,
+        |row| {
+            let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
+            let json = decode_payload_value(row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?)?;
+            if let Some(obs_id) = SourceObservation::parse_row_id(&row_id) {
+                let parsed: Envelope =
+                    serde_json::from_str(&json).map_err(|_| StoreError::StoreCorrupt)?;
+                out.insert(obs_id, parsed.value.source_instance_id);
+            }
+            Ok(true)
+        },
+    )?;
+    if !completed {
+        return Err(StoreError::Io);
+    }
+    Ok(out)
 }
 
 fn in_placeholders(count: usize) -> String {
@@ -2473,7 +3038,8 @@ mod tests {
     fn empty_val() -> Arc<Mutex<SegReceiptsCacheVal>> {
         Arc::new(Mutex::new(SegReceiptsCacheVal {
             max_db_seq: 0,
-            receipts: BTreeMap::new(),
+            interner: ReceiptSummaryInterner::default(),
+            receipts: Arc::new(Vec::new()),
         }))
     }
 
@@ -2496,7 +3062,7 @@ mod tests {
         assert!(cache.get("s3").is_some());
 
         // Growing s2 past the single-entry budget evicts s2 cleanly.
-        cache.update_count("s2", 11);
+        cache.update_weight("s2", 11);
         assert!(cache.get("s2").is_none());
         assert!(cache.get("s3").is_some());
     }

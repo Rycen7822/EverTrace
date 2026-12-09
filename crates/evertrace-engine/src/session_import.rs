@@ -27,7 +27,8 @@ pub(crate) use access::{
     preflight_import_context_with_fence_scans, source_header_current_in_root,
     source_ingest_read_allowed_with_header, source_instance_read_assessment,
     source_observations_read_assessment, source_read_allowed, source_rows_read_assessment,
-    source_summary_receipts, validate_source_summary_receipts,
+    source_rows_read_assessment_with_episode_auth, source_summary_receipts,
+    validate_source_summary_receipts,
 };
 pub(crate) use admin::session_import_job_budget;
 pub(crate) use evertrace_codex::session_import::MAX_RECORD_BYTES;

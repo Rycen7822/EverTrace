@@ -192,37 +192,77 @@ impl StoreState {
             }
         }
 
-        let cache_slot = if !has_scope_purges
-            && self.source_receipts.has_empty_overlay()
-            && self.source_observations.has_empty_overlay()
-        {
-            self.source_receipts.backing().map(|backing| {
-                (
-                    backing,
-                    (
-                        session_id.to_owned(),
-                        self.source_receipts.version(),
-                        self.source_observations.version(),
-                    ),
+        let mut record_receipt_scope = |sid_str: &str,
+                                        repo_id: Option<RepositoryId>,
+                                        task_id: Option<TaskId>,
+                                        wt_id: Option<WorktreeId>,
+                                        receipt_id: SourceReceiptId,
+                                        session_ref: &str,
+                                        seq: u64| {
+            has_session_presence = true;
+            if !context.source_instances.contains(sid_str) {
+                context.source_instances.insert(sid_str.to_owned());
+            }
+            if let Some(repo_id) = repo_id {
+                context.repository_ids.insert(repo_id);
+            }
+            if let Some(task_id) = task_id {
+                scope_tasks.insert(task_id);
+            }
+            if let Some(wt_id) = wt_id {
+                scope_worktrees.insert(wt_id);
+            }
+            let scope_key = ("source_receipt", repo_id, task_id, wt_id);
+            ref_rows.entry(scope_key).or_insert_with(|| {
+                source_receipt_reference_row(
+                    receipt_id,
+                    repo_id,
+                    wt_id,
+                    task_id,
+                    Some(session_ref.to_owned()),
+                    seq,
                 )
-            })
-        } else {
-            None
+            });
         };
-        let cached_session = match cache_slot
-            .as_ref()
-            .and_then(|(backing, key)| backing.get_cached_session_episodes(key))
-        {
-            Some(hit) => hit,
-            None => {
-                let Some(receipts) = self
-                    .source_receipts
-                    .for_session_episode_summary(session_id, cancelled, deadline)?
-                else {
-                    return Ok(O::TooLarge);
-                };
-                let keys = if !has_scope_purges {
-                    let Some(keys) = self.source_observations.existing_keys(
+        let mut cached_entry: Option<std::sync::Arc<crate::cold_facts::SessionEpisodesCacheEntry>> =
+            None;
+        let mut purge_receipts: Vec<crate::cold_facts::SessionReceiptSummary> = Vec::new();
+        let mut purge_by_obs: std::collections::HashMap<SourceObservationId, usize> =
+            std::collections::HashMap::new();
+        let mut purge_by_id: std::collections::HashMap<SourceReceiptId, usize> =
+            std::collections::HashMap::new();
+        let mut purge_visible: Vec<usize> = Vec::new();
+        if !has_scope_purges {
+            let cache_slot = if self.source_receipts.has_empty_overlay()
+                && self.source_observations.has_empty_overlay()
+            {
+                self.source_receipts.backing().map(|backing| {
+                    (
+                        backing,
+                        (
+                            session_id.to_owned(),
+                            self.source_receipts.version(),
+                            self.source_observations.version(),
+                        ),
+                    )
+                })
+            } else {
+                None
+            };
+            let entry = match cache_slot
+                .as_ref()
+                .and_then(|(backing, key)| backing.get_cached_session_episodes(key))
+            {
+                Some(hit) => hit,
+                None => {
+                    let Some(mut receipts) = self
+                        .source_receipts
+                        .for_session_episode_summary(session_id, cancelled, deadline)?
+                    else {
+                        return Ok(O::TooLarge);
+                    };
+                    receipts.retain(|r| r.source_session_ref.as_ref() == session_id);
+                    let Some(existing_obs) = self.source_observations.existing_keys(
                         receipts.iter().map(|r| r.source_observation_id),
                         cancelled,
                         deadline,
@@ -230,99 +270,100 @@ impl StoreState {
                     else {
                         return Ok(O::TooLarge);
                     };
-                    keys
-                } else {
-                    std::collections::HashSet::new()
-                };
-                let val = Arc::new((receipts, keys));
-                if let Some((backing, key)) = cache_slot {
-                    backing.put_cached_session_episodes(key, Arc::clone(&val));
+                    receipts.retain(|r| existing_obs.contains(&r.source_observation_id));
+                    let built = std::sync::Arc::new(
+                        crate::cold_facts::SessionEpisodesCacheEntry::from_receipts(receipts),
+                    );
+                    if let Some((backing, key)) = cache_slot {
+                        backing.put_cached_session_episodes(
+                            key,
+                            built.receipts.len(),
+                            std::sync::Arc::clone(&built),
+                        );
+                    }
+                    built
                 }
-                val
-            }
-        };
-        let (session_receipts, existing_obs): (
-            &[crate::cold_facts::SessionReceiptSummary],
-            &std::collections::HashSet<SourceObservationId>,
-        ) = (&cached_session.0, &cached_session.1);
-        let mut receipts_by_obs: std::collections::HashMap<SourceObservationId, usize> =
-            std::collections::HashMap::with_capacity(session_receipts.len());
-        let mut receipts_by_id: std::collections::HashMap<SourceReceiptId, usize> =
-            std::collections::HashMap::with_capacity(session_receipts.len());
-        let mut visible_session_receipts: Vec<usize> = Vec::new();
-        for (idx, receipt) in session_receipts.iter().enumerate() {
-            if idx % 256 == 0 {
-                check()?;
-                if std::time::Instant::now() >= deadline {
-                    return Ok(O::TooLarge);
+            };
+            for sid in &entry.known_sources {
+                if !known_session_sources.contains(sid.as_str()) {
+                    known_session_sources.insert(sid.as_str().to_owned());
                 }
             }
-            if receipt.source_session_ref != session_id {
-                continue;
+            for scope in &entry.scopes {
+                let sid_str = scope.source_instance_id.as_str();
+                if source_instance_id.is_some_and(|sid| sid_str != sid) {
+                    continue;
+                }
+                record_receipt_scope(
+                    sid_str,
+                    scope.repository_instance_id,
+                    scope.task_id,
+                    scope.worktree_instance_id,
+                    scope.first_receipt_id,
+                    scope.first_source_session_ref.as_ref(),
+                    scope.first_seq,
+                );
             }
-            let sid_str = receipt.source_instance_id.as_str();
-            if !known_session_sources.contains(sid_str) {
-                known_session_sources.insert(sid_str.to_owned());
-            }
-            let loaded_obs = if has_scope_purges {
-                let Some(pair) = self.source_observations.get(&receipt.source_observation_id)
+            cached_entry = Some(entry);
+        } else {
+            let Some(receipts) = self
+                .source_receipts
+                .for_session_episode_summary(session_id, cancelled, deadline)?
+            else {
+                return Ok(O::TooLarge);
+            };
+            purge_receipts = receipts;
+            purge_by_obs.reserve(purge_receipts.len());
+            purge_by_id.reserve(purge_receipts.len());
+            for (idx, receipt) in purge_receipts.iter().enumerate() {
+                if idx % 256 == 0 {
+                    check()?;
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(O::TooLarge);
+                    }
+                }
+                if receipt.source_session_ref.as_ref() != session_id {
+                    continue;
+                }
+                let sid_str = receipt.source_instance_id.as_str();
+                if !known_session_sources.contains(sid_str) {
+                    known_session_sources.insert(sid_str.to_owned());
+                }
+                let Some((observation, obs_seq)) =
+                    self.source_observations.get(&receipt.source_observation_id)
                 else {
                     continue;
                 };
-                Some(pair)
-            } else {
-                if !existing_obs.contains(&receipt.source_observation_id) {
+                purge_by_obs.insert(receipt.source_observation_id, idx);
+                purge_by_id.insert(receipt.source_receipt_id, idx);
+                if source_instance_id.is_some_and(|sid| sid_str != sid) {
                     continue;
                 }
-                None
-            };
-            receipts_by_obs.insert(receipt.source_observation_id, idx);
-            receipts_by_id.insert(receipt.source_receipt_id, idx);
-            if source_instance_id.is_some_and(|sid| sid_str != sid) {
-                continue;
-            }
-            if let Some((observation, obs_seq)) = loaded_obs
-                && !row_visible(source_observation_row(&observation, obs_seq)?)?
-            {
-                continue;
-            }
-            has_session_presence = true;
-            if !context.source_instances.contains(sid_str) {
-                context.source_instances.insert(sid_str.to_owned());
-            }
-            if let Some(repo_id) = receipt.repository_instance_id {
-                context.repository_ids.insert(repo_id);
-            }
-            if let Some(task_id) = receipt.task_id {
-                scope_tasks.insert(task_id);
-            }
-            if let Some(wt_id) = receipt.worktree_instance_id {
-                scope_worktrees.insert(wt_id);
-            }
-            let scope_key = (
-                "source_receipt",
-                receipt.repository_instance_id,
-                receipt.task_id,
-                receipt.worktree_instance_id,
-            );
-            ref_rows.entry(scope_key).or_insert_with(|| {
-                source_receipt_reference_row(
-                    receipt.source_receipt_id,
+                if !row_visible(source_observation_row(&observation, obs_seq)?)? {
+                    continue;
+                }
+                record_receipt_scope(
+                    sid_str,
                     receipt.repository_instance_id,
-                    receipt.worktree_instance_id,
                     receipt.task_id,
-                    Some(receipt.source_session_ref.clone()),
+                    receipt.worktree_instance_id,
+                    receipt.source_receipt_id,
+                    receipt.source_session_ref.as_ref(),
                     receipt.seq,
-                )
-            });
-            visible_session_receipts.push(idx);
+                );
+                purge_visible.push(idx);
+            }
         }
 
         let resolve_obs_receipt = |obs_id: SourceObservationId| -> Option<
             std::borrow::Cow<'_, crate::cold_facts::SessionReceiptSummary>,
         > {
-            if let Some(&idx) = receipts_by_obs.get(&obs_id) {
-                return Some(std::borrow::Cow::Borrowed(&session_receipts[idx]));
+            if let Some(entry) = cached_entry.as_deref() {
+                if let Some(found) = entry.find_by_obs(obs_id) {
+                    return Some(std::borrow::Cow::Borrowed(found));
+                }
+            } else if let Some(&idx) = purge_by_obs.get(&obs_id) {
+                return Some(std::borrow::Cow::Borrowed(&purge_receipts[idx]));
             }
             let (obs, _) = self.source_observations.get(&obs_id)?;
             self.source_receipts
@@ -337,14 +378,16 @@ impl StoreState {
         };
 
         let mut matching_episodes: Vec<&WorkEpisode> = Vec::new();
+        let mut session_episodes_all: Vec<&WorkEpisode> = Vec::new();
         let mut matched_episode_ids: BTreeSet<WorkEpisodeId> = BTreeSet::new();
         let mut episode_digest_links: BTreeMap<String, WorkEpisodeId> = BTreeMap::new();
         let mut episode_times: BTreeMap<WorkEpisodeId, (Option<i64>, Option<i64>)> =
             BTreeMap::new();
-        let mut committed_obs: std::collections::HashSet<SourceObservationId> =
-            std::collections::HashSet::new();
-        let mut hwm_by_source: std::collections::HashMap<(String, SourceRevision), u64> =
-            std::collections::HashMap::new();
+        let mut hwm_by_source: Vec<(
+            std::sync::Arc<SourceInstanceId>,
+            std::sync::Arc<SourceRevision>,
+            u64,
+        )> = Vec::new();
         let mut has_any_session_episode = false;
 
         for (episode, seq) in self.episodes.values() {
@@ -374,27 +417,38 @@ impl StoreState {
                 }
                 ep_row = Some(row);
             }
-            let mut ep_obs_ids = episode.source_observation_refs.clone();
-            if ep_obs_ids.is_empty() && !episode.operation_burst_refs.is_empty() {
+            session_episodes_all.push(episode);
+            let burst_obs: Vec<SourceObservationId>;
+            let ep_obs_ids: &[SourceObservationId] = if !episode.source_observation_refs.is_empty()
+            {
+                &episode.source_observation_refs
+            } else if !episode.operation_burst_refs.is_empty() {
+                let mut collected = Vec::new();
                 for burst_id in &episode.operation_burst_refs {
                     if let Some((burst, _)) = self.operation_bursts.get(burst_id) {
                         for member in &burst.members {
-                            ep_obs_ids.extend(member.source_observation_refs.iter().copied());
+                            collected.extend(member.source_observation_refs.iter().copied());
                         }
                     }
                 }
-            }
+                burst_obs = collected;
+                &burst_obs
+            } else {
+                &[]
+            };
             let mut ep_source_instances: BTreeSet<String> = BTreeSet::new();
             let mut ep_blocked_or_missing = false;
             let mut ep_started_us: Option<i64> = None;
             let mut ep_ended_us: Option<i64> = None;
-            for obs_id in &ep_obs_ids {
-                committed_obs.insert(*obs_id);
-                let Some(receipt) = resolve_obs_receipt(*obs_id) else {
+            for &obs_id in ep_obs_ids {
+                let Some(receipt) = resolve_obs_receipt(obs_id) else {
                     ep_blocked_or_missing = true;
                     continue;
                 };
-                ep_source_instances.insert(receipt.source_instance_id.as_str().to_owned());
+                let sid_str = receipt.source_instance_id.as_str();
+                if !ep_source_instances.contains(sid_str) {
+                    ep_source_instances.insert(sid_str.to_owned());
+                }
                 let ts = if receipt.event_time_us > 0 {
                     receipt.event_time_us
                 } else {
@@ -404,15 +458,20 @@ impl StoreState {
                     ep_started_us = Some(ep_started_us.map_or(ts, |cur| cur.min(ts)));
                     ep_ended_us = Some(ep_ended_us.map_or(ts, |cur| cur.max(ts)));
                 }
-                let key = (
-                    receipt.source_instance_id.as_str().to_owned(),
-                    receipt.source_revision.clone(),
-                );
-                hwm_by_source
-                    .entry(key)
-                    .and_modify(|max| *max = (*max).max(receipt.source_sequence))
-                    .or_insert(receipt.source_sequence);
-                if obs_suppressed(*obs_id)? {
+                let rev_str = receipt.source_revision.as_str();
+                if let Some((_, _, max_seq)) = hwm_by_source
+                    .iter_mut()
+                    .find(|(s, r, _)| s.as_str() == sid_str && r.as_str() == rev_str)
+                {
+                    *max_seq = (*max_seq).max(receipt.source_sequence);
+                } else {
+                    hwm_by_source.push((
+                        std::sync::Arc::clone(&receipt.source_instance_id),
+                        std::sync::Arc::clone(&receipt.source_revision),
+                        receipt.source_sequence,
+                    ));
+                }
+                if obs_suppressed(obs_id)? {
                     ep_blocked_or_missing = true;
                 }
             }
@@ -477,8 +536,12 @@ impl StoreState {
                         }
                         sources.insert(receipt.source_instance_id.as_str().to_owned());
                     } else if let Ok(rec_id) = reference.parse::<SourceReceiptId>() {
-                        if let Some(&idx) = receipts_by_id.get(&rec_id) {
-                            let receipt = &session_receipts[idx];
+                        let cached_rec = if let Some(entry) = cached_entry.as_deref() {
+                            entry.find_by_id(rec_id)
+                        } else {
+                            purge_by_id.get(&rec_id).map(|&idx| &purge_receipts[idx])
+                        };
+                        if let Some(receipt) = cached_rec {
                             if obs_suppressed(receipt.source_observation_id)? {
                                 return Ok(None);
                             }
@@ -613,31 +676,33 @@ impl StoreState {
             return Ok(O::Page(Box::new(context)));
         }
 
-        let hwm_by_source_ref: std::collections::HashMap<(&str, &SourceRevision), u64> =
+        let hwm_for = |sid: &str, rev: &str| -> Option<u64> {
             hwm_by_source
                 .iter()
-                .map(|((sid, rev), &seq)| ((sid.as_str(), rev), seq))
-                .collect();
+                .find(|(s, r, _)| s.as_str() == sid && r.as_str() == rev)
+                .map(|(_, _, seq)| *seq)
+        };
+        let build_committed_obs = || -> std::collections::HashSet<SourceObservationId> {
+            let mut set = std::collections::HashSet::new();
+            for episode in &session_episodes_all {
+                if !episode.source_observation_refs.is_empty() {
+                    set.extend(episode.source_observation_refs.iter().copied());
+                } else if !episode.operation_burst_refs.is_empty() {
+                    for burst_id in &episode.operation_burst_refs {
+                        if let Some((burst, _)) = self.operation_bursts.get(burst_id) {
+                            for member in &burst.members {
+                                set.extend(member.source_observation_refs.iter().copied());
+                            }
+                        }
+                    }
+                }
+            }
+            set
+        };
         let mut pending_uncut_count = 0_u32;
         let mut other_uncut_obs = Vec::new();
-        for &idx in &visible_session_receipts {
-            let receipt = &session_receipts[idx];
-            if receipt.task_id.is_some()
-                || receipt.has_unsupported_classification
-                || receipt.repository_instance_id.is_none()
-                || receipt.worktree_instance_id.is_none()
-                || committed_obs.contains(&receipt.source_observation_id)
-                || hwm_by_source_ref
-                    .get(&(
-                        receipt.source_instance_id.as_str(),
-                        &receipt.source_revision,
-                    ))
-                    .is_some_and(|&hwm| receipt.source_sequence <= hwm)
-                || obs_suppressed(receipt.source_observation_id)?
-            {
-                continue;
-            }
-            match receipt.observation_role {
+        let mut record_uncut =
+            |receipt: &crate::cold_facts::SessionReceiptSummary| match receipt.observation_role {
                 ObservationRole::Message
                 | ObservationRole::Intent
                 | ObservationRole::Result
@@ -648,6 +713,53 @@ impl StoreState {
                     other_uncut_obs.push(receipt.source_observation_id);
                 }
                 ObservationRole::StateProbe | ObservationRole::Lifecycle => {}
+            };
+        if let Some(entry) = cached_entry.as_deref() {
+            let mut committed_obs_lazy: Option<std::collections::HashSet<SourceObservationId>> =
+                None;
+            for ((sid, rev), indices) in &entry.eligible_by_stream {
+                if source_instance_id.is_some_and(|want| sid.as_str() != want) {
+                    continue;
+                }
+                let start = match hwm_for(sid.as_str(), rev.as_str()) {
+                    Some(hwm) => indices.partition_point(|&idx| {
+                        entry.receipts[idx as usize].source_sequence <= hwm
+                    }),
+                    None => 0,
+                };
+                let tail = &indices[start..];
+                if tail.is_empty() {
+                    continue;
+                }
+                let committed_obs = committed_obs_lazy.get_or_insert_with(build_committed_obs);
+                for &idx in tail {
+                    let receipt = &entry.receipts[idx as usize];
+                    if !committed_obs.contains(&receipt.source_observation_id)
+                        && !obs_suppressed(receipt.source_observation_id)?
+                    {
+                        record_uncut(receipt);
+                    }
+                }
+            }
+        } else {
+            let committed_obs = build_committed_obs();
+            for &idx in &purge_visible {
+                let receipt = &purge_receipts[idx];
+                if receipt.task_id.is_some()
+                    || receipt.has_unsupported_classification
+                    || receipt.repository_instance_id.is_none()
+                    || receipt.worktree_instance_id.is_none()
+                    || committed_obs.contains(&receipt.source_observation_id)
+                    || hwm_for(
+                        receipt.source_instance_id.as_str(),
+                        receipt.source_revision.as_str(),
+                    )
+                    .is_some_and(|hwm| receipt.source_sequence <= hwm)
+                    || obs_suppressed(receipt.source_observation_id)?
+                {
+                    continue;
+                }
+                record_uncut(receipt);
             }
         }
         if !other_uncut_obs.is_empty() {
