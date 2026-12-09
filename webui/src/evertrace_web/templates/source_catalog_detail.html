@@ -1,16 +1,64 @@
 {% if item %}
+{% set sid = item.get('short_session_id') or item.session_id|short_ref %}
+{% set host_label = item.get('host_label') or '来源' %}
+{% set heading = item.get('project_name') or ('会话 ' ~ sid) %}
+{% set body_tone = item.get('body_tone', 'muted') %}
+{% set time_label = item.get('time_range_label') %}
+{% set size_label = item.get('size_label') or (item.file_size|human_bytes if item.get('file_size') is not none else none) %}
+{% set has_archive = item.get('has_archive', item.body_state in ('imported', 'partial', 'source_replaced')) %}
+{% set can_queue = item.get('can_queue_import', item.body_state in ('not_imported', 'failed', 'partial', 'source_replaced', 'blocked_unapproved')) %}
+{% set can_revoke = item.get('can_revoke_access', false) %}
 <div class="source-catalog-detail">
-<h2>会话来源 · {{ item.session_id|short_ref }}</h2>
-<p class="muted source-subtitle">
-  {{ item.body_label }} · {{ item.started_label }} ~ {{ item.ended_label }}
-  · <span title="{{ item.file_size }} 字节">{{ item.file_size|human_bytes }}</span>
-</p>
-<div class="detail-actions source-primary-actions">
-  <button class="button button-primary" type="button" data-archive-revision="{{ item.source_revision }}"
-    data-archive-source="{{ item.source_instance_id }}">查看 L0 归档对话记录</button>
-  <button class="button" type="button" data-archive-revisions="{{ item.source_instance_id }}">全部已保留归档修订</button>
+<div class="source-detail-head">
+  <h2>{{ heading }} <span class="source-host-label">{{ host_label }}</span></h2>
+  <p class="muted source-subtitle">
+    <span class="source-status source-status-{{ body_tone }}">{{ item.body_label }}</span>
+    {%- if time_label %} · {{ time_label }}{% endif -%}
+    {%- if size_label %} · <span title="{{ item.file_size }} 字节">{{ size_label }}</span>{% endif %}
+    · <span class="mono-inline" title="{{ item.session_id }}">{{ sid }}</span>
+  </p>
+  {% if item.workspace_hint %}<p class="source-workspace-path" title="{{ item.workspace_hint }}">{{ item.workspace_hint }}</p>{% endif %}
 </div>
-{% if timeline %}
+<div class="detail-actions source-primary-actions">
+  {% if has_archive %}
+    <button class="button {% if item.body_state not in ('queued', 'importing') %}button-primary{% endif %}" type="button"
+      data-archive-revision="{{ item.source_revision }}"
+      data-archive-source="{{ item.source_instance_id }}">查看原始对话</button>
+    <span class="session-actions">
+      {% if can_queue %}
+        <button type="button" class="text-action" data-session-import="queue_import"
+          data-session-id="{{ item.session_id }}">
+          {{- '导入新增内容' if item.get('has_unimported_tail') else ('继续导入' if item.body_state == 'partial' else '重新导入') -}}
+        </button>
+      {% endif %}
+      <button type="button" class="text-action" data-archive-revisions="{{ item.source_instance_id }}">历史版本</button>
+      {% if can_revoke %}
+        <button type="button" class="text-action text-action-danger" data-session-import="revoke_access"
+          data-session-id="{{ item.session_id }}">撤销读取授权</button>
+      {% endif %}
+    </span>
+  {% else %}
+    {% if item.body_state == 'not_imported' %}
+      <button class="button button-primary" type="button" data-session-import="queue_import"
+        data-session-id="{{ item.session_id }}">导入此会话</button>
+    {% elif item.body_state == 'failed' %}
+      <button class="button button-primary" type="button" data-session-import="queue_import"
+        data-session-id="{{ item.session_id }}">重试导入</button>
+    {% elif item.body_state == 'blocked_unapproved' %}
+      <button class="button button-primary" type="button" data-session-import="queue_import"
+        data-session-id="{{ item.session_id }}">重新授权并导入</button>
+    {% endif %}
+    {% if can_revoke %}
+      <span class="session-actions">
+        <button type="button" class="text-action text-action-danger" data-session-import="revoke_access"
+          data-session-id="{{ item.session_id }}">撤销读取授权</button>
+      </span>
+    {% endif %}
+  {% endif %}
+</div>
+{% set has_timeline_items = timeline and (timeline.episodes or timeline.legacy_digests or timeline.pending_uncut_count > 0) %}
+{% set show_timeline = timeline and (has_archive or has_timeline_items or timeline.state != 'ready') %}
+{% if show_timeline %}
 {% set ep_limit = page_limit|default(12) %}
 {% set fallback_count = timeline.episodes|length if timeline.episodes else timeline.legacy_digests|length %}
 {% set total_items = timeline.matching_count if timeline.matching_count is not none else fallback_count %}
@@ -48,13 +96,13 @@
   data-page-limit="{{ ep_limit }}"
   data-order="{{ 'desc' if descending|default(true) else 'asc' }}">
   <div class="episode-timeline-head">
-    <h3 class="heading-with-layer"><span class="layer-tag layer-tag-l1" title="L1 片段与摘要">L1</span> 工作片段</h3>
+    <h3>工作片段</h3>
     <div class="episode-timeline-head-right">
       {% if timeline.state == 'ready' and (timeline.episodes or timeline.legacy_digests) %}
       <label class="episode-order-control">排序
         <select data-session-episodes-order aria-label="工作片段时间排序">
-          <option value="desc"{% if descending|default(true) %} selected{% endif %}>时间倒序（最新在前）</option>
-          <option value="asc"{% if not descending|default(true) %} selected{% endif %}>时间正序（最早在前）</option>
+          <option value="desc"{% if descending|default(true) %} selected{% endif %}>最新在前</option>
+          <option value="asc"{% if not descending|default(true) %} selected{% endif %}>最早在前</option>
         </select>
       </label>
       {% endif %}
@@ -75,16 +123,16 @@
     </div>
   </div>
   {% if timeline.state == 'access_denied' %}
-    <div class="episode-empty review-reason">
-      <p>该会话当前无读取许可或仓库信任受限，未展示片段与摘要内容。</p>
+    <div class="episode-empty">
+      <p class="muted">该会话当前无读取许可或仓库信任受限，未展示片段与摘要内容。</p>
     </div>
   {% elif timeline.state == 'missing' %}
-    <div class="episode-empty review-reason">
-      <p>该会话尚无已保留的片段或摘要记录。</p>
+    <div class="episode-empty">
+      <p class="muted">该会话尚无已保留的片段或摘要记录。</p>
     </div>
   {% elif timeline.state != 'ready' %}
-    <div class="episode-empty review-reason">
-      <p>片段进度当前不可读取（状态：{{ timeline.state }}）。</p>
+    <div class="episode-empty">
+      <p class="muted">片段进度当前不可读取（状态：{{ timeline.state }}）。</p>
     </div>
   {% elif timeline.episodes %}
     {% if total_items > ep_limit or timeline.next_cursor %}{{ episode_pager(true) }}{% endif %}
@@ -100,35 +148,52 @@
     </div>
     {% if total_items > ep_limit or timeline.next_cursor %}{{ episode_pager(false) }}{% endif %}
   {% else %}
-    <div class="episode-empty review-reason">
+    <div class="episode-empty">
       {% if timeline.pending_uncut_count > 0 %}
-        <p>已收录 {{ timeline.pending_uncut_count }} 条待整理消息，等待后台自动切分为工作片段。</p>
-      {% elif item.body_state in ('not_imported', 'queued', 'importing') %}
-        <p>正文尚未完成导入（{{ item.body_label }}），导入后将自动切分工作片段。</p>
+        <p class="muted">已导入 {{ timeline.pending_uncut_count }} 条消息，等待后台自动切分为工作片段。</p>
+      {% elif item.body_state in ('queued', 'importing') %}
+        <p class="muted">正在后台导入对话内容，完成后会自动整理工作片段。</p>
       {% else %}
-        <p>该会话暂无已生成的工作片段。</p>
+        <p class="muted">该会话暂无已生成的工作片段。</p>
       {% endif %}
     </div>
   {% endif %}
 </section>
+{% else %}
+<p class="source-state-note muted">
+  {%- if item.body_state == 'not_imported' -%}
+    该会话尚未导入。导入后可查看原始对话，后台也会自动切分工作片段并提炼记忆。
+  {%- elif item.body_state == 'queued' -%}
+    已加入导入队列，等待后台处理。
+  {%- elif item.body_state == 'importing' -%}
+    正在后台导入对话内容，完成后会自动整理工作片段。
+  {%- elif item.body_state == 'failed' -%}
+    上次导入失败，可点击上方「重试导入」，或在「系统 → 后台任务」中查看失败原因。
+  {%- elif item.body_state == 'blocked_unapproved' -%}
+    已撤销该会话的读取授权，如需重新导入可点击上方「重新授权并导入」。
+  {%- elif item.body_state == 'blocked_untrusted' -%}
+    所属项目尚未允许读取，请先前往「系统 → 项目权限」开启授权后再导入。
+  {%- elif item.body_state == 'blocked_scope_unresolved' -%}
+    无法自动确定该会话所属项目，暂不能导入。
+  {%- else -%}
+    暂无可展示的对话内容。
+  {%- endif -%}
+</p>
 {% endif %}
 <details class="compact-meta">
-<summary>技术与归属详情（高级）</summary>
+<summary>详细信息</summary>
 <dl class="source-metadata">
 <dt>会话 ID</dt><dd>{{ item.session_id }}</dd>
-<dt>来源实例</dt><dd>{{ item.source_instance_id }}</dd>
-<dt>来源修订</dt><dd>{{ item.source_revision }}</dd>
-<dt>目录版本</dt><dd>{{ item.catalog_revision }}</dd>
-<dt>导入状态</dt><dd>{{ item.body_label }}（{{ item.body_state }}）</dd>
-<dt>历史归属</dt><dd>{{ item.workspace_resolution_kind|zh_enum }}</dd>
-<dt>匹配依据</dt><dd>{{ item.selection_label }}</dd>
-<dt>候选项目 / 分支</dt><dd>{{ item.prospective_repository_id or '无' }} / {{ item.prospective_worktree_id or '无' }}</dd>
-<dt>已确认项目 / 分支</dt><dd>{{ item.resolved_repository_id or '未确定' }} / {{ item.resolved_worktree_id or '未确定' }}</dd>
-<dt>工作目录提示</dt><dd>{{ item.workspace_hint or '未记录' }}</dd>
-<dt>同步进度</dt><dd>{{ item.progress_label }}</dd>
-<dt>当前导入任务</dt><dd>{% if item.job_id is not none %}{{ item.job_id }} · {{ item.job_state }}{% else %}无{% endif %}</dd>
-<dt>来源格式</dt><dd>{{ item.source_format }}</dd>
+{% if item.workspace_hint %}<dt>工作目录</dt><dd>{{ item.workspace_hint }}</dd>{% endif %}
+<dt>来源客户端</dt><dd>{{ host_label }}（{{ item.source_format }}）</dd>
+<dt>导入状态</dt><dd>{{ item.body_label }}</dd>
+{% if size_label %}<dt>文件大小</dt><dd>{{ size_label }}（{{ item.file_size }} 字节）</dd>{% endif %}
+{% if has_archive %}<dt>归档进度</dt><dd>{{ item.progress_label }}</dd>{% endif %}
+<dt>项目归属</dt><dd>{{ item.workspace_resolution_kind|zh_enum }}</dd>
+{% if item.job_id is not none %}<dt>当前任务</dt><dd>{{ item.job_id }} · {{ item.job_state }}</dd>{% endif %}
+<dt>来源标识</dt><dd>{{ item.source_instance_id }}</dd>
+<dt>文件版本</dt><dd>{{ item.source_revision }}</dd>
 </dl>
 </details>
 </div>
-{% else %}<div class="empty"><h3>选择一个已登记会话</h3><p>点击列表中的会话即可查看工作片段、归档对话与导入状态。</p></div>{% endif %}
+{% else %}<div class="empty"><h3>选择一个会话</h3><p>从左侧选择会话，即可查看导入状态、工作片段和原始对话。</p></div>{% endif %}

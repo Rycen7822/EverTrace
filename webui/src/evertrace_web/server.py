@@ -20,7 +20,7 @@ from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from .backend import (
     Backend, BackendError, _decode, _request_id, _valid_prefixed_id, _valid_uuid7 as _uuid7,
-    parse_frontier, valid_hex64, valid_procedure_usage_cursor,
+    normalize_source_query, parse_frontier, valid_hex64, valid_procedure_usage_cursor,
 )
 from .jobs import present_job_status, read_job, read_jobs
 from .review import core_review_atom_refs, draft_changes, read_base_comparison, read_core_review_pair, review_item
@@ -668,20 +668,24 @@ class App:
                 after = payload.get("after")
                 if not valid_ref(after, optional=True):
                     return JSONResponse({"error": "invalid_read"}, 400)
-                result = await read_source_catalog(self.backend, payload.get("query"), after, frontier, payload.get("limit", 32))
+                # source_instance_id selects the detail; the list stays the full filtered page.
+                query = normalize_source_query(payload.get("query"))
+                selected_id = query["source_instance_id"]
+                query["source_instance_id"] = None
+                result = await read_source_catalog(self.backend, query, after, frontier, payload.get("limit", 32))
                 if result["kind"] == "conflict":
                     data = {"conflict": True}
                 else:
                     page = result["page"]
-                    selected = (
-                        page["entries"][0]
-                        if page["query"]["source_instance_id"] is not None
-                        and len(page["entries"]) == 1
-                        else None
-                    )
-                    timeline = None
+                    selected = next((e for e in page["entries"] if e["source_instance_id"] == selected_id), None)
                     conflict = False
-                    if selected is not None:
+                    if selected_id is not None and selected is None:
+                        exact = await read_source_catalog(self.backend, {**query, "source_instance_id": selected_id}, limit=1)
+                        conflict = exact["kind"] == "conflict"
+                        if not conflict and len(exact["page"]["entries"]) == 1:
+                            selected = exact["page"]["entries"][0]
+                    timeline = None
+                    if selected is not None and not conflict:
                         # Pin data_identity (fail-closed on DB replacement/purge) rather than exact
                         # frontier so harmless background appends between IPCs do not cause flicker.
                         timeline_result = await read_session_episodes(
@@ -723,7 +727,7 @@ class App:
                                 start_index=max(1, int(initial_total)),
                                 descending=True,
                             ),
-                            "query": page["query"],
+                            "query": {**page["query"], "source_instance_id": selected and selected["source_instance_id"]},
                             "frontier": str(effective_frontier),
                             "next_cursor": page["next_cursor"],
                             "count": len(page["entries"]),

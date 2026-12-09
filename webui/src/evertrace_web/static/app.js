@@ -77,6 +77,7 @@ function setLoading(el, on) {
 function clear() {
   state.renderedSelectionKey = null;
   $("source-picked").textContent = "";
+  $("source-clear").hidden = true;
   $("time-applied").textContent = "";
   setLoading($("memory-items"), false);
   setLoading($("detail-body"), false);
@@ -143,7 +144,6 @@ function closed(text, broadcast = false) {
   restoreSourceControls = false;
   sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false };
   $("source-session").value = "";
-  $("source-record-id").value = "";
   $("source-unassigned").checked = false;
   cancel();
   clear();
@@ -246,6 +246,7 @@ function restoreRouteCache(name, cached) {
   } else if (name === "sources") {
     $("page-count").textContent = cached.pageCount || "";
     $("source-picked").textContent = cached.picked || "";
+    $("source-clear").hidden = !cached.picked;
     if (cached.detailHtml !== undefined) {
       patchHtml($("detail-body"), cached.detailHtml);
       initEpisodePagerFromDom();
@@ -1444,7 +1445,7 @@ function syncArchivePagerDom() {
   const pageNum = archive.page || 1;
   const rawTotalPages = Math.max(1, Number(box.dataset.archiveTotalPages) || 1);
   const totalPages = archive.next ? Math.max(pageNum + 1, rawTotalPages) : Math.max(pageNum, rawTotalPages);
-  const upLabel = archive.parent ? "← 返回修订列表" : "← 返回来源详情";
+  const upLabel = archive.parent ? "← 返回版本列表" : "← 返回会话";
   for (const btn of box.querySelectorAll("[data-archive-up]")) btn.textContent = upLabel;
   for (const btn of box.querySelectorAll("[data-archive-first]")) btn.disabled = pageNum <= 1;
   for (const btn of box.querySelectorAll("[data-archive-prev]")) btn.disabled = pageNum <= 1;
@@ -1473,15 +1474,15 @@ async function readArchive(controller, scroll = 0, { background = false, retried
       return readArchive(controller, scroll, { background, retried: true });
     }
     if (background) {
-      notice("归档目录水位已更新；点击「首页」可查看最新记录。");
+      notice("原始对话有新更新，点击「首页」查看最新记录。");
       return;
     }
     archive = { ...current, after: null, frontier: null, next: null, page: 1, cursors: [null] };
     fragmentInto(
       $("detail-body"),
-      `<p>归档目录水位已变化，请回到首页重新读取。</p>
+      `<p>原始对话已更新，请回到首页重新读取。</p>
       <button class="button" type="button" data-archive-first>回到首页</button>
-      <button class="button" type="button" data-archive-up>返回来源详情</button>`,
+      <button class="button" type="button" data-archive-up>返回会话</button>`,
     );
     return;
   }
@@ -1546,18 +1547,25 @@ async function readCatalogue(controller, { background = false, retried = false, 
   const listScroll = $("memory-items").scrollTop,
     detailScroll = $("detail-body").scrollTop;
   if (page.conflict) {
-    if (!state.after && !retried) {
+    if (!retried && (!state.after || !background)) {
+      // A later page cannot be re-pinned; restart from the first page and keep the selected source.
+      state.after = null;
+      state.pageStack = [];
+      state.frontier = null;
+      state.next = null;
       return readCatalogue(controller, { background, retried: true, restore });
     }
     if (background) {
-      notice("来源目录水位已更新；点击「返回首页」或「刷新」读取最新内容。");
+      notice("会话列表有新变化，点击「首页」或「刷新」查看最新内容。");
       return;
     }
     clear();
     state.after = null;
+    state.pageStack = [];
     state.frontier = null;
     state.next = null;
-    notice("来源目录水位已变化；请从首页重新读取。");
+    updateListPager();
+    notice("会话列表已更新，请点击「刷新」重新加载。");
     return;
   }
   state.frontier = page.frontier;
@@ -1613,15 +1621,20 @@ async function readCatalogue(controller, { background = false, retried = false, 
       }
     }
   }
-  const count = page.matching_count === null ? "未知" : page.matching_count;
-  $("page-count").textContent = `本页 ${page.count} / 匹配 ${count} 个已登记来源`;
-  const conditions = [scopeLabel(page.query.selection)];
-  if (page.query.session_id) conditions.push("Session：" + page.query.session_id);
-  if (page.query.source_instance_id) conditions.push("来源：" + page.query.source_instance_id);
-  if (page.query.unassigned_only) conditions.push("仅历史归属未确定");
-  $("source-picked").textContent = conditions.join(" · ");
+  const totalCount = page.matching_count === null ? null : Number(page.matching_count);
+  $("page-count").textContent =
+    totalCount === null
+      ? `本页 ${page.count} 条`
+      : totalCount === page.count && !state.after && !page.next_cursor
+        ? `共 ${totalCount} 条`
+        : `本页 ${page.count} / 共 ${totalCount} 条`;
+  const conditions = [];
+  if (page.query.session_id) conditions.push("会话 " + page.query.session_id);
+  if (page.query.unassigned_only) conditions.push("未归属项目");
+  $("source-picked").textContent = conditions.length ? "已筛选：" + conditions.join(" · ") : "";
+  $("source-clear").hidden = conditions.length === 0;
   updateListPager();
-  notice(page.state === "ready" ? "" : `来源范围当前不可读取（${page.state}）。`);
+  notice(page.state === "ready" ? "" : `当前范围暂不可读取（${page.state}）。`);
   if (!state.after && page.state === "ready" && !state.selected && !archive) {
     saveRouteCache(routeCacheKey("sources"), {
       frontier: page.frontier,
@@ -1633,7 +1646,8 @@ async function readCatalogue(controller, { background = false, retried = false, 
     });
   }
 }
-function changeSourceQuery(patch) {
+// Selecting a source keeps the current list page; changing filters restarts from the first page.
+function changeSourceQuery(patch, keepPage = false) {
   cancel();
   archive = null;
   episodePager = null;
@@ -1642,29 +1656,48 @@ function changeSourceQuery(patch) {
   state.links = null;
   state.revisions = null;
   sourceQuery = { ...sourceQuery, ...patch };
-  state.after = null;
-  state.pageStack = [];
-  state.frontier = null;
-  state.next = null;
+  if (!keepPage) {
+    state.after = null;
+    state.pageStack = [];
+    state.frontier = null;
+    state.next = null;
+  }
   setLoading($("detail-body"), true);
   markSelectedItem();
   refresh();
 }
+const SOURCE_RECORD_KINDS = { "obs:": "source_observation", "src:": "source_receipt" };
+function parseSessionFilterInput(raw) {
+  const value = raw.trim();
+  if (!value) return null;
+  if (value.startsWith("session-") && value.includes(":")) {
+    return value.split(":")[1] || value;
+  }
+  return value;
+}
 $("source-filter").onsubmit = (event) => {
   event.preventDefault();
+  const value = $("source-session").value.trim();
+  const recordKind = SOURCE_RECORD_KINDS[value.slice(0, 4)];
+  if (recordKind) {
+    archive = null;
+    select({ key: value, kind: recordKind, revision: null, object: null, path: [] });
+    return;
+  }
   changeSourceQuery({
-    session_id: $("source-session").value.trim() || null,
+    session_id: parseSessionFilterInput(value),
     source_instance_id: null,
     unassigned_only: $("source-unassigned").checked,
   });
 };
-$("source-all").onclick = () => changeSourceQuery({ source_instance_id: null });
-$("source-record-lookup").onsubmit = (event) => {
-  event.preventDefault();
-  const key = $("source-record-id").value.trim();
-  if (!key) return;
-  archive = null;
-  select({ key, kind: $("source-record-kind").value, revision: null, object: null, path: [] });
+$("source-unassigned").onchange = () => $("source-filter").requestSubmit();
+$("source-session").addEventListener("search", (event) => {
+  if (!event.target.value) $("source-filter").requestSubmit();
+});
+$("source-clear").onclick = () => {
+  $("source-session").value = "";
+  $("source-unassigned").checked = false;
+  changeSourceQuery({ session_id: null, source_instance_id: null, unassigned_only: false });
 };
 $("proposal-history-lookup").onsubmit = (event) => {
   event.preventDefault();
@@ -2024,7 +2057,7 @@ async function readObservations(controller, { background = false, retried = fals
       return readObservations(controller, { background, retried: true });
     }
     if (background) {
-      notice("列表水位已更新；点击「返回首页」或「刷新」读取最新列表。");
+      notice("列表水位已更新；点击「首页」或「刷新」读取最新列表。");
       return;
     }
     clear();
@@ -2415,7 +2448,7 @@ async function refresh(restore = null, options = {}) {
       detailScroll = $("detail-body").scrollTop;
     if (page.conflict) {
       if (background) {
-        notice("列表水位已更新；点击「返回首页」或「刷新」读取最新列表。");
+        notice("列表水位已更新；点击「首页」或「刷新」读取最新列表。");
         return;
       }
       clear();
@@ -2578,10 +2611,9 @@ function route(name, options = {}) {
   $("job-lookup").hidden = name !== "system";
   $("job-id").value = "";
   $("records-title").textContent =
-    { overview: "范围总览", sources: "已登记来源", review: "待处理条目", system: "后台任务", search: "搜索结果" }[name] || "记忆记录";
+    { overview: "范围总览", sources: "会话列表", review: "待处理条目", system: "后台任务", search: "搜索结果" }[name] || "记忆记录";
   $("search-form").hidden = name !== "search";
   $("source-filter").hidden = name !== "sources";
-  $("source-record-lookup").hidden = name !== "sources";
   $("review-view-control").hidden = name !== "review";
   $("proposal-history-lookup").hidden = name !== "review";
   $("deep-dream-trigger").hidden = name !== "review";
@@ -2641,7 +2673,8 @@ $("detail-body").onclick = (event) => {
     [data-revision-key], [data-sources-open], [data-sources-next], [data-link-key], [data-proposal-confirm], [data-proposal-accept],
     [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-procedure-usage-page],
     [data-nav-back], [data-submit-atom-correction], [data-submit-procedure-suspend], [data-negative-decision],
-    [data-export-add], [data-forget-preview], [data-forget-confirm], [data-wake-memory], [data-copy-text]`,
+    [data-export-add], [data-forget-preview], [data-forget-confirm], [data-wake-memory], [data-copy-text],
+    [data-session-import]`,
   );
   if (!button || button.disabled) {
     const card = event.target.closest("[data-card-link-key]");
@@ -2657,6 +2690,10 @@ $("detail-body").onclick = (event) => {
         kind: card.dataset.cardKind,
       });
     }
+    return;
+  }
+  if (button.hasAttribute("data-session-import")) {
+    runSessionAction(button);
     return;
   }
   if (button.hasAttribute("data-archive-revisions")) {
@@ -2883,29 +2920,35 @@ $("detail-body").onclick = (event) => {
       button.dataset.contentNav === "first" ? null : state.content[button.dataset.contentNav],
     );
 };
-$("memory-items").onclick = (event) => {
-  const sessionAction = event.target.closest("[data-session-import]");
-  if (sessionAction) {
-    const reqId = genUuidV7();
-    const sessionId = sessionAction.dataset.sessionId;
-    const action = sessionAction.dataset.sessionImport;
-    const label = action === "revoke_access" ? "撤回访问权限" : "加入导入队列";
-    void confirmAction({
-      title: "确认 Session 操作",
-      message: `确认对 Session ${sessionId} 执行「${label}」？这会作用于该 Session 下所有可准入来源。`,
-      confirmLabel: "确认执行",
-      tone: action === "revoke_access" ? "danger" : "primary",
-    }).then((ok) => {
-      if (!ok || !state.active || document.hidden) return;
-      return apiStatus("session-import-admin", { request_id: reqId, session_id: sessionId, action }).then(({ ok: done, data }) => {
-        notice(done
-          ? `Session 操作完成：status=${data.status} · request_id=${reqId}`
-          : `Session 操作失败：${data.error || "error"} · request_id=${reqId}`);
-        refresh();
-      });
+function formatSessionActionResult(action, data) {
+  const status = data?.status;
+  if (status === "queued") return "已加入导入队列，后台正在处理。";
+  if (status === "revoked") return "已撤销该会话的读取授权。";
+  if (status === "no_delta") return action === "revoke_access" ? "该会话已撤销授权，无需重复操作。" : "该会话已是最新状态，无需重复导入。";
+  if (status === "partial") return `已处理 ${data.changed ?? 0} 个文件，${data.unavailable ?? 0} 个暂不可处理。`;
+  return action === "revoke_access" ? "已完成授权撤销。" : "已提交导入请求。";
+}
+function runSessionAction(button) {
+  const reqId = genUuidV7();
+  const sessionId = button.dataset.sessionId;
+  const action = button.dataset.sessionImport;
+  const isRevoke = action === "revoke_access";
+  void confirmAction({
+    title: isRevoke ? "撤销读取授权？" : "导入此会话？",
+    message: isRevoke
+      ? "撤销后，EverTrace 将不再读取或导入该会话的内容。"
+      : "将该会话加入后台导入队列，归档对话原文并整理工作片段。",
+    confirmLabel: isRevoke ? "确认撤销" : "开始导入",
+    tone: isRevoke ? "danger" : "primary",
+  }).then((ok) => {
+    if (!ok || !state.active || document.hidden) return;
+    return apiStatus("session-import-admin", { request_id: reqId, session_id: sessionId, action }).then(({ ok: done, data }) => {
+      notice(done ? formatSessionActionResult(action, data) : `操作未成功：${data.error || "请稍后重试"}`);
+      refresh();
     });
-    return;
-  }
+  });
+}
+$("memory-items").onclick = (event) => {
   const citation = event.target.closest("[data-search-citation]");
   if (citation && state.route === "search" && search && !search.stale) {
     select(searchTarget(citation));
@@ -2913,7 +2956,7 @@ $("memory-items").onclick = (event) => {
   }
   const source = event.target.closest("[data-catalog-source]");
   if (source) {
-    changeSourceQuery({ source_instance_id: source.dataset.catalogSource });
+    changeSourceQuery({ source_instance_id: source.dataset.catalogSource }, true);
     return;
   }
   const row = event.target.closest(".memory-item");

@@ -12,25 +12,59 @@ _REFERENCE_ALGORITHM = "source_revision_reference_metadata_v23"
 _ARCHIVE_ALGORITHM = "source_archive_metadata_v1"
 _SESSION_EPISODES_ALGORITHM = "session_episodes_v1"
 _CATALOG_ALGORITHM = "scoped_source_metadata_v1"
-_SOURCE_SELECTION_LABELS = {
-    "catalogue":"已登记目录", "historical_metadata":"已证明的历史归属", "prospective_origin":"实际观察后的前瞻区间",
-    "retained_record":"已保留归档记录的范围", "task_request":"Task引用的原始请求", "unassigned":"暂无已证明仓库/工作树",
-}
 _BODY_LABELS = {
-    "not_imported":"尚未导入", "queued":"排队导入中", "importing":"正在导入", "imported":"已导入",
-    "blocked_untrusted":"信任限制", "blocked_unapproved":"未获读取许可", "blocked_scope_unresolved":"归属未确定",
-    "partial":"部分已处理", "failed":"导入失败", "source_replaced":"来源已改写",
+    "not_imported": "未导入", "queued": "排队中", "importing": "导入中", "imported": "已导入",
+    "blocked_untrusted": "项目未信任", "blocked_unapproved": "已撤销授权", "blocked_scope_unresolved": "未归属项目",
+    "partial": "部分导入", "failed": "导入失败", "source_replaced": "原文件已变更",
+}
+_BODY_TONES = {
+    "imported": "ok",
+    "queued": "warn",
+    "importing": "warn",
+    "partial": "warn",
+    "failed": "danger",
+    "blocked_untrusted": "danger",
+    "blocked_unapproved": "danger",
+    "blocked_scope_unresolved": "danger",
+    "source_replaced": "danger",
+}
+_SOURCE_HOST_LABELS = {
+    "codex_rollout_jsonl_v1": "Codex",
+    "pi_session_jsonl_v1": "Pi",
+    "agy_transcript_jsonl_v1": "AGY",
 }
 _REVISION_ALGORITHM = "revision_metadata_v1"
 
 
 def _source_time(value):
     if value is None:
-        return "未记录"
+        return None
     try:
-        return datetime.fromtimestamp(int(value) / 1_000_000).strftime("%Y-%m-%d %H:%M:%S")
+        return datetime.fromtimestamp(int(value) / 1_000_000).strftime("%Y-%m-%d %H:%M")
     except (ValueError, TypeError, OverflowError, OSError):
         return str(value)
+
+
+def _format_time_range(started_us, ended_us):
+    start, end = _source_time(started_us), _source_time(ended_us)
+    if start and end and end != start:
+        return f"{start} – {end[11:]}" if start[:10] == end[:10] else f"{start} – {end}"
+    return start or end
+
+
+def _project_name(workspace_hint):
+    if not workspace_hint:
+        return None
+    cleaned = workspace_hint.rstrip("/\\")
+    if not cleaned:
+        return workspace_hint
+    return PurePosixPath(cleaned.replace("\\", "/")).name or cleaned
+
+
+def _short_session_id(session_id):
+    if not session_id:
+        return ""
+    return session_id[:8] if len(session_id) > 12 else session_id
 
 
 def _human_size(value):
@@ -47,27 +81,46 @@ def _human_size(value):
 
 
 def _source_entry(record):
-    origin, start, through, earlier = (record[key] for key in ("observed_end", "record_start", "archived_through", "earlier_through"))
-    if origin is None:
-        progress = f"已确认前缀水位 {through}" if through is not None else "此修订尚无已提交归档水位"
-        card_summary = f"已确认前缀 {_human_size(through)}" if through is not None else "尚无已提交归档水位"
+    origin, through, earlier = (record[key] for key in ("observed_end", "archived_through", "earlier_through"))
+    body_state = record["body_state"]
+    file_size = record.get("file_size")
+    size_label = _human_size(file_size) if file_size is not None else None
+    if through is not None and file_size is not None:
+        progress = f"已归档 {_human_size(through)} / {size_label}"
+    elif through is not None:
+        progress = f"已归档 {_human_size(through)}"
     else:
-        progress = f"观察边界 {origin}；" + (f"后续完整记录起点 {start}" if start is not None else "后续完整记录起点未确定")
-        progress += "；观察边界" + ("已关闭" if record["origin_closed"] else "未关闭")
-        if through is not None:
-            progress += f"；后续水位 {through}；较早前缀水位 " + (str(earlier) if earlier is not None else "未记录")
-        else:
-            progress += "；此修订尚无已提交归档水位"
-        file_size = record.get("file_size")
-        size_part = f"文件 {_human_size(file_size)}" if file_size is not None else ""
-        wm_part = f"已归档 {_human_size(through)}" if through is not None else "等待归档水位"
-        card_summary = " · ".join(part for part in (size_part, wm_part) if part)
-    retained_note = "这个范围命中的是保留的归档记录，不能据此认定当前文件也属于这里。"
-    return {**record, "selection_label":_SOURCE_SELECTION_LABELS[record["selection_basis"]],
-            "selection_note":retained_note if record["selection_basis"] == "retained_record" else None,
-            "body_label":_BODY_LABELS.get(record["body_state"], record["body_state"]), "progress_label":progress,
-            "card_summary":card_summary,
-            "started_label":_source_time(record["started_at_us"]), "ended_label":_source_time(record["ended_at_us"])}
+        progress = "尚未归档"
+    has_archive = through is not None or earlier is not None or body_state in ("imported", "partial", "source_replaced")
+    access_decision = record.get("access_decision")
+    can_revoke_access = access_decision != "revoked" and (
+        access_decision is not None
+        or origin is not None
+        or through is not None
+        or body_state in ("queued", "importing", "imported", "partial", "source_replaced")
+    )
+    has_unimported_tail = (
+        body_state == "imported" and file_size is not None and through is not None and int(file_size) > int(through)
+    )
+    can_queue_import = body_state in ("not_imported", "failed", "partial", "source_replaced", "blocked_unapproved") or has_unimported_tail
+    retained_note = "此条目来自历史归档记录，当前原文件的项目归属可能已变化。"
+    return {
+        **record,
+        "project_name": _project_name(record.get("workspace_hint")),
+        "short_session_id": _short_session_id(record["session_id"]),
+        "selection_note": retained_note if record["selection_basis"] == "retained_record" else None,
+        "body_label": _BODY_LABELS.get(body_state, body_state),
+        "body_tone": _BODY_TONES.get(body_state, "muted"),
+        "host_label": _SOURCE_HOST_LABELS.get(record.get("source_format"), "来源"),
+        "progress_label": progress,
+        "size_label": size_label,
+        "has_archive": has_archive,
+        "can_queue_import": can_queue_import,
+        "can_revoke_access": can_revoke_access,
+        "has_unimported_tail": has_unimported_tail,
+        "started_short": _source_time(record["started_at_us"]),
+        "time_range_label": _format_time_range(record["started_at_us"], record["ended_at_us"]),
+    }
 
 
 async def read_source_catalog(backend, query=None, after=None, frontier=None, limit=32):
@@ -386,44 +439,43 @@ def _archive_progress(query, facts):
     historical = query["source_revision"] != facts["catalog_source_revision"]
     notes = []
     if historical:
-        notes.append("这是保留的历史修订。目录已观测另一个修订，不能把新文件的末尾或状态套到这里。")
+        notes.append("当前查看的是历史归档版本，原文件后续已产生新版本。")
     if facts["replacement_recorded"]:
-        notes.append("该修订有 replacement 准入记录；单凭这条记录不能确定前驱顺序。")
+        notes.append("该版本在原文件改写后重新归档。")
     if facts["observed_end"] is not None:
         start = facts["record_start"]
-        notes.append(f"前瞻观察边界 {facts['observed_end']}；" +
-            (f"后续完整记录起点 {start}。" if start is not None else "后续完整记录起点还未确定。"))
-        notes.append("观察前的内容不会因前瞻许可自动获批；" + ("该前瞻区间已关闭。" if facts["origin_closed"] else "该前瞻区间未关闭。"))
+        if start is not None:
+            notes.append(f"增量同步从 {_human_size(start)} 处开始（授权前的内容不会自动导入）。")
+        else:
+            notes.append("等待定位到下一条完整记录后开始增量同步。")
     if fence is not None:
-        notes.append(f"较早段已提交 [0, {earlier})。" if facts["earlier_commitment"]
-            else f"较早段水位 {earlier}，尚无已入账的前缀承诺。")
+        if facts["earlier_commitment"]:
+            notes.append(f"前半段已归档至 {_human_size(earlier)}。")
         if earlier < fence:
-            notes.append(f"较早段 [{earlier}, {fence}) 尚未处理；不能因为后续排空就称整份来源已导完。")
+            notes.append(f"前半段 {_human_size(earlier)} – {_human_size(fence)} 尚未导入。")
     if facts["forward_commitment"]:
-        notes.append(f"后续段已提交 [{fence}, {end})。" if fence is not None else f"已提交连续前缀 [0, {end})。")
-    elif end is not None:
-        notes.append(f"后续水位 {end} 尚无对应前缀承诺，不能把它当已处理字节。")
-    else:
-        notes.append("没有该修订已提交的导入水位，不补成已处理 0 字节。")
+        notes.append(f"已归档至 {_human_size(end)}。")
+    elif end is None:
+        notes.append("该版本尚未完成任何归档写入。")
     if length is not None:
-        notes.append(f"目录上次观测文件长度 {length} 字节；此读取没有重新打开原文件。")
+        notes.append(f"上次扫描文件大小为 {_human_size(length)}。")
         if end is not None and end < length:
-            notes.append(f"后续水位之后的 [{end}, {length}) 尚未处理，可能仍有未结束记录。")
+            notes.append(f"末尾还有 {_human_size(length - end)} 尚未导入。")
         elif end is not None and end > length:
-            notes.append("观测长度已短于原提交水位；保留旧归档，不把缩短后的文件当同一连续前缀。")
+            notes.append("原文件已变短，当前仅保留先前的归档内容。")
     if historical:
-        status, label = "historical_revision", "保留的历史修订"
+        status, label = "historical_revision", "历史归档版本"
     elif facts["body_state"] == "source_replaced" or length is not None and end is not None and length < end:
-        status, label = "source_changed", "已观测来源改写或缩短"
+        status, label = "source_changed", "原文件已改写或变短"
     elif (facts["body_state"] == "imported" and facts["metadata_state"] == "indexed" and end == length
           and facts["forward_commitment"] and (fence is None or earlier == fence)):
-        status, label = "observed_eof", "已处理到目录上次观测的末尾"
+        status, label = "observed_eof", "已完整归档"
     elif facts["observed_end"] is not None and facts["record_start"] is None:
-        status, label = "boundary_pending", "等待完整记录边界"
+        status, label = "boundary_pending", "等待同步起点"
     elif end is None:
-        status, label = "unprocessed", "尚无已提交导入水位"
+        status, label = "unprocessed", "尚未归档"
     else:
-        status, label = "partial", "仅有部分已提交区间"
+        status, label = "partial", "部分已归档"
     return {"status":status, "label":label, "notes":notes, "capture_gaps":facts.get("capture_gaps")}
 
 

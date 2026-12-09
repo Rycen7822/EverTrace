@@ -1,35 +1,40 @@
 {% for group in groups %}
+{% set multi = group.entries|length > 1 %}
 <section class="catalog-session" data-catalog-session="{{ group.session_id }}">
+{% if multi %}
 <div class="catalog-session-head">
-  <p class="muted" title="{{ group.session_id }}">会话 {{ group.session_id|short_ref }} · {{ group.entries|length }} 个来源</p>
-  <div class="catalog-session-actions">
-    <button type="button" class="button button-sm" data-session-import="queue_import"
-      data-session-id="{{ group.session_id }}">加入导入队列</button>
-    <button type="button" class="button button-sm button-danger" data-session-import="revoke_access"
-      data-session-id="{{ group.session_id }}">取消读取授权</button>
-  </div>
+  <p title="{{ group.session_id }}">会话 {{ group.session_id[:8] }} · {{ group.entries|length }} 个文件</p>
 </div>
+{% endif %}
+<div class="catalog-session-entries">
 {% for item in group.entries %}
+{% set sid = item.get('short_session_id') or item.session_id|short_ref %}
+{% set row_title = item.get('project_name') or ('未归属项目' if item.workspace_resolution_kind == 'ambiguous' else ('会话 ' ~ sid)) %}
 <button type="button" class="memory-item source-catalog-item" data-catalog-source="{{ item.source_instance_id }}">
-  <div class="item-top">
-    <span class="type-pill">已登记来源</span><span class="badge">{{ item.body_label }}</span>
+  <div class="source-item-head">
+    <span class="source-item-title" title="{{ item.get('workspace_hint') or item.session_id }}">{{ row_title }}</span>
+    <span class="source-status source-status-{{ item.get('body_tone', 'muted') }}">{{ item.body_label }}</span>
   </div>
-  <h3 class="item-title" title="{{ item.source_instance_id }}">{{ item.session_id|short_ref }}</h3>
-  <p class="reading-excerpt" title="{{ item.progress_label }}">{{ item.get('card_summary') or item.progress_label }}</p>
-  <div class="item-meta">
-    <span class="source-progress">归属：{{ item.workspace_resolution_kind|zh_enum }} · 版本 v{{ item.catalog_revision }}</span>
-    <span class="source-progress">依据：{{ item.selection_label }}</span>
+  <div class="source-item-sub">
+    <span class="source-item-meta">
+      {{- item.get('host_label') or '来源' -}}
+      {%- if item.get('started_short') %} · {{ item.started_short }}{% endif -%}
+      {%- if item.get('size_label') %} · {{ item.size_label }}{% endif -%}
+      {%- if item.workspace_resolution_kind == 'ambiguous' and item.body_state != 'blocked_scope_unresolved' %} · 未归属{% endif -%}
+    </span>
+    <span class="source-item-sid" title="{{ item.session_id }}">{{ sid }}</span>
   </div>
   {% if item.selection_note %}<p class="muted" data-source-selection-note>{{ item.selection_note }}</p>{% endif %}
 </button>
 {% endfor %}
+</div>
 </section>
 {% else %}
 <div class="empty">
   {% if state != 'ready' %}
   <h2>所选范围暂不可用</h2><p>当前状态：{{ state }}</p>
   {% else %}
-  <h2>暂无匹配的已登记来源</h2><p>可调整筛选条件或切换范围后重试。</p>
+  <h2>暂无匹配会话</h2><p>可清除筛选条件或切换顶部项目范围后重试。</p>
   {% endif %}
 </div>
 {% endfor %}

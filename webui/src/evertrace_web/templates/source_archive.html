@@ -4,7 +4,7 @@
 <div class="source-archive" data-hide-meta="1" data-archive-total-pages="{{ arch_total_pages }}">
 <div class="archive-topbar">
   <div class="detail-actions">
-    <button class="button button-sm" type="button" data-archive-up>← 返回来源详情</button>
+    <button class="button button-sm" type="button" data-archive-up>← 返回会话</button>
     <button class="button button-sm" type="button" data-archive-first disabled>首页</button>
     <button class="button button-sm" type="button" data-archive-prev disabled>上一页</button>
     <span class="page-num" data-archive-page-info>第 1 / {{ arch_total_pages }} 页</span>
@@ -13,45 +13,42 @@
     {% endif %}
   </div>
   {% if page.matching_count is not none %}
-  <span class="badge">共 {{ page.matching_count }} 条已保留{{ '归档修订' if page.query.kind == 'revisions' else '归档记录' }}</span>
+  <span class="badge">共 {{ page.matching_count }} {{ '个归档版本' if page.query.kind == 'revisions' else '条记录' }}</span>
   {% endif %}
 </div>
 {% if page.query.kind == 'revisions' %}
-<h2>已保留的归档修订</h2>
+<h2>历史归档版本</h2>
 {% for revision in page.entries.revisions %}
 <button class="linked-record" type="button" data-archive-revision="{{ revision }}"
   data-archive-source="{{ page.query.source_instance_id }}" title="{{ revision }}">
-  <strong>{{ revision|short_ref }}</strong> <span>打开该修订的归档对话</span>
+  <strong>{{ revision|short_ref }}</strong> <span>查看此版本对话</span>
 </button>
-{% else %}<p>没有可列出的已提交归档修订。</p>{% endfor %}
+{% else %}<p class="muted">暂无已归档版本。</p>{% endfor %}
 {% else %}
-<h2 class="heading-with-layer"><span class="layer-tag layer-tag-l0" title="L0 原始证据">L0</span> 归档对话记录</h2>
+<h2>原始对话</h2>
 <details class="compact-meta">
-  <summary>导入进度、位置筛选与技术信息（修订 {{ page.query.source_revision|short_ref }}）</summary>
+  <summary>按序号筛选与同步状态</summary>
   {% if page.progress %}
-  <section class="reading-note" aria-label="来源导入区间" data-archive-progress="{{ page.progress.status }}">
+  <section class="reading-note" aria-label="归档同步状态" data-archive-progress="{{ page.progress.status }}">
     <h3>{{ page.progress.label }}</h3>
     {% if page.progress.notes %}
-    <details class="compact-meta">
-      <summary>查看底层同步与校验详情（{{ page.progress.notes|length }} 条）</summary>
       {% for note in page.progress.notes %}<p>{{ note }}</p>{% endfor %}
-    </details>
     {% endif %}
   </section>
   {% if page.progress.capture_gaps %}
   <section class="reading-note" data-capture-gap-evidence="{{ page.progress.capture_gaps }}">
-    <h3>已入账的捕获缺口</h3>
-    {% if page.progress.capture_gaps in ('unresolved', 'both') %}<p>该来源修订有尚未调和的缺口标记。</p>{% endif %}
-    {% if page.progress.capture_gaps in ('reconciled', 'both') %}<p>该来源修订有已调和的缺口标记。</p>{% endif %}
+    <h3>记录缺口提示</h3>
+    {% if page.progress.capture_gaps in ('unresolved', 'both') %}<p>此版本存在尚未补齐的记录缺口。</p>{% endif %}
+    {% if page.progress.capture_gaps in ('reconciled', 'both') %}<p>此版本曾有记录缺口，已完成核对。</p>{% endif %}
   </section>
   {% endif %}
   {% endif %}
   <form id="archive-range" class="archive-range-form">
-    <label>起始位置（含）<input id="archive-from" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
+    <label>起始序号<input id="archive-from" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
       value="{{ page.query.from_sequence if page.query.from_sequence is not none else '' }}"></label>
-    <label>结束位置（不含）<input id="archive-until" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
+    <label>结束序号（不含）<input id="archive-until" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
       value="{{ page.query.until_sequence if page.query.until_sequence is not none else '' }}"></label>
-    <button class="button" type="submit">读取此区间</button>
+    <button class="button" type="submit">筛选</button>
   </form>
 </details>
 {% if page.state == 'ready' %}
@@ -63,7 +60,7 @@
 {% endfor %}
 {% if ns.meta_count > 0 %}
 <label class="archive-meta-toggle">
-  <input type="checkbox" data-archive-hide-meta checked> 隐藏系统元数据（本页 {{ ns.meta_count }} 条）
+  <input type="checkbox" data-archive-hide-meta checked> 隐藏系统消息（本页 {{ ns.meta_count }} 条）
 </label>
 {% endif %}
 <div class="chat-feed">
@@ -78,25 +75,25 @@
     <span class="muted" title="{{ record.observation_id }}">{{ record.observation_id|short_ref }}</span>
   </div>
   {% if record.default_retrieval_suppressed %}
-  <span class="badge">对象已遗忘，原证保留</span>
+  <span class="badge">已移出记忆（原记录仍保留）</span>
   {% endif %}
   {% if parsed and parsed.text and not parsed.is_raw %}
   <div class="chat-turn-body memory-prose">
     {%- if parsed.role == 'tool' -%}{{ parsed.text }}{%- else -%}{{ parsed.text|human_prose }}{%- endif -%}
   </div>
   {% elif record.presentation == 'non_text' %}<span class="muted">非文本记录</span>
-  {% else %}<span class="muted">结构化操作信号（无对话正文，点击查看详情）</span>{% endif %}
+  {% else %}<span class="muted">无正文内容，点击查看原始记录</span>{% endif %}
 </button>
-{% else %}<p>当前区间没有可列出的已归档记录。</p>{% endfor %}
+{% else %}<p class="muted">当前范围内没有可显示的记录。</p>{% endfor %}
 </div>
 {% endif %}
 {% endif %}
 {% if page.state != 'ready' %}
-<p class="reading-note">归档读取状态：{{ page.state }}。</p>
+<p class="reading-note">当前无法读取原始对话（状态：{{ page.state }}）。</p>
 {% endif %}
 {% if page.state == 'ready' %}
 <div class="archive-footer detail-actions">
-  <button class="button button-sm" type="button" data-archive-up>← 返回来源详情</button>
+  <button class="button button-sm" type="button" data-archive-up>← 返回会话</button>
   <button class="button button-sm" type="button" data-archive-first disabled>首页</button>
   <button class="button button-sm" type="button" data-archive-prev disabled>上一页</button>
   <span class="page-num" data-archive-page-info>第 1 / {{ arch_total_pages }} 页</span>

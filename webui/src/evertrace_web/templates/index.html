@@ -164,33 +164,14 @@
               <p id="page-count" class="list-subcount">正在读取</p>
               <p id="deep-dream-status" class="deep-dream-status" role="status" hidden></p>
               {% include 'search_form.html' %}
-              <form id="source-filter" class="time-filter" hidden>
-                <details class="compact-filters">
-                  <summary>筛选会话来源</summary>
-                  <div class="compact-filter-body">
-                    <label>会话 ID<input id="source-session" type="text" maxlength="512" autocomplete="off" /></label>
-                    <label class="checkbox-row"><input id="source-unassigned" type="checkbox" /> 仅历史归属未确定</label>
-                    <div class="time-actions">
-                      <button class="button" type="submit">应用条件</button>
-                      <button id="source-all" class="button" type="button">返回来源列表</button>
-                    </div>
-                  </div>
-                </details>
+              <form id="source-filter" class="source-filter" hidden>
+                <input id="source-session" type="search" maxlength="512" autocomplete="off" spellcheck="false"
+                  placeholder="输入完整会话 ID 查找" aria-label="输入完整会话 ID 查找" />
+                <div class="source-filter-row">
+                  <label class="source-filter-check"><input id="source-unassigned" type="checkbox" /> 仅看未归属项目</label>
+                  <button id="source-clear" class="text-action source-filter-clear" type="button" hidden>清除筛选</button>
+                </div>
                 <p id="source-picked" class="muted"></p>
-              </form>
-              <form id="source-record-lookup" class="time-filter" hidden>
-                <details class="compact-filters">
-                  <summary>按精确 ID 打开归档记录（高级）</summary>
-                  <div class="compact-filter-body">
-                    <label>来源记录 ID<input id="source-record-id" type="text" maxlength="256"
-                      autocomplete="off" spellcheck="false" required aria-label="来源记录 ID" /></label>
-                    <label>记录类型<select id="source-record-kind" aria-label="来源记录类型">
-                      <option value="source_observation">对话消息记录（obs）</option>
-                      <option value="source_receipt">导入记录（src）</option>
-                    </select></label>
-                    <button class="button" type="submit">按 ID 打开记录</button>
-                  </div>
-                </details>
               </form>
               <label id="review-view-control" class="compact-select" hidden>审核视图
                 <select id="review-view">
