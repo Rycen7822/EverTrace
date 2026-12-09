@@ -90,6 +90,10 @@ provider = "openai_compatible"
 # API root only / 填 API 根地址，不含 /chat/completions、/responses 或 /messages。
 base_url = "https://your-provider.example/v1"
 model = "your-model-name"
+# Optional / 可选: none, minimal, low, medium, high, xhigh, max
+# reasoning_effort = "medium"
+# Optional non-auth HTTP headers / 可选自定义非认证请求头
+# extra_headers = { "x-session-id" = "evertrace-local" }
 api_key_env = "EVERTRACE_LLM_API_KEY"
 timeout = "90s"
 max_concurrency = 1

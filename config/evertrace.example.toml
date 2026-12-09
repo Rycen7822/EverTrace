@@ -49,6 +49,10 @@ provider = "openai_compatible"
 # Responses 不存远程会话；Messages 提示纯 JSON 并由本地严格校验，不开扩展思考。
 base_url = "https://provider.example/v1"
 model = "provider-model-name"
+# Optional reasoning effort / 可选推理强度: none, minimal, low, medium, high, xhigh, max.
+# reasoning_effort = "medium"
+# Optional custom HTTP headers (non-auth routing/session headers only) / 可选自定义非认证请求头。
+# extra_headers = { "x-session-id" = "evertrace-local" }
 api_key_env = "EVERTRACE_LLM_API_KEY"
 # Same env variable for every protocol; Messages uses x-api-key, others Bearer.
 # 三种协议均从该环境变量读取密钥，不要把密钥写进 TOML 或 URL。

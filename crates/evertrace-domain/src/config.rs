@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -47,6 +48,32 @@ pub enum PromotionLevel {
 pub enum EpisodeEnrichment {
     Off,
     Adaptive,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -352,6 +379,10 @@ pub struct LlmConfig {
     pub provider: String,
     pub base_url: ValidatedBaseUrl,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
     pub api_key_env: String,
     pub timeout: DurationValue,
     pub max_concurrency: u8,
@@ -513,6 +544,8 @@ impl Default for LlmConfig {
             base_url: ValidatedBaseUrl::parse("https://provider.example/v1")
                 .expect("fixed default URL is valid"),
             model: "provider-model-name".to_owned(),
+            reasoning_effort: None,
+            extra_headers: BTreeMap::new(),
             api_key_env: "EVERTRACE_LLM_API_KEY".to_owned(),
             timeout: duration("90s"),
             max_concurrency: 1,
@@ -771,6 +804,7 @@ fn validate(config: &ConfigFile) -> Result<(), ConfigError> {
     range_u64(u64::from(config.rerank.top_n), 1, 32, "rerank.top_n")?;
     validate_short_text(&config.llm.provider, "llm.provider")?;
     validate_short_text(&config.llm.model, "llm.model")?;
+    validate_extra_headers(&config.llm.extra_headers, "llm.extra_headers")?;
     validate_env_name(&config.llm.api_key_env, "llm.api_key_env")?;
     range_duration(config.llm.timeout, 1, 600, "llm.timeout")?;
     range_u64(
@@ -951,6 +985,68 @@ fn validate_env_name(value: &str, field: &'static str) -> Result<(), ConfigError
     Ok(())
 }
 
+fn validate_extra_headers(
+    headers: &BTreeMap<String, String>,
+    field: &'static str,
+) -> Result<(), ConfigError> {
+    if headers.len() > 16 {
+        return Err(ConfigError::OutOfRange(field));
+    }
+    let mut seen = BTreeSet::new();
+    for (name, value) in headers {
+        if name.is_empty()
+            || name.len() > 64
+            || !name.bytes().all(is_http_header_token)
+            || value.is_empty()
+            || value.len() > 256
+            || value.trim() != value
+            || !value.bytes().all(|byte| matches!(byte, 0x20..=0x7E))
+        {
+            return Err(ConfigError::InvalidField(field));
+        }
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "x-api-key"
+                | "api-key"
+                | "cookie"
+                | "host"
+                | "content-type"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "anthropic-version"
+        ) || !seen.insert(lower)
+        {
+            return Err(ConfigError::InvalidField(field));
+        }
+    }
+    Ok(())
+}
+
+fn is_http_header_token(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 fn is_valid_env_name(value: &str) -> bool {
     let bytes = value.as_bytes();
     let valid_first = bytes
@@ -1041,6 +1137,53 @@ mod tests {
             DurationValue::from_seconds(180).unwrap()
         );
         assert_eq!(default_cfg.config().segmentation.max_buffer_messages, 32);
+        assert_eq!(default_cfg.config().llm.reasoning_effort, None);
+
+        for (raw, expected) in [
+            ("none", ReasoningEffort::None),
+            ("minimal", ReasoningEffort::Minimal),
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+            ("xhigh", ReasoningEffort::Xhigh),
+            ("max", ReasoningEffort::Max),
+        ] {
+            let parsed = EffectiveConfig::parse_toml(&format!(
+                "config_version = 1\n[llm]\nreasoning_effort = \"{raw}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(parsed.config().llm.reasoning_effort, Some(expected));
+            assert_eq!(expected.as_str(), raw);
+            assert_ne!(parsed.hash(), default_cfg.hash());
+        }
+        assert!(
+            EffectiveConfig::parse_toml(
+                "config_version = 1\n[llm]\nreasoning_effort = \"turbo\"\n"
+            )
+            .is_err()
+        );
+
+        let with_headers = EffectiveConfig::parse_toml(
+            "config_version = 1\n[llm.extra_headers]\nx-session-id = \"local-session\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            with_headers.config().llm.extra_headers.get("x-session-id"),
+            Some(&"local-session".to_owned())
+        );
+        assert_ne!(with_headers.hash(), default_cfg.hash());
+        for bad_headers in [
+            "config_version = 1\n[llm.extra_headers]\nAuthorization = \"Bearer secret\"\n",
+            "config_version = 1\n[llm.extra_headers]\nx-api-key = \"secret\"\n",
+            "config_version = 1\n[llm.extra_headers]\n\"bad header\" = \"v\"\n",
+            "config_version = 1\n[llm.extra_headers]\nx-a = \"line1\\nline2\"\n",
+            "config_version = 1\n[llm.extra_headers]\nx-dup = \"1\"\nX-Dup = \"2\"\n",
+        ] {
+            assert!(
+                EffectiveConfig::parse_toml(bad_headers).is_err(),
+                "expected invalid extra_headers: {bad_headers}"
+            );
+        }
 
         let parsed = EffectiveConfig::parse_toml(
             "config_version = 1\n[segmentation]\nbatch_messages = 16\nquiet_window = \"30s\"\nmax_buffer_messages = 16\n",

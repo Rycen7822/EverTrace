@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use evertrace_domain::{
     canonical::{CanonicalValue, sha256},
-    config::{EmbeddingConfig, LlmConfig, RerankConfig},
+    config::{EmbeddingConfig, LlmConfig, ReasoningEffort, RerankConfig},
     ids::{AtomId, ProcedureId, TaskId, WorkEpisodeId},
     procedure::{ProcedureActions, ProcedureDone, ProcedureKind, ProcedureWhen},
     revision::RevisionId,
@@ -1743,6 +1743,8 @@ pub struct SemanticProvider {
     protocol: WireProtocol,
     endpoint: String,
     model: String,
+    reasoning_effort: Option<ReasoningEffort>,
+    extra_headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
     api_key_env: String,
     concurrency: Arc<ProviderConcurrency>,
     timeout: Duration,
@@ -1846,6 +1848,52 @@ mod concurrency_tests {
         .unwrap();
         assert_eq!(result, Err(ProviderError::NonSuccess));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn extra_headers_and_reasoning_effort_are_sent_on_wire() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"choices":[{"message":{"content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            raw
+        });
+        let mut extra_headers = std::collections::BTreeMap::new();
+        extra_headers.insert("x-session-id".into(), "local-session-1".into());
+        let cfg = LlmConfig {
+            base_url: evertrace_domain::config::ValidatedBaseUrl::parse(&format!(
+                "http://{address}/v1"
+            ))
+            .unwrap(),
+            reasoning_effort: Some(ReasoningEffort::Max),
+            extra_headers,
+            api_key_env: "PATH".into(),
+            ..LlmConfig::default()
+        };
+        let client = SemanticProvider::new(&cfg).unwrap();
+        let envelope = client
+            .complete_json("JSON", "{}".into(), Some(64), &|| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            envelope["choices"][0]["message"]["content"],
+            "{\"ok\":true}"
+        );
+        let raw_request = server.await.unwrap();
+        let lower = raw_request.to_ascii_lowercase();
+        assert!(lower.contains("x-session-id: local-session-1\r\n"));
+        assert!(lower.contains("user-agent: evertrace/"));
+        assert!(raw_request.contains("\"reasoning_effort\":\"max\""));
     }
 
     #[test]
@@ -1982,11 +2030,24 @@ impl SemanticProvider {
         let endpoint = format!("{}/{path}", config.base_url.as_str().trim_end_matches('/'));
         let timeout = Duration::from_secs(config.timeout.seconds());
         let client = build_http_client(timeout)?;
+        let extra_headers = config
+            .extra_headers
+            .iter()
+            .map(|(name, value)| {
+                let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| ProviderError::Schema)?;
+                let header_value = reqwest::header::HeaderValue::from_str(value)
+                    .map_err(|_| ProviderError::Schema)?;
+                Ok((header_name, header_value))
+            })
+            .collect::<Result<Vec<_>, ProviderError>>()?;
         Ok(Self {
             client,
             protocol,
             endpoint,
             model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort,
+            extra_headers,
             api_key_env: config.api_key_env.clone(),
             concurrency,
             timeout,
@@ -2420,30 +2481,14 @@ relative to strategy_base_revision when present, otherwise the full declared str
             .ok()
             .filter(|value| !value.is_empty())
             .ok_or(ProviderError::MissingSecret)?;
-        let request = match self.protocol {
-            WireProtocol::ChatCompletions => serde_json::json!({
-                "model": self.model,
-                "stream": false,
-                "temperature": 0,
-                "max_tokens": limit,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": input_json}
-                ]
-            }),
-            WireProtocol::Responses => serde_json::json!({
-                "model": self.model, "stream": false, "store": false,
-                "instructions": format!("{prompt}\nReturn only a JSON object, without Markdown fences."), "input": input_json,
-                "text": {"format": {"type": "json_object"}},
-                "max_output_tokens": limit
-            }),
-            WireProtocol::Messages => serde_json::json!({
-                "model": self.model, "stream": false, "max_tokens": limit,
-                "system": format!("{prompt}\nReturn only a JSON object, without Markdown fences."),
-                "messages": [{"role": "user", "content": input_json}]
-            }),
-        };
+        let request = build_complete_json_request(
+            self.protocol,
+            &self.model,
+            prompt,
+            input_json,
+            limit,
+            self.reasoning_effort,
+        );
         let encoded = serde_json::to_vec(&request).map_err(|_| ProviderError::Schema)?;
         if encoded.len() > PROVIDER_REQUEST_MAX_BYTES
             || encoded.len() as u64 > self.max_input_tokens
@@ -2456,12 +2501,15 @@ relative to strategy_base_revision when present, otherwise the full declared str
         let _permit = self.concurrency.acquire().await;
         admission().await?;
         let request = self.client.post(&self.endpoint);
-        let request = match self.protocol {
+        let mut request = match self.protocol {
             WireProtocol::Messages => request
                 .header("x-api-key", secret)
                 .header("anthropic-version", "2023-06-01"),
             _ => request.bearer_auth(secret),
         };
+        for (name, value) in &self.extra_headers {
+            request = request.header(name, value);
+        }
         let response = match request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(encoded)
@@ -2520,8 +2568,71 @@ pub struct EmbeddingProvider {
     daily_call_budget: u32,
 }
 
+fn build_complete_json_request(
+    protocol: WireProtocol,
+    model: &str,
+    prompt: &str,
+    input_json: String,
+    limit: u64,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> serde_json::Value {
+    let mut request = match protocol {
+        WireProtocol::ChatCompletions => serde_json::json!({
+            "model": model,
+            "stream": false,
+            "temperature": 0,
+            "max_tokens": limit,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": input_json}
+            ]
+        }),
+        WireProtocol::Responses => serde_json::json!({
+            "model": model,
+            "stream": false,
+            "store": false,
+            "instructions": format!("{prompt}\nReturn only a JSON object, without Markdown fences."),
+            "input": input_json,
+            "text": {"format": {"type": "json_object"}},
+            "max_output_tokens": limit
+        }),
+        WireProtocol::Messages => serde_json::json!({
+            "model": model,
+            "stream": false,
+            "max_tokens": limit,
+            "system": format!("{prompt}\nReturn only a JSON object, without Markdown fences."),
+            "messages": [{"role": "user", "content": input_json}]
+        }),
+    };
+    if let (Some(effort), Some(object)) = (reasoning_effort, request.as_object_mut()) {
+        match protocol {
+            WireProtocol::ChatCompletions => {
+                object.insert(
+                    "reasoning_effort".into(),
+                    serde_json::json!(effort.as_str()),
+                );
+            }
+            WireProtocol::Responses => {
+                object.insert(
+                    "reasoning".into(),
+                    serde_json::json!({"effort": effort.as_str()}),
+                );
+            }
+            WireProtocol::Messages => {
+                object.insert(
+                    "output_config".into(),
+                    serde_json::json!({"effort": effort.as_str()}),
+                );
+            }
+        }
+    }
+    request
+}
+
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, ProviderError> {
     reqwest::Client::builder()
+        .user_agent(concat!("evertrace/", env!("CARGO_PKG_VERSION")))
         // Authentication headers must never follow redirects to another origin.
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(timeout.min(Duration::from_secs(30)))
@@ -2817,7 +2928,7 @@ fn response_content(
                     Some("message")
                         if item["role"] == "assistant" && item["status"] == "completed" =>
                     {
-                        append_text_blocks(&mut text, &item["content"], "output_text")?;
+                        append_text_blocks(&mut text, &item["content"], "output_text", &[])?;
                     }
                     _ => return Err(ProviderError::Schema),
                 }
@@ -2833,7 +2944,12 @@ fn response_content(
                 return Err(ProviderError::Schema);
             }
             let mut text = String::new();
-            append_text_blocks(&mut text, &envelope["content"], "text")?;
+            append_text_blocks(
+                &mut text,
+                &envelope["content"],
+                "text",
+                &["thinking", "redacted_thinking"],
+            )?;
             text
         }
     };
@@ -2893,9 +3009,14 @@ fn append_text_blocks(
     text: &mut String,
     blocks: &serde_json::Value,
     expected_type: &str,
+    skip_types: &[&str],
 ) -> Result<(), ProviderError> {
     for block in blocks.as_array().ok_or(ProviderError::Schema)? {
-        if block["type"] != expected_type {
+        let block_type = block["type"].as_str().ok_or(ProviderError::Schema)?;
+        if skip_types.contains(&block_type) {
+            continue;
+        }
+        if block_type != expected_type {
             return Err(ProviderError::Schema);
         }
         let part = block["text"].as_str().ok_or(ProviderError::Schema)?;
@@ -2910,6 +3031,66 @@ fn append_text_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_effort_maps_per_protocol_and_omits_when_unset() {
+        for protocol in [
+            WireProtocol::ChatCompletions,
+            WireProtocol::Responses,
+            WireProtocol::Messages,
+        ] {
+            let none_req =
+                build_complete_json_request(protocol, "m", "sys", "{}".into(), 256, None);
+            assert!(none_req.get("reasoning_effort").is_none());
+            assert!(none_req.get("reasoning").is_none());
+            assert!(none_req.get("output_config").is_none());
+        }
+        let cc = build_complete_json_request(
+            WireProtocol::ChatCompletions,
+            "m",
+            "sys",
+            "{}".into(),
+            256,
+            Some(ReasoningEffort::Max),
+        );
+        assert_eq!(cc["reasoning_effort"], "max");
+
+        let resp = build_complete_json_request(
+            WireProtocol::Responses,
+            "m",
+            "sys",
+            "{}".into(),
+            256,
+            Some(ReasoningEffort::High),
+        );
+        assert_eq!(resp["reasoning"], serde_json::json!({"effort": "high"}));
+
+        let msg = build_complete_json_request(
+            WireProtocol::Messages,
+            "m",
+            "sys",
+            "{}".into(),
+            256,
+            Some(ReasoningEffort::Low),
+        );
+        assert_eq!(msg["output_config"], serde_json::json!({"effort": "low"}));
+
+        let messages_with_thinking = serde_json::json!({
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "thinking", "thinking": "internal"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "{\"ok\":true}"}
+            ],
+            "usage": {"input_tokens": 100, "output_tokens": 20}
+        });
+        let (content, input, output) =
+            response_content(WireProtocol::Messages, &messages_with_thinking).unwrap();
+        assert_eq!(content, "{\"ok\":true}");
+        assert_eq!((input, output), (100, 20));
+    }
 
     #[test]
     fn reasoning_tokens_are_excluded_from_visible_output_budget() {
