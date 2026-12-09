@@ -97,11 +97,12 @@ struct RecordKind<'a> {
     metadata: Option<ResponseMetadata>,
 }
 
-// Fixed history wire at 3d2ee51ca2d5db578f328aa75e20aa22c0197c9a:
-// history/src/{lib,rollout_payload}.rs. These fields are archive metadata only;
-// response items remain Other and cannot enter Message-only synthesis.
+// Archive-only response metadata. Known fields remain typed and non-object
+// values fail closed, while forward-compatible keys added by newer Codex builds
+// (such as `history_sequence`, `sampled_through_sequence`, or
+// `inherited_user_message`) are ignored; response items remain Other and cannot
+// enter Message-only synthesis.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ResponseMetadata {
     #[serde(default, rename = "client_authored")]
     _client_authored: bool,

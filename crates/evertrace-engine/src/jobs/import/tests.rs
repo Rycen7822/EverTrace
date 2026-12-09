@@ -925,7 +925,7 @@ fn record_ordinal_is_optional_typed_metadata_only() {
 }
 
 #[test]
-fn response_metadata_is_closed_typed_and_never_a_message() {
+fn response_metadata_is_typed_object_allows_forward_fields_and_never_a_message() {
     let mut record = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[]}});
     for metadata in [
         serde_json::Value::Null,
@@ -940,6 +940,13 @@ fn response_metadata_is_closed_typed_and_never_a_message() {
             "user_input_order": 6,
             "mcp_attribution": {"status": "none"}
         }),
+        serde_json::json!({
+            "history_sequence": 1,
+            "sampled_through_sequence": 0,
+            "inherited_user_message": true,
+            "client_authored": false,
+            "mcp_attribution": {"status": "none"}
+        }),
     ] {
         record["metadata"] = metadata;
         let visibility = classify_record(&serde_json::to_vec(&record).unwrap()).unwrap();
@@ -950,7 +957,6 @@ fn response_metadata_is_closed_typed_and_never_a_message() {
         serde_json::json!({"client_authored":"true"}),
         serde_json::json!({"fallback_token_limit_override":-1}),
         serde_json::json!({"fallback_token_limit_override":"4096"}),
-        serde_json::json!({"unknown":true}),
         serde_json::json!([]),
     ] {
         record["metadata"] = metadata;
@@ -959,6 +965,13 @@ fn response_metadata_is_closed_typed_and_never_a_message() {
     record["metadata"] = serde_json::Value::Null;
     record["unknown_outer"] = true.into();
     assert!(classify_record(&serde_json::to_vec(&record).unwrap()).is_err());
+
+    let non_response_item = serde_json::json!({
+        "type": "event_msg",
+        "metadata": {"history_sequence": 1},
+        "payload": {"type": "user_message", "message": "bounded"}
+    });
+    assert!(classify_record(&serde_json::to_vec(&non_response_item).unwrap()).is_err());
 }
 
 #[test]
@@ -2373,6 +2386,123 @@ async fn pi_oversized_line_ending_in_chunk_followed_by_valid_lines_preserves_tra
         receipts
             .iter()
             .filter(|r| r.unsupported_record_classification.is_some())
+            .count(),
+        1
+    );
+
+    writer.shutdown().await.unwrap();
+    actor.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_oversized_line_skips_gap_and_preserves_trailing_records() {
+    let root = TempTestDir::new("evertrace-import-codex-oversized");
+    let dated = mkdir_tree_700(&root, "sessions/2026/12/02");
+    let session = "01a23740-2cc7-7bf0-bcb8-b5184f9e8424";
+    let source = format!("session-rollout:{session}:{session}");
+    let transcript = dated.join(format!("rollout-2026-12-02T22-54-44-{session}.jsonl"));
+    let header = serde_json::json!({
+        "timestamp": "2026-12-02T14:54:44Z",
+        "type": "session_meta",
+        "payload": {"id": session, "session_id": session, "cwd": "/non-repository"}
+    });
+    let m1 = serde_json::json!({
+        "timestamp": "2026-12-02T14:54:45Z",
+        "type": "response_item",
+        "metadata": {"history_sequence": 1, "sampled_through_sequence": 0, "client_authored": false},
+        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "before oversized"}]}
+    });
+    let big = serde_json::json!({
+        "timestamp": "2026-12-02T14:54:46Z",
+        "type": "response_item",
+        "payload": {"type": "function_call_output", "call_id": "call-big", "output": "x".repeat(MAX_RECORD_BYTES + 12 * 1024)}
+    });
+    let m2 = serde_json::json!({
+        "timestamp": "2026-12-02T14:54:47Z",
+        "type": "event_msg",
+        "payload": {"type": "user_message", "message": "after oversized"}
+    });
+    write_600(&transcript, format!("{header}\n{m1}\n{big}\n{m2}\n"));
+
+    let report = crate::repository::observe_session_catalog_report(
+        transcript.to_str(),
+        session,
+        "codex-oversized-test",
+        None,
+    )
+    .unwrap();
+    let (writer, actor) =
+        crate::spawn_writer(crate::open_writer(&root.join("data")).await.unwrap(), 16).unwrap();
+    let catalog = SessionCatalogService::new(writer.clone(), [29; 32]);
+    catalog.refresh(&report).await.unwrap();
+    let report = Arc::new(RwLock::new(Some(report)));
+    let admin = SessionImportAdminService::new(writer.clone(), Arc::clone(&report), [29; 32]);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    admin
+        .handle(
+            RequestId::new_v7(),
+            session,
+            SessionImportAdminAction::QueueImport,
+            now,
+        )
+        .await
+        .unwrap();
+
+    let worker = SessionImportWorker::new(
+        writer.clone(),
+        make_test_runtime(&root, [29; 32]),
+        Arc::clone(&report),
+    )
+    .unwrap();
+    let budget = SessionImportBudget {
+        max_bytes: MAX_RECORD_BYTES,
+        max_records: 8,
+        max_work_time: Duration::from_millis(500),
+    };
+    let mut completed = false;
+    for _ in 0..8 {
+        if worker
+            .process_checkpoint(&source, budget)
+            .await
+            .unwrap()
+            .completed
+        {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed);
+    let ctx = writer
+        .session_import_context(&source)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ctx.current.body_state, SessionBodyState::Imported);
+    let receipts = writer
+        .project()
+        .await
+        .unwrap()
+        .data_rows()
+        .filter_map(|row| serde_json::from_str::<JournalPayload>(row.payload_json.as_deref()?).ok())
+        .filter_map(|payload| match payload {
+            JournalPayload::SourceReceiptRecorded(receipt)
+                if receipt.source_instance_id.as_str() == source =>
+            {
+                Some(receipt)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 4);
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|r| {
+                r.unsupported_record_classification == Some(UnsupportedRecordClassification::Binary)
+            })
             .count(),
         1
     );

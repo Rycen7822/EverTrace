@@ -163,7 +163,7 @@ struct CheckpointScanner<'a> {
     identity: ConfinedFileIdentity,
     current: &'a SessionImportCurrent,
     import_range_end: u64,
-    allow_record_gaps: bool,
+    allow_corrupt_record_gaps: bool,
     oversized_record_cap: Option<u64>,
     max_bytes: usize,
     deadline: Instant,
@@ -333,9 +333,6 @@ impl CheckpointScanner<'_> {
                     )
                     .ok_or(SessionImportError::Budget)?;
                 if end - used > MAX_RECORD_BYTES {
-                    if !self.allow_record_gaps {
-                        return Err(SessionImportError::Unsupported);
-                    }
                     if let Some(prefix) = self.fork_prefix.as_mut() {
                         prefix.exited_at.get_or_insert(line_start);
                         prefix.in_prefix = false;
@@ -412,7 +409,7 @@ impl CheckpointScanner<'_> {
                         }
                     }
                     Err(SessionImportError::Unsupported)
-                        if self.allow_record_gaps && line_start > 0 =>
+                        if self.allow_corrupt_record_gaps && line_start > 0 =>
                     {
                         if self
                             .batch
@@ -436,8 +433,7 @@ impl CheckpointScanner<'_> {
                 .pending_start
                 .checked_add(u64::try_from(used).map_err(|_| SessionImportError::Budget)?)
                 .ok_or(SessionImportError::Budget)?;
-            if self.allow_record_gaps
-                && self.batch.is_empty()
+            if self.batch.is_empty()
                 && self.skipped_span.is_none()
                 && self.noise_span.is_none()
                 && self.pending.len() == MAX_RECORD_BYTES
@@ -464,9 +460,6 @@ impl CheckpointScanner<'_> {
                 && self.pending.len() > MAX_RECORD_BYTES
                 && !self.pending[..=MAX_RECORD_BYTES].contains(&b'\n')
             {
-                if !self.allow_record_gaps {
-                    return Err(SessionImportError::Unsupported);
-                }
                 if let Some(prefix) = self.fork_prefix.as_mut() {
                     prefix.exited_at.get_or_insert(self.pending_start);
                     prefix.in_prefix = false;
@@ -737,18 +730,17 @@ impl SessionImportWorker {
         };
         let offset = import_range.start;
         let is_pi = current.metadata.source_format == PI_SOURCE_FORMAT;
-        let allow_record_gaps = is_pi || current.metadata.source_format == AGY_SOURCE_FORMAT;
+        let allow_corrupt_record_gaps =
+            is_pi || current.metadata.source_format == AGY_SOURCE_FORMAT;
         let scan_key = (session_id.to_owned(), import_range.kind);
         let deadline = Instant::now() + budget.max_work_time;
-        if allow_record_gaps
-            && self.oversized.lock().await.is_waiting_at_eof(
-                &scan_key,
-                current,
-                identity,
-                offset,
-                import_range.end,
-            )
-        {
+        if self.oversized.lock().await.is_waiting_at_eof(
+            &scan_key,
+            current,
+            identity,
+            offset,
+            import_range.end,
+        ) {
             self.consume_body_turn(&context, import_range.kind, &pending_ranges)
                 .await;
             return Ok(CheckpointOutcome::WaitingAtEof);
@@ -768,31 +760,27 @@ impl SessionImportWorker {
                 return Err(SessionImportError::Changed);
             }
         }
-        let resumed_scan = if allow_record_gaps {
-            match self
-                .revalidate_resumed_oversized_scan(
-                    &scan_key,
-                    current,
-                    &root,
-                    &relative,
-                    &reader,
-                    identity,
-                    offset,
-                    import_range.end,
-                    deadline,
-                )
-                .await?
-            {
-                ResumedOversizedScan::None => None,
-                ResumedOversizedScan::Resume(state) => Some(state),
-                ResumedOversizedScan::WaitingAtEof => {
-                    self.consume_body_turn(&context, import_range.kind, &pending_ranges)
-                        .await;
-                    return Ok(CheckpointOutcome::WaitingAtEof);
-                }
+        let resumed_scan = match self
+            .revalidate_resumed_oversized_scan(
+                &scan_key,
+                current,
+                &root,
+                &relative,
+                &reader,
+                identity,
+                offset,
+                import_range.end,
+                deadline,
+            )
+            .await?
+        {
+            ResumedOversizedScan::None => None,
+            ResumedOversizedScan::Resume(state) => Some(state),
+            ResumedOversizedScan::WaitingAtEof => {
+                self.consume_body_turn(&context, import_range.kind, &pending_ranges)
+                    .await;
+                return Ok(CheckpointOutcome::WaitingAtEof);
             }
-        } else {
-            None
         };
         let lease = self.claim_job_and_start(&context).await?;
         let previous_revision = context.previous_revision.clone();
@@ -844,7 +832,7 @@ impl SessionImportWorker {
             identity,
             current,
             import_range_end: import_range.end,
-            allow_record_gaps,
+            allow_corrupt_record_gaps,
             oversized_record_cap: is_pi.then_some(MAX_OVERSIZED_PI_RECORD_BYTES),
             max_bytes: budget.max_bytes,
             deadline,
@@ -900,7 +888,6 @@ impl SessionImportWorker {
             identity,
             &import_range,
             scan_key,
-            allow_record_gaps,
             &lease,
             &mut ingestor,
             maintenance,
@@ -1060,7 +1047,6 @@ impl SessionImportWorker {
         identity: ConfinedFileIdentity,
         import_range: &ImportRange,
         scan_key: (String, ImportRangeKind),
-        allow_record_gaps: bool,
         lease: &ClaimedImportLease,
         ingestor: &mut EvidenceIngestor,
         maintenance: evertrace_capture::MaintenanceGuard,
@@ -1085,9 +1071,7 @@ impl SessionImportWorker {
                 scanned.fork_exited_at,
             );
         }
-        if allow_record_gaps {
-            self.oversized.lock().await.remove(&scan_key);
-        }
+        self.oversized.lock().await.remove(&scan_key);
         root.revalidate_file(relative, identity)
             .map_err(map_source_read)?;
         #[cfg(test)]
