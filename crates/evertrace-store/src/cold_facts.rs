@@ -50,6 +50,8 @@ type ArchiveScopesCacheVal = (u64, Vec<ReceiptScopeEntry>);
 type SegReceiptsCacheKey = String;
 
 const MAX_IDLE_SUMMARY_CACHE_RECEIPTS: usize = 250_000;
+const MAX_SEG_RECEIPTS_CACHE_SESSIONS: usize = 32;
+const MAX_SEG_RECEIPTS_CACHE_TOTAL: usize = 16_384;
 
 struct SegReceiptsCacheVal {
     max_db_seq: u64,
@@ -151,16 +153,103 @@ impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
             }
         }
     }
+}
 
-    fn put_if_epoch(&self, key: K, value: V, cache_epoch: &AtomicU64, expected_epoch: u64) {
-        if let Ok(mut cache) = self.0.lock()
+struct SegReceiptsCacheInner {
+    entries: VecDeque<(SegReceiptsCacheKey, usize, Arc<Mutex<SegReceiptsCacheVal>>)>,
+    total_receipts: usize,
+}
+
+struct SegReceiptsCache {
+    max_sessions: usize,
+    max_total_receipts: usize,
+    inner: Mutex<SegReceiptsCacheInner>,
+}
+
+impl SegReceiptsCache {
+    fn new(max_sessions: usize, max_total_receipts: usize) -> Self {
+        Self {
+            max_sessions,
+            max_total_receipts,
+            inner: Mutex::new(SegReceiptsCacheInner {
+                entries: VecDeque::new(),
+                total_receipts: 0,
+            }),
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.entries.clear();
+            inner.total_receipts = 0;
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<Mutex<SegReceiptsCacheVal>>> {
+        let mut inner = self.inner.lock().ok()?;
+        let pos = inner.entries.iter().position(|(k, _, _)| k == key)?;
+        let entry = inner.entries.remove(pos)?;
+        let val = Arc::clone(&entry.2);
+        inner.entries.push_front(entry);
+        Some(val)
+    }
+
+    fn remove_locked(inner: &mut SegReceiptsCacheInner, key: &str) {
+        if let Some(pos) = inner.entries.iter().position(|(k, _, _)| k == key)
+            && let Some((_, count, _)) = inner.entries.remove(pos)
+        {
+            inner.total_receipts = inner.total_receipts.saturating_sub(count);
+        }
+    }
+
+    fn trim_locked(&self, inner: &mut SegReceiptsCacheInner) {
+        while inner.entries.len() > self.max_sessions
+            || inner.total_receipts > self.max_total_receipts
+        {
+            let Some((_, count, _)) = inner.entries.pop_back() else {
+                inner.total_receipts = 0;
+                break;
+            };
+            inner.total_receipts = inner.total_receipts.saturating_sub(count);
+        }
+    }
+
+    fn update_count(&self, key: &str, new_count: usize) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if new_count > self.max_total_receipts {
+                Self::remove_locked(&mut inner, key);
+                return;
+            }
+            if let Some((_, old_count, _)) = inner.entries.iter_mut().find(|(k, _, _)| k == key) {
+                let prev = *old_count;
+                *old_count = new_count;
+                inner.total_receipts = inner
+                    .total_receipts
+                    .saturating_sub(prev)
+                    .saturating_add(new_count);
+                self.trim_locked(&mut inner);
+            }
+        }
+    }
+
+    fn put_if_epoch(
+        &self,
+        key: SegReceiptsCacheKey,
+        count: usize,
+        value: Arc<Mutex<SegReceiptsCacheVal>>,
+        cache_epoch: &AtomicU64,
+        expected_epoch: u64,
+    ) {
+        if count > self.max_total_receipts {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock()
             && cache_epoch.load(Ordering::Acquire) == expected_epoch
         {
-            cache.retain(|(k, _)| k != &key);
-            cache.push_front((key, value));
-            while cache.len() > CAP {
-                cache.pop_back();
-            }
+            Self::remove_locked(&mut inner, &key);
+            inner.entries.push_front((key, count, value));
+            inner.total_receipts = inner.total_receipts.saturating_add(count);
+            self.trim_locked(&mut inner);
         }
     }
 }
@@ -175,7 +264,7 @@ pub(crate) struct ColdBacking {
     cache_epoch: AtomicU64,
     session_episodes_cache: BoundedLru<SessionEpisodesCacheKey, SessionEpisodesCacheVal, 2>,
     archive_scopes_cache: BoundedLru<ArchiveScopesCacheKey, ArchiveScopesCacheVal, 16>,
-    seg_receipts_cache: BoundedLru<SegReceiptsCacheKey, Arc<Mutex<SegReceiptsCacheVal>>, 512>,
+    seg_receipts_cache: SegReceiptsCache,
     idle_summary_cache: Mutex<Option<IdleSummaryDbCache>>,
     distinct_sessions_cache: Mutex<Option<(u64, u64, Vec<String>)>>,
 }
@@ -189,7 +278,10 @@ impl ColdBacking {
             cache_epoch: AtomicU64::new(0),
             session_episodes_cache: BoundedLru::new(),
             archive_scopes_cache: BoundedLru::new(),
-            seg_receipts_cache: BoundedLru::new(),
+            seg_receipts_cache: SegReceiptsCache::new(
+                MAX_SEG_RECEIPTS_CACHE_SESSIONS,
+                MAX_SEG_RECEIPTS_CACHE_TOTAL,
+            ),
             idle_summary_cache: Mutex::new(None),
             distinct_sessions_cache: Mutex::new(None),
         })
@@ -267,7 +359,7 @@ impl ColdBacking {
                 .map_err(|_| StoreError::Io)?;
             conn.set_prepared_statement_cache_capacity(64);
             conn.execute_batch(
-                "PRAGMA query_only = ON; PRAGMA cache_size = -32768; \
+                "PRAGMA query_only = ON; PRAGMA cache_size = -8192; \
                  PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;",
             )
             .map_err(|_| StoreError::Io)?;
@@ -1338,7 +1430,7 @@ impl ColdFactMap<SourceReceipt> {
                 }
                 Ok(entry)
             };
-            let _ = backing.with_conn(|conn| {
+            let direct_result = backing.with_conn(|conn| {
                 if let Some(entry_arc) = cached
                     && backing.cache_epoch.load(Ordering::SeqCst) == epoch
                 {
@@ -1355,7 +1447,8 @@ impl ColdFactMap<SourceReceipt> {
                     let mut rows = stmt
                         .query(params![session_id, since_bytes.as_slice()])
                         .map_err(|_| StoreError::StoreCorrupt)?;
-                    let mut updated_receipts = entry.receipts.clone();
+                    let mut deltas =
+                        Vec::<(SourceReceiptId, Option<(Arc<SourceReceipt>, u64)>)>::new();
                     let mut max_seq = entry.max_db_seq;
                     while let Some(row) = rows.next().map_err(|_| StoreError::StoreCorrupt)? {
                         let row_id: String = row.get(0).map_err(|_| StoreError::StoreCorrupt)?;
@@ -1365,40 +1458,70 @@ impl ColdFactMap<SourceReceipt> {
                         let json = decode_payload_value(
                             row.get_ref(1).map_err(|_| StoreError::StoreCorrupt)?,
                         )?;
-                        if is_skipped_state_probe(&json)? {
-                            if let Some(id) = SourceReceipt::parse_row_id(&row_id) {
-                                updated_receipts.remove(&id);
-                            }
-                            continue;
-                        }
                         if let Some(id) = SourceReceipt::parse_row_id(&row_id) {
-                            let receipt = SourceReceipt::decode_payload(&json)?;
-                            if keep_for_seg(&receipt) {
-                                updated_receipts.insert(id, (Arc::new(receipt), seq));
+                            let next = if is_skipped_state_probe(&json)? {
+                                None
                             } else {
-                                updated_receipts.remove(&id);
-                            }
+                                let receipt = SourceReceipt::decode_payload(&json)?;
+                                keep_for_seg(&receipt).then(|| (Arc::new(receipt), seq))
+                            };
+                            deltas.push((id, next));
                         }
                     }
                     if backing.cache_epoch.load(Ordering::SeqCst) == epoch {
                         entry.max_db_seq = max_seq;
-                        entry.receipts = updated_receipts.clone();
-                        merged = updated_receipts;
+                        for (id, change) in deltas {
+                            match change {
+                                Some(item) => {
+                                    entry.receipts.insert(id, item);
+                                }
+                                None => {
+                                    entry.receipts.remove(&id);
+                                }
+                            }
+                        }
+                        let next_len = entry.receipts.len();
+                        backing.seg_receipts_cache.update_count(&key, next_len);
+                        if next_len > MAX_SEG_RECEIPTS_CACHE_TOTAL {
+                            merged = std::mem::take(&mut entry.receipts);
+                        } else if self.overlay.is_empty() {
+                            return Ok(Some(entry.receipts.values().cloned().collect::<Vec<_>>()));
+                        } else {
+                            merged = entry.receipts.clone();
+                        }
                     } else {
                         merged = full_scan(conn)?.receipts;
                     }
                 } else {
                     let entry = full_scan(conn)?;
-                    merged = entry.receipts.clone();
-                    backing.seg_receipts_cache.put_if_epoch(
-                        key,
-                        Arc::new(Mutex::new(entry)),
-                        &backing.cache_epoch,
-                        epoch,
-                    );
+                    let count = entry.receipts.len();
+                    if count > MAX_SEG_RECEIPTS_CACHE_TOTAL {
+                        merged = entry.receipts;
+                    } else {
+                        let direct = self
+                            .overlay
+                            .is_empty()
+                            .then(|| entry.receipts.values().cloned().collect::<Vec<_>>());
+                        if direct.is_none() {
+                            merged = entry.receipts.clone();
+                        }
+                        backing.seg_receipts_cache.put_if_epoch(
+                            key,
+                            count,
+                            Arc::new(Mutex::new(entry)),
+                            &backing.cache_epoch,
+                            epoch,
+                        );
+                        if let Some(result) = direct {
+                            return Ok(Some(result));
+                        }
+                    }
                 }
-                Ok(())
+                Ok(None)
             });
+            if let Ok(Some(direct)) = direct_result {
+                return direct;
+            }
         }
         for (id, entry) in &self.overlay {
             match entry {
@@ -2340,5 +2463,41 @@ impl ColdDirtyMap {
 
     pub(crate) fn values(&self) -> Vec<(DirtyTarget, u64)> {
         self.entries().into_iter().map(|(_, val)| val).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_val() -> Arc<Mutex<SegReceiptsCacheVal>> {
+        Arc::new(Mutex::new(SegReceiptsCacheVal {
+            max_db_seq: 0,
+            receipts: BTreeMap::new(),
+        }))
+    }
+
+    #[test]
+    fn seg_receipts_cache_enforces_total_receipt_budget_and_skips_oversized() {
+        let epoch = AtomicU64::new(1);
+        let cache = SegReceiptsCache::new(4, 10);
+        cache.put_if_epoch("oversized".into(), 11, empty_val(), &epoch, 1);
+        assert!(cache.get("oversized").is_none());
+
+        cache.put_if_epoch("s1".into(), 6, empty_val(), &epoch, 1);
+        cache.put_if_epoch("s2".into(), 4, empty_val(), &epoch, 1);
+        assert!(cache.get("s1").is_some());
+        assert!(cache.get("s2").is_some());
+
+        // Inserting s3 (5 receipts) must evict LRU s1 (6) to stay within total budget 10.
+        cache.put_if_epoch("s3".into(), 5, empty_val(), &epoch, 1);
+        assert!(cache.get("s1").is_none());
+        assert!(cache.get("s2").is_some());
+        assert!(cache.get("s3").is_some());
+
+        // Growing s2 past the single-entry budget evicts s2 cleanly.
+        cache.update_count("s2", 11);
+        assert!(cache.get("s2").is_none());
+        assert!(cache.get("s3").is_some());
     }
 }

@@ -13107,7 +13107,8 @@ impl StoreState {
             | JournalPayload::SourceIngestWatermark(_)
             | JournalPayload::EvidenceSurfaceRecorded(_)
             | JournalPayload::NormalizationWatermark(_)
-            | JournalPayload::SemanticDerivationRunRecorded(_) => true,
+            | JournalPayload::SemanticDerivationRunRecorded(_)
+            | JournalPayload::SessionImportEventRecorded(_) => true,
             JournalPayload::DirtyTarget(_) | JournalPayload::OutboxEnqueued(_) => {
                 no_deleted_support_contracts
             }
@@ -13122,10 +13123,6 @@ impl StoreState {
                 .operations
                 .values()
                 .any(|(op, _)| op.host_occurrence_id == occ.host_occurrence_id),
-            JournalPayload::SessionImportEventRecorded(event) => !matches!(
-                event.event,
-                crate::SessionImportEventKind::MetadataObserved { .. }
-            ),
             JournalPayload::RevisionProposalRecorded(proposal) => {
                 proposal.core_conflict_declaration().is_none()
                     && proposal.target_kind
@@ -13453,9 +13450,15 @@ impl StoreState {
                             }
                         }
                         let metadata = session_import_current_for_source(
-                            &self.session_imports,
+                            &batch_session_imports,
                             value.source_instance_id.as_str(),
-                        );
+                        )
+                        .or_else(|| {
+                            session_import_current_for_source(
+                                &self.session_imports,
+                                value.source_instance_id.as_str(),
+                            )
+                        });
                         validate_source_ingest_watermark_batch(
                             value,
                             &receipts,
@@ -13610,16 +13613,31 @@ impl StoreState {
                         objects_by_id.insert(obj.row_id.clone(), obj);
                     }
                     JournalPayload::SessionImportEventRecorded(value) => {
-                        if matches!(
-                            value.event,
-                            crate::SessionImportEventKind::MetadataObserved { .. }
-                        ) {
-                            return Err(StoreError::InvalidInput);
-                        }
                         let source_key = value.source_key();
                         let current = batch_session_imports
                             .get(&source_key)
                             .or_else(|| self.session_imports.get(&source_key));
+                        if let crate::SessionImportEventKind::MetadataObserved { metadata } =
+                            &value.event
+                        {
+                            let in_batch_has_facts =
+                                prospective_origin_is_new_for_revision(current, metadata)
+                                    && session_import_source_instance(value).is_ok_and(|source| {
+                                        batch_ranges.contains_key(&source_revision_ref(
+                                            &source,
+                                            &metadata.source_revision,
+                                        )) || batch_watermarks_raw.values().any(|wm| {
+                                            wm.source_instance_id == source
+                                                && wm.source_revision == metadata.source_revision
+                                        })
+                                    });
+                            self.validate_session_import_metadata_observed(
+                                value,
+                                current,
+                                metadata,
+                                in_batch_has_facts,
+                            )?;
+                        }
                         let next =
                             crate::session_import::apply_session_event(current, value, row.seq)
                                 .map_err(|_| StoreError::InvalidInput)?;
@@ -15332,7 +15350,8 @@ impl StoreState {
                 | JournalPayload::TaskRecorded(_)
                 | JournalPayload::WorkstreamRecorded(_)
                 | JournalPayload::WorkCheckpointRecorded(_)
-                | JournalPayload::ScenarioRecorded(_) => true,
+                | JournalPayload::ScenarioRecorded(_)
+                | JournalPayload::SessionImportEventRecorded(_) => true,
                 JournalPayload::RevisionProposalRecorded(proposal) => {
                     proposal.core_conflict_declaration().is_none()
                         && proposal.target_kind
@@ -15356,10 +15375,6 @@ impl StoreState {
                     .operations
                     .values()
                     .any(|(op, _)| op.host_occurrence_id == occ.host_occurrence_id),
-                JournalPayload::SessionImportEventRecorded(event) => !matches!(
-                    event.event,
-                    crate::SessionImportEventKind::MetadataObserved { .. }
-                ),
                 _ => false,
             });
         let mut added_observations = Vec::new();
@@ -17029,45 +17044,55 @@ impl StoreState {
                 self.recall_ledger.apply(*value, seq)?;
             }
             JournalPayload::SessionImportEventRecorded(value) => {
-                if let crate::SessionImportEventKind::MetadataObserved { metadata } = &value.event
-                    && metadata
-                        .repository_read_restrictions
-                        .as_ref()
-                        .is_some_and(|ids| ids.iter().any(|id| !self.repositories.contains_key(id)))
-                {
-                    return Err(StoreError::InvalidInput);
-                }
-                if let crate::SessionImportEventKind::MetadataObserved { metadata } = &value.event {
-                    validate_prospective_origin_context(
-                        metadata,
-                        &self.worktree_snapshots,
-                        &self.worktrees,
-                        &self.repositories,
-                    )?;
-                    let current = self.session_imports.get(&value.source_key());
-                    if prospective_origin_is_new_for_revision(current, metadata) {
-                        let source = session_import_source_instance(&value)?;
-                        if session_import_revision_has_facts(
-                            &self.source_watermarks,
-                            self.source_ranges_ref(),
-                            &source,
-                            &metadata.source_revision,
-                        ) {
-                            return Err(StoreError::InvalidInput);
-                        }
-                    }
-                }
                 let source_key = value.source_key();
-                let next = crate::session_import::apply_session_event(
-                    self.session_imports.get(&source_key),
-                    &value,
-                    seq,
-                )
-                .map_err(|_| StoreError::InvalidInput)?;
+                let current = self.session_imports.get(&source_key);
+                if let crate::SessionImportEventKind::MetadataObserved { metadata } = &value.event {
+                    self.validate_session_import_metadata_observed(
+                        &value, current, metadata, false,
+                    )?;
+                }
+                let next = crate::session_import::apply_session_event(current, &value, seq)
+                    .map_err(|_| StoreError::InvalidInput)?;
                 self.session_imports.insert(source_key, next);
             }
         }
         self.frontier = self.frontier.max(seq);
+        Ok(())
+    }
+
+    fn validate_session_import_metadata_observed(
+        &self,
+        value: &crate::SessionImportEvent,
+        current: Option<&crate::session_import::SessionImportCurrent>,
+        metadata: &crate::session_import::SessionMetadata,
+        in_batch_has_facts: bool,
+    ) -> Result<(), StoreError> {
+        if metadata
+            .repository_read_restrictions
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| !self.repositories.contains_key(id)))
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        validate_prospective_origin_context(
+            metadata,
+            &self.worktree_snapshots,
+            &self.worktrees,
+            &self.repositories,
+        )?;
+        if prospective_origin_is_new_for_revision(current, metadata) {
+            let source = session_import_source_instance(value)?;
+            if in_batch_has_facts
+                || session_import_revision_has_facts(
+                    &self.source_watermarks,
+                    self.source_ranges_ref(),
+                    &source,
+                    &metadata.source_revision,
+                )
+            {
+                return Err(StoreError::InvalidInput);
+            }
+        }
         Ok(())
     }
 

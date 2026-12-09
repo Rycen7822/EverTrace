@@ -609,7 +609,7 @@ impl SqliteState {
         }
         connection
             .execute_batch(
-                "PRAGMA cache_size = -131072; PRAGMA mmap_size = 0; \
+                "PRAGMA cache_size = -16384; PRAGMA mmap_size = 0; \
                  PRAGMA wal_autocheckpoint = 8000; PRAGMA temp_store = MEMORY; \
                  PRAGMA journal_size_limit = 67108864;",
             )

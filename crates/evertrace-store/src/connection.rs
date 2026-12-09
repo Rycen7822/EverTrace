@@ -80,7 +80,7 @@ fn open_read_connection(
     connection.set_prepared_statement_cache_capacity(64);
     connection
         .execute_batch(
-            "PRAGMA query_only = ON; PRAGMA cache_size = -16384; PRAGMA mmap_size = 0; \
+            "PRAGMA query_only = ON; PRAGMA cache_size = -4096; PRAGMA mmap_size = 0; \
              PRAGMA temp_store = MEMORY;",
         )
         .map_err(|_| crate::StoreError::Io)?;

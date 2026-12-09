@@ -5585,6 +5585,500 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metadata_observed_commits_incrementally_with_validation_and_parity() {
+        use crate::{
+            MetadataState, ProspectiveSourceOrigin, SessionImportEvent, SessionImportEventKind,
+            SessionMetadata, SourceIngestWatermark, WorkspaceResolutionKind,
+        };
+        use evertrace_domain::{
+            evidence::{SourceInstanceId, SourceRevision},
+            ids::{RepositoryId, WorktreeId, WorktreeSnapshotId},
+            repository::{
+                FilesystemIdentity, GitObjectFormat, GitOperation, GitRegistrationState,
+                PathObservation, RepositoryInstance, SnapshotCaptureStatus, WorktreeInstance,
+                WorktreeKind, WorktreeLifecycle, WorktreeSnapshot,
+            },
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = private_store_root(&temp);
+        chmod_private(temp.path());
+        let mut writer = JournalWriter::open(&root).await.unwrap();
+        let repository_id = RepositoryId::new_v7();
+        let worktree_id = WorktreeId::new_v7();
+        let snapshot_id = WorktreeSnapshotId::new_v7();
+        let obs_path = |path: &str| PathObservation {
+            path: path.into(),
+            first_observed_at_us: 1,
+            last_observed_at_us: 1,
+            evidence_refs: vec!["ref:meta-inc".into()],
+        };
+        let setup_cmd = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![
+                JournalEventDraft::runtime(
+                    1_000,
+                    [1u8; 32],
+                    "repo-v1",
+                    JournalPayload::RepositoryInstanceRecorded(Box::new(RepositoryInstance {
+                        repository_id,
+                        repository_revision: 1,
+                        predecessor_revision: None,
+                        current_path: "/repo".into(),
+                        path_history: vec![obs_path("/repo")],
+                        git_common_dir_path: Some("/repo/.git".into()),
+                        common_dir_filesystem: Some(FilesystemIdentity {
+                            device: 1,
+                            inode: 2,
+                        }),
+                        object_format: Some(GitObjectFormat::Sha1),
+                        remote_fingerprints: Vec::new(),
+                        derived_from: None,
+                        identity_evidence_refs: vec!["ref:meta-inc".into()],
+                        recorded_at_us: 1_000,
+                        user_disabled: false,
+                        capability_state: None,
+                    })),
+                ),
+                JournalEventDraft::runtime(
+                    1_000,
+                    [1u8; 32],
+                    "repo-v1",
+                    JournalPayload::WorktreeInstanceRecorded(Box::new(WorktreeInstance {
+                        worktree_instance_id: worktree_id,
+                        worktree_revision: 1,
+                        predecessor_revision: None,
+                        repository_instance_id: repository_id,
+                        kind: WorktreeKind::Main,
+                        lifecycle: WorktreeLifecycle::Active,
+                        current_path: Some("/repo".into()),
+                        path_history: vec![obs_path("/repo")],
+                        git_admin_path_history: vec![obs_path("/repo/.git")],
+                        git_registration_state: GitRegistrationState::Registered,
+                        current_snapshot_id: Some(snapshot_id),
+                        created_event_ref: "ref:meta-inc".into(),
+                        terminal_event_ref: None,
+                        recreated_from_worktree_instance_id: None,
+                        recorded_at_us: 1_000,
+                    })),
+                ),
+                JournalEventDraft::runtime(
+                    1_000,
+                    [1u8; 32],
+                    "repo-v1",
+                    JournalPayload::WorktreeSnapshotRecorded(Box::new(WorktreeSnapshot {
+                        worktree_snapshot_id: snapshot_id,
+                        worktree_instance_id: worktree_id,
+                        head_oid: None,
+                        tree_oid: None,
+                        branch_ref: None,
+                        detached_head: false,
+                        tracked_diff_digest: None,
+                        index_digest: None,
+                        untracked_manifest_digest: None,
+                        relevant_anchor_digests: Vec::new(),
+                        dependency_fingerprints: Vec::new(),
+                        toolchain_fingerprint: None,
+                        git_operation: GitOperation::None,
+                        captured_at_us: 1_000,
+                        evidence_refs: vec!["ref:meta-inc".into()],
+                        capture_status: SnapshotCaptureStatus::Complete,
+                        omission_reasons: Vec::new(),
+                    })),
+                ),
+            ],
+        )
+        .unwrap();
+        writer.commit(&setup_cmd, 1_000).await.unwrap();
+
+        let readers = writer.read_handle();
+        let _ = readers.project_current().await.unwrap();
+        assert!(
+            readers
+                .try_cached_project_current()
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let make_metadata = |rev: &str,
+                             size: u64,
+                             repo_ids: Vec<RepositoryId>,
+                             origin: Option<ProspectiveSourceOrigin>| {
+            SessionMetadata {
+                source_path: "/sessions/meta-inc.jsonl".into(),
+                source_format: "agy_transcript_jsonl_v1".into(),
+                started_at_us: Some(1_000),
+                ended_at_us: None,
+                host: None,
+                model_profile: None,
+                workspace_hint: Some("/repo".into()),
+                repository_hint: None,
+                worktree_hint: None,
+                workspace_resolution_kind: WorkspaceResolutionKind::Repository,
+                resolved_repository_instance_id: Some(repository_id),
+                resolved_worktree_instance_id: Some(worktree_id),
+                repository_read_restrictions: Some(repo_ids),
+                prospective_origin: origin,
+                file_size: size,
+                file_mtime_us: 2_000,
+                source_fingerprint: evertrace_capture::CasDigest::for_protected_bytes(
+                    format!("fp-{rev}-{size}").as_bytes(),
+                )
+                .to_string(),
+                source_revision: SourceRevision::parse(rev).unwrap(),
+                parser_version: 1,
+                metadata_state: MetadataState::Indexed,
+            }
+        };
+        let make_meta_cmd = |session: &str,
+                             source: &str,
+                             revision: u64,
+                             predecessor: Option<u64>,
+                             occurred: i64,
+                             metadata: SessionMetadata| {
+            JournalCommand::new(
+                CommandId::new_v7(),
+                vec![JournalEventDraft::runtime(
+                    occurred,
+                    [1u8; 32],
+                    "session_import_admin_v1",
+                    JournalPayload::SessionImportEventRecorded(Box::new(SessionImportEvent {
+                        session_id: session.into(),
+                        source_instance_id: Some(source.into()),
+                        revision,
+                        predecessor_revision: predecessor,
+                        occurred_at_us: occurred,
+                        event: SessionImportEventKind::MetadataObserved {
+                            metadata: Box::new(metadata),
+                        },
+                    })),
+                )],
+            )
+            .unwrap()
+        };
+
+        let source_1 = SourceInstanceId::parse("session-agy:meta-inc-1").unwrap();
+        let cmd_1 = make_meta_cmd(
+            "meta-inc-1",
+            source_1.as_str(),
+            1,
+            None,
+            2_000,
+            make_metadata("rev-1", 100, vec![repository_id], None),
+        );
+        assert!(
+            writer
+                .state_read()
+                .unwrap()
+                .can_commit_incrementally(&cmd_1, &[], true)
+        );
+        writer.commit(&cmd_1, 2_000).await.unwrap();
+        // Hot-boot cache stays populated on the incremental path (full rebuild would clear it).
+        let cached_1 = readers
+            .try_cached_project_current()
+            .await
+            .unwrap()
+            .expect("incremental MetadataObserved must preserve hot_boot_cache");
+        assert!(
+            cached_1
+                .other_row(&format!("runtime:session_import:{}", source_1.as_str()))
+                .is_some()
+        );
+
+        let valid_origin = ProspectiveSourceOrigin {
+            snapshot_ref: snapshot_id,
+            observed_end: 250,
+            record_start: Some(250),
+            closed: false,
+        };
+        let cmd_2 = make_meta_cmd(
+            "meta-inc-1",
+            source_1.as_str(),
+            2,
+            Some(1),
+            2_100,
+            make_metadata(
+                "rev-1",
+                250,
+                vec![repository_id],
+                Some(valid_origin.clone()),
+            ),
+        );
+        writer.commit(&cmd_2, 2_100).await.unwrap();
+        assert!(
+            readers
+                .try_cached_project_current()
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Negative checks: incremental path must still enforce all MetadataObserved invariants.
+        let bad_repo_cmd = make_meta_cmd(
+            "meta-inc-1",
+            source_1.as_str(),
+            3,
+            Some(2),
+            2_200,
+            make_metadata("rev-1", 300, vec![RepositoryId::new_v7()], None),
+        );
+        assert_eq!(
+            writer.commit(&bad_repo_cmd, 2_200).await.unwrap_err(),
+            StoreError::InvalidInput
+        );
+
+        let bad_snapshot_cmd = make_meta_cmd(
+            "meta-inc-1",
+            source_1.as_str(),
+            3,
+            Some(2),
+            2_200,
+            make_metadata(
+                "rev-1",
+                300,
+                vec![repository_id],
+                Some(ProspectiveSourceOrigin {
+                    snapshot_ref: WorktreeSnapshotId::new_v7(),
+                    observed_end: 300,
+                    record_start: Some(300),
+                    closed: false,
+                }),
+            ),
+        );
+        assert_eq!(
+            writer.commit(&bad_snapshot_cmd, 2_200).await.unwrap_err(),
+            StoreError::InvalidInput
+        );
+
+        let build_ingest_cmd =
+            |source: &SourceInstanceId,
+             rev: &str,
+             start: u64,
+             end: u64,
+             earlier_prefix: Option<crate::SourceImportEarlierPrefix>,
+             repo_wt: Option<(RepositoryId, WorktreeId)>| {
+                use evertrace_domain::evidence::{
+                    CaptureCompleteness, ContentTrust, EvidenceByteRange, EvidenceSourceKind,
+                    HostCorrelationEvidence, IdentityStrength, ObservationRole, SourceArchiveMode,
+                    SourceObservation, SourceReceipt, SourceRecordIdentity, SourceRevisionMode,
+                    SourceRole, hex, payload_fingerprint, source_observation_id, source_receipt_id,
+                };
+                let revision = SourceRevision::parse(rev).unwrap();
+                let record = SourceRecordIdentity::parse(format!("byte:{start}-{end}")).unwrap();
+                let obs_id = source_observation_id(source, &revision, &record).unwrap();
+                let rec_id = source_receipt_id(source, &revision, &record).unwrap();
+                let text = format!("msg-{rev}-{start}-{end}");
+                let cas_ref = hex(&payload_fingerprint(1, text.as_bytes(), None).unwrap());
+                let range = EvidenceByteRange { start, end };
+                let receipt = SourceReceipt {
+                    source_receipt_id: rec_id,
+                    source_observation_id: obs_id,
+                    source_kind: EvidenceSourceKind::AgySessionJsonl,
+                    identity_domain: "agy-transcript-jsonl-v1".into(),
+                    source_instance_id: source.clone(),
+                    source_revision: revision.clone(),
+                    source_revision_mode: SourceRevisionMode::Append,
+                    previous_source_revision: None,
+                    source_ref: format!("session:{}", source.as_str()),
+                    source_session_ref: source.as_str().into(),
+                    source_sequence: end,
+                    source_sequence_origin: Some(0),
+                    close_watermark: None,
+                    source_record_identity: record.clone(),
+                    event_time_us: 2_300,
+                    event_time_provenance: None,
+                    recorded_at_us: 2_300,
+                    identity_strength: IdentityStrength::StableSourceSequence,
+                    capture_completeness: CaptureCompleteness::Complete,
+                    observation_role: ObservationRole::Message,
+                    cas_ref: cas_ref.clone(),
+                    protected_length: text.len() as u64,
+                    original_length: text.len() as u64,
+                    protected_secret_digest: None,
+                    redaction_spans: Vec::new(),
+                    protected_presentation: None,
+                    archive_mode: SourceArchiveMode::ExternalIndexed,
+                    source_byte_range: Some(range.clone()),
+                    spool_byte_range: range.clone(),
+                    adapter_manifest_ref: "agy-session-import-v1".into(),
+                    eligible_event_manifest_ref: "agy-session-import-events-v1".into(),
+                    adapter_revision: 1,
+                    parser_revision: 2,
+                    canonicalization_revision: 1,
+                    detector_revision: 1,
+                    redaction_revision: 1,
+                    protection_key_generation: 1,
+                    repository_instance_id: repo_wt.map(|(r, _)| r),
+                    worktree_instance_id: repo_wt.map(|(_, w)| w),
+                    task_id: None,
+                    lifecycle: None,
+                    unsupported_record_classification: None,
+                };
+                let obs = SourceObservation {
+                    source_observation_id: obs_id,
+                    source_receipt_ref: rec_id,
+                    source_instance_id: source.clone(),
+                    source_revision: revision.clone(),
+                    source_record_identity: record,
+                    source_role: SourceRole::Imported,
+                    content_trust: ContentTrust::ImportedClaim,
+                    identity_strength: IdentityStrength::StableSourceSequence,
+                    capture_completeness: CaptureCompleteness::Complete,
+                    observation_role: ObservationRole::Message,
+                    payload_fingerprint: cas_ref.clone(),
+                    correlation: HostCorrelationEvidence {
+                        occurrence_schema_version: 1,
+                        adapter_revision: 1,
+                        adapter_manifest_ref: "agy-session-import-v1".into(),
+                        pairing_role: ObservationRole::Message,
+                        admission: evertrace_domain::evidence::CorrelationAdmission::Unavailable,
+                        host_instance_id: None,
+                        host_trace_lineage_id: None,
+                        host_lane_key: None,
+                        canonical_event_family: None,
+                        native_request_id: None,
+                        physical_execution_ordinal: None,
+                        partial_correlation_ref: None,
+                        possible_duplicate_group_id: None,
+                        field_provenance: Vec::new(),
+                        strong_gate_receipt_ref: None,
+                    },
+                    source_local_evidence: None,
+                    scope_effect_claims: Vec::new(),
+                    adapter_revision: 1,
+                    parser_revision: 2,
+                    canonicalization_revision: 1,
+                    detector_revision: 1,
+                    redaction_revision: 1,
+                };
+                receipt.validate().unwrap();
+                obs.validate().unwrap();
+                let surface =
+                    crate::search::build_evidence_surface(&receipt, &obs, text.as_bytes(), true)
+                        .unwrap()
+                        .unwrap();
+                let mut wm = SourceIngestWatermark {
+                    source_instance_id: source.clone(),
+                    source_revision: revision,
+                    source_sequence: end,
+                    confirmed_prefix_digest: None,
+                    earlier_prefix,
+                };
+                wm.confirmed_prefix_digest = Some(
+                    crate::projections::session_import_prefix_digest(&wm, &range, None, &cas_ref)
+                        .unwrap(),
+                );
+                JournalCommand::new(
+                    CommandId::new_v7(),
+                    vec![
+                        JournalEventDraft::runtime(
+                            2_300,
+                            [1u8; 32],
+                            "session_import_v1",
+                            JournalPayload::SourceReceiptRecorded(Box::new(receipt)),
+                        ),
+                        JournalEventDraft::runtime(
+                            2_300,
+                            [1u8; 32],
+                            "session_import_v1",
+                            JournalPayload::SourceObservationRecorded(Box::new(obs)),
+                        ),
+                        JournalEventDraft::runtime(
+                            2_300,
+                            [1u8; 32],
+                            "session_import_v1",
+                            JournalPayload::EvidenceSurfaceRecorded(Box::new(surface)),
+                        ),
+                        JournalEventDraft::runtime(
+                            2_300,
+                            [1u8; 32],
+                            "session_import_v1",
+                            JournalPayload::SourceIngestWatermark(wm),
+                        ),
+                    ],
+                )
+                .unwrap()
+            };
+
+        // In-batch ordering: valid ingest before new prospective_origin on the same revision must fail.
+        let source_2 = SourceInstanceId::parse("session-agy:meta-inc-2").unwrap();
+        let wm_cmd = build_ingest_cmd(&source_2, "rev-2", 0, 64, None, None);
+        let late_origin_cmd = make_meta_cmd(
+            "meta-inc-2",
+            source_2.as_str(),
+            1,
+            None,
+            2_300,
+            make_metadata("rev-2", 64, vec![repository_id], Some(valid_origin.clone())),
+        );
+        assert_eq!(
+            writer
+                .commit_batch(&[(wm_cmd.clone(), 2_300), (late_origin_cmd.clone(), 2_300)])
+                .await
+                .unwrap_err(),
+            StoreError::InvalidInput
+        );
+
+        // Pre-existing ingest commits cleanly on its own; subsequent new prospective_origin must fail.
+        writer.commit(&wm_cmd, 2_300).await.unwrap();
+        assert_eq!(
+            writer.commit(&late_origin_cmd, 2_350).await.unwrap_err(),
+            StoreError::InvalidInput
+        );
+
+        // Valid in-batch MetadataObserved (with prospective_origin) -> split-scope SourceIngestWatermark
+        // requires the watermark validator to observe batch_session_imports.
+        let source_3 = SourceInstanceId::parse("session-agy:meta-inc-3").unwrap();
+        let meta_3 = make_meta_cmd(
+            "meta-inc-3",
+            source_3.as_str(),
+            1,
+            None,
+            2_400,
+            make_metadata("rev-3", 500, vec![repository_id], Some(valid_origin)),
+        );
+        let wm_3 = build_ingest_cmd(
+            &source_3,
+            "rev-3",
+            250,
+            300,
+            Some(crate::SourceImportEarlierPrefix {
+                fence_byte: 250,
+                through_byte: 0,
+                digest: None,
+            }),
+            Some((repository_id, worktree_id)),
+        );
+        writer
+            .commit_batch(&[(meta_3, 2_400), (wm_3, 2_400)])
+            .await
+            .unwrap();
+        assert!(
+            readers
+                .try_cached_project_current()
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let persisted_objects = writer.project().await.unwrap();
+        let replayed_objects = writer.full_projection().await.unwrap();
+        assert_eq!(persisted_objects, replayed_objects);
+        let expected_l0002 = crate::query::derive_l0002_projections(&replayed_objects).unwrap();
+        assert_eq!(
+            writer.relation_rows().await.unwrap(),
+            expected_l0002.relations
+        );
+        assert_eq!(writer.search_rows().await.unwrap(), expected_l0002.search);
+        writer.shutdown().await.unwrap();
+
+        let reopened = JournalWriter::open(&root).await.unwrap();
+        assert_eq!(reopened.project().await.unwrap(), replayed_objects);
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn job_state_and_lease_target_revision_keep_l0002_relation_hash_parity() {
         use crate::{DurableJob, JobBudget, JobLease, JobStatus};
         use evertrace_domain::{
