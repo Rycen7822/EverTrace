@@ -12,6 +12,10 @@ use super::*;
 
 const FAST_SEARCH_DEADLINE: std::time::Duration = std::time::Duration::from_millis(750);
 const DEEP_SEARCH_MAX_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+const MCP_GET_EVIDENCE_WINDOW_RADIUS: u64 = 1;
+const MCP_GET_MAX_EVIDENCE_ITEMS: usize = 4;
+const MCP_GET_EVIDENCE_SNIPPET_BYTES: usize = 800;
+const MCP_GET_MAX_NEXT_REFS: usize = 8;
 
 impl McpActionService {
     pub(super) fn normal_search_deadline_budget(
@@ -1662,18 +1666,243 @@ impl McpActionService {
                 vitality.record_strong_use(kind, object_id.to_owned(), true, true, now);
             }
         }
+        let mut items = vec![classify_object_row(&row, payload, is_current, now)];
+        let mut next_refs = Vec::new();
+        if !retained_forgotten_source
+            && matches!(
+                row.object_kind.as_deref(),
+                Some("atom_revision" | "semantic_digest")
+            )
+        {
+            let repository_report = scope
+                .binding
+                .repository_report
+                .as_deref()
+                .or(report.as_ref());
+            let (window_items, overflow_refs) = self
+                .expand_grounded_evidence_window(&scope, repository_report, &row, now)
+                .await?;
+            items.extend(window_items);
+            next_refs = overflow_refs;
+        }
         Ok(McpServiceResult {
             request_id,
             status: McpServiceStatus::Ok,
             scope: scope_label(&scope),
             freshness: "current".into(),
             completeness: "complete".into(),
-            items: vec![classify_object_row(&row, payload, is_current, now)],
+            items,
             warnings,
             truncated: payload_omitted,
-            next_refs: Vec::new(),
+            next_refs,
         })
     }
+
+    async fn expand_grounded_evidence_window(
+        &self,
+        scope: &McpRequestScope,
+        repository_report: Option<&evertrace_codex::CodexCapabilities>,
+        row: &ObjectRow,
+        now: i64,
+    ) -> Result<(Vec<McpServiceItem>, Vec<String>), McpServiceError> {
+        let (anchor_obs, mut extra_refs) = extract_row_anchor_obs(row);
+        if anchor_obs.is_empty() {
+            extra_refs.sort();
+            extra_refs.dedup();
+            extra_refs.truncate(MCP_GET_MAX_NEXT_REFS);
+            return Ok((Vec::new(), extra_refs));
+        }
+
+        let anchor_set: std::collections::BTreeSet<evertrace_domain::ids::SourceObservationId> =
+            anchor_obs.iter().copied().collect();
+        let mut target_slots: std::collections::BTreeSet<(String, String, u64)> =
+            std::collections::BTreeSet::new();
+        let mut receipts = Vec::new();
+        let mut surfaces_by_obs: BTreeMap<
+            evertrace_domain::ids::SourceObservationId,
+            (&ObjectRow, Box<EvidenceSurface>),
+        > = BTreeMap::new();
+
+        for candidate in scope.snapshot.data_rows() {
+            match candidate.object_kind.as_deref() {
+                Some("source_receipt") => {
+                    if let Some(JournalPayload::SourceReceiptRecorded(receipt)) = candidate
+                        .payload_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
+                    {
+                        if anchor_set.contains(&receipt.source_observation_id) {
+                            let inst = receipt.source_instance_id.as_str().to_owned();
+                            let rev = receipt.source_revision.as_str().to_owned();
+                            let seq = receipt.source_sequence;
+                            for s in seq.saturating_sub(MCP_GET_EVIDENCE_WINDOW_RADIUS)
+                                ..=seq.saturating_add(MCP_GET_EVIDENCE_WINDOW_RADIUS)
+                            {
+                                target_slots.insert((inst.clone(), rev.clone(), s));
+                            }
+                        }
+                        receipts.push(receipt);
+                    }
+                }
+                Some("evidence_surface") => {
+                    if let Some(JournalPayload::EvidenceSurfaceRecorded(surface)) = candidate
+                        .payload_json
+                        .as_deref()
+                        .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
+                        && scope.anchor.repository_id.is_some()
+                        && surface.repository_instance_id == scope.anchor.repository_id
+                        && surface.validate().is_ok()
+                    {
+                        surfaces_by_obs.insert(
+                            surface.source_observation_revision_ref,
+                            (candidate, surface),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Order: exact anchors first (in caller order), then adjacent +-1 message turns by sequence.
+        let mut ordered_obs: Vec<evertrace_domain::ids::SourceObservationId> = Vec::new();
+        let mut seen_obs = std::collections::BTreeSet::new();
+        for obs in &anchor_obs {
+            if surfaces_by_obs.contains_key(obs) && seen_obs.insert(*obs) {
+                ordered_obs.push(*obs);
+            }
+        }
+        let mut neighbors: Vec<(u64, evertrace_domain::ids::SourceObservationId)> = Vec::new();
+        for receipt in &receipts {
+            let obs = receipt.source_observation_id;
+            if seen_obs.contains(&obs) || !surfaces_by_obs.contains_key(&obs) {
+                continue;
+            }
+            if receipt.observation_role != evertrace_domain::evidence::ObservationRole::Message {
+                continue;
+            }
+            let key = (
+                receipt.source_instance_id.as_str().to_owned(),
+                receipt.source_revision.as_str().to_owned(),
+                receipt.source_sequence,
+            );
+            if target_slots.contains(&key) {
+                neighbors.push((receipt.source_sequence, obs));
+            }
+        }
+        neighbors.sort_by_key(|(seq, obs)| (*seq, *obs));
+        for (_, obs) in neighbors {
+            if seen_obs.insert(obs) {
+                ordered_obs.push(obs);
+            }
+        }
+
+        let candidate_rows: Vec<&ObjectRow> = ordered_obs
+            .iter()
+            .filter_map(|obs| surfaces_by_obs.get(obs).map(|(r, _)| *r))
+            .collect();
+        let blocked = self
+            .blocked_read_rows(
+                repository_report,
+                &scope.snapshot,
+                &candidate_rows,
+                scope.anchor.repository_id,
+            )
+            .await?;
+
+        let mut items = Vec::new();
+        let mut inlined = std::collections::BTreeSet::new();
+        for obs in ordered_obs {
+            let Some((cand_row, surface)) = surfaces_by_obs.get(&obs) else {
+                continue;
+            };
+            if blocked.contains(&cand_row.row_id)
+                || retained_forgotten_source(&scope.snapshot, cand_row)?
+            {
+                continue;
+            }
+            let obs_str = obs.to_string();
+            if items.len() < MCP_GET_MAX_EVIDENCE_ITEMS {
+                let snippet =
+                    truncate_utf8_snippet(&surface.protected_text, MCP_GET_EVIDENCE_SNIPPET_BYTES);
+                if !snippet.is_empty() {
+                    items.push(classify_object_row(cand_row, Some(snippet), true, now));
+                    inlined.insert(obs_str);
+                    continue;
+                }
+            }
+            extra_refs.push(obs_str);
+        }
+
+        extra_refs.retain(|r| !inlined.contains(r));
+        extra_refs.sort();
+        extra_refs.dedup();
+        extra_refs.truncate(MCP_GET_MAX_NEXT_REFS);
+        Ok((items, extra_refs))
+    }
+}
+
+fn truncate_utf8_snippet(text: &str, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let end = trimmed.floor_char_boundary(max_bytes);
+    format!("{}...", trimmed[..end].trim_end())
+}
+
+fn extract_row_anchor_obs(
+    row: &ObjectRow,
+) -> (Vec<evertrace_domain::ids::SourceObservationId>, Vec<String>) {
+    let mut obs_ids = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut extra = Vec::new();
+    let mut push_ref = |raw: &str| {
+        if let Ok(obs) = raw.parse::<evertrace_domain::ids::SourceObservationId>() {
+            if seen.insert(obs) {
+                obs_ids.push(obs);
+            }
+        } else if raw.starts_with("sdig:") || raw.starts_with("obs:") {
+            extra.push(raw.to_owned());
+        }
+    };
+    let Some(payload) = row
+        .payload_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
+    else {
+        return (obs_ids, extra);
+    };
+    match payload {
+        JournalPayload::AtomRecorded(atom) => {
+            for &obs in &atom.source_observation_refs {
+                push_ref(&obs.to_string());
+            }
+            for r in &atom.evidence_refs {
+                push_ref(r);
+            }
+        }
+        JournalPayload::SemanticDigestRecorded(digest) => {
+            let app = &digest.application;
+            for delta in app
+                .decision_delta
+                .iter()
+                .chain(&app.failed_routes)
+                .chain(&app.outcome_delta)
+                .chain(&app.resolved_items)
+                .chain(&app.open_loops)
+                .chain(&app.progress_delta)
+            {
+                for r in &delta.direct_refs {
+                    push_ref(r);
+                }
+            }
+            for r in digest.selected_direct_refs.iter().take(8) {
+                push_ref(r);
+            }
+        }
+        _ => {}
+    }
+    (obs_ids, extra)
 }
 
 pub(super) fn retained_forgotten_source(
@@ -2099,5 +2328,85 @@ fn classify_search_candidate_rows(
                 text: Some(candidate.text.clone()),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod grounded_window_tests {
+    use super::*;
+
+    #[test]
+    fn extract_row_anchor_obs_prioritizes_atom_observations_and_keeps_digest_refs() {
+        let obs_a = evertrace_domain::ids::SourceObservationId::from_digest([0x01; 32]);
+        let obs_b = evertrace_domain::ids::SourceObservationId::from_digest([0x02; 32]);
+        let atom = evertrace_domain::semantic::Atom {
+            atom_id: evertrace_domain::ids::AtomId::new_v7(),
+            revision_id: evertrace_domain::revision::RevisionId::new_v7(),
+            parent_revision_id: None,
+            kind: evertrace_domain::semantic::AtomKind::Fact,
+            authority: evertrace_domain::semantic::AtomAuthority::AgentInferred,
+            epistemic_status: evertrace_domain::semantic::EpistemicStatus::Supported,
+            lifecycle_status: evertrace_domain::semantic::AtomLifecycleStatus::Active,
+            value: evertrace_domain::semantic::AtomValue {
+                subject: "EverTrace".into(),
+                predicate: "uses".into(),
+                object: Some("FULL".into()),
+                text: "EverTrace keeps synchronous=FULL.".into(),
+                qualifiers: Vec::new(),
+                critical_revision_refs: Vec::new(),
+            },
+            scope: evertrace_domain::semantic::AtomScope::Global,
+            condition_ir_version: 1,
+            applicability_expr: evertrace_domain::semantic::ApplicabilityExpr::Always,
+            future_cue_lifecycle_exprs: None,
+            validity_interval: evertrace_domain::semantic::ValidityInterval {
+                valid_from_us: 1,
+                valid_until_us: None,
+            },
+            provenance: vec![evertrace_domain::semantic::AtomProvenance::LlmDerived],
+            user_authorization_provenance: None,
+            policy_authority_provenance: None,
+            source_observation_refs: vec![obs_a],
+            evidence_refs: vec![
+                "sdig:019d0000-0000-7000-8000-000000000001".into(),
+                obs_b.to_string(),
+            ],
+            supersedes_revision_refs: Vec::new(),
+            supports_revision_refs: Vec::new(),
+            contradicts_revision_refs: Vec::new(),
+            accepted_proposal_id: None,
+            accepted_proposal_revision_id: None,
+            created_at_us: 1,
+        };
+        let row = ObjectRow {
+            row_id: atom.revision_id.to_string(),
+            row_class: None,
+            object_family: None,
+            object_kind: Some("atom_revision".into()),
+            object_id: Some(atom.atom_id.to_string()),
+            current_revision_id: Some(atom.revision_id.to_string()),
+            lifecycle: Some("active".into()),
+            epistemic: None,
+            authority: None,
+            publication_state: None,
+            support_state: None,
+            project_id: None,
+            repository_id: None,
+            worktree_id: None,
+            task_id: None,
+            workstream_id: None,
+            session_id: None,
+            source_event_seq: 1,
+            projection_generation: 1,
+            payload_json: Some(
+                serde_json::to_string(&JournalPayload::AtomRecorded(Box::new(atom)))
+                    .unwrap()
+                    .into(),
+            ),
+        };
+        let (anchors, extra) = extract_row_anchor_obs(&row);
+        assert_eq!(anchors, vec![obs_a, obs_b]);
+        assert_eq!(extra, vec!["sdig:019d0000-0000-7000-8000-000000000001"]);
+        assert_eq!(truncate_utf8_snippet("中文测试截断", 6), "中文...");
     }
 }

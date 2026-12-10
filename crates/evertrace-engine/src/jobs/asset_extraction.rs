@@ -1132,6 +1132,7 @@ mod tests {
             text: "未盲审的竞争段不能自动当作负例样本".into(),
             created_at_us: existing.created_at_us,
             features: feature_set(cand_text),
+            evidence_snippets: Vec::new(),
             target: CandidateTarget::PendingProposal(Box::new(existing.clone())),
         };
 
@@ -1279,6 +1280,7 @@ mod tests {
             text: active_atom.value.text.clone(),
             created_at_us: active_atom.created_at_us,
             features: feature_set(&active_atom.value.text),
+            evidence_snippets: Vec::new(),
             target: CandidateTarget::ActiveAtom(Box::new(active_atom.clone())),
         };
         assert_eq!(
@@ -1407,5 +1409,88 @@ mod tests {
         let prepared = prepare_single_hop_drafts(&digest);
         assert_eq!(prepared.len(), 1);
         assert_eq!(prepared[0].source_refs(), &[obs_ref]);
+    }
+
+    #[test]
+    fn load_grounded_obs_snippets_respects_order_repo_scope_and_suppression() {
+        use evertrace_domain::evidence::{
+            CaptureCompleteness, ContentTrust, EvidenceSurface, InstructionAuthority, SourceRole,
+        };
+        use evertrace_domain::ids::SourceObservationId;
+        use evertrace_store::{ObjectRow, ProjectionSnapshot};
+
+        let repo_a = RepositoryId::new_v7();
+        let repo_b = RepositoryId::new_v7();
+        let obs1 = SourceObservationId::from_digest([0x11; 32]);
+        let obs2 = SourceObservationId::from_digest([0x22; 32]);
+        let obs_other = SourceObservationId::from_digest([0x33; 32]);
+
+        let mk_surface_row =
+            |obs: SourceObservationId, repo: RepositoryId, seq: u64, text: &str| {
+                let hash = evertrace_domain::evidence::evidence_span_hash(obs, 1, text).unwrap();
+                let surface = EvidenceSurface {
+                    source_observation_revision_ref: obs,
+                    source_role: SourceRole::User,
+                    content_trust: ContentTrust::UserStatement,
+                    instruction_authority: InstructionAuthority::None,
+                    task_id: None,
+                    repository_instance_id: Some(repo),
+                    worktree_instance_id: None,
+                    event_time_us: (seq as i64) * 1_000,
+                    recorded_at_us: (seq as i64) * 1_000,
+                    source_sequence: seq,
+                    capture_completeness: CaptureCompleteness::Complete,
+                    canonicalization_version: 1,
+                    span_hash: hash.iter().map(|b| format!("{b:02x}")).collect(),
+                    projection_generation: 1,
+                    protected_text: text.into(),
+                };
+                ObjectRow {
+                    row_id: format!("projection:evidence_surface:{obs}"),
+                    row_class: Some(evertrace_store::ObjectRowClass::Projection),
+                    object_family: None,
+                    object_kind: Some("evidence_surface".into()),
+                    object_id: None,
+                    current_revision_id: Some(obs.to_string()),
+                    lifecycle: None,
+                    epistemic: Some("evidence".into()),
+                    authority: Some("none".into()),
+                    publication_state: None,
+                    support_state: None,
+                    project_id: None,
+                    repository_id: Some(repo.to_string()),
+                    worktree_id: None,
+                    task_id: None,
+                    workstream_id: None,
+                    session_id: None,
+                    source_event_seq: seq,
+                    projection_generation: 1,
+                    payload_json: Some(
+                        JournalPayload::EvidenceSurfaceRecorded(Box::new(surface))
+                            .canonical_json()
+                            .unwrap()
+                            .into(),
+                    ),
+                }
+            };
+
+        let snapshot = CurrentFacts::try_from(ProjectionSnapshot {
+            frontier: 3,
+            rows: vec![
+                mk_surface_row(obs1, repo_a, 1, "First user instruction"),
+                mk_surface_row(obs2, repo_a, 2, "Second user correction"),
+                mk_surface_row(obs_other, repo_b, 3, "Other repo secret"),
+            ],
+        })
+        .unwrap();
+
+        // Preserves caller priority order (obs2 before obs1) and filters cross-repo obs_other.
+        let ordered = vec![obs2.to_string(), obs_other.to_string(), obs1.to_string()];
+        let loaded =
+            super::reconcile::load_grounded_obs_snippets(&snapshot, &ordered, repo_a, 2, 128);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].0, obs2.to_string());
+        assert_eq!(loaded[0].1, "Second user correction");
+        assert_eq!(loaded[1].0, obs1.to_string());
     }
 }

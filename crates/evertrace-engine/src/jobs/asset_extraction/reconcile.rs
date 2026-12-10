@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 
 use evertrace_domain::{
-    ids::{AtomId, CommandId, RepositoryId, RevisionProposalId, WorktreeId},
+    ids::{
+        AtomId, CommandId, RepositoryId, RevisionProposalId, SourceObservationId, SourceReceiptId,
+        WorktreeId,
+    },
     procedure::{ProcedureRevision, ProcedureScope},
     revision::RevisionId,
     semantic::{
@@ -35,6 +39,8 @@ const SMALL_SAME_KIND_POOL: usize = 12;
 pub(super) const MIN_CANDIDATE_SIMILARITY: f64 = 0.12;
 const HIGH_SIMILARITY_FALLBACK_SKIP: f64 = 0.55;
 const INTRA_BATCH_DUPLICATE_SIMILARITY: f64 = 0.72;
+const MAX_CANDIDATE_EVIDENCE_SNIPPETS: usize = 2;
+const MAX_CANDIDATE_SNIPPET_BYTES: usize = 320;
 pub(crate) const MAX_DOMAIN_REFS: usize = 256;
 
 #[derive(Clone, Debug)]
@@ -105,6 +111,7 @@ pub(crate) struct CandidateEntry {
     pub(crate) text: String,
     pub(crate) created_at_us: i64,
     pub(crate) features: BTreeSet<String>,
+    pub(crate) evidence_snippets: Vec<String>,
     pub(crate) target: CandidateTarget,
 }
 
@@ -124,6 +131,7 @@ impl CandidateEntry {
             text: self.text.clone(),
             created_at_us: self.created_at_us,
             temporal_relation,
+            evidence_snippets: self.evidence_snippets.clone(),
         }
     }
 }
@@ -252,12 +260,89 @@ pub(crate) fn atom_search_text(value: &AtomValue) -> String {
     )
 }
 
+pub(crate) fn load_grounded_obs_snippets(
+    snapshot: &CurrentFacts,
+    ordered_refs: &[String],
+    repo_id: RepositoryId,
+    max_items: usize,
+    max_bytes: usize,
+) -> Vec<(String, String)> {
+    if ordered_refs.is_empty() || max_items == 0 || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut resolved = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in ordered_refs {
+        let obs_ref = if SourceObservationId::from_str(raw).is_ok() {
+            Some(raw.clone())
+        } else if let Ok(receipt_id) = SourceReceiptId::from_str(raw) {
+            snapshot
+                .source_receipt(receipt_id)
+                .map(|(r, _)| r.source_observation_id.to_string())
+        } else {
+            None
+        };
+        if let Some(obs) = obs_ref
+            && seen.insert(obs.clone())
+        {
+            resolved.push(obs);
+        }
+    }
+    if resolved.is_empty() {
+        return Vec::new();
+    }
+    let mut suppressed = BTreeSet::new();
+    let mut sorted = resolved.clone();
+    sorted.sort();
+    sorted.dedup();
+    for chunk in sorted.chunks(MAX_DOMAIN_REFS) {
+        let Ok(admission) =
+            ObjectDeletionCandidateAdmissionView::for_candidate_refs_current(snapshot, chunk)
+        else {
+            suppressed.extend(chunk.iter().cloned());
+            continue;
+        };
+        for r in chunk {
+            if admission
+                .source_refs_suppressed(std::slice::from_ref(r))
+                .unwrap_or(true)
+            {
+                suppressed.insert(r.clone());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for obs_ref in resolved {
+        if out.len() >= max_items {
+            break;
+        }
+        if suppressed.contains(obs_ref.as_str()) {
+            continue;
+        }
+        let Ok(obs_id) = SourceObservationId::from_str(&obs_ref) else {
+            continue;
+        };
+        let Some((surface, _)) = snapshot.evidence_surface(obs_id) else {
+            continue;
+        };
+        if surface.repository_instance_id != Some(repo_id) || surface.validate().is_err() {
+            continue;
+        }
+        let text = sanitize_single_line(&surface.protected_text, max_bytes);
+        if !text.is_empty() {
+            out.push((obs_ref, text));
+        }
+    }
+    out
+}
+
 fn atom_candidate(
     candidate_id: String,
     source: &'static str,
     kind: AtomKind,
     value: &AtomValue,
     created_at_us: i64,
+    evidence_snippets: Vec<String>,
     target: CandidateTarget,
 ) -> CandidateEntry {
     CandidateEntry {
@@ -269,6 +354,7 @@ fn atom_candidate(
         text: value.text.clone(),
         created_at_us,
         features: feature_set(&atom_search_text(value)),
+        evidence_snippets,
         target,
     }
 }
@@ -517,7 +603,7 @@ pub(crate) fn latest_repo_procedures(
 }
 
 pub(crate) fn collect_repo_candidates(
-    _snapshot: &CurrentFacts,
+    snapshot: &CurrentFacts,
     view: &SemanticCurrentView,
     repo_id: RepositoryId,
 ) -> Vec<CandidateEntry> {
@@ -526,12 +612,29 @@ pub(crate) fn collect_repo_candidates(
         if atom.lifecycle_status == AtomLifecycleStatus::Active
             && atom_scope_repo(&atom.scope) == Some(repo_id)
         {
+            let mut refs: Vec<String> = atom
+                .source_observation_refs
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            refs.extend(atom.evidence_refs.iter().cloned());
+            let snippets = load_grounded_obs_snippets(
+                snapshot,
+                &refs,
+                repo_id,
+                MAX_CANDIDATE_EVIDENCE_SNIPPETS,
+                MAX_CANDIDATE_SNIPPET_BYTES,
+            )
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
             out.push(atom_candidate(
                 atom.atom_id.to_string(),
                 "active_atom",
                 atom.kind,
                 &atom.value,
                 atom.created_at_us,
+                snippets,
                 CandidateTarget::ActiveAtom(Box::new(atom.clone())),
             ));
         }
@@ -548,12 +651,25 @@ pub(crate) fn collect_repo_candidates(
                 payload.as_ref()
             && atom_scope_repo(&draft.scope) == Some(repo_id)
         {
+            let mut refs = draft.evidence_refs.clone();
+            refs.extend(proposal.source_cohort_refs.iter().cloned());
+            let snippets = load_grounded_obs_snippets(
+                snapshot,
+                &refs,
+                repo_id,
+                MAX_CANDIDATE_EVIDENCE_SNIPPETS,
+                MAX_CANDIDATE_SNIPPET_BYTES,
+            )
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
             out.push(atom_candidate(
                 proposal.proposal_id.to_string(),
                 "pending_proposal",
                 draft.kind,
                 &draft.value,
                 proposal.created_at_us,
+                snippets,
                 CandidateTarget::PendingProposal(Box::new(proposal.clone())),
             ));
         }

@@ -626,11 +626,14 @@ pub(super) fn collect_grounded_digests_and_snippets(
     });
 
     let mut obs_to_check: BTreeSet<String> = BTreeSet::new();
-    let mut snippet_candidates: BTreeSet<String> = BTreeSet::new();
+    let mut snippet_candidates: Vec<String> = Vec::new();
+    let mut seen_candidates: BTreeSet<String> = BTreeSet::new();
     for r in cited_refs {
         if let Some(obs_ref) = resolve_direct_obs_ref(snapshot, r) {
             obs_to_check.insert(obs_ref.clone());
-            snippet_candidates.insert(obs_ref);
+            if seen_candidates.insert(obs_ref.clone()) {
+                snippet_candidates.push(obs_ref);
+            }
         }
     }
     for (_, _, _, d) in &ranked_digests {
@@ -653,8 +656,10 @@ pub(super) fn collect_grounded_digests_and_snippets(
         }
         selected_digests.push(digest_to_summary(digest));
         for direct in digest.selected_direct_refs.iter().take(4) {
-            if let Some(obs_ref) = resolve_direct_obs_ref(snapshot, direct) {
-                snippet_candidates.insert(obs_ref);
+            if let Some(obs_ref) = resolve_direct_obs_ref(snapshot, direct)
+                && seen_candidates.insert(obs_ref.clone())
+            {
+                snippet_candidates.push(obs_ref);
             }
         }
         if selected_digests.len() >= MAX_DIGESTS_PER_PROMPT {
@@ -685,6 +690,8 @@ pub(super) fn collect_grounded_digests_and_snippets(
             });
         }
     }
+    admitted_obs.sort();
+    admitted_obs.dedup();
     (selected_digests, snippets, admitted_obs)
 }
 
