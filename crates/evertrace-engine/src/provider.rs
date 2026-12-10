@@ -824,6 +824,19 @@ pub(crate) struct EpisodeTrajectoryItem {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct EpisodePriorContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_episode_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_key_insight: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub previous_open_loops: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trailing_turns: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EpisodeTrajectoryInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository_name: Option<String>,
@@ -831,6 +844,8 @@ pub(crate) struct EpisodeTrajectoryInput {
     pub episode_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub episode_goal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_context: Option<EpisodePriorContext>,
     pub conversation_start_time: String,
     pub messages: Vec<EpisodeTrajectoryItem>,
 }

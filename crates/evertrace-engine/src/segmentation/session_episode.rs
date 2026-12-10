@@ -51,7 +51,7 @@ pub(crate) const MAX_BOUNDARY_MESSAGE_BYTES: usize = 1024;
 pub(crate) const BOUNDARY_MAX_INPUT_TOKENS: u64 = 32_768;
 pub(crate) const BOUNDARY_MAX_OUTPUT_TOKENS: u64 = 2_048;
 const BOUNDARY_WINDOW_MAX_JSON_BYTES: usize = 96 * 1024;
-const MAX_EPISODE_OBSERVATIONS: usize = 256;
+const MAX_EPISODE_OBSERVATIONS: usize = 2048;
 const ADMISSION_CHUNK_SIZE: usize = 64;
 const DETERMINISTIC_WALL_TIME_MS: u64 = 5_000;
 const MAX_BACKOFF_US: i64 = 300_000_000;
@@ -1668,6 +1668,36 @@ pub(crate) fn deterministic_boundary_decision(
     }
 }
 
+fn split_observation_chunks(items: &[SessionBufferItem], cap: usize) -> Vec<&[SessionBufferItem]> {
+    if items.len() <= cap {
+        return vec![items];
+    }
+    let min_split = (cap * 3) / 4;
+    let mut out = Vec::new();
+    let mut start = 0_usize;
+    while start < items.len() {
+        let remaining = items.len() - start;
+        if remaining <= cap {
+            out.push(&items[start..]);
+            break;
+        }
+        let end_max = start + cap;
+        let search_lo = start + min_split;
+        let cut = (search_lo..end_max)
+            .rev()
+            .find(|&idx| {
+                matches!(
+                    items[idx].kind,
+                    SessionBufferItemKind::Message { role: "user", .. }
+                )
+            })
+            .unwrap_or(end_max);
+        out.push(&items[start..cut]);
+        start = cut;
+    }
+    out
+}
+
 fn chunk_items_into_slices(
     items: &[SessionBufferItem],
     fallback_worktree: WorktreeId,
@@ -1676,7 +1706,7 @@ fn chunk_items_into_slices(
     local_goal: &str,
 ) -> Result<Vec<CutEpisodeSlice>, SessionEpisodeError> {
     let mut slices = Vec::new();
-    for chunk in items.chunks(MAX_EPISODE_OBSERVATIONS) {
+    for chunk in split_observation_chunks(items, MAX_EPISODE_OBSERVATIONS) {
         let mut refs = chunk.iter().map(|item| item.obs_id).collect::<Vec<_>>();
         refs.sort();
         refs.dedup();
@@ -2862,6 +2892,45 @@ impl SynthesisRole {
     }
 }
 
+const INJECTED_WRAPPER_TAGS: &[&str] = &[
+    "evertrace_memory",
+    "hindsight_memory",
+    "hindsight_memories",
+    "system-reminder",
+    "task-notification",
+];
+
+pub(crate) fn strip_injected_transport_wrappers(raw: &str) -> String {
+    let mut out = raw.to_owned();
+    for tag in INJECTED_WRAPPER_TAGS {
+        let open_prefix = format!("<{tag}");
+        let close_tag = format!("</{tag}>");
+        loop {
+            let Some(start) = out.find(&open_prefix) else {
+                break;
+            };
+            let after_name = start + open_prefix.len();
+            let valid_open = out
+                .as_bytes()
+                .get(after_name)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>');
+            if !valid_open {
+                break;
+            }
+            let Some(open_end_rel) = out[after_name..].find('>') else {
+                break;
+            };
+            let body_start = after_name + open_end_rel + 1;
+            let Some(close_rel) = out[body_start..].find(&close_tag) else {
+                break;
+            };
+            let close_end = body_start + close_rel + close_tag.len();
+            out.replace_range(start..close_end, "");
+        }
+    }
+    out.trim().to_owned()
+}
+
 pub(crate) fn extract_synthesis_entry(
     current: &CurrentFacts,
     cas: Option<&CasStore>,
@@ -2874,7 +2943,15 @@ pub(crate) fn extract_synthesis_entry(
                 "assistant" => SynthesisRole::Assistant,
                 _ => SynthesisRole::Context,
             };
-            Some((synth_role, text))
+            let cleaned = if matches!(synth_role, SynthesisRole::User | SynthesisRole::Context) {
+                strip_injected_transport_wrappers(&text)
+            } else {
+                text
+            };
+            if cleaned.trim().is_empty() {
+                return None;
+            }
+            Some((synth_role, cleaned))
         }
         ParsedReceiptContent::Tool { text } => {
             let text = text?;
@@ -4940,5 +5017,59 @@ mod tests {
         let b_multi = assert_equiv("multi-stream", &cur_multi, sid_multi, &rec_multi);
         assert!(!b_multi.window_truncated_by_cap);
         assert_eq!(b_multi.boundary_messages.len(), 2);
+    }
+
+    #[test]
+    fn split_observation_chunks_prefers_user_turn_boundary_and_strips_injected_wrappers() {
+        let repo = RepositoryId::new_v7();
+        let wt = WorktreeId::new_v7();
+        let src_inst = SourceInstanceId::parse("session-pi:s1").unwrap();
+        let src_rev = SourceRevision::parse("rev-1").unwrap();
+        let mk = |seq: u64, kind: SessionBufferItemKind| SessionBufferItem {
+            obs_id: SourceObservationId::from_digest([seq as u8; 32]),
+            source_instance_id: src_inst.clone(),
+            source_revision: src_rev.clone(),
+            source_sequence: seq,
+            journal_seq: seq,
+            event_time_us: (seq as i64) * 1000,
+            recorded_at_us: (seq as i64) * 1000,
+            repository_id: repo,
+            worktree_id: wt,
+            kind,
+            is_other_role: false,
+        };
+        let mut items = Vec::new();
+        for seq in 1..=12_u64 {
+            let kind = if seq == 1 || seq == 7 {
+                SessionBufferItemKind::Message {
+                    role: "user",
+                    text: format!("user {seq}"),
+                }
+            } else {
+                SessionBufferItemKind::Tool
+            };
+            items.push(mk(seq, kind));
+        }
+        // cap=8 -> min_split=6, user message sits at idx=6 (seq=7) -> splits cleanly [0..6], [6..12].
+        let chunks = split_observation_chunks(&items, 8);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 6);
+        assert_eq!(chunks[1].len(), 6);
+        assert!(matches!(
+            chunks[1][0].kind,
+            SessionBufferItemKind::Message { role: "user", .. }
+        ));
+
+        let wrapped = "<evertrace_memory>injected</evertrace_memory>\nFix parser\n<system-reminder>ignore</system-reminder>";
+        assert_eq!(strip_injected_transport_wrappers(wrapped), "Fix parser");
+        assert_eq!(
+            strip_injected_transport_wrappers("<task-notification>done</task-notification>"),
+            ""
+        );
+        // Preserves literal <ADDITIONAL_METADATA> (E5 contract).
+        assert_eq!(
+            strip_injected_transport_wrappers("Keep <ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"),
+            "Keep <ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"
+        );
     }
 }

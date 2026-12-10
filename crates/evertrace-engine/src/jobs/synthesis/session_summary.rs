@@ -24,24 +24,27 @@ use super::{
 };
 use crate::{
     provider::{
-        EpisodeTrajectoryInput, EpisodeTrajectoryItem, ProviderEpisodeSummary, ProviderError,
-        ProviderSummaryDelta, SEMANTIC_SCHEMA_VERSION, SemanticProvider, ToolPreCompressItem,
-        episode_summary_prompt_hash, format_prompt_timestamp,
+        EpisodePriorContext, EpisodeTrajectoryInput, EpisodeTrajectoryItem, ProviderEpisodeSummary,
+        ProviderError, ProviderSummaryDelta, SEMANTIC_SCHEMA_VERSION, SemanticProvider,
+        ToolPreCompressItem, episode_summary_prompt_hash, format_prompt_timestamp,
     },
     segmentation::session_episode::{
         SourceOrderKey, SynthesisRole, extract_synthesis_entry, sort_source_chronological,
     },
 };
 
-const MAX_OBSERVATIONS: usize = 256;
+const MAX_SELECTED_DIRECT_REFS: usize = 256;
 const MICRO_EPISODE_MAX_MESSAGES: usize = 2;
 const MICRO_EPISODE_MAX_BYTES: usize = 120;
 
-const USER_ITEM_MAX_BYTES: usize = 12 * 1024;
-const ASSISTANT_ITEM_MAX_BYTES: usize = 12 * 1024;
-const TOOL_CALL_ITEM_MAX_BYTES: usize = 3_200;
-const TOOL_RESULT_ITEM_MAX_BYTES: usize = 4 * 1024;
+const USER_ITEM_MAX_BYTES: usize = 24 * 1024;
+const ASSISTANT_ITEM_MAX_BYTES: usize = 16 * 1024;
+const TOOL_CALL_ITEM_MAX_BYTES: usize = 4 * 1024;
+const TOOL_RESULT_ITEM_MAX_BYTES: usize = 6 * 1024;
 const CONTEXT_ITEM_MAX_BYTES: usize = 4 * 1024;
+
+const PRIOR_CONTEXT_MAX_BYTES: usize = 4 * 1024;
+const READ_ONLY_ACTION_TARGET_BYTES: usize = 160;
 
 const PRE_COMPRESS_TRIGGER_BYTES: usize = 192 * 1024;
 const PRE_COMPRESS_CHUNK_BYTES: usize = 96 * 1024;
@@ -204,16 +207,8 @@ pub(crate) fn collect_session_episode(
             is_other_role: entry.is_other_role,
         });
     }
-    if entries.len() > MAX_OBSERVATIONS {
-        entries.truncate(MAX_OBSERVATIONS);
-    }
-
-    let mut selected_direct_refs = entries
-        .iter()
-        .map(|entry| entry.reference.clone())
-        .collect::<Vec<_>>();
-    selected_direct_refs.sort();
-    selected_direct_refs.dedup();
+    let selected_direct_refs =
+        select_bounded_direct_refs(&entries, &BTreeSet::new(), MAX_SELECTED_DIRECT_REFS);
 
     let user_message_count = entries
         .iter()
@@ -250,12 +245,178 @@ pub(crate) fn role_default_limit(role: SynthesisRole) -> usize {
 
 pub(crate) fn role_min_limit(role: SynthesisRole) -> usize {
     match role {
-        SynthesisRole::User => 4096,
-        SynthesisRole::Assistant => 1536,
-        SynthesisRole::ToolCall => 512,
-        SynthesisRole::ToolResult => 512,
-        SynthesisRole::Context => 512,
+        SynthesisRole::User => 8 * 1024,
+        SynthesisRole::Assistant => 6 * 1024,
+        SynthesisRole::ToolCall => 1024,
+        SynthesisRole::ToolResult => 2048,
+        SynthesisRole::Context => 1024,
     }
+}
+
+fn is_read_only_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let tail = lower
+        .rsplit([':', '.', '/'])
+        .next()
+        .unwrap_or(lower.as_str());
+    matches!(
+        tail,
+        "read"
+            | "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "list_dir"
+            | "ls"
+            | "glob"
+            | "find_by_name"
+            | "find_files"
+            | "rg"
+            | "grep"
+            | "grep_search"
+            | "search_files"
+            | "ripgrep"
+    )
+}
+
+fn parse_tool_call_name_and_target(text: &str) -> Option<(&str, String)> {
+    let rest = text.strip_prefix("[tool_call:")?;
+    let end = rest.find(']')?;
+    let name = rest[..end].trim();
+    let args = rest[end + 1..].trim();
+    let target = if let Ok(json) = serde_json::from_str::<serde_json::Value>(args) {
+        const KEYS: &[&str] = &[
+            "Path",
+            "path",
+            "file_path",
+            "AbsolutePath",
+            "DirectoryPath",
+            "SearchPath",
+            "Query",
+            "query",
+            "Pattern",
+            "pattern",
+            "CommandLine",
+            "command",
+        ];
+        KEYS.iter()
+            .find_map(|k| json.get(*k).and_then(serde_json::Value::as_str))
+            .map(|s| sanitize_single_line_text(s, READ_ONLY_ACTION_TARGET_BYTES))
+            .unwrap_or_else(|| sanitize_single_line_text(args, READ_ONLY_ACTION_TARGET_BYTES))
+    } else {
+        sanitize_single_line_text(args, READ_ONLY_ACTION_TARGET_BYTES)
+    };
+    Some((name, target))
+}
+
+fn is_error_tool_result(text: &str) -> bool {
+    let head = &text[..text.floor_char_boundary(512.min(text.len()))];
+    let lower = head.to_ascii_lowercase();
+    head.starts_with("[tool_output:err")
+        || lower.contains(":err]")
+        || lower.contains("exit_code=") && !lower.contains("exit_code=0")
+        || lower.contains("exited with code ") && !lower.contains("exited with code 0")
+        || lower.contains("error:")
+        || lower.contains("panic")
+        || lower.contains("failed")
+}
+
+pub(crate) fn compact_low_signal_tool_entries(entries: &mut [TrajectoryEntry]) -> usize {
+    let mut compacted = 0_usize;
+    let mut active_read_only: Option<(String, String)> = None;
+    for entry in entries.iter_mut() {
+        match entry.role {
+            SynthesisRole::ToolCall => {
+                if let Some((name, target)) = parse_tool_call_name_and_target(&entry.text)
+                    && is_read_only_tool_name(name)
+                {
+                    let name = name.to_owned();
+                    let compact_call = if target.is_empty() {
+                        format!("[action] {name}")
+                    } else {
+                        format!("[action] {name} {target}")
+                    };
+                    if entry.text.len() > compact_call.len() {
+                        entry.text = compact_call;
+                        compacted += 1;
+                    }
+                    active_read_only = Some((name, target));
+                } else {
+                    active_read_only = None;
+                }
+            }
+            SynthesisRole::ToolResult => {
+                if is_error_tool_result(&entry.text) {
+                    active_read_only = None;
+                    continue;
+                }
+                let result_tool = entry
+                    .text
+                    .strip_prefix("[tool_output:")
+                    .and_then(|s| s.split([']', ':']).next())
+                    .filter(|name| is_read_only_tool_name(name));
+                if let Some((name, target)) = active_read_only.as_ref() {
+                    if entry.text.len() > 240 {
+                        entry.text = if target.is_empty() {
+                            format!("[action_ok] {name} ({} bytes)", entry.text.len())
+                        } else {
+                            format!("[action_ok] {name} {target} ({} bytes)", entry.text.len())
+                        };
+                        compacted += 1;
+                    }
+                } else if let Some(name) = result_tool
+                    && entry.text.len() > 240
+                {
+                    entry.text = format!("[action_ok] {name} ({} bytes)", entry.text.len());
+                    compacted += 1;
+                }
+            }
+            _ => {
+                active_read_only = None;
+            }
+        }
+    }
+    compacted
+}
+
+pub(crate) fn select_bounded_direct_refs(
+    entries: &[TrajectoryEntry],
+    priority_refs: &BTreeSet<String>,
+    cap: usize,
+) -> Vec<String> {
+    let mut chosen = BTreeSet::new();
+    for r in priority_refs {
+        if chosen.len() >= cap {
+            break;
+        }
+        chosen.insert(r.clone());
+    }
+    for entry in entries {
+        if chosen.len() >= cap {
+            break;
+        }
+        if entry.role.is_message() {
+            chosen.insert(entry.reference.clone());
+        }
+    }
+    for entry in entries {
+        if chosen.len() >= cap {
+            break;
+        }
+        if !entry.role.is_message()
+            && !entry.text.starts_with("[action")
+            && (is_error_tool_result(&entry.text) || entry.role == SynthesisRole::ToolCall)
+        {
+            chosen.insert(entry.reference.clone());
+        }
+    }
+    for entry in entries {
+        if chosen.len() >= cap {
+            break;
+        }
+        chosen.insert(entry.reference.clone());
+    }
+    chosen.into_iter().collect()
 }
 
 pub(crate) fn apply_role_aware_trim(entries: &mut [TrajectoryEntry], scale: f64) -> Vec<String> {
@@ -268,7 +429,12 @@ pub(crate) fn apply_role_aware_trim(entries: &mut [TrajectoryEntry], scale: f64)
         } else {
             ((base as f64) * scale).round().max(floor as f64) as usize
         };
-        let (trimmed, was_cut) = bounded_multiline_head_tail(&entry.text, limit, 0.7);
+        let head_ratio = if entry.role == SynthesisRole::ToolResult {
+            0.6
+        } else {
+            0.7
+        };
+        let (trimmed, was_cut) = bounded_multiline_head_tail(&entry.text, limit, head_ratio);
         entry.text = trimmed;
         if was_cut {
             truncated_refs.push(entry.reference.clone());
@@ -400,10 +566,120 @@ async fn selective_pre_compress_tools(
     (usage, any_compressed)
 }
 
+fn collect_prior_context(
+    current: &CurrentFacts,
+    cas: Option<&CasStore>,
+    episode: &WorkEpisode,
+) -> Option<EpisodePriorContext> {
+    let episodes = super::current_synthesis_episodes(current).ok()?;
+    let prev = episodes
+        .values()
+        .filter(|ep| {
+            ep.episode_id != episode.episode_id
+                && ep.lifecycle_status == evertrace_domain::work::EpisodeLifecycle::Closed
+                && ep.source_watermark < episode.source_watermark
+                && (ep.workstream_id == episode.workstream_id || ep.task_id == episode.task_id)
+        })
+        .max_by_key(|ep| {
+            (
+                ep.workstream_id == episode.workstream_id,
+                ep.source_watermark,
+                ep.revision_generation,
+            )
+        })?
+        .clone();
+
+    let digests = crate::jobs::asset_extraction::current_digests_with_seq(current);
+    let prev_digest = prev
+        .semantic_digest_refs
+        .iter()
+        .rev()
+        .find_map(|r| r.parse::<SemanticDigestId>().ok())
+        .and_then(|id| digests.get(&id).map(|(d, _)| d));
+
+    let previous_episode_label = (!prev.phase_contract.phase_label.trim().is_empty())
+        .then(|| sanitize_single_line_text(&prev.phase_contract.phase_label, 256));
+    let previous_key_insight = prev_digest
+        .and_then(|d| d.application.key_insight.as_deref())
+        .map(|s| sanitize_single_line_text(s, 512))
+        .filter(|s| !s.is_empty());
+    let previous_open_loops = prev_digest
+        .map(|d| {
+            d.application
+                .open_loops
+                .iter()
+                .take(4)
+                .map(|o| sanitize_single_line_text(&format!("{}: {}", o.label, o.value), 320))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let mut trailing_turns = Vec::new();
+    let mut used_bytes = previous_episode_label.as_ref().map_or(0, String::len)
+        + previous_key_insight.as_ref().map_or(0, String::len)
+        + previous_open_loops.iter().map(String::len).sum::<usize>();
+    if let Ok(prev_prepared) = collect_session_episode(
+        current,
+        prev,
+        SemanticDigestTrigger::EpisodeFinalization,
+        cas,
+    ) {
+        let last_users = prev_prepared
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.role == SynthesisRole::User)
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>();
+        let last_assistant = prev_prepared
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| e.role == SynthesisRole::Assistant);
+        let mut selected: Vec<(usize, &TrajectoryEntry)> = last_users;
+        if let Some(a) = last_assistant {
+            selected.push(a);
+        }
+        selected.sort_by_key(|(idx, _)| *idx);
+        for (_, entry) in selected {
+            let remaining = PRIOR_CONTEXT_MAX_BYTES.saturating_sub(used_bytes);
+            if remaining < 128 {
+                break;
+            }
+            let cap = remaining.min(1200);
+            let snippet = sanitize_multiline(&entry.text, cap);
+            if snippet.is_empty() {
+                continue;
+            }
+            let line = format!("[{}] {}", entry.role.as_str(), snippet);
+            used_bytes = used_bytes.saturating_add(line.len());
+            trailing_turns.push(line);
+        }
+    }
+
+    if previous_episode_label.is_none()
+        && previous_key_insight.is_none()
+        && previous_open_loops.is_empty()
+        && trailing_turns.is_empty()
+    {
+        return None;
+    }
+    Some(EpisodePriorContext {
+        previous_episode_label,
+        previous_key_insight,
+        previous_open_loops,
+        trailing_turns,
+    })
+}
+
 fn build_trajectory_input(
     episode: &WorkEpisode,
     entries: &[TrajectoryEntry],
     repository_name: Option<String>,
+    prior_context: Option<EpisodePriorContext>,
 ) -> EpisodeTrajectoryInput {
     let start_ts = entries
         .first()
@@ -427,6 +703,7 @@ fn build_trajectory_input(
         repository_name,
         episode_label,
         episode_goal,
+        prior_context,
         conversation_start_time: start_ts,
         messages,
     }
@@ -944,6 +1221,7 @@ where
         .episode
         .repository_instance_id
         .and_then(|id| crate::jobs::asset_extraction::repository_display_name(&current, id));
+    let prior_context = collect_prior_context(&current, cas, &prepared.episode);
     let daily = daily_usage(&prior, occurred_at_us);
     let episode_successes = prior
         .iter()
@@ -972,7 +1250,8 @@ where
         );
     };
 
-    // Stage 1: role-aware adaptive trimming (no 64-item drop).
+    // Stage 1: deterministic compaction of low-signal read-only tools + role-aware adaptive trim.
+    let _ = compact_low_signal_tool_entries(&mut prepared.entries);
     let truncated_refs = apply_role_aware_trim(&mut prepared.entries, 1.0);
 
     // Pre-call admission before any LLM traffic (including optional tool pre-compression).
@@ -998,6 +1277,7 @@ where
         &prepared.episode,
         &prepared.entries,
         repository_name.clone(),
+        prior_context.clone(),
     );
     let mut serialized_len = serde_json::to_vec(&trajectory)
         .map(|b| b.len())
@@ -1006,7 +1286,12 @@ where
     if serialized_len > FINAL_INPUT_MAX_BYTES {
         let scale = (FINAL_INPUT_MAX_BYTES as f64) / (serialized_len as f64);
         let _ = apply_role_aware_trim(&mut prepared.entries, scale);
-        trajectory = build_trajectory_input(&prepared.episode, &prepared.entries, repository_name);
+        trajectory = build_trajectory_input(
+            &prepared.episode,
+            &prepared.entries,
+            repository_name,
+            prior_context,
+        );
         serialized_len = serde_json::to_vec(&trajectory)
             .map(|b| b.len())
             .unwrap_or(usize::MAX);
@@ -1411,5 +1696,71 @@ mod tests {
         assert_eq!(entries[0].text, "Please debug build");
         assert!(entries.iter().any(|e| e.text == "compressed tool summary"));
         server.abort();
+    }
+
+    #[test]
+    fn compact_low_signal_tools_folds_read_only_ok_and_preserves_errors_and_edits() {
+        let mut entries = vec![
+            entry(SynthesisRole::User, "Fix parser bug", "obs:0"),
+            entry(
+                SynthesisRole::ToolCall,
+                r#"[tool_call:read_file] {"Path":"src/lib.rs","StartLine":1,"EndLine":200}"#,
+                "obs:1",
+            ),
+            entry(
+                SynthesisRole::ToolResult,
+                &format!("[tool_output:read_file] {}", "fn a() {}\n".repeat(120)),
+                "obs:2",
+            ),
+            entry(
+                SynthesisRole::ToolCall,
+                r#"[tool_call:edit_file] {"Path":"src/lib.rs","Target":"a","Replacement":"b"}"#,
+                "obs:3",
+            ),
+            entry(
+                SynthesisRole::ToolResult,
+                &format!(
+                    "[tool_output:err] cargo test FAILED: {}",
+                    "detail ".repeat(80)
+                ),
+                "obs:4",
+            ),
+            entry(
+                SynthesisRole::Assistant,
+                &"Final deliverable ".repeat(500),
+                "obs:5",
+            ),
+        ];
+        let compacted = compact_low_signal_tool_entries(&mut entries);
+        assert!(compacted >= 1);
+        assert!(entries[1].text.starts_with("[action] read_file src/lib.rs"));
+        assert!(
+            entries[2]
+                .text
+                .starts_with("[action_ok] read_file src/lib.rs")
+        );
+        assert!(entries[3].text.starts_with("[tool_call:edit_file]"));
+        assert!(entries[4].text.contains("cargo test FAILED"));
+
+        // Scaled trim keeps assistant floor >= 6 KiB.
+        let _ = apply_role_aware_trim(&mut entries, 0.1);
+        assert!(entries[5].text.len() >= 5_800);
+
+        // Priority direct_refs selection caps at requested limit and keeps priority + messages first.
+        let mut many = (0..300)
+            .map(|i| {
+                entry(
+                    SynthesisRole::ToolResult,
+                    "[action_ok] read_file a (400 bytes)",
+                    &format!("obs:{i:04}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        many[299].role = SynthesisRole::User;
+        let prio = BTreeSet::from(["obs:0250".to_owned()]);
+        let refs = select_bounded_direct_refs(&many, &prio, MAX_SELECTED_DIRECT_REFS);
+        assert_eq!(refs.len(), MAX_SELECTED_DIRECT_REFS);
+        assert!(refs.contains(&"obs:0250".to_owned()));
+        assert!(refs.contains(&"obs:0299".to_owned()));
     }
 }

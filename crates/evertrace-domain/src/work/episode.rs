@@ -17,7 +17,7 @@ use crate::{
 
 pub const EPISODE_ALGORITHM_REVISION: u32 = 1;
 const MAX_REFS: usize = 64;
-const MAX_SOURCE_OBSERVATION_REFS: usize = 256;
+const MAX_SOURCE_OBSERVATION_REFS: usize = 2048;
 const MAX_TEXT: usize = 4096;
 
 fn bounded(value: &str) -> bool {
@@ -962,7 +962,7 @@ mod tests {
         assert!(unsorted.validate().is_err());
 
         let mut too_many = closed.clone();
-        too_many.source_observation_refs = (0_u16..=256)
+        too_many.source_observation_refs = (0_u16..=(MAX_SOURCE_OBSERVATION_REFS as u16))
             .map(|n| {
                 let mut bytes = [0_u8; 32];
                 bytes[0..2].copy_from_slice(&n.to_be_bytes());
