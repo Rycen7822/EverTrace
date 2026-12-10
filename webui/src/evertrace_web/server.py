@@ -624,6 +624,12 @@ class App:
                 else:
                     page = result["page"]
                     records = await self._enrich_observation_previews(page["records"])
+                    if not automatic:
+                        records.sort(
+                            key=lambda r: 0
+                            if (r.get("reading_preview") or {}).get("explicit_add")
+                            else 1
+                        )
                     data = {
                         "html": self.templates.get_template("observations.html").render(
                             items=records, surface=surface, automatic=automatic,

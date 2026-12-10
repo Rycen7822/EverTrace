@@ -39,6 +39,9 @@
     <span class="layer-tag layer-tag-{{ layer.tone }}" title="{{ layer.desc }}">{{ layer.code }}</span>
     {% endif %}
     <span class="type-pill type-pill-{{ pill_tone }}" title="{{ item.object_kind }}">{{ pill_label }}</span>
+    {% if preview and preview.state == 'ready' and preview.get('explicit_add') %}
+    <span class="badge badge-deep-dream" title="用户或 Agent 主动提交，不会自动过期">主动添加</span>
+    {% endif %}
     {% if preview and preview.state == 'ready' and preview.get('badge') %}
     <span class="badge subtype-badge">{{ preview.badge|zh_enum }}</span>
     {% endif %}

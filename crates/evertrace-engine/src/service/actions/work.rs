@@ -1312,13 +1312,21 @@ impl McpActionService {
                         continue;
                     }
                     let d = &proc_rev.draft;
-                    let summary = format!(
-                        "{} — {}\nstage: {}\nstages: {}",
-                        d.title,
-                        d.summary,
-                        d.when.stage,
-                        d.actions.stages.join(" | ")
-                    );
+                    let summary = super::read::format_procedure_presentation(
+                        Some(d),
+                        "APPLY",
+                        "passive_recall",
+                        false,
+                        false,
+                        &d.actions.avoid,
+                        &d.when.excludes,
+                        &d.pitfalls,
+                        Some(&d.actions),
+                        Some(&d.done),
+                    )
+                    .ok()
+                    .and_then(|v| serde_json::to_string(&v).ok())
+                    .unwrap_or_else(|| format!("{} — {}", d.title, d.summary));
                     let mut proc_item = classify_object_row(row, Some(summary), true, now);
                     proc_item.partition = McpItemPartition::Procedure;
                     items.insert(0, proc_item);

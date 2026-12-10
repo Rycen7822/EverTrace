@@ -84,6 +84,15 @@ pub enum SearchMode {
     Deep,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcedureDistillationMode {
+    Off,
+    SeededOnly,
+    #[default]
+    ClusteredAuto,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DurationValue(u64);
 
@@ -275,6 +284,7 @@ pub struct DreamingConfig {
     pub deep_min_delta: u32,
     pub deep_max_clusters_per_run: u8,
     pub deep_auto_accept_descriptive: bool,
+    pub procedure_distillation_mode: ProcedureDistillationMode,
     pub forgetting_enabled: bool,
     pub forgetting_sweep_interval: DurationValue,
     pub forgetting_proposal_expire_after: DurationValue,
@@ -460,6 +470,7 @@ impl Default for DreamingConfig {
             deep_min_delta: 5,
             deep_max_clusters_per_run: 6,
             deep_auto_accept_descriptive: true,
+            procedure_distillation_mode: ProcedureDistillationMode::ClusteredAuto,
             forgetting_enabled: true,
             forgetting_sweep_interval: duration("6h"),
             forgetting_proposal_expire_after: duration("7d"),

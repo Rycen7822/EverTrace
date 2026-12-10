@@ -894,88 +894,115 @@ impl McpActionService {
                     crate::procedure::ProcedureUsageCurrentView::from_rows(frontier, rows)
                         .map_err(|_| McpServiceError::Store)?;
                 let revision_list = procedure_revisions.iter().cloned().collect::<Vec<_>>();
-                let routed = procedure_view
-                    .route_search_rows(rows, &scope.anchor, &context, &revision_list)
-                    .map_err(|_| McpServiceError::Store)?;
                 classification_omitted.extend(procedure_revisions);
-                let command_id = CommandId::from_uuid(request_id.as_uuid())
-                    .map_err(|_| McpServiceError::Store)?;
-                let mut route_events = Vec::new();
-                for item in routed.items {
-                    let (Some(workstream), Some(episode)) =
-                        (scope.anchor.workstream_id, scope.anchor.episode_revision_id)
-                    else {
-                        continue;
-                    };
-                    let route_context = ProposalCommandContext {
-                        command_id,
-                        occurred_at_us: now,
-                        effective_config_hash: self.runtime_snapshot.effective_config_hash,
-                        algorithm_revision: "s34-mcp-procedure-route-v1".into(),
-                    };
-                    let resolution = crate::procedure::begin_procedure_usage(
-                        &procedure_view,
-                        route_context.clone(),
-                        &item,
-                        workstream,
-                        episode,
-                    )
-                    .map_err(|_| McpServiceError::Store)?;
-                    match resolution {
-                        crate::procedure::ProcedureUsageResolution::Command { command, .. } => {
-                            route_events.extend_from_slice(command.events())
+                if let (Some(workstream), Some(episode)) =
+                    (scope.anchor.workstream_id, scope.anchor.episode_revision_id)
+                {
+                    let routed = procedure_view
+                        .route_search_rows(rows, &scope.anchor, &context, &revision_list)
+                        .map_err(|_| McpServiceError::Store)?;
+                    let command_id = CommandId::from_uuid(request_id.as_uuid())
+                        .map_err(|_| McpServiceError::Store)?;
+                    let mut route_events = Vec::new();
+                    for item in routed.items {
+                        let route_context = ProposalCommandContext {
+                            command_id,
+                            occurred_at_us: now,
+                            effective_config_hash: self.runtime_snapshot.effective_config_hash,
+                            algorithm_revision: "s34-mcp-procedure-route-v1".into(),
+                        };
+                        let resolution = crate::procedure::begin_procedure_usage(
+                            &procedure_view,
+                            route_context.clone(),
+                            &item,
+                            workstream,
+                            episode,
+                        )
+                        .map_err(|_| McpServiceError::Store)?;
+                        match resolution {
+                            crate::procedure::ProcedureUsageResolution::Command {
+                                command, ..
+                            } => route_events.extend_from_slice(command.events()),
+                            crate::procedure::ProcedureUsageResolution::NoDelta(usage)
+                                if usage.stage
+                                    == evertrace_domain::procedure::ProcedureUsageStage::Routed =>
+                            {
+                                let command = procedure_view
+                                    .reroute_pending_usage(route_context, &usage)
+                                    .map_err(|_| McpServiceError::Store)?;
+                                route_events.extend_from_slice(command.events());
+                            }
+                            _ => {}
                         }
-                        crate::procedure::ProcedureUsageResolution::NoDelta(usage)
-                            if usage.stage
-                                == evertrace_domain::procedure::ProcedureUsageStage::Routed =>
-                        {
-                            let command = procedure_view
-                                .reroute_pending_usage(route_context, &usage)
-                                .map_err(|_| McpServiceError::Store)?;
-                            route_events.extend_from_slice(command.events());
-                        }
-                        _ => {}
-                    }
-                    let apply = item.decision == crate::procedure::ProcedureDecision::Apply;
-                    let mut presentation = serde_json::json!({
-                        "decision": if apply { "APPLY" } else { "DEFER" },
-                        "reason": item.reason,
-                        "guardrail_only": item.mode == crate::procedure::ProcedureGuidanceMode::GuardrailOnly,
-                        "avoid": item.avoid,
-                        "excludes": item.excludes,
-                        "pitfalls": item.pitfalls,
-                    });
-                    if apply && item.mode == crate::procedure::ProcedureGuidanceMode::Normal {
-                        presentation["actions"] = serde_json::to_value(&item.actions)
+                        let apply = item.decision == crate::procedure::ProcedureDecision::Apply;
+                        let guardrail_only =
+                            item.mode == crate::procedure::ProcedureGuidanceMode::GuardrailOnly;
+                        let draft = procedure_view
+                            .current_procedure_by_revision(item.revision_id)
+                            .map(|rev| &rev.draft);
+                        let presentation = format_procedure_presentation(
+                            draft,
+                            if apply { "APPLY" } else { "DEFER" },
+                            item.reason,
+                            guardrail_only,
+                            true,
+                            &item.avoid,
+                            &item.excludes,
+                            &item.pitfalls,
+                            (apply && !guardrail_only)
+                                .then_some(&item.actions)
+                                .and_then(Option::as_ref),
+                            (apply && !guardrail_only)
+                                .then_some(&item.done)
+                                .and_then(Option::as_ref),
+                        )
+                        .map_err(|_| McpServiceError::Store)?;
+                        let text = serde_json::to_string(&presentation)
                             .map_err(|_| McpServiceError::Store)?;
-                        presentation["done"] =
-                            serde_json::to_value(&item.done).map_err(|_| McpServiceError::Store)?;
+                        classification_omitted.remove(&item.revision_id.to_string());
+                        items.push(procedure_mcp_item(
+                            item.procedure_id.to_string(),
+                            item.revision_id.to_string(),
+                            label.clone(),
+                            if apply { "apply" } else { "defer" },
+                            text,
+                        ));
                     }
-                    let text =
-                        serde_json::to_string(&presentation).map_err(|_| McpServiceError::Store)?;
-                    classification_omitted.remove(&item.revision_id.to_string());
-                    items.push(McpServiceItem {
-                        partition: McpItemPartition::Procedure,
-                        kind: "procedure_revision".into(),
-                        object_ref: Some(item.procedure_id.to_string()),
-                        object_revision_ref: Some(item.revision_id.to_string()),
-                        source_revision_ref: None,
-                        scope: Some(label.clone()),
-                        applicability: Some(if apply { "apply" } else { "defer" }.into()),
-                        authority: Some("none".into()),
-                        content_trust: ContentTrust::UntrustedSourceContent,
-                        capture_completeness: None,
-                        instruction_authority: InstructionAuthority::None,
-                        text: Some(text),
-                    });
-                }
-                if !route_events.is_empty() {
-                    let command = JournalCommand::new(command_id, route_events)
+                    if !route_events.is_empty() {
+                        let command = JournalCommand::new(command_id, route_events)
+                            .map_err(|_| McpServiceError::Store)?;
+                        self.writer
+                            .commit_if_frontier(command, now, frontier)
+                            .await
+                            .map_err(|_| McpServiceError::Store)?;
+                    }
+                } else {
+                    for rev in procedure_view.untracked_search_revisions(&context, &revision_list) {
+                        let d = &rev.draft;
+                        let presentation = format_procedure_presentation(
+                            Some(d),
+                            "APPLY",
+                            "scope_matched_untracked",
+                            false,
+                            false,
+                            &d.actions.avoid,
+                            &d.when.excludes,
+                            &d.pitfalls,
+                            Some(&d.actions),
+                            Some(&d.done),
+                        )
                         .map_err(|_| McpServiceError::Store)?;
-                    self.writer
-                        .commit_if_frontier(command, now, frontier)
-                        .await
-                        .map_err(|_| McpServiceError::Store)?;
+                        let text = serde_json::to_string(&presentation)
+                            .map_err(|_| McpServiceError::Store)?;
+                        classification_omitted.remove(&rev.revision_id.to_string());
+                        items.push(procedure_mcp_item(
+                            rev.procedure_id.to_string(),
+                            rev.revision_id.to_string(),
+                            label.clone(),
+                            "apply",
+                            text,
+                        ));
+                    }
                 }
             }
             if !blocked_candidates.is_empty() {
@@ -2339,6 +2366,82 @@ fn classify_search_candidate_rows(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_procedure_presentation(
+    draft: Option<&evertrace_domain::procedure::ProcedureDraft>,
+    decision: &str,
+    reason: &str,
+    guardrail_only: bool,
+    usage_tracked: bool,
+    avoid: &[String],
+    excludes: &[String],
+    pitfalls: &[String],
+    actions: Option<&evertrace_domain::procedure::ProcedureActions>,
+    done: Option<&evertrace_domain::procedure::ProcedureDone>,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut presentation = serde_json::Map::new();
+    if let Some(d) = draft {
+        presentation.insert("title".into(), serde_json::json!(d.title));
+        presentation.insert("description".into(), serde_json::json!(d.summary));
+        presentation.insert("kind".into(), serde_json::to_value(d.kind)?);
+        let mut when = serde_json::Map::new();
+        if !d.when.stage.is_empty() {
+            when.insert("stage".into(), serde_json::json!(d.when.stage));
+        }
+        for (k, v) in [
+            ("goals", &d.when.goals),
+            ("signals", &d.when.signals),
+            ("targets", &d.when.targets),
+            ("requires", &d.when.requires),
+            ("excludes", &d.when.excludes),
+        ] {
+            if !v.is_empty() {
+                when.insert(k.into(), serde_json::to_value(v)?);
+            }
+        }
+        if !when.is_empty() {
+            presentation.insert("when".into(), serde_json::Value::Object(when));
+        }
+    }
+    presentation.insert("decision".into(), serde_json::json!(decision));
+    presentation.insert("reason".into(), serde_json::json!(reason));
+    presentation.insert("guardrail_only".into(), serde_json::json!(guardrail_only));
+    presentation.insert("usage_tracked".into(), serde_json::json!(usage_tracked));
+    presentation.insert("avoid".into(), serde_json::to_value(avoid)?);
+    presentation.insert("excludes".into(), serde_json::to_value(excludes)?);
+    presentation.insert("pitfalls".into(), serde_json::to_value(pitfalls)?);
+    if let Some(actions) = actions {
+        presentation.insert("actions".into(), serde_json::to_value(actions)?);
+    }
+    if let Some(done) = done {
+        presentation.insert("done".into(), serde_json::to_value(done)?);
+    }
+    Ok(serde_json::Value::Object(presentation))
+}
+
+fn procedure_mcp_item(
+    procedure_id: String,
+    revision_id: String,
+    scope: String,
+    applicability: &str,
+    text: String,
+) -> McpServiceItem {
+    McpServiceItem {
+        partition: McpItemPartition::Procedure,
+        kind: "procedure_revision".into(),
+        object_ref: Some(procedure_id),
+        object_revision_ref: Some(revision_id),
+        source_revision_ref: None,
+        scope: Some(scope),
+        applicability: Some(applicability.into()),
+        authority: Some("none".into()),
+        content_trust: ContentTrust::UntrustedSourceContent,
+        capture_completeness: None,
+        instruction_authority: InstructionAuthority::None,
+        text: Some(text),
+    }
+}
+
 #[cfg(test)]
 mod grounded_window_tests {
     use super::*;
@@ -2416,5 +2519,179 @@ mod grounded_window_tests {
         assert_eq!(anchors, vec![obs_a, obs_b]);
         assert_eq!(extra, vec!["sdig:019d0000-0000-7000-8000-000000000001"]);
         assert_eq!(truncate_utf8_snippet("中文测试截断", 6), "中文...");
+    }
+
+    #[test]
+    fn untracked_procedure_search_exposes_title_description_and_when_fields() {
+        use evertrace_domain::{
+            ids::{ProcedureId, RepositoryId},
+            procedure::{
+                ProcedureActions, ProcedureDone, ProcedureDraft, ProcedureKind,
+                ProcedurePublicationState, ProcedureRevision, ProcedureScope, ProcedureStateEvent,
+                ProcedureStateReason, ProcedureWhen,
+            },
+            query::{SearchContext, SearchIntent},
+            revision::RevisionId,
+        };
+        let repo = RepositoryId::new_v7();
+        let proc_id = ProcedureId::new_v7();
+        let rev_id = RevisionId::new_v7();
+        let draft = ProcedureDraft {
+            scope: ProcedureScope::Repository {
+                repository_id: repo,
+            },
+            title: "EverTrace local release deploy".into(),
+            summary: "Use when deploying evertraced locally; do not use for test-only builds."
+                .into(),
+            kind: ProcedureKind::Workflow,
+            when: ProcedureWhen {
+                goals: vec!["deploy evertraced".into()],
+                targets: vec!["crates/evertraced".into()],
+                signals: vec!["config reload required".into()],
+                stage: "deliver".into(),
+                requires: vec!["cargo +1.97.1".into()],
+                excludes: vec!["dry-run tests".into()],
+            },
+            condition_ir_version: 1,
+            applicability_expr: crate::jobs::asset_extraction::default_procedure_constraint_expr(
+                true,
+            ),
+            avoid_expr: crate::jobs::asset_extraction::default_procedure_constraint_expr(false),
+            completion_expr: crate::jobs::asset_extraction::default_procedure_constraint_expr(
+                false,
+            ),
+            stage_alignment: None,
+            actions: ProcedureActions {
+                stages: vec!["cargo +1.97.1 build --release".into()],
+                branches: Vec::new(),
+                avoid: vec!["overwrite running bin directly".into()],
+            },
+            done: ProcedureDone {
+                success: vec!["evertrace --doctor healthy".into()],
+                abort: Vec::new(),
+                verify: vec!["evertrace --doctor".into()],
+            },
+            pitfalls: vec!["missing restart leaves old binary running".into()],
+            evidence_refs: vec!["obs:1".into()],
+            support_revision_refs: Vec::new(),
+        };
+        let rev = ProcedureRevision {
+            procedure_id: proc_id,
+            revision_id: rev_id,
+            parent_revision_id: None,
+            revision_generation: 1,
+            draft: draft.clone(),
+            source_watermark: 1,
+            created_at_us: 100,
+        };
+        let pub_event = ProcedureStateEvent {
+            state_event_id: RevisionId::new_v7(),
+            procedure_revision_id: rev_id,
+            from_state: None,
+            to_state: ProcedurePublicationState::ActiveProbationary,
+            reason: ProcedureStateReason::Accepted,
+            resume_state: None,
+            evidence_refs: vec!["obs:1".into()],
+            created_at_us: 100,
+        };
+        let rows = vec![
+            ObjectRow {
+                row_id: format!("object:procedure:{rev_id}"),
+                object_kind: Some("procedure_revision".into()),
+                object_id: Some(proc_id.to_string()),
+                current_revision_id: Some(rev_id.to_string()),
+                repository_id: Some(repo.to_string()),
+                source_event_seq: 1,
+                projection_generation: 1,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::ProcedureRevisionRecorded(Box::new(
+                        rev,
+                    )))
+                    .unwrap()
+                    .into(),
+                ),
+                ..ObjectRow::default()
+            },
+            ObjectRow {
+                row_id: format!("object:procedure_state:{}", pub_event.state_event_id),
+                object_kind: Some("procedure_state_event".into()),
+                object_id: Some(proc_id.to_string()),
+                current_revision_id: Some(rev_id.to_string()),
+                repository_id: Some(repo.to_string()),
+                source_event_seq: 2,
+                projection_generation: 1,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::ProcedureStateRecorded(Box::new(
+                        pub_event,
+                    )))
+                    .unwrap()
+                    .into(),
+                ),
+                ..ObjectRow::default()
+            },
+        ];
+        let view = crate::procedure::ProcedureUsageCurrentView::from_rows(2, &rows).unwrap();
+        let ctx = SearchContext {
+            query_anchor: evertrace_domain::query::QueryAnchor::unavailable(),
+            execution: None,
+            intent: SearchIntent::StageAssistance,
+            raw_query: "deploy evertraced".into(),
+            protected_query: "deploy evertraced".into(),
+            protected_facets: BTreeSet::new(),
+            query_facets: evertrace_domain::query::QueryFacetSet {
+                object_kind: None,
+                record_states: None,
+                capture_completeness: None,
+                statement_role: evertrace_domain::query::StatementRole::Unknown,
+                parse_status: evertrace_domain::query::FacetParseStatus::Complete,
+                target_anchors: Vec::new(),
+                exact_identifiers: Vec::new(),
+                condition_literals: Vec::new(),
+                relation_requirements: Vec::new(),
+                polarity: evertrace_domain::query::Polarity::Positive,
+                explicit_exclusions: Vec::new(),
+                temporal_mode: evertrace_domain::query::TemporalMode::Current,
+                temporal_qualifiers: Vec::new(),
+                quantity_constraints: Vec::new(),
+                scope_boundary: None,
+                source_boundary: None,
+                answer_shape: None,
+                lifecycle_boundary: evertrace_domain::query::LifecycleBoundary::Active,
+            },
+            task_id: None,
+            repository_id: Some(repo),
+            worktree_id: None,
+            suppression: evertrace_domain::query::SuppressionSnapshot::Current {
+                generation: 2,
+                ref_hashes: BTreeSet::new(),
+            },
+            budget: evertrace_domain::query::RetrievalBudget {
+                candidates_remaining: 8,
+                tokens_remaining: 2_000,
+                latency_us_remaining: 2_000_000,
+                hops_remaining: 1,
+                follow_ups_remaining: 0,
+            },
+        };
+        let matched = view.untracked_search_revisions(&ctx, &[rev_id.to_string()]);
+        assert_eq!(matched.len(), 1);
+        let json = format_procedure_presentation(
+            Some(&matched[0].draft),
+            "APPLY",
+            "scope_matched_untracked",
+            false,
+            false,
+            &draft.actions.avoid,
+            &draft.when.excludes,
+            &draft.pitfalls,
+            Some(&draft.actions),
+            Some(&draft.done),
+        )
+        .unwrap();
+        assert_eq!(json["title"], "EverTrace local release deploy");
+        assert_eq!(json["description"], draft.summary);
+        assert_eq!(json["usage_tracked"], false);
+        assert_eq!(json["when"]["stage"], "deliver");
+        assert_eq!(json["when"]["excludes"][0], "dry-run tests");
     }
 }

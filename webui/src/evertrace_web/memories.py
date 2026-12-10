@@ -41,14 +41,15 @@ def _text(value, limit):
     return encoded[:limit].decode("utf-8", "ignore") or None, len(encoded) > limit
 
 
-def _preview(title, excerpt=None, origin="stored_value", truncated=False, badge=None):
+def _preview(title, excerpt=None, origin="stored_value", truncated=False, badge=None, explicit_add=False):
     if isinstance(title, str):
         title = " ".join(title.replace("；", ", ").replace(";", ", ").split())
     title, title_cut = _text(title, 512)
     excerpt, excerpt_cut = _text(excerpt, 1024)
     return {"state": "ready", "title": title, "excerpt": excerpt,
             "origin": origin if title or excerpt else "type_fallback",
-            "truncated": truncated or title_cut or excerpt_cut, "badge": badge}
+            "truncated": truncated or title_cut or excerpt_cut, "badge": badge,
+            "explicit_add": bool(explicit_add)}
 
 
 def _unavailable(state):
@@ -128,8 +129,10 @@ def _body(kind, fields, truncated, episode_fields=None):
         if payload.get("kind") == "atom":
             if draft:
                 atom = draft.get("value", {})
+                explicit_add = "agent_claimed" in (draft.get("provenance") or ())
                 return _preview(
-                    atom.get("subject"), atom.get("text"), truncated=truncated, badge=draft.get("kind")
+                    atom.get("subject"), atom.get("text"), truncated=truncated,
+                    badge=draft.get("kind"), explicit_add=explicit_add,
                 ), draft.get("scope")
             if value.get("operation") == "deprecate":
                 return _preview("弃用提案", value.get("reason"), truncated=truncated), None

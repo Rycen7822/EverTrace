@@ -538,6 +538,61 @@ impl ProcedureUsageCurrentView {
             .collect();
         Ok(select_route_result(candidates))
     }
+
+    pub(crate) fn untracked_search_revisions(
+        &self,
+        context: &SearchContext,
+        revisions: &[String],
+    ) -> Vec<ProcedureRevision> {
+        use evertrace_domain::semantic::{ConstraintBinding, ConstraintField, ConstraintValue};
+        if context.intent == SearchIntent::HistoryLookup {
+            return Vec::new();
+        }
+        let baseline = ConstraintState {
+            bindings: vec![ConstraintBinding {
+                field: ConstraintField::RevisionActive,
+                value: ConstraintValue::Boolean(true),
+            }],
+        };
+        let mut matched: Vec<(u8, usize, ProcedureRevision)> = revisions
+            .iter()
+            .enumerate()
+            .filter_map(|(rank, value)| {
+                let id = value.parse::<RevisionId>().ok()?;
+                let revision = self.current_procedure_by_revision(id)?;
+                let publication = self.publications.get(&id)?.0.to_state;
+                if !scope_matches(revision.draft.scope, context)
+                    || !matches!(
+                        publication,
+                        ProcedurePublicationState::ActiveProbationary
+                            | ProcedurePublicationState::ActiveStable
+                    )
+                {
+                    return None;
+                }
+                if matches!(revision.draft.scope, ProcedureScope::Global)
+                    && self.procedure_support.get(&id).and_then(|v| v.as_deref()) != Some("valid")
+                {
+                    return None;
+                }
+                let app = revision.draft.applicability_expr.evaluate(&baseline, None);
+                let avoid = revision.draft.avoid_expr.evaluate(&baseline, None);
+                let done = revision.draft.completion_expr.evaluate(&baseline, None);
+                if app == ConstraintTruth::False
+                    || avoid == ConstraintTruth::True
+                    || done == ConstraintTruth::True
+                {
+                    return None;
+                }
+                let stability_rank =
+                    u8::from(publication != ProcedurePublicationState::ActiveStable);
+                Some((stability_rank, rank, revision.clone()))
+            })
+            .collect();
+        matched.sort_by_key(|(stability, rank, rev)| (*stability, *rank, rev.procedure_id));
+        matched.truncate(2);
+        matched.into_iter().map(|(_, _, rev)| rev).collect()
+    }
     pub(crate) fn searchable_procedure_revisions(
         &self,
         include_probationary: bool,

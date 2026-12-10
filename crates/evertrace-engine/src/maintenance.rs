@@ -2083,6 +2083,7 @@ impl BackgroundScheduler {
                     snapshot,
                     view,
                     &self.synthesis,
+                    self.dreaming.procedure_distillation_mode,
                     self.runtime.effective_config_hash,
                     max_synthesis_wall_time,
                     PER_LANE_LIMIT,
@@ -3403,6 +3404,7 @@ impl BackgroundScheduler {
             crate::jobs::procedure_distillation::execute(
                 &self.writer,
                 &self.synthesis,
+                self.dreaming.procedure_distillation_mode,
                 claimed.current,
                 &job_for_exec,
                 occurred_at_us,

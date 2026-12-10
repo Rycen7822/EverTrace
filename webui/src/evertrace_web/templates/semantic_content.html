@@ -129,7 +129,18 @@
   <p class="muted semantic-subtitle">{{ '待审核方法' if content.kind == 'procedure_draft' else '正式方法' }}
     · {{ draft.kind|zh_enum }}
     {%- if scope_display|default(none) %} · 范围：{{ scope_display }}{% endif %}</p>
-  <div class="memory-prose semantic-body">{{ draft.summary }}</div>
+  <section class="semantic-section">
+    <h3>适用场景（Description）</h3>
+    <div class="memory-prose semantic-body">{{ draft.summary }}</div>
+    <dl class="observation-facts semantic-facts">
+      {% if draft.when.stage %}<dt>适用阶段</dt><dd>{{ draft.when.stage }}</dd>{% endif %}
+      {% if draft.when.goals %}<dt>典型任务</dt><dd>{{ draft.when.goals|join('；') }}</dd>{% endif %}
+      {% if draft.when.signals %}<dt>触发信号</dt><dd>{{ draft.when.signals|join('；') }}</dd>{% endif %}
+      {% if draft.when.targets %}<dt>涉及模块</dt><dd>{{ draft.when.targets|join('、') }}</dd>{% endif %}
+      {% if draft.when.requires %}<dt>环境前提</dt><dd>{{ draft.when.requires|join('；') }}</dd>{% endif %}
+      {% if draft.when.excludes %}<dt>不适用场景</dt><dd>{{ draft.when.excludes|join('；') }}</dd>{% endif %}
+    </dl>
+  </section>
   {{ text_list('步骤', draft.actions.stages, true) }}
   {% if draft.actions.branches %}
   <section class="semantic-section">
@@ -160,16 +171,10 @@
   </section>
   {% endif %}
   <details class="compact-meta">
-    <summary>适用条件、范围与技术参数（高级）</summary>
+    <summary>技术参数与 IR（高级）</summary>
     <dl class="observation-facts semantic-facts">
-      <dt>适用阶段</dt><dd>{{ draft.when.stage }}</dd>
-      <dt>范围</dt><dd>{{ draft.scope.kind|zh_enum }}</dd>
+      <dt>范围类型</dt><dd>{{ draft.scope.kind|zh_enum }}</dd>
     </dl>
-    {% if draft.when.goals %}{{ text_list('目标', draft.when.goals) }}{% endif %}
-    {% if draft.when.targets %}{{ text_list('对象', draft.when.targets) }}{% endif %}
-    {% if draft.when.signals %}{{ text_list('信号', draft.when.signals) }}{% endif %}
-    {% if draft.when.requires %}{{ text_list('前提描述', draft.when.requires) }}{% endif %}
-    {% if draft.when.excludes %}{{ text_list('排除描述', draft.when.excludes) }}{% endif %}
     {% if draft.actions.branches %}
     <h3>分支触发条件（IR）</h3>
     {% for branch in draft.actions.branches %}

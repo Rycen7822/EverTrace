@@ -327,6 +327,9 @@ fn is_valid_closed_constraint_value(
     value: &evertrace_domain::semantic::ConstraintValue,
 ) -> bool {
     use evertrace_domain::semantic::{ConstraintField, ConstraintValue};
+    if field == ConstraintField::RevisionActive {
+        return matches!(value, ConstraintValue::Boolean(_));
+    }
     let ConstraintValue::Text(raw) = value else {
         return false;
     };
@@ -370,7 +373,9 @@ fn is_allowed_extracted_constraint(expr: &evertrace_domain::semantic::Constraint
         ConstraintExpr::Exists { field } | ConstraintExpr::Changed { field } => {
             matches!(
                 field,
-                ConstraintField::PhaseKind | ConstraintField::VerifierState
+                ConstraintField::PhaseKind
+                    | ConstraintField::VerifierState
+                    | ConstraintField::RevisionActive
             )
         }
         ConstraintExpr::Transitioned { field, from, to } => {
@@ -446,6 +451,30 @@ fn normalize_text_list(items: &mut Vec<String>, max_bytes: usize) {
     items.truncate(64);
 }
 
+pub(crate) fn default_procedure_constraint_expr(
+    active_match: bool,
+) -> evertrace_domain::semantic::ConstraintExpr {
+    evertrace_domain::semantic::ConstraintExpr::Eq {
+        field: evertrace_domain::semantic::ConstraintField::RevisionActive,
+        value: evertrace_domain::semantic::ConstraintValue::Boolean(active_match),
+    }
+}
+
+pub(crate) fn sanitize_procedure_constraint_expr(
+    expr: &mut evertrace_domain::semantic::ConstraintExpr,
+    active_match: bool,
+) {
+    normalize_constraint_expr(expr);
+    if expr.validate().is_err() || !is_allowed_extracted_constraint(expr) {
+        tracing::debug!(
+            target: "evertrace_lifecycle",
+            active_match,
+            "sanitized unsupported LLM procedure constraint_expr to revision_active default"
+        );
+        *expr = default_procedure_constraint_expr(active_match);
+    }
+}
+
 pub(crate) fn normalize_procedure_draft(draft: &mut ProcedureDraft) {
     draft.title = sanitize_single_line(&draft.title, 2048);
     draft.summary = sanitize_single_line(&draft.summary, 2048);
@@ -460,7 +489,7 @@ pub(crate) fn normalize_procedure_draft(draft: &mut ProcedureDraft) {
     for branch in &mut draft.actions.branches {
         branch.label = sanitize_single_line(&branch.label, 2048);
         normalize_text_list(&mut branch.stages, 2048);
-        normalize_constraint_expr(&mut branch.condition);
+        sanitize_procedure_constraint_expr(&mut branch.condition, true);
     }
     draft
         .actions
@@ -471,9 +500,9 @@ pub(crate) fn normalize_procedure_draft(draft: &mut ProcedureDraft) {
     normalize_text_list(&mut draft.done.abort, 2048);
     normalize_text_list(&mut draft.done.verify, 2048);
     normalize_text_list(&mut draft.pitfalls, 2048);
-    normalize_constraint_expr(&mut draft.applicability_expr);
-    normalize_constraint_expr(&mut draft.avoid_expr);
-    normalize_constraint_expr(&mut draft.completion_expr);
+    sanitize_procedure_constraint_expr(&mut draft.applicability_expr, true);
+    sanitize_procedure_constraint_expr(&mut draft.avoid_expr, false);
+    sanitize_procedure_constraint_expr(&mut draft.completion_expr, false);
 }
 
 pub(crate) fn build_extracted_atom_draft(
@@ -1493,5 +1522,99 @@ mod tests {
         assert_eq!(loaded[0].0, obs2.to_string());
         assert_eq!(loaded[0].1, "Second user correction");
         assert_eq!(loaded[1].0, obs1.to_string());
+    }
+
+    #[test]
+    fn normalize_procedure_draft_sanitizes_fabricated_constraints_and_keeps_closed_enums() {
+        use evertrace_domain::{
+            procedure::{
+                ProcedureActions, ProcedureBranch, ProcedureDone, ProcedureKind, ProcedureScope,
+                ProcedureWhen,
+            },
+            semantic::{ConstraintExpr, ConstraintField, ConstraintValue},
+        };
+        let mut draft = ProcedureDraft {
+            scope: ProcedureScope::Repository {
+                repository_id: RepositoryId::new_v7(),
+            },
+            title: "Local daemon deploy".into(),
+            summary: "Use when deploying local evertraced; do not use for schema migrations."
+                .into(),
+            kind: ProcedureKind::Workflow,
+            when: ProcedureWhen {
+                goals: vec!["deploy evertraced".into()],
+                targets: vec!["evertraced".into()],
+                signals: vec!["restart required".into()],
+                stage: "deliver".into(),
+                requires: vec!["cargo +1.97.1".into()],
+                excludes: vec!["one-off data repair".into()],
+            },
+            condition_ir_version: 1,
+            applicability_expr: ConstraintExpr::Eq {
+                field: ConstraintField::ProjectFamily,
+                value: ConstraintValue::Text("EverTrace".into()),
+            },
+            avoid_expr: ConstraintExpr::Eq {
+                field: ConstraintField::OperationKind,
+                value: ConstraintValue::Text("one-off".into()),
+            },
+            completion_expr: ConstraintExpr::Eq {
+                field: ConstraintField::VerifierState,
+                value: ConstraintValue::Text("passing".into()),
+            },
+            stage_alignment: None,
+            actions: ProcedureActions {
+                stages: vec!["cargo +1.97.1 build --release".into()],
+                branches: vec![
+                    ProcedureBranch {
+                        label: "Failed verifier".into(),
+                        condition: ConstraintExpr::Eq {
+                            field: ConstraintField::VerifierState,
+                            value: ConstraintValue::Text("failed".into()),
+                        },
+                        stages: vec!["inspect logs".into()],
+                    },
+                    ProcedureBranch {
+                        label: "Stale jobs".into(),
+                        condition: ConstraintExpr::Eq {
+                            field: ConstraintField::ArtifactKind,
+                            value: ConstraintValue::Text("stale scheduled jobs".into()),
+                        },
+                        stages: vec!["restart daemon".into()],
+                    },
+                ],
+                avoid: vec!["never overwrite running binary in place".into()],
+            },
+            done: ProcedureDone {
+                success: vec!["evertrace --doctor returns Normal".into()],
+                abort: vec!["release build fails".into()],
+                verify: vec!["evertrace --doctor".into()],
+            },
+            pitfalls: Vec::new(),
+            evidence_refs: vec!["obs:1".into()],
+            support_revision_refs: Vec::new(),
+        };
+        normalize_procedure_draft(&mut draft);
+        assert_eq!(
+            draft.applicability_expr,
+            default_procedure_constraint_expr(true)
+        );
+        assert_eq!(draft.avoid_expr, default_procedure_constraint_expr(false));
+        assert_eq!(
+            draft.completion_expr,
+            default_procedure_constraint_expr(false)
+        );
+        assert_eq!(
+            draft.actions.branches[0].condition,
+            ConstraintExpr::Eq {
+                field: ConstraintField::VerifierState,
+                value: ConstraintValue::Text("failed".into()),
+            }
+        );
+        assert_eq!(
+            draft.actions.branches[1].condition,
+            default_procedure_constraint_expr(true)
+        );
+        draft.validate().unwrap();
     }
 }

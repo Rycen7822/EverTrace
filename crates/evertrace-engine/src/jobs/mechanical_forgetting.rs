@@ -7,9 +7,10 @@ use evertrace_domain::{
     repository::WorktreeLifecycle,
     revision::RevisionId,
     semantic::{
-        Atom, AtomAuthority, AtomLifecycleStatus, AtomScope, CoreMembership,
-        MECHANICAL_FORGETTING_DEFERRED_LIMIT_REASON, MECHANICAL_FORGETTING_EXPIRED_REASON,
-        ProposalCreatedBy, ProposalStatus,
+        Atom, AtomAuthority, AtomLifecycleStatus, AtomProposalPayload, AtomProvenance, AtomScope,
+        CoreMembership, MECHANICAL_FORGETTING_DEFERRED_LIMIT_REASON,
+        MECHANICAL_FORGETTING_EXPIRED_REASON, ProposalCreatedBy, ProposalPayload, ProposalStatus,
+        RevisionProposal,
     },
 };
 use evertrace_store::{
@@ -27,6 +28,18 @@ use crate::{
 
 pub const KIND: &str = MECHANICAL_FORGETTING_JOB_KIND;
 const MAX_PROPOSAL_EXPIRATIONS_PER_SWEEP: usize = 64;
+
+fn is_explicit_agent_add(proposal: &RevisionProposal) -> bool {
+    matches!(
+        &proposal.payload,
+        ProposalPayload::Atom(payload)
+            if matches!(
+                payload.as_ref(),
+                AtomProposalPayload::Create { draft }
+                    if draft.provenance.contains(&AtomProvenance::AgentClaimed)
+            )
+    )
+}
 
 #[derive(Debug, Default)]
 pub struct MechanicalForgettingPlan {
@@ -102,6 +115,7 @@ pub fn evaluate_mechanical_forgetting(
             continue;
         }
         if proposal.created_by != ProposalCreatedBy::Agent
+            || is_explicit_agent_add(proposal)
             || !matches!(
                 proposal.status,
                 ProposalStatus::Pending | ProposalStatus::Deferred
@@ -1329,5 +1343,73 @@ mod tests {
                 .dormant_reason,
             Some(DormantReason::ProbationaryNoPositive)
         );
+    }
+
+    #[test]
+    fn explicit_agent_add_proposals_are_exempt_from_mechanical_expiry() {
+        let now = 100 * DAY_US;
+        let repo = RepositoryId::new_v7();
+        let mut explicit_prop = make_proposal(
+            repo,
+            ProposalCreatedBy::Agent,
+            ProposalStatus::Pending,
+            now - 30 * DAY_US,
+        );
+        if let ProposalPayload::Atom(payload) = &mut explicit_prop.payload
+            && let AtomProposalPayload::Create { draft } = payload.as_mut()
+        {
+            draft.provenance = vec![AtomProvenance::AgentClaimed];
+        }
+        explicit_prop.fingerprint = explicit_prop.recompute_fingerprint().unwrap();
+        let bg_prop = make_proposal(
+            repo,
+            ProposalCreatedBy::Agent,
+            ProposalStatus::Pending,
+            now - 30 * DAY_US,
+        );
+
+        let mut rows = Vec::new();
+        for (idx, p) in [&explicit_prop, &bg_prop].into_iter().enumerate() {
+            rows.push(ObjectRow {
+                row_id: format!("object:revision_proposal:{}", p.proposal_revision_id),
+                row_class: Some(ObjectRowClass::Object),
+                object_family: Some(ObjectFamily::RevisionProposal),
+                object_kind: Some("revision_proposal_revision".into()),
+                object_id: Some(p.proposal_id.to_string()),
+                current_revision_id: Some(p.proposal_revision_id.to_string()),
+                repository_id: Some(repo.to_string()),
+                source_event_seq: (idx as u64) + 1,
+                projection_generation: 1,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::RevisionProposalRecorded(Box::new(
+                        p.clone(),
+                    )))
+                    .unwrap()
+                    .into(),
+                ),
+                ..ObjectRow::default()
+            });
+        }
+        let snapshot = CurrentFacts::try_from(ProjectionSnapshot { frontier: 2, rows }).unwrap();
+        let dir = TempDirGuard::new();
+        let vitality = VitalityStore::open(&dir.0, (1, 1), 2).unwrap();
+        let plan = evaluate_mechanical_forgetting(
+            &snapshot,
+            &DreamingConfig::default(),
+            &vitality,
+            [0x42; 32],
+            now,
+        )
+        .unwrap();
+        let expired: BTreeSet<RevisionProposalId> = plan
+            .proposal_events
+            .iter()
+            .filter_map(|e| match &e.payload {
+                JournalPayload::RevisionProposalRecorded(p) => Some(p.proposal_id),
+                _ => None,
+            })
+            .collect();
+        assert!(!expired.contains(&explicit_prop.proposal_id));
+        assert!(expired.contains(&bg_prop.proposal_id));
     }
 }

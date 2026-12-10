@@ -430,6 +430,10 @@ class DeepDreamUiTests(unittest.TestCase):
         self.assertIn("确认合并并接受", html)
         self.assertIn('data-proposal-accept="merge"', html)
         self.assertIn("深度整理：merged duplicate workflows", html)
+        self.assertIn("适用场景（Description）", html)
+        self.assertLess(html.index("适用场景（Description）"), html.index("<h3>步骤</h3>"))
+        self.assertLess(html.index("适用阶段"), html.index("<h3>步骤</h3>"))
+        self.assertIn("技术参数与 IR（高级）", html)
 
     def test_jobs_automatic_acceptance_labels_and_review_toolbar_ui(self):
         app = App(_TriggerStubBackend(), "127.0.0.1:8765")

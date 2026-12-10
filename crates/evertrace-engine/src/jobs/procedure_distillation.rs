@@ -309,11 +309,17 @@ pub(crate) fn plan_jobs(
     snapshot: &CurrentFacts,
     view: &RuntimeSchedulerView,
     planner: &SynthesisPlanner,
+    mode: evertrace_domain::config::ProcedureDistillationMode,
     effective_config_hash: [u8; 32],
     max_wall_time: Duration,
     limit: usize,
 ) -> Result<Vec<DurableJob>, crate::semantic::SemanticServiceError> {
-    if limit == 0 || !planner.llm.enabled || planner.provider.is_none() {
+    use evertrace_domain::config::ProcedureDistillationMode;
+    if limit == 0
+        || !planner.llm.enabled
+        || planner.provider.is_none()
+        || mode == ProcedureDistillationMode::Off
+    {
         return Ok(Vec::new());
     }
     let Ok(budget) = job_budget(planner, max_wall_time) else {
@@ -347,6 +353,8 @@ pub(crate) fn plan_jobs(
             !collect_existing_procedures(snapshot, &semantic_view, repo_id).is_empty();
         let eligible = if has_existing {
             new_items.len() >= MIN_NEW_DIGESTS_INCREMENTAL
+        } else if mode == ProcedureDistillationMode::SeededOnly {
+            false
         } else {
             let success_count = new_items.iter().filter(|e| !e.is_failure_only).count();
             new_items.len() >= MIN_NEW_DIGESTS_INITIAL
@@ -826,6 +834,7 @@ fn apply_distillation_ops_with_targets(
 pub(crate) async fn execute<F, Fut>(
     writer: &crate::WriterHandle,
     planner: &SynthesisPlanner,
+    mode: evertrace_domain::config::ProcedureDistillationMode,
     current: CurrentFacts,
     job: &DurableJob,
     occurred_at_us: i64,
@@ -906,9 +915,22 @@ where
         .await
         .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
 
-    let (mut events, applied) = if outcome.output.ops.is_empty() {
+    let (mut events, applied) = if outcome.output.ops.is_empty()
+        || mode == evertrace_domain::config::ProcedureDistillationMode::Off
+    {
         (Vec::new(), 0)
     } else {
+        let filtered_ops: Vec<_> =
+            if mode == evertrace_domain::config::ProcedureDistillationMode::SeededOnly {
+                outcome
+                    .output
+                    .ops
+                    .into_iter()
+                    .filter(|op| op.action != ProcedureDistillationAction::Add)
+                    .collect()
+            } else {
+                outcome.output.ops
+            };
         let fresh = writer
             .project_current(true)
             .await
@@ -928,9 +950,7 @@ where
             .iter()
             .map(|entry| entry.digest_id.to_string())
             .collect();
-        let candidate_refs: Vec<String> = outcome
-            .output
-            .ops
+        let candidate_refs: Vec<String> = filtered_ops
             .iter()
             .flat_map(|op| {
                 collect_op_candidate_refs(op, &existing_map, &digest_map, &new_digest_ids)
@@ -958,7 +978,7 @@ where
             apply_distillation_ops(
                 &ctx,
                 repo_id,
-                outcome.output.ops,
+                filtered_ops,
                 &existing_map,
                 &digest_map,
                 &new_digest_ids,
@@ -968,7 +988,7 @@ where
             let mut events = Vec::new();
             let mut applied = 0_usize;
             let mut used_targets = BTreeSet::new();
-            for op in outcome.output.ops {
+            for op in filtered_ops {
                 let op_refs: Vec<String> =
                     collect_op_candidate_refs(&op, &existing_map, &digest_map, &new_digest_ids)
                         .into_iter()
@@ -1473,6 +1493,7 @@ mod tests {
             &snap2,
             &view_empty,
             &planner,
+            evertrace_domain::config::ProcedureDistillationMode::ClusteredAuto,
             cfg_hash,
             Duration::from_secs(60),
             4,
@@ -1487,6 +1508,7 @@ mod tests {
             &snap3,
             &view3,
             &planner,
+            evertrace_domain::config::ProcedureDistillationMode::ClusteredAuto,
             cfg_hash,
             Duration::from_secs(60),
             4,
@@ -1596,6 +1618,7 @@ mod tests {
             &snap5,
             &view5,
             &planner,
+            evertrace_domain::config::ProcedureDistillationMode::ClusteredAuto,
             cfg_hash,
             Duration::from_secs(60),
             4,
@@ -1603,6 +1626,49 @@ mod tests {
         .unwrap();
         assert_eq!(jobs5.len(), 1);
         assert_eq!(jobs5[0].target_watermark, 14);
+
+        // Off mode plans nothing even when digests are eligible; SeededOnly skips repos with no
+        // existing procedure (snap3) but still plans incremental updates when one exists (snap5).
+        assert!(
+            plan_jobs(
+                &snap5,
+                &view5,
+                &planner,
+                evertrace_domain::config::ProcedureDistillationMode::Off,
+                cfg_hash,
+                Duration::from_secs(60),
+                4,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            plan_jobs(
+                &snap3,
+                &view3,
+                &planner,
+                evertrace_domain::config::ProcedureDistillationMode::SeededOnly,
+                cfg_hash,
+                Duration::from_secs(60),
+                4,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            plan_jobs(
+                &snap5,
+                &view5,
+                &planner,
+                evertrace_domain::config::ProcedureDistillationMode::SeededOnly,
+                cfg_hash,
+                Duration::from_secs(60),
+                4,
+            )
+            .unwrap()
+            .len(),
+            1
+        );
     }
 
     #[test]

@@ -6,9 +6,13 @@
 {% set review = item.get('proposal_review') %}
 {% set layer = memory_layer('revision_proposal_revision', summary.target_kind) %}
 {% set review_reason = review.proposal.get('review_reason') if review else none %}
+{% set is_explicit_add = review and review.proposal.payload.kind == 'atom'
+  and review.proposal.payload.value.get('draft') is mapping
+  and 'agent_claimed' in (review.proposal.payload.value.draft.get('provenance') or []) %}
 <section data-proposal-review>
   <div class="proposal-header-bar">
     {% if layer %}<span class="layer-tag layer-tag-{{ layer.tone }}" title="{{ layer.desc }}">{{ layer.label }}</span>{% endif %}
+    {% if is_explicit_add %}<span class="badge badge-deep-dream" title="用户或 Agent 主动提交，不会自动过期">主动添加</span>{% endif %}
     <span class="badge">{{ summary.status|zh_enum }}</span>
     <span class="badge">{{ summary.operation|zh_enum }} · {{ summary.target_kind|zh_enum }}</span>
     <span class="badge">{{ summary.eligibility|zh_enum }}</span>
@@ -259,7 +263,7 @@
           <legend>编辑方法正文</legend>
           <p class="muted">先核对编辑稿与覆盖度，范围与条件保持不变；多条列表每行一项，不留空行。</p>
           <label>标题 <input name="title" required value="{{ draft.title }}"></label>
-          <label>摘要 <textarea name="summary" rows="4" required>{{ draft.summary }}</textarea></label>
+          <label>适用场景（Description） <textarea name="summary" rows="4" required>{{ draft.summary }}</textarea></label>
           {% set aligned = draft.get('stage_alignment') is not none %}
           {% if aligned %}<p class="muted">已有编译对齐条件的步骤在此只读。</p>{% endif %}
           <label>步骤 <textarea name="stages" rows="6" required{{ ' readonly' if aligned }}>{{ draft.actions.stages|join('\n') }}</textarea></label>
