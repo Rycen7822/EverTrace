@@ -443,6 +443,7 @@ pub(crate) struct AssetExtractionOutcome {
     pub command: JournalCommand,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub calls: u32,
     pub wall_time_us: u64,
     pub corroborated_atoms: Vec<evertrace_domain::ids::AtomId>,
 }
@@ -511,6 +512,7 @@ where
 
     let mut total_input_tokens = outcome.input_tokens;
     let mut total_output_tokens = outcome.output_tokens;
+    let mut total_calls: u32 = 1;
     let mut total_wall_time_us = outcome.wall_time_us;
 
     let prepared_drafts =
@@ -564,6 +566,7 @@ where
                 Ok(rec) => {
                     total_input_tokens = total_input_tokens.saturating_add(rec.input_tokens);
                     total_output_tokens = total_output_tokens.saturating_add(rec.output_tokens);
+                    total_calls = total_calls.saturating_add(1);
                     total_wall_time_us = total_wall_time_us.saturating_add(rec.wall_time_us);
                     reconcile_ops = rec.output.ops;
                 }
@@ -643,6 +646,7 @@ where
         command,
         input_tokens: total_input_tokens,
         output_tokens: total_output_tokens,
+        calls: total_calls,
         wall_time_us: total_wall_time_us,
         corroborated_atoms,
     })

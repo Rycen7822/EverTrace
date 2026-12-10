@@ -2948,17 +2948,14 @@ impl BackgroundScheduler {
             .await;
             match result {
                 Ok(Ok(detected)) => {
-                    let reserved = crate::jobs::synthesis::claim_reservation(&job);
-                    let excess = evertrace_domain::semantic::DerivationQuotaUsage {
-                        input_tokens: detected.input_tokens.saturating_sub(reserved.input_tokens),
-                        output_tokens: detected
-                            .output_tokens
-                            .saturating_sub(reserved.output_tokens),
-                        calls: 0,
-                        wall_time_us: detected.wall_time_us.saturating_sub(reserved.wall_time_us),
+                    let actual = evertrace_domain::semantic::DerivationQuotaUsage {
+                        input_tokens: detected.input_tokens,
+                        output_tokens: detected.output_tokens,
+                        calls: 1,
+                        wall_time_us: detected.wall_time_us,
                     };
                     if let Ok(now) = now_us() {
-                        self.writer.record_extra_llm_usage(now, excess);
+                        self.writer.record_extra_llm_usage(now, actual);
                     }
                     seg::ensure_capped_progress(&buffer, detected.decision, &self.segmentation)
                 }
@@ -3270,20 +3267,20 @@ impl BackgroundScheduler {
             ),
         )
         .await;
+        let releases_claim = matches!(
+            execution,
+            Ok(Ok(_))
+                | Ok(Err(crate::semantic::SemanticServiceError::BaseConflict
+                    | crate::semantic::SemanticServiceError::InvalidInput))
+        );
         if let Ok(spent) = spent_usage.lock() {
-            let excess = evertrace_domain::semantic::DerivationQuotaUsage {
-                input_tokens: spent.input_tokens.saturating_sub(reserved.input_tokens),
-                output_tokens: spent.output_tokens.saturating_sub(reserved.output_tokens),
-                calls: spent.calls.saturating_sub(reserved.calls),
-                wall_time_us: spent.wall_time_us.saturating_sub(reserved.wall_time_us),
+            let recorded = if releases_claim {
+                *spent
+            } else {
+                crate::jobs::llm_budget::sub_quota_usage(*spent, reserved)
             };
-            if (excess.calls > 0
-                || excess.input_tokens > 0
-                || excess.output_tokens > 0
-                || excess.wall_time_us > 0)
-                && let Ok(now) = now_us()
-            {
-                self.writer.record_extra_llm_usage(now, excess);
+            if let Ok(now) = now_us() {
+                self.writer.record_extra_llm_usage(now, recorded);
             }
         }
         let outcome = match execution {
@@ -3429,6 +3426,7 @@ impl BackgroundScheduler {
                     command,
                     input_tokens,
                     output_tokens,
+                    calls: 1,
                     wall_time_us,
                     corroborated_atoms: Vec::new(),
                 }
@@ -3453,6 +3451,7 @@ impl BackgroundScheduler {
             command,
             input_tokens,
             output_tokens,
+            calls,
             wall_time_us,
             corroborated_atoms,
         } = match result {
@@ -3493,15 +3492,14 @@ impl BackgroundScheduler {
                     .await;
             }
         };
-        let reserved = crate::jobs::synthesis::claim_reservation(job);
-        let excess = evertrace_domain::semantic::DerivationQuotaUsage {
-            input_tokens: input_tokens.saturating_sub(reserved.input_tokens),
-            output_tokens: output_tokens.saturating_sub(reserved.output_tokens),
-            calls: 0,
-            wall_time_us: wall_time_us.saturating_sub(reserved.wall_time_us),
+        let actual = evertrace_domain::semantic::DerivationQuotaUsage {
+            input_tokens,
+            output_tokens,
+            calls,
+            wall_time_us,
         };
         if let Ok(now) = now_us() {
-            self.writer.record_extra_llm_usage(now, excess);
+            self.writer.record_extra_llm_usage(now, actual);
         }
         let progress = self.commit_source_synthesis(job, command).await?;
         if progress.completed > 0
@@ -5939,6 +5937,16 @@ async fn defer_llm_budget(
     if crate::jobs::llm_budget::quota_allows_additional(llm, usage, reserved) {
         return Ok(false);
     }
+    // An in-flight leased job holds a worst-case reservation that may settle well below budget;
+    // defer claiming without parking this job until the next UTC day.
+    if view.jobs.iter().any(|job| {
+        job.job_id != current.job_id
+            && job.state == JobStatus::Leased
+            && job.model_id.is_some()
+            && is_synthesis_llm_job_kind(&job.kind)
+    }) {
+        return Ok(true);
+    }
     let mut waiting = current.clone();
     waiting.backoff_until_us = Some((at / 86_400_000_000 + 1).saturating_mul(86_400_000_000));
     let command = JournalCommand::new(
@@ -6604,6 +6612,9 @@ impl SynthesisIdle {
         if !config.idle_enabled {
             return None;
         }
+        if episode.lifecycle_status == evertrace_domain::work::EpisodeLifecycle::Closed {
+            return Some(Duration::ZERO);
+        }
         let scope_time = match (episode.repository_instance_id, episode.worktree_instance_id) {
             (Some(repo), Some(tree)) => [
                 (Some(repo), None),
@@ -7056,6 +7067,23 @@ mod idle_tests {
             daily_call_budget: 1,
             ..Default::default()
         };
+        let mut inflight_view =
+            RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap()).unwrap();
+        let mut inflight_job = waiting.clone();
+        inflight_job.job_id = JobId::new_v7();
+        inflight_job.state = JobStatus::Leased;
+        inflight_view.jobs.push(inflight_job);
+        let frontier_before_inflight = inflight_view.frontier;
+        assert!(
+            defer_llm_budget(&handle, &waiting, &inflight_view, &llm, day + 4)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            handle.project().await.unwrap().frontier,
+            frontier_before_inflight,
+            "in-flight leased job must not park queued job until next UTC day"
+        );
         let view = RuntimeSchedulerView::from_snapshot(&handle.project().await.unwrap()).unwrap();
         assert!(
             defer_llm_budget(&handle, &waiting, &view, &llm, day + 4)
@@ -7295,6 +7323,21 @@ mod idle_tests {
         idle.episodes.insert(quiet.episode_id, quiet.clone());
         idle.record((Some(active_repo), None), observation, now);
         idle.record((quiet.repository_instance_id, None), observation, 1);
+
+        // Closed episodes in an active repository are immediately ready when idle dreaming is
+        // enabled, while open episodes in the same repository still respect `idle_after`.
+        let mut closed_in_active = episode();
+        closed_in_active.repository_instance_id = Some(active_repo);
+        closed_in_active.lifecycle_status = evertrace_domain::work::EpisodeLifecycle::Closed;
+        assert_eq!(
+            idle.delay(&closed_in_active, &config, now),
+            Some(Duration::ZERO)
+        );
+        let disabled = evertrace_domain::config::DreamingConfig {
+            idle_enabled: false,
+            ..config.clone()
+        };
+        assert_eq!(idle.delay(&closed_in_active, &disabled, now), None);
         let planner = crate::SynthesisPlanner::new(evertrace_domain::config::LlmConfig::default());
         let planned = planner
             .durable_jobs_for_episodes(

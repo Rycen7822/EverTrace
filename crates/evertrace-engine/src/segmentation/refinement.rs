@@ -516,15 +516,28 @@ pub(crate) async fn execute(
             .as_ref()
             .filter(|_| job.model_id.as_deref() == Some(planner.llm.model.as_str()))
         {
-            match provider
+            let started = std::time::Instant::now();
+            let refined = provider
                 .refine_phase(
                     input.json.clone(),
                     job.budget.max_output_tokens.unwrap_or(0),
                     Duration::from_millis(job.budget.max_wall_time_ms),
                     &admission,
                 )
-                .await
-            {
+                .await;
+            if let Ok((_, used_input, used_output)) = &refined {
+                writer.record_extra_llm_usage(
+                    at,
+                    evertrace_domain::semantic::DerivationQuotaUsage {
+                        input_tokens: *used_input,
+                        output_tokens: *used_output,
+                        calls: 1,
+                        wall_time_us: u64::try_from(started.elapsed().as_micros())
+                            .unwrap_or(u64::MAX),
+                    },
+                );
+            }
+            match refined {
                 Ok((decision, used_input, used_output))
                     if decision.validate(&input.evidence)
                         && used_input <= job.budget.max_input_tokens.unwrap_or(0)

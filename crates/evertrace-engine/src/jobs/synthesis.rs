@@ -2041,14 +2041,16 @@ impl<'a> DailyLlmUsage<'a> {
                     if (job.kind == "semantic_synthesis_v1"
                         && self.run_command == Some(row.command_id))
                         || (self.jobs.contains_key(&job.job_id)
-                            && job.state == JobStatus::Failed
-                            && matches!(
-                                job.terminal.as_deref().map(|t| t.reason),
-                                Some(
-                                    JobTerminalReason::StaleGeneration
-                                        | JobTerminalReason::Unsupported
-                                )
-                            )) =>
+                            && ((job.kind != "semantic_synthesis_v1"
+                                && job.state == JobStatus::Succeeded)
+                                || (job.state == JobStatus::Failed
+                                    && matches!(
+                                        job.terminal.as_deref().map(|t| t.reason),
+                                        Some(
+                                            JobTerminalReason::StaleGeneration
+                                                | JobTerminalReason::Unsupported
+                                        )
+                                    )))) =>
                 {
                     if let Some(count) = self.claims.get_mut(&job.job_id) {
                         *count = count.saturating_sub(1);
@@ -2830,6 +2832,22 @@ mod daily_usage_tests {
             DerivationQuotaUsage::default()
         );
 
+        let same_day_settled = |current: &DurableJob| {
+            let events = vec![
+                row(
+                    JournalPayload::JobLease(evertrace_store::JobLease {
+                        job_id: current.job_id,
+                        target_generation: 1,
+                        attempt: 2,
+                        lease_until_us: DAY_US + 1000,
+                    }),
+                    DAY_US - 2,
+                ),
+                row(JournalPayload::JobState(current.clone()), DAY_US - 1),
+            ];
+            reduce(&events, current, DAY_US - 1)
+        };
+
         // Pre-call failures (StaleGeneration / Unsupported) release same-day reservations.
         let mut stale = terminal;
         stale.terminal = Some(Box::new(JobTerminalAudit {
@@ -2837,22 +2855,28 @@ mod daily_usage_tests {
             reason: JobTerminalReason::StaleGeneration,
             result_ref: None,
         }));
-        let stale_rows = vec![
-            row(
-                JournalPayload::JobLease(evertrace_store::JobLease {
-                    job_id: stale.job_id,
-                    target_generation: 1,
-                    attempt: 2,
-                    lease_until_us: DAY_US + 1000,
-                }),
-                DAY_US - 2,
-            ),
-            row(JournalPayload::JobState(stale.clone()), DAY_US - 1),
-        ];
+        assert_eq!(same_day_settled(&stale), DerivationQuotaUsage::default());
+
+        // Succeeded non-synthesis LLM jobs release their worst-case reservation (actual usage
+        // is tracked separately), whereas semantic_synthesis_v1 requires a paired derivation run.
+        let mut succeeded = stale;
+        succeeded.kind = evertrace_store::SESSION_SEGMENTATION_JOB_KIND.into();
+        succeeded.algorithm_revision = evertrace_store::SESSION_SEGMENTATION_JOB_KIND.into();
+        succeeded.state = JobStatus::Succeeded;
+        succeeded.terminal = Some(Box::new(JobTerminalAudit {
+            outcome: JobTerminalOutcome::Succeeded,
+            reason: JobTerminalReason::Completed,
+            result_ref: None,
+        }));
         assert_eq!(
-            reduce(&stale_rows, &stale, DAY_US - 1),
+            same_day_settled(&succeeded),
             DerivationQuotaUsage::default()
         );
+
+        let mut unpaired_synthesis = succeeded;
+        unpaired_synthesis.kind = KIND.into();
+        unpaired_synthesis.algorithm_revision = KIND.into();
+        assert_eq!(same_day_settled(&unpaired_synthesis), reserved);
     }
 
     #[test]
