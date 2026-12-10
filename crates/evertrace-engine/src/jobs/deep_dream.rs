@@ -12,8 +12,8 @@ use evertrace_domain::{
     procedure::{ProcedureDraft, ProcedurePublicationState, ProcedureRevision},
     revision::RevisionId,
     semantic::{
-        ApplicabilityExpr, Atom, AtomDraft, AtomLifecycleStatus, DerivationQuotaUsage,
-        EpistemicStatus, RevisionProposal, SemanticDigest, SemanticDigestStatus,
+        Atom, AtomDraft, AtomLifecycleStatus, DerivationQuotaUsage, EpistemicStatus,
+        RevisionProposal, SemanticDigest, SemanticDigestStatus,
     },
 };
 use evertrace_store::{
@@ -25,10 +25,9 @@ use evertrace_store::{
 
 use super::SynthesisPlanner;
 use super::asset_extraction::{
-    check_refs_chunked, current_digests_with_seq, normalize_atom_value, normalize_constraint_expr,
-    normalize_procedure_draft,
+    check_refs_chunked, current_digests_with_seq, normalize_atom_value, normalize_procedure_draft,
     reconcile::{MAX_DOMAIN_REFS, MAX_PROPOSAL_SOURCE_REFS, feature_set, lexical_similarity},
-    sanitize_single_line, system_event,
+    sanitize_extracted_applicability, sanitize_single_line, system_event,
 };
 use crate::{
     procedure::ProcedureUsageCurrentView,
@@ -746,16 +745,11 @@ pub(super) fn build_refined_atom_draft(
     }
     let mut value: evertrace_domain::semantic::AtomValue = refined.value.clone().into();
     normalize_atom_value(&mut value);
-    let mut applicability_expr = refined
+    let applicability_expr = refined
         .applicability_expr
         .clone()
+        .map(sanitize_extracted_applicability)
         .unwrap_or_else(|| base.applicability_expr.clone());
-    if let ApplicabilityExpr::Constraint(expr) = &mut applicability_expr {
-        normalize_constraint_expr(expr);
-    }
-    if applicability_expr.validate().is_err() {
-        applicability_expr = base.applicability_expr.clone();
-    }
     let epistemic_status = if refined.atom_kind.is_normative() {
         EpistemicStatus::NotApplicable
     } else if base.epistemic_status == EpistemicStatus::NotApplicable

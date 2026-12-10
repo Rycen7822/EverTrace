@@ -403,6 +403,7 @@ async fn selective_pre_compress_tools(
 fn build_trajectory_input(
     episode: &WorkEpisode,
     entries: &[TrajectoryEntry],
+    repository_name: Option<String>,
 ) -> EpisodeTrajectoryInput {
     let start_ts = entries
         .first()
@@ -423,6 +424,7 @@ fn build_trajectory_input(
     let episode_goal = (!episode.phase_contract.local_goal.trim().is_empty())
         .then(|| episode.phase_contract.local_goal.clone());
     EpisodeTrajectoryInput {
+        repository_name,
         episode_label,
         episode_goal,
         conversation_start_time: start_ts,
@@ -938,6 +940,10 @@ where
         .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput);
     }
 
+    let repository_name = prepared
+        .episode
+        .repository_instance_id
+        .and_then(|id| crate::jobs::asset_extraction::repository_display_name(&current, id));
     let daily = daily_usage(&prior, occurred_at_us);
     let episode_successes = prior
         .iter()
@@ -988,7 +994,11 @@ where
         selective_pre_compress_tools(&mut prepared.entries, provider, max_pre_calls).await;
 
     // Safety proportional scale trim so final JSON fits cleanly under PROVIDER_REQUEST_MAX_BYTES.
-    let mut trajectory = build_trajectory_input(&prepared.episode, &prepared.entries);
+    let mut trajectory = build_trajectory_input(
+        &prepared.episode,
+        &prepared.entries,
+        repository_name.clone(),
+    );
     let mut serialized_len = serde_json::to_vec(&trajectory)
         .map(|b| b.len())
         .unwrap_or(usize::MAX);
@@ -996,7 +1006,7 @@ where
     if serialized_len > FINAL_INPUT_MAX_BYTES {
         let scale = (FINAL_INPUT_MAX_BYTES as f64) / (serialized_len as f64);
         let _ = apply_role_aware_trim(&mut prepared.entries, scale);
-        trajectory = build_trajectory_input(&prepared.episode, &prepared.entries);
+        trajectory = build_trajectory_input(&prepared.episode, &prepared.entries, repository_name);
         serialized_len = serde_json::to_vec(&trajectory)
             .map(|b| b.len())
             .unwrap_or(usize::MAX);

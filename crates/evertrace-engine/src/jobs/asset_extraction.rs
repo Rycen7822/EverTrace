@@ -291,6 +291,101 @@ pub(crate) fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
     compact[..end].trim_end().to_owned()
 }
 
+pub(crate) fn repository_display_name(
+    snapshot: &CurrentFacts,
+    repo_id: evertrace_domain::ids::RepositoryId,
+) -> Option<String> {
+    let row = snapshot.other_row(&evertrace_store::repository::repository_row_id(&repo_id))?;
+    let json = row.payload_json.as_deref()?;
+    let JournalPayload::RepositoryInstanceRecorded(repo) =
+        serde_json::from_str::<JournalPayload>(json).ok()?
+    else {
+        return None;
+    };
+    let trimmed = repo.current_path.trim_end_matches(['/', '\\']);
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(trimmed);
+    let clean = sanitize_single_line(base, 128);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn is_valid_closed_constraint_value(
+    field: evertrace_domain::semantic::ConstraintField,
+    value: &evertrace_domain::semantic::ConstraintValue,
+) -> bool {
+    use evertrace_domain::semantic::{ConstraintField, ConstraintValue};
+    let ConstraintValue::Text(raw) = value else {
+        return false;
+    };
+    match field {
+        ConstraintField::PhaseKind => matches!(
+            raw.as_str(),
+            "orient"
+                | "inspect"
+                | "reproduce"
+                | "diagnose"
+                | "design"
+                | "implement"
+                | "verify"
+                | "execute"
+                | "analyze"
+                | "recover"
+                | "deliver"
+                | "unknown"
+        ),
+        ConstraintField::VerifierState => {
+            matches!(
+                raw.as_str(),
+                "unverified" | "passed" | "failed" | "inconclusive"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_allowed_extracted_constraint(expr: &evertrace_domain::semantic::ConstraintExpr) -> bool {
+    use evertrace_domain::semantic::{ConstraintExpr, ConstraintField};
+    match expr {
+        ConstraintExpr::All { terms } | ConstraintExpr::Any { terms } => {
+            terms.iter().all(is_allowed_extracted_constraint)
+        }
+        ConstraintExpr::Not { term } => is_allowed_extracted_constraint(term),
+        ConstraintExpr::Eq { field, value } => is_valid_closed_constraint_value(*field, value),
+        ConstraintExpr::In { field, values } => values
+            .iter()
+            .all(|value| is_valid_closed_constraint_value(*field, value)),
+        ConstraintExpr::Exists { field } | ConstraintExpr::Changed { field } => {
+            matches!(
+                field,
+                ConstraintField::PhaseKind | ConstraintField::VerifierState
+            )
+        }
+        ConstraintExpr::Transitioned { field, from, to } => {
+            is_valid_closed_constraint_value(*field, from)
+                && is_valid_closed_constraint_value(*field, to)
+        }
+    }
+}
+
+pub(crate) fn sanitize_extracted_applicability(
+    mut expr: evertrace_domain::semantic::ApplicabilityExpr,
+) -> evertrace_domain::semantic::ApplicabilityExpr {
+    use evertrace_domain::semantic::ApplicabilityExpr;
+    if let ApplicabilityExpr::Constraint(inner) = &mut expr {
+        normalize_constraint_expr(inner);
+        if inner.validate().is_err() || !is_allowed_extracted_constraint(inner) {
+            tracing::debug!(
+                target: "evertrace_lifecycle",
+                "downgraded unsupported LLM applicability_expr to always"
+            );
+            return ApplicabilityExpr::Always;
+        }
+    }
+    expr
+}
+
 pub(crate) fn normalize_constraint_expr(expr: &mut evertrace_domain::semantic::ConstraintExpr) {
     use evertrace_domain::semantic::ConstraintExpr;
     match expr {
@@ -390,15 +485,7 @@ fn prepare_drafts(
     for atom in output.atoms.into_iter().take(MAX_ATOMS_PER_EPISODE) {
         let mut value: evertrace_domain::semantic::AtomValue = atom.value.into();
         normalize_atom_value(&mut value);
-        let mut applicability_expr = atom.applicability_expr;
-        if let evertrace_domain::semantic::ApplicabilityExpr::Constraint(expr) =
-            &mut applicability_expr
-        {
-            normalize_constraint_expr(expr);
-        }
-        if applicability_expr.validate().is_err() {
-            applicability_expr = evertrace_domain::semantic::ApplicabilityExpr::Always;
-        }
+        let applicability_expr = sanitize_extracted_applicability(atom.applicability_expr);
         let item_refs = select_supporting_refs(digest, &atom.supporting_refs);
         let draft = AtomDraft {
             kind: atom.atom_kind,
@@ -473,14 +560,27 @@ where
         workstream_id: Some(episode.workstream_id.to_string()),
         ..EventScope::default()
     };
+    let repository_name = episode
+        .repository_instance_id
+        .and_then(|id| repository_display_name(&current, id));
+    let primary_targets = episode
+        .phase_contract
+        .primary_targets
+        .iter()
+        .take(16)
+        .cloned()
+        .collect();
     let input = AssetExtractionInput {
+        repository_name,
         episode_label: episode.phase_contract.phase_label.clone(),
         episode_goal: episode.phase_contract.local_goal.clone(),
+        primary_targets,
         outcome_score: digest.application.outcome_score,
         key_insight: digest.application.key_insight.clone(),
         approach: digest.application.approach.clone(),
         decision_delta: digest.application.decision_delta.clone(),
         failed_routes: digest.application.failed_routes.clone(),
+        outcome_delta: digest.application.outcome_delta.clone(),
         resolved_items: digest.application.resolved_items.clone(),
     };
     drop(current);
@@ -839,6 +939,31 @@ mod tests {
         };
         normalize_constraint_expr(&mut expr);
         assert!(expr.validate().is_ok());
+
+        // Valid closed phase_kind/verifier_state constraints survive sanitization;
+        // free-form or unknown LLM fields downgrade safely to Always.
+        let kept = sanitize_extracted_applicability(ApplicabilityExpr::Constraint(expr.clone()));
+        assert_eq!(kept, ApplicabilityExpr::Constraint(expr));
+
+        for rejected in [
+            ConstraintExpr::Eq {
+                field: ConstraintField::OperationKind,
+                value: ConstraintValue::Text("job_retirement".into()),
+            },
+            ConstraintExpr::Eq {
+                field: ConstraintField::Toolchain,
+                value: ConstraintValue::Text("git".into()),
+            },
+            ConstraintExpr::Eq {
+                field: ConstraintField::PhaseKind,
+                value: ConstraintValue::Text("invented_phase".into()),
+            },
+        ] {
+            assert_eq!(
+                sanitize_extracted_applicability(ApplicabilityExpr::Constraint(rejected)),
+                ApplicabilityExpr::Always
+            );
+        }
     }
 
     #[test]
