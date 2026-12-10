@@ -1312,18 +1312,10 @@ impl McpActionService {
                         continue;
                     }
                     let d = &proc_rev.draft;
-                    let summary = super::read::format_procedure_presentation(
-                        Some(d),
-                        Some(proc_rev.created_at_us),
-                        "APPLY",
+                    let summary = super::read::format_draft_procedure_presentation(
+                        d,
+                        proc_rev.created_at_us,
                         "passive_recall",
-                        false,
-                        false,
-                        &d.actions.avoid,
-                        &d.when.excludes,
-                        &d.pitfalls,
-                        Some(&d.actions),
-                        Some(&d.done),
                     )
                     .ok()
                     .and_then(|v| serde_json::to_string(&v).ok())

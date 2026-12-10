@@ -22,10 +22,10 @@
   {% if scope.kind == 'repository' %}
   <fieldset class="edit-form-stack" data-procedure-seed-content hidden>
     <legend>主题方法种子（人定框、后台持续补全）</legend>
-    <div class="inline-actions" data-seed-presets>
-      <button type="button" class="button" data-seed-preset="build">模板：构建与测试</button>
-      <button type="button" class="button" data-seed-preset="deploy">模板：本地发布与运维</button>
-      <button type="button" class="button" data-seed-preset="debug">模板：高频排障清单</button>
+    <div class="review-decision-bar" data-seed-presets>
+      <button type="button" class="button button-sm" data-seed-preset="build">模板：构建与测试</button>
+      <button type="button" class="button button-sm" data-seed-preset="deploy">模板：本地发布与运维</button>
+      <button type="button" class="button button-sm" data-seed-preset="debug">模板：高频排障清单</button>
     </div>
     <label>方法类型
       <select name="procedure_kind">

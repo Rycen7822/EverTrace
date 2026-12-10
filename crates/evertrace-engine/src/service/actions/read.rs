@@ -964,13 +964,13 @@ impl McpActionService {
                         let presentation = format_procedure_presentation(
                             rev.map(|r| &r.draft),
                             rev.map(|r| r.created_at_us),
-                            if apply { "APPLY" } else { "DEFER" },
-                            item.reason,
-                            guardrail_only,
-                            true,
-                            &item.avoid,
-                            &item.excludes,
-                            &item.pitfalls,
+                            ProcedurePresentationMeta {
+                                decision: if apply { "APPLY" } else { "DEFER" },
+                                reason: item.reason,
+                                guardrail_only,
+                                usage_tracked: true,
+                            },
+                            (&item.avoid, &item.excludes, &item.pitfalls),
                             (apply && !guardrail_only)
                                 .then_some(&item.actions)
                                 .and_then(Option::as_ref),
@@ -1000,19 +1000,10 @@ impl McpActionService {
                     }
                 } else {
                     for rev in procedure_view.untracked_search_revisions(&context, &revision_list) {
-                        let d = &rev.draft;
-                        let presentation = format_procedure_presentation(
-                            Some(d),
-                            Some(rev.created_at_us),
-                            "APPLY",
+                        let presentation = format_draft_procedure_presentation(
+                            &rev.draft,
+                            rev.created_at_us,
                             "scope_matched_untracked",
-                            false,
-                            false,
-                            &d.actions.avoid,
-                            &d.when.excludes,
-                            &d.pitfalls,
-                            Some(&d.actions),
-                            Some(&d.done),
                         )
                         .map_err(|_| McpServiceError::Store)?;
                         let text = serde_json::to_string(&presentation)
@@ -2527,17 +2518,38 @@ fn trim_authorized_bucketed(
     *authorized = kept;
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ProcedurePresentationMeta<'a> {
+    pub decision: &'a str,
+    pub reason: &'a str,
+    pub guardrail_only: bool,
+    pub usage_tracked: bool,
+}
+
+pub(super) fn format_draft_procedure_presentation(
+    draft: &evertrace_domain::procedure::ProcedureDraft,
+    updated_at_us: i64,
+    reason: &str,
+) -> Result<serde_json::Value, serde_json::Error> {
+    format_procedure_presentation(
+        Some(draft),
+        Some(updated_at_us),
+        ProcedurePresentationMeta {
+            decision: "APPLY",
+            reason,
+            guardrail_only: false,
+            usage_tracked: false,
+        },
+        (&draft.actions.avoid, &draft.when.excludes, &draft.pitfalls),
+        Some(&draft.actions),
+        Some(&draft.done),
+    )
+}
+
 pub(super) fn format_procedure_presentation(
     draft: Option<&evertrace_domain::procedure::ProcedureDraft>,
     updated_at_us: Option<i64>,
-    decision: &str,
-    reason: &str,
-    guardrail_only: bool,
-    usage_tracked: bool,
-    avoid: &[String],
-    excludes: &[String],
-    pitfalls: &[String],
+    meta: ProcedurePresentationMeta<'_>,
+    (avoid, excludes, pitfalls): (&[String], &[String], &[String]),
     actions: Option<&evertrace_domain::procedure::ProcedureActions>,
     done: Option<&evertrace_domain::procedure::ProcedureDone>,
 ) -> Result<serde_json::Value, serde_json::Error> {
@@ -2571,10 +2583,16 @@ pub(super) fn format_procedure_presentation(
             presentation.insert("when".into(), serde_json::Value::Object(when));
         }
     }
-    presentation.insert("decision".into(), serde_json::json!(decision));
-    presentation.insert("reason".into(), serde_json::json!(reason));
-    presentation.insert("guardrail_only".into(), serde_json::json!(guardrail_only));
-    presentation.insert("usage_tracked".into(), serde_json::json!(usage_tracked));
+    presentation.insert("decision".into(), serde_json::json!(meta.decision));
+    presentation.insert("reason".into(), serde_json::json!(meta.reason));
+    presentation.insert(
+        "guardrail_only".into(),
+        serde_json::json!(meta.guardrail_only),
+    );
+    presentation.insert(
+        "usage_tracked".into(),
+        serde_json::json!(meta.usage_tracked),
+    );
     presentation.insert("avoid".into(), serde_json::to_value(avoid)?);
     presentation.insert("excludes".into(), serde_json::to_value(excludes)?);
     presentation.insert("pitfalls".into(), serde_json::to_value(pitfalls)?);
@@ -2943,18 +2961,10 @@ mod grounded_window_tests {
         };
         let matched = view.untracked_search_revisions(&ctx, &[rev_id.to_string()]);
         assert_eq!(matched.len(), 1);
-        let json = format_procedure_presentation(
-            Some(&matched[0].draft),
-            Some(matched[0].created_at_us),
-            "APPLY",
+        let json = format_draft_procedure_presentation(
+            &matched[0].draft,
+            matched[0].created_at_us,
             "scope_matched_untracked",
-            false,
-            false,
-            &draft.actions.avoid,
-            &draft.when.excludes,
-            &draft.pitfalls,
-            Some(&draft.actions),
-            Some(&draft.done),
         )
         .unwrap();
         assert_eq!(json["title"], "EverTrace local release deploy");

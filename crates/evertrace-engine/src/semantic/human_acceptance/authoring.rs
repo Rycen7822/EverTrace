@@ -85,38 +85,26 @@ impl HumanAcceptanceService {
             .canonical(id, revision)
             .ok_or(HumanGovernanceError::InvalidInput)?;
         let (instance, prefix, manifest) = intent.capture_identity();
-        let record = format!("{prefix}-{id}-{revision}");
+        let record_name = format!("{prefix}-{id}-{revision}");
         let capture_scope = AcceptanceCaptureScope {
             task_id: scope.task_id(),
             repository_id: scope.repository_id(),
             worktree_id: scope.worktree_id(),
         };
-        let input = human_capture_input(
+        let Some(verified) = capture_verified_human_input(
+            runtime,
+            command_id,
             (id, revision),
             &canonical,
-            &record,
+            &record_name,
             capture_scope,
             (instance, manifest),
-        )?;
-        let data_dir = runtime
-            .data_dir()
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let fence = MaintenanceFence::open(data_dir).map_err(|_| HumanGovernanceError::Store)?;
-        let _maintenance = fence.shared().map_err(|_| HumanGovernanceError::Store)?;
-        let cas =
-            CasStore::open(runtime.cas_dir.clone()).map_err(|_| HumanGovernanceError::Store)?;
-        let key = DeviceKeyStore::new(runtime.device_key_dir.clone())
-            .load()
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let record = prepare_direct_record(runtime, &cas, &key, input, command_id)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let verified =
-            verify_capture_record(&record, &cas).map_err(|_| HumanGovernanceError::Store)?;
-        if !HumanAtomAuthoring::exact_capture(&verified.receipt) {
+        )?
+        else {
             return Ok(HumanActionOutcome::Unavailable {
                 reason: "authoring_source_not_exact",
             });
-        }
+        };
         let Some(batch) = self.web_authoring_command(
             &snapshot,
             &view,
@@ -128,29 +116,10 @@ impl HumanAcceptanceService {
         else {
             return Ok(conflict());
         };
-        let outcome = match self
-            .writer
-            .commit_if_frontier(batch, now_us()?, frontier)
-            .await
-        {
-            Ok(_) => {
-                let previous = self
-                    .writer
-                    .committed_command(command_id)
-                    .await
-                    .map_err(|_| HumanGovernanceError::Store)?
-                    .ok_or(HumanGovernanceError::Store)?;
-                authoring_result(&previous, id, intent.target(), Some(&intent))
-                    .map(|(_, result)| result)
-                    .ok_or(HumanGovernanceError::Store)?
-            }
-            Err(
-                crate::WriterActorError::StaleFrontier
-                | crate::WriterActorError::IdempotencyConflict,
-            ) => conflict(),
-            Err(_) => return Err(HumanGovernanceError::Store),
-        };
-        Ok(outcome)
+        self.commit_authored_batch(batch, command_id, frontier, |previous| {
+            authoring_result(previous, id, intent.target(), Some(&intent)).map(|(_, out)| out)
+        })
+        .await
     }
 
     pub async fn submit_web_procedure_seed(
@@ -171,24 +140,35 @@ impl HumanAcceptanceService {
         let command_id = CommandId::from_uuid(request.as_uuid())
             .map_err(|_| HumanGovernanceError::InvalidInput)?;
         let id = authored_proposal_id(command_id)?;
+        let repo_scope = evertrace_domain::semantic::HumanCreationScope::Repository {
+            repository_instance_id: intent.repository_instance_id,
+        };
         if let Some(previous) = self
             .writer
             .committed_command(command_id)
             .await
             .map_err(|_| HumanGovernanceError::Store)?
         {
-            let rev = previous.payloads.iter().find_map(|p| match p {
-                JournalPayload::RevisionProposalRecorded(prop) if prop.proposal_id == id => {
-                    Some(prop.proposal_revision_id.to_string())
-                }
-                _ => None,
-            });
-            return Ok(match rev {
-                Some(current_revision_ref) => HumanActionOutcome::NoDelta {
-                    current_revision_ref,
+            return Ok(
+                match self
+                    .authoring_outcome(
+                        service,
+                        &previous,
+                        id,
+                        HumanAuthoringTarget::Create(repo_scope),
+                        None,
+                    )
+                    .await?
+                {
+                    HumanActionOutcome::Applied {
+                        current_revision_ref,
+                        ..
+                    } => HumanActionOutcome::NoDelta {
+                        current_revision_ref,
+                    },
+                    _ => conflict(),
                 },
-                None => conflict(),
-            });
+            );
         }
         let snapshot = self
             .writer
@@ -198,20 +178,19 @@ impl HumanAcceptanceService {
             )
             .await
             .map_err(|_| HumanGovernanceError::Store)?;
-        if snapshot.frontier != frontier {
-            return Ok(conflict());
-        }
-        let repo_scope = evertrace_domain::semantic::HumanCreationScope::Repository {
-            repository_instance_id: intent.repository_instance_id,
-        };
-        if !service
-            .web_creation_scope_accessible(&snapshot, repo_scope)
-            .await?
+        if snapshot.frontier != frontier
+            || !service
+                .web_creation_scope_accessible(&snapshot, repo_scope)
+                .await?
         {
             return Ok(conflict());
         }
-        let dummy_source = evertrace_domain::ids::SourceObservationId::from_digest([0u8; 32]);
-        if intent.draft(dummy_source).is_none() {
+        if intent
+            .draft(evertrace_domain::ids::SourceObservationId::from_digest(
+                [0u8; 32],
+            ))
+            .is_none()
+        {
             return Ok(HumanActionOutcome::Unavailable {
                 reason: "invalid_procedure_seed",
             });
@@ -226,7 +205,9 @@ impl HumanAcceptanceService {
             repository_id: Some(intent.repository_instance_id),
             worktree_id: None,
         };
-        let input = human_capture_input(
+        let Some(verified) = capture_verified_human_input(
+            runtime,
+            command_id,
             (id, revision),
             &canonical,
             &record_name,
@@ -235,28 +216,12 @@ impl HumanAcceptanceService {
                 "human-procedure-seed",
                 evertrace_domain::semantic::HUMAN_PROCEDURE_SEED_MANIFEST,
             ),
-        )?;
-        let data_dir = runtime
-            .data_dir()
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let fence = MaintenanceFence::open(data_dir).map_err(|_| HumanGovernanceError::Store)?;
-        let _maintenance = fence.shared().map_err(|_| HumanGovernanceError::Store)?;
-        let cas =
-            CasStore::open(runtime.cas_dir.clone()).map_err(|_| HumanGovernanceError::Store)?;
-        let key = DeviceKeyStore::new(runtime.device_key_dir.clone())
-            .load()
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let record = prepare_direct_record(runtime, &cas, &key, input, command_id)
-            .map_err(|_| HumanGovernanceError::Store)?;
-        let verified =
-            verify_capture_record(&record, &cas).map_err(|_| HumanGovernanceError::Store)?;
-        if !HumanAtomAuthoring::exact_capture(&verified.receipt)
-            || !intent.capture_matches(id, revision, &verified.receipt, &verified.observation)
-        {
+        )?
+        .filter(|v| intent.capture_matches(id, revision, &v.receipt, &v.observation)) else {
             return Ok(HumanActionOutcome::Unavailable {
                 reason: "authoring_source_not_exact",
             });
-        }
+        };
         let source = verified.observation.source_observation_id;
         let Some(draft) = intent.draft(source) else {
             return Ok(HumanActionOutcome::Unavailable {
@@ -265,82 +230,102 @@ impl HumanAcceptanceService {
         };
         let view = SemanticCurrentView::from_snapshot(&snapshot)
             .map_err(|_| HumanGovernanceError::Store)?;
-        let context = ProposalCommandContext {
-            command_id: verified.body.command_id,
-            occurred_at_us: verified.receipt.recorded_at_us,
-            effective_config_hash: self.effective_config_hash,
-            algorithm_revision: ALGORITHM_REVISION.into(),
-        };
-        let payload = evertrace_domain::semantic::ProcedureProposalPayload::Create { draft };
         let req = SubmitProposalRequest {
             target_kind: ProposalTargetKind::Procedure,
             target_id: None,
             base_revision_id: None,
             operation: ProposalOperation::Create,
             evidence_refs: vec![source.to_string()],
-            payload: ProposalPayload::Procedure(Box::new(payload)),
+            payload: ProposalPayload::Procedure(Box::new(
+                evertrace_domain::semantic::ProcedureProposalPayload::Create { draft },
+            )),
             source_cohort_refs: vec![source.to_string()],
             eligibility: ProposalEligibility::ManualRequired,
             created_by: ProposalCreatedBy::User,
         };
-        let ProposalResolution::Revision { value, command } = RevisionProposalService
-            .submit_with_identity(&view, context, req, id, revision)
-            .map_err(|_| HumanGovernanceError::Store)?
+        let Some(batch) =
+            self.build_authored_command(&snapshot, &view, (id, revision), req, &verified)?
         else {
             return Ok(conflict());
         };
-        if matches!(
-            deletion_admission(&snapshot, &view, &value)?,
-            ObjectDeletionCandidateAdmission::FixedSuppression
-        ) {
-            return Ok(conflict());
-        }
-        let mut events = capture_event_drafts(
-            &verified,
-            None,
-            self.effective_config_hash,
-            ALGORITHM_REVISION,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
-        events.extend_from_slice(command.events());
-        let batch = JournalCommand::new(command.command_id(), events)
-            .map_err(|_| HumanGovernanceError::Store)?;
+        self.commit_authored_batch(batch, command_id, frontier, |previous| {
+            authoring_result(previous, id, HumanAuthoringTarget::Create(repo_scope), None)
+                .map(|(_, out)| out)
+        })
+        .await
+    }
+
+    async fn commit_authored_batch<F>(
+        &self,
+        batch: JournalCommand,
+        command_id: CommandId,
+        frontier: u64,
+        extract: F,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError>
+    where
+        F: FnOnce(&evertrace_store::CommittedCommand) -> Option<HumanActionOutcome>,
+    {
         match self
             .writer
             .commit_if_frontier(batch, now_us()?, frontier)
             .await
         {
             Ok(_) => {
-                let committed = self
+                let previous = self
                     .writer
                     .committed_command(command_id)
                     .await
                     .map_err(|_| HumanGovernanceError::Store)?
                     .ok_or(HumanGovernanceError::Store)?;
-                let audit_event_ref = committed
-                    .payloads
-                    .iter()
-                    .zip(&committed.event_ids)
-                    .find_map(|(p, ev)| match p {
-                        JournalPayload::RevisionProposalRecorded(prop)
-                            if prop.proposal_id == id =>
-                        {
-                            Some(ev.clone())
-                        }
-                        _ => None,
-                    })
-                    .ok_or(HumanGovernanceError::Store)?;
-                Ok(HumanActionOutcome::Applied {
-                    current_revision_ref: revision.to_string(),
-                    audit_event_ref,
-                })
+                extract(&previous).ok_or(HumanGovernanceError::Store)
             }
             Err(
                 crate::WriterActorError::StaleFrontier
                 | crate::WriterActorError::IdempotencyConflict,
-            ) => Ok(conflict()),
+            ) => Ok(HumanActionOutcome::Conflict {
+                current_revision_ref: None,
+            }),
             Err(_) => Err(HumanGovernanceError::Store),
         }
+    }
+
+    fn build_authored_command(
+        &self,
+        snapshot: &ProjectionSnapshot,
+        view: &SemanticCurrentView,
+        (id, revision): (RevisionProposalId, RevisionId),
+        request: SubmitProposalRequest,
+        verified: &crate::capture::VerifiedCapture,
+    ) -> Result<Option<JournalCommand>, HumanGovernanceError> {
+        let context = ProposalCommandContext {
+            command_id: verified.body.command_id,
+            occurred_at_us: verified.receipt.recorded_at_us,
+            effective_config_hash: self.effective_config_hash,
+            algorithm_revision: ALGORITHM_REVISION.into(),
+        };
+        let ProposalResolution::Revision { value, command } = RevisionProposalService
+            .submit_with_identity(view, context, request, id, revision)
+            .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Ok(None);
+        };
+        if matches!(
+            deletion_admission(snapshot, view, &value)?,
+            ObjectDeletionCandidateAdmission::FixedSuppression
+        ) {
+            return Ok(None);
+        }
+        let mut events = capture_event_drafts(
+            verified,
+            None,
+            self.effective_config_hash,
+            ALGORITHM_REVISION,
+        )
+        .map_err(|_| HumanGovernanceError::Store)?;
+        events.extend_from_slice(command.events());
+        JournalCommand::new(command.command_id(), events)
+            .map(Some)
+            .map_err(|_| HumanGovernanceError::Store)
     }
 
     pub async fn reviewed_web_authoring_outcome(
@@ -415,12 +400,6 @@ impl HumanAcceptanceService {
         else {
             return Err(HumanGovernanceError::Store);
         };
-        let context = ProposalCommandContext {
-            command_id: verified.body.command_id,
-            occurred_at_us: verified.receipt.recorded_at_us,
-            effective_config_hash: self.effective_config_hash,
-            algorithm_revision: ALGORITHM_REVISION.into(),
-        };
         let request = SubmitProposalRequest {
             target_kind: ProposalTargetKind::Atom,
             target_id: base.map(|base| ProposalTargetId::Atom(base.atom_id)),
@@ -432,30 +411,39 @@ impl HumanAcceptanceService {
             eligibility: ProposalEligibility::ManualRequired,
             created_by: ProposalCreatedBy::User,
         };
-        let ProposalResolution::Revision { value, command } = RevisionProposalService
-            .submit_with_identity(view, context, request, id, revision)
-            .map_err(|_| HumanGovernanceError::Store)?
-        else {
-            return Ok(None);
-        };
-        if matches!(
-            deletion_admission(snapshot, view, &value)?,
-            ObjectDeletionCandidateAdmission::FixedSuppression
-        ) {
-            return Ok(None);
-        }
-        let mut events = capture_event_drafts(
-            verified,
-            None,
-            self.effective_config_hash,
-            ALGORITHM_REVISION,
-        )
-        .map_err(|_| HumanGovernanceError::Store)?;
-        events.extend_from_slice(command.events());
-        JournalCommand::new(command.command_id(), events)
-            .map(Some)
-            .map_err(|_| HumanGovernanceError::Store)
+        self.build_authored_command(snapshot, view, (id, revision), request, verified)
     }
+}
+
+fn capture_verified_human_input(
+    runtime: &evertrace_capture::RuntimeSnapshot,
+    command_id: CommandId,
+    (id, revision): (RevisionProposalId, RevisionId),
+    canonical: &str,
+    record_name: &str,
+    capture_scope: AcceptanceCaptureScope,
+    identity: (&str, &str),
+) -> Result<Option<crate::capture::VerifiedCapture>, HumanGovernanceError> {
+    let input = human_capture_input(
+        (id, revision),
+        canonical,
+        record_name,
+        capture_scope,
+        identity,
+    )?;
+    let data_dir = runtime
+        .data_dir()
+        .map_err(|_| HumanGovernanceError::Store)?;
+    let fence = MaintenanceFence::open(data_dir).map_err(|_| HumanGovernanceError::Store)?;
+    let _maintenance = fence.shared().map_err(|_| HumanGovernanceError::Store)?;
+    let cas = CasStore::open(runtime.cas_dir.clone()).map_err(|_| HumanGovernanceError::Store)?;
+    let key = DeviceKeyStore::new(runtime.device_key_dir.clone())
+        .load()
+        .map_err(|_| HumanGovernanceError::Store)?;
+    let record = prepare_direct_record(runtime, &cas, &key, input, command_id)
+        .map_err(|_| HumanGovernanceError::Store)?;
+    let verified = verify_capture_record(&record, &cas).map_err(|_| HumanGovernanceError::Store)?;
+    Ok(HumanAtomAuthoring::exact_capture(&verified.receipt).then_some(verified))
 }
 
 fn authoring_base(view: &SemanticCurrentView, target: HumanAuthoringTarget) -> Option<&Atom> {
@@ -521,11 +509,34 @@ fn authoring_result<'a>(
             let JournalPayload::RevisionProposalRecorded(proposal) = payload else {
                 return None;
             };
-            let intent = HumanAtomAuthoring::from_pending(proposal)?;
-            (proposal.proposal_id == id
-                && intent.target() == target
-                && expected.is_none_or(|value| *value == intent))
-            .then(|| {
+            let matches = if let Some(intent) = HumanAtomAuthoring::from_pending(proposal) {
+                proposal.proposal_id == id
+                    && intent.target() == target
+                    && expected.is_none_or(|value| *value == intent)
+            } else {
+                expected.is_none()
+                    && proposal.proposal_id == id
+                    && proposal.created_by == ProposalCreatedBy::User
+                    && matches!(
+                        (&proposal.payload, target),
+                        (
+                            ProposalPayload::Procedure(pl),
+                            HumanAuthoringTarget::Create(
+                                evertrace_domain::semantic::HumanCreationScope::Repository {
+                                    repository_instance_id,
+                                }
+                            )
+                        ) if matches!(
+                            pl.as_ref(),
+                            evertrace_domain::semantic::ProcedureProposalPayload::Create { draft }
+                                if draft.scope
+                                    == evertrace_domain::procedure::ProcedureScope::Repository {
+                                        repository_id: repository_instance_id,
+                                    }
+                        )
+                    )
+            };
+            matches.then(|| {
                 (
                     proposal.as_ref(),
                     HumanActionOutcome::Applied {

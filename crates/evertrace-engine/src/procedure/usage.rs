@@ -539,6 +539,15 @@ impl ProcedureUsageCurrentView {
         Ok(select_route_result(candidates))
     }
 
+    fn active_publication(&self, id: RevisionId) -> Option<ProcedurePublicationState> {
+        let state = self.publications.get(&id)?.0.to_state;
+        matches!(
+            state,
+            ProcedurePublicationState::ActiveProbationary | ProcedurePublicationState::ActiveStable
+        )
+        .then_some(state)
+    }
+
     pub(crate) fn untracked_search_revisions(
         &self,
         context: &SearchContext,
@@ -560,14 +569,8 @@ impl ProcedureUsageCurrentView {
             .filter_map(|(rank, value)| {
                 let id = value.parse::<RevisionId>().ok()?;
                 let revision = self.current_procedure_by_revision(id)?;
-                let publication = self.publications.get(&id)?.0.to_state;
-                if !scope_matches(revision.draft.scope, context)
-                    || !matches!(
-                        publication,
-                        ProcedurePublicationState::ActiveProbationary
-                            | ProcedurePublicationState::ActiveStable
-                    )
-                {
+                let publication = self.active_publication(id)?;
+                if !scope_matches(revision.draft.scope, context) {
                     return None;
                 }
                 if matches!(revision.draft.scope, ProcedureScope::Global)
@@ -608,14 +611,7 @@ impl ProcedureUsageCurrentView {
             .filter_map(|rev_str| {
                 let id = rev_str.parse::<RevisionId>().ok()?;
                 let rev = self.current_procedure_by_revision(id)?;
-                let pub_state = self.publications.get(&id)?.0.to_state;
-                if !matches!(
-                    pub_state,
-                    ProcedurePublicationState::ActiveProbationary
-                        | ProcedurePublicationState::ActiveStable
-                ) {
-                    return None;
-                }
+                let pub_state = self.active_publication(id)?;
                 let overlap = rev
                     .draft
                     .evidence_refs
