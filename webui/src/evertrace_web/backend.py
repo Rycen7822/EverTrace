@@ -665,7 +665,7 @@ class Backend:
                     raise BackendError("invalid_input")
                 after = item.get("after")
                 if after is not None:
-                    if (not isinstance(after, str) or not 0 < len(after.encode()) <= 512
+                    if (not isinstance(after, str) or not 0 < len(after.encode()) <= 544
                         or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in after)
                         or frontier is None or identity is None):
                         raise BackendError("invalid_input")

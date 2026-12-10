@@ -680,6 +680,7 @@ mod tests {
         else {
             panic!("expected page1");
         };
+        assert!(page1.validate());
         assert_eq!(page1.matching_count, Some(3));
         assert_eq!(
             page1
@@ -702,6 +703,7 @@ mod tests {
         else {
             panic!("expected page2");
         };
+        assert!(page2.validate());
         assert_eq!(
             page2
                 .records
@@ -722,6 +724,7 @@ mod tests {
         else {
             panic!("expected imported page");
         };
+        assert!(imported_page.validate());
         assert_eq!(imported_page.matching_count, Some(1));
         assert_eq!(imported_page.records[0].session_id, "sess-b");
     }

@@ -2328,7 +2328,7 @@ impl MetadataReadQuery {
                 query.validate().is_ok()
                     && after.as_ref().is_none_or(|key| {
                         !key.is_empty()
-                            && key.len() <= 512
+                            && key.len() <= 544
                             && !key.chars().any(char::is_control)
                             && batch.expected_frontier.is_some()
                             && batch.expected_data_identity.is_some()

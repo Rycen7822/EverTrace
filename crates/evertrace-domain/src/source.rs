@@ -134,6 +134,19 @@ pub struct SourceCatalogEntry {
 }
 
 impl SourceCatalogEntry {
+    pub fn sort_updated_at_us(&self) -> i64 {
+        self.ended_at_us
+            .into_iter()
+            .chain(self.file_mtime_us.filter(|&v| v > 0))
+            .max()
+            .or(self.started_at_us)
+            .unwrap_or(0)
+    }
+
+    pub fn page_cursor(&self) -> String {
+        format!("{}:{}", self.sort_updated_at_us(), self.key)
+    }
+
     pub fn validate(&self) -> bool {
         let text = |value: &str, limit| {
             !value.is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
@@ -203,14 +216,22 @@ impl SourceMetadataPage {
                 (_, reference) => reference.is_none(),
             }
             && self.records.iter().all(SourceCatalogEntry::validate)
-            && self
-                .records
-                .windows(2)
-                .all(|pair| pair[0].key < pair[1].key)
-            && self
-                .next
-                .as_ref()
-                .is_none_or(|key| self.records.last().is_some_and(|row| &row.key == key))
+            && self.records.windows(2).all(|pair| {
+                let left = (
+                    std::cmp::Reverse(pair[0].sort_updated_at_us()),
+                    pair[0].key.as_str(),
+                );
+                let right = (
+                    std::cmp::Reverse(pair[1].sort_updated_at_us()),
+                    pair[1].key.as_str(),
+                );
+                left < right
+            })
+            && self.next.as_ref().is_none_or(|cursor| {
+                self.records
+                    .last()
+                    .is_some_and(|row| row.page_cursor() == *cursor)
+            })
     }
 }
 
