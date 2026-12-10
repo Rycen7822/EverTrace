@@ -617,6 +617,7 @@ pub(crate) struct AssetExtractionOutcome {
 pub(crate) async fn execute<F, Fut>(
     writer: &crate::WriterHandle,
     planner: &SynthesisPlanner,
+    embedding: &evertrace_domain::config::EmbeddingConfig,
     current: CurrentFacts,
     job: &DurableJob,
     occurred_at_us: i64,
@@ -728,15 +729,27 @@ where
         let pre_view =
             SemanticCurrentView::from_rows(pre_fresh.frontier(), pre_fresh.other_rows())?;
         let pool = collect_repo_candidates(&pre_fresh, &pre_view, repo_id);
+        let semantic_rank_maps = semantic_candidate_ranks(
+            writer,
+            embedding,
+            &pre_fresh,
+            repo_id,
+            &prepared_drafts,
+            &pool,
+        )
+        .await;
         drop(pre_fresh);
 
         let mut groups = Vec::new();
         for (idx, draft) in prepared_drafts.iter().enumerate() {
-            let offered_for_draft: Vec<(String, CandidateEntry, f64)> =
-                rank_candidates(draft, &pool)
-                    .into_iter()
-                    .map(|(cand, score)| (cand.candidate_id.clone(), cand.clone(), score))
-                    .collect();
+            let offered_for_draft: Vec<(String, CandidateEntry, f64)> = rank_candidates(
+                draft,
+                &pool,
+                semantic_rank_maps.get(idx).and_then(Option::as_ref),
+            )
+            .into_iter()
+            .map(|(cand, score)| (cand.candidate_id.clone(), cand.clone(), score))
+            .collect();
             if !offered_for_draft.is_empty() {
                 groups.push(AssetReconcileDraftGroup {
                     draft: draft.to_reconcile_draft(idx, episode_time_us),
@@ -769,13 +782,22 @@ where
                     total_wall_time_us = total_wall_time_us.saturating_add(rec.wall_time_us);
                     reconcile_ops = rec.output.ops;
                 }
+                Err(err) if !matches!(err, ProviderError::Schema) => {
+                    tracing::warn!(
+                        target: "evertrace_lifecycle",
+                        digest = %digest_id,
+                        error = ?err,
+                        "asset reconcile failed with retryable error; aborting write to prevent duplicates"
+                    );
+                    return Err(crate::semantic::SemanticServiceError::BaseConflict);
+                }
                 Err(err) => {
                     reconcile_failed = true;
                     tracing::warn!(
                         target: "evertrace_lifecycle",
                         digest = %digest_id,
                         error = ?err,
-                        "asset reconcile provider call failed; using conservative fallback"
+                        "asset reconcile returned invalid schema; using conservative fallback"
                     );
                 }
             }
@@ -849,6 +871,68 @@ where
         wall_time_us: total_wall_time_us,
         corroborated_atoms,
     })
+}
+
+async fn semantic_candidate_ranks(
+    writer: &crate::WriterHandle,
+    embedding: &evertrace_domain::config::EmbeddingConfig,
+    snapshot: &CurrentFacts,
+    repo_id: evertrace_domain::ids::RepositoryId,
+    drafts: &[PreparedDraft],
+    pool: &[CandidateEntry],
+) -> Vec<Option<BTreeMap<String, usize>>> {
+    if !embedding.enabled || drafts.is_empty() || pool.is_empty() {
+        return vec![None; drafts.len()];
+    }
+    let Ok(provider) = crate::provider::EmbeddingProvider::new(embedding) else {
+        return vec![None; drafts.len()];
+    };
+    let batch_cap = usize::from(provider.batch_size()).max(1);
+    let queries: Vec<String> = drafts
+        .iter()
+        .take(batch_cap)
+        .map(PreparedDraft::search_text)
+        .collect();
+    let budget = provider.timeout().min(Duration::from_secs(6));
+    let Ok(Ok(vectors)) = tokio::time::timeout(budget, provider.embed(&queries)).await else {
+        return vec![None; drafts.len()];
+    };
+    let mut row_to_candidate = BTreeMap::new();
+    for row in snapshot.other_data_rows() {
+        if matches!(
+            row.object_kind.as_deref(),
+            Some("atom_revision" | "revision_proposal_revision")
+        ) && let Some(obj_id) = row.object_id.as_deref()
+        {
+            row_to_candidate.insert(format!("search:object:{}", row.row_id), obj_id.to_owned());
+        }
+    }
+    let filter = evertrace_store::SearchHardFilter {
+        repository_id: Some(repo_id.to_string()),
+        ..evertrace_store::SearchHardFilter::default()
+    };
+    let zvec_filter = evertrace_store::search::zvec_scope_filter(&filter);
+    let model = provider.model().to_owned();
+    let mut out = vec![None; drafts.len()];
+    for (idx, vector) in vectors.into_iter().enumerate() {
+        let Ok(hits) = writer
+            .read_handle()
+            .search_vectors(model.clone(), vector, zvec_filter.clone(), 16)
+            .await
+        else {
+            continue;
+        };
+        let mut ranks = BTreeMap::new();
+        for (rank, hit) in hits.into_iter().enumerate() {
+            if let Some(cid) = row_to_candidate.get(&hit.row_id) {
+                ranks.entry(cid.clone()).or_insert(rank);
+            }
+        }
+        if !ranks.is_empty() {
+            out[idx] = Some(ranks);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1174,7 +1258,7 @@ mod tests {
             )),
             source_refs: vec!["obs:0002".into()],
         };
-        let ranked = rank_candidates(&refined_draft, std::slice::from_ref(&cand_entry));
+        let ranked = rank_candidates(&refined_draft, std::slice::from_ref(&cand_entry), None);
         assert_eq!(ranked.len(), 1);
         assert!(ranked[0].1 >= MIN_CANDIDATE_SIMILARITY);
 
@@ -1387,7 +1471,8 @@ mod tests {
             )),
             source_refs: vec!["obs:0003".into()],
         };
-        let small_pool = rank_candidates(&different_wording, std::slice::from_ref(&cand_entry));
+        let small_pool =
+            rank_candidates(&different_wording, std::slice::from_ref(&cand_entry), None);
         assert_eq!(small_pool.len(), 1);
     }
 
@@ -1616,5 +1701,106 @@ mod tests {
             default_procedure_constraint_expr(true)
         );
         draft.validate().unwrap();
+    }
+
+    #[test]
+    fn hybrid_reconcile_ranker_recalls_zero_lexical_overlap_semantic_candidate() {
+        let repo = RepositoryId::new_v7();
+        let make_cand = |id: &str, text: &str| reconcile::CandidateEntry {
+            candidate_id: id.into(),
+            source: "active_atom",
+            asset_kind: "atom",
+            kind: "fact".into(),
+            title: id.into(),
+            text: text.into(),
+            created_at_us: 100,
+            features: feature_set(text),
+            evidence_snippets: Vec::new(),
+            target: CandidateTarget::ActiveAtom(Box::new(evertrace_domain::semantic::Atom {
+                atom_id: evertrace_domain::ids::AtomId::new_v7(),
+                revision_id: evertrace_domain::revision::RevisionId::new_v7(),
+                parent_revision_id: None,
+                kind: AtomKind::Fact,
+                epistemic_status: evertrace_domain::semantic::EpistemicStatus::Supported,
+                lifecycle_status: evertrace_domain::semantic::AtomLifecycleStatus::Active,
+                authority: evertrace_domain::semantic::AtomAuthority::AgentInferred,
+                value: AtomValue {
+                    subject: id.into(),
+                    predicate: "notes".into(),
+                    object: None,
+                    text: text.into(),
+                    qualifiers: Vec::new(),
+                    critical_revision_refs: Vec::new(),
+                },
+                scope: AtomScope::Repository {
+                    repository_instance_id: repo,
+                },
+                condition_ir_version: 1,
+                applicability_expr: ApplicabilityExpr::Always,
+                future_cue_lifecycle_exprs: None,
+                validity_interval: evertrace_domain::semantic::ValidityInterval {
+                    valid_from_us: 1,
+                    valid_until_us: None,
+                },
+                provenance: vec![evertrace_domain::semantic::AtomProvenance::LlmDerived],
+                user_authorization_provenance: None,
+                policy_authority_provenance: None,
+                source_observation_refs: Vec::new(),
+                evidence_refs: vec!["obs:1".into()],
+                supersedes_revision_refs: Vec::new(),
+                supports_revision_refs: Vec::new(),
+                contradicts_revision_refs: Vec::new(),
+                accepted_proposal_id: None,
+                accepted_proposal_revision_id: None,
+                created_at_us: 100,
+            })),
+        };
+        // Fill > SMALL_SAME_KIND_POOL unrelated facts so small-pool fallback does not mask ranking.
+        let mut pool: Vec<reconcile::CandidateEntry> = (0..14)
+            .map(|i| {
+                make_cand(
+                    &format!("noise-{i}"),
+                    &format!("unrelated hardware item {i}"),
+                )
+            })
+            .collect();
+        pool.push(make_cand("cn-oom", "内存溢出导致进程被内核终止"));
+
+        let draft = reconcile::PreparedDraft::Atom {
+            draft: Box::new(AtomDraft {
+                kind: AtomKind::Fact,
+                epistemic_status: evertrace_domain::semantic::EpistemicStatus::Unverified,
+                value: AtomValue {
+                    subject: "OOM crash".into(),
+                    predicate: "causes".into(),
+                    object: None,
+                    text: "Out of memory kills worker process".into(),
+                    qualifiers: Vec::new(),
+                    critical_revision_refs: Vec::new(),
+                },
+                scope: AtomScope::Repository {
+                    repository_instance_id: repo,
+                },
+                applicability_expr: ApplicabilityExpr::Always,
+                future_cue_lifecycle_exprs: None,
+                validity_interval: evertrace_domain::semantic::ValidityInterval {
+                    valid_from_us: 200,
+                    valid_until_us: None,
+                },
+                provenance: vec![evertrace_domain::semantic::AtomProvenance::LlmDerived],
+                source_observation_refs: Vec::new(),
+                evidence_refs: vec!["obs:2".into()],
+                supersedes_revision_refs: Vec::new(),
+                supports_revision_refs: Vec::new(),
+                contradicts_revision_refs: Vec::new(),
+            }),
+            source_refs: vec!["obs:2".into()],
+        };
+
+        assert!(rank_candidates(&draft, &pool, None).is_empty());
+        let sem = BTreeMap::from([("cn-oom".to_owned(), 0_usize)]);
+        let hybrid = rank_candidates(&draft, &pool, Some(&sem));
+        assert_eq!(hybrid.len(), 1);
+        assert_eq!(hybrid[0].0.candidate_id, "cn-oom");
     }
 }

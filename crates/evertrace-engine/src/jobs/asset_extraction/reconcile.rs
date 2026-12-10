@@ -70,7 +70,7 @@ impl PreparedDraft {
         }
     }
 
-    fn search_text(&self) -> String {
+    pub(super) fn search_text(&self) -> String {
         match self {
             Self::Atom { draft, .. } => atom_search_text(&draft.value),
         }
@@ -505,6 +505,21 @@ pub(crate) fn lexical_similarity(left: &BTreeSet<String>, right: &BTreeSet<Strin
     0.5 * (intersection / union) + 0.5 * (intersection / min_len)
 }
 
+pub(crate) fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
+    if left.is_empty() || left.len() != right.len() {
+        return 0.0;
+    }
+    let (mut dot, mut norm_l, mut norm_r) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        let (af, bf) = (f64::from(a), f64::from(b));
+        dot += af * bf;
+        norm_l += af * af;
+        norm_r += bf * bf;
+    }
+    let denom = (norm_l * norm_r).sqrt();
+    if denom > 0.0 { dot / denom } else { 0.0 }
+}
+
 pub(crate) fn atom_scope_repo(scope: &AtomScope) -> Option<RepositoryId> {
     match *scope {
         AtomScope::Repository {
@@ -689,6 +704,7 @@ pub(crate) fn collect_repo_candidates(
 pub(super) fn rank_candidates<'a>(
     draft: &PreparedDraft,
     candidates: &'a [CandidateEntry],
+    semantic_ranks: Option<&BTreeMap<String, usize>>,
 ) -> Vec<(&'a CandidateEntry, f64)> {
     let draft_features = feature_set(&draft.search_text());
     let draft_kind = draft.kind_label();
@@ -705,8 +721,12 @@ pub(super) fn rank_candidates<'a>(
     let mut scored: Vec<(&CandidateEntry, f64)> = same_asset
         .into_iter()
         .filter_map(|cand| {
-            let score = lexical_similarity(&draft_features, &cand.features);
+            let lex = lexical_similarity(&draft_features, &cand.features);
+            let sem_rank = semantic_ranks.and_then(|ranks| ranks.get(&cand.candidate_id).copied());
+            let sem_boost = sem_rank.map_or(0.0, |rank| 0.55 / (1.0 + (rank as f64) * 0.25));
+            let score = lex.max(sem_boost) + 0.25 * lex.min(sem_boost);
             if score >= MIN_CANDIDATE_SIMILARITY
+                || sem_rank.is_some()
                 || (include_small_same_kind && cand.kind == draft_kind)
             {
                 Some((cand, score))

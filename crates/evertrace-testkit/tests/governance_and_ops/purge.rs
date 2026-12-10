@@ -2295,6 +2295,7 @@ async fn background_embedding_backfill_is_lazy_idempotent_gated_and_zero_residua
         timeout: DurationValue::from_seconds(5).unwrap(),
         batch_size: 16,
         daily_call_budget: 100,
+        ..Default::default()
     };
     let enabled_scheduler = BackgroundScheduler::new(
         handle.clone(),

@@ -44,7 +44,10 @@ See the [full example](../config/evertrace.example.toml) for fields/defaults and
 | `capture` | 预览、inline payload 大小；有界采集可能产生明确的部分状态。 / Preview and inline size limits; bounded capture can be partial. |
 | `recovery` | 捕获超时和恢复包大小；不是任意文件/命令都可完整恢复的保证。 / Capture timeouts and bundle limits, not universal recovery guarantees. |
 | `llm` | 提供方、模型、凭据变量、并发、日预算与语义丰富策略。 / Provider, model, credential variable, concurrency, daily budgets and enrichment. |
+| `embedding` | 可选远程 HTTPS 或本地 loopback HTTP 向量端点，同时赋能混合检索、写时去重与方法主题聚簇。 / Optional remote HTTPS or local loopback HTTP embedding API for hybrid search, reconcile, and topic clustering. |
+| `rerank` | 可选远程 HTTPS 或本地 loopback HTTP 精排端点（仅在权限门之后重排）。 / Optional remote HTTPS or local loopback HTTP post-authorization rerank API. |
 
+`dreaming` 中的 `procedure_distillation_mode` 控制后台方法提炼：`clustered_auto`（默认，仅同主题聚簇形成 `>=2` 闭合摘要时提炼）、`seeded_only`（仅维护已有/人工建框的方法，不自动新建）、`off`（完全关闭）。
 `dreaming` 中的 `deep_enabled`、`deep_interval`（`60s`–`30d`）、`deep_min_delta`（`1`–`10000`）、
 `deep_max_clusters_per_run`（`1`–`32`）和 `deep_auto_accept_descriptive` 控制低频后台深度整理（`deep_dream_v1`）。
 自动接受仅限多证据支撑、无冲突且未删除的仓库/工作树描述性 Atom 新建提案；规范性约束、Procedure 与用户提案始终需人工审核。
@@ -111,6 +114,52 @@ Remote endpoints require HTTPS; HTTP is allowed only on loopback. Userinfo/passw
 预算限制不是精确账单上限：超时、远端计费和使用量报告可能不同。首次使用小预算、单并发，观察真实请求结果后再调整。输入预算不足可能让大记录的任务等待或被拒绝；不要将反复重试作为常规操作。
 
 Budgets are not exact billing caps: timeouts, remote billing and usage reporting can differ. Start with a small budget and one request at a time. Large inputs can be deferred/rejected when budget is insufficient; repeated retries are not a normal workflow.
+
+## Embedding 与 Rerank 端点（远程 API / 本地 API） / Embedding & Rerank endpoints
+
+`[embedding]` 与 `[rerank]` 默认关闭；未开启时检索、写时 Reconcile 和方法聚簇自动走增强词面降级路径。两者均同时支持**远程 HTTPS API**（OpenAI / SiliconFlow / Jina / DashScope 等）与**本地 loopback HTTP API**（Ollama / vLLM / llama-server / TEI / Xinference）：
+
+- `base_url` 若未以 `/embeddings` 或 `/rerank` 结尾会自动补齐，若已包含该路径则直接复用；
+- 远程 API 通过 `api_key_env` 读取 `provider.env` 中的密钥；本地无认证服务或改用 `extra_headers` 鉴权的网关可直接设 `api_key_env = ""`；
+- 本地服务若不接受请求体中的 `dimensions` 字段，设 `send_dimensions = false`（仍会校验返回向量维度与 `dimensions` 一致）；
+- Rerank 响应同时兼容 `results`/`data` 以及 `relevance_score`/`score`。
+
+```toml
+# 示例 A：远程 HTTPS API（密钥放在 ~/.evertrace/provider.env）
+[embedding]
+enabled = true
+base_url = "https://api.example.com/v1"
+model = "text-embedding-3-small"
+api_key_env = "EVERTRACE_EMBEDDING_API_KEY"
+dimensions = 1536
+send_dimensions = true
+timeout = "15s"
+batch_size = 16
+daily_call_budget = 1000
+
+[rerank]
+enabled = true
+base_url = "https://api.example.com/v1"
+model = "bge-reranker-v2-m3"
+api_key_env = "EVERTRACE_RERANK_API_KEY"
+timeout = "5s"
+top_n = 10
+
+# 示例 B：本地 loopback HTTP API（如 Ollama / vLLM / TEI，无需 API key）
+# [embedding]
+# enabled = true
+# base_url = "http://127.0.0.1:11434/v1"
+# model = "bge-m3"
+# api_key_env = ""
+# dimensions = 1024
+# send_dimensions = false
+#
+# [rerank]
+# enabled = true
+# base_url = "http://127.0.0.1:8080/rerank"
+# model = "bge-reranker-v2-m3"
+# api_key_env = ""
+```
 
 ## 密钥与用户服务 / Credentials and user services
 

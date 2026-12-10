@@ -2515,6 +2515,7 @@ impl BackgroundScheduler {
                         crate::jobs::asset_extraction::execute(
                             &self.writer,
                             &self.synthesis,
+                            &self.embedding,
                             current,
                             &job_for_exec,
                             occurred_at_us,
@@ -3405,6 +3406,7 @@ impl BackgroundScheduler {
                 &self.writer,
                 &self.synthesis,
                 self.dreaming.procedure_distillation_mode,
+                &self.embedding,
                 claimed.current,
                 &job_for_exec,
                 occurred_at_us,

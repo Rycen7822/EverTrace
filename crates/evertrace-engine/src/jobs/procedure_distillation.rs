@@ -23,8 +23,9 @@ use super::asset_extraction::{
     capped_wall_time_ms, check_refs_chunked, current_digests_with_seq, digest_eligibility,
     normalize_procedure_draft,
     reconcile::{
-        EmitCtx, MAX_DOMAIN_REFS, MAX_PROPOSAL_SOURCE_REFS, episode_event_time_us, feature_set,
-        latest_repo_procedures, lexical_similarity, merge_bounded_refs, procedure_scope_repo,
+        EmitCtx, MAX_DOMAIN_REFS, MAX_PROPOSAL_SOURCE_REFS, cosine_similarity,
+        episode_event_time_us, feature_set, latest_repo_procedures, lexical_similarity,
+        merge_bounded_refs, procedure_scope_repo,
     },
     repository_display_name, system_event,
 };
@@ -45,6 +46,9 @@ const MAX_BATCH_DIGESTS: usize = 8;
 const MAX_SUPPORTING_DIGESTS: usize = 6;
 const MAX_EXISTING_PROCEDURES: usize = 10;
 const FALLBACK_REFS_PER_DIGEST: usize = 4;
+const TOPIC_LEXICAL_THRESHOLD: f64 = 0.22;
+const TOPIC_HYBRID_THRESHOLD: f64 = 0.42;
+const MAX_CLUSTER_HISTORY_DIGESTS: usize = 24;
 
 #[derive(Clone)]
 struct RepoDigestEntry {
@@ -132,6 +136,9 @@ fn digest_search_text(episode: &WorkEpisode, digest: &SemanticDigest) -> String 
         episode.phase_contract.phase_label.as_str(),
         episode.phase_contract.local_goal.as_str(),
     ];
+    for target in episode.phase_contract.primary_targets.iter().take(12) {
+        parts.push(target.as_str());
+    }
     if let Some(insight) = digest.application.key_insight.as_deref() {
         parts.push(insight);
     }
@@ -831,10 +838,209 @@ fn apply_distillation_ops_with_targets(
     (events, applied)
 }
 
+fn pair_topic_similarity(
+    left_features: &BTreeSet<String>,
+    right_features: &BTreeSet<String>,
+    left_vec: Option<&[f32]>,
+    right_vec: Option<&[f32]>,
+) -> (f64, f64) {
+    let lex = lexical_similarity(left_features, right_features);
+    if let (Some(lv), Some(rv)) = (left_vec, right_vec) {
+        let cos = cosine_similarity(lv, rv).max(0.0);
+        (0.65 * cos + 0.35 * lex, TOPIC_HYBRID_THRESHOLD)
+    } else {
+        (lex, TOPIC_LEXICAL_THRESHOLD)
+    }
+}
+
+struct FocusedDistillationCluster {
+    new_digests: Vec<RepoDigestEntry>,
+    supporting_digests: Vec<RepoDigestEntry>,
+    existing_procedures: Vec<ExistingProcedureEntry>,
+}
+
+fn select_focused_cluster(
+    new_batch: &[RepoDigestEntry],
+    history: &[RepoDigestEntry],
+    existing: &[ExistingProcedureEntry],
+    mode: evertrace_domain::config::ProcedureDistillationMode,
+    digest_vecs: &BTreeMap<String, Vec<f32>>,
+    existing_vecs: &BTreeMap<String, Vec<f32>>,
+) -> Option<FocusedDistillationCluster> {
+    use evertrace_domain::config::ProcedureDistillationMode;
+    if new_batch.is_empty() || mode == ProcedureDistillationMode::Off {
+        return None;
+    }
+    // 1. Prefer routing new digests that match an existing (or seeded) procedure.
+    let mut matched_new = BTreeSet::new();
+    let mut matched_existing = BTreeSet::new();
+    for (ni, entry) in new_batch.iter().enumerate() {
+        let nvec = digest_vecs
+            .get(&entry.digest_id.to_string())
+            .map(Vec::as_slice);
+        for (ei, proc_entry) in existing.iter().enumerate() {
+            let evec = existing_vecs
+                .get(&proc_entry.candidate_id)
+                .map(Vec::as_slice);
+            let (sim, thresh) =
+                pair_topic_similarity(&entry.features, &proc_entry.features, nvec, evec);
+            if sim >= thresh {
+                matched_new.insert(ni);
+                matched_existing.insert(ei);
+            }
+        }
+    }
+    if !matched_new.is_empty() {
+        let focused_new: Vec<RepoDigestEntry> = matched_new
+            .into_iter()
+            .map(|i| new_batch[i].clone())
+            .collect();
+        let focused_existing: Vec<ExistingProcedureEntry> = matched_existing
+            .into_iter()
+            .map(|i| existing[i].clone())
+            .collect();
+        let mut features = BTreeSet::new();
+        for e in &focused_new {
+            features.extend(e.features.iter().cloned());
+        }
+        let supporting = select_supporting_digests(history.to_vec(), &focused_existing, &features);
+        return Some(FocusedDistillationCluster {
+            new_digests: focused_new,
+            supporting_digests: supporting,
+            existing_procedures: select_existing_for_prompt(focused_existing, &features),
+        });
+    }
+    if mode == ProcedureDistillationMode::SeededOnly {
+        return None;
+    }
+
+    // 2. Build connected topic clusters over new_batch + recent history; require >=2 cohesive
+    // digests with at least one from new_batch and at least one non-failure digest.
+    let mut pool: Vec<(bool, &RepoDigestEntry)> = new_batch.iter().map(|e| (true, e)).collect();
+    let hist_start = history.len().saturating_sub(MAX_CLUSTER_HISTORY_DIGESTS);
+    for e in &history[hist_start..] {
+        pool.push((false, e));
+    }
+    let n = pool.len();
+    let mut visited = vec![false; n];
+    let mut best: Option<(usize, usize, Vec<usize>)> = None;
+    for start in 0..new_batch.len() {
+        if visited[start] {
+            continue;
+        }
+        let mut queue = vec![start];
+        visited[start] = true;
+        let mut comp = Vec::new();
+        while let Some(u) = queue.pop() {
+            comp.push(u);
+            let u_vec = digest_vecs
+                .get(&pool[u].1.digest_id.to_string())
+                .map(Vec::as_slice);
+            for v in 0..n {
+                if visited[v] {
+                    continue;
+                }
+                let v_vec = digest_vecs
+                    .get(&pool[v].1.digest_id.to_string())
+                    .map(Vec::as_slice);
+                let (sim, thresh) =
+                    pair_topic_similarity(&pool[u].1.features, &pool[v].1.features, u_vec, v_vec);
+                if sim >= thresh {
+                    visited[v] = true;
+                    queue.push(v);
+                }
+            }
+        }
+        let has_success = comp.iter().any(|&i| !pool[i].1.is_failure_only);
+        if comp.len() >= MIN_CORROBORATING_DIGESTS_FOR_ADD && has_success {
+            let new_count = comp.iter().filter(|&&i| pool[i].0).count();
+            let key = (comp.len(), new_count);
+            if best.as_ref().is_none_or(|b| key > (b.0, b.1)) {
+                best = Some((key.0, key.1, comp));
+            }
+        }
+    }
+    let (_, _, mut comp) = best?;
+    comp.sort_by_key(|&i| pool[i].1.seq);
+    let focused_new: Vec<RepoDigestEntry> = comp
+        .iter()
+        .filter(|&&i| pool[i].0)
+        .map(|&i| pool[i].1.clone())
+        .take(MAX_BATCH_DIGESTS)
+        .collect();
+    let focused_support: Vec<RepoDigestEntry> = comp
+        .iter()
+        .filter(|&&i| !pool[i].0)
+        .map(|&i| pool[i].1.clone())
+        .take(MAX_SUPPORTING_DIGESTS)
+        .collect();
+    if focused_new.is_empty() {
+        return None;
+    }
+    let mut features = BTreeSet::new();
+    for e in focused_new.iter().chain(&focused_support) {
+        features.extend(e.features.iter().cloned());
+    }
+    Some(FocusedDistillationCluster {
+        new_digests: focused_new,
+        supporting_digests: focused_support,
+        existing_procedures: select_existing_for_prompt(existing.to_vec(), &features),
+    })
+}
+
+async fn embed_distillation_texts(
+    embedding: &evertrace_domain::config::EmbeddingConfig,
+    new_batch: &[RepoDigestEntry],
+    history: &[RepoDigestEntry],
+    existing: &[ExistingProcedureEntry],
+) -> (BTreeMap<String, Vec<f32>>, BTreeMap<String, Vec<f32>>) {
+    if !embedding.enabled {
+        return (BTreeMap::new(), BTreeMap::new());
+    }
+    let Ok(provider) = crate::provider::EmbeddingProvider::new(embedding) else {
+        return (BTreeMap::new(), BTreeMap::new());
+    };
+    let batch_cap = usize::from(provider.batch_size()).max(1);
+    let hist_start = history.len().saturating_sub(MAX_CLUSTER_HISTORY_DIGESTS);
+    let mut items: Vec<(bool, String, String)> = Vec::new();
+    for e in new_batch.iter().chain(&history[hist_start..]) {
+        items.push((
+            true,
+            e.digest_id.to_string(),
+            digest_search_text(&e.episode, &e.digest),
+        ));
+    }
+    for p in existing.iter().take(MAX_EXISTING_PROCEDURES) {
+        items.push((
+            false,
+            p.candidate_id.clone(),
+            format!("{} {}", p.draft.title, p.draft.summary),
+        ));
+    }
+    let mut digest_vecs = BTreeMap::new();
+    let mut existing_vecs = BTreeMap::new();
+    let budget = provider.timeout().min(Duration::from_secs(6));
+    for chunk in items.chunks(batch_cap) {
+        let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
+        let Ok(Ok(vecs)) = tokio::time::timeout(budget, provider.embed(&texts)).await else {
+            break;
+        };
+        for ((is_digest, id, _), vec) in chunk.iter().zip(vecs) {
+            if *is_digest {
+                digest_vecs.insert(id.clone(), vec);
+            } else {
+                existing_vecs.insert(id.clone(), vec);
+            }
+        }
+    }
+    (digest_vecs, existing_vecs)
+}
+
 pub(crate) async fn execute<F, Fut>(
     writer: &crate::WriterHandle,
     planner: &SynthesisPlanner,
     mode: evertrace_domain::config::ProcedureDistillationMode,
+    embedding: &evertrace_domain::config::EmbeddingConfig,
     current: CurrentFacts,
     job: &DurableJob,
     occurred_at_us: i64,
@@ -844,8 +1050,49 @@ where
     F: Fn(Vec<String>) -> Fut + Sync,
     Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
 {
-    let (repo_id, new_batch, history) = select_batch_and_history(&current, job)
+    let (repo_id, raw_new_batch, history) = select_batch_and_history(&current, job)
         .ok_or(crate::semantic::SemanticServiceError::BaseConflict)?;
+
+    let pre_view = SemanticCurrentView::from_rows(current.frontier(), current.other_rows())?;
+    let all_existing = collect_existing_procedures(&current, &pre_view, repo_id);
+    let (digest_vecs, existing_vecs) =
+        embed_distillation_texts(embedding, &raw_new_batch, &history, &all_existing).await;
+    let scope = EventScope::default();
+
+    let Some(cluster) = select_focused_cluster(
+        &raw_new_batch,
+        &history,
+        &all_existing,
+        mode,
+        &digest_vecs,
+        &existing_vecs,
+    ) else {
+        // Isolated unrelated digests: advance watermark with zero LLM cost.
+        let mut terminal = job.clone();
+        terminal.state = JobStatus::Succeeded;
+        terminal.lease_until_us = None;
+        terminal.terminal = Some(Box::new(JobTerminalAudit {
+            outcome: JobTerminalOutcome::Succeeded,
+            reason: JobTerminalReason::Completed,
+            result_ref: Some(format!("{repo_id}:0")),
+        }));
+        let command = JournalCommand::new(
+            CommandId::new_v7(),
+            vec![system_event(
+                occurred_at_us,
+                &scope,
+                job.config_hash,
+                KIND,
+                JournalPayload::JobState(terminal),
+            )],
+        )
+        .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
+        return Ok((command, 0, 0, 0));
+    };
+
+    let new_batch = cluster.new_digests;
+    let supporting = cluster.supporting_digests;
+    let existing_for_prompt = cluster.existing_procedures;
 
     let latest_episode_time_us = new_batch
         .iter()
@@ -853,22 +1100,9 @@ where
         .max()
         .unwrap_or(occurred_at_us);
 
-    let mut batch_features = BTreeSet::new();
-    for entry in &new_batch {
-        batch_features.extend(entry.features.iter().cloned());
-    }
-
-    let pre_view = SemanticCurrentView::from_rows(current.frontier(), current.other_rows())?;
-    let existing_for_prompt = select_existing_for_prompt(
-        collect_existing_procedures(&current, &pre_view, repo_id),
-        &batch_features,
-    );
-    let supporting = select_supporting_digests(history, &existing_for_prompt, &batch_features);
-
     let all_source_refs = collect_source_refs(new_batch.iter().chain(supporting.iter()));
 
     let repository_name = repository_display_name(&current, repo_id);
-    let scope = EventScope::default();
     let input = ProcedureDistillationInput {
         repository_name,
         latest_episode_time_us,
@@ -1704,5 +1938,60 @@ mod tests {
         let fallback_refs =
             collect_op_candidate_refs(&fallback_op, &BTreeMap::new(), &digest_map, &[]);
         assert!(!fallback_refs.is_empty() && fallback_refs.len() <= MAX_PROPOSAL_SOURCE_REFS);
+    }
+
+    #[test]
+    fn topic_clustering_skips_unrelated_digests_and_isolates_cohesive_topic() {
+        let repo = RepositoryId::new_v7();
+        let mut a = sample_entry(
+            repo,
+            10,
+            80,
+            "obs:1",
+            "Fix SQLite WAL checkpoint contention",
+        );
+        a.digest.application.key_insight =
+            Some("SQLite busy_timeout and WAL checkpoint tuning in evertrace-store".into());
+        a.features = feature_set(&digest_search_text(&a.episode, &a.digest));
+
+        let mut b = sample_entry(repo, 11, 80, "obs:2", "Update CSS dark theme header colors");
+        b.digest.application.key_insight =
+            Some("WebUI stylesheet button contrast and sidebar font spacing".into());
+        b.features = feature_set(&digest_search_text(&b.episode, &b.digest));
+
+        let empty_vecs = BTreeMap::new();
+        assert!(
+            select_focused_cluster(
+                &[a.clone(), b.clone()],
+                &[],
+                &[],
+                evertrace_domain::config::ProcedureDistillationMode::ClusteredAuto,
+                &empty_vecs,
+                &empty_vecs,
+            )
+            .is_none(),
+            "unrelated digests must not be stitched into a procedure"
+        );
+
+        let mut c = sample_entry(repo, 12, 85, "obs:3", "Debug SQLite WAL checkpoint stall");
+        c.digest.application.key_insight = Some(
+            "SQLite WAL checkpoint and busy_timeout lock contention in evertrace-store".into(),
+        );
+        c.features = feature_set(&digest_search_text(&c.episode, &c.digest));
+
+        let cluster = select_focused_cluster(
+            &[a.clone(), b.clone(), c.clone()],
+            &[],
+            &[],
+            evertrace_domain::config::ProcedureDistillationMode::ClusteredAuto,
+            &empty_vecs,
+            &empty_vecs,
+        )
+        .expect("two SQLite WAL digests should form a cohesive cluster");
+        let ids: BTreeSet<SemanticDigestId> =
+            cluster.new_digests.iter().map(|e| e.digest_id).collect();
+        assert!(ids.contains(&a.digest_id));
+        assert!(ids.contains(&c.digest_id));
+        assert!(!ids.contains(&b.digest_id));
     }
 }

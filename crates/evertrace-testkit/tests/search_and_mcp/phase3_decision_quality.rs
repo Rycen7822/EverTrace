@@ -735,6 +735,7 @@ async fn end_to_end_coding_and_autoresearch_six_decision_quality_criteria() {
         timeout: DurationValue::from_seconds(5).unwrap(),
         batch_size: 16,
         daily_call_budget: 100,
+        ..Default::default()
     };
     let rerank_cfg = RerankConfig {
         enabled: true,
@@ -743,6 +744,7 @@ async fn end_to_end_coding_and_autoresearch_six_decision_quality_criteria() {
         api_key_env: "PATH".into(),
         timeout: DurationValue::from_seconds(5).unwrap(),
         top_n: 8,
+        ..Default::default()
     };
     let search_cfg = SearchConfig {
         fast_candidate_limit: 4,

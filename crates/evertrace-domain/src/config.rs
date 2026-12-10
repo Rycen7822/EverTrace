@@ -401,6 +401,10 @@ pub struct SessionSegmentationConfig {
     pub max_buffer_messages: u16,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EmbeddingConfig {
@@ -408,7 +412,11 @@ pub struct EmbeddingConfig {
     pub base_url: ValidatedBaseUrl,
     pub model: String,
     pub api_key_env: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
     pub dimensions: u32,
+    #[serde(default = "default_true")]
+    pub send_dimensions: bool,
     pub timeout: DurationValue,
     pub batch_size: u16,
     pub daily_call_budget: u32,
@@ -421,6 +429,8 @@ pub struct RerankConfig {
     pub base_url: ValidatedBaseUrl,
     pub model: String,
     pub api_key_env: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
     pub timeout: DurationValue,
     pub top_n: u8,
 }
@@ -572,7 +582,9 @@ impl Default for EmbeddingConfig {
                 .expect("fixed default URL is valid"),
             model: "text-embedding-3-small".to_owned(),
             api_key_env: "EVERTRACE_EMBEDDING_API_KEY".to_owned(),
+            extra_headers: BTreeMap::new(),
             dimensions: 1_536,
+            send_dimensions: true,
             timeout: duration("15s"),
             batch_size: 16,
             daily_call_budget: 1_000,
@@ -588,6 +600,7 @@ impl Default for RerankConfig {
                 .expect("fixed default URL is valid"),
             model: "rerank-model-name".to_owned(),
             api_key_env: "EVERTRACE_RERANK_API_KEY".to_owned(),
+            extra_headers: BTreeMap::new(),
             timeout: duration("5s"),
             top_n: 10,
         }
@@ -846,7 +859,10 @@ fn validate(config: &ConfigFile) -> Result<(), ConfigError> {
         ));
     }
     validate_short_text(&config.embedding.model, "embedding.model")?;
-    validate_env_name(&config.embedding.api_key_env, "embedding.api_key_env")?;
+    if !config.embedding.api_key_env.is_empty() {
+        validate_env_name(&config.embedding.api_key_env, "embedding.api_key_env")?;
+    }
+    validate_extra_headers(&config.embedding.extra_headers, "embedding.extra_headers")?;
     range_u64(
         u64::from(config.embedding.dimensions),
         64,
@@ -865,7 +881,10 @@ fn validate(config: &ConfigFile) -> Result<(), ConfigError> {
         "embedding.daily_call_budget",
     )?;
     validate_short_text(&config.rerank.model, "rerank.model")?;
-    validate_env_name(&config.rerank.api_key_env, "rerank.api_key_env")?;
+    if !config.rerank.api_key_env.is_empty() {
+        validate_env_name(&config.rerank.api_key_env, "rerank.api_key_env")?;
+    }
+    validate_extra_headers(&config.rerank.extra_headers, "rerank.extra_headers")?;
     range_duration(config.rerank.timeout, 1, 30, "rerank.timeout")?;
     range_u64(u64::from(config.rerank.top_n), 1, 32, "rerank.top_n")?;
     validate_short_text(&config.llm.provider, "llm.provider")?;
@@ -1362,8 +1381,23 @@ mod tests {
         assert_eq!(valid.config().search.fast_candidate_limit, 5);
         assert!(valid.config().embedding.enabled);
         assert_eq!(valid.config().embedding.dimensions, 768);
+        assert!(valid.config().embedding.send_dimensions);
         assert!(valid.config().rerank.enabled);
         assert_eq!(valid.config().rerank.top_n, 16);
+
+        let local_nokey = EffectiveConfig::parse_toml(concat!(
+            "config_version = 1\n",
+            "[embedding]\nenabled = true\nbase_url = \"http://127.0.0.1:11434/v1\"\n",
+            "model = \"bge-m3\"\napi_key_env = \"\"\ndimensions = 1024\nsend_dimensions = false\n",
+            "extra_headers = { \"x-client\" = \"evertrace\" }\n",
+            "[rerank]\nenabled = true\nbase_url = \"http://127.0.0.1:8080/rerank\"\n",
+            "model = \"bge-reranker-v2\"\napi_key_env = \"\"\n",
+            "extra_headers = { \"x-client\" = \"evertrace\" }\n",
+        ))
+        .unwrap();
+        assert!(local_nokey.config().embedding.api_key_env.is_empty());
+        assert!(!local_nokey.config().embedding.send_dimensions);
+        assert!(local_nokey.config().rerank.api_key_env.is_empty());
 
         for invalid in [
             "config_version = 1\n[search]\ndefault_mode = \"turbo\"\n",

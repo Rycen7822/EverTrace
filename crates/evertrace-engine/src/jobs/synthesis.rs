@@ -309,8 +309,20 @@ impl SynthesisPlanner {
             })
             .collect::<Vec<_>>();
         episodes.sort_by_key(|episode| {
+            let high_signal = !episode.phase_contract.primary_targets.is_empty()
+                || !episode.open_loops.is_empty()
+                || matches!(
+                    episode.phase_contract.phase_kind,
+                    evertrace_domain::work::PhaseKind::Implement
+                        | evertrace_domain::work::PhaseKind::Diagnose
+                        | evertrace_domain::work::PhaseKind::Verify
+                        | evertrace_domain::work::PhaseKind::Design
+                        | evertrace_domain::work::PhaseKind::Recover
+                        | evertrace_domain::work::PhaseKind::Deliver
+                );
             (
                 episode.lifecycle_status != EpisodeLifecycle::Closed,
+                !high_signal,
                 std::cmp::Reverse(episode.source_watermark),
                 episode.revision_id,
             )

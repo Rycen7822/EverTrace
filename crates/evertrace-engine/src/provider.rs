@@ -527,8 +527,12 @@ const ASSET_RECONCILE_SYSTEM_PROMPT: &str = concat!(
     r##"   offered candidate."##,
     "\n",
     r##"Rules: Prefer "skip" or "update" whenever two items answer the same future query, even if surface"##,
-    r##" wording differs. Never merge unrelated mechanisms. Never downgrade a normative candidate"##,
-    r##" (constraint/decision). Each target_id may be updated or deprecated by at most one draft."##,
+    r##" wording differs. Never merge items whose subject refers to different modules, files, or services."##,
+    r##" DECISION VS STATE RULE: mutable state facts (ports, current config values, temporary paths)"##,
+    r##" follow newest-wins; rationale-backed normative items (decision/constraint) MUST NOT be replaced"##,
+    r##" or deprecated by ordinary refactors, cleanups, or temporary debugging — only an explicit newer"##,
+    r##" decision overturning the original rationale may update or deprecate them. Never downgrade a"##,
+    r##" normative candidate (constraint/decision). Each target_id may be updated or deprecated once."##,
     "\n",
     r##"Return exactly one closed JSON object: {"ops":[{"draft_idx":u32,"action":"add|skip|update|deprecate","##,
     r##""target_id":string|null,"merged_value":atom_value|null,"reason":string|null}]}."##,
@@ -645,6 +649,8 @@ pub(crate) fn deep_dream_active_inspect_prompt() -> String {
             "\n",
             r##"- "deprecate": Retire an obsolete, refuted, or off-repo generic CLI item (target_id) with a"##,
             r##"  concrete reason supported by newer evidence (never deprecate is_newer_than_latest_evidence=true)."##,
+            r##"  DECISION VS STATE: never replace or deprecate rationale-backed decision/constraint items"##,
+            r##"  from ordinary refactors; require explicit newer contradicting decision evidence."##,
             "\n",
             r##"Return exactly one closed JSON object: {{"ops":[active_op]}} (at most 4 ops)."##,
             "\n",
@@ -2771,13 +2777,24 @@ async fn read_bounded_json(
     serde_json::from_slice(&bytes).map_err(|_| ProviderError::Schema)
 }
 
+fn append_endpoint_suffix(base_url: &str, suffix: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.ends_with(suffix) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}{suffix}")
+    }
+}
+
 #[derive(Clone)]
 pub struct EmbeddingProvider {
     client: reqwest::Client,
     endpoint: String,
     model: String,
     api_key_env: String,
+    extra_headers: std::collections::BTreeMap<String, String>,
     dimensions: u32,
+    send_dimensions: bool,
     timeout: Duration,
     batch_size: u16,
     daily_call_budget: u32,
@@ -2859,24 +2876,37 @@ async fn post_bounded_json(
     client: &reqwest::Client,
     endpoint: &str,
     api_key_env: &str,
+    extra_headers: &std::collections::BTreeMap<String, String>,
     payload: &serde_json::Value,
     max_request_bytes: usize,
     max_response_bytes: usize,
     timeout: Duration,
 ) -> Result<serde_json::Value, ProviderError> {
-    let secret = std::env::var(api_key_env)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .ok_or(ProviderError::MissingSecret)?;
+    let secret = if api_key_env.is_empty() {
+        None
+    } else {
+        Some(
+            std::env::var(api_key_env)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .ok_or(ProviderError::MissingSecret)?,
+        )
+    };
     let encoded = serde_json::to_vec(payload).map_err(|_| ProviderError::Schema)?;
     if encoded.len() > max_request_bytes {
         return Err(ProviderError::RequestOversize);
     }
     tokio::time::timeout(timeout, async {
-        let response = client
+        let mut req = client
             .post(endpoint)
-            .bearer_auth(secret)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if let Some(secret) = secret {
+            req = req.bearer_auth(secret);
+        }
+        for (name, value) in extra_headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
+        let response = req
             .body(encoded)
             .send()
             .await
@@ -2892,10 +2922,7 @@ impl EmbeddingProvider {
         if !config.enabled {
             return Err(ProviderError::Disabled);
         }
-        let endpoint = format!(
-            "{}/embeddings",
-            config.base_url.as_str().trim_end_matches('/')
-        );
+        let endpoint = append_endpoint_suffix(config.base_url.as_str(), "/embeddings");
         let timeout = Duration::from_secs(config.timeout.seconds());
         let client = build_http_client(timeout)?;
         Ok(Self {
@@ -2903,7 +2930,9 @@ impl EmbeddingProvider {
             endpoint,
             model: config.model.clone(),
             api_key_env: config.api_key_env.clone(),
+            extra_headers: config.extra_headers.clone(),
             dimensions: config.dimensions,
+            send_dimensions: config.send_dimensions,
             timeout,
             batch_size: config.batch_size,
             daily_call_budget: config.daily_call_budget,
@@ -2937,15 +2966,18 @@ impl EmbeddingProvider {
         if inputs.len() > usize::from(self.batch_size) {
             return Err(ProviderError::RequestOversize);
         }
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "model": self.model,
             "input": inputs,
-            "dimensions": self.dimensions,
         });
+        if self.send_dimensions {
+            payload["dimensions"] = serde_json::json!(self.dimensions);
+        }
         let envelope = post_bounded_json(
             &self.client,
             &self.endpoint,
             &self.api_key_env,
+            &self.extra_headers,
             &payload,
             EMBEDDING_REQUEST_MAX_BYTES,
             EMBEDDING_RESPONSE_MAX_BYTES,
@@ -3012,6 +3044,7 @@ pub struct RerankProvider {
     endpoint: String,
     model: String,
     api_key_env: String,
+    extra_headers: std::collections::BTreeMap<String, String>,
     timeout: Duration,
     top_n: u8,
 }
@@ -3021,7 +3054,7 @@ impl RerankProvider {
         if !config.enabled {
             return Err(ProviderError::Disabled);
         }
-        let endpoint = format!("{}/rerank", config.base_url.as_str().trim_end_matches('/'));
+        let endpoint = append_endpoint_suffix(config.base_url.as_str(), "/rerank");
         let timeout = Duration::from_secs(config.timeout.seconds());
         let client = build_http_client(timeout)?;
         Ok(Self {
@@ -3029,6 +3062,7 @@ impl RerankProvider {
             endpoint,
             model: config.model.clone(),
             api_key_env: config.api_key_env.clone(),
+            extra_headers: config.extra_headers.clone(),
             timeout,
             top_n: config.top_n,
         })
@@ -3065,6 +3099,7 @@ impl RerankProvider {
             &self.client,
             &self.endpoint,
             &self.api_key_env,
+            &self.extra_headers,
             &payload,
             RERANK_REQUEST_MAX_BYTES,
             RERANK_RESPONSE_MAX_BYTES,
@@ -3082,6 +3117,7 @@ fn parse_rerank_response(
 ) -> Result<Vec<RerankScore>, ProviderError> {
     let results = envelope
         .get("results")
+        .or_else(|| envelope.get("data"))
         .and_then(serde_json::Value::as_array)
         .ok_or(ProviderError::Schema)?;
     let mut seen = std::collections::BTreeSet::new();
@@ -3098,6 +3134,7 @@ fn parse_rerank_response(
         }
         let relevance_score = item
             .get("relevance_score")
+            .or_else(|| item.get("score"))
             .and_then(serde_json::Value::as_f64)
             .ok_or(ProviderError::Schema)? as f32;
         if !relevance_score.is_finite() {
@@ -3778,6 +3815,74 @@ mod tests {
             client.rerank("q", &docs, None).await,
             Err(ProviderError::Timeout)
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedding_and_rerank_support_local_nokey_headers_no_dimensions_and_alt_rerank_shape() {
+        assert_eq!(
+            append_endpoint_suffix("http://127.0.0.1:8080/v1/", "/embeddings"),
+            "http://127.0.0.1:8080/v1/embeddings"
+        );
+        assert_eq!(
+            append_endpoint_suffix("http://127.0.0.1:8080/rerank", "/rerank"),
+            "http://127.0.0.1:8080/rerank"
+        );
+
+        let vec64 = vec![0.5_f32; 64];
+        let responses = vec![
+            (
+                200,
+                serde_json::json!({"data": [{"index": 0, "embedding": vec64}]}).to_string(),
+                None,
+            ),
+            (
+                200,
+                serde_json::json!({
+                    "data": [
+                        {"index": 1, "score": 0.95},
+                        {"index": 0, "score": 0.10}
+                    ]
+                })
+                .to_string(),
+                None,
+            ),
+        ];
+        let (port, server) = spawn_http_mock(responses).await;
+        let mut emb_cfg = EmbeddingConfig::default();
+        emb_cfg.enabled = true;
+        emb_cfg.base_url = evertrace_domain::config::ValidatedBaseUrl::parse(&format!(
+            "http://127.0.0.1:{port}/v1/embeddings"
+        ))
+        .unwrap();
+        emb_cfg.api_key_env.clear();
+        emb_cfg.dimensions = 64;
+        emb_cfg.send_dimensions = false;
+        emb_cfg
+            .extra_headers
+            .insert("x-client".into(), "evertrace".into());
+        let emb = EmbeddingProvider::new(&emb_cfg).unwrap();
+        let out = emb.embed(&["hello".into()]).await.unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 64);
+
+        let mut rr_cfg = RerankConfig::default();
+        rr_cfg.enabled = true;
+        rr_cfg.base_url = evertrace_domain::config::ValidatedBaseUrl::parse(&format!(
+            "http://127.0.0.1:{port}/rerank"
+        ))
+        .unwrap();
+        rr_cfg.api_key_env.clear();
+        rr_cfg
+            .extra_headers
+            .insert("x-client".into(), "evertrace".into());
+        let rr = RerankProvider::new(&rr_cfg).unwrap();
+        let scores = rr
+            .rerank("q", &["a".into(), "b".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(scores.len(), 2);
+        assert_eq!(scores[0].index, 1);
         server.await.unwrap();
     }
 
