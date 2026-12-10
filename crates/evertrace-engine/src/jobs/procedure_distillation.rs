@@ -26,10 +26,10 @@ use super::asset_extraction::{
         EmitCtx, MAX_DOMAIN_REFS, MAX_PROPOSAL_SOURCE_REFS, episode_event_time_us, feature_set,
         latest_repo_procedures, lexical_similarity, merge_bounded_refs, procedure_scope_repo,
     },
-    system_event,
+    repository_display_name, system_event,
 };
 use crate::provider::{
-    AssetReconcileAction, ProcedureDistillationDigest, ProcedureDistillationExisting,
+    ProcedureDistillationAction, ProcedureDistillationDigest, ProcedureDistillationExisting,
     ProcedureDistillationInput, ProcedureDistillationOp, ProviderError, ProviderProcedureContent,
 };
 
@@ -104,7 +104,7 @@ struct ExistingProcedureEntry {
 }
 
 impl ExistingProcedureEntry {
-    fn to_prompt_existing(&self) -> ProcedureDistillationExisting {
+    fn to_prompt_existing(&self, latest_episode_time_us: i64) -> ProcedureDistillationExisting {
         ProcedureDistillationExisting {
             candidate_id: self.candidate_id.clone(),
             source: self.source,
@@ -115,6 +115,7 @@ impl ExistingProcedureEntry {
             pitfalls: self.draft.pitfalls.clone(),
             evidence_count: self.evidence_refs.len().max(1),
             created_at_us: self.created_at_us,
+            is_newer_than_batch: self.created_at_us > latest_episode_time_us,
         }
     }
 }
@@ -584,10 +585,10 @@ fn collect_op_candidate_refs(
         .collect();
     cited.sort();
     cited.dedup();
-    if cited.is_empty() && !matches!(op.action, AssetReconcileAction::Add) {
+    if cited.is_empty() && !matches!(op.action, ProcedureDistillationAction::Add) {
         cited = new_digest_ids.to_vec();
     }
-    if !matches!(op.action, AssetReconcileAction::Skip) {
+    if !matches!(op.action, ProcedureDistillationAction::Skip) {
         refs.extend(select_op_source_refs(
             &cited,
             &op.supporting_refs,
@@ -649,7 +650,7 @@ fn apply_distillation_ops_with_targets(
         cited_digests.dedup();
 
         match op.action {
-            AssetReconcileAction::Skip => {
+            ProcedureDistillationAction::Skip => {
                 let Some(tid) = op.target_id.as_deref() else {
                     continue;
                 };
@@ -679,7 +680,7 @@ fn apply_distillation_ops_with_targets(
                     applied += 1;
                 }
             }
-            AssetReconcileAction::Add => {
+            ProcedureDistillationAction::Add => {
                 if cited_digests.len() < MIN_CORROBORATING_DIGESTS_FOR_ADD {
                     tracing::info!(
                         target: "evertrace_lifecycle",
@@ -733,7 +734,7 @@ fn apply_distillation_ops_with_targets(
                     applied += 1;
                 }
             }
-            AssetReconcileAction::Update => {
+            ProcedureDistillationAction::Update => {
                 let Some(tid) = op.target_id.as_deref() else {
                     continue;
                 };
@@ -857,12 +858,14 @@ where
 
     let all_source_refs = collect_source_refs(new_batch.iter().chain(supporting.iter()));
 
+    let repository_name = repository_display_name(&current, repo_id);
     let scope = EventScope::default();
     let input = ProcedureDistillationInput {
+        repository_name,
         latest_episode_time_us,
         existing_procedures: existing_for_prompt
             .iter()
-            .map(ExistingProcedureEntry::to_prompt_existing)
+            .map(|entry| entry.to_prompt_existing(latest_episode_time_us))
             .collect(),
         new_digests: new_batch
             .iter()
@@ -1233,7 +1236,7 @@ mod tests {
 
         // Single digest add must be rejected by code hard gate.
         let single_op = ProcedureDistillationOp {
-            action: AssetReconcileAction::Add,
+            action: ProcedureDistillationAction::Add,
             target_id: None,
             supporting_digests: vec![e1.digest_id.to_string()],
             supporting_refs: vec!["obs:0001".into()],
@@ -1254,7 +1257,7 @@ mod tests {
 
         // Failure-only digests (even >= 2) must not create a new procedure.
         let fail_only_op = ProcedureDistillationOp {
-            action: AssetReconcileAction::Add,
+            action: ProcedureDistillationAction::Add,
             target_id: None,
             supporting_digests: vec![e_fail.digest_id.to_string(), e_fail2.digest_id.to_string()],
             supporting_refs: vec!["obs:0003".into(), "obs:0004".into()],
@@ -1275,7 +1278,7 @@ mod tests {
 
         // Two corroborating digests with >= 1 success create a Repository-scoped procedure.
         let good_add = ProcedureDistillationOp {
-            action: AssetReconcileAction::Add,
+            action: ProcedureDistillationAction::Add,
             target_id: None,
             supporting_digests: vec![e1.digest_id.to_string(), e2.digest_id.to_string()],
             supporting_refs: vec!["obs:0001".into(), "obs:0002".into()],
@@ -1341,7 +1344,7 @@ mod tests {
         };
 
         let update_op = ProcedureDistillationOp {
-            action: AssetReconcileAction::Update,
+            action: ProcedureDistillationAction::Update,
             target_id: Some(existing.proposal_id.to_string()),
             supporting_digests: vec![e_fail.digest_id.to_string()],
             supporting_refs: vec!["obs:0003".into()],
@@ -1617,7 +1620,7 @@ mod tests {
             (e2.digest_id.to_string(), &e2),
         ]);
         let op = ProcedureDistillationOp {
-            action: AssetReconcileAction::Add,
+            action: ProcedureDistillationAction::Add,
             target_id: None,
             supporting_digests: vec![e1.digest_id.to_string(), e2.digest_id.to_string()],
             supporting_refs: vec!["obs:5".into(), "obs:250".into()],

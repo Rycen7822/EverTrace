@@ -571,7 +571,7 @@ where
         .cloned()
         .collect();
     let input = AssetExtractionInput {
-        repository_name,
+        repository_name: repository_name.clone(),
         episode_label: episode.phase_contract.phase_label.clone(),
         episode_goal: episode.phase_contract.local_goal.clone(),
         primary_targets,
@@ -646,7 +646,7 @@ where
                     draft: draft.to_reconcile_draft(idx, episode_time_us),
                     candidates: offered_for_draft
                         .iter()
-                        .map(|(_, cand, _)| cand.to_reconcile_candidate())
+                        .map(|(_, cand, _)| cand.to_reconcile_candidate(episode_time_us))
                         .collect(),
                 });
             }
@@ -657,7 +657,10 @@ where
             let reconcile_max_out = max_out.min(ASSET_RECONCILE_MAX_OUTPUT_TOKENS);
             match provider
                 .reconcile_assets(
-                    &AssetReconcileInput { groups },
+                    &AssetReconcileInput {
+                        repository_name,
+                        groups,
+                    },
                     reconcile_max_out,
                     &check_all,
                 )
@@ -1087,6 +1090,13 @@ mod tests {
             draft_idx: 0,
             action: AssetReconcileAction::Update,
             target_id: Some(existing.proposal_id.to_string()),
+            merged_value: Some(crate::provider::ProviderAtomValue {
+                text: "合并后规则：未盲审竞争段不能自动当作负例，需独立盲审后再入训练集".into(),
+                subject: "EverTrace 负例策略".into(),
+                predicate: "入训练集前需先独立盲审".into(),
+                object: None,
+                qualifiers: Vec::new(),
+            }),
             reason: Some("refined".into()),
         }];
 
@@ -1138,6 +1148,136 @@ mod tests {
         assert_eq!(
             updated.source_cohort_refs,
             vec!["obs:0001".to_owned(), "obs:0002".to_owned()]
+        );
+        let ProposalPayload::Atom(updated_pl) = &updated.payload else {
+            panic!("expected Atom payload");
+        };
+        let AtomProposalPayload::Create {
+            draft: merged_draft,
+        } = updated_pl.as_ref()
+        else {
+            panic!("expected Create payload");
+        };
+        assert_eq!(merged_draft.value.subject, "EverTrace 负例策略");
+        assert!(merged_draft.value.text.contains("合并后规则"));
+
+        // Deprecate on an older active atom submits a ManualRequired deprecation proposal,
+        // while an older episode targeting a newer active atom is blocked by time monotonicity.
+        let active_atom = evertrace_domain::semantic::Atom {
+            atom_id: evertrace_domain::ids::AtomId::new_v7(),
+            revision_id: RevisionId::new_v7(),
+            parent_revision_id: None,
+            kind: AtomKind::Fact,
+            epistemic_status: EpistemicStatus::Supported,
+            lifecycle_status: evertrace_domain::semantic::AtomLifecycleStatus::Active,
+            authority: evertrace_domain::semantic::AtomAuthority::UserExplicit,
+            value: AtomValue {
+                text: "旧机制：仅配置重载即可淘汰旧任务".into(),
+                subject: "EverTrace 调度器重载".into(),
+                predicate: "重载即淘汰".into(),
+                object: None,
+                qualifiers: Vec::new(),
+                critical_revision_refs: Vec::new(),
+            },
+            scope: AtomScope::Repository {
+                repository_instance_id: repo,
+            },
+            condition_ir_version: 1,
+            applicability_expr: ApplicabilityExpr::Always,
+            future_cue_lifecycle_exprs: None,
+            validity_interval: ValidityInterval {
+                valid_from_us: 4_000,
+                valid_until_us: None,
+            },
+            provenance: vec![AtomProvenance::LlmDerived],
+            user_authorization_provenance: None,
+            policy_authority_provenance: None,
+            source_observation_refs: Vec::new(),
+            evidence_refs: vec!["obs:0001".into()],
+            supersedes_revision_refs: Vec::new(),
+            supports_revision_refs: Vec::new(),
+            contradicts_revision_refs: Vec::new(),
+            created_at_us: 5_000,
+            accepted_proposal_id: None,
+            accepted_proposal_revision_id: None,
+        };
+        view.atoms.insert(active_atom.atom_id, active_atom.clone());
+        view.atom_revisions
+            .insert(active_atom.revision_id, active_atom.clone());
+        let active_cand = CandidateEntry {
+            candidate_id: active_atom.atom_id.to_string(),
+            source: "active_atom",
+            asset_kind: "atom",
+            kind: "fact".into(),
+            title: active_atom.value.subject.clone(),
+            text: active_atom.value.text.clone(),
+            created_at_us: active_atom.created_at_us,
+            features: feature_set(&active_atom.value.text),
+            target: CandidateTarget::ActiveAtom(Box::new(active_atom.clone())),
+        };
+        assert_eq!(
+            active_cand.to_reconcile_candidate(6_000).temporal_relation,
+            "older_than_draft"
+        );
+        assert_eq!(
+            active_cand.to_reconcile_candidate(4_000).temporal_relation,
+            "newer_than_draft"
+        );
+        let dep_draft = PreparedDraft::Atom {
+            draft: Box::new(make_atom_draft(
+                "EverTrace 调度器重载",
+                "仅配置重载不会触发旧任务淘汰，必须重启执行 tick",
+                "obs:0004",
+            )),
+            source_refs: vec!["obs:0004".into()],
+        };
+        let dep_offered = vec![vec![(active_cand.candidate_id.clone(), active_cand, 0.5)]];
+        let dep_ops = vec![AssetReconcileOp {
+            draft_idx: 0,
+            action: AssetReconcileAction::Deprecate,
+            target_id: Some(active_atom.atom_id.to_string()),
+            merged_value: None,
+            reason: Some("Superseded by tick-driven retirement behavior".into()),
+        }];
+        let dep_ctx = EmitCtx {
+            view: &view,
+            deletion_admission: &admission,
+            scope: &scope,
+            config_hash: [7; 32],
+            occurred_at_us: 7_000,
+            algorithm_revision: KIND,
+            evidence_digests: vec![new_digest.to_string()],
+        };
+        let (old_dep_ev, old_dep_cnt, _) = apply_reconcile_plan(
+            &dep_ctx,
+            vec![dep_draft.clone()],
+            &dep_offered,
+            &dep_ops,
+            false,
+            4_000,
+        );
+        assert_eq!(old_dep_cnt, 0);
+        assert!(old_dep_ev.is_empty());
+
+        let (dep_ev, dep_cnt, _) = apply_reconcile_plan(
+            &dep_ctx,
+            vec![dep_draft],
+            &dep_offered,
+            &dep_ops,
+            false,
+            7_000,
+        );
+        assert_eq!(dep_cnt, 1);
+        let JournalPayload::RevisionProposalRecorded(dep_prop) = &dep_ev[0].payload else {
+            panic!("expected deprecation proposal");
+        };
+        assert_eq!(dep_prop.operation, ProposalOperation::Deprecate);
+        assert_eq!(dep_prop.eligibility, ProposalEligibility::ManualRequired);
+        assert_eq!(
+            dep_prop.target_id,
+            Some(evertrace_domain::semantic::ProposalTargetId::Atom(
+                active_atom.atom_id
+            ))
         );
 
         // Small same-kind pool still surfaces low-lexical-overlap candidates for semantic reconcile.

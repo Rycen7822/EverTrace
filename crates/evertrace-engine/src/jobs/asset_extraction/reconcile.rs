@@ -16,10 +16,11 @@ use evertrace_store::{
     ObjectDeletionCandidateAdmissionView, SemanticCurrentView, projections::CurrentFacts,
 };
 
-use super::system_event;
+use super::{normalize_atom_value, sanitize_single_line, system_event};
 use crate::{
     provider::{
         AssetReconcileAction, AssetReconcileCandidate, AssetReconcileDraft, AssetReconcileOp,
+        ProviderAtomValue,
     },
     semantic::{
         DeletionAwareProposalResolution, ProposalCommandContext, ProposalResolution,
@@ -108,7 +109,12 @@ pub(crate) struct CandidateEntry {
 }
 
 impl CandidateEntry {
-    pub(super) fn to_reconcile_candidate(&self) -> AssetReconcileCandidate {
+    pub(super) fn to_reconcile_candidate(&self, episode_time_us: i64) -> AssetReconcileCandidate {
+        let temporal_relation = match self.created_at_us.cmp(&episode_time_us) {
+            std::cmp::Ordering::Less => "older_than_draft",
+            std::cmp::Ordering::Equal => "same_time",
+            std::cmp::Ordering::Greater => "newer_than_draft",
+        };
         AssetReconcileCandidate {
             candidate_id: self.candidate_id.clone(),
             source: self.source,
@@ -117,6 +123,7 @@ impl CandidateEntry {
             title: self.title.clone(),
             text: self.text.clone(),
             created_at_us: self.created_at_us,
+            temporal_relation,
         }
     }
 }
@@ -609,6 +616,14 @@ fn replace_pending_payload(
 ) -> Option<(ProposalPayload, Vec<String>)> {
     match (existing, draft) {
         (ProposalPayload::Atom(old_pl), PreparedDraft::Atom { draft, source_refs }) => {
+            let old_normative = match old_pl.as_ref() {
+                AtomProposalPayload::Create { draft: old }
+                | AtomProposalPayload::Replace { draft: old } => old.kind.is_normative(),
+                _ => return None,
+            };
+            if old_normative && !draft.kind.is_normative() {
+                return None;
+            }
             let payload = match old_pl.as_ref() {
                 AtomProposalPayload::Create { .. } => AtomProposalPayload::Create { draft: *draft },
                 AtomProposalPayload::Replace { .. } => {
@@ -738,7 +753,8 @@ pub(super) fn apply_reconcile_plan(
         }
         let cands = offered.get(idx).map(Vec::as_slice).unwrap_or(&[]);
         let top_score = cands.first().map_or(0.0, |(_, _, s)| *s);
-        let (action, target_id) = match op_by_idx.get(&idx) {
+        let op = op_by_idx.get(&idx).copied();
+        let (action, target_id) = match op {
             Some(op) => (op.action, op.target_id.as_deref()),
             None if (reconcile_failed && top_score >= HIGH_SIMILARITY_FALLBACK_SKIP)
                 || top_score >= INTRA_BATCH_DUPLICATE_SIMILARITY =>
@@ -797,10 +813,35 @@ pub(super) fn apply_reconcile_plan(
                 if let CandidateTarget::ActiveAtom(atom) = &cand.target {
                     corroborated_atoms.push(atom.atom_id);
                 }
-                let updated = apply_update(ctx, &mut events, &cand.target, draft);
+                let merged_value = op.and_then(|item| item.merged_value.as_ref());
+                let updated = apply_update(ctx, &mut events, &cand.target, draft, merged_value);
                 if updated {
                     used_targets.insert(tid.to_owned());
                     emitted_features.push((draft_kind, draft_features));
+                    applied_count += 1;
+                }
+            }
+            AssetReconcileAction::Deprecate => {
+                let Some(tid) = target_id.filter(|tid| !used_targets.contains(*tid)) else {
+                    continue;
+                };
+                let Some((_, cand, _)) = cands.iter().find(|(id, _, _)| id == tid) else {
+                    continue;
+                };
+                if episode_time_us < cand.created_at_us {
+                    tracing::warn!(
+                        target: "evertrace_lifecycle",
+                        job_kind = ctx.algorithm_revision,
+                        target = %tid,
+                        episode_time_us,
+                        target_created_at_us = cand.created_at_us,
+                        "blocked asset reconcile deprecate from older episode"
+                    );
+                    continue;
+                }
+                let reason = op.and_then(|item| item.reason.as_deref());
+                if apply_deprecate(ctx, &mut events, &cand.target, draft.source_refs(), reason) {
+                    used_targets.insert(tid.to_owned());
                     applied_count += 1;
                 }
             }
@@ -816,12 +857,26 @@ pub(super) fn apply_reconcile_plan(
     (events, applied_count, corroborated_atoms)
 }
 
+fn apply_merged_atom_value(draft: &mut PreparedDraft, merged_value: Option<&ProviderAtomValue>) {
+    let Some(merged) = merged_value else {
+        return;
+    };
+    let mut candidate: AtomValue = merged.clone().into();
+    normalize_atom_value(&mut candidate);
+    if candidate.validate().is_ok() {
+        let PreparedDraft::Atom { draft, .. } = draft;
+        draft.value = candidate;
+    }
+}
+
 fn apply_update(
     ctx: &EmitCtx<'_>,
     events: &mut Vec<JournalEventDraft>,
     target: &CandidateTarget,
-    draft: PreparedDraft,
+    mut draft: PreparedDraft,
+    merged_value: Option<&ProviderAtomValue>,
 ) -> bool {
+    apply_merged_atom_value(&mut draft, merged_value);
     match (target, draft) {
         (CandidateTarget::PendingProposal(existing), draft) => {
             let Some((next_pl, refs)) = replace_pending_payload(&existing.payload, draft) else {
@@ -842,7 +897,8 @@ fn apply_update(
                 source_refs,
             },
         ) => {
-            if atom.scope != draft.scope {
+            if atom.scope != draft.scope || (atom.kind.is_normative() && !draft.kind.is_normative())
+            {
                 return false;
             }
             draft.evidence_refs =
@@ -864,6 +920,34 @@ fn apply_update(
                 )
         }
     }
+}
+
+fn apply_deprecate(
+    ctx: &EmitCtx<'_>,
+    events: &mut Vec<JournalEventDraft>,
+    target: &CandidateTarget,
+    source_refs: &[String],
+    reason: Option<&str>,
+) -> bool {
+    let CandidateTarget::ActiveAtom(atom) = target else {
+        return false;
+    };
+    let mut clean = sanitize_single_line(reason.unwrap_or(""), 1024);
+    if clean.is_empty() {
+        clean = "Obsolete or refuted by newer repository evidence".to_owned();
+    }
+    let payload = AtomProposalPayload::Deprecate { reason: clean };
+    payload.validate().is_ok()
+        && ctx.submit_proposal(
+            events,
+            &ctx.evidence_digests,
+            source_refs,
+            ProposalTargetKind::Atom,
+            Some(ProposalTargetId::Atom(atom.atom_id)),
+            Some(atom.revision_id),
+            payload.operation(),
+            ProposalPayload::Atom(Box::new(payload)),
+        )
 }
 
 fn apply_create(

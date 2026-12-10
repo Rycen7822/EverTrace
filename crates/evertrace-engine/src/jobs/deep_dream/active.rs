@@ -22,7 +22,7 @@ use super::super::asset_extraction::{
         EmitCtx, MAX_DOMAIN_REFS, MAX_PROPOSAL_SOURCE_REFS, atom_scope_repo, atom_search_text,
         episode_event_time_us, feature_set, lexical_similarity, merge_bounded_refs,
     },
-    sanitize_single_line,
+    repository_display_name, sanitize_single_line,
 };
 use super::{
     ActiveRepoProcedure, KIND, build_refined_atom_draft, build_refined_procedure_draft,
@@ -318,7 +318,7 @@ fn build_active_call(
 ) -> PreparedActiveCall {
     let mut cluster_features = BTreeSet::new();
     let mut cited_refs = BTreeSet::new();
-    let (target_kind, items) = match &cluster {
+    let (target_kind, mut items): (&'static str, Vec<DeepDreamActiveAssetItem>) = match &cluster {
         ActiveCluster::Atoms(atoms) => {
             let items = atoms
                 .iter()
@@ -337,6 +337,7 @@ fn build_active_call(
                         procedure: None,
                         evidence_refs: atom.evidence_refs.clone(),
                         created_at_us: atom.created_at_us,
+                        is_newer_than_latest_evidence: false,
                     }
                 })
                 .collect();
@@ -360,6 +361,7 @@ fn build_active_call(
                         procedure: Some(procedure_content_from_draft(&proc.draft)),
                         evidence_refs: proc.draft.evidence_refs.clone(),
                         created_at_us: proc.created_at_us,
+                        is_newer_than_latest_evidence: false,
                     }
                 })
                 .collect();
@@ -387,10 +389,15 @@ fn build_active_call(
         })
         .max()
         .unwrap_or(0);
+    for item in &mut items {
+        item.is_newer_than_latest_evidence =
+            latest_evidence_time_us > 0 && item.created_at_us > latest_evidence_time_us;
+    }
 
     PreparedActiveCall {
         cluster,
         input: DeepDreamActiveInspectInput {
+            repository_name: repository_display_name(snapshot, repo_id),
             target_kind,
             items,
             recent_digests,

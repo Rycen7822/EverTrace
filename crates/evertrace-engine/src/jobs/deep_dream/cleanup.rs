@@ -28,7 +28,7 @@ use super::super::asset_extraction::{
         MAX_DOMAIN_REFS, atom_scope_repo, atom_search_text, build_pending_reconcile_successor,
         feature_set, lexical_similarity, merge_bounded_refs,
     },
-    system_event,
+    repository_display_name, system_event,
 };
 use super::cluster::{PendingCluster, PendingMember};
 use super::{
@@ -227,6 +227,7 @@ pub(super) fn prepare_cleanup_call(
 
     PreparedCleanupCall {
         input: DeepDreamCleanupInput {
+            repository_name: repository_display_name(snapshot, repo_id),
             target_kind: target_kind_str,
             proposals: cluster
                 .members
