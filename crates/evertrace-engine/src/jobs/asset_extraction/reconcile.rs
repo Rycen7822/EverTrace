@@ -260,39 +260,25 @@ pub(crate) fn atom_search_text(value: &AtomValue) -> String {
     )
 }
 
-pub(crate) fn load_grounded_obs_snippets(
+pub(crate) fn resolve_direct_obs_ref(snapshot: &CurrentFacts, reference: &str) -> Option<String> {
+    if SourceObservationId::from_str(reference).is_ok() {
+        return Some(reference.to_owned());
+    }
+    let receipt_id = SourceReceiptId::from_str(reference).ok()?;
+    let (receipt, _) = snapshot.source_receipt(receipt_id)?;
+    Some(receipt.source_observation_id.to_string())
+}
+
+pub(crate) fn collect_suppressed_obs_refs(
     snapshot: &CurrentFacts,
-    ordered_refs: &[String],
-    repo_id: RepositoryId,
-    max_items: usize,
-    max_bytes: usize,
-) -> Vec<(String, String)> {
-    if ordered_refs.is_empty() || max_items == 0 || max_bytes == 0 {
-        return Vec::new();
-    }
-    let mut resolved = Vec::new();
-    let mut seen = BTreeSet::new();
-    for raw in ordered_refs {
-        let obs_ref = if SourceObservationId::from_str(raw).is_ok() {
-            Some(raw.clone())
-        } else if let Ok(receipt_id) = SourceReceiptId::from_str(raw) {
-            snapshot
-                .source_receipt(receipt_id)
-                .map(|(r, _)| r.source_observation_id.to_string())
-        } else {
-            None
-        };
-        if let Some(obs) = obs_ref
-            && seen.insert(obs.clone())
-        {
-            resolved.push(obs);
-        }
-    }
-    if resolved.is_empty() {
-        return Vec::new();
-    }
+    obs_refs: &[String],
+) -> BTreeSet<String> {
     let mut suppressed = BTreeSet::new();
-    let mut sorted = resolved.clone();
+    let mut sorted: Vec<String> = obs_refs
+        .iter()
+        .filter(|r| SourceObservationId::from_str(r).is_ok())
+        .cloned()
+        .collect();
     sorted.sort();
     sorted.dedup();
     for chunk in sorted.chunks(MAX_DOMAIN_REFS) {
@@ -311,6 +297,32 @@ pub(crate) fn load_grounded_obs_snippets(
             }
         }
     }
+    suppressed
+}
+
+pub(crate) fn load_grounded_obs_snippets(
+    snapshot: &CurrentFacts,
+    ordered_refs: &[String],
+    repo_id: RepositoryId,
+    max_items: usize,
+    max_bytes: usize,
+) -> Vec<(String, String)> {
+    if ordered_refs.is_empty() || max_items == 0 || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut resolved = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in ordered_refs {
+        if let Some(obs) = resolve_direct_obs_ref(snapshot, raw)
+            && seen.insert(obs.clone())
+        {
+            resolved.push(obs);
+        }
+    }
+    if resolved.is_empty() {
+        return Vec::new();
+    }
+    let suppressed = collect_suppressed_obs_refs(snapshot, &resolved);
     let mut out = Vec::new();
     for obs_ref in resolved {
         if out.len() >= max_items {
@@ -602,6 +614,23 @@ pub(crate) fn latest_repo_procedures(
     latest.into_values().collect()
 }
 
+fn candidate_snippets(
+    snapshot: &CurrentFacts,
+    refs: &[String],
+    repo_id: RepositoryId,
+) -> Vec<String> {
+    load_grounded_obs_snippets(
+        snapshot,
+        refs,
+        repo_id,
+        MAX_CANDIDATE_EVIDENCE_SNIPPETS,
+        MAX_CANDIDATE_SNIPPET_BYTES,
+    )
+    .into_iter()
+    .map(|(_, text)| text)
+    .collect()
+}
+
 pub(crate) fn collect_repo_candidates(
     snapshot: &CurrentFacts,
     view: &SemanticCurrentView,
@@ -618,23 +647,13 @@ pub(crate) fn collect_repo_candidates(
                 .map(ToString::to_string)
                 .collect();
             refs.extend(atom.evidence_refs.iter().cloned());
-            let snippets = load_grounded_obs_snippets(
-                snapshot,
-                &refs,
-                repo_id,
-                MAX_CANDIDATE_EVIDENCE_SNIPPETS,
-                MAX_CANDIDATE_SNIPPET_BYTES,
-            )
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect();
             out.push(atom_candidate(
                 atom.atom_id.to_string(),
                 "active_atom",
                 atom.kind,
                 &atom.value,
                 atom.created_at_us,
-                snippets,
+                candidate_snippets(snapshot, &refs, repo_id),
                 CandidateTarget::ActiveAtom(Box::new(atom.clone())),
             ));
         }
@@ -653,23 +672,13 @@ pub(crate) fn collect_repo_candidates(
         {
             let mut refs = draft.evidence_refs.clone();
             refs.extend(proposal.source_cohort_refs.iter().cloned());
-            let snippets = load_grounded_obs_snippets(
-                snapshot,
-                &refs,
-                repo_id,
-                MAX_CANDIDATE_EVIDENCE_SNIPPETS,
-                MAX_CANDIDATE_SNIPPET_BYTES,
-            )
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect();
             out.push(atom_candidate(
                 proposal.proposal_id.to_string(),
                 "pending_proposal",
                 draft.kind,
                 &draft.value,
                 proposal.created_at_us,
-                snippets,
+                candidate_snippets(snapshot, &refs, repo_id),
                 CandidateTarget::PendingProposal(Box::new(proposal.clone())),
             ));
         }
@@ -839,6 +848,31 @@ pub(crate) fn build_pending_reconcile_successor(
     Some(next)
 }
 
+fn resolve_mutable_target<'a>(
+    ctx: &EmitCtx<'_>,
+    cands: &'a [(String, CandidateEntry, f64)],
+    target_id: Option<&'a str>,
+    used_targets: &BTreeSet<String>,
+    episode_time_us: i64,
+    action_label: &'static str,
+) -> Option<(&'a str, &'a CandidateEntry)> {
+    let tid = target_id.filter(|tid| !used_targets.contains(*tid))?;
+    let (_, cand, _) = cands.iter().find(|(id, _, _)| id == tid)?;
+    if episode_time_us < cand.created_at_us {
+        tracing::warn!(
+            target: "evertrace_lifecycle",
+            job_kind = ctx.algorithm_revision,
+            action = action_label,
+            target = %tid,
+            episode_time_us,
+            target_created_at_us = cand.created_at_us,
+            "blocked asset reconcile mutation from older episode"
+        );
+        return None;
+    }
+    Some((tid, cand))
+}
+
 pub(super) fn apply_reconcile_plan(
     ctx: &EmitCtx<'_>,
     drafts: Vec<PreparedDraft>,
@@ -909,52 +943,37 @@ pub(super) fn apply_reconcile_plan(
                 }
             }
             AssetReconcileAction::Update => {
-                let Some(tid) = target_id.filter(|tid| !used_targets.contains(*tid)) else {
+                let Some((tid, cand)) = resolve_mutable_target(
+                    ctx,
+                    cands,
+                    target_id,
+                    &used_targets,
+                    episode_time_us,
+                    "update",
+                ) else {
                     continue;
                 };
-                let Some((_, cand, _)) = cands.iter().find(|(id, _, _)| id == tid) else {
-                    continue;
-                };
-                if episode_time_us < cand.created_at_us {
-                    tracing::warn!(
-                        target: "evertrace_lifecycle",
-                        job_kind = ctx.algorithm_revision,
-                        target = %tid,
-                        episode_time_us,
-                        target_created_at_us = cand.created_at_us,
-                        "blocked asset reconcile update from older episode"
-                    );
-                    continue;
-                }
                 if let CandidateTarget::ActiveAtom(atom) = &cand.target {
                     corroborated_atoms.push(atom.atom_id);
                 }
                 let merged_value = op.and_then(|item| item.merged_value.as_ref());
-                let updated = apply_update(ctx, &mut events, &cand.target, draft, merged_value);
-                if updated {
+                if apply_update(ctx, &mut events, &cand.target, draft, merged_value) {
                     used_targets.insert(tid.to_owned());
                     emitted_features.push((draft_kind, draft_features));
                     applied_count += 1;
                 }
             }
             AssetReconcileAction::Deprecate => {
-                let Some(tid) = target_id.filter(|tid| !used_targets.contains(*tid)) else {
+                let Some((tid, cand)) = resolve_mutable_target(
+                    ctx,
+                    cands,
+                    target_id,
+                    &used_targets,
+                    episode_time_us,
+                    "deprecate",
+                ) else {
                     continue;
                 };
-                let Some((_, cand, _)) = cands.iter().find(|(id, _, _)| id == tid) else {
-                    continue;
-                };
-                if episode_time_us < cand.created_at_us {
-                    tracing::warn!(
-                        target: "evertrace_lifecycle",
-                        job_kind = ctx.algorithm_revision,
-                        target = %tid,
-                        episode_time_us,
-                        target_created_at_us = cand.created_at_us,
-                        "blocked asset reconcile deprecate from older episode"
-                    );
-                    continue;
-                }
                 let reason = op.and_then(|item| item.reason.as_deref());
                 if apply_deprecate(ctx, &mut events, &cand.target, draft.source_refs(), reason) {
                     used_targets.insert(tid.to_owned());

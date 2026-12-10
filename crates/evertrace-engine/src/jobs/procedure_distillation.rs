@@ -765,7 +765,7 @@ fn apply_distillation_ops_with_targets(
                 };
                 let source_refs = select_op_source_refs(&digests, &op.supporting_refs, digest_map);
                 let Some(draft) = build_validated_procedure_draft(
-                    existing.draft.scope.clone(),
+                    existing.draft.scope,
                     *content,
                     merge_bounded_refs(
                         &existing.draft.evidence_refs,

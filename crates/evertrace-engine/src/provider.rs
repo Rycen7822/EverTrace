@@ -1024,33 +1024,33 @@ pub(crate) struct ProviderEpisodeSummary {
 
 fn strip_json_code_fence(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        if let Some((_, body)) = rest.split_once('\n') {
-            if let Some(inner) = body.trim_end().strip_suffix("```") {
-                return inner.trim();
-            }
-        }
+    if let Some(rest) = trimmed.strip_prefix("```")
+        && let Some((_, body)) = rest.split_once('\n')
+        && let Some(inner) = body.trim_end().strip_suffix("```")
+    {
+        return inner.trim();
     }
     trimmed
+}
+
+fn unwrap_json_root(content: &str) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value: serde_json::Value = serde_json::from_str(strip_json_code_fence(content))?;
+    if let serde_json::Value::Object(ref mut map) = value
+        && map.len() == 1
+        && map
+            .get("response")
+            .is_some_and(serde_json::Value::is_object)
+        && let Some(inner) = map.remove("response")
+    {
+        value = inner;
+    }
+    Ok(value)
 }
 
 fn parse_provider_json<T: serde::de::DeserializeOwned>(
     content: &str,
 ) -> Result<T, serde_json::Error> {
-    let cleaned = strip_json_code_fence(content);
-    let mut value: serde_json::Value = serde_json::from_str(cleaned)?;
-    if let serde_json::Value::Object(ref mut map) = value {
-        if map.len() == 1
-            && map
-                .get("response")
-                .is_some_and(serde_json::Value::is_object)
-        {
-            if let Some(inner) = map.remove("response") {
-                value = inner;
-            }
-        }
-    }
-    serde_json::from_value(value)
+    serde_json::from_value(unwrap_json_root(content)?)
 }
 
 fn unwrap_constraint_expr_value(val: &mut serde_json::Value) {
@@ -1080,8 +1080,7 @@ fn unwrap_procedure_json_constraints(proc_map: &mut serde_json::Map<String, serd
 }
 
 fn unwrap_response_root(content: &str, label: &str) -> Result<serde_json::Value, ProviderError> {
-    let cleaned = strip_json_code_fence(content);
-    let mut root: serde_json::Value = serde_json::from_str(cleaned).map_err(|err| {
+    unwrap_json_root(content).map_err(|err| {
         tracing::warn!(
             target: "evertrace_lifecycle",
             kind = label,
@@ -1090,36 +1089,33 @@ fn unwrap_response_root(content: &str, label: &str) -> Result<serde_json::Value,
             "provider output failed JSON parsing"
         );
         ProviderError::Schema
-    })?;
-    if let serde_json::Value::Object(ref mut map) = root
-        && map.len() == 1
-        && map
-            .get("response")
-            .is_some_and(serde_json::Value::is_object)
-        && let Some(inner) = map.remove("response")
-    {
-        root = inner;
-    }
-    Ok(root)
+    })
 }
 
-fn parse_lenient_extracted_atoms(
-    atoms_val: serde_json::Value,
-    label: &'static str,
-) -> Result<Vec<ProviderExtractedAtom>, ProviderError> {
-    match atoms_val {
+fn parse_lenient_array_items<T: serde::de::DeserializeOwned>(
+    val: serde_json::Value,
+    item_label: &'static str,
+    proc_field: Option<&str>,
+) -> Result<Vec<T>, ProviderError> {
+    match val {
         serde_json::Value::Null => Ok(Vec::new()),
         serde_json::Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match serde_json::from_value::<ProviderExtractedAtom>(item) {
-                    Ok(atom) => out.push(atom),
+            for mut item in items {
+                if let Some(field) = proc_field
+                    && let Some(map) = item.as_object_mut()
+                    && let Some(serde_json::Value::Object(proc_map)) = map.get_mut(field)
+                {
+                    unwrap_procedure_json_constraints(proc_map);
+                }
+                match serde_json::from_value::<T>(item) {
+                    Ok(parsed) => out.push(parsed),
                     Err(err) => {
                         tracing::warn!(
                             target: "evertrace_lifecycle",
-                            kind = label,
+                            kind = item_label,
                             error = %err,
-                            "dropped malformed extracted atom"
+                            "dropped malformed provider array item"
                         );
                     }
                 }
@@ -1128,6 +1124,26 @@ fn parse_lenient_extracted_atoms(
         }
         _ => Err(ProviderError::Schema),
     }
+}
+
+fn parse_lenient_envelope<T: serde::de::DeserializeOwned>(
+    content: &str,
+    root_label: &str,
+    key: &str,
+    item_label: &'static str,
+    proc_field: Option<&str>,
+) -> Result<Vec<T>, ProviderError> {
+    let mut root = unwrap_response_root(content, root_label)?;
+    let Some(obj) = root.as_object_mut() else {
+        return Err(ProviderError::Schema);
+    };
+    if obj.keys().any(|k| k != key) {
+        return Err(ProviderError::Schema);
+    }
+    let val = obj
+        .remove(key)
+        .unwrap_or(serde_json::Value::Array(Vec::new()));
+    parse_lenient_array_items(val, item_label, proc_field)
 }
 
 pub(crate) fn parse_episode_summary_output(
@@ -1140,7 +1156,7 @@ pub(crate) fn parse_episode_summary_output(
     let atoms_val = obj
         .remove("atoms")
         .unwrap_or(serde_json::Value::Array(Vec::new()));
-    let mut atoms = parse_lenient_extracted_atoms(atoms_val, "episode_summary_atom")?;
+    let mut atoms = parse_lenient_array_items(atoms_val, "episode_summary_atom", None)?;
     atoms.truncate(2);
     let mut summary: ProviderEpisodeSummary = serde_json::from_value(root).map_err(|err| {
         tracing::warn!(
@@ -1157,59 +1173,26 @@ pub(crate) fn parse_episode_summary_output(
 }
 
 fn parse_asset_extraction_output(content: &str) -> Result<AssetExtractionOutput, ProviderError> {
-    let mut root = unwrap_response_root(content, "asset_extraction")?;
-    let Some(obj) = root.as_object_mut() else {
-        return Err(ProviderError::Schema);
-    };
-    if obj.keys().any(|k| k != "atoms") {
-        return Err(ProviderError::Schema);
-    }
-    let atoms_val = obj
-        .remove("atoms")
-        .unwrap_or(serde_json::Value::Array(Vec::new()));
-    let atoms = parse_lenient_extracted_atoms(atoms_val, "asset_extraction_atom")?;
+    let atoms = parse_lenient_envelope(
+        content,
+        "asset_extraction",
+        "atoms",
+        "asset_extraction_atom",
+        None,
+    )?;
     Ok(AssetExtractionOutput { atoms })
 }
 
 fn parse_procedure_distillation_output(
     content: &str,
 ) -> Result<ProcedureDistillationOutput, ProviderError> {
-    let mut root = unwrap_response_root(content, "procedure_distillation")?;
-    let Some(obj) = root.as_object_mut() else {
-        return Err(ProviderError::Schema);
-    };
-    if obj.keys().any(|k| k != "ops") {
-        return Err(ProviderError::Schema);
-    }
-    let ops_val = obj
-        .remove("ops")
-        .unwrap_or(serde_json::Value::Array(Vec::new()));
-    let ops = match ops_val {
-        serde_json::Value::Null => Vec::new(),
-        serde_json::Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for mut item in items {
-                if let Some(op_map) = item.as_object_mut()
-                    && let Some(serde_json::Value::Object(proc_map)) = op_map.get_mut("procedure")
-                {
-                    unwrap_procedure_json_constraints(proc_map);
-                }
-                match serde_json::from_value::<ProcedureDistillationOp>(item) {
-                    Ok(op) => out.push(op),
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "evertrace_lifecycle",
-                            kind = "procedure_distillation_op",
-                            error = %err,
-                            "dropped malformed procedure distillation op"
-                        );
-                    }
-                }
-            }
-            out
-        }
-        _ => return Err(ProviderError::Schema),
-    };
+    let ops = parse_lenient_envelope(
+        content,
+        "procedure_distillation",
+        "ops",
+        "procedure_distillation_op",
+        Some("procedure"),
+    )?;
     Ok(ProcedureDistillationOutput { ops })
 }
 
@@ -1218,86 +1201,26 @@ fn parse_asset_reconcile_output(content: &str) -> Result<AssetReconcileOutput, P
 }
 
 fn parse_deep_dream_cleanup_output(content: &str) -> Result<DeepDreamCleanupOutput, ProviderError> {
-    let mut root = unwrap_response_root(content, "deep_dream_cleanup")?;
-    let Some(obj) = root.as_object_mut() else {
-        return Err(ProviderError::Schema);
-    };
-    if obj.keys().any(|k| k != "decisions") {
-        return Err(ProviderError::Schema);
-    }
-    let val = obj
-        .remove("decisions")
-        .unwrap_or(serde_json::Value::Array(Vec::new()));
-    let decisions = match val {
-        serde_json::Value::Null => Vec::new(),
-        serde_json::Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for mut item in items {
-                if let Some(map) = item.as_object_mut()
-                    && let Some(serde_json::Value::Object(proc_map)) =
-                        map.get_mut("refined_procedure")
-                {
-                    unwrap_procedure_json_constraints(proc_map);
-                }
-                match serde_json::from_value::<DeepDreamCleanupDecision>(item) {
-                    Ok(decision) => out.push(decision),
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "evertrace_lifecycle",
-                            kind = "deep_dream_cleanup_decision",
-                            error = %err,
-                            "dropped malformed deep dream cleanup decision"
-                        );
-                    }
-                }
-            }
-            out
-        }
-        _ => return Err(ProviderError::Schema),
-    };
+    let decisions = parse_lenient_envelope(
+        content,
+        "deep_dream_cleanup",
+        "decisions",
+        "deep_dream_cleanup_decision",
+        Some("refined_procedure"),
+    )?;
     Ok(DeepDreamCleanupOutput { decisions })
 }
 
 fn parse_deep_dream_active_inspect_output(
     content: &str,
 ) -> Result<DeepDreamActiveInspectOutput, ProviderError> {
-    let mut root = unwrap_response_root(content, "deep_dream_active_inspect")?;
-    let Some(obj) = root.as_object_mut() else {
-        return Err(ProviderError::Schema);
-    };
-    if obj.keys().any(|k| k != "ops") {
-        return Err(ProviderError::Schema);
-    }
-    let val = obj
-        .remove("ops")
-        .unwrap_or(serde_json::Value::Array(Vec::new()));
-    let ops = match val {
-        serde_json::Value::Null => Vec::new(),
-        serde_json::Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for mut item in items {
-                if let Some(map) = item.as_object_mut()
-                    && let Some(serde_json::Value::Object(proc_map)) =
-                        map.get_mut("refined_procedure")
-                {
-                    unwrap_procedure_json_constraints(proc_map);
-                }
-                match serde_json::from_value::<DeepDreamActiveOp>(item) {
-                    Ok(op) => out.push(op),
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "evertrace_lifecycle",
-                            kind = "deep_dream_active_op",
-                            error = %err,
-                            "dropped malformed deep dream active op"
-                        );
-                    }
-                }
-            }
-            out
-        }
-        _ => return Err(ProviderError::Schema),
-    };
+    let ops = parse_lenient_envelope(
+        content,
+        "deep_dream_active_inspect",
+        "ops",
+        "deep_dream_active_op",
+        Some("refined_procedure"),
+    )?;
     Ok(DeepDreamActiveInspectOutput { ops })
 }
 

@@ -514,24 +514,15 @@ pub(super) fn digest_to_summary(digest: &SemanticDigest) -> DeepDreamDigestSumma
     }
 }
 
+pub(super) use super::asset_extraction::reconcile::{
+    collect_suppressed_obs_refs, resolve_direct_obs_ref,
+};
+
 pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
-fn resolve_direct_obs_ref(snapshot: &CurrentFacts, reference: &str) -> Option<String> {
-    if SourceObservationId::from_str(reference).is_ok() {
-        return Some(reference.to_owned());
-    }
-    let receipt_id = SourceReceiptId::from_str(reference).ok()?;
-    let (receipt, _) = snapshot.source_receipt(receipt_id)?;
-    Some(receipt.source_observation_id.to_string())
+    text[..text.floor_char_boundary(max_bytes)].to_owned()
 }
 
 pub(super) fn collect_digest_direct_obs_refs(
@@ -693,37 +684,6 @@ pub(super) fn collect_grounded_digests_and_snippets(
     admitted_obs.sort();
     admitted_obs.dedup();
     (selected_digests, snippets, admitted_obs)
-}
-
-pub(super) fn collect_suppressed_obs_refs(
-    snapshot: &CurrentFacts,
-    obs_refs: &[String],
-) -> BTreeSet<String> {
-    let mut suppressed = BTreeSet::new();
-    let mut sorted: Vec<String> = obs_refs
-        .iter()
-        .filter(|r| SourceObservationId::from_str(r).is_ok())
-        .cloned()
-        .collect();
-    sorted.sort();
-    sorted.dedup();
-    for chunk in sorted.chunks(MAX_DOMAIN_REFS) {
-        let Ok(admission) =
-            ObjectDeletionCandidateAdmissionView::for_candidate_refs_current(snapshot, chunk)
-        else {
-            suppressed.extend(chunk.iter().cloned());
-            continue;
-        };
-        for r in chunk {
-            if admission
-                .source_refs_suppressed(std::slice::from_ref(r))
-                .unwrap_or(true)
-            {
-                suppressed.insert(r.clone());
-            }
-        }
-    }
-    suppressed
 }
 
 pub(super) fn deletion_admission_for_refs(

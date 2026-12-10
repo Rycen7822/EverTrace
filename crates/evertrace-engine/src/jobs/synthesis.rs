@@ -1444,36 +1444,36 @@ pub(crate) fn synthesis_target_is_current(current: &CurrentFacts, job: &DurableJ
     }
 }
 
+pub(super) fn suppressed_source_refs(
+    current: &CurrentFacts,
+    obs_refs: &[evertrace_domain::ids::SourceObservationId],
+) -> Result<std::collections::BTreeSet<String>, crate::semantic::SemanticServiceError> {
+    let mut ref_strings = obs_refs.iter().map(ToString::to_string).collect::<Vec<_>>();
+    ref_strings.sort();
+    ref_strings.dedup();
+    let mut suppressed = std::collections::BTreeSet::new();
+    for chunk in ref_strings.chunks(64) {
+        let view = evertrace_store::ObjectDeletionCandidateAdmissionView::for_source_refs_current(
+            current, chunk,
+        )?;
+        for reference in chunk {
+            if view.source_refs_suppressed(std::slice::from_ref(reference))? {
+                suppressed.insert(reference.clone());
+            }
+        }
+    }
+    Ok(suppressed)
+}
+
 fn session_episode_has_live_receipts(current: &CurrentFacts, episode: &WorkEpisode) -> bool {
     let target = episode
         .source_observation_refs
         .iter()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
-    let mut ref_strings = episode
-        .source_observation_refs
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    ref_strings.sort();
-    let mut suppressed = std::collections::BTreeSet::new();
-    for chunk in ref_strings.chunks(64) {
-        let Ok(view) =
-            evertrace_store::ObjectDeletionCandidateAdmissionView::for_source_refs_current(
-                current, chunk,
-            )
-        else {
-            return false;
-        };
-        for reference in chunk {
-            if view
-                .source_refs_suppressed(std::slice::from_ref(reference))
-                .unwrap_or(true)
-            {
-                suppressed.insert(reference.clone());
-            }
-        }
-    }
+    let Ok(suppressed) = suppressed_source_refs(current, &episode.source_observation_refs) else {
+        return false;
+    };
     target.iter().any(|obs_id| {
         if suppressed.contains(&obs_id.to_string()) {
             return false;
@@ -1626,23 +1626,7 @@ fn direct_session_episode_input(
         .iter()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
-    let mut ref_strings = episode
-        .source_observation_refs
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    ref_strings.sort();
-    let mut suppressed = std::collections::BTreeSet::new();
-    for chunk in ref_strings.chunks(64) {
-        let view = evertrace_store::ObjectDeletionCandidateAdmissionView::for_source_refs_current(
-            current, chunk,
-        )?;
-        for reference in chunk {
-            if view.source_refs_suppressed(std::slice::from_ref(reference))? {
-                suppressed.insert(reference.clone());
-            }
-        }
-    }
+    let suppressed = suppressed_source_refs(current, &episode.source_observation_refs)?;
     struct DirectEntry {
         source_instance_id: evertrace_domain::evidence::SourceInstanceId,
         source_revision: evertrace_domain::evidence::SourceRevision,

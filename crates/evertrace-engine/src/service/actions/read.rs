@@ -1706,18 +1706,15 @@ impl McpActionService {
         now: i64,
     ) -> Result<(Vec<McpServiceItem>, Vec<String>), McpServiceError> {
         let (anchor_obs, mut extra_refs) = extract_row_anchor_obs(row);
-        if anchor_obs.is_empty() {
-            extra_refs.sort();
-            extra_refs.dedup();
-            extra_refs.truncate(MCP_GET_MAX_NEXT_REFS);
-            return Ok((Vec::new(), extra_refs));
+        if anchor_obs.is_empty() || scope.anchor.repository_id.is_none() {
+            return Ok((Vec::new(), finalize_extra_refs(extra_refs, None)));
         }
 
         let anchor_set: std::collections::BTreeSet<evertrace_domain::ids::SourceObservationId> =
             anchor_obs.iter().copied().collect();
         let mut target_slots: std::collections::BTreeSet<(String, String, u64)> =
             std::collections::BTreeSet::new();
-        let mut receipts = Vec::new();
+        let mut message_receipts = Vec::new();
         let mut surfaces_by_obs: BTreeMap<
             evertrace_domain::ids::SourceObservationId,
             (&ObjectRow, Box<EvidenceSurface>),
@@ -1741,7 +1738,11 @@ impl McpActionService {
                                 target_slots.insert((inst.clone(), rev.clone(), s));
                             }
                         }
-                        receipts.push(receipt);
+                        if receipt.observation_role
+                            == evertrace_domain::evidence::ObservationRole::Message
+                        {
+                            message_receipts.push(receipt);
+                        }
                     }
                 }
                 Some("evidence_surface") => {
@@ -1749,7 +1750,6 @@ impl McpActionService {
                         .payload_json
                         .as_deref()
                         .and_then(|json| serde_json::from_str::<JournalPayload>(json).ok())
-                        && scope.anchor.repository_id.is_some()
                         && surface.repository_instance_id == scope.anchor.repository_id
                         && surface.validate().is_ok()
                     {
@@ -1771,28 +1771,27 @@ impl McpActionService {
                 ordered_obs.push(*obs);
             }
         }
-        let mut neighbors: Vec<(u64, evertrace_domain::ids::SourceObservationId)> = Vec::new();
-        for receipt in &receipts {
-            let obs = receipt.source_observation_id;
-            if seen_obs.contains(&obs) || !surfaces_by_obs.contains_key(&obs) {
-                continue;
+        if !target_slots.is_empty() {
+            let mut neighbors: Vec<(u64, evertrace_domain::ids::SourceObservationId)> = Vec::new();
+            for receipt in &message_receipts {
+                let obs = receipt.source_observation_id;
+                if seen_obs.contains(&obs) || !surfaces_by_obs.contains_key(&obs) {
+                    continue;
+                }
+                let key = (
+                    receipt.source_instance_id.as_str().to_owned(),
+                    receipt.source_revision.as_str().to_owned(),
+                    receipt.source_sequence,
+                );
+                if target_slots.contains(&key) {
+                    neighbors.push((receipt.source_sequence, obs));
+                }
             }
-            if receipt.observation_role != evertrace_domain::evidence::ObservationRole::Message {
-                continue;
-            }
-            let key = (
-                receipt.source_instance_id.as_str().to_owned(),
-                receipt.source_revision.as_str().to_owned(),
-                receipt.source_sequence,
-            );
-            if target_slots.contains(&key) {
-                neighbors.push((receipt.source_sequence, obs));
-            }
-        }
-        neighbors.sort_by_key(|(seq, obs)| (*seq, *obs));
-        for (_, obs) in neighbors {
-            if seen_obs.insert(obs) {
-                ordered_obs.push(obs);
+            neighbors.sort_by_key(|(seq, obs)| (*seq, *obs));
+            for (_, obs) in neighbors {
+                if seen_obs.insert(obs) {
+                    ordered_obs.push(obs);
+                }
             }
         }
 
@@ -1833,12 +1832,21 @@ impl McpActionService {
             extra_refs.push(obs_str);
         }
 
-        extra_refs.retain(|r| !inlined.contains(r));
-        extra_refs.sort();
-        extra_refs.dedup();
-        extra_refs.truncate(MCP_GET_MAX_NEXT_REFS);
-        Ok((items, extra_refs))
+        Ok((items, finalize_extra_refs(extra_refs, Some(&inlined))))
     }
+}
+
+fn finalize_extra_refs(
+    mut extra_refs: Vec<String>,
+    inlined: Option<&std::collections::BTreeSet<String>>,
+) -> Vec<String> {
+    if let Some(inlined) = inlined {
+        extra_refs.retain(|r| !inlined.contains(r));
+    }
+    extra_refs.sort();
+    extra_refs.dedup();
+    extra_refs.truncate(MCP_GET_MAX_NEXT_REFS);
+    extra_refs
 }
 
 fn truncate_utf8_snippet(text: &str, max_bytes: usize) -> String {

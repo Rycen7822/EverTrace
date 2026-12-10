@@ -248,7 +248,7 @@ pub(crate) fn system_event(
     occurred_at_us: i64,
     scope: &EventScope,
     config_hash: [u8; 32],
-    algorithm_revision: &'static str,
+    algorithm_revision: &str,
     payload: JournalPayload,
 ) -> JournalEventDraft {
     JournalEventDraft {
@@ -294,10 +294,7 @@ pub(crate) fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
     if compact.len() <= max_bytes {
         return compact;
     }
-    let mut end = max_bytes;
-    while end > 0 && !compact.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = compact.floor_char_boundary(max_bytes);
     compact[..end].trim_end().to_owned()
 }
 
@@ -612,26 +609,6 @@ where
     let repository_name = episode
         .repository_instance_id
         .and_then(|id| repository_display_name(&current, id));
-    let primary_targets = episode
-        .phase_contract
-        .primary_targets
-        .iter()
-        .take(16)
-        .cloned()
-        .collect();
-    let input = AssetExtractionInput {
-        repository_name: repository_name.clone(),
-        episode_label: episode.phase_contract.phase_label.clone(),
-        episode_goal: episode.phase_contract.local_goal.clone(),
-        primary_targets,
-        outcome_score: digest.application.outcome_score,
-        key_insight: digest.application.key_insight.clone(),
-        approach: digest.application.approach.clone(),
-        decision_delta: digest.application.decision_delta.clone(),
-        failed_routes: digest.application.failed_routes.clone(),
-        outcome_delta: digest.application.outcome_delta.clone(),
-        resolved_items: digest.application.resolved_items.clone(),
-    };
     drop(current);
 
     let Some(provider) = planner.provider.as_ref() else {
@@ -659,6 +636,26 @@ where
             prepare_single_hop_drafts(&digest),
         )
     } else {
+        let primary_targets = episode
+            .phase_contract
+            .primary_targets
+            .iter()
+            .take(16)
+            .cloned()
+            .collect();
+        let input = AssetExtractionInput {
+            repository_name: repository_name.clone(),
+            episode_label: episode.phase_contract.phase_label.clone(),
+            episode_goal: episode.phase_contract.local_goal.clone(),
+            primary_targets,
+            outcome_score: digest.application.outcome_score,
+            key_insight: digest.application.key_insight.clone(),
+            approach: digest.application.approach.clone(),
+            decision_delta: digest.application.decision_delta.clone(),
+            failed_routes: digest.application.failed_routes.clone(),
+            outcome_delta: digest.application.outcome_delta.clone(),
+            resolved_items: digest.application.resolved_items.clone(),
+        };
         let outcome = provider
             .extract_assets(&input, max_out, &check_all)
             .await

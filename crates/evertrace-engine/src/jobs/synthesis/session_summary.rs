@@ -14,16 +14,19 @@ use evertrace_domain::{
 };
 use evertrace_store::{
     DurableJob, EventScope, JobBudget, JobStatus, JobTerminalAudit, JobTerminalOutcome,
-    JobTerminalReason, JournalCommand, JournalEventDraft, JournalPayload, SourceKind,
+    JobTerminalReason, JournalCommand, JournalEventDraft, JournalPayload,
     projections::CurrentFacts,
 };
 
 use super::{
     SynthesisPlanner, SynthesisResolution, bounded_protected_text_with_limit, current_episode,
-    daily_usage, durable_resolution, prior_runs, synthesis_trigger,
+    daily_usage, durable_resolution, prior_runs, suppressed_source_refs, synthesis_trigger,
 };
 use crate::{
-    jobs::asset_extraction::{build_extracted_atom_draft, reconcile::MAX_PROPOSAL_SOURCE_REFS},
+    jobs::asset_extraction::{
+        build_extracted_atom_draft, check_refs_chunked, reconcile::MAX_PROPOSAL_SOURCE_REFS,
+        system_event,
+    },
     provider::{
         EpisodePriorContext, EpisodeTouchedArtifacts, EpisodeTrajectoryInput,
         EpisodeTrajectoryItem, ProviderEpisodeSummary, ProviderError, ProviderExtractedAtom,
@@ -59,34 +62,34 @@ const MAX_TEXT_BYTES: usize = 4096;
 const MAX_DELTA_ITEMS: usize = 64;
 
 #[derive(Clone, Debug)]
-pub(crate) struct TrajectoryEntry {
-    pub(crate) reference: String,
-    pub(crate) role: SynthesisRole,
-    pub(crate) event_time_us: i64,
-    pub(crate) text: String,
+struct TrajectoryEntry {
+    reference: String,
+    role: SynthesisRole,
+    event_time_us: i64,
+    text: String,
     is_other_role: bool,
 }
 
-pub(crate) struct PreparedSessionEpisode {
-    pub(crate) episode: WorkEpisode,
-    pub(crate) trigger: SemanticDigestTrigger,
-    pub(crate) entries: Vec<TrajectoryEntry>,
-    pub(crate) selected_direct_refs: Vec<String>,
-    pub(crate) user_message_count: usize,
-    pub(crate) message_count: usize,
-    pub(crate) tool_call_rounds: usize,
-    pub(crate) total_text_bytes: usize,
+struct PreparedSessionEpisode {
+    episode: WorkEpisode,
+    trigger: SemanticDigestTrigger,
+    entries: Vec<TrajectoryEntry>,
+    selected_direct_refs: Vec<String>,
+    user_message_count: usize,
+    message_count: usize,
+    tool_call_rounds: usize,
+    total_text_bytes: usize,
 }
 
 impl PreparedSessionEpisode {
-    pub(crate) fn is_trivial_micro_episode(&self) -> bool {
+    fn is_trivial_micro_episode(&self) -> bool {
         self.tool_call_rounds == 0
             && self.message_count <= MICRO_EPISODE_MAX_MESSAGES
             && self.total_text_bytes < MICRO_EPISODE_MAX_BYTES
     }
 }
 
-pub(crate) fn collect_session_episode(
+fn collect_session_episode(
     current: &CurrentFacts,
     episode: WorkEpisode,
     trigger: SemanticDigestTrigger,
@@ -97,25 +100,7 @@ pub(crate) fn collect_session_episode(
         .iter()
         .copied()
         .collect::<BTreeSet<_>>();
-    let mut ref_strings = episode
-        .source_observation_refs
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    ref_strings.sort();
-    ref_strings.dedup();
-
-    let mut suppressed = BTreeSet::new();
-    for chunk in ref_strings.chunks(64) {
-        let view = evertrace_store::ObjectDeletionCandidateAdmissionView::for_source_refs_current(
-            current, chunk,
-        )?;
-        for reference in chunk {
-            if view.source_refs_suppressed(std::slice::from_ref(reference))? {
-                suppressed.insert(reference.clone());
-            }
-        }
-    }
+    let suppressed = suppressed_source_refs(current, &episode.source_observation_refs)?;
 
     struct RawEntry {
         source_instance_id: evertrace_domain::evidence::SourceInstanceId,
@@ -235,7 +220,7 @@ pub(crate) fn collect_session_episode(
     })
 }
 
-pub(crate) fn role_default_limit(role: SynthesisRole) -> usize {
+fn role_default_limit(role: SynthesisRole) -> usize {
     match role {
         SynthesisRole::User => USER_ITEM_MAX_BYTES,
         SynthesisRole::Assistant => ASSISTANT_ITEM_MAX_BYTES,
@@ -245,7 +230,7 @@ pub(crate) fn role_default_limit(role: SynthesisRole) -> usize {
     }
 }
 
-pub(crate) fn role_min_limit(role: SynthesisRole) -> usize {
+fn role_min_limit(role: SynthesisRole) -> usize {
     match role {
         SynthesisRole::User => 8 * 1024,
         SynthesisRole::Assistant => 6 * 1024,
@@ -255,14 +240,18 @@ pub(crate) fn role_min_limit(role: SynthesisRole) -> usize {
     }
 }
 
-fn is_read_only_tool_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    let tail = lower
+fn tool_name_tail(name: &str) -> String {
+    let trimmed = name.trim();
+    trimmed
         .rsplit([':', '.', '/'])
         .next()
-        .unwrap_or(lower.as_str());
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+fn is_read_only_tool_name(name: &str) -> bool {
     matches!(
-        tail,
+        tool_name_tail(name).as_str(),
         "read"
             | "read_file"
             | "view_file"
@@ -323,7 +312,7 @@ fn is_error_tool_result(text: &str) -> bool {
         || lower.contains("failed")
 }
 
-pub(crate) fn compact_low_signal_tool_entries(entries: &mut [TrajectoryEntry]) -> usize {
+fn compact_low_signal_tool_entries(entries: &mut [TrajectoryEntry]) -> usize {
     let mut compacted = 0_usize;
     let mut active_read_only: Option<(String, String)> = None;
     for entry in entries.iter_mut() {
@@ -381,7 +370,7 @@ pub(crate) fn compact_low_signal_tool_entries(entries: &mut [TrajectoryEntry]) -
     compacted
 }
 
-pub(crate) fn select_bounded_direct_refs(
+fn select_bounded_direct_refs(
     entries: &[TrajectoryEntry],
     priority_refs: &BTreeSet<String>,
     cap: usize,
@@ -421,7 +410,7 @@ pub(crate) fn select_bounded_direct_refs(
     chosen.into_iter().collect()
 }
 
-pub(crate) fn apply_role_aware_trim(entries: &mut [TrajectoryEntry], scale: f64) -> Vec<String> {
+fn apply_role_aware_trim(entries: &mut [TrajectoryEntry], scale: f64) -> Vec<String> {
     let mut truncated_refs = Vec::new();
     for entry in entries.iter_mut() {
         let base = role_default_limit(entry.role);
@@ -447,7 +436,7 @@ pub(crate) fn apply_role_aware_trim(entries: &mut [TrajectoryEntry], scale: f64)
     truncated_refs
 }
 
-pub(crate) fn collect_tool_groups(entries: &[TrajectoryEntry]) -> Vec<Vec<usize>> {
+fn collect_tool_groups(entries: &[TrajectoryEntry]) -> Vec<Vec<usize>> {
     let mut groups = Vec::new();
     let mut i = 0;
     while i < entries.len() {
@@ -493,7 +482,7 @@ async fn selective_pre_compress_tools(
     }
 
     let mut ranked = groups_with_size.clone();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
     let mut chosen_groups = BTreeSet::new();
     let mut est_total = total_tool_bytes as f64;
     for (gi, size) in ranked {
@@ -700,13 +689,9 @@ fn extract_touched_artifacts(
         let Some((name, target)) = parse_tool_call_name_and_target(&entry.text) else {
             continue;
         };
-        let lower_name = name.trim().to_ascii_lowercase();
-        let tail = lower_name
-            .rsplit([':', '.', '/'])
-            .next()
-            .unwrap_or(lower_name.as_str());
+        let tail = tool_name_tail(name);
         if matches!(
-            tail,
+            tail.as_str(),
             "edit_file"
                 | "write_file"
                 | "replace_file_content"
@@ -721,7 +706,8 @@ fn extract_touched_artifacts(
             }
             continue;
         }
-        if matches!(tail, "run_command" | "bash" | "shell" | "exec") && !target.is_empty() {
+        if matches!(tail.as_str(), "run_command" | "bash" | "shell" | "exec") && !target.is_empty()
+        {
             for kw in [
                 "git checkout ",
                 "git switch ",
@@ -815,11 +801,7 @@ fn build_trajectory_input(
     }
 }
 
-pub(crate) fn bounded_multiline_head_tail(
-    raw: &str,
-    max_bytes: usize,
-    head_ratio: f64,
-) -> (String, bool) {
+fn bounded_multiline_head_tail(raw: &str, max_bytes: usize, head_ratio: f64) -> (String, bool) {
     const OMITTED: &str = "\n... [omitted middle] ...\n";
     let clean = sanitize_multiline_unbounded(raw);
     if clean.len() <= max_bytes {
@@ -863,7 +845,7 @@ fn sanitize_multiline_unbounded(raw: &str) -> String {
     out.trim().to_owned()
 }
 
-pub(crate) fn sanitize_multiline(raw: &str, max_bytes: usize) -> String {
+fn sanitize_multiline(raw: &str, max_bytes: usize) -> String {
     let clean = sanitize_multiline_unbounded(raw);
     if clean.len() <= max_bytes {
         return clean;
@@ -990,7 +972,7 @@ fn materialize_single_hop_candidates(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn materialize_episode_summary(
+fn materialize_episode_summary(
     summary: ProviderEpisodeSummary,
     episode: &WorkEpisode,
     entries: &[TrajectoryEntry],
@@ -1073,20 +1055,6 @@ pub(crate) fn materialize_episode_summary(
     }
 }
 
-async fn check_refs_admitted<F, Fut>(refs: &[String], admission: &F) -> Result<(), ProviderError>
-where
-    F: Fn(Vec<String>) -> Fut + Sync,
-    Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
-{
-    if refs.is_empty() {
-        return Ok(());
-    }
-    for chunk in refs.chunks(64) {
-        admission(chunk.to_vec()).await?;
-    }
-    Ok(())
-}
-
 fn build_episode_successor(
     episode: &WorkEpisode,
     digest_id: SemanticDigestId,
@@ -1123,22 +1091,22 @@ fn build_episode_successor(
     Ok(Box::new(successor))
 }
 
-fn system_event(
-    occurred_at_us: i64,
-    scope: &EventScope,
+fn terminal_job_state(
     job: &DurableJob,
-    payload: JournalPayload,
-) -> JournalEventDraft {
-    JournalEventDraft {
-        occurred_at_us,
-        source_kind: SourceKind::System,
-        scope: scope.clone(),
-        causation_id: None,
-        correlation_id: None,
-        effective_config_hash: job.config_hash,
-        algorithm_revision: job.algorithm_revision.clone(),
-        payload,
-    }
+    state: JobStatus,
+    outcome: JobTerminalOutcome,
+    reason: JobTerminalReason,
+    result_ref: Option<String>,
+) -> DurableJob {
+    let mut terminal = job.clone();
+    terminal.state = state;
+    terminal.lease_until_us = None;
+    terminal.terminal = Some(Box::new(JobTerminalAudit {
+        outcome,
+        reason,
+        result_ref,
+    }));
+    terminal
 }
 
 struct SummaryMeta<'a> {
@@ -1151,6 +1119,16 @@ struct SummaryMeta<'a> {
 }
 
 impl<'a> SummaryMeta<'a> {
+    fn event(&self, payload: JournalPayload) -> JournalEventDraft {
+        system_event(
+            self.occurred_at_us,
+            self.scope,
+            self.job.config_hash,
+            &self.job.algorithm_revision,
+            payload,
+        )
+    }
+
     fn build_run(
         &self,
         episode: &WorkEpisode,
@@ -1228,12 +1206,11 @@ impl<'a> SummaryMeta<'a> {
         let run = self.build_run(episode, selected_direct_refs, status, quota_usage)?;
         let command = JournalCommand::new(
             CommandId::new_v7(),
-            vec![system_event(
-                self.occurred_at_us,
-                self.scope,
-                self.job,
-                JournalPayload::SemanticDerivationRunRecorded(Box::new(run.clone())),
-            )],
+            vec![
+                self.event(JournalPayload::SemanticDerivationRunRecorded(Box::new(
+                    run.clone(),
+                ))),
+            ],
         )
         .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
         durable_resolution(
@@ -1243,6 +1220,77 @@ impl<'a> SummaryMeta<'a> {
             self.scope.clone(),
             true,
         )
+    }
+
+    fn commit_trivial_micro_episode(
+        &self,
+        prepared: &PreparedSessionEpisode,
+    ) -> Result<JournalCommand, crate::semantic::SemanticServiceError> {
+        let summary_text = if !prepared.episode.phase_contract.local_goal.trim().is_empty() {
+            prepared.episode.phase_contract.local_goal.clone()
+        } else {
+            sanitize_multiline(&prepared.entries[0].text, MAX_DELTA_VALUE_BYTES)
+        };
+        let application = SemanticDigestApplication {
+            progress_delta: vec![SemanticStructuredDelta {
+                label: "简短记录".into(),
+                value: summary_text,
+                direct_refs: Vec::new(),
+            }],
+            decision_delta: Vec::new(),
+            failed_routes: Vec::new(),
+            resolved_items: Vec::new(),
+            open_loops: Vec::new(),
+            outcome_delta: Vec::new(),
+            omissions: Vec::new(),
+            candidates: Vec::new(),
+            completeness: SemanticCompleteness::Complete,
+            approach: None,
+            key_insight: None,
+            outcome_score: None,
+            has_exploration: Some(false),
+            has_user_correction: Some(false),
+        };
+        let digest = self.build_digest(
+            &prepared.episode,
+            prepared.trigger,
+            prepared.selected_direct_refs.clone(),
+            application,
+            SemanticDigestStatus::DeterministicOnly,
+        );
+        digest
+            .validate()
+            .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
+        let digest_id = digest.semantic_digest_id;
+        let run = self.build_run(
+            &prepared.episode,
+            prepared.selected_direct_refs.clone(),
+            DerivationRunStatus::Succeeded,
+            DerivationQuotaUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                calls: 1,
+                wall_time_us: 1,
+            },
+        )?;
+        let successor = build_episode_successor(&prepared.episode, digest_id, &digest.application)?;
+        let terminal = terminal_job_state(
+            self.job,
+            JobStatus::Succeeded,
+            JobTerminalOutcome::Succeeded,
+            JobTerminalReason::Completed,
+            Some(digest_id.to_string()),
+        );
+        JournalCommand::new(
+            CommandId::new_v7(),
+            vec![
+                self.event(JournalPayload::SemanticDigestRecorded(Box::new(digest))),
+                self.event(JournalPayload::SemanticDerivationRunRecorded(Box::new(run))),
+                self.event(JournalPayload::WorkEpisodeRecorded(successor)),
+                self.event(JournalPayload::JobState(terminal)),
+            ],
+        )
+        .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)
     }
 }
 
@@ -1283,20 +1331,20 @@ where
 
     let mut prepared = collect_session_episode(&current, episode, trigger, cas)?;
     if prepared.entries.is_empty() || prepared.selected_direct_refs.is_empty() {
-        let mut terminal = job.clone();
-        terminal.state = JobStatus::Failed;
-        terminal.lease_until_us = None;
-        terminal.terminal = Some(Box::new(JobTerminalAudit {
-            outcome: JobTerminalOutcome::Failed,
-            reason: JobTerminalReason::Unsupported,
-            result_ref: Some(job.target_revision.clone()),
-        }));
+        let terminal = terminal_job_state(
+            job,
+            JobStatus::Failed,
+            JobTerminalOutcome::Failed,
+            JobTerminalReason::Unsupported,
+            Some(job.target_revision.clone()),
+        );
         return JournalCommand::new(
             CommandId::new_v7(),
             vec![system_event(
                 occurred_at_us,
                 &scope,
-                job,
+                job.config_hash,
+                &job.algorithm_revision,
                 JournalPayload::JobState(terminal),
             )],
         )
@@ -1342,92 +1390,7 @@ where
 
     // Rule-based micro-episode filter: skip trivial short greetings without spending LLM calls.
     if prepared.is_trivial_micro_episode() {
-        let summary_text = if !prepared.episode.phase_contract.local_goal.trim().is_empty() {
-            prepared.episode.phase_contract.local_goal.clone()
-        } else {
-            sanitize_multiline(&prepared.entries[0].text, MAX_DELTA_VALUE_BYTES)
-        };
-        let application = SemanticDigestApplication {
-            progress_delta: vec![SemanticStructuredDelta {
-                label: "简短记录".into(),
-                value: summary_text,
-                direct_refs: Vec::new(),
-            }],
-            decision_delta: Vec::new(),
-            failed_routes: Vec::new(),
-            resolved_items: Vec::new(),
-            open_loops: Vec::new(),
-            outcome_delta: Vec::new(),
-            omissions: Vec::new(),
-            candidates: Vec::new(),
-            completeness: SemanticCompleteness::Complete,
-            approach: None,
-            key_insight: None,
-            outcome_score: None,
-            has_exploration: Some(false),
-            has_user_correction: Some(false),
-        };
-        let digest = meta.build_digest(
-            &prepared.episode,
-            prepared.trigger,
-            prepared.selected_direct_refs.clone(),
-            application,
-            SemanticDigestStatus::DeterministicOnly,
-        );
-        digest
-            .validate()
-            .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
-        let digest_id = digest.semantic_digest_id;
-        let run = meta.build_run(
-            &prepared.episode,
-            prepared.selected_direct_refs.clone(),
-            DerivationRunStatus::Succeeded,
-            DerivationQuotaUsage {
-                input_tokens: 0,
-                output_tokens: 0,
-                calls: 1,
-                wall_time_us: 1,
-            },
-        )?;
-        let successor = build_episode_successor(&prepared.episode, digest_id, &digest.application)?;
-        let mut terminal = job.clone();
-        terminal.state = JobStatus::Succeeded;
-        terminal.lease_until_us = None;
-        terminal.terminal = Some(Box::new(JobTerminalAudit {
-            outcome: JobTerminalOutcome::Succeeded,
-            reason: JobTerminalReason::Completed,
-            result_ref: Some(digest_id.to_string()),
-        }));
-        return JournalCommand::new(
-            CommandId::new_v7(),
-            vec![
-                system_event(
-                    occurred_at_us,
-                    &scope,
-                    job,
-                    JournalPayload::SemanticDigestRecorded(Box::new(digest)),
-                ),
-                system_event(
-                    occurred_at_us,
-                    &scope,
-                    job,
-                    JournalPayload::SemanticDerivationRunRecorded(Box::new(run)),
-                ),
-                system_event(
-                    occurred_at_us,
-                    &scope,
-                    job,
-                    JournalPayload::WorkEpisodeRecorded(successor),
-                ),
-                system_event(
-                    occurred_at_us,
-                    &scope,
-                    job,
-                    JournalPayload::JobState(terminal),
-                ),
-            ],
-        )
-        .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput);
+        return meta.commit_trivial_micro_episode(&prepared);
     }
 
     let repository_name = prepared
@@ -1471,7 +1434,7 @@ where
 
     // Pre-call admission before any LLM traffic (including optional tool pre-compression).
     let started = Instant::now();
-    check_refs_admitted(&all_episode_refs, &admission)
+    check_refs_chunked(&all_episode_refs, &admission)
         .await
         .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
 
@@ -1533,17 +1496,13 @@ where
         );
     }
 
-    let check_all = || {
-        let refs = all_episode_refs.clone();
-        let admission = &admission;
-        async move { check_refs_admitted(&refs, admission).await }
-    };
+    let check_all = || check_refs_chunked(&all_episode_refs, &admission);
     let derived = provider
         .derive_episode_summary(&trajectory, &check_all)
         .await;
     let elapsed = started.elapsed();
 
-    check_refs_admitted(&all_episode_refs, &admission)
+    check_refs_chunked(&all_episode_refs, &admission)
         .await
         .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
 
@@ -1673,24 +1632,13 @@ where
     let command = JournalCommand::new(
         CommandId::new_v7(),
         vec![
-            system_event(
-                occurred_at_us,
-                &scope,
-                job,
-                JournalPayload::SemanticDigestRecorded(Box::new(digest.clone())),
-            ),
-            system_event(
-                occurred_at_us,
-                &scope,
-                job,
-                JournalPayload::SemanticDerivationRunRecorded(Box::new(run.clone())),
-            ),
-            system_event(
-                occurred_at_us,
-                &scope,
-                job,
-                JournalPayload::WorkEpisodeRecorded(successor.clone()),
-            ),
+            meta.event(JournalPayload::SemanticDigestRecorded(Box::new(
+                digest.clone(),
+            ))),
+            meta.event(JournalPayload::SemanticDerivationRunRecorded(Box::new(
+                run.clone(),
+            ))),
+            meta.event(JournalPayload::WorkEpisodeRecorded(successor.clone())),
         ],
     )
     .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
