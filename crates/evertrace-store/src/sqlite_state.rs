@@ -3849,12 +3849,15 @@ pub(crate) fn read_automatic_acceptance_refs(
     if read_persisted_frontier(connection)? != frontier {
         return Ok(None);
     }
-    let lower = after.map_or_else(|| PREFIX.to_owned(), |id| format!("{PREFIX}{id}"));
-    let upper = format!("{};", PREFIX.trim_end_matches(':'));
+    let lower = PREFIX.to_owned();
+    let upper = after.map_or_else(
+        || format!("{};", PREFIX.trim_end_matches(':')),
+        |id| format!("{PREFIX}{id}"),
+    );
     let mut statement = connection
         .prepare(
             "SELECT current_revision_id, CASE WHEN lifecycle='accepted' THEN payload_json END \
-         FROM object_rows WHERE row_id > ?1 AND row_id < ?2 ORDER BY row_id LIMIT ?3",
+         FROM object_rows WHERE row_id > ?1 AND row_id < ?2 ORDER BY row_id DESC LIMIT ?3",
         )
         .map_err(|_| StoreError::StoreCorrupt)?;
     let mut rows = statement
@@ -3920,10 +3923,10 @@ pub(crate) fn read_procedure_usage_refs(
         return Ok(None);
     }
     let prefix = format!("edge:{}:{KIND}", KIND.len());
-    let start = after.map_or_else(|| prefix.clone(), |id| format!("{prefix}36:{id}:"));
-    let end = format!("{prefix}:");
+    let start = prefix.clone();
+    let end = after.map_or_else(|| format!("{prefix}:"), |id| format!("{prefix}36:{id}"));
     let sql = "SELECT row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation \
-               FROM relation_rows WHERE row_id > ?1 AND row_id < ?2 ORDER BY row_id LIMIT ?3";
+               FROM relation_rows WHERE row_id > ?1 AND row_id < ?2 ORDER BY row_id DESC LIMIT ?3";
     let mut statement = connection
         .prepare(sql)
         .map_err(|_| StoreError::StoreCorrupt)?;

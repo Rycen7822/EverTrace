@@ -344,9 +344,9 @@ impl HumanGovernanceService {
             .repositories
             .keys()
             .copied()
-            .filter(|id| after.is_none_or(|cursor| *id > cursor))
+            .filter(|id| after.is_none_or(|cursor| *id < cursor))
             .collect::<Vec<_>>();
-        all_ids.sort();
+        all_ids.sort_by_key(|id| std::cmp::Reverse(*id));
         let next_cursor = (all_ids.len() > usize::from(limit))
             .then(|| all_ids.get(usize::from(limit) - 1).copied())
             .flatten();
@@ -366,7 +366,7 @@ impl HumanGovernanceService {
                     has_path: wt.current_path.is_some(),
                 })
                 .collect::<Vec<_>>();
-            worktrees.sort_by_key(|item| item.worktree_id);
+            worktrees.sort_by_key(|item| std::cmp::Reverse(item.worktree_id));
             let active_inventory_jobs = jobs
                 .jobs
                 .iter()

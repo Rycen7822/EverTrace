@@ -75,27 +75,42 @@ impl StoreState {
         if !parent_available {
             return Ok(context);
         }
-        let candidates = self
+        let mut candidates = self
             .repositories
             .values()
-            .map(|(v, s)| ("repository", v.repository_id.to_string(), *s))
+            .map(|(v, s)| (0_u8, "repository", v.repository_id.to_string(), *s))
             .chain(
                 self.tasks
                     .values()
-                    .map(|(v, s)| ("task", v.task_id.to_string(), *s)),
+                    .map(|(v, s)| (1_u8, "task", v.task_id.to_string(), *s)),
             )
             .chain(
                 self.worktrees
                     .values()
-                    .map(|(v, s)| ("worktree", v.worktree_instance_id.to_string(), *s)),
-            );
-        for (kind, id, seq) in candidates {
+                    .map(|(v, s)| (2_u8, "worktree", v.worktree_instance_id.to_string(), *s)),
+            )
+            .collect::<Vec<_>>();
+        candidates.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| right.3.cmp(&left.3))
+                .then_with(|| right.2.cmp(&left.2))
+        });
+        let start = match after {
+            None => 0,
+            Some(cursor) => cursor
+                .strip_prefix("object:work:")
+                .and_then(|rest| rest.split_once(':'))
+                .and_then(|target| {
+                    candidates
+                        .iter()
+                        .position(|(_, kind, id, _)| (*kind, id.as_str()) == target)
+                })
+                .map_or(candidates.len(), |idx| idx + 1),
+        };
+        for (_, kind, id, seq) in candidates.into_iter().skip(start) {
             if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(StoreError::Io);
-            }
-            let key = format!("object:work:{kind}:{id}");
-            if after.is_some_and(|after| key.as_str() <= after) {
-                continue;
             }
             if std::time::Instant::now() >= deadline {
                 context.complete = false;

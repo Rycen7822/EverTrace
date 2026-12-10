@@ -691,6 +691,86 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertIn(f'更新于 {fallback_entry["started_short"]}', fallback_html)
         self.assertNotIn("子会话", fallback_html)
 
+    def test_uuid7_timestamps_render_on_job_memory_and_review_cards(self):
+        from evertrace_web.server import _format_uuid7_time
+
+        job_id = "01a260e9-718c-78b2-a289-8176b2f66d82"
+        expected_min = _format_uuid7_time(job_id)
+        expected_sec = _format_uuid7_time(f"atom:{job_id}", seconds=True)
+        self.assertIsNotNone(expected_min)
+        self.assertTrue(expected_sec.startswith(expected_min))
+        self.assertIsNone(_format_uuid7_time("not-a-uuid7"))
+
+        app = App(None, "127.0.0.1:8765")
+        jobs_html = app.templates.get_template("jobs.html").render(
+            jobs=[{
+                "job_id": job_id,
+                "kind": "semantic_synthesis_v1",
+                "state": "succeeded",
+                "target_revision": "ep:1",
+                "attempt": 1,
+                "terminal": {"reason": "completed"},
+            }],
+            now_us=0,
+        )
+        self.assertIn(expected_min, jobs_html)
+
+        detail_html = app.templates.get_template("job_detail.html").render(
+            job={
+                "job_id": job_id,
+                "kind": "semantic_synthesis_v1",
+                "state": "succeeded",
+                "target_revision": "ep:1",
+                "target_watermark": 1,
+                "target_generation": 1,
+                "attempt": 1,
+                "model_id": "deepseek-v4.1-flash",
+                "algorithm_revision": "1",
+                "backoff_until_us": None,
+                "lease_until_us": None,
+                "terminal": {"reason": "completed", "result_ref": None},
+            },
+            result=None,
+            now_us=0,
+        )
+        self.assertIn("创建时间", detail_html)
+        self.assertIn(expected_sec, detail_html)
+
+        mem_html = app.templates.get_template("list.html").render(
+            items=[{
+                "stable_key": f"object:semantic:atom:{job_id}",
+                "revision_ref": job_id,
+                "object_ref": f"atom:{job_id}",
+                "object_kind": "atom_revision",
+                "proposal": None,
+                "publication_state": None,
+                "epistemic": "derived",
+                "authority": "none",
+                "scope_ref": "repo:01a25c56",
+                "source_event_seq": 42,
+                "reading_preview": {"state": "ready", "title": "规则标题", "excerpt": "规则摘要", "origin": "stored_value"},
+            }],
+            empty_message="空",
+        )
+        self.assertIn(expected_min, mem_html)
+        self.assertIn("repo:01a25c56", mem_html)
+
+        obs_html = app.templates.get_template("observations.html").render(
+            items=[{
+                "row_id": f"object:semantic:revision_proposal:{job_id}",
+                "current_revision_id": job_id,
+                "object_id": f"proposal:{job_id}",
+                "object_kind": "revision_proposal_revision",
+                "lifecycle": "pending",
+                "pending_proposal": {"target_kind": "atom", "operation": "create", "status": "pending", "eligibility": "manual_required"},
+                "reading_preview": {"state": "ready", "title": "提案标题", "excerpt": "提案摘要", "badge": "fact"},
+            }],
+            surface="inbox",
+            automatic=False,
+            continued=False,
+        )
+        self.assertIn(expected_min, obs_html)
+
 
 if __name__ == "__main__":
     unittest.main()

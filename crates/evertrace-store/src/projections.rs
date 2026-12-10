@@ -5174,13 +5174,32 @@ impl StoreState {
         };
         let mut last = None;
         let mut bytes = 0;
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-        let lower = query
-            .job_id
-            .map(Included)
-            .unwrap_or_else(|| query.after.map(Excluded).unwrap_or(Unbounded));
-        let upper = query.job_id.map(Included).unwrap_or(Unbounded);
-        for (id, (job, _)) in self.jobs.range((lower, upper)) {
+        let mut selected_jobs: Vec<(u64, JobId, &crate::DurableJob)> =
+            if let Some(id) = query.job_id {
+                self.jobs
+                    .get(&id)
+                    .map(|(job, seq)| vec![(*seq, id, job)])
+                    .unwrap_or_default()
+            } else {
+                let after_bound = query
+                    .after
+                    .and_then(|after_id| self.jobs.get(&after_id).map(|(_, seq)| (*seq, after_id)));
+                let mut ordered: Vec<_> = self
+                    .jobs
+                    .iter()
+                    .filter(|(id, (_, seq))| match (query.after, after_bound) {
+                        (None, _) => true,
+                        (Some(_), Some(bound)) => (*seq, **id) < bound,
+                        (Some(after_id), None) => **id < after_id,
+                    })
+                    .map(|(id, (job, seq))| (*seq, *id, job))
+                    .collect();
+                ordered.sort_unstable_by(|left, right| {
+                    right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1))
+                });
+                ordered
+            };
+        for (_, id, job) in selected_jobs.drain(..) {
             if cancelled.load(Ordering::SeqCst) {
                 return Err(StoreError::Io);
             }
@@ -5196,7 +5215,7 @@ impl StoreState {
                 return Ok(MetadataReadOutcome::TooLarge);
             }
             page.records.push(record);
-            last = Some(*id);
+            last = Some(id);
         }
         if cancelled.load(Ordering::SeqCst) {
             return Err(StoreError::Io);
@@ -8546,19 +8565,26 @@ impl StoreState {
             return Err(StoreError::InvalidInput);
         }
         let deleted = self.inbox_deleted_products();
-        let mut candidates = BTreeMap::new();
-        for (row_id, value, seq) in self.current_inbox_candidates(&deleted)? {
-            if after.is_some_and(|after| row_id.as_str() <= after) {
-                continue;
-            }
-            candidates.insert(row_id, (value, seq));
-            if candidates.len() > limit + 1 {
-                candidates.pop_last();
-            }
-        }
-        let mut selected = candidates
+        let mut ordered = self.current_inbox_candidates(&deleted)?.collect::<Vec<_>>();
+        ordered.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| right.0.cmp(&left.0)));
+        let start = match after {
+            None => 0,
+            Some(cursor) => ordered
+                .iter()
+                .position(|(row_id, _, _)| row_id.as_str() == cursor)
+                .map(|idx| idx + 1)
+                .unwrap_or_else(|| {
+                    ordered
+                        .iter()
+                        .position(|(row_id, _, _)| row_id.as_str() < cursor)
+                        .unwrap_or(ordered.len())
+                }),
+        };
+        let mut selected = ordered
             .into_iter()
-            .map(|(row_id, (value, seq))| (value, seq, row_id))
+            .skip(start)
+            .take(limit + 1)
+            .map(|(row_id, value, seq)| (value, seq, row_id))
             .collect::<Vec<_>>();
         let next_cursor = (selected.len() > limit).then(|| selected[limit - 1].2.clone());
         selected.truncate(limit);
@@ -26623,5 +26649,104 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn read_jobs_orders_by_latest_event_then_job_id_desc_with_cursor_pagination() {
+        use evertrace_domain::query::{
+            JobsReadQuery, MetadataReadOutcome, ObjectReadState, ReadDataIdentity,
+        };
+        let mut state = StoreState::default();
+        let id_old_updated = JobId::new_v7();
+        let id_mid = JobId::new_v7();
+        let id_new = JobId::new_v7();
+        let make_job = |job_id: JobId, attempt: u32| crate::DurableJob {
+            job_id,
+            idempotency_key: format!("key:{job_id}"),
+            target_revision: format!("target:{job_id}"),
+            target_watermark: 1,
+            target_generation: 1,
+            kind: "semantic_synthesis_v1".into(),
+            algorithm_revision: "1".into(),
+            model_id: None,
+            priority: 0,
+            state: crate::JobStatus::Queued,
+            attempt,
+            backoff_until_us: None,
+            config_hash: [1; 32],
+            budget: crate::JobBudget {
+                max_items: 1,
+                max_bytes: Some(1024),
+                max_wall_time_ms: 1000,
+                max_input_tokens: Some(100),
+                max_output_tokens: Some(100),
+                max_calls: Some(1),
+            },
+            terminal: None,
+            lease_until_us: None,
+        };
+        // Older job_id updated most recently (seq 30) should appear first; ties break by job_id DESC.
+        state
+            .jobs
+            .insert(id_old_updated, (make_job(id_old_updated, 3), 30));
+        state.jobs.insert(id_mid, (make_job(id_mid, 1), 20));
+        state.jobs.insert(id_new, (make_job(id_new, 1), 20));
+        let read_state = ObjectReadState {
+            frontier: 30,
+            effective_config_hash: "1".repeat(64),
+            data_identity: ReadDataIdentity {
+                database_device: 1,
+                database_inode: 2,
+                incarnation: 3,
+            },
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let MetadataReadOutcome::Page(page1) = state
+            .read_jobs(
+                &JobsReadQuery {
+                    expected_frontier: Some(30),
+                    expected_data_identity: Some(read_state.data_identity.clone()),
+                    after: None,
+                    job_id: None,
+                    limit: 2,
+                },
+                read_state.clone(),
+                &cancel,
+            )
+            .unwrap()
+        else {
+            panic!("expected page 1");
+        };
+        let ids1: Vec<String> = page1
+            .records
+            .iter()
+            .map(|r| r["job_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids1, vec![id_old_updated.to_string(), id_new.to_string()]);
+        assert_eq!(page1.next_cursor, Some(id_new));
+
+        let MetadataReadOutcome::Page(page2) = state
+            .read_jobs(
+                &JobsReadQuery {
+                    expected_frontier: Some(30),
+                    expected_data_identity: Some(read_state.data_identity.clone()),
+                    after: page1.next_cursor,
+                    job_id: None,
+                    limit: 2,
+                },
+                read_state,
+                &cancel,
+            )
+            .unwrap()
+        else {
+            panic!("expected page 2");
+        };
+        let ids2: Vec<String> = page2
+            .records
+            .iter()
+            .map(|r| r["job_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids2, vec![id_mid.to_string()]);
+        assert_eq!(page2.next_cursor, None);
     }
 }

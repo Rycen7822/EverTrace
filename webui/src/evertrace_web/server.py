@@ -124,6 +124,7 @@ class App:
         ).decode()
         self.templates.filters["field_value"] = display_field_value
         self.templates.filters["local_time"] = _format_local_time
+        self.templates.filters["uuid7_time"] = _format_uuid7_time
         self.templates.filters["episode_time_range"] = _format_episode_time_range
         self.templates.filters["short_ref"] = _shorten_ref
         self.templates.filters["human_jsonl"] = _human_jsonl
@@ -998,6 +999,7 @@ class App:
                     prefetch_alias = (
                         surface == "explorer"
                         and payload["object_kind"] == "atom_revision"
+                        and payload["reference"].startswith("atom:")
                         and payload["reference"] != payload["revision"]
                     )
                     if prefetch_alias:
@@ -1478,6 +1480,15 @@ def _format_local_time(value, seconds=False):
         return datetime.fromtimestamp(us / 1_000_000).strftime(fmt)
     except (ValueError, TypeError, OverflowError, OSError):
         return str(value)
+
+
+def _format_uuid7_time(value, seconds=False):
+    if not isinstance(value, str):
+        return None
+    tail = value.rsplit(":", 1)[-1]
+    if not _uuid7(tail):
+        return None
+    return _format_local_time(int(tail[:8] + tail[9:13], 16) * 1000, seconds=seconds)
 
 
 def _format_episode_time_range(ep):

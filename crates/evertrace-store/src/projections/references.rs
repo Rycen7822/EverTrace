@@ -928,9 +928,30 @@ impl StoreState {
         }
         page.content_state = S::Ready;
         page.matching_count = Some(records.len() as u64);
-        page.records = records
-            .into_values()
-            .filter(|record| after.is_none_or(|key| record.stable_key.as_str() > key))
+        let mut ordered = records.into_values().collect::<Vec<_>>();
+        ordered.sort_by(|left, right| {
+            let seq = |record: &ReferenceMetadataRecord| {
+                record
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("source_event_seq"))
+                    .and_then(serde_json::Value::as_u64)
+            };
+            seq(right)
+                .cmp(&seq(left))
+                .then_with(|| right.stable_key.cmp(&left.stable_key))
+        });
+        let start = match after {
+            None => 0,
+            Some(key) => ordered
+                .iter()
+                .position(|record| record.stable_key.as_str() == key)
+                .map(|idx| idx + 1)
+                .unwrap_or(ordered.len()),
+        };
+        page.records = ordered
+            .into_iter()
+            .skip(start)
             .take(usize::from(limit) + 1)
             .collect();
         if page.records.len() > usize::from(limit) {

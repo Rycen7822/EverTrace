@@ -73,8 +73,12 @@
     {% if item.authority and item.authority not in ('none', 'not_applicable') %}{% set _ = meta_parts.append(item.authority|zh_enum) %}{% endif %}
     {% if item.get('event_time_us') is not none %}{% set _ = meta_parts.append(item.event_time_us|local_time) %}
     {% elif item.get('recorded_at_us') is not none %}{% set _ = meta_parts.append('录入 ' ~ (item.recorded_at_us|local_time)) %}
-    {% elif item.scope_ref %}{% set _ = meta_parts.append(item.scope_ref|short_ref) %}
-    {% else %}{% set _ = meta_parts.append('序号 #' ~ item.get('source_event_seq', '-')) %}{% endif %}
+    {% else %}
+      {% set fallback_ts = (item.revision_ref or item.object_ref)|uuid7_time %}
+      {% if fallback_ts %}{% set _ = meta_parts.append(fallback_ts) %}{% endif %}
+    {% endif %}
+    {% if item.scope_ref %}{% set _ = meta_parts.append(item.scope_ref|short_ref) %}
+    {% elif meta_parts|length == 0 %}{% set _ = meta_parts.append('序号 #' ~ item.get('source_event_seq', '-')) %}{% endif %}
     {{ meta_parts|join(' · ') }}
   </p>
 </button>

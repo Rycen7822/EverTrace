@@ -1519,7 +1519,9 @@ impl EngineService {
                 if Instant::now() >= deadline {
                     return Ok(O::TooLarge);
                 }
-                found_after |= after == Some(candidate.row.row_id.as_str());
+                let is_cursor = after == Some(candidate.row.row_id.as_str());
+                let passed_after = found_after && !is_cursor;
+                found_after |= is_cursor;
                 let payload: P = serde_json::from_str(
                     candidate
                         .row
@@ -1649,9 +1651,7 @@ impl EngineService {
                 count = count
                     .checked_add(1)
                     .ok_or(crate::WriterActorError::StoreCorrupt)?;
-                if after.is_none_or(|key| record.stable_key.as_str() > key)
-                    && page.records.len() <= usize::from(limit)
-                {
+                if passed_after && page.records.len() <= usize::from(limit) {
                     page.records.push(record);
                 }
             }

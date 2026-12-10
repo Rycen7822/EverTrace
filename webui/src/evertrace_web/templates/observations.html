@@ -58,7 +58,8 @@
     {% with reason = {'kind': 'negative', 'status': item.lifecycle} %}{% include 'review_reason.html' %}{% endwith %}
   {% endif %}
   <p class="scope-ref" title="{{ item.object_id or item.row_id }}">
-    {% if proposal %}{{ proposal.eligibility|zh_enum }} · {% endif %}{{ (item.object_id or item.current_revision_id or item.row_id)|short_ref }}
+    {% set created_label = (item.current_revision_id or item.object_id)|uuid7_time %}
+    {% if created_label %}{{ created_label }} · {% endif %}{% if proposal %}{{ proposal.eligibility|zh_enum }} · {% endif %}{{ (item.object_id or item.current_revision_id or item.row_id)|short_ref }}
   </p>
 </button>
 {% else %}

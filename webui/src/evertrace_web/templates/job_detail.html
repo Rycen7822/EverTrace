@@ -15,6 +15,7 @@
   <h3>任务概览</h3>
   <dl class="observation-facts">
     <dt>当前状态</dt><dd>{{ st.detail_state_label }}</dd>
+    <dt>创建时间</dt><dd>{{ job.job_id|uuid7_time(true) or '未记录' }}</dd>
     <dt>完成说明</dt><dd>{{ (job.terminal.reason|zh_enum) if job.terminal else '执行中或尚未结束' }}</dd>
     <dt>{{ '已处理批次' if job.kind == 'session_import_v1' else '尝试次数' }}</dt><dd>{{ job.attempt }}</dd>
     <dt>使用模型</dt><dd>{{ job.model_id or '未调用大模型' }}</dd>

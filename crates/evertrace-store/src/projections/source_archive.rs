@@ -104,20 +104,48 @@ impl StoreState {
                 let Some(source) = self.source_watermarks.get(source_instance_id) else {
                     return Ok(O::Page(Box::new(context)));
                 };
-                let start = match after {
+                let after_rev = match after {
+                    None => None,
                     Some(SourceArchivePosition::Revision { revision })
                         if source.revisions.contains_key(revision) =>
                     {
-                        Excluded(revision)
+                        Some(revision)
                     }
                     Some(_) => return Err(StoreError::InvalidInput),
-                    None => Unbounded,
                 };
-                let mut selected = Vec::new();
-                for (revision, _) in source
+                let mut ordered = source
                     .revisions
-                    .range((start, Unbounded))
-                    .take(usize::from(limit) + 1)
+                    .iter()
+                    .map(|(revision, watermark)| {
+                        (
+                            *revision == current.metadata.source_revision,
+                            source
+                                .revision_admissions
+                                .get(revision)
+                                .copied()
+                                .unwrap_or(0),
+                            watermark.source_sequence,
+                            revision,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                ordered.sort_unstable_by(|left, right| {
+                    right
+                        .0
+                        .cmp(&left.0)
+                        .then_with(|| right.1.cmp(&left.1))
+                        .then_with(|| right.2.cmp(&left.2))
+                        .then_with(|| right.3.cmp(left.3))
+                });
+                let start = after_rev.map_or(0, |target| {
+                    ordered
+                        .iter()
+                        .position(|(_, _, _, item)| *item == target)
+                        .map_or(ordered.len(), |idx| idx + 1)
+                });
+                let mut selected = Vec::new();
+                for (_, _, _, revision) in
+                    ordered.into_iter().skip(start).take(usize::from(limit) + 1)
                 {
                     check()?;
                     if std::time::Instant::now() >= deadline {

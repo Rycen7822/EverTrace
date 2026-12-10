@@ -15,6 +15,8 @@
     {% elif job.get("backoff_until_us") is not none %} · 重试于 {{ job.backoff_until_us|local_time }}{% endif %}
   </p>
   <div class="item-meta">
+    {% set created_label = job.job_id|uuid7_time %}
+    {% if created_label %}<span>{{ created_label }}</span> · {% endif %}
     <span title="{{ job.job_id }}">任务 {{ job.job_id|short_ref }}</span>
   </div>
 </button>
@@ -32,7 +34,8 @@
       <span class="job-item-title">{{ job.kind|zh_enum }}</span>
       <span class="status-pill status-pill-{{ st.state_tone }}">{{ st.state_label }}</span>
     </div>
-    <p class="muted" title="{{ job.target_revision }}">{{ job.target_revision|short_ref }} · {{ job.job_id|short_ref }}</p>
+    {% set norm_created = job.job_id|uuid7_time %}
+    <p class="muted" title="{{ job.target_revision }}">{% if norm_created %}{{ norm_created }} · {% endif %}{{ job.target_revision|short_ref }} · {{ job.job_id|short_ref }}</p>
   </button>
   {% endfor %}
 </details>
