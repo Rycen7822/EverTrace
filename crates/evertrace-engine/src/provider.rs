@@ -243,7 +243,7 @@ pub(crate) fn episode_summary_prompt() -> String {
             "\n",
             r##"delta={{"label":string,"value":string,"evidence_indices":[u32]}};"##,
             r##" omission={{"category":string,"reason":string}};"##,
-            r##" atom={{"atom_kind":"fact|decision|pitfall|preference|constraint|hypothesis","value":atom_value,"##,
+            r##" atom={{"atom_kind":"fact|decision|failure|constraint|hypothesis","value":atom_value,"##,
             r##""applicability_expr":applicability_expr,"evidence_indices":[u32]}}"##,
             "\n",
             r##"L1 Summary field requirements:"##,
@@ -764,7 +764,7 @@ pub struct ProviderAtomValue {
     pub predicate: String,
     #[serde(default)]
     pub object: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub qualifiers: Vec<SemanticQualifier>,
 }
 
@@ -910,9 +910,9 @@ pub(crate) struct EpisodeTrajectoryInput {
 pub(crate) struct ProviderSummaryDelta {
     pub label: String,
     pub value: String,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub direct_refs: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub evidence_indices: Vec<u32>,
 }
 
@@ -921,7 +921,7 @@ pub(crate) struct ProviderSummaryDelta {
 pub(crate) struct ProviderSummaryOmission {
     pub category: String,
     pub reason: String,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub direct_refs: Vec<String>,
 }
 
@@ -931,6 +931,38 @@ where
     T: Default + serde::Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_seq_or_single_or_null<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<T>, _>>()
+            .map_err(serde::de::Error::custom),
+        serde_json::Value::Object(map) if map.is_empty() => Ok(Vec::new()),
+        other => serde_json::from_value::<T>(other)
+            .map(|item| vec![item])
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn deserialize_provider_atom_kind<'de, D>(deserializer: D) -> Result<AtomKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    let normalized = match raw.trim().to_ascii_lowercase().as_str() {
+        "pitfall" | "gotcha" => "failure".to_owned(),
+        "preference" | "convention" | "rule" => "constraint".to_owned(),
+        other => other.to_owned(),
+    };
+    serde_json::from_value(serde_json::Value::String(normalized)).map_err(serde::de::Error::custom)
 }
 
 fn default_completeness() -> SemanticCompleteness {
@@ -999,19 +1031,19 @@ pub(crate) struct ProviderEpisodeSummary {
     pub has_exploration: bool,
     #[serde(default, deserialize_with = "deserialize_default_on_null")]
     pub has_user_correction: bool,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub progress_delta: Vec<ProviderSummaryDelta>,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub decision_delta: Vec<ProviderSummaryDelta>,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub failed_routes: Vec<ProviderSummaryDelta>,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub resolved_items: Vec<ProviderSummaryDelta>,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub open_loops: Vec<ProviderSummaryDelta>,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub outcome_delta: Vec<ProviderSummaryDelta>,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub omissions: Vec<ProviderSummaryOmission>,
     #[serde(
         default = "default_completeness",
@@ -1092,38 +1124,59 @@ fn unwrap_response_root(content: &str, label: &str) -> Result<serde_json::Value,
     })
 }
 
+fn json_root_shape(root: &serde_json::Value) -> String {
+    let Some(map) = root.as_object() else {
+        return "non_object".to_owned();
+    };
+    map.iter()
+        .map(|(k, v)| {
+            let ty = match v {
+                serde_json::Value::Null => "null",
+                serde_json::Value::Bool(_) => "bool",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::String(_) => "string",
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::Object(_) => "object",
+            };
+            format!("{k}:{ty}")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn parse_lenient_array_items<T: serde::de::DeserializeOwned>(
     val: serde_json::Value,
     item_label: &'static str,
     proc_field: Option<&str>,
 ) -> Result<Vec<T>, ProviderError> {
-    match val {
-        serde_json::Value::Null => Ok(Vec::new()),
-        serde_json::Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for mut item in items {
-                if let Some(field) = proc_field
-                    && let Some(map) = item.as_object_mut()
-                    && let Some(serde_json::Value::Object(proc_map)) = map.get_mut(field)
-                {
-                    unwrap_procedure_json_constraints(proc_map);
-                }
-                match serde_json::from_value::<T>(item) {
-                    Ok(parsed) => out.push(parsed),
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "evertrace_lifecycle",
-                            kind = item_label,
-                            error = %err,
-                            "dropped malformed provider array item"
-                        );
-                    }
-                }
-            }
-            Ok(out)
+    let items = match val {
+        serde_json::Value::Null => return Ok(Vec::new()),
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(map) if map.is_empty() => return Ok(Vec::new()),
+        serde_json::Value::Object(map) => vec![serde_json::Value::Object(map)],
+        _ => return Err(ProviderError::Schema),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for mut item in items {
+        if let Some(field) = proc_field
+            && let Some(map) = item.as_object_mut()
+            && let Some(serde_json::Value::Object(proc_map)) = map.get_mut(field)
+        {
+            unwrap_procedure_json_constraints(proc_map);
         }
-        _ => Err(ProviderError::Schema),
+        match serde_json::from_value::<T>(item) {
+            Ok(parsed) => out.push(parsed),
+            Err(err) => {
+                tracing::warn!(
+                    target: "evertrace_lifecycle",
+                    kind = item_label,
+                    error = %err,
+                    "dropped malformed provider array item"
+                );
+            }
+        }
     }
+    Ok(out)
 }
 
 fn parse_lenient_envelope<T: serde::de::DeserializeOwned>(
@@ -1158,11 +1211,12 @@ pub(crate) fn parse_episode_summary_output(
         .unwrap_or(serde_json::Value::Array(Vec::new()));
     let mut atoms = parse_lenient_array_items(atoms_val, "episode_summary_atom", None)?;
     atoms.truncate(2);
-    let mut summary: ProviderEpisodeSummary = serde_json::from_value(root).map_err(|err| {
+    let mut summary = ProviderEpisodeSummary::deserialize(&root).map_err(|err| {
         tracing::warn!(
             target: "evertrace_lifecycle",
             kind = "episode_summary",
             error = %err,
+            root_shape = %json_root_shape(&root),
             content_len = content.len(),
             "provider output failed schema validation"
         );
@@ -1305,12 +1359,13 @@ pub(crate) struct AssetExtractionInput {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProviderExtractedAtom {
+    #[serde(deserialize_with = "deserialize_provider_atom_kind")]
     pub atom_kind: AtomKind,
     pub value: ProviderAtomValue,
     pub applicability_expr: ApplicabilityExpr,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub supporting_refs: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    #[serde(default, deserialize_with = "deserialize_seq_or_single_or_null")]
     pub evidence_indices: Vec<u32>,
 }
 
@@ -1554,6 +1609,7 @@ pub(crate) enum DeepDreamDeferReason {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeepDreamRefinedAtom {
+    #[serde(deserialize_with = "deserialize_provider_atom_kind")]
     pub atom_kind: AtomKind,
     pub value: ProviderAtomValue,
     #[serde(default)]
@@ -3842,6 +3898,57 @@ mod tests {
         assert!(parse_provider_json::<ProviderEpisodeSummary>(injected_inside).is_err());
         let injected_outside = r#"{"response":{"approach":"x","completeness":"complete"},"authority":"user_explicit"}"#;
         assert!(parse_provider_json::<ProviderEpisodeSummary>(injected_outside).is_err());
+    }
+
+    #[test]
+    fn episode_summary_prompt_and_parser_normalize_atom_kind_and_singleton_arrays() {
+        let prompt = episode_summary_prompt();
+        assert!(prompt.contains(r#""atom_kind":"fact|decision|failure|constraint|hypothesis""#));
+        assert!(!prompt.contains("pitfall|preference"));
+
+        let raw = r#"{
+            "approach": "1. Fixed parser",
+            "key_insight": "Normalize singleton objects and alias atom kinds",
+            "decision_delta": {"label": "schema", "value": "allow singleton", "evidence_indices": 2},
+            "omissions": {},
+            "completeness": "complete",
+            "atoms": [
+                {
+                    "atom_kind": "pitfall",
+                    "value": {
+                        "text": "Avoid pitfall enum",
+                        "subject": "EverTrace provider",
+                        "predicate": "uses",
+                        "object": "failure",
+                        "qualifiers": {}
+                    },
+                    "applicability_expr": {"kind": "always"},
+                    "evidence_indices": 3
+                },
+                {
+                    "atom_kind": "Preference",
+                    "value": {"text": "Prefer atomic swap", "subject": "EverTrace deploy", "predicate": "uses", "object": null},
+                    "applicability_expr": {"kind": "always"}
+                },
+                {
+                    "atom_kind": "not_a_kind",
+                    "value": {"text": "dropped", "subject": "x", "predicate": "y", "object": null},
+                    "applicability_expr": {"kind": "always"}
+                }
+            ]
+        }"#;
+        let parsed = parse_episode_summary_output(raw).unwrap();
+        assert_eq!(parsed.decision_delta.len(), 1);
+        assert_eq!(parsed.decision_delta[0].evidence_indices, vec![2]);
+        assert!(parsed.omissions.is_empty());
+        assert_eq!(parsed.atoms.len(), 2);
+        assert_eq!(parsed.atoms[0].atom_kind, AtomKind::Failure);
+        assert_eq!(parsed.atoms[0].evidence_indices, vec![3]);
+        assert_eq!(parsed.atoms[1].atom_kind, AtomKind::Constraint);
+
+        let injected_singleton =
+            r#"{"decision_delta":{"label":"a","value":"b","authority":"user_explicit"}}"#;
+        assert!(parse_episode_summary_output(injected_singleton).is_err());
     }
 
     #[test]
