@@ -140,6 +140,7 @@ const HOST_REQUIRED: &str =
     "--install requires an absolute Host executable path; run --uninstall to remove wiring";
 const HOST_TARGET_REQUIRED: &str = "--host requires codex, pi, or agy";
 const UNINSTALL_HOST_REQUIRED: &str = "--uninstall --host requires codex, pi, agy, or all";
+pub const DEFAULT_WEB_PORT: u16 = 18473;
 const WEB_PORT_REQUIRED: &str = "--web --port requires a decimal port from 0 to 65535";
 const MCP_LOCATOR_REQUIRED: &str = "--mcp host observation requires --host-executable ABSOLUTE_HOST_EXECUTABLE --host-config ABSOLUTE_CONFIG_PATH";
 const DEEP_DREAM_REPO_REQUIRED: &str =
@@ -167,7 +168,7 @@ impl Args {
             },
             b"--web" => Command::Web {
                 port: match values.next() {
-                    None => 0,
+                    None => DEFAULT_WEB_PORT,
                     Some(flag) if flag == "--port" => values
                         .next()
                         .and_then(|value| value.into_string().ok())
@@ -495,7 +496,7 @@ Modes:
       process is replaced by that program and keeps its signals and exit status.
   --web [--port PORT]
       Run the optional same-package Python Web component in the foreground.
-      Default: 127.0.0.1 with an ephemeral port. No daemon or dependency installation.
+      Default: 127.0.0.1:18473 (pass --port 0 for an ephemeral port). No daemon or dependency installation.
   --doctor [--refresh-host [--host codex|pi|agy] [HOST_EXECUTABLE]]
   --config-check
   --config-show
@@ -536,6 +537,24 @@ mod tests {
         );
         assert!(parse(&["--export"]).is_err());
         assert_eq!(parse(&["--help"]).unwrap().command, Command::Help);
+        assert_eq!(
+            parse(&["--web"]).unwrap().command,
+            Command::Web {
+                port: DEFAULT_WEB_PORT,
+            }
+        );
+        assert_eq!(
+            parse(&["--web", "--port", "4173"]).unwrap().command,
+            Command::Web { port: 4173 }
+        );
+        assert_eq!(
+            parse(&["--web", "--port", "0"]).unwrap().command,
+            Command::Web { port: 0 }
+        );
+        assert_eq!(
+            parse(&["--web", "--port", "invalid"]),
+            Err(ParseError::Rejected(WEB_PORT_REQUIRED))
+        );
         assert_eq!(
             parse(&["--config", "/missing/config.toml", "--help"])
                 .unwrap()

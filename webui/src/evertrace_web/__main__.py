@@ -6,6 +6,9 @@ import re
 import sys
 
 
+DEFAULT_WEB_PORT = 18473
+
+
 def _package_version():
     try:
         return version("evertrace-web")
@@ -18,7 +21,12 @@ def main():
     parser.add_argument("--version", action="store_true", help="print package version and exit")
     parser.add_argument("--socket", help="absolute path to the private evertraced Unix socket")
     parser.add_argument("--config-hash", help="64-hex active configuration hash")
-    parser.add_argument("--port", type=int, default=0, help="loopback HTTP port (0 for ephemeral)")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_WEB_PORT,
+        help=f"loopback HTTP port (default {DEFAULT_WEB_PORT}; 0 for ephemeral)",
+    )
     parser.add_argument("--build-id", default=None, help="optional build identifier for daemon handshake")
     args = parser.parse_args()
     if sys.version_info < (3, 12):
@@ -54,7 +62,7 @@ def main():
         raise SystemExit(1)
     except OSError as error:
         message = (
-            "Requested loopback port is already in use."
+            f"Requested loopback port {args.port} is already in use (pass --port PORT, or --port 0 for an ephemeral port)."
             if error.errno == errno.EADDRINUSE
             else "The local Web listener could not be opened."
         )
