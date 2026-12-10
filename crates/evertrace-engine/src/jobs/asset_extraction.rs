@@ -7,8 +7,8 @@ use evertrace_domain::{
     procedure::ProcedureDraft,
     revision::RevisionId,
     semantic::{
-        AtomDraft, AtomProvenance, AtomScope, EpistemicStatus, SemanticDigest,
-        SemanticDigestStatus, ValidityInterval,
+        AtomDraft, AtomProposalPayload, AtomProvenance, AtomScope, EpistemicStatus,
+        SemanticCandidate, SemanticDigest, SemanticDigestStatus, ValidityInterval,
     },
     work::{EpisodeLifecycle, WorkEpisode},
 };
@@ -28,6 +28,7 @@ use self::reconcile::{
 use super::SynthesisPlanner;
 use crate::provider::{
     AssetExtractionInput, AssetReconcileDraftGroup, AssetReconcileInput, ProviderError,
+    ProviderExtractedAtom, SINGLE_HOP_SCHEMA_VERSION,
 };
 
 pub(crate) const KIND: &str = evertrace_store::ASSET_EXTRACTION_JOB_KIND;
@@ -50,6 +51,15 @@ pub(crate) fn digest_eligibility(digest: &SemanticDigest, episode: &WorkEpisode)
         || digest.selected_direct_refs.is_empty()
     {
         return false;
+    }
+    if digest.schema_version >= SINGLE_HOP_SCHEMA_VERSION {
+        return digest.application.candidates.iter().any(|cand| {
+            matches!(
+                cand,
+                SemanticCandidate::AtomProposal { payload, .. }
+                    if matches!(payload.as_ref(), AtomProposalPayload::Create { .. })
+            )
+        });
     }
     let app = &digest.application;
     let has_signal = match (app.has_exploration, app.has_user_correction) {
@@ -465,6 +475,40 @@ pub(crate) fn normalize_procedure_draft(draft: &mut ProcedureDraft) {
     normalize_constraint_expr(&mut draft.completion_expr);
 }
 
+pub(crate) fn build_extracted_atom_draft(
+    atom: ProviderExtractedAtom,
+    atom_scope: AtomScope,
+    item_refs: Vec<String>,
+    occurred_at_us: i64,
+) -> Option<AtomDraft> {
+    let mut value: evertrace_domain::semantic::AtomValue = atom.value.into();
+    normalize_atom_value(&mut value);
+    let applicability_expr = sanitize_extracted_applicability(atom.applicability_expr);
+    let draft = AtomDraft {
+        kind: atom.atom_kind,
+        epistemic_status: if atom.atom_kind.is_normative() {
+            EpistemicStatus::NotApplicable
+        } else {
+            EpistemicStatus::Unverified
+        },
+        value,
+        scope: atom_scope,
+        applicability_expr,
+        future_cue_lifecycle_exprs: None,
+        validity_interval: ValidityInterval {
+            valid_from_us: occurred_at_us,
+            valid_until_us: None,
+        },
+        provenance: vec![AtomProvenance::LlmDerived],
+        source_observation_refs: Vec::new(),
+        evidence_refs: item_refs,
+        supersedes_revision_refs: Vec::new(),
+        supports_revision_refs: Vec::new(),
+        contradicts_revision_refs: Vec::new(),
+    };
+    draft.validate_unprivileged().ok().map(|()| draft)
+}
+
 fn prepare_drafts(
     output: crate::provider::AssetExtractionOutput,
     episode: &WorkEpisode,
@@ -483,44 +527,49 @@ fn prepare_drafts(
 
     let mut prepared = Vec::new();
     for atom in output.atoms.into_iter().take(MAX_ATOMS_PER_EPISODE) {
-        let mut value: evertrace_domain::semantic::AtomValue = atom.value.into();
-        normalize_atom_value(&mut value);
-        let applicability_expr = sanitize_extracted_applicability(atom.applicability_expr);
         let item_refs = select_supporting_refs(digest, &atom.supporting_refs);
-        let draft = AtomDraft {
-            kind: atom.atom_kind,
-            epistemic_status: if atom.atom_kind.is_normative() {
-                EpistemicStatus::NotApplicable
-            } else {
-                EpistemicStatus::Unverified
-            },
-            value,
-            scope: atom_scope.clone(),
-            applicability_expr,
-            future_cue_lifecycle_exprs: None,
-            validity_interval: ValidityInterval {
-                valid_from_us: occurred_at_us,
-                valid_until_us: None,
-            },
-            provenance: vec![AtomProvenance::LlmDerived],
-            source_observation_refs: Vec::new(),
-            evidence_refs: item_refs.clone(),
-            supersedes_revision_refs: Vec::new(),
-            supports_revision_refs: Vec::new(),
-            contradicts_revision_refs: Vec::new(),
-        };
-        if let Err(err) = draft.validate_unprivileged() {
+        let Some(draft) =
+            build_extracted_atom_draft(atom, atom_scope.clone(), item_refs.clone(), occurred_at_us)
+        else {
             tracing::warn!(
                 target: "evertrace_lifecycle",
                 digest = %digest_id,
-                error = ?err,
                 "asset extraction dropped invalid atom draft"
             );
             continue;
-        }
+        };
         prepared.push(PreparedDraft::Atom {
             draft: Box::new(draft),
             source_refs: item_refs,
+        });
+    }
+    prepared
+}
+
+fn prepare_single_hop_drafts(digest: &SemanticDigest) -> Vec<PreparedDraft> {
+    let mut prepared = Vec::new();
+    for cand in &digest.application.candidates {
+        if prepared.len() >= MAX_ATOMS_PER_EPISODE {
+            break;
+        }
+        let SemanticCandidate::AtomProposal { payload, .. } = cand else {
+            continue;
+        };
+        let AtomProposalPayload::Create { draft } = payload.as_ref() else {
+            continue;
+        };
+        if draft.validate_unprivileged().is_err() {
+            continue;
+        }
+        let source_refs = select_supporting_refs(digest, &draft.evidence_refs);
+        let mut normalized = draft.clone();
+        normalized.evidence_refs = source_refs.clone();
+        if normalized.validate_unprivileged().is_err() {
+            continue;
+        }
+        prepared.push(PreparedDraft::Atom {
+            draft: Box::new(normalized),
+            source_refs,
         });
     }
     prepared
@@ -594,29 +643,46 @@ where
         .budget
         .max_output_tokens
         .unwrap_or(ASSET_EXTRACTION_MAX_OUTPUT_TOKENS);
-    let outcome = provider
-        .extract_assets(&input, max_out, &check_all)
-        .await
-        .map_err(|err| {
-            tracing::warn!(
-                target: "evertrace_lifecycle",
-                digest = %digest_id,
-                error = ?err,
-                "asset extraction provider call failed"
-            );
-            match err {
-                ProviderError::Schema => crate::semantic::SemanticServiceError::InvalidInput,
-                _ => crate::semantic::SemanticServiceError::BaseConflict,
-            }
-        })?;
 
-    let mut total_input_tokens = outcome.input_tokens;
-    let mut total_output_tokens = outcome.output_tokens;
-    let mut total_calls: u32 = 1;
-    let mut total_wall_time_us = outcome.wall_time_us;
-
-    let prepared_drafts =
-        prepare_drafts(outcome.output, &episode, &digest, digest_id, occurred_at_us);
+    let (
+        mut total_input_tokens,
+        mut total_output_tokens,
+        mut total_calls,
+        mut total_wall_time_us,
+        prepared_drafts,
+    ) = if digest.schema_version >= SINGLE_HOP_SCHEMA_VERSION {
+        (
+            0_u64,
+            0_u64,
+            0_u32,
+            0_u64,
+            prepare_single_hop_drafts(&digest),
+        )
+    } else {
+        let outcome = provider
+            .extract_assets(&input, max_out, &check_all)
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    target: "evertrace_lifecycle",
+                    digest = %digest_id,
+                    error = ?err,
+                    "asset extraction provider call failed"
+                );
+                match err {
+                    ProviderError::Schema => crate::semantic::SemanticServiceError::InvalidInput,
+                    _ => crate::semantic::SemanticServiceError::BaseConflict,
+                }
+            })?;
+        let drafts = prepare_drafts(outcome.output, &episode, &digest, digest_id, occurred_at_us);
+        (
+            outcome.input_tokens,
+            outcome.output_tokens,
+            1_u32,
+            outcome.wall_time_us,
+            drafts,
+        )
+    };
 
     let mut offered_candidates: Vec<Vec<(String, CandidateEntry, f64)>> = Vec::new();
     let mut reconcile_ops = Vec::new();
@@ -1291,5 +1357,55 @@ mod tests {
         };
         let small_pool = rank_candidates(&different_wording, std::slice::from_ref(&cand_entry));
         assert_eq!(small_pool.len(), 1);
+    }
+
+    #[test]
+    fn single_hop_v2_digest_gates_on_candidates_and_reuses_exact_drafts() {
+        let episode = sample_episode(true);
+        let mut digest = sample_digest(&episode, Some(90), Some(true), Some(false));
+        digest.schema_version = SINGLE_HOP_SCHEMA_VERSION;
+        digest.application.candidates.clear();
+        assert!(!digest_eligibility(&digest, &episode));
+
+        let obs_ref = "obs:019d0000-0000-7000-8000-000000000001".to_owned();
+        let draft = AtomDraft {
+            kind: evertrace_domain::semantic::AtomKind::Constraint,
+            epistemic_status: EpistemicStatus::NotApplicable,
+            value: evertrace_domain::semantic::AtomValue {
+                subject: "EverTrace SQLite 同步模式".into(),
+                predicate: "requires".into(),
+                object: Some("PRAGMA synchronous = FULL".into()),
+                text: "EverTrace store 必须保留 PRAGMA synchronous = FULL。".into(),
+                qualifiers: Vec::new(),
+                critical_revision_refs: Vec::new(),
+            },
+            scope: AtomScope::Repository {
+                repository_instance_id: episode.repository_instance_id.unwrap(),
+            },
+            applicability_expr: evertrace_domain::semantic::ApplicabilityExpr::Always,
+            future_cue_lifecycle_exprs: None,
+            validity_interval: ValidityInterval {
+                valid_from_us: 1_796_469_600_000_000,
+                valid_until_us: None,
+            },
+            provenance: vec![AtomProvenance::LlmDerived],
+            source_observation_refs: Vec::new(),
+            evidence_refs: vec![obs_ref.clone()],
+            supersedes_revision_refs: Vec::new(),
+            supports_revision_refs: Vec::new(),
+            contradicts_revision_refs: Vec::new(),
+        };
+        digest
+            .application
+            .candidates
+            .push(SemanticCandidate::AtomProposal {
+                target_id: None,
+                base_revision_id: None,
+                payload: Box::new(AtomProposalPayload::Create { draft }),
+            });
+        assert!(digest_eligibility(&digest, &episode));
+        let prepared = prepare_single_hop_drafts(&digest);
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].source_refs(), &[obs_ref]);
     }
 }

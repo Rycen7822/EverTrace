@@ -6,9 +6,9 @@ use evertrace_domain::{
     ids::{CommandId, SemanticDerivationRunId, SemanticDigestId},
     revision::RevisionId,
     semantic::{
-        DerivationQuotaUsage, DerivationRunStatus, SemanticCompleteness, SemanticDigest,
-        SemanticDigestApplication, SemanticDigestStatus, SemanticDigestTrigger, SemanticOmission,
-        SemanticStructuredDelta,
+        AtomProposalPayload, AtomScope, DerivationQuotaUsage, DerivationRunStatus,
+        SemanticCandidate, SemanticCompleteness, SemanticDigest, SemanticDigestApplication,
+        SemanticDigestStatus, SemanticDigestTrigger, SemanticOmission, SemanticStructuredDelta,
     },
     work::WorkEpisode,
 };
@@ -23,10 +23,12 @@ use super::{
     daily_usage, durable_resolution, prior_runs, synthesis_trigger,
 };
 use crate::{
+    jobs::asset_extraction::{build_extracted_atom_draft, reconcile::MAX_PROPOSAL_SOURCE_REFS},
     provider::{
-        EpisodePriorContext, EpisodeTrajectoryInput, EpisodeTrajectoryItem, ProviderEpisodeSummary,
-        ProviderError, ProviderSummaryDelta, SEMANTIC_SCHEMA_VERSION, SemanticProvider,
-        ToolPreCompressItem, episode_summary_prompt_hash, format_prompt_timestamp,
+        EpisodePriorContext, EpisodeTouchedArtifacts, EpisodeTrajectoryInput,
+        EpisodeTrajectoryItem, ProviderEpisodeSummary, ProviderError, ProviderExtractedAtom,
+        ProviderSummaryDelta, SINGLE_HOP_SCHEMA_VERSION, SemanticProvider, ToolPreCompressItem,
+        episode_summary_prompt_hash, format_prompt_timestamp,
     },
     segmentation::session_episode::{
         SourceOrderKey, SynthesisRole, extract_synthesis_entry, sort_source_chronological,
@@ -675,11 +677,114 @@ fn collect_prior_context(
     })
 }
 
+fn extract_touched_artifacts(
+    entries: &[TrajectoryEntry],
+    episode: &WorkEpisode,
+) -> Option<EpisodeTouchedArtifacts> {
+    let mut branch_hints = BTreeSet::new();
+    let mut edited_paths = BTreeSet::new();
+    let mut verification_commands = Vec::new();
+    let mut seen_cmds = BTreeSet::new();
+
+    for target in &episode.phase_contract.primary_targets {
+        let clean = sanitize_single_line_text(target, 160);
+        if !clean.is_empty() && edited_paths.len() < 24 {
+            edited_paths.insert(clean);
+        }
+    }
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.role != SynthesisRole::ToolCall {
+            continue;
+        }
+        let Some((name, target)) = parse_tool_call_name_and_target(&entry.text) else {
+            continue;
+        };
+        let lower_name = name.trim().to_ascii_lowercase();
+        let tail = lower_name
+            .rsplit([':', '.', '/'])
+            .next()
+            .unwrap_or(lower_name.as_str());
+        if matches!(
+            tail,
+            "edit_file"
+                | "write_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "apply_patch"
+                | "write_to_file"
+                | "edit"
+                | "write"
+        ) {
+            if !target.is_empty() && edited_paths.len() < 24 {
+                edited_paths.insert(target);
+            }
+            continue;
+        }
+        if matches!(tail, "run_command" | "bash" | "shell" | "exec") && !target.is_empty() {
+            for kw in [
+                "git checkout ",
+                "git switch ",
+                "git checkout -b ",
+                "git switch -c ",
+            ] {
+                if let Some(pos) = target.find(kw) {
+                    let after = target[pos + kw.len()..].trim_start();
+                    if let Some(branch) = after.split_whitespace().next()
+                        && !branch.starts_with('-')
+                        && branch_hints.len() < 4
+                    {
+                        branch_hints.insert(sanitize_single_line_text(branch, 80));
+                    }
+                }
+            }
+            let lower_cmd = target.to_ascii_lowercase();
+            let is_verify = lower_cmd.contains("cargo ")
+                || lower_cmd.contains("pytest")
+                || lower_cmd.contains("npm test")
+                || lower_cmd.contains("npm run test")
+                || lower_cmd.contains("git commit")
+                || lower_cmd.contains("git push");
+            if is_verify && verification_commands.len() < 8 {
+                let status = match entries.get(idx + 1) {
+                    Some(next) if next.role == SynthesisRole::ToolResult => {
+                        if is_error_tool_result(&next.text) {
+                            "failed"
+                        } else {
+                            "ok"
+                        }
+                    }
+                    _ => "unobserved",
+                };
+                let label = format!("{target} [{status}]");
+                if seen_cmds.insert(label.clone()) {
+                    verification_commands.push(label);
+                }
+            }
+        }
+    }
+
+    let artifacts = EpisodeTouchedArtifacts {
+        branch_hints: branch_hints.into_iter().collect(),
+        edited_paths: edited_paths.into_iter().collect(),
+        verification_commands,
+    };
+    if artifacts.branch_hints.is_empty()
+        && artifacts.edited_paths.is_empty()
+        && artifacts.verification_commands.is_empty()
+    {
+        None
+    } else {
+        Some(artifacts)
+    }
+}
+
 fn build_trajectory_input(
     episode: &WorkEpisode,
     entries: &[TrajectoryEntry],
     repository_name: Option<String>,
     prior_context: Option<EpisodePriorContext>,
+    touched_artifacts: Option<EpisodeTouchedArtifacts>,
 ) -> EpisodeTrajectoryInput {
     let start_ts = entries
         .first()
@@ -704,6 +809,7 @@ fn build_trajectory_input(
         episode_label,
         episode_goal,
         prior_context,
+        touched_artifacts,
         conversation_start_time: start_ts,
         messages,
     }
@@ -771,7 +877,35 @@ fn sanitize_single_line_text(raw: &str, max_bytes: usize) -> String {
     clean
 }
 
-fn convert_deltas(items: Vec<ProviderSummaryDelta>) -> Vec<SemanticStructuredDelta> {
+fn resolve_indices_to_obs_refs(
+    indices: &[u32],
+    entries: &[TrajectoryEntry],
+    allowed: Option<&BTreeSet<String>>,
+    cap: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for &idx in indices {
+        let Some(entry) = entries.get(idx as usize) else {
+            continue;
+        };
+        if let Some(set) = allowed
+            && !set.contains(&entry.reference)
+        {
+            continue;
+        }
+        out.push(entry.reference.clone());
+    }
+    out.sort();
+    out.dedup();
+    out.truncate(cap);
+    out
+}
+
+fn convert_deltas(
+    items: Vec<ProviderSummaryDelta>,
+    entries: &[TrajectoryEntry],
+    allowed_refs: &BTreeSet<String>,
+) -> Vec<SemanticStructuredDelta> {
     items
         .into_iter()
         .filter_map(|item| {
@@ -780,22 +914,93 @@ fn convert_deltas(items: Vec<ProviderSummaryDelta>) -> Vec<SemanticStructuredDel
             if label.is_empty() || value.is_empty() {
                 return None;
             }
+            let direct_refs = resolve_indices_to_obs_refs(
+                &item.evidence_indices,
+                entries,
+                Some(allowed_refs),
+                MAX_PROPOSAL_SOURCE_REFS,
+            );
             Some(SemanticStructuredDelta {
                 label,
                 value,
-                direct_refs: Vec::new(),
+                direct_refs,
             })
         })
         .take(MAX_DELTA_ITEMS)
         .collect()
 }
 
+fn materialize_single_hop_candidates(
+    atoms: Vec<ProviderExtractedAtom>,
+    episode: &WorkEpisode,
+    entries: &[TrajectoryEntry],
+    allowed_refs: &BTreeSet<String>,
+    occurred_at_us: i64,
+) -> Vec<SemanticCandidate> {
+    let Some(repository_instance_id) = episode.repository_instance_id else {
+        return Vec::new();
+    };
+    let atom_scope = AtomScope::Repository {
+        repository_instance_id,
+    };
+    let user_fallback: Vec<String> = {
+        let mut refs: Vec<String> = entries
+            .iter()
+            .filter(|e| e.role == SynthesisRole::User && allowed_refs.contains(&e.reference))
+            .map(|e| e.reference.clone())
+            .collect();
+        refs.sort();
+        refs.dedup();
+        refs.truncate(4);
+        if refs.is_empty() {
+            allowed_refs.iter().take(4).cloned().collect()
+        } else {
+            refs
+        }
+    };
+    let mut candidates = Vec::new();
+    for atom in atoms.into_iter().take(2) {
+        let mut refs = resolve_indices_to_obs_refs(
+            &atom.evidence_indices,
+            entries,
+            Some(allowed_refs),
+            MAX_PROPOSAL_SOURCE_REFS,
+        );
+        if refs.is_empty() {
+            refs = user_fallback.clone();
+        }
+        if refs.is_empty() {
+            continue;
+        }
+        let Some(draft) =
+            build_extracted_atom_draft(atom, atom_scope.clone(), refs, occurred_at_us)
+        else {
+            continue;
+        };
+        let candidate = SemanticCandidate::AtomProposal {
+            target_id: None,
+            base_revision_id: None,
+            payload: Box::new(AtomProposalPayload::Create { draft }),
+        };
+        if candidate.validate().is_ok() {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn materialize_episode_summary(
     summary: ProviderEpisodeSummary,
+    episode: &WorkEpisode,
+    entries: &[TrajectoryEntry],
+    selected_direct_refs: &[String],
     user_message_count: usize,
     tool_call_rounds: usize,
+    occurred_at_us: i64,
     input_omission: Option<SemanticOmission>,
 ) -> SemanticDigestApplication {
+    let allowed_refs: BTreeSet<String> = selected_direct_refs.iter().cloned().collect();
     let approach = summary
         .approach
         .as_deref()
@@ -842,15 +1047,23 @@ pub(crate) fn materialize_episode_summary(
         }
     }
 
+    let candidates = materialize_single_hop_candidates(
+        summary.atoms,
+        episode,
+        entries,
+        &allowed_refs,
+        occurred_at_us,
+    );
+
     SemanticDigestApplication {
-        progress_delta: convert_deltas(summary.progress_delta),
-        decision_delta: convert_deltas(summary.decision_delta),
-        failed_routes: convert_deltas(summary.failed_routes),
-        resolved_items: convert_deltas(summary.resolved_items),
-        open_loops: convert_deltas(summary.open_loops),
-        outcome_delta: convert_deltas(summary.outcome_delta),
+        progress_delta: convert_deltas(summary.progress_delta, entries, &allowed_refs),
+        decision_delta: convert_deltas(summary.decision_delta, entries, &allowed_refs),
+        failed_routes: convert_deltas(summary.failed_routes, entries, &allowed_refs),
+        resolved_items: convert_deltas(summary.resolved_items, entries, &allowed_refs),
+        open_loops: convert_deltas(summary.open_loops, entries, &allowed_refs),
+        outcome_delta: convert_deltas(summary.outcome_delta, entries, &allowed_refs),
         omissions,
-        candidates: Vec::new(),
+        candidates,
         completeness,
         approach,
         key_insight,
@@ -960,7 +1173,7 @@ impl<'a> SummaryMeta<'a> {
             quota_usage,
             model_id: self.planner.llm.model.clone(),
             prompt_hash: self.prompt_hash,
-            schema_version: SEMANTIC_SCHEMA_VERSION,
+            schema_version: SINGLE_HOP_SCHEMA_VERSION,
             algorithm_revision: self.job.algorithm_revision.clone(),
             effective_config_hash: self.job.config_hash,
             created_at_us: self.occurred_at_us,
@@ -995,7 +1208,7 @@ impl<'a> SummaryMeta<'a> {
             application,
             model_id: self.planner.llm.model.clone(),
             prompt_hash: self.prompt_hash,
-            schema_version: SEMANTIC_SCHEMA_VERSION,
+            schema_version: SINGLE_HOP_SCHEMA_VERSION,
             algorithm_revision: self.job.algorithm_revision.clone(),
             effective_config_hash: self.job.config_hash,
             job_fingerprint: self.fingerprint,
@@ -1099,7 +1312,7 @@ where
         &prepared.selected_direct_refs,
         &planner.llm.model,
         &prompt_hash,
-        SEMANTIC_SCHEMA_VERSION,
+        SINGLE_HOP_SCHEMA_VERSION,
         &job.algorithm_revision,
         &job.config_hash,
     )
@@ -1250,7 +1463,9 @@ where
         );
     };
 
-    // Stage 1: deterministic compaction of low-signal read-only tools + role-aware adaptive trim.
+    // Stage 1: extract deterministic code-change anchors BEFORE read-only tool compaction,
+    // then compact low-signal read-only tools and apply role-aware adaptive trim.
+    let touched_artifacts = extract_touched_artifacts(&prepared.entries, &prepared.episode);
     let _ = compact_low_signal_tool_entries(&mut prepared.entries);
     let truncated_refs = apply_role_aware_trim(&mut prepared.entries, 1.0);
 
@@ -1278,6 +1493,7 @@ where
         &prepared.entries,
         repository_name.clone(),
         prior_context.clone(),
+        touched_artifacts.clone(),
     );
     let mut serialized_len = serde_json::to_vec(&trajectory)
         .map(|b| b.len())
@@ -1291,6 +1507,7 @@ where
             &prepared.entries,
             repository_name,
             prior_context,
+            touched_artifacts,
         );
         serialized_len = serde_json::to_vec(&trajectory)
             .map(|b| b.len())
@@ -1413,8 +1630,12 @@ where
 
     let application = materialize_episode_summary(
         outcome.summary,
+        &live_episode,
+        &prepared.entries,
+        &prepared.selected_direct_refs,
         prepared.user_message_count,
         prepared.tool_call_rounds,
+        occurred_at_us,
         input_omission,
     );
     let digest = meta.build_digest(
@@ -1762,5 +1983,164 @@ mod tests {
         assert_eq!(refs.len(), MAX_SELECTED_DIRECT_REFS);
         assert!(refs.contains(&"obs:0250".to_owned()));
         assert!(refs.contains(&"obs:0299".to_owned()));
+    }
+
+    #[test]
+    fn single_hop_materializes_evidence_indices_candidates_and_touched_artifacts() {
+        let repo_id = evertrace_domain::ids::RepositoryId::new_v7();
+        let episode = WorkEpisode {
+            episode_id: evertrace_domain::ids::WorkEpisodeId::new_v7(),
+            revision_id: RevisionId::new_v7(),
+            predecessor_revision_id: None,
+            revision_generation: 1,
+            task_id: evertrace_domain::ids::TaskId::new_v7(),
+            workstream_id: evertrace_domain::ids::WorkstreamId::new_v7(),
+            repository_instance_id: Some(repo_id),
+            worktree_instance_id: None,
+            phase_contract: evertrace_domain::work::PhaseContract {
+                local_goal: "Fix sync mode".into(),
+                phase_kind: evertrace_domain::work::PhaseKind::Implement,
+                phase_label: "SQLite sync".into(),
+                primary_targets: vec!["crates/evertrace-store/src/lib.rs".into()],
+                entry_conditions: Vec::new(),
+                acceptance_boundary: "done".into(),
+                expected_state_transition: "done".into(),
+            },
+            lifecycle_status: evertrace_domain::work::EpisodeLifecycle::Closed,
+            boundary_status: evertrace_domain::work::BoundaryStatus::Confirmed,
+            source_watermark: 5,
+            semantic_watermark: 0,
+            confirmation_watermark: 5,
+            capture_watermark: 5,
+            entry_worktree_snapshot_id: None,
+            exit_worktree_snapshot_id: None,
+            session_ids: vec!["s1".into()],
+            execution_lane_ids: Vec::new(),
+            attempt_ids: Vec::new(),
+            competing_attempt_group_ids: Vec::new(),
+            operation_burst_refs: Vec::new(),
+            worktree_transition_refs: Vec::new(),
+            failed_attempt_ids: Vec::new(),
+            interrupted_attempt_ids: Vec::new(),
+            returned_but_unselected_attempt_ids: Vec::new(),
+            selected_attempt_ids: Vec::new(),
+            failure_refs: Vec::new(),
+            interruption_refs: Vec::new(),
+            completed_outcome_refs: Vec::new(),
+            selected_outcome_refs: Vec::new(),
+            verification_refs: Vec::new(),
+            open_loops: Vec::new(),
+            checkpoint_refs: Vec::new(),
+            capture_receipt_revision_ids: Vec::new(),
+            capture_gap_refs: Vec::new(),
+            capture_outage_refs: Vec::new(),
+            pending_delta_stats: evertrace_domain::work::PendingDeltaStats::default(),
+            pending_semantic_delta: None,
+            boundary_candidate: None,
+            capture_summary: evertrace_domain::work::CaptureSummary::default(),
+            segmentation_correction_refs: Vec::new(),
+            work_artifact_refs: Vec::new(),
+            semantic_digest_refs: Vec::new(),
+            source_observation_refs: Vec::new(),
+        };
+        let entries = vec![
+            entry(
+                SynthesisRole::User,
+                "PRAGMA synchronous = FULL 保留",
+                "obs:0001",
+            ),
+            entry(
+                SynthesisRole::ToolCall,
+                r#"[tool_call:edit_file] {"Path":"crates/evertrace-store/src/sqlite.rs"}"#,
+                "obs:0002",
+            ),
+            entry(
+                SynthesisRole::ToolCall,
+                r#"[tool_call:run_command] {"CommandLine":"git checkout feat/sync && cargo test -p evertrace-store"}"#,
+                "obs:0003",
+            ),
+            entry(
+                SynthesisRole::ToolResult,
+                "[tool_output] test result: ok. 12 passed",
+                "obs:0004",
+            ),
+        ];
+        let artifacts = extract_touched_artifacts(&entries, &episode).expect("artifacts");
+        assert_eq!(artifacts.branch_hints, vec!["feat/sync"]);
+        assert!(
+            artifacts
+                .edited_paths
+                .iter()
+                .any(|p| p.ends_with("sqlite.rs"))
+        );
+        assert!(
+            artifacts
+                .verification_commands
+                .iter()
+                .any(|c| c.ends_with("[ok]"))
+        );
+
+        let raw_json = r#"{
+            "approach": "1. Kept synchronous=FULL and ran store tests.",
+            "key_insight": "EverTrace store must keep PRAGMA synchronous=FULL.",
+            "outcome_score": 95,
+            "has_exploration": true,
+            "has_user_correction": false,
+            "decision_delta": [
+                {"label": "Keep FULL sync", "value": "Do not downgrade to NORMAL", "evidence_indices": [0, 3, 99]}
+            ],
+            "failed_routes": [],
+            "outcome_delta": [],
+            "open_loops": [],
+            "resolved_items": [],
+            "progress_delta": [],
+            "omissions": [],
+            "completeness": "complete",
+            "atoms": [
+                {
+                    "atom_kind": "constraint",
+                    "value": {
+                        "subject": "EverTrace SQLite 持久化同步模式",
+                        "predicate": "requires",
+                        "object": "PRAGMA synchronous = FULL",
+                        "text": "EverTrace store 在 SQLite 连接初始化时必须保留 PRAGMA synchronous = FULL，不得为了吞吐降级为 NORMAL。",
+                        "qualifiers": []
+                    },
+                    "applicability_expr": {"kind": "always"},
+                    "evidence_indices": [0, 3]
+                },
+                {"broken": true}
+            ]
+        }"#;
+        let parsed = crate::provider::parse_episode_summary_output(raw_json).unwrap();
+        assert_eq!(parsed.atoms.len(), 1);
+        let selected_refs = vec![
+            "obs:0001".to_owned(),
+            "obs:0002".to_owned(),
+            "obs:0003".to_owned(),
+            "obs:0004".to_owned(),
+        ];
+        let app = materialize_episode_summary(
+            parsed,
+            &episode,
+            &entries,
+            &selected_refs,
+            1,
+            2,
+            10_000,
+            None,
+        );
+        assert_eq!(
+            app.decision_delta[0].direct_refs,
+            vec!["obs:0001", "obs:0004"]
+        );
+        assert_eq!(app.candidates.len(), 1);
+        let SemanticCandidate::AtomProposal { payload, .. } = &app.candidates[0] else {
+            panic!("expected atom candidate");
+        };
+        let AtomProposalPayload::Create { draft } = payload.as_ref() else {
+            panic!("expected create payload");
+        };
+        assert_eq!(draft.evidence_refs, vec!["obs:0001", "obs:0004"]);
     }
 }
