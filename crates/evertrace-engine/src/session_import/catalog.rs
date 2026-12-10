@@ -717,9 +717,8 @@ impl SessionCatalogService {
             || permit
                 ._cursor
                 .is_pending_fresh_child(root_kind, session_id, &canonical_transcript);
-        let is_subagent = (root_kind == SessionCatalogRootKind::AgySessions
-            && effective_has_parent)
-            || (root_kind == SessionCatalogRootKind::CodexSessions && metadata.is_subagent);
+        let is_subagent = metadata.is_subagent
+            || (root_kind == SessionCatalogRootKind::AgySessions && effective_has_parent);
         let policy_allows = self
             .session_import_config
             .allows_auto_track(metadata.workspace_hint.as_deref());
@@ -2883,6 +2882,13 @@ impl CatalogReader<'_> {
                 );
             }
             let started_at_us = source_timestamp_us(&header.timestamp);
+            let is_subagent = header.is_subagent
+                || (self.root_kind == SessionCatalogRootKind::PiSessions
+                    && pi_parent_session_is_subagent(
+                        self.root_path,
+                        &relative,
+                        header.parent_session.as_deref(),
+                    ));
             (
                 fp,
                 started_at_us,
@@ -2892,7 +2898,7 @@ impl CatalogReader<'_> {
                 header.git,
                 header.has_parent_session,
                 header.title,
-                header.is_subagent,
+                is_subagent,
                 None,
             )
         };
@@ -2940,7 +2946,7 @@ impl CatalogReader<'_> {
                     PI_SOURCE_FORMAT,
                     header_has_parent,
                     header_title,
-                    false,
+                    header_is_subagent,
                     workspace.map(ToOwned::to_owned),
                     resolution,
                     repository_id,
@@ -3069,6 +3075,20 @@ fn has_matching_snapshot_for_source(
                 .iter()
                 .any(|reference| reference == source_instance_id)
     })
+}
+
+pub(super) fn pi_parent_session_is_subagent(
+    root_path: &Path,
+    relative: &Path,
+    parent_session: Option<&str>,
+) -> bool {
+    let Some(parent_dir) = parent_session.and_then(|path| Path::new(path).parent()) else {
+        return false;
+    };
+    root_path
+        .join(relative)
+        .parent()
+        .is_some_and(|session_dir| session_dir != parent_dir)
 }
 
 async fn ensure_agy_root_session(

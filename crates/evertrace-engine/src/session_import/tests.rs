@@ -3887,3 +3887,25 @@ async fn non_repository_auto_tracks_from_byte_zero_exclude_short_circuits_and_ha
     writer.shutdown().await.unwrap();
     actor.await.unwrap().unwrap();
 }
+
+#[test]
+fn pi_cross_dir_parent_session_is_subagent_while_same_dir_fork_stays_main() {
+    use super::catalog::pi_parent_session_is_subagent as is_sub;
+
+    let parent = "/home/tester/.pi/agent/sessions/--home-tester-proj--/2026-12-10T00-00-00-000Z_parent.jsonl";
+    assert!(is_sub(
+        Path::new("/home/tester/.pi/agent/subagent/agents/pi_1/sessions"),
+        Path::new("2026-12-10T01-00-00-000Z_child.jsonl"),
+        Some(parent),
+    ));
+    assert!(!is_sub(
+        Path::new("/home/tester/.pi/agent/sessions"),
+        Path::new("--home-tester-proj--/2026-12-10T01-00-00-000Z_fork.jsonl"),
+        Some(parent),
+    ));
+    assert!(!is_sub(
+        Path::new("/home/tester/.pi/agent/subagent/agents/pi_1/sessions"),
+        Path::new("2026-12-10T01-00-00-000Z_standalone.jsonl"),
+        None,
+    ));
+}
