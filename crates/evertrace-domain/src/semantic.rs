@@ -32,8 +32,9 @@ pub use derivation::{
 pub use proposal::{
     AcceptedProposalTarget, AtomProposalPayload, CORE_AUTOMATIC_GATE_REVISION,
     CoreAutomaticGateResults, CoreMembershipProposalPayload, HUMAN_CORRECTION_MANIFEST,
-    HUMAN_CREATION_MANIFEST, HumanAtomAuthoring, HumanAtomCorrection, HumanAtomCreation,
-    HumanAuthoringTarget, HumanCreationScope, MECHANICAL_FORGETTING_DEFERRED_LIMIT_REASON,
+    HUMAN_CREATION_MANIFEST, HUMAN_PROCEDURE_SEED_MANIFEST, HumanAtomAuthoring,
+    HumanAtomCorrection, HumanAtomCreation, HumanAuthoringTarget, HumanCreationScope,
+    HumanProcedureSeed, MECHANICAL_FORGETTING_DEFERRED_LIMIT_REASON,
     MECHANICAL_FORGETTING_EXPIRED_REASON, MECHANICAL_FORGETTING_REASON_PREFIX,
     ProcedureProposalPayload, ProposalAcceptance, ProposalAcceptanceAuthority, ProposalCreatedBy,
     ProposalEligibility, ProposalOperation, ProposalPayload, ProposalStatus, ProposalTargetId,

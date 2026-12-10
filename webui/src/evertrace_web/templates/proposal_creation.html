@@ -4,7 +4,13 @@
     <code class="inline-code" title="{{ reference }}">{{ reference|short_ref }}</code>。无基准，不替换既有记忆。</p>
   <p class="muted">提案默认在此范围内适用，起始为提交时间，无固定截止。提交只保存原文和待审提案；另行接受后才发布。</p>
   <label class="inline-field">类型
-    <select name="kind"><option value="constraint">规则</option><option value="claim">未验证陈述</option></select>
+    <select name="kind" data-creation-kind>
+      <option value="constraint">规则</option>
+      <option value="claim">未验证陈述</option>
+      {% if scope.kind == 'repository' %}
+      <option value="procedure_seed">主题方法种子（Runbook）</option>
+      {% endif %}
+    </select>
   </label>
   <fieldset class="edit-form-stack" data-creation-content>
     <legend>提案正文</legend>
@@ -13,6 +19,29 @@
     <label>关系 <input name="predicate" required></label>
     <label>对象 <input name="object"></label>
   </fieldset>
+  {% if scope.kind == 'repository' %}
+  <fieldset class="edit-form-stack" data-procedure-seed-content hidden>
+    <legend>主题方法种子（人定框、后台持续补全）</legend>
+    <div class="inline-actions" data-seed-presets>
+      <button type="button" class="button" data-seed-preset="build">模板：构建与测试</button>
+      <button type="button" class="button" data-seed-preset="deploy">模板：本地发布与运维</button>
+      <button type="button" class="button" data-seed-preset="debug">模板：高频排障清单</button>
+    </div>
+    <label>方法类型
+      <select name="procedure_kind">
+        <option value="workflow">工作流</option>
+        <option value="diagnostic">诊断</option>
+        <option value="guardrail">护栏</option>
+      </select>
+    </label>
+    <label>标题 <input name="seed_title" placeholder="例如：仓库构建与测试闭环"></label>
+    <label>适用场景（Description）
+      <textarea name="seed_description" rows="4"
+        placeholder="写清在什么任务/报错信号下启用，什么情况不要用；后台整理会围绕该描述自动补全步骤"></textarea>
+    </label>
+    <label>不适用场景（可选，每行一项）<textarea name="seed_excludes" rows="2"></textarea></label>
+  </fieldset>
+  {% endif %}
   <div class="review-decision-bar">
     <button type="submit" class="button button-primary">提交新建提案</button>
   </div>

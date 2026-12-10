@@ -6,7 +6,7 @@ pub const MCP_TOOL_NAME: &str = "evertrace";
 pub const MCP_TOOL_DESCRIPTION: &str = concat!(
     "Local memory & runbook tool. ",
     "search: query memories/methods/digests (optional '; mode=fast|deep source=user scope=repo:<id> lifecycle=terminal'). ",
-    "get: expand full text for any ref returned in search/next_refs. ",
+    "get: expand full text for any ref (or history:<file> for code edit chain). ",
     "add: save a concise durable conclusion/preference (queued for review; also accepts work_annotation JSON). ",
     "workspace defaults to @active (or /abs/path, repo:<id>, wt:<id>)."
 );

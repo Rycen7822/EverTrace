@@ -504,6 +504,15 @@ async fn handle_act(
             ))
             .await
         }
+        HumanActionRequest::WebCreateProcedure { intent } => {
+            Box::pin(service.acceptance().submit_web_procedure_seed(
+                service,
+                request_id,
+                expected_frontier,
+                *intent,
+            ))
+            .await
+        }
         HumanActionRequest::WebCorrectAtom { intent } => {
             let atom_id = intent.atom_id.to_string();
             let outcome = Box::pin(service.acceptance().submit_web_authoring(

@@ -153,6 +153,196 @@ impl HumanAcceptanceService {
         Ok(outcome)
     }
 
+    pub async fn submit_web_procedure_seed(
+        &self,
+        service: &crate::HumanGovernanceService,
+        request: RequestId,
+        frontier: u64,
+        intent: evertrace_domain::semantic::HumanProcedureSeed,
+    ) -> Result<HumanActionOutcome, HumanGovernanceError> {
+        let conflict = || HumanActionOutcome::Conflict {
+            current_revision_ref: None,
+        };
+        let Some(runtime) = &self.runtime_snapshot else {
+            return Ok(HumanActionOutcome::Unavailable {
+                reason: "web_proposal_source_unavailable",
+            });
+        };
+        let command_id = CommandId::from_uuid(request.as_uuid())
+            .map_err(|_| HumanGovernanceError::InvalidInput)?;
+        let id = authored_proposal_id(command_id)?;
+        if let Some(previous) = self
+            .writer
+            .committed_command(command_id)
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?
+        {
+            let rev = previous.payloads.iter().find_map(|p| match p {
+                JournalPayload::RevisionProposalRecorded(prop) if prop.proposal_id == id => {
+                    Some(prop.proposal_revision_id.to_string())
+                }
+                _ => None,
+            });
+            return Ok(match rev {
+                Some(current_revision_ref) => HumanActionOutcome::NoDelta {
+                    current_revision_ref,
+                },
+                None => conflict(),
+            });
+        }
+        let snapshot = self
+            .writer
+            .authoring_snapshot(
+                None,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .await
+            .map_err(|_| HumanGovernanceError::Store)?;
+        if snapshot.frontier != frontier {
+            return Ok(conflict());
+        }
+        let repo_scope = evertrace_domain::semantic::HumanCreationScope::Repository {
+            repository_instance_id: intent.repository_instance_id,
+        };
+        if !service
+            .web_creation_scope_accessible(&snapshot, repo_scope)
+            .await?
+        {
+            return Ok(conflict());
+        }
+        let dummy_source = evertrace_domain::ids::SourceObservationId::from_digest([0u8; 32]);
+        if intent.draft(dummy_source).is_none() {
+            return Ok(HumanActionOutcome::Unavailable {
+                reason: "invalid_procedure_seed",
+            });
+        }
+        let revision = RevisionId::new_v7();
+        let canonical = intent
+            .canonical(id, revision)
+            .ok_or(HumanGovernanceError::InvalidInput)?;
+        let record_name = format!("human-proc-seed-{id}-{revision}");
+        let capture_scope = AcceptanceCaptureScope {
+            task_id: None,
+            repository_id: Some(intent.repository_instance_id),
+            worktree_id: None,
+        };
+        let input = human_capture_input(
+            (id, revision),
+            &canonical,
+            &record_name,
+            capture_scope,
+            (
+                "human-procedure-seed",
+                evertrace_domain::semantic::HUMAN_PROCEDURE_SEED_MANIFEST,
+            ),
+        )?;
+        let data_dir = runtime
+            .data_dir()
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let fence = MaintenanceFence::open(data_dir).map_err(|_| HumanGovernanceError::Store)?;
+        let _maintenance = fence.shared().map_err(|_| HumanGovernanceError::Store)?;
+        let cas =
+            CasStore::open(runtime.cas_dir.clone()).map_err(|_| HumanGovernanceError::Store)?;
+        let key = DeviceKeyStore::new(runtime.device_key_dir.clone())
+            .load()
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let record = prepare_direct_record(runtime, &cas, &key, input, command_id)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let verified =
+            verify_capture_record(&record, &cas).map_err(|_| HumanGovernanceError::Store)?;
+        if !HumanAtomAuthoring::exact_capture(&verified.receipt)
+            || !intent.capture_matches(id, revision, &verified.receipt, &verified.observation)
+        {
+            return Ok(HumanActionOutcome::Unavailable {
+                reason: "authoring_source_not_exact",
+            });
+        }
+        let source = verified.observation.source_observation_id;
+        let Some(draft) = intent.draft(source) else {
+            return Ok(HumanActionOutcome::Unavailable {
+                reason: "invalid_procedure_seed",
+            });
+        };
+        let view = SemanticCurrentView::from_snapshot(&snapshot)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        let context = ProposalCommandContext {
+            command_id: verified.body.command_id,
+            occurred_at_us: verified.receipt.recorded_at_us,
+            effective_config_hash: self.effective_config_hash,
+            algorithm_revision: ALGORITHM_REVISION.into(),
+        };
+        let payload = evertrace_domain::semantic::ProcedureProposalPayload::Create { draft };
+        let req = SubmitProposalRequest {
+            target_kind: ProposalTargetKind::Procedure,
+            target_id: None,
+            base_revision_id: None,
+            operation: ProposalOperation::Create,
+            evidence_refs: vec![source.to_string()],
+            payload: ProposalPayload::Procedure(Box::new(payload)),
+            source_cohort_refs: vec![source.to_string()],
+            eligibility: ProposalEligibility::ManualRequired,
+            created_by: ProposalCreatedBy::User,
+        };
+        let ProposalResolution::Revision { value, command } = RevisionProposalService
+            .submit_with_identity(&view, context, req, id, revision)
+            .map_err(|_| HumanGovernanceError::Store)?
+        else {
+            return Ok(conflict());
+        };
+        if matches!(
+            deletion_admission(&snapshot, &view, &value)?,
+            ObjectDeletionCandidateAdmission::FixedSuppression
+        ) {
+            return Ok(conflict());
+        }
+        let mut events = capture_event_drafts(
+            &verified,
+            None,
+            self.effective_config_hash,
+            ALGORITHM_REVISION,
+        )
+        .map_err(|_| HumanGovernanceError::Store)?;
+        events.extend_from_slice(command.events());
+        let batch = JournalCommand::new(command.command_id(), events)
+            .map_err(|_| HumanGovernanceError::Store)?;
+        match self
+            .writer
+            .commit_if_frontier(batch, now_us()?, frontier)
+            .await
+        {
+            Ok(_) => {
+                let committed = self
+                    .writer
+                    .committed_command(command_id)
+                    .await
+                    .map_err(|_| HumanGovernanceError::Store)?
+                    .ok_or(HumanGovernanceError::Store)?;
+                let audit_event_ref = committed
+                    .payloads
+                    .iter()
+                    .zip(&committed.event_ids)
+                    .find_map(|(p, ev)| match p {
+                        JournalPayload::RevisionProposalRecorded(prop)
+                            if prop.proposal_id == id =>
+                        {
+                            Some(ev.clone())
+                        }
+                        _ => None,
+                    })
+                    .ok_or(HumanGovernanceError::Store)?;
+                Ok(HumanActionOutcome::Applied {
+                    current_revision_ref: revision.to_string(),
+                    audit_event_ref,
+                })
+            }
+            Err(
+                crate::WriterActorError::StaleFrontier
+                | crate::WriterActorError::IdempotencyConflict,
+            ) => Ok(conflict()),
+            Err(_) => Err(HumanGovernanceError::Store),
+        }
+    }
+
     pub async fn reviewed_web_authoring_outcome(
         &self,
         service: &crate::HumanGovernanceService,

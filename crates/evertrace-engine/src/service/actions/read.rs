@@ -1519,6 +1519,11 @@ impl McpActionService {
             Some(report) => report.read().await.clone(),
             None => None,
         };
+        if let Some(file_query) = identifier.strip_prefix("history:").map(str::trim) {
+            return self
+                .get_code_evolution_chain(request_id, scope, report.as_ref(), file_query)
+                .await;
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_micros(750_000);
         let mut attempt = 0_u8;
         let (row, is_current) = loop {
@@ -1744,6 +1749,92 @@ impl McpActionService {
             items,
             warnings,
             truncated: payload_omitted,
+            next_refs,
+        })
+    }
+
+    async fn get_code_evolution_chain(
+        &self,
+        request_id: RequestId,
+        scope: McpRequestScope,
+        report: Option<&evertrace_codex::CodexCapabilities>,
+        file_query: &str,
+    ) -> Result<McpServiceResult, McpServiceError> {
+        let label = scope_label(&scope);
+        if file_query.is_empty() || file_query.len() > 256 {
+            return Ok(empty_result(
+                request_id,
+                McpServiceStatus::InvalidInput,
+                &label,
+                "current",
+                ["invalid_history_query"],
+            ));
+        }
+        let repo_report = scope.binding.repository_report.as_deref().or(report);
+        let ev_rows: Vec<&ObjectRow> = scope
+            .snapshot
+            .rows
+            .iter()
+            .filter(|r| r.object_kind.as_deref() == Some("evidence_surface"))
+            .collect();
+        let blocked = self
+            .blocked_read_rows(
+                repo_report,
+                &scope.snapshot,
+                &ev_rows,
+                scope.anchor.repository_id,
+            )
+            .await?;
+        let steps = collect_code_evolution_chain(
+            &scope.snapshot.rows,
+            scope.anchor.repository_id,
+            file_query,
+            &blocked,
+            12,
+        );
+        if steps.is_empty() {
+            return Ok(empty_result(
+                request_id,
+                McpServiceStatus::NoMatch,
+                &label,
+                "current",
+                [],
+            ));
+        }
+        let next_refs: Vec<String> = steps
+            .iter()
+            .rev()
+            .take(8)
+            .map(|s| s.obs_ref.clone())
+            .collect();
+        let text = serde_json::to_string(&serde_json::json!({
+            "file_query": file_query,
+            "step_count": steps.len(),
+            "steps": steps,
+        }))
+        .map_err(|_| McpServiceError::Store)?;
+        Ok(McpServiceResult {
+            request_id,
+            status: McpServiceStatus::Ok,
+            scope: label.clone(),
+            freshness: "current".into(),
+            completeness: "complete".into(),
+            items: vec![McpServiceItem {
+                partition: McpItemPartition::Evidence,
+                kind: "code_evolution_chain".into(),
+                object_ref: Some(format!("history:{file_query}")),
+                object_revision_ref: None,
+                source_revision_ref: next_refs.first().cloned(),
+                scope: Some(label),
+                applicability: None,
+                authority: None,
+                content_trust: ContentTrust::Observed,
+                capture_completeness: Some("complete".into()),
+                instruction_authority: InstructionAuthority::None,
+                text: Some(text),
+            }],
+            warnings: Vec::new(),
+            truncated: false,
             next_refs,
         })
     }
@@ -2519,6 +2610,106 @@ fn procedure_mcp_item(
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+struct CodeEvolutionStep {
+    step: usize,
+    occurred_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree_id: Option<String>,
+    obs_ref: String,
+    snippet: String,
+}
+
+fn is_successful_edit_surface(text: &str, file_query_lower: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(file_query_lower) {
+        return false;
+    }
+    const EDIT_MARKERS: &[&str] = &[
+        "edit_file",
+        "write_file",
+        "apply_patch",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "diff --git",
+        "+++ b/",
+        "*** update file:",
+        "*** add file:",
+    ];
+    const FAILURE_MARKERS: &[&str] = &[
+        "not found in the file",
+        "no edits were applied",
+        "failed to apply",
+        "exit code 1",
+        "command exited with code 1",
+        "permission denied",
+        "patch failed",
+        "tool error",
+    ];
+    EDIT_MARKERS.iter().any(|m| lower.contains(m))
+        && !FAILURE_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn collect_code_evolution_chain(
+    rows: &[ObjectRow],
+    repository_id: Option<evertrace_domain::ids::RepositoryId>,
+    file_query: &str,
+    blocked_row_ids: &BTreeSet<String>,
+    limit: usize,
+) -> Vec<CodeEvolutionStep> {
+    let query_lower = file_query.trim().to_ascii_lowercase();
+    if query_lower.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut raw: Vec<(i64, u64, Option<String>, String, String)> = Vec::new();
+    for row in rows {
+        if row.object_kind.as_deref() != Some("evidence_surface")
+            || blocked_row_ids.contains(&row.row_id)
+        {
+            continue;
+        }
+        let Some(JournalPayload::EvidenceSurfaceRecorded(surface)) = row
+            .payload_json
+            .as_deref()
+            .and_then(|v| serde_json::from_str::<JournalPayload>(v).ok())
+        else {
+            continue;
+        };
+        if repository_id.is_some() && surface.repository_instance_id != repository_id {
+            continue;
+        }
+        if !is_successful_edit_surface(&surface.protected_text, &query_lower) {
+            continue;
+        }
+        raw.push((
+            surface.event_time_us,
+            surface.source_sequence,
+            surface.worktree_instance_id.map(|id| id.to_string()),
+            surface.source_observation_revision_ref.to_string(),
+            truncate_utf8_snippet(&surface.protected_text, 280),
+        ));
+    }
+    raw.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let start = raw.len().saturating_sub(limit);
+    raw.into_iter()
+        .skip(start)
+        .enumerate()
+        .map(
+            |(i, (ts, _, worktree_id, obs_ref, snippet))| CodeEvolutionStep {
+                step: i + 1,
+                occurred_at: crate::provider::format_prompt_timestamp(ts),
+                worktree_id,
+                obs_ref,
+                snippet,
+            },
+        )
+        .collect()
+}
+
 #[cfg(test)]
 mod grounded_window_tests {
     use super::*;
@@ -2771,5 +2962,99 @@ mod grounded_window_tests {
         assert_eq!(json["usage_tracked"], false);
         assert_eq!(json["when"]["stage"], "deliver");
         assert_eq!(json["when"]["excludes"][0], "dry-run tests");
+    }
+
+    #[test]
+    fn code_evolution_chain_orders_successful_edits_filters_failures_and_honors_blocks() {
+        use evertrace_domain::{
+            evidence::{
+                CaptureCompleteness, ContentTrust, EvidenceSurface, InstructionAuthority,
+                SourceRole,
+            },
+            ids::{RepositoryId, SourceObservationId},
+        };
+        let repo = RepositoryId::new_v7();
+        let other_repo = RepositoryId::new_v7();
+        let mk_ev = |id_byte: u8, r: RepositoryId, ts: i64, seq: u64, text: &str| {
+            let obs = SourceObservationId::from_digest([id_byte; 32]);
+            let hash = evertrace_domain::evidence::evidence_span_hash(obs, 1, text).unwrap();
+            let surface = EvidenceSurface {
+                source_observation_revision_ref: obs,
+                source_role: SourceRole::Tool,
+                content_trust: ContentTrust::Observed,
+                instruction_authority: InstructionAuthority::None,
+                task_id: None,
+                repository_instance_id: Some(r),
+                worktree_instance_id: None,
+                event_time_us: ts,
+                recorded_at_us: ts,
+                source_sequence: seq,
+                capture_completeness: CaptureCompleteness::Complete,
+                canonicalization_version: 1,
+                span_hash: hash.iter().map(|b| format!("{b:02x}")).collect(),
+                projection_generation: 1,
+                protected_text: text.into(),
+            };
+            ObjectRow {
+                row_id: format!("ev:{id_byte}"),
+                object_kind: Some("evidence_surface".into()),
+                current_revision_id: Some(obs.to_string()),
+                repository_id: Some(r.to_string()),
+                source_event_seq: seq,
+                projection_generation: 1,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::EvidenceSurfaceRecorded(Box::new(
+                        surface,
+                    )))
+                    .unwrap()
+                    .into(),
+                ),
+                ..ObjectRow::default()
+            }
+        };
+        let rows = vec![
+            mk_ev(
+                2,
+                repo,
+                2_000,
+                2,
+                "edit_file crates/engine/src/query.rs updated bucket order",
+            ),
+            mk_ev(
+                1,
+                repo,
+                1_000,
+                1,
+                "edit_file crates/engine/src/query.rs added initial helper",
+            ),
+            mk_ev(
+                3,
+                repo,
+                3_000,
+                3,
+                "edit_file crates/engine/src/query.rs failed: target not found in the file",
+            ),
+            mk_ev(
+                4,
+                other_repo,
+                4_000,
+                4,
+                "edit_file crates/engine/src/query.rs other repo",
+            ),
+            mk_ev(
+                5,
+                repo,
+                5_000,
+                5,
+                "edit_file crates/engine/src/query.rs blocked deleted edit",
+            ),
+        ];
+        let blocked = BTreeSet::from(["ev:5".to_owned()]);
+        let steps = collect_code_evolution_chain(&rows, Some(repo), "src/query.rs", &blocked, 12);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].step, 1);
+        assert!(steps[0].snippet.contains("initial helper"));
+        assert_eq!(steps[1].step, 2);
+        assert!(steps[1].snippet.contains("bucket order"));
     }
 }

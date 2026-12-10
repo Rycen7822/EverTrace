@@ -395,7 +395,7 @@ class App:
                 if creation:
                     _, scope = proposal_creation_scope(payload["scope"])
                     target = {"scope": scope}
-                    if kind not in ("constraint", "claim"):
+                    if kind not in ("constraint", "claim", "procedure_seed"):
                         raise BackendError("invalid_input")
                 else:
                     atom, revision = payload["atom_id"], payload["base_revision_id"]
@@ -403,13 +403,24 @@ class App:
                         raise BackendError("invalid_input")
                     target = {"atom_id": atom, "base_revision_id": revision}
                 frontier = parse_frontier(payload["frontier"], positive=True)
-                content = proposal_atom_edit(payload["content"])
-                try:
-                    data = await self.backend.web_atom_authoring(
-                        payload["request_id"], target, frontier=frontier, content=content, kind=kind,
-                    )
-                except BackendError:
-                    data = {"status": "unknown"}
+                if creation and kind == "procedure_seed":
+                    if scope.get("kind") != "repository":
+                        raise BackendError("invalid_input")
+                    intent = proposal_procedure_seed(scope["repository_instance_id"], payload["content"])
+                    try:
+                        data = await self.backend.web_procedure_seed(
+                            payload["request_id"], frontier=frontier, intent=intent,
+                        )
+                    except BackendError:
+                        data = {"status": "unknown"}
+                else:
+                    content = proposal_atom_edit(payload["content"])
+                    try:
+                        data = await self.backend.web_atom_authoring(
+                            payload["request_id"], target, frontier=frontier, content=content, kind=kind,
+                        )
+                    except BackendError:
+                        data = {"status": "unknown"}
             elif path in ("/api/negative-revision", "/api/negative-review"):
                 fields = {"request_id", "negative_evidence_id", "review_revision", "frontier"}
                 if path == "/api/negative-review":
@@ -1129,6 +1140,32 @@ def proposal_atom_edit(value):
         raise BackendError("invalid_input")
     # Native wire frames require the DTO field order, not the browser's JSON key order.
     return {key: value[key] for key in fields}
+
+
+def proposal_procedure_seed(repository_id, value):
+    if not isinstance(value, dict) or set(value) != {"kind", "title", "description", "excludes"}:
+        raise BackendError("invalid_input")
+    if value["kind"] not in ("workflow", "diagnostic", "guardrail"):
+        raise BackendError("invalid_input")
+    if not isinstance(value["title"], str) or not isinstance(value["description"], str):
+        raise BackendError("invalid_input")
+    title, description = value["title"].strip(), value["description"].strip()
+    if not title or not description:
+        raise BackendError("invalid_input")
+    excludes = value["excludes"]
+    if not isinstance(excludes, list) or not all(isinstance(line, str) for line in excludes):
+        raise BackendError("invalid_input")
+    clean_excludes = [line.strip() for line in excludes if line.strip()][:8]
+    return {
+        "repository_instance_id": repository_id,
+        "kind": value["kind"],
+        "title": title,
+        "description": description,
+        "stage": "implement",
+        "goals": [title],
+        "excludes": clean_excludes,
+        "stages": [],
+    }
 
 
 def proposal_procedure_edit(value):

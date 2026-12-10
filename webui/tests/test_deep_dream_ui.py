@@ -660,6 +660,35 @@ class DeepDreamUiTests(unittest.TestCase):
         resolved = asyncio.run(_resolve_scope_display(_ScopeStubBackend(), draft["scope"], 120))
         self.assertEqual(resolved, "仓库：EverTrace")
 
+    def test_proposal_creation_renders_procedure_seed_option_and_validates_payload(self):
+        from evertrace_web.server import proposal_procedure_seed
+
+        app = App(_TriggerStubBackend(), "127.0.0.1:8765")
+        repo_html = app.templates.get_template("proposal_creation.html").render(
+            scope={"kind": "repository", "repository_instance_id": REPO_ID},
+            reference=REPO_ID,
+            frontier="42",
+            request_id=JOB_ID,
+        )
+        self.assertIn('value="procedure_seed"', repo_html)
+        self.assertIn('data-seed-preset="build"', repo_html)
+        self.assertIn("适用场景（Description）", repo_html)
+
+        seed = proposal_procedure_seed(
+            REPO_ID,
+            {
+                "kind": "workflow",
+                "title": "本地发布流程",
+                "description": "发布本地二进制时启用，不用于仅跑单测。",
+                "excludes": ["仅跑单测", "  "],
+            },
+        )
+        self.assertEqual(
+            list(seed.keys()),
+            ["repository_instance_id", "kind", "title", "description", "stage", "goals", "excludes", "stages"],
+        )
+        self.assertEqual(seed["excludes"], ["仅跑单测"])
+
 
 if __name__ == "__main__":
     unittest.main()

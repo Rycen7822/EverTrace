@@ -943,6 +943,53 @@ $("atom-create-open").onclick = async () => {
 };
 $("atom-create-close").onclick = () => $("atom-create-dialog").close();
 $("atom-create-dialog").onclose = () => $("atom-create-body").replaceChildren();
+const SEED_PRESETS = {
+  build: {
+    kind: "workflow",
+    title: "仓库构建与最小验证闭环",
+    description: "在本仓库修改代码后需要快速编译、格式化与运行定向测试时启用；不适用于纯文档或非本仓库任务。",
+    excludes: "纯文档或外部无关仓库改动",
+  },
+  deploy: {
+    kind: "workflow",
+    title: "本地发布与常驻服务原子部署",
+    description: "需要将本地变更构建发布并安全重启常驻服务时启用；不适用于开发期临时调试。",
+    excludes: "仅跑单元测试不更新本地安装",
+  },
+  debug: {
+    kind: "diagnostic",
+    title: "高频故障诊断与恢复清单",
+    description: "出现服务启动失败、队列停滞或关键测试回归时启用；不适用于常规新功能开发。",
+    excludes: "常规功能开发与代码重构",
+  },
+};
+$("atom-create-body").onchange = (event) => {
+  const select = event.target.closest("[data-creation-kind]");
+  if (!select) return;
+  const form = select.form;
+  const isSeed = select.value === "procedure_seed";
+  const atomBox = form.querySelector("[data-creation-content]");
+  const seedBox = form.querySelector("[data-procedure-seed-content]");
+  if (atomBox) {
+    atomBox.hidden = isSeed;
+    atomBox.querySelectorAll("input,textarea").forEach((el) => { el.required = !isSeed && el.name !== "object"; });
+  }
+  if (seedBox) {
+    seedBox.hidden = !isSeed;
+    seedBox.querySelectorAll("input[name=seed_title],textarea[name=seed_description]").forEach((el) => { el.required = isSeed; });
+  }
+};
+$("atom-create-body").onclick = (event) => {
+  const btn = event.target.closest("[data-seed-preset]");
+  if (!btn) return;
+  const preset = SEED_PRESETS[btn.dataset.seedPreset];
+  const form = btn.closest("form");
+  if (!preset || !form) return;
+  form.elements.procedure_kind.value = preset.kind;
+  form.elements.seed_title.value = preset.title;
+  form.elements.seed_description.value = preset.description;
+  form.elements.seed_excludes.value = preset.excludes;
+};
 $("atom-create-body").onsubmit = async (event) => {
   event.preventDefault();
   const form = event.target;
@@ -952,16 +999,28 @@ $("atom-create-body").onsubmit = async (event) => {
   const formScope = JSON.parse(form.dataset.scope);
   if (!scope || scope.kind !== formScope.kind || (scope.task_id || scope.repository_instance_id)
     !== (formScope.task_id || formScope.repository_instance_id)) return;
-  const content = readAtomEdit(form.querySelector("[data-creation-content]"));
-  if (!content) return;
+  const kind = form.elements.kind.value;
+  let content;
+  if (kind === "procedure_seed") {
+    const title = (form.elements.seed_title?.value || "").trim();
+    const description = (form.elements.seed_description?.value || "").trim();
+    if (!title || !description) return;
+    const excludes = (form.elements.seed_excludes?.value || "").split("\n").map((s) => s.trim()).filter(Boolean);
+    content = { kind: form.elements.procedure_kind.value, title, description, excludes };
+  } else {
+    content = readAtomEdit(form.querySelector("[data-creation-content]"));
+    if (!content) return;
+  }
   const ok = await confirmAction({
     title: "提交新建提案",
-    message: "在所选范围内提交新建提案？此操作不会发布记忆。",
+    message: kind === "procedure_seed"
+      ? "在所选仓库提交主题方法种子提案？接受后后台将围绕该适用场景持续补全。"
+      : "在所选范围内提交新建提案？此操作不会发布记忆。",
     confirmLabel: "确认提交",
   });
   if (!ok || !state.active || document.hidden || !$("atom-create-dialog").open) return;
   if (["pending", "unknown"].includes(state.acceptance?.status)) return;
-  const input = { request_id: form.dataset.requestId, frontier: form.dataset.frontier, scope, kind: form.elements.kind.value, content };
+  const input = { request_id: form.dataset.requestId, frontier: form.dataset.frontier, scope, kind, content };
   $("atom-create-dialog").close();
   sendProposalAction({ authoring: "creation", input });
 };

@@ -23,7 +23,7 @@ def _review_fields(kind, draft):
         )
     actions, done = draft["actions"], draft["done"]
     return (
-        ("标题", draft["title"]), ("摘要", draft["summary"]), ("类型", draft["kind"]),
+        ("标题", draft["title"]), ("适用场景（Description）", draft["summary"]), ("类型", draft["kind"]),
         ("范围", draft["scope"]), ("适用描述", draft["when"]), ("条件 IR 版本", draft["condition_ir_version"]),
         ("适用条件", draft["applicability_expr"]), ("回避条件", draft["avoid_expr"]),
         ("完成条件", draft["completion_expr"]), ("步骤", actions["stages"]), ("分支", actions["branches"]),

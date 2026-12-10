@@ -180,6 +180,9 @@ pub enum HumanActionRequest {
     WebCreateAtom {
         intent: Box<HumanAtomCreation>,
     },
+    WebCreateProcedure {
+        intent: Box<evertrace_domain::semantic::HumanProcedureSeed>,
+    },
     WebCorrectAtom {
         intent: Box<HumanAtomCorrection>,
     },
@@ -878,6 +881,7 @@ impl HumanGovernanceRequest {
             Self::Act {
                 action: HumanActionRequest::WebAccept { .. }
                     | HumanActionRequest::WebCreateAtom { .. }
+                    | HumanActionRequest::WebCreateProcedure { .. }
                     | HumanActionRequest::WebCorrectAtom { .. }
                     | HumanActionRequest::WebProposalDisposition { .. }
                     | HumanActionRequest::WebSupportReplace { .. }
@@ -1032,7 +1036,9 @@ fn valid_support_deprecation_reason(reason: &str) -> bool {
 impl HumanActionRequest {
     fn validate(&self) -> bool {
         match self {
-            Self::WebCreateAtom { .. } | Self::WebCorrectAtom { .. } => true,
+            Self::WebCreateAtom { .. }
+            | Self::WebCreateProcedure { .. }
+            | Self::WebCorrectAtom { .. } => true,
             Self::WebAccept {
                 review,
                 atom_edit,

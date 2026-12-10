@@ -11,7 +11,10 @@ use crate::{
         SourceObservationId, TaskId,
     },
     inventory::{CapabilityCoverageOmission, CapabilityCoverageSummary, CapabilityEvidenceLevel},
-    procedure::{ProcedureAutoFullAudit, ProcedureDone, ProcedureDraft, ProcedureScope},
+    procedure::{
+        ProcedureActions, ProcedureAutoFullAudit, ProcedureDone, ProcedureDraft, ProcedureKind,
+        ProcedureScope, ProcedureWhen,
+    },
     purge::{ObjectDeletionTarget, ObjectReauthorizationRef},
     revision::RevisionId,
 };
@@ -29,11 +32,12 @@ const MAX_REVIEW_TEXT: usize = 2048;
 pub const WEB_ACCEPTANCE_EVENT_MANIFEST_REF: &str = "evertrace_web_acceptance_v1";
 pub const HUMAN_CORRECTION_MANIFEST: &str = "evertrace_human_atom_correction_v1";
 pub const HUMAN_CREATION_MANIFEST: &str = "evertrace_human_atom_creation_v1";
+pub const HUMAN_PROCEDURE_SEED_MANIFEST: &str = "evertrace_human_procedure_seed_v1";
 
 pub fn is_human_authoring_manifest(manifest: &str) -> bool {
     matches!(
         manifest,
-        HUMAN_CORRECTION_MANIFEST | HUMAN_CREATION_MANIFEST
+        HUMAN_CORRECTION_MANIFEST | HUMAN_CREATION_MANIFEST | HUMAN_PROCEDURE_SEED_MANIFEST
     )
 }
 const PROPOSAL_EDIT_INTENT_SCHEMA_VERSION: u32 = 1;
@@ -414,6 +418,122 @@ impl HumanAtomCreation {
             content: WebAtomEdit::from_value(&draft.value),
         };
         (intent.draft(*source, authored_at).as_ref() == Some(draft)).then_some(intent)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanProcedureSeed {
+    pub repository_instance_id: RepositoryId,
+    pub kind: ProcedureKind,
+    pub title: String,
+    pub description: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub goals: Vec<String>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
+    #[serde(default)]
+    pub stages: Vec<String>,
+}
+
+impl HumanProcedureSeed {
+    pub fn draft(&self, source: SourceObservationId) -> Option<ProcedureDraft> {
+        use super::{ConstraintExpr, ConstraintField, ConstraintValue};
+        let stage = if self.stage.trim().is_empty() {
+            "implement".to_owned()
+        } else {
+            self.stage.trim().to_owned()
+        };
+        let stages = if self.stages.is_empty() {
+            vec!["Review repository evidence and refine steps on next maintenance pass.".into()]
+        } else {
+            self.stages.clone()
+        };
+        let goals = if self.goals.is_empty() {
+            vec![self.title.trim().to_owned()]
+        } else {
+            self.goals.clone()
+        };
+        let draft = ProcedureDraft {
+            scope: ProcedureScope::Repository {
+                repository_id: self.repository_instance_id,
+            },
+            title: self.title.trim().to_owned(),
+            summary: self.description.trim().to_owned(),
+            kind: self.kind,
+            when: ProcedureWhen {
+                goals,
+                targets: Vec::new(),
+                signals: Vec::new(),
+                stage,
+                requires: Vec::new(),
+                excludes: self.excludes.clone(),
+            },
+            condition_ir_version: 1,
+            applicability_expr: ConstraintExpr::Eq {
+                field: ConstraintField::RevisionActive,
+                value: ConstraintValue::Boolean(true),
+            },
+            avoid_expr: ConstraintExpr::Eq {
+                field: ConstraintField::RevisionActive,
+                value: ConstraintValue::Boolean(false),
+            },
+            completion_expr: ConstraintExpr::Eq {
+                field: ConstraintField::RevisionActive,
+                value: ConstraintValue::Boolean(false),
+            },
+            stage_alignment: None,
+            actions: ProcedureActions {
+                stages,
+                branches: Vec::new(),
+                avoid: Vec::new(),
+            },
+            done: ProcedureDone {
+                success: vec!["Procedure steps completed and verified in repository.".into()],
+                abort: vec!["Stop if scope or preconditions do not match current task.".into()],
+                verify: vec!["Run repository test or verification command.".into()],
+            },
+            pitfalls: Vec::new(),
+            evidence_refs: vec![source.to_string()],
+            support_revision_refs: Vec::new(),
+        };
+        draft.validate().ok()?;
+        Some(draft)
+    }
+
+    pub fn canonical(
+        &self,
+        proposal_id: RevisionProposalId,
+        revision: RevisionId,
+    ) -> Option<String> {
+        serde_json::to_string(&(HUMAN_PROCEDURE_SEED_MANIFEST, proposal_id, revision, self)).ok()
+    }
+
+    pub fn capture_matches(
+        &self,
+        proposal_id: RevisionProposalId,
+        revision: RevisionId,
+        receipt: &SourceReceipt,
+        observation: &SourceObservation,
+    ) -> bool {
+        receipt.task_id.is_none()
+            && receipt.repository_instance_id == Some(self.repository_instance_id)
+            && receipt.worktree_instance_id.is_none()
+            && self
+                .canonical(proposal_id, revision)
+                .is_some_and(|canonical| {
+                    human_capture_matches(
+                        (proposal_id, revision),
+                        &canonical,
+                        &format!("human-proc-seed-{proposal_id}-{revision}"),
+                        "human-procedure-seed",
+                        HUMAN_PROCEDURE_SEED_MANIFEST,
+                        receipt,
+                        observation,
+                    )
+                })
     }
 }
 
@@ -3444,5 +3564,33 @@ mod asset_reconcile_tests {
         assert!(intent.procedure_coverage.is_none());
         assert_eq!(intent.reviewed_scope(&dep_prop), Some(scope.into()));
         assert!(intent.canonical(&dep_prop).is_some());
+    }
+
+    #[test]
+    fn human_procedure_seed_produces_valid_repository_procedure_draft() {
+        let repo = RepositoryId::new_v7();
+        let obs = SourceObservationId::from_digest([0x33; 32]);
+        let seed = HumanProcedureSeed {
+            repository_instance_id: repo,
+            kind: ProcedureKind::Workflow,
+            title: "Build and test cycle".into(),
+            description: "Use after code changes in repo; skip for docs-only tweaks.".into(),
+            stage: String::new(),
+            goals: Vec::new(),
+            excludes: vec!["docs-only changes".into()],
+            stages: Vec::new(),
+        };
+        let draft = seed.draft(obs).expect("valid seed draft");
+        assert_eq!(
+            draft.scope,
+            ProcedureScope::Repository {
+                repository_id: repo
+            }
+        );
+        assert_eq!(draft.title, "Build and test cycle");
+        assert_eq!(draft.when.stage, "implement");
+        assert_eq!(draft.when.excludes, vec!["docs-only changes"]);
+        assert_eq!(draft.evidence_refs, vec![obs.to_string()]);
+        assert!(draft.validate().is_ok());
     }
 }

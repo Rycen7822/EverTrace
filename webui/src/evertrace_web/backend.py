@@ -795,6 +795,15 @@ class Backend:
         reply = await self._request(None, write=True, action=action, request_id=request_id)
         return proposal_action_result(reply)
 
+    async def web_procedure_seed(self, request_id, *, frontier, intent):
+        action = {
+            "operation": "act",
+            "expected_frontier": frontier,
+            "action": {"kind": "web_create_procedure", "intent": intent},
+        }
+        reply = await self._request(None, write=True, action=action, request_id=request_id)
+        return proposal_action_result(reply)
+
     async def web_negative_review_evidence(self, negative_evidence_id, frontier):
         result = await self._request({
             "kind": "web_negative_review_evidence",

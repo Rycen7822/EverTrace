@@ -31,7 +31,8 @@ use super::asset_extraction::{
 };
 use crate::provider::{
     ProcedureDistillationAction, ProcedureDistillationDigest, ProcedureDistillationExisting,
-    ProcedureDistillationInput, ProcedureDistillationOp, ProviderError, ProviderProcedureContent,
+    ProcedureDistillationInput, ProcedureDistillationOp, ProcedurePatchOp, ProviderError,
+    ProviderProcedureContent,
 };
 
 pub(crate) const KIND: &str = evertrace_store::PROCEDURE_DISTILLATION_JOB_KIND;
@@ -447,6 +448,110 @@ fn collect_source_refs<'a>(entries: impl IntoIterator<Item = &'a RepoDigestEntry
     refs
 }
 
+fn push_unique_capped(list: &mut Vec<String>, value: String, cap: usize) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || list.len() >= cap || list.iter().any(|item| item == trimmed) {
+        return;
+    }
+    list.push(trimmed.to_owned());
+}
+
+pub(crate) fn apply_procedure_patch_ops(
+    base: &ProcedureDraft,
+    ops: &[ProcedurePatchOp],
+    evidence_refs: Vec<String>,
+) -> Option<ProcedureDraft> {
+    if ops.is_empty() {
+        return None;
+    }
+    let mut next = base.clone();
+    for op in ops {
+        match op {
+            ProcedurePatchOp::SetDescription { summary } => {
+                if !summary.trim().is_empty() {
+                    next.summary = summary.trim().to_owned();
+                }
+            }
+            ProcedurePatchOp::AddWhenGoal { value } => {
+                push_unique_capped(&mut next.when.goals, value.clone(), 8);
+            }
+            ProcedurePatchOp::AddWhenSignal { value } => {
+                push_unique_capped(&mut next.when.signals, value.clone(), 8);
+            }
+            ProcedurePatchOp::AddWhenTarget { value } => {
+                push_unique_capped(&mut next.when.targets, value.clone(), 8);
+            }
+            ProcedurePatchOp::AddWhenRequire { value } => {
+                push_unique_capped(&mut next.when.requires, value.clone(), 8);
+            }
+            ProcedurePatchOp::AddWhenExclude { value } => {
+                push_unique_capped(&mut next.when.excludes, value.clone(), 8);
+            }
+            ProcedurePatchOp::ReplaceStage { index, stage } => {
+                if let Some(slot) = next.actions.stages.get_mut(*index)
+                    && !stage.trim().is_empty()
+                {
+                    *slot = stage.trim().to_owned();
+                } else {
+                    tracing::debug!(
+                        target: "evertrace_lifecycle",
+                        index,
+                        stages_len = next.actions.stages.len(),
+                        "skipped out-of-range ReplaceStage patch op"
+                    );
+                }
+            }
+            ProcedurePatchOp::AppendStage { stage } => {
+                push_unique_capped(&mut next.actions.stages, stage.clone(), 5);
+            }
+            ProcedurePatchOp::AppendPitfall { pitfall } => {
+                push_unique_capped(&mut next.pitfalls, pitfall.clone(), 4);
+            }
+            ProcedurePatchOp::AppendAvoid { item } => {
+                push_unique_capped(&mut next.actions.avoid, item.clone(), 8);
+            }
+            ProcedurePatchOp::UpsertBranch { label, stages } => {
+                let clean_label = label.trim();
+                let clean_stages: Vec<String> = stages
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .take(5)
+                    .collect();
+                if clean_label.is_empty() || clean_stages.is_empty() {
+                    continue;
+                }
+                if let Some(existing) = next
+                    .actions
+                    .branches
+                    .iter_mut()
+                    .find(|b| b.label == clean_label)
+                {
+                    existing.stages = clean_stages;
+                } else if next.actions.branches.len() < 8 {
+                    next.actions
+                        .branches
+                        .push(evertrace_domain::procedure::ProcedureBranch {
+                            label: clean_label.to_owned(),
+                            condition: super::asset_extraction::default_procedure_constraint_expr(
+                                true,
+                            ),
+                            stages: clean_stages,
+                        });
+                }
+            }
+        }
+    }
+    next.evidence_refs = evidence_refs;
+    normalize_procedure_draft(&mut next);
+    if next == *base {
+        return None;
+    }
+    next.validate().ok()?;
+    Some(next)
+}
+
 fn build_validated_procedure_draft(
     scope: ProcedureScope,
     content: ProviderProcedureContent,
@@ -770,24 +875,25 @@ fn apply_distillation_ops_with_targets(
                     );
                     continue;
                 }
-                let Some(content) = op.procedure else {
-                    continue;
-                };
                 let digests = if cited_digests.is_empty() {
                     new_digest_ids.to_vec()
                 } else {
                     cited_digests
                 };
                 let source_refs = select_op_source_refs(&digests, &op.supporting_refs, digest_map);
-                let Some(draft) = build_validated_procedure_draft(
-                    existing.draft.scope,
-                    *content,
-                    merge_bounded_refs(
-                        &existing.draft.evidence_refs,
-                        &source_refs,
-                        MAX_DOMAIN_REFS,
-                    ),
-                ) else {
+                let merged_refs = merge_bounded_refs(
+                    &existing.draft.evidence_refs,
+                    &source_refs,
+                    MAX_DOMAIN_REFS,
+                );
+                let draft = if !op.patch_ops.is_empty() {
+                    apply_procedure_patch_ops(&existing.draft, &op.patch_ops, merged_refs)
+                } else if let Some(content) = op.procedure {
+                    build_validated_procedure_draft(existing.draft.scope, *content, merged_refs)
+                } else {
+                    None
+                };
+                let Some(draft) = draft else {
                     continue;
                 };
                 let ok = match &existing.target {
@@ -1495,6 +1601,7 @@ mod tests {
             supporting_digests: vec![e1.digest_id.to_string()],
             supporting_refs: vec!["obs:0001".into()],
             procedure: Some(Box::new(sample_procedure_content("One-off SOP"))),
+            patch_ops: Vec::new(),
             reason: None,
         };
         let (ev, count) = apply_distillation_ops(
@@ -1516,6 +1623,7 @@ mod tests {
             supporting_digests: vec![e_fail.digest_id.to_string(), e_fail2.digest_id.to_string()],
             supporting_refs: vec!["obs:0003".into(), "obs:0004".into()],
             procedure: Some(Box::new(sample_procedure_content("Unverified SOP"))),
+            patch_ops: Vec::new(),
             reason: None,
         };
         let (ev, count) = apply_distillation_ops(
@@ -1539,6 +1647,7 @@ mod tests {
             procedure: Some(Box::new(sample_procedure_content(
                 "Safe Staging Artifact Replacement",
             ))),
+            patch_ops: Vec::new(),
             reason: Some("Recurring pattern".into()),
         };
         let (ev, count) = apply_distillation_ops(
@@ -1605,6 +1714,7 @@ mod tests {
             procedure: Some(Box::new(sample_procedure_content(
                 "Safe Staging Artifact Replacement (with Pitfall)",
             ))),
+            patch_ops: Vec::new(),
             reason: Some("Added pitfall".into()),
         };
         // Older batch time (< 15_000) must be blocked.
@@ -1925,6 +2035,7 @@ mod tests {
             supporting_digests: vec![e1.digest_id.to_string(), e2.digest_id.to_string()],
             supporting_refs: vec!["obs:5".into(), "obs:250".into()],
             procedure: Some(Box::new(sample_procedure_content("Bounded refs"))),
+            patch_ops: Vec::new(),
             reason: None,
         };
         let refs = collect_op_candidate_refs(&op, &BTreeMap::new(), &digest_map, &[]);
@@ -1993,5 +2104,72 @@ mod tests {
         assert!(ids.contains(&a.digest_id));
         assert!(ids.contains(&c.digest_id));
         assert!(!ids.contains(&b.digest_id));
+    }
+
+    #[test]
+    fn procedure_patch_ops_preserve_untouched_blocks_and_skip_invalid_indices() {
+        let repo = RepositoryId::new_v7();
+        let content = sample_procedure_content("Atomic Deploy");
+        let base = build_validated_procedure_draft(
+            ProcedureScope::Repository {
+                repository_id: repo,
+            },
+            content,
+            vec!["obs:1".into()],
+        )
+        .unwrap();
+        let orig_stage0 = base.actions.stages[0].clone();
+        let ops = vec![
+            ProcedurePatchOp::SetDescription {
+                summary: "Use when deploying evertraced; skip for read-only tests.".into(),
+            },
+            ProcedurePatchOp::AddWhenSignal {
+                value: "evertraced binary updated".into(),
+            },
+            ProcedurePatchOp::ReplaceStage {
+                index: 99,
+                stage: "invalid out-of-range stage".into(),
+            },
+            ProcedurePatchOp::AppendPitfall {
+                pitfall: "Forgetting systemctl restart keeps old binary active".into(),
+            },
+            ProcedurePatchOp::UpsertBranch {
+                label: "Doctor check fails".into(),
+                stages: vec!["Inspect journalctl logs before rollback".into()],
+            },
+        ];
+        let patched = apply_procedure_patch_ops(&base, &ops, vec!["obs:1".into(), "obs:2".into()])
+            .expect("valid local patch");
+        assert_eq!(patched.actions.stages[0], orig_stage0);
+        assert_eq!(
+            patched.summary,
+            "Use when deploying evertraced; skip for read-only tests."
+        );
+        assert!(
+            patched
+                .when
+                .signals
+                .contains(&"evertraced binary updated".to_owned())
+        );
+        assert!(
+            patched
+                .pitfalls
+                .contains(&"Forgetting systemctl restart keeps old binary active".to_owned())
+        );
+        assert_eq!(patched.actions.branches.len(), 1);
+        assert_eq!(patched.actions.branches[0].label, "Doctor check fails");
+
+        // No-op invalid patch alone returns None (zero rewrite drift).
+        assert!(
+            apply_procedure_patch_ops(
+                &base,
+                &[ProcedurePatchOp::ReplaceStage {
+                    index: 99,
+                    stage: "nope".into(),
+                }],
+                base.evidence_refs.clone(),
+            )
+            .is_none()
+        );
     }
 }

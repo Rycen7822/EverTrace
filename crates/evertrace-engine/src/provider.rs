@@ -484,11 +484,18 @@ pub(crate) fn procedure_distillation_prompt() -> String {
             "\n",
             r##"distill_op={{"action":"add|update|skip","target_id":string|null,"##,
             r##""supporting_digests":[sdig_id],"supporting_refs":[obs_id],"##,
-            r##""procedure":procedure_content|null,"reason":string|null}}"##,
+            r##""procedure":procedure_content|null,"patch_ops":[patch_op],"reason":string|null}}"##,
+            "\n",
+            r##"patch_op={{"op":"set_description","summary":string}}|{{"op":"add_when_goal|add_when_signal|"##,
+            r##"add_when_target|add_when_require|add_when_exclude","value":string}}|{{"op":"replace_stage","##,
+            r##""index":u32,"stage":string}}|{{"op":"append_stage","stage":string}}|{{"op":"append_pitfall","##,
+            r##""pitfall":string}}|{{"op":"append_avoid","item":string}}|{{"op":"upsert_branch","##,
+            r##""label":string,"stages":[string]}}"##,
             "\n",
             r##"Rules: "add" requires target_id=null, procedure non-null, and >=2 supporting_digests;"##,
-            r##" "update" requires target_id from existing_procedures and procedure non-null;"##,
-            r##" "skip" sets procedure=null (target_id optional to link evidence). Each target_id may be"##,
+            r##" "update" requires target_id from existing_procedures AND prefers local patch_ops (with"##,
+            r##" procedure=null) so untouched stages/pitfalls remain verbatim (or provide procedure for a"##,
+            r##" full rewrite); "skip" sets procedure=null and patch_ops=[]. Each target_id may be"##,
             r##" updated at most once. stage_alignment MUST be absent. supporting_refs lists 0-12 obs:... IDs"##,
             r##" from the cited digests."##,
             "\n",
@@ -1486,6 +1493,22 @@ pub(crate) enum ProcedureDistillationAction {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ProcedurePatchOp {
+    SetDescription { summary: String },
+    AddWhenGoal { value: String },
+    AddWhenSignal { value: String },
+    AddWhenTarget { value: String },
+    AddWhenRequire { value: String },
+    AddWhenExclude { value: String },
+    ReplaceStage { index: usize, stage: String },
+    AppendStage { stage: String },
+    AppendPitfall { pitfall: String },
+    AppendAvoid { item: String },
+    UpsertBranch { label: String, stages: Vec<String> },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProcedureDistillationOp {
     pub action: ProcedureDistillationAction,
@@ -1497,6 +1520,8 @@ pub(crate) struct ProcedureDistillationOp {
     pub supporting_refs: Vec<String>,
     #[serde(default)]
     pub procedure: Option<Box<ProviderProcedureContent>>,
+    #[serde(default, deserialize_with = "deserialize_default_on_null")]
+    pub patch_ops: Vec<ProcedurePatchOp>,
     #[serde(default)]
     pub reason: Option<String>,
 }
