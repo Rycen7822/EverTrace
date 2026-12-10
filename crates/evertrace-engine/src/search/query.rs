@@ -534,24 +534,12 @@ impl ProductionSearch {
             }
         }
 
-        let mut omitted_refs = BTreeSet::new();
-        let mut candidates = Vec::new();
-        let mut tokens_used = 0u32;
-        for candidate in filtered_candidates {
-            if candidates.len() >= result_limit {
-                omitted_refs.insert(candidate.candidate_id);
-                continue;
-            }
-            let cost = estimate_tokens(&candidate.text);
-            if tokens_used.saturating_add(cost) > context.budget.tokens_remaining
-                && !candidates.is_empty()
-            {
-                omitted_refs.insert(candidate.candidate_id);
-                continue;
-            }
-            tokens_used = tokens_used.saturating_add(cost);
-            candidates.push(candidate);
-        }
+        let (mut candidates, omitted_refs, tokens_used) = select_bucketed_candidates(
+            filtered_candidates,
+            result_limit,
+            context.budget.tokens_remaining,
+            context.query_facets.object_kind.is_some(),
+        );
 
         let candidate_ids = candidates
             .iter()
@@ -1232,6 +1220,85 @@ fn matches_condition_literals(row: &SearchProjectionRow, context: &SearchContext
         .all(|lit| lit.is_empty() || row.text.to_lowercase().contains(&lit.to_lowercase()))
 }
 
+fn select_bucketed_candidates(
+    filtered: Vec<SearchCandidate>,
+    result_limit: usize,
+    token_budget: u32,
+    explicit_kind_filter: bool,
+) -> (Vec<SearchCandidate>, BTreeSet<String>, u32) {
+    let mut omitted_refs = BTreeSet::new();
+    let mut candidates = Vec::new();
+    let mut tokens_used = 0u32;
+    if result_limit == 0 || filtered.is_empty() {
+        for c in filtered {
+            omitted_refs.insert(c.candidate_id);
+        }
+        return (candidates, omitted_refs, 0);
+    }
+
+    let order: Vec<usize> = if explicit_kind_filter || filtered.len() <= result_limit {
+        (0..filtered.len()).collect()
+    } else {
+        let mut picked = Vec::with_capacity(filtered.len());
+        let mut seen = vec![false; filtered.len()];
+        let is_exact = |c: &SearchCandidate| {
+            c.retrieval_origins.contains("exact") || c.retrieval_origins.contains("evidence_exact")
+        };
+        for (i, c) in filtered.iter().enumerate() {
+            if is_exact(c) {
+                seen[i] = true;
+                picked.push(i);
+            }
+        }
+        let mut reserve_first = |pred: &dyn Fn(&SearchCandidate) -> bool| {
+            if picked.len() < result_limit
+                && let Some(i) = filtered
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, c)| (!seen[i] && pred(c)).then_some(i))
+            {
+                seen[i] = true;
+                picked.push(i);
+            }
+        };
+        reserve_first(&|c| c.object_kind.as_deref() == Some("atom_revision"));
+        reserve_first(&|c| c.object_kind.as_deref() == Some("procedure_revision"));
+        if result_limit >= 3 {
+            reserve_first(&|c| {
+                matches!(
+                    c.object_kind.as_deref(),
+                    Some("semantic_digest" | "work_episode")
+                )
+            });
+        }
+        for (i, used) in seen.into_iter().enumerate() {
+            if !used {
+                picked.push(i);
+            }
+        }
+        picked
+    };
+
+    let mut slots: Vec<Option<SearchCandidate>> = filtered.into_iter().map(Some).collect();
+    for idx in order {
+        let Some(candidate) = slots[idx].take() else {
+            continue;
+        };
+        if candidates.len() >= result_limit {
+            omitted_refs.insert(candidate.candidate_id);
+            continue;
+        }
+        let cost = estimate_tokens(&candidate.text);
+        if tokens_used.saturating_add(cost) > token_budget && !candidates.is_empty() {
+            omitted_refs.insert(candidate.candidate_id);
+            continue;
+        }
+        tokens_used = tokens_used.saturating_add(cost);
+        candidates.push(candidate);
+    }
+    (candidates, omitted_refs, tokens_used)
+}
+
 fn estimate_tokens(text: &str) -> u32 {
     u32::try_from(text.len().div_ceil(4))
         .unwrap_or(u32::MAX)
@@ -1595,5 +1662,44 @@ mod tests {
             "hanging embedding starved local FTS5/auth fallback reserve: left={left:?}"
         );
         server.abort();
+    }
+
+    #[test]
+    fn bucketed_selection_prevents_l0_evidence_from_crowding_out_l2_atoms_and_procedures() {
+        let mk = |id: &str, kind: &str, variant: SearchCandidateVariant| {
+            let mut c = candidate(id, &format!("body for {id}"), &["fts"]);
+            c.object_kind = Some(kind.into());
+            c.row_variant = variant;
+            c
+        };
+        let mut filtered: Vec<SearchCandidate> = (0..10)
+            .map(|i| {
+                mk(
+                    &format!("ev-{i}"),
+                    "evidence_surface",
+                    SearchCandidateVariant::EvidenceSurface,
+                )
+            })
+            .collect();
+        filtered.push(mk(
+            "atom-1",
+            "atom_revision",
+            SearchCandidateVariant::Object,
+        ));
+        filtered.push(mk(
+            "proc-1",
+            "procedure_revision",
+            SearchCandidateVariant::Object,
+        ));
+        filtered.push(mk(
+            "dig-1",
+            "semantic_digest",
+            SearchCandidateVariant::Object,
+        ));
+
+        let (selected, omitted, _) = select_bucketed_candidates(filtered, 4, 2_000, false);
+        let ids: Vec<&str> = selected.iter().map(|c| c.candidate_id.as_str()).collect();
+        assert_eq!(ids, vec!["atom-1", "proc-1", "dig-1", "ev-0"]);
+        assert!(omitted.contains("ev-1"));
     }
 }

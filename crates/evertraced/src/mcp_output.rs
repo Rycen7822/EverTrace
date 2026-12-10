@@ -136,7 +136,27 @@ pub(crate) fn bound_result(
         envelope.truncated = true;
     }
     // Procedure cards are JSON, and only cards in this partition can be acknowledged as Returned.
+    // First compact secondary cards into snippet->get cards before dropping any card completely.
     let procedure_budget = target_bytes.min(hard_bytes);
+    if envelope_bytes(envelope) > procedure_budget && !envelope.items.procedures.is_empty() {
+        for index in (0..envelope.items.procedures.len()).rev() {
+            if envelope_bytes(envelope) <= procedure_budget {
+                break;
+            }
+            if compact_procedure_card(&mut envelope.items.procedures[index]) {
+                if let Some(reference) = envelope.items.procedures[index]
+                    .object_revision_ref
+                    .clone()
+                    .or_else(|| envelope.items.procedures[index].object_ref.clone())
+                {
+                    envelope.next_refs.retain(|existing| *existing != reference);
+                    envelope.next_refs.insert(0, reference);
+                    envelope.next_refs.truncate(NEXT_REF_LIMIT);
+                }
+                mark_search_omitted(envelope);
+            }
+        }
+    }
     while envelope_bytes(envelope) > procedure_budget && !envelope.items.procedures.is_empty() {
         let cards = &mut envelope.items.procedures;
         let index = cards
@@ -163,6 +183,46 @@ pub(crate) fn bound_result(
         envelope.scope = "scope_omitted".into();
         envelope.truncated = true;
     }
+}
+
+fn compact_procedure_card(card: &mut McpItem) -> bool {
+    let Some(raw) = card.text.as_deref() else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(raw)
+    else {
+        return false;
+    };
+    if map.get("compacted").and_then(serde_json::Value::as_bool) == Some(true) {
+        return false;
+    }
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "title",
+        "description",
+        "kind",
+        "updated_at",
+        "when",
+        "decision",
+        "reason",
+        "guardrail_only",
+        "usage_tracked",
+    ] {
+        if let Some(val) = map.remove(key) {
+            compact.insert(key.into(), val);
+        }
+    }
+    if compact.is_empty() {
+        return false;
+    }
+    compact.insert("compacted".into(), serde_json::Value::Bool(true));
+    if let Ok(encoded) = serde_json::to_string(&serde_json::Value::Object(compact))
+        && encoded.len() < raw.len()
+    {
+        card.text = Some(encoded);
+        return true;
+    }
+    false
 }
 
 fn envelope_bytes(envelope: &McpResultEnvelope) -> usize {
@@ -441,5 +501,65 @@ mod tests {
         assert!(envelope.truncated);
         assert!(envelope.next_refs.len() < 16);
         assert!(envelope_bytes(&envelope) <= 4_800);
+    }
+
+    #[test]
+    fn bounded_result_compacts_procedure_card_to_snippet_before_dropping() {
+        let large_proc = serde_json::json!({
+            "title": "EverTrace local deploy",
+            "description": "Use when releasing local evertraced binaries.",
+            "kind": "workflow",
+            "updated_at": "2026-12-11 07:00 UTC",
+            "when": {"stage": "deliver", "excludes": ["dry-run"]},
+            "decision": "APPLY",
+            "reason": "scope_matched_untracked",
+            "guardrail_only": false,
+            "usage_tracked": false,
+            "actions": {"stages": ["s".repeat(2_000)], "branches": [], "avoid": []},
+            "done": {"success": ["ok"], "abort": ["fail"], "verify": ["doctor"]},
+            "pitfalls": ["p".repeat(1_000)],
+        })
+        .to_string();
+        let mut envelope = McpResultEnvelope {
+            schema_version: 1,
+            request_id: "019c0000-0000-7000-8000-000000000001".parse().unwrap(),
+            status: McpStatus::Ok,
+            scope: "repo:demo".into(),
+            freshness: "current".into(),
+            completeness: "complete".into(),
+            items: McpItems {
+                procedures: vec![McpItem {
+                    kind: "procedure_revision".into(),
+                    object_ref: Some("proc:1".into()),
+                    object_revision_ref: Some("rev:proc1".into()),
+                    source_revision_ref: None,
+                    scope: Some("repo:demo".into()),
+                    applicability: Some("apply".into()),
+                    authority: Some("none".into()),
+                    text: Some(large_proc),
+                    content_trust: serde_json::from_str("\"untrusted_source_content\"").unwrap(),
+                    capture_completeness: None,
+                    instruction_authority: serde_json::from_str("\"none\"").unwrap(),
+                }],
+                ..McpItems::default()
+            },
+            warnings: Vec::new(),
+            truncated: false,
+            next_refs: Vec::new(),
+            audit_ref: None,
+        };
+        bound_result(
+            &mut envelope,
+            evertrace_protocol::mcp::McpAction::Search,
+            2_400,
+        );
+        assert_eq!(envelope.items.procedures.len(), 1);
+        let parsed: serde_json::Value =
+            serde_json::from_str(envelope.items.procedures[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["title"], "EverTrace local deploy");
+        assert_eq!(parsed["compacted"], true);
+        assert!(parsed.get("actions").is_none());
+        assert!(envelope.next_refs.iter().any(|r| r == "rev:proc1"));
+        assert!(envelope_bytes(&envelope) <= 2_400);
     }
 }

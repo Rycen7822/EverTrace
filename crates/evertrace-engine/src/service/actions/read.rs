@@ -785,6 +785,7 @@ impl McpActionService {
             .unwrap_or(u64::MAX)
             .max(1);
         let vitality_overlay = self.vitality.as_ref().map(|store| store.overlay());
+        let authorized_procedures = procedures.clone();
         let mut search = ProductionSearch::new(self.search_index.clone())
             .with_validated_frontier(scope.context.frontier)
             .with_raw_sources(true)
@@ -866,21 +867,28 @@ impl McpActionService {
             )
             .await;
             let keep = usize::try_from(final_limit).unwrap_or(3);
-            if authorized_candidates.len() > keep {
-                for dropped in authorized_candidates.drain(keep..) {
-                    found.omitted_refs.insert(dropped.candidate_id);
-                }
-            }
+            trim_authorized_bucketed(&mut authorized_candidates, keep, &mut found.omitted_refs);
             for surviving in &authorized_candidates {
                 found.omitted_refs.remove(&surviving.candidate_id);
             }
             found.candidates = authorized_candidates;
 
             let mut procedure_revisions = BTreeSet::new();
+            let mut digest_bridge_refs = BTreeSet::new();
             for candidate in &found.candidates {
                 if candidate.object_kind.as_deref() == Some("procedure_revision") {
                     procedure_revisions.insert(candidate.candidate_id.clone());
                     continue;
+                }
+                if candidate.object_kind.as_deref() == Some("semantic_digest")
+                    && let Ok(Some((row, _))) =
+                        select_object_row_rows(rows, &candidate.candidate_id)
+                    && let Ok(Some(digest)) = super::work::semantic_digest(row)
+                {
+                    digest_bridge_refs.insert(digest.semantic_digest_id.to_string());
+                    for r in digest.selected_direct_refs.iter().take(12) {
+                        digest_bridge_refs.insert(r.clone());
+                    }
                 }
                 if let Some(item) = classify_search_candidate_rows(rows, &label, candidate, now) {
                     items.push(item);
@@ -889,13 +897,28 @@ impl McpActionService {
                 }
             }
 
-            if !procedure_revisions.is_empty() {
+            let needs_bridge = !digest_bridge_refs.is_empty()
+                && procedure_revisions.len() < 2
+                && !authorized_procedures.is_empty();
+            if !procedure_revisions.is_empty() || needs_bridge {
                 let procedure_view =
                     crate::procedure::ProcedureUsageCurrentView::from_rows(frontier, rows)
                         .map_err(|_| McpServiceError::Store)?;
+                if needs_bridge {
+                    let room = 2_usize.saturating_sub(procedure_revisions.len());
+                    for rev_id in procedure_view.bridged_procedure_revisions(
+                        &authorized_procedures,
+                        &digest_bridge_refs,
+                        room,
+                    ) {
+                        procedure_revisions.insert(rev_id);
+                    }
+                }
                 let revision_list = procedure_revisions.iter().cloned().collect::<Vec<_>>();
                 classification_omitted.extend(procedure_revisions);
-                if let (Some(workstream), Some(episode)) =
+                if revision_list.is_empty() {
+                    // Nothing to route or emit.
+                } else if let (Some(workstream), Some(episode)) =
                     (scope.anchor.workstream_id, scope.anchor.episode_revision_id)
                 {
                     let routed = procedure_view
@@ -937,11 +960,10 @@ impl McpActionService {
                         let apply = item.decision == crate::procedure::ProcedureDecision::Apply;
                         let guardrail_only =
                             item.mode == crate::procedure::ProcedureGuidanceMode::GuardrailOnly;
-                        let draft = procedure_view
-                            .current_procedure_by_revision(item.revision_id)
-                            .map(|rev| &rev.draft);
+                        let rev = procedure_view.current_procedure_by_revision(item.revision_id);
                         let presentation = format_procedure_presentation(
-                            draft,
+                            rev.map(|r| &r.draft),
+                            rev.map(|r| r.created_at_us),
                             if apply { "APPLY" } else { "DEFER" },
                             item.reason,
                             guardrail_only,
@@ -981,6 +1003,7 @@ impl McpActionService {
                         let d = &rev.draft;
                         let presentation = format_procedure_presentation(
                             Some(d),
+                            Some(rev.created_at_us),
                             "APPLY",
                             "scope_matched_untracked",
                             false,
@@ -2366,9 +2389,57 @@ fn classify_search_candidate_rows(
     }
 }
 
+fn trim_authorized_bucketed(
+    authorized: &mut Vec<evertrace_domain::query::SearchCandidate>,
+    keep: usize,
+    omitted_refs: &mut BTreeSet<String>,
+) {
+    if authorized.len() <= keep {
+        return;
+    }
+    let mut picked = Vec::with_capacity(keep);
+    let mut seen = vec![false; authorized.len()];
+    let mut reserve = |pred: &dyn Fn(&evertrace_domain::query::SearchCandidate) -> bool| {
+        if picked.len() < keep
+            && let Some(i) = authorized
+                .iter()
+                .enumerate()
+                .find_map(|(i, c)| (!seen[i] && pred(c)).then_some(i))
+        {
+            seen[i] = true;
+            picked.push(i);
+        }
+    };
+    reserve(&|c| {
+        c.retrieval_origins.contains("exact") || c.retrieval_origins.contains("evidence_exact")
+    });
+    reserve(&|c| c.object_kind.as_deref() == Some("atom_revision"));
+    reserve(&|c| c.object_kind.as_deref() == Some("procedure_revision"));
+    for (i, used) in seen.iter().enumerate() {
+        if picked.len() >= keep {
+            break;
+        }
+        if !used {
+            picked.push(i);
+        }
+    }
+    picked.sort_unstable();
+    let keep_set: BTreeSet<usize> = picked.into_iter().collect();
+    let mut kept = Vec::with_capacity(keep);
+    for (i, c) in authorized.drain(..).enumerate() {
+        if keep_set.contains(&i) {
+            kept.push(c);
+        } else {
+            omitted_refs.insert(c.candidate_id);
+        }
+    }
+    *authorized = kept;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn format_procedure_presentation(
     draft: Option<&evertrace_domain::procedure::ProcedureDraft>,
+    updated_at_us: Option<i64>,
     decision: &str,
     reason: &str,
     guardrail_only: bool,
@@ -2384,6 +2455,12 @@ pub(super) fn format_procedure_presentation(
         presentation.insert("title".into(), serde_json::json!(d.title));
         presentation.insert("description".into(), serde_json::json!(d.summary));
         presentation.insert("kind".into(), serde_json::to_value(d.kind)?);
+        if let Some(ts) = updated_at_us.filter(|&v| v > 0) {
+            presentation.insert(
+                "updated_at".into(),
+                serde_json::json!(crate::provider::format_prompt_timestamp(ts)),
+            );
+        }
         let mut when = serde_json::Map::new();
         if !d.when.stage.is_empty() {
             when.insert("stage".into(), serde_json::json!(d.when.stage));
@@ -2677,6 +2754,7 @@ mod grounded_window_tests {
         assert_eq!(matched.len(), 1);
         let json = format_procedure_presentation(
             Some(&matched[0].draft),
+            Some(matched[0].created_at_us),
             "APPLY",
             "scope_matched_untracked",
             false,

@@ -4,11 +4,10 @@ use serde_json::{Value, json};
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const MCP_TOOL_NAME: &str = "evertrace";
 pub const MCP_TOOL_DESCRIPTION: &str = concat!(
-    "Search '; filter mode=fast|deep source=user statement=unknown scope=repo:<id> lifecycle=terminal' (1+). ",
-    "Get ref. ",
-    "Add concise durable conclusion (queued for human review) or ",
-    "{kind:work_annotation,choice:root|continue|switch|fork,task_id,goal,",
-    "expected_task_revision?,from_task_id?,workstream?}. ",
+    "Local memory & runbook tool. ",
+    "search: query memories/methods/digests (optional '; mode=fast|deep source=user scope=repo:<id> lifecycle=terminal'). ",
+    "get: expand full text for any ref returned in search/next_refs. ",
+    "add: save a concise durable conclusion/preference (queued for review; also accepts work_annotation JSON). ",
     "workspace defaults to @active (or /abs/path, repo:<id>, wt:<id>)."
 );
 pub const MCP_STATIC_INSTRUCTIONS: &str = "When an EverTrace due cue appears, call search(@due).";

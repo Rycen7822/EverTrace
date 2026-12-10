@@ -689,10 +689,12 @@ fn allowlisted_object_text(
                     let draft = payload.draft()?;
                     text.push(draft.title.clone());
                     text.push(draft.summary.clone());
+                    text.push(draft.when.stage.clone());
                     text.extend(draft.when.goals.clone());
+                    text.extend(draft.when.signals.clone());
+                    text.extend(draft.when.targets.clone());
                     text.extend(draft.when.requires.clone());
-                    text.extend(draft.actions.stages.clone());
-                    text.extend(draft.done.verify.clone());
+                    text.extend(draft.when.excludes.clone());
                     text.extend(draft.pitfalls.clone());
                     text.extend(draft.evidence_refs.clone());
                 }

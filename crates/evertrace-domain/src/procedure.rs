@@ -268,13 +268,10 @@ impl ProcedureRevision {
             ("summary", std::slice::from_ref(&self.draft.summary)),
             ("stage", std::slice::from_ref(&self.draft.when.stage)),
             ("goal", self.draft.when.goals.as_slice()),
-            ("target", self.draft.when.targets.as_slice()),
             ("signal", self.draft.when.signals.as_slice()),
+            ("target", self.draft.when.targets.as_slice()),
             ("requires", self.draft.when.requires.as_slice()),
             ("excludes", self.draft.when.excludes.as_slice()),
-            ("done", self.draft.done.success.as_slice()),
-            ("abort", self.draft.done.abort.as_slice()),
-            ("verify", self.draft.done.verify.as_slice()),
             ("pitfall", self.draft.pitfalls.as_slice()),
         ] {
             for value in values {

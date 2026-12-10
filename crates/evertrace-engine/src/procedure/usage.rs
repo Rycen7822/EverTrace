@@ -593,6 +593,52 @@ impl ProcedureUsageCurrentView {
         matched.truncate(2);
         matched.into_iter().map(|(_, _, rev)| rev).collect()
     }
+
+    pub(crate) fn bridged_procedure_revisions(
+        &self,
+        authorized_revisions: &BTreeSet<String>,
+        digest_refs: &BTreeSet<String>,
+        limit: usize,
+    ) -> Vec<String> {
+        if limit == 0 || authorized_revisions.is_empty() || digest_refs.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: Vec<(usize, u8, String)> = authorized_revisions
+            .iter()
+            .filter_map(|rev_str| {
+                let id = rev_str.parse::<RevisionId>().ok()?;
+                let rev = self.current_procedure_by_revision(id)?;
+                let pub_state = self.publications.get(&id)?.0.to_state;
+                if !matches!(
+                    pub_state,
+                    ProcedurePublicationState::ActiveProbationary
+                        | ProcedurePublicationState::ActiveStable
+                ) {
+                    return None;
+                }
+                let overlap = rev
+                    .draft
+                    .evidence_refs
+                    .iter()
+                    .filter(|r| digest_refs.contains(*r))
+                    .count();
+                (overlap > 0).then(|| {
+                    (
+                        overlap,
+                        u8::from(pub_state != ProcedurePublicationState::ActiveStable),
+                        rev_str.clone(),
+                    )
+                })
+            })
+            .collect();
+        hits.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        hits.truncate(limit);
+        hits.into_iter().map(|(_, _, id)| id).collect()
+    }
     pub(crate) fn searchable_procedure_revisions(
         &self,
         include_probationary: bool,

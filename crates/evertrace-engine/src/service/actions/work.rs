@@ -1314,6 +1314,7 @@ impl McpActionService {
                     let d = &proc_rev.draft;
                     let summary = super::read::format_procedure_presentation(
                         Some(d),
+                        Some(proc_rev.created_at_us),
                         "APPLY",
                         "passive_recall",
                         false,
@@ -1518,7 +1519,7 @@ impl McpActionService {
     }
 }
 
-fn semantic_digest(
+pub(super) fn semantic_digest(
     row: &ObjectRow,
 ) -> Result<Option<Box<evertrace_domain::semantic::SemanticDigest>>, McpServiceError> {
     if row.object_kind.as_deref() != Some("semantic_digest") {
