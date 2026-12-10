@@ -1967,7 +1967,7 @@ async def _resolve_scope_display(backend, scope, frontier):
         return _translate_enum(kind) if kind else None
     prefix = "工作树" if kind == "worktree" else "仓库"
     try:
-        scopes_res = await read_scopes(backend, {"parent": {"kind": "global"}}, frontier=frontier, limit=64)
+        scopes_res = await read_scopes(backend, None, frontier=None, limit=64)
         if scopes_res.get("kind") == "scopes":
             for entry in scopes_res["page"].get("items") or []:
                 if (entry.get("selection") or {}).get("repository_id") == repo_id and entry.get("label"):

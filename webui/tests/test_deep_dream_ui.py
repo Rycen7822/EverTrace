@@ -620,6 +620,42 @@ class DeepDreamUiTests(unittest.TestCase):
         # Technical details stay collapsed by default for repository-scoped pending proposals.
         self.assertNotIn('<details class="compact-meta" open>\n    <summary>结构化字段与技术详情（高级）</summary>', html)
 
+        # Verify _resolve_scope_display queries root scopes with parent=None (not invalid global parent).
+        from evertrace_web.server import _resolve_scope_display
+
+        class _ScopeStubBackend:
+            async def read_batch(self, items, expected, identity):
+                assert items[0]["query"] == {"parent": None, "name": ""}
+                return {
+                    "kind": "batch",
+                    "page": {
+                        "state": {"frontier": 120, "data_identity": DATA_IDENTITY},
+                        "items": [{
+                            "kind": "scopes",
+                            "page": {
+                                "query": {"parent": None, "name": ""},
+                                "records": [{
+                                    "stable_key": REPO_ID,
+                                    "selection": {"kind": "repository", "repository_id": REPO_ID},
+                                    "path_hint": "/home/xu/project/harness/EverTrace",
+                                    "branch_hint": None,
+                                    "lifecycle": "active",
+                                    "has_children": False,
+                                    "repository_user_disabled": False,
+                                    "repository_trust_revoked": False,
+                                }],
+                                "parent_available": True,
+                                "names_complete": True,
+                                "next": None,
+                                "matching_count": 1,
+                            },
+                        }],
+                    },
+                }
+
+        resolved = asyncio.run(_resolve_scope_display(_ScopeStubBackend(), draft["scope"], 120))
+        self.assertEqual(resolved, "仓库：EverTrace")
+
 
 if __name__ == "__main__":
     unittest.main()
