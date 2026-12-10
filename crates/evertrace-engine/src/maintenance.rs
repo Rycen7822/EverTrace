@@ -7761,6 +7761,7 @@ mod idle_tests {
                     model_profile: None,
                     title: None,
                     is_subagent: false,
+                    source_missing: false,
                     workspace_hint: Some("/tmp/repo".into()),
                     repository_hint: None,
                     worktree_hint: None,

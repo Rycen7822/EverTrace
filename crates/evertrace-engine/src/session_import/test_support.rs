@@ -328,6 +328,7 @@ impl AgySessionFixture {
             model_profile: None,
             title: None,
             is_subagent: false,
+            source_missing: false,
             workspace_hint,
             repository_hint: None,
             worktree_hint: None,

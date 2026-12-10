@@ -24,8 +24,9 @@ pub(crate) fn is_active_prospective_session(
     current: &SessionImportCurrent,
     ready_root_kinds: &[SessionCatalogRootKind],
 ) -> bool {
-    session_root_kind_for_format(&current.metadata.source_format)
-        .is_some_and(|kind| ready_root_kinds.contains(&kind))
+    !current.metadata.source_missing
+        && session_root_kind_for_format(&current.metadata.source_format)
+            .is_some_and(|kind| ready_root_kinds.contains(&kind))
         && current.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
         && current.access_decision != Some(SessionAccessDecision::Revoked)
         && current

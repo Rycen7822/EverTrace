@@ -146,6 +146,7 @@ pub(super) struct CachedWorkspaceLocation {
 pub(super) struct CatalogCursor {
     roots: BTreeMap<(SessionCatalogRootKind, PathBuf), RootCatalogCursor>,
     live_after: Option<String>,
+    missing_after: Option<String>,
     pub(super) pending_fresh:
         BTreeMap<(SessionCatalogRootKind, String, String), PendingFreshSession>,
     pub(super) live_tail_probes: NewlineProbeCache<(String, TailProbeKind)>,
@@ -159,6 +160,7 @@ impl Default for CatalogCursor {
         Self {
             roots: BTreeMap::new(),
             live_after: None,
+            missing_after: None,
             pending_fresh: BTreeMap::new(),
             live_tail_probes: NewlineProbeCache::new(MAX_LIVE_TAIL_PROBES),
             workspace_locations: BTreeMap::new(),
@@ -1375,6 +1377,7 @@ impl SessionCatalogService {
                 && old.metadata.metadata_state == item.metadata.metadata_state
                 && old.metadata.title == item.metadata.title
                 && old.metadata.is_subagent == item.metadata.is_subagent
+                && old.metadata.source_missing == item.metadata.source_missing
                 && old.metadata.parser_version == item.metadata.parser_version
             {
                 let location = cached_workspace_location(
@@ -1490,6 +1493,16 @@ impl SessionCatalogService {
                 &mut payloads,
             )?;
         }
+        any_has_more |= collect_missing_source_events(
+            report,
+            &pages,
+            &current,
+            &seen_keys,
+            &mut next_cursor.missing_after,
+            occurred_at_us,
+            preflight_deadline,
+            &mut payloads,
+        );
         if payloads.is_empty() {
             *cursor = next_cursor;
             return if any_page_unavailable || (any_unavailable && healthy_roots == 0) {
@@ -1615,6 +1628,7 @@ impl SessionCatalogService {
             return Err(SessionImportServiceError::Unavailable);
         }
         let mut page_payloads: Vec<Vec<JournalPayload>> = vec![Vec::new(); pages.len()];
+        let mut missing_payloads: Vec<(SessionCatalogRootKind, JournalPayload)> = Vec::new();
         let occurred_at_us = now_us().map_err(|_| SessionImportServiceError::Corrupt)?;
         for (source_key, old) in selected {
             if Instant::now() >= deadline {
@@ -1660,6 +1674,16 @@ impl SessionCatalogService {
                 if exact.next().is_none() { first } else { None }
             };
             let Some((page_idx, mut item)) = selected_match else {
+                let kind_roots: Vec<&ConfinedRoot> = pages
+                    .iter()
+                    .filter(|(page_kind, _, _)| *page_kind == root_kind)
+                    .map(|(_, _, page)| &page.root)
+                    .collect();
+                if root_kind_fully_ready(report, root_kind, kind_roots.len())
+                    && source_confirmed_missing(kind_roots, &old.metadata.source_path, deadline)
+                {
+                    missing_payloads.push((root_kind, source_missing_event(&old, occurred_at_us)));
+                }
                 continue;
             };
             let page = &mut pages[page_idx].2;
@@ -1711,10 +1735,21 @@ impl SessionCatalogService {
         }
         let mut payloads = Vec::new();
         let mut any_revalidated_root = false;
-        for (idx, (_, qualified, _)) in pages.iter().enumerate() {
+        let mut revalidated_kinds: BTreeMap<SessionCatalogRootKind, usize> = BTreeMap::new();
+        for (idx, (root_kind, qualified, _)) in pages.iter().enumerate() {
             if qualified.revalidate().is_ok() {
                 any_revalidated_root = true;
+                *revalidated_kinds.entry(*root_kind).or_default() += 1;
                 payloads.append(&mut page_payloads[idx]);
+            }
+        }
+        for (kind, payload) in missing_payloads {
+            if root_kind_fully_ready(
+                report,
+                kind,
+                revalidated_kinds.get(&kind).copied().unwrap_or(0),
+            ) {
+                payloads.push(payload);
             }
         }
         if !any_revalidated_root {
@@ -2236,8 +2271,113 @@ fn compatible_source_observation_replay(
         && replacement_transition_matches
 }
 
+fn root_kind_fully_ready(
+    report: &CodexCapabilities,
+    root_kind: SessionCatalogRootKind,
+    open_roots: usize,
+) -> bool {
+    let mut declared = 0usize;
+    for root in report
+        .session_catalog_roots()
+        .iter()
+        .filter(|root| root.root_kind == root_kind)
+    {
+        if root.state != SessionCatalogRootState::Ready {
+            return false;
+        }
+        declared += 1;
+    }
+    declared > 0 && open_roots == declared
+}
+
+fn source_confirmed_missing<'a>(
+    roots: impl IntoIterator<Item = &'a ConfinedRoot>,
+    source_path: &str,
+    deadline: Instant,
+) -> bool {
+    let relative = Path::new(source_path);
+    let mut checked = false;
+    for root in roots {
+        checked = true;
+        if !matches!(root.probe_regular_file(relative, deadline), Ok(None))
+            || root.revalidate().is_err()
+        {
+            return false;
+        }
+    }
+    checked
+}
+
+fn source_missing_event(old: &SessionImportCurrent, occurred_at_us: i64) -> JournalPayload {
+    let mut metadata = old.metadata.clone();
+    metadata.source_missing = true;
+    JournalPayload::SessionImportEventRecorded(Box::new(evertrace_store::SessionImportEvent {
+        session_id: old.session_id.clone(),
+        source_instance_id: old.source_instance_id.clone(),
+        revision: old.revision + 1,
+        predecessor_revision: Some(old.revision),
+        occurred_at_us,
+        event: evertrace_store::SessionImportEventKind::MetadataObserved {
+            metadata: Box::new(metadata),
+        },
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_missing_source_events(
+    report: &CodexCapabilities,
+    pages: &BTreeMap<(SessionCatalogRootKind, PathBuf), CatalogPage>,
+    current: &SessionImportCurrentView,
+    seen_keys: &BTreeMap<String, usize>,
+    missing_after: &mut Option<String>,
+    occurred_at_us: i64,
+    deadline: Instant,
+    payloads: &mut Vec<JournalPayload>,
+) -> bool {
+    let mut healthy_roots: BTreeMap<SessionCatalogRootKind, Vec<&ConfinedRoot>> = BTreeMap::new();
+    for ((root_kind, _), page) in pages {
+        if !page.unavailable {
+            healthy_roots
+                .entry(*root_kind)
+                .or_default()
+                .push(&page.root);
+        }
+    }
+    healthy_roots.retain(|kind, roots| root_kind_fully_ready(report, *kind, roots.len()));
+    if healthy_roots.is_empty() {
+        return false;
+    }
+    let after = missing_after.clone();
+    let eligible = current.sessions.iter().filter_map(|(key, old)| {
+        if old.metadata.source_missing || seen_keys.contains_key(key) {
+            return None;
+        }
+        let roots = session_root_kind_for_format(&old.metadata.source_format)
+            .and_then(|kind| healthy_roots.get(&kind))?;
+        Some((key, old, roots.as_slice()))
+    });
+    let mut emitted = 0usize;
+    for (source_key, old, roots) in eligible
+        .clone()
+        .filter(|(key, _, _)| after.as_ref().is_none_or(|a| *key > a))
+        .chain(eligible.filter(|(key, _, _)| after.as_ref().is_some_and(|a| *key <= a)))
+        .take(256)
+    {
+        if Instant::now() >= deadline || emitted >= 64 {
+            return true;
+        }
+        *missing_after = Some(source_key.clone());
+        if source_confirmed_missing(roots.iter().copied(), &old.metadata.source_path, deadline) {
+            payloads.push(source_missing_event(old, occurred_at_us));
+            emitted += 1;
+        }
+    }
+    false
+}
+
 fn unavailable_metadata(metadata: &SessionMetadata) -> SessionMetadata {
     let mut metadata = metadata.clone();
+    metadata.source_missing = false;
     metadata.workspace_resolution_kind = WorkspaceResolutionKind::Unavailable;
     metadata.resolved_repository_instance_id = None;
     metadata.resolved_worktree_instance_id = None;
@@ -3019,6 +3159,7 @@ impl CatalogReader<'_> {
                 model_profile: header_model_provider,
                 title,
                 is_subagent,
+                source_missing: false,
                 workspace_hint,
                 repository_hint: None,
                 worktree_hint: None,

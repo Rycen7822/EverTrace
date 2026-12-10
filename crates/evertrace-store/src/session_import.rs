@@ -295,6 +295,8 @@ pub struct SessionMetadata {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_subagent: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub source_missing: bool,
     pub workspace_hint: Option<String>,
     pub repository_hint: Option<String>,
     pub worktree_hint: Option<String>,
@@ -1061,6 +1063,7 @@ mod tests {
             model_profile: None,
             title: None,
             is_subagent: false,
+            source_missing: false,
             workspace_hint: None,
             repository_hint: None,
             worktree_hint: None,

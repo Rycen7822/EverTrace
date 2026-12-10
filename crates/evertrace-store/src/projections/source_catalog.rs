@@ -373,7 +373,8 @@ impl StoreState {
                 .is_some_and(|origin| !origin.closed)
         };
         let catalogue_matches = |current: &crate::SessionImportCurrent| {
-            (!hide_subagents || !current.metadata.is_subagent)
+            !current.metadata.source_missing
+                && (!hide_subagents || !current.metadata.is_subagent)
                 && (!filter_imported || is_imported_or_tracking(current))
                 && query
                     .session_id
@@ -564,6 +565,7 @@ mod tests {
                 model_profile: None,
                 title: title.map(ToOwned::to_owned),
                 is_subagent,
+                source_missing: false,
                 workspace_hint: Some("/work/EverTrace".into()),
                 repository_hint: None,
                 worktree_hint: None,
@@ -727,5 +729,45 @@ mod tests {
         assert!(imported_page.validate());
         assert_eq!(imported_page.matching_count, Some(1));
         assert_eq!(imported_page.records[0].session_id, "sess-b");
+
+        // Sources whose backing file was deleted are hidden from listing, counts, and exact lookup
+        // regardless of import state, while remaining readable via source_catalog_visible.
+        state
+            .session_imports
+            .get_mut("session-agy:sess-b")
+            .unwrap()
+            .metadata
+            .source_missing = true;
+        let evertrace_domain::query::MetadataReadOutcome::Page(after_delete) = state
+            .source_metadata(&SourceCatalogQuery::default(), None, 16, &cancel, deadline)
+            .unwrap()
+        else {
+            panic!("expected page after delete");
+        };
+        assert_eq!(after_delete.matching_count, Some(2));
+        assert!(
+            after_delete
+                .records
+                .iter()
+                .all(|r| r.session_id != "sess-b")
+        );
+        let exact_deleted = SourceCatalogQuery {
+            session_id: Some("sess-b".into()),
+            ..SourceCatalogQuery::default()
+        };
+        let evertrace_domain::query::MetadataReadOutcome::Page(exact_deleted_page) = state
+            .source_metadata(&exact_deleted, None, 16, &cancel, deadline)
+            .unwrap()
+        else {
+            panic!("expected exact deleted page");
+        };
+        assert_eq!(exact_deleted_page.matching_count, Some(0));
+        assert!(exact_deleted_page.records.is_empty());
+        assert!(
+            state
+                .source_catalog_current("session-agy:sess-b")
+                .unwrap()
+                .is_some()
+        );
     }
 }

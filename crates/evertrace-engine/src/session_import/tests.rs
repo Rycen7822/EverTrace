@@ -982,6 +982,7 @@ fn prospective_appends_require_open_origin_and_complete_new_records() {
         model_profile: None,
         title: None,
         is_subagent: false,
+        source_missing: false,
         workspace_hint: None,
         repository_hint: None,
         worktree_hint: None,
@@ -3280,6 +3281,7 @@ async fn agy_child_imported_append_does_not_auto_queue_while_manual_requeue_and_
             model_profile: None,
             title: None,
             is_subagent: false,
+            source_missing: false,
             workspace_hint: None,
             repository_hint: None,
             worktree_hint: None,
@@ -3908,4 +3910,65 @@ fn pi_cross_dir_parent_session_is_subagent_while_same_dir_fork_stays_main() {
         Path::new("2026-12-10T01-00-00-000Z_standalone.jsonl"),
         None,
     ));
+}
+
+#[tokio::test]
+async fn deleted_source_is_marked_missing_hidden_from_catalog_and_restores_on_reappearance() {
+    let fixture = AgySessionFixture::new("evertrace-deleted-source");
+    let sid_keep = "66666666-2578-4c43-856c-b2f85c301c23";
+    let sid_del = "77777777-2578-4c43-856c-b2f85c301c23";
+    let (_, keep_tx) = fixture.write_transcript(sid_keep, AGY_STEP0_LINE);
+    let (_, del_tx) = fixture.write_transcript(sid_del, AGY_STEP0_LINE);
+    let report = fixture.observe_report(&keep_tx, sid_keep, "deleted-source-obs");
+    let (writer, actor) = crate::spawn_writer(
+        crate::open_writer(&fixture.root.join("data"))
+            .await
+            .unwrap(),
+        16,
+    )
+    .unwrap();
+    let catalog = SessionCatalogService::new(writer.clone(), [7; 32]);
+
+    assert_eq!(catalog.refresh(&report).await.unwrap(), 2);
+    let del_key = format!("session-agy:{sid_del}");
+    let before = writer
+        .session_import_context(&del_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!before.current.metadata.source_missing);
+
+    // Deleting the transcript marks source_missing=true on the next refresh.
+    let saved_bytes = fs::read(&del_tx).unwrap();
+    fs::remove_file(&del_tx).unwrap();
+    assert_eq!(catalog.refresh(&report).await.unwrap(), 1);
+    let missing = writer
+        .session_import_context(&del_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(missing.current.metadata.source_missing);
+    assert!(!is_active_prospective_session(
+        &missing.current,
+        &[SessionCatalogRootKind::AgySessions]
+    ));
+    let keep = writer
+        .session_import_context(&format!("session-agy:{sid_keep}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!keep.current.metadata.source_missing);
+
+    // Restoring the exact file clears source_missing=false on the next refresh.
+    fs::write(&del_tx, &saved_bytes).unwrap();
+    assert_eq!(catalog.refresh(&report).await.unwrap(), 1);
+    let restored = writer
+        .session_import_context(&del_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!restored.current.metadata.source_missing);
+
+    writer.shutdown().await.unwrap();
+    actor.await.unwrap().unwrap();
 }
