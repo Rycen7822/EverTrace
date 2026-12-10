@@ -262,6 +262,7 @@ impl StoreState {
             started_at_us: metadata.started_at_us,
             ended_at_us: metadata.ended_at_us,
             file_size: metadata.file_size,
+            file_mtime_us: (metadata.file_mtime_us > 0).then_some(metadata.file_mtime_us),
             observed_end: origin.map(|v| v.observed_end),
             record_start: origin.and_then(|v| v.record_start),
             origin_closed: origin.map(|v| v.closed),
@@ -562,6 +563,7 @@ mod tests {
         assert_eq!(default_page.records.len(), 1);
         assert_eq!(default_page.records[0].session_id, "sess-main");
         assert_eq!(default_page.records[0].title.as_deref(), Some("Main Title"));
+        assert_eq!(default_page.records[0].file_mtime_us, Some(1_000));
         assert!(!default_page.records[0].is_subagent);
 
         let with_sub_query = SourceCatalogQuery {

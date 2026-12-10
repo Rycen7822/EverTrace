@@ -46,6 +46,8 @@ def _source_time(value):
 
 
 def _format_time_range(started_us, ended_us):
+    if started_us is not None and ended_us is not None and ended_us < started_us:
+        ended_us = None
     start, end = _source_time(started_us), _source_time(ended_us)
     if start and end and end != start:
         return f"{start} – {end[11:]}" if start[:10] == end[:10] else f"{start} – {end}"
@@ -106,6 +108,8 @@ def _source_entry(record):
     retained_note = "此条目来自历史归档记录，当前原文件的项目归属可能已变化。"
     project_name = _project_name(record.get("workspace_hint"))
     title = record.get("title") or None
+    updated_candidates = [v for v in (record.get("ended_at_us"), record.get("file_mtime_us")) if v is not None]
+    updated_at_us = max(updated_candidates) if updated_candidates else record.get("started_at_us")
     return {
         **record,
         "title": title,
@@ -123,7 +127,8 @@ def _source_entry(record):
         "can_revoke_access": can_revoke_access,
         "has_unimported_tail": has_unimported_tail,
         "started_short": _source_time(record["started_at_us"]),
-        "time_range_label": _format_time_range(record["started_at_us"], record["ended_at_us"]),
+        "updated_short": _source_time(updated_at_us),
+        "time_range_label": _format_time_range(record["started_at_us"], updated_at_us),
     }
 
 

@@ -726,7 +726,7 @@ select {
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
 }
 .source-item-title,
 .source-item-meta,
@@ -737,6 +737,12 @@ select {
   white-space: nowrap;
 }
 .source-item-title { font-size: var(--text-ui); font-weight: 600; color: var(--text); }
+.source-item-updated {
+  margin-bottom: 3px;
+  font-size: var(--text-caption);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 .source-item-sub {
   display: flex;
   align-items: baseline;

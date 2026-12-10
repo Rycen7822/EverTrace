@@ -120,6 +120,8 @@ pub struct SourceCatalogEntry {
     pub started_at_us: Option<i64>,
     pub ended_at_us: Option<i64>,
     pub file_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_mtime_us: Option<i64>,
     pub observed_end: Option<u64>,
     pub record_start: Option<u64>,
     pub origin_closed: Option<bool>,
@@ -144,6 +146,7 @@ impl SourceCatalogEntry {
             && self.title.as_ref().is_none_or(|v| text(v, 256))
             && self.started_at_us.is_none_or(|v| v >= 0)
             && self.ended_at_us.is_none_or(|v| v >= 0)
+            && self.file_mtime_us.is_none_or(|v| v >= 0)
             && self.observed_end.is_some() == self.origin_closed.is_some()
             && self.prospective_repository_id.is_some() == self.prospective_worktree_id.is_some()
             && self.prospective_repository_id.is_some() == self.observed_end.is_some()

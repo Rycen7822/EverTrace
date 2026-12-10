@@ -649,6 +649,7 @@ class MultiHostUiTests(unittest.TestCase):
             "started_at_us": 1_796_700_000_000_000,
             "ended_at_us": None,
             "file_size": 120_000,
+            "file_mtime_us": 1_796_786_400_000_000,
             "observed_end": None,
             "record_start": None,
             "origin_closed": None,
@@ -664,19 +665,26 @@ class MultiHostUiTests(unittest.TestCase):
             state="ready",
         )
         self.assertIn("EverTrace开发 · browser", list_html)
+        self.assertIn(f'更新于 {entry["updated_short"]}', list_html)
+        self.assertNotEqual(entry["updated_short"], entry["started_short"])
         self.assertIn("AGY · 子会话 · EverTrace", list_html)
         detail_html = app.templates.get_template("source_catalog_detail.html").render(
             item=entry, timeline=None, page_limit=12
         )
         self.assertIn("<h2>EverTrace开发 · browser", detail_html)
         self.assertIn("AGY · 子会话", detail_html)
+        self.assertIn(f'{entry["started_short"]} – {entry["updated_short"]}', detail_html)
 
-        fallback_entry = _source_entry({**base_record, "title": None, "is_subagent": False})
+        fallback_entry = _source_entry(
+            {**base_record, "title": None, "is_subagent": False, "file_mtime_us": None}
+        )
+        self.assertEqual(fallback_entry["updated_short"], fallback_entry["started_short"])
         fallback_html = app.templates.get_template("source_catalog.html").render(
             groups=[{"session_id": fallback_entry["session_id"], "entries": [fallback_entry]}],
             state="ready",
         )
         self.assertIn(">EverTrace</span>", fallback_html)
+        self.assertIn(f'更新于 {fallback_entry["started_short"]}', fallback_html)
         self.assertNotIn("子会话", fallback_html)
 
 
