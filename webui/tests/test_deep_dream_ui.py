@@ -544,6 +544,82 @@ class DeepDreamUiTests(unittest.TestCase):
         self.assertIn('role="status"', index_html)
         self.assertIsNone(re.search(r"<[^>]*\son[a-z]+\s*=", index_html, re.IGNORECASE))
 
+    def test_atom_review_shows_repo_name_source_digests_and_collapses_technical_ir(self):
+        app = App(_TriggerStubBackend(), "127.0.0.1:8765")
+        draft = {
+            "kind": "fact",
+            "epistemic_status": "unverified",
+            "value": {
+                "subject": "EverTrace 后台调度器配置重载",
+                "text": "在 EverTrace 中修改 config.toml 淘汰旧任务时，必须重启服务执行一次 tick。",
+                "predicate": "需重启执行 tick 才淘汰旧任务",
+                "object": "旧计划任务",
+                "qualifiers": [{"name": "适用场景", "value": "修改 config.toml 清理旧退避任务"}],
+                "critical_revision_refs": [],
+            },
+            "scope": {"kind": "repository", "repository_instance_id": REPO_ID},
+            "applicability_expr": {
+                "kind": "constraint",
+                "expr": {"op": "eq", "field": "phase_kind", "value": {"kind": "text", "value": "verify"}},
+            },
+            "validity_interval": {"valid_from_us": 1_700_000_000_000_000, "valid_until_us": None},
+            "provenance": ["llm_derived"],
+            "source_observation_refs": [],
+            "evidence_refs": ["obs:0001"],
+            "supersedes_revision_refs": [],
+            "supports_revision_refs": [],
+            "contradicts_revision_refs": [],
+        }
+        proposal = {
+            "proposal_id": PROPOSAL_ID,
+            "proposal_revision_id": PROPOSAL_REV_ID,
+            "target_kind": "atom",
+            "target_id": None,
+            "base_revision_id": None,
+            "operation": "create",
+            "payload": {"kind": "atom", "value": {"operation": "create", "draft": draft}},
+            "evidence_refs": [DIGEST_1],
+            "source_cohort_refs": ["obs:0001"],
+            "eligibility": "manual_required",
+            "status": "pending",
+            "fingerprint": list(range(32)),
+            "review_reason": None,
+            "waiting_on": [],
+        }
+        result = {
+            "kind": "proposal_review",
+            "frontier": 120,
+            "stable_key": PROPOSAL_ID,
+            "items": [{
+                "stable_key": PROPOSAL_ID,
+                "object_ref": PROPOSAL_ID,
+                "revision_ref": PROPOSAL_REV_ID,
+                "object_kind": "revision_proposal_revision",
+                "category": "proposal",
+                "proposal": {**proposal, "current_revision_id": PROPOSAL_REV_ID, "fingerprint": "00" * 32},
+                "proposal_review": {
+                    "proposal": proposal,
+                    "plain_accept_eligible": True,
+                    "merge_and_accept_eligible": False,
+                },
+                "proposal_base": None,
+                "proposal_state": "ready",
+            }],
+            "confirmation_digest": DIGEST_HEX,
+            "web_accept_available": True,
+            "web_disposition_available": True,
+            "scope_display": "仓库：EverTrace",
+            "source_digests": [{"digest_id": DIGEST_1, "episode_label": "修复 LLM 预算核算", "created_at_us": 1_700_000_000_000_000}],
+        }
+        html = present_detail(app.templates, result, "inbox")["html"]
+        self.assertIn("仓库：EverTrace", html)
+        self.assertIn("阶段：验证", html)
+        self.assertIn("适用场景", html)
+        self.assertIn("修复 LLM 预算核算", html)
+        self.assertIn("结构化字段与技术详情（高级）", html)
+        # Technical details stay collapsed by default for repository-scoped pending proposals.
+        self.assertNotIn('<details class="compact-meta" open>\n    <summary>结构化字段与技术详情（高级）</summary>', html)
+
 
 if __name__ == "__main__":
     unittest.main()

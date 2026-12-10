@@ -51,34 +51,51 @@
   {% from 'procedure_usage_page.html' import negative_review_detail %}
   {{ negative_review_detail(value) }}
 {% elif content.kind in ('atom', 'atom_draft') %}
+  {% set appl_hint = value.applicability_expr|human_applicability %}
+  {% set open_tech = atom_confirmation|default(false) and value.scope.kind == 'global' %}
   <h2>{{ value.value.subject }}</h2>
-  <p class="muted semantic-subtitle">类型：{{ value.kind|zh_enum }}</p>
+  <p class="muted semantic-subtitle">类型：{{ value.kind|zh_enum }}
+    · 范围：{{ scope_display|default(none) or (value.scope.kind|zh_enum) }}
+    · 有效期：{{ value.validity_interval|human_validity }}
+    {%- if appl_hint %} · 条件：{{ appl_hint }}{% endif %}</p>
   <div class="memory-prose semantic-body">{{ value.value.text }}</div>
+  {% if value.value.qualifiers %}
+  <dl class="observation-facts semantic-facts">
+    {% for qualifier in value.value.qualifiers %}
+    <dt>{{ qualifier.name }}</dt><dd>{{ qualifier.value }}</dd>
+    {% endfor %}
+  </dl>
+  {% endif %}
+  {% if source_digests|default([]) %}
+  <section class="semantic-section">
+    <h3>来源工作片段</h3>
+    <div class="citation-row">
+      {% for dig in source_digests %}
+      <button class="citation-pill" type="button" data-link-key="{{ dig.digest_id }}"
+        data-object="{{ dig.digest_id }}" data-revision="{{ dig.digest_id }}"
+        data-kind="semantic_digest" title="{{ dig.digest_id }}">{{ dig.episode_label or ('摘要 ' ~ (dig.digest_id|short_ref)) }}
+        {%- if dig.created_at_us %} · {{ dig.created_at_us|local_time }}{% endif %}</button>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
   {% if value.evidence_refs %}
   <section class="semantic-section">
     <h3>来源证据（点击直达原对话）</h3>
     <div class="citation-row">{% for ref in value.evidence_refs %}{{ ref_pill(ref) }}{% endfor %}</div>
   </section>
   {% endif %}
-  <details class="compact-meta"{% if atom_confirmation|default(false) %} open{% endif %}>
-    <summary>结构化信息与限定</summary>
+  <details class="compact-meta"{% if open_tech %} open{% endif %}>
+    <summary>结构化字段与技术详情（高级）</summary>
     <dl class="observation-facts semantic-facts">
       <dt>关系</dt><dd>{{ value.value.predicate }}</dd>
       <dt>对象</dt><dd>{{ value.value.object if value.value.object is not none else '未记录' }}</dd>
-      {% for qualifier in value.value.qualifiers %}
-      <dt>{{ qualifier.name }}</dt><dd>{{ qualifier.value }}</dd>
-      {% endfor %}
+      <dt>范围</dt><dd>{{ scope_display|default(none) or (value.scope.kind|zh_enum) }}</dd>
+      <dt>有效期</dt><dd>{{ value.validity_interval|human_validity }}</dd>
     </dl>
     {% if value.value.critical_revision_refs %}
     {{ text_list('关键修订引用', value.value.critical_revision_refs) }}
     {% endif %}
-  </details>
-  <details class="compact-meta"{% if atom_confirmation|default(false) %} open{% endif %}>
-    <summary>范围、适用条件与有效期</summary>
-    <dl class="observation-facts semantic-facts">
-      <dt>范围</dt><dd>{{ value.scope.kind|zh_enum }}</dd>
-      <dt>有效期</dt><dd>{{ value.validity_interval|human_validity }}</dd>
-    </dl>
     <h3>已存范围</h3><pre>{{ value.scope|pretty }}</pre>
     <h3>原生适用条件{% if content.kind == 'atom' %}（IR v{{ value.condition_ir_version }}）{% endif %}</h3>
     <pre>{{ value.applicability_expr|pretty }}</pre>
@@ -86,7 +103,7 @@
     <h3>未来提示生命周期条件</h3><pre>{{ value.future_cue_lifecycle_exprs|pretty }}</pre>
     {% endif %}
   </details>
-  <details class="compact-meta"{% if atom_confirmation|default(false) %} open{% endif %}>
+  <details class="compact-meta"{% if open_tech %} open{% endif %}>
     <summary>来源、支持与冲突</summary>
     {% if value.source_observation_refs %}
     {{ text_list('来源观察', value.source_observation_refs, record_kind='source_observation', exact_revision=true) }}
@@ -109,7 +126,9 @@
 {% elif content.kind in ('procedure', 'procedure_draft') %}
   {% set draft = value.draft %}
   {% if not hide_proposal_heading|default(false) %}<h2>{{ draft.title }}</h2>{% endif %}
-  <p class="muted semantic-subtitle">{{ '待审核方法' if content.kind == 'procedure_draft' else '正式方法' }} · {{ draft.kind|zh_enum }}</p>
+  <p class="muted semantic-subtitle">{{ '待审核方法' if content.kind == 'procedure_draft' else '正式方法' }}
+    · {{ draft.kind|zh_enum }}
+    {%- if scope_display|default(none) %} · 范围：{{ scope_display }}{% endif %}</p>
   <div class="memory-prose semantic-body">{{ draft.summary }}</div>
   {{ text_list('步骤', draft.actions.stages, true) }}
   {% if draft.actions.branches %}

@@ -130,6 +130,7 @@ class App:
         self.templates.filters["human_bytes"] = _human_size
         self.templates.filters["human_delta_label"] = lambda value: _readable_label(value) or ""
         self.templates.filters["human_validity"] = _format_validity_interval
+        self.templates.filters["human_applicability"] = _format_human_applicability
         self.templates.filters["zh_enum"] = _translate_enum
         self.templates.filters["human_review_reason"] = _format_review_reason
         self.templates.filters["human_prose"] = _format_human_prose
@@ -1012,6 +1013,11 @@ class App:
                     if surface == "explorer" and payload["object_kind"] == "atom_revision" and result.get("items"):
                         item = result["items"][0]
                         atom = (item["semantic_detail"].get("content") or {}).get("value")
+                        if atom:
+                            await _enrich_semantic_context(
+                                self.backend, result, scope=atom.get("scope"),
+                                evidence_refs=atom.get("evidence_refs"), frontier=frontier,
+                            )
                         if (atom and atom["lifecycle_status"] == "active"
                             and atom["scope"]["kind"] in ("task", "worktree", "repository")):
                             body_frontier, identity = result["read_boundary"]
@@ -1026,6 +1032,14 @@ class App:
                                 and page["selection"]["revision_ref"] == item["revision_ref"]
                                 and page["state"]["frontier"] == body_frontier):
                                 result["correction_frontier"] = body_frontier
+                    elif payload["object_kind"] == "procedure_revision" and result.get("items"):
+                        proc = (result["items"][0]["semantic_detail"].get("content") or {}).get("value")
+                        draft = proc.get("draft") if proc else None
+                        if draft:
+                            await _enrich_semantic_context(
+                                self.backend, result, scope=draft.get("scope"),
+                                evidence_refs=draft.get("evidence_refs"), frontier=frontier,
+                            )
                     elif payload["object_kind"] == "work_episode" and result.get("items"):
                         await _enrich_work_episode_detail(self.backend, result, frontier)
                     elif payload["object_kind"] == "semantic_digest" and result.get("items"):
@@ -1168,6 +1182,16 @@ async def read_review_detail(backend, proposal_id, revision, frontier, usage_aft
     else:
         result["base_comparison"] = await read_base_comparison(backend, review, base, result["frontier"], usage_after)
         result["usage_continuing"] = usage_after is not None
+    if proposal is not None:
+        draft = (proposal.get("payload") or {}).get("value", {}).get("draft")
+        scope = draft.get("scope") if isinstance(draft, dict) else None
+        if scope is None and base and base.get("state") == "ready" and base.get("content"):
+            base_val = base["content"].get("value") or {}
+            scope = base_val.get("scope") or (base_val.get("draft") or {}).get("scope")
+        await _enrich_semantic_context(
+            backend, result, scope=scope, evidence_refs=proposal.get("evidence_refs"),
+            frontier=result.get("frontier"),
+        )
     return result
 
 
@@ -1239,6 +1263,8 @@ def present_detail(templates, result, surface):
             episode_digests=result.get("episode_digests"),
             episode_turns=result.get("episode_turns"),
             digest_episode=result.get("digest_episode"),
+            scope_display=result.get("scope_display"),
+            source_digests=result.get("source_digests") or [],
         ),
         "source_preview": preview,
         "semantic_text": semantic_text,
@@ -1903,6 +1929,96 @@ async def _enrich_digest_episode_header(backend, result):
             }
     except BackendError:
         return
+
+
+def _format_human_applicability(expr):
+    if not isinstance(expr, dict) or expr.get("kind") == "always":
+        return None
+    inner = expr.get("expr") if expr.get("kind") == "constraint" else expr
+    if not isinstance(inner, dict):
+        return None
+    op, field = inner.get("op"), inner.get("field")
+    field_label = {"phase_kind": "阶段", "verifier_state": "验证状态"}.get(field, field)
+    if op == "eq" and isinstance(inner.get("value"), dict):
+        raw = inner["value"].get("value")
+        text = _translate_enum(raw) if field in ("phase_kind", "verifier_state") else str(raw)
+        return f"{field_label}：{text}"
+    if op == "in" and isinstance(inner.get("values"), list):
+        vals = [
+            _translate_enum(v.get("value")) if field in ("phase_kind", "verifier_state") else str(v.get("value"))
+            for v in inner["values"] if isinstance(v, dict)
+        ]
+        if vals:
+            return f"{field_label}：{' / '.join(vals)}"
+    return None
+
+
+async def _resolve_scope_display(backend, scope, frontier):
+    if not isinstance(scope, dict):
+        return None
+    kind = scope.get("kind")
+    if kind == "global":
+        return "全局"
+    if kind == "task":
+        tid = scope.get("task_id") or ""
+        return f"任务 {_shorten_ref(tid)}" if tid else "任务"
+    repo_id = scope.get("repository_instance_id") or scope.get("repository_id")
+    if kind not in ("repository", "worktree") or not repo_id:
+        return _translate_enum(kind) if kind else None
+    prefix = "工作树" if kind == "worktree" else "仓库"
+    try:
+        scopes_res = await read_scopes(backend, {"parent": {"kind": "global"}}, frontier=frontier, limit=64)
+        if scopes_res.get("kind") == "scopes":
+            for entry in scopes_res["page"].get("items") or []:
+                if (entry.get("selection") or {}).get("repository_id") == repo_id and entry.get("label"):
+                    return f"{prefix}：{entry['label']}"
+    except (BackendError, KeyError, TypeError, AttributeError):
+        pass
+    return f"{prefix}：{_shorten_ref(repo_id)}"
+
+
+async def _enrich_source_digests(backend, evidence_refs, frontier):
+    digest_refs = [r for r in (evidence_refs or []) if isinstance(r, str) and r.startswith("sdig:")][:4]
+    if not digest_refs or frontier is None:
+        return []
+
+    async def _load_one(digest_ref):
+        try:
+            d_res = await read_record_detail(backend, digest_ref, frontier, digest_ref, "semantic_digest")
+            if d_res.get("kind") != "detail" or not d_res.get("items"):
+                return None
+            d_detail = d_res["items"][0].get("semantic_detail") or {}
+            if d_detail.get("state") != "ready" or not d_detail.get("content"):
+                return None
+            digest = d_detail["content"]["value"]
+            ep_label = None
+            ep_rev = digest.get("episode_revision_id")
+            if ep_rev:
+                ep_reply = await backend.read_exact(ep_rev)
+                ep_page = ep_reply.get("page") or {}
+                if ep_page.get("content_state") == "ready":
+                    ep_label = ((ep_page.get("fields") or {}).get("phase_contract") or {}).get("phase_label")
+            return {
+                "digest_id": digest_ref,
+                "episode_label": ep_label,
+                "created_at_us": digest.get("created_at_us"),
+            }
+        except (BackendError, KeyError, TypeError, AttributeError):
+            return None
+
+    loaded = await asyncio.gather(*(_load_one(ref) for ref in digest_refs))
+    return [entry for entry in loaded if entry is not None]
+
+
+async def _enrich_semantic_context(backend, result, *, scope=None, evidence_refs=None, frontier=None):
+    scope_display, source_digests = await asyncio.gather(
+        _resolve_scope_display(backend, scope, frontier),
+        _enrich_source_digests(backend, evidence_refs, frontier),
+    )
+    if scope_display:
+        result["scope_display"] = scope_display
+    if source_digests:
+        result["source_digests"] = source_digests
 
 
 async def _enrich_work_episode_detail(backend, result, frontier):
