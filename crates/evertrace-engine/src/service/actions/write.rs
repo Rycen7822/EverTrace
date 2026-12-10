@@ -146,41 +146,44 @@ impl McpActionService {
             .then(|| ref_tasks.iter().next().copied())
             .flatten();
         let task_id = match (anchor_task, ref_task, ref_tasks.is_empty()) {
-            (Some(task), None, true) => task,
-            (Some(task), Some(reference), false) if task == reference => task,
-            (None, Some(reference), false) => reference,
+            (Some(task), None, true) => Some(task),
+            (Some(task), Some(reference), false) if task == reference => Some(task),
+            (None, Some(reference), false) => Some(reference),
+            (None, None, true) if scope.anchor.repository_id.is_some() => None,
             _ => return Ok(unresolved_add(request_id, &scope)),
         };
-        let snapshot = self
-            .writer
-            .project()
-            .await
-            .map_err(|_| McpServiceError::Store)?;
-        let task_ref = task_id.to_string();
-        let mut task_rows = snapshot.rows.iter().filter(|row| {
-            row.object_kind.as_deref() == Some("task")
-                && row.object_id.as_deref() == Some(task_ref.as_str())
-                && row.lifecycle.as_deref() == Some("active")
-        });
-        let Some(task_row) = task_rows.next() else {
-            return Ok(unresolved_add(request_id, &scope));
-        };
-        let task_payload = task_row
-            .payload_json
-            .as_deref()
-            .and_then(|value| serde_json::from_str::<JournalPayload>(value).ok());
-        let JournalPayload::TaskRecorded(task) =
-            task_payload.as_ref().ok_or(McpServiceError::Store)?
-        else {
-            return Err(McpServiceError::Store);
-        };
-        let scope_matches = task_membership_matches(
-            &task.scope_memberships,
-            scope.anchor.repository_id,
-            scope.anchor.worktree_id,
-        );
-        if task_rows.next().is_some() || !scope_matches {
-            return Ok(unresolved_add(request_id, &scope));
+        if let Some(task_id) = task_id {
+            let snapshot = self
+                .writer
+                .project()
+                .await
+                .map_err(|_| McpServiceError::Store)?;
+            let task_ref = task_id.to_string();
+            let mut task_rows = snapshot.rows.iter().filter(|row| {
+                row.object_kind.as_deref() == Some("task")
+                    && row.object_id.as_deref() == Some(task_ref.as_str())
+                    && row.lifecycle.as_deref() == Some("active")
+            });
+            let Some(task_row) = task_rows.next() else {
+                return Ok(unresolved_add(request_id, &scope));
+            };
+            let task_payload = task_row
+                .payload_json
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<JournalPayload>(value).ok());
+            let JournalPayload::TaskRecorded(task) =
+                task_payload.as_ref().ok_or(McpServiceError::Store)?
+            else {
+                return Err(McpServiceError::Store);
+            };
+            let scope_matches = task_membership_matches(
+                &task.scope_memberships,
+                scope.anchor.repository_id,
+                scope.anchor.worktree_id,
+            );
+            if task_rows.next().is_some() || !scope_matches {
+                return Ok(unresolved_add(request_id, &scope));
+            }
         }
         let Some(observation_id) = self
             .capture_annotation(
@@ -188,7 +191,7 @@ impl McpActionService {
                 &scope.binding,
                 input,
                 (
-                    Some(task_ref),
+                    task_id.map(|id| id.to_string()),
                     scope.anchor.repository_id.map(|id| id.to_string()),
                     scope.anchor.worktree_id.map(|id| id.to_string()),
                 ),
@@ -203,24 +206,42 @@ impl McpActionService {
                 ["capture_degraded"],
             ));
         };
+        let obs_ref = observation_id.to_string();
+        let proposal_ref = self
+            .queue_manual_atom_proposal(&scope, task_id, observation_id)
+            .await?;
+        let proposal_created = proposal_ref.is_some();
         let details = serde_json::to_string(&AddResultDetails {
             authorization_status: "unverified",
-            proposal_created: false,
+            proposal_created,
+            proposal_ref: proposal_ref.clone(),
         })
         .map_err(|_| McpServiceError::Store)?;
+        let (completeness, warnings, next_refs) = if let Some(prop_ref) = proposal_ref {
+            (
+                "proposal_only",
+                vec!["pending_human_review".into()],
+                vec![prop_ref],
+            )
+        } else {
+            ("l0_only", vec!["no_atom_emitted".into()], Vec::new())
+        };
+        let item_scope = task_id
+            .map(|id| id.to_string())
+            .or_else(|| scope.anchor.repository_id.map(|id| id.to_string()));
         Ok(McpServiceResult {
             request_id,
             status: McpServiceStatus::Ok,
             scope: scope_label(&scope),
             freshness: "current".into(),
-            completeness: "l0_only".into(),
+            completeness: completeness.into(),
             items: vec![McpServiceItem {
                 partition: McpItemPartition::Evidence,
                 kind: "source_observation".into(),
-                object_ref: Some(observation_id.to_string()),
+                object_ref: Some(obs_ref),
                 object_revision_ref: None,
                 source_revision_ref: Some(format!("mcp-v1-{request_id}")),
-                scope: Some(task_id.to_string()),
+                scope: item_scope,
                 applicability: None,
                 authority: None,
                 content_trust: ContentTrust::AgentClaim,
@@ -228,10 +249,109 @@ impl McpActionService {
                 instruction_authority: InstructionAuthority::None,
                 text: Some(details),
             }],
-            warnings: vec!["no_atom_emitted".into()],
+            warnings,
             truncated: false,
-            next_refs: Vec::new(),
+            next_refs,
         })
+    }
+
+    async fn queue_manual_atom_proposal(
+        &self,
+        scope: &McpRequestScope,
+        task_id: Option<evertrace_domain::ids::TaskId>,
+        observation_id: evertrace_domain::ids::SourceObservationId,
+    ) -> Result<Option<String>, McpServiceError> {
+        let atom_scope = if let Some(repository_instance_id) = scope.anchor.repository_id {
+            evertrace_domain::semantic::AtomScope::Repository {
+                repository_instance_id,
+            }
+        } else if let Some(task_id) = task_id {
+            evertrace_domain::semantic::AtomScope::Task { task_id }
+        } else {
+            return Ok(None);
+        };
+        let snapshot = self
+            .writer
+            .project()
+            .await
+            .map_err(|_| McpServiceError::Store)?;
+        let protected_text = snapshot
+            .rows
+            .iter()
+            .filter(|row| row.object_kind.as_deref() == Some("evidence_surface"))
+            .filter_map(|row| row.payload_json.as_deref())
+            .filter_map(|json| serde_json::from_str::<JournalPayload>(json).ok())
+            .find_map(|payload| match payload {
+                JournalPayload::EvidenceSurfaceRecorded(surface)
+                    if surface.source_observation_revision_ref == observation_id =>
+                {
+                    Some(surface.protected_text)
+                }
+                _ => None,
+            });
+        let Some(protected_text) = protected_text else {
+            return Ok(None);
+        };
+        let repo_name = scope.anchor.repository_id.and_then(|id| {
+            let row_id = evertrace_store::repository::repository_row_id(&id);
+            snapshot
+                .rows
+                .iter()
+                .find(|row| row.row_id == row_id)
+                .and_then(crate::jobs::asset_extraction::repository_display_name_from_row)
+        });
+        let occurred_at_us = unix_time_us_for_mcp();
+        let obs_ref = observation_id.to_string();
+        let Some(draft) = build_agent_added_atom_draft(
+            &protected_text,
+            repo_name.as_deref(),
+            atom_scope,
+            obs_ref.clone(),
+            occurred_at_us,
+        ) else {
+            return Ok(None);
+        };
+        let view =
+            SemanticCurrentView::from_snapshot(&snapshot).map_err(|_| McpServiceError::Store)?;
+        let deletion_admission =
+            evertrace_store::ObjectDeletionCandidateAdmissionView::from_snapshot(&snapshot)
+                .map_err(|_| McpServiceError::Store)?;
+        let resolution = RevisionProposalService.submit_with_deletion_admission(
+            &view,
+            &deletion_admission,
+            ProposalCommandContext {
+                command_id: CommandId::new_v7(),
+                occurred_at_us,
+                effective_config_hash: self.runtime_snapshot.effective_config_hash,
+                algorithm_revision: "s20-mcp-v1".into(),
+            },
+            SubmitProposalRequest {
+                target_kind: ProposalTargetKind::Atom,
+                target_id: None,
+                base_revision_id: None,
+                operation: ProposalOperation::Create,
+                payload: ProposalPayload::Atom(Box::new(AtomProposalPayload::Create { draft })),
+                evidence_refs: vec![obs_ref.clone()],
+                source_cohort_refs: vec![obs_ref],
+                eligibility: ProposalEligibility::ManualRequired,
+                created_by: ProposalCreatedBy::Agent,
+            },
+        );
+        match resolution {
+            Ok(DeletionAwareProposalResolution::Proposal(ProposalResolution::Revision {
+                value,
+                command,
+            })) => {
+                self.writer
+                    .commit(command, occurred_at_us)
+                    .await
+                    .map_err(|_| McpServiceError::Store)?;
+                Ok(Some(value.proposal_id.to_string()))
+            }
+            Ok(DeletionAwareProposalResolution::FixedSuppression)
+            | Ok(DeletionAwareProposalResolution::Proposal(ProposalResolution::NoDelta))
+            | Err(_) => Ok(None),
+        }
     }
 
     pub(super) async fn organize(
@@ -694,4 +814,131 @@ impl McpActionService {
         }
         Ok(Some(sources.into_iter().collect()))
     }
+}
+
+fn classify_added_memory(text: &str) -> (evertrace_domain::semantic::AtomKind, &'static str) {
+    use evertrace_domain::semantic::AtomKind;
+    const RULES: &[(&[&str], AtomKind, &str)] = &[
+        (
+            &[
+                "preference",
+                "prefer ",
+                "constraint",
+                "must ",
+                "never ",
+                "always ",
+                "do not ",
+                "don't ",
+                "forbid",
+                "single source of truth",
+                "偏好",
+                "必须",
+                "禁止",
+                "不要",
+                "规范",
+                "约束",
+                "始终",
+            ],
+            AtomKind::Constraint,
+            "requires",
+        ),
+        (
+            &[
+                "decision",
+                "decided",
+                "settled on",
+                "architecture",
+                "决策",
+                "决定",
+                "选定",
+                "方案",
+            ],
+            AtomKind::Decision,
+            "decides",
+        ),
+        (
+            &[
+                "pitfall", "gotcha", "avoid ", "broken", "failed", "bug", "error", "避坑", "踩坑",
+                "报错", "失败",
+            ],
+            AtomKind::Failure,
+            "warns",
+        ),
+    ];
+    let lower = text.to_ascii_lowercase();
+    for &(keywords, kind, predicate) in RULES {
+        if keywords.iter().any(|kw| lower.contains(kw)) {
+            return (kind, predicate);
+        }
+    }
+    (AtomKind::Fact, "records")
+}
+
+fn build_agent_added_atom_draft(
+    protected_text: &str,
+    repo_name: Option<&str>,
+    scope: evertrace_domain::semantic::AtomScope,
+    obs_ref: String,
+    occurred_at_us: i64,
+) -> Option<evertrace_domain::semantic::AtomDraft> {
+    use evertrace_domain::semantic::{
+        ApplicabilityExpr, AtomDraft, AtomProvenance, AtomValue, EpistemicStatus, ValidityInterval,
+    };
+    let text = crate::jobs::asset_extraction::sanitize_single_line(protected_text, 16 * 1024);
+    if text.is_empty() {
+        return None;
+    }
+    let (kind, predicate) = classify_added_memory(&text);
+    let raw_subject = text
+        .split_once([':', '：'])
+        .map(|(head, _)| head.trim())
+        .filter(|head| (4..=96).contains(&head.len()))
+        .unwrap_or_else(|| {
+            let end = text.floor_char_boundary(72.min(text.len()));
+            text[..end].trim_end()
+        });
+    let subject = match repo_name {
+        Some(repo)
+            if !raw_subject
+                .to_ascii_lowercase()
+                .contains(&repo.to_ascii_lowercase()) =>
+        {
+            crate::jobs::asset_extraction::sanitize_single_line(
+                &format!("{repo}: {raw_subject}"),
+                128,
+            )
+        }
+        _ => crate::jobs::asset_extraction::sanitize_single_line(raw_subject, 128),
+    };
+    let epistemic_status = if kind.is_normative() {
+        EpistemicStatus::NotApplicable
+    } else {
+        EpistemicStatus::Unverified
+    };
+    let draft = AtomDraft {
+        kind,
+        epistemic_status,
+        value: AtomValue {
+            text,
+            subject,
+            predicate: predicate.into(),
+            object: None,
+            qualifiers: Vec::new(),
+            critical_revision_refs: Vec::new(),
+        },
+        scope,
+        applicability_expr: ApplicabilityExpr::Always,
+        future_cue_lifecycle_exprs: None,
+        validity_interval: ValidityInterval {
+            valid_from_us: occurred_at_us,
+            valid_until_us: None,
+        },
+        provenance: vec![AtomProvenance::AgentClaimed],
+        source_observation_refs: Vec::new(),
+        evidence_refs: vec![obs_ref],
+        supersedes_revision_refs: Vec::new(),
+        supports_revision_refs: Vec::new(),
+        contradicts_revision_refs: Vec::new(),
+    };
+    draft.validate_unprivileged().ok().map(|()| draft)
 }

@@ -293,7 +293,9 @@ fn one_tool_schema_and_workspace_forms_are_closed() {
     );
     assert!(PublicWorkspace::parse("@active").is_ok());
     assert!(PublicWorkspace::parse("path_hint:/trusted/workspace").is_ok());
+    assert!(PublicWorkspace::parse("/trusted/workspace").is_ok());
     assert!(PublicWorkspace::parse("path_hint:relative").is_err());
+    assert!(PublicWorkspace::parse("relative/path").is_err());
     assert!(PublicWorkspace::parse("@bound:v1:01234567890123456789012345678901").is_err());
 }
 
@@ -967,16 +969,9 @@ async fn real_store_scope_union_and_four_actions_preserve_authority_boundaries()
     let workspace = repository_id.to_string();
     for (case, action, case_workspace, input, refs) in [
         (
-            "explicit_add_without_task",
+            "unregistered_path_add",
             McpServiceAction::Add,
-            workspace.clone(),
-            "unbound annotation".to_owned(),
-            Vec::new(),
-        ),
-        (
-            "cwd_add_without_task",
-            McpServiceAction::Add,
-            "@active".to_owned(),
+            "/unregistered/repository/path".to_owned(),
             "unbound annotation".to_owned(),
             Vec::new(),
         ),
@@ -1170,7 +1165,12 @@ async fn real_store_scope_union_and_four_actions_preserve_authority_boundaries()
         .await
         .unwrap();
     assert_eq!(get.status, McpServiceStatus::Ok);
-    assert_eq!(get.items.len(), 1);
+    assert!(
+        !get.items.is_empty()
+            && get.items[1..]
+                .iter()
+                .all(|item| item.kind == "evidence_surface")
+    );
     assert_eq!(
         get.items[0].partition,
         evertrace_engine::McpItemPartition::Evidence
@@ -1202,7 +1202,12 @@ async fn real_store_scope_union_and_four_actions_preserve_authority_boundaries()
         .await
         .unwrap();
     assert_eq!(stable_get.status, McpServiceStatus::Ok);
-    assert_eq!(stable_get.items.len(), 1);
+    assert!(
+        !stable_get.items.is_empty()
+            && stable_get.items[1..]
+                .iter()
+                .all(|item| item.kind == "evidence_surface")
+    );
     assert_eq!(
         stable_get.items[0].object_revision_ref.as_deref(),
         Some(successor_revision.to_string().as_str())
@@ -1236,11 +1241,15 @@ async fn real_store_scope_union_and_four_actions_preserve_authority_boundaries()
         .await
         .unwrap();
     assert_eq!(add.status, McpServiceStatus::Ok);
-    assert_eq!(add.completeness, "l0_only");
-    assert_eq!(
-        add.items[0].text.as_deref(),
-        Some("{\"authorization_status\":\"unverified\",\"proposal_created\":false}")
-    );
+    assert_eq!(add.completeness, "proposal_only");
+    assert_eq!(add.warnings, vec!["pending_human_review"]);
+    let add_details: serde_json::Value =
+        serde_json::from_str(add.items[0].text.as_deref().unwrap()).unwrap();
+    assert_eq!(add_details["authorization_status"], "unverified");
+    assert_eq!(add_details["proposal_created"], true);
+    let proposal_ref = add_details["proposal_ref"].as_str().unwrap().to_owned();
+    assert!(proposal_ref.starts_with("proposal:"));
+    assert_eq!(add.next_refs, vec![proposal_ref.clone()]);
     assert!(
         !add.items[0]
             .text
@@ -1261,6 +1270,10 @@ async fn real_store_scope_union_and_four_actions_preserve_authority_boundaries()
             && row.object_id.as_deref() == Some(observation_ref.as_str())
     }));
     assert!(after_add.rows.iter().any(|row| {
+        row.object_kind.as_deref() == Some("revision_proposal_revision")
+            && row.object_id.as_deref() == Some(proposal_ref.as_str())
+    }));
+    assert!(after_add.rows.iter().any(|row| {
         row.payload_json
             .as_deref()
             .and_then(|value| serde_json::from_str::<JournalPayload>(value).ok())
@@ -1274,6 +1287,43 @@ async fn real_store_scope_union_and_four_actions_preserve_authority_boundaries()
     }));
     assert_eq!(
         after_add
+            .rows
+            .iter()
+            .filter(|row| row.object_kind.as_deref() == Some("atom_revision"))
+            .count(),
+        atom_count
+    );
+
+    // Repository-scoped add without an active task_id using a bare absolute path workspace
+    let repo_only_add = service
+        .handle(
+            "connection-actions",
+            McpServiceRequest {
+                request_id: RequestId::new_v7(),
+                action: McpServiceAction::Add,
+                workspace: repository_path.clone(),
+                input:
+                    "User preference: always maintain architecture.svg as single source of truth."
+                        .into(),
+                refs: Vec::new(),
+                client_cwd: repository_path.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(repo_only_add.status, McpServiceStatus::Ok);
+    assert_eq!(repo_only_add.completeness, "proposal_only");
+    let repo_add_details: serde_json::Value =
+        serde_json::from_str(repo_only_add.items[0].text.as_deref().unwrap()).unwrap();
+    assert_eq!(repo_add_details["proposal_created"], true);
+    let repo_proposal_ref = repo_add_details["proposal_ref"].as_str().unwrap();
+    let after_repo_add = handle.project().await.unwrap();
+    assert!(after_repo_add.rows.iter().any(|row| {
+        row.object_kind.as_deref() == Some("revision_proposal_revision")
+            && row.object_id.as_deref() == Some(repo_proposal_ref)
+    }));
+    assert_eq!(
+        after_repo_add
             .rows
             .iter()
             .filter(|row| row.object_kind.as_deref() == Some("atom_revision"))

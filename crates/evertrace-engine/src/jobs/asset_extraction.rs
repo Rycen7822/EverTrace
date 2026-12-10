@@ -298,11 +298,7 @@ pub(crate) fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
     compact[..end].trim_end().to_owned()
 }
 
-pub(crate) fn repository_display_name(
-    snapshot: &CurrentFacts,
-    repo_id: evertrace_domain::ids::RepositoryId,
-) -> Option<String> {
-    let row = snapshot.other_row(&evertrace_store::repository::repository_row_id(&repo_id))?;
+pub(crate) fn repository_display_name_from_row(row: &evertrace_store::ObjectRow) -> Option<String> {
     let json = row.payload_json.as_deref()?;
     let JournalPayload::RepositoryInstanceRecorded(repo) =
         serde_json::from_str::<JournalPayload>(json).ok()?
@@ -316,6 +312,14 @@ pub(crate) fn repository_display_name(
         .unwrap_or(trimmed);
     let clean = sanitize_single_line(base, 128);
     (!clean.is_empty()).then_some(clean)
+}
+
+pub(crate) fn repository_display_name(
+    snapshot: &CurrentFacts,
+    repo_id: evertrace_domain::ids::RepositoryId,
+) -> Option<String> {
+    let row = snapshot.other_row(&evertrace_store::repository::repository_row_id(&repo_id))?;
+    repository_display_name_from_row(row)
 }
 
 fn is_valid_closed_constraint_value(

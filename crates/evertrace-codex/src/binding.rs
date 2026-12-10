@@ -19,6 +19,10 @@ pub enum PublicWorkspace {
     PathHint(String),
 }
 
+pub fn default_workspace() -> String {
+    "@active".into()
+}
+
 impl PublicWorkspace {
     pub fn parse(value: &str) -> Result<Self, BindingError> {
         if value == "@active" {
@@ -30,9 +34,8 @@ impl PublicWorkspace {
         if let Ok(id) = WorktreeId::from_str(value) {
             return Ok(Self::Worktree(id));
         }
-        if let Some(path) = value.strip_prefix("path_hint:")
-            && valid_lexical_absolute_path(path)
-        {
+        let path = value.strip_prefix("path_hint:").unwrap_or(value);
+        if valid_lexical_absolute_path(path) {
             return Ok(Self::PathHint(path.into()));
         }
         Err(BindingError::InvalidWorkspace)
@@ -70,6 +73,7 @@ impl TransportWorkspace {
 #[serde(deny_unknown_fields)]
 pub struct CanonicalBindingCall {
     pub action: String,
+    #[serde(default = "default_workspace")]
     pub workspace: String,
     pub input: String,
     #[serde(default)]
@@ -95,7 +99,21 @@ impl CanonicalBindingCall {
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, BindingError> {
         self.validate()?;
-        serde_json::to_vec(self).map_err(|_| BindingError::InvalidCall)
+        let workspace = PublicWorkspace::parse(&self.workspace)?.canonical();
+        #[derive(Serialize)]
+        struct CanonicalRef<'a> {
+            action: &'a str,
+            workspace: &'a str,
+            input: &'a str,
+            refs: &'a [String],
+        }
+        serde_json::to_vec(&CanonicalRef {
+            action: &self.action,
+            workspace: &workspace,
+            input: &self.input,
+            refs: &self.refs,
+        })
+        .map_err(|_| BindingError::InvalidCall)
     }
 
     pub fn validate_transport(&self) -> Result<(), BindingError> {
@@ -664,17 +682,41 @@ mod tests {
             PublicWorkspace::parse(&worktree.to_string()).unwrap(),
             PublicWorkspace::Worktree(worktree)
         );
-        assert!(matches!(
-            PublicWorkspace::parse("path_hint:/workspace/project"),
-            Ok(PublicWorkspace::PathHint(_))
-        ));
+        assert_eq!(
+            PublicWorkspace::parse("path_hint:/workspace/project").unwrap(),
+            PublicWorkspace::PathHint("/workspace/project".into())
+        );
+        assert_eq!(
+            PublicWorkspace::parse("/workspace/project").unwrap(),
+            PublicWorkspace::PathHint("/workspace/project".into())
+        );
         assert!(PublicWorkspace::parse("@bound:v1:01234567890123456789012345678901").is_err());
         assert!(matches!(
             TransportWorkspace::parse("@bound:v1:01234567890123456789012345678901"),
             Ok(TransportWorkspace::BoundClaim(_))
         ));
         assert!(PublicWorkspace::parse("path_hint:relative").is_err());
+        assert!(PublicWorkspace::parse("relative/path").is_err());
+        assert!(PublicWorkspace::parse("/repo/../other").is_err());
         assert!(PublicWorkspace::parse("path_hint:/repo/../other").is_err());
+
+        let bare = CanonicalBindingCall {
+            action: "add".into(),
+            workspace: "/workspace/project".into(),
+            input: "pref".into(),
+            refs: Vec::new(),
+        };
+        let prefixed = CanonicalBindingCall {
+            workspace: "path_hint:/workspace/project".into(),
+            ..bare.clone()
+        };
+        assert_eq!(
+            bare.canonical_bytes().unwrap(),
+            prefixed.canonical_bytes().unwrap()
+        );
+        let defaulted: CanonicalBindingCall =
+            serde_json::from_str(r#"{"action":"search","input":"q"}"#).unwrap();
+        assert_eq!(defaulted.workspace, "@active");
     }
 
     #[test]

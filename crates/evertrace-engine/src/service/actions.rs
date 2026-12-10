@@ -520,6 +520,7 @@ impl McpActionService {
         };
         if anchor.task_id.is_none()
             && binding.anchor.is_some()
+            && !(action == McpServiceAction::Add && anchor.repository_id.is_some())
             && (!refs.is_empty()
                 || !matches!(action, McpServiceAction::Search | McpServiceAction::Get)
                 || input == "@due")
@@ -558,6 +559,8 @@ struct OrganizeInput {
 struct AddResultDetails {
     authorization_status: &'static str,
     proposal_created: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proposal_ref: Option<String>,
 }
 
 #[derive(Serialize)]

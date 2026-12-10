@@ -118,7 +118,7 @@ fn resolve_anchor(
             });
             if let Some(active) = active {
                 select_workspace(snapshot, active, &binding.workspace)
-            } else if standalone_search {
+            } else if standalone_search || binding.workspace != PublicWorkspace::Active {
                 explicit_anchor(snapshot, &binding.workspace)
             } else {
                 None

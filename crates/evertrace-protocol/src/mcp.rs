@@ -5,10 +5,11 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const MCP_TOOL_NAME: &str = "evertrace";
 pub const MCP_TOOL_DESCRIPTION: &str = concat!(
     "Search '; filter mode=fast|deep source=user statement=unknown scope=repo:<id> lifecycle=terminal' (1+). ",
-    "Get Work refs. Add {kind:work_annotation,choice:root|continue|switch|fork,task_id,goal,expected_task_revision?,from_task_id?,workstream?}. ",
-    "workstream:{workstream_id,expected_revision?,parent_workstream_id?,goal,target_family,hypothesis_or_failure_family,",
-    "acceptance_boundary,phase_contract:{local_goal,phase_kind,phase_label,primary_targets,entry_conditions,",
-    "acceptance_boundary,expected_state_transition}}. refs:submissions; UUIDv7; not authority."
+    "Get ref. ",
+    "Add concise durable conclusion (queued for human review) or ",
+    "{kind:work_annotation,choice:root|continue|switch|fork,task_id,goal,",
+    "expected_task_revision?,from_task_id?,workstream?}. ",
+    "workspace defaults to @active (or /abs/path, repo:<id>, wt:<id>)."
 );
 pub const MCP_STATIC_INSTRUCTIONS: &str = "When an EverTrace due cue appears, call search(@due).";
 pub const MAX_MCP_INPUT: usize = 4096;
@@ -48,10 +49,15 @@ impl std::str::FromStr for McpAction {
     }
 }
 
+fn default_workspace() -> String {
+    "@active".into()
+}
+
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpToolInput {
     pub action: McpAction,
+    #[serde(default = "default_workspace")]
     pub workspace: String,
     pub input: String,
     #[serde(default)]
@@ -92,11 +98,17 @@ pub fn tool_definition() -> Value {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["search", "get", "add", "organize"]},
-                "workspace": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "workspace": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096,
+                    "default": "@active",
+                    "description": "@active (default), /abs/path, repo:<id>, or wt:<id>"
+                },
                 "input": {"type": "string", "minLength": 1, "maxLength": MAX_MCP_INPUT},
                 "refs": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 512}, "maxItems": MAX_MCP_REFS}
             },
-            "required": ["action", "workspace", "input"],
+            "required": ["action", "input"],
             "additionalProperties": false
         }
     })
@@ -111,10 +123,15 @@ mod tests {
         let tool = tool_definition();
         assert_eq!(tool["name"], MCP_TOOL_NAME);
         assert_eq!(tool["description"], MCP_TOOL_DESCRIPTION);
+        assert_eq!(tool["inputSchema"]["required"], json!(["action", "input"]));
         assert_eq!(
-            tool["inputSchema"]["required"],
-            json!(["action", "workspace", "input"])
+            tool["inputSchema"]["properties"]["workspace"]["default"],
+            "@active"
         );
+        let omitted_ws: McpToolInput =
+            serde_json::from_str(r#"{"action":"search","input":"x"}"#).unwrap();
+        assert_eq!(omitted_ws.workspace, "@active");
+        assert!(omitted_ws.validate());
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         assert_eq!(
             tool["inputSchema"]["properties"]["input"]["maxLength"],

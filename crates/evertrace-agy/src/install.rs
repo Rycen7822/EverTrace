@@ -46,11 +46,12 @@ pub const AGY_MANAGED_RULE_MARKER: &str = "<!-- evertrace-managed-rule-v1 -->";
 const MANAGED_RULE_AGENTS_MD: &str = concat!(
     "<!-- evertrace-managed-rule-v1 -->\n",
     "# EverTrace Local Memory\n\n",
-    "Use the `evertrace` tool on MCP server `evertrace_memory` (via `call_mcp_tool`) ",
-    "for cross-session local engineering memory:\n\n",
-    "- Search past decisions, root causes, and work episodes before guessing repository history.\n",
-    "- Save durable conclusions, fixes, and preferences once verified.\n",
-    "- When an EverTrace `@due` notice is injected, check pending reminders and act on or update them.\n",
+    "Use the `evertrace` tool on MCP server `evertrace_memory` (via `call_mcp_tool`, ",
+    "`workspace` optional, defaults to `@active` or `/abs/path`):\n\n",
+    "- Search past decisions, root causes, and work episodes before guessing history.\n",
+    "- Save verified durable conclusions/preferences via `action: \"add\"` ",
+    "(concise, queued for review).\n",
+    "- On an EverTrace `@due` notice, check pending reminders and act on or update them.\n",
 );
 
 struct ManagedPluginLayout {
