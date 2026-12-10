@@ -326,6 +326,8 @@ impl AgySessionFixture {
             ended_at_us: None,
             host: Some("agy".into()),
             model_profile: None,
+            title: None,
+            is_subagent: false,
             workspace_hint,
             repository_hint: None,
             worktree_hint: None,

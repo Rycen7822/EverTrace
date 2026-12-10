@@ -60,6 +60,10 @@ pub struct AgyConversationSummary {
     pub project_id: Option<String>,
     pub parent_conversation_id: Option<String>,
     pub nesting_depth: u32,
+    pub title: Option<String>,
+    pub preview: Option<String>,
+    pub agent_name: Option<String>,
+    pub resolved_title: Option<String>,
 }
 
 impl AgyConversationSummary {
@@ -301,7 +305,12 @@ fn validate_summary_db_paths(db_path: &Path) -> Result<ValidatedSummaryDb, Summa
 /// Read-only batched reader for `<app_data_dir>/conversation_summaries.db`.
 pub struct AgySummaryReader {
     conn: Connection,
+    has_title: bool,
+    has_preview: bool,
+    has_agent_name: bool,
 }
+
+const MAX_ANCESTOR_HOPS: usize = 16;
 
 impl AgySummaryReader {
     /// Opens `<brain_root>/../conversation_summaries.db` read-only if present.
@@ -334,11 +343,45 @@ impl AgySummaryReader {
             .map_err(|_| SummaryReaderError::Database)?;
         conn.execute_batch("PRAGMA query_only = ON;")
             .map_err(|_| SummaryReaderError::Database)?;
-        Ok(Self { conn })
+        let (has_title, has_preview, has_agent_name) = Self::inspect_optional_columns(&conn);
+        Ok(Self {
+            conn,
+            has_title,
+            has_preview,
+            has_agent_name,
+        })
+    }
+
+    fn inspect_optional_columns(conn: &Connection) -> (bool, bool, bool) {
+        let Ok(mut stmt) = conn.prepare("PRAGMA table_info(conversation_summaries)") else {
+            return (false, false, false);
+        };
+        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+            return (false, false, false);
+        };
+        let (mut has_title, mut has_preview, mut has_agent_name) = (false, false, false);
+        for name in rows.flatten() {
+            match name.as_str() {
+                "title" => has_title = true,
+                "preview" => has_preview = true,
+                "agent_name" => has_agent_name = true,
+                _ => {}
+            }
+        }
+        (has_title, has_preview, has_agent_name)
     }
 
     /// Batched `conversation_id IN (...)` query over `conversation_summaries`.
     pub fn fetch_summaries(
+        &self,
+        conversation_ids: &[&str],
+    ) -> Result<BTreeMap<String, AgyConversationSummary>, SummaryReaderError> {
+        let mut results = self.fetch_summaries_raw(conversation_ids)?;
+        self.resolve_titles(&mut results)?;
+        Ok(results)
+    }
+
+    fn fetch_summaries_raw(
         &self,
         conversation_ids: &[&str],
     ) -> Result<BTreeMap<String, AgyConversationSummary>, SummaryReaderError> {
@@ -364,6 +407,77 @@ impl AgySummaryReader {
         Ok(results)
     }
 
+    fn resolve_titles(
+        &self,
+        results: &mut BTreeMap<String, AgyConversationSummary>,
+    ) -> Result<(), SummaryReaderError> {
+        let mut ancestors: BTreeMap<String, AgyConversationSummary> = BTreeMap::new();
+        let mut frontier: BTreeSet<String> = results
+            .values()
+            .filter_map(|item| item.parent_conversation_id.as_ref())
+            .filter(|id| !results.contains_key(*id))
+            .cloned()
+            .collect();
+        for _ in 0..MAX_ANCESTOR_HOPS {
+            if frontier.is_empty() {
+                break;
+            }
+            let ids: Vec<&str> = frontier.iter().map(String::as_str).collect();
+            let fetched = self.fetch_summaries_raw(&ids)?;
+            frontier.clear();
+            for (cid, summary) in fetched {
+                if let Some(parent) = &summary.parent_conversation_id
+                    && !results.contains_key(parent)
+                    && !ancestors.contains_key(parent)
+                    && parent != &cid
+                {
+                    frontier.insert(parent.clone());
+                }
+                ancestors.insert(cid, summary);
+            }
+        }
+        let resolved: Vec<(String, Option<String>)> = results
+            .iter()
+            .map(|(cid, item)| {
+                let title = if !item.has_parent_session() {
+                    item.title.clone().or_else(|| item.preview.clone())
+                } else {
+                    let mut cur = item.parent_conversation_id.as_deref();
+                    let mut root_title: Option<&str> = None;
+                    let mut visited = BTreeSet::new();
+                    visited.insert(cid.as_str());
+                    for _ in 0..MAX_ANCESTOR_HOPS {
+                        let Some(next_id) = cur else { break };
+                        if !visited.insert(next_id) {
+                            break;
+                        }
+                        let Some(node) = results.get(next_id).or_else(|| ancestors.get(next_id))
+                        else {
+                            break;
+                        };
+                        if let Some(t) = node.title.as_deref().or(node.preview.as_deref()) {
+                            root_title = Some(t);
+                        }
+                        cur = node.parent_conversation_id.as_deref();
+                    }
+                    match (root_title, item.agent_name.as_deref()) {
+                        (Some(root), Some(agent)) => Some(format!("{root} · {agent}")),
+                        (Some(root), None) => Some(root.to_owned()),
+                        (None, Some(agent)) => Some(agent.to_owned()),
+                        (None, None) => item.title.clone().or_else(|| item.preview.clone()),
+                    }
+                };
+                (cid.clone(), title)
+            })
+            .collect();
+        for (cid, title) in resolved {
+            if let Some(item) = results.get_mut(&cid) {
+                item.resolved_title = title;
+            }
+        }
+        Ok(())
+    }
+
     fn fetch_summaries_chunk(
         &self,
         chunk: &[&str],
@@ -383,13 +497,20 @@ impl AgySummaryReader {
             .map(|idx| format!("?{idx}"))
             .collect::<Vec<_>>()
             .join(",");
+        let title_col = if self.has_title { "title" } else { "''" };
+        let preview_col = if self.has_preview { "preview" } else { "''" };
+        let agent_col = if self.has_agent_name {
+            "agent_name"
+        } else {
+            "''"
+        };
         let sql = format!(
             concat!(
                 "SELECT conversation_id, workspace_uris, project_id, ",
-                "parent_conversation_id, nesting_depth ",
+                "parent_conversation_id, nesting_depth, {}, {}, {} ",
                 "FROM conversation_summaries WHERE conversation_id IN ({})"
             ),
-            placeholders
+            title_col, preview_col, agent_col, placeholders
         );
         let mut stmt = self
             .conn
@@ -417,6 +538,9 @@ impl AgySummaryReader {
                 let project_id: Option<String> = row.get(2)?;
                 let parent_id: Option<String> = row.get(3)?;
                 let nesting_depth: Option<i64> = row.get(4)?;
+                let title: Option<String> = row.get(5)?;
+                let preview: Option<String> = row.get(6)?;
+                let agent_name: Option<String> = row.get(7)?;
                 Ok(AgyConversationSummary {
                     conversation_id,
                     workspace_uris: parse_workspace_uris_json(
@@ -427,6 +551,10 @@ impl AgySummaryReader {
                     nesting_depth: nesting_depth
                         .and_then(|v| u32::try_from(v).ok())
                         .unwrap_or(0),
+                    title: non_empty(title),
+                    preview: non_empty(preview),
+                    agent_name: non_empty(agent_name),
+                    resolved_title: None,
                 })
             })
             .map_err(|_| SummaryReaderError::Database)?;
@@ -1367,6 +1495,7 @@ mod tests {
 
         let root = &summaries[CONV_A];
         assert!(!root.has_parent_session());
+        assert_eq!(root.resolved_title.as_deref(), Some("Root conv"));
         assert_eq!(
             resolve_summary_workspace_paths(root, Some(&config)),
             vec![PathBuf::from("/work/evertrace")]
@@ -1375,8 +1504,19 @@ mod tests {
         let child = &summaries[CONV_B];
         assert!(child.has_parent_session());
         assert_eq!(
+            child.resolved_title.as_deref(),
+            Some("Root conv · agy-core")
+        );
+        assert_eq!(
             resolve_summary_workspace_paths(child, Some(&config)),
             vec![PathBuf::from("/work/evertrace")]
+        );
+        // Fetching only the child must still resolve its root ancestor title.
+        let child_only = reader.fetch_summaries(&[CONV_B]).unwrap();
+        assert_eq!(child_only.len(), 1);
+        assert_eq!(
+            child_only[CONV_B].resolved_title.as_deref(),
+            Some("Root conv · agy-core")
         );
 
         assert_eq!(

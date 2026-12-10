@@ -29,6 +29,8 @@ pub(crate) struct NormalizedSessionHeader {
     pub git: SessionGit,
     pub has_parent_session: bool,
     pub parent_session: Option<String>,
+    pub title: Option<String>,
+    pub is_subagent: bool,
 }
 
 pub(crate) fn session_root_kind_for_format(format: &str) -> Option<SessionCatalogRootKind> {
@@ -262,6 +264,11 @@ pub(crate) fn read_normalized_session_header(
                 .ok_or(SessionCatalogError::Unsupported)?;
             let header = evertrace_codex::session_import::parse_session_header(name, &bytes)
                 .map_err(|_| SessionCatalogError::Unsupported)?;
+            let is_subagent = header.payload.is_subagent();
+            let title = header
+                .payload
+                .agent_label()
+                .and_then(|label| evertrace_capture::sanitize_metadata_title(&label));
             Ok(NormalizedSessionHeader {
                 id: header.payload.id,
                 session_id: header.payload.session_id,
@@ -272,6 +279,8 @@ pub(crate) fn read_normalized_session_header(
                 git: header.payload.git,
                 has_parent_session: false,
                 parent_session: None,
+                title,
+                is_subagent,
             })
         }
         SessionCatalogRootKind::PiSessions => {
@@ -281,6 +290,14 @@ pub(crate) fn read_normalized_session_header(
                 .ok_or(SessionCatalogError::Unsupported)?;
             let header = evertrace_pi::session_import::parse_session_header(name, &bytes)
                 .map_err(|_| SessionCatalogError::Unsupported)?;
+            let title = read_pi_session_title(
+                root,
+                relative,
+                identity,
+                bytes.len() as u64,
+                remaining,
+                deadline,
+            );
             Ok(NormalizedSessionHeader {
                 session_id: Some(header.id.clone()),
                 id: header.id,
@@ -291,6 +308,8 @@ pub(crate) fn read_normalized_session_header(
                 git: SessionGit::Missing,
                 has_parent_session: header.parent_session.is_some(),
                 parent_session: header.parent_session,
+                title,
+                is_subagent: false,
             })
         }
         SessionCatalogRootKind::AgySessions => {
@@ -306,9 +325,51 @@ pub(crate) fn read_normalized_session_header(
                 git: SessionGit::Missing,
                 has_parent_session: false,
                 parent_session: None,
+                title: None,
+                is_subagent: false,
             })
         }
     }
+}
+
+const PI_TITLE_HEAD_BYTES: usize = 64 * 1024;
+const PI_TITLE_TAIL_BYTES: usize = 16 * 1024;
+
+fn read_pi_session_title(
+    root: &ConfinedRoot,
+    relative: &Path,
+    identity: ConfinedFileIdentity,
+    after_header_offset: u64,
+    remaining: &mut usize,
+    deadline: Instant,
+) -> Option<String> {
+    if *remaining == 0 || after_header_offset >= identity.size {
+        return None;
+    }
+    let head_cap = (*remaining).min(PI_TITLE_HEAD_BYTES);
+    let head = root
+        .read_range(relative, identity, after_header_offset, head_cap, deadline)
+        .ok()?;
+    *remaining = remaining.saturating_sub(head.bytes.len());
+    let (head_name, first_user) =
+        evertrace_pi::session_import::parse_pi_title_from_jsonl_chunk(&head.bytes);
+    let head_end = after_header_offset.saturating_add(head.bytes.len() as u64);
+    let mut final_name = head_name;
+    if final_name.is_none() && head_end < identity.size && *remaining > 0 {
+        let tail_cap = (*remaining).min(PI_TITLE_TAIL_BYTES);
+        let tail_offset = identity.size.saturating_sub(tail_cap as u64).max(head_end);
+        if tail_offset < identity.size
+            && let Ok(tail) = root.read_range(relative, identity, tail_offset, tail_cap, deadline)
+        {
+            *remaining = remaining.saturating_sub(tail.bytes.len());
+            let (tail_name, _) =
+                evertrace_pi::session_import::parse_pi_title_from_jsonl_chunk(&tail.bytes);
+            final_name = tail_name;
+        }
+    }
+    final_name
+        .or(first_user)
+        .and_then(|raw| evertrace_capture::sanitize_metadata_title(&raw))
 }
 
 fn agy_first_step_timestamp_str(bytes: &[u8]) -> Option<String> {

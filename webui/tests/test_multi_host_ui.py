@@ -617,6 +617,68 @@ class MultiHostUiTests(unittest.TestCase):
         self.assertEqual(turn["role"], "assistant")
         self.assertEqual(turn["text"], "Done")
 
+    def test_source_catalog_titles_and_include_subagents_filter(self):
+        from evertrace_web.backend import BackendError, normalize_source_query
+        from evertrace_web.sources import _source_entry
+
+        self.assertEqual(normalize_source_query(None)["include_subagents"], False)
+        self.assertEqual(normalize_source_query({"include_subagents": True})["include_subagents"], True)
+        with self.assertRaises(BackendError):
+            normalize_source_query({"include_subagents": "yes"})
+
+        base_record = {
+            "key": "session-agy:001dbc6c",
+            "session_id": "001dbc6c-cf8f-44ea-aaa2-19f6601006b7",
+            "source_instance_id": "session-agy:001dbc6c-cf8f-44ea-aaa2-19f6601006b7",
+            "catalog_revision": 1,
+            "source_revision": "a" * 64,
+            "metadata_state": "indexed",
+            "body_state": "not_imported",
+            "access_decision": None,
+            "workspace_resolution_kind": "repository",
+            "resolved_repository_id": None,
+            "resolved_worktree_id": None,
+            "prospective_repository_id": None,
+            "prospective_worktree_id": None,
+            "selection_basis": "catalogue",
+            "repository_read_restrictions": None,
+            "workspace_hint": "/home/xu/project/harness/EverTrace",
+            "title": "EverTrace开发 · browser",
+            "is_subagent": True,
+            "source_format": "agy_transcript_jsonl_v1",
+            "started_at_us": 1_796_700_000_000_000,
+            "ended_at_us": None,
+            "file_size": 120_000,
+            "observed_end": None,
+            "record_start": None,
+            "origin_closed": None,
+            "archived_through": None,
+            "earlier_through": None,
+            "job_id": None,
+            "job_state": None,
+        }
+        entry = _source_entry(base_record)
+        app = App(None, "127.0.0.1:8765")
+        list_html = app.templates.get_template("source_catalog.html").render(
+            groups=[{"session_id": entry["session_id"], "entries": [entry]}],
+            state="ready",
+        )
+        self.assertIn("EverTrace开发 · browser", list_html)
+        self.assertIn("AGY · 子会话 · EverTrace", list_html)
+        detail_html = app.templates.get_template("source_catalog_detail.html").render(
+            item=entry, timeline=None, page_limit=12
+        )
+        self.assertIn("<h2>EverTrace开发 · browser", detail_html)
+        self.assertIn("AGY · 子会话", detail_html)
+
+        fallback_entry = _source_entry({**base_record, "title": None, "is_subagent": False})
+        fallback_html = app.templates.get_template("source_catalog.html").render(
+            groups=[{"session_id": fallback_entry["session_id"], "entries": [fallback_entry]}],
+            state="ready",
+        )
+        self.assertIn(">EverTrace</span>", fallback_html)
+        self.assertNotIn("子会话", fallback_html)
+
 
 if __name__ == "__main__":
     unittest.main()

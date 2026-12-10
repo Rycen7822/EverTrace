@@ -1,7 +1,8 @@
 {% if item %}
 {% set sid = item.get('short_session_id') or item.session_id|short_ref %}
 {% set host_label = item.get('host_label') or '来源' %}
-{% set heading = item.get('project_name') or ('会话 ' ~ sid) %}
+{% set session_title = item.get('title') %}
+{% set heading = session_title or item.get('project_name') or ('会话 ' ~ sid) %}
 {% set body_tone = item.get('body_tone', 'muted') %}
 {% set time_label = item.get('time_range_label') %}
 {% set size_label = item.get('size_label') or (item.file_size|human_bytes if item.get('file_size') is not none else none) %}
@@ -10,9 +11,10 @@
 {% set can_revoke = item.get('can_revoke_access', false) %}
 <div class="source-catalog-detail">
 <div class="source-detail-head">
-  <h2>{{ heading }} <span class="source-host-label">{{ host_label }}</span></h2>
+  <h2>{{ heading }} <span class="source-host-label">{{ host_label }}{% if item.get('is_subagent') %} · 子会话{% endif %}</span></h2>
   <p class="muted source-subtitle">
     <span class="source-status source-status-{{ body_tone }}">{{ item.body_label }}</span>
+    {%- if session_title and item.get('project_name') %} · {{ item.project_name }}{% endif -%}
     {%- if time_label %} · {{ time_label }}{% endif -%}
     {%- if size_label %} · <span title="{{ item.file_size }} 字节">{{ size_label }}</span>{% endif %}
     · <span class="mono-inline" title="{{ item.session_id }}">{{ sid }}</span>

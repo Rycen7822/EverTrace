@@ -1070,7 +1070,8 @@ select {
   font-size: var(--text-meta);
 }
 .source-filter input[type="search"]:focus { outline: none; border-bottom-color: var(--accent); }
-.source-filter-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.source-filter-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.source-filter-checks { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 .source-filter-check { display: flex; align-items: center; gap: 6px; font-size: var(--text-caption); color: var(--muted); cursor: pointer; }
 .source-filter-check input { margin: 0; }
 .source-filter-clear { padding: 0; font-size: var(--text-caption); }

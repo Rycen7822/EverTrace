@@ -1521,6 +1521,8 @@ async fn repository_pending_revokes_target_producers_and_rejects_successors() {
         ended_at_us: None,
         host: None,
         model_profile: None,
+        title: None,
+        is_subagent: false,
         workspace_hint: Some(path.clone()),
         repository_hint: None,
         worktree_hint: None,

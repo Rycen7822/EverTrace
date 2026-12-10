@@ -51,7 +51,7 @@ let episodeSeq = 0;
 let lastSystemOverviewAt = 0;
 const SYSTEM_OVERVIEW_MIN_INTERVAL_MS = 30000;
 let search = null;
-let sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false };
+let sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false, include_subagents: false };
 const directory = {
   query: { parent: null, name: "" },
   after: null,
@@ -142,7 +142,7 @@ function closed(text, broadcast = false) {
   $("search-form").reset();
   $("search-open").disabled = true;
   restoreSourceControls = false;
-  sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false };
+  sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false, include_subagents: false };
   $("source-session").value = "";
   $("source-unassigned").checked = false;
   cancel();
@@ -1574,6 +1574,7 @@ async function readCatalogue(controller, { background = false, retried = false, 
   if (restoreSourceControls) {
     $("source-session").value = page.query.session_id || "";
     $("source-unassigned").checked = page.query.unassigned_only;
+    $("source-subagents").checked = Boolean(page.query.include_subagents);
     restoreSourceControls = false;
   }
   updateListHtml(page.html, listScroll);
@@ -1631,6 +1632,7 @@ async function readCatalogue(controller, { background = false, retried = false, 
   const conditions = [];
   if (page.query.session_id) conditions.push("会话 " + page.query.session_id);
   if (page.query.unassigned_only) conditions.push("未归属项目");
+  if (page.query.include_subagents) conditions.push("含子会话");
   $("source-picked").textContent = conditions.length ? "已筛选：" + conditions.join(" · ") : "";
   $("source-clear").hidden = conditions.length === 0;
   updateListPager();
@@ -1688,16 +1690,19 @@ $("source-filter").onsubmit = (event) => {
     session_id: parseSessionFilterInput(value),
     source_instance_id: null,
     unassigned_only: $("source-unassigned").checked,
+    include_subagents: $("source-subagents").checked,
   });
 };
 $("source-unassigned").onchange = () => $("source-filter").requestSubmit();
+$("source-subagents").onchange = () => $("source-filter").requestSubmit();
 $("source-session").addEventListener("search", (event) => {
   if (!event.target.value) $("source-filter").requestSubmit();
 });
 $("source-clear").onclick = () => {
   $("source-session").value = "";
   $("source-unassigned").checked = false;
-  changeSourceQuery({ session_id: null, source_instance_id: null, unassigned_only: false });
+  $("source-subagents").checked = false;
+  changeSourceQuery({ session_id: null, source_instance_id: null, unassigned_only: false, include_subagents: false });
 };
 $("proposal-history-lookup").onsubmit = (event) => {
   event.preventDefault();

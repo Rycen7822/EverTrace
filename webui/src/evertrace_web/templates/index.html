@@ -168,7 +168,10 @@
                 <input id="source-session" type="search" maxlength="512" autocomplete="off" spellcheck="false"
                   placeholder="输入完整会话 ID 查找" aria-label="输入完整会话 ID 查找" />
                 <div class="source-filter-row">
-                  <label class="source-filter-check"><input id="source-unassigned" type="checkbox" /> 仅看未归属项目</label>
+                  <div class="source-filter-checks">
+                    <label class="source-filter-check"><input id="source-unassigned" type="checkbox" /> 仅看未归属项目</label>
+                    <label class="source-filter-check"><input id="source-subagents" type="checkbox" /> 显示子会话</label>
+                  </div>
                   <button id="source-clear" class="text-action source-filter-clear" type="button" hidden>清除筛选</button>
                 </div>
                 <p id="source-picked" class="muted"></p>

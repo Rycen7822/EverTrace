@@ -55,6 +55,8 @@ pub struct SourceCatalogQuery {
     pub session_id: Option<String>,
     pub source_instance_id: Option<String>,
     pub unassigned_only: bool,
+    #[serde(default)]
+    pub include_subagents: bool,
 }
 
 impl SourceCatalogQuery {
@@ -110,6 +112,10 @@ pub struct SourceCatalogEntry {
     pub repository_read_restrictions: Option<Vec<RepositoryId>>,
     /// Catalogued hints, never assignment or read authority.
     pub workspace_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub is_subagent: bool,
     pub source_format: String,
     pub started_at_us: Option<i64>,
     pub ended_at_us: Option<i64>,
@@ -135,6 +141,7 @@ impl SourceCatalogEntry {
             && self.catalog_revision > 0
             && text(&self.source_format, 512)
             && self.workspace_hint.as_ref().is_none_or(|v| text(v, 4096))
+            && self.title.as_ref().is_none_or(|v| text(v, 256))
             && self.started_at_us.is_none_or(|v| v >= 0)
             && self.ended_at_us.is_none_or(|v| v >= 0)
             && self.observed_end.is_some() == self.origin_closed.is_some()

@@ -256,6 +256,8 @@ impl StoreState {
             selection_basis,
             repository_read_restrictions: metadata.repository_read_restrictions.clone(),
             workspace_hint: metadata.workspace_hint.clone(),
+            title: metadata.title.clone(),
+            is_subagent: metadata.is_subagent,
             source_format: metadata.source_format.clone(),
             started_at_us: metadata.started_at_us,
             ended_at_us: metadata.ended_at_us,
@@ -335,11 +337,15 @@ impl StoreState {
                 task_sources.insert(observation.source_instance_id.as_str().to_owned());
             }
         }
+        let hide_subagents = !query.include_subagents
+            && query.session_id.is_none()
+            && query.source_instance_id.is_none();
         let catalogue_matches = |current: &crate::SessionImportCurrent| {
-            query
-                .session_id
-                .as_ref()
-                .is_none_or(|id| id == &current.session_id)
+            (!hide_subagents || !current.metadata.is_subagent)
+                && query
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|id| id == &current.session_id)
                 && query
                     .source_instance_id
                     .as_ref()
@@ -468,5 +474,127 @@ impl StoreState {
         }
         page.matching_count = Some(matching_count);
         Ok(O::Page(Box::new(page)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        MetadataState, SessionBodyState, SessionImportCurrent, SessionMetadata,
+        WorkspaceResolutionKind,
+    };
+    use evertrace_domain::evidence::SourceRevision;
+    use std::sync::atomic::AtomicBool;
+
+    fn sample_session(
+        session_id: &str,
+        source_instance: &str,
+        title: Option<&str>,
+        is_subagent: bool,
+    ) -> SessionImportCurrent {
+        SessionImportCurrent {
+            session_id: session_id.into(),
+            source_instance_id: Some(source_instance.into()),
+            revision: 1,
+            metadata: SessionMetadata {
+                source_path: format!("{session_id}/transcript.jsonl"),
+                source_format: "agy_transcript_jsonl_v1".into(),
+                started_at_us: Some(1_000),
+                ended_at_us: None,
+                host: Some("agy".into()),
+                model_profile: None,
+                title: title.map(ToOwned::to_owned),
+                is_subagent,
+                workspace_hint: Some("/work/EverTrace".into()),
+                repository_hint: None,
+                worktree_hint: None,
+                workspace_resolution_kind: WorkspaceResolutionKind::NonRepository,
+                resolved_repository_instance_id: None,
+                resolved_worktree_instance_id: None,
+                repository_read_restrictions: None,
+                prospective_origin: None,
+                file_size: 128,
+                file_mtime_us: 1_000,
+                source_fingerprint: evertrace_capture::CasDigest::for_protected_bytes(
+                    source_instance.as_bytes(),
+                )
+                .to_string(),
+                source_revision: SourceRevision::parse("rev-1").unwrap(),
+                parser_version: crate::SESSION_METADATA_PARSER_VERSION,
+                metadata_state: MetadataState::Indexed,
+            },
+            access_decision: None,
+            body_state: SessionBodyState::NotImported,
+            source_event_seq: 1,
+        }
+    }
+
+    #[test]
+    fn source_metadata_hides_subagents_by_default_and_allows_toggle_or_exact_lookup() {
+        let mut state = StoreState::default();
+        let main = sample_session(
+            "sess-main",
+            "session-agy:sess-main",
+            Some("Main Title"),
+            false,
+        );
+        let sub = sample_session(
+            "sess-sub",
+            "session-agy:sess-sub",
+            Some("Main Title · browser"),
+            true,
+        );
+        state.session_imports.insert(main.source_instance(), main);
+        state.session_imports.insert(sub.source_instance(), sub);
+
+        let cancel = AtomicBool::new(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        let default_query = SourceCatalogQuery::default();
+        let evertrace_domain::query::MetadataReadOutcome::Page(default_page) = state
+            .source_metadata(&default_query, None, 16, &cancel, deadline)
+            .unwrap()
+        else {
+            panic!("expected page");
+        };
+        assert_eq!(default_page.matching_count, Some(1));
+        assert_eq!(default_page.records.len(), 1);
+        assert_eq!(default_page.records[0].session_id, "sess-main");
+        assert_eq!(default_page.records[0].title.as_deref(), Some("Main Title"));
+        assert!(!default_page.records[0].is_subagent);
+
+        let with_sub_query = SourceCatalogQuery {
+            include_subagents: true,
+            ..SourceCatalogQuery::default()
+        };
+        let evertrace_domain::query::MetadataReadOutcome::Page(all_page) = state
+            .source_metadata(&with_sub_query, None, 16, &cancel, deadline)
+            .unwrap()
+        else {
+            panic!("expected page");
+        };
+        assert_eq!(all_page.matching_count, Some(2));
+        assert_eq!(all_page.records.len(), 2);
+        assert!(
+            all_page
+                .records
+                .iter()
+                .any(|r| r.is_subagent && r.title.as_deref() == Some("Main Title · browser"))
+        );
+
+        let exact_sub_query = SourceCatalogQuery {
+            session_id: Some("sess-sub".into()),
+            ..SourceCatalogQuery::default()
+        };
+        let evertrace_domain::query::MetadataReadOutcome::Page(exact_page) = state
+            .source_metadata(&exact_sub_query, None, 16, &cancel, deadline)
+            .unwrap()
+        else {
+            panic!("expected page");
+        };
+        assert_eq!(exact_page.matching_count, Some(1));
+        assert_eq!(exact_page.records.len(), 1);
+        assert_eq!(exact_page.records[0].session_id, "sess-sub");
     }
 }

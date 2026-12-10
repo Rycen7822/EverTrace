@@ -295,6 +295,80 @@ pub fn pi_record_source_timestamp(bytes: &[u8]) -> Option<ParsedSourceTimestamp>
         .and_then(|wrapper| wrapper.0)
 }
 
+/// Extracts `(latest_session_info_name, first_user_message_text)` from a bounded Pi JSONL slice.
+/// Partial leading/trailing lines from arbitrary byte windows are skipped safely.
+pub fn parse_pi_title_from_jsonl_chunk(bytes: &[u8]) -> (Option<String>, Option<String>) {
+    let mut session_info_name: Option<String> = None;
+    let mut first_user_text: Option<String> = None;
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() || line[0] != b'{' {
+            continue;
+        }
+        let maybe_info = line.windows(12).any(|w| w == b"session_info");
+        let maybe_user = first_user_text.is_none() && line.windows(4).any(|w| w == b"user");
+        if !maybe_info && !maybe_user {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(record_type) = value.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        match record_type {
+            "session_info" => {
+                if let Some(name) = value
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    session_info_name = Some(name.to_owned());
+                }
+            }
+            "message" if first_user_text.is_none() => {
+                let Some(message) = value.get("message") else {
+                    continue;
+                };
+                if message.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+                    continue;
+                }
+                if let Some(text) = extract_pi_message_text(message.get("content")) {
+                    first_user_text = Some(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    (session_info_name, first_user_text)
+}
+
+fn extract_pi_message_text(content: Option<&serde_json::Value>) -> Option<String> {
+    match content? {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                let kind = item.get("type").and_then(serde_json::Value::as_str);
+                if matches!(kind, Some("text" | "input_text") | None)
+                    && let Some(text) = item
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    return Some(text.to_owned());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn strict_lexical_absolute_path(value: &str) -> bool {
     normalize_lexical_absolute(value).is_some()
 }
@@ -503,6 +577,33 @@ mod tests {
                 br#"{"type":"message","timestamp":"2026-12-08T09:00:00Z","message":{bad"#
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_pi_title_from_jsonl_chunk_extracts_session_info_and_first_user_safely() {
+        let chunk = concat!(
+            "truncated-leading-fragment\"}\n",
+            r#"{"type":"model_change","id":"m1"}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":"ignored"}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"First prompt"}]}}"#,
+            "\n",
+            r#"{"type":"session_info","name":"Renamed Session"}"#,
+            "\n",
+            "{\"type\":\"truncated-tail"
+        );
+        assert_eq!(
+            parse_pi_title_from_jsonl_chunk(chunk.as_bytes()),
+            (Some("Renamed Session".into()), Some("First prompt".into()))
+        );
+
+        let user_only =
+            br#"{"type":"message","message":{"role":"user","content":"Plain string prompt"}}"#;
+        assert_eq!(
+            parse_pi_title_from_jsonl_chunk(user_only),
+            (None, Some("Plain string prompt".into()))
         );
     }
 }

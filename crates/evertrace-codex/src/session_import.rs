@@ -1,7 +1,18 @@
+use rusqlite::{Connection, OpenFlags, params_from_iter};
 use serde::Deserialize;
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
 
 pub const MAX_RECORD_BYTES: usize = 64 * 1024;
+const MAX_SESSION_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+const STATE_DB_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+const STATE_DB_BATCH_SIZE: usize = 200;
 
 pub fn namespace_from_header(
     call: &evertrace_domain::evidence::SourceLocalNativeCall,
@@ -108,6 +119,252 @@ pub struct SessionMetaPayload {
     pub model_provider: Option<String>,
     #[serde(default, deserialize_with = "deserialize_session_git")]
     pub git: SessionGit,
+    #[serde(default)]
+    pub source: Option<serde_json::Value>,
+    #[serde(default)]
+    pub thread_source: Option<String>,
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub agent_nickname: Option<String>,
+    #[serde(default)]
+    pub agent_role: Option<String>,
+}
+
+impl SessionMetaPayload {
+    pub fn is_subagent(&self) -> bool {
+        self.thread_source.as_deref() == Some("subagent")
+            || self
+                .parent_thread_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+            || self.source.as_ref().is_some_and(json_source_is_subagent)
+    }
+
+    pub fn agent_label(&self) -> Option<String> {
+        format_agent_label(self.agent_nickname.as_deref(), self.agent_role.as_deref())
+    }
+}
+
+fn json_source_is_subagent(value: &serde_json::Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.contains_key("subagent"))
+        || value
+            .as_str()
+            .is_some_and(|raw| raw == "subagent" || raw.contains("\"subagent\""))
+}
+
+fn format_agent_label(nickname: Option<&str>, role: Option<&str>) -> Option<String> {
+    let nick = nickname.map(str::trim).filter(|s| !s.is_empty());
+    let role = role.map(str::trim).filter(|s| !s.is_empty());
+    match (nick, role) {
+        (Some(n), Some(r)) if !n.eq_ignore_ascii_case(r) => Some(format!("{n} ({r})")),
+        (Some(n), _) => Some(n.to_owned()),
+        (None, Some(r)) => Some(r.to_owned()),
+        (None, None) => None,
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CodexThreadTitle {
+    pub title: Option<String>,
+    pub is_subagent: bool,
+}
+
+fn own_regular_nofollow(path: &Path, uid: u32) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.uid() != uid {
+        return None;
+    }
+    Some(meta)
+}
+
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+/// Best-effort read-only lookup of Codex thread titles and subagent flags from
+/// `<sessions_root>/../session_index.jsonl` and `<sessions_root>/../state_5.sqlite`.
+/// Display-only metadata; never grants trust, workspace, or import authority.
+pub fn fetch_codex_thread_titles(
+    sessions_root: &Path,
+    thread_ids: &[&str],
+) -> BTreeMap<String, CodexThreadTitle> {
+    let mut results = BTreeMap::new();
+    let wanted: BTreeSet<&str> = thread_ids
+        .iter()
+        .copied()
+        .filter(|id| native_uuid(id))
+        .collect();
+    let (Some(codex_home), Ok(uid)) = (sessions_root.parent(), crate::install::current_uid())
+    else {
+        return results;
+    };
+    if wanted.is_empty() {
+        return results;
+    }
+    let explicit_names = load_codex_session_index_names(codex_home, uid, &wanted);
+    for (id, name) in &explicit_names {
+        results.insert(
+            id.clone(),
+            CodexThreadTitle {
+                title: Some(name.clone()),
+                is_subagent: false,
+            },
+        );
+    }
+    load_codex_state_db_titles(codex_home, uid, &wanted, &explicit_names, &mut results);
+    results
+}
+
+fn load_codex_session_index_names(
+    codex_home: &Path,
+    uid: u32,
+    wanted: &BTreeSet<&str>,
+) -> BTreeMap<String, String> {
+    #[derive(Deserialize)]
+    struct IndexLine {
+        id: Option<String>,
+        thread_name: Option<String>,
+    }
+    let mut names = BTreeMap::new();
+    let index_path = codex_home.join("session_index.jsonl");
+    let Some(meta) = own_regular_nofollow(&index_path, uid) else {
+        return names;
+    };
+    if meta.len() > MAX_SESSION_INDEX_BYTES {
+        return names;
+    }
+    let Ok(file) = fs::File::open(&index_path) else {
+        return names;
+    };
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(parsed) = serde_json::from_str::<IndexLine>(&line) else {
+            continue;
+        };
+        if let (Some(id), Some(name)) = (parsed.id, non_empty_trimmed(parsed.thread_name))
+            && wanted.contains(id.as_str())
+        {
+            names.insert(id, name);
+        }
+    }
+    names
+}
+
+fn load_codex_state_db_titles(
+    codex_home: &Path,
+    uid: u32,
+    wanted: &BTreeSet<&str>,
+    explicit_names: &BTreeMap<String, String>,
+    results: &mut BTreeMap<String, CodexThreadTitle>,
+) {
+    let db_path = codex_home.join("state_5.sqlite");
+    if own_regular_nofollow(&db_path, uid).is_none() {
+        return;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    ) else {
+        return;
+    };
+    if conn.busy_timeout(STATE_DB_BUSY_TIMEOUT).is_err()
+        || conn.execute_batch("PRAGMA query_only = ON;").is_err()
+    {
+        return;
+    }
+    let cols = inspect_codex_threads_columns(&conn);
+    if !cols.contains("id") {
+        return;
+    }
+    let col_or_empty = |name: &str| {
+        if cols.contains(name) {
+            format!("COALESCE({name}, '')")
+        } else {
+            "''".to_owned()
+        }
+    };
+    let wanted_vec: Vec<&str> = wanted.iter().copied().collect();
+    for chunk in wanted_vec.chunks(STATE_DB_BATCH_SIZE) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, {}, {}, {}, {}, {}, {}, {} FROM threads WHERE id IN ({placeholders})",
+            col_or_empty("name"),
+            col_or_empty("title"),
+            col_or_empty("first_user_message"),
+            col_or_empty("agent_nickname"),
+            col_or_empty("agent_role"),
+            col_or_empty("thread_source"),
+            col_or_empty("source"),
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            break;
+        };
+        let Ok(rows) = stmt.query_map(params_from_iter(chunk.iter().copied()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        }) else {
+            break;
+        };
+        for (id, name, title, first_msg, nick, role, thread_source, source) in rows.flatten() {
+            let is_subagent = thread_source.trim() == "subagent" || source.contains("\"subagent\"");
+            let explicit = explicit_names
+                .get(&id)
+                .cloned()
+                .or_else(|| non_empty_trimmed(Some(name)));
+            let fallback =
+                non_empty_trimmed(Some(title)).or_else(|| non_empty_trimmed(Some(first_msg)));
+            let agent = format_agent_label(
+                non_empty_trimmed(Some(nick)).as_deref(),
+                non_empty_trimmed(Some(role)).as_deref(),
+            );
+            let final_title = match (explicit, fallback, is_subagent, agent) {
+                (Some(t), _, _, _) => Some(t),
+                (None, Some(t), true, Some(a)) => Some(format!("{a} · {t}")),
+                (None, Some(t), _, _) => Some(t),
+                (None, None, true, Some(a)) => Some(a),
+                _ => None,
+            };
+            results.insert(
+                id,
+                CodexThreadTitle {
+                    title: final_title,
+                    is_subagent,
+                },
+            );
+        }
+    }
+}
+
+fn inspect_codex_threads_columns(conn: &Connection) -> BTreeSet<String> {
+    let mut cols = BTreeSet::new();
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(threads)") else {
+        return cols;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return cols;
+    };
+    for name in rows.flatten() {
+        cols.insert(name);
+    }
+    cols
 }
 
 #[derive(Default)]
@@ -235,5 +492,103 @@ mod tests {
         value["payload"]["undeclared_native_field"] = serde_json::json!(true);
         let parsed = parse_session_header(&name, &serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(parsed.payload.cwd.as_deref(), Some("/original-workspace"));
+        assert!(!parsed.payload.is_subagent());
+    }
+
+    #[test]
+    fn codex_subagent_detection_and_title_lookup_prefer_index_then_state_db() {
+        let id_main = "019d0000-0000-7000-8000-0000000000b1";
+        let id_sub = "019d0000-0000-7000-8000-0000000000b2";
+        let sub_name = format!("rollout-2026-10-18T00-00-00-{id_sub}.jsonl");
+        let sub_header = serde_json::json!({
+            "timestamp": "2026-10-18T00:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": id_sub,
+                "session_id": id_sub,
+                "thread_source": "subagent",
+                "source": {"subagent": {"thread_spawn": {"parent_thread_id": id_main}}},
+                "agent_nickname": "Turing",
+                "agent_role": "explorer"
+            }
+        });
+        let parsed =
+            parse_session_header(&sub_name, &serde_json::to_vec(&sub_header).unwrap()).unwrap();
+        assert!(parsed.payload.is_subagent());
+        assert_eq!(
+            parsed.payload.agent_label().as_deref(),
+            Some("Turing (explorer)")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            dir.path().join("session_index.jsonl"),
+            format!(
+                "{{\"id\":\"{id_main}\",\"thread_name\":\"Old Name\"}}\n\
+                 {{\"id\":\"{id_main}\",\"thread_name\":\"Explicit Index Title\"}}\n"
+            ),
+        )
+        .unwrap();
+        let conn = Connection::open(dir.path().join("state_5.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                title TEXT NOT NULL DEFAULT '',
+                first_user_message TEXT NOT NULL DEFAULT '',
+                agent_nickname TEXT,
+                agent_role TEXT,
+                thread_source TEXT,
+                source TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            (
+                id_main,
+                "DB Name",
+                "DB Title",
+                "First",
+                None::<&str>,
+                None::<&str>,
+                "user",
+                "cli",
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            (
+                id_sub,
+                None::<&str>,
+                "Investigate perf",
+                "Investigate perf",
+                Some("Turing"),
+                Some("explorer"),
+                "subagent",
+                r#"{"subagent":{"thread_spawn":{}}}"#,
+            ),
+        )
+        .unwrap();
+        drop(conn);
+
+        let titles = fetch_codex_thread_titles(&sessions, &[id_main, id_sub]);
+        assert_eq!(
+            titles.get(id_main),
+            Some(&CodexThreadTitle {
+                title: Some("Explicit Index Title".into()),
+                is_subagent: false,
+            })
+        );
+        assert_eq!(
+            titles.get(id_sub),
+            Some(&CodexThreadTitle {
+                title: Some("Turing (explorer) · Investigate perf".into()),
+                is_subagent: true,
+            })
+        );
     }
 }

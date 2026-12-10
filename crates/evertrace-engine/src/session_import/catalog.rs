@@ -1354,6 +1354,9 @@ impl SessionCatalogService {
                 && old.metadata.resolved_worktree_instance_id
                     == item.metadata.resolved_worktree_instance_id
                 && old.metadata.metadata_state == item.metadata.metadata_state
+                && old.metadata.title == item.metadata.title
+                && old.metadata.is_subagent == item.metadata.is_subagent
+                && old.metadata.parser_version == item.metadata.parser_version
             {
                 let location = cached_workspace_location(
                     &mut next_cursor.workspace_locations,
@@ -1888,9 +1891,12 @@ impl CatalogPage {
             has_more: false,
             unavailable: false,
         };
-        let result = reader.read_header(PathBuf::from(relative), identity);
+        let mut result = reader.read_header(PathBuf::from(relative), identity);
         self.remaining.max_metadata_bytes -= reader.read_bytes;
-        if let Ok(ref session) = result {
+        if let Ok(ref mut session) = result {
+            if self.root_kind == SessionCatalogRootKind::CodexSessions {
+                enrich_codex_titles(std::slice::from_mut(session), &self.root_path);
+            }
             self.identities
                 .insert(session.metadata.source_path.clone(), identity);
         }
@@ -2418,7 +2424,11 @@ fn reconcile_same_revision_item(
 impl CatalogReader<'_> {
     fn walk(&mut self) -> Result<(), SessionCatalogError> {
         match self.root_kind {
-            SessionCatalogRootKind::CodexSessions => self.walk_codex(),
+            SessionCatalogRootKind::CodexSessions => {
+                self.walk_codex()?;
+                enrich_codex_titles(&mut self.sessions, self.root_path);
+                Ok(())
+            }
             SessionCatalogRootKind::PiSessions => self.walk_pi(),
             SessionCatalogRootKind::AgySessions => self.walk_agy(),
         }
@@ -2745,49 +2755,50 @@ impl CatalogReader<'_> {
                     .map(|(_, has_parent)| *has_parent)
             })
             .flatten();
-        let cached_header =
-            self.current_sessions.and_then(|current| {
-                let old = current_catalog_source_by_ids(current, &session_id, &source_instance_id)?;
-                if old.metadata.source_format != expected_format
-                    || old.metadata.parser_version != 1
-                    || old.metadata.started_at_us.is_none()
-                    || old.metadata.source_path != relative_str.as_ref()
-                    || old.metadata.file_size != identity.size
-                    || old.metadata.file_mtime_us != file_mtime_us
-                    || old.metadata.source_fingerprint != fp
-                {
-                    return None;
+        let cached_header = self.current_sessions.and_then(|current| {
+            let old = current_catalog_source_by_ids(current, &session_id, &source_instance_id)?;
+            if old.metadata.source_format != expected_format
+                || old.metadata.parser_version != evertrace_store::SESSION_METADATA_PARSER_VERSION
+                || old.metadata.started_at_us.is_none()
+                || old.metadata.source_path != relative_str.as_ref()
+                || old.metadata.file_size != identity.size
+                || old.metadata.file_mtime_us != file_mtime_us
+                || old.metadata.source_fingerprint != fp
+            {
+                return None;
+            }
+            let reusable = match self.root_kind {
+                SessionCatalogRootKind::AgySessions => true,
+                SessionCatalogRootKind::PiSessions => {
+                    old.metadata.workspace_hint.is_some() && pi_cached_has_parent.is_some()
                 }
-                let reusable =
-                    match self.root_kind {
-                        SessionCatalogRootKind::AgySessions => true,
-                        SessionCatalogRootKind::PiSessions => {
-                            old.metadata.workspace_hint.is_some() && pi_cached_has_parent.is_some()
+                SessionCatalogRootKind::CodexSessions => {
+                    old.metadata.workspace_hint.is_some()
+                        && match old.metadata.workspace_resolution_kind {
+                            WorkspaceResolutionKind::Repository => {
+                                old.metadata
+                                    .resolved_repository_instance_id
+                                    .is_some_and(|id| {
+                                        self.repositories.repositories.contains_key(&id)
+                                    })
+                                    && old.metadata.resolved_worktree_instance_id.is_some_and(
+                                        |id| self.repositories.worktrees.contains_key(&id),
+                                    )
+                            }
+                            WorkspaceResolutionKind::Ambiguous => {
+                                !has_matching_snapshot_for_source(
+                                    self.repositories,
+                                    &source_instance_id,
+                                    old.metadata.started_at_us,
+                                )
+                            }
+                            WorkspaceResolutionKind::Unavailable
+                            | WorkspaceResolutionKind::NonRepository => false,
                         }
-                        SessionCatalogRootKind::CodexSessions => {
-                            old.metadata.workspace_hint.is_some()
-                                && match old.metadata.workspace_resolution_kind {
-                                    WorkspaceResolutionKind::Repository => {
-                                        old.metadata.resolved_repository_instance_id.is_some_and(
-                                            |id| self.repositories.repositories.contains_key(&id),
-                                        ) && old.metadata.resolved_worktree_instance_id.is_some_and(
-                                            |id| self.repositories.worktrees.contains_key(&id),
-                                        )
-                                    }
-                                    WorkspaceResolutionKind::Ambiguous => {
-                                        !has_matching_snapshot_for_source(
-                                            self.repositories,
-                                            &source_instance_id,
-                                            old.metadata.started_at_us,
-                                        )
-                                    }
-                                    WorkspaceResolutionKind::Unavailable
-                                    | WorkspaceResolutionKind::NonRepository => false,
-                                }
-                        }
-                    };
-                reusable.then(|| old)
-            });
+                }
+            };
+            reusable.then(|| old)
+        });
         let (
             fingerprint_str,
             started_at_us,
@@ -2796,6 +2807,8 @@ impl CatalogReader<'_> {
             header_cwd,
             header_git,
             header_has_parent,
+            header_title,
+            header_is_subagent,
             cached_codex_resolution,
         ) = if let Some(old) = cached_header {
             let codex_res = (self.root_kind == SessionCatalogRootKind::CodexSessions).then_some((
@@ -2811,6 +2824,8 @@ impl CatalogReader<'_> {
                 old.metadata.workspace_hint.clone(),
                 evertrace_codex::session_import::SessionGit::default(),
                 pi_cached_has_parent.unwrap_or(false),
+                old.metadata.title.clone(),
+                old.metadata.is_subagent,
                 codex_res,
             )
         } else {
@@ -2850,12 +2865,16 @@ impl CatalogReader<'_> {
                 header.cwd,
                 header.git,
                 header.has_parent_session,
+                header.title,
+                header.is_subagent,
                 None,
             )
         };
         let (
             source_format,
             has_parent_session,
+            title,
+            is_subagent,
             workspace_hint,
             resolution,
             repository_id,
@@ -2877,6 +2896,8 @@ impl CatalogReader<'_> {
                 (
                     SOURCE_FORMAT,
                     header_has_parent,
+                    header_title,
+                    header_is_subagent,
                     workspace.map(ToOwned::to_owned),
                     resolution,
                     repository_id,
@@ -2892,6 +2913,8 @@ impl CatalogReader<'_> {
                 (
                     PI_SOURCE_FORMAT,
                     header_has_parent,
+                    header_title,
+                    false,
                     workspace.map(ToOwned::to_owned),
                     resolution,
                     repository_id,
@@ -2902,6 +2925,9 @@ impl CatalogReader<'_> {
             }
             SessionCatalogRootKind::AgySessions => {
                 let has_parent_session = agy_summary.is_some_and(|item| item.has_parent_session());
+                let agy_title = agy_summary
+                    .and_then(|item| item.resolved_title.as_deref())
+                    .and_then(evertrace_capture::sanitize_metadata_title);
                 let mut paths = agy_summary
                     .map(|item| {
                         evertrace_agy::session_import::resolve_summary_workspace_paths_cached(
@@ -2933,6 +2959,8 @@ impl CatalogReader<'_> {
                 (
                     AGY_SOURCE_FORMAT,
                     has_parent_session,
+                    agy_title,
+                    has_parent_session,
                     resolved.workspace_hint,
                     resolved.resolution,
                     resolved.repository_id,
@@ -2957,6 +2985,8 @@ impl CatalogReader<'_> {
                 ended_at_us: None,
                 host: header_originator,
                 model_profile: header_model_provider,
+                title,
+                is_subagent,
                 workspace_hint,
                 repository_hint: None,
                 worktree_hint: None,
@@ -2969,10 +2999,32 @@ impl CatalogReader<'_> {
                 file_mtime_us,
                 source_fingerprint: fingerprint_str,
                 source_revision,
-                parser_version: 1,
+                parser_version: evertrace_store::SESSION_METADATA_PARSER_VERSION,
                 metadata_state,
             },
         })
+    }
+}
+
+fn enrich_codex_titles(sessions: &mut [CatalogedSession], sessions_root: &Path) {
+    if sessions.is_empty() {
+        return;
+    }
+    let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+    let titles = evertrace_codex::session_import::fetch_codex_thread_titles(sessions_root, &ids);
+    for session in sessions {
+        if let Some(info) = titles.get(&session.session_id) {
+            if info.is_subagent {
+                session.metadata.is_subagent = true;
+            }
+            if let Some(title) = info
+                .title
+                .as_deref()
+                .and_then(evertrace_capture::sanitize_metadata_title)
+            {
+                session.metadata.title = Some(title);
+            }
+        }
     }
 }
 

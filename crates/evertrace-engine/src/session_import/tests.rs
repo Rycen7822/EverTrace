@@ -974,6 +974,8 @@ fn prospective_appends_require_open_origin_and_complete_new_records() {
         ended_at_us: None,
         host: None,
         model_profile: None,
+        title: None,
+        is_subagent: false,
         workspace_hint: None,
         repository_hint: None,
         worktree_hint: None,
@@ -1382,6 +1384,11 @@ fn repository_candidate_does_not_fall_back_to_non_repository() {
             branch: Some("main".into()),
             repository_url: None,
         }),
+        source: None,
+        thread_source: None,
+        parent_thread_id: None,
+        agent_nickname: None,
+        agent_role: None,
     };
     assert_eq!(
         resolve_workspace(
@@ -3265,6 +3272,8 @@ async fn agy_child_imported_append_does_not_auto_queue_while_manual_requeue_and_
             ended_at_us: None,
             host: None,
             model_profile: None,
+            title: None,
+            is_subagent: false,
             workspace_hint: None,
             repository_hint: None,
             worktree_hint: None,

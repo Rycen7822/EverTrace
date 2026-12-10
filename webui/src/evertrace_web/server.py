@@ -680,7 +680,11 @@ class App:
                     selected = next((e for e in page["entries"] if e["source_instance_id"] == selected_id), None)
                     conflict = False
                     if selected_id is not None and selected is None:
-                        exact = await read_source_catalog(self.backend, {**query, "source_instance_id": selected_id}, limit=1)
+                        exact = await read_source_catalog(
+                            self.backend,
+                            {**query, "source_instance_id": selected_id, "include_subagents": True},
+                            limit=1,
+                        )
                         conflict = exact["kind"] == "conflict"
                         if not conflict and len(exact["page"]["entries"]) == 1:
                             selected = exact["page"]["entries"][0]

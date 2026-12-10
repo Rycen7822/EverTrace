@@ -9,15 +9,18 @@
 <div class="catalog-session-entries">
 {% for item in group.entries %}
 {% set sid = item.get('short_session_id') or item.session_id|short_ref %}
-{% set row_title = item.get('project_name') or ('未归属项目' if item.workspace_resolution_kind == 'ambiguous' else ('会话 ' ~ sid)) %}
+{% set session_title = item.get('title') %}
+{% set row_title = session_title or item.get('project_name') or ('未归属项目' if item.workspace_resolution_kind == 'ambiguous' else ('会话 ' ~ sid)) %}
 <button type="button" class="memory-item source-catalog-item" data-catalog-source="{{ item.source_instance_id }}">
   <div class="source-item-head">
-    <span class="source-item-title" title="{{ item.get('workspace_hint') or item.session_id }}">{{ row_title }}</span>
+    <span class="source-item-title" title="{{ session_title or item.get('workspace_hint') or item.session_id }}">{{ row_title }}</span>
     <span class="source-status source-status-{{ item.get('body_tone', 'muted') }}">{{ item.body_label }}</span>
   </div>
   <div class="source-item-sub">
     <span class="source-item-meta">
       {{- item.get('host_label') or '来源' -}}
+      {%- if item.get('is_subagent') %} · 子会话{% endif -%}
+      {%- if session_title and item.get('project_name') %} · {{ item.project_name }}{% endif -%}
       {%- if item.get('started_short') %} · {{ item.started_short }}{% endif -%}
       {%- if item.get('size_label') %} · {{ item.size_label }}{% endif -%}
       {%- if item.workspace_resolution_kind == 'ambiguous' and item.body_state != 'blocked_scope_unresolved' %} · 未归属{% endif -%}

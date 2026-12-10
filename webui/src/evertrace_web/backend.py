@@ -268,7 +268,9 @@ def normalize_scope_query(query):
 
 def normalize_source_query(query):
     query = {} if query is None else query
-    if not isinstance(query, dict) or set(query) - {"selection", "session_id", "source_instance_id", "unassigned_only"}:
+    if not isinstance(query, dict) or set(query) - {
+        "selection", "session_id", "source_instance_id", "unassigned_only", "include_subagents",
+    }:
         raise BackendError("invalid_input")
     session, source = query.get("session_id"), query.get("source_instance_id")
     for value, limit in ((session, 512), (source, 1024)):
@@ -276,10 +278,16 @@ def normalize_source_query(query):
             or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in value)):
             raise BackendError("invalid_input")
     unassigned = query.get("unassigned_only", False)
-    if type(unassigned) is not bool:
+    include_subagents = query.get("include_subagents", False)
+    if type(unassigned) is not bool or type(include_subagents) is not bool:
         raise BackendError("invalid_input")
-    return {"selection":normalize_scope(query.get("selection", {"kind":"all"})),
-            "session_id":session, "source_instance_id":source, "unassigned_only":unassigned}
+    return {
+        "selection": normalize_scope(query.get("selection", {"kind": "all"})),
+        "session_id": session,
+        "source_instance_id": source,
+        "unassigned_only": unassigned,
+        "include_subagents": include_subagents,
+    }
 
 
 def normalize_archive_query(query):

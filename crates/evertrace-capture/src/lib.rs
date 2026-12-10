@@ -33,8 +33,9 @@ pub use frame::{
 };
 pub use key::{DeviceKey, DeviceKeyError, DeviceKeyStore};
 pub use protect::{
-    ArchiveMode, ProtectError, ProtectedPayload, RedactionSpan, SecretKind, mcp_call_auth_tag,
-    protect, recovery_content_token, recovery_path_token, verify_mcp_call_auth_tag,
+    ArchiveMode, MAX_METADATA_TITLE_BYTES, MAX_METADATA_TITLE_CHARS, ProtectError,
+    ProtectedPayload, RedactionSpan, SecretKind, mcp_call_auth_tag, protect,
+    recovery_content_token, recovery_path_token, sanitize_metadata_title, verify_mcp_call_auth_tag,
 };
 pub use runtime_snapshot::{
     RUNTIME_SNAPSHOT_VERSION, RecallCueGateMode, RecoveryGateMode, RecoverySnapshotSettings,

@@ -2080,6 +2080,7 @@ async fn submitted_inputs_are_weak_independent_and_visible_after_automatic_inges
                                                         session_id: Some("submission-session".into()),
                                                         source_instance_id: None,
                                                         unassigned_only: false,
+                                                        include_subagents: false,
                                                     },
                                                     after: None,
                                                     limit: 8,

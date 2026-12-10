@@ -7723,6 +7723,8 @@ mod idle_tests {
                     ended_at_us: None,
                     host: Some("pi".into()),
                     model_profile: None,
+                    title: None,
+                    is_subagent: false,
                     workspace_hint: Some("/tmp/repo".into()),
                     repository_hint: None,
                     worktree_hint: None,

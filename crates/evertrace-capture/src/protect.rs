@@ -11,6 +11,61 @@ use crate::key::DeviceKey;
 pub const DETECTOR_REVISION: u32 = 2;
 pub const REDACTION_REVISION: u32 = 2;
 pub const REDACTION_TOKEN: &[u8] = b"[REDACTED]";
+pub const MAX_METADATA_TITLE_CHARS: usize = 120;
+pub const MAX_METADATA_TITLE_BYTES: usize = 256;
+
+/// Redacts detected secrets, collapses whitespace/control chars, and bounds a display title.
+pub fn sanitize_metadata_title(raw: &str) -> Option<String> {
+    let input = raw.as_bytes();
+    let candidates = resolve_overlaps(detect_candidates(input));
+    let redacted_owned;
+    let text = if candidates.is_empty() {
+        raw
+    } else {
+        redacted_owned = String::from_utf8_lossy(&redact(input, &candidates)).into_owned();
+        redacted_owned.as_str()
+    };
+    let mut normalized = String::new();
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !normalized.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            normalized.push(' ');
+            pending_space = false;
+        }
+        normalized.push(ch);
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.chars().count() <= MAX_METADATA_TITLE_CHARS
+        && normalized.len() <= MAX_METADATA_TITLE_BYTES
+    {
+        return Some(normalized);
+    }
+    const ELLIPSIS: char = '…';
+    let max_bytes = MAX_METADATA_TITLE_BYTES - ELLIPSIS.len_utf8();
+    let max_chars = MAX_METADATA_TITLE_CHARS - 1;
+    let mut out = String::new();
+    for (count, ch) in normalized.chars().enumerate() {
+        if count >= max_chars || out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut final_title = trimmed.to_owned();
+    final_title.push(ELLIPSIS);
+    Some(final_title)
+}
 
 pub fn supports_revisions(detector: u32, redaction: u32) -> bool {
     detector == DETECTOR_REVISION && redaction == REDACTION_REVISION
@@ -663,4 +718,25 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 const fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_metadata_title_redacts_secrets_collapses_whitespace_and_truncates_utf8() {
+        assert_eq!(sanitize_metadata_title("   \n\t\r  "), None);
+        let secret =
+            sanitize_metadata_title("Fix\tlogin\napi_key=sk-supersecret1234567890\nok").unwrap();
+        assert!(!secret.contains("sk-supersecret"));
+        assert!(secret.contains("[REDACTED]"));
+        assert!(!secret.chars().any(char::is_control));
+
+        let long_cjk = "中文会话标题测试".repeat(20);
+        let truncated = sanitize_metadata_title(&long_cjk).unwrap();
+        assert!(truncated.ends_with('…'));
+        assert!(truncated.len() <= MAX_METADATA_TITLE_BYTES);
+        assert!(truncated.chars().count() <= MAX_METADATA_TITLE_CHARS);
+    }
 }

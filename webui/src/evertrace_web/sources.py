@@ -104,9 +104,13 @@ def _source_entry(record):
     )
     can_queue_import = body_state in ("not_imported", "failed", "partial", "source_replaced", "blocked_unapproved") or has_unimported_tail
     retained_note = "此条目来自历史归档记录，当前原文件的项目归属可能已变化。"
+    project_name = _project_name(record.get("workspace_hint"))
+    title = record.get("title") or None
     return {
         **record,
-        "project_name": _project_name(record.get("workspace_hint")),
+        "title": title,
+        "is_subagent": bool(record.get("is_subagent", False)),
+        "project_name": project_name,
         "short_session_id": _short_session_id(record["session_id"]),
         "selection_note": retained_note if record["selection_basis"] == "retained_record" else None,
         "body_label": _BODY_LABELS.get(body_state, body_state),
@@ -348,7 +352,8 @@ async def read_source_detail(backend, reference, frontier, revision, object_kind
         if state == "ready":
             directory = None
             catalog = await backend.read_batch([{"kind":"sources", "query":{
-                "session_id":None, "source_instance_id":source["source_instance_ref"], "unassigned_only":False}, "limit":2}],
+                "session_id":None, "source_instance_id":source["source_instance_ref"], "unassigned_only":False,
+                "include_subagents":True}, "limit":2}],
                 expected_data_identity=meta["state"]["data_identity"])
             if catalog["kind"] == "conflict":
                 return catalog

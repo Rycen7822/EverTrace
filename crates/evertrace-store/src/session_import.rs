@@ -275,6 +275,12 @@ impl ProspectiveSourceOrigin {
     }
 }
 
+pub const SESSION_METADATA_PARSER_VERSION: u32 = 2;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionMetadata {
@@ -284,6 +290,10 @@ pub struct SessionMetadata {
     pub ended_at_us: Option<i64>,
     pub host: Option<String>,
     pub model_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_subagent: bool,
     pub workspace_hint: Option<String>,
     pub repository_hint: Option<String>,
     pub worktree_hint: Option<String>,
@@ -614,6 +624,7 @@ impl SessionMetadata {
                 .started_at_us
                 .zip(self.ended_at_us)
                 .is_some_and(|(a, b)| a > b)
+            || self.title.as_deref().is_some_and(|v| !valid_text(v, 256))
             || [
                 self.host.as_deref(),
                 self.model_profile.as_deref(),
@@ -1025,6 +1036,8 @@ mod tests {
             ended_at_us: None,
             host: None,
             model_profile: None,
+            title: None,
+            is_subagent: false,
             workspace_hint: None,
             repository_hint: None,
             worktree_hint: None,

@@ -3198,6 +3198,7 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
                     session_id: Some(session_id.into()),
                     source_instance_id: Some(source_b.clone()),
                     unassigned_only: false,
+                    include_subagents: false,
                 },
                 after: None,
                 limit: 8,
