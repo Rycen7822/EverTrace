@@ -306,7 +306,11 @@ impl HumanGovernanceService {
                 index.entry(rev).or_default().push(row);
             }
         }
-        let authority = crate::repository::RepositoryReadAuthority::retained(report);
+        let authority = crate::repository::RepositoryReadAuthority::retained(report).with_policy(
+            self.operation_config
+                .as_deref()
+                .map(|cfg| &cfg.config().session_import),
+        );
         let mut authorized = Vec::with_capacity(candidates.len());
         let mut restricted = false;
         let mut per_candidate_rows = Vec::with_capacity(candidates.len());

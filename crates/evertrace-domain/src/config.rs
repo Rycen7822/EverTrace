@@ -322,6 +322,49 @@ pub struct SearchConfig {
 pub struct SessionImportConfig {
     pub historical_metadata_backfill: bool,
     pub max_body_import_mib_per_run: u32,
+    pub auto_track_active: bool,
+    pub opt_in_only: bool,
+    pub include_paths: Vec<String>,
+    pub exclude_paths: Vec<String>,
+}
+
+impl SessionImportConfig {
+    pub fn allows_workspace_path(&self, workspace: Option<&str>) -> bool {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        self.allows_workspace_path_with_home(workspace, home.as_deref())
+    }
+
+    pub fn allows_auto_track(&self, workspace: Option<&str>) -> bool {
+        self.auto_track_active && self.allows_workspace_path(workspace)
+    }
+
+    pub fn allows_workspace_path_with_home(
+        &self,
+        workspace: Option<&str>,
+        home: Option<&std::path::Path>,
+    ) -> bool {
+        let Some(raw_workspace) = workspace else {
+            return !self.opt_in_only;
+        };
+        let Some(normalized_ws) = normalize_policy_path(raw_workspace, home) else {
+            return false;
+        };
+        for pattern in &self.exclude_paths {
+            let Some(normalized_pat) = normalize_policy_path(pattern, home) else {
+                return false;
+            };
+            if normalized_ws.starts_with(&normalized_pat) {
+                return false;
+            }
+        }
+        if !self.opt_in_only {
+            return true;
+        }
+        self.include_paths.iter().any(|pattern| {
+            normalize_policy_path(pattern, home)
+                .is_some_and(|normalized_pat| normalized_ws.starts_with(&normalized_pat))
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -472,6 +515,10 @@ impl Default for SessionImportConfig {
         Self {
             historical_metadata_backfill: true,
             max_body_import_mib_per_run: 256,
+            auto_track_active: true,
+            opt_in_only: false,
+            include_paths: Vec::new(),
+            exclude_paths: Vec::new(),
         }
     }
 }
@@ -709,6 +756,14 @@ fn validate(config: &ConfigFile) -> Result<(), ConfigError> {
         16,
         2_048,
         "session_import.max_body_import_mib_per_run",
+    )?;
+    validate_session_import_paths(
+        &config.session_import.include_paths,
+        "session_import.include_paths",
+    )?;
+    validate_session_import_paths(
+        &config.session_import.exclude_paths,
+        "session_import.exclude_paths",
     )?;
     range_u64(
         u64::from(config.capture.preview_bytes),
@@ -951,6 +1006,57 @@ fn validate_data_dir(value: &str) -> Result<(), ConfigError> {
         return Err(ConfigError::InvalidField("runtime.data_dir"));
     }
     Ok(())
+}
+
+fn validate_session_import_paths(
+    values: &[String],
+    field: &'static str,
+) -> Result<(), ConfigError> {
+    if values.len() > 128 {
+        return Err(ConfigError::InvalidField(field));
+    }
+    for value in values {
+        let valid_prefix = value.starts_with('/') || value == "~" || value.starts_with("~/");
+        if value.is_empty()
+            || value.len() > 4096
+            || value.chars().any(char::is_control)
+            || !valid_prefix
+            || std::path::Path::new(value)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(ConfigError::InvalidField(field));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_policy_path(
+    value: &str,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return None;
+    }
+    let expanded = if value == "~" {
+        home?.to_path_buf()
+    } else if let Some(rest) = value.strip_prefix("~/") {
+        home?.join(rest)
+    } else if value.starts_with('/') {
+        std::path::PathBuf::from(value)
+    } else {
+        return None;
+    };
+    let mut normalized = std::path::PathBuf::new();
+    for component in expanded.components() {
+        match component {
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    normalized.is_absolute().then_some(normalized)
 }
 
 fn valid_variable_path(value: &str) -> bool {
@@ -1372,5 +1478,56 @@ mod tests {
                 "expected invalid mechanical forgetting config: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn session_import_path_policy_enforces_exclude_opt_in_and_component_boundaries() {
+        let home = std::path::Path::new("/home/tester");
+        let default_policy = SessionImportConfig::default();
+        assert!(default_policy.auto_track_active);
+        assert!(!default_policy.opt_in_only);
+        assert!(
+            default_policy.allows_workspace_path_with_home(Some("/home/tester/any"), Some(home))
+        );
+
+        let excluded = SessionImportConfig {
+            exclude_paths: vec!["~/.orca/bots".into(), "/home/tester/proj".into()],
+            ..SessionImportConfig::default()
+        };
+        assert!(
+            !excluded.allows_workspace_path_with_home(
+                Some("/home/tester/.orca/bots/wikibot"),
+                Some(home)
+            )
+        );
+        assert!(!excluded.allows_workspace_path_with_home(Some("/home/tester/proj"), Some(home)));
+        assert!(excluded.allows_workspace_path_with_home(Some("/home/tester/project"), Some(home)));
+
+        let opt_in = SessionImportConfig {
+            opt_in_only: true,
+            include_paths: vec!["~/work".into()],
+            exclude_paths: vec!["~/work/secret".into()],
+            ..SessionImportConfig::default()
+        };
+        assert!(opt_in.allows_workspace_path_with_home(Some("/home/tester/work/app"), Some(home)));
+        assert!(
+            !opt_in
+                .allows_workspace_path_with_home(Some("/home/tester/work/secret/sub"), Some(home))
+        );
+        assert!(!opt_in.allows_workspace_path_with_home(Some("/home/tester/other"), Some(home)));
+        assert!(!opt_in.allows_workspace_path_with_home(None, Some(home)));
+
+        assert!(
+            EffectiveConfig::parse_toml(
+                "config_version = 1\n[session_import]\nexclude_paths = [\"relative/path\"]\n"
+            )
+            .is_err()
+        );
+        assert!(
+            EffectiveConfig::parse_toml(
+                "config_version = 1\n[session_import]\ninclude_paths = [\"~/../escape\"]\n"
+            )
+            .is_err()
+        );
     }
 }

@@ -269,7 +269,7 @@ def normalize_scope_query(query):
 def normalize_source_query(query):
     query = {} if query is None else query
     if not isinstance(query, dict) or set(query) - {
-        "selection", "session_id", "source_instance_id", "unassigned_only", "include_subagents",
+        "selection", "session_id", "source_instance_id", "unassigned_only", "include_subagents", "imported_only",
     }:
         raise BackendError("invalid_input")
     session, source = query.get("session_id"), query.get("source_instance_id")
@@ -279,7 +279,8 @@ def normalize_source_query(query):
             raise BackendError("invalid_input")
     unassigned = query.get("unassigned_only", False)
     include_subagents = query.get("include_subagents", False)
-    if type(unassigned) is not bool or type(include_subagents) is not bool:
+    imported_only = query.get("imported_only", False)
+    if type(unassigned) is not bool or type(include_subagents) is not bool or type(imported_only) is not bool:
         raise BackendError("invalid_input")
     return {
         "selection": normalize_scope(query.get("selection", {"kind": "all"})),
@@ -287,6 +288,7 @@ def normalize_source_query(query):
         "source_instance_id": source,
         "unassigned_only": unassigned,
         "include_subagents": include_subagents,
+        "imported_only": imported_only,
     }
 
 

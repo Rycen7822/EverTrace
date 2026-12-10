@@ -408,8 +408,10 @@ async fn native_source_observation_commits_across_unrelated_writer_and_cancelled
     );
     assert_eq!(current.current.metadata.resolved_worktree_instance_id, None);
     let origin = current.current.metadata.prospective_origin.unwrap();
-    assert_eq!(origin.observed_end, observed_end);
-    assert!(view.snapshots.contains_key(&origin.snapshot_ref));
+    let origin_snapshot = origin.snapshot_ref.unwrap();
+    let _ = observed_end;
+    assert_eq!(origin.observed_end, 0);
+    assert!(view.snapshots.contains_key(&origin_snapshot));
     assert_eq!(
         (
             view.repositories.len(),
@@ -419,7 +421,7 @@ async fn native_source_observation_commits_across_unrelated_writer_and_cancelled
         (1, 1, 2)
     );
     assert!(
-        view.snapshots[&origin.snapshot_ref]
+        view.snapshots[&origin_snapshot]
             .evidence_refs
             .contains(&source_reference)
     );
@@ -429,9 +431,10 @@ async fn native_source_observation_commits_across_unrelated_writer_and_cancelled
         .metadata
         .prospective_origin
         .unwrap();
-    assert_ne!(origin.snapshot_ref, live_origin.snapshot_ref);
+    let live_snapshot = live_origin.snapshot_ref.unwrap();
+    assert_ne!(origin_snapshot, live_snapshot);
     assert!(
-        view.snapshots[&live_origin.snapshot_ref]
+        view.snapshots[&live_snapshot]
             .evidence_refs
             .contains(&expected_live_reference)
     );
@@ -879,7 +882,10 @@ async fn native_source_observation_orders_five_same_and_cross_directory_sources(
             .unwrap()
             .unwrap();
         let origin = current.current.metadata.prospective_origin.unwrap();
-        let boundary = repository_view.snapshots.get(&origin.snapshot_ref).unwrap();
+        let boundary = repository_view
+            .snapshots
+            .get(&origin.snapshot_ref.unwrap())
+            .unwrap();
         assert!(boundary.evidence_refs.contains(&source_reference));
         *boundary_counts
             .entry(boundary.worktree_instance_id)
@@ -962,7 +968,7 @@ fn prospective_appends_require_open_origin_and_complete_new_records() {
     let source =
         "session-rollout:019d0000-0000-7000-8000-000000000001:019d0000-0000-7000-8000-000000000001";
     let origin = ProspectiveSourceOrigin {
-        snapshot_ref: evertrace_domain::ids::WorktreeSnapshotId::new_v7(),
+        snapshot_ref: Some(evertrace_domain::ids::WorktreeSnapshotId::new_v7()),
         observed_end: 100,
         record_start: Some(100),
         closed: true,
@@ -1717,7 +1723,7 @@ fn catalog_conflicts_across_dates_require_a_complete_valid_recovery_round() {
     );
     cursor = RootCatalogCursor::default();
     scan(&mut cursor, &mut current, 8192).unwrap();
-    fs::set_permissions(&a, fs::Permissions::from_mode(0o666)).unwrap();
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o000)).unwrap();
     scan(&mut cursor, &mut current, 8192).unwrap();
     assert_eq!(
         scan(&mut cursor, &mut current, 8192),
@@ -2569,7 +2575,7 @@ fn live_tail_probes_resume_over_16_mib_and_respect_invalidation_and_cap() {
         None,
         Some(Vec::new()),
         Some(ProspectiveSourceOrigin {
-            snapshot_ref: WorktreeSnapshotId::new_v7(),
+            snapshot_ref: Some(WorktreeSnapshotId::new_v7()),
             observed_end: init_id.size,
             record_start: Some(init_id.size),
             closed: false,
@@ -2782,7 +2788,7 @@ fn live_tail_probes_resume_over_16_mib_and_respect_invalidation_and_cap() {
     ));
     let mut prospective_meta = meta.clone();
     prospective_meta.prospective_origin = Some(ProspectiveSourceOrigin {
-        snapshot_ref: WorktreeSnapshotId::new_v7(),
+        snapshot_ref: Some(WorktreeSnapshotId::new_v7()),
         observed_end: init_id.size + 5,
         record_start: None,
         closed: false,
@@ -2920,7 +2926,7 @@ async fn preflight_import_context_with_fence_scans_caches_and_invalidates_closed
         )
     };
     let closed_origin = ProspectiveSourceOrigin {
-        snapshot_ref: snap_id,
+        snapshot_ref: Some(snap_id),
         observed_end,
         record_start: None,
         closed: true,
@@ -3379,7 +3385,7 @@ async fn agy_child_imported_append_does_not_auto_queue_while_manual_requeue_and_
         None,
         Some(vec![repo_id]),
         Some(ProspectiveSourceOrigin {
-            snapshot_ref: snap_id,
+            snapshot_ref: Some(snap_id),
             observed_end: closed_id_meta.size,
             record_start: Some(closed_id_meta.size),
             closed: true,
@@ -3649,7 +3655,7 @@ fn blocked_untrusted_prospective_session_queues_live_append_during_full_refresh_
         Some(WorktreeId::new_v7()),
         None,
         Some(ProspectiveSourceOrigin {
-            snapshot_ref: WorktreeSnapshotId::new_v7(),
+            snapshot_ref: Some(WorktreeSnapshotId::new_v7()),
             observed_end: 0,
             record_start: Some(0),
             closed: false,
@@ -3722,4 +3728,162 @@ fn blocked_untrusted_prospective_session_queues_live_append_during_full_refresh_
                 }
             )
     )));
+}
+
+#[tokio::test]
+async fn non_repository_auto_tracks_from_byte_zero_exclude_short_circuits_and_half_fence_backfills()
+{
+    let fixture = AgySessionFixture::new("evertrace-non-repo-auto-track");
+    let non_git = fixture.root.join("plain-workspace");
+    fs::create_dir_all(&non_git).unwrap();
+    let non_git_str = non_git.to_string_lossy().into_owned();
+    let sid = "44444444-2578-4c43-856c-b2f85c301c23";
+    let (rel, tx) = fixture.write_transcript(
+        sid,
+        &format!(
+            "{AGY_STEP0_LINE}\n{}",
+            serde_json::json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-08T09:00:01Z",
+                "content": "hello non-git"
+            })
+        ),
+    );
+    let report = fixture.observe_report(&tx, sid, "non-git-obs");
+    let (writer, actor) = crate::spawn_writer(
+        crate::open_writer(&fixture.root.join("data"))
+            .await
+            .unwrap(),
+        16,
+    )
+    .unwrap();
+    let catalog = SessionCatalogService::new(writer.clone(), [41; 32]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let permit = catalog
+        .acquire_source_observation_permit(deadline)
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .observe_native_session_source_with_permit(
+                RequestId::new_v7(),
+                &report,
+                sid,
+                tx.to_str().unwrap(),
+                "native_non_git_1",
+                Some(&non_git_str),
+                false,
+                permit,
+            )
+            .await
+            .unwrap()
+    );
+    let source_key = format!("session-agy:{sid}");
+    let ctx = writer
+        .session_import_context(&source_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ctx.current.metadata.workspace_resolution_kind,
+        WorkspaceResolutionKind::NonRepository
+    );
+    let origin = ctx.current.metadata.prospective_origin.as_ref().unwrap();
+    assert_eq!(origin.snapshot_ref, None);
+    assert_eq!(origin.observed_end, 0);
+    assert_eq!(origin.record_start, Some(0));
+    assert!(!origin.closed);
+
+    // Excluded path skips prospective origin and short-circuits subsequent hook observations.
+    let sid_ex = "55555555-2578-4c43-856c-b2f85c301c23";
+    let (_, tx_ex) = fixture.write_transcript(sid_ex, AGY_STEP0_LINE);
+    let mut toml_cfg = evertrace_domain::config::EffectiveConfig::default()
+        .config()
+        .clone();
+    toml_cfg.session_import.exclude_paths = vec![non_git_str.clone()];
+    let cfg = evertrace_domain::config::EffectiveConfig::new(toml_cfg).unwrap();
+    let gated_catalog = catalog.for_config(&cfg);
+    let permit_ex = gated_catalog
+        .acquire_source_observation_permit(deadline)
+        .await
+        .unwrap();
+    assert!(
+        gated_catalog
+            .observe_native_session_source_with_permit(
+                RequestId::new_v7(),
+                &report,
+                sid_ex,
+                tx_ex.to_str().unwrap(),
+                "native_excluded_1",
+                Some(&non_git_str),
+                false,
+                permit_ex,
+            )
+            .await
+            .unwrap()
+    );
+    let ex_ctx = writer
+        .session_import_context(&format!("session-agy:{sid_ex}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ex_ctx.current.metadata.prospective_origin.is_none());
+    assert!(
+        gated_catalog
+            .native_session_source_observed(
+                sid_ex,
+                tx_ex.to_str().unwrap(),
+                Some(&report),
+                deadline
+            )
+            .await
+            .unwrap()
+    );
+
+    // Half-fenced active session queues prefix backfill even when no new suffix bytes arrived.
+    let confined = ConfinedRoot::open_external_source(&fixture.brain).unwrap();
+    let identity = confined
+        .probe_regular_file(Path::new(&rel), deadline)
+        .unwrap()
+        .unwrap();
+    let fence = AGY_STEP0_LINE.len() as u64 + 1;
+    let mut half_fenced = ctx.current.clone();
+    half_fenced.body_state = SessionBodyState::Imported;
+    half_fenced.metadata.prospective_origin = Some(ProspectiveSourceOrigin {
+        snapshot_ref: None,
+        observed_end: fence,
+        record_start: Some(fence),
+        closed: false,
+    });
+    let mut half_ctx = ctx.clone();
+    half_ctx.current = half_fenced.clone();
+    half_ctx.watermark = Some(evertrace_store::SourceIngestWatermark {
+        source_instance_id: evertrace_domain::evidence::SourceInstanceId::parse(&source_key)
+            .unwrap(),
+        source_revision: half_fenced.metadata.source_revision.clone(),
+        source_sequence: identity.size,
+        confirmed_prefix_digest: Some("d".repeat(64)),
+        earlier_prefix: Some(evertrace_store::SourceImportEarlierPrefix {
+            fence_byte: fence,
+            through_byte: 0,
+            digest: None,
+        }),
+    });
+    let mut probes = NewlineProbeCache::new(4);
+    assert!(super::tail_probe::should_queue_live_append_with_identity(
+        &confined,
+        &half_fenced,
+        &half_fenced.metadata,
+        Some(identity),
+        Some(&half_ctx),
+        &mut probes,
+        deadline,
+    ));
+
+    writer.shutdown().await.unwrap();
+    actor.await.unwrap().unwrap();
 }

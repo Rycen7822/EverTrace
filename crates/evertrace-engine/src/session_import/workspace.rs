@@ -120,7 +120,8 @@ pub(super) fn prospective_origin_matches_current_instance<'a>(
     worktrees: impl Iterator<Item = &'a WorktreeInstance>,
 ) -> Option<bool> {
     let origin = metadata.prospective_origin.as_ref()?;
-    let snapshot = snapshot(&origin.snapshot_ref)?;
+    let snapshot_ref = origin.snapshot_ref?;
+    let snapshot = snapshot(&snapshot_ref)?;
     let saved_worktree = worktree(&snapshot.worktree_instance_id)?;
     let saved_repository = repository(&saved_worktree.repository_instance_id)?;
     if saved_repository.common_dir_filesystem != Some(location.common_dir_filesystem) {
@@ -599,6 +600,7 @@ pub(super) fn reconcile_same_revision_agy_metadata(
     item: &mut CatalogedSession,
     repositories: &RepositoryCurrentView,
     report: &CodexCapabilities,
+    policy: &evertrace_domain::config::SessionImportConfig,
     deadline: Instant,
 ) -> Result<AgySameRevisionOutcome, SessionImportServiceError> {
     let location = if item.metadata.workspace_resolution_kind
@@ -618,38 +620,60 @@ pub(super) fn reconcile_same_revision_agy_metadata(
         )?;
         location
     };
-    let workspace_drifted = item.metadata.workspace_resolution_kind
-        != WorkspaceResolutionKind::Repository
-        || item.metadata.metadata_state != MetadataState::Indexed
-        || item.metadata.resolved_repository_instance_id
-            != old.metadata.resolved_repository_instance_id
-        || item.metadata.resolved_worktree_instance_id
-            != old.metadata.resolved_worktree_instance_id;
+    let is_non_repo_prospective = old.metadata.workspace_resolution_kind
+        == WorkspaceResolutionKind::NonRepository
+        && old
+            .metadata
+            .prospective_origin
+            .as_ref()
+            .is_some_and(|origin| origin.snapshot_ref.is_none());
+    let workspace_drifted = if is_non_repo_prospective {
+        let drifted = item.metadata.metadata_state != MetadataState::Indexed
+            || item.metadata.workspace_hint != old.metadata.workspace_hint
+            || location.is_some();
+        if !drifted {
+            item.metadata.workspace_resolution_kind = WorkspaceResolutionKind::NonRepository;
+            item.metadata.resolved_repository_instance_id = None;
+            item.metadata.resolved_worktree_instance_id = None;
+        }
+        drifted
+    } else {
+        item.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Repository
+            || item.metadata.metadata_state != MetadataState::Indexed
+            || item.metadata.resolved_repository_instance_id
+                != old.metadata.resolved_repository_instance_id
+            || item.metadata.resolved_worktree_instance_id
+                != old.metadata.resolved_worktree_instance_id
+    };
     if workspace_drifted && old.metadata.prospective_origin.is_some() {
         item.metadata.workspace_hint = old.metadata.workspace_hint.clone();
         item.metadata.workspace_resolution_kind = WorkspaceResolutionKind::Ambiguous;
         item.metadata.resolved_repository_instance_id = None;
         item.metadata.resolved_worktree_instance_id = None;
     }
-    let restrictions_trusted = item.metadata.read_restrictions().all(|id| {
-        repositories
-            .repositories
-            .get(&id)
-            .is_some_and(|repository| {
-                crate::repository::read_report_path_trust_before(
-                    report,
-                    Some(repository_trust_path(
-                        &item.metadata,
-                        repository,
-                        location.as_ref(),
-                        repositories.worktrees.values(),
-                    )),
-                    deadline,
-                )
-                .state
-                    == RepositoryTrustState::Trusted
-            })
-    });
+    let authority =
+        crate::repository::RepositoryReadAuthority::observed(Some(report)).with_policy(policy);
+    let restrictions_trusted = policy
+        .allows_workspace_path(item.metadata.workspace_hint.as_deref())
+        && item.metadata.read_restrictions().all(|id| {
+            repositories
+                .repositories
+                .get(&id)
+                .is_some_and(|repository| {
+                    authority
+                        .trust(
+                            Some(repository_trust_path(
+                                &item.metadata,
+                                repository,
+                                location.as_ref(),
+                                repositories.worktrees.values(),
+                            )),
+                            deadline,
+                        )
+                        .state
+                        == RepositoryTrustState::Trusted
+                })
+        });
     let close_prospective = item.has_parent_session || workspace_drifted;
     Ok(AgySameRevisionOutcome {
         authority_ok: !item.has_parent_session && !workspace_drifted && restrictions_trusted,

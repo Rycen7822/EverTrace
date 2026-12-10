@@ -524,7 +524,12 @@ impl HumanGovernanceService {
                 let (denied, _) = crate::repository::repository_read_assessment(
                     &self.writer,
                     [repository_instance_id].into_iter().collect(),
-                    &crate::repository::RepositoryReadAuthority::retained(report.as_ref()),
+                    &crate::repository::RepositoryReadAuthority::retained(report.as_ref())
+                        .with_policy(
+                            self.operation_config
+                                .as_deref()
+                                .map(|cfg| &cfg.config().session_import),
+                        ),
                     deadline,
                 )
                 .await

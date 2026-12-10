@@ -157,7 +157,7 @@ pub(super) struct SessionImportHarness {
     handle: WriterHandle,
     pub(super) catalog: SessionCatalogService,
     report: Arc<RwLock<Option<CodexCapabilities>>>,
-    admin: SessionImportAdminService,
+    pub(super) admin: SessionImportAdminService,
     pub(super) worker: SessionImportWorker,
     task: WriterTask,
 }

@@ -105,13 +105,6 @@ const OBSERVATION_DEBOUNCE_RECHECK: Duration = Duration::from_secs(1);
 const ACTIVE_SESSION_POLL_INTERVAL: Duration = Duration::from_secs(20);
 const PROCEDURE_PROMOTION_JOB_KIND: &str = "procedure_cohort_promotion_v1";
 
-fn has_active_import_job(view: &RuntimeSchedulerView) -> bool {
-    view.jobs.iter().any(|job| {
-        job.kind == "session_import_v1"
-            && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
-    })
-}
-
 fn procedure_promotion_budget() -> JobBudget {
     JobBudget {
         max_items: crate::procedure::PROMOTION_USAGE_LIMIT as u32,
@@ -1083,7 +1076,7 @@ impl BackgroundScheduler {
                     view =
                         RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
                             .map_err(|_| BackgroundSchedulerError::Store)?;
-                    if !has_active_import_job(&view) {
+                    if !self.import.has_runnable_import_job(&view).await {
                         idle.refresh_async(&snapshot, &view).await?;
                     }
                 }
@@ -1148,7 +1141,7 @@ impl BackgroundScheduler {
                     view =
                         RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
                             .map_err(|_| BackgroundSchedulerError::Store)?;
-                    if !has_active_import_job(&view) {
+                    if !self.import.has_runnable_import_job(&view).await {
                         idle.refresh_async(&snapshot, &view).await?;
                     }
                 }
@@ -1377,7 +1370,7 @@ impl BackgroundScheduler {
         if optional_allowed && self.enqueue_procedure_consumers(snapshot, view).await? {
             self.refresh_snapshot_and_view(snapshot, view).await?;
         }
-        if !has_active_import_job(view) {
+        if !self.import.has_runnable_import_job(view).await {
             idle.refresh_async(snapshot, view).await?;
             if optional_allowed && self.dreaming.idle_enabled {
                 let ready = idle.ready_episode_ids(&self.dreaming, now_us()?).collect();
@@ -1969,7 +1962,7 @@ impl BackgroundScheduler {
         }
         {
             let mut last = self.last_import_seg_plan.lock().await;
-            if has_active_import_job(view) {
+            if self.import.has_runnable_import_job(view).await {
                 let now_inst = Instant::now();
                 if last.is_some_and(|prev| {
                     now_inst.saturating_duration_since(prev) < Duration::from_secs(10)
@@ -4013,7 +4006,7 @@ impl BackgroundScheduler {
         );
         let view = RuntimeSchedulerView::from_rows(snapshot.frontier(), snapshot.other_rows())
             .map_err(|_| BackgroundSchedulerError::Store)?;
-        if has_active_import_job(&view) {
+        if self.import.has_runnable_import_job(&view).await {
             return Ok(if retryable {
                 tokio::time::Instant::now()
             } else {
@@ -7755,7 +7748,7 @@ mod idle_tests {
         };
 
         let open = ProspectiveSourceOrigin {
-            snapshot_ref: WorktreeSnapshotId::new_v7(),
+            snapshot_ref: Some(WorktreeSnapshotId::new_v7()),
             observed_end: 0,
             record_start: Some(0),
             closed: false,

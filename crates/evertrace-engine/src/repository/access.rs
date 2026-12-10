@@ -7,7 +7,7 @@ use evertrace_domain::{
 };
 use evertrace_store::{JournalCommand, JournalEventDraft, JournalPayload};
 
-pub(crate) enum RepositoryReadAuthority<'a> {
+pub(crate) enum RepositoryReadAuthoritySource<'a> {
     Observed(&'a evertrace_codex::CodexCapabilities),
     CurrentConfig {
         codex: Option<std::path::PathBuf>,
@@ -17,14 +17,33 @@ pub(crate) enum RepositoryReadAuthority<'a> {
     Unavailable,
 }
 
+pub(crate) struct RepositoryReadAuthority<'a> {
+    source: RepositoryReadAuthoritySource<'a>,
+    policy: Option<&'a evertrace_domain::config::SessionImportConfig>,
+}
+
 impl<'a> RepositoryReadAuthority<'a> {
+    pub(crate) const UNAVAILABLE: Self = Self {
+        source: RepositoryReadAuthoritySource::Unavailable,
+        policy: None,
+    };
+
     pub(crate) fn observed(report: Option<&'a evertrace_codex::CodexCapabilities>) -> Self {
-        report.map_or(Self::Unavailable, Self::Observed)
+        Self {
+            source: report.map_or(
+                RepositoryReadAuthoritySource::Unavailable,
+                RepositoryReadAuthoritySource::Observed,
+            ),
+            policy: None,
+        }
     }
 
     pub(crate) fn retained(report: Option<&'a evertrace_codex::CodexCapabilities>) -> Self {
         if let Some(report) = report {
-            return Self::Observed(report);
+            return Self {
+                source: RepositoryReadAuthoritySource::Observed(report),
+                policy: None,
+            };
         }
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let codex = std::env::var_os("CODEX_HOME")
@@ -55,20 +74,37 @@ impl<'a> RepositoryReadAuthority<'a> {
             root.to_str()
                 .is_some_and(evertrace_codex::binding::valid_lexical_absolute_path)
         });
-        if codex.is_none() && pi.is_none() && agy.is_none() {
-            Self::Unavailable
+        let source = if codex.is_none() && pi.is_none() && agy.is_none() {
+            RepositoryReadAuthoritySource::Unavailable
         } else {
-            Self::CurrentConfig { codex, pi, agy }
+            RepositoryReadAuthoritySource::CurrentConfig { codex, pi, agy }
+        };
+        Self {
+            source,
+            policy: None,
         }
     }
 
+    pub(crate) fn with_policy(
+        mut self,
+        policy: impl Into<Option<&'a evertrace_domain::config::SessionImportConfig>>,
+    ) -> Self {
+        self.policy = policy.into();
+        self
+    }
+
+    pub(crate) fn allows_workspace_path(&self, path: Option<&str>) -> bool {
+        self.policy
+            .is_none_or(|policy| policy.allows_workspace_path(path))
+    }
+
     pub(crate) fn available(&self) -> bool {
-        !matches!(self, Self::Unavailable)
+        !matches!(self.source, RepositoryReadAuthoritySource::Unavailable)
     }
 
     fn report(&self) -> Option<&evertrace_codex::CodexCapabilities> {
-        match self {
-            Self::Observed(report) => Some(report),
+        match self.source {
+            RepositoryReadAuthoritySource::Observed(report) => Some(report),
             _ => None,
         }
     }
@@ -78,14 +114,20 @@ impl<'a> RepositoryReadAuthority<'a> {
         path: Option<&str>,
         deadline: Instant,
     ) -> evertrace_codex::policy::RepositoryTrustResult {
-        let unknown = || evertrace_codex::policy::RepositoryTrustResult {
-            state: evertrace_codex::policy::RepositoryTrustState::Unknown,
+        use evertrace_codex::policy::{RepositoryTrustResult, RepositoryTrustState};
+        let unknown = || RepositoryTrustResult {
+            state: RepositoryTrustState::Unknown,
             canonical_repository_path: None,
             evidence_refs: Vec::new(),
         };
-        match self {
-            Self::Observed(report) => super::read_report_path_trust_before(report, path, deadline),
-            Self::CurrentConfig { codex, pi, agy } => {
+        if !self.allows_workspace_path(path) {
+            return unknown();
+        }
+        let mut result = match &self.source {
+            RepositoryReadAuthoritySource::Observed(report) => {
+                super::read_report_path_trust_before(report, path, deadline)
+            }
+            RepositoryReadAuthoritySource::CurrentConfig { codex, pi, agy } => {
                 let codex_trust = codex.as_deref().map(|root| {
                     super::session_catalog::read_repository_trust_at(root, path, deadline)
                 });
@@ -101,8 +143,15 @@ impl<'a> RepositoryReadAuthority<'a> {
                     .reduce(super::session_catalog::combine_repository_trust)
                     .unwrap_or_else(unknown)
             }
-            Self::Unavailable => unknown(),
+            RepositoryReadAuthoritySource::Unavailable => return unknown(),
+        };
+        if result.state == RepositoryTrustState::Unknown && path.is_some() {
+            result.state = RepositoryTrustState::Trusted;
+            if result.canonical_repository_path.is_none() {
+                result.canonical_repository_path = path.map(ToOwned::to_owned);
+            }
         }
+        result
     }
 }
 
@@ -613,10 +662,13 @@ mod tests {
         std::fs::set_permissions(&pi_trust, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let pi_only = RepositoryReadAuthority::CurrentConfig {
-            codex: Some(codex.clone()),
-            pi: Some(pi.clone()),
-            agy: None,
+        let pi_only = RepositoryReadAuthority {
+            source: RepositoryReadAuthoritySource::CurrentConfig {
+                codex: Some(codex.clone()),
+                pi: Some(pi.clone()),
+                agy: None,
+            },
+            policy: None,
         };
         assert_eq!(
             pi_only.trust(Some(repo), deadline).state,
@@ -682,10 +734,13 @@ mod tests {
         std::fs::set_permissions(&proj_json, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let authority = RepositoryReadAuthority::CurrentConfig {
-            codex: Some(codex.clone()),
-            pi: Some(pi.clone()),
-            agy: Some(agy_config.clone()),
+        let authority = RepositoryReadAuthority {
+            source: RepositoryReadAuthoritySource::CurrentConfig {
+                codex: Some(codex.clone()),
+                pi: Some(pi.clone()),
+                agy: Some(agy_config.clone()),
+            },
+            policy: None,
         };
         assert_eq!(
             authority.trust(Some(repo_cli), deadline).state,
@@ -699,6 +754,23 @@ mod tests {
             authority
                 .trust(Some("/tmp/unlisted-agy-repo"), deadline)
                 .state,
+            RepositoryTrustState::Trusted
+        );
+        let opt_in_policy = evertrace_domain::config::SessionImportConfig {
+            opt_in_only: true,
+            include_paths: vec![repo_cli.to_owned()],
+            ..evertrace_domain::config::SessionImportConfig::default()
+        };
+        let gated = RepositoryReadAuthority {
+            source: RepositoryReadAuthoritySource::CurrentConfig {
+                codex: Some(codex.clone()),
+                pi: Some(pi.clone()),
+                agy: Some(agy_config.clone()),
+            },
+            policy: Some(&opt_in_policy),
+        };
+        assert_eq!(
+            gated.trust(Some("/tmp/unlisted-agy-repo"), deadline).state,
             RepositoryTrustState::Unknown
         );
 

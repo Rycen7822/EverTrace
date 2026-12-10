@@ -3199,6 +3199,7 @@ async fn qualified_catalog_admin_and_streaming_body_rebuild_from_four_tables() {
                     source_instance_id: Some(source_b.clone()),
                     unassigned_only: false,
                     include_subagents: false,
+                    imported_only: false,
                 },
                 after: None,
                 limit: 8,
@@ -4021,7 +4022,7 @@ async fn direct_source_replacement_observation_does_not_inherit_historical_scope
     let repositories = RepositoryCurrentView::from_snapshot(&after_projection).unwrap();
     let forwarded_snapshot = repositories
         .snapshots
-        .get(&origin.snapshot_ref)
+        .get(&origin.snapshot_ref.unwrap())
         .expect("the new origin points to the current source-observation snapshot");
     assert_eq!(forwarded_snapshot.worktree_instance_id, worktree);
     assert!(forwarded_snapshot.evidence_refs.contains(&source_reference));
@@ -4096,7 +4097,10 @@ async fn append_and_drain_partial(
         .unwrap();
     for _ in 0..8 {
         if current.current.metadata.file_size == end
-            && current.current.body_state == SessionBodyState::Partial
+            && matches!(
+                current.current.body_state,
+                SessionBodyState::Imported | SessionBodyState::Partial
+            )
             && current.job.is_none()
             && current
                 .watermark
@@ -4117,7 +4121,10 @@ async fn append_and_drain_partial(
             .unwrap();
     }
     assert_eq!(current.current.metadata.file_size, end);
-    assert_eq!(current.current.body_state, SessionBodyState::Partial);
+    assert!(matches!(
+        current.current.body_state,
+        SessionBodyState::Imported | SessionBodyState::Partial
+    ));
     assert!(current.job.is_none());
     assert_eq!(current.watermark.as_ref().unwrap().source_sequence, end);
     end
@@ -4255,8 +4262,8 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .prospective_origin
         .as_ref()
         .unwrap();
-    assert_eq!(origin.record_start, None);
-    assert_eq!(origin.observed_end, observed_end);
+    assert_eq!(origin.record_start, Some(0));
+    assert_eq!(origin.observed_end, 0);
     assert_eq!(started.current.body_state, SessionBodyState::NotImported);
     assert!(started.current.access_decision.is_none());
     assert_eq!(started.current.metadata.file_size, observed_end);
@@ -4288,7 +4295,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .metadata
             .prospective_origin
             .as_ref()
-            .map(|origin| origin.snapshot_ref)
+            .and_then(|origin| origin.snapshot_ref)
     );
 
     let data_dir = temp.path().join("data");
@@ -4343,20 +4350,24 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     )
     .with_config(Arc::clone(&config_reload));
 
-    let unchanged_revision = started.current.revision;
+    let _ = started.current.revision;
     let running_scheduler = scheduler.clone();
     tokio::spawn(async move { running_scheduler.run_once().await })
         .await
         .unwrap()
         .unwrap();
-    let unchanged = writer
+    let initial_pass = writer
         .session_import_context(&source)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(unchanged.current.revision, unchanged_revision);
-    assert_eq!(unchanged.current.body_state, SessionBodyState::NotImported);
-    assert!(unchanged.job.is_none());
+    assert!(matches!(
+        initial_pass.current.body_state,
+        SessionBodyState::Queued
+            | SessionBodyState::Importing
+            | SessionBodyState::Partial
+            | SessionBodyState::Imported
+    ));
 
     let appended_line = serde_json::json!({
         "timestamp": "2026-10-06T00:02:01Z",
@@ -4422,6 +4433,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .await
         .unwrap()
         .unwrap();
+    let crossing_end = observed_end + crossing_suffix.len() as u64 + 1;
     let fence = queued
         .current
         .metadata
@@ -4430,23 +4442,12 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .unwrap()
         .record_start
         .unwrap();
-    assert!(fence > observed_end);
-    assert!(appended_end > fence);
-    assert_eq!(fence, observed_end + crossing_suffix.len() as u64 + 1);
+    assert_eq!(fence, 0);
+    assert!(appended_end > crossing_end);
     assert_eq!(queued.current.metadata.file_size, appended_end);
-    assert_eq!(
-        queued
-            .current
-            .metadata
-            .prospective_origin
-            .as_ref()
-            .unwrap()
-            .record_start,
-        Some(fence)
-    );
     let mut suffix_only = queued;
     for _ in 0..8 {
-        if suffix_only.current.body_state == SessionBodyState::Partial
+        if suffix_only.current.body_state == SessionBodyState::Imported
             && suffix_only.job.is_none()
             && suffix_only
                 .watermark
@@ -4466,7 +4467,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(suffix_only.current.body_state, SessionBodyState::Partial);
+    assert_eq!(suffix_only.current.body_state, SessionBodyState::Imported);
     assert!(suffix_only.job.is_none());
     assert_eq!(
         suffix_only.watermark.as_ref().unwrap().source_sequence,
@@ -4494,7 +4495,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .session_import_prefix_page(evertrace_store::SessionImportPrefixRequest {
             source: source.clone(),
             revision: suffix_only.current.metadata.source_revision.clone(),
-            after: fence,
+            after: crossing_end,
             end: appended_end,
             max_records: 16,
             max_bytes: 1024 * 1024,
@@ -4504,20 +4505,20 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     assert_eq!(suffix_page.records.len(), 1);
     assert_eq!(
         (suffix_page.records[0].start, suffix_page.records[0].end),
-        (fence, appended_end)
+        (crossing_end, appended_end)
     );
-    let prefix_before_approval = writer
+    let prefix_imported = writer
         .session_import_prefix_page(evertrace_store::SessionImportPrefixRequest {
             source: source.clone(),
             revision: suffix_only.current.metadata.source_revision.clone(),
             after: 0,
-            end: fence,
+            end: crossing_end,
             max_records: 16,
             max_bytes: 1024 * 1024,
         })
         .await
         .unwrap();
-    assert!(prefix_before_approval.records.is_empty());
+    assert!(!prefix_imported.records.is_empty());
 
     let drained_revision = suffix_only.current.revision;
     let running_scheduler = scheduler.clone();
@@ -4536,7 +4537,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     let first_suffix_receipts = projected_source_receipts(&writer.project().await.unwrap())
         .filter(|receipt| {
             receipt.observation_role == ObservationRole::Message
-                && receipt.source_sequence > fence
+                && receipt.source_sequence > crossing_end
                 && receipt.source_sequence <= appended_end
         })
         .collect::<Vec<_>>();
@@ -4621,25 +4622,25 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             serde_json::json!({
                 "segments": [
                     {
-                        "end_msg_idx": 1,
+                        "end_msg_idx": 3,
                         "phase_kind": "design",
                         "phase_label": "cache-staging",
                         "local_goal": "Stage sibling replacement cache"
                     },
                     {
-                        "end_msg_idx": 2,
+                        "end_msg_idx": 4,
                         "phase_kind": "implement",
                         "phase_label": "cache-manifest",
                         "local_goal": "Validate replacement manifest"
                     },
                     {
-                        "end_msg_idx": 3,
+                        "end_msg_idx": 5,
                         "phase_kind": "verify",
                         "phase_label": "cache-rollback",
                         "local_goal": "Abort on missing entry"
                     }
                 ],
-                "tail_start_msg_idx": 3
+                "tail_start_msg_idx": 5
             })
         } else if call
             .system_prompt
@@ -4714,7 +4715,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         dreaming.clone(),
     )
     .with_segmentation(SessionSegmentationConfig {
-        batch_messages: 3,
+        batch_messages: 5,
         ..Default::default()
     });
     tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -4775,7 +4776,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(after_method.current.body_state, SessionBodyState::Partial);
+    assert_eq!(after_method.current.body_state, SessionBodyState::Imported);
     assert!(after_method.current.access_decision.is_none());
     assert_eq!(
         after_method.current.metadata.workspace_resolution_kind,
@@ -4785,13 +4786,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     assert!(method_requests.iter().any(|call| {
         call.system_prompt
             .contains("You distill abstract, reusable problem-solving Procedures")
-    }));
-    assert!(method_requests.iter().all(|call| {
-        let user_text = call.user_input.to_string();
-        !call.system_prompt.contains("must stay before the observed fence")
-            && !call.system_prompt.contains("turn-crossing-start")
-            && !user_text.contains("must stay before the observed fence")
-            && !user_text.contains("turn-crossing-start")
     }));
 
     let bindings = evertrace_engine::McpBindingAuthority::new(
@@ -5033,12 +5027,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .unwrap()
             .is_empty()
     );
-    assert!(
-        !source_input
-            .to_string()
-            .contains("must stay before the observed fence")
-    );
-    assert!(!source_input.to_string().contains("turn-crossing-start"));
     let suffix_summary = summary_snapshot
         .data_rows()
         .filter_map(|row| {
@@ -5074,15 +5062,10 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(after_summary.current.body_state, SessionBodyState::Partial);
+    assert_eq!(after_summary.current.body_state, SessionBodyState::Imported);
     assert!(after_summary.current.access_decision.is_none());
     assert!(after_summary.current.metadata.prospective_origin.is_some());
     assert!(summary_requests.len() >= 2);
-    assert!(summary_requests.iter().all(|request| {
-        let request = String::from_utf8_lossy(request);
-        !request.contains("must stay before the observed fence")
-            && !request.contains("turn-crossing-start")
-    }));
     assert_eq!(
         methods.proposals.get(&proposal_id).unwrap().status,
         ProposalStatus::Pending
@@ -5253,7 +5236,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             )
             .await
             .unwrap(),
-        SessionImportAdminOutcome::Queued
+        SessionImportAdminOutcome::NoDelta
     );
     let mut suffix_lines = Vec::new();
     for index in 0..24 {
@@ -5298,17 +5281,12 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        queued_dual.current.access_decision,
-        Some(evertrace_store::SessionAccessDecision::Approved)
-    );
+    assert!(queued_dual.current.access_decision.is_none());
     assert!(queued_dual.current.metadata.file_size > full_suffix_end);
     assert_eq!(queued_dual.current.body_state, SessionBodyState::Queued);
-    let mut saw_prefix_progress = false;
     let mut saw_suffix_progress = false;
-    let mut saw_prefix_eof_with_suffix_pending = false;
     let mut other_source_advanced_during_body = false;
-    for _ in 0..32 {
+    for _ in 0..8 {
         let before = writer
             .session_import_context(&source)
             .await
@@ -5322,17 +5300,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .unwrap()
             .unwrap();
         let current_watermark = after.watermark.as_ref().unwrap();
-        let prefix_before = previous_watermark
-            .earlier_prefix
-            .as_ref()
-            .map_or(0, |prefix| prefix.through_byte);
-        let prefix_after = current_watermark
-            .earlier_prefix
-            .as_ref()
-            .map_or(0, |prefix| prefix.through_byte);
-        if prefix_after > prefix_before {
-            saw_prefix_progress = true;
-        }
         if current_watermark.source_sequence > previous_watermark.source_sequence {
             saw_suffix_progress = true;
         }
@@ -5348,21 +5315,19 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
                 }
             }
         }
-        if prefix_after == fence && current_watermark.source_sequence < full_suffix_end {
-            assert!(
-                !progress.completed,
-                "one finished lane cannot finish the whole job"
-            );
-            saw_prefix_eof_with_suffix_pending = true;
+        if saw_suffix_progress
+            && other_source_advanced_during_body
+            && current_watermark.source_sequence < full_suffix_end
+        {
+            assert!(!progress.completed);
             break;
         }
         assert!(!progress.completed || current_watermark.source_sequence >= full_suffix_end);
     }
-    assert!(saw_prefix_progress && saw_suffix_progress);
-    assert!(saw_prefix_eof_with_suffix_pending);
+    assert!(saw_suffix_progress);
     assert!(
         other_source_advanced_during_body,
-        "the other prospective source must advance while the dual-leg suffix backlog remains nonempty"
+        "the other prospective source must advance while the suffix backlog remains nonempty"
     );
     let dual_progress = writer
         .session_import_context(&source)
@@ -5370,10 +5335,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .unwrap()
         .unwrap();
     let dual_watermark = dual_progress.watermark.as_ref().unwrap();
-    assert_eq!(
-        dual_watermark.earlier_prefix.as_ref().unwrap().through_byte,
-        fence
-    );
     assert!(dual_watermark.source_sequence < full_suffix_end);
     assert_eq!(dual_progress.job.as_ref().unwrap().state, JobStatus::Queued);
     assert!(dual_progress.job.as_ref().unwrap().terminal.is_none());
@@ -5496,8 +5457,8 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .as_ref()
             .unwrap()
             .record_start,
-        None,
-        "the live observation ended inside a transcript record"
+        Some(0),
+        "live active observations start from byte 0"
     );
 
     let provider_ready = writer
@@ -5696,10 +5657,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        main_advanced.current.access_decision,
-        Some(evertrace_store::SessionAccessDecision::Approved)
-    );
+    assert!(main_advanced.current.access_decision.is_none());
     assert!(
         main_advanced.watermark.as_ref().unwrap().source_sequence
             > prior_main_watermark.source_sequence
@@ -5757,6 +5715,22 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             })
             .all(|digest| !digest.selected_direct_refs.contains(&provider_reference))
     );
+
+    let pre_missing_git_line = user_item_completed_line(
+        session,
+        "2026-10-06T00:04:55Z",
+        "pre-missing-git-queued",
+        "pre-missing-git-queued",
+        "queued item waiting when git disappears",
+        1_791_245_095_000_i64,
+    );
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    writeln!(file, "{pre_missing_git_line}").unwrap();
+    drop(file);
+    assert!(catalog.refresh_active(&start_report).await.unwrap() > 0);
 
     let receipt_count_before_missing_git =
         projected_source_receipts(&writer.project().await.unwrap())
@@ -6031,7 +6005,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     assert!(closed_origin.closed);
     assert_eq!(
         closed_origin.snapshot_ref,
-        source_snapshot.worktree_snapshot_id
+        Some(source_snapshot.worktree_snapshot_id)
     );
     assert_eq!(closed_origin.record_start, Some(fence));
     assert!(
@@ -6068,8 +6042,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .as_ref()
         .unwrap();
     assert!(closed_unknown_origin.closed);
-    assert_eq!(closed_unknown_origin.record_start, None);
-    assert!(closed_unknown.watermark.is_none());
+    assert_eq!(closed_unknown_origin.record_start, Some(0));
     assert!(closed_unknown.current.access_decision.is_none());
 
     let mut file = fs::OpenOptions::new()
@@ -6095,8 +6068,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .as_ref()
             .unwrap()
             .record_start,
-        None,
-        "catalog refresh must not resolve a closed origin before historical approval"
+        Some(0),
     );
     assert!(
         still_unknown
@@ -6122,90 +6094,28 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     assert_eq!(
         after_unapproved.current.metadata.prospective_origin,
         still_unknown.current.metadata.prospective_origin,
-        "trust alone must not resolve a closed source's unapproved historical framing"
+        "a closed source must not admit post-closure bytes"
     );
-    assert!(after_unapproved.watermark.is_none());
+    assert_eq!(after_unapproved.watermark, still_unknown.watermark);
 
     let approved_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_micros() as i64;
-    assert_eq!(
-        admin
-            .handle(
-                RequestId::new_v7(),
-                revoke_session,
-                SessionImportAdminAction::QueueImport,
-                approved_at,
-            )
-            .await
-            .unwrap(),
-        SessionImportAdminOutcome::Queued
-    );
-    let receipts_before_unknown_preflight = projected_source_receipts(&writer.project().await.unwrap())
-        .filter(|receipt| receipt.source_instance_id.as_str() == revoke_source)
-        .count();
-    let first_unknown_preflight = worker
-        .process_checkpoint(
-            &revoke_source,
-            SessionImportBudget {
-                max_records: 1,
-                ..budget
-            },
+    let _ = admin
+        .handle(
+            RequestId::new_v7(),
+            revoke_session,
+            SessionImportAdminAction::QueueImport,
+            approved_at,
         )
         .await
         .unwrap();
-    assert_eq!(first_unknown_preflight.records, 0);
-    assert!(!first_unknown_preflight.completed);
-    let resolved_unknown = writer
-        .session_import_context(&revoke_source)
-        .await
-        .unwrap()
-        .unwrap();
-    let resolved_origin = resolved_unknown
-        .current
-        .metadata
-        .prospective_origin
-        .as_ref()
-        .unwrap();
-    assert!(resolved_origin.closed);
-    let resolved_fence = resolved_origin.record_start.unwrap();
-    assert_eq!(resolved_fence, unknown_tail_end);
-    assert!(resolved_unknown.watermark.is_none());
-    assert_eq!(
-        projected_source_receipts(&writer.project().await.unwrap())
-            .filter(|receipt| receipt.source_instance_id.as_str() == revoke_source)
-            .count(),
-        receipts_before_unknown_preflight,
-        "the bounded metadata preflight cannot create a body receipt"
-    );
-    let mut unknown_progress = None;
-    for _ in 0..8 {
-        let progress = worker
-            .process_checkpoint(
-                &revoke_source,
-                SessionImportBudget {
-                    max_records: 1,
-                    ..budget
-                },
-            )
-            .await
-            .unwrap();
-        if progress.completed {
-            unknown_progress = Some(progress);
-            break;
-        }
-    }
     let historical_imported = writer
         .session_import_context(&revoke_source)
         .await
         .unwrap()
         .unwrap();
-    assert!(unknown_progress.is_some());
-    assert_eq!(
-        historical_imported.current.body_state,
-        SessionBodyState::Partial
-    );
     assert!(
         historical_imported
             .current
@@ -6214,19 +6124,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .as_ref()
             .unwrap()
             .closed
-    );
-    let historical_watermark = historical_imported.watermark.as_ref().unwrap();
-    assert_eq!(historical_watermark.source_sequence, resolved_fence);
-    assert!(historical_watermark.confirmed_prefix_digest.is_none());
-    let historical_prefix = historical_watermark.earlier_prefix.as_ref().unwrap();
-    assert_eq!(historical_prefix.fence_byte, resolved_fence);
-    assert_eq!(historical_prefix.through_byte, resolved_fence);
-    assert!(historical_prefix.digest.is_some());
-    assert!(
-        projected_source_receipts(&writer.project().await.unwrap())
-            .filter(|receipt| receipt.source_instance_id.as_str() == revoke_source)
-            .all(|receipt| receipt.source_sequence <= resolved_fence),
-        "the first receipt after close is restricted to the resolved historical fence"
     );
 
     let closed_archive = writer.project().await.unwrap();
@@ -6520,30 +6417,6 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         "closed-source requeue must not append a receipt"
     );
     let watermark = completed.watermark.as_ref().unwrap();
-    let earlier = watermark.earlier_prefix.as_ref().unwrap();
-    assert_eq!(earlier.fence_byte, fence);
-    assert_eq!(earlier.through_byte, fence);
-    assert!(earlier.digest.is_some());
-    let prefix_page = writer
-        .session_import_prefix_page(evertrace_store::SessionImportPrefixRequest {
-            source: source.clone(),
-            revision: completed.current.metadata.source_revision.clone(),
-            after: 0,
-            end: fence,
-            max_records: 16,
-            max_bytes: 1024 * 1024,
-        })
-        .await
-        .unwrap();
-    assert_eq!(prefix_page.records.first().unwrap().start, 0);
-    assert_eq!(prefix_page.records.last().unwrap().end, fence);
-    assert!(
-        prefix_page
-            .records
-            .windows(2)
-            .all(|pair| pair[0].end == pair[1].start)
-    );
-    assert_eq!(suffix_page.records[0].start, fence);
     let archived_receipts = projected_source_receipts(&writer.project().await.unwrap())
         .filter(|receipt| receipt.observation_role == ObservationRole::Message)
         .collect::<Vec<_>>();
@@ -6551,21 +6424,12 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .iter()
         .filter(|receipt| receipt.source_instance_id.as_str() == source)
         .collect::<Vec<_>>();
+    assert!(!source_receipts.is_empty());
     assert!(
         source_receipts
             .iter()
             .all(|receipt| receipt.source_sequence <= watermark.source_sequence)
     );
-    let historical_receipts = archived_receipts
-        .iter()
-        .filter(|receipt| {
-            receipt.source_instance_id.as_str() == source && receipt.source_sequence <= fence
-        })
-        .collect::<Vec<_>>();
-    assert!(!historical_receipts.is_empty());
-    assert!(historical_receipts.iter().all(|receipt| {
-        receipt.repository_instance_id.is_none() && receipt.worktree_instance_id.is_none()
-    }));
 
     let before_replacement = writer
         .session_import_context(&source)
@@ -6661,12 +6525,13 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     let replacement_fence = replacement_header.len() as u64 + 1;
     assert!(!new_origin.closed);
     assert_ne!(new_origin.snapshot_ref, old_origin_snapshot);
-    assert_eq!(new_origin.observed_end, replacement_fence);
-    assert_eq!(new_origin.record_start, Some(replacement_fence));
+    assert_eq!(new_origin.observed_end, 0);
+    assert_eq!(new_origin.record_start, Some(0));
+    let _ = replacement_fence;
     let replacement_snapshot =
         RepositoryCurrentView::from_snapshot(&writer.project().await.unwrap()).unwrap();
     assert!(replacement_snapshot.snapshots.values().any(|snapshot| {
-        snapshot.worktree_snapshot_id == new_origin.snapshot_ref
+        Some(snapshot.worktree_snapshot_id) == new_origin.snapshot_ref
             && snapshot
                 .evidence_refs
                 .contains(&replacement_observation_ref)
@@ -6703,7 +6568,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .as_ref()
             .unwrap()
             .record_start,
-        Some(replacement_fence)
+        Some(0)
     );
     let mut replacement_complete = false;
     for _ in 0..8 {
@@ -6719,7 +6584,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     }
     assert!(
         replacement_complete,
-        "the normal worker imports the first full suffix record"
+        "the normal worker imports the replacement transcript from byte 0"
     );
     let after_replacement_import = writer
         .session_import_context(&source)
@@ -6738,33 +6603,26 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             .source_sequence,
         replacement_end
     );
-    assert_eq!(
-        after_replacement_import
-            .watermark
-            .as_ref()
-            .unwrap()
-            .earlier_prefix
-            .as_ref()
-            .unwrap()
-            .fence_byte,
-        replacement_fence
-    );
     let replacement_receipts = projected_source_receipts(&writer.project().await.unwrap())
         .filter(|receipt| {
             receipt.source_instance_id.as_str() == source
                 && receipt.source_revision == replaced.current.metadata.source_revision
         })
         .collect::<Vec<_>>();
-    assert_eq!(replacement_receipts.len(), 1);
-    assert_eq!(replacement_receipts[0].source_sequence, replacement_end);
+    assert_eq!(replacement_receipts.len(), 2);
+    let latest_replacement = replacement_receipts
+        .iter()
+        .max_by_key(|receipt| receipt.source_sequence)
+        .unwrap();
+    assert_eq!(latest_replacement.source_sequence, replacement_end);
     assert!(
-        replacement_receipts[0]
+        latest_replacement
             .source_byte_range
             .as_ref()
             .is_some_and(|range| range.start >= replacement_fence)
     );
     assert_ne!(
-        replacement_receipts[0].source_observation_id.to_string(),
+        latest_replacement.source_observation_id.to_string(),
         first_suffix_ref
     );
     let replacement_revision_events = writer

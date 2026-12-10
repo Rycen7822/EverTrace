@@ -255,7 +255,8 @@ pub enum BodyStateReason {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProspectiveSourceOrigin {
-    pub snapshot_ref: WorktreeSnapshotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_ref: Option<WorktreeSnapshotId>,
     pub observed_end: u64,
     #[serde(deserialize_with = "deserialize_required_option")]
     pub record_start: Option<u64>,
@@ -449,24 +450,33 @@ impl SessionImportCurrent {
                 return Err(StoreError::InvalidInput);
             }
             if range.start >= fence && !origin.closed {
-                let snapshot = origin_snapshot.ok_or(StoreError::InvalidInput)?;
-                let worktree = origin_worktree.ok_or(StoreError::InvalidInput)?;
-                if snapshot.worktree_snapshot_id != origin.snapshot_ref
-                    || snapshot.worktree_instance_id != worktree.worktree_instance_id
-                    || !self
-                        .metadata
-                        .repository_read_restrictions
-                        .as_ref()
-                        .is_some_and(|ids| {
-                            ids.binary_search(&worktree.repository_instance_id).is_ok()
-                        })
-                {
-                    return Err(StoreError::InvalidInput);
+                if let Some(snapshot_ref) = origin.snapshot_ref {
+                    let snapshot = origin_snapshot.ok_or(StoreError::InvalidInput)?;
+                    let worktree = origin_worktree.ok_or(StoreError::InvalidInput)?;
+                    if snapshot.worktree_snapshot_id != snapshot_ref
+                        || snapshot.worktree_instance_id != worktree.worktree_instance_id
+                        || !self
+                            .metadata
+                            .repository_read_restrictions
+                            .as_ref()
+                            .is_some_and(|ids| {
+                                ids.binary_search(&worktree.repository_instance_id).is_ok()
+                            })
+                    {
+                        return Err(StoreError::InvalidInput);
+                    }
+                    return Ok((
+                        Some(worktree.repository_instance_id),
+                        Some(worktree.worktree_instance_id),
+                    ));
                 }
-                return Ok((
-                    Some(worktree.repository_instance_id),
-                    Some(worktree.worktree_instance_id),
-                ));
+                return if self.metadata.workspace_resolution_kind
+                    == WorkspaceResolutionKind::NonRepository
+                {
+                    Ok((None, None))
+                } else {
+                    Err(StoreError::InvalidInput)
+                };
             }
         }
         if self.metadata.workspace_resolution_kind == WorkspaceResolutionKind::Repository {
@@ -474,7 +484,14 @@ impl SessionImportCurrent {
                 self.metadata.resolved_repository_instance_id,
                 self.metadata.resolved_worktree_instance_id,
             ))
-        } else if self.access_decision == Some(SessionAccessDecision::Approved) {
+        } else if self.access_decision == Some(SessionAccessDecision::Approved)
+            || (self.metadata.workspace_resolution_kind == WorkspaceResolutionKind::NonRepository
+                && self
+                    .metadata
+                    .prospective_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.snapshot_ref.is_none() && !origin.closed))
+        {
             Ok((None, None))
         } else {
             Err(StoreError::InvalidInput)
@@ -535,6 +552,11 @@ impl SessionImportCurrent {
                 }
             }
             WorkspaceResolutionKind::NonRepository => {
+                let has_prospective_route = self
+                    .metadata
+                    .prospective_origin
+                    .as_ref()
+                    .is_some_and(|origin| !origin.closed && origin.record_start.is_some());
                 if matches!(
                     self.body_state,
                     SessionBodyState::Queued
@@ -542,6 +564,7 @@ impl SessionImportCurrent {
                         | SessionBodyState::Partial
                         | SessionBodyState::Imported
                 ) && self.access_decision != Some(SessionAccessDecision::Approved)
+                    && !has_prospective_route
                 {
                     return Err(StoreError::InvalidInput);
                 }
@@ -1119,7 +1142,7 @@ mod tests {
         let mut observed_metadata = initial.metadata.clone();
         observed_metadata.repository_read_restrictions = Some(Vec::new());
         observed_metadata.prospective_origin = Some(ProspectiveSourceOrigin {
-            snapshot_ref: WorktreeSnapshotId::new_v7(),
+            snapshot_ref: Some(WorktreeSnapshotId::new_v7()),
             observed_end: 4,
             record_start: None,
             closed: false,
@@ -1277,7 +1300,8 @@ mod tests {
             .is_err()
         );
         let mut invalid = observed_metadata.clone();
-        invalid.prospective_origin.as_mut().unwrap().snapshot_ref = WorktreeSnapshotId::new_v7();
+        invalid.prospective_origin.as_mut().unwrap().snapshot_ref =
+            Some(WorktreeSnapshotId::new_v7());
         assert!(
             apply_session_event(
                 Some(&resolved),

@@ -104,12 +104,17 @@ impl StoreState {
         &self,
         current: &crate::SessionImportCurrent,
     ) -> Result<Option<(RepositoryId, WorktreeId)>, StoreError> {
-        let Some(origin) = &current.metadata.prospective_origin else {
+        let Some(snapshot_ref) = current
+            .metadata
+            .prospective_origin
+            .as_ref()
+            .and_then(|origin| origin.snapshot_ref)
+        else {
             return Ok(None);
         };
         let snapshot = &self
             .worktree_snapshots
-            .get(&origin.snapshot_ref)
+            .get(&snapshot_ref)
             .ok_or(StoreError::StoreCorrupt)?
             .0;
         let tree = &self
@@ -341,8 +346,35 @@ impl StoreState {
         let hide_subagents = !query.include_subagents
             && query.session_id.is_none()
             && query.source_instance_id.is_none();
+        let filter_imported =
+            query.imported_only && query.session_id.is_none() && query.source_instance_id.is_none();
+        let parsed_after = after
+            .map(|cursor| {
+                let (ts, key) = cursor.split_once(':').ok_or(StoreError::InvalidInput)?;
+                let updated_at_us = ts.parse::<i64>().map_err(|_| StoreError::InvalidInput)?;
+                if key.is_empty() {
+                    return Err(StoreError::InvalidInput);
+                }
+                Ok((updated_at_us, key))
+            })
+            .transpose()?;
+        let is_imported_or_tracking = |current: &crate::SessionImportCurrent| {
+            matches!(
+                current.body_state,
+                crate::SessionBodyState::Imported
+                    | crate::SessionBodyState::Partial
+                    | crate::SessionBodyState::Queued
+                    | crate::SessionBodyState::Importing
+                    | crate::SessionBodyState::SourceReplaced
+            ) || current
+                .metadata
+                .prospective_origin
+                .as_ref()
+                .is_some_and(|origin| !origin.closed)
+        };
         let catalogue_matches = |current: &crate::SessionImportCurrent| {
             (!hide_subagents || !current.metadata.is_subagent)
+                && (!filter_imported || is_imported_or_tracking(current))
                 && query
                     .session_id
                     .as_ref()
@@ -358,9 +390,7 @@ impl StoreState {
         let deletions = product_deletion_ids(&self.deletions, &self.scenario_core);
         let unassigned = query.selection == Selection::Unassigned;
         let mut retained_matches = 0;
-        let mut cursor_visible = after.is_none();
-        let mut selected = Vec::with_capacity(usize::from(limit) + 1);
-        let mut matching_count = 0_u64;
+        let mut matched_entries = Vec::new();
         for (key, current) in self.source_catalog_candidates(query) {
             if !check()? {
                 return Ok(O::TooLarge);
@@ -449,14 +479,39 @@ impl StoreState {
             if !self.source_catalog_visible(current, &deletions)? {
                 continue;
             }
-            cursor_visible |= after == Some(key.as_str());
-            matching_count = matching_count
-                .checked_add(1)
-                .ok_or(StoreError::StoreCorrupt)?;
-            if after.is_none_or(|after| key.as_str() > after)
-                && selected.len() <= usize::from(limit)
-            {
-                selected.push((key, current, basis));
+            let updated_at_us = current
+                .metadata
+                .ended_at_us
+                .into_iter()
+                .chain(
+                    (current.metadata.file_mtime_us > 0).then_some(current.metadata.file_mtime_us),
+                )
+                .max()
+                .or(current.metadata.started_at_us)
+                .unwrap_or(0);
+            matched_entries.push((updated_at_us, key, current, basis));
+        }
+        matched_entries
+            .sort_unstable_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(right.1)));
+        let matching_count =
+            u64::try_from(matched_entries.len()).map_err(|_| StoreError::StoreCorrupt)?;
+        let mut cursor_visible = parsed_after.is_none();
+        let mut selected = Vec::with_capacity(usize::from(limit) + 1);
+        for (updated_at_us, key, current, basis) in matched_entries {
+            if let Some((after_ts, after_key)) = parsed_after {
+                if updated_at_us == after_ts && key.as_str() == after_key {
+                    cursor_visible = true;
+                    continue;
+                }
+                if updated_at_us > after_ts
+                    || (updated_at_us == after_ts && key.as_str() <= after_key)
+                {
+                    continue;
+                }
+            }
+            selected.push((updated_at_us, key, current, basis));
+            if cursor_visible && selected.len() > usize::from(limit) {
+                break;
             }
         }
         if !cursor_visible {
@@ -464,9 +519,11 @@ impl StoreState {
         }
         if selected.len() > usize::from(limit) {
             selected.truncate(usize::from(limit));
-            page.next = selected.last().map(|(key, _, _)| (*key).clone());
+            page.next = selected
+                .last()
+                .map(|(updated_at_us, key, _, _)| format!("{updated_at_us}:{key}"));
         }
-        for (key, current, basis) in selected {
+        for (_, key, current, basis) in selected {
             if !check()? {
                 return Ok(O::TooLarge);
             }
@@ -598,5 +655,74 @@ mod tests {
         assert_eq!(exact_page.matching_count, Some(1));
         assert_eq!(exact_page.records.len(), 1);
         assert_eq!(exact_page.records[0].session_id, "sess-sub");
+    }
+
+    #[test]
+    fn source_metadata_sorts_by_updated_desc_paginates_and_filters_imported_only() {
+        let mut state = StoreState::default();
+        let mut oldest = sample_session("sess-a", "session-agy:sess-a", Some("Oldest"), false);
+        oldest.metadata.file_mtime_us = 1_000;
+        let mut middle = sample_session("sess-b", "session-agy:sess-b", Some("Middle"), false);
+        middle.metadata.file_mtime_us = 2_000;
+        middle.access_decision = Some(crate::SessionAccessDecision::Approved);
+        middle.body_state = SessionBodyState::Imported;
+        let mut newest = sample_session("sess-c", "session-agy:sess-c", Some("Newest"), false);
+        newest.metadata.file_mtime_us = 3_000;
+        for item in [oldest, middle, newest] {
+            state.session_imports.insert(item.source_instance(), item);
+        }
+
+        let cancel = AtomicBool::new(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let evertrace_domain::query::MetadataReadOutcome::Page(page1) = state
+            .source_metadata(&SourceCatalogQuery::default(), None, 2, &cancel, deadline)
+            .unwrap()
+        else {
+            panic!("expected page1");
+        };
+        assert_eq!(page1.matching_count, Some(3));
+        assert_eq!(
+            page1
+                .records
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sess-c", "sess-b"]
+        );
+        let cursor = page1.next.as_deref().expect("next cursor");
+        let evertrace_domain::query::MetadataReadOutcome::Page(page2) = state
+            .source_metadata(
+                &SourceCatalogQuery::default(),
+                Some(cursor),
+                2,
+                &cancel,
+                deadline,
+            )
+            .unwrap()
+        else {
+            panic!("expected page2");
+        };
+        assert_eq!(
+            page2
+                .records
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sess-a"]
+        );
+        assert!(page2.next.is_none());
+
+        let imported_query = SourceCatalogQuery {
+            imported_only: true,
+            ..SourceCatalogQuery::default()
+        };
+        let evertrace_domain::query::MetadataReadOutcome::Page(imported_page) = state
+            .source_metadata(&imported_query, None, 16, &cancel, deadline)
+            .unwrap()
+        else {
+            panic!("expected imported page");
+        };
+        assert_eq!(imported_page.matching_count, Some(1));
+        assert_eq!(imported_page.records[0].session_id, "sess-b");
     }
 }

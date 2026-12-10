@@ -322,7 +322,11 @@ impl HumanGovernanceService {
         };
         crate::search::detail::check_source_access_split(
             &self.writer,
-            &crate::repository::RepositoryReadAuthority::retained(report.as_ref()),
+            &crate::repository::RepositoryReadAuthority::retained(report.as_ref()).with_policy(
+                self.operation_config
+                    .as_deref()
+                    .map(|cfg| &cfg.config().session_import),
+            ),
             all_rows,
             rows,
             source_rows,

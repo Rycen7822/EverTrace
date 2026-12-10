@@ -650,6 +650,85 @@ impl HostCanaryService {
             .collect()
     }
 
+    pub fn bootstrap_registered_session_roots(&self) -> Option<evertrace_codex::CodexCapabilities> {
+        use evertrace_capture::ConfinedRoot;
+        use evertrace_codex::{
+            CODEX_SESSION_LAYOUT_REVISION, CodexCapabilities, SessionCatalogRootKind,
+            SessionCatalogRootResult, SessionCatalogRootState,
+        };
+        let mut report = CodexCapabilities::unobserved("startup-registered-hosts-v1");
+        let mut any = false;
+        for kind in CanaryHostKind::ALL {
+            let Some(host_config) = kind.default_host_config() else {
+                continue;
+            };
+            if kind
+                .inventory_wiring_locators(&self.data_root, &self.config_path, &host_config)
+                .is_none()
+            {
+                continue;
+            }
+            let (root_kind, root_path, layout_revision) = match kind {
+                CanaryHostKind::Codex => {
+                    let Some(root) = host_config.parent().map(|dir| dir.join("sessions")) else {
+                        continue;
+                    };
+                    (
+                        SessionCatalogRootKind::CodexSessions,
+                        root,
+                        CODEX_SESSION_LAYOUT_REVISION,
+                    )
+                }
+                CanaryHostKind::Pi => {
+                    let Some(root) = host_config.parent().map(|dir| dir.join("sessions")) else {
+                        continue;
+                    };
+                    (
+                        SessionCatalogRootKind::PiSessions,
+                        root,
+                        evertrace_pi::PI_SESSION_LAYOUT_REVISION,
+                    )
+                }
+                CanaryHostKind::Agy => {
+                    let Some(gemini_dir) =
+                        resolve_env_dir_with_home("EVERTRACE_AGY_HOME", |home, env_dir| {
+                            evertrace_agy::capabilities::agy_gemini_dir_from_env(home, env_dir).ok()
+                        })
+                    else {
+                        continue;
+                    };
+                    let config_root = gemini_dir.join("config");
+                    if config_root.is_dir() {
+                        let _ = report.merge_verified_agy_config_root(&config_root);
+                    }
+                    (
+                        SessionCatalogRootKind::AgySessions,
+                        gemini_dir.join("antigravity").join("brain"),
+                        evertrace_agy::AGY_SESSION_LAYOUT_REVISION,
+                    )
+                }
+            };
+            let Ok(confined) = ConfinedRoot::open_external_source(&root_path) else {
+                continue;
+            };
+            let Some(canonical) = root_path.to_str() else {
+                continue;
+            };
+            let identity = confined.identity();
+            report.merge_session_root(SessionCatalogRootResult {
+                root_kind,
+                state: SessionCatalogRootState::Ready,
+                canonical_absolute_path: Some(canonical.to_owned()),
+                layout_revision: layout_revision.into(),
+                filesystem_device: Some(identity.device),
+                filesystem_inode: Some(identity.inode),
+                evidence_refs: vec!["startup_registered_host".into()],
+            });
+            any = true;
+        }
+        any.then_some(report)
+    }
+
     pub async fn run_registered(
         &self,
         host_id: &str,

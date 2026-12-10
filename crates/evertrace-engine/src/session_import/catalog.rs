@@ -51,7 +51,6 @@ use super::{
     tail_probe::{
         MAX_LIVE_TAIL_PROBES, NewlineProbeCache, TailProbeKind,
         fill_prospective_record_start_with_identity, is_active_prospective_session,
-        is_single_step_zero_agy_transcript, prospective_record_start,
         should_queue_live_append_with_identity,
     },
     workspace::{
@@ -71,6 +70,7 @@ pub(super) const PENDING_FRESH_TTL: Duration = Duration::from_secs(600);
 pub struct SessionCatalogService {
     writer: WriterHandle,
     effective_config_hash: [u8; 32],
+    session_import_config: evertrace_domain::config::SessionImportConfig,
     cursor: Arc<Mutex<CatalogCursor>>,
     #[cfg(test)]
     observation_commit_seam: Option<Arc<ObservationCommitSeam>>,
@@ -233,6 +233,7 @@ impl CatalogCursor {
             .is_some_and(|entry| entry.has_parent_session)
     }
 
+    #[cfg(test)]
     pub(super) fn has_matching_fresh(
         &mut self,
         root_kind: SessionCatalogRootKind,
@@ -393,6 +394,7 @@ impl SessionCatalogService {
     pub fn for_config(&self, config: &evertrace_domain::config::EffectiveConfig) -> Self {
         let mut operation = self.clone();
         operation.effective_config_hash = config.hash();
+        operation.session_import_config = config.config().session_import.clone();
         operation
     }
 
@@ -400,6 +402,7 @@ impl SessionCatalogService {
         Self {
             writer,
             effective_config_hash,
+            session_import_config: evertrace_domain::config::SessionImportConfig::default(),
             cursor: Arc::new(Mutex::new(CatalogCursor::default())),
             #[cfg(test)]
             observation_commit_seam: None,
@@ -507,19 +510,21 @@ impl SessionCatalogService {
         if !safe_pending_session_ancestor(&canonical_path) {
             return Err(SessionImportServiceError::Unavailable);
         }
-        let Some(location) = crate::repository::workspace_git_location(Path::new(cwd), deadline)
-            .map_err(|_| SessionImportServiceError::Unavailable)?
-        else {
+        if !self.session_import_config.allows_auto_track(Some(cwd)) {
             return Ok(false);
-        };
-        let trusted = crate::repository::read_report_path_trust_before(
-            report,
-            location.worktree_path.to_str(),
-            deadline,
-        )
-        .state
-            == RepositoryTrustState::Trusted;
-        if !trusted {
+        }
+        let location = crate::repository::workspace_git_location(Path::new(cwd), deadline)
+            .map_err(|_| SessionImportServiceError::Unavailable)?;
+        let host_untrusted = location.as_ref().is_some_and(|location| {
+            crate::repository::read_report_path_trust_before(
+                report,
+                location.worktree_path.to_str(),
+                deadline,
+            )
+            .state
+                == RepositoryTrustState::Untrusted
+        });
+        if host_untrusted {
             return Ok(false);
         }
         permit._cursor.register_fresh(
@@ -707,23 +712,27 @@ impl SessionCatalogService {
         let mut metadata = item.metadata.clone();
         let location = workspace_location(&metadata, deadline)
             .map_err(|_| SessionImportServiceError::Unavailable)?;
-        let trusted = location.as_ref().is_some_and(|location| {
+        let effective_has_parent = item.has_parent_session
+            || hint_has_parent_session
+            || permit
+                ._cursor
+                .is_pending_fresh_child(root_kind, session_id, &canonical_transcript);
+        let is_subagent = (root_kind == SessionCatalogRootKind::AgySessions
+            && effective_has_parent)
+            || (root_kind == SessionCatalogRootKind::CodexSessions && metadata.is_subagent);
+        let policy_allows = self
+            .session_import_config
+            .allows_auto_track(metadata.workspace_hint.as_deref());
+        let host_untrusted = location.as_ref().is_some_and(|location| {
             crate::repository::read_report_path_trust_before(
                 report,
                 location.worktree_path.to_str(),
                 deadline,
             )
             .state
-                == RepositoryTrustState::Trusted
+                == RepositoryTrustState::Untrusted
         });
-        let effective_has_parent = item.has_parent_session
-            || hint_has_parent_session
-            || permit
-                ._cursor
-                .is_pending_fresh_child(root_kind, session_id, &canonical_transcript);
-        let agy_child_session =
-            root_kind == SessionCatalogRootKind::AgySessions && effective_has_parent;
-        if !trusted || agy_child_session {
+        if !policy_allows || host_untrusted || is_subagent {
             return self
                 .observe_source_metadata(
                     request_id,
@@ -734,7 +743,69 @@ impl SessionCatalogService {
                 )
                 .await;
         }
-        let location = location.ok_or(SessionImportServiceError::Corrupt)?;
+        let Some(location) = location else {
+            if metadata.workspace_hint.is_none() {
+                return self
+                    .observe_source_metadata(request_id, &item, None, deadline, budget.max_entries)
+                    .await;
+            }
+            if root_kind == SessionCatalogRootKind::AgySessions {
+                ensure_agy_root_session(qualified.path(), session_id, deadline).await?;
+            }
+            metadata.workspace_resolution_kind = WorkspaceResolutionKind::NonRepository;
+            metadata.resolved_repository_instance_id = None;
+            metadata.resolved_worktree_instance_id = None;
+            metadata.repository_read_restrictions = Some(Vec::new());
+            metadata.prospective_origin = Some(ProspectiveSourceOrigin {
+                snapshot_ref: None,
+                observed_end: 0,
+                record_start: Some(0),
+                closed: false,
+            });
+            let target_revision_has_facts = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.writer.source_observation_revision_has_facts(
+                    source_instance_id.clone(),
+                    source_revision.clone(),
+                ),
+            )
+            .await
+            .map_err(|_| SessionImportServiceError::Unavailable)?
+            .map_err(map_writer)?;
+            if target_revision_has_facts {
+                return Ok(false);
+            }
+            let occurred_at_us = now_us().map_err(|_| SessionImportServiceError::Corrupt)?;
+            let mut payloads = Vec::new();
+            metadata_events(
+                old.as_ref(),
+                item.session_id.clone(),
+                Some(item.source_instance_id.clone()),
+                metadata,
+                occurred_at_us,
+                &mut payloads,
+            )?;
+            let cmd = command(
+                request_id,
+                &item.session_id,
+                occurred_at_us,
+                self.effective_config_hash,
+                SourceKind::System,
+                payloads,
+            )?;
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.writer
+                    .commit_if_frontier(cmd, occurred_at_us, frontier),
+            )
+            .await
+            .map_err(|_| SessionImportServiceError::Unavailable)?
+            .map_err(map_writer)?;
+            permit
+                ._cursor
+                .remove_fresh(root_kind, session_id, &canonical_transcript);
+            return Ok(true);
+        };
 
         let mut workspace_hints = BTreeSet::new();
         if let Some(workspace) = metadata.workspace_hint.as_ref() {
@@ -830,7 +901,7 @@ impl SessionCatalogService {
             deadline,
         )
         .state
-            != RepositoryTrustState::Trusted
+            == RepositoryTrustState::Untrusted
         {
             return Ok(false);
         }
@@ -905,46 +976,10 @@ impl SessionCatalogService {
             &repositories,
             Some(&location),
         )?;
-        let fresh_origin = old.as_ref().is_none_or(|current| {
-            current.body_state == SessionBodyState::NotImported
-                && current.metadata.prospective_origin.is_none()
-        }) && matches!(
-            root_kind,
-            SessionCatalogRootKind::PiSessions | SessionCatalogRootKind::AgySessions
-        ) && item.metadata.workspace_hint.as_deref().is_some_and(|cwd| {
-            permit._cursor.has_matching_fresh(
-                root_kind,
-                session_id,
-                &canonical_transcript,
-                cwd,
-                effective_has_parent,
-            ) || (root_kind == SessionCatalogRootKind::AgySessions
-                && old.is_none()
-                && !effective_has_parent
-                && validated_fresh_cwd.is_some_and(|fresh| {
-                    fresh == cwd || Path::new(fresh).starts_with(Path::new(cwd))
-                })
-                && is_single_step_zero_agy_transcript(&page.root, &relative, identity, deadline))
-        });
-        let (observed_end, record_start) = if fresh_origin {
-            (0_u64, Some(0_u64))
-        } else {
-            (
-                identity.size,
-                prospective_record_start(
-                    &page.root,
-                    &relative,
-                    &metadata.source_format,
-                    identity,
-                    identity.size,
-                    deadline,
-                )?,
-            )
-        };
         metadata.prospective_origin = Some(ProspectiveSourceOrigin {
-            snapshot_ref: snapshot.worktree_snapshot_id,
-            observed_end,
-            record_start,
+            snapshot_ref: Some(snapshot.worktree_snapshot_id),
+            observed_end: 0,
+            record_start: Some(0),
             closed: false,
         });
         let final_location = workspace_location(&metadata, deadline)
@@ -960,7 +995,7 @@ impl SessionCatalogService {
             deadline,
         )
         .state
-            != RepositoryTrustState::Trusted
+            == RepositoryTrustState::Untrusted
             || final_location.common_dir_filesystem != location.common_dir_filesystem
             || final_location.git_dir != location.git_dir
             || final_location.worktree_path != location.worktree_path
@@ -1038,33 +1073,7 @@ impl SessionCatalogService {
             seam.pause(frontier).await;
         }
         if let Some((brain_root, conversation_id)) = agy_root_check {
-            loop {
-                if Instant::now() >= deadline {
-                    return Err(SessionImportServiceError::Unavailable);
-                }
-                let brain = brain_root.clone();
-                let cid = conversation_id.clone();
-                let check = tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
-                    tokio::task::spawn_blocking(move || verify_agy_not_child_session(&brain, &cid)),
-                )
-                .await
-                .map_err(|_| SessionImportServiceError::Unavailable)?
-                .map_err(|_| SessionImportServiceError::Unavailable)?;
-                match check {
-                    AgyRootCheckResult::Root => break,
-                    AgyRootCheckResult::Child => {
-                        return Err(SessionImportServiceError::StaleFrontier);
-                    }
-                    AgyRootCheckResult::ReadError => {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return Err(SessionImportServiceError::Unavailable);
-                        }
-                        tokio::time::sleep(Duration::from_millis(15).min(remaining)).await;
-                    }
-                }
-            }
+            ensure_agy_root_session(&brain_root, &conversation_id, deadline).await?;
         }
         tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
@@ -1219,9 +1228,20 @@ impl SessionCatalogService {
         qualified
             .revalidate()
             .map_err(|_| SessionImportServiceError::Unavailable)?;
-        Ok(context.current.session_id == session_id
-            && Path::new(&context.current.metadata.source_path) == relative
-            && context.current.metadata.prospective_origin.is_some()
+        if context.current.session_id != session_id
+            || Path::new(&context.current.metadata.source_path) != relative
+        {
+            return Ok(false);
+        }
+        if context.current.access_decision == Some(SessionAccessDecision::Revoked)
+            || context.current.metadata.is_subagent
+            || !self
+                .session_import_config
+                .allows_auto_track(context.current.metadata.workspace_hint.as_deref())
+        {
+            return Ok(true);
+        }
+        Ok(context.current.metadata.prospective_origin.is_some()
             && source_header_current(
                 report,
                 &context.current,
@@ -1336,7 +1356,7 @@ impl SessionCatalogService {
                     .is_none_or(|origin| {
                         origin.closed
                             || (old.metadata.source_format != AGY_SOURCE_FORMAT
-                                && origin.record_start.is_some()
+                                && origin.record_start == Some(0)
                                 && old.body_state == SessionBodyState::Imported)
                     })
                 && (old.metadata.prospective_origin.is_none()
@@ -1400,6 +1420,7 @@ impl SessionCatalogService {
                         probed_identity,
                         &repositories,
                         report,
+                        &self.session_import_config,
                         false,
                         &mut next_cursor,
                         preflight_deadline,
@@ -1657,6 +1678,7 @@ impl SessionCatalogService {
                     probed_identity,
                     &catalog.repositories,
                     report,
+                    &self.session_import_config,
                     true,
                     &mut cursor,
                     deadline,
@@ -2171,12 +2193,13 @@ fn compatible_source_observation_replay(
                 let Some(origin) = metadata.prospective_origin.as_ref() else {
                     return false;
                 };
-                if origin.closed
-                    || origin_ref.is_some_and(|snapshot| snapshot != origin.snapshot_ref)
-                {
+                let Some(snapshot_ref) = origin.snapshot_ref else {
+                    return false;
+                };
+                if origin.closed || origin_ref.is_some_and(|snapshot| snapshot != snapshot_ref) {
                     return false;
                 }
-                origin_ref = Some(origin.snapshot_ref);
+                origin_ref = Some(snapshot_ref);
                 metadata_events += 1;
                 metadata_revision = Some(event.revision);
                 metadata_predecessor_revision = event.predecessor_revision;
@@ -2374,6 +2397,7 @@ fn reconcile_same_revision_item(
     probed_identity: Option<ConfinedFileIdentity>,
     repositories: &RepositoryCurrentView,
     report: &CodexCapabilities,
+    policy: &evertrace_domain::config::SessionImportConfig,
     active_live_only: bool,
     cursor: &mut CatalogCursor,
     deadline: Instant,
@@ -2382,11 +2406,12 @@ fn reconcile_same_revision_item(
     let mut close_prospective = false;
     if item.metadata.source_format == AGY_SOURCE_FORMAT {
         let outcome =
-            reconcile_same_revision_agy_metadata(old, item, repositories, report, deadline)
+            reconcile_same_revision_agy_metadata(old, item, repositories, report, policy, deadline)
                 .map_err(|_| ())?;
         agy_authority_ok = outcome.authority_ok;
         close_prospective = outcome.close_prospective;
     } else if active_live_only {
+        agy_authority_ok = policy.allows_workspace_path(old.metadata.workspace_hint.as_deref());
         item.metadata.workspace_resolution_kind = old.metadata.workspace_resolution_kind;
         item.metadata.resolved_repository_instance_id =
             old.metadata.resolved_repository_instance_id;
@@ -2397,6 +2422,7 @@ fn reconcile_same_revision_item(
         && old.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Unavailable
         && workspace_resolution_inputs_agree(&old.metadata, &item.metadata)
     {
+        agy_authority_ok = policy.allows_workspace_path(old.metadata.workspace_hint.as_deref());
         item.metadata.workspace_resolution_kind = old.metadata.workspace_resolution_kind;
         item.metadata.resolved_repository_instance_id =
             old.metadata.resolved_repository_instance_id;
@@ -3043,4 +3069,36 @@ fn has_matching_snapshot_for_source(
                 .iter()
                 .any(|reference| reference == source_instance_id)
     })
+}
+
+async fn ensure_agy_root_session(
+    brain_root: &Path,
+    session_id: &str,
+    deadline: Instant,
+) -> Result<(), SessionImportServiceError> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(SessionImportServiceError::Unavailable);
+        }
+        let brain = brain_root.to_path_buf();
+        let cid = session_id.to_owned();
+        let check = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            tokio::task::spawn_blocking(move || verify_agy_not_child_session(&brain, &cid)),
+        )
+        .await
+        .map_err(|_| SessionImportServiceError::Unavailable)?
+        .map_err(|_| SessionImportServiceError::Unavailable)?;
+        match check {
+            AgyRootCheckResult::Root => return Ok(()),
+            AgyRootCheckResult::Child => return Err(SessionImportServiceError::StaleFrontier),
+            AgyRootCheckResult::ReadError => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(SessionImportServiceError::Unavailable);
+                }
+                tokio::time::sleep(Duration::from_millis(15).min(remaining)).await;
+            }
+        }
+    }
 }

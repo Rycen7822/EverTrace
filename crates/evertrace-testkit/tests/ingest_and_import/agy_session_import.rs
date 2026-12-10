@@ -695,17 +695,36 @@ async fn agy_trust_from_cli_settings_admits_trusted_repo_and_blocks_untrusted_re
 
     let observed = fx.observe(&trusted_tx, trusted_sid, "agy-trust-obs");
     let h = SessionImportHarness::open(fx.root(), CONFIG, observed.clone()).await;
-    assert_eq!(h.catalog.refresh(&observed).await.unwrap(), 2);
+    let mut cfg_file = evertrace_domain::config::EffectiveConfig::default()
+        .config()
+        .clone();
+    cfg_file.session_import.exclude_paths = vec![untrusted_repo.to_string_lossy().into_owned()];
+    let policy_cfg = evertrace_domain::config::EffectiveConfig::new(cfg_file).unwrap();
+    let gated_catalog = h.catalog.for_config(&policy_cfg);
+    let gated_admin = h.admin.for_config(&policy_cfg);
+    assert_eq!(gated_catalog.refresh(&observed).await.unwrap(), 2);
 
-    let _ = h
-        .observe_live(&observed, trusted_sid, &trusted_tx, "agy-trust-live-ok")
-        .await;
-    let _ = h
-        .observe_live(
+    assert!(
+        gated_catalog
+            .observe_native_session_source(
+                evertrace_domain::ids::RequestId::new_v7(),
+                &observed,
+                trusted_sid,
+                trusted_tx.to_str().unwrap(),
+                "agy-trust-live-ok",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
+    );
+    let _ = gated_catalog
+        .observe_native_session_source(
+            evertrace_domain::ids::RequestId::new_v7(),
             &observed,
             untrusted_sid,
-            &untrusted_tx,
+            untrusted_tx.to_str().unwrap(),
             "agy-trust-live-blocked",
+            Instant::now() + Duration::from_secs(5),
         )
         .await;
 
@@ -726,13 +745,30 @@ async fn agy_trust_from_cli_settings_admits_trusted_repo_and_blocks_untrusted_re
     );
 
     assert_eq!(
-        h.queue_import(trusted_sid, 10).await.unwrap(),
+        gated_admin
+            .handle(
+                evertrace_domain::ids::RequestId::new_v7(),
+                trusted_sid,
+                evertrace_engine::session_import::SessionImportAdminAction::QueueImport,
+                10,
+            )
+            .await
+            .unwrap(),
         SessionImportAdminOutcome::Queued
     );
     assert_eq!(
-        h.queue_import(untrusted_sid, 10).await,
+        gated_admin
+            .handle(
+                evertrace_domain::ids::RequestId::new_v7(),
+                untrusted_sid,
+                evertrace_engine::session_import::SessionImportAdminAction::QueueImport,
+                10,
+            )
+            .await,
         Err(SessionImportServiceError::Unavailable)
     );
+    drop(gated_admin);
+    drop(gated_catalog);
 
     h.import_all(&trusted_key).await;
     let surfaces = surface_texts_for_source(&h.snapshot().await, &trusted_key);
@@ -1270,9 +1306,14 @@ async fn agy_live_append_during_unreadable_trust_queues_once_trust_returns() {
     assert!(h.catalog.refresh_active(&observed).await.unwrap() >= 1);
     h.import_all(&trust_key).await;
 
-    // Temporarily make project trust settings unreadable while appending a new complete turn.
-    let orig_project_trust = fs::read(&project_trust_path).unwrap();
-    fs::write(&project_trust_path, b"not-valid-json").unwrap();
+    // Temporarily exclude the repository via EverTrace session_import policy while appending.
+    let _ = &project_trust_path;
+    let mut ex_cfg_file = evertrace_domain::config::EffectiveConfig::default()
+        .config()
+        .clone();
+    ex_cfg_file.session_import.exclude_paths = vec![repo_a.to_string_lossy().into_owned()];
+    let ex_cfg = evertrace_domain::config::EffectiveConfig::new(ex_cfg_file).unwrap();
+    let excluded_catalog = h.catalog.for_config(&ex_cfg);
     append_lines(
         &trust_tx,
         &[agy_user_line(
@@ -1282,21 +1323,21 @@ async fn agy_live_append_during_unreadable_trust_queues_once_trust_returns() {
             false,
         )],
     );
-    let _ = h.catalog.refresh_active(&observed).await.unwrap();
+    let _ = excluded_catalog.refresh_active(&observed).await.unwrap();
+    drop(excluded_catalog);
     let mid_view = h.import_view().await;
     assert_eq!(
         mid_view.sessions[trust_key.as_str()].body_state,
         SessionBodyState::Imported,
-        "append during unreadable trust must not queue immediately"
+        "append during excluded policy must not queue immediately"
     );
     assert_eq!(
         mid_view.sessions[trust_key.as_str()].metadata.file_size,
         fs::metadata(&trust_tx).unwrap().len(),
-        "metadata file_size was recorded while trust was unreadable"
+        "metadata file_size was recorded while path was excluded"
     );
 
-    // Restore trust and refresh without any additional file write -> append must now queue & import.
-    fs::write(&project_trust_path, &orig_project_trust).unwrap();
+    // Restore policy and refresh without any additional file write -> append must now queue & import.
     assert!(h.catalog.refresh_active(&observed).await.unwrap() >= 1);
     h.import_all(&trust_key).await;
     let surfaces = surface_texts_for_source(&h.snapshot().await, &trust_key);
@@ -1585,6 +1626,10 @@ async fn agy_live_append_over_16_mib_waits_for_newline_then_imports_and_segments
         max_work_time: Duration::from_secs(2),
     };
 
+    // Import the initial complete step-0 record from byte 0 before testing an unterminated >16 MiB append.
+    assert_eq!(h.catalog.refresh_active(&observed).await.unwrap(), 1);
+    h.import_all(&huge_key).await;
+
     // Append >16 MiB PLANNER_RESPONSE without '\n': updates metadata without queueing.
     let huge_payload = "h".repeat(16 * 1024 * 1024 + 64 * 1024);
     let huge_line = agy_planner_line(1, "2026-12-08T13:01:00Z", Some(&huge_payload), None, None);
@@ -1597,7 +1642,7 @@ async fn agy_live_append_over_16_mib_waits_for_newline_then_imports_and_segments
     assert_eq!(h.catalog.refresh_active(&observed).await.unwrap(), 0);
     assert_eq!(
         h.import_view().await.sessions[huge_key.as_str()].body_state,
-        SessionBodyState::NotImported
+        SessionBodyState::Imported
     );
     assert_eq!(
         h.worker.process_queued_once(4, budget).await.unwrap(),

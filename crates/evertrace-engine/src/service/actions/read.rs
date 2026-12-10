@@ -729,7 +729,12 @@ impl McpActionService {
 
         let read_access = SearchReadAccess {
             writer: &self.writer,
-            authority: crate::repository::RepositoryReadAuthority::retained(repository_report),
+            authority: crate::repository::RepositoryReadAuthority::retained(repository_report)
+                .with_policy(
+                    self.operation_config
+                        .as_deref()
+                        .map(|cfg| &cfg.config().session_import),
+                ),
             selected_task: scope.anchor.task_id,
             frontier: scope.context.frontier,
             config_hash: self.runtime_snapshot.effective_config_hash,
@@ -1533,7 +1538,12 @@ impl McpActionService {
                 .is_empty();
             let read_access = SearchReadAccess {
                 writer: &self.writer,
-                authority: crate::repository::RepositoryReadAuthority::observed(repository_report),
+                authority: crate::repository::RepositoryReadAuthority::observed(repository_report)
+                    .with_policy(
+                        self.operation_config
+                            .as_deref()
+                            .map(|cfg| &cfg.config().session_import),
+                    ),
                 selected_task: None,
                 frontier: scope.snapshot.frontier,
                 config_hash: self.runtime_snapshot.effective_config_hash,

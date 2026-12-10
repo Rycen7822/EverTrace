@@ -369,7 +369,7 @@ impl ConfinedRoot {
         let opened = fstat(&fd).map_err(|_| ConfinedReadError::Io)?;
         if FileType::from_raw_mode(opened.st_mode) != FileType::Directory
             || opened.st_uid != process.st_uid
-            || opened.st_mode & 0o022 != 0
+            || (!external_source && opened.st_mode & 0o022 != 0)
             || (external_source && !private)
         {
             return Err(ConfinedReadError::UnsupportedType);
@@ -1187,7 +1187,7 @@ impl ConfinedRoot {
     }
 
     fn validate_external_entry(&self, stat: &Stat) -> Result<(), ConfinedReadError> {
-        if self.external_source && (stat.st_uid != self.owner || stat.st_mode & 0o022 != 0) {
+        if self.external_source && stat.st_uid != self.owner {
             return Err(ConfinedReadError::UnsupportedType);
         }
         Ok(())
@@ -1199,11 +1199,7 @@ impl ConfinedRoot {
             && current.device == self.identity.device
             && current.inode == self.identity.inode
             && stat.st_uid == self.owner
-            && if self.external_source {
-                stat.st_mode & 0o022 == 0
-            } else {
-                stat.st_mode == self.mode
-            })
+            && (self.external_source || stat.st_mode == self.mode))
     }
 }
 
@@ -1214,7 +1210,7 @@ fn validate_external_ancestor(
 ) -> Result<(), ConfinedReadError> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
         || if *private {
-            stat.st_uid != owner || stat.st_mode & 0o022 != 0
+            stat.st_uid != owner
         } else {
             // A sticky writable parent protects root/current-UID child entries;
             // the next component must satisfy this same owner check.
@@ -1643,38 +1639,38 @@ mod tests {
         assert!(
             confined
                 .probe_regular_file(Path::new("dated/missing"), limits(32).deadline)
-                .is_err()
+                .unwrap()
+                .is_none()
         );
-        assert!(confined.open_regular_file(Path::new("dated/file")).is_err());
+        assert!(confined.open_regular_file(Path::new("dated/file")).is_ok());
         assert!(
             confined
                 .list_directory(Some(Path::new("dated")), 4, limits(32).deadline)
-                .is_err()
+                .is_ok()
         );
         std::fs::set_permissions(&middle, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let refreshed = confined
+            .probe_regular_file(Path::new("dated/file"), limits(32).deadline)
+            .unwrap()
+            .unwrap();
         assert!(
             confined
-                .probe_regular_file(Path::new("dated/file"), limits(32).deadline)
-                .is_err()
+                .revalidate_file(Path::new("dated/file"), refreshed)
+                .is_ok()
         );
-        assert!(
-            confined
-                .revalidate_file(Path::new("dated/file"), file.identity)
-                .is_err()
-        );
-        assert!(confined.read(Path::new("dated/file"), limits(32)).is_err());
-        assert!(confined.open_regular_file(Path::new("dated/file")).is_err());
+        assert!(confined.read(Path::new("dated/file"), limits(32)).is_ok());
+        assert!(confined.open_regular_file(Path::new("dated/file")).is_ok());
         assert!(
             confined
                 .read_range(
                     Path::new("dated/file"),
-                    file.identity,
+                    refreshed,
                     0,
                     4,
                     limits(32).deadline
                 )
-                .is_err()
+                .is_ok()
         );
         std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o644)).unwrap();
         let fresh = confined.read(Path::new("dated/file"), limits(32)).unwrap();

@@ -639,8 +639,8 @@ async fn split_partial_last_receipt_recovers_terminal_after_cancel_without_dupli
         .collect::<Vec<_>>();
     assert_eq!(
         durable_payloads.len(),
-        2,
-        "only the two suffix records commit"
+        3,
+        "all records from byte 0 commit without skipping prefix"
     );
     let synced_frontier = writer.sync_frontier().await.unwrap();
     assert!(synced_frontier >= interrupted.frontier);
@@ -694,7 +694,7 @@ async fn split_partial_last_receipt_recovers_terminal_after_cancel_without_dupli
             .await
             .unwrap()
             .unwrap();
-        if context.current.body_state == SessionBodyState::Partial
+        if context.current.body_state == SessionBodyState::Imported
             && context
                 .job
                 .as_ref()
@@ -706,7 +706,7 @@ async fn split_partial_last_receipt_recovers_terminal_after_cancel_without_dupli
     }
     assert!(
         recovered_partial,
-        "restart must finish the split Partial handoff: {:?}",
+        "restart must finish the Imported handoff: {:?}",
         writer.session_import_context(&source).await.unwrap()
     );
     let recovered = writer
@@ -715,7 +715,7 @@ async fn split_partial_last_receipt_recovers_terminal_after_cancel_without_dupli
         .unwrap()
         .unwrap();
     assert_eq!(recovered.watermark, Some(committed_watermark));
-    assert_eq!(recovered.current.body_state, SessionBodyState::Partial);
+    assert_eq!(recovered.current.body_state, SessionBodyState::Imported);
     assert_eq!(recovered.current.access_decision, None);
     let terminal = writer
         .project()
@@ -1324,6 +1324,7 @@ async fn oversized_scan_save_failure_after_ingested_records_reports_committed_pr
                     scanned_bytes: 1,
                     tail_anchor: Vec::new(),
                     touched_at: Instant::now(),
+                    is_oversized: true,
                 },
             );
         }
@@ -1562,12 +1563,15 @@ async fn seed_agy_repo_session(
                 &[],
                 prospective_origin
                     .as_ref()
-                    .map(|origin| origin.snapshot_ref),
+                    .and_then(|origin| origin.snapshot_ref),
             ),
         )));
     }
-    if let Some(origin) = prospective_origin.as_ref() {
-        let mut snapshot = make_worktree_snapshot(origin.snapshot_ref, wt_id);
+    if let Some(snapshot_ref) = prospective_origin
+        .as_ref()
+        .and_then(|origin| origin.snapshot_ref)
+    {
+        let mut snapshot = make_worktree_snapshot(snapshot_ref, wt_id);
         snapshot.branch_ref = Some("refs/heads/main".into());
         snapshot.captured_at_us = occurred_at_us;
         payloads.push(JournalPayload::WorktreeSnapshotRecorded(Box::new(snapshot)));
@@ -1841,6 +1845,7 @@ async fn agy_eof_oversized_scan_waits_without_churn_and_resumes_from_tail_anchor
                 scanned_bytes: 10,
                 tail_anchor: vec![b'a'; 8],
                 touched_at: now_inst + Duration::from_millis(idx as u64),
+                is_oversized: true,
             };
             assert!(tracker.save_eof(
                 (format!("session-agy:evict-{idx}"), ImportRangeKind::Whole),
@@ -1910,7 +1915,7 @@ async fn closed_origin_worker_resumes_fence_scan_across_checkpoints_and_preserve
         id0,
         None,
         Some(ProspectiveSourceOrigin {
-            snapshot_ref: WorktreeSnapshotId::new_v7(),
+            snapshot_ref: Some(WorktreeSnapshotId::new_v7()),
             observed_end,
             record_start: None,
             closed: true,
@@ -2126,7 +2131,7 @@ fn closed_prospective_origin_manual_suffix_import_is_scoped_to_approved_indexed_
                     resolved_worktree_instance_id: Some(WorktreeId::new_v7()),
                     repository_read_restrictions: None,
                     prospective_origin: Some(ProspectiveSourceOrigin {
-                        snapshot_ref: WorktreeSnapshotId::new_v7(),
+                        snapshot_ref: Some(WorktreeSnapshotId::new_v7()),
                         observed_end: 100,
                         record_start: Some(100),
                         closed: true,

@@ -358,7 +358,7 @@ async def read_source_detail(backend, reference, frontier, revision, object_kind
             directory = None
             catalog = await backend.read_batch([{"kind":"sources", "query":{
                 "session_id":None, "source_instance_id":source["source_instance_ref"], "unassigned_only":False,
-                "include_subagents":True}, "limit":2}],
+                "include_subagents":True, "imported_only":False}, "limit":2}],
                 expected_data_identity=meta["state"]["data_identity"])
             if catalog["kind"] == "conflict":
                 return catalog

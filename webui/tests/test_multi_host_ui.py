@@ -623,8 +623,12 @@ class MultiHostUiTests(unittest.TestCase):
 
         self.assertEqual(normalize_source_query(None)["include_subagents"], False)
         self.assertEqual(normalize_source_query({"include_subagents": True})["include_subagents"], True)
+        self.assertEqual(normalize_source_query(None)["imported_only"], False)
+        self.assertEqual(normalize_source_query({"imported_only": True})["imported_only"], True)
         with self.assertRaises(BackendError):
             normalize_source_query({"include_subagents": "yes"})
+        with self.assertRaises(BackendError):
+            normalize_source_query({"imported_only": "yes"})
 
         base_record = {
             "key": "session-agy:001dbc6c",

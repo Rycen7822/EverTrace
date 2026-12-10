@@ -45,7 +45,7 @@ pub(super) async fn readable_context(
     runtime: &evertrace_capture::RuntimeSnapshot,
 ) -> Result<Option<std::time::Instant>, crate::maintenance::BackgroundSchedulerError> {
     use crate::maintenance::BackgroundSchedulerError as Error;
-    let authority = crate::repository::RepositoryReadAuthority::Unavailable;
+    let authority = crate::repository::RepositoryReadAuthority::UNAVAILABLE;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
     let refs = selected
         .source_refs

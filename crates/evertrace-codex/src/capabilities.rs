@@ -496,24 +496,49 @@ fn lexical_absolute(path: &Path) -> bool {
             .all(|component| !matches!(component, Component::CurDir | Component::ParentDir))
 }
 
+fn has_private_owner_ancestor(path: &Path, owner: u32) -> bool {
+    let mut private = false;
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return false;
+        }
+        let mode = meta.permissions().mode();
+        if private {
+            if meta.uid() != owner {
+                return false;
+            }
+        } else if (meta.uid() != 0 && meta.uid() != owner)
+            || (mode & 0o022 != 0 && mode & 0o1000 == 0)
+        {
+            return false;
+        }
+        private |= meta.uid() == owner && mode & 0o077 == 0;
+    }
+    private
+}
+
 fn validate_root_identity(
     path: &Path,
     expected_device: u64,
     expected_inode: u64,
 ) -> Result<(), SessionCatalogRootError> {
     let before = fs::symlink_metadata(path).map_err(|_| SessionCatalogRootError::UnsafeIdentity)?;
+    let owner = fs::metadata("/proc/self")
+        .map_err(|_| SessionCatalogRootError::UnsafeIdentity)?
+        .uid();
+    let allow_relaxed_mode = has_private_owner_ancestor(path, owner);
     if !before.file_type().is_dir()
         || before.file_type().is_symlink()
         || before.dev() != expected_device
         || before.ino() != expected_inode
-        || before.permissions().mode() & 0o022 != 0
+        || before.uid() != owner
+        || (!allow_relaxed_mode && before.permissions().mode() & 0o022 != 0)
     {
-        return Err(SessionCatalogRootError::UnsafeIdentity);
-    }
-    let owner = fs::metadata("/proc/self")
-        .map_err(|_| SessionCatalogRootError::UnsafeIdentity)?
-        .uid();
-    if before.uid() != owner {
         return Err(SessionCatalogRootError::UnsafeIdentity);
     }
     let opened = fs::File::open(path).map_err(|_| SessionCatalogRootError::UnsafeIdentity)?;
@@ -530,8 +555,9 @@ fn validate_root_identity(
         || !after.is_dir()
         || pinned.uid() != owner
         || after.uid() != owner
-        || pinned.permissions().mode() & 0o022 != 0
-        || after.permissions().mode() & 0o022 != 0
+        || (!allow_relaxed_mode
+            && (pinned.permissions().mode() & 0o022 != 0
+                || after.permissions().mode() & 0o022 != 0))
     {
         return Err(SessionCatalogRootError::UnsafeIdentity);
     }

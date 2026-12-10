@@ -682,7 +682,12 @@ class App:
                     if selected_id is not None and selected is None:
                         exact = await read_source_catalog(
                             self.backend,
-                            {**query, "source_instance_id": selected_id, "include_subagents": True},
+                            {
+                                **query,
+                                "source_instance_id": selected_id,
+                                "include_subagents": True,
+                                "imported_only": False,
+                            },
                             limit=1,
                         )
                         conflict = exact["kind"] == "conflict"

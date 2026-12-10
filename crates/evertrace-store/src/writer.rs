@@ -528,10 +528,13 @@ fn source_observation_command_matches(
                 if origin.closed {
                     return false;
                 }
+                let Some(snapshot_ref) = origin.snapshot_ref else {
+                    return false;
+                };
                 metadata_count += 1;
                 metadata_revision = Some(value.revision);
                 metadata_predecessor_revision = value.predecessor_revision;
-                origin_snapshot = Some(origin.snapshot_ref);
+                origin_snapshot = Some(snapshot_ref);
             }
             JournalPayload::WorktreeInstanceRecorded(worktree)
                 if worktree.lifecycle
@@ -4303,7 +4306,7 @@ mod tests {
                 resolved_worktree_instance_id: Some(worktree_id),
                 repository_read_restrictions: Some(vec![repository_id]),
                 prospective_origin: Some(crate::ProspectiveSourceOrigin {
-                    snapshot_ref: snapshot_id,
+                    snapshot_ref: Some(snapshot_id),
                     observed_end: 1,
                     record_start: Some(1),
                     closed: false,
@@ -5796,7 +5799,7 @@ mod tests {
         );
 
         let valid_origin = ProspectiveSourceOrigin {
-            snapshot_ref: snapshot_id,
+            snapshot_ref: Some(snapshot_id),
             observed_end: 250,
             record_start: Some(250),
             closed: false,
@@ -5848,7 +5851,7 @@ mod tests {
                 300,
                 vec![repository_id],
                 Some(ProspectiveSourceOrigin {
-                    snapshot_ref: WorktreeSnapshotId::new_v7(),
+                    snapshot_ref: Some(WorktreeSnapshotId::new_v7()),
                     observed_end: 300,
                     record_start: Some(300),
                     closed: false,

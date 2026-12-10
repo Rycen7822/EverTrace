@@ -1347,10 +1347,8 @@ async fn daemon_routes_root_and_child_session_source_locators_to_their_own_trans
             .as_ref()
             .expect("source observation must establish its own origin");
         assert!(!origin.closed);
-        assert_eq!(
-            origin.observed_end,
-            fs::metadata(&transcript).unwrap().len()
-        );
+        assert_eq!(origin.observed_end, 0);
+        assert_eq!(origin.record_start, Some(0));
         assert_eq!(
             context.current.session_id, thread,
             "child routing must use the filename thread, not the root session"
@@ -2081,6 +2079,7 @@ async fn submitted_inputs_are_weak_independent_and_visible_after_automatic_inges
                                                         source_instance_id: None,
                                                         unassigned_only: false,
                                                         include_subagents: false,
+                                                        imported_only: false,
                                                     },
                                                     after: None,
                                                     limit: 8,

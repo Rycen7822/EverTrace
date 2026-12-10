@@ -147,7 +147,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?);
         let runtime_snapshot = config_reload.initialize_runtime().await?;
         evertrace_engine::initialize_runtime_spool(&runtime_snapshot)?;
-        let current_session_catalog_report = Arc::new(RwLock::new(None));
         let mcp_bindings =
             McpBindingAuthority::from_device_key_dir(&runtime_snapshot.device_key_dir)?;
         let host_canary = evertrace_engine::HostCanaryService::new(
@@ -157,6 +156,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             runtime_snapshot.effective_config_hash,
             mcp_bindings.clone(),
         );
+        let initial_session_catalog_report = host_canary.bootstrap_registered_session_roots();
+        let initial_wakeup = u64::from(initial_session_catalog_report.is_some());
+        let current_session_catalog_report = Arc::new(RwLock::new(initial_session_catalog_report));
         let session_import_admin = SessionImportAdminService::new(
             handle.clone(),
             Arc::clone(&current_session_catalog_report),
@@ -169,7 +171,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             runtime_snapshot.clone(),
             Arc::clone(&current_session_catalog_report),
         )?;
-        let (session_import_wakeup_tx, session_import_wakeup_rx) = watch::channel(0_u64);
+        let (session_import_wakeup_tx, session_import_wakeup_rx) = watch::channel(initial_wakeup);
         let (session_import_shutdown_tx, session_import_shutdown_rx) = watch::channel(false);
         let (backup_request_tx, backup_request_rx) = mpsc::channel(1);
         let dispatch_gate = Arc::new(RwLock::new(()));

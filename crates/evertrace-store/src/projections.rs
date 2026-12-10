@@ -8905,9 +8905,10 @@ impl StoreState {
             .metadata
             .prospective_origin
             .as_ref()
-            .map(|origin| {
+            .and_then(|origin| origin.snapshot_ref)
+            .map(|snapshot_ref| {
                 self.worktree_snapshots
-                    .get(&origin.snapshot_ref)
+                    .get(&snapshot_ref)
                     .map(|(snapshot, _)| snapshot.clone())
                     .ok_or(StoreError::StoreCorrupt)
             })
@@ -18192,8 +18193,17 @@ fn validate_prospective_origin_context(
     let Some(origin) = &metadata.prospective_origin else {
         return Ok(());
     };
+    let Some(snapshot_ref) = origin.snapshot_ref else {
+        return if metadata.workspace_resolution_kind
+            == crate::WorkspaceResolutionKind::NonRepository
+        {
+            Ok(())
+        } else {
+            Err(StoreError::InvalidInput)
+        };
+    };
     let snapshot = snapshots
-        .get(&origin.snapshot_ref)
+        .get(&snapshot_ref)
         .map(|(value, _)| value)
         .ok_or(StoreError::InvalidInput)?;
     let worktree = worktrees
@@ -18237,7 +18247,8 @@ fn validate_split_receipt_scope(
         .metadata
         .prospective_origin
         .as_ref()
-        .and_then(|origin| snapshots.get(&origin.snapshot_ref))
+        .and_then(|origin| origin.snapshot_ref)
+        .and_then(|snapshot_ref| snapshots.get(&snapshot_ref))
         .map(|(value, _)| value);
     let worktree = snapshot
         .and_then(|value| worktrees.get(&value.worktree_instance_id))
@@ -22929,7 +22940,7 @@ mod tests {
         if with_origin {
             metadata.repository_read_restrictions = Some(Vec::new());
             metadata.prospective_origin = Some(crate::ProspectiveSourceOrigin {
-                snapshot_ref: WorktreeSnapshotId::new_v7(),
+                snapshot_ref: Some(WorktreeSnapshotId::new_v7()),
                 observed_end: 5,
                 record_start,
                 closed,
@@ -23067,7 +23078,8 @@ mod tests {
         let mut metadata = split_test_current(Some(5), false, true).metadata;
         metadata.workspace_hint = Some(repository.current_path.clone());
         metadata.repository_read_restrictions = Some(vec![repository.repository_id]);
-        metadata.prospective_origin.as_mut().unwrap().snapshot_ref = snapshot.worktree_snapshot_id;
+        metadata.prospective_origin.as_mut().unwrap().snapshot_ref =
+            Some(snapshot.worktree_snapshot_id);
         assert_eq!(
             validate_prospective_origin_context(&metadata, &snapshots, &worktrees, &repositories,),
             Ok(())

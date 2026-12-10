@@ -31,16 +31,18 @@ pub struct SessionImportAdminService {
     writer: WriterHandle,
     report: Arc<RwLock<Option<CodexCapabilities>>>,
     effective_config_hash: [u8; 32],
+    session_import_config: evertrace_domain::config::SessionImportConfig,
 }
 
 impl SessionImportAdminService {
     pub fn for_config(&self, config: &evertrace_domain::config::EffectiveConfig) -> Self {
         let mut operation = self.clone();
         operation.effective_config_hash = config.hash();
+        operation.session_import_config = config.config().session_import.clone();
         operation
     }
 
-    pub const fn new(
+    pub fn new(
         writer: WriterHandle,
         report: Arc<RwLock<Option<CodexCapabilities>>>,
         effective_config_hash: [u8; 32],
@@ -49,6 +51,7 @@ impl SessionImportAdminService {
             writer,
             report,
             effective_config_hash,
+            session_import_config: evertrace_domain::config::SessionImportConfig::default(),
         }
     }
 
@@ -146,178 +149,184 @@ impl SessionImportAdminService {
                 remaining = remaining.saturating_add(1);
                 continue;
             }
-            let prepared = match action {
-                SessionImportAdminAction::QueueImport => {
-                    let existing_context = self
-                        .writer
-                        .session_import_context(&current.source_key())
-                        .await
-                        .map_err(map_writer)?;
-                    if existing_context
-                        .as_ref()
-                        .and_then(|context| context.job.as_ref())
-                        .is_some_and(|job| {
-                            matches!(job.state, JobStatus::Queued | JobStatus::Leased)
-                        })
-                    {
-                        continue;
-                    }
-                    if current.body_state == SessionBodyState::Imported {
-                        let fence = current
-                            .metadata
-                            .prospective_origin
+            let prepared =
+                match action {
+                    SessionImportAdminAction::QueueImport => {
+                        let existing_context = self
+                            .writer
+                            .session_import_context(&current.source_key())
+                            .await
+                            .map_err(map_writer)?;
+                        if existing_context
                             .as_ref()
-                            .and_then(|origin| origin.record_start)
-                            .unwrap_or(0);
-                        let durable_end = durable_suffix_end(
-                            existing_context
-                                .as_ref()
-                                .and_then(|context| context.watermark.as_ref()),
-                            &current.metadata.source_revision,
-                            fence,
-                        );
-                        if current.metadata.file_size <= durable_end {
+                            .and_then(|context| context.job.as_ref())
+                            .is_some_and(|job| {
+                                matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+                            })
+                        {
                             continue;
                         }
-                    }
-                    let mut prepared_current = current.clone();
-                    let location = workspace_location(&current.metadata, deadline)
-                        .ok()
-                        .flatten();
-                    if current.metadata.repository_read_restrictions.is_none() {
-                        prepared_current.metadata.workspace_resolution_kind =
-                            WorkspaceResolutionKind::Ambiguous;
-                        prepared_current.metadata.resolved_repository_instance_id = None;
-                        prepared_current.metadata.resolved_worktree_instance_id = None;
-                    }
-                    apply_native_workspace_resolution(
-                        &mut prepared_current.metadata,
-                        &repositories,
-                    );
-                    retain_read_restrictions(
-                        &mut prepared_current.metadata,
-                        Some(&current.metadata),
-                        &repositories,
-                        location.as_ref(),
-                    )?;
-                    if current.body_state == SessionBodyState::Imported
-                        && (prepared_current.metadata.source_format != AGY_SOURCE_FORMAT
-                            || prepared_current.metadata.prospective_origin.is_some())
-                        && (prepared_current.metadata.workspace_resolution_kind
-                            != WorkspaceResolutionKind::Repository
-                            || prepared_current.metadata.metadata_state != MetadataState::Indexed)
-                    {
-                        unavailable += 1;
-                        continue;
-                    }
-                    if prepared_current.metadata.source_format == AGY_SOURCE_FORMAT
-                        && prepared_current.metadata.workspace_resolution_kind
-                            != WorkspaceResolutionKind::Repository
-                        && (prepared_current.metadata.metadata_state != MetadataState::Indexed
-                            || prepared_current
-                                .metadata
-                                .read_restrictions()
-                                .next()
-                                .is_none()
-                            || prepared_current
+                        if current.body_state == SessionBodyState::Imported {
+                            let fence = current
                                 .metadata
                                 .prospective_origin
                                 .as_ref()
-                                .is_some_and(|origin| {
-                                    origin.closed && origin.record_start == Some(0)
-                                }))
-                    {
-                        unavailable += 1;
-                        continue;
-                    }
-                    if prepared_current.metadata.read_restrictions().any(|id| {
-                        repositories
-                            .repositories
-                            .get(&id)
-                            .zip(report.as_ref())
-                            .is_none_or(|(repository, report)| {
-                                crate::repository::read_report_path_trust_before(
-                                    report,
-                                    Some(repository_trust_path(
-                                        &prepared_current.metadata,
-                                        repository,
-                                        location.as_ref(),
-                                        repositories.worktrees.values(),
-                                    )),
-                                    deadline,
-                                )
-                                .state
-                                    != RepositoryTrustState::Trusted
-                            })
-                    }) || purges.events.keys().any(|id| {
-                        prepared_current
-                            .metadata
-                            .read_restrictions()
-                            .any(|restriction| restriction == *id)
-                    }) {
-                        unavailable += 1;
-                        continue;
-                    }
-                    if prepared_current.metadata != current.metadata {
-                        push_preflight_metadata_event(
-                            &mut events,
-                            current,
-                            &mut prepared_current,
-                            occurred_at_us,
-                            self.effective_config_hash,
-                        );
-                    }
-                    queue_command(
-                        request_id,
-                        &prepared_current,
-                        occurred_at_us,
-                        self.effective_config_hash,
-                    )?
-                }
-                SessionImportAdminAction::RevokeAccess => {
-                    if current.access_decision.is_none() {
-                        let has_prospective_admission =
-                            current.metadata.prospective_origin.is_some();
-                        let archived = has_prospective_admission
-                            || self
-                                .writer
-                                .session_import_context(&current.source_key())
-                                .await
-                                .map_err(map_writer)?
-                                .is_some_and(|context| {
-                                    context.watermark.is_some()
-                                        || context.previous_revision.is_some()
-                                });
-                        if !archived {
-                            unavailable += 1;
-                            continue;
+                                .and_then(|origin| origin.record_start)
+                                .unwrap_or(0);
+                            let durable_end = durable_suffix_end(
+                                existing_context
+                                    .as_ref()
+                                    .and_then(|context| context.watermark.as_ref()),
+                                &current.metadata.source_revision,
+                                fence,
+                            );
+                            if current.metadata.file_size <= durable_end {
+                                continue;
+                            }
                         }
-                    }
-                    let mut prepared_current = current.clone();
-                    if current.metadata.repository_read_restrictions.is_none() {
+                        let mut prepared_current = current.clone();
+                        let location = workspace_location(&current.metadata, deadline)
+                            .ok()
+                            .flatten();
+                        if current.metadata.repository_read_restrictions.is_none() {
+                            prepared_current.metadata.workspace_resolution_kind =
+                                WorkspaceResolutionKind::Ambiguous;
+                            prepared_current.metadata.resolved_repository_instance_id = None;
+                            prepared_current.metadata.resolved_worktree_instance_id = None;
+                        }
+                        apply_native_workspace_resolution(
+                            &mut prepared_current.metadata,
+                            &repositories,
+                        );
+                        if location.is_none()
+                            && prepared_current.metadata.workspace_resolution_kind
+                                == WorkspaceResolutionKind::Ambiguous
+                            && prepared_current.metadata.workspace_hint.is_some()
+                        {
+                            prepared_current.metadata.workspace_resolution_kind =
+                                WorkspaceResolutionKind::NonRepository;
+                        }
                         retain_read_restrictions(
                             &mut prepared_current.metadata,
                             Some(&current.metadata),
                             &repositories,
-                            None,
+                            location.as_ref(),
                         )?;
-                        push_preflight_metadata_event(
-                            &mut events,
-                            current,
-                            &mut prepared_current,
+                        if current.body_state == SessionBodyState::Imported
+                            && (prepared_current.metadata.source_format != AGY_SOURCE_FORMAT
+                                || prepared_current.metadata.prospective_origin.is_some())
+                            && (prepared_current.metadata.workspace_resolution_kind
+                                != WorkspaceResolutionKind::Repository
+                                || prepared_current.metadata.metadata_state
+                                    != MetadataState::Indexed)
+                        {
+                            unavailable += 1;
+                            continue;
+                        }
+                        if prepared_current.metadata.source_format == AGY_SOURCE_FORMAT
+                            && prepared_current.metadata.workspace_resolution_kind
+                                != WorkspaceResolutionKind::Repository
+                            && (prepared_current.metadata.metadata_state != MetadataState::Indexed
+                                || prepared_current
+                                    .metadata
+                                    .prospective_origin
+                                    .as_ref()
+                                    .is_some_and(|origin| {
+                                        origin.closed && origin.record_start == Some(0)
+                                    }))
+                        {
+                            unavailable += 1;
+                            continue;
+                        }
+                        let authority =
+                            crate::repository::RepositoryReadAuthority::observed(report.as_ref())
+                                .with_policy(&self.session_import_config);
+                        if !self.session_import_config.allows_workspace_path(
+                            prepared_current.metadata.workspace_hint.as_deref(),
+                        ) || prepared_current.metadata.read_restrictions().any(|id| {
+                            repositories.repositories.get(&id).is_none_or(|repository| {
+                                authority
+                                    .trust(
+                                        Some(repository_trust_path(
+                                            &prepared_current.metadata,
+                                            repository,
+                                            location.as_ref(),
+                                            repositories.worktrees.values(),
+                                        )),
+                                        deadline,
+                                    )
+                                    .state
+                                    != RepositoryTrustState::Trusted
+                            })
+                        }) || purges.events.keys().any(|id| {
+                            prepared_current
+                                .metadata
+                                .read_restrictions()
+                                .any(|restriction| restriction == *id)
+                        }) {
+                            unavailable += 1;
+                            continue;
+                        }
+                        if prepared_current.metadata != current.metadata {
+                            push_preflight_metadata_event(
+                                &mut events,
+                                current,
+                                &mut prepared_current,
+                                occurred_at_us,
+                                self.effective_config_hash,
+                            );
+                        }
+                        queue_command(
+                            request_id,
+                            &prepared_current,
                             occurred_at_us,
                             self.effective_config_hash,
-                        );
+                        )?
                     }
-                    revoke_command(
-                        request_id,
-                        &prepared_current,
-                        active_import_job(facts.other_rows(), &current.source_key())?,
-                        occurred_at_us,
-                        self.effective_config_hash,
-                    )?
-                }
-            };
+                    SessionImportAdminAction::RevokeAccess => {
+                        if current.access_decision.is_none() {
+                            let has_prospective_admission =
+                                current.metadata.prospective_origin.is_some();
+                            let archived = has_prospective_admission
+                                || self
+                                    .writer
+                                    .session_import_context(&current.source_key())
+                                    .await
+                                    .map_err(map_writer)?
+                                    .is_some_and(|context| {
+                                        context.watermark.is_some()
+                                            || context.previous_revision.is_some()
+                                    });
+                            if !archived {
+                                unavailable += 1;
+                                continue;
+                            }
+                        }
+                        let mut prepared_current = current.clone();
+                        if current.metadata.repository_read_restrictions.is_none() {
+                            retain_read_restrictions(
+                                &mut prepared_current.metadata,
+                                Some(&current.metadata),
+                                &repositories,
+                                None,
+                            )?;
+                            push_preflight_metadata_event(
+                                &mut events,
+                                current,
+                                &mut prepared_current,
+                                occurred_at_us,
+                                self.effective_config_hash,
+                            );
+                        }
+                        revoke_command(
+                            request_id,
+                            &prepared_current,
+                            active_import_job(facts.other_rows(), &current.source_key())?,
+                            occurred_at_us,
+                            self.effective_config_hash,
+                        )?
+                    }
+                };
             events.extend_from_slice(prepared.events());
             changed += 1;
         }

@@ -194,13 +194,11 @@ fn observe_session_source_root_at(
     if !root_metadata.file_type().is_dir()
         || root_metadata.file_type().is_symlink()
         || root_metadata.uid() != process_owner
-        || root_metadata.permissions().mode() & 0o022 != 0
         || root_metadata.dev() != confined.identity().device
         || root_metadata.ino() != confined.identity().inode
         || !transcript_metadata.file_type().is_file()
         || transcript_metadata.file_type().is_symlink()
         || transcript_metadata.uid() != process_owner
-        || transcript_metadata.permissions().mode() & 0o022 != 0
         || transcript_metadata.dev() != observed_identity.device
         || transcript_metadata.ino() != observed_identity.inode
         || transcript_metadata.size() != observed_identity.size

@@ -624,8 +624,8 @@ async fn pi_d5_filtering_timestamps_tree_branch_summary_and_episode_segmentation
         "Pi session imports must use ExternalIndexed mode without inline protected_presentation"
     );
     // Contiguous StateProbe/Result lines (session+model_change, toolResult+bashExecution*2) are
-    // coalesced into compact indexed_noise_span markers (8 receipts vs 10 raw lines).
-    assert_eq!(receipts.len(), 8);
+    // coalesced from byte 0 into compact indexed_noise_span markers (7 receipts vs 10 raw lines).
+    assert_eq!(receipts.len(), 7);
 
     // Thinking-only record is classified Reasoning with zero EvidenceSurface.
     let thinking_receipt = receipts
@@ -876,7 +876,7 @@ async fn codex_and_pi_concurrent_multi_root_coexistence_and_episodes() {
     let snapshot = handle.project().await.unwrap();
     let codex_receipts = receipts_for_source(&snapshot, &codex_key);
     let pi_receipts = receipts_for_source(&snapshot, &pi_key);
-    assert_eq!(codex_receipts.len(), 2);
+    assert_eq!(codex_receipts.len(), 3);
     assert_eq!(pi_receipts.len(), 3);
     assert_eq!(pi_receipts[0].observation_role, ObservationRole::StateProbe);
     assert!(pi_receipts[0].unsupported_record_classification.is_none());
@@ -1602,14 +1602,14 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
         .await
         .unwrap()
         .unwrap();
-    assert!(
+    assert_eq!(
         resume_ctx
             .current
             .metadata
             .prospective_origin
             .unwrap()
-            .observed_end
-            > 0
+            .observed_end,
+        0
     );
 
     let fork_id = "019d0000-0000-7000-8000-00000000f104";
@@ -1653,14 +1653,14 @@ async fn pi_fresh_session_first_turn_imports_live_while_resume_and_fork_keep_his
         .await
         .unwrap()
         .unwrap();
-    assert!(
+    assert_eq!(
         fork_ctx
             .current
             .metadata
             .prospective_origin
             .unwrap()
-            .observed_end
-            > 0
+            .observed_end,
+        0
     );
 
     drop(worker);

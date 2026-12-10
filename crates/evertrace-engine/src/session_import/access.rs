@@ -54,22 +54,19 @@ pub(crate) fn source_read_allowed(
     let Ok(location) = workspace_location(&context.current.metadata, deadline) else {
         return false;
     };
-    source_read_allowed_with_location(report, context, location.as_ref(), deadline)
+    source_read_allowed_with_location(report, context, location.as_ref(), None, deadline)
 }
 
 fn source_read_allowed_with_location(
     report: &CodexCapabilities,
     context: &SessionImportContext,
     location: Option<&crate::repository::WorkspaceGitLocation>,
+    policy: Option<&evertrace_domain::config::SessionImportConfig>,
     deadline: Instant,
 ) -> bool {
-    source_read_decision_with_location(
-        &crate::repository::RepositoryReadAuthority::observed(Some(report)),
-        context,
-        location,
-        deadline,
-    )
-    .0
+    let authority =
+        crate::repository::RepositoryReadAuthority::observed(Some(report)).with_policy(policy);
+    source_read_decision_with_location(&authority, context, location, deadline).0
 }
 
 fn source_read_decision(
@@ -103,7 +100,8 @@ fn source_read_decision_with_location(
     });
     let mut allowed = !(location.is_some() && owner.is_none())
         && !context.repository_purged
-        && current.access_decision != Some(SessionAccessDecision::Revoked);
+        && current.access_decision != Some(SessionAccessDecision::Revoked)
+        && authority.allows_workspace_path(current.metadata.workspace_hint.as_deref());
     let mut revoked = Vec::new();
     for repository in context.read_repositories.iter().filter(|repository| {
         restrictions.contains(&repository.repository_id)
@@ -149,13 +147,35 @@ pub(super) fn source_ingest_read_allowed(
     context: &SessionImportContext,
     deadline: Instant,
 ) -> bool {
-    source_ingest_read_allowed_with_header(report, context, None, deadline)
+    source_ingest_read_allowed_with_header(report, context, None, None, deadline)
 }
 
 pub(crate) fn source_ingest_read_allowed_with_header(
     report: &CodexCapabilities,
     context: &SessionImportContext,
     header: Option<&NormalizedSessionHeader>,
+    policy: Option<&evertrace_domain::config::SessionImportConfig>,
+    deadline: Instant,
+) -> bool {
+    source_ingest_read_allowed_inner(report, context, header, policy, false, deadline)
+}
+
+pub(crate) fn source_closed_handoff_allowed_with_header(
+    report: &CodexCapabilities,
+    context: &SessionImportContext,
+    header: Option<&NormalizedSessionHeader>,
+    policy: Option<&evertrace_domain::config::SessionImportConfig>,
+    deadline: Instant,
+) -> bool {
+    source_ingest_read_allowed_inner(report, context, header, policy, true, deadline)
+}
+
+fn source_ingest_read_allowed_inner(
+    report: &CodexCapabilities,
+    context: &SessionImportContext,
+    header: Option<&NormalizedSessionHeader>,
+    policy: Option<&evertrace_domain::config::SessionImportConfig>,
+    allow_closed_handoff: bool,
     deadline: Instant,
 ) -> bool {
     let current = &context.current;
@@ -163,55 +183,63 @@ pub(crate) fn source_ingest_read_allowed_with_header(
         || current.metadata.metadata_state != MetadataState::Indexed
         || (current.metadata.source_format == AGY_SOURCE_FORMAT
             && current.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Repository
-            && current.metadata.read_restrictions().next().is_none())
+            && current.metadata.workspace_hint.is_none())
         || (current.metadata.workspace_resolution_kind != WorkspaceResolutionKind::Repository
             && current.access_decision != Some(SessionAccessDecision::Approved)
             && !current
                 .metadata
                 .prospective_origin
                 .as_ref()
-                .is_some_and(|origin| !origin.closed && origin.record_start.is_some()))
+                .is_some_and(|origin| {
+                    (allow_closed_handoff || !origin.closed) && origin.record_start.is_some()
+                }))
     {
         return false;
     }
     let Ok(location) = workspace_location(&current.metadata, deadline) else {
         return false;
     };
-    if !source_read_allowed_with_location(report, context, location.as_ref(), deadline) {
+    if !source_read_allowed_with_location(report, context, location.as_ref(), policy, deadline) {
         return false;
     }
-    if current
+    if let Some(origin) = current
         .metadata
         .prospective_origin
         .as_ref()
-        .is_some_and(|origin| !origin.closed)
+        .filter(|origin| !origin.closed)
     {
-        let Some(location) = location.as_ref() else {
-            return false;
-        };
-        if prospective_origin_matches_current_instance(
-            &current.metadata,
-            location,
-            |id| {
-                context
-                    .read_repositories
-                    .iter()
-                    .find(|value| &value.repository_id == id)
-            },
-            |id| {
-                context
-                    .read_worktrees
-                    .iter()
-                    .find(|value| &value.worktree_instance_id == id)
-            },
-            |id| {
-                context
-                    .read_snapshots
-                    .iter()
-                    .find(|value| &value.worktree_snapshot_id == id)
-            },
-            context.read_worktrees.iter(),
-        ) != Some(true)
+        if origin.snapshot_ref.is_some() {
+            let Some(location) = location.as_ref() else {
+                return false;
+            };
+            if prospective_origin_matches_current_instance(
+                &current.metadata,
+                location,
+                |id| {
+                    context
+                        .read_repositories
+                        .iter()
+                        .find(|value| &value.repository_id == id)
+                },
+                |id| {
+                    context
+                        .read_worktrees
+                        .iter()
+                        .find(|value| &value.worktree_instance_id == id)
+                },
+                |id| {
+                    context
+                        .read_snapshots
+                        .iter()
+                        .find(|value| &value.worktree_snapshot_id == id)
+                },
+                context.read_worktrees.iter(),
+            ) != Some(true)
+            {
+                return false;
+            }
+        } else if current.metadata.workspace_resolution_kind
+            != WorkspaceResolutionKind::NonRepository
         {
             return false;
         }
@@ -389,7 +417,7 @@ pub(crate) async fn preflight_import_context_with_fence_scans(
     let has_historical_permission = (current.metadata.workspace_resolution_kind
         == WorkspaceResolutionKind::Repository
         || current.access_decision == Some(SessionAccessDecision::Approved))
-        && source_read_allowed_with_location(report, context, location.as_ref(), deadline);
+        && source_read_allowed_with_location(report, context, location.as_ref(), None, deadline);
     let resolve_closed_fence = has_historical_permission
         && metadata
             .prospective_origin

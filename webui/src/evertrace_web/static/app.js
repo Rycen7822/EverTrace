@@ -51,7 +51,7 @@ let episodeSeq = 0;
 let lastSystemOverviewAt = 0;
 const SYSTEM_OVERVIEW_MIN_INTERVAL_MS = 30000;
 let search = null;
-let sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false, include_subagents: false };
+let sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false, include_subagents: false, imported_only: false };
 const directory = {
   query: { parent: null, name: "" },
   after: null,
@@ -142,9 +142,11 @@ function closed(text, broadcast = false) {
   $("search-form").reset();
   $("search-open").disabled = true;
   restoreSourceControls = false;
-  sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false, include_subagents: false };
+  sourceQuery = { session_id: null, source_instance_id: null, unassigned_only: false, include_subagents: false, imported_only: false };
   $("source-session").value = "";
+  $("source-imported").checked = false;
   $("source-unassigned").checked = false;
+  $("source-subagents").checked = false;
   cancel();
   clear();
   state.links = null;
@@ -1573,6 +1575,7 @@ async function readCatalogue(controller, { background = false, retried = false, 
   sourceQuery = page.query;
   if (restoreSourceControls) {
     $("source-session").value = page.query.session_id || "";
+    $("source-imported").checked = Boolean(page.query.imported_only);
     $("source-unassigned").checked = page.query.unassigned_only;
     $("source-subagents").checked = Boolean(page.query.include_subagents);
     restoreSourceControls = false;
@@ -1631,6 +1634,7 @@ async function readCatalogue(controller, { background = false, retried = false, 
         : `本页 ${page.count} / 共 ${totalCount} 条`;
   const conditions = [];
   if (page.query.session_id) conditions.push("会话 " + page.query.session_id);
+  if (page.query.imported_only) conditions.push("已导入/追踪中");
   if (page.query.unassigned_only) conditions.push("未归属项目");
   if (page.query.include_subagents) conditions.push("含子会话");
   $("source-picked").textContent = conditions.length ? "已筛选：" + conditions.join(" · ") : "";
@@ -1689,10 +1693,12 @@ $("source-filter").onsubmit = (event) => {
   changeSourceQuery({
     session_id: parseSessionFilterInput(value),
     source_instance_id: null,
+    imported_only: $("source-imported").checked,
     unassigned_only: $("source-unassigned").checked,
     include_subagents: $("source-subagents").checked,
   });
 };
+$("source-imported").onchange = () => $("source-filter").requestSubmit();
 $("source-unassigned").onchange = () => $("source-filter").requestSubmit();
 $("source-subagents").onchange = () => $("source-filter").requestSubmit();
 $("source-session").addEventListener("search", (event) => {
@@ -1700,9 +1706,16 @@ $("source-session").addEventListener("search", (event) => {
 });
 $("source-clear").onclick = () => {
   $("source-session").value = "";
+  $("source-imported").checked = false;
   $("source-unassigned").checked = false;
   $("source-subagents").checked = false;
-  changeSourceQuery({ session_id: null, source_instance_id: null, unassigned_only: false, include_subagents: false });
+  changeSourceQuery({
+    session_id: null,
+    source_instance_id: null,
+    imported_only: false,
+    unassigned_only: false,
+    include_subagents: false,
+  });
 };
 $("proposal-history-lookup").onsubmit = (event) => {
   event.preventDefault();

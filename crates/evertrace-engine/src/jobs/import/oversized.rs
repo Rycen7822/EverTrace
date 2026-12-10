@@ -22,6 +22,7 @@ pub(super) struct OversizedScanState {
     pub(super) scanned_bytes: u64,
     pub(super) tail_anchor: Vec<u8>,
     pub(super) touched_at: Instant,
+    pub(super) is_oversized: bool,
 }
 
 pub(super) enum ResumedOversizedScan {
@@ -62,6 +63,11 @@ pub(super) struct OversizedScanTracker {
 impl OversizedScanTracker {
     pub(super) fn has_active(&self) -> bool {
         !self.active.is_empty()
+    }
+
+    pub(super) fn is_session_waiting_at_eof(&self, session_key: &str) -> bool {
+        !self.active.keys().any(|(key, _)| key == session_key)
+            && self.waiting_eof.keys().any(|(key, _)| key == session_key)
     }
 
     pub(super) fn active_session_ids(&self, limit: usize) -> Vec<String> {
@@ -123,7 +129,7 @@ impl OversizedScanTracker {
             None => {}
         }
         match self.waiting_eof.get(key).cloned() {
-            Some(state) if matches(&state) => Some((state, true)),
+            Some(state) if state.is_oversized && matches(&state) => Some((state, true)),
             Some(_) => {
                 self.waiting_eof.remove(key);
                 None

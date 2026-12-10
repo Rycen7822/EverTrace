@@ -40,7 +40,8 @@ use crate::{
         AGY_SOURCE_FORMAT, ClosedFenceScanCache, MAX_RECORD_BYTES, NormalizedSessionHeader,
         PI_SOURCE_FORMAT, ProspectiveWatermarkState, identity_mtime_us,
         preflight_import_context_with_fence_scans, qualified_roots_for_kind,
-        session_root_kind_for_format, session_source_fingerprint, source_header_current_in_root,
+        session_root_kind_for_format, session_source_fingerprint,
+        source_closed_handoff_allowed_with_header, source_header_current_in_root,
         source_ids_from_relative, source_ingest_read_allowed_with_header,
     },
 };
@@ -197,6 +198,7 @@ impl CheckpointScanner<'_> {
             scanned_bytes,
             tail_anchor,
             touched_at: Instant::now(),
+            is_oversized: true,
         }
     }
 
@@ -547,6 +549,28 @@ impl CheckpointScanner<'_> {
     }
 }
 
+fn eof_tail_state(
+    current: &SessionImportCurrent,
+    identity: ConfinedFileIdentity,
+    range_end: u64,
+    scanned: &mut CheckpointScanOutput,
+) -> Option<OversizedScanState> {
+    if let Some(eof_state) = scanned.eof_oversized.take() {
+        return Some(eof_state);
+    }
+    (scanned.eof && !scanned.pending_empty).then(|| OversizedScanState {
+        source_instance_id: current.source_instance_id.clone(),
+        source_revision: current.metadata.source_revision.clone(),
+        identity,
+        line_start: scanned.pending_start,
+        next_cursor: range_end,
+        scanned_bytes: range_end.saturating_sub(scanned.pending_start),
+        tail_anchor: Vec::new(),
+        touched_at: Instant::now(),
+        is_oversized: false,
+    })
+}
+
 fn extend_span(span: &mut Option<(u64, u64, usize)>, line_start: u64, line_end: u64) {
     match span {
         Some((_, span_end, count)) => {
@@ -694,9 +718,16 @@ impl SessionImportWorker {
                 completed: false,
             }));
         }
+        let allow_closed_handoff = pending_ranges.is_empty()
+            && terminal
+                == Some((
+                    SessionBodyState::Partial,
+                    BodyStateReason::ApprovalUnavailable,
+                ));
         let (root, relative, identity, header) = match self.authorized_source(
             &report,
             &context,
+            allow_closed_handoff,
             Instant::now() + SESSION_ROOT_PROBE_BUDGET,
         ) {
             Ok(value) => value,
@@ -876,7 +907,15 @@ impl SessionImportWorker {
             drop(maintenance);
             return self
                 .handle_empty_batch_outcome(
-                    session_id, current, &root, &relative, identity, scan_key, &lease, scanned,
+                    session_id,
+                    current,
+                    &root,
+                    &relative,
+                    identity,
+                    import_range.end,
+                    scan_key,
+                    &lease,
+                    scanned,
                 )
                 .await;
         }
@@ -954,9 +993,10 @@ impl SessionImportWorker {
         root: &ConfinedRoot,
         relative: &Path,
         identity: ConfinedFileIdentity,
+        import_range_end: u64,
         scan_key: (String, ImportRangeKind),
         lease: &ClaimedImportLease,
-        scanned: CheckpointScanOutput,
+        mut scanned: CheckpointScanOutput,
     ) -> Result<CheckpointOutcome, SessionImportError> {
         if let Some(scan_state) = scanned.pending_oversized {
             root.revalidate_file(relative, identity)
@@ -986,7 +1026,7 @@ impl SessionImportWorker {
             }
             return Err(SessionImportError::Budget);
         }
-        if let Some(eof_state) = scanned.eof_oversized {
+        if let Some(eof_state) = eof_tail_state(current, identity, import_range_end, &mut scanned) {
             root.revalidate_file(relative, identity)
                 .map_err(map_source_read)?;
             let _ = self.oversized.lock().await.save_eof(scan_key, eof_state);
@@ -1050,7 +1090,7 @@ impl SessionImportWorker {
         lease: &ClaimedImportLease,
         ingestor: &mut EvidenceIngestor,
         maintenance: evertrace_capture::MaintenanceGuard,
-        scanned: CheckpointScanOutput,
+        mut scanned: CheckpointScanOutput,
     ) -> Result<CheckpointOutcome, SessionImportError> {
         let background = self.writer.subscribe_background_frontier();
         let progress = ingestor
@@ -1112,13 +1152,15 @@ impl SessionImportWorker {
             .await?;
             root.revalidate_file(relative, identity)
                 .map_err(map_source_read)?;
-            if let Some(scan_state) = scanned.pending_oversized {
+            if let Some(scan_state) = scanned.pending_oversized.take() {
                 let _ = self
                     .oversized
                     .lock()
                     .await
                     .save_active(scan_key, scan_state);
-            } else if let Some(eof_state) = scanned.eof_oversized {
+            } else if let Some(eof_state) =
+                eof_tail_state(current, identity, import_range.end, &mut scanned)
+            {
                 let _ = self.oversized.lock().await.save_eof(scan_key, eof_state);
             }
         }
@@ -1127,6 +1169,22 @@ impl SessionImportWorker {
             bytes: scanned.consumed,
             completed: terminal.is_some(),
         }))
+    }
+
+    pub(crate) async fn has_runnable_import_job(
+        &self,
+        view: &evertrace_store::RuntimeSchedulerView,
+    ) -> bool {
+        let waiting = self.oversized.lock().await;
+        view.jobs.iter().any(|job| {
+            job.kind == "session_import_v1"
+                && matches!(job.state, JobStatus::Queued | JobStatus::Leased)
+                && !waiting.is_session_waiting_at_eof(
+                    job.idempotency_key
+                        .strip_prefix("session_import:")
+                        .unwrap_or(&job.idempotency_key),
+                )
+        })
     }
 
     pub async fn process_queued_once(
@@ -1190,6 +1248,7 @@ impl SessionImportWorker {
                                     self.authorized_source(
                                         rep,
                                         &ctx,
+                                        false,
                                         Instant::now() + SESSION_ROOT_PROBE_BUDGET,
                                     )
                                     .is_ok_and(|(_, _, current_id, _)| current_id != state.identity)
@@ -1394,9 +1453,12 @@ impl SessionImportWorker {
         {
             return Err(SessionImportError::Changed);
         }
+        let allow_closed_handoff = target.body_state == SessionBodyState::Partial
+            && target.reason == BodyStateReason::ApprovalUnavailable;
         let (root, fresh_relative, fresh_identity, _) = self.authorized_source(
             &report,
             &checked,
+            allow_closed_handoff,
             lease
                 .deadline
                 .min(Instant::now() + SESSION_ROOT_PROBE_BUDGET),
@@ -1848,6 +1910,7 @@ impl SessionImportWorker {
         &self,
         report: &CodexCapabilities,
         context: &SessionImportContext,
+        allow_closed_handoff: bool,
         deadline: Instant,
     ) -> Result<
         (
@@ -1920,7 +1983,22 @@ impl SessionImportWorker {
         };
         let header = source_header_current_in_root(root_kind, &root, current, identity, deadline)
             .ok_or(SessionImportError::Unavailable)?;
-        if !source_ingest_read_allowed_with_header(report, context, Some(&header), deadline) {
+        let policy = self
+            .operation_config
+            .as_deref()
+            .map(|cfg| &cfg.config().session_import);
+        let allowed = if allow_closed_handoff {
+            source_closed_handoff_allowed_with_header(
+                report,
+                context,
+                Some(&header),
+                policy,
+                deadline,
+            )
+        } else {
+            source_ingest_read_allowed_with_header(report, context, Some(&header), policy, deadline)
+        };
+        if !allowed {
             return Err(SessionImportError::Unavailable);
         }
         Ok((root, relative, identity, header))
@@ -2000,12 +2078,14 @@ fn import_scope_for_range(
 ) -> Result<(Option<String>, Option<String>), SessionImportError> {
     let current = &context.current;
     let origin = current.metadata.prospective_origin.as_ref();
-    let snapshot = origin.and_then(|origin| {
-        context
-            .read_snapshots
-            .iter()
-            .find(|snapshot| snapshot.worktree_snapshot_id == origin.snapshot_ref)
-    });
+    let snapshot = origin
+        .and_then(|origin| origin.snapshot_ref)
+        .and_then(|snapshot_ref| {
+            context
+                .read_snapshots
+                .iter()
+                .find(|snapshot| snapshot.worktree_snapshot_id == snapshot_ref)
+        });
     let worktree = snapshot.and_then(|snapshot| {
         context
             .read_worktrees

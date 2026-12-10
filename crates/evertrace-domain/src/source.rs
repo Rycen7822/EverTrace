@@ -57,6 +57,8 @@ pub struct SourceCatalogQuery {
     pub unassigned_only: bool,
     #[serde(default)]
     pub include_subagents: bool,
+    #[serde(default)]
+    pub imported_only: bool,
 }
 
 impl SourceCatalogQuery {
@@ -149,7 +151,7 @@ impl SourceCatalogEntry {
             && self.file_mtime_us.is_none_or(|v| v >= 0)
             && self.observed_end.is_some() == self.origin_closed.is_some()
             && self.prospective_repository_id.is_some() == self.prospective_worktree_id.is_some()
-            && self.prospective_repository_id.is_some() == self.observed_end.is_some()
+            && (self.prospective_repository_id.is_none() || self.observed_end.is_some())
             && self
                 .record_start
                 .is_none_or(|start| self.observed_end.is_some_and(|end| start >= end))

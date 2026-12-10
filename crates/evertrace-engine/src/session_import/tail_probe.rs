@@ -8,8 +8,10 @@ use evertrace_store::{
     SessionMetadata, SourceIngestWatermark, WorkspaceResolutionKind,
 };
 
+#[cfg(test)]
+use super::MAX_RECORD_BYTES;
 use super::{
-    AGY_SOURCE_FORMAT, MAX_RECORD_BYTES, SessionImportServiceError, durable_suffix_end,
+    AGY_SOURCE_FORMAT, SessionImportServiceError, durable_suffix_end,
     format::session_root_kind_for_format,
 };
 
@@ -338,6 +340,7 @@ fn scan_newline_with_cap(
     scan_for_newline(root, relative, identity, scan_from, cap, deadline)
 }
 
+#[cfg(test)]
 pub(super) fn prospective_record_start(
     root: &ConfinedRoot,
     relative: &str,
@@ -539,6 +542,21 @@ fn has_complete_live_append(
             | SessionBodyState::Partial
             | SessionBodyState::BlockedUntrusted
     );
+    let prefix_end = watermark
+        .filter(|value| value.source_revision == metadata.source_revision)
+        .and_then(|value| value.earlier_prefix.as_ref())
+        .filter(|prefix| prefix.fence_byte == start)
+        .map_or(0, |prefix| prefix.through_byte);
+    let needs_prefix_backfill = start > 0
+        && track_durable
+        && prefix_end < start
+        && old
+            .import_scope(
+                &evertrace_domain::evidence::EvidenceByteRange { start: 0, end: 1 },
+                None,
+                None,
+            )
+            .is_ok();
     let (min_size, after) = if initial_ready {
         (0, 0)
     } else if track_durable {
@@ -546,7 +564,7 @@ fn has_complete_live_append(
     } else {
         (old.metadata.file_size, start.max(old.metadata.file_size))
     };
-    if metadata.file_size <= min_size {
+    if !needs_prefix_backfill && metadata.file_size <= min_size {
         return false;
     }
     let identity = match probed_identity {
@@ -560,8 +578,11 @@ fn has_complete_live_append(
             identity
         }
     };
-    metadata.file_size == identity.size
-        && has_complete_record_after(
+    if metadata.file_size != identity.size {
+        return false;
+    }
+    needs_prefix_backfill
+        || has_complete_record_after(
             root,
             &source_key,
             metadata,
@@ -585,6 +606,7 @@ fn is_initial_prospective_ready(old: &SessionImportCurrent, metadata: &SessionMe
         && metadata.file_size > 0
 }
 
+#[cfg(test)]
 pub(super) fn is_single_step_zero_agy_transcript(
     root: &ConfinedRoot,
     relative: &str,
