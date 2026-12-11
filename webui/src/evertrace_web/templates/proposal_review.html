@@ -261,7 +261,7 @@
         {% set draft = change.draft %}
         <fieldset class="edit-form-stack" data-procedure-edit>
           <legend>编辑方法正文</legend>
-          <p class="muted">先核对编辑稿与覆盖度，范围与条件保持不变；多条列表每行一项，不留空行。</p>
+          <p class="muted">先核对编辑稿与覆盖度，范围、触发条件、分支与注意事项保持不变；多条列表每行一项，不留空行。</p>
           <label>标题 <input name="title" required value="{{ draft.title }}"></label>
           <label>适用场景（Description） <textarea name="summary" rows="4" required>{{ draft.summary }}</textarea></label>
           {% set aligned = draft.get('stage_alignment') is not none %}
@@ -284,7 +284,7 @@
           <legend>暂不接受</legend>
           <div class="disposition-row">
             <label class="inline-field">延期等候
-              <select data-proposal-waiting>
+              <select name="waiting_on" data-proposal-waiting>
                 <option value="">选择等待条件</option>
                 <option value="new_evidence">新证据</option>
                 <option value="target_revision_change">目标修订变化</option>

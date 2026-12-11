@@ -4,7 +4,7 @@
 {% for job in main_jobs %}
 {% set st = job_status(job, now_cutoff) %}
 <button class="memory-item" data-key="runtime:job:{{ job.job_id }}" data-revision=""
-  data-kind="job" data-object="runtime:job:{{ job.job_id }}" data-surface="system">
+  data-kind="job" data-object="runtime:job:{{ job.job_id }}" data-surface="system" data-job-state="{{ job.state }}">
   <div class="item-topline job-item-topline">
     <span class="job-item-title">{{ job.kind|zh_enum }}</span>
     <span class="status-pill status-pill-{{ st.state_tone }}">{{ st.state_label }}</span>
@@ -29,13 +29,15 @@
   {% for job in norm_jobs %}
   {% set st = job_status(job, now_cutoff) %}
   <button class="memory-item" data-key="runtime:job:{{ job.job_id }}" data-revision=""
-    data-kind="job" data-object="runtime:job:{{ job.job_id }}" data-surface="system">
+    data-kind="job" data-object="runtime:job:{{ job.job_id }}" data-surface="system" data-job-state="{{ job.state }}">
     <div class="item-topline job-item-topline">
       <span class="job-item-title">{{ job.kind|zh_enum }}</span>
       <span class="status-pill status-pill-{{ st.state_tone }}">{{ st.state_label }}</span>
     </div>
     {% set norm_created = job.job_id|uuid7_time %}
-    <p class="muted" title="{{ job.target_revision }}">{% if norm_created %}{{ norm_created }} · {% endif %}{{ job.target_revision|short_ref }} · {{ job.job_id|short_ref }}</p>
+    <p class="muted" title="{{ job.target_revision }}">
+      {% if norm_created %}{{ norm_created }} · {% endif %}{{ job.target_revision|short_ref }} · {{ job.job_id|short_ref }}
+    </p>
   </button>
   {% endfor %}
 </details>

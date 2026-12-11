@@ -14,10 +14,11 @@
     <input name="text" maxlength="4096" placeholder="输入问题、错误、符号、路径或精确 ID"
       aria-label="查询" spellcheck="false" />
     <button class="button button-primary" type="submit">搜索</button>
+    <button id="search-clear" class="button" type="button">清空</button>
   </div>
   {{ choice('object_kind', '全部内容') }}
   {{ choice('answer_shape') }}
-  <details class="compact-filters search-wide">
+  <details class="compact-filters search-wide" data-search-more-filters>
     <summary>更多筛选条件</summary>
     <div class="search-fields">
       {{ choice('source_boundary') }}

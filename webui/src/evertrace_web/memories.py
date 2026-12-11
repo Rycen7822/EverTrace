@@ -3,6 +3,7 @@
 import asyncio
 from collections import OrderedDict
 import json
+import re
 import time
 
 from .backend import BackendError, _decode
@@ -34,16 +35,37 @@ def _fields_cache_key(backend, revision, boundary=None):
     return (id(backend), epoch, cfg, None, None, None, revision)
 
 
+_RE_PREVIEW_FENCE = re.compile(r"```[A-Za-z0-9_-]*")
+_RE_PREVIEW_LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+_RE_PREVIEW_BOLD = re.compile(r"\*\*([^\n*]+?)\*\*")
+_RE_PREVIEW_CODE = re.compile(r"`([^`\n]+?)`")
+
+
+def _clean_preview_text(value):
+    if not isinstance(value, str):
+        return value
+    text = _RE_PREVIEW_FENCE.sub("", value)
+    text = _RE_PREVIEW_LINK.sub(r"\1", text)
+    text = _RE_PREVIEW_BOLD.sub(r"\1", text)
+    text = _RE_PREVIEW_CODE.sub(r"\1", text)
+    return text.strip()
+
+
 def _text(value, limit):
     if not isinstance(value, str):
         return None, False
     encoded = value.encode("utf-8")
-    return encoded[:limit].decode("utf-8", "ignore") or None, len(encoded) > limit
+    if len(encoded) <= limit:
+        return value or None, False
+    cut = encoded[:limit].decode("utf-8", "ignore").rstrip()
+    return (f"{cut}…" if cut else None), True
 
 
 def _preview(title, excerpt=None, origin="stored_value", truncated=False, badge=None, explicit_add=False):
     if isinstance(title, str):
-        title = " ".join(title.replace("；", ", ").replace(";", ", ").split())
+        title = " ".join(_clean_preview_text(title).replace("；", ", ").replace(";", ", ").split())
+    if isinstance(excerpt, str):
+        excerpt = _clean_preview_text(excerpt)
     title, title_cut = _text(title, 512)
     excerpt, excerpt_cut = _text(excerpt, 1024)
     return {"state": "ready", "title": title, "excerpt": excerpt,

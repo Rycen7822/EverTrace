@@ -531,7 +531,7 @@ async def read_source_archive(backend, query, after=None, frontier=None, limit=3
                 async with sem:
                     return idx, await backend.read_source_window(
                         record["stable_key"], record["observation_id"],
-                        {"offset": 0, "length": 512}, identity, field="presentation",
+                        {"offset": 0, "length": 1024}, identity, field="presentation",
                     )
 
             for idx, reply in await asyncio.gather(*(_fetch_preview(i) for i in preview_indices)):
@@ -554,7 +554,7 @@ async def read_source_archive(backend, query, after=None, frontier=None, limit=3
                     or value["state"]["data_identity"] != identity
                     or value["default_retrieval_suppressed"] != record["default_retrieval_suppressed"]):
                     return {"kind":"conflict"}
-                if window is None or window["start"] != 0 or window["end"] != len(window["text"].encode()) or window["end"] > 512:
+                if window is None or window["start"] != 0 or window["end"] != len(window["text"].encode()) or window["end"] > 1024:
                     raise BackendError("invalid_read_response")
                 row["preview"], row["preview_truncated"] = window["text"], window["end"] < window["total_bytes"]
             records.append(row)

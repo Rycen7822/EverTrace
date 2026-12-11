@@ -1,7 +1,6 @@
 <section class="detail subview-section" data-content-state="{{ content.state }}">
 <div class="subview-topbar">
-  <button class="button button-sm" type="button" data-detail-open>← 返回所选修订</button>
-  <button class="button button-sm" type="button" data-nav-back hidden>← 返回上一条记录</button>
+  <button class="button button-sm" type="button" data-detail-open>← 返回记录详情</button>
   {% if content.state == "ready" %}
   <span class="badge">UTF-8 [{{ content.range_start }}, {{ content.range_end }}) / {{ content.total_bytes }} 字节</span>
   {% endif %}

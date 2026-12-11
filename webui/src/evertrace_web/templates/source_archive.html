@@ -82,6 +82,7 @@
     {%- if parsed.role == 'tool' -%}{{ parsed.text }}{%- else -%}{{ parsed.text|human_prose }}{%- endif -%}
   </div>
   {% elif record.presentation == 'non_text' %}<span class="muted">非文本记录</span>
+  {% elif record.preview_truncated %}<span class="muted">长记录预览未含正文，点击查看完整原文</span>
   {% else %}<span class="muted">无正文内容，点击查看原始记录</span>{% endif %}
 </button>
 {% else %}<p class="muted">当前范围内没有可显示的记录。</p>{% endfor %}

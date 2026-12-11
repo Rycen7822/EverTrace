@@ -166,7 +166,7 @@
               {% include 'search_form.html' %}
               <form id="source-filter" class="source-filter" hidden>
                 <input id="source-session" type="search" maxlength="512" autocomplete="off" spellcheck="false"
-                  placeholder="输入完整会话 ID 查找" aria-label="输入完整会话 ID 查找" />
+                  placeholder="输入会话 ID（支持前缀）查找" aria-label="输入会话 ID（支持前缀）查找" />
                 <div class="source-filter-row">
                   <div class="source-filter-checks">
                     <label class="source-filter-check"><input id="source-imported" type="checkbox" /> 仅看已导入</label>
@@ -193,6 +193,15 @@
                   </div>
                 </details>
               </form>
+              <label id="job-status-control" class="compact-select" hidden>任务状态
+                <select id="job-status-filter" aria-label="按任务状态筛选">
+                  <option value="">全部状态</option>
+                  <option value="queued">排队中</option>
+                  <option value="leased">执行中</option>
+                  <option value="succeeded">已完成</option>
+                  <option value="failed">失败</option>
+                </select>
+              </label>
               <form id="job-lookup" class="time-filter" hidden>
                 <details class="compact-filters">
                   <summary>按任务 ID 精确查找后台任务</summary>

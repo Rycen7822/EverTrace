@@ -107,6 +107,16 @@ def _fmt_compact_int(value):
     return f"{num:,}"
 
 
+_UNLIMITED_COUNT = 4_294_967_295
+
+
+def _is_unlimited_limit(name, value):
+    if value is None:
+        return False
+    threshold = _UNLIMITED_COUNT * 1_000_000 if name.endswith("_us") else _UNLIMITED_COUNT
+    return int(value) >= threshold
+
+
 def _fmt_metric_value(name, value):
     if value is None:
         return None
@@ -118,7 +128,12 @@ def _fmt_metric_value(name, value):
 
 
 def _usage_pct(check):
-    if not check or check.get("count") is None or not check.get("limit"):
+    if (
+        not check
+        or check.get("count") is None
+        or not check.get("limit")
+        or _is_unlimited_limit(check["name"], check.get("limit"))
+    ):
         return None
     return min(100, round(max(0, int(check["count"])) * 100 / int(check["limit"])))
 
@@ -179,9 +194,10 @@ def _build_overview_metrics(checks, registered_hosts, repositories, diagnostics)
         "llm_state_label": _STATE_LABELS.get(calls.get("state"), "未知") if calls else "未知",
         "llm_calls_count": calls.get("count_label") if calls else None,
         "llm_calls_limit": calls.get("limit_label") if calls else None,
+        "llm_calls_unlimited": bool(calls and calls.get("limit_unlimited")),
         "llm_calls_pct": _usage_pct(calls),
         "llm_wall_count": wall.get("count_label") if wall else None,
-        "llm_wall_limit": wall.get("limit_label") if wall else None,
+        "llm_wall_limit": None if (wall and wall.get("limit_unlimited")) else (wall.get("limit_label") if wall else None),
         "llm_tokens_summary": token_summary,
         "scheduler_paused": scheduler_paused,
         "jobs_leased": leased_count,
@@ -230,35 +246,55 @@ async def read_system_overview(backend, templates):
     ]
     if repo_overview is None:
         repo_overview = {"frontier": diag_reply["frontier"], "items": [], "next_cursor": None}
-    checks = [
-        {
-            **check,
-            "display_name": _CHECK_LABELS.get(check["name"], check["name"]),
-            "state_label": (
-                "已暂停（仅浏览）"
-                if check["name"] == "background_scheduler" and check["state"] == "disabled"
-                else _STATE_LABELS.get(check["state"], check["state"])
-            ),
-            "state_tone": (
-                "warn"
-                if check["name"] == "background_scheduler" and check["state"] == "disabled"
-                else _STATE_TONES.get(check["state"], "neutral")
-            ),
-            "count_label": _fmt_metric_value(check["name"], check.get("count")),
-            "limit_label": _fmt_metric_value(check["name"], check.get("limit")),
-            "remaining_label": (
-                _fmt_metric_value(check["name"], max(0, check["limit"] - check["count"]))
-                if check["limit"] is not None and check["count"] is not None
-                else None
-            ),
-        }
-        for check in diagnostics["checks"]
-    ]
+    checks = []
+    for check in diagnostics["checks"]:
+        unlimited = _is_unlimited_limit(check["name"], check.get("limit"))
+        checks.append(
+            {
+                **check,
+                "display_name": _CHECK_LABELS.get(check["name"], check["name"]),
+                "state_label": (
+                    "已暂停（仅浏览）"
+                    if check["name"] == "background_scheduler" and check["state"] == "disabled"
+                    else _STATE_LABELS.get(check["state"], check["state"])
+                ),
+                "state_tone": (
+                    "warn"
+                    if check["name"] == "background_scheduler" and check["state"] == "disabled"
+                    else _STATE_TONES.get(check["state"], "neutral")
+                ),
+                "count_label": _fmt_metric_value(check["name"], check.get("count")),
+                "limit_label": "无限制" if unlimited else _fmt_metric_value(check["name"], check.get("limit")),
+                "limit_unlimited": unlimited,
+                "remaining_label": (
+                    None
+                    if unlimited or check["limit"] is None or check["count"] is None
+                    else _fmt_metric_value(check["name"], max(0, check["limit"] - check["count"]))
+                ),
+            }
+        )
+    repositories = []
+    for repo in repo_overview["items"]:
+        wts = repo.get("worktrees") or []
+        label_counts = {}
+        for wt in wts:
+            lbl = wt.get("label") or wt["worktree_id"]
+            label_counts[lbl] = label_counts.get(lbl, 0) + 1
+        presented_wts = []
+        for wt in wts:
+            raw_label = wt.get("label")
+            wt_tail = wt["worktree_id"].rsplit("-", 1)[-1][-8:]
+            if raw_label and label_counts.get(raw_label, 0) > 1:
+                display = f"{raw_label} ({wt_tail})"
+            else:
+                display = raw_label or f"wt:{wt_tail}"
+            presented_wts.append({**wt, "display_label": display})
+        repositories.append({**repo, "worktrees": presented_wts})
     tables = [
         {"name": name, "display_name": _TABLE_LABELS.get(name, name), **table}
         for name, table in zip(("journal", "objects", "relations", "search"), diagnostics["tables"])
     ]
-    metrics = _build_overview_metrics(checks, registered_hosts, repo_overview["items"], diagnostics)
+    metrics = _build_overview_metrics(checks, registered_hosts, repositories, diagnostics)
     frontier = str(max(int(diag_reply["frontier"]), int(repo_overview["frontier"])))
     html = templates.get_template("system_overview.html").render(
         frontier=frontier,
@@ -267,7 +303,7 @@ async def read_system_overview(backend, templates):
         tables=tables,
         checks=checks,
         registered_hosts=registered_hosts,
-        repositories=repo_overview["items"],
+        repositories=repositories,
         config_doc=config_doc,
     )
     return {

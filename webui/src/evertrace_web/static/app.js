@@ -243,7 +243,8 @@ function restoreRouteCache(name, cached) {
     $("page-count").textContent = "所选范围 · 当前修订";
   } else if (name === "memories") {
     $("page-count").textContent = cached.pageCount || "";
-    $("atom-create-open").hidden = Boolean(cached.atomCreateHidden);
+    $("atom-create-open").hidden = false;
+    updateScopeControls();
     updateListPager();
   } else if (name === "sources") {
     $("page-count").textContent = cached.pageCount || "";
@@ -282,7 +283,13 @@ async function api(path, body, signal, { keepSessionOnDisconnect = false } = {})
     throw error;
   }
   if (response.status === 401) closed("网页会话已失效，旧内容已清除。", true);
-  if (!response.ok) throw new Error("read unavailable");
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    const err = new Error(payload.error || "read unavailable");
+    err.status = response.status;
+    err.code = payload.error || "";
+    throw err;
+  }
   return response.json();
 }
 function htmlFragment(html) {
@@ -292,7 +299,10 @@ function htmlFragment(html) {
 }
 function summaryKey(detailsEl) {
   const text = detailsEl.querySelector(":scope > summary")?.textContent?.trim() || "";
-  return text.split(/[（(]/, 1)[0].trim().slice(0, 24);
+  const base = text.split(/[（(]/, 1)[0].trim().slice(0, 24);
+  if (!base) return "";
+  const repoId = detailsEl.closest("[data-repo-id]")?.dataset.repoId;
+  return repoId ? `${repoId}:${base}` : base;
 }
 function captureUiState(target) {
   const openDetails = new Set();
@@ -377,6 +387,55 @@ function renderEmpty(target, title, desc = "") {
     box.appendChild(p);
   }
   target.replaceChildren(box);
+}
+function errorHint(error, fallback) {
+  if (error?.status === 413 || error?.code === "resource_exhausted") {
+    return "关联记录数量或依赖体积超出单次读取上限，暂无法完整展开。";
+  }
+  if (error?.status === 400 || error?.code === "invalid_input") {
+    return "输入的编号或参数格式无效，请核对后重试。";
+  }
+  if (error?.status === 404 || error?.code === "not_found") {
+    return "未找到对应记录，可能已被清理或不存在。";
+  }
+  if (error?.status === 504 || error?.code === "read_deadline") {
+    return "读取超时，后台服务当前繁忙，请稍后重试。";
+  }
+  return fallback;
+}
+function renderDetailError(title, desc, action = null) {
+  const target = $("detail-body");
+  resetRendered(target);
+  $("detail-ref").textContent = "";
+  const box = document.createElement("div");
+  box.className = "empty";
+  const h = document.createElement("h2");
+  h.textContent = title;
+  box.appendChild(h);
+  if (desc) {
+    const p = document.createElement("p");
+    p.textContent = desc;
+    box.appendChild(p);
+  }
+  if (action) {
+    const row = document.createElement("div");
+    row.className = "review-decision-bar";
+    row.style.justifyContent = "center";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "button";
+    btn.textContent = action.label;
+    btn.onclick = action.onClick;
+    row.appendChild(btn);
+    box.appendChild(row);
+  }
+  target.replaceChildren(box);
+  navigationControls();
+}
+function scrollDetailIfStacked() {
+  if (window.innerWidth <= 760) {
+    document.querySelector(".memory-detail")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 }
 function navigationControls() {
   const previous = state.selected?.path?.at(-1);
@@ -921,9 +980,18 @@ function atomCreationScope() {
   return null;
 }
 $("atom-create-open").onclick = async () => {
-  const scope = atomCreationScope();
-  if (!scope || !state.frontier || !state.active || document.hidden || state.route !== "memories") return;
+  if (!state.active || document.hidden || state.route !== "memories") return;
   if (["pending", "unknown"].includes(state.acceptance?.status)) return;
+  const scope = atomCreationScope();
+  if (!scope) {
+    cancel();
+    clearDirectory();
+    $("scope-dialog").showModal();
+    await loadDirectory(false);
+    $("scope-notice").textContent = "请先选择一个具体项目或任务范围，选定后即可新建提案。";
+    return;
+  }
+  if (!state.frontier) return;
   const dialog = $("atom-create-dialog"), body = $("atom-create-body");
   cancel();
   const controller = new AbortController();
@@ -943,6 +1011,9 @@ $("atom-create-open").onclick = async () => {
 };
 $("atom-create-close").onclick = () => $("atom-create-dialog").close();
 $("atom-create-dialog").onclose = () => $("atom-create-body").replaceChildren();
+$("atom-create-dialog").onclick = (event) => {
+  if (event.target === $("atom-create-dialog")) $("atom-create-dialog").close();
+};
 const SEED_PRESETS = {
   build: {
     kind: "workflow",
@@ -980,6 +1051,10 @@ $("atom-create-body").onchange = (event) => {
   }
 };
 $("atom-create-body").onclick = (event) => {
+  if (event.target.closest("[data-atom-create-cancel]")) {
+    $("atom-create-dialog").close();
+    return;
+  }
   const btn = event.target.closest("[data-seed-preset]");
   if (!btn) return;
   const preset = SEED_PRESETS[btn.dataset.seedPreset];
@@ -1046,7 +1121,7 @@ async function readSources(item, after, frontier, controller, scroll = 0) {
       $("detail-body"),
       `<p>关联水位有更新；没有拼接旧页。</p>
       <button class="button" type="button" data-sources-open>从头读取关联</button>
-      <button class="button" type="button" data-nav-back hidden>返回上一条记录</button>`,
+      <button class="button" type="button" data-detail-open>← 返回记录详情</button>`,
     );
     navigationControls();
     return;
@@ -1074,10 +1149,12 @@ async function openSources(after = null) {
   setLoading($("detail-body"), true);
   try {
     await readSources(item, after, frontier, controller);
-  } catch {
+  } catch (error) {
     if (state.controller === controller && !controller.signal.aborted) {
-      clear();
-      notice("来源关联暂不可读取，旧内容已清除。");
+      state.links = null;
+      const msg = errorHint(error, "来源关联暂不可读取，请稍后重试。");
+      renderDetailError("来源关联暂不可读取", msg, { label: "← 返回记录详情", onClick: () => select(item) });
+      notice(msg);
     }
   } finally {
     if (state.controller === controller) {
@@ -1350,7 +1427,7 @@ async function readRevisions(item, after, frontier, controller, scroll = 0) {
       $("detail-body"),
       `<p>历史水位有更新；没有拼接两次结果。</p>
       <button class="button" type="button" data-revisions-open>从头读取历史</button>
-      <button class="button" type="button" data-nav-back hidden>返回上一条记录</button>`,
+      <button class="button" type="button" data-detail-open>← 返回记录详情</button>`,
     );
     navigationControls();
     return;
@@ -1378,10 +1455,12 @@ async function openRevisions(after = null) {
   setLoading($("detail-body"), true);
   try {
     await readRevisions(item, after, frontier, controller);
-  } catch {
+  } catch (error) {
     if (state.controller === controller && !controller.signal.aborted) {
-      clear();
-      notice("历史暂时不可读取，旧内容已清除。");
+      state.revisions = null;
+      const msg = errorHint(error, "历史版本暂不可读取，请稍后重试。");
+      renderDetailError("历史版本暂不可读取", msg, { label: "← 返回记录详情", onClick: () => select(item) });
+      notice(msg);
     }
   } finally {
     if (state.controller === controller) {
@@ -1401,7 +1480,7 @@ async function readContent(item, representation, after, controller, scroll = 0) 
     $("detail-ref").textContent = "";
     fragmentInto(
       $("detail-body"),
-      '<p>数据水位已更新，请返回重试。</p><button class="button" type="button" data-nav-back hidden>返回上一条记录</button>',
+      '<p>数据水位已更新，请返回重试。</p><button class="button" type="button" data-detail-open>← 返回记录详情</button>',
     );
     navigationControls();
     return;
@@ -1438,11 +1517,12 @@ async function openContent(representation, after = null) {
   setLoading($("detail-body"), true);
   try {
     await readContent(item, representation, after, controller);
-  } catch {
+  } catch (error) {
     if (state.controller === controller && !controller.signal.aborted) {
-      clear();
       state.content = null;
-      notice("分段读取失败，旧正文和区间已清除。");
+      const msg = errorHint(error, "分段读取失败，请稍后重试。");
+      renderDetailError("分段正文暂不可读取", msg, { label: "← 返回记录详情", onClick: () => select(item) });
+      notice(msg);
     }
   } finally {
     if (state.controller === controller) {
@@ -1463,10 +1543,11 @@ async function select(item, restore = null) {
   setLoading($("detail-body"), true);
   try {
     await readSelection(item, controller, restore?.scroll || 0);
-  } catch {
+  } catch (error) {
     if (state.controller === controller && !controller.signal.aborted) {
-      clear();
-      notice("读取失败，旧内容已清除。");
+      const msg = errorHint(error, "无法读取该记录，可能编号无效、已变更或本地服务繁忙。");
+      renderDetailError("未能读取该记录", msg);
+      notice(msg);
     }
   } finally {
     if (state.controller === controller) {
@@ -1569,10 +1650,11 @@ async function openArchive(query, after = null, parent = null, scroll = 0, front
   setLoading($("detail-body"), true);
   try {
     await readArchive(controller, scroll);
-  } catch {
+  } catch (error) {
     if (state.controller === controller && !controller.signal.aborted) {
-      clear();
-      notice("归档记录暂不可读，请刷新后重试。");
+      const msg = errorHint(error, "归档记录暂不可读，请返回会话或稍后重试。");
+      renderDetailError("归档记录暂不可读", msg, { label: "← 返回会话", onClick: () => archiveUp() });
+      notice(msg);
     }
   } finally {
     if (state.controller === controller) {
@@ -2130,19 +2212,25 @@ async function readObservations(controller, { background = false, retried = fals
     void loadSystemOverview(false);
   }
   if (page.conflict) {
-    if (!state.after && !retried) {
+    if (!retried && (!state.after || !background)) {
+      state.after = null;
+      state.pageStack = [];
+      state.frontier = null;
+      state.next = null;
       return readObservations(controller, { background, retried: true });
     }
     if (background) {
-      notice("列表水位已更新；点击「首页」或「刷新」读取最新列表。");
+      notice("列表水位已更新；点击「刷新」读取最新列表。", { label: "刷新列表 →", onClick: () => refresh() });
       return;
     }
     clear();
     state.after = null;
+    state.pageStack = [];
     state.frontier = null;
     state.next = null;
     state.selected = null;
-    notice("列表已更新，请从首页重新读取。");
+    updateListPager();
+    notice("列表水位已更新，未能完成读取。", { label: "重新加载首页 →", onClick: () => refresh() });
     return;
   }
   const prevFrontier = state.frontier;
@@ -2151,6 +2239,7 @@ async function readObservations(controller, { background = false, retried = fals
   const listChanged = updateListHtml(page.html, listScroll);
   if (!system) $("records-title").textContent = automatic ? "已自动采纳记录" : "待处理条目";
   $("page-count").textContent = "本页 " + page.count + " 条";
+  if (system) applyJobStatusFilter(page.count);
   updateListPager();
   if (page.degraded) {
     notice(
@@ -2250,6 +2339,21 @@ async function triggerDeepDream() {
   }
 }
 $("deep-dream-trigger").onclick = () => void triggerDeepDream();
+function applyJobStatusFilter(totalOnPage = null) {
+  const filter = $("job-status-filter")?.value || "";
+  const items = [...$("memory-items").querySelectorAll("[data-job-state]")];
+  let visible = 0;
+  for (const row of items) {
+    const match = !filter || row.dataset.jobState === filter;
+    row.hidden = !match;
+    if (match) visible += 1;
+  }
+  const total = totalOnPage ?? items.length;
+  if (state.route === "system" && state.systemTab === "jobs") {
+    $("page-count").textContent = filter ? `当前状态 ${visible} / 本页 ${total} 条` : `本页 ${total} 条`;
+  }
+}
+$("job-status-filter").onchange = () => applyJobStatusFilter();
 $("job-lookup").onsubmit = async (event) => {
   event.preventDefault();
   if (!state.active || document.hidden || state.route !== "system") return;
@@ -2258,8 +2362,7 @@ $("job-lookup").onsubmit = async (event) => {
   const controller = new AbortController();
   state.controller = controller;
   state.selected = null;
-  $("detail-body").replaceChildren();
-  $("detail-ref").textContent = "";
+  setLoading($("detail-body"), true);
   try {
     const result = await api(
       "read",
@@ -2268,19 +2371,26 @@ $("job-lookup").onsubmit = async (event) => {
     );
     if (state.controller !== controller || document.hidden || state.route !== "system") return;
     if (result.conflict) {
-      notice("任务状态已更新，请刷新后重查。");
+      notice("任务状态已更新，请重试。", { label: "刷新任务列表 →", onClick: () => refresh() });
       return;
     }
     fragmentInto($("detail-body"), result.html);
     state.selected = result.selection ? { ...result.selection, direct: true } : null;
     $("detail-ref").textContent = state.selected?.key || "";
-  } catch {
+    markSelectedItem();
+    notice(state.selected ? `已定位到任务 ${shortRefText(jobId)}，详情已展开。` : `未找到任务 ${shortRefText(jobId)}。`);
+    scrollDetailIfStacked();
+  } catch (error) {
     if (state.controller === controller && !controller.signal.aborted) {
-      clear();
-      notice("Job ID 无效或任务暂不可读。");
+      const msg = errorHint(error, "Job ID 格式无效或任务暂不可读。");
+      renderDetailError("无法定位该任务", msg);
+      notice(msg);
     }
   } finally {
-    if (state.controller === controller) state.controller = null;
+    if (state.controller === controller) {
+      state.controller = null;
+      setLoading($("detail-body"), false);
+    }
   }
 };
 async function readOverview(controller, { background = false, retried = false } = {}) {
@@ -2313,7 +2423,7 @@ async function readOverview(controller, { background = false, retried = false } 
     clear();
     state.frontier = null;
     state.selected = null;
-    notice("读取水位已变化，请刷新。");
+    notice("读取水位已变化，请重新加载。", { label: "重新加载 →", onClick: () => refresh() });
     return;
   }
   const prevFrontier = state.frontier;
@@ -2427,20 +2537,56 @@ function showSearchPage(after = null) {
 $("search-open").onclick = () => {
   if (!state.active) return;
   route("search");
-  $("search-form").elements.text.focus();
+  $("search-form").elements.text.focus({ preventScroll: true });
+};
+$("search-clear").onclick = () => {
+  $("search-form").reset();
+  const more = $("search-form").querySelector("[data-search-more-filters]");
+  if (more) more.open = false;
+  cancel();
+  search = null;
+  state.selected = null;
+  state.after = null;
+  state.pageStack = [];
+  state.next = null;
+  clearRendered($("memory-items"));
+  $("page-count").textContent = "";
+  updateListPager();
+  renderEmpty($("detail-body"), "搜索记忆、方法与来源", "输入关键词、报错、路径或编号，点击搜索即可查看结果与原对话。");
+  notice("已清空搜索条件。");
+  $("search-form").elements.text.focus({ preventScroll: true });
+};
+$("search-form").elements.answer_shape.onchange = (event) => {
+  const shape = event.target.value;
+  const more = $("search-form").querySelector("[data-search-more-filters]");
+  if (more && (shape === "count" || shape === "temporal_comparison")) {
+    more.open = true;
+  }
 };
 $("search-form").onsubmit = (event) => {
   event.preventDefault();
   if (state.route !== "search" || !state.active) return;
   const fields = Object.fromEntries(new FormData(event.currentTarget));
   const { text, ...filters } = fields;
+  const more = $("search-form").querySelector("[data-search-more-filters]");
   if (!text.trim() && !filters.targets.trim() && !filters.exact_identifiers.trim() && !filters.literals.trim()) {
-    notice("请输入查询或精确目标。");
+    notice("请输入查询关键词或精确对象编号。");
     return;
   }
   if (filters.answer_shape === "count" && !filters.count_unit) {
-    notice("选择“计数”形式时，请先在下方“筛选与证据条件”中选择计数单位。");
+    if (more) more.open = true;
+    notice("选择「数量统计」时，请先在下方「更多筛选条件」中选择计数单位。");
+    $("search-form").elements.count_unit?.focus();
     return;
+  }
+  if (filters.answer_shape === "temporal_comparison") {
+    const targetLines = (filters.targets || "").split("\n").map((s) => s.trim()).filter(Boolean);
+    if (targetLines.length !== 2 || !filters.time_domain) {
+      if (more) more.open = true;
+      notice("选择「双目标对比」时，请在「更多筛选条件」中填写 2 个对象编号（每行一个）并选择「时间依据」。");
+      (targetLines.length !== 2 ? $("search-form").elements.targets : $("search-form").elements.time_domain)?.focus();
+      return;
+    }
   }
   if (state.query.selection.kind === "unassigned") {
     notice("请选择一个可搜索的范围；未归属目录不能用作搜索范围。");
@@ -2525,23 +2671,40 @@ async function refresh(restore = null, options = {}) {
       detailScroll = $("detail-body").scrollTop;
     if (page.conflict) {
       if (background) {
-        notice("列表水位已更新；点击「首页」或「刷新」读取最新列表。");
+        notice("列表水位已更新；点击「刷新」读取最新列表。", { label: "刷新列表 →", onClick: () => refresh() });
         return;
       }
-      clear();
-      state.after = null;
-      state.frontier = null;
-      state.next = null;
-      state.selected = null;
-      state.content = null;
-      state.revisions = null;
-      notice("分页水位已变化；请刷新读取当前列表。");
-      return;
+      if (state.after) {
+        state.after = null;
+        state.pageStack = [];
+        state.frontier = null;
+        state.next = null;
+        page = await api(
+          "read",
+          { kind: "list", query: state.query, after: null, expected_frontier: null },
+          controller.signal,
+        );
+        if (state.controller !== controller || document.hidden) return;
+      }
+      if (page.conflict) {
+        clear();
+        state.after = null;
+        state.pageStack = [];
+        state.frontier = null;
+        state.next = null;
+        state.selected = null;
+        state.content = null;
+        state.revisions = null;
+        updateListPager();
+        notice("分页水位已变化，未能读取当前列表。", { label: "重新加载首页 →", onClick: () => refresh() });
+        return;
+      }
     }
     const prevFrontier = state.frontier;
     state.frontier = page.frontier;
     state.next = page.next_cursor;
-    $("atom-create-open").hidden = !(page.scope_available && atomCreationScope());
+    $("atom-create-open").hidden = false;
+    updateScopeControls();
     const listChanged = updateListHtml(page.html, listScroll);
     showTimeRange(page.query.time_range, page.query.order);
     $("page-count").textContent = !page.scope_available
@@ -2562,7 +2725,6 @@ async function refresh(restore = null, options = {}) {
         next: page.next_cursor,
         html: page.html,
         pageCount: $("page-count").textContent,
-        atomCreateHidden: $("atom-create-open").hidden,
       });
     }
     notice(
@@ -2685,8 +2847,11 @@ function route(name, options = {}) {
   } else {
     applySystemTab(state.systemTab, { load: false });
   }
+  $("job-status-control").hidden = name !== "system";
+  $("job-status-filter").value = "";
   $("job-lookup").hidden = name !== "system";
   $("job-id").value = "";
+  $("atom-create-open").hidden = name !== "memories";
   $("records-title").textContent =
     { overview: "范围总览", sources: "会话列表", review: "待处理条目", system: "后台任务", search: "搜索结果" }[name] || "记忆记录";
   $("search-form").hidden = name !== "search";
@@ -3029,15 +3194,17 @@ $("memory-items").onclick = (event) => {
   const citation = event.target.closest("[data-search-citation]");
   if (citation && state.route === "search" && search && !search.stale) {
     select(searchTarget(citation));
+    scrollDetailIfStacked();
     return;
   }
   const source = event.target.closest("[data-catalog-source]");
   if (source) {
     changeSourceQuery({ source_instance_id: source.dataset.catalogSource }, true);
+    scrollDetailIfStacked();
     return;
   }
   const row = event.target.closest(".memory-item");
-  if (row)
+  if (row) {
     select({
       key: row.dataset.key,
       revision: row.dataset.revision,
@@ -3045,6 +3212,8 @@ $("memory-items").onclick = (event) => {
       kind: row.dataset.kind,
       surface: row.dataset.surface,
     });
+    scrollDetailIfStacked();
+  }
 };
 for (const button of document.querySelectorAll("[data-route]"))
   button.onclick = () => route(button.dataset.route);
@@ -3159,6 +3328,14 @@ function updateScopeControls() {
       ? `对当前所选项目触发深度整理（${scopeLabel(selection)}）`
       : "对全部已授权项目触发深度整理：归并待审提案并巡检长期记忆与方法";
   }
+  const createBtn = $("atom-create-open");
+  if (createBtn) {
+    const canCreate = Boolean(atomCreationScope());
+    createBtn.classList.toggle("button-primary", canCreate);
+    createBtn.title = canCreate
+      ? `在当前范围（${scopeLabel(selection)}）新建记忆或方法种子提案`
+      : "点击先选择具体项目或任务范围，再新建提案";
+  }
   document.querySelector('[data-scope-fixed="unassigned"]').hidden = state.route === "search";
   for (const btn of document.querySelectorAll("[data-scope-fixed]")) {
     btn.classList.toggle("button-primary", btn.dataset.scopeFixed === selection.kind);
@@ -3193,6 +3370,9 @@ $("scope-open").onclick = () => {
   loadDirectory(false);
 };
 $("scope-close").onclick = () => $("scope-dialog").close();
+$("scope-dialog").onclick = (event) => {
+  if (event.target === $("scope-dialog")) $("scope-dialog").close();
+};
 $("scope-dialog").onclose = () => {
   clearDirectory();
   refresh();
@@ -3228,7 +3408,7 @@ $("scope-items").onclick = (event) => {
 for (const button of document.querySelectorAll("[data-scope-fixed]"))
   button.onclick = () => chooseScope({ kind: button.dataset.scopeFixed });
 $("include-global").onchange = () => changeQuery();
-$("overview-limit").onchange = () => changeQuery();
+$("overview-limit").onchange = () => refresh();
 function changeQuery() {
   cancel();
   state.after = null;

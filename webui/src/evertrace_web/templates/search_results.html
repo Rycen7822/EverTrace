@@ -97,4 +97,6 @@
   {% if view.get('follow_up_gap') %}<p>本次补查：{{ view.follow_up_gap.identifier }}</p>{% endif %}
 </details>
 {% endif %}
-<p class="muted search-watermark">索引水位 {{ projection }} · 账本水位 {{ authority }}</p>
+<p class="muted search-watermark" title="索引水位 {{ projection }} · 账本水位 {{ authority }}">
+  索引进度 #{{ projection }}{% if projection != authority %} · 账本 #{{ authority }}{% endif %}
+</p>

@@ -2571,12 +2571,25 @@ impl ReferenceMetadataPage {
                         valid_ref(key) && key.starts_with(TASK_MEMBER_CURSOR_PREFIX)
                     })
             } else {
+                let mut seen_keys = std::collections::BTreeSet::new();
+                let seq_keys: Vec<(u64, &str)> = self
+                    .records
+                    .iter()
+                    .filter_map(|record| {
+                        record
+                            .metadata
+                            .as_ref()
+                            .and_then(|row| row["source_event_seq"].as_u64())
+                            .map(|seq| (seq, record.stable_key.as_str()))
+                    })
+                    .collect();
                 self.matching_count
                     .is_some_and(|count| count >= self.records.len() as u64)
                     && self
                         .records
-                        .windows(2)
-                        .all(|pair| pair[0].stable_key < pair[1].stable_key)
+                        .iter()
+                        .all(|record| seen_keys.insert(record.stable_key.as_str()))
+                    && seq_keys.windows(2).all(|pair| pair[0] > pair[1])
                     && self.next.as_ref().is_none_or(|key| {
                         self.records
                             .last()

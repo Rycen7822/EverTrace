@@ -18,6 +18,7 @@
     {%- if time_label %} · {{ time_label }}{% endif -%}
     {%- if size_label %} · <span title="{{ item.file_size }} 字节">{{ size_label }}</span>{% endif %}
     · <span class="mono-inline" title="{{ item.session_id }}">{{ sid }}</span>
+    <button type="button" class="text-action" data-copy-text="{{ item.session_id }}" title="复制完整会话 ID">复制 ID</button>
   </p>
   {% if item.workspace_hint %}<p class="source-workspace-path" title="{{ item.workspace_hint }}">{{ item.workspace_hint }}</p>{% endif %}
 </div>
@@ -198,4 +199,4 @@
 </dl>
 </details>
 </div>
-{% else %}<div class="empty"><h3>选择一个会话</h3><p>从左侧选择会话，即可查看导入状态、工作片段和原始对话。</p></div>{% endif %}
+{% else %}<div class="empty"><h3>选择一个会话</h3><p>从列表中选择会话，即可查看导入状态、工作片段和原始对话。</p></div>{% endif %}

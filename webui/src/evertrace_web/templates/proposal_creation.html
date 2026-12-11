@@ -1,7 +1,7 @@
 <form id="atom-creation-form" class="modal-form" data-scope='{{ scope|tojson }}'
   data-frontier="{{ frontier }}" data-request-id="{{ request_id }}">
-  <p class="muted">仅限所选 {{ 'Task' if scope.kind == 'task' else '仓库' }}：
-    <code class="inline-code" title="{{ reference }}">{{ reference|short_ref }}</code>。无基准，不替换既有记忆。</p>
+  <p class="muted">仅限所选 {{ scope_display|default(none) or ('任务' if scope.kind == 'task' else '仓库') }}
+    （<code class="inline-code" title="{{ reference }}">{{ reference|short_ref }}</code>）。无基准，不替换既有记忆。</p>
   <p class="muted">提案默认在此范围内适用，起始为提交时间，无固定截止。提交只保存原文和待审提案；另行接受后才发布。</p>
   <label class="inline-field">类型
     <select name="kind" data-creation-kind>
@@ -14,10 +14,10 @@
   </label>
   <fieldset class="edit-form-stack" data-creation-content>
     <legend>提案正文</legend>
-    <label>正文 <textarea name="text" required rows="5"></textarea></label>
-    <label>主体 <input name="subject" required></label>
-    <label>关系 <input name="predicate" required></label>
-    <label>对象 <input name="object"></label>
+    <label>正文 * <textarea name="text" required rows="5" placeholder="完整描述需要长期记住的规则、结论或背景说明"></textarea></label>
+    <label>主体 * <input name="subject" required placeholder="例如：构建工具链、部署流程或具体模块名"></label>
+    <label>关系 * <input name="predicate" required placeholder="例如：必须使用、禁止执行、依赖版本"></label>
+    <label>对象（可选） <input name="object" placeholder="可选，例如具体版本号、路径或命令"></label>
   </fieldset>
   {% if scope.kind == 'repository' %}
   <fieldset class="edit-form-stack" data-procedure-seed-content hidden>
@@ -44,5 +44,6 @@
   {% endif %}
   <div class="review-decision-bar">
     <button type="submit" class="button button-primary">提交新建提案</button>
+    <button type="button" class="button" data-atom-create-cancel>取消</button>
   </div>
 </form>

@@ -35,44 +35,52 @@ impl StoreState {
     ) -> impl Iterator<Item = (&String, &crate::SessionImportCurrent)> {
         let exact = query.source_instance_id.as_deref();
         let session = query.session_id.as_deref().filter(|_| exact.is_none());
-        let prefix = session.map(|id| format!("session-rollout:{id}:"));
-        let agy_entry =
-            session.and_then(|id| self.source_catalog_entry(&format!("session-agy:{id}")));
-        let pi_entry =
-            session.and_then(|id| self.source_catalog_entry(&format!("session-pi:{id}")));
-        let legacy = session.and_then(|id| {
+        let prefix_search = session.is_some_and(|id| id.len() >= 4);
+        let range_with_prefix = |pfx: String| {
             self.session_imports
-                .get_key_value(id)
-                .filter(|(_, current)| current.source_instance_id.is_none())
-        });
-        let mut before_rollouts = Vec::new();
-        let mut after_rollouts = None;
-        if let Some(entry) = agy_entry {
-            before_rollouts.push(entry);
-        }
-        if let Some(entry) = pi_entry {
-            before_rollouts.push(entry);
-        }
-        if let Some(entry) = legacy {
-            if Some(entry.0.as_str()) < prefix.as_deref() {
-                before_rollouts.push(entry);
-            } else {
-                after_rollouts = Some(entry);
+                .range(pfx.clone()..)
+                .take_while(move |(key, _)| key.starts_with(&pfx))
+        };
+        let mut matched = Vec::new();
+        if let Some(id) = exact {
+            if let Some(entry) = self.source_catalog_entry(id) {
+                matched.push(entry);
             }
+        } else if let Some(id) = session {
+            if prefix_search {
+                matched.extend(range_with_prefix(format!("session-agy:{id}")));
+                matched.extend(range_with_prefix(format!("session-pi:{id}")));
+                matched.extend(range_with_prefix(format!("session-rollout:{id}")));
+                matched.extend(
+                    range_with_prefix(id.to_owned())
+                        .filter(|(_, current)| current.source_instance_id.is_none()),
+                );
+            } else {
+                if let Some(entry) = self.source_catalog_entry(&format!("session-agy:{id}")) {
+                    matched.push(entry);
+                }
+                if let Some(entry) = self.source_catalog_entry(&format!("session-pi:{id}")) {
+                    matched.push(entry);
+                }
+                if let Some(entry) = self
+                    .session_imports
+                    .get_key_value(id)
+                    .filter(|(_, current)| current.source_instance_id.is_none())
+                {
+                    matched.push(entry);
+                }
+                matched.extend(range_with_prefix(format!("session-rollout:{id}:")));
+            }
+            matched.sort_by_key(|(key, _)| key.as_str());
         }
-        before_rollouts.sort_by_key(|(key, _)| key.as_str());
-        let rollouts = self
-            .session_imports
-            .range(prefix.clone().unwrap_or_default()..)
-            .take_while(move |(key, _)| {
-                exact.is_none() && prefix.as_ref().is_none_or(|prefix| key.starts_with(prefix))
-            });
-        exact
-            .and_then(|id| self.source_catalog_entry(id))
+        let scan_all = exact.is_none() && session.is_none();
+        matched
             .into_iter()
-            .chain(before_rollouts)
-            .chain(rollouts)
-            .chain(after_rollouts)
+            .chain(
+                self.session_imports
+                    .iter()
+                    .take(if scan_all { usize::MAX } else { 0 }),
+            )
     }
 
     pub(super) fn source_catalog_visible(
@@ -376,10 +384,10 @@ impl StoreState {
             !current.metadata.source_missing
                 && (!hide_subagents || !current.metadata.is_subagent)
                 && (!filter_imported || is_imported_or_tracking(current))
-                && query
-                    .session_id
-                    .as_ref()
-                    .is_none_or(|id| id == &current.session_id)
+                && query.session_id.as_ref().is_none_or(|id| {
+                    current.session_id == *id
+                        || (id.len() >= 4 && current.session_id.starts_with(id.as_str()))
+                })
                 && query
                     .source_instance_id
                     .as_ref()
@@ -729,6 +737,32 @@ mod tests {
         assert!(imported_page.validate());
         assert_eq!(imported_page.matching_count, Some(1));
         assert_eq!(imported_page.records[0].session_id, "sess-b");
+
+        // 4+ char prefix matches session IDs across hosts; shorter prefixes require exact match.
+        let prefix_query = SourceCatalogQuery {
+            session_id: Some("sess-".into()),
+            ..SourceCatalogQuery::default()
+        };
+        let evertrace_domain::query::MetadataReadOutcome::Page(prefix_page) = state
+            .source_metadata(&prefix_query, None, 16, &cancel, deadline)
+            .unwrap()
+        else {
+            panic!("expected prefix page");
+        };
+        assert!(prefix_page.validate());
+        assert_eq!(prefix_page.matching_count, Some(3));
+
+        let short_prefix = SourceCatalogQuery {
+            session_id: Some("ses".into()),
+            ..SourceCatalogQuery::default()
+        };
+        let evertrace_domain::query::MetadataReadOutcome::Page(short_page) = state
+            .source_metadata(&short_prefix, None, 16, &cancel, deadline)
+            .unwrap()
+        else {
+            panic!("expected short prefix page");
+        };
+        assert_eq!(short_page.matching_count, Some(0));
 
         // Sources whose backing file was deleted are hidden from listing, counts, and exact lookup
         // regardless of import state, while remaining readable via source_catalog_visible.

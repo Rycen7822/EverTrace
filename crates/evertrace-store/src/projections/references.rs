@@ -858,6 +858,7 @@ impl StoreState {
         if refs.len() > READ_DEPENDENCY_LIMIT {
             return Ok(O::TooLarge);
         }
+        let mut refs_budget = ReadDependencyBudget::default();
         let mut records = BTreeMap::<String, ReferenceMetadataRecord>::new();
         for reference in refs {
             if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -880,10 +881,12 @@ impl StoreState {
                 candidates.push(row.clone());
             }
             for row in &candidates {
-                budget.rows += 1;
-                budget.bytes += row.payload_json.as_ref().map_or(0, |value| value.len()) as u64;
+                refs_budget.rows += 1;
+                refs_budget.bytes +=
+                    row.payload_json.as_ref().map_or(0, |value| value.len()) as u64;
             }
-            if budget.rows > READ_DEPENDENCY_LIMIT || budget.bytes > READ_DEPENDENCY_BYTES {
+            if refs_budget.rows > READ_DEPENDENCY_LIMIT || refs_budget.bytes > READ_DEPENDENCY_BYTES
+            {
                 return Ok(O::TooLarge);
             }
             candidates.retain(|row| {
@@ -991,16 +994,22 @@ impl StoreState {
                             && row.current_revision_id.as_deref() == revision
                     }),
             };
+            let mut target_budget = ReadDependencyBudget::default();
             let context = match self.stored_fields_context_for_row(
                 selected,
                 state.clone(),
                 cancelled,
                 deadline,
-                &mut budget,
+                &mut target_budget,
                 super::SupportRead::Frozen,
             )? {
                 O::Page(value) => *value,
-                O::TooLarge => return Ok(O::TooLarge),
+                O::TooLarge => {
+                    record.content_state = S::Unavailable;
+                    record.metadata = None;
+                    targets.push(None);
+                    continue;
+                }
                 O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
             };
             if !context.rows.iter().any(|row| {
@@ -1251,6 +1260,10 @@ mod tests {
             panic!("expected reference page");
         };
         assert_eq!(context.page.content_state, HumanContentState::Ready);
+        assert!(
+            context.page.validate(),
+            "reference page must pass domain validation"
+        );
         let negative_record =
             context
                 .page

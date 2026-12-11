@@ -945,8 +945,10 @@ class App:
                 if not frontier or not await self.backend.web_creation_scope_available(scope, frontier):
                     data = {"conflict": True}
                 else:
+                    scope_display = await _resolve_scope_display(self.backend, scope, frontier)
                     data = {"html": self.templates.get_template("proposal_creation.html").render(
-                        reference=reference, scope=scope, frontier=frontier, request_id=_request_id())}
+                        reference=reference, scope=scope, scope_display=scope_display,
+                        frontier=frontier, request_id=_request_id())}
             elif payload.get("kind") in ("proposal_atom_edit", "proposal_procedure_edit"):
                 edit_key = payload["kind"].removeprefix("proposal_")
                 if set(payload) != {"kind", "proposal_id", "revision", "frontier", "review_digest", edit_key}:
@@ -1433,6 +1435,10 @@ _ENUM_LABELS = {
     "provisional": "暂定边界", "candidate": "候选边界", "confirmed": "已确认边界",
     "deterministic_only": "基础汇总", "llm_enriched": "AI 已整理", "rejected_invalid": "生成未通过校验",
     "exact": "完整存档", "redacted": "已脱敏存档", "truncated": "截断存档",
+    "scope": "适用范围", "trigger": "触发条件", "condition": "前置条件", "reason": "原因",
+    "exception": "例外情况", "fallback": "兜底方案", "impact": "影响", "environment": "运行环境",
+    "context": "上下文", "component": "涉及组件", "category": "分类", "source": "来源",
+    "status": "状态", "version": "版本", "target": "目标",
 }
 
 _OMISSION_CATEGORIES = {

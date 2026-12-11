@@ -62,7 +62,7 @@
   {% if value.value.qualifiers %}
   <dl class="observation-facts semantic-facts">
     {% for qualifier in value.value.qualifiers %}
-    <dt>{{ qualifier.name }}</dt><dd>{{ qualifier.value }}</dd>
+    <dt>{{ qualifier.name|zh_enum }}</dt><dd>{{ qualifier.value }}</dd>
     {% endfor %}
   </dl>
   {% endif %}

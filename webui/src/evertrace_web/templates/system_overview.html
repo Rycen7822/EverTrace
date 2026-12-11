@@ -53,7 +53,11 @@
             {% if metrics.llm_state == 'disabled' %}
               已关闭
             {% elif metrics.llm_calls_count is not none %}
-              {{ metrics.llm_calls_count }}{% if metrics.llm_calls_limit %} / {{ metrics.llm_calls_limit }}{% endif %} 次
+              {% if metrics.llm_calls_unlimited %}
+                {{ metrics.llm_calls_count }} 次（无上限）
+              {% else %}
+                {{ metrics.llm_calls_count }}{% if metrics.llm_calls_limit %} / {{ metrics.llm_calls_limit }}{% endif %} 次
+              {% endif %}
             {% else %}
               {{ metrics.llm_state_label }}
             {% endif %}
@@ -247,7 +251,8 @@
                 type="button"
                 class="button {{ 'button-primary' if not repo.read_allowed and not repo.purged else '' }}"
                 data-repo-access="enable"
-                {% if repo.purged or not repo.worktrees %}disabled{% endif %}
+                {% if repo.purged or repo.read_allowed or not repo.worktrees %}disabled{% endif %}
+                {% if repo.read_allowed and not repo.purged %}title="该项目已允许读取；如需更新文件清单请点击「重新扫描」"{% endif %}
               >
                 启用并扫描
               </button>
@@ -263,7 +268,7 @@
                 type="button"
                 class="button button-danger"
                 data-repo-access="disable"
-                {% if repo.purged %}disabled{% endif %}
+                {% if repo.purged or not repo.read_allowed %}disabled{% endif %}
               >
                 禁用读取
               </button>
@@ -275,7 +280,7 @@
               <select data-repo-worktree aria-label="目标分支">
                 {% for wt in repo.worktrees %}
                 <option value="{{ wt.worktree_id }}" {% if not wt.has_path %}disabled{% endif %}>
-                  {{ wt.get('label') or wt.worktree_id|short_ref }}
+                  {{ wt.get('display_label') or wt.get('label') or wt.worktree_id|short_ref }}
                 </option>
                 {% endfor %}
               </select>
@@ -321,7 +326,10 @@
     </section>
   </div>
 
-  <div class="system-tab-panel" id="sys-panel-maintenance" role="tabpanel" aria-labelledby="sys-tab-maintenance" data-system-tab-panel="maintenance" hidden>
+  <div
+    class="system-tab-panel" id="sys-panel-maintenance" role="tabpanel"
+    aria-labelledby="sys-tab-maintenance" data-system-tab-panel="maintenance" hidden
+  >
     <section class="system-section" data-system-card="maintenance">
       <div class="system-section-head">
         <div>
