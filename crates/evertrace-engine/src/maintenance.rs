@@ -1095,7 +1095,8 @@ impl BackgroundScheduler {
             .await?;
         retryable |= capture_incomplete;
         let selection_time = now_us()?;
-        if optional_allowed {
+        let pre_llm_cooldown = self.llm_cooldown();
+        if optional_allowed && pre_llm_cooldown.is_none() {
             self.plan_session_segmentation_jobs(
                 &snapshot,
                 &mut view,
@@ -1106,17 +1107,19 @@ impl BackgroundScheduler {
             )
             .await?;
         }
-        self.plan_synthesis_jobs(
-            &snapshot,
-            &mut view,
-            &idle,
-            &synthesis_budget,
-            report.as_ref(),
-            max_synthesis_wall_time,
-            selection_time,
-            &mut batch,
-        )
-        .await?;
+        if pre_llm_cooldown.is_none() {
+            self.plan_synthesis_jobs(
+                &snapshot,
+                &mut view,
+                &idle,
+                &synthesis_budget,
+                report.as_ref(),
+                max_synthesis_wall_time,
+                selection_time,
+                &mut batch,
+            )
+            .await?;
+        }
 
         if !batch.events.is_empty() {
             let counts_as_completed = batch.counts_as_completed;
@@ -1176,7 +1179,7 @@ impl BackgroundScheduler {
             &self.segmentation,
             selection_time,
         )?;
-        let llm_cooldown = crate::provider::llm_transport_cooldown_remaining(&self.synthesis.llm);
+        let llm_cooldown = self.llm_cooldown();
         if llm_cooldown.is_some() {
             selected.retain(|item| {
                 item.lane != BackgroundLane::Synthesis
@@ -1212,14 +1215,11 @@ impl BackgroundScheduler {
             let dreaming = self.dreaming_for_wake().await?;
             let wake_at = tokio::time::Instant::now();
             let wake_now = now_us()?;
-            let mut wake = self
+            let wake = self
                 .next_wake_from_current(
                     &snapshot, &view, &idle, &dreaming, retryable, wake_at, wake_now,
                 )
                 .await?;
-            if let Some(cooldown) = llm_cooldown {
-                wake = wake.max(wake_at + cooldown);
-            }
             Some(wake)
         } else {
             None
@@ -1234,6 +1234,9 @@ impl BackgroundScheduler {
             let had_import = selected
                 .iter()
                 .any(|item| item.lane == BackgroundLane::Import);
+            let only_synthesis = selected
+                .iter()
+                .all(|item| item.lane == BackgroundLane::Synthesis);
             progress = Box::pin(self.dispatch_selected(
                 &selected,
                 &mut idle,
@@ -1242,7 +1245,14 @@ impl BackgroundScheduler {
                 progress,
             ))
             .await?;
-            if had_import && !progress.retryable && self.last_import_seg_plan.lock().await.is_some()
+            let post_llm_cooldown = self.llm_cooldown();
+            if only_synthesis && post_llm_cooldown.is_some() {
+                progress.retryable = false;
+            }
+            if had_import
+                && !progress.retryable
+                && post_llm_cooldown.is_none()
+                && self.last_import_seg_plan.lock().await.is_some()
             {
                 progress.retryable = true;
             }
@@ -2412,6 +2422,11 @@ impl BackgroundScheduler {
         let mut in_flight_targets = BTreeSet::<String>::new();
 
         for selected_job in jobs {
+            if !crate::jobs::deep_dream::is_manual_job(selected_job)
+                && self.llm_cooldown().is_some()
+            {
+                break;
+            }
             if !is_parallel_synthesis_job(selected_job) {
                 while let Some((done_job, outcome)) = next_ready_future(&mut in_flight).await {
                     in_flight_targets.remove(&done_job.target_revision);
@@ -2427,7 +2442,7 @@ impl BackgroundScheduler {
                     };
                     completed += progress.completed;
                     retryable |= progress.retryable;
-                    if timed_out {
+                    if timed_out || self.llm_cooldown().is_some() {
                         stop_claiming = true;
                     }
                 }
@@ -2471,7 +2486,7 @@ impl BackgroundScheduler {
                 };
                 completed += progress.completed;
                 retryable |= progress.retryable;
-                if timed_out {
+                if timed_out || self.llm_cooldown().is_some() {
                     stop_claiming = true;
                 }
             }
@@ -4015,7 +4030,7 @@ impl BackgroundScheduler {
                 tokio::time::Instant::now() + RETRY_DELAY
             });
         }
-        if self.last_import_seg_plan.lock().await.is_some() {
+        if self.last_import_seg_plan.lock().await.is_some() && self.llm_cooldown().is_none() {
             return Ok(tokio::time::Instant::now());
         }
         let dreaming = self.dreaming_for_wake().await?;
@@ -4027,6 +4042,10 @@ impl BackgroundScheduler {
             &snapshot, &view, &idle, &dreaming, retryable, wake_at, wake_now,
         )
         .await
+    }
+
+    fn llm_cooldown(&self) -> Option<Duration> {
+        crate::provider::llm_transport_cooldown_remaining(&self.synthesis.llm)
     }
 
     async fn dreaming_for_wake(&self) -> Result<DreamingConfig, BackgroundSchedulerError> {
@@ -4081,7 +4100,11 @@ impl BackgroundScheduler {
             let scan = self.artifact_scan.lock().await;
             scan.2.then_some(scan.0)
         };
-        let session_wake_at = if dreaming.idle_enabled && dreaming.max_llm_tasks_per_run != 0 {
+        let llm_cooldown = self.llm_cooldown();
+        let session_wake_at = if dreaming.idle_enabled
+            && dreaming.max_llm_tasks_per_run != 0
+            && llm_cooldown.is_none()
+        {
             let (segmentation, config_hash) = self.segmentation_for_wake().await?;
             let candidates = self
                 .cached_session_candidates(snapshot, view, &segmentation)
@@ -4106,6 +4129,7 @@ impl BackgroundScheduler {
             now,
             artifact_wake_at,
             session_wake_at,
+            llm_cooldown,
         );
         if dreaming.forgetting_enabled
             && let Some(vitality) = &self.vitality
@@ -4151,6 +4175,7 @@ impl BackgroundScheduler {
         now: i64,
         artifact_wake_at: Option<tokio::time::Instant>,
         session_wake_at: Option<tokio::time::Instant>,
+        llm_cooldown: Option<Duration>,
     ) -> tokio::time::Instant {
         let lease_at = view
             .jobs
@@ -4172,36 +4197,42 @@ impl BackgroundScheduler {
         if let Some(session_wake_at) = session_wake_at {
             next_wake_at = next_wake_at.min(session_wake_at);
         }
-        if let Some(idle_delay) = idle
-            .episodes
-            .values()
-            .filter(|episode| {
-                crate::jobs::synthesis::synthesis_trigger(episode).is_some()
-                    || episode.lifecycle_status == evertrace_domain::work::EpisodeLifecycle::Open
-                        && episode.source_watermark != 0
-            })
-            .filter_map(|episode| idle.delay(episode, dreaming, now))
-            .filter(|delay| !delay.is_zero())
-            .min()
-        {
-            next_wake_at = next_wake_at.min(wake_at + idle_delay);
-        }
-        if let Some(source_delay) = idle
-            .source_scopes
-            .iter()
-            .filter_map(|(repository, worktree)| {
-                idle.source_delay(*repository, *worktree, dreaming, now)
-            })
-            .filter(|delay| !delay.is_zero())
-            .min()
-        {
-            next_wake_at = next_wake_at.min(wake_at + source_delay);
+        if let Some(cooldown) = llm_cooldown {
+            next_wake_at = next_wake_at.min(wake_at + cooldown);
+        } else {
+            if let Some(idle_delay) = idle
+                .episodes
+                .values()
+                .filter(|episode| {
+                    crate::jobs::synthesis::synthesis_trigger(episode).is_some()
+                        || episode.lifecycle_status
+                            == evertrace_domain::work::EpisodeLifecycle::Open
+                            && episode.source_watermark != 0
+                })
+                .filter_map(|episode| idle.delay(episode, dreaming, now))
+                .filter(|delay| !delay.is_zero())
+                .min()
+            {
+                next_wake_at = next_wake_at.min(wake_at + idle_delay);
+            }
+            if let Some(source_delay) = idle
+                .source_scopes
+                .iter()
+                .filter_map(|(repository, worktree)| {
+                    idle.source_delay(*repository, *worktree, dreaming, now)
+                })
+                .filter(|delay| !delay.is_zero())
+                .min()
+            {
+                next_wake_at = next_wake_at.min(wake_at + source_delay);
+            }
         }
         if let Some(backoff) = view
             .jobs
             .iter()
             .filter(|job| {
-                (is_capture_job(job) || is_synthesis_llm_job_kind(&job.kind))
+                (is_capture_job(job)
+                    || (llm_cooldown.is_none() && is_synthesis_llm_job_kind(&job.kind)))
                     && matches!(job.state, JobStatus::Queued | JobStatus::Failed)
             })
             .filter_map(|job| job.backoff_until_us)
@@ -6953,10 +6984,89 @@ mod idle_tests {
             0,
             None,
             None,
+            None,
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(deadline, wake_at + RETRY_DELAY);
         assert!(deadline.saturating_duration_since(tokio::time::Instant::now()) < RETRY_DELAY);
+    }
+
+    #[test]
+    fn llm_cooldown_ignores_short_synthesis_backoff_without_delaying_capture_wake() {
+        let wake_at = tokio::time::Instant::now();
+        let now_us = 1_000_000_000_i64;
+        let synth_job = DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: "semantic_synthesis_v1:test".into(),
+            target_revision: RevisionId::new_v7().to_string(),
+            target_watermark: 1,
+            target_generation: 1,
+            kind: crate::jobs::synthesis::KIND.into(),
+            algorithm_revision: crate::jobs::synthesis::KIND.into(),
+            model_id: Some("test".into()),
+            priority: 5,
+            state: JobStatus::Failed,
+            attempt: 2,
+            backoff_until_us: Some(now_us + 5_000_000),
+            config_hash: [1; 32],
+            budget: JobBudget {
+                max_items: 1,
+                max_bytes: Some(1024),
+                max_input_tokens: None,
+                max_output_tokens: None,
+                max_calls: Some(1),
+                max_wall_time_ms: 1000,
+            },
+            terminal: None,
+            lease_until_us: None,
+        };
+        let capture_job = DurableJob {
+            job_id: JobId::new_v7(),
+            idempotency_key: "capture:test".into(),
+            kind: "physical_normalization".into(),
+            algorithm_revision: "physical_normalization".into(),
+            model_id: None,
+            backoff_until_us: Some(now_us + 15_000_000),
+            ..synth_job.clone()
+        };
+        let view_only_synth = RuntimeSchedulerView {
+            frontier: 1,
+            jobs: vec![synth_job.clone()],
+            dirty: Vec::new(),
+            outbox: Vec::new(),
+        };
+        let cooldown = Duration::from_secs(300);
+        let d_synth = BackgroundScheduler::next_wake_at_from_current(
+            &view_only_synth,
+            &SynthesisIdle::default(),
+            &DreamingConfig::default(),
+            false,
+            wake_at,
+            now_us,
+            None,
+            None,
+            Some(cooldown),
+        );
+        assert_eq!(d_synth, wake_at + cooldown);
+
+        let view_both = RuntimeSchedulerView {
+            frontier: 1,
+            jobs: vec![synth_job, capture_job],
+            dirty: Vec::new(),
+            outbox: Vec::new(),
+        };
+        let d_both = BackgroundScheduler::next_wake_at_from_current(
+            &view_both,
+            &SynthesisIdle::default(),
+            &DreamingConfig::default(),
+            false,
+            wake_at,
+            now_us,
+            None,
+            None,
+            Some(cooldown),
+        );
+        assert_eq!(d_both, wake_at + Duration::from_secs(15));
     }
 
     #[tokio::test]

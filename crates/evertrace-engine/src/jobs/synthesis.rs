@@ -175,16 +175,7 @@ impl SynthesisRequest<'_> {
         &self,
         episode: Option<&WorkEpisode>,
     ) -> Result<(u64, u64), crate::semantic::SemanticServiceError> {
-        match &self.target {
-            SynthesisTarget::Source {
-                after_sequence,
-                through_sequence,
-                ..
-            } => Ok((*after_sequence, *through_sequence)),
-            SynthesisTarget::Episode(_) => episode
-                .map(|episode| (episode.semantic_watermark, episode.source_watermark))
-                .ok_or(crate::semantic::SemanticServiceError::InvalidInput),
-        }
+        target_interval(&self.target, episode)
     }
 }
 
@@ -517,6 +508,7 @@ impl SynthesisPlanner {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         all_episode_refs.sort();
+        let episode_for_audit = input.episode.clone();
         let preparation = self.prepare_episode_job(
             &current,
             job,
@@ -559,12 +551,22 @@ impl SynthesisPlanner {
                             .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
                     }
                 }
-                let current = writer
-                    .project_current(true)
-                    .await
-                    .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
-                self.finish_prepared(prepared, &current, derived, elapsed)
-                    .await?
+                match derived {
+                    Ok(value) => {
+                        let current = writer
+                            .project_current(true)
+                            .await
+                            .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
+                        self.finish_prepared(prepared, &current, Ok(value), elapsed)
+                            .await?
+                    }
+                    Err(error) => self.audit_provider_error(
+                        prepared,
+                        Some(&episode_for_audit),
+                        error,
+                        elapsed,
+                    )?,
+                }
             }
             Err(resolution) => resolution,
         };
@@ -959,6 +961,51 @@ impl SynthesisPlanner {
             .await
     }
 
+    fn audit_provider_error(
+        &self,
+        prepared: PreparedSynthesis,
+        episode: Option<&WorkEpisode>,
+        error: ProviderError,
+        elapsed: std::time::Duration,
+    ) -> Result<SynthesisResolution, crate::semantic::SemanticServiceError> {
+        let (status, calls) = provider_error_audit_parts(error);
+        let (from_watermark, to_watermark) = target_interval(&prepared.target, episode)?;
+        let source_target = match &prepared.target {
+            SynthesisTarget::Source { source, .. } => Some(source.clone()),
+            SynthesisTarget::Episode(_) => None,
+        };
+        let run = build_derivation_run(
+            self,
+            episode,
+            (from_watermark, to_watermark),
+            prepared.input.source_refs,
+            prepared.fingerprint,
+            status,
+            DerivationQuotaUsage {
+                calls,
+                wall_time_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+                ..DerivationQuotaUsage::default()
+            },
+            prepared.algorithm_revision.clone(),
+            prepared.effective_config_hash,
+            prepared.occurred_at_us,
+            source_target,
+        );
+        run.validate()
+            .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
+        let command = JournalCommand::new(
+            prepared.command_id,
+            vec![JournalEventDraft::runtime(
+                prepared.occurred_at_us,
+                prepared.effective_config_hash,
+                &prepared.algorithm_revision,
+                JournalPayload::SemanticDerivationRunRecorded(Box::new(run.clone())),
+            )],
+        )
+        .map_err(crate::semantic::SemanticServiceError::Store)?;
+        Ok(SynthesisResolution::Audit { run, command })
+    }
+
     async fn finish_prepared(
         &self,
         prepared: PreparedSynthesis,
@@ -1001,34 +1048,22 @@ impl SynthesisPlanner {
         let derived = match derived {
             Ok(value) => value,
             Err(error) => {
-                let status = if error == ProviderError::Schema {
-                    DerivationRunStatus::SchemaRejected
-                } else if matches!(
-                    error,
-                    ProviderError::MissingSecret | ProviderError::Disabled
-                ) {
-                    DerivationRunStatus::ProviderUnavailable
-                } else {
-                    DerivationRunStatus::ProviderFailed
-                };
-                let calls = u32::from(!matches!(
-                    error,
-                    ProviderError::MissingSecret
-                        | ProviderError::Disabled
-                        | ProviderError::RequestOversize
-                ));
-                return audit_resolution(
-                    self,
-                    &request,
-                    episode.as_ref(),
+                let prepared = PreparedSynthesis {
+                    input,
+                    physical_only,
                     fingerprint,
-                    status,
-                    DerivationQuotaUsage {
-                        calls,
-                        wall_time_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
-                        ..DerivationQuotaUsage::default()
-                    },
-                );
+                    prompt_hash,
+                    daily,
+                    evidence_refs,
+                    input_omission,
+                    target: request.target,
+                    trigger: request.trigger,
+                    command_id: request.command_id,
+                    occurred_at_us: request.occurred_at_us,
+                    algorithm_revision: request.algorithm_revision,
+                    effective_config_hash: request.effective_config_hash,
+                };
+                return self.audit_provider_error(prepared, episode.as_ref(), error, elapsed);
             }
         };
         let post_usage = DerivationQuotaUsage {
@@ -2109,46 +2144,84 @@ pub(crate) fn claim_reservation(job: &DurableJob) -> DerivationQuotaUsage {
     }
 }
 
-fn daily_usage(prior: &[SemanticDerivationRun], occurred_at_us: i64) -> DerivationQuotaUsage {
+#[derive(serde::Deserialize)]
+pub(super) struct PriorRunSummary {
+    pub(super) episode_id: Option<evertrace_domain::ids::WorkEpisodeId>,
+    pub(super) from_watermark: u64,
+    pub(super) to_watermark: u64,
+    pub(super) job_fingerprint: [u8; 32],
+    pub(super) status: DerivationRunStatus,
+    pub(super) quota_usage: DerivationQuotaUsage,
+    pub(super) created_at_us: i64,
+    #[serde(default)]
+    pub(super) source_target: Option<evertrace_domain::semantic::SemanticSourceTarget>,
+}
+
+#[derive(serde::Deserialize)]
+struct PriorRunEnvelope {
+    kind: String,
+    value: PriorRunSummary,
+}
+
+pub(super) trait RunUsage {
+    fn created_at_us(&self) -> i64;
+    fn quota_usage(&self) -> &DerivationQuotaUsage;
+}
+
+impl RunUsage for PriorRunSummary {
+    fn created_at_us(&self) -> i64 {
+        self.created_at_us
+    }
+    fn quota_usage(&self) -> &DerivationQuotaUsage {
+        &self.quota_usage
+    }
+}
+
+impl RunUsage for SemanticDerivationRun {
+    fn created_at_us(&self) -> i64 {
+        self.created_at_us
+    }
+    fn quota_usage(&self) -> &DerivationQuotaUsage {
+        &self.quota_usage
+    }
+}
+
+fn daily_usage<R: RunUsage>(prior: &[R], occurred_at_us: i64) -> DerivationQuotaUsage {
     prior
         .iter()
-        .filter(|run| run.created_at_us / DAY_US == occurred_at_us / DAY_US)
+        .filter(|run| run.created_at_us() / DAY_US == occurred_at_us / DAY_US)
         .fold(DerivationQuotaUsage::default(), |mut total, run| {
-            total.input_tokens = total
-                .input_tokens
-                .saturating_add(run.quota_usage.input_tokens);
-            total.output_tokens = total
-                .output_tokens
-                .saturating_add(run.quota_usage.output_tokens);
-            total.calls = total.calls.saturating_add(run.quota_usage.calls);
-            total.wall_time_us = total
-                .wall_time_us
-                .saturating_add(run.quota_usage.wall_time_us);
+            let usage = run.quota_usage();
+            total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
+            total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+            total.calls = total.calls.saturating_add(usage.calls);
+            total.wall_time_us = total.wall_time_us.saturating_add(usage.wall_time_us);
             total
         })
 }
 
 fn prior_runs(
     current: &CurrentFacts,
-) -> Result<Vec<SemanticDerivationRun>, crate::semantic::SemanticServiceError> {
+) -> Result<Vec<PriorRunSummary>, crate::semantic::SemanticServiceError> {
     prior_runs_rows(current.other_rows())
 }
 
 fn prior_runs_rows(
     rows: &[evertrace_store::ObjectRow],
-) -> Result<Vec<SemanticDerivationRun>, crate::semantic::SemanticServiceError> {
+) -> Result<Vec<PriorRunSummary>, crate::semantic::SemanticServiceError> {
     rows.iter()
         .filter(|row| row.object_kind.as_deref() == Some("semantic_derivation_run"))
         .map(|row| {
-            let payload: JournalPayload = serde_json::from_str(
+            let envelope: PriorRunEnvelope = serde_json::from_str(
                 row.payload_json
                     .as_deref()
                     .ok_or(crate::semantic::SemanticServiceError::InvalidInput)?,
             )
             .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
-            match payload {
-                JournalPayload::SemanticDerivationRunRecorded(value) => Ok(*value),
-                _ => Err(crate::semantic::SemanticServiceError::InvalidInput),
+            if envelope.kind == "semantic_derivation_run_recorded" {
+                Ok(envelope.value)
+            } else {
+                Err(crate::semantic::SemanticServiceError::InvalidInput)
             }
         })
         .collect()
@@ -2653,6 +2726,80 @@ fn has_unique_existing_exact_proposal(
     Ok(found)
 }
 
+pub(super) fn provider_error_audit_parts(error: ProviderError) -> (DerivationRunStatus, u32) {
+    let status = if error == ProviderError::Schema {
+        DerivationRunStatus::SchemaRejected
+    } else if matches!(
+        error,
+        ProviderError::MissingSecret | ProviderError::Disabled
+    ) {
+        DerivationRunStatus::ProviderUnavailable
+    } else {
+        DerivationRunStatus::ProviderFailed
+    };
+    let calls = u32::from(!matches!(
+        error,
+        ProviderError::MissingSecret | ProviderError::Disabled | ProviderError::RequestOversize
+    ));
+    (status, calls)
+}
+
+fn target_interval(
+    target: &SynthesisTarget,
+    episode: Option<&WorkEpisode>,
+) -> Result<(u64, u64), crate::semantic::SemanticServiceError> {
+    match (target, episode) {
+        (SynthesisTarget::Episode(_), Some(ep)) => Ok((ep.semantic_watermark, ep.source_watermark)),
+        (
+            SynthesisTarget::Source {
+                after_sequence,
+                through_sequence,
+                ..
+            },
+            None,
+        ) => Ok((*after_sequence, *through_sequence)),
+        _ => Err(crate::semantic::SemanticServiceError::InvalidInput),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_derivation_run(
+    planner: &SynthesisPlanner,
+    episode: Option<&WorkEpisode>,
+    (from_watermark, to_watermark): (u64, u64),
+    selected_direct_refs: Vec<String>,
+    fingerprint: [u8; 32],
+    status: DerivationRunStatus,
+    quota_usage: DerivationQuotaUsage,
+    algorithm_revision: String,
+    effective_config_hash: [u8; 32],
+    created_at_us: i64,
+    source_target: Option<evertrace_domain::semantic::SemanticSourceTarget>,
+) -> SemanticDerivationRun {
+    SemanticDerivationRun {
+        derivation_run_id: SemanticDerivationRunId::new_v7(),
+        episode_id: episode.map(|ep| ep.episode_id),
+        episode_revision_id: episode.map(|ep| ep.revision_id),
+        from_watermark,
+        to_watermark,
+        selected_direct_refs,
+        job_fingerprint: fingerprint,
+        status,
+        quota_usage,
+        model_id: planner.llm.model.clone(),
+        prompt_hash: if source_target.is_some() {
+            crate::provider::source_prompt_hash()
+        } else {
+            planner.prompt_hash
+        },
+        schema_version: SEMANTIC_SCHEMA_VERSION,
+        algorithm_revision,
+        effective_config_hash,
+        created_at_us,
+        source_target,
+    }
+}
+
 fn run(
     planner: &SynthesisPlanner,
     request: &SynthesisRequest<'_>,
@@ -2661,29 +2808,20 @@ fn run(
     status: DerivationRunStatus,
     quota_usage: DerivationQuotaUsage,
 ) -> Result<SemanticDerivationRun, crate::semantic::SemanticServiceError> {
-    let (from_watermark, to_watermark) = request.interval(episode)?;
-    Ok(SemanticDerivationRun {
-        derivation_run_id: SemanticDerivationRunId::new_v7(),
-        episode_id: episode.map(|episode| episode.episode_id),
-        episode_revision_id: episode.map(|episode| episode.revision_id),
-        from_watermark,
-        to_watermark,
-        selected_direct_refs: request.selected_direct_refs.clone(),
-        job_fingerprint: fingerprint,
+    let interval = request.interval(episode)?;
+    Ok(build_derivation_run(
+        planner,
+        episode,
+        interval,
+        request.selected_direct_refs.clone(),
+        fingerprint,
         status,
         quota_usage,
-        model_id: planner.llm.model.clone(),
-        prompt_hash: if request.source_target().is_some() {
-            crate::provider::source_prompt_hash()
-        } else {
-            planner.prompt_hash
-        },
-        schema_version: SEMANTIC_SCHEMA_VERSION,
-        algorithm_revision: request.algorithm_revision.clone(),
-        effective_config_hash: request.effective_config_hash,
-        created_at_us: request.occurred_at_us,
-        source_target: request.source_target().cloned(),
-    })
+        request.algorithm_revision.clone(),
+        request.effective_config_hash,
+        request.occurred_at_us,
+        request.source_target().cloned(),
+    ))
 }
 
 fn audit_resolution(

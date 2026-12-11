@@ -1506,33 +1506,12 @@ where
         .await
         .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
 
-    let current = writer
-        .project_current(true)
-        .await
-        .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
-    let live_episode = current_episode(&current, prepared.episode.revision_id)?;
-
     let outcome = match derived {
         Ok(value) => value,
         Err(error) => {
-            let status = if error == ProviderError::Schema {
-                DerivationRunStatus::SchemaRejected
-            } else if matches!(
-                error,
-                ProviderError::MissingSecret | ProviderError::Disabled
-            ) {
-                DerivationRunStatus::ProviderUnavailable
-            } else {
-                DerivationRunStatus::ProviderFailed
-            };
-            let main_call = u32::from(!matches!(
-                error,
-                ProviderError::MissingSecret
-                    | ProviderError::Disabled
-                    | ProviderError::RequestOversize
-            ));
+            let (status, main_call) = super::provider_error_audit_parts(error);
             return meta.audit_durable(
-                &live_episode,
+                &prepared.episode,
                 prepared.selected_direct_refs,
                 status,
                 DerivationQuotaUsage {
@@ -1544,6 +1523,12 @@ where
             );
         }
     };
+
+    let current = writer
+        .project_current(true)
+        .await
+        .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
+    let live_episode = current_episode(&current, prepared.episode.revision_id)?;
 
     let total_usage = DerivationQuotaUsage {
         input_tokens: pre_usage.input_tokens.saturating_add(outcome.input_tokens),

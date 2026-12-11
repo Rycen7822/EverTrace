@@ -432,6 +432,7 @@ impl ConfigReloadService {
             return Err(err);
         }
         self.engine.finish_config_commit();
+        crate::provider::reset_llm_transport_cooldown(&candidate.config().llm);
         *self
             .pending
             .lock()

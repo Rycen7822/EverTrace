@@ -1917,6 +1917,9 @@ struct TransportCircuitEntry {
 
 const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
 const CIRCUIT_COOLDOWN_TIERS_SECS: [u64; 3] = [60, 300, 900];
+const HARD_QUOTA_OR_AUTH_COOLDOWN_TIERS_SECS: [u64; 3] = [300, 900, 1800];
+const RETRY_AFTER_MIN_SECS: u64 = 10;
+const RETRY_AFTER_MAX_SECS: u64 = 1800;
 
 fn transport_circuits()
 -> &'static std::sync::Mutex<std::collections::HashMap<String, TransportCircuitEntry>> {
@@ -1957,6 +1960,72 @@ pub(crate) fn llm_transport_cooldown_remaining(config: &LlmConfig) -> Option<Dur
     endpoint_cooldown_remaining(&endpoint)
 }
 
+pub(crate) fn reset_llm_transport_cooldown(config: &LlmConfig) {
+    if let Some(endpoint) = llm_endpoint_for_config(config) {
+        record_endpoint_transport_success(&endpoint);
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(
+        secs.clamp(RETRY_AFTER_MIN_SECS, RETRY_AFTER_MAX_SECS),
+    ))
+}
+
+fn immediate_tier_cooldown(tiers: &[u64; 3], failures: u32) -> Duration {
+    let idx = usize::try_from(failures.saturating_sub(1))
+        .unwrap_or(tiers.len() - 1)
+        .min(tiers.len() - 1);
+    Duration::from_secs(tiers[idx])
+}
+
+fn record_endpoint_failure(
+    endpoint: &str,
+    status: Option<u16>,
+    retry_after: Option<Duration>,
+) -> Option<Duration> {
+    let now = std::time::Instant::now();
+    let mut guard = transport_circuits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = guard.entry(endpoint.to_owned()).or_default();
+    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+    let cooldown = match status {
+        Some(401 | 402 | 403) => Some(immediate_tier_cooldown(
+            &HARD_QUOTA_OR_AUTH_COOLDOWN_TIERS_SECS,
+            entry.consecutive_failures,
+        )),
+        Some(429) => {
+            let tier =
+                immediate_tier_cooldown(&CIRCUIT_COOLDOWN_TIERS_SECS, entry.consecutive_failures);
+            Some(retry_after.map_or(tier, |ra| tier.max(ra)))
+        }
+        _ => circuit_cooldown_for_failures(entry.consecutive_failures),
+    };
+    let duration = cooldown?;
+    let candidate = now + duration;
+    if entry.cooldown_until.is_none_or(|until| candidate > until) {
+        entry.cooldown_until = Some(candidate);
+        Some(duration)
+    } else {
+        None
+    }
+}
+
+fn record_endpoint_http_failure(
+    endpoint: &str,
+    status: u16,
+    retry_after: Option<Duration>,
+) -> Option<Duration> {
+    record_endpoint_failure(endpoint, Some(status), retry_after)
+}
+
 fn endpoint_cooldown_remaining(endpoint: &str) -> Option<Duration> {
     let now = std::time::Instant::now();
     let guard = transport_circuits()
@@ -1969,15 +2038,7 @@ fn endpoint_cooldown_remaining(endpoint: &str) -> Option<Duration> {
 }
 
 fn record_endpoint_transport_failure(endpoint: &str) {
-    let now = std::time::Instant::now();
-    let mut guard = transport_circuits()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = guard.entry(endpoint.to_owned()).or_default();
-    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-    if let Some(cooldown) = circuit_cooldown_for_failures(entry.consecutive_failures) {
-        entry.cooldown_until = Some(now + cooldown);
-    }
+    let _ = record_endpoint_failure(endpoint, None, None);
 }
 
 fn record_endpoint_transport_success(endpoint: &str) {
@@ -2165,6 +2226,35 @@ mod concurrency_tests {
         assert!(c3 > Duration::from_secs(890) && c3 <= Duration::from_secs(900));
         record_endpoint_transport_success(ep);
         assert!(endpoint_cooldown_remaining(ep).is_none());
+    }
+
+    #[test]
+    fn http_failure_circuit_trips_immediately_on_quota_or_rate_limit_and_after_threshold_on_5xx() {
+        let ep_quota = "http://127.0.0.1:19999/test-http-402/chat/completions";
+        record_endpoint_transport_success(ep_quota);
+        let q1 = record_endpoint_http_failure(ep_quota, 402, None).expect("402 tier 1");
+        assert_eq!(q1, Duration::from_secs(300));
+        assert!(endpoint_cooldown_remaining(ep_quota).is_some());
+        let q2 = record_endpoint_http_failure(ep_quota, 402, None).expect("402 tier 2");
+        assert_eq!(q2, Duration::from_secs(900));
+        record_endpoint_transport_success(ep_quota);
+        assert!(endpoint_cooldown_remaining(ep_quota).is_none());
+
+        let ep_rl = "http://127.0.0.1:19999/test-http-429/chat/completions";
+        record_endpoint_transport_success(ep_rl);
+        let r1 = record_endpoint_http_failure(ep_rl, 429, Some(Duration::from_secs(120)))
+            .expect("429 retry-after");
+        assert_eq!(r1, Duration::from_secs(120));
+        record_endpoint_transport_success(ep_rl);
+
+        let ep_503 = "http://127.0.0.1:19999/test-http-503/chat/completions";
+        record_endpoint_transport_success(ep_503);
+        assert!(record_endpoint_http_failure(ep_503, 503, None).is_none());
+        assert!(record_endpoint_http_failure(ep_503, 503, None).is_none());
+        assert!(endpoint_cooldown_remaining(ep_503).is_none());
+        let s3 = record_endpoint_http_failure(ep_503, 503, None).expect("503 threshold");
+        assert_eq!(s3, Duration::from_secs(60));
+        record_endpoint_transport_success(ep_503);
     }
 
     #[test]
@@ -2762,15 +2852,28 @@ relative to strategy_base_revision when present, otherwise the full declared str
             .send()
             .await
         {
-            Ok(response) => {
-                record_endpoint_transport_success(&self.endpoint);
-                response
-            }
+            Ok(response) => response,
             Err(_) => {
                 record_endpoint_transport_failure(&self.endpoint);
                 return Err(ProviderError::Transport);
             }
         };
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after = parse_retry_after(response.headers());
+            if let Some(cooldown) =
+                record_endpoint_http_failure(&self.endpoint, status.as_u16(), retry_after)
+            {
+                tracing::warn!(
+                    target: "evertrace_lifecycle",
+                    status = status.as_u16(),
+                    cooldown_secs = cooldown.as_secs(),
+                    "llm provider returned non-success; pausing background llm tasks"
+                );
+            }
+            return Err(ProviderError::NonSuccess);
+        }
+        record_endpoint_transport_success(&self.endpoint);
         read_bounded_json(response, PROVIDER_RESPONSE_MAX_BYTES).await
     }
 }
