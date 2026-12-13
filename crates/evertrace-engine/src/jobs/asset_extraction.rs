@@ -43,23 +43,21 @@ const MAX_ATOMS_PER_EPISODE: usize = 2;
 ///   legacy digests lacking explicit signal flags when they record failed routes or decisions).
 /// - Reusable multi-step Procedures are no longer emitted from a single episode here;
 ///   they are distilled across multiple repository digests by `procedure_distillation_v1`.
-pub(crate) fn digest_eligibility(digest: &SemanticDigest, episode: &WorkEpisode) -> bool {
-    if digest.status != SemanticDigestStatus::LlmEnriched
-        || digest.source_target.is_some()
-        || episode.lifecycle_status != EpisodeLifecycle::Closed
-        || episode.repository_instance_id.is_none()
-        || digest.selected_direct_refs.is_empty()
-    {
+fn digest_base_eligible(digest: &SemanticDigest, episode: &WorkEpisode) -> bool {
+    digest.status == SemanticDigestStatus::LlmEnriched
+        && digest.source_target.is_none()
+        && episode.lifecycle_status == EpisodeLifecycle::Closed
+        && episode.repository_instance_id.is_some()
+        && !digest.selected_direct_refs.is_empty()
+}
+
+/// Signal-and-content gate for cross-episode procedure distillation (and legacy v1 extraction).
+pub(crate) fn digest_has_distillation_signal(
+    digest: &SemanticDigest,
+    episode: &WorkEpisode,
+) -> bool {
+    if !digest_base_eligible(digest, episode) {
         return false;
-    }
-    if digest.schema_version >= SINGLE_HOP_SCHEMA_VERSION {
-        return digest.application.candidates.iter().any(|cand| {
-            matches!(
-                cand,
-                SemanticCandidate::AtomProposal { payload, .. }
-                    if matches!(payload.as_ref(), AtomProposalPayload::Create { .. })
-            )
-        });
     }
     let app = &digest.application;
     let has_signal = match (app.has_exploration, app.has_user_correction) {
@@ -68,14 +66,28 @@ pub(crate) fn digest_eligibility(digest: &SemanticDigest, episode: &WorkEpisode)
         (None, Some(corr)) => corr,
         (None, None) => !app.failed_routes.is_empty() || !app.decision_delta.is_empty(),
     };
-    if !has_signal {
-        return false;
+    has_signal
+        && (app.approach.is_some()
+            || app.key_insight.is_some()
+            || !app.decision_delta.is_empty()
+            || !app.failed_routes.is_empty()
+            || !app.resolved_items.is_empty())
+}
+
+/// Digest eligibility for `asset_extraction_v1`: single-hop v2+ digests only enter extraction when
+/// L1 synthesis emitted `AtomProposal::Create` candidates; legacy v1 digests reuse the signal gate.
+pub(crate) fn digest_eligibility(digest: &SemanticDigest, episode: &WorkEpisode) -> bool {
+    if digest.schema_version >= SINGLE_HOP_SCHEMA_VERSION {
+        return digest_base_eligible(digest, episode)
+            && digest.application.candidates.iter().any(|cand| {
+                matches!(
+                    cand,
+                    SemanticCandidate::AtomProposal { payload, .. }
+                        if matches!(payload.as_ref(), AtomProposalPayload::Create { .. })
+                )
+            });
     }
-    app.approach.is_some()
-        || app.key_insight.is_some()
-        || !app.decision_delta.is_empty()
-        || !app.failed_routes.is_empty()
-        || !app.resolved_items.is_empty()
+    digest_has_distillation_signal(digest, episode)
 }
 
 pub(crate) fn capped_wall_time_ms(

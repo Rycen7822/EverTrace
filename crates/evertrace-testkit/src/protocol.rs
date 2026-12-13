@@ -205,7 +205,7 @@ impl ProviderStub {
                 let reconcile_request = request
                     .contains("You are a memory reconciler for a long-term memory review queue");
                 let distill_request =
-                    request.contains("You distill abstract, reusable problem-solving Procedures");
+                    request.contains("You distill concrete, reusable repo-owned Procedures");
                 let review_request = request.contains("Review one Procedure");
                 let boundary_request = request
                     .contains("partitioning the supplied chronological conversation messages");
@@ -347,7 +347,7 @@ impl ProviderStub {
                     "Extract ONLY durable, cross-session reusable long-term memory candidates",
                 ) && !text
                     .contains("You are a memory reconciler for a long-term memory review queue")
-                    && !text.contains("You distill abstract, reusable problem-solving Procedures")
+                    && !text.contains("You distill concrete, reusable repo-owned Procedures")
                     && !text
                         .contains("partitioning the supplied chronological conversation messages")
             });

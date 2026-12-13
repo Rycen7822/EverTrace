@@ -5306,6 +5306,8 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
     let mut config_source = EffectiveConfig::default().config().clone();
     config_source.runtime.data_dir = fixture.store_path.to_string_lossy().into_owned();
     config_source.llm.enabled = false;
+    // Deterministic fixture timestamps (10..40) must not trigger 14-day wall-clock dormancy.
+    config_source.dreaming.forgetting_enabled = false;
     let config = EffectiveConfig::new(config_source).unwrap();
     let config_path = fixture._temp.path().join("mcp.toml");
     fs::write(&config_path, config.to_toml().unwrap()).unwrap();
@@ -6479,7 +6481,16 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
             );
         }
         assert!(result.is_object(), "delivery {delivery}: {messages:?}");
-        if delivery == 1 || delivery == 3 || delivery == 5 || delivery == 10 {
+        if delivery == 5 {
+            let procedures = result["items"]["procedures"].as_array().unwrap();
+            assert_eq!(procedures.len(), 1, "delivery 5 untracked: {result}");
+            let payload: serde_json::Value =
+                serde_json::from_str(procedures[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["usage_tracked"], false, "{payload}");
+            assert_eq!(payload["reason"], "scope_matched_untracked", "{payload}");
+            continue;
+        }
+        if delivery == 1 || delivery == 3 || delivery == 10 {
             assert!(
                 result["items"]["procedures"].as_array().unwrap().is_empty(),
                 "{result}"
@@ -6497,7 +6508,7 @@ async fn mcp_generated_alignment_is_returned_only_after_real_stdout() {
             } else {
                 assert!(
                     !result.to_string().contains("APPLY"),
-                    "missing exact Work context cannot route actions"
+                    "completed Work context cannot route actions"
                 );
             }
             continue;

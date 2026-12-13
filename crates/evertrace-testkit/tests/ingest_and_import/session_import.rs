@@ -4543,6 +4543,18 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         .collect::<Vec<_>>();
     assert_eq!(first_suffix_receipts.len(), 1);
     let first_suffix_ref = first_suffix_receipts[0].source_observation_id.to_string();
+    let agent_line = |timestamp: &str, message: &str| {
+        serde_json::json!({
+            "timestamp": timestamp,
+            "type": "event_msg",
+            "payload": { "type": "agent_message", "message": message }
+        })
+        .to_string()
+    };
+    let method_agent_line_2 = agent_line(
+        "2026-10-06T00:02:10Z",
+        "Built sibling replacement cache and checked manifest entries.",
+    );
     let method_suffix_line_2 = user_item_completed_line(
         session,
         "2026-10-06T00:02:11Z",
@@ -4553,6 +4565,10 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             "temporary directory and verify every manifest entry before atomic rename."
         ),
         1_791_244_931_000_i64,
+    );
+    let method_agent_line_3 = agent_line(
+        "2026-10-06T00:02:20Z",
+        "Verified missing manifest entry aborts replacement before rename.",
     );
     let method_suffix_line_3 = user_item_completed_line(
         session,
@@ -4567,7 +4583,12 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     );
     let _post_method_end = append_and_drain_partial(
         &transcript,
-        &[method_suffix_line_2, method_suffix_line_3],
+        &[
+            method_agent_line_2,
+            method_suffix_line_2,
+            method_agent_line_3,
+            method_suffix_line_3,
+        ],
         &catalog,
         &start_report,
         &scheduler,
@@ -4628,23 +4649,23 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
                         "local_goal": "Stage sibling replacement cache"
                     },
                     {
-                        "end_msg_idx": 4,
+                        "end_msg_idx": 5,
                         "phase_kind": "implement",
                         "phase_label": "cache-manifest",
                         "local_goal": "Validate replacement manifest"
                     },
                     {
-                        "end_msg_idx": 5,
+                        "end_msg_idx": 7,
                         "phase_kind": "verify",
                         "phase_label": "cache-rollback",
                         "local_goal": "Abort on missing entry"
                     }
                 ],
-                "tail_start_msg_idx": 5
+                "tail_start_msg_idx": 7
             })
         } else if call
             .system_prompt
-            .contains("You distill abstract, reusable problem-solving Procedures")
+            .contains("You distill concrete, reusable repo-owned Procedures")
         {
             let digest_ids = call.user_input["new_digests"]
                 .as_array()
@@ -4715,7 +4736,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
         dreaming.clone(),
     )
     .with_segmentation(SessionSegmentationConfig {
-        batch_messages: 5,
+        batch_messages: 7,
         ..Default::default()
     });
     tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -4785,7 +4806,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
     let method_requests = method_stub.shutdown().await;
     assert!(method_requests.iter().any(|call| {
         call.system_prompt
-            .contains("You distill abstract, reusable problem-solving Procedures")
+            .contains("You distill concrete, reusable repo-owned Procedures")
     }));
 
     let bindings = evertrace_engine::McpBindingAuthority::new(
@@ -5001,7 +5022,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
             let text = String::from_utf8_lossy(request);
             !text.contains("Extract ONLY durable, cross-session reusable long-term memory candidates")
                 && !text.contains("You are a memory reconciler for a long-term memory review queue")
-                && !text.contains("You distill abstract, reusable problem-solving Procedures")
+                && !text.contains("You distill concrete, reusable repo-owned Procedures")
                 && !text.contains("Review one Procedure")
                 && !text.contains("partitioning the supplied chronological conversation messages")
         })
@@ -5503,7 +5524,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
                 )
                 && !call
                     .system_prompt
-                    .contains("You distill abstract, reusable problem-solving Procedures")
+                    .contains("You distill concrete, reusable repo-owned Procedures")
                 && !call
                     .system_prompt
                     .contains("You are a memory reconciler for a long-term memory review queue")
@@ -5537,7 +5558,7 @@ async fn source_start_boundary_is_the_catalog_resolution_input_body() {
                 serde_json::json!({"atoms": []})
             } else if call
                 .system_prompt
-                .contains("You distill abstract, reusable problem-solving Procedures")
+                .contains("You distill concrete, reusable repo-owned Procedures")
                 || call
                     .system_prompt
                     .contains("You are a memory reconciler for a long-term memory review queue")

@@ -339,7 +339,6 @@ fn submit(
 
 #[tokio::test]
 async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
-    use std::{os::unix::fs::PermissionsExt, sync::Arc};
     let root = TempDir::new().unwrap();
     let runtime = runtime_snapshot(root.path());
     DeviceKeyStore::new(runtime.device_key_dir.clone())
@@ -352,41 +351,14 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     let repository_id = RepositoryId::new_v7();
     let repository_path = root.path().join("repo").display().to_string();
     std::fs::create_dir(&repository_path).unwrap();
-    let adapter = root.path().join("adapter");
-    let dated = adapter.join("sessions/2026/09/09");
-    std::fs::create_dir_all(&dated).unwrap();
-    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
     let session = "019d0000-0000-7000-8000-000000000032";
-    let transcript = dated.join(format!("rollout-2026-09-09T00-00-00-{session}.jsonl"));
-    std::fs::write(
-        &transcript,
-        format!(
-            "{}\n",
-            serde_json::json!({
-                "ordinal":0,"timestamp":"2026-09-09T00:00:00Z","type":"session_meta",
-                "payload":{"id":session,"session_id":session,"cwd":repository_path,
-                "originator":"codex_cli_rs","model_provider":"test","git":null}
-            })
-        ),
-    )
-    .unwrap();
-    std::fs::write(
-        adapter.join("config.toml"),
-        format!(
-            "[projects.{}]\ntrust_level = \"trusted\"\n",
-            serde_json::to_string(&repository_path).unwrap()
-        ),
-    )
-    .unwrap();
-    let report = Arc::new(tokio::sync::RwLock::new(Some(
-        evertrace_engine::repository::observe_session_catalog_report(
-            transcript.to_str(),
-            session,
-            "tool",
-            None,
-        )
-        .unwrap(),
-    )));
+    let report = evertrace_testkit::harness::session_report_with_trust(
+        root.path(),
+        "adapter",
+        &repository_path,
+        session,
+        "trusted",
+    );
     let repository = RepositoryInstance {
         user_disabled: false,
         capability_state: None,
@@ -1609,6 +1581,13 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
     );
     handle.commit(reauthorization_submit, 10).await.unwrap();
 
+    let untrusted_report = evertrace_testkit::harness::session_report_with_trust(
+        root.path(),
+        "adapter-untrusted",
+        &repository_path,
+        session,
+        "untrusted",
+    );
     let restarted_service = HumanGovernanceService::with_acceptance(
         handle.clone(),
         CONFIG,
@@ -1618,7 +1597,8 @@ async fn object_forget_closes_three_targets_and_replays_without_resurrection() {
             procedure: PromotionLevel::Manual,
             core_membership: PromotionLevel::Manual,
         },
-    );
+    )
+    .with_session_report(untrusted_report);
     let reauthorization_frontier = handle.project().await.unwrap().frontier;
     let (_, denied) = restarted_service
         .web_proposal_review(

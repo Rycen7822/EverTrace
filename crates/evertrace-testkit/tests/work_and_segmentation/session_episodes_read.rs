@@ -149,42 +149,23 @@ fn trusted_report(
     repo_path: &str,
     session_id: &str,
 ) -> Arc<RwLock<Option<evertrace_codex::CodexCapabilities>>> {
-    let adapter = root.join("adapter");
-    let dated = adapter.join("sessions/2026/09/09");
-    std::fs::create_dir_all(&dated).unwrap();
-    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let transcript = dated.join(format!("rollout-2026-09-09T00-00-00-{session_id}.jsonl"));
-    std::fs::write(
-        &transcript,
-        format!(
-            "{}\n",
-            serde_json::json!({
-                "ordinal": 0, "timestamp": "2026-09-09T00:00:00Z", "type": "session_meta",
-                "payload": {
-                    "id": session_id, "session_id": session_id, "cwd": repo_path,
-                    "originator": "codex_cli_rs", "model_provider": "test", "git": null
-                }
-            })
-        ),
+    evertrace_testkit::harness::session_report_with_trust(
+        root, "adapter", repo_path, session_id, "trusted",
     )
-    .unwrap();
-    std::fs::write(
-        adapter.join("config.toml"),
-        format!(
-            "[projects.{}]\ntrust_level = \"trusted\"\n",
-            serde_json::to_string(repo_path).unwrap()
-        ),
+}
+
+fn untrusted_report(
+    root: &Path,
+    repo_path: &str,
+    session_id: &str,
+) -> Arc<RwLock<Option<evertrace_codex::CodexCapabilities>>> {
+    evertrace_testkit::harness::session_report_with_trust(
+        root,
+        "adapter-untrusted",
+        repo_path,
+        session_id,
+        "untrusted",
     )
-    .unwrap();
-    Arc::new(RwLock::new(Some(
-        evertrace_engine::repository::observe_session_catalog_report(
-            transcript.to_str(),
-            session_id,
-            "tool",
-            None,
-        )
-        .unwrap(),
-    )))
 }
 
 fn repo_and_worktree(
@@ -705,8 +686,8 @@ async fn session_episodes_timeline_pagination_access_and_purge() {
     );
     assert!(page2.next.is_none());
 
-    // Fail-closed: unavailable / untrusted host authority returns AccessDenied with empty body.
-    let untrusted = Arc::new(RwLock::new(None));
+    // Fail-closed: explicitly untrusted host authority returns AccessDenied with empty body.
+    let untrusted = untrusted_report(temp.path(), &repo_path_str, session_id);
     let MetadataReadOutcome::Page(denied_batch) = read_session_episodes(
         &handle,
         &untrusted,
@@ -1035,7 +1016,7 @@ async fn session_episodes_falls_back_to_legacy_source_messages_digests() {
     assert!(page2.next.is_none());
 
     // Fail-closed: legacy digests also clear on untrusted authority.
-    let untrusted = Arc::new(RwLock::new(None));
+    let untrusted = untrusted_report(temp.path(), &repo_path_str, session_id);
     let MetadataReadOutcome::Page(denied_batch) =
         read_session_episodes(&handle, &untrusted, session_id, None, None, 8, None, None)
             .await

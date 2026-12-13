@@ -112,3 +112,49 @@ pub fn package_bin_dir() -> PathBuf {
         .expect("profile target dir")
         .to_owned()
 }
+
+/// Build an isolated session catalog report whose host config sets `trust_level` for `repo_path`.
+pub fn session_report_with_trust(
+    root: &Path,
+    adapter_name: &str,
+    repo_path: &str,
+    session_id: &str,
+    trust_level: &str,
+) -> std::sync::Arc<tokio::sync::RwLock<Option<evertrace_codex::CodexCapabilities>>> {
+    let adapter = root.join(adapter_name);
+    let dated = adapter.join("sessions/2026/09/09");
+    std::fs::create_dir_all(&dated).unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let transcript = dated.join(format!("rollout-2026-09-09T00-00-00-{session_id}.jsonl"));
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "ordinal": 0, "timestamp": "2026-09-09T00:00:00Z", "type": "session_meta",
+                "payload": {
+                    "id": session_id, "session_id": session_id, "cwd": repo_path,
+                    "originator": "codex_cli_rs", "model_provider": "test", "git": null
+                }
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        adapter.join("config.toml"),
+        format!(
+            "[projects.{}]\ntrust_level = \"{trust_level}\"\n",
+            serde_json::to_string(repo_path).unwrap()
+        ),
+    )
+    .unwrap();
+    std::sync::Arc::new(tokio::sync::RwLock::new(Some(
+        evertrace_engine::repository::observe_session_catalog_report(
+            transcript.to_str(),
+            session_id,
+            "tool",
+            None,
+        )
+        .unwrap(),
+    )))
+}

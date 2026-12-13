@@ -3619,10 +3619,43 @@ mod tests {
                 .count(),
             2
         );
-        // Unregistered/untrusted repo fails closed under async admission gate.
+        // Explicitly untrusted repo fails closed under async admission gate.
+        let untrusted_adapter = root.join("untrusted-adapter");
+        let untrusted_dated = untrusted_adapter.join("sessions/2026/09/09");
+        std::fs::create_dir_all(&untrusted_dated).unwrap();
+        std::fs::set_permissions(
+            &untrusted_adapter,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let untrusted_session = "019d0000-0000-7000-8000-000000000999";
+        let untrusted_transcript = untrusted_dated.join(format!(
+            "rollout-2026-09-09T00-00-00-{untrusted_session}.jsonl"
+        ));
+        std::fs::write(
+            &untrusted_transcript,
+            format!(
+                "{{\"timestamp\":\"2026-09-09T00:00:00Z\",\"type\":\"session_meta\",\
+                 \"payload\":{{\"id\":\"{untrusted_session}\",\
+                 \"session_id\":\"{untrusted_session}\",\"cwd\":\"/tmp/sess-ep-repo\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            untrusted_adapter.join("config.toml"),
+            "[projects.\"/tmp/sess-ep-repo\"]\ntrust_level = \"untrusted\"\n",
+        )
+        .unwrap();
+        let untrusted_report = crate::repository::observe_session_catalog_report(
+            untrusted_transcript.to_str(),
+            untrusted_session,
+            "fixture-untrusted",
+            None,
+        )
+        .unwrap();
         let allowed = session_slice_allowed(
             &writer,
-            None,
+            Some(&untrusted_report),
             &current,
             repo,
             &slices[0].source_observation_refs,

@@ -21,8 +21,8 @@ use evertrace_store::{
 
 use super::SynthesisPlanner;
 use super::asset_extraction::{
-    capped_wall_time_ms, check_refs_chunked, current_digests_with_seq, digest_eligibility,
-    normalize_procedure_draft,
+    capped_wall_time_ms, check_refs_chunked, current_digests_with_seq,
+    digest_has_distillation_signal, normalize_procedure_draft,
     reconcile::{
         EmitCtx, MAX_DOMAIN_REFS, MAX_PROPOSAL_SOURCE_REFS, cosine_similarity,
         episode_event_time_us, feature_set, latest_repo_procedures, lexical_similarity,
@@ -191,7 +191,7 @@ fn collect_repo_digests(
             let Some((digest, seq)) = digests.get(&digest_id) else {
                 continue;
             };
-            if !digest_eligibility(digest, episode) {
+            if !digest_has_distillation_signal(digest, episode) {
                 continue;
             }
             let features = feature_set(&digest_search_text(episode, digest));
