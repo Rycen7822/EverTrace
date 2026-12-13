@@ -1159,32 +1159,12 @@ impl JournalWriter {
             .lock_sqlite()
             .and_then(|state| state.search_fts_matches_rows())
             .ok();
-        let search_checkpoint = match search_fts_ok {
-            Some(true) => meta_frontier,
-            _ => None,
-        };
-        let tables = [
-            NativeDiagnosticTable {
-                schema_matches: Some(true),
-                version: None,
-                checkpoint: journal_checkpoint,
-            },
-            NativeDiagnosticTable {
-                schema_matches: Some(true),
-                version: None,
-                checkpoint: meta_frontier,
-            },
-            NativeDiagnosticTable {
-                schema_matches: Some(true),
-                version: None,
-                checkpoint: meta_frontier,
-            },
-            NativeDiagnosticTable {
-                schema_matches: fts_index_present,
-                version: None,
-                checkpoint: search_checkpoint,
-            },
-        ];
+        let tables = crate::read_ops::native_diagnostic_tables(
+            journal_checkpoint,
+            meta_frontier,
+            fts_index_present,
+            search_fts_ok,
+        );
         let objects = meta_frontier.and_then(|frontier| {
             validated_objects
                 .ok()
@@ -1507,44 +1487,59 @@ impl JournalWriter {
             let (objects, l0002) = next_state.materialize_commit_projections(last_seq)?;
             self.validate_restore_lock()?;
             reserve_range(&mut self.next_seq, prepared.event_count)?;
-            let zvec_path = self.zvec_path();
-            let (hard_purge, purged_targets) = command_purge_vector_targets(&command);
-            let (commit_epoch, deleted_search_rows) = {
-                let mut sqlite = self.lock_sqlite()?;
-                let deleted = sqlite.commit_atomic_delta_with_before_commit(
-                    &rows,
-                    &AtomicProjectionDelta {
-                        objects: &objects,
-                        relations: &l0002.relations,
-                        search: &l0002.search,
-                        frontier: last_seq,
-                    },
-                    |deleted_search_rows| {
-                        crate::vector_index::mark_pending_cleanup_if_needed(
-                            &zvec_path,
-                            deleted_search_rows,
-                            &purged_targets,
-                            hard_purge,
-                        )
-                    },
-                )?;
-                (sqlite.commit_epoch(), deleted)
-            };
-            self._lock.validate_held()?;
-            let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
-            *state_guard = next_state;
-            state_guard.clear_cold_overlays();
-            self.cold_backing.invalidate_scan_caches();
-            drop(state_guard);
-            self.sync_vector_deletions_after_commit(
-                &deleted_search_rows,
-                &purged_targets,
-                &l0002.search,
-                hard_purge,
+            self.commit_atomic_rows_and_swap(
+                &command, &rows, &objects, &l0002, last_seq, next_state,
             )?;
-            self.readers.note_commit_epoch(commit_epoch);
         }
         Ok(support)
+    }
+
+    fn commit_atomic_rows_and_swap(
+        &self,
+        command: &JournalCommand,
+        rows: &[crate::JournalRow],
+        objects: &[crate::objects::ObjectRow],
+        l0002: &crate::query::L0002ProjectionSnapshot,
+        last_seq: u64,
+        next_state: StoreState,
+    ) -> Result<(), StoreError> {
+        let zvec_path = self.zvec_path();
+        let (hard_purge, purged_targets) = command_purge_vector_targets(command);
+        let (commit_epoch, deleted_search_rows) = {
+            let mut sqlite = self.lock_sqlite()?;
+            let deleted = sqlite.commit_atomic_delta_with_before_commit(
+                rows,
+                &AtomicProjectionDelta {
+                    objects,
+                    relations: &l0002.relations,
+                    search: &l0002.search,
+                    frontier: last_seq,
+                },
+                |deleted_search_rows| {
+                    crate::vector_index::mark_pending_cleanup_if_needed(
+                        &zvec_path,
+                        deleted_search_rows,
+                        &purged_targets,
+                        hard_purge,
+                    )
+                },
+            )?;
+            (sqlite.commit_epoch(), deleted)
+        };
+        self._lock.validate_held()?;
+        let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
+        *state_guard = next_state;
+        state_guard.clear_cold_overlays();
+        self.cold_backing.invalidate_scan_caches();
+        drop(state_guard);
+        self.sync_vector_deletions_after_commit(
+            &deleted_search_rows,
+            &purged_targets,
+            &l0002.search,
+            hard_purge,
+        )?;
+        self.readers.note_commit_epoch(commit_epoch);
+        Ok(())
     }
 
     pub async fn commit(
@@ -1705,42 +1700,7 @@ impl JournalWriter {
             .prepare_command(command, &retirements, &rows)?;
         let (objects, l0002) = next_state.materialize_commit_projections(last_seq)?;
         let first_seq = reserve_range(&mut self.next_seq, prepared.event_count)?;
-        let zvec_path = self.zvec_path();
-        let (hard_purge, purged_targets) = command_purge_vector_targets(command);
-        let (commit_epoch, deleted_search_rows) = {
-            let mut sqlite = self.sqlite.lock().map_err(|_| StoreError::StoreCorrupt)?;
-            let deleted = sqlite.commit_atomic_delta_with_before_commit(
-                &rows,
-                &AtomicProjectionDelta {
-                    objects: &objects,
-                    relations: &l0002.relations,
-                    search: &l0002.search,
-                    frontier: last_seq,
-                },
-                |deleted_search_rows| {
-                    crate::vector_index::mark_pending_cleanup_if_needed(
-                        &zvec_path,
-                        deleted_search_rows,
-                        &purged_targets,
-                        hard_purge,
-                    )
-                },
-            )?;
-            (sqlite.commit_epoch(), deleted)
-        };
-        self._lock.validate_held()?;
-        let mut state_guard = self.state.write().map_err(|_| StoreError::StoreCorrupt)?;
-        *state_guard = next_state;
-        state_guard.clear_cold_overlays();
-        self.cold_backing.invalidate_scan_caches();
-        drop(state_guard);
-        self.sync_vector_deletions_after_commit(
-            &deleted_search_rows,
-            &purged_targets,
-            &l0002.search,
-            hard_purge,
-        )?;
-        self.readers.note_commit_epoch(commit_epoch);
+        self.commit_atomic_rows_and_swap(command, &rows, &objects, &l0002, last_seq, next_state)?;
         Ok(CommitOutcome {
             command_id: prepared.command_id,
             first_seq,
@@ -2117,36 +2077,8 @@ impl JournalWriter {
                 O::TooLarge => return Ok(O::TooLarge),
                 O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
             };
-            let predecessor = match source
-                .selected
-                .as_ref()
-                .filter(|row| {
-                    matches!(
-                        row.object_kind.as_deref(),
-                        Some("task" | "workstream" | "worktree" | "worktree_transition")
-                    )
-                })
-                .and_then(|row| row.payload_json.as_deref())
-            {
-                Some(json) => match serde_json::from_str::<JournalPayload>(json)
-                    .map_err(|_| StoreError::StoreCorrupt)?
-                {
-                    JournalPayload::TaskRecorded(value) => {
-                        value.predecessor_revision_id.map(|id| id.to_string())
-                    }
-                    JournalPayload::WorkstreamRecorded(value) => {
-                        value.predecessor_revision_id.map(|id| id.to_string())
-                    }
-                    JournalPayload::WorktreeInstanceRecorded(value) => value
-                        .predecessor_revision
-                        .map(|revision| format!("{}@{revision}", value.worktree_instance_id)),
-                    JournalPayload::WorktreeTransitionRecorded(value) => value
-                        .predecessor_revision
-                        .map(|revision| format!("{}@{revision}", value.worktree_transition_id)),
-                    _ => None,
-                },
-                None => None,
-            };
+            let predecessor =
+                crate::read_ops::predecessor_revision_of_row(source.selected.as_ref())?;
             let historical = if let Some(revision) = predecessor {
                 match self.historical_revision_row(&revision, None, cancelled, deadline)? {
                     O::Page(row) => *row,
@@ -2165,25 +2097,16 @@ impl JournalWriter {
             } else {
                 Vec::new()
             };
-            let command_end = if let Some(root) = source.selected.as_ref()
-                && matches!(
-                    root.object_kind.as_deref(),
+            let command_end =
+                if crate::read_ops::needs_admission_command_end(source.selected.as_ref()) {
+                    let root = source.selected.as_ref().expect("checked");
                     Some(
-                        "attempt"
-                            | "result_evidence"
-                            | "segmentation_correction"
-                            | "execution_lane"
-                            | "capture_receipt"
-                            | "procedure_negative_evidence"
+                        self.lock_sqlite()?
+                            .admission_command_end(root.source_event_seq)?,
                     )
-                ) {
-                Some(
-                    self.lock_sqlite()?
-                        .admission_command_end(root.source_event_seq)?,
-                )
-            } else {
-                None
-            };
+                } else {
+                    None
+                };
             self.state_read()?.reference_metadata_context(
                 reference,
                 after,
@@ -2440,62 +2363,15 @@ impl JournalWriter {
                 let Some(row) = *row else {
                     return Ok(O::Page(Box::new(None)));
                 };
-                let payload = row.payload()?;
-                payload.validate()?;
-                use evertrace_domain::canonical::sha256;
-                if row.payload_schema != crate::command::JOURNAL_PAYLOAD_SCHEMA
-                    || row.event_type != payload.event_type()
-                    || row.record_class != payload.record_class()
-                    || row.content_hash
-                        != sha256(
-                            "journal_payload_v1",
-                            u32::from(row.payload_schema),
-                            &payload.canonical_value(),
-                        )
-                        .map_err(|_| StoreError::StoreCorrupt)?
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                if let Some(id) = recall_need {
-                    use evertrace_domain::recall::RecallLedgerEvent;
-                    let JournalPayload::RecallLedgerRecorded(event) = payload else {
-                        return Err(StoreError::StoreCorrupt);
-                    };
-                    let RecallLedgerEvent::NeedRecorded { need } = *event else {
-                        return Err(StoreError::StoreCorrupt);
-                    };
-                    if need.recall_need_id != id
-                        || need.revision_id.to_string() != reference
-                        || row.seq > self.frontier()
-                    {
-                        return Err(StoreError::StoreCorrupt);
-                    }
-                    let selected = crate::projections::selected_need_row(
-                        *need,
-                        row.seq,
-                        crate::projections::PROJECTION_GENERATION,
-                    )?;
-                    return Ok(O::Page(Box::new(Some(selected))));
-                }
-                let revision = match &payload {
-                    JournalPayload::TaskRecorded(value) => value.revision_id.to_string(),
-                    JournalPayload::WorkstreamRecorded(value) => value.revision_id.to_string(),
-                    JournalPayload::WorktreeInstanceRecorded(value) => {
-                        format!("{}@{}", value.worktree_instance_id, value.worktree_revision)
-                    }
-                    JournalPayload::WorktreeTransitionRecorded(value) => {
-                        format!(
-                            "{}@{}",
-                            value.worktree_transition_id, value.transition_revision
-                        )
-                    }
-                    _ => return Err(StoreError::StoreCorrupt),
-                };
-                if revision != reference || row.seq > self.frontier() {
-                    return Err(StoreError::StoreCorrupt);
-                }
+                let state = self.state_read()?;
                 Ok(O::Page(Box::new(
-                    self.state_read()?.scope_fact_row(&payload, row.seq)?,
+                    crate::read_ops::validate_historical_revision_row(
+                        &state,
+                        &row,
+                        reference,
+                        recall_need,
+                        self.frontier(),
+                    )?,
                 )))
             }
             O::TooLarge => Ok(O::TooLarge),
@@ -2572,10 +2448,7 @@ impl JournalWriter {
         evertrace_domain::query::MetadataReadOutcome<evertrace_domain::query::ObjectReadBatch>,
         StoreError,
     > {
-        use evertrace_domain::query::{
-            MemoryMetadataPage, MetadataReadOutcome as Outcome, MetadataReadPage,
-            MetadataReadQuery, ObjectReadBatch, ScopedReviewMetadata, ScopedWorkMetadata,
-        };
+        use evertrace_domain::query::{MetadataReadOutcome as Outcome, MetadataReadQuery};
         if !query.validate() {
             return Err(StoreError::InvalidInput);
         }
@@ -2592,197 +2465,16 @@ impl JournalWriter {
         {
             return Ok(Outcome::Conflict(state.frontier));
         }
-        let build = |mut times: Option<&mut crate::sqlite_state::JournalTimeReader<'_>>| {
+        let build = |times: Option<&mut crate::sqlite_state::JournalTimeReader<'_>>| {
             let store_state = self.state_read()?;
-            let mut items = Vec::with_capacity(query.items.len());
-            for item in &query.items {
-                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Err(StoreError::Io);
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Ok(Outcome::TooLarge);
-                }
-                let page = match item {
-                    MetadataReadQuery::Scopes { .. }
-                    | MetadataReadQuery::Archive { .. }
-                    | MetadataReadQuery::SessionEpisodes { .. }
-                    | MetadataReadQuery::References { .. }
-                    | MetadataReadQuery::ProcedureUsages { .. }
-                    | MetadataReadQuery::RecallLedger { .. } => {
-                        return Err(StoreError::InvalidInput);
-                    }
-                    MetadataReadQuery::Sources {
-                        query,
-                        after,
-                        limit,
-                    } => {
-                        match store_state.source_metadata(
-                            query,
-                            after.as_deref(),
-                            *limit,
-                            cancelled,
-                            deadline,
-                        )? {
-                            Outcome::Page(page) => MetadataReadPage::Sources { page },
-                            Outcome::TooLarge => return Ok(Outcome::TooLarge),
-                            Outcome::Conflict(frontier) => return Ok(Outcome::Conflict(frontier)),
-                        }
-                    }
-                    MetadataReadQuery::Revisions {
-                        reference,
-                        after,
-                        limit,
-                    } => {
-                        match store_state.revision_metadata(
-                            reference,
-                            after.as_ref(),
-                            *limit,
-                            state.clone(),
-                            cancelled,
-                            deadline,
-                        )? {
-                            Outcome::Page(page) => MetadataReadPage::Revisions { page },
-                            Outcome::TooLarge => return Ok(Outcome::TooLarge),
-                            Outcome::Conflict(frontier) => return Ok(Outcome::Conflict(frontier)),
-                        }
-                    }
-                    MetadataReadQuery::Work { query } => {
-                        let context = store_state.memory_overview_work_context(
-                            query,
-                            times.as_deref_mut(),
-                            Some(cancelled),
-                        )?;
-                        let records = context
-                            .episodes
-                            .into_iter()
-                            .map(|row| {
-                                let event = context.event_times.get(&row.source_event_seq).copied();
-                                Self::metadata_record(&row, event)
-                            })
-                            .collect();
-                        MetadataReadPage::Work {
-                            page: Box::new(ScopedWorkMetadata {
-                                records,
-                                scope_available: context.scope_available,
-                                counts_complete: context.complete,
-                                work_count: context.scope_available.then_some(context.work_count),
-                                open_work_count: context
-                                    .scope_available
-                                    .then_some(context.open_work_count),
-                                loop_count: context.scope_available.then_some(context.loop_count),
-                                no_inputs: context.no_inputs,
-                                last_run: context
-                                    .last_run
-                                    .map(serde_json::to_value)
-                                    .transpose()
-                                    .map_err(|_| StoreError::StoreCorrupt)?,
-                                llm_enabled: None,
-                                episode_enrichment_enabled: None,
-                            }),
-                        }
-                    }
-                    MetadataReadQuery::Review { query } => {
-                        let context = store_state.memory_overview_review_context(
-                            query,
-                            64,
-                            false,
-                            times.as_deref_mut(),
-                            Some(cancelled),
-                        )?;
-                        let records = context
-                            .page
-                            .items
-                            .into_iter()
-                            .map(|row| {
-                                let event = context.event_times.get(&row.source_event_seq).copied();
-                                Self::metadata_record(&row, event)
-                            })
-                            .collect();
-                        MetadataReadPage::Review {
-                            page: Box::new(ScopedReviewMetadata {
-                                records,
-                                metadata_only_refs: context
-                                    .reasons
-                                    .iter()
-                                    .filter(|(_, reason)| reason.is_metadata_only())
-                                    .map(|(id, _)| id.clone())
-                                    .collect(),
-                                scope_available: context.scope_available,
-                                counts_complete: context.complete,
-                                matching_count: context.count,
-                                reasons: context.reasons,
-                            }),
-                        }
-                    }
-                    MetadataReadQuery::Jobs {
-                        after,
-                        job_id,
-                        limit,
-                    } => {
-                        let jobs = evertrace_domain::query::JobsReadQuery {
-                            expected_frontier: Some(state.frontier),
-                            expected_data_identity: Some(state.data_identity),
-                            after: *after,
-                            job_id: *job_id,
-                            limit: *limit,
-                        };
-                        match store_state.read_jobs(&jobs, state.clone(), cancelled)? {
-                            Outcome::Page(page) => MetadataReadPage::Jobs { page },
-                            Outcome::Conflict(frontier) => return Ok(Outcome::Conflict(frontier)),
-                            Outcome::TooLarge => return Ok(Outcome::TooLarge),
-                        }
-                    }
-                    MetadataReadQuery::Memories {
-                        query,
-                        after,
-                        limit,
-                    } => {
-                        let cursor = after
-                            .as_deref()
-                            .map(serde_json::from_str)
-                            .transpose()
-                            .map_err(|_| StoreError::InvalidInput)?;
-                        let context = store_state.memory_browse_context(
-                            query,
-                            cursor.as_ref(),
-                            usize::from(*limit),
-                            false,
-                            times.as_deref_mut(),
-                            Some(cancelled),
-                        )?;
-                        let records = context
-                            .page
-                            .items
-                            .into_iter()
-                            .map(|row| {
-                                let event = context.event_times.get(&row.source_event_seq).copied();
-                                Self::metadata_record(&row, event)
-                            })
-                            .collect();
-                        MetadataReadPage::Memories {
-                            page: Box::new(MemoryMetadataPage {
-                                query: query.clone(),
-                                records,
-                                total_count: context.total_count,
-                                matching_count: context.matching_count,
-                                scope_available: context.scope_available,
-                                counts_complete: context.counts_complete,
-                                unresolved_scope_count: context.unresolved_scope_count,
-                                next_cursor: context.page.next_cursor,
-                            }),
-                        }
-                    }
-                };
-                items.push(page);
-            }
-            let result = ObjectReadBatch {
-                state: state.clone(),
-                items,
-            };
-            if !result.validate() {
-                return Ok(Outcome::TooLarge);
-            }
-            Ok(Outcome::Page(Box::new(result)))
+            crate::read_ops::build_metadata_batch_for_state(
+                &store_state,
+                state.clone(),
+                query,
+                cancelled,
+                deadline,
+                times,
+            )
         };
         let needs_times = query.items.iter().any(|item| match item {
             MetadataReadQuery::Memories { query, .. } => {

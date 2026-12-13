@@ -418,23 +418,10 @@ impl SemanticDigest {
     }
 
     pub fn recompute_job_fingerprint(&self) -> Result<[u8; 32], SemanticError> {
-        if let Some(source) = &self.source_target {
-            return source_job_fingerprint(
-                source,
-                self.from_watermark,
-                self.to_watermark,
-                &self.selected_direct_refs,
-                &self.model_id,
-                &self.prompt_hash,
-                self.schema_version,
-                &self.algorithm_revision,
-                &self.effective_config_hash,
-            );
-        }
-        job_fingerprint(
-            self.episode_id.ok_or(SemanticError::InvalidProposal)?,
-            self.episode_revision_id
-                .ok_or(SemanticError::InvalidProposal)?,
+        recompute_derivation_fingerprint(
+            self.source_target.as_ref(),
+            self.episode_id,
+            self.episode_revision_id,
             self.from_watermark,
             self.to_watermark,
             &self.selected_direct_refs,
@@ -522,23 +509,10 @@ impl SemanticDerivationRun {
     }
 
     pub fn recompute_job_fingerprint(&self) -> Result<[u8; 32], SemanticError> {
-        if let Some(source) = &self.source_target {
-            return source_job_fingerprint(
-                source,
-                self.from_watermark,
-                self.to_watermark,
-                &self.selected_direct_refs,
-                &self.model_id,
-                &self.prompt_hash,
-                self.schema_version,
-                &self.algorithm_revision,
-                &self.effective_config_hash,
-            );
-        }
-        job_fingerprint(
-            self.episode_id.ok_or(SemanticError::InvalidProposal)?,
-            self.episode_revision_id
-                .ok_or(SemanticError::InvalidProposal)?,
+        recompute_derivation_fingerprint(
+            self.source_target.as_ref(),
+            self.episode_id,
+            self.episode_revision_id,
             self.from_watermark,
             self.to_watermark,
             &self.selected_direct_refs,
@@ -549,6 +523,47 @@ impl SemanticDerivationRun {
             &self.effective_config_hash,
         )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recompute_derivation_fingerprint(
+    source_target: Option<&SemanticSourceTarget>,
+    episode_id: Option<WorkEpisodeId>,
+    episode_revision_id: Option<RevisionId>,
+    from_watermark: u64,
+    to_watermark: u64,
+    selected_direct_refs: &[String],
+    model_id: &str,
+    prompt_hash: &[u8; 32],
+    schema_version: u32,
+    algorithm_revision: &str,
+    effective_config_hash: &[u8; 32],
+) -> Result<[u8; 32], SemanticError> {
+    if let Some(source) = source_target {
+        return source_job_fingerprint(
+            source,
+            from_watermark,
+            to_watermark,
+            selected_direct_refs,
+            model_id,
+            prompt_hash,
+            schema_version,
+            algorithm_revision,
+            effective_config_hash,
+        );
+    }
+    job_fingerprint(
+        episode_id.ok_or(SemanticError::InvalidProposal)?,
+        episode_revision_id.ok_or(SemanticError::InvalidProposal)?,
+        from_watermark,
+        to_watermark,
+        selected_direct_refs,
+        model_id,
+        prompt_hash,
+        schema_version,
+        algorithm_revision,
+        effective_config_hash,
+    )
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

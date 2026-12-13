@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use evertrace_capture::CasStore;
 use evertrace_domain::{
     ids::{CommandId, SemanticDerivationRunId, SemanticDigestId},
-    revision::RevisionId,
     semantic::{
         AtomProposalPayload, AtomScope, DerivationQuotaUsage, DerivationRunStatus,
         SemanticCandidate, SemanticCompleteness, SemanticDigest, SemanticDigestApplication,
@@ -19,8 +18,9 @@ use evertrace_store::{
 };
 
 use super::{
-    SynthesisPlanner, SynthesisResolution, bounded_protected_text_with_limit, current_episode,
-    daily_usage, durable_resolution, prior_runs, suppressed_source_refs, synthesis_trigger,
+    SynthesisPlanner, SynthesisResolution, bounded_protected_text_with_limit,
+    build_episode_successor, current_episode, daily_usage, durable_resolution,
+    for_each_episode_receipt, prior_runs, synthesis_trigger,
 };
 use crate::{
     jobs::asset_extraction::{
@@ -95,13 +95,6 @@ fn collect_session_episode(
     trigger: SemanticDigestTrigger,
     cas: Option<&CasStore>,
 ) -> Result<PreparedSessionEpisode, crate::semantic::SemanticServiceError> {
-    let target = episode
-        .source_observation_refs
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let suppressed = suppressed_source_refs(current, &episode.source_observation_refs)?;
-
     struct RawEntry {
         source_instance_id: evertrace_domain::evidence::SourceInstanceId,
         source_revision: evertrace_domain::evidence::SourceRevision,
@@ -116,27 +109,12 @@ fn collect_session_episode(
     }
 
     let mut raw_entries = Vec::new();
-    for obs_id in &target {
-        let reference = obs_id.to_string();
-        if suppressed.contains(&reference) {
-            continue;
-        }
-        let Some((obs, _)) = current.source_observation(*obs_id) else {
-            continue;
-        };
-        let Some((receipt, journal_seq)) = current.source_receipt(obs.source_receipt_ref) else {
-            continue;
-        };
-        if receipt.source_observation_id != *obs_id
-            || receipt.unsupported_record_classification.is_some()
-        {
-            continue;
-        }
-        let Some((role, text)) = extract_synthesis_entry(current, cas, &receipt) else {
-            continue;
+    for_each_episode_receipt(current, &episode, |reference, receipt, journal_seq| {
+        let Some((role, text)) = extract_synthesis_entry(current, cas, receipt) else {
+            return;
         };
         if text.trim().is_empty() {
-            continue;
+            return;
         }
         let ts = if receipt.event_time_us > 0 {
             receipt.event_time_us
@@ -156,7 +134,7 @@ fn collect_session_episode(
                 == evertrace_domain::evidence::ObservationRole::Other,
             text,
         });
-    }
+    })?;
 
     sort_source_chronological(&mut raw_entries, |entry| SourceOrderKey {
         source_instance_id: &entry.source_instance_id,
@@ -1055,42 +1033,6 @@ fn materialize_episode_summary(
     }
 }
 
-fn build_episode_successor(
-    episode: &WorkEpisode,
-    digest_id: SemanticDigestId,
-    application: &SemanticDigestApplication,
-) -> Result<Box<WorkEpisode>, crate::semantic::SemanticServiceError> {
-    let mut successor = episode.clone();
-    successor.revision_id = RevisionId::new_v7();
-    successor.predecessor_revision_id = Some(episode.revision_id);
-    successor.revision_generation = episode
-        .revision_generation
-        .checked_add(1)
-        .ok_or(crate::semantic::SemanticServiceError::InvalidInput)?;
-    successor.semantic_watermark = episode.source_watermark;
-    successor.pending_semantic_delta = None;
-    successor.semantic_digest_refs.push(digest_id.to_string());
-    successor.semantic_digest_refs.sort();
-    for item in &application.open_loops {
-        let text = if item.label.trim().is_empty() {
-            item.value.trim().to_owned()
-        } else {
-            format!("{}: {}", item.label.trim(), item.value.trim())
-        };
-        let (bounded, _) = bounded_protected_text_with_limit(&text, MAX_TEXT_BYTES);
-        if !bounded.trim().is_empty() {
-            successor.open_loops.push(bounded);
-        }
-    }
-    successor.open_loops.sort();
-    successor.open_loops.dedup();
-    successor.open_loops.truncate(64);
-    episode
-        .validate_successor(&successor)
-        .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
-    Ok(Box::new(successor))
-}
-
 fn terminal_job_state(
     job: &DurableJob,
     state: JobStatus,
@@ -1640,6 +1582,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evertrace_domain::revision::RevisionId;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},

@@ -2,7 +2,7 @@ use std::{
     env,
     error::Error,
     io::{self, BufRead, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -213,73 +213,12 @@ async fn dispatch_single_fast(
         Ok(input) if input.validate() => input,
         _ => return write_value(out_buf, &error_response(id, -32602, "invalid arguments")),
     };
-    let search = input.action == evertrace_protocol::mcp::McpAction::Search;
-    if search && returned.len() >= evertrace_protocol::MAX_PENDING_MCP_RETURNS {
-        return write_value(
-            out_buf,
-            &error_response(id, -32600, "pending mcp return limit exceeded"),
-        );
-    }
-    if client.is_none() {
-        match LocalClient::connect(
-            socket,
-            env!("CARGO_PKG_VERSION"),
-            ClientKind::Mcp,
-            MCP_FRAME_TIMEOUT,
-        )
-        .await
-        {
-            Ok(connection) => *client = Some(connection),
-            Err(_) => {
-                return write_value(out_buf, &error_response(id, -32603, "daemon unavailable"));
-            }
-        }
-    }
-    let request_id = RequestId::new_v7();
-    let response = client
-        .as_mut()
-        .expect("client was initialized")
-        .request(
-            request_id,
-            Command::McpCall(McpCallCommand {
-                input,
-                client_cwd: client_cwd.into(),
-            }),
-        )
-        .await;
-    let Response::McpResult(envelope) = (match response {
-        Ok(response) => response,
-        Err(ProtocolError::Wire(_)) => {
-            return write_value(
-                out_buf,
-                &error_response(id, -32603, "daemon request failed"),
-            );
-        }
-        Err(_) => {
-            *client = None;
-            returned.clear();
-            return write_value(
-                out_buf,
-                &error_response(id, -32603, "daemon request failed"),
-            );
-        }
-    }) else {
-        *client = None;
-        returned.clear();
-        return write_value(
-            out_buf,
-            &error_response(id, -32603, "unexpected daemon response"),
-        );
-    };
-    let Ok(text) = serde_json::to_string(&envelope) else {
-        return write_value(
-            out_buf,
-            &error_response(id, -32603, "failed to encode tool result"),
-        );
-    };
-    if search && !envelope.items.procedures.is_empty() {
-        returned.push(request_id);
-    }
+    let (envelope, text) =
+        match call_daemon_mcp(socket, client, client_cwd, input, returned, id.clone()).await {
+            Ok(result) => result,
+            Err(err_val) => return write_value(out_buf, &err_val),
+        };
+    let _ = envelope;
     out_buf.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
     serde_json::to_writer(&mut *out_buf, &id)?;
     out_buf.extend_from_slice(br#","result":{"content":[{"type":"text","text":"#);
@@ -423,60 +362,19 @@ async fn dispatch_single(
                     Ok(input) if input.validate() => input,
                     _ => return Some(error_response(id, -32602, "invalid arguments")),
                 };
-            let search = input.action == evertrace_protocol::mcp::McpAction::Search;
-            if search && returned.len() >= evertrace_protocol::MAX_PENDING_MCP_RETURNS {
-                return Some(error_response(
-                    id,
-                    -32600,
-                    "pending mcp return limit exceeded",
-                ));
-            }
-            if client.is_none() {
-                match LocalClient::connect(
-                    socket,
-                    env!("CARGO_PKG_VERSION"),
-                    ClientKind::Mcp,
-                    MCP_FRAME_TIMEOUT,
-                )
-                .await
-                {
-                    Ok(connection) => *client = Some(connection),
-                    Err(_) => return Some(error_response(id, -32603, "daemon unavailable")),
-                }
-            }
-            let request_id = RequestId::new_v7();
-            let response = client
-                .as_mut()
-                .expect("client was initialized")
-                .request(
-                    request_id,
-                    Command::McpCall(McpCallCommand {
-                        input,
-                        client_cwd: client_cwd.into(),
-                    }),
-                )
-                .await;
-            let Response::McpResult(envelope) = (match response {
-                Ok(response) => response,
-                Err(ProtocolError::Wire(_)) => {
-                    return Some(error_response(id, -32603, "daemon request failed"));
-                }
-                Err(_) => {
-                    *client = None;
-                    returned.clear();
-                    return Some(error_response(id, -32603, "daemon request failed"));
-                }
-            }) else {
-                *client = None;
-                returned.clear();
-                return Some(error_response(id, -32603, "unexpected daemon response"));
+            let (envelope, text) = match call_daemon_mcp(
+                socket,
+                client,
+                client_cwd,
+                input,
+                returned,
+                id.clone(),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(err_val) => return Some(err_val),
             };
-            let Ok(text) = serde_json::to_string(&envelope) else {
-                return Some(error_response(id, -32603, "failed to encode tool result"));
-            };
-            if search && !envelope.items.procedures.is_empty() {
-                returned.push(request_id);
-            }
             Some(success_response(
                 id,
                 json!({
@@ -488,6 +386,71 @@ async fn dispatch_single(
         }
         _ => Some(error_response(id, -32601, "method not found")),
     }
+}
+
+async fn call_daemon_mcp(
+    socket: &Path,
+    client: &mut Option<LocalClient>,
+    client_cwd: &str,
+    input: McpToolInput,
+    returned: &mut Vec<RequestId>,
+    id: Value,
+) -> Result<(Box<evertrace_protocol::envelope::McpResultEnvelope>, String), Value> {
+    let search = input.action == evertrace_protocol::mcp::McpAction::Search;
+    if search && returned.len() >= evertrace_protocol::MAX_PENDING_MCP_RETURNS {
+        return Err(error_response(
+            id,
+            -32600,
+            "pending mcp return limit exceeded",
+        ));
+    }
+    if client.is_none() {
+        match LocalClient::connect(
+            socket,
+            env!("CARGO_PKG_VERSION"),
+            ClientKind::Mcp,
+            MCP_FRAME_TIMEOUT,
+        )
+        .await
+        {
+            Ok(connection) => *client = Some(connection),
+            Err(_) => return Err(error_response(id, -32603, "daemon unavailable")),
+        }
+    }
+    let request_id = RequestId::new_v7();
+    let response = client
+        .as_mut()
+        .expect("client was initialized")
+        .request(
+            request_id,
+            Command::McpCall(McpCallCommand {
+                input,
+                client_cwd: client_cwd.into(),
+            }),
+        )
+        .await;
+    let Response::McpResult(envelope) = (match response {
+        Ok(response) => response,
+        Err(ProtocolError::Wire(_)) => {
+            return Err(error_response(id, -32603, "daemon request failed"));
+        }
+        Err(_) => {
+            *client = None;
+            returned.clear();
+            return Err(error_response(id, -32603, "daemon request failed"));
+        }
+    }) else {
+        *client = None;
+        returned.clear();
+        return Err(error_response(id, -32603, "unexpected daemon response"));
+    };
+    let Ok(text) = serde_json::to_string(&envelope) else {
+        return Err(error_response(id, -32603, "failed to encode tool result"));
+    };
+    if search && !envelope.items.procedures.is_empty() {
+        returned.push(request_id);
+    }
+    Ok((envelope, text))
 }
 
 fn parse_jsonrpc_envelope(request: &Value) -> Result<(&str, Option<Value>), Value> {

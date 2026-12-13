@@ -541,7 +541,11 @@ fn required_probe_output(cwd: &Path, op: &GitProbeOp, limits: &ProbeLimits) -> O
     (output.code == Some(0) && !output.truncated && !output.timed_out).then_some(output.stdout)
 }
 
-fn exact_index_entry(output: &[u8], path: &[u8], max_records: usize) -> Option<GitIndexEntryProof> {
+fn exact_nul_record_metadata<'a>(
+    output: &'a [u8],
+    path: &[u8],
+    max_records: usize,
+) -> Option<&'a str> {
     let records = output
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty())
@@ -559,16 +563,20 @@ fn exact_index_entry(output: &[u8], path: &[u8], max_records: usize) -> Option<G
     let [metadata] = matches.as_slice() else {
         return None;
     };
-    let metadata = std::str::from_utf8(metadata).ok()?;
+    std::str::from_utf8(metadata).ok()
+}
+
+fn valid_octal_mode(mode: &str) -> bool {
+    mode.len() == 6 && mode.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+}
+
+fn exact_index_entry(output: &[u8], path: &[u8], max_records: usize) -> Option<GitIndexEntryProof> {
+    let metadata = exact_nul_record_metadata(output, path, max_records)?;
     let mut fields = metadata.split(' ');
     let mode = fields.next()?;
     let oid = GitOid::parse(fields.next()?).ok()?;
     let stage = fields.next()?.parse::<u8>().ok()?;
-    if fields.next().is_some()
-        || stage != 0
-        || mode.len() != 6
-        || !mode.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
-    {
+    if fields.next().is_some() || stage != 0 || !valid_octal_mode(mode) {
         return None;
     }
     Some(GitIndexEntryProof {
@@ -579,33 +587,12 @@ fn exact_index_entry(output: &[u8], path: &[u8], max_records: usize) -> Option<G
 }
 
 fn exact_tree_entry(output: &[u8], path: &[u8], max_records: usize) -> Option<GitTreeEntryProof> {
-    let records = output
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-        .collect::<Vec<_>>();
-    if records.len() > max_records {
-        return None;
-    }
-    let matches = records
-        .into_iter()
-        .filter_map(|record| {
-            let tab = record.iter().position(|byte| *byte == b'\t')?;
-            (record.get(tab + 1..)? == path).then_some(&record[..tab])
-        })
-        .collect::<Vec<_>>();
-    let [metadata] = matches.as_slice() else {
-        return None;
-    };
-    let metadata = std::str::from_utf8(metadata).ok()?;
+    let metadata = exact_nul_record_metadata(output, path, max_records)?;
     let mut fields = metadata.split(' ');
     let mode = fields.next()?;
     let object_kind = fields.next()?;
     let oid = GitOid::parse(fields.next()?).ok()?;
-    if fields.next().is_some()
-        || object_kind != "blob"
-        || mode.len() != 6
-        || !mode.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
-    {
+    if fields.next().is_some() || object_kind != "blob" || !valid_octal_mode(mode) {
         return None;
     }
     Some(GitTreeEntryProof {

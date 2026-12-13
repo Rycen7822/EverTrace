@@ -401,56 +401,17 @@ impl ScenarioCoreState {
             return Err(error);
         }
         for impact in impacts {
-            let current = &impact.current_validation;
-            let pending = *validations_by_contract
-                .get(&current.support_contract_ref)
-                .ok_or(error)?;
-            validate_validation_successor(current, pending).map_err(|_| error)?;
-            let generation = current.dependency_generation.checked_add(1).ok_or(error)?;
-            if pending.state != GlobalSupportState::RevalidationPending
-                || pending.dependency_generation != generation
-                || pending.provenance_degraded != current.provenance_degraded
-                || pending.surviving_support_refs != current.surviving_support_refs
-                || !pending.invalid_or_missing_refs.is_empty()
-                || pending.trigger_refs != impact.trigger_refs
-                || pending.validator_revision != 1
-                || pending.created_at_us != occurred_at_us
-            {
-                return Err(error);
-            }
-            let contract_ref = current.support_contract_ref.to_string();
-            let dirty = *dirty_by_target.get(contract_ref.as_str()).ok_or(error)?;
-            if dirty.source_watermark != generation {
-                return Err(error);
-            }
-            let idempotency_key = format!("support:{}:{generation}", current.support_contract_ref);
-            let outbox = *outbox_by_id.get(idempotency_key.as_str()).ok_or(error)?;
-            let job = *jobs_by_idempotency
-                .get(idempotency_key.as_str())
-                .ok_or(error)?;
-            if outbox.dirty != *dirty
-                || job.target_revision != current.successor_ref
-                || job.target_watermark != generation
-                || job.target_generation != generation
-                || job.kind != "support_closure"
-                || job.algorithm_revision != dirty.algorithm_revision
-                || job.model_id.is_some()
-                || job.priority != 0
-                || job.state != JobStatus::Queued
-                || job.attempt != 1
-                || job.backoff_until_us.is_some()
-                || job.config_hash != effective_config_hash
-                || job.budget.max_items != 1
-                || job.budget.max_bytes.is_some()
-                || job.budget.max_input_tokens.is_some()
-                || job.budget.max_output_tokens.is_some()
-                || job.budget.max_calls.is_some()
-                || job.budget.max_wall_time_ms != 250
-                || job.terminal.is_some()
-                || job.lease_until_us.is_some()
-            {
-                return Err(error);
-            }
+            validate_pending_revalidation(
+                &impact.current_validation,
+                &impact.trigger_refs,
+                occurred_at_us,
+                effective_config_hash,
+                &validations_by_contract,
+                &dirty_by_target,
+                &outbox_by_id,
+                &jobs_by_idempotency,
+                error,
+            )?;
         }
         Ok(())
     }
@@ -665,58 +626,17 @@ impl ScenarioCoreState {
 
         let expected_trigger = vec![base_revision_id.to_string()];
         for current in &expected {
-            let next_generation = current.dependency_generation.checked_add(1).ok_or(error)?;
-            let pending = *validations_by_contract
-                .get(&current.support_contract_ref)
-                .ok_or(error)?;
-            validate_validation_successor(current, pending).map_err(|_| error)?;
-            if pending.dependency_generation != next_generation
-                || pending.state != GlobalSupportState::RevalidationPending
-                || pending.provenance_degraded != current.provenance_degraded
-                || pending.surviving_support_refs != current.surviving_support_refs
-                || !pending.invalid_or_missing_refs.is_empty()
-                || pending.trigger_refs != expected_trigger
-                || pending.validator_revision != 1
-                || pending.created_at_us != occurred_at_us
-            {
-                return Err(error);
-            }
-            let contract_ref = current.support_contract_ref.to_string();
-            let dirty = *dirty_by_target.get(contract_ref.as_str()).ok_or(error)?;
-            if dirty.source_watermark != next_generation {
-                return Err(error);
-            }
-            let idempotency_key =
-                format!("support:{}:{next_generation}", current.support_contract_ref);
-            let outbox = *outbox_by_id.get(idempotency_key.as_str()).ok_or(error)?;
-            if outbox.dirty != *dirty {
-                return Err(error);
-            }
-            let job = *jobs_by_idempotency
-                .get(idempotency_key.as_str())
-                .ok_or(error)?;
-            if job.target_revision != current.successor_ref
-                || job.target_watermark != next_generation
-                || job.target_generation != next_generation
-                || job.kind != "support_closure"
-                || job.algorithm_revision != dirty.algorithm_revision
-                || job.model_id.is_some()
-                || job.priority != 0
-                || job.state != JobStatus::Queued
-                || job.attempt != 1
-                || job.backoff_until_us.is_some()
-                || job.config_hash != effective_config_hash
-                || job.budget.max_items != 1
-                || job.budget.max_bytes.is_some()
-                || job.budget.max_input_tokens.is_some()
-                || job.budget.max_output_tokens.is_some()
-                || job.budget.max_calls.is_some()
-                || job.budget.max_wall_time_ms != 250
-                || job.terminal.is_some()
-                || job.lease_until_us.is_some()
-            {
-                return Err(error);
-            }
+            validate_pending_revalidation(
+                current,
+                &expected_trigger,
+                occurred_at_us,
+                effective_config_hash,
+                &validations_by_contract,
+                &dirty_by_target,
+                &outbox_by_id,
+                &jobs_by_idempotency,
+                error,
+            )?;
         }
 
         let replacement_contract_id =
@@ -1843,6 +1763,73 @@ fn scope_repository(value: &CoreScopeIdentity) -> Option<String> {
         CoreScopeIdentity::Global => None,
         CoreScopeIdentity::Repository(id) => Some(id.to_string()),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_pending_revalidation(
+    current: &evertrace_domain::semantic::GlobalSupportValidationEvent,
+    expected_trigger: &[String],
+    occurred_at_us: i64,
+    effective_config_hash: [u8; 32],
+    validations_by_contract: &BTreeMap<
+        RevisionId,
+        &evertrace_domain::semantic::GlobalSupportValidationEvent,
+    >,
+    dirty_by_target: &BTreeMap<&str, &crate::DirtyTarget>,
+    outbox_by_id: &BTreeMap<&str, &crate::OutboxEntry>,
+    jobs_by_idempotency: &BTreeMap<&str, &crate::DurableJob>,
+    error: StoreError,
+) -> Result<(), StoreError> {
+    let next_generation = current.dependency_generation.checked_add(1).ok_or(error)?;
+    let pending = *validations_by_contract
+        .get(&current.support_contract_ref)
+        .ok_or(error)?;
+    validate_validation_successor(current, pending).map_err(|_| error)?;
+    if pending.dependency_generation != next_generation
+        || pending.state != GlobalSupportState::RevalidationPending
+        || pending.provenance_degraded != current.provenance_degraded
+        || pending.surviving_support_refs != current.surviving_support_refs
+        || !pending.invalid_or_missing_refs.is_empty()
+        || pending.trigger_refs != expected_trigger
+        || pending.validator_revision != 1
+        || pending.created_at_us != occurred_at_us
+    {
+        return Err(error);
+    }
+    let contract_ref = current.support_contract_ref.to_string();
+    let dirty = *dirty_by_target.get(contract_ref.as_str()).ok_or(error)?;
+    if dirty.source_watermark != next_generation {
+        return Err(error);
+    }
+    let idempotency_key = format!("support:{}:{next_generation}", current.support_contract_ref);
+    let outbox = *outbox_by_id.get(idempotency_key.as_str()).ok_or(error)?;
+    let job = *jobs_by_idempotency
+        .get(idempotency_key.as_str())
+        .ok_or(error)?;
+    if outbox.dirty != *dirty
+        || job.target_revision != current.successor_ref
+        || job.target_watermark != next_generation
+        || job.target_generation != next_generation
+        || job.kind != "support_closure"
+        || job.algorithm_revision != dirty.algorithm_revision
+        || job.model_id.is_some()
+        || job.priority != 0
+        || job.state != JobStatus::Queued
+        || job.attempt != 1
+        || job.backoff_until_us.is_some()
+        || job.config_hash != effective_config_hash
+        || job.budget.max_items != 1
+        || job.budget.max_bytes.is_some()
+        || job.budget.max_input_tokens.is_some()
+        || job.budget.max_output_tokens.is_some()
+        || job.budget.max_calls.is_some()
+        || job.budget.max_wall_time_ms != 250
+        || job.terminal.is_some()
+        || job.lease_until_us.is_some()
+    {
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

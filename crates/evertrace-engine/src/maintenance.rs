@@ -2393,23 +2393,6 @@ impl BackgroundScheduler {
         idle: &mut SynthesisIdle,
         max_synthesis_wall_time: Duration,
     ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
-        enum ParallelOutcome {
-            Episode(
-                Result<
-                    Result<JournalCommand, crate::semantic::SemanticServiceError>,
-                    tokio::time::error::Elapsed,
-                >,
-            ),
-            AssetExtraction(
-                Result<
-                    Result<
-                        crate::jobs::asset_extraction::AssetExtractionOutcome,
-                        crate::semantic::SemanticServiceError,
-                    >,
-                    tokio::time::error::Elapsed,
-                >,
-            ),
-        }
         type ParallelExecution = (DurableJob, ParallelOutcome);
         let synthesis_started = std::time::Instant::now();
         let max_parallel = usize::from(self.synthesis.llm.max_concurrency).max(1);
@@ -2430,19 +2413,10 @@ impl BackgroundScheduler {
             if !is_parallel_synthesis_job(selected_job) {
                 while let Some((done_job, outcome)) = next_ready_future(&mut in_flight).await {
                     in_flight_targets.remove(&done_job.target_revision);
-                    let (progress, timed_out) = match outcome {
-                        ParallelOutcome::Episode(exec) => {
-                            self.commit_synthesis_execution(&done_job, exec).await?
-                        }
-                        ParallelOutcome::AssetExtraction(exec) => (
-                            self.commit_asset_extraction_execution(&done_job, exec)
-                                .await?,
-                            false,
-                        ),
-                    };
-                    completed += progress.completed;
-                    retryable |= progress.retryable;
-                    if timed_out || self.llm_cooldown().is_some() {
+                    if self
+                        .apply_parallel_outcome(&done_job, outcome, &mut completed, &mut retryable)
+                        .await?
+                    {
                         stop_claiming = true;
                     }
                 }
@@ -2474,19 +2448,10 @@ impl BackgroundScheduler {
                     break;
                 };
                 in_flight_targets.remove(&done_job.target_revision);
-                let (progress, timed_out) = match outcome {
-                    ParallelOutcome::Episode(exec) => {
-                        self.commit_synthesis_execution(&done_job, exec).await?
-                    }
-                    ParallelOutcome::AssetExtraction(exec) => (
-                        self.commit_asset_extraction_execution(&done_job, exec)
-                            .await?,
-                        false,
-                    ),
-                };
-                completed += progress.completed;
-                retryable |= progress.retryable;
-                if timed_out || self.llm_cooldown().is_some() {
+                if self
+                    .apply_parallel_outcome(&done_job, outcome, &mut completed, &mut retryable)
+                    .await?
+                {
                     stop_claiming = true;
                 }
             }
@@ -2504,11 +2469,9 @@ impl BackgroundScheduler {
                 continue;
             };
             if !self
-                .synthesis_repository_allowed(&claimed.current, &claimed.job)
+                .ensure_synthesis_repo_allowed(&claimed.current, &claimed.job)
                 .await?
             {
-                let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
-                self.fail_stale(&claimed.job, frontier).await?;
                 completed += 1;
                 continue;
             }
@@ -2594,21 +2557,136 @@ impl BackgroundScheduler {
 
         while let Some((done_job, outcome)) = next_ready_future(&mut in_flight).await {
             in_flight_targets.remove(&done_job.target_revision);
-            let progress = match outcome {
-                ParallelOutcome::Episode(exec) => {
-                    self.commit_synthesis_execution(&done_job, exec).await?.0
-                }
-                ParallelOutcome::AssetExtraction(exec) => {
-                    self.commit_asset_extraction_execution(&done_job, exec)
-                        .await?
-                }
-            };
-            completed += progress.completed;
-            retryable |= progress.retryable;
+            let _ = self
+                .apply_parallel_outcome(&done_job, outcome, &mut completed, &mut retryable)
+                .await?;
         }
         Ok(BackgroundProgress {
             completed,
             retryable,
+        })
+    }
+
+    async fn apply_parallel_outcome(
+        &self,
+        done_job: &DurableJob,
+        outcome: ParallelOutcome,
+        completed: &mut usize,
+        retryable: &mut bool,
+    ) -> Result<bool, BackgroundSchedulerError> {
+        let (progress, timed_out) = match outcome {
+            ParallelOutcome::Episode(exec) => {
+                self.commit_synthesis_execution(done_job, exec).await?
+            }
+            ParallelOutcome::AssetExtraction(exec) => (
+                self.commit_asset_extraction_execution(done_job, exec)
+                    .await?,
+                false,
+            ),
+        };
+        *completed += progress.completed;
+        *retryable |= progress.retryable;
+        Ok(timed_out || self.llm_cooldown().is_some())
+    }
+
+    async fn ensure_synthesis_repo_allowed(
+        &self,
+        snapshot: &CurrentFacts,
+        job: &DurableJob,
+    ) -> Result<bool, BackgroundSchedulerError> {
+        if self.synthesis_repository_allowed(snapshot, job).await? {
+            return Ok(true);
+        }
+        let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
+        self.fail_stale(job, frontier).await?;
+        Ok(false)
+    }
+
+    async fn finish_failed_llm_job(
+        &self,
+        job: &DurableJob,
+        stale: bool,
+    ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
+        let current = self
+            .writer
+            .project_current(true)
+            .await
+            .map_err(map_writer)?;
+        if !RuntimeSchedulerView::from_rows(current.frontier(), current.other_rows())
+            .map_err(|_| BackgroundSchedulerError::Store)?
+            .jobs
+            .iter()
+            .any(|cur| cur == job)
+        {
+            return Ok(BackgroundProgress::default());
+        }
+        let reason = if stale {
+            JobTerminalReason::StaleGeneration
+        } else {
+            JobTerminalReason::SourceUnavailable
+        };
+        self.finish_job(
+            job,
+            self.writer.sync_frontier().await.map_err(map_writer)?,
+            JobTerminalOutcome::Failed,
+            reason,
+        )
+        .await
+    }
+
+    async fn commit_idempotent_job_command(
+        &self,
+        command: JournalCommand,
+        occurred_at_us: i64,
+        frontier: u64,
+    ) -> Result<Option<BackgroundProgress>, BackgroundSchedulerError> {
+        let id = command.command_id();
+        let expected = command
+            .events()
+            .iter()
+            .map(|event| event.payload.clone())
+            .collect::<Vec<_>>();
+        let result = self
+            .writer
+            .commit_if_frontier(command, occurred_at_us, frontier)
+            .await;
+        if result.is_ok()
+            || self
+                .writer
+                .committed_command(id)
+                .await
+                .map_err(map_writer)?
+                .is_some_and(|committed| committed.payloads == expected)
+        {
+            return Ok(Some(BackgroundProgress {
+                completed: 1,
+                retryable: false,
+            }));
+        }
+        if let Err(error) = result
+            && !matches!(error, WriterActorError::StaleFrontier)
+        {
+            return Err(map_writer(error));
+        }
+        Ok(None)
+    }
+
+    fn build_reconcile_input(
+        &self,
+        adapter_manifests: Vec<evertrace_codex::CodexCapabilities>,
+        max_items: usize,
+    ) -> Result<ReconcileInput, BackgroundSchedulerError> {
+        Ok(ReconcileInput {
+            runtime_snapshot: self.runtime.clone(),
+            adapter_manifests,
+            liveness: Vec::new(),
+            reconciled_gaps: Vec::new(),
+            reconciled_outages: Vec::new(),
+            independent_source_reconciliations: Vec::new(),
+            effective_config_hash: self.runtime.effective_config_hash,
+            algorithm_revision: CAPTURE_ALGORITHM_REVISION.into(),
+            occurred_at_us: now_us()?,
+            max_items,
         })
     }
 
@@ -3223,11 +3301,9 @@ impl BackgroundScheduler {
         remaining_wall_time: Duration,
     ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
         if !self
-            .synthesis_repository_allowed(&claimed.current, &claimed.job)
+            .ensure_synthesis_repo_allowed(&claimed.current, &claimed.job)
             .await?
         {
-            let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
-            self.fail_stale(&claimed.job, frontier).await?;
             return Ok(BackgroundProgress {
                 completed: 1,
                 retryable: false,
@@ -3306,36 +3382,12 @@ impl BackgroundScheduler {
                 return Err(BackgroundSchedulerError::Store);
             }
             failure => {
-                let current = self
-                    .writer
-                    .project_current(true)
-                    .await
-                    .map_err(map_writer)?;
-                if !RuntimeSchedulerView::from_rows(current.frontier(), current.other_rows())
-                    .map_err(|_| BackgroundSchedulerError::Store)?
-                    .jobs
-                    .iter()
-                    .any(|cur| cur == &job)
-                {
-                    return Ok(BackgroundProgress::default());
-                }
-                let reason = if matches!(
+                let stale = matches!(
                     failure,
                     Ok(Err(crate::semantic::SemanticServiceError::BaseConflict
                         | crate::semantic::SemanticServiceError::InvalidInput))
-                ) {
-                    JobTerminalReason::StaleGeneration
-                } else {
-                    JobTerminalReason::SourceUnavailable
-                };
-                return self
-                    .finish_job(
-                        &job,
-                        self.writer.sync_frontier().await.map_err(map_writer)?,
-                        JobTerminalOutcome::Failed,
-                        reason,
-                    )
-                    .await;
+                );
+                return self.finish_failed_llm_job(&job, stale).await;
             }
         };
         let ignored_proposals = outcome.ignored_proposals;
@@ -3400,11 +3452,9 @@ impl BackgroundScheduler {
         remaining_wall_time: Duration,
     ) -> Result<BackgroundProgress, BackgroundSchedulerError> {
         if !self
-            .synthesis_repository_allowed(&claimed.current, &claimed.job)
+            .ensure_synthesis_repo_allowed(&claimed.current, &claimed.job)
             .await?
         {
-            let frontier = self.writer.sync_frontier().await.map_err(map_writer)?;
-            self.fail_stale(&claimed.job, frontier).await?;
             return Ok(BackgroundProgress {
                 completed: 1,
                 retryable: false,
@@ -3479,36 +3529,12 @@ impl BackgroundScheduler {
                 return Err(BackgroundSchedulerError::Store);
             }
             failure => {
-                let current = self
-                    .writer
-                    .project_current(true)
-                    .await
-                    .map_err(map_writer)?;
-                if !RuntimeSchedulerView::from_rows(current.frontier(), current.other_rows())
-                    .map_err(|_| BackgroundSchedulerError::Store)?
-                    .jobs
-                    .iter()
-                    .any(|cur| cur == job)
-                {
-                    return Ok(BackgroundProgress::default());
-                }
-                let reason = if matches!(
+                let stale = matches!(
                     failure,
                     Ok(Err(crate::semantic::SemanticServiceError::BaseConflict
                         | crate::semantic::SemanticServiceError::InvalidInput))
-                ) {
-                    JobTerminalReason::StaleGeneration
-                } else {
-                    JobTerminalReason::SourceUnavailable
-                };
-                return self
-                    .finish_job(
-                        job,
-                        self.writer.sync_frontier().await.map_err(map_writer)?,
-                        JobTerminalOutcome::Failed,
-                        reason,
-                    )
-                    .await;
+                );
+                return self.finish_failed_llm_job(job, stale).await;
             }
         };
         let actual = evertrace_domain::semantic::DerivationQuotaUsage {
@@ -3586,27 +3612,11 @@ impl BackgroundScheduler {
                     retryable: false,
                 });
             }
-            let result = self
-                .writer
-                .commit_if_frontier(command.clone(), now_us()?, snapshot.frontier())
-                .await;
-            if result.is_ok()
-                || self
-                    .writer
-                    .committed_command(id)
-                    .await
-                    .map_err(map_writer)?
-                    .is_some_and(|committed| committed.payloads == expected)
+            if let Some(progress) = self
+                .commit_idempotent_job_command(command.clone(), now_us()?, snapshot.frontier())
+                .await?
             {
-                return Ok(BackgroundProgress {
-                    completed: 1,
-                    retryable: false,
-                });
-            }
-            if let Err(error) = result
-                && !matches!(error, WriterActorError::StaleFrontier)
-            {
-                return Err(map_writer(error));
+                return Ok(progress);
             }
         }
         Ok(BackgroundProgress {
@@ -4459,18 +4469,7 @@ impl BackgroundScheduler {
             resolve_capture_manifests(item, report_guard.as_ref(), &self.runtime)
                 .ok_or(BackgroundSchedulerError::Store)?;
         let reconciliation = reconcile_observations_once(
-            ReconcileInput {
-                runtime_snapshot: self.runtime.clone(),
-                adapter_manifests,
-                liveness: Vec::new(),
-                reconciled_gaps: Vec::new(),
-                reconciled_outages: Vec::new(),
-                independent_source_reconciliations: Vec::new(),
-                effective_config_hash: self.runtime.effective_config_hash,
-                algorithm_revision: CAPTURE_ALGORITHM_REVISION.into(),
-                occurred_at_us: now_us()?,
-                max_items: claimed.job.budget.max_items as usize,
-            },
+            self.build_reconcile_input(adapter_manifests, claimed.job.budget.max_items as usize)?,
             &self.writer,
             &[observation_id],
         )
@@ -4497,33 +4496,7 @@ impl BackgroundScheduler {
             .reconciliation_frontier_for_observations(&[observation_id])
             .map_err(|_| BackgroundSchedulerError::Store)?
             .items;
-        let (outcome, reason) = if active.is_empty() {
-            (JobTerminalOutcome::Succeeded, JobTerminalReason::Completed)
-        } else {
-            match reconciliation {
-                Ok(_) => (
-                    JobTerminalOutcome::Failed,
-                    JobTerminalReason::SourceUnavailable,
-                ),
-                Err(ReconcileError::StaleFrontier) => (
-                    JobTerminalOutcome::Failed,
-                    JobTerminalReason::StaleGeneration,
-                ),
-                Err(
-                    ReconcileError::InvalidInput
-                    | ReconcileError::Spool
-                    | ReconcileError::Projection
-                    | ReconcileError::Manifest
-                    | ReconcileError::Domain
-                    | ReconcileError::Commit
-                    | ReconcileError::Acknowledgement
-                    | ReconcileError::Busy,
-                ) => (
-                    JobTerminalOutcome::Failed,
-                    JobTerminalReason::IntegrityFailure,
-                ),
-            }
-        };
+        let (outcome, reason) = reconcile_terminal_outcome(active.is_empty(), reconciliation);
         self.finish_job(&current, snapshot.frontier(), outcome, reason)
             .await
     }
@@ -4640,18 +4613,7 @@ impl BackgroundScheduler {
             Err(error) => return Err(map_writer(error)),
         }
         let reconciliation = reconcile_observations_once(
-            ReconcileInput {
-                runtime_snapshot: self.runtime.clone(),
-                adapter_manifests,
-                liveness: Vec::new(),
-                reconciled_gaps: Vec::new(),
-                reconciled_outages: Vec::new(),
-                independent_source_reconciliations: Vec::new(),
-                effective_config_hash: self.runtime.effective_config_hash,
-                algorithm_revision: CAPTURE_ALGORITHM_REVISION.into(),
-                occurred_at_us: now_us()?,
-                max_items: current.budget.max_items as usize,
-            },
+            self.build_reconcile_input(adapter_manifests, current.budget.max_items as usize)?,
             &self.writer,
             &[observation_id],
         )
@@ -4674,33 +4636,8 @@ impl BackgroundScheduler {
                     && job.target_generation == current.target_generation
             })
             .ok_or(BackgroundSchedulerError::Store)?;
-        let (outcome, reason) = if post.reconciliation.items.is_empty() {
-            (JobTerminalOutcome::Succeeded, JobTerminalReason::Completed)
-        } else {
-            match reconciliation {
-                Ok(_) => (
-                    JobTerminalOutcome::Failed,
-                    JobTerminalReason::SourceUnavailable,
-                ),
-                Err(ReconcileError::StaleFrontier) => (
-                    JobTerminalOutcome::Failed,
-                    JobTerminalReason::StaleGeneration,
-                ),
-                Err(
-                    ReconcileError::InvalidInput
-                    | ReconcileError::Spool
-                    | ReconcileError::Projection
-                    | ReconcileError::Manifest
-                    | ReconcileError::Domain
-                    | ReconcileError::Commit
-                    | ReconcileError::Acknowledgement
-                    | ReconcileError::Busy,
-                ) => (
-                    JobTerminalOutcome::Failed,
-                    JobTerminalReason::IntegrityFailure,
-                ),
-            }
-        };
+        let (outcome, reason) =
+            reconcile_terminal_outcome(post.reconciliation.items.is_empty(), reconciliation);
         let progress = self
             .finish_job(&leased, post.frontier, outcome, reason)
             .await?;
@@ -5066,32 +5003,11 @@ impl BackgroundScheduler {
             ));
             let command = JournalCommand::new(context.command_id, events)
                 .map_err(|_| BackgroundSchedulerError::Store)?;
-            let expected = command
-                .events()
-                .iter()
-                .map(|event| event.payload.clone())
-                .collect::<Vec<_>>();
-            let result = self
-                .writer
-                .commit_if_frontier(command, at, snapshot.frontier())
-                .await;
-            if result.is_ok()
-                || self
-                    .writer
-                    .committed_command(context.command_id)
-                    .await
-                    .map_err(map_writer)?
-                    .is_some_and(|command| command.payloads == expected)
+            if let Some(progress) = self
+                .commit_idempotent_job_command(command, at, snapshot.frontier())
+                .await?
             {
-                return Ok(BackgroundProgress {
-                    completed: 1,
-                    retryable: false,
-                });
-            }
-            if let Err(error) = result
-                && !matches!(error, WriterActorError::StaleFrontier)
-            {
-                return Err(map_writer(error));
+                return Ok(progress);
             }
         }
         Ok(BackgroundProgress {
@@ -5344,33 +5260,11 @@ impl BackgroundScheduler {
             ));
             let command = JournalCommand::new(promotion.command_id(), events)
                 .map_err(|_| BackgroundSchedulerError::Store)?;
-            let id = command.command_id();
-            let expected = command
-                .events()
-                .iter()
-                .map(|event| event.payload.clone())
-                .collect::<Vec<_>>();
-            let result = self
-                .writer
-                .commit_if_frontier(command, occurred_at_us, snapshot.frontier())
-                .await;
-            if result.is_ok()
-                || self
-                    .writer
-                    .committed_command(id)
-                    .await
-                    .map_err(map_writer)?
-                    .is_some_and(|committed| committed.payloads == expected)
+            if let Some(progress) = self
+                .commit_idempotent_job_command(command, occurred_at_us, snapshot.frontier())
+                .await?
             {
-                return Ok(BackgroundProgress {
-                    completed: 1,
-                    retryable: false,
-                });
-            }
-            if let Err(error) = result
-                && !matches!(error, WriterActorError::StaleFrontier)
-            {
-                return Err(map_writer(error));
+                return Ok(progress);
             }
         }
         Ok(BackgroundProgress {
@@ -7987,6 +7881,56 @@ fn is_synthesis_llm_job_kind(kind: &str) -> bool {
             | crate::segmentation::refinement::KIND
             | crate::segmentation::session_episode::KIND
     )
+}
+
+enum ParallelOutcome {
+    Episode(
+        Result<
+            Result<JournalCommand, crate::semantic::SemanticServiceError>,
+            tokio::time::error::Elapsed,
+        >,
+    ),
+    AssetExtraction(
+        Result<
+            Result<
+                crate::jobs::asset_extraction::AssetExtractionOutcome,
+                crate::semantic::SemanticServiceError,
+            >,
+            tokio::time::error::Elapsed,
+        >,
+    ),
+}
+
+fn reconcile_terminal_outcome<T>(
+    active_empty: bool,
+    reconciliation: Result<T, ReconcileError>,
+) -> (JobTerminalOutcome, JobTerminalReason) {
+    if active_empty {
+        return (JobTerminalOutcome::Succeeded, JobTerminalReason::Completed);
+    }
+    match reconciliation {
+        Ok(_) => (
+            JobTerminalOutcome::Failed,
+            JobTerminalReason::SourceUnavailable,
+        ),
+        Err(ReconcileError::StaleFrontier) => (
+            JobTerminalOutcome::Failed,
+            JobTerminalReason::StaleGeneration,
+        ),
+        Err(
+            ReconcileError::InvalidInput
+            | ReconcileError::Spool
+            | ReconcileError::Projection
+            | ReconcileError::Manifest
+            | ReconcileError::Domain
+            | ReconcileError::Commit
+            | ReconcileError::Acknowledgement
+            | ReconcileError::Busy,
+        ) => (
+            JobTerminalOutcome::Failed,
+            JobTerminalReason::IntegrityFailure,
+        ),
+    }
 }
 
 fn is_parallel_synthesis_job(job: &DurableJob) -> bool {

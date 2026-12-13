@@ -1193,34 +1193,7 @@ impl SqliteState {
                     .prepare(INSERT_EVENT)
                     .map_err(|_| StoreError::Io)?;
                 for row in journal_rows {
-                    stmt.execute(params![
-                        row.seq.to_be_bytes().as_slice(),
-                        row.event_id,
-                        row.command_id.to_string(),
-                        row.command_hash.as_slice(),
-                        row.ordinal,
-                        row.command_event_count,
-                        row.event_type,
-                        row.record_class.as_str(),
-                        row.scope.project_id,
-                        row.scope.repository_id,
-                        row.scope.worktree_id,
-                        row.scope.task_id,
-                        row.scope.workstream_id,
-                        row.scope.session_id,
-                        row.scope.execution_lane_id,
-                        row.occurred_at_us,
-                        row.ingested_at_us,
-                        row.source_kind.as_str(),
-                        row.payload_schema,
-                        encode_payload_json(&row.payload_json),
-                        row.content_hash.as_slice(),
-                        row.causation_id,
-                        row.correlation_id,
-                        row.effective_config_hash.as_slice(),
-                        row.algorithm_revision,
-                    ])
-                    .map_err(precommit_error)?;
+                    execute_insert_journal_row(&mut stmt, row).map_err(precommit_error)?;
                 }
             }
             for row in delta.objects {
@@ -1499,35 +1472,7 @@ impl SqliteState {
                     if injected {
                         return Err(StoreError::Io);
                     }
-                    insert_event
-                        .execute(params![
-                            row.seq.to_be_bytes().as_slice(),
-                            row.event_id,
-                            row.command_id.to_string(),
-                            row.command_hash.as_slice(),
-                            row.ordinal,
-                            row.command_event_count,
-                            row.event_type,
-                            row.record_class.as_str(),
-                            row.scope.project_id,
-                            row.scope.repository_id,
-                            row.scope.worktree_id,
-                            row.scope.task_id,
-                            row.scope.workstream_id,
-                            row.scope.session_id,
-                            row.scope.execution_lane_id,
-                            row.occurred_at_us,
-                            row.ingested_at_us,
-                            row.source_kind.as_str(),
-                            row.payload_schema,
-                            encode_payload_json(&row.payload_json),
-                            row.content_hash.as_slice(),
-                            row.causation_id,
-                            row.correlation_id,
-                            row.effective_config_hash.as_slice(),
-                            row.algorithm_revision,
-                        ])
-                        .map_err(precommit_error)?;
+                    execute_insert_journal_row(&mut insert_event, row).map_err(precommit_error)?;
                 }
             }
             let updated = {
@@ -1651,39 +1596,13 @@ impl SqliteState {
         transaction
             .execute("DELETE FROM journal_events", [])
             .map_err(|_| StoreError::Io)?;
-        for row in rows {
-            transaction
-                .execute(
-                    INSERT_EVENT,
-                    params![
-                        row.seq.to_be_bytes().as_slice(),
-                        row.event_id,
-                        row.command_id.to_string(),
-                        row.command_hash.as_slice(),
-                        row.ordinal,
-                        row.command_event_count,
-                        row.event_type,
-                        row.record_class.as_str(),
-                        row.scope.project_id,
-                        row.scope.repository_id,
-                        row.scope.worktree_id,
-                        row.scope.task_id,
-                        row.scope.workstream_id,
-                        row.scope.session_id,
-                        row.scope.execution_lane_id,
-                        row.occurred_at_us,
-                        row.ingested_at_us,
-                        row.source_kind.as_str(),
-                        row.payload_schema,
-                        encode_payload_json(&row.payload_json),
-                        row.content_hash.as_slice(),
-                        row.causation_id,
-                        row.correlation_id,
-                        row.effective_config_hash.as_slice(),
-                        row.algorithm_revision,
-                    ],
-                )
+        {
+            let mut stmt = transaction
+                .prepare(INSERT_EVENT)
                 .map_err(|_| StoreError::Io)?;
+            for row in rows {
+                execute_insert_journal_row(&mut stmt, row).map_err(|_| StoreError::Io)?;
+            }
         }
         transaction.commit().map_err(|_| StoreError::Io)?;
         self.data_version_known = false;
@@ -2168,33 +2087,7 @@ fn upsert_object_rows_batch(
 }
 
 fn upsert_object_row(transaction: &Connection, row: &ObjectRow) -> Result<(), StoreError> {
-    let mut stmt = transaction
-        .prepare_cached(UPSERT_OBJECT_ROW_SQL)
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    stmt.execute(params![
-        row.row_id,
-        row.row_class.map(ObjectRowClass::as_str),
-        row.object_family.map(ObjectFamily::as_str),
-        row.object_kind,
-        row.object_id,
-        row.current_revision_id,
-        row.lifecycle,
-        row.epistemic,
-        row.authority,
-        row.publication_state,
-        row.support_state,
-        row.project_id,
-        row.repository_id,
-        row.worktree_id,
-        row.task_id,
-        row.workstream_id,
-        row.session_id,
-        row.payload_json.as_deref().map(encode_payload_json),
-        row.source_event_seq.to_be_bytes().as_slice(),
-        row.projection_generation.to_be_bytes().as_slice(),
-    ])
-    .map_err(|_| StoreError::StoreCorrupt)?;
-    Ok(())
+    upsert_object_rows_batch(transaction, std::slice::from_ref(row))
 }
 
 fn upsert_relation_rows_batch(
@@ -2594,61 +2487,40 @@ fn upsert_search_row(
     transaction: &Connection,
     row: &SearchProjectionRow,
 ) -> Result<(), StoreError> {
-    let existing: Option<i64> = transaction
-        .prepare_cached("SELECT rowid FROM search_rows WHERE row_id = ?1")
-        .map_err(|_| StoreError::StoreCorrupt)?
-        .query_row(params![&row.row_id], |row| row.get(0))
-        .optional()
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    if let Some(old_rowid) = existing {
-        transaction
-            .prepare_cached("DELETE FROM search_fts WHERE rowid = ?1")
-            .map_err(|_| StoreError::StoreCorrupt)?
-            .execute(params![old_rowid])
-            .map_err(|_| StoreError::StoreCorrupt)?;
-    }
-    let rowid: i64 = transaction
-        .prepare_cached(UPSERT_SEARCH_ROW_SQL)
-        .map_err(|_| StoreError::StoreCorrupt)?
-        .query_row(
-            params![
-                row.row_id,
-                row.row_variant,
-                row.candidate_id,
-                row.source_ref,
-                row.source_kind,
-                row.text,
-                row.source_role,
-                row.content_trust,
-                row.capture_completeness,
-                row.instruction_authority,
-                row.object_kind,
-                row.currentness,
-                row.lifecycle,
-                row.epistemic,
-                row.authority,
-                row.task_id,
-                row.repository_id,
-                row.worktree_id,
-                row.event_time_us,
-                row.recorded_at_us,
-                row.source_sequence.to_be_bytes().as_slice(),
-                row.time_domain,
-                row.retrieval_completeness,
-                row.suppression_ref_hash,
-                row.source_event_seq.to_be_bytes().as_slice(),
-                row.projection_generation.to_be_bytes().as_slice(),
-            ],
-            |sql_row| sql_row.get(0),
-        )
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    let normalized = crate::fts::normalize_index_text(&row.text);
-    transaction
-        .prepare_cached("INSERT INTO search_fts (rowid, text_fts) VALUES (?1, ?2)")
-        .map_err(|_| StoreError::StoreCorrupt)?
-        .execute(params![rowid, normalized])
-        .map_err(|_| StoreError::StoreCorrupt)?;
-    Ok(())
+    upsert_search_rows_batch(transaction, std::slice::from_ref(row))
+}
+
+fn execute_insert_journal_row(
+    stmt: &mut rusqlite::Statement<'_>,
+    row: &JournalRow,
+) -> rusqlite::Result<usize> {
+    stmt.execute(params![
+        row.seq.to_be_bytes().as_slice(),
+        row.event_id,
+        row.command_id.to_string(),
+        row.command_hash.as_slice(),
+        row.ordinal,
+        row.command_event_count,
+        row.event_type,
+        row.record_class.as_str(),
+        row.scope.project_id,
+        row.scope.repository_id,
+        row.scope.worktree_id,
+        row.scope.task_id,
+        row.scope.workstream_id,
+        row.scope.session_id,
+        row.scope.execution_lane_id,
+        row.occurred_at_us,
+        row.ingested_at_us,
+        row.source_kind.as_str(),
+        row.payload_schema,
+        encode_payload_json(&row.payload_json),
+        row.content_hash.as_slice(),
+        row.causation_id,
+        row.correlation_id,
+        row.effective_config_hash.as_slice(),
+        row.algorithm_revision,
+    ])
 }
 
 fn precommit_error(error: rusqlite::Error) -> StoreError {

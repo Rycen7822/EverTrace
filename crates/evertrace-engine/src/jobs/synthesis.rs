@@ -1233,39 +1233,10 @@ impl SynthesisPlanner {
         } else {
             Vec::new()
         };
-        let successor = if let Some(episode) = episode {
-            let mut successor = episode.clone();
-            successor.revision_id = RevisionId::new_v7();
-            successor.predecessor_revision_id = Some(episode.revision_id);
-            successor.revision_generation = episode
-                .revision_generation
-                .checked_add(1)
-                .ok_or(crate::semantic::SemanticServiceError::InvalidInput)?;
-            successor.semantic_watermark = episode.source_watermark;
-            successor.pending_semantic_delta = None;
-            successor.semantic_digest_refs.push(digest_id.to_string());
-            successor.semantic_digest_refs.sort();
-            for item in &digest.application.open_loops {
-                let text = if item.label.trim().is_empty() {
-                    item.value.trim().to_owned()
-                } else {
-                    format!("{}: {}", item.label.trim(), item.value.trim())
-                };
-                let (bounded, _) = bounded_protected_text_with_limit(&text, 4096);
-                if !bounded.trim().is_empty() {
-                    successor.open_loops.push(bounded);
-                }
-            }
-            successor.open_loops.sort();
-            successor.open_loops.dedup();
-            successor.open_loops.truncate(64);
-            episode
-                .validate_successor(&successor)
-                .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
-            Some(Box::new(successor))
-        } else {
-            None
-        };
+        let successor = episode
+            .as_ref()
+            .map(|episode| build_episode_successor(episode, digest_id, &digest.application))
+            .transpose()?;
         payloads.extend([
             JournalPayload::SemanticDigestRecorded(Box::new(digest.clone())),
             JournalPayload::SemanticDerivationRunRecorded(Box::new(run.clone())),
@@ -1662,18 +1633,83 @@ fn scheduled_input_with_cas(
     })
 }
 
-fn direct_session_episode_input(
+pub(super) fn build_episode_successor(
+    episode: &WorkEpisode,
+    digest_id: SemanticDigestId,
+    application: &SemanticDigestApplication,
+) -> Result<Box<WorkEpisode>, crate::semantic::SemanticServiceError> {
+    let mut successor = episode.clone();
+    successor.revision_id = RevisionId::new_v7();
+    successor.predecessor_revision_id = Some(episode.revision_id);
+    successor.revision_generation = episode
+        .revision_generation
+        .checked_add(1)
+        .ok_or(crate::semantic::SemanticServiceError::InvalidInput)?;
+    successor.semantic_watermark = episode.source_watermark;
+    successor.pending_semantic_delta = None;
+    successor.semantic_digest_refs.push(digest_id.to_string());
+    successor.semantic_digest_refs.sort();
+    for item in &application.open_loops {
+        let text = if item.label.trim().is_empty() {
+            item.value.trim().to_owned()
+        } else {
+            format!("{}: {}", item.label.trim(), item.value.trim())
+        };
+        let (bounded, _) = bounded_protected_text_with_limit(&text, 4096);
+        if !bounded.trim().is_empty() {
+            successor.open_loops.push(bounded);
+        }
+    }
+    successor.open_loops.sort();
+    successor.open_loops.dedup();
+    successor.open_loops.truncate(64);
+    episode
+        .validate_successor(&successor)
+        .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
+    Ok(Box::new(successor))
+}
+
+pub(super) fn for_each_episode_receipt<F>(
     current: &CurrentFacts,
-    episode: WorkEpisode,
-    trigger: SemanticDigestTrigger,
-    cas: Option<&evertrace_capture::CasStore>,
-) -> Result<EpisodeJobInput, crate::semantic::SemanticServiceError> {
+    episode: &WorkEpisode,
+    mut visit: F,
+) -> Result<(), crate::semantic::SemanticServiceError>
+where
+    F: FnMut(String, &evertrace_domain::evidence::SourceReceipt, u64),
+{
     let target = episode
         .source_observation_refs
         .iter()
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
     let suppressed = suppressed_source_refs(current, &episode.source_observation_refs)?;
+    for obs_id in target {
+        let reference = obs_id.to_string();
+        if suppressed.contains(&reference) {
+            continue;
+        }
+        let Some((obs, _)) = current.source_observation(obs_id) else {
+            continue;
+        };
+        let Some((receipt, journal_seq)) = current.source_receipt(obs.source_receipt_ref) else {
+            continue;
+        };
+        if receipt.source_observation_id != obs_id
+            || receipt.unsupported_record_classification.is_some()
+        {
+            continue;
+        }
+        visit(reference, &receipt, journal_seq);
+    }
+    Ok(())
+}
+
+fn direct_session_episode_input(
+    current: &CurrentFacts,
+    episode: WorkEpisode,
+    trigger: SemanticDigestTrigger,
+    cas: Option<&evertrace_capture::CasStore>,
+) -> Result<EpisodeJobInput, crate::semantic::SemanticServiceError> {
     struct DirectEntry {
         source_instance_id: evertrace_domain::evidence::SourceInstanceId,
         source_revision: evertrace_domain::evidence::SourceRevision,
@@ -1687,26 +1723,11 @@ fn direct_session_episode_input(
         text: String,
     }
     let mut raw_entries = Vec::new();
-    for obs_id in &target {
-        let reference = obs_id.to_string();
-        if suppressed.contains(&reference) {
-            continue;
-        }
-        let Some((obs, _)) = current.source_observation(*obs_id) else {
-            continue;
-        };
-        let Some((receipt, journal_seq)) = current.source_receipt(obs.source_receipt_ref) else {
-            continue;
-        };
-        if receipt.source_observation_id != *obs_id
-            || receipt.unsupported_record_classification.is_some()
-        {
-            continue;
-        }
+    for_each_episode_receipt(current, &episode, |reference, receipt, journal_seq| {
         let Some((is_message, text)) =
-            crate::segmentation::session_episode::extract_synthesis_text(current, cas, &receipt)
+            crate::segmentation::session_episode::extract_synthesis_text(current, cas, receipt)
         else {
-            continue;
+            return;
         };
         raw_entries.push(DirectEntry {
             source_instance_id: receipt.source_instance_id.clone(),
@@ -1721,7 +1742,7 @@ fn direct_session_episode_input(
                 == evertrace_domain::evidence::ObservationRole::Other,
             text,
         });
-    }
+    })?;
     crate::segmentation::session_episode::sort_source_chronological(&mut raw_entries, |entry| {
         crate::segmentation::session_episode::SourceOrderKey {
             source_instance_id: &entry.source_instance_id,

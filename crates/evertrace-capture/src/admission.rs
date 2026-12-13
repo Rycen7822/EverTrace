@@ -253,39 +253,20 @@ impl CaptureRuntime {
         isolated: Option<(CommandId, &str)>,
         isolated_segment: &mut Option<SealedSegment>,
     ) -> Result<CaptureOutcome, CaptureError> {
-        validate_input(&input)?;
-        let recorded_at_us = now_us()?;
+        let resolved = resolve_capture_input(&input)?;
         let command_id = isolated
             .as_ref()
             .map_or_else(CommandId::new_v7, |(command_id, _)| *command_id);
-        let spool_record_id = input
-            .spool_record_id
-            .clone()
-            .unwrap_or_else(|| Uuid::now_v7().hyphenated().to_string());
-        let source_instance_id = SourceInstanceId::parse(&input.source_instance_id)
-            .map_err(|_| CaptureError::InvalidInput)?;
-        let source_revision = SourceRevision::parse(&input.source_revision)
-            .map_err(|_| CaptureError::InvalidInput)?;
-        let (source_record_identity, identity_strength) = resolve_record_identity(
-            input.source_record_identity.as_deref(),
-            input.identity_strength,
-            &spool_record_id,
-        )?;
-        let observation_id = source_observation_id(
-            &source_instance_id,
-            &source_revision,
-            &source_record_identity,
-        )
-        .map_err(|_| CaptureError::InvalidInput)?;
-        let observation_hint = input
-            .source_observation_id_hint
-            .as_deref()
-            .map(SourceObservationId::from_str)
-            .transpose()
-            .map_err(|_| CaptureError::InvalidInput)?;
-        if observation_hint.is_some_and(|hint| hint != observation_id) {
-            return Err(CaptureError::InvalidInput);
-        }
+        let ResolvedCaptureInput {
+            recorded_at_us,
+            spool_record_id,
+            source_instance_id,
+            source_revision,
+            source_record_identity,
+            identity_strength,
+            observation_id,
+            observation_hint,
+        } = resolved;
         let key = DeviceKeyStore::new(self.snapshot.device_key_dir.clone()).load()?;
         let protected = protect(&input.raw_payload, &key)?;
         // Lock order is maintenance fence, then CAS parent, then spool. The CAS
@@ -497,14 +478,19 @@ impl From<crate::frame::SpoolFrameError> for CaptureError {
 ///
 /// Callers must hold a shared [`crate::MaintenanceFence`] guard covering both
 /// CAS publication and the subsequent journal commit.
-pub fn prepare_direct_record(
-    snapshot: &RuntimeSnapshot,
-    cas: &CasStore,
-    key: &DeviceKey,
-    input: CaptureRecordInput,
-    command_id: CommandId,
-) -> Result<SpoolRecord, CaptureError> {
-    validate_input(&input)?;
+struct ResolvedCaptureInput {
+    recorded_at_us: i64,
+    spool_record_id: String,
+    source_instance_id: SourceInstanceId,
+    source_revision: SourceRevision,
+    source_record_identity: SourceRecordIdentity,
+    identity_strength: IdentityStrength,
+    observation_id: SourceObservationId,
+    observation_hint: Option<SourceObservationId>,
+}
+
+fn resolve_capture_input(input: &CaptureRecordInput) -> Result<ResolvedCaptureInput, CaptureError> {
+    validate_input(input)?;
     let recorded_at_us = now_us()?;
     let spool_record_id = input
         .spool_record_id
@@ -534,11 +520,7 @@ pub fn prepare_direct_record(
     if observation_hint.is_some_and(|hint| hint != observation_id) {
         return Err(CaptureError::InvalidInput);
     }
-    let protected = protect(&input.raw_payload, key)?;
-    let cas_digest = cas.put(&protected).map_err(|_| CaptureError::Cas)?.as_hex();
-    build_spool_record(
-        snapshot.generation,
-        command_id,
+    Ok(ResolvedCaptureInput {
         recorded_at_us,
         spool_record_id,
         source_instance_id,
@@ -547,6 +529,30 @@ pub fn prepare_direct_record(
         identity_strength,
         observation_id,
         observation_hint,
+    })
+}
+
+pub fn prepare_direct_record(
+    snapshot: &RuntimeSnapshot,
+    cas: &CasStore,
+    key: &DeviceKey,
+    input: CaptureRecordInput,
+    command_id: CommandId,
+) -> Result<SpoolRecord, CaptureError> {
+    let resolved = resolve_capture_input(&input)?;
+    let protected = protect(&input.raw_payload, key)?;
+    let cas_digest = cas.put(&protected).map_err(|_| CaptureError::Cas)?.as_hex();
+    build_spool_record(
+        snapshot.generation,
+        command_id,
+        resolved.recorded_at_us,
+        resolved.spool_record_id,
+        resolved.source_instance_id,
+        resolved.source_revision,
+        resolved.source_record_identity,
+        resolved.identity_strength,
+        resolved.observation_id,
+        resolved.observation_hint,
         &input,
         &protected,
         cas_digest,
@@ -564,49 +570,20 @@ pub fn prepare_external_indexed_record(
     input: CaptureRecordInput,
     command_id: CommandId,
 ) -> Result<(SpoolRecord, Vec<u8>), CaptureError> {
-    validate_input(&input)?;
-    let recorded_at_us = now_us()?;
-    let spool_record_id = input
-        .spool_record_id
-        .clone()
-        .unwrap_or_else(|| Uuid::now_v7().hyphenated().to_string());
-    let source_instance_id = SourceInstanceId::parse(&input.source_instance_id)
-        .map_err(|_| CaptureError::InvalidInput)?;
-    let source_revision =
-        SourceRevision::parse(&input.source_revision).map_err(|_| CaptureError::InvalidInput)?;
-    let (source_record_identity, identity_strength) = resolve_record_identity(
-        input.source_record_identity.as_deref(),
-        input.identity_strength,
-        &spool_record_id,
-    )?;
-    let observation_id = source_observation_id(
-        &source_instance_id,
-        &source_revision,
-        &source_record_identity,
-    )
-    .map_err(|_| CaptureError::InvalidInput)?;
-    let observation_hint = input
-        .source_observation_id_hint
-        .as_deref()
-        .map(SourceObservationId::from_str)
-        .transpose()
-        .map_err(|_| CaptureError::InvalidInput)?;
-    if observation_hint.is_some_and(|hint| hint != observation_id) {
-        return Err(CaptureError::InvalidInput);
-    }
+    let resolved = resolve_capture_input(&input)?;
     let protected = protect(&input.raw_payload, key)?;
     let cas_digest = crate::CasDigest::for_protected_bytes(protected.protected_bytes()).as_hex();
     let record = build_spool_record(
         snapshot.generation,
         command_id,
-        recorded_at_us,
-        spool_record_id,
-        source_instance_id,
-        source_revision,
-        source_record_identity,
-        identity_strength,
-        observation_id,
-        observation_hint,
+        resolved.recorded_at_us,
+        resolved.spool_record_id,
+        resolved.source_instance_id,
+        resolved.source_revision,
+        resolved.source_record_identity,
+        resolved.identity_strength,
+        resolved.observation_id,
+        resolved.observation_hint,
         &input,
         &protected,
         cas_digest,

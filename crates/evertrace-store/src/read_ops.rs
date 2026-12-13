@@ -54,6 +54,40 @@ use crate::{
     },
 };
 
+pub(crate) fn native_diagnostic_tables(
+    journal_checkpoint: Option<u64>,
+    meta_frontier: Option<u64>,
+    fts_index_present: Option<bool>,
+    search_fts_ok: Option<bool>,
+) -> [NativeDiagnosticTable; 4] {
+    let search_checkpoint = match search_fts_ok {
+        Some(true) => meta_frontier,
+        _ => None,
+    };
+    [
+        NativeDiagnosticTable {
+            schema_matches: Some(true),
+            version: None,
+            checkpoint: journal_checkpoint,
+        },
+        NativeDiagnosticTable {
+            schema_matches: Some(true),
+            version: None,
+            checkpoint: meta_frontier,
+        },
+        NativeDiagnosticTable {
+            schema_matches: Some(true),
+            version: None,
+            checkpoint: meta_frontier,
+        },
+        NativeDiagnosticTable {
+            schema_matches: fts_index_present,
+            version: None,
+            checkpoint: search_checkpoint,
+        },
+    ]
+}
+
 fn read_state_for_binding(
     state: &StoreState,
     binding: ReadBinding,
@@ -68,6 +102,116 @@ fn read_state_for_binding(
         },
         effective_config_hash: hex(&config_hash),
     }
+}
+
+pub(crate) fn validate_historical_revision_row(
+    state: &StoreState,
+    row: &crate::JournalRow,
+    reference: &str,
+    recall_need: Option<evertrace_domain::ids::RecallNeedId>,
+    frontier: u64,
+) -> Result<Option<ObjectRow>, StoreError> {
+    let payload = row.payload()?;
+    payload.validate()?;
+    use evertrace_domain::canonical::sha256;
+    if row.payload_schema != crate::command::JOURNAL_PAYLOAD_SCHEMA
+        || row.event_type != payload.event_type()
+        || row.record_class != payload.record_class()
+        || row.content_hash
+            != sha256(
+                "journal_payload_v1",
+                u32::from(row.payload_schema),
+                &payload.canonical_value(),
+            )
+            .map_err(|_| StoreError::StoreCorrupt)?
+    {
+        return Err(StoreError::StoreCorrupt);
+    }
+    if let Some(id) = recall_need {
+        use evertrace_domain::recall::RecallLedgerEvent;
+        let JournalPayload::RecallLedgerRecorded(event) = payload else {
+            return Err(StoreError::StoreCorrupt);
+        };
+        let RecallLedgerEvent::NeedRecorded { need } = *event else {
+            return Err(StoreError::StoreCorrupt);
+        };
+        if need.recall_need_id != id
+            || need.revision_id.to_string() != reference
+            || row.seq > frontier
+        {
+            return Err(StoreError::StoreCorrupt);
+        }
+        return Ok(Some(crate::projections::selected_need_row(
+            *need,
+            row.seq,
+            crate::projections::PROJECTION_GENERATION,
+        )?));
+    }
+    let revision = match &payload {
+        JournalPayload::TaskRecorded(value) => value.revision_id.to_string(),
+        JournalPayload::WorkstreamRecorded(value) => value.revision_id.to_string(),
+        JournalPayload::WorktreeInstanceRecorded(value) => {
+            format!("{}@{}", value.worktree_instance_id, value.worktree_revision)
+        }
+        JournalPayload::WorktreeTransitionRecorded(value) => format!(
+            "{}@{}",
+            value.worktree_transition_id, value.transition_revision
+        ),
+        _ => return Err(StoreError::StoreCorrupt),
+    };
+    if revision != reference || row.seq > frontier {
+        return Err(StoreError::StoreCorrupt);
+    }
+    state.scope_fact_row(&payload, row.seq)
+}
+
+pub(crate) fn predecessor_revision_of_row(
+    selected: Option<&ObjectRow>,
+) -> Result<Option<String>, StoreError> {
+    let Some(json) = selected
+        .filter(|row| {
+            matches!(
+                row.object_kind.as_deref(),
+                Some("task" | "workstream" | "worktree" | "worktree_transition")
+            )
+        })
+        .and_then(|row| row.payload_json.as_deref())
+    else {
+        return Ok(None);
+    };
+    Ok(
+        match serde_json::from_str::<JournalPayload>(json).map_err(|_| StoreError::StoreCorrupt)? {
+            JournalPayload::TaskRecorded(value) => {
+                value.predecessor_revision_id.map(|id| id.to_string())
+            }
+            JournalPayload::WorkstreamRecorded(value) => {
+                value.predecessor_revision_id.map(|id| id.to_string())
+            }
+            JournalPayload::WorktreeInstanceRecorded(value) => value
+                .predecessor_revision
+                .map(|rev| format!("{}@{rev}", value.worktree_instance_id)),
+            JournalPayload::WorktreeTransitionRecorded(value) => value
+                .predecessor_revision
+                .map(|rev| format!("{}@{rev}", value.worktree_transition_id)),
+            _ => None,
+        },
+    )
+}
+
+pub(crate) fn needs_admission_command_end(selected: Option<&ObjectRow>) -> bool {
+    selected.is_some_and(|root| {
+        matches!(
+            root.object_kind.as_deref(),
+            Some(
+                "attempt"
+                    | "result_evidence"
+                    | "segmentation_correction"
+                    | "execution_lane"
+                    | "capture_receipt"
+                    | "procedure_negative_evidence"
+            )
+        )
+    })
 }
 
 fn historical_revision_row_wal(
@@ -97,59 +241,13 @@ fn historical_revision_row_wal(
             let Some(row) = *row else {
                 return Ok(O::Page(Box::new(None)));
             };
-            let payload = row.payload()?;
-            payload.validate()?;
-            use evertrace_domain::canonical::sha256;
-            if row.payload_schema != crate::command::JOURNAL_PAYLOAD_SCHEMA
-                || row.event_type != payload.event_type()
-                || row.record_class != payload.record_class()
-                || row.content_hash
-                    != sha256(
-                        "journal_payload_v1",
-                        u32::from(row.payload_schema),
-                        &payload.canonical_value(),
-                    )
-                    .map_err(|_| StoreError::StoreCorrupt)?
-            {
-                return Err(StoreError::StoreCorrupt);
-            }
-            if let Some(id) = recall_need {
-                use evertrace_domain::recall::RecallLedgerEvent;
-                let JournalPayload::RecallLedgerRecorded(event) = payload else {
-                    return Err(StoreError::StoreCorrupt);
-                };
-                let RecallLedgerEvent::NeedRecorded { need } = *event else {
-                    return Err(StoreError::StoreCorrupt);
-                };
-                if need.recall_need_id != id
-                    || need.revision_id.to_string() != reference
-                    || row.seq > frontier
-                {
-                    return Err(StoreError::StoreCorrupt);
-                }
-                let selected = crate::projections::selected_need_row(
-                    *need,
-                    row.seq,
-                    crate::projections::PROJECTION_GENERATION,
-                )?;
-                return Ok(O::Page(Box::new(Some(selected))));
-            }
-            let revision = match &payload {
-                JournalPayload::TaskRecorded(value) => value.revision_id.to_string(),
-                JournalPayload::WorkstreamRecorded(value) => value.revision_id.to_string(),
-                JournalPayload::WorktreeInstanceRecorded(value) => {
-                    format!("{}@{}", value.worktree_instance_id, value.worktree_revision)
-                }
-                JournalPayload::WorktreeTransitionRecorded(value) => format!(
-                    "{}@{}",
-                    value.worktree_transition_id, value.transition_revision
-                ),
-                _ => return Err(StoreError::StoreCorrupt),
-            };
-            if revision != reference || row.seq > frontier {
-                return Err(StoreError::StoreCorrupt);
-            }
-            Ok(O::Page(Box::new(state.scope_fact_row(&payload, row.seq)?)))
+            Ok(O::Page(Box::new(validate_historical_revision_row(
+                state,
+                &row,
+                reference,
+                recall_need,
+                frontier,
+            )?)))
         }
         O::TooLarge => Ok(O::TooLarge),
         O::Conflict(frontier) => Ok(O::Conflict(frontier)),
@@ -273,32 +371,12 @@ impl StoreReadHandle {
             };
             let fts_index_present = search_fts_present_ro(connection).ok();
             let search_fts_ok = read_search_fts_matches_rows(connection).ok();
-            let search_checkpoint = match search_fts_ok {
-                Some(true) => meta_frontier,
-                _ => None,
-            };
-            let tables = [
-                NativeDiagnosticTable {
-                    schema_matches: Some(true),
-                    version: None,
-                    checkpoint: journal_checkpoint,
-                },
-                NativeDiagnosticTable {
-                    schema_matches: Some(true),
-                    version: None,
-                    checkpoint: meta_frontier,
-                },
-                NativeDiagnosticTable {
-                    schema_matches: Some(true),
-                    version: None,
-                    checkpoint: meta_frontier,
-                },
-                NativeDiagnosticTable {
-                    schema_matches: fts_index_present,
-                    version: None,
-                    checkpoint: search_checkpoint,
-                },
-            ];
+            let tables = native_diagnostic_tables(
+                journal_checkpoint,
+                meta_frontier,
+                fts_index_present,
+                search_fts_ok,
+            );
             Ok(NativeDiagnostics {
                 tables,
                 fts_index_present,
@@ -1144,36 +1222,7 @@ impl StoreReadHandle {
                 O::TooLarge => return Ok(O::TooLarge),
                 O::Conflict(frontier) => return Ok(O::Conflict(frontier)),
             };
-            let predecessor = match source
-                .selected
-                .as_ref()
-                .filter(|row| {
-                    matches!(
-                        row.object_kind.as_deref(),
-                        Some("task" | "workstream" | "worktree" | "worktree_transition")
-                    )
-                })
-                .and_then(|row| row.payload_json.as_deref())
-            {
-                Some(json) => match serde_json::from_str::<JournalPayload>(json)
-                    .map_err(|_| StoreError::StoreCorrupt)?
-                {
-                    JournalPayload::TaskRecorded(value) => {
-                        value.predecessor_revision_id.map(|id| id.to_string())
-                    }
-                    JournalPayload::WorkstreamRecorded(value) => {
-                        value.predecessor_revision_id.map(|id| id.to_string())
-                    }
-                    JournalPayload::WorktreeInstanceRecorded(value) => value
-                        .predecessor_revision
-                        .map(|rev| format!("{}@{rev}", value.worktree_instance_id)),
-                    JournalPayload::WorktreeTransitionRecorded(value) => value
-                        .predecessor_revision
-                        .map(|rev| format!("{}@{rev}", value.worktree_transition_id)),
-                    _ => None,
-                },
-                None => None,
-            };
+            let predecessor = predecessor_revision_of_row(source.selected.as_ref())?;
             let historical = if let Some(revision) = predecessor {
                 match historical_revision_row_wal(
                     state, connection, &revision, None, &cancelled, deadline,
@@ -1193,18 +1242,8 @@ impl StoreReadHandle {
             } else {
                 Vec::new()
             };
-            let command_end = if let Some(root) = source.selected.as_ref()
-                && matches!(
-                    root.object_kind.as_deref(),
-                    Some(
-                        "attempt"
-                            | "result_evidence"
-                            | "segmentation_correction"
-                            | "execution_lane"
-                            | "capture_receipt"
-                            | "procedure_negative_evidence"
-                    )
-                ) {
+            let command_end = if needs_admission_command_end(source.selected.as_ref()) {
+                let root = source.selected.as_ref().expect("checked");
                 Some(read_admission_command_end(
                     connection,
                     root.source_event_seq,
@@ -1412,7 +1451,7 @@ fn build_metadata_batch(
     cancelled: &AtomicBool,
     config_hash: [u8; 32],
     deadline: Instant,
-    mut times: Option<&mut JournalTimeReader<'_>>,
+    times: Option<&mut JournalTimeReader<'_>>,
 ) -> Result<O<ObjectReadBatch>, StoreError> {
     if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(StoreError::Io);
@@ -1427,6 +1466,17 @@ fn build_metadata_batch(
     {
         return Ok(O::Conflict(read_state.frontier));
     }
+    build_metadata_batch_for_state(state, read_state, query, cancelled, deadline, times)
+}
+
+pub(crate) fn build_metadata_batch_for_state(
+    state: &StoreState,
+    read_state: ObjectReadState,
+    query: &MetadataBatchQuery,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    mut times: Option<&mut JournalTimeReader<'_>>,
+) -> Result<O<ObjectReadBatch>, StoreError> {
     let mut items = Vec::with_capacity(query.items.len());
     for item in &query.items {
         if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
