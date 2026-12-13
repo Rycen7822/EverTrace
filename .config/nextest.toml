@@ -1,0 +1,40 @@
+# Workspace configuration for cargo-nextest.
+# Usage:
+#   cargo +1.97.1 nextest run --locked -p evertrace-engine
+#   cargo +1.97.1 nextest run --locked --workspace --all-targets
+#   cargo +1.97.1 nextest run --locked --workspace --all-targets --profile ci
+#   cargo +1.97.1 nextest run --locked --workspace --all-targets --profile low-mem
+
+[test-groups]
+# Integration suites spawn SQLite journals, Zvec native indexes, and daemon/CLI subprocesses.
+# Cap their concurrency so full-workspace runs stay fast without spiking RAM or I/O.
+heavy-integration = { max-threads = 6 }
+
+[profile.default]
+retries = 0
+fail-fast = true
+failure-output = "immediate-final"
+success-output = "never"
+status-level = "pass"
+final-status-level = "fail"
+slow-timeout = { period = "30s", terminate-after = 4 }
+leak-timeout = "2s"
+
+[[profile.default.overrides]]
+filter = "package(evertrace-testkit) | binary(search_engine_compatibility)"
+test-group = "heavy-integration"
+
+[profile.ci]
+fail-fast = false
+failure-output = "immediate-final"
+status-level = "slow"
+final-status-level = "fail"
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[profile.low-mem]
+test-threads = 2
+fail-fast = false
+failure-output = "immediate-final"
+status-level = "slow"
+final-status-level = "fail"
+slow-timeout = { period = "60s", terminate-after = 4 }
