@@ -628,7 +628,17 @@ fn clustering_groups_overlapping_agent_proposals_excludes_user_and_global_and_an
     let view = SemanticCurrentView::from_rows(facts.frontier(), facts.other_rows()).unwrap();
 
     // First run (last_run_seq = 0): p1 + p2 clustered together; user/global/task excluded.
-    let clusters = cluster::build_pending_clusters(&facts, &view, &BTreeMap::new(), repo, 0, 6);
+    let empty_digests = BTreeMap::new();
+    let clusters = cluster::build_pending_clusters(
+        &facts,
+        &view,
+        &BTreeMap::new(),
+        &empty_digests,
+        repo,
+        0,
+        6,
+        None,
+    );
     assert_eq!(clusters.len(), 1);
     let ids: BTreeSet<_> = clusters[0]
         .members
@@ -638,7 +648,16 @@ fn clustering_groups_overlapping_agent_proposals_excludes_user_and_global_and_an
     assert_eq!(ids, BTreeSet::from([p1.proposal_id, p2.proposal_id]));
 
     // Anti-thrashing: after watermark >= 11 with no new evidence or neighbor, cluster is skipped.
-    let skipped = cluster::build_pending_clusters(&facts, &view, &BTreeMap::new(), repo, 11, 6);
+    let skipped = cluster::build_pending_clusters(
+        &facts,
+        &view,
+        &BTreeMap::new(),
+        &empty_digests,
+        repo,
+        11,
+        6,
+        None,
+    );
     assert!(skipped.is_empty());
 
     // New neighbor joining at seq 15 re-activates the cluster.
@@ -665,8 +684,16 @@ fn clustering_groups_overlapping_agent_proposals_excludes_user_and_global_and_an
     })
     .unwrap();
     let view2 = SemanticCurrentView::from_rows(facts2.frontier(), facts2.other_rows()).unwrap();
-    let reactivated =
-        cluster::build_pending_clusters(&facts2, &view2, &BTreeMap::new(), repo, 11, 6);
+    let reactivated = cluster::build_pending_clusters(
+        &facts2,
+        &view2,
+        &BTreeMap::new(),
+        &empty_digests,
+        repo,
+        11,
+        6,
+        None,
+    );
     assert_eq!(reactivated.len(), 1);
     assert_eq!(reactivated[0].members.len(), 3);
 }
@@ -746,7 +773,17 @@ fn cleanup_enforces_merge_refine_reject_defer_and_normative_downgrade_guard() {
     ];
     let facts = CurrentFacts::try_from(ProjectionSnapshot { frontier: 40, rows }).unwrap();
     let view = SemanticCurrentView::from_rows(facts.frontier(), facts.other_rows()).unwrap();
-    let clusters = cluster::build_pending_clusters(&facts, &view, &BTreeMap::new(), repo, 0, 6);
+    let empty_digests = BTreeMap::new();
+    let clusters = cluster::build_pending_clusters(
+        &facts,
+        &view,
+        &BTreeMap::new(),
+        &empty_digests,
+        repo,
+        0,
+        6,
+        None,
+    );
     assert_eq!(clusters.len(), 1);
     let job = leased_deep_dream_job(repo, 999_999);
     let dreaming = DreamingConfig::default();
@@ -787,16 +824,9 @@ fn cleanup_enforces_merge_refine_reject_defer_and_normative_downgrade_guard() {
             reason: None,
         }],
     };
-    let mut accepted = Vec::new();
-    let mut ignored = Vec::new();
-    let (bad_events, bad_count) = cleanup::apply_cleanup_decisions(
-        &ctx,
-        &clusters[0],
-        bad_merge,
-        &mut accepted,
-        &mut ignored,
-    )
-    .unwrap();
+    let mut run = cleanup::CleanupRunState::default();
+    let (bad_events, bad_count) =
+        cleanup::apply_cleanup_decisions(&ctx, &clusters[0], bad_merge, &mut run).unwrap();
     assert_eq!(bad_count, 0);
     assert!(bad_events.is_empty());
 
@@ -846,11 +876,10 @@ fn cleanup_enforces_merge_refine_reject_defer_and_normative_downgrade_guard() {
         ],
     };
     let (events, count) =
-        cleanup::apply_cleanup_decisions(&ctx, &clusters[0], good, &mut accepted, &mut ignored)
-            .unwrap();
+        cleanup::apply_cleanup_decisions(&ctx, &clusters[0], good, &mut run).unwrap();
     assert_eq!(count, 3);
     assert!(
-        accepted.is_empty(),
+        run.accepted_atoms.is_empty(),
         "normative constraint must never auto-accept"
     );
     assert_eq!(events.len(), 4);
@@ -1364,6 +1393,7 @@ fn active_inspection_emits_procedure_merge_deprecate_and_respects_time_monotonic
             ActiveRepoProcedure {
                 revision: proc1.clone(),
                 seq: 4,
+                usage: None,
             },
         ),
         (
@@ -1371,6 +1401,7 @@ fn active_inspection_emits_procedure_merge_deprecate_and_respects_time_monotonic
             ActiveRepoProcedure {
                 revision: proc2.clone(),
                 seq: 5,
+                usage: None,
             },
         ),
     ]
@@ -1404,10 +1435,9 @@ fn active_inspection_emits_procedure_merge_deprecate_and_respects_time_monotonic
             reason: Some("obsolete".into()),
         }],
     };
-    let mut ta = BTreeSet::new();
-    let mut tp = BTreeSet::new();
+    let mut active_run = active::ActiveRunState::default();
     let (blocked_ev, blocked_cnt) =
-        active::apply_active_ops(&ctx, &cluster, old_dep, &mut ta, &mut tp).unwrap();
+        active::apply_active_ops(&ctx, &cluster, old_dep, &mut active_run).unwrap();
     assert_eq!(blocked_cnt, 0);
     assert!(blocked_ev.is_empty());
 
@@ -1425,7 +1455,7 @@ fn active_inspection_emits_procedure_merge_deprecate_and_respects_time_monotonic
         }],
     };
     let (uncited_ev, uncited_cnt) =
-        active::apply_active_ops(&ctx, &cluster, uncited_dep, &mut ta, &mut tp).unwrap();
+        active::apply_active_ops(&ctx, &cluster, uncited_dep, &mut active_run).unwrap();
     assert_eq!(uncited_cnt, 0);
     assert!(uncited_ev.is_empty());
 
@@ -1443,7 +1473,7 @@ fn active_inspection_emits_procedure_merge_deprecate_and_respects_time_monotonic
         }],
     };
     let (bogus_ev, bogus_cnt) =
-        active::apply_active_ops(&ctx, &cluster, bogus_dep, &mut ta, &mut tp).unwrap();
+        active::apply_active_ops(&ctx, &cluster, bogus_dep, &mut active_run).unwrap();
     assert_eq!(bogus_cnt, 0);
     assert!(bogus_ev.is_empty());
 
@@ -1462,7 +1492,7 @@ fn active_inspection_emits_procedure_merge_deprecate_and_respects_time_monotonic
             reason: Some("overlapping verification workflows".into()),
         }],
     };
-    let (ev, cnt) = active::apply_active_ops(&ctx, &cluster, merge_out, &mut ta, &mut tp).unwrap();
+    let (ev, cnt) = active::apply_active_ops(&ctx, &cluster, merge_out, &mut active_run).unwrap();
     assert_eq!(cnt, 1);
     let JournalPayload::RevisionProposalRecorded(merge_prop) = &ev[0].payload else {
         panic!("expected RevisionProposalRecorded");
@@ -1900,4 +1930,534 @@ fn procedure_merge_and_deprecate_acceptance_emit_expected_state_events_and_super
                 && s.to_state == ProcedurePublicationState::Superseded
                 && s.reason == ProcedureStateReason::Manual
     )));
+}
+
+#[test]
+fn active_inspection_surfaces_unhealthy_procedure_with_usage_telemetry() {
+    let repo = RepositoryId::new_v7();
+    let proc_scope = ProcedureScope::Repository {
+        repository_id: repo,
+    };
+    let proc1 = ProcedureRevision {
+        procedure_id: ProcedureId::new_v7(),
+        revision_id: RevisionId::new_v7(),
+        parent_revision_id: None,
+        revision_generation: 1,
+        draft: sample_procedure_draft(proc_scope, "Restart local daemon cleanly"),
+        source_watermark: 1,
+        created_at_us: 10_000,
+    };
+    let facts = CurrentFacts::try_from(ProjectionSnapshot {
+        frontier: 30,
+        rows: Vec::new(),
+    })
+    .unwrap();
+    let view = SemanticCurrentView::default();
+    let usage = crate::procedure::ProcedureUsageFeedbackSummary {
+        publication_state: Some("active_probationary"),
+        routed_count: 4,
+        executed_count: 3,
+        positive_count: 0,
+        negative_pending_count: 1,
+        negative_upheld_count: 1,
+        ineffective_count: 1,
+        harmful_count: 1,
+        quarantined_contexts: 1,
+        latest_negative_seq: 25,
+    };
+    let active_procs: BTreeMap<_, _> = [(
+        proc1.procedure_id,
+        ActiveRepoProcedure {
+            revision: proc1.clone(),
+            seq: 5,
+            usage: Some(usage),
+        },
+    )]
+    .into_iter()
+    .collect();
+
+    // Even with zero digests and a single isolated procedure, new negative feedback surfaces it.
+    let calls = active::prepare_active_calls(
+        &facts,
+        &view,
+        &active_procs,
+        &BTreeMap::new(),
+        repo,
+        10,
+        4,
+        None,
+    );
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].input.items.len(), 1);
+    let item_usage = calls[0].input.items[0]
+        .usage
+        .as_ref()
+        .expect("usage telemetry populated");
+    assert_eq!(item_usage.publication_state, Some("active_probationary"));
+    assert_eq!(item_usage.routed_count, 4);
+    assert_eq!(item_usage.harmful_count, 1);
+    assert_eq!(item_usage.quarantined_contexts, 1);
+
+    // Once last_run_seq catches up past latest_negative_seq, it is not surfaced again on idle.
+    let after = active::prepare_active_calls(
+        &facts,
+        &view,
+        &active_procs,
+        &BTreeMap::new(),
+        repo,
+        25,
+        4,
+        None,
+    );
+    assert!(after.is_empty());
+}
+
+#[test]
+fn cleanup_merge_rejects_lossy_specifics_and_accepts_faithful_union() {
+    let repo = RepositoryId::new_v7();
+    let scope_atom = AtomScope::Repository {
+        repository_instance_id: repo,
+    };
+    let keeper = build_proposal(
+        None,
+        ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
+            draft: sample_atom_draft(
+                AtomKind::Fact,
+                scope_atom.clone(),
+                "provider retry policy",
+                "In crates/evertrace-engine/src/provider.rs trip cooldown on HTTP 429.",
+            ),
+        })),
+        vec!["obs:010".into()],
+        vec!["obs:010".into()],
+        ProposalCreatedBy::Agent,
+        1_000,
+    );
+    let loser = build_proposal(
+        None,
+        ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
+            draft: sample_atom_draft(
+                AtomKind::Fact,
+                scope_atom,
+                "provider retry policy 402",
+                "Trip provider_cooldown immediately on HTTP 402 with cap 1800 seconds.",
+            ),
+        })),
+        vec!["obs:011".into()],
+        vec!["obs:011".into()],
+        ProposalCreatedBy::Agent,
+        1_200,
+    );
+    let rows = vec![
+        proposal_row(&keeper, Some(repo), 1),
+        proposal_row(&loser, Some(repo), 2),
+    ];
+    let facts = CurrentFacts::try_from(ProjectionSnapshot { frontier: 10, rows }).unwrap();
+    let view = SemanticCurrentView::from_rows(facts.frontier(), facts.other_rows()).unwrap();
+    let empty_digests = BTreeMap::new();
+    let clusters = cluster::build_pending_clusters(
+        &facts,
+        &view,
+        &BTreeMap::new(),
+        &empty_digests,
+        repo,
+        0,
+        6,
+        None,
+    );
+    assert_eq!(clusters.len(), 1);
+    let job = leased_deep_dream_job(repo, 999_999);
+    let dreaming = DreamingConfig::default();
+    let deletions = evertrace_store::ObjectDeletionCurrentView::default();
+    let scope = EventScope::default();
+    let ctx = cleanup::CleanupApplyCtx {
+        snapshot: &facts,
+        view: &view,
+        deletions: &deletions,
+        digests: &BTreeMap::new(),
+        job: &job,
+        dreaming: &dreaming,
+        repo_id: repo,
+        scope: &scope,
+        occurred_at_us: 5_000,
+    };
+
+    let make_merge = |text: &str| DeepDreamCleanupOutput {
+        decisions: vec![DeepDreamCleanupDecision {
+            action: DeepDreamCleanupAction::Merge,
+            proposal_id: keeper.proposal_id.to_string(),
+            merged_proposal_ids: vec![loser.proposal_id.to_string()],
+            refined_atom: Some(Box::new(DeepDreamRefinedAtom {
+                atom_kind: AtomKind::Fact,
+                value: ProviderAtomValue {
+                    text: text.into(),
+                    subject: "provider retry policy".into(),
+                    predicate: "requires".into(),
+                    object: None,
+                    qualifiers: Vec::new(),
+                },
+                applicability_expr: None,
+            })),
+            refined_procedure: None,
+            defer_waiting_on: None,
+            auto_accept_recommended: false,
+            reason: None,
+        }],
+    };
+
+    // Dropping 402 / 1800 / provider_cooldown / path must reject the merge and NOT cache a negative pair.
+    let mut run = cleanup::CleanupRunState::default();
+    let (lossy_ev, lossy_cnt) = cleanup::apply_cleanup_decisions(
+        &ctx,
+        &clusters[0],
+        make_merge("Trip cooldown on rate limit errors in provider."),
+        &mut run,
+    )
+    .unwrap();
+    assert_eq!(lossy_cnt, 0);
+    assert!(lossy_ev.is_empty());
+    assert!(run.negative_pairs.is_empty());
+
+    // Preserving all specifics from both proposals passes cleanly.
+    let (ok_ev, ok_cnt) = cleanup::apply_cleanup_decisions(
+        &ctx,
+        &clusters[0],
+        make_merge(
+            "In crates/evertrace-engine/src/provider.rs trip provider_cooldown on HTTP 429 and 402 up to 1800 seconds.",
+        ),
+        &mut run,
+    )
+    .unwrap();
+    assert_eq!(ok_cnt, 1);
+    assert_eq!(ok_ev.len(), 2);
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl TempDirGuard {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "evertrace-deep-dream-test-{}",
+            RevisionId::new_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn deferred_proposal_revives_on_matching_new_digest_with_recurrence_count() {
+    let repo = RepositoryId::new_v7();
+    let scope_atom = AtomScope::Repository {
+        repository_instance_id: repo,
+    };
+    let initial = build_proposal(
+        None,
+        ProposalPayload::Atom(Box::new(AtomProposalPayload::Create {
+            draft: sample_atom_draft(
+                AtomKind::Fact,
+                scope_atom,
+                "zvec index lock retry",
+                "Retry zvec_writer lock acquisition with jittered backoff when busy.",
+            ),
+        })),
+        vec!["obs:001".into()],
+        vec!["obs:001".into()],
+        ProposalCreatedBy::Agent,
+        1_000,
+    );
+    let mut deferred = initial.clone();
+    deferred.proposal_revision_id = RevisionId::new_v7();
+    deferred.parent_proposal_revision_id = Some(initial.proposal_revision_id);
+    deferred.status = ProposalStatus::Deferred;
+    deferred.waiting_on = vec![ProposalWaitingOn::NewEvidence];
+    deferred.created_at_us = 2_000;
+    deferred.reviewed_at_us = Some(2_000);
+    deferred.review_reason = Some(KIND.into());
+
+    let mut new_digest = make_digest(repo, vec!["obs:002".into()], 8_000);
+    new_digest.application.key_insight =
+        Some("zvec_writer lock acquisition needs jittered backoff retry when busy".into());
+    let mut digests = BTreeMap::new();
+    digests.insert(new_digest.semantic_digest_id, (new_digest.clone(), 20));
+
+    let mut init_row = proposal_row(&initial, Some(repo), 3);
+    init_row.row_id = format!("object:semantic:rev:{}", initial.proposal_revision_id);
+    let mut def_row = proposal_row(&deferred, Some(repo), 5);
+    def_row.row_id = format!("object:semantic:rev:{}", deferred.proposal_revision_id);
+    let rows = vec![init_row, def_row, digest_row(&new_digest, 20)];
+    let facts = CurrentFacts::try_from(ProjectionSnapshot { frontier: 25, rows }).unwrap();
+    let view = SemanticCurrentView::from_rows(facts.frontier(), facts.other_rows()).unwrap();
+
+    let dir = TempDirGuard::new();
+    let vitality = evertrace_store::VitalityStore::open(&dir.0, (1, 1), 25).unwrap();
+    vitality
+        .record_proposal_recurrence(
+            deferred.proposal_id.to_string(),
+            deferred.proposal_revision_id.to_string(),
+            3_000,
+        )
+        .unwrap();
+
+    // Even with last_run_seq = 10 > proposal seq (5), matching new digest at seq 20 revives it.
+    let clusters = cluster::build_pending_clusters(
+        &facts,
+        &view,
+        &BTreeMap::new(),
+        &digests,
+        repo,
+        10,
+        4,
+        Some(&vitality),
+    );
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(
+        clusters[0].members[0].recurred_digest_refs,
+        vec![new_digest.semantic_digest_id.to_string()]
+    );
+
+    let call = cleanup::prepare_cleanup_call(
+        &facts,
+        &view,
+        &BTreeMap::new(),
+        &digests,
+        &clusters[0],
+        repo,
+        false,
+        Some(&vitality),
+    );
+    assert_eq!(call.input.proposals[0].recurrence_count, 2);
+
+    let job = leased_deep_dream_job(repo, 999_999);
+    let dreaming = DreamingConfig::default();
+    let deletions = evertrace_store::ObjectDeletionCurrentView::default();
+    let scope = EventScope::default();
+    let ctx = cleanup::CleanupApplyCtx {
+        snapshot: &facts,
+        view: &view,
+        deletions: &deletions,
+        digests: &digests,
+        job: &job,
+        dreaming: &dreaming,
+        repo_id: repo,
+        scope: &scope,
+        occurred_at_us: 9_000,
+    };
+    let keep = DeepDreamCleanupOutput {
+        decisions: vec![DeepDreamCleanupDecision {
+            action: DeepDreamCleanupAction::Keep,
+            proposal_id: deferred.proposal_id.to_string(),
+            merged_proposal_ids: Vec::new(),
+            refined_atom: None,
+            refined_procedure: None,
+            defer_waiting_on: None,
+            auto_accept_recommended: false,
+            reason: None,
+        }],
+    };
+    let mut run = cleanup::CleanupRunState::default();
+    let (events, applied) =
+        cleanup::apply_cleanup_decisions(&ctx, &clusters[0], keep, &mut run).unwrap();
+    assert_eq!(applied, 1);
+    assert!(run.ignored_proposals.is_empty());
+    assert_eq!(run.revived_proposals.len(), 1);
+    let JournalPayload::RevisionProposalRecorded(revived) = &events[0].payload else {
+        panic!("expected revived RevisionProposalRecorded");
+    };
+    assert_eq!(revived.status, ProposalStatus::Pending);
+    assert!(revived.waiting_on.is_empty());
+    assert!(revived.reviewed_at_us.is_none());
+    assert!(
+        revived
+            .evidence_refs
+            .contains(&new_digest.semantic_digest_id.to_string())
+    );
+}
+
+#[test]
+fn negative_pair_cache_suppresses_reclustering_and_invalidates_on_revision_change() {
+    let repo = RepositoryId::new_v7();
+    let make_atom = |subject: &str, text: &str| evertrace_domain::semantic::Atom {
+        atom_id: AtomId::new_v7(),
+        revision_id: RevisionId::new_v7(),
+        parent_revision_id: None,
+        accepted_proposal_id: None,
+        accepted_proposal_revision_id: None,
+        kind: AtomKind::Fact,
+        lifecycle_status: evertrace_domain::semantic::AtomLifecycleStatus::Active,
+        epistemic_status: EpistemicStatus::Unverified,
+        authority: AtomAuthority::AgentInferred,
+        value: AtomValue {
+            text: text.into(),
+            subject: subject.into(),
+            predicate: "requires".into(),
+            object: None,
+            qualifiers: Vec::new(),
+            critical_revision_refs: Vec::new(),
+        },
+        scope: AtomScope::Repository {
+            repository_instance_id: repo,
+        },
+        condition_ir_version: 1,
+        applicability_expr: ApplicabilityExpr::Always,
+        future_cue_lifecycle_exprs: None,
+        validity_interval: ValidityInterval {
+            valid_from_us: 1_000,
+            valid_until_us: None,
+        },
+        provenance: vec![AtomProvenance::LlmDerived],
+        user_authorization_provenance: None,
+        policy_authority_provenance: None,
+        source_observation_refs: Vec::new(),
+        evidence_refs: vec!["obs:001".into()],
+        supersedes_revision_refs: Vec::new(),
+        supports_revision_refs: Vec::new(),
+        contradicts_revision_refs: Vec::new(),
+        created_at_us: 1_000,
+    };
+    let atom_row = |atom: &evertrace_domain::semantic::Atom, seq: u64| ObjectRow {
+        row_id: format!("object:atom:{}", atom.revision_id),
+        row_class: Some(ObjectRowClass::Object),
+        object_family: Some(ObjectFamily::Atom),
+        object_kind: Some("atom_revision".into()),
+        object_id: Some(atom.atom_id.to_string()),
+        current_revision_id: Some(atom.revision_id.to_string()),
+        repository_id: Some(repo.to_string()),
+        source_event_seq: seq,
+        projection_generation: 1,
+        payload_json: Some(
+            JournalPayload::AtomRecorded(Box::new(atom.clone()))
+                .canonical_json()
+                .unwrap()
+                .into(),
+        ),
+        ..ObjectRow::default()
+    };
+
+    let a1 = make_atom(
+        "sqlite journal wal checkpoint",
+        "Run sqlite wal checkpoint in crates/evertrace-store/src/sqlite.rs on idle.",
+    );
+    let a2 = make_atom(
+        "sqlite journal wal busy timeout",
+        "Set sqlite wal busy timeout in crates/evertrace-store/src/sqlite.rs to 2000ms.",
+    );
+    let mut unrelated_digest = make_digest(repo, vec!["obs:099".into()], 9_000);
+    unrelated_digest.application.key_insight = Some("unrelated ui layout fix".into());
+    let mut digests = BTreeMap::new();
+    digests.insert(
+        unrelated_digest.semantic_digest_id,
+        (unrelated_digest.clone(), 20),
+    );
+
+    let facts = CurrentFacts::try_from(ProjectionSnapshot {
+        frontier: 25,
+        rows: vec![
+            atom_row(&a1, 1),
+            atom_row(&a2, 2),
+            digest_row(&unrelated_digest, 20),
+        ],
+    })
+    .unwrap();
+    let view = SemanticCurrentView::from_rows(facts.frontier(), facts.other_rows()).unwrap();
+
+    let dir = TempDirGuard::new();
+    let vitality = evertrace_store::VitalityStore::open(&dir.0, (1, 1), 25).unwrap();
+
+    let calls = active::prepare_active_calls(
+        &facts,
+        &view,
+        &BTreeMap::new(),
+        &digests,
+        repo,
+        10,
+        4,
+        Some(&vitality),
+    );
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].input.items.len(), 2);
+
+    // LLM evaluates the overlapping pair and leaves both untouched -> records negative pair.
+    let job = leased_deep_dream_job(repo, 999_999);
+    let scope = EventScope::default();
+    let ctx = active::ActiveApplyCtx {
+        snapshot: &facts,
+        view: &view,
+        active_procs: &BTreeMap::new(),
+        digests: &digests,
+        job: &job,
+        repo_id: repo,
+        scope: &scope,
+        occurred_at_us: 10_000,
+    };
+    let mut active_run = active::ActiveRunState::default();
+    let (ev, cnt) = active::apply_active_ops(
+        &ctx,
+        &calls[0].cluster,
+        DeepDreamActiveInspectOutput { ops: Vec::new() },
+        &mut active_run,
+    )
+    .unwrap();
+    assert_eq!(cnt, 0);
+    assert!(ev.is_empty());
+    assert_eq!(active_run.negative_pairs.len(), 1);
+    vitality
+        .record_negative_pairs(active_run.negative_pairs, 10_000)
+        .unwrap();
+
+    // Subsequent run with the same revisions skips re-auditing the cached negative pair.
+    let cached_calls = active::prepare_active_calls(
+        &facts,
+        &view,
+        &BTreeMap::new(),
+        &digests,
+        repo,
+        10,
+        4,
+        Some(&vitality),
+    );
+    assert!(cached_calls.is_empty());
+
+    // Updating one atom's revision automatically invalidates the negative pair.
+    let mut a1_v2 = a1.clone();
+    a1_v2.parent_revision_id = Some(a1.revision_id);
+    a1_v2.revision_id = RevisionId::new_v7();
+    a1_v2.created_at_us = 2_000;
+    a1_v2.value.text =
+        "Run sqlite wal checkpoint in crates/evertrace-store/src/sqlite.rs on idle and shutdown."
+            .into();
+    a1_v2.accepted_proposal_id = Some(RevisionProposalId::new_v7());
+    a1_v2.accepted_proposal_revision_id = Some(RevisionId::new_v7());
+    a1.validate_successor(&a1_v2).unwrap();
+    let facts2 = CurrentFacts::try_from(ProjectionSnapshot {
+        frontier: 30,
+        rows: vec![
+            atom_row(&a1, 1),
+            atom_row(&a2, 2),
+            digest_row(&unrelated_digest, 20),
+            atom_row(&a1_v2, 28),
+        ],
+    })
+    .unwrap();
+    let view2 = SemanticCurrentView::from_rows(facts2.frontier(), facts2.other_rows()).unwrap();
+    let invalidated_calls = active::prepare_active_calls(
+        &facts2,
+        &view2,
+        &BTreeMap::new(),
+        &digests,
+        repo,
+        10,
+        4,
+        Some(&vitality),
+    );
+    assert_eq!(invalidated_calls.len(), 1);
+    assert_eq!(invalidated_calls[0].input.items.len(), 2);
 }

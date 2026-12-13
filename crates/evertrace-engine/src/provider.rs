@@ -479,6 +479,9 @@ pub(crate) fn procedure_distillation_prompt() -> String {
             r##"    append verified pitfalls via "update" on an existing procedure, or omit them."##,
             r##" 4. Time-order rule: NEVER "update" an existing procedure marked is_newer_than_batch=true"##,
             r##"    (created_at_us > latest_episode_time_us) — use "skip" instead."##,
+            r##" 5. Usage telemetry: when existing_procedures includes usage counts (routed/executed/positive/"##,
+            r##"    negative/harmful/quarantined), prioritize tightening or fixing procedures with harmful,"##,
+            r##"    negative, quarantined, or zero-positive repeated executions; preserve strongly positive steps."##,
             "\n",
             r##"Return exactly one closed JSON object: {{"ops":[distill_op]}} (at most 3 ops)."##,
             "\n",
@@ -594,6 +597,10 @@ pub(crate) fn deep_dream_cleanup_prompt() -> String {
             r##"- "defer": Evidence is currently insufficient or conflicting; set defer_waiting_on to"##,
             r##"  "new_evidence" or "conflict_resolution"."##,
             "\n",
+            r##"RECURRENCE SIGNAL: When a proposal has recurrence_count > 0, it recurred across later episodes"##,
+            r##" — prefer "keep" or "refine" (to revive it back into active review) if grounded by the new"##,
+            r##" digests rather than deferring again."##,
+            "\n",
             r##"AUTO-ACCEPT SIGNAL: Set auto_accept_recommended=true ONLY when input.auto_accept_allowed=true,"##,
             r##" the proposal is a descriptive atom creation (claim/fact/failure/outcome/hypothesis/result/"##,
             r##"citation/rationale/annotation — NEVER constraint/decision, NEVER procedure, NEVER replace/"##,
@@ -658,6 +665,9 @@ pub(crate) fn deep_dream_active_inspect_prompt() -> String {
             r##"  concrete reason supported by newer evidence (never deprecate is_newer_than_latest_evidence=true)."##,
             r##"  DECISION VS STATE: never replace or deprecate rationale-backed decision/constraint items"##,
             r##"  from ordinary refactors; require explicit newer contradicting decision evidence."##,
+            r##"  USAGE TELEMETRY: when an active procedure includes usage counts (routed/executed/positive/"##,
+            r##"  negative/harmful/quarantined), prioritize proposing "replace" (tighten/fix) or "deprecate""##,
+            r##"  for harmful, quarantined, or repeatedly ineffective procedures; preserve strongly positive ones."##,
             "\n",
             r##"Return exactly one closed JSON object: {{"ops":[active_op]}} (at most 4 ops)."##,
             "\n",
@@ -1458,6 +1468,37 @@ pub(crate) struct ProcedureDistillationDigest {
     pub direct_refs: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProcedureUsageFeedback {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication_state: Option<&'static str>,
+    pub routed_count: u32,
+    pub executed_count: u32,
+    pub positive_count: u32,
+    pub negative_pending_count: u32,
+    pub negative_upheld_count: u32,
+    pub ineffective_count: u32,
+    pub harmful_count: u32,
+    pub quarantined_contexts: u32,
+}
+
+impl From<&crate::procedure::ProcedureUsageFeedbackSummary> for ProcedureUsageFeedback {
+    fn from(summary: &crate::procedure::ProcedureUsageFeedbackSummary) -> Self {
+        Self {
+            publication_state: summary.publication_state,
+            routed_count: summary.routed_count,
+            executed_count: summary.executed_count,
+            positive_count: summary.positive_count,
+            negative_pending_count: summary.negative_pending_count,
+            negative_upheld_count: summary.negative_upheld_count,
+            ineffective_count: summary.ineffective_count,
+            harmful_count: summary.harmful_count,
+            quarantined_contexts: summary.quarantined_contexts,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProcedureDistillationExisting {
@@ -1471,6 +1512,8 @@ pub(crate) struct ProcedureDistillationExisting {
     pub evidence_count: usize,
     pub created_at_us: i64,
     pub is_newer_than_batch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ProcedureUsageFeedback>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1628,6 +1671,10 @@ pub(crate) struct DeepDreamEvidenceSnippet {
     pub text: String,
 }
 
+fn is_zero_u16(value: &u16) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeepDreamPendingProposalItem {
@@ -1646,6 +1693,8 @@ pub(crate) struct DeepDreamPendingProposalItem {
     pub source_cohort_refs: Vec<String>,
     pub created_at_us: i64,
     pub previously_audited: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub recurrence_count: u16,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1752,6 +1801,8 @@ pub(crate) struct DeepDreamActiveAssetItem {
     pub evidence_refs: Vec<String>,
     pub created_at_us: i64,
     pub is_newer_than_latest_evidence: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ProcedureUsageFeedback>,
 }
 
 #[derive(Clone, Debug, Serialize)]

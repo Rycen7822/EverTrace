@@ -18,8 +18,8 @@ use evertrace_domain::{
 };
 use evertrace_store::{
     DurableJob, EventScope, JobStatus, JobTerminalAudit, JobTerminalOutcome, JobTerminalReason,
-    JournalCommand, JournalPayload, ObjectDeletionCandidateAdmissionView,
-    ObjectDeletionCurrentView, RuntimeSchedulerView, SemanticCurrentView,
+    JournalCommand, JournalPayload, NegativePairEntry, ObjectDeletionCandidateAdmissionView,
+    ObjectDeletionCurrentView, RuntimeSchedulerView, SemanticCurrentView, VitalityStore,
     projections::CurrentFacts,
 };
 
@@ -30,7 +30,7 @@ use super::asset_extraction::{
     sanitize_extracted_applicability, sanitize_single_line, system_event,
 };
 use crate::{
-    procedure::ProcedureUsageCurrentView,
+    procedure::{ProcedureUsageCurrentView, ProcedureUsageFeedbackSummary},
     provider::{
         DeepDreamDigestSummary, DeepDreamEvidenceSnippet, DeepDreamRefinedAtom, ProviderError,
         ProviderProcedureContent,
@@ -64,6 +64,8 @@ pub fn is_manual_job(job: &DurableJob) -> bool {
 pub(crate) struct DeepDreamExecutionOutcome {
     pub command: JournalCommand,
     pub ignored_proposals: Vec<(RevisionProposalId, RevisionId)>,
+    pub revived_proposals: Vec<(RevisionProposalId, RevisionId)>,
+    pub negative_pairs: Vec<NegativePairEntry>,
 }
 
 fn current_time_us() -> Result<i64, SemanticServiceError> {
@@ -136,7 +138,7 @@ pub(crate) async fn execute<F, Fut>(
     job: &DurableJob,
     remaining_calls: u32,
     spent_usage: &Mutex<DerivationQuotaUsage>,
-    dormant_ids: Option<&BTreeSet<String>>,
+    vitality: Option<&VitalityStore>,
     admission: F,
 ) -> Result<DeepDreamExecutionOutcome, SemanticServiceError>
 where
@@ -174,9 +176,11 @@ where
         &current,
         &semantic_view,
         &all_proc_revs,
+        &repo_digests,
         repo_id,
         last_run_seq,
         max_clusters,
+        vitality,
     );
     let stage1_prompts: Vec<(cluster::PendingCluster, cleanup::PreparedCleanupCall)> =
         stage1_clusters
@@ -190,6 +194,7 @@ where
                     &cluster,
                     repo_id,
                     dreaming.deep_auto_accept_descriptive,
+                    vitality,
                 );
                 (cluster, call)
             })
@@ -204,7 +209,7 @@ where
         repo_id,
         last_run_seq,
         remaining_after_stage1,
-        dormant_ids,
+        vitality,
     );
 
     let mut all_prompt_obs_refs: BTreeSet<String> = BTreeSet::new();
@@ -273,8 +278,7 @@ where
     let scope = EventScope::default();
     let mut events = Vec::new();
     let mut applied = 0_usize;
-    let mut accepted_atoms_in_run: Vec<Atom> = Vec::new();
-    let mut ignored_proposals: Vec<(RevisionProposalId, RevisionId)> = Vec::new();
+    let mut cleanup_run = cleanup::CleanupRunState::default();
 
     for (cluster, output) in stage1_results {
         let (mut cluster_events, count) = cleanup::apply_cleanup_decisions(
@@ -291,15 +295,13 @@ where
             },
             &cluster,
             output,
-            &mut accepted_atoms_in_run,
-            &mut ignored_proposals,
+            &mut cleanup_run,
         )?;
         events.append(&mut cluster_events);
         applied = applied.saturating_add(count);
     }
 
-    let mut targeted_active_atoms = BTreeSet::new();
-    let mut targeted_active_procs = BTreeSet::new();
+    let mut active_run = active::ActiveRunState::default();
     for (cluster, output) in stage2_results {
         let (mut active_events, count) = active::apply_active_ops(
             &active::ActiveApplyCtx {
@@ -314,8 +316,7 @@ where
             },
             &cluster,
             output,
-            &mut targeted_active_atoms,
-            &mut targeted_active_procs,
+            &mut active_run,
         )?;
         events.append(&mut active_events);
         applied = applied.saturating_add(count);
@@ -343,10 +344,47 @@ where
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
         guard.wall_time_us = guard.wall_time_us.max(elapsed_us);
     }
+    let mut negative_pairs = cleanup_run.negative_pairs;
+    negative_pairs.extend(active_run.negative_pairs);
     Ok(DeepDreamExecutionOutcome {
         command,
-        ignored_proposals,
+        ignored_proposals: cleanup_run.ignored_proposals,
+        revived_proposals: cleanup_run.revived_proposals,
+        negative_pairs,
     })
+}
+
+pub(super) fn digest_feature_set(digest: &SemanticDigest) -> BTreeSet<String> {
+    let mut text = String::new();
+    if let Some(k) = digest.application.key_insight.as_deref() {
+        text.push_str(k);
+        text.push(' ');
+    }
+    if let Some(a) = digest.application.approach.as_deref() {
+        text.push_str(a);
+    }
+    feature_set(&text)
+}
+
+pub(super) fn push_negative_pairs<T>(
+    out: &mut Vec<NegativePairEntry>,
+    scope_kind: &'static str,
+    items: &[T],
+    mut include: impl FnMut(&T, &T) -> bool,
+    mut id_rev: impl FnMut(&T) -> (String, String),
+) {
+    for i in 0..items.len() {
+        for j in (i + 1)..items.len() {
+            if !include(&items[i], &items[j]) {
+                continue;
+            }
+            let (id_a, rev_a) = id_rev(&items[i]);
+            let (id_b, rev_b) = id_rev(&items[j]);
+            if let Some(entry) = NegativePairEntry::new(scope_kind, id_a, rev_a, id_b, rev_b) {
+                out.push(entry);
+            }
+        }
+    }
 }
 
 pub(super) fn group_indices<T>(
@@ -383,6 +421,7 @@ pub(super) fn group_indices<T>(
 pub(super) struct ActiveRepoProcedure {
     pub revision: ProcedureRevision,
     pub seq: u64,
+    pub usage: Option<ProcedureUsageFeedbackSummary>,
 }
 
 pub(super) fn collect_all_procedure_revisions(
@@ -436,11 +475,13 @@ pub(super) fn collect_active_repo_procedures(
             continue;
         }
         let seq = seq_by_rev.get(&revision.revision_id).copied().unwrap_or(0);
+        let usage_summary = usage.usage_feedback_for_revision(current_rev.revision_id);
         out.insert(
             current_rev.procedure_id,
             ActiveRepoProcedure {
                 revision: current_rev.clone(),
                 seq,
+                usage: usage_summary,
             },
         );
     }
@@ -596,15 +637,7 @@ pub(super) fn collect_grounded_digests_and_snippets(
         .map(|(d, seq)| {
             let id_str = d.semantic_digest_id.to_string();
             let directly_cited = cited_refs.contains(&id_str);
-            let mut text = String::new();
-            if let Some(k) = d.application.key_insight.as_deref() {
-                text.push_str(k);
-                text.push(' ');
-            }
-            if let Some(a) = d.application.approach.as_deref() {
-                text.push_str(a);
-            }
-            let sim = lexical_similarity(cluster_features, &feature_set(&text));
+            let sim = lexical_similarity(cluster_features, &digest_feature_set(d));
             (directly_cited, sim, *seq, d)
         })
         .filter(|(cited, sim, _, _)| *cited || *sim >= 0.12)
@@ -712,6 +745,9 @@ pub(super) fn build_refined_atom_draft(
     }
     let mut value: evertrace_domain::semantic::AtomValue = refined.value.clone().into();
     normalize_atom_value(&mut value);
+    if !super::text_guard::validate_atom_value_quality(&value) {
+        return None;
+    }
     let applicability_expr = refined
         .applicability_expr
         .clone()
@@ -762,6 +798,9 @@ pub(super) fn build_refined_procedure_draft(
         support_revision_refs: base.support_revision_refs.clone(),
     };
     normalize_procedure_draft(&mut draft);
+    if !super::text_guard::validate_procedure_content_quality(&draft) {
+        return None;
+    }
     draft.validate().ok()?;
     Some(draft)
 }

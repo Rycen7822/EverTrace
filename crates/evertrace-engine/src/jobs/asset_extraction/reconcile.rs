@@ -215,30 +215,27 @@ impl EmitCtx<'_> {
         updated_payload: Option<ProposalPayload>,
         evidence_digests: &[String],
         new_source_refs: &[String],
-    ) -> bool {
-        let Some(existing) = self.view.proposals.get(&proposal_id) else {
-            return false;
-        };
-        let Some(mut next) = build_pending_reconcile_successor(
+    ) -> Option<RevisionId> {
+        let existing = self.view.proposals.get(&proposal_id)?;
+        let mut next = build_pending_reconcile_successor(
             existing,
             updated_payload,
             evidence_digests,
             new_source_refs,
             self.occurred_at_us,
             self.algorithm_revision,
-        ) else {
-            return false;
-        };
+        )?;
         let base_atom = next
             .base_revision_id
             .and_then(|id| self.view.atom_revisions.get(&id));
         match self.deletion_admission.classify_proposal(&next, base_atom) {
             Ok(ObjectDeletionCandidateAdmission::Clear) => {}
-            Ok(ObjectDeletionCandidateAdmission::FixedSuppression) | Err(_) => return false,
+            Ok(ObjectDeletionCandidateAdmission::FixedSuppression) | Err(_) => return None,
             Ok(ObjectDeletionCandidateAdmission::HistoricalConflict { .. }) => {
                 next.eligibility = ProposalEligibility::ManualRequired;
             }
         }
+        let rev_id = next.proposal_revision_id;
         events.push(system_event(
             self.occurred_at_us,
             self.scope,
@@ -246,7 +243,7 @@ impl EmitCtx<'_> {
             self.algorithm_revision,
             JournalPayload::RevisionProposalRecorded(Box::new(next)),
         ));
-        true
+        Some(rev_id)
     }
 }
 
@@ -823,7 +820,7 @@ pub(crate) fn build_pending_reconcile_successor(
 ) -> Option<RevisionProposal> {
     if !matches!(
         existing.status,
-        ProposalStatus::Pending | ProposalStatus::Validating
+        ProposalStatus::Pending | ProposalStatus::Validating | ProposalStatus::Deferred
     ) || existing.created_by != ProposalCreatedBy::Agent
         || occurred_at_us < existing.created_at_us
     {
@@ -832,6 +829,11 @@ pub(crate) fn build_pending_reconcile_successor(
     let mut next = existing.clone();
     next.proposal_revision_id = RevisionId::new_v7();
     next.parent_proposal_revision_id = Some(existing.proposal_revision_id);
+    if existing.status == ProposalStatus::Deferred {
+        next.status = ProposalStatus::Pending;
+        next.waiting_on.clear();
+        next.reviewed_at_us = None;
+    }
     next.created_at_us = occurred_at_us;
     next.eligibility = ProposalEligibility::ManualRequired;
     next.review_reason = Some(review_reason.into());
@@ -893,6 +895,7 @@ fn resolve_mutable_target<'a>(
     Some((tid, cand))
 }
 
+#[allow(clippy::type_complexity)]
 pub(super) fn apply_reconcile_plan(
     ctx: &EmitCtx<'_>,
     drafts: Vec<PreparedDraft>,
@@ -900,7 +903,12 @@ pub(super) fn apply_reconcile_plan(
     ops: &[AssetReconcileOp],
     reconcile_failed: bool,
     episode_time_us: i64,
-) -> (Vec<JournalEventDraft>, usize, Vec<AtomId>) {
+) -> (
+    Vec<JournalEventDraft>,
+    usize,
+    Vec<AtomId>,
+    Vec<(RevisionProposalId, RevisionId)>,
+) {
     let mut op_by_idx: BTreeMap<usize, &AssetReconcileOp> = BTreeMap::new();
     for op in ops {
         op_by_idx.entry(op.draft_idx).or_insert(op);
@@ -909,6 +917,7 @@ pub(super) fn apply_reconcile_plan(
     let mut events = Vec::new();
     let mut applied_count = 0_usize;
     let mut corroborated_atoms = Vec::new();
+    let mut corroborated_proposals = Vec::new();
     let mut used_targets: BTreeSet<String> = BTreeSet::new();
     let mut emitted_features: Vec<(&'static str, BTreeSet<String>)> = Vec::new();
 
@@ -945,13 +954,14 @@ pub(super) fn apply_reconcile_plan(
                 {
                     match &cand.target {
                         CandidateTarget::PendingProposal(existing) => {
-                            if ctx.emit_pending_successor(
+                            if let Some(next_rev) = ctx.emit_pending_successor(
                                 &mut events,
                                 existing.proposal_id,
                                 None,
                                 &ctx.evidence_digests,
                                 &[],
                             ) {
+                                corroborated_proposals.push((existing.proposal_id, next_rev));
                                 used_targets.insert(tid.to_owned());
                                 applied_count += 1;
                             }
@@ -977,7 +987,14 @@ pub(super) fn apply_reconcile_plan(
                     corroborated_atoms.push(atom.atom_id);
                 }
                 let merged_value = op.and_then(|item| item.merged_value.as_ref());
-                if apply_update(ctx, &mut events, &cand.target, draft, merged_value) {
+                if apply_update(
+                    ctx,
+                    &mut events,
+                    &cand.target,
+                    draft,
+                    merged_value,
+                    &mut corroborated_proposals,
+                ) {
                     used_targets.insert(tid.to_owned());
                     emitted_features.push((draft_kind, draft_features));
                     applied_count += 1;
@@ -1009,18 +1026,45 @@ pub(super) fn apply_reconcile_plan(
         }
     }
 
-    (events, applied_count, corroborated_atoms)
+    (
+        events,
+        applied_count,
+        corroborated_atoms,
+        corroborated_proposals,
+    )
 }
 
-fn apply_merged_atom_value(draft: &mut PreparedDraft, merged_value: Option<&ProviderAtomValue>) {
+fn apply_merged_atom_value(
+    draft: &mut PreparedDraft,
+    merged_value: Option<&ProviderAtomValue>,
+) -> bool {
     let Some(merged) = merged_value else {
-        return;
+        return true;
     };
     let mut candidate: AtomValue = merged.clone().into();
     normalize_atom_value(&mut candidate);
-    if candidate.validate().is_ok() {
-        let PreparedDraft::Atom { draft, .. } = draft;
-        draft.value = candidate;
+    if !super::super::text_guard::validate_atom_value_quality(&candidate)
+        || candidate.validate().is_err()
+    {
+        return false;
+    }
+    let PreparedDraft::Atom { draft, .. } = draft;
+    draft.value = candidate;
+    true
+}
+
+fn existing_atom_value(target: &CandidateTarget) -> Option<&AtomValue> {
+    match target {
+        CandidateTarget::ActiveAtom(atom) => Some(&atom.value),
+        CandidateTarget::PendingProposal(proposal) => match &proposal.payload {
+            ProposalPayload::Atom(pl) => match pl.as_ref() {
+                AtomProposalPayload::Create { draft } | AtomProposalPayload::Replace { draft } => {
+                    Some(&draft.value)
+                }
+                _ => None,
+            },
+            _ => None,
+        },
     }
 }
 
@@ -1030,20 +1074,42 @@ fn apply_update(
     target: &CandidateTarget,
     mut draft: PreparedDraft,
     merged_value: Option<&ProviderAtomValue>,
+    corroborated_proposals: &mut Vec<(RevisionProposalId, RevisionId)>,
 ) -> bool {
-    apply_merged_atom_value(&mut draft, merged_value);
+    if !apply_merged_atom_value(&mut draft, merged_value) {
+        return false;
+    }
+    let PreparedDraft::Atom { draft: atom_d, .. } = &draft;
+    if !super::super::text_guard::validate_atom_value_quality(&atom_d.value) {
+        return false;
+    }
+    if existing_atom_value(target).is_some_and(|old| {
+        super::super::text_guard::atom_refine_strips_all_anchors(old, &atom_d.value)
+    }) {
+        tracing::warn!(
+            target: "evertrace_lifecycle",
+            job_kind = ctx.algorithm_revision,
+            "rejected anchor-stripping asset reconcile update"
+        );
+        return false;
+    }
     match (target, draft) {
         (CandidateTarget::PendingProposal(existing), draft) => {
             let Some((next_pl, refs)) = replace_pending_payload(&existing.payload, draft) else {
                 return false;
             };
-            ctx.emit_pending_successor(
+            if let Some(next_rev) = ctx.emit_pending_successor(
                 events,
                 existing.proposal_id,
                 Some(next_pl),
                 &ctx.evidence_digests,
                 &refs,
-            )
+            ) {
+                corroborated_proposals.push((existing.proposal_id, next_rev));
+                true
+            } else {
+                false
+            }
         }
         (
             CandidateTarget::ActiveAtom(atom),

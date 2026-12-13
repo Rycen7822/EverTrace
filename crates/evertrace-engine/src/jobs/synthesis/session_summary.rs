@@ -60,6 +60,7 @@ const MAX_APPROACH_BYTES: usize = 16 * 1024;
 const MAX_DELTA_VALUE_BYTES: usize = 8 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_DELTA_ITEMS: usize = 64;
+const AGENT_ONLY_MAX_OUTCOME_SCORE: u8 = 59;
 
 #[derive(Clone, Debug)]
 struct TrajectoryEntry {
@@ -68,6 +69,7 @@ struct TrajectoryEntry {
     event_time_us: i64,
     text: String,
     is_other_role: bool,
+    has_objective_grounding: bool,
 }
 
 struct PreparedSessionEpisode {
@@ -105,6 +107,7 @@ fn collect_session_episode(
         reference: String,
         role: SynthesisRole,
         is_other_role: bool,
+        has_objective_grounding: bool,
         text: String,
     }
 
@@ -121,6 +124,15 @@ fn collect_session_episode(
         } else {
             receipt.recorded_at_us
         };
+        let obs_is_objective = current
+            .source_observation(receipt.source_observation_id)
+            .is_some_and(|(obs, _)| {
+                matches!(
+                    obs.source_role,
+                    evertrace_domain::evidence::SourceRole::Tool
+                        | evertrace_domain::evidence::SourceRole::Host
+                ) && obs.content_trust == evertrace_domain::evidence::ContentTrust::Observed
+            });
         raw_entries.push(RawEntry {
             source_instance_id: receipt.source_instance_id.clone(),
             source_revision: receipt.source_revision.clone(),
@@ -132,6 +144,7 @@ fn collect_session_episode(
             role,
             is_other_role: receipt.observation_role
                 == evertrace_domain::evidence::ObservationRole::Other,
+            has_objective_grounding: role == SynthesisRole::ToolResult || obs_is_objective,
             text,
         });
     })?;
@@ -160,6 +173,8 @@ fn collect_session_episode(
                     event_time_us: entry.event_time_us,
                     text: entry.text,
                     is_other_role: entry.is_other_role,
+                    has_objective_grounding: prev.has_objective_grounding
+                        || entry.has_objective_grounding,
                 };
             }
             continue;
@@ -170,6 +185,7 @@ fn collect_session_episode(
             event_time_us: entry.event_time_us,
             text: entry.text,
             is_other_role: entry.is_other_role,
+            has_objective_grounding: entry.has_objective_grounding,
         });
     }
     let selected_direct_refs =
@@ -949,6 +965,21 @@ fn materialize_single_hop_candidates(
     candidates
 }
 
+fn has_external_outcome_signal(entries: &[TrajectoryEntry]) -> bool {
+    let mut saw_agent_action = false;
+    for entry in entries {
+        if entry.has_objective_grounding || entry.role == SynthesisRole::ToolResult {
+            return true;
+        }
+        match entry.role {
+            SynthesisRole::Assistant | SynthesisRole::ToolCall => saw_agent_action = true,
+            SynthesisRole::User if saw_agent_action => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_episode_summary(
     summary: ProviderEpisodeSummary,
@@ -971,7 +1002,22 @@ fn materialize_episode_summary(
         .as_deref()
         .map(|v| sanitize_multiline(v, MAX_TEXT_BYTES))
         .filter(|v| !v.is_empty());
-    let outcome_score = summary.outcome_score.map(|s| s.min(100));
+    let raw_outcome_score = summary.outcome_score.map(|s| s.min(100));
+    let outcome_score = if has_external_outcome_signal(entries) {
+        raw_outcome_score
+    } else {
+        raw_outcome_score.map(|score| {
+            if score > AGENT_ONLY_MAX_OUTCOME_SCORE {
+                tracing::debug!(
+                    target: "evertrace_lifecycle",
+                    raw_score = score,
+                    capped_score = AGENT_ONLY_MAX_OUTCOME_SCORE,
+                    "capped agent-only L1 outcome_score without tool/host or post-action user signal"
+                );
+            }
+            score.min(AGENT_ONLY_MAX_OUTCOME_SCORE)
+        })
+    };
     let has_user_correction = summary.has_user_correction && user_message_count >= 2;
     let has_exploration = summary.has_exploration || tool_call_rounds > 20;
 
@@ -1596,6 +1642,7 @@ mod tests {
             event_time_us: 1_796_469_600_000_000,
             text: text.into(),
             is_other_role: matches!(role, SynthesisRole::ToolCall | SynthesisRole::ToolResult),
+            has_objective_grounding: role == SynthesisRole::ToolResult,
         }
     }
 
@@ -1861,10 +1908,8 @@ mod tests {
         assert!(refs.contains(&"obs:0299".to_owned()));
     }
 
-    #[test]
-    fn single_hop_materializes_evidence_indices_candidates_and_touched_artifacts() {
-        let repo_id = evertrace_domain::ids::RepositoryId::new_v7();
-        let episode = WorkEpisode {
+    fn sample_episode(repo_id: evertrace_domain::ids::RepositoryId) -> WorkEpisode {
+        WorkEpisode {
             episode_id: evertrace_domain::ids::WorkEpisodeId::new_v7(),
             revision_id: RevisionId::new_v7(),
             predecessor_revision_id: None,
@@ -1918,7 +1963,13 @@ mod tests {
             work_artifact_refs: Vec::new(),
             semantic_digest_refs: Vec::new(),
             source_observation_refs: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn single_hop_materializes_evidence_indices_candidates_and_touched_artifacts() {
+        let repo_id = evertrace_domain::ids::RepositoryId::new_v7();
+        let episode = sample_episode(repo_id);
         let entries = vec![
             entry(
                 SynthesisRole::User,
@@ -2018,5 +2069,76 @@ mod tests {
             panic!("expected create payload");
         };
         assert_eq!(draft.evidence_refs, vec!["obs:0001", "obs:0004"]);
+        assert_eq!(app.outcome_score, Some(95));
+    }
+
+    #[test]
+    fn outcome_score_caps_agent_only_episodes_and_allows_external_confirmation() {
+        let episode = sample_episode(evertrace_domain::ids::RepositoryId::new_v7());
+        let make_summary = |score: u8| {
+            crate::provider::parse_episode_summary_output(&format!(
+                concat!(
+                    r#"{{"approach":"edited retry","key_insight":"fixed retry","#,
+                    r#""outcome_score":{},"has_exploration":false,"has_user_correction":false,"#,
+                    r#""decision_delta":[],"failed_routes":[],"outcome_delta":[],"open_loops":[],"#,
+                    r#""resolved_items":[],"progress_delta":[],"omissions":[],"#,
+                    r#""completeness":"complete","atoms":[]}}"#,
+                ),
+                score,
+            ))
+            .unwrap()
+        };
+
+        // Initial user prompt + assistant self-claim only -> capped at 59.
+        let agent_only = vec![
+            entry(SynthesisRole::User, "Fix the retry bug", "obs:1"),
+            entry(
+                SynthesisRole::Assistant,
+                "Done! Everything passes.",
+                "obs:2",
+            ),
+        ];
+        let capped = materialize_episode_summary(
+            make_summary(95),
+            &episode,
+            &agent_only,
+            &["obs:1".into(), "obs:2".into()],
+            1,
+            0,
+            10_000,
+            None,
+        );
+        assert_eq!(capped.outcome_score, Some(AGENT_ONLY_MAX_OUTCOME_SCORE));
+
+        // Low score stays untouched (never inflated).
+        let low = materialize_episode_summary(
+            make_summary(35),
+            &episode,
+            &agent_only,
+            &["obs:1".into(), "obs:2".into()],
+            1,
+            0,
+            10_000,
+            None,
+        );
+        assert_eq!(low.outcome_score, Some(35));
+
+        // Post-action user confirmation unlocks full score.
+        let user_confirmed = vec![
+            entry(SynthesisRole::User, "Fix the retry bug", "obs:1"),
+            entry(SynthesisRole::Assistant, "Updated retry logic.", "obs:2"),
+            entry(SynthesisRole::User, "Looks great, confirmed!", "obs:3"),
+        ];
+        let confirmed = materialize_episode_summary(
+            make_summary(92),
+            &episode,
+            &user_confirmed,
+            &["obs:1".into(), "obs:2".into(), "obs:3".into()],
+            2,
+            0,
+            10_000,
+            None,
+        );
+        assert_eq!(confirmed.outcome_score, Some(92));
     }
 }

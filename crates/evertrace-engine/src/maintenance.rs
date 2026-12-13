@@ -3334,7 +3334,6 @@ impl BackgroundScheduler {
         let job_for_exec = job.clone();
         let spent_usage =
             std::sync::Mutex::new(evertrace_domain::semantic::DerivationQuotaUsage::default());
-        let dormant_ids = self.vitality.as_ref().map(|v| v.overlay().dormant_ids);
         let execution = tokio::time::timeout(
             timeout_budget,
             crate::jobs::deep_dream::execute(
@@ -3345,7 +3344,7 @@ impl BackgroundScheduler {
                 &job_for_exec,
                 remaining_calls,
                 &spent_usage,
-                dormant_ids.as_ref(),
+                self.vitality.as_deref(),
                 |refs| {
                     let check_job = job_for_exec.clone();
                     async move {
@@ -3390,10 +3389,14 @@ impl BackgroundScheduler {
                 return self.finish_failed_llm_job(&job, stale).await;
             }
         };
-        let ignored_proposals = outcome.ignored_proposals;
-        let progress = self.commit_source_synthesis(&job, outcome.command).await?;
+        let crate::jobs::deep_dream::DeepDreamExecutionOutcome {
+            command,
+            ignored_proposals,
+            revived_proposals,
+            negative_pairs,
+        } = outcome;
+        let progress = self.commit_source_synthesis(&job, command).await?;
         if progress.completed > 0
-            && !ignored_proposals.is_empty()
             && let Some(vitality) = &self.vitality
             && let Ok(now) = now_us()
         {
@@ -3403,6 +3406,16 @@ impl BackgroundScheduler {
                     revision_id.to_string(),
                     now,
                 );
+            }
+            for (proposal_id, revision_id) in revived_proposals {
+                let _ = vitality.record_proposal_recurrence(
+                    proposal_id.to_string(),
+                    revision_id.to_string(),
+                    now,
+                );
+            }
+            if !negative_pairs.is_empty() {
+                let _ = vitality.record_negative_pairs(negative_pairs, now);
             }
         }
         Ok(progress)
@@ -3489,18 +3502,6 @@ impl BackgroundScheduler {
             ),
         )
         .await;
-        let execution = execution.map(|res| {
-            res.map(|(command, input_tokens, output_tokens, wall_time_us)| {
-                crate::jobs::asset_extraction::AssetExtractionOutcome {
-                    command,
-                    input_tokens,
-                    output_tokens,
-                    calls: 1,
-                    wall_time_us,
-                    corroborated_atoms: Vec::new(),
-                }
-            })
-        });
         self.commit_asset_extraction_execution(&job, execution)
             .await
     }
@@ -3523,6 +3524,7 @@ impl BackgroundScheduler {
             calls,
             wall_time_us,
             corroborated_atoms,
+            corroborated_proposals,
         } = match result {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(crate::semantic::SemanticServiceError::Store(_))) => {
@@ -3548,14 +3550,22 @@ impl BackgroundScheduler {
         }
         let progress = self.commit_source_synthesis(job, command).await?;
         if progress.completed > 0
-            && !corroborated_atoms.is_empty()
             && let Some(vitality) = &self.vitality
             && let Ok(now) = now_us()
         {
-            let keys = corroborated_atoms
-                .into_iter()
-                .map(|id| (evertrace_store::VitalityObjectKind::Atom, id.to_string()));
-            let _ = vitality.record_corroboration(keys, now);
+            if !corroborated_atoms.is_empty() {
+                let keys = corroborated_atoms
+                    .into_iter()
+                    .map(|id| (evertrace_store::VitalityObjectKind::Atom, id.to_string()));
+                let _ = vitality.record_corroboration(keys, now);
+            }
+            for (proposal_id, revision_id) in corroborated_proposals {
+                let _ = vitality.record_proposal_recurrence(
+                    proposal_id.to_string(),
+                    revision_id.to_string(),
+                    now,
+                );
+            }
         }
         Ok(progress)
     }

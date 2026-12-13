@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 
 use evertrace_domain::{
     config::DreamingConfig,
@@ -47,6 +48,7 @@ pub struct MechanicalForgettingPlan {
     pub vitality_updates: Vec<(VitalityKey, VitalityEntry)>,
     pub vitality_prune: Vec<VitalityKey>,
     pub proposal_audit_prune: Vec<String>,
+    pub live_negative_pair_ids: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -96,7 +98,7 @@ pub fn evaluate_mechanical_forgetting(
     let deletions =
         ObjectDeletionCurrentView::from_rows(snapshot.frontier(), snapshot.other_rows().iter())?;
 
-    let (active_core_atoms, terminal_tasks, closed_worktrees, defer_counts) =
+    let (active_core_atoms, terminal_tasks, closed_worktrees, deferred_timestamps) =
         collect_auxiliary_state(snapshot, &semantic)?;
     let existing = vitality.entries_snapshot();
 
@@ -108,7 +110,7 @@ pub fn evaluate_mechanical_forgetting(
     // 1. Agent Pending/Deferred proposal expiry (standard journal Rejected, no non-resurrection guard).
     let mut open_proposal_ids = BTreeSet::new();
     for proposal in semantic.proposals.values() {
-        if proposal.status.is_open() {
+        if proposal.status.is_open() || proposal.status == ProposalStatus::Deferred {
             open_proposal_ids.insert(proposal.proposal_id.to_string());
         }
         if plan.proposal_events.len() >= MAX_PROPOSAL_EXPIRATIONS_PER_SWEEP {
@@ -123,15 +125,20 @@ pub fn evaluate_mechanical_forgetting(
         {
             continue;
         }
-        let deferred_times = defer_counts
-            .get(&proposal.proposal_id)
-            .copied()
-            .unwrap_or(0);
-        let ignored_times = usize::from(vitality.proposal_ignore_count(
+        let audit = vitality.proposal_audit_info(
             &proposal.proposal_id.to_string(),
             &proposal.proposal_revision_id.to_string(),
-        ));
-        let age_us = now_us.saturating_sub(proposal.created_at_us);
+        );
+        let deferred_times = deferred_timestamps
+            .get(&proposal.proposal_id)
+            .map_or(0, |revs| {
+                revs.values()
+                    .filter(|&&created_at_us| created_at_us > audit.last_recurred_at_us)
+                    .count()
+            });
+        let ignored_times = usize::from(audit.ignore_count);
+        let effective_created_at = proposal.created_at_us.max(audit.last_recurred_at_us);
+        let age_us = now_us.saturating_sub(effective_created_at);
         let reason = if deferred_times >= max_defers || ignored_times >= max_defers {
             Some(MECHANICAL_FORGETTING_DEFERRED_LIMIT_REASON)
         } else if age_us >= proposal_expire_us {
@@ -371,10 +378,23 @@ pub fn evaluate_mechanical_forgetting(
     }
     for proposal in semantic.proposals.values() {
         let id = proposal.proposal_id.to_string();
-        if !open_proposal_ids.contains(&id)
-            && vitality.proposal_ignore_count(&id, &proposal.proposal_revision_id.to_string()) > 0
-        {
+        if !open_proposal_ids.contains(&id) && vitality.has_proposal_audit(&id) {
             plan.proposal_audit_prune.push(id);
+        }
+    }
+
+    plan.live_negative_pair_ids = open_proposal_ids;
+    for atom in semantic.atoms.values() {
+        if atom.lifecycle_status == AtomLifecycleStatus::Active {
+            plan.live_negative_pair_ids.insert(atom.atom_id.to_string());
+        }
+    }
+    for rev_str in usage.searchable_procedure_revisions(true) {
+        if let Ok(rev) = RevisionId::from_str(&rev_str)
+            && let Some(proc_rev) = usage.current_procedure_by_revision(rev)
+        {
+            plan.live_negative_pair_ids
+                .insert(proc_rev.procedure_id.to_string());
         }
     }
 
@@ -419,6 +439,7 @@ pub async fn run_mechanical_forgetting(
         plan.proposal_audit_prune,
         now_us,
     )?;
+    let _ = vitality.prune_negative_pairs_not_in(&plan.live_negative_pair_ids);
     vitality.note_frontier(snapshot.frontier());
 
     Ok(MechanicalForgettingRunOutcome {
@@ -498,7 +519,7 @@ fn collect_auxiliary_state(
         BTreeSet<AtomId>,
         BTreeMap<TaskId, i64>,
         BTreeMap<WorktreeId, i64>,
-        BTreeMap<RevisionProposalId, usize>,
+        BTreeMap<RevisionProposalId, BTreeMap<RevisionId, i64>>,
     ),
     StoreError,
 > {
@@ -508,7 +529,8 @@ fn collect_auxiliary_state(
         WorktreeId,
         (u64, evertrace_domain::repository::WorktreeInstance),
     > = BTreeMap::new();
-    let mut deferred_revs: BTreeMap<RevisionProposalId, BTreeSet<RevisionId>> = BTreeMap::new();
+    let mut deferred_revs: BTreeMap<RevisionProposalId, BTreeMap<RevisionId, i64>> =
+        BTreeMap::new();
 
     for row in snapshot.other_data_rows() {
         let Some(payload_json) = row.payload_json.as_deref() else {
@@ -551,7 +573,7 @@ fn collect_auxiliary_state(
                 deferred_revs
                     .entry(proposal.proposal_id)
                     .or_default()
-                    .insert(proposal.proposal_revision_id);
+                    .insert(proposal.proposal_revision_id, proposal.created_at_us);
             }
             _ => {}
         }
@@ -590,16 +612,11 @@ fn collect_auxiliary_state(
         }
     }
 
-    let defer_counts = deferred_revs
-        .into_iter()
-        .map(|(id, revs)| (id, revs.len()))
-        .collect();
-
     Ok((
         active_core_atoms,
         terminal_tasks,
         closed_worktrees,
-        defer_counts,
+        deferred_revs,
     ))
 }
 
@@ -1411,5 +1428,100 @@ mod tests {
             .collect();
         assert!(!expired.contains(&explicit_prop.proposal_id));
         assert!(expired.contains(&bg_prop.proposal_id));
+    }
+
+    #[test]
+    fn proposal_recurrence_resets_defer_ignore_and_age_decay() {
+        let now = 100 * DAY_US;
+        let repo = RepositoryId::new_v7();
+        let pending = make_proposal(
+            repo,
+            ProposalCreatedBy::Agent,
+            ProposalStatus::Pending,
+            now - 26 * DAY_US,
+        );
+        let mut def1 = pending.clone();
+        def1.proposal_revision_id = RevisionId::new_v7();
+        def1.parent_proposal_revision_id = Some(pending.proposal_revision_id);
+        def1.status = ProposalStatus::Deferred;
+        def1.waiting_on = vec![ProposalWaitingOn::NewEvidence];
+        def1.created_at_us = now - 25 * DAY_US;
+        def1.reviewed_at_us = Some(now - 25 * DAY_US);
+        def1.review_reason = Some("deep_dream_v1".into());
+        pending.validate_successor(&def1).unwrap();
+
+        let mut mid = def1.clone();
+        mid.proposal_revision_id = RevisionId::new_v7();
+        mid.parent_proposal_revision_id = Some(def1.proposal_revision_id);
+        mid.status = ProposalStatus::Pending;
+        mid.waiting_on.clear();
+        mid.reviewed_at_us = None;
+        mid.created_at_us = now - 22 * DAY_US;
+        mid.evidence_refs.push("sdig:mid".into());
+        mid.fingerprint = mid.recompute_fingerprint().unwrap();
+        def1.validate_successor(&mid).unwrap();
+
+        let mut def2 = mid.clone();
+        def2.proposal_revision_id = RevisionId::new_v7();
+        def2.parent_proposal_revision_id = Some(mid.proposal_revision_id);
+        def2.status = ProposalStatus::Deferred;
+        def2.waiting_on = vec![ProposalWaitingOn::NewEvidence];
+        def2.created_at_us = now - 20 * DAY_US;
+        def2.reviewed_at_us = Some(now - 20 * DAY_US);
+        def2.review_reason = Some("deep_dream_v1".into());
+        mid.validate_successor(&def2).unwrap();
+
+        let mut rows = Vec::new();
+        for (idx, p) in [&pending, &def1, &mid, &def2].into_iter().enumerate() {
+            rows.push(ObjectRow {
+                row_id: format!("object:revision_proposal:{}", p.proposal_revision_id),
+                row_class: Some(ObjectRowClass::Object),
+                object_family: Some(ObjectFamily::RevisionProposal),
+                object_kind: Some("revision_proposal_revision".into()),
+                object_id: Some(p.proposal_id.to_string()),
+                current_revision_id: Some(p.proposal_revision_id.to_string()),
+                repository_id: Some(repo.to_string()),
+                source_event_seq: (idx as u64) + 1,
+                projection_generation: 1,
+                payload_json: Some(
+                    serde_json::to_string(&JournalPayload::RevisionProposalRecorded(Box::new(
+                        p.clone(),
+                    )))
+                    .unwrap()
+                    .into(),
+                ),
+                ..ObjectRow::default()
+            });
+        }
+        let snapshot = CurrentFacts::try_from(ProjectionSnapshot { frontier: 4, rows }).unwrap();
+        let dir = TempDirGuard::new();
+        let vitality = VitalityStore::open(&dir.0, (1, 1), 4).unwrap();
+        let dreaming = DreamingConfig {
+            forgetting_proposal_max_defers: 2,
+            ..DreamingConfig::default()
+        };
+
+        // Before recurrence: 2 historical defers and >14d age trigger expiry.
+        let before =
+            evaluate_mechanical_forgetting(&snapshot, &dreaming, &vitality, [1; 32], now).unwrap();
+        assert_eq!(before.proposal_events.len(), 1);
+
+        // Recording recurrence at now - 2 days resets age, ignore count, and historical defers.
+        vitality
+            .record_proposal_recurrence(
+                pending.proposal_id.to_string(),
+                def2.proposal_revision_id.to_string(),
+                now - 2 * DAY_US,
+            )
+            .unwrap();
+        let after =
+            evaluate_mechanical_forgetting(&snapshot, &dreaming, &vitality, [1; 32], now).unwrap();
+        assert!(after.proposal_events.is_empty());
+        assert!(
+            !after
+                .proposal_audit_prune
+                .contains(&pending.proposal_id.to_string()),
+            "deferred proposal audit record must not be pruned while still active/deferred"
+        );
     }
 }

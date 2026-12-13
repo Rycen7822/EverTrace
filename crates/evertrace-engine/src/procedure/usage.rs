@@ -111,6 +111,39 @@ pub struct ProcedureUsageCurrentView {
     >,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ProcedureUsageFeedbackSummary {
+    pub publication_state: Option<&'static str>,
+    pub routed_count: u32,
+    pub executed_count: u32,
+    pub positive_count: u32,
+    pub negative_pending_count: u32,
+    pub negative_upheld_count: u32,
+    pub ineffective_count: u32,
+    pub harmful_count: u32,
+    pub quarantined_contexts: u32,
+    pub latest_negative_seq: u64,
+}
+
+impl ProcedureUsageFeedbackSummary {
+    pub(crate) const fn has_active_negative_signal(&self) -> bool {
+        self.negative_pending_count > 0
+            || self.negative_upheld_count > 0
+            || self.quarantined_contexts > 0
+    }
+}
+
+fn publication_state_label(state: ProcedurePublicationState) -> &'static str {
+    match state {
+        ProcedurePublicationState::ActiveProbationary => "active_probationary",
+        ProcedurePublicationState::ReviewHold => "review_hold",
+        ProcedurePublicationState::ActiveStable => "active_stable",
+        ProcedurePublicationState::Suspended => "suspended",
+        ProcedurePublicationState::RolledBack => "rolled_back",
+        ProcedurePublicationState::Superseded => "superseded",
+    }
+}
+
 impl ProcedureUsageCurrentView {
     fn compile_relative_context(
         &self,
@@ -742,6 +775,81 @@ impl ProcedureUsageCurrentView {
             out.push((revision.clone(), last_exec_us, executed, positive));
         }
         out
+    }
+
+    pub(crate) fn usage_feedback_for_revision(
+        &self,
+        revision_id: RevisionId,
+    ) -> Option<ProcedureUsageFeedbackSummary> {
+        use evertrace_domain::procedure::{
+            ProcedureNegativeLevel, ProcedureNegativeReviewStatus, ProcedureTruth,
+            ProcedureUsageStage,
+        };
+        let mut summary = ProcedureUsageFeedbackSummary {
+            publication_state: self
+                .publications
+                .get(&revision_id)
+                .map(|(ev, _)| publication_state_label(ev.to_state)),
+            ..ProcedureUsageFeedbackSummary::default()
+        };
+        for usage in self.usages.values() {
+            if usage.procedure_revision_id != revision_id {
+                continue;
+            }
+            summary.routed_count = summary.routed_count.saturating_add(1);
+            if usage.stage >= ProcedureUsageStage::Action {
+                summary.executed_count = summary.executed_count.saturating_add(1);
+            }
+            if usage.outcome_supported == ProcedureTruth::True {
+                summary.positive_count = summary.positive_count.saturating_add(1);
+            }
+        }
+        for neg in self.negatives.values() {
+            if neg.procedure_revision_id != revision_id {
+                continue;
+            }
+            let status = self
+                .negative_reviews
+                .get(&neg.negative_evidence_id)
+                .map(|review| review.status);
+            match status {
+                None | Some(ProcedureNegativeReviewStatus::Pending) => {
+                    summary.negative_pending_count =
+                        summary.negative_pending_count.saturating_add(1);
+                }
+                Some(ProcedureNegativeReviewStatus::Upheld) => {
+                    summary.negative_upheld_count = summary.negative_upheld_count.saturating_add(1);
+                }
+                Some(
+                    ProcedureNegativeReviewStatus::Dismissed
+                    | ProcedureNegativeReviewStatus::Superseded,
+                ) => continue,
+            }
+            if neg.level == ProcedureNegativeLevel::Ineffective {
+                summary.ineffective_count = summary.ineffective_count.saturating_add(1);
+            } else {
+                summary.harmful_count = summary.harmful_count.saturating_add(1);
+            }
+            let neg_seq = self
+                .negative_seqs
+                .get(&neg.negative_evidence_id)
+                .copied()
+                .unwrap_or(0);
+            let rev_seq = self
+                .negative_review_seqs
+                .get(&neg.negative_evidence_id)
+                .copied()
+                .unwrap_or(0);
+            summary.latest_negative_seq = summary.latest_negative_seq.max(neg_seq).max(rev_seq);
+        }
+        summary.quarantined_contexts = self
+            .quarantines
+            .get(&revision_id)
+            .map_or(0, |items| u32::try_from(items.len()).unwrap_or(u32::MAX));
+        let has_signal = summary.publication_state.is_some()
+            || summary.routed_count > 0
+            || summary.has_active_negative_signal();
+        has_signal.then_some(summary)
     }
 
     fn has_active_harm(&self, revision: RevisionId) -> bool {

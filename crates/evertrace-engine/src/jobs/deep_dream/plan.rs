@@ -200,7 +200,14 @@ fn collect_repo_activity(
             )
         ) {
             let seq = seq_by_rev.get(&rev.revision_id).copied().unwrap_or(1);
-            by_repo.entry(repo_id).or_default().record(seq);
+            let activity = by_repo.entry(repo_id).or_default();
+            activity.record(seq);
+            if let Some(summary) = usage.usage_feedback_for_revision(rev.revision_id)
+                && summary.has_active_negative_signal()
+                && summary.latest_negative_seq > seq
+            {
+                activity.record(summary.latest_negative_seq);
+            }
         }
     }
     by_repo

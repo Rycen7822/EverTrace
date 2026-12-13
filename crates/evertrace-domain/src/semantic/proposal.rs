@@ -2654,8 +2654,9 @@ impl RevisionProposal {
             return self.validate_procedure_review_successor(next);
         }
         if is_asset_reconcile_reason(next.review_reason.as_deref())
-            && next.status == self.status
-            && self.status.is_open()
+            && ((next.status == self.status && self.status.is_open())
+                || (self.status == ProposalStatus::Deferred
+                    && next.status == ProposalStatus::Pending))
         {
             return self.validate_asset_reconcile_successor(next);
         }
@@ -2876,16 +2877,23 @@ impl RevisionProposal {
             }
             _ => false,
         };
-        let has_delta = self.payload != next.payload
-            || is_strict_superset(&next.evidence_refs, &self.evidence_refs)
+        let is_deferred_revival =
+            self.status == ProposalStatus::Deferred && next.status == ProposalStatus::Pending;
+        let status_ok = (matches!(
+            self.status,
+            ProposalStatus::Pending | ProposalStatus::Validating
+        ) && next.status == self.status)
+            || (is_deferred_revival && next.waiting_on.is_empty());
+        let corroborated = is_strict_superset(&next.evidence_refs, &self.evidence_refs)
             || is_strict_superset(&next.source_cohort_refs, &self.source_cohort_refs);
+        let has_delta = if is_deferred_revival {
+            corroborated
+        } else {
+            self.payload != next.payload || corroborated
+        };
         if !compatible_payload
             || !has_delta
-            || !matches!(
-                self.status,
-                ProposalStatus::Pending | ProposalStatus::Validating
-            )
-            || next.status != self.status
+            || !status_ok
             || self.proposal_id != next.proposal_id
             || next.parent_proposal_revision_id != Some(self.proposal_revision_id)
             || self.proposal_revision_id == next.proposal_revision_id
@@ -3332,6 +3340,42 @@ mod asset_reconcile_tests {
             expired.reviewed_at_us = Some(3_000);
             assert!(base.validate_successor(&expired).is_ok());
         }
+
+        // Corroborated reconcile/deep_dream revival transitions Deferred back to Pending
+        // both with unchanged payload and with refined payload.
+        let mut revived = proc_deferred.clone();
+        revived.proposal_revision_id = RevisionId::new_v7();
+        revived.parent_proposal_revision_id = Some(proc_deferred.proposal_revision_id);
+        revived.status = ProposalStatus::Pending;
+        revived.waiting_on.clear();
+        revived.reviewed_at_us = None;
+        revived.review_reason = Some("deep_dream_v1".into());
+        revived.evidence_refs.push("sdig:recurred-2".into());
+        revived.fingerprint = revived.recompute_fingerprint().unwrap();
+        assert!(proc_deferred.validate_successor(&revived).is_ok());
+
+        let mut revived_refined = revived.clone();
+        revived_refined.proposal_revision_id = RevisionId::new_v7();
+        if let ProposalPayload::Procedure(pl) = &mut revived_refined.payload
+            && let ProcedureProposalPayload::Create { draft } = pl.as_mut()
+        {
+            draft.summary = "Refined recurring procedure summary after second digest".into();
+        }
+        revived_refined.fingerprint = revived_refined.recompute_fingerprint().unwrap();
+        assert!(proc_deferred.validate_successor(&revived_refined).is_ok());
+
+        // Uncorroborated Deferred -> Pending revival (no new evidence/cohort) must fail.
+        let mut uncorroborated = proc_deferred.clone();
+        uncorroborated.proposal_revision_id = RevisionId::new_v7();
+        uncorroborated.parent_proposal_revision_id = Some(proc_deferred.proposal_revision_id);
+        uncorroborated.status = ProposalStatus::Pending;
+        uncorroborated.waiting_on.clear();
+        uncorroborated.reviewed_at_us = None;
+        uncorroborated.review_reason = Some("deep_dream_v1".into());
+        assert_eq!(
+            proc_deferred.validate_successor(&uncorroborated),
+            Err(SemanticError::InvalidProposalSuccessor)
+        );
 
         // Mechanical forgetting cannot expire Deferred with an unapproved reason.
         let mut bad_reason = proc_deferred.clone();

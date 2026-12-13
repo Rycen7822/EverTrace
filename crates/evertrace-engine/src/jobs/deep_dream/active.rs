@@ -14,7 +14,8 @@ use evertrace_domain::{
     },
 };
 use evertrace_store::{
-    DurableJob, EventScope, JournalEventDraft, SemanticCurrentView, projections::CurrentFacts,
+    DurableJob, EventScope, JournalEventDraft, NegativePairEntry, SemanticCurrentView,
+    VitalityStore, projections::CurrentFacts,
 };
 
 use super::super::asset_extraction::{
@@ -26,14 +27,14 @@ use super::super::asset_extraction::{
 };
 use super::{
     ActiveRepoProcedure, KIND, build_refined_atom_draft, build_refined_procedure_draft,
-    collect_grounded_digests_and_snippets, deletion_admission_for_refs, group_indices,
-    procedure_content_from_draft, procedure_search_text, proposal_already_open_for_atom,
-    proposal_already_open_for_procedure,
+    collect_grounded_digests_and_snippets, deletion_admission_for_refs, digest_feature_set,
+    group_indices, procedure_content_from_draft, procedure_search_text,
+    proposal_already_open_for_atom, proposal_already_open_for_procedure, push_negative_pairs,
 };
 use crate::{
     provider::{
         DeepDreamActiveAction, DeepDreamActiveAssetItem, DeepDreamActiveInspectInput,
-        DeepDreamActiveInspectOutput, DeepDreamActiveOp,
+        DeepDreamActiveInspectOutput, DeepDreamActiveOp, ProcedureUsageFeedback,
     },
     semantic::SemanticServiceError,
 };
@@ -165,6 +166,30 @@ fn collect_stale_items<T: Clone, Id: Ord>(
         .collect()
 }
 
+#[derive(Default)]
+pub(super) struct ActiveRunState {
+    pub targeted_atoms: BTreeSet<AtomId>,
+    pub targeted_procs: BTreeSet<ProcedureId>,
+    pub negative_pairs: Vec<NegativePairEntry>,
+}
+
+fn atoms_overlap(a: &Atom, fa: &BTreeSet<String>, b: &Atom, fb: &BTreeSet<String>) -> bool {
+    a.kind == b.kind
+        && (a.scope.contains(&b.scope) || b.scope.contains(&a.scope))
+        && lexical_similarity(fa, fb) >= ACTIVE_ATOM_SIMILARITY
+}
+
+fn procs_overlap(
+    a: &ProcedureRevision,
+    fa: &BTreeSet<String>,
+    b: &ProcedureRevision,
+    fb: &BTreeSet<String>,
+) -> bool {
+    a.draft.kind == b.draft.kind
+        && (a.draft.scope.contains(&b.draft.scope) || b.draft.scope.contains(&a.draft.scope))
+        && lexical_similarity(fa, fb) >= ACTIVE_PROC_SIMILARITY
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_active_calls(
     snapshot: &CurrentFacts,
@@ -174,11 +199,12 @@ pub(super) fn prepare_active_calls(
     repo_id: RepositoryId,
     last_run_seq: u64,
     remaining_budget: usize,
-    dormant_ids: Option<&BTreeSet<String>>,
+    vitality: Option<&VitalityStore>,
 ) -> Vec<PreparedActiveCall> {
     if remaining_budget == 0 {
         return Vec::new();
     }
+    let dormant_ids = vitality.map(|v| v.overlay().dormant_ids);
     let mut atom_seq: BTreeMap<RevisionId, u64> = BTreeMap::new();
     for row in snapshot.other_data_rows() {
         if row.object_kind.as_deref() == Some("atom_revision")
@@ -194,17 +220,7 @@ pub(super) fn prepare_active_calls(
     let new_digests: Vec<(&SemanticDigest, BTreeSet<String>)> = digests
         .values()
         .filter(|(_, seq)| *seq > last_run_seq)
-        .map(|(d, _)| {
-            let mut txt = String::new();
-            if let Some(k) = d.application.key_insight.as_deref() {
-                txt.push_str(k);
-                txt.push(' ');
-            }
-            if let Some(a) = d.application.approach.as_deref() {
-                txt.push_str(a);
-            }
-            (d, feature_set(&txt))
-        })
+        .map(|(d, _)| (d, digest_feature_set(d)))
         .collect();
 
     let mut active_atoms: Vec<(Atom, u64, BTreeSet<String>)> = view
@@ -213,7 +229,9 @@ pub(super) fn prepare_active_calls(
         .filter(|atom| {
             atom.lifecycle_status == AtomLifecycleStatus::Active
                 && atom_scope_repo(&atom.scope) == Some(repo_id)
-                && !dormant_ids.is_some_and(|ids| ids.contains(&atom.atom_id.to_string()))
+                && !dormant_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&atom.atom_id.to_string()))
                 && !view
                     .proposals
                     .values()
@@ -230,7 +248,9 @@ pub(super) fn prepare_active_calls(
     let mut active_proc_list: Vec<(ProcedureRevision, u64, BTreeSet<String>)> = active_procs
         .values()
         .filter(|active| {
-            !dormant_ids.is_some_and(|ids| ids.contains(&active.revision.procedure_id.to_string()))
+            !dormant_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&active.revision.procedure_id.to_string()))
                 && !view
                     .proposals
                     .values()
@@ -250,9 +270,16 @@ pub(super) fn prepare_active_calls(
         last_run_seq,
         has_new_digests,
         |a, b| {
-            a.0.kind == b.0.kind
-                && (a.0.scope.contains(&b.0.scope) || b.0.scope.contains(&a.0.scope))
-                && lexical_similarity(&a.2, &b.2) >= ACTIVE_ATOM_SIMILARITY
+            atoms_overlap(&a.0, &a.2, &b.0, &b.2)
+                && !vitality.is_some_and(|v| {
+                    v.is_negative_pair(
+                        "active_atom",
+                        &a.0.atom_id.to_string(),
+                        &a.0.revision_id.to_string(),
+                        &b.0.atom_id.to_string(),
+                        &b.0.revision_id.to_string(),
+                    )
+                })
         },
         ActiveCluster::Atoms,
     ));
@@ -261,13 +288,48 @@ pub(super) fn prepare_active_calls(
         last_run_seq,
         has_new_digests,
         |a, b| {
-            a.0.draft.kind == b.0.draft.kind
-                && (a.0.draft.scope.contains(&b.0.draft.scope)
-                    || b.0.draft.scope.contains(&a.0.draft.scope))
-                && lexical_similarity(&a.2, &b.2) >= ACTIVE_PROC_SIMILARITY
+            procs_overlap(&a.0, &a.2, &b.0, &b.2)
+                && !vitality.is_some_and(|v| {
+                    v.is_negative_pair(
+                        "active_procedure",
+                        &a.0.procedure_id.to_string(),
+                        &a.0.revision_id.to_string(),
+                        &b.0.procedure_id.to_string(),
+                        &b.0.revision_id.to_string(),
+                    )
+                })
         },
         ActiveCluster::Procedures,
     ));
+
+    let clustered_procs: BTreeSet<ProcedureId> = clusters
+        .iter()
+        .filter_map(|(_, c)| match c {
+            ActiveCluster::Procedures(list) => Some(list.iter().map(|p| p.procedure_id)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let unhealthy_procs: Vec<ProcedureRevision> = active_proc_list
+        .iter()
+        .filter(|(proc, _, _)| {
+            !clustered_procs.contains(&proc.procedure_id)
+                && active_procs
+                    .get(&proc.procedure_id)
+                    .and_then(|active| active.usage.as_ref())
+                    .is_some_and(|u| {
+                        u.has_active_negative_signal() && u.latest_negative_seq > last_run_seq
+                    })
+        })
+        .map(|(proc, _, _)| proc.clone())
+        .take(MAX_ACTIVE_CLUSTER_ITEMS)
+        .collect();
+    if !unhealthy_procs.is_empty() {
+        clusters.push((
+            MAX_ACTIVE_CLUSTER_ITEMS + 1,
+            ActiveCluster::Procedures(unhealthy_procs),
+        ));
+    }
 
     if has_new_digests {
         let clustered_procs: BTreeSet<ProcedureId> = clusters
@@ -306,12 +368,13 @@ pub(super) fn prepare_active_calls(
 
     clusters
         .into_iter()
-        .map(|(_, cluster)| build_active_call(snapshot, digests, cluster, repo_id))
+        .map(|(_, cluster)| build_active_call(snapshot, active_procs, digests, cluster, repo_id))
         .collect()
 }
 
 fn build_active_call(
     snapshot: &CurrentFacts,
+    active_procs: &BTreeMap<ProcedureId, ActiveRepoProcedure>,
     digests: &BTreeMap<SemanticDigestId, (SemanticDigest, u64)>,
     cluster: ActiveCluster,
     repo_id: RepositoryId,
@@ -338,6 +401,7 @@ fn build_active_call(
                         evidence_refs: atom.evidence_refs.clone(),
                         created_at_us: atom.created_at_us,
                         is_newer_than_latest_evidence: false,
+                        usage: None,
                     }
                 })
                 .collect();
@@ -362,6 +426,10 @@ fn build_active_call(
                         evidence_refs: proc.draft.evidence_refs.clone(),
                         created_at_us: proc.created_at_us,
                         is_newer_than_latest_evidence: false,
+                        usage: active_procs
+                            .get(&proc.procedure_id)
+                            .and_then(|active| active.usage.as_ref())
+                            .map(ProcedureUsageFeedback::from),
                     }
                 })
                 .collect();
@@ -522,20 +590,30 @@ fn sorted_unique_revs(revs: impl Iterator<Item = RevisionId>) -> Vec<RevisionId>
     out
 }
 
+fn record_attempted_merge_ids<Id: FromStr + Ord>(
+    op: &DeepDreamActiveOp,
+    target_id: Id,
+    attempted: &mut BTreeSet<Id>,
+) {
+    if op.action == DeepDreamActiveAction::Merge {
+        attempted.insert(target_id);
+        for raw in &op.merge_target_ids {
+            if let Ok(other_id) = Id::from_str(raw) {
+                attempted.insert(other_id);
+            }
+        }
+    }
+}
+
 pub(super) fn apply_active_ops(
     ctx: &ActiveApplyCtx<'_>,
     cluster: &ActiveCluster,
     output: DeepDreamActiveInspectOutput,
-    targeted_atoms: &mut BTreeSet<AtomId>,
-    targeted_procs: &mut BTreeSet<ProcedureId>,
+    run: &mut ActiveRunState,
 ) -> Result<(Vec<JournalEventDraft>, usize), SemanticServiceError> {
     match cluster {
-        ActiveCluster::Atoms(atoms) => {
-            apply_active_atom_ops(ctx, atoms, output.ops, targeted_atoms)
-        }
-        ActiveCluster::Procedures(procs) => {
-            apply_active_procedure_ops(ctx, procs, output.ops, targeted_procs)
-        }
+        ActiveCluster::Atoms(atoms) => apply_active_atom_ops(ctx, atoms, output.ops, run),
+        ActiveCluster::Procedures(procs) => apply_active_procedure_ops(ctx, procs, output.ops, run),
     }
 }
 
@@ -543,10 +621,11 @@ fn apply_active_atom_ops(
     ctx: &ActiveApplyCtx<'_>,
     cluster_atoms: &[Atom],
     ops: Vec<DeepDreamActiveOp>,
-    targeted_atoms: &mut BTreeSet<AtomId>,
+    run: &mut ActiveRunState,
 ) -> Result<(Vec<JournalEventDraft>, usize), SemanticServiceError> {
     let mut events = Vec::new();
     let mut applied = 0_usize;
+    let mut attempted_merges: BTreeSet<AtomId> = BTreeSet::new();
     let by_id: BTreeMap<AtomId, &Atom> = cluster_atoms.iter().map(|a| (a.atom_id, a)).collect();
 
     for op in ops {
@@ -556,7 +635,8 @@ fn apply_active_atom_ops(
         let Ok(atom_id) = AtomId::from_str(&op.target_id) else {
             continue;
         };
-        if targeted_atoms.contains(&atom_id) {
+        record_attempted_merge_ids(&op, atom_id, &mut attempted_merges);
+        if run.targeted_atoms.contains(&atom_id) {
             continue;
         }
         let (Some(snap_atom), Some(live)) =
@@ -604,6 +684,18 @@ fn apply_active_atom_ops(
                 if next_draft.value == live.value && next_draft.kind == live.kind {
                     continue;
                 }
+                if super::super::text_guard::atom_refine_strips_all_anchors(
+                    &live.value,
+                    &next_draft.value,
+                ) {
+                    tracing::warn!(
+                        target: "evertrace_lifecycle",
+                        job_kind = KIND,
+                        atom_id = %live.atom_id,
+                        "rejected anchor-stripping deep dream active atom replace"
+                    );
+                    continue;
+                }
                 let payload = AtomProposalPayload::Replace { draft: next_draft };
                 if payload.validate().is_ok()
                     && ctx.emit_proposal(
@@ -614,7 +706,7 @@ fn apply_active_atom_ops(
                         ProposalPayload::Atom(Box::new(payload)),
                     )?
                 {
-                    targeted_atoms.insert(atom_id);
+                    run.targeted_atoms.insert(atom_id);
                     applied = applied.saturating_add(1);
                 }
             }
@@ -628,7 +720,7 @@ fn apply_active_atom_ops(
                     let Ok(other_id) = AtomId::from_str(raw) else {
                         continue;
                     };
-                    if !seen.insert(other_id) || targeted_atoms.contains(&other_id) {
+                    if !seen.insert(other_id) || run.targeted_atoms.contains(&other_id) {
                         continue;
                     }
                     let (Some(snap_other), Some(live_other)) =
@@ -667,6 +759,24 @@ fn apply_active_atom_ops(
                 if next_draft.kind != live.kind {
                     continue;
                 }
+                let old_texts: Vec<String> = inputs
+                    .iter()
+                    .map(|a| super::super::text_guard::atom_full_text(&a.value))
+                    .collect();
+                let old_slices: Vec<&str> = old_texts.iter().map(String::as_str).collect();
+                let new_text = super::super::text_guard::atom_full_text(&next_draft.value);
+                let missing =
+                    super::super::text_guard::missing_merge_specifics(&old_slices, &new_text);
+                if !missing.is_empty() {
+                    tracing::warn!(
+                        target: "evertrace_lifecycle",
+                        job_kind = KIND,
+                        atom_id = %live.atom_id,
+                        missing = ?missing.iter().take(6).collect::<Vec<_>>(),
+                        "rejected lossy deep dream active atom merge"
+                    );
+                    continue;
+                }
                 next_draft.supersedes_revision_refs = merged_revision_refs.clone();
                 let payload = AtomProposalPayload::Merge {
                     draft: next_draft,
@@ -682,7 +792,7 @@ fn apply_active_atom_ops(
                         ProposalPayload::Atom(Box::new(payload)),
                     )?
                 {
-                    targeted_atoms.extend(inputs.iter().map(|a| a.atom_id));
+                    run.targeted_atoms.extend(inputs.iter().map(|a| a.atom_id));
                     applied = applied.saturating_add(1);
                 }
             }
@@ -702,11 +812,34 @@ fn apply_active_atom_ops(
                         ProposalPayload::Atom(Box::new(payload)),
                     )?
                 {
-                    targeted_atoms.insert(atom_id);
+                    run.targeted_atoms.insert(atom_id);
                     applied = applied.saturating_add(1);
                 }
             }
         }
+    }
+
+    if cluster_atoms.len() >= 2 {
+        let untouched: Vec<(&Atom, BTreeSet<String>)> = cluster_atoms
+            .iter()
+            .filter(|a| {
+                !run.targeted_atoms.contains(&a.atom_id)
+                    && !attempted_merges.contains(&a.atom_id)
+                    && ctx
+                        .view
+                        .atoms
+                        .get(&a.atom_id)
+                        .is_some_and(|live| live.revision_id == a.revision_id)
+            })
+            .map(|a| (a, feature_set(&atom_search_text(&a.value))))
+            .collect();
+        push_negative_pairs(
+            &mut run.negative_pairs,
+            "active_atom",
+            &untouched,
+            |a, b| atoms_overlap(a.0, &a.1, b.0, &b.1),
+            |a| (a.0.atom_id.to_string(), a.0.revision_id.to_string()),
+        );
     }
 
     Ok((events, applied))
@@ -716,10 +849,11 @@ fn apply_active_procedure_ops(
     ctx: &ActiveApplyCtx<'_>,
     cluster_procs: &[ProcedureRevision],
     ops: Vec<DeepDreamActiveOp>,
-    targeted_procs: &mut BTreeSet<ProcedureId>,
+    run: &mut ActiveRunState,
 ) -> Result<(Vec<JournalEventDraft>, usize), SemanticServiceError> {
     let mut events = Vec::new();
     let mut applied = 0_usize;
+    let mut attempted_merges: BTreeSet<ProcedureId> = BTreeSet::new();
     let by_id: BTreeMap<ProcedureId, &ProcedureRevision> =
         cluster_procs.iter().map(|p| (p.procedure_id, p)).collect();
 
@@ -730,7 +864,8 @@ fn apply_active_procedure_ops(
         let Ok(proc_id) = ProcedureId::from_str(&op.target_id) else {
             continue;
         };
-        if targeted_procs.contains(&proc_id) {
+        record_attempted_merge_ids(&op, proc_id, &mut attempted_merges);
+        if run.targeted_procs.contains(&proc_id) {
             continue;
         }
         let (Some(snap_proc), Some(live_entry)) =
@@ -781,6 +916,18 @@ fn apply_active_procedure_ops(
                 if next_draft == live.draft {
                     continue;
                 }
+                if super::super::text_guard::procedure_rewrite_collapses_content(
+                    &live.draft,
+                    &next_draft,
+                ) {
+                    tracing::warn!(
+                        target: "evertrace_lifecycle",
+                        job_kind = KIND,
+                        procedure_id = %live.procedure_id,
+                        "rejected collapsed deep dream active procedure replace"
+                    );
+                    continue;
+                }
                 let payload = ProcedureProposalPayload::Replace { draft: next_draft };
                 let combined_ev = merge_bounded_refs(&merged_ev, &evidence_refs, MAX_DOMAIN_REFS);
                 if payload.validate().is_ok()
@@ -792,7 +939,7 @@ fn apply_active_procedure_ops(
                         ProposalPayload::Procedure(Box::new(payload)),
                     )?
                 {
-                    targeted_procs.insert(proc_id);
+                    run.targeted_procs.insert(proc_id);
                     applied = applied.saturating_add(1);
                 }
             }
@@ -806,7 +953,7 @@ fn apply_active_procedure_ops(
                     let Ok(other_id) = ProcedureId::from_str(raw) else {
                         continue;
                     };
-                    if !seen.insert(other_id) || targeted_procs.contains(&other_id) {
+                    if !seen.insert(other_id) || run.targeted_procs.contains(&other_id) {
                         continue;
                     }
                     let (Some(snap_other), Some(live_other_entry)) = (
@@ -844,6 +991,24 @@ fn apply_active_procedure_ops(
                 if next_draft.kind != live.draft.kind {
                     continue;
                 }
+                let old_texts: Vec<String> = inputs
+                    .iter()
+                    .map(|p| super::super::text_guard::procedure_full_text(&p.draft))
+                    .collect();
+                let old_slices: Vec<&str> = old_texts.iter().map(String::as_str).collect();
+                let new_text = super::super::text_guard::procedure_full_text(&next_draft);
+                let missing =
+                    super::super::text_guard::missing_merge_specifics(&old_slices, &new_text);
+                if !missing.is_empty() {
+                    tracing::warn!(
+                        target: "evertrace_lifecycle",
+                        job_kind = KIND,
+                        procedure_id = %live.procedure_id,
+                        missing = ?missing.iter().take(6).collect::<Vec<_>>(),
+                        "rejected lossy deep dream active procedure merge"
+                    );
+                    continue;
+                }
                 let payload = ProcedureProposalPayload::Merge {
                     draft: next_draft,
                     merged_revision_refs,
@@ -858,7 +1023,8 @@ fn apply_active_procedure_ops(
                         ProposalPayload::Procedure(Box::new(payload)),
                     )?
                 {
-                    targeted_procs.extend(inputs.iter().map(|p| p.procedure_id));
+                    run.targeted_procs
+                        .extend(inputs.iter().map(|p| p.procedure_id));
                     applied = applied.saturating_add(1);
                 }
             }
@@ -878,11 +1044,33 @@ fn apply_active_procedure_ops(
                         ProposalPayload::Procedure(Box::new(payload)),
                     )?
                 {
-                    targeted_procs.insert(proc_id);
+                    run.targeted_procs.insert(proc_id);
                     applied = applied.saturating_add(1);
                 }
             }
         }
+    }
+
+    if cluster_procs.len() >= 2 {
+        let untouched: Vec<(&ProcedureRevision, BTreeSet<String>)> = cluster_procs
+            .iter()
+            .filter(|p| {
+                !run.targeted_procs.contains(&p.procedure_id)
+                    && !attempted_merges.contains(&p.procedure_id)
+                    && ctx
+                        .active_procs
+                        .get(&p.procedure_id)
+                        .is_some_and(|live| live.revision.revision_id == p.revision_id)
+            })
+            .map(|p| (p, feature_set(&procedure_search_text(&p.draft))))
+            .collect();
+        push_negative_pairs(
+            &mut run.negative_pairs,
+            "active_procedure",
+            &untouched,
+            |a, b| procs_overlap(a.0, &a.1, b.0, &b.1),
+            |a| (a.0.procedure_id.to_string(), a.0.revision_id.to_string()),
+        );
     }
 
     Ok((events, applied))

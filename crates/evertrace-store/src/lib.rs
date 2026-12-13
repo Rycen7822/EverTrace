@@ -75,8 +75,9 @@ pub use search::{
 };
 pub use session_import::*;
 pub use vitality::{
-    DormantReason, VitalityEntry, VitalityKey, VitalityObjectKind, VitalityOverlay, VitalityStore,
-    VitalitySweepStats, store_file_identity, vitality_db_path,
+    DormantReason, NegativePairEntry, ProposalAuditInfo, VitalityEntry, VitalityKey,
+    VitalityObjectKind, VitalityOverlay, VitalityStore, VitalitySweepStats, store_file_identity,
+    vitality_db_path,
 };
 pub use writer::{
     ClosedJournalWriter, CommittedCommand, JournalWriter, MAX_COMMITTED_COMMAND_READ,

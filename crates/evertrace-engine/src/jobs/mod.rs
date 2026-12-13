@@ -9,6 +9,7 @@ pub(crate) mod llm_budget;
 pub mod mechanical_forgetting;
 pub(crate) mod procedure_distillation;
 pub(crate) mod synthesis;
+pub(crate) mod text_guard;
 
 pub(crate) fn review_budget(
     planner: &SynthesisPlanner,

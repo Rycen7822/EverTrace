@@ -612,6 +612,7 @@ pub(crate) struct AssetExtractionOutcome {
     pub calls: u32,
     pub wall_time_us: u64,
     pub corroborated_atoms: Vec<evertrace_domain::ids::AtomId>,
+    pub corroborated_proposals: Vec<(evertrace_domain::ids::RevisionProposalId, RevisionId)>,
 }
 
 pub(crate) async fn execute<F, Fut>(
@@ -808,42 +809,44 @@ where
         .await
         .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
 
-    let (mut events, created_proposals, corroborated_atoms) = if prepared_drafts.is_empty() {
-        (Vec::new(), 0, Vec::new())
-    } else {
-        let fresh = writer
-            .project_current(true)
-            .await
-            .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
-        let view = SemanticCurrentView::from_rows(fresh.frontier(), fresh.other_rows())?;
-        let candidate_refs: Vec<String> = prepared_drafts
-            .iter()
-            .flat_map(|d| d.source_refs().iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let deletion_admission = ObjectDeletionCandidateAdmissionView::for_candidate_refs_current(
-            &fresh,
-            &candidate_refs,
-        )?;
-        let ctx = EmitCtx {
-            view: &view,
-            deletion_admission: &deletion_admission,
-            scope: &scope,
-            config_hash: job.config_hash,
-            occurred_at_us,
-            algorithm_revision: KIND,
-            evidence_digests: vec![digest_id.to_string()],
+    let (mut events, created_proposals, corroborated_atoms, corroborated_proposals) =
+        if prepared_drafts.is_empty() {
+            (Vec::new(), 0, Vec::new(), Vec::new())
+        } else {
+            let fresh = writer
+                .project_current(true)
+                .await
+                .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
+            let view = SemanticCurrentView::from_rows(fresh.frontier(), fresh.other_rows())?;
+            let candidate_refs: Vec<String> = prepared_drafts
+                .iter()
+                .flat_map(|d| d.source_refs().iter().cloned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let deletion_admission =
+                ObjectDeletionCandidateAdmissionView::for_candidate_refs_current(
+                    &fresh,
+                    &candidate_refs,
+                )?;
+            let ctx = EmitCtx {
+                view: &view,
+                deletion_admission: &deletion_admission,
+                scope: &scope,
+                config_hash: job.config_hash,
+                occurred_at_us,
+                algorithm_revision: KIND,
+                evidence_digests: vec![digest_id.to_string()],
+            };
+            apply_reconcile_plan(
+                &ctx,
+                prepared_drafts,
+                &offered_candidates,
+                &reconcile_ops,
+                reconcile_failed,
+                episode_time_us,
+            )
         };
-        apply_reconcile_plan(
-            &ctx,
-            prepared_drafts,
-            &offered_candidates,
-            &reconcile_ops,
-            reconcile_failed,
-            episode_time_us,
-        )
-    };
 
     let mut terminal = job.clone();
     terminal.state = JobStatus::Succeeded;
@@ -870,6 +873,7 @@ where
         calls: total_calls,
         wall_time_us: total_wall_time_us,
         corroborated_atoms,
+        corroborated_proposals,
     })
 }
 
@@ -1291,7 +1295,7 @@ mod tests {
             algorithm_revision: KIND,
             evidence_digests: vec![SemanticDigestId::new_v7().to_string()],
         };
-        let (blocked_events, blocked_count, _) = apply_reconcile_plan(
+        let (blocked_events, blocked_count, _, _) = apply_reconcile_plan(
             &blocked_ctx,
             vec![refined_draft.clone()],
             &offered,
@@ -1312,10 +1316,11 @@ mod tests {
             algorithm_revision: KIND,
             evidence_digests: vec![new_digest.to_string()],
         };
-        let (events, count, _) =
+        let (events, count, _, corroborated_proposals) =
             apply_reconcile_plan(&ctx, vec![refined_draft], &offered, &ops, false, 6_000);
         assert_eq!(count, 1);
         assert_eq!(events.len(), 1);
+        assert_eq!(corroborated_proposals.len(), 1);
         let JournalPayload::RevisionProposalRecorded(updated) = &events[0].payload else {
             panic!("expected RevisionProposalRecorded");
         };
@@ -1430,7 +1435,7 @@ mod tests {
             algorithm_revision: KIND,
             evidence_digests: vec![new_digest.to_string()],
         };
-        let (old_dep_ev, old_dep_cnt, _) = apply_reconcile_plan(
+        let (old_dep_ev, old_dep_cnt, _, _) = apply_reconcile_plan(
             &dep_ctx,
             vec![dep_draft.clone()],
             &dep_offered,
@@ -1441,7 +1446,7 @@ mod tests {
         assert_eq!(old_dep_cnt, 0);
         assert!(old_dep_ev.is_empty());
 
-        let (dep_ev, dep_cnt, _) = apply_reconcile_plan(
+        let (dep_ev, dep_cnt, _, _) = apply_reconcile_plan(
             &dep_ctx,
             vec![dep_draft],
             &dep_offered,

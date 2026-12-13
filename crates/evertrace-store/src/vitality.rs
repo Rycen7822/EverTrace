@@ -19,6 +19,7 @@ use crate::StoreError;
 const SCHEMA_VERSION: &str = "1";
 const WRITE_CHANNEL_CAPACITY: usize = 1024;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(2_000);
+const MAX_NEGATIVE_PAIRS: usize = 4_096;
 pub const FULL_FADE_BPS: u16 = 10_000;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -127,10 +128,76 @@ pub struct VitalitySweepStats {
     pub fading_total: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProposalAuditInfo {
+    pub ignore_count: u8,
+    pub recurrence_count: u16,
+    pub last_recurred_at_us: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NegativePairEntry {
+    pub scope_kind: String,
+    pub left_id: String,
+    pub left_rev: String,
+    pub right_id: String,
+    pub right_rev: String,
+}
+
+impl NegativePairEntry {
+    pub fn new(
+        scope_kind: impl Into<String>,
+        id_a: impl Into<String>,
+        rev_a: impl Into<String>,
+        id_b: impl Into<String>,
+        rev_b: impl Into<String>,
+    ) -> Option<Self> {
+        let (id_a, rev_a, id_b, rev_b) = (id_a.into(), rev_a.into(), id_b.into(), rev_b.into());
+        if id_a == id_b || id_a.is_empty() || id_b.is_empty() {
+            return None;
+        }
+        let (left_id, left_rev, right_id, right_rev) = ordered_pair(id_a, rev_a, id_b, rev_b);
+        Some(Self {
+            scope_kind: scope_kind.into(),
+            left_id,
+            left_rev,
+            right_id,
+            right_rev,
+        })
+    }
+
+    pub fn pair_key(&self) -> String {
+        canonical_pair_key(&self.scope_kind, &self.left_id, &self.right_id)
+    }
+}
+
+fn ordered_pair<T: Ord>(id_a: T, rev_a: T, id_b: T, rev_b: T) -> (T, T, T, T) {
+    if id_a <= id_b {
+        (id_a, rev_a, id_b, rev_b)
+    } else {
+        (id_b, rev_b, id_a, rev_a)
+    }
+}
+
+fn canonical_pair_key(scope_kind: &str, left_id: &str, right_id: &str) -> String {
+    format!("v1:{scope_kind}:{left_id}:{right_id}")
+}
+
 #[derive(Clone, Debug, Default)]
 struct ProposalAuditRecord {
     proposal_revision_id: String,
     deep_dream_ignore_count: u8,
+    recurrence_count: u16,
+    last_recurred_at_us: i64,
+    updated_at_us: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct NegativePairRecord {
+    left_id: String,
+    left_rev: String,
+    right_id: String,
+    right_rev: String,
     updated_at_us: i64,
 }
 
@@ -138,6 +205,7 @@ struct ProposalAuditRecord {
 struct VitalityMemState {
     entries: BTreeMap<VitalityKey, VitalityEntry>,
     proposal_audits: BTreeMap<String, ProposalAuditRecord>,
+    negative_pairs: BTreeMap<String, NegativePairRecord>,
     last_sweep_at_us: i64,
 }
 
@@ -155,6 +223,11 @@ enum WriteOp {
     },
     PruneProposalAudits {
         proposal_ids: Vec<String>,
+        ack: Option<SyncSender<Result<(), StoreError>>>,
+    },
+    UpsertNegativePairs {
+        upserts: Vec<(String, NegativePairRecord)>,
+        delete_keys: Vec<String>,
         ack: Option<SyncSender<Result<(), StoreError>>>,
     },
     UpdateFrontier {
@@ -451,15 +524,37 @@ impl VitalityStore {
         })
     }
 
-    pub fn proposal_ignore_count(&self, proposal_id: &str, proposal_revision_id: &str) -> u8 {
+    pub fn proposal_audit_info(
+        &self,
+        proposal_id: &str,
+        proposal_revision_id: &str,
+    ) -> ProposalAuditInfo {
         let Ok(guard) = self.state.read() else {
-            return 0;
+            return ProposalAuditInfo::default();
         };
         guard
             .proposal_audits
             .get(proposal_id)
-            .filter(|rec| rec.proposal_revision_id == proposal_revision_id)
-            .map_or(0, |rec| rec.deep_dream_ignore_count)
+            .map_or_else(ProposalAuditInfo::default, |rec| ProposalAuditInfo {
+                ignore_count: if rec.proposal_revision_id == proposal_revision_id {
+                    rec.deep_dream_ignore_count
+                } else {
+                    0
+                },
+                recurrence_count: rec.recurrence_count,
+                last_recurred_at_us: rec.last_recurred_at_us,
+            })
+    }
+
+    pub fn has_proposal_audit(&self, proposal_id: &str) -> bool {
+        self.state
+            .read()
+            .is_ok_and(|guard| guard.proposal_audits.contains_key(proposal_id))
+    }
+
+    pub fn proposal_ignore_count(&self, proposal_id: &str, proposal_revision_id: &str) -> u8 {
+        self.proposal_audit_info(proposal_id, proposal_revision_id)
+            .ignore_count
     }
 
     pub fn increment_proposal_ignore(
@@ -480,7 +575,7 @@ impl VitalityStore {
             } else {
                 entry.deep_dream_ignore_count = entry.deep_dream_ignore_count.saturating_add(1);
             }
-            entry.updated_at_us = now_us;
+            entry.updated_at_us = entry.updated_at_us.max(now_us);
             entry.clone()
         };
         let count = record.deep_dream_ignore_count;
@@ -489,6 +584,138 @@ impl VitalityStore {
             record,
             ack: Some(ack),
         })?;
+        Ok(count)
+    }
+
+    pub fn record_proposal_recurrence(
+        &self,
+        proposal_id: String,
+        proposal_revision_id: String,
+        now_us: i64,
+    ) -> Result<u16, StoreError> {
+        let record = {
+            let mut guard = self.state.write().map_err(|_| StoreError::Io)?;
+            let entry = guard
+                .proposal_audits
+                .entry(proposal_id.clone())
+                .or_default();
+            entry.proposal_revision_id = proposal_revision_id;
+            entry.deep_dream_ignore_count = 0;
+            entry.recurrence_count = entry.recurrence_count.saturating_add(1);
+            entry.last_recurred_at_us = entry.last_recurred_at_us.max(now_us);
+            entry.updated_at_us = entry.updated_at_us.max(now_us);
+            entry.clone()
+        };
+        let count = record.recurrence_count;
+        self.send_sync(|ack| WriteOp::UpsertProposalAudit {
+            proposal_id,
+            record,
+            ack: Some(ack),
+        })?;
+        Ok(count)
+    }
+
+    pub fn is_negative_pair(
+        &self,
+        scope_kind: &str,
+        id_a: &str,
+        rev_a: &str,
+        id_b: &str,
+        rev_b: &str,
+    ) -> bool {
+        if id_a == id_b {
+            return false;
+        }
+        let (left_id, left_rev, right_id, right_rev) = ordered_pair(id_a, rev_a, id_b, rev_b);
+        let key = canonical_pair_key(scope_kind, left_id, right_id);
+        let Ok(guard) = self.state.read() else {
+            return false;
+        };
+        guard
+            .negative_pairs
+            .get(&key)
+            .is_some_and(|rec| rec.left_rev == left_rev && rec.right_rev == right_rev)
+    }
+
+    pub fn record_negative_pairs(
+        &self,
+        pairs: Vec<NegativePairEntry>,
+        now_us: i64,
+    ) -> Result<usize, StoreError> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let mut upserts = Vec::new();
+        let mut delete_keys = Vec::new();
+        {
+            let mut guard = self.state.write().map_err(|_| StoreError::Io)?;
+            for entry in pairs {
+                let key = entry.pair_key();
+                let rec = NegativePairRecord {
+                    left_id: entry.left_id,
+                    left_rev: entry.left_rev,
+                    right_id: entry.right_id,
+                    right_rev: entry.right_rev,
+                    updated_at_us: now_us,
+                };
+                if guard.negative_pairs.get(&key) == Some(&rec) {
+                    continue;
+                }
+                guard.negative_pairs.insert(key.clone(), rec.clone());
+                upserts.push((key, rec));
+            }
+            if guard.negative_pairs.len() > MAX_NEGATIVE_PAIRS {
+                let excess = guard.negative_pairs.len() - MAX_NEGATIVE_PAIRS;
+                let mut oldest: Vec<(i64, String)> = guard
+                    .negative_pairs
+                    .iter()
+                    .map(|(k, v)| (v.updated_at_us, k.clone()))
+                    .collect();
+                oldest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, key) in oldest.into_iter().take(excess) {
+                    guard.negative_pairs.remove(&key);
+                    delete_keys.push(key);
+                }
+            }
+        }
+        let count = upserts.len();
+        if !upserts.is_empty() || !delete_keys.is_empty() {
+            self.send_sync(|ack| WriteOp::UpsertNegativePairs {
+                upserts,
+                delete_keys,
+                ack: Some(ack),
+            })?;
+        }
+        Ok(count)
+    }
+
+    pub fn prune_negative_pairs_not_in(
+        &self,
+        live_ids: &BTreeSet<String>,
+    ) -> Result<usize, StoreError> {
+        let stale_keys: Vec<String> = {
+            let mut guard = self.state.write().map_err(|_| StoreError::Io)?;
+            let keys: Vec<String> = guard
+                .negative_pairs
+                .iter()
+                .filter(|(_, rec)| {
+                    !live_ids.contains(&rec.left_id) || !live_ids.contains(&rec.right_id)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in &keys {
+                guard.negative_pairs.remove(key);
+            }
+            keys
+        };
+        let count = stale_keys.len();
+        if !stale_keys.is_empty() {
+            self.send_sync(|ack| WriteOp::UpsertNegativePairs {
+                upserts: Vec::new(),
+                delete_keys: stale_keys,
+                ack: Some(ack),
+            })?;
+        }
         Ok(count)
     }
 
@@ -597,11 +824,52 @@ fn open_sidecar_connection(data_dir: &Path) -> Result<Connection, StoreError> {
              proposal_id TEXT PRIMARY KEY,
              proposal_revision_id TEXT NOT NULL,
              deep_dream_ignore_count INTEGER NOT NULL DEFAULT 0,
+             recurrence_count INTEGER NOT NULL DEFAULT 0,
+             last_recurred_at_us INTEGER NOT NULL DEFAULT 0,
+             updated_at_us INTEGER NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS deep_dream_negative_pairs (
+             pair_key TEXT PRIMARY KEY,
+             left_id TEXT NOT NULL,
+             left_rev TEXT NOT NULL,
+             right_id TEXT NOT NULL,
+             right_rev TEXT NOT NULL,
              updated_at_us INTEGER NOT NULL
          ) WITHOUT ROWID;",
     )
     .map_err(|_| StoreError::Io)?;
+    ensure_proposal_audit_columns(&conn)?;
     Ok(conn)
+}
+
+fn ensure_proposal_audit_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut cols = BTreeSet::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(proposal_audit_counts)")
+            .map_err(|_| StoreError::Io)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| StoreError::Io)?;
+        for name in rows {
+            cols.insert(name.map_err(|_| StoreError::Io)?);
+        }
+    }
+    if !cols.contains("recurrence_count") {
+        conn.execute(
+            "ALTER TABLE proposal_audit_counts ADD COLUMN recurrence_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|_| StoreError::Io)?;
+    }
+    if !cols.contains("last_recurred_at_us") {
+        conn.execute(
+            "ALTER TABLE proposal_audit_counts ADD COLUMN last_recurred_at_us INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|_| StoreError::Io)?;
+    }
+    Ok(())
 }
 
 fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>, StoreError> {
@@ -638,8 +906,12 @@ fn initialize_and_load(
         || saved_identity.as_deref() != Some(identity)
         || current_frontier < saved_frontier;
     if needs_reset {
-        conn.execute_batch("DELETE FROM memory_vitality; DELETE FROM proposal_audit_counts;")
-            .map_err(|_| StoreError::Io)?;
+        conn.execute_batch(
+            "DELETE FROM memory_vitality;
+             DELETE FROM proposal_audit_counts;
+             DELETE FROM deep_dream_negative_pairs;",
+        )
+        .map_err(|_| StoreError::Io)?;
         set_meta(conn, "schema_version", SCHEMA_VERSION)?;
         set_meta(conn, "db_file_identity", identity)?;
         set_meta(conn, "last_seen_frontier", &current_frontier.to_string())?;
@@ -730,7 +1002,8 @@ fn initialize_and_load(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT proposal_id, proposal_revision_id, deep_dream_ignore_count, updated_at_us
+                "SELECT proposal_id, proposal_revision_id, deep_dream_ignore_count,
+                        recurrence_count, last_recurred_at_us, updated_at_us
                  FROM proposal_audit_counts",
             )
             .map_err(|_| StoreError::Io)?;
@@ -741,7 +1014,9 @@ fn initialize_and_load(
                     ProposalAuditRecord {
                         proposal_revision_id: row.get(1)?,
                         deep_dream_ignore_count: row.get(2)?,
-                        updated_at_us: row.get(3)?,
+                        recurrence_count: row.get(3)?,
+                        last_recurred_at_us: row.get(4)?,
+                        updated_at_us: row.get(5)?,
                     },
                 ))
             })
@@ -749,6 +1024,32 @@ fn initialize_and_load(
         for item in rows {
             let (id, rec) = item.map_err(|_| StoreError::Io)?;
             mem.proposal_audits.insert(id, rec);
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT pair_key, left_id, left_rev, right_id, right_rev, updated_at_us
+                 FROM deep_dream_negative_pairs",
+            )
+            .map_err(|_| StoreError::Io)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    NegativePairRecord {
+                        left_id: row.get(1)?,
+                        left_rev: row.get(2)?,
+                        right_id: row.get(3)?,
+                        right_rev: row.get(4)?,
+                        updated_at_us: row.get(5)?,
+                    },
+                ))
+            })
+            .map_err(|_| StoreError::Io)?;
+        for item in rows {
+            let (key, rec) = item.map_err(|_| StoreError::Io)?;
+            mem.negative_pairs.insert(key, rec);
         }
     }
     Ok(mem)
@@ -776,16 +1077,21 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteOp>) {
                 let res = conn
                     .execute(
                         "INSERT INTO proposal_audit_counts
-                         (proposal_id, proposal_revision_id, deep_dream_ignore_count, updated_at_us)
-                         VALUES (?1, ?2, ?3, ?4)
+                         (proposal_id, proposal_revision_id, deep_dream_ignore_count,
+                          recurrence_count, last_recurred_at_us, updated_at_us)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                          ON CONFLICT(proposal_id) DO UPDATE SET
                              proposal_revision_id = excluded.proposal_revision_id,
                              deep_dream_ignore_count = excluded.deep_dream_ignore_count,
+                             recurrence_count = excluded.recurrence_count,
+                             last_recurred_at_us = excluded.last_recurred_at_us,
                              updated_at_us = excluded.updated_at_us",
                         params![
                             proposal_id,
                             record.proposal_revision_id,
                             record.deep_dream_ignore_count,
+                            record.recurrence_count,
+                            record.last_recurred_at_us,
                             record.updated_at_us,
                         ],
                     )
@@ -797,6 +1103,16 @@ fn writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteOp>) {
             }
             WriteOp::PruneProposalAudits { proposal_ids, ack } => {
                 let res = persist_prune_proposals(&mut conn, &proposal_ids);
+                if let Some(ack) = ack {
+                    let _ = ack.send(res);
+                }
+            }
+            WriteOp::UpsertNegativePairs {
+                upserts,
+                delete_keys,
+                ack,
+            } => {
+                let res = persist_negative_pairs(&mut conn, &upserts, &delete_keys);
                 if let Some(ack) = ack {
                     let _ = ack.send(res);
                 }
@@ -899,6 +1215,49 @@ fn persist_prune_proposals(conn: &mut Connection, ids: &[String]) -> Result<(), 
     tx.commit().map_err(|_| StoreError::Io)
 }
 
+fn persist_negative_pairs(
+    conn: &mut Connection,
+    upserts: &[(String, NegativePairRecord)],
+    delete_keys: &[String],
+) -> Result<(), StoreError> {
+    let tx = conn.transaction().map_err(|_| StoreError::Io)?;
+    if !upserts.is_empty() {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO deep_dream_negative_pairs
+                 (pair_key, left_id, left_rev, right_id, right_rev, updated_at_us)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(pair_key) DO UPDATE SET
+                     left_id = excluded.left_id,
+                     left_rev = excluded.left_rev,
+                     right_id = excluded.right_id,
+                     right_rev = excluded.right_rev,
+                     updated_at_us = excluded.updated_at_us",
+            )
+            .map_err(|_| StoreError::Io)?;
+        for (key, rec) in upserts {
+            stmt.execute(params![
+                key,
+                rec.left_id,
+                rec.left_rev,
+                rec.right_id,
+                rec.right_rev,
+                rec.updated_at_us,
+            ])
+            .map_err(|_| StoreError::Io)?;
+        }
+    }
+    if !delete_keys.is_empty() {
+        let mut del = tx
+            .prepare("DELETE FROM deep_dream_negative_pairs WHERE pair_key = ?1")
+            .map_err(|_| StoreError::Io)?;
+        for key in delete_keys {
+            del.execute(params![key]).map_err(|_| StoreError::Io)?;
+        }
+    }
+    tx.commit().map_err(|_| StoreError::Io)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,5 +1354,91 @@ mod tests {
                 .entry(VitalityObjectKind::Atom, "atom-2")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn vitality_store_tracks_recurrence_negative_pairs_and_upgrades_v1_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+
+        // Simulate a pre-existing v1 vitality.sqlite without recurrence columns or negative pairs.
+        let runtime_dir = dir.path().join("runtime");
+        DirBuilder::new().mode(0o700).create(&runtime_dir).unwrap();
+        let legacy = Connection::open(vitality_db_path(dir.path())).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE vitality_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+                 CREATE TABLE memory_vitality (
+                     object_kind TEXT NOT NULL, object_id TEXT NOT NULL, state TEXT NOT NULL,
+                     last_strong_use_at_us INTEGER NOT NULL DEFAULT 0, strong_use_count INTEGER NOT NULL DEFAULT 0,
+                     last_weak_hit_at_us INTEGER NOT NULL DEFAULT 0, weak_streak INTEGER NOT NULL DEFAULT 0,
+                     last_corroborated_at_us INTEGER NOT NULL DEFAULT 0, manual_wake_at_us INTEGER NOT NULL DEFAULT 0,
+                     dormant_at_us INTEGER, dormant_reason TEXT, fade_multiplier_bps INTEGER NOT NULL DEFAULT 10000,
+                     updated_at_us INTEGER NOT NULL, PRIMARY KEY (object_kind, object_id)
+                 ) WITHOUT ROWID;
+                 CREATE TABLE proposal_audit_counts (
+                     proposal_id TEXT PRIMARY KEY, proposal_revision_id TEXT NOT NULL,
+                     deep_dream_ignore_count INTEGER NOT NULL DEFAULT 0, updated_at_us INTEGER NOT NULL
+                 ) WITHOUT ROWID;
+                 INSERT INTO vitality_meta VALUES ('schema_version', '1'), ('db_file_identity', '7:8'),
+                     ('last_seen_frontier', '40'), ('last_sweep_at_us', '900');
+                 INSERT INTO memory_vitality (object_kind, object_id, state, strong_use_count, updated_at_us)
+                     VALUES ('atom', 'atom-keep', 'active', 4, 900);
+                 INSERT INTO proposal_audit_counts VALUES ('prop-a', 'rev-1', 2, 900);",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let store = VitalityStore::open(dir.path(), (7, 8), 45).unwrap();
+        assert_eq!(
+            store
+                .entry(VitalityObjectKind::Atom, "atom-keep")
+                .unwrap()
+                .strong_use_count,
+            4
+        );
+        assert_eq!(store.proposal_ignore_count("prop-a", "rev-1"), 2);
+
+        // Recurrence resets ignore count, increments recurrence_count, and survives revision bumps.
+        assert_eq!(
+            store
+                .record_proposal_recurrence("prop-a".into(), "rev-2".into(), 5_000)
+                .unwrap(),
+            1
+        );
+        let info = store.proposal_audit_info("prop-a", "rev-2");
+        assert_eq!(info.ignore_count, 0);
+        assert_eq!(info.recurrence_count, 1);
+        assert_eq!(info.last_recurred_at_us, 5_000);
+        assert_eq!(
+            store
+                .proposal_audit_info("prop-a", "rev-3")
+                .recurrence_count,
+            1
+        );
+
+        // Revision-scoped negative pairs match symmetrically and auto-invalidate on revision change.
+        let pair = NegativePairEntry::new("active_atom", "a-2", "r-2", "a-1", "r-1").unwrap();
+        assert_eq!(store.record_negative_pairs(vec![pair], 6_000).unwrap(), 1);
+        assert!(store.is_negative_pair("active_atom", "a-1", "r-1", "a-2", "r-2"));
+        assert!(store.is_negative_pair("active_atom", "a-2", "r-2", "a-1", "r-1"));
+        assert!(!store.is_negative_pair("active_atom", "a-1", "r-1b", "a-2", "r-2"));
+        store.shutdown();
+
+        let reopened = VitalityStore::open(dir.path(), (7, 8), 50).unwrap();
+        assert_eq!(
+            reopened
+                .proposal_audit_info("prop-a", "rev-2")
+                .recurrence_count,
+            1
+        );
+        assert!(reopened.is_negative_pair("active_atom", "a-1", "r-1", "a-2", "r-2"));
+        assert_eq!(
+            reopened
+                .prune_negative_pairs_not_in(&BTreeSet::from(["a-1".to_owned()]))
+                .unwrap(),
+            1
+        );
+        assert!(!reopened.is_negative_pair("active_atom", "a-1", "r-1", "a-2", "r-2"));
     }
 }

@@ -3,8 +3,9 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use evertrace_domain::{
-    ids::{CommandId, JobId, RepositoryId, SemanticDigestId},
+    ids::{CommandId, JobId, RepositoryId, RevisionProposalId, SemanticDigestId},
     procedure::{ProcedureDraft, ProcedureRevision, ProcedureScope},
+    revision::RevisionId,
     semantic::{
         ProcedureProposalPayload, ProposalOperation, ProposalPayload, ProposalStatus,
         ProposalTargetId, ProposalTargetKind, RevisionProposal, SemanticDigest,
@@ -29,10 +30,13 @@ use super::asset_extraction::{
     },
     repository_display_name, system_event,
 };
-use crate::provider::{
-    ProcedureDistillationAction, ProcedureDistillationDigest, ProcedureDistillationExisting,
-    ProcedureDistillationInput, ProcedureDistillationOp, ProcedurePatchOp, ProviderError,
-    ProviderProcedureContent,
+use crate::{
+    procedure::{ProcedureUsageCurrentView, ProcedureUsageFeedbackSummary},
+    provider::{
+        ProcedureDistillationAction, ProcedureDistillationDigest, ProcedureDistillationExisting,
+        ProcedureDistillationInput, ProcedureDistillationOp, ProcedurePatchOp,
+        ProcedureUsageFeedback, ProviderError, ProviderProcedureContent,
+    },
 };
 
 pub(crate) const KIND: &str = evertrace_store::PROCEDURE_DISTILLATION_JOB_KIND;
@@ -105,6 +109,7 @@ struct ExistingProcedureEntry {
     evidence_refs: Vec<String>,
     created_at_us: i64,
     features: BTreeSet<String>,
+    usage: Option<ProcedureUsageFeedbackSummary>,
     target: ExistingProcedureTarget,
 }
 
@@ -121,6 +126,7 @@ impl ExistingProcedureEntry {
             evidence_count: self.evidence_refs.len().max(1),
             created_at_us: self.created_at_us,
             is_newer_than_batch: self.created_at_us > latest_episode_time_us,
+            usage: self.usage.as_ref().map(ProcedureUsageFeedback::from),
         }
     }
 }
@@ -212,12 +218,14 @@ fn collect_repo_digests(
 fn collect_existing_procedures(
     snapshot: &CurrentFacts,
     view: &SemanticCurrentView,
+    usage: Option<&ProcedureUsageCurrentView>,
     repo_id: RepositoryId,
 ) -> Vec<ExistingProcedureEntry> {
     let mut out = Vec::new();
     for rev in latest_repo_procedures(snapshot, repo_id) {
         let draft = rev.draft.clone();
         let features = procedure_features(&draft);
+        let usage_summary = usage.and_then(|u| u.usage_feedback_for_revision(rev.revision_id));
         out.push(ExistingProcedureEntry {
             candidate_id: rev.procedure_id.to_string(),
             source: "active_procedure",
@@ -225,6 +233,7 @@ fn collect_existing_procedures(
             created_at_us: rev.created_at_us,
             draft,
             features,
+            usage: usage_summary,
             target: ExistingProcedureTarget::Active(Box::new(rev)),
         });
     }
@@ -251,6 +260,7 @@ fn collect_existing_procedures(
             evidence_refs: proposal.evidence_refs.clone(),
             created_at_us: proposal.created_at_us,
             features: procedure_features(draft),
+            usage: None,
             target: ExistingProcedureTarget::Pending(Box::new(proposal.clone())),
         });
     }
@@ -358,7 +368,7 @@ pub(crate) fn plan_jobs(
             .take(MAX_BATCH_DIGESTS)
             .collect();
         let has_existing =
-            !collect_existing_procedures(snapshot, &semantic_view, repo_id).is_empty();
+            !collect_existing_procedures(snapshot, &semantic_view, None, repo_id).is_empty();
         let eligible = if has_existing {
             new_items.len() >= MIN_NEW_DIGESTS_INCREMENTAL
         } else if mode == ProcedureDistillationMode::SeededOnly {
@@ -545,7 +555,7 @@ pub(crate) fn apply_procedure_patch_ops(
     }
     next.evidence_refs = evidence_refs;
     normalize_procedure_draft(&mut next);
-    if next == *base {
+    if next == *base || !super::text_guard::validate_procedure_content_quality(&next) {
         return None;
     }
     next.validate().ok()?;
@@ -578,6 +588,9 @@ fn build_validated_procedure_draft(
         support_revision_refs: Vec::new(),
     };
     normalize_procedure_draft(&mut draft);
+    if !super::text_guard::validate_procedure_content_quality(&draft) {
+        return None;
+    }
     draft.validate().ok()?;
     Some(draft)
 }
@@ -724,6 +737,7 @@ fn collect_op_candidate_refs(
     refs
 }
 
+#[allow(clippy::type_complexity)]
 fn apply_distillation_ops(
     ctx: &EmitCtx<'_>,
     repo_id: RepositoryId,
@@ -732,9 +746,14 @@ fn apply_distillation_ops(
     digest_map: &BTreeMap<String, &RepoDigestEntry>,
     new_digest_ids: &[String],
     latest_episode_time_us: i64,
-) -> (Vec<JournalEventDraft>, usize) {
+) -> (
+    Vec<JournalEventDraft>,
+    usize,
+    Vec<(RevisionProposalId, RevisionId)>,
+) {
     let mut used_targets = BTreeSet::new();
-    apply_distillation_ops_with_targets(
+    let mut corroborated = Vec::new();
+    let (events, applied) = apply_distillation_ops_with_targets(
         ctx,
         repo_id,
         ops,
@@ -743,7 +762,9 @@ fn apply_distillation_ops(
         new_digest_ids,
         latest_episode_time_us,
         &mut used_targets,
-    )
+        &mut corroborated,
+    );
+    (events, applied, corroborated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -756,6 +777,7 @@ fn apply_distillation_ops_with_targets(
     new_digest_ids: &[String],
     latest_episode_time_us: i64,
     used_targets: &mut BTreeSet<String>,
+    corroborated_proposals: &mut Vec<(RevisionProposalId, RevisionId)>,
 ) -> (Vec<JournalEventDraft>, usize) {
     let mut events = Vec::new();
     let mut applied = 0_usize;
@@ -788,7 +810,7 @@ fn apply_distillation_ops_with_targets(
                 if let Some(existing) = existing_map.get(tid)
                     && let ExistingProcedureTarget::Pending(proposal) = &existing.target
                     && digests.iter().any(|d| !proposal.evidence_refs.contains(d))
-                    && ctx.emit_pending_successor(
+                    && let Some(next_rev) = ctx.emit_pending_successor(
                         &mut events,
                         proposal.proposal_id,
                         None,
@@ -796,6 +818,7 @@ fn apply_distillation_ops_with_targets(
                         &[],
                     )
                 {
+                    corroborated_proposals.push((proposal.proposal_id, next_rev));
                     used_targets.insert(tid.to_owned());
                     applied += 1;
                 }
@@ -890,6 +913,12 @@ fn apply_distillation_ops_with_targets(
                     apply_procedure_patch_ops(&existing.draft, &op.patch_ops, merged_refs)
                 } else if let Some(content) = op.procedure {
                     build_validated_procedure_draft(existing.draft.scope, *content, merged_refs)
+                        .filter(|rewritten| {
+                            !super::text_guard::procedure_rewrite_collapses_content(
+                                &existing.draft,
+                                rewritten,
+                            )
+                        })
                 } else {
                     None
                 };
@@ -911,13 +940,18 @@ fn apply_distillation_ops_with_targets(
                             },
                             _ => continue,
                         };
-                        ctx.emit_pending_successor(
+                        if let Some(next_rev) = ctx.emit_pending_successor(
                             &mut events,
                             proposal.proposal_id,
                             Some(ProposalPayload::Procedure(Box::new(next_pl))),
                             &digests,
                             &source_refs,
-                        )
+                        ) {
+                            corroborated_proposals.push((proposal.proposal_id, next_rev));
+                            true
+                        } else {
+                            false
+                        }
                     }
                     ExistingProcedureTarget::Active(proc_rev) => {
                         let payload = ProcedureProposalPayload::Replace { draft };
@@ -1151,7 +1185,7 @@ pub(crate) async fn execute<F, Fut>(
     job: &DurableJob,
     occurred_at_us: i64,
     admission: F,
-) -> Result<(JournalCommand, u64, u64, u64), crate::semantic::SemanticServiceError>
+) -> Result<super::asset_extraction::AssetExtractionOutcome, crate::semantic::SemanticServiceError>
 where
     F: Fn(Vec<String>) -> Fut + Sync,
     Fut: std::future::Future<Output = Result<(), ProviderError>> + Send,
@@ -1160,7 +1194,9 @@ where
         .ok_or(crate::semantic::SemanticServiceError::BaseConflict)?;
 
     let pre_view = SemanticCurrentView::from_rows(current.frontier(), current.other_rows())?;
-    let all_existing = collect_existing_procedures(&current, &pre_view, repo_id);
+    let pre_usage =
+        ProcedureUsageCurrentView::from_promotion_rows(current.frontier(), current.other_rows())?;
+    let all_existing = collect_existing_procedures(&current, &pre_view, Some(&pre_usage), repo_id);
     let (digest_vecs, existing_vecs) =
         embed_distillation_texts(embedding, &raw_new_batch, &history, &all_existing).await;
     let scope = EventScope::default();
@@ -1193,7 +1229,15 @@ where
             )],
         )
         .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
-        return Ok((command, 0, 0, 0));
+        return Ok(super::asset_extraction::AssetExtractionOutcome {
+            command,
+            input_tokens: 0,
+            output_tokens: 0,
+            calls: 0,
+            wall_time_us: 0,
+            corroborated_atoms: Vec::new(),
+            corroborated_proposals: Vec::new(),
+        });
     };
 
     let new_batch = cluster.new_digests;
@@ -1255,10 +1299,10 @@ where
         .await
         .map_err(|_| crate::semantic::SemanticServiceError::BaseConflict)?;
 
-    let (mut events, applied) = if outcome.output.ops.is_empty()
+    let (mut events, applied, corroborated_proposals) = if outcome.output.ops.is_empty()
         || mode == evertrace_domain::config::ProcedureDistillationMode::Off
     {
-        (Vec::new(), 0)
+        (Vec::new(), 0, Vec::new())
     } else {
         let filtered_ops: Vec<_> =
             if mode == evertrace_domain::config::ProcedureDistillationMode::SeededOnly {
@@ -1277,7 +1321,7 @@ where
             .map_err(|_| evertrace_store::StoreError::StoreCorrupt)?;
         let view = SemanticCurrentView::from_rows(fresh.frontier(), fresh.other_rows())?;
         let existing_map: BTreeMap<String, ExistingProcedureEntry> =
-            collect_existing_procedures(&fresh, &view, repo_id)
+            collect_existing_procedures(&fresh, &view, None, repo_id)
                 .into_iter()
                 .map(|entry| (entry.candidate_id.clone(), entry))
                 .collect();
@@ -1299,7 +1343,7 @@ where
             .into_iter()
             .collect();
         if candidate_refs.is_empty() {
-            (Vec::new(), 0)
+            (Vec::new(), 0, Vec::new())
         } else if candidate_refs.len() <= 256 {
             let deletion_admission =
                 ObjectDeletionCandidateAdmissionView::for_candidate_refs_current(
@@ -1328,6 +1372,7 @@ where
             let mut events = Vec::new();
             let mut applied = 0_usize;
             let mut used_targets = BTreeSet::new();
+            let mut corroborated = Vec::new();
             for op in filtered_ops {
                 let op_refs: Vec<String> =
                     collect_op_candidate_refs(&op, &existing_map, &digest_map, &new_digest_ids)
@@ -1358,11 +1403,12 @@ where
                     &new_digest_ids,
                     latest_episode_time_us,
                     &mut used_targets,
+                    &mut corroborated,
                 );
                 events.append(&mut op_events);
                 applied += op_applied;
             }
-            (events, applied)
+            (events, applied, corroborated)
         }
     };
 
@@ -1384,12 +1430,15 @@ where
 
     let command = JournalCommand::new(CommandId::new_v7(), events)
         .map_err(|_| crate::semantic::SemanticServiceError::InvalidInput)?;
-    Ok((
+    Ok(super::asset_extraction::AssetExtractionOutcome {
         command,
-        outcome.input_tokens,
-        outcome.output_tokens,
-        outcome.wall_time_us,
-    ))
+        input_tokens: outcome.input_tokens,
+        output_tokens: outcome.output_tokens,
+        calls: 1,
+        wall_time_us: outcome.wall_time_us,
+        corroborated_atoms: Vec::new(),
+        corroborated_proposals,
+    })
 }
 
 #[cfg(test)]
@@ -1604,7 +1653,7 @@ mod tests {
             patch_ops: Vec::new(),
             reason: None,
         };
-        let (ev, count) = apply_distillation_ops(
+        let (ev, count, _) = apply_distillation_ops(
             &ctx,
             repo,
             vec![single_op],
@@ -1626,7 +1675,7 @@ mod tests {
             patch_ops: Vec::new(),
             reason: None,
         };
-        let (ev, count) = apply_distillation_ops(
+        let (ev, count, _) = apply_distillation_ops(
             &ctx,
             repo,
             vec![fail_only_op],
@@ -1650,7 +1699,7 @@ mod tests {
             patch_ops: Vec::new(),
             reason: Some("Recurring pattern".into()),
         };
-        let (ev, count) = apply_distillation_ops(
+        let (ev, count, _) = apply_distillation_ops(
             &ctx,
             repo,
             vec![good_add],
@@ -1690,6 +1739,7 @@ mod tests {
             evidence_refs: existing.evidence_refs.clone(),
             created_at_us: existing.created_at_us,
             features: procedure_features(pl.draft().unwrap()),
+            usage: None,
             target: ExistingProcedureTarget::Pending(Box::new(existing.clone())),
         };
         let existing_map: BTreeMap<String, ExistingProcedureEntry> =
@@ -1718,7 +1768,7 @@ mod tests {
             reason: Some("Added pitfall".into()),
         };
         // Older batch time (< 15_000) must be blocked.
-        let (blocked_ev, blocked_cnt) = apply_distillation_ops(
+        let (blocked_ev, blocked_cnt, _) = apply_distillation_ops(
             &ctx2,
             repo,
             vec![update_op.clone()],
@@ -1731,7 +1781,7 @@ mod tests {
         assert!(blocked_ev.is_empty());
 
         // Newer batch time (>= 15_000) updates in place and accumulates evidence.
-        let (upd_ev, upd_cnt) = apply_distillation_ops(
+        let (upd_ev, upd_cnt, corroborated) = apply_distillation_ops(
             &ctx2,
             repo,
             vec![update_op],
@@ -1741,6 +1791,7 @@ mod tests {
             25_000,
         );
         assert_eq!(upd_cnt, 1);
+        assert_eq!(corroborated.len(), 1);
         let JournalPayload::RevisionProposalRecorded(updated) = &upd_ev[0].payload else {
             panic!("expected updated RevisionProposalRecorded");
         };

@@ -2,24 +2,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use evertrace_domain::{
-    ids::{RepositoryId, WorktreeId},
+    ids::{RepositoryId, SemanticDigestId, WorktreeId},
     procedure::ProcedureRevision,
     revision::RevisionId,
     semantic::{
-        AtomProposalPayload, ProposalCreatedBy, ProposalPayload, ProposalTargetKind,
-        RevisionProposal,
+        AtomProposalPayload, ProposalCreatedBy, ProposalPayload, ProposalStatus,
+        ProposalTargetKind, RevisionProposal, SemanticDigest,
     },
 };
-use evertrace_store::{SemanticCurrentView, projections::CurrentFacts};
+use evertrace_store::{SemanticCurrentView, VitalityStore, projections::CurrentFacts};
 
 use super::super::asset_extraction::reconcile::{
     atom_search_text, feature_set, lexical_similarity, proposal_scope_target,
 };
-use super::{KIND, group_indices, procedure_search_text};
+use super::{KIND, digest_feature_set, group_indices, procedure_search_text};
 
 const CLUSTER_LEXICAL_THRESHOLD: f64 = 0.28;
 const SHARED_REF_LEXICAL_THRESHOLD: f64 = 0.12;
+const DEFERRED_RECURRENCE_DIGEST_SIMILARITY: f64 = 0.20;
 const MAX_CLUSTER_MEMBERS: usize = 8;
+const MAX_RECURRENCE_DIGESTS_PER_PROPOSAL: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ScopedTarget {
@@ -57,6 +59,7 @@ pub(super) struct PendingMember {
     pub features: BTreeSet<String>,
     pub refs: BTreeSet<String>,
     pub audited_unchanged: bool,
+    pub recurred_digest_refs: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -157,13 +160,16 @@ pub(super) fn was_already_audited_unchanged(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_pending_clusters(
     snapshot: &CurrentFacts,
     view: &SemanticCurrentView,
     procedures: &BTreeMap<RevisionId, ProcedureRevision>,
+    digests: &BTreeMap<SemanticDigestId, (SemanticDigest, u64)>,
     repo_id: RepositoryId,
     last_run_seq: u64,
     max_clusters: usize,
+    vitality: Option<&VitalityStore>,
 ) -> Vec<PendingCluster> {
     if max_clusters == 0 {
         return Vec::new();
@@ -180,9 +186,24 @@ pub(super) fn build_pending_clusters(
         }
     }
 
+    let new_digests: Vec<(String, u64, BTreeSet<String>)> = digests
+        .values()
+        .filter(|(_, d_seq)| *d_seq > last_run_seq)
+        .map(|(d, d_seq)| {
+            (
+                d.semantic_digest_id.to_string(),
+                *d_seq,
+                digest_feature_set(d),
+            )
+        })
+        .collect();
+
     let mut members: Vec<PendingMember> = Vec::new();
     for proposal in view.proposals.values() {
-        if !proposal.status.is_open() || proposal.created_by != ProposalCreatedBy::Agent {
+        let is_deferred = proposal.status == ProposalStatus::Deferred;
+        if (!proposal.status.is_open() && !is_deferred)
+            || proposal.created_by != ProposalCreatedBy::Agent
+        {
             continue;
         }
         if !matches!(
@@ -208,7 +229,25 @@ pub(super) fn build_pending_clusters(
             .chain(&proposal.source_cohort_refs)
             .cloned()
             .collect();
-        let audited_unchanged = was_already_audited_unchanged(proposal, view, seq, last_run_seq);
+        let mut recurred_digest_refs = Vec::new();
+        if is_deferred {
+            let mut matched: Vec<(f64, String)> = new_digests
+                .iter()
+                .filter(|(d_id, d_seq, _)| *d_seq > seq && !proposal.evidence_refs.contains(d_id))
+                .filter_map(|(d_id, _, d_feats)| {
+                    let sim = lexical_similarity(&features, d_feats);
+                    (sim >= DEFERRED_RECURRENCE_DIGEST_SIMILARITY).then_some((sim, d_id.clone()))
+                })
+                .collect();
+            matched.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            matched.truncate(MAX_RECURRENCE_DIGESTS_PER_PROPOSAL);
+            recurred_digest_refs = matched.into_iter().map(|(_, id)| id).collect();
+            if recurred_digest_refs.is_empty() {
+                continue;
+            }
+        }
+        let audited_unchanged = recurred_digest_refs.is_empty()
+            && was_already_audited_unchanged(proposal, view, seq, last_run_seq);
         members.push(PendingMember {
             proposal: proposal.clone(),
             scope,
@@ -217,6 +256,7 @@ pub(super) fn build_pending_clusters(
             features,
             refs,
             audited_unchanged,
+            recurred_digest_refs,
         });
     }
     if members.is_empty() {
@@ -226,6 +266,20 @@ pub(super) fn build_pending_clusters(
 
     let index_groups = group_indices(&members, |a, b| {
         if a.proposal.target_kind != b.proposal.target_kind || !a.scope.compatible_with(b.scope) {
+            return false;
+        }
+        if a.recurred_digest_refs.is_empty()
+            && b.recurred_digest_refs.is_empty()
+            && vitality.is_some_and(|v| {
+                v.is_negative_pair(
+                    "proposal",
+                    &a.proposal.proposal_id.to_string(),
+                    &a.proposal.proposal_revision_id.to_string(),
+                    &b.proposal.proposal_id.to_string(),
+                    &b.proposal.proposal_revision_id.to_string(),
+                )
+            })
+        {
             return false;
         }
         let sim = lexical_similarity(&a.features, &b.features);
