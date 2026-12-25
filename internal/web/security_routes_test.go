@@ -1281,3 +1281,115 @@ func TestSecurityRoutesRejectPercentEncodedSlashesAndDelimiters(t *testing.T) {
 		t.Fatalf("TCP raw GET /api/status status=%d, want 200", got)
 	}
 }
+
+func TestExportDownloadLogoutRaceReturns401SessionExpired(t *testing.T) {
+	env := newTestEnv(t, nil)
+
+	expID := "export-019d0000-0000-7000-8000-000000000909"
+	expDir := filepath.Join(env.dir, "data", "exports", expID)
+	if err := os.MkdirAll(expDir, 0o700); err != nil {
+		t.Fatalf("mkdir export dir: %v", err)
+	}
+	payloadBytes := []byte("# Exported Memory\nhello world\n")
+	if err := os.WriteFile(filepath.Join(expDir, "01-object.md"), payloadBytes, 0o600); err != nil {
+		t.Fatalf("write export file: %v", err)
+	}
+	dlPayload := map[string]any{"export_id": expID, "file_name": "01-object.md"}
+
+	// 1. Deterministic race window: session destroyed by logout between authenticate() and OpenExportDownloadStream().
+	cookie, csrf := env.login()
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/export-download", nil)
+	req.Host = "127.0.0.1:8765"
+	req.AddCookie(cookie)
+	current := env.srv.authenticate(req, false)
+	if current == nil {
+		t.Fatalf("expected active session before logout")
+	}
+	env.srv.destroySession()
+
+	rec := httptest.NewRecorder()
+	env.srv.handleExportDownload(rec, req, current, dlPayload)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("logout race status=%d, want 401 (body=%s)", rec.Code, rec.Body.String())
+	}
+	assertSecurityHeaders(t, rec.Header())
+	var errResp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp["error"] != "session_expired" {
+		t.Fatalf("logout race error=%q, want session_expired", rec.Body.String())
+	}
+
+	// 2. Deterministic idle-TTL expiry between authenticate() and OpenExportDownloadStream().
+	cookieExp, _ := env.login()
+	reqExp := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/export-download", nil)
+	reqExp.Host = "127.0.0.1:8765"
+	reqExp.AddCookie(cookieExp)
+	currentExp := env.srv.authenticate(reqExp, false)
+	if currentExp == nil {
+		t.Fatalf("expected active session before TTL expiry")
+	}
+	env.advance(16 * time.Minute)
+
+	recExp := httptest.NewRecorder()
+	env.srv.handleExportDownload(recExp, reqExp, currentExp, dlPayload)
+	if recExp.Code != http.StatusUnauthorized {
+		t.Fatalf("TTL expiry race status=%d, want 401 (body=%s)", recExp.Code, recExp.Body.String())
+	}
+	assertSecurityHeaders(t, recExp.Header())
+	var errExp map[string]string
+	if err := json.Unmarshal(recExp.Body.Bytes(), &errExp); err != nil || errExp["error"] != "session_expired" {
+		t.Fatalf("TTL expiry error=%q, want session_expired", recExp.Body.String())
+	}
+
+	// 3. Active session with missing export still returns 404 not_found (domain errors preserved).
+	cookieOK, csrfOK := env.login()
+	missingCode, missingResp, _ := env.postJSON(cookieOK, csrfOK, "/api/export-download", map[string]any{
+		"export_id": "export-019d0000-0000-7000-8000-000000000999",
+		"file_name": "01-object.md",
+	})
+	if missingCode != http.StatusNotFound || missingResp["error"] != "not_found" {
+		t.Fatalf("active missing export expected 404 not_found, got %d %v", missingCode, missingResp)
+	}
+	_, _, _ = env.postJSON(cookieOK, csrfOK, "/api/logout", map[string]any{})
+	_ = csrf
+
+	// 4. Concurrent POST /api/export-download + POST /api/logout must only yield 200 or 401 session_expired, never 403.
+	for i := 0; i < 25; i++ {
+		cCookie, cCSRF := env.login()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		var dlCode int
+		var dlBody []byte
+		go func() {
+			defer wg.Done()
+			<-start
+			code, _, rRec := env.postJSON(cCookie, cCSRF, "/api/export-download", dlPayload)
+			dlCode = code
+			dlBody = append([]byte(nil), rRec.Body.Bytes()...)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, _ = env.postJSON(cCookie, cCSRF, "/api/logout", map[string]any{})
+		}()
+
+		close(start)
+		wg.Wait()
+
+		switch dlCode {
+		case http.StatusOK:
+			if !bytes.Equal(dlBody, payloadBytes) {
+				t.Fatalf("iter %d: 200 download body mismatch: got %q", i, string(dlBody))
+			}
+		case http.StatusUnauthorized:
+			var out map[string]string
+			if err := json.Unmarshal(dlBody, &out); err != nil || out["error"] != "session_expired" {
+				t.Fatalf("iter %d: 401 body=%q, want session_expired", i, string(dlBody))
+			}
+		default:
+			t.Fatalf("iter %d: concurrent export-download+logout status=%d body=%q, want 200 or 401",
+				i, dlCode, string(dlBody))
+		}
+	}
+}

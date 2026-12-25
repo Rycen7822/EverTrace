@@ -496,6 +496,10 @@ func (s *Server) handleExportDownload(w http.ResponseWriter, r *http.Request, cu
 	}
 	stream, err := s.ops.OpenExportDownloadStream(r.Context(), exportID, fileName, sessionActive)
 	if err != nil {
+		if !sessionActive() {
+			writeJSONError(w, http.StatusUnauthorized, "session_expired")
+			return
+		}
 		status, code := mapDomainError(err)
 		writeJSONError(w, status, code)
 		return
