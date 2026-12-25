@@ -330,7 +330,15 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 		return &ProposalReviewView{Frontier: frontier, Conflict: true}, nil
 	}
 
-	digestFrontier := revDigestFrontier(q.ExpectedFrontier, frontier)
+	// Match Rust human_governance/review.rs (commit f96f5d09): when verifying a caller's
+	// ExpectedDigest, hash at ExpectedFrontier (if > 0); when loading a fresh review view
+	// (ExpectedDigest == ""), hash at the current snapshot frontier. Always return
+	// out.Frontier == digestFrontier so Frontier and ConfirmationDigest never diverge
+	// while preserving usage_after frontier-change detection on fresh detail reads.
+	digestFrontier := revDigestFrontier(0, frontier)
+	if q.ExpectedDigest != "" {
+		digestFrontier = revDigestFrontier(q.ExpectedFrontier, frontier)
+	}
 
 	// Check scope access.
 	if sc := revProposalScope(*prop); sc != nil {
@@ -344,7 +352,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 	}
 
 	out := &ProposalReviewView{
-		Frontier: frontier,
+		Frontier: digestFrontier,
 		Proposal: prop,
 	}
 
@@ -774,7 +782,9 @@ func (s *ReviewService) revPreviewProposalEdit(
 		if err != nil {
 			return err
 		}
-		digestFrontier := revDigestFrontier(expectedFrontier, view.Frontier)
+		// Bind edit preview Frontier and ConfirmationDigest to the current snapshot frontier
+		// returned by revInspectProposalTx (matching Rust read_proposal_review edit preview).
+		digestFrontier := view.Frontier
 		digest, _, err := ComputeReviewDigest(digestFrontier, *view.Proposal, opts)
 		if err != nil {
 			return err
@@ -981,18 +991,22 @@ func (s *ReviewService) AcceptProposal(ctx context.Context, req AcceptProposalRe
 	if req.AtomEdit != nil && req.ProcedureEdit != nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "cannot supply both atom_edit and procedure_edit")
 	}
+	query := ProposalReviewQuery{
+		ProposalID:         req.ProposalID,
+		ExpectedRevisionID: req.ExpectedRevisionID,
+		ExpectedFrontier:   req.ReviewedFrontier,
+	}
+	if req.AtomEdit == nil && req.ProcedureEdit == nil {
+		query.ExpectedDigest = req.ExpectedDigest
+	}
 	return s.revRunProposalReviewTx(ctx, req.RequestID,
-		ProposalReviewQuery{
-			ProposalID:         req.ProposalID,
-			ExpectedRevisionID: req.ExpectedRevisionID,
-			ExpectedFrontier:   req.ReviewedFrontier,
-		},
+		query,
 		func(ev store.GovernanceAuditEvent) (*ReviewActionResult, bool) { return revMatchAcceptReplay(ev, req) },
 		func(view *ProposalReviewView, readFrontier uint64) (*ReviewActionResult, func(*store.Tx, model.RevisionProposal) (*ReviewActionResult, error), error) {
 			if view.Missing || view.AccessDenied || view.Proposal == nil {
 				return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_unavailable_for_proposal"}, nil, nil
 			}
-			digestFrontier := revDigestFrontier(req.ReviewedFrontier, readFrontier)
+			var digestFrontier uint64
 			var editedAtom *model.AtomDraft
 			var editedProc *model.ProcedureDraft
 			var reviewDigestHex string
@@ -1003,6 +1017,7 @@ func (s *ReviewService) AcceptProposal(ctx context.Context, req AcceptProposalRe
 				if !view.WebEditAvailable {
 					return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_unavailable_for_proposal"}, nil, nil
 				}
+				digestFrontier = revDigestFrontier(req.ReviewedFrontier, readFrontier)
 				var opts ReviewDigestOptions
 				if req.AtomEdit != nil {
 					editedAtom, err = revApplyAtomEdit(*view.Proposal, *req.AtomEdit)
@@ -1037,6 +1052,7 @@ func (s *ReviewService) AcceptProposal(ctx context.Context, req AcceptProposalRe
 				if req.ExpectedDigest != "" && req.ExpectedDigest != view.ConfirmationDigest {
 					return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil, nil
 				}
+				digestFrontier = view.Frontier
 				reviewDigestHex = view.ConfirmationDigest
 				if rawSum, decErr := hex.DecodeString(reviewDigestHex); decErr == nil && len(rawSum) == 32 {
 					copy(reviewDigestBytes[:], rawSum)
@@ -1931,7 +1947,7 @@ func (s *ReviewService) DisposeProposal(ctx context.Context, req DisposeProposal
 				payload := revDisposeAuditPayload{
 					ProposalID:         curProp.ProposalID.String(),
 					ExpectedRevisionID: curProp.ProposalRevisionID.String(),
-					ReviewedFrontier:   req.ReviewedFrontier,
+					ReviewedFrontier:   view.Frontier,
 					ExpectedDigest:     digest,
 					WaitingOn:          req.WaitingOn,
 					ResultRevRef:       next.ProposalRevisionID.String(),

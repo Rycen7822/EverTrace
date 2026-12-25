@@ -2,6 +2,7 @@ package governance
 
 import (
 	"context"
+	"encoding/hex"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1498,5 +1499,329 @@ func TestConcurrentReviewActionsRace(t *testing.T) {
 	if appliedCount.Load() != 1 {
 		t.Fatalf("exactly 1 concurrent accept must apply, got applied=%d noDelta=%d conflict=%d",
 			appliedCount.Load(), noDeltaCount.Load(), conflictCount.Load())
+	}
+}
+
+func TestProposalReviewFrontierDigestConsistencyUnderBackgroundWrites(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	submitAtom := func(seed byte, text string) *model.RevisionProposal {
+		t.Helper()
+		obs := revTestObs(seed)
+		draft := env.atomDraft(model.AtomKindFact, env.repoScope(), "frontier_consistency", "is", text, obs)
+		sub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:       model.ProposalTargetAtom,
+			Operation:        model.ProposalOpCreate,
+			Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft}},
+			EvidenceRefs:     []string{obs.String()},
+			SourceCohortRefs: []string{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil {
+			t.Fatalf("submit atom proposal: %v", err)
+		}
+		return sub.Proposal
+	}
+
+	submitProc := func(seed byte, title string) *model.RevisionProposal {
+		t.Helper()
+		obs := revTestObs(seed)
+		draft := env.procDraft(env.repoScope(), title, "Procedure for frontier consistency check", nil, obs.String())
+		sub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:       model.ProposalTargetProcedure,
+			Operation:        model.ProposalOpCreate,
+			Payload:          model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft}},
+			EvidenceRefs:     []string{obs.String()},
+			SourceCohortRefs: []string{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil {
+			t.Fatalf("submit procedure proposal: %v", err)
+		}
+		return sub.Proposal
+	}
+
+	curFrontier := func() uint64 {
+		t.Helper()
+		var f uint64
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			f, err = revGetFrontier(rx)
+			return err
+		}); err != nil {
+			t.Fatalf("read frontier: %v", err)
+		}
+		return f
+	}
+
+	// Regression for #570: load inbox at F1 -> background writes advance DB to F2 > F1 ->
+	// inspect detail with ExpectedFrontier=F1 -> returned Frontier & ConfirmationDigest
+	// must match each other and work cleanly for recheck, accept, defer, reject, and edit flows.
+	pAccept := submitAtom(0xb1, "Accept after inbox frontier advance.")
+	pDefer := submitAtom(0xb2, "Defer after inbox frontier advance.")
+	pReject := submitAtom(0xb3, "Reject after inbox frontier advance.")
+	pAtomEdit := submitAtom(0xb4, "Edit atom after inbox frontier advance.")
+	pProcEdit := submitProc(0xb5, "Edit proc after inbox frontier advance")
+	pRecheck := submitAtom(0xb6, "Recheck after inbox frontier advance.")
+
+	inbox, err := env.svc.ReadInbox(ctx, InboxQuery{})
+	if err != nil {
+		t.Fatalf("ReadInbox: %v", err)
+	}
+	f1 := inbox.Frontier
+
+	// Advance DB frontier from F1 to F2 > F1 via unrelated background writes.
+	for range 3 {
+		env.bumpBackgroundTick()
+	}
+	f2 := curFrontier()
+	if f2 <= f1 {
+		t.Fatalf("expected f2 (%d) > f1 (%d)", f2, f1)
+	}
+
+	// 1. Inspect detail with ExpectedFrontier=F1 -> returns Frontier=F2 matching ConfirmationDigest@F2.
+	viewAccept, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         pAccept.ProposalID,
+		ExpectedRevisionID: pAccept.ProposalRevisionID,
+		ExpectedFrontier:   f1,
+	})
+	if err != nil || viewAccept.Conflict || !viewAccept.WebAcceptAvailable {
+		t.Fatalf("ReadProposalReview(ExpectedFrontier=F1) failed: %+v err=%v", viewAccept, err)
+	}
+	if viewAccept.Frontier != f2 {
+		t.Fatalf("fresh ReadProposalReview must return current frontier f2=%d, got %d", f2, viewAccept.Frontier)
+	}
+	wantDigest, _, err := ComputeReviewDigest(viewAccept.Frontier, *viewAccept.Proposal, ReviewDigestOptions{ActionKind: "review"})
+	if err != nil {
+		t.Fatalf("ComputeReviewDigest: %v", err)
+	}
+	if viewAccept.ConfirmationDigest != wantDigest {
+		t.Fatalf("ConfirmationDigest mismatch for returned Frontier=%d: got %s want %s", viewAccept.Frontier, viewAccept.ConfirmationDigest, wantDigest)
+	}
+
+	// Advance DB frontier again to F3 > F2 before confirmation check and accept.
+	for range 2 {
+		env.bumpBackgroundTick()
+	}
+	f3 := curFrontier()
+
+	// Confirmation check at (viewAccept.Frontier=F2, viewAccept.ConfirmationDigest) succeeds at DB F3
+	// and keeps Frontier aligned with ConfirmationDigest.
+	conf, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         pAccept.ProposalID,
+		ExpectedRevisionID: pAccept.ProposalRevisionID,
+		ExpectedFrontier:   viewAccept.Frontier,
+		ExpectedDigest:     viewAccept.ConfirmationDigest,
+	})
+	if err != nil || conf.Conflict || !conf.WebAcceptAvailable {
+		t.Fatalf("confirmation ReadProposalReview failed at F3: %+v err=%v", conf, err)
+	}
+	if conf.Frontier != viewAccept.Frontier || conf.ConfirmationDigest != viewAccept.ConfirmationDigest {
+		t.Fatalf("confirmation view must keep Frontier (%d) and ConfirmationDigest consistent: got frontier=%d digest=%s",
+			viewAccept.Frontier, conf.Frontier, conf.ConfirmationDigest)
+	}
+
+	// Accept using returned (Frontier, ConfirmationDigest) succeeds even under 2 concurrent commit ticks (MaxFrontierRetries=3)!
+	var acceptAttempts int
+	env.svc.revBeforeCommitHook = func(attempt int) {
+		acceptAttempts = attempt + 1
+		if attempt < 2 {
+			env.bumpBackgroundTick()
+		}
+	}
+	accRes, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   viewAccept.Frontier,
+		ProposalID:         pAccept.ProposalID,
+		ExpectedRevisionID: pAccept.ProposalRevisionID,
+		ExpectedDigest:     viewAccept.ConfirmationDigest,
+	})
+	env.svc.revBeforeCommitHook = nil
+	if err != nil || accRes.Status != ReviewStatusApplied || acceptAttempts != MaxFrontierRetries {
+		t.Fatalf("AcceptProposal after F1->F2->F3 must succeed without optimistic_conflict: res=%+v attempts=%d err=%v", accRes, acceptAttempts, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		accepted, _, err := revGetCurrentProposal(rx, pAccept.ProposalID)
+		if err != nil {
+			return err
+		}
+		if accepted.Acceptance == nil || accepted.Acceptance.AuthorityBasis.Intent == nil {
+			t.Fatalf("missing acceptance intent: %+v", accepted)
+		}
+		intent := accepted.Acceptance.AuthorityBasis.Intent
+		if intent.ReviewedFrontier != viewAccept.Frontier || hex.EncodeToString(intent.ReviewDigest[:]) != viewAccept.ConfirmationDigest {
+			t.Fatalf("persisted intent mismatch: frontier=%d (want %d) digest=%x (want %s)",
+				intent.ReviewedFrontier, viewAccept.Frontier, intent.ReviewDigest, viewAccept.ConfirmationDigest)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Defer and Reject using (Frontier, ConfirmationDigest) returned from ExpectedFrontier=F1 inspection.
+	viewDefer, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         pDefer.ProposalID,
+		ExpectedRevisionID: pDefer.ProposalRevisionID,
+		ExpectedFrontier:   f1,
+	})
+	if err != nil || viewDefer.Conflict || !viewDefer.WebDispositionAvailable {
+		t.Fatalf("ReadProposalReview(pDefer, F1) failed: %+v err=%v", viewDefer, err)
+	}
+	viewReject, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         pReject.ProposalID,
+		ExpectedRevisionID: pReject.ProposalRevisionID,
+		ExpectedFrontier:   f1,
+	})
+	if err != nil || viewReject.Conflict || !viewReject.WebDispositionAvailable {
+		t.Fatalf("ReadProposalReview(pReject, F1) failed: %+v err=%v", viewReject, err)
+	}
+	env.bumpBackgroundTick()
+
+	waitReason := model.WaitingOnManualReview
+	deferRes, err := env.svc.DisposeProposal(ctx, DisposeProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   viewDefer.Frontier,
+		ProposalID:         pDefer.ProposalID,
+		ExpectedRevisionID: pDefer.ProposalRevisionID,
+		ExpectedDigest:     viewDefer.ConfirmationDigest,
+		WaitingOn:          &waitReason,
+	})
+	if err != nil || deferRes.Status != ReviewStatusApplied {
+		t.Fatalf("DisposeProposal(defer) must succeed without optimistic_conflict: %+v err=%v", deferRes, err)
+	}
+	rejectRes, err := env.svc.DisposeProposal(ctx, DisposeProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   viewReject.Frontier,
+		ProposalID:         pReject.ProposalID,
+		ExpectedRevisionID: pReject.ProposalRevisionID,
+		ExpectedDigest:     viewReject.ConfirmationDigest,
+	})
+	if err != nil || rejectRes.Status != ReviewStatusApplied {
+		t.Fatalf("DisposeProposal(reject) must succeed without optimistic_conflict: %+v err=%v", rejectRes, err)
+	}
+
+	// 3. Edit-Preview + Edit-and-Accept (both Atom and Procedure) after inbox->detail->preview->accept ticks.
+	viewAtomEdit, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         pAtomEdit.ProposalID,
+		ExpectedRevisionID: pAtomEdit.ProposalRevisionID,
+		ExpectedFrontier:   f1,
+	})
+	if err != nil || viewAtomEdit.Conflict || !viewAtomEdit.WebEditAvailable {
+		t.Fatalf("ReadProposalReview(pAtomEdit, F1) failed: %+v err=%v", viewAtomEdit, err)
+	}
+	env.bumpBackgroundTick()
+	fBeforeAtomPreview := curFrontier()
+	atomEdit := model.WebAtomEdit{
+		Text:      "Edited atom text after background writes.",
+		Subject:   "frontier_consistency",
+		Predicate: "is",
+	}
+	atomPrev, err := env.svc.PreviewAtomEdit(ctx, AtomEditPreviewReq{
+		ProposalID:         pAtomEdit.ProposalID,
+		ExpectedRevisionID: pAtomEdit.ProposalRevisionID,
+		ExpectedFrontier:   viewAtomEdit.Frontier,
+		Edit:               atomEdit,
+	})
+	if err != nil || atomPrev == nil || atomPrev.Frontier != fBeforeAtomPreview {
+		t.Fatalf("PreviewAtomEdit must bind to current frontier %d: prev=%+v err=%v", fBeforeAtomPreview, atomPrev, err)
+	}
+	env.bumpBackgroundTick()
+	accAtomEdit, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   atomPrev.Frontier,
+		ProposalID:         pAtomEdit.ProposalID,
+		ExpectedRevisionID: pAtomEdit.ProposalRevisionID,
+		ExpectedDigest:     atomPrev.ConfirmationDigest,
+		AtomEdit:           &atomEdit,
+	})
+	if err != nil || accAtomEdit.Status != ReviewStatusApplied {
+		t.Fatalf("Edit-and-Accept (atom) must succeed without optimistic_conflict: %+v err=%v", accAtomEdit, err)
+	}
+
+	viewProcEdit, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         pProcEdit.ProposalID,
+		ExpectedRevisionID: pProcEdit.ProposalRevisionID,
+		ExpectedFrontier:   f1,
+	})
+	if err != nil || viewProcEdit.Conflict || !viewProcEdit.WebEditAvailable {
+		t.Fatalf("ReadProposalReview(pProcEdit, F1) failed: %+v err=%v", viewProcEdit, err)
+	}
+	env.bumpBackgroundTick()
+	fBeforeProcPreview := curFrontier()
+	procEdit := model.WebProcedureEdit{
+		Title:   "Edited proc title after background writes",
+		Summary: "Updated summary",
+		Stages:  codec.NonNilSlice[string]{"step1", "step2"},
+		Done: model.ProcedureDone{
+			Success: codec.NonNilSlice[string]{"ok"},
+			Abort:   codec.NonNilSlice[string]{"abort"},
+			Verify:  codec.NonNilSlice[string]{"go test"},
+		},
+	}
+	procPrev, err := env.svc.PreviewProcedureEdit(ctx, ProcedureEditPreviewReq{
+		ProposalID:         pProcEdit.ProposalID,
+		ExpectedRevisionID: pProcEdit.ProposalRevisionID,
+		ExpectedFrontier:   viewProcEdit.Frontier,
+		Edit:               procEdit,
+	})
+	if err != nil || procPrev == nil || procPrev.Frontier != fBeforeProcPreview {
+		t.Fatalf("PreviewProcedureEdit must bind to current frontier %d: prev=%+v err=%v", fBeforeProcPreview, procPrev, err)
+	}
+	env.bumpBackgroundTick()
+	accProcEdit, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   procPrev.Frontier,
+		ProposalID:         pProcEdit.ProposalID,
+		ExpectedRevisionID: pProcEdit.ProposalRevisionID,
+		ExpectedDigest:     procPrev.ConfirmationDigest,
+		ProcedureEdit:      &procEdit,
+	})
+	if err != nil || accProcEdit.Status != ReviewStatusApplied {
+		t.Fatalf("Edit-and-Accept (procedure) must succeed without optimistic_conflict: %+v err=%v", accProcEdit, err)
+	}
+
+	// 4. RecheckProposal advances to latest frontier with matching digest, while mismatched
+	// (newer frontier + older digest) continues to be rejected as Conflict.
+	viewRecheck, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         pRecheck.ProposalID,
+		ExpectedRevisionID: pRecheck.ProposalRevisionID,
+		ExpectedFrontier:   f1,
+	})
+	if err != nil || viewRecheck.Conflict {
+		t.Fatalf("ReadProposalReview(pRecheck, F1) failed: %+v err=%v", viewRecheck, err)
+	}
+	env.bumpBackgroundTick()
+	fLatest := curFrontier()
+	if fLatest <= viewRecheck.Frontier {
+		t.Fatalf("expected fLatest (%d) > viewRecheck.Frontier (%d)", fLatest, viewRecheck.Frontier)
+	}
+	mismatch, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         pRecheck.ProposalID,
+		ExpectedRevisionID: pRecheck.ProposalRevisionID,
+		ExpectedFrontier:   fLatest,
+		ExpectedDigest:     viewRecheck.ConfirmationDigest,
+	})
+	if err != nil || !mismatch.Conflict {
+		t.Fatalf("mismatched (newer frontier + older digest) must conflict: %+v err=%v", mismatch, err)
+	}
+	rechecked, err := env.svc.RecheckProposal(ctx, RecheckProposalReq{
+		ProposalID:         pRecheck.ProposalID,
+		ExpectedRevisionID: pRecheck.ProposalRevisionID,
+	})
+	if err != nil || rechecked.Conflict || rechecked.Frontier != fLatest || rechecked.Frontier <= f3 {
+		t.Fatalf("RecheckProposal must advance to latest frontier %d: %+v err=%v", fLatest, rechecked, err)
+	}
+	accRecheck, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   rechecked.Frontier,
+		ProposalID:         pRecheck.ProposalID,
+		ExpectedRevisionID: pRecheck.ProposalRevisionID,
+		ExpectedDigest:     rechecked.ConfirmationDigest,
+	})
+	if err != nil || accRecheck.Status != ReviewStatusApplied {
+		t.Fatalf("AcceptProposal after RecheckProposal failed: %+v err=%v", accRecheck, err)
 	}
 }
