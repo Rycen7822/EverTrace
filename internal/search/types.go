@@ -76,6 +76,20 @@ func resolveClock(c Clock) Clock {
 	return c
 }
 
+// contextWithClockDeadline derives a wall-clock timeout from the remaining budget
+// on clk so an injected/synthetic Clock lagging wall time never expires ctx early.
+func contextWithClockDeadline(
+	ctx context.Context,
+	deadline time.Time,
+	clk Clock,
+) (context.Context, context.CancelFunc) {
+	rem := deadline.Sub(resolveClock(clk).Now())
+	if rem <= 0 {
+		return context.WithTimeout(ctx, 0)
+	}
+	return context.WithTimeout(ctx, rem)
+}
+
 // --- Query DSL & Facet Enums ---
 
 type SourceBoundary string

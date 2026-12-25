@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
@@ -446,5 +447,46 @@ func TestServiceSearchDigestBridgeSkipsDormantAndSkipsWeakHits(t *testing.T) {
 	}
 	if len(vit.weakHits) != 0 {
 		t.Fatalf("RecordWeakHits must NOT be called for filtered dormant procedure: %v", vit.weakHits)
+	}
+}
+
+type fixedPastClock struct{ t time.Time }
+
+func (c fixedPastClock) Now() time.Time { return c.t }
+func (c fixedPastClock) NowUS() int64   { return c.t.UnixMicro() }
+
+// TestServiceSearchPastInjectedClockDoesNotFalseTimeout verifies #980:
+// an injected Clock lagging wall time (e.g. FakeClock under -race) MUST NOT
+// cause context.WithTimeout to expire immediately with search_deadline_exhausted.
+func TestServiceSearchPastInjectedClockDoesNotFalseTimeout(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+	repoID := model.NewRepositoryID()
+	seedRepo(t, st, repoID, false, false)
+
+	rStr := repoID.String()
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		doc := makeSearchDoc(model.NewRevisionID().String(), "atom_revision",
+			"past_clock_canary retrieval check", &rStr, nil)
+		_, err := tx.UpsertSearchDoc(doc)
+		return err
+	}); err != nil {
+		t.Fatalf("seed past clock doc: %v", err)
+	}
+
+	svc := &Service{
+		Store: st,
+		Clock: fixedPastClock{t: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)},
+	}
+	res, err := svc.Search(ctx, SearchRequest{
+		RequestID: model.NewRequestID().String(),
+		Workspace: repoID.String(),
+		Input:     "past_clock_canary",
+	})
+	if err != nil {
+		t.Fatalf("Search err: %v", err)
+	}
+	if res.Status != StatusOk || len(res.Items) != 1 {
+		t.Fatalf("expected StatusOk with 1 item despite past injected clock, got %+v", res)
 	}
 }

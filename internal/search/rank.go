@@ -724,7 +724,7 @@ func (p *ProductionSearch) SearchWithEmbedding(
 	vectorRanks := make(map[string]int)
 	var extraVectorRows []store.SearchDoc
 	if embeddingModel != "" && len(queryEmbedding) > 0 && clk.Now().Before(deadline) {
-		vecCtx, cancel := context.WithDeadline(ctx, deadline)
+		vecCtx, cancel := contextWithClockDeadline(ctx, deadline, clk)
 		hits, vecErr := rx.SearchVectors(vecCtx, embeddingModel, queryEmbedding, objectFilter.ToVectorScopeFilter(), fetchLimit)
 		cancel()
 		if vecErr == nil && len(hits) > 0 {

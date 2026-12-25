@@ -265,7 +265,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		inheritedGlobal map[string]struct{}
 		scopeCheck      searchScopeCheck
 	)
-	readCtx, cancelRead := context.WithDeadline(ctx, deadline)
+	readCtx, cancelRead := contextWithClockDeadline(ctx, deadline, clk)
 	err = s.Store.WithReadTx(readCtx, func(rx *store.ReadTx) error {
 		meta, mErr := rx.GetStoreMeta()
 		if mErr != nil {
@@ -396,7 +396,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		blockedCandidates  = make(map[string]struct{})
 		round1AuthTimedOut bool
 	)
-	r1Ctx, cancelR1 := context.WithDeadline(ctx, deadline)
+	r1Ctx, cancelR1 := contextWithClockDeadline(ctx, deadline, clk)
 	err = s.Store.WithReadTx(r1Ctx, func(rx *store.ReadTx) error {
 		var sErr error
 		found, sErr = engine.SearchWithEmbedding(r1Ctx, rx, searchCtx, cfg.Embedding.Model, queryEmbedding)
@@ -666,7 +666,7 @@ func (s *Service) expandDeepRound2(
 			r2Blk   map[string]struct{}
 			timed   bool
 		)
-		callCtx, cancel := context.WithDeadline(ctx, deadline)
+		callCtx, cancel := contextWithClockDeadline(ctx, deadline, clk)
 		rErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
 			var err error
 			r2Found, err = engine.SearchWithEmbedding(callCtx, rx, *r2Ctx, cfg.Embedding.Model, r2Emb)
@@ -754,7 +754,7 @@ func (s *Service) runDormantFallback(
 
 	auth := s.authorizer()
 	var fbAuth []SearchCandidate
-	callCtx, cancel := context.WithDeadline(ctx, deadline)
+	callCtx, cancel := contextWithClockDeadline(ctx, deadline, clk)
 	_ = s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
 		fbFound, err := fbEngine.SearchWithEmbedding(callCtx, rx, fbCtx, cfg.Embedding.Model, queryEmbedding)
 		if err != nil || len(fbFound.Candidates) == 0 {
@@ -803,7 +803,7 @@ func (s *Service) routeOrMatchProcedures(
 	requestID string,
 ) ([]ServiceItem, map[string]struct{}, bool) {
 	omitted := make(map[string]struct{})
-	callCtx, cancel := context.WithDeadline(ctx, deadline)
+	callCtx, cancel := contextWithClockDeadline(ctx, deadline, s.clock())
 	defer cancel()
 
 	// Collect up to 12 selected_direct_refs from each matched digest and bridge procedures
