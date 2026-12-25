@@ -107,22 +107,32 @@ func countVectors(conn *sqlite3.Conn, model string, dim uint32) (int64, error) {
 	return stmt.ColumnInt64(0), nil
 }
 
+type arenaSnapshot struct {
+	slab         *arena
+	meta         storeMetaVector
+	metaMatched  bool
+	dataVersion  int64
+	totalChanges int64
+}
+
 // loadArena hydrates a contiguous SQ8 arena from search_vectors for (model, dim).
-// Returns (nil, nil) when zero matching rows exist so idle/empty corpora hold 0 B RAM.
-// When conn is in autocommit mode, wraps COUNT(*) and SELECT inside a single
-// read-only snapshot transaction so concurrent writers cannot skew pre-allocation.
+// Returns a nil slab when zero matching rows exist (or store_meta mismatches)
+// so idle/empty corpora hold 0 B RAM.
+// When conn is in autocommit mode, wraps store_meta, PRAGMA data_version,
+// COUNT(*), and SELECT inside a single read-only snapshot transaction so the
+// recorded dataVersion/totalChanges watermark corresponds to the exact SQLite
+// WAL snapshot that the arena was loaded from (never a post-commit watermark).
 func loadArena(
 	ctx context.Context,
 	conn *sqlite3.Conn,
 	model string,
 	dim uint32,
-	objDelGen, scopePurgeGen int64,
-) (*arena, error) {
+	afterReadHook func(),
+) (arenaSnapshot, error) {
 	restore, err := withInterrupt(ctx, conn)
 	if err != nil {
-		return nil, err
+		return arenaSnapshot{}, err
 	}
-	defer restore()
 
 	var endTx func(*error)
 	if conn.GetAutocommit() {
@@ -130,21 +140,60 @@ func loadArena(
 		endTx = tx.End
 	}
 	var retErr error
-	if endTx != nil {
-		defer endTx(&retErr)
+	defer func() {
+		// Restore interrupt before ending the read transaction so a cancelled
+		// context never aborts ROLLBACK/COMMIT cleanup.
+		restore()
+		if endTx != nil {
+			endTx(&retErr)
+		}
+	}()
+
+	// First SELECT binds SQLite's WAL read snapshot for this transaction.
+	meta, err := readStoreMeta(conn)
+	if err != nil {
+		retErr = err
+		return arenaSnapshot{}, err
+	}
+
+	// Capture data_version + TotalChanges INSIDE the active read snapshot tx
+	// (after readStoreMeta pinned the WAL read mark) so concurrent commits that
+	// land during SELECT never contaminate this snapshot's watermark.
+	snapDV, err := readDataVersion(conn)
+	if err != nil {
+		retErr = err
+		return arenaSnapshot{}, err
+	}
+	snapChanges := conn.TotalChanges()
+
+	if meta.model != model || meta.dim == 0 || meta.dim != dim {
+		return arenaSnapshot{
+			meta:         meta,
+			metaMatched:  false,
+			dataVersion:  snapDV,
+			totalChanges: snapChanges,
+		}, nil
 	}
 
 	n64, err := countVectors(conn, model, dim)
 	if err != nil {
 		retErr = err
-		return nil, err
+		return arenaSnapshot{}, err
 	}
 	if n64 == 0 {
-		return nil, nil
+		if afterReadHook != nil {
+			afterReadHook()
+		}
+		return arenaSnapshot{
+			meta:         meta,
+			metaMatched:  true,
+			dataVersion:  snapDV,
+			totalChanges: snapChanges,
+		}, nil
 	}
 
 	dimInt := int(dim)
-	a := newArena(model, dimInt, int(n64), objDelGen, scopePurgeGen)
+	a := newArena(model, dimInt, int(n64), meta.objDelGen, meta.scopePurgeGen)
 
 	stmt, _, err := conn.Prepare(
 		`SELECT doc_id, object_kind, repository_id, worktree_id, task_id, scale_f32, vec_sq8
@@ -153,7 +202,7 @@ func loadArena(
 	)
 	if err != nil {
 		retErr = fmt.Errorf("vector: prepare load search_vectors: %w", err)
-		return nil, retErr
+		return arenaSnapshot{}, retErr
 	}
 	defer stmt.Close()
 
@@ -169,23 +218,37 @@ func loadArena(
 		scale64 := stmt.ColumnFloat(5)
 		if scale64 <= 0 || math.IsNaN(scale64) || math.IsInf(scale64, 0) {
 			retErr = fmt.Errorf("%w: doc_id=%q invalid scale_f32=%v", ErrCorruptVector, docID, scale64)
-			return nil, retErr
+			return arenaSnapshot{}, retErr
 		}
 		rawVec := stmt.ColumnRawBlob(6)
 		if len(rawVec) != dimInt {
 			retErr = fmt.Errorf("%w: doc_id=%q vec_sq8 len=%d want=%d", ErrCorruptVector, docID, len(rawVec), dimInt)
-			return nil, retErr
+			return arenaSnapshot{}, retErr
 		}
 		a.appendRaw(docID, objectKind, repoID, wtID, taskID, float32(scale64), rawVec)
 	}
 	if err := stmt.Err(); err != nil {
 		retErr = fmt.Errorf("vector: step load search_vectors: %w", err)
-		return nil, retErr
+		return arenaSnapshot{}, retErr
+	}
+	if afterReadHook != nil {
+		afterReadHook()
 	}
 	if a.count() == 0 {
-		return nil, nil
+		return arenaSnapshot{
+			meta:         meta,
+			metaMatched:  true,
+			dataVersion:  snapDV,
+			totalChanges: snapChanges,
+		}, nil
 	}
-	return a, nil
+	return arenaSnapshot{
+		slab:         a,
+		meta:         meta,
+		metaMatched:  true,
+		dataVersion:  snapDV,
+		totalChanges: snapChanges,
+	}, nil
 }
 
 // runAtomic wraps fn in BEGIN IMMEDIATE when conn is in autocommit mode, or a

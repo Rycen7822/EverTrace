@@ -127,12 +127,18 @@ type SQ8Index struct {
 	idleTimeout time.Duration
 	maxWorkers  int
 
-	slab            *arena
-	lastAccessNS    atomic.Int64
-	arenaEpoch      uint64
-	slabDirty       bool
-	txMutationEpoch uint64
-	connSync        map[weak.Pointer[sqlite3.Conn]]connWatermark
+	slab             *arena
+	lastAccessNS     atomic.Int64
+	arenaEpoch       uint64
+	slabDirty        bool
+	txMutationEpoch  uint64
+	outerTxEpoch     uint64
+	outerTxDoneEpoch uint64
+	connSync         map[weak.Pointer[sqlite3.Conn]]connWatermark
+
+	// Deterministic test hooks (nil in production).
+	testAfterLoadRead     func()
+	testBeforeInstallLock func()
 }
 
 // NewIndex constructs a lazy SQ8Index with 0 B initial vector memory and zero
@@ -207,13 +213,18 @@ func (idx *SQ8Index) UpsertTx(
 		}
 	}
 
-	// Snapshot pre-write connection watermarks to detect any prior raw SQL
-	// modifications (such as ON DELETE CASCADE from search_docs) on this conn.
+	// Snapshot pre-write connection watermarks and mutation epochs to detect
+	// prior raw SQL modifications (e.g. ON DELETE CASCADE) or concurrent writes.
 	preDV, err := readDataVersion(conn)
 	if err != nil {
 		return err
 	}
 	preChanges := conn.TotalChanges()
+
+	idx.mu.RLock()
+	preMutEpoch := idx.txMutationEpoch
+	preOuterTxEpoch := idx.outerTxEpoch
+	idx.mu.RUnlock()
 
 	wasAutocommit, drifted, metaAfter, err := upsertSQLite(ctx, conn, model, dim, prepared, nowUS)
 	if err != nil {
@@ -222,9 +233,11 @@ func (idx *SQ8Index) UpsertTx(
 
 	var postDV int64
 	var postChanges int64
+	var postDVOK bool
 	if wasAutocommit {
 		if dv, dvErr := readDataVersion(conn); dvErr == nil {
 			postDV = dv
+			postDVOK = true
 		}
 		postChanges = conn.TotalChanges()
 	}
@@ -236,38 +249,63 @@ func (idx *SQ8Index) UpsertTx(
 		// Caller owns an uncommitted outer transaction: never expose uncommitted
 		// vectors in the shared arena (prevents dirty reads and rollback ghosts).
 		idx.txMutationEpoch++
+		idx.outerTxEpoch++
 		idx.slabDirty = true
+		idx.arenaEpoch++
+		idx.clearConnSyncLocked()
 		return nil
 	}
 
-	// If the arena is unloaded, keep it unloaded (0 B idle RAM!).
+	// SQLite allows at most one write transaction at a time, so completing an
+	// autocommit BEGIN IMMEDIATE ... COMMIT proves every outer transaction
+	// observed before upsertSQLite has already finished (committed or rolled back).
+	if preOuterTxEpoch > idx.outerTxDoneEpoch {
+		idx.outerTxDoneEpoch = preOuterTxEpoch
+	}
+
+	// Always advance txMutationEpoch on every committed write — even when
+	// idx.slab == nil (cold start or after EvictIdle) — so a concurrent
+	// loadArena cannot clear slabDirty or cache stale watermarks over this write.
+	idx.txMutationEpoch++
+
+	// If the arena is unloaded, keep it unloaded (0 B idle RAM!) while marking
+	// dirty and clearing watermarks so any in-flight loadArena must reload.
 	if idx.slab == nil {
-		if drifted {
-			idx.arenaEpoch++
-		}
+		idx.slabDirty = true
+		idx.arenaEpoch++
+		idx.clearConnSyncLocked()
 		return nil
 	}
 
 	if drifted {
 		// Model or dimension changed: drop old slab completely (stays 0 B until next Search).
 		idx.slab = nil
-		idx.slabDirty = false
+		idx.slabDirty = true
+		idx.lastAccessNS.Store(0)
 		idx.arenaEpoch++
 		idx.clearConnSyncLocked()
 		return nil
 	}
 
 	// Verify this connection did not execute unexpected raw DML (e.g. ON DELETE CASCADE)
-	// before UpsertTx while the slab was loaded.
+	// before UpsertTx, no concurrent writer/invalidation raced, and the loaded slab
+	// is confirmed against all outer transactions.
 	wp := weak.Make(conn)
 	wm, tracked := idx.connSync[wp]
 	if idx.slabDirty ||
+		!postDVOK ||
+		postDV != preDV ||
+		idx.txMutationEpoch-1 != preMutEpoch ||
+		idx.slab.mutEpoch != preMutEpoch ||
+		idx.slab.txConfirmed < idx.outerTxEpoch ||
 		idx.slab.model != model ||
 		idx.slab.dim != int(dim) ||
 		idx.slab.objDelGen != metaAfter.objDelGen ||
 		idx.slab.scopePurgeGen != metaAfter.scopePurgeGen ||
 		(tracked && (wm.dataVersion != preDV || wm.totalChanges != preChanges || wm.arenaEpoch != idx.arenaEpoch)) {
 		idx.slabDirty = true
+		idx.arenaEpoch++
+		idx.clearConnSyncLocked()
 		return nil
 	}
 
@@ -275,6 +313,7 @@ func (idx *SQ8Index) UpsertTx(
 		e := &prepared[i]
 		idx.slab.upsertInPlace(e.docID, e.objectKind, e.repoID, e.wtID, e.taskID, e.scale, e.vecSQ8)
 	}
+	idx.slab.mutEpoch = idx.txMutationEpoch
 	if tracked {
 		idx.connSync[wp] = connWatermark{
 			dataVersion:  postDV,
@@ -304,6 +343,11 @@ func (idx *SQ8Index) DeleteTx(ctx context.Context, conn *sqlite3.Conn, docIDs []
 	}
 	preChanges := conn.TotalChanges()
 
+	idx.mu.RLock()
+	preMutEpoch := idx.txMutationEpoch
+	preOuterTxEpoch := idx.outerTxEpoch
+	idx.mu.RUnlock()
+
 	wasAutocommit, err := deleteSQLite(ctx, conn, docIDs)
 	if err != nil {
 		return err
@@ -311,9 +355,11 @@ func (idx *SQ8Index) DeleteTx(ctx context.Context, conn *sqlite3.Conn, docIDs []
 
 	var postDV int64
 	var postChanges int64
+	var postDVOK bool
 	if wasAutocommit {
 		if dv, dvErr := readDataVersion(conn); dvErr == nil {
 			postDV = dv
+			postDVOK = true
 		}
 		postChanges = conn.TotalChanges()
 	}
@@ -323,17 +369,38 @@ func (idx *SQ8Index) DeleteTx(ctx context.Context, conn *sqlite3.Conn, docIDs []
 
 	if !wasAutocommit {
 		idx.txMutationEpoch++
+		idx.outerTxEpoch++
 		idx.slabDirty = true
+		idx.arenaEpoch++
+		idx.clearConnSyncLocked()
 		return nil
 	}
+
+	if preOuterTxEpoch > idx.outerTxDoneEpoch {
+		idx.outerTxDoneEpoch = preOuterTxEpoch
+	}
+
+	idx.txMutationEpoch++
+
 	if idx.slab == nil {
+		idx.slabDirty = true
+		idx.arenaEpoch++
+		idx.clearConnSyncLocked()
 		return nil
 	}
 
 	wp := weak.Make(conn)
 	wm, tracked := idx.connSync[wp]
-	if idx.slabDirty || (tracked && (wm.dataVersion != preDV || wm.totalChanges != preChanges || wm.arenaEpoch != idx.arenaEpoch)) {
+	if idx.slabDirty ||
+		!postDVOK ||
+		postDV != preDV ||
+		idx.txMutationEpoch-1 != preMutEpoch ||
+		idx.slab.mutEpoch != preMutEpoch ||
+		idx.slab.txConfirmed < idx.outerTxEpoch ||
+		(tracked && (wm.dataVersion != preDV || wm.totalChanges != preChanges || wm.arenaEpoch != idx.arenaEpoch)) {
 		idx.slabDirty = true
+		idx.arenaEpoch++
+		idx.clearConnSyncLocked()
 		return nil
 	}
 
@@ -342,10 +409,13 @@ func (idx *SQ8Index) DeleteTx(ctx context.Context, conn *sqlite3.Conn, docIDs []
 	}
 	if idx.slab.count() == 0 {
 		idx.slab = nil
+		idx.slabDirty = false
+		idx.lastAccessNS.Store(0)
 		idx.arenaEpoch++
 		idx.clearConnSyncLocked()
 		return nil
 	}
+	idx.slab.mutEpoch = idx.txMutationEpoch
 	if tracked {
 		idx.connSync[wp] = connWatermark{
 			dataVersion:  postDV,
@@ -432,7 +502,9 @@ func (idx *SQ8Index) Search(
 	wp := weak.Make(conn)
 
 	idx.mu.RLock()
-	if idx.slab != nil && !idx.slabDirty && idx.slab.model == model && uint32(idx.slab.dim) == queryDim {
+	if idx.slab != nil && !idx.slabDirty &&
+		idx.slab.mutEpoch == idx.txMutationEpoch &&
+		idx.slab.model == model && uint32(idx.slab.dim) == queryDim {
 		if wm, ok := idx.connSync[wp]; ok &&
 			wm.dataVersion == curDV &&
 			wm.totalChanges == curChanges &&
@@ -449,24 +521,46 @@ func (idx *SQ8Index) Search(
 	idx.mu.RUnlock()
 
 	// Slow path: synchronize arena with SQLite under loadMu (prevents cold-start thundering herd).
-	if matched, err := idx.syncAndEnsureLoaded(ctx, conn, model, queryDim, curDV, curChanges, wp); err != nil {
-		return nil, err
-	} else if !matched {
-		return []Hit{}, nil
-	}
+	for attempt := range 2 {
+		localSlab, matched, err := idx.syncAndEnsureLoaded(ctx, conn, model, queryDim, curDV, curChanges, wp)
+		if err != nil {
+			return nil, err
+		}
+		if !matched {
+			return []Hit{}, nil
+		}
+		if localSlab != nil {
+			hits, err := localSlab.search(ctx, qQuery, qScale, filter, topK, idx.maxWorkers)
+			if err != nil {
+				return nil, err
+			}
+			idx.touchLastAccess()
+			return hits, nil
+		}
 
-	idx.mu.RLock()
-	if idx.slab == nil || idx.slab.model != model || uint32(idx.slab.dim) != queryDim {
+		idx.mu.RLock()
+		if idx.slab != nil && idx.slab.model == model && uint32(idx.slab.dim) == queryDim {
+			hits, err := idx.slab.search(ctx, qQuery, qScale, filter, topK, idx.maxWorkers)
+			idx.mu.RUnlock()
+			if err != nil {
+				return nil, err
+			}
+			idx.touchLastAccess()
+			return hits, nil
+		}
 		idx.mu.RUnlock()
-		return []Hit{}, nil
+
+		if attempt == 0 {
+			// EvictIdle or concurrent replacement dropped idx.slab before RLock;
+			// refresh watermarks and retry once.
+			curDV, err = readDataVersion(conn)
+			if err != nil {
+				return nil, err
+			}
+			curChanges = conn.TotalChanges()
+		}
 	}
-	hits, err := idx.slab.search(ctx, qQuery, qScale, filter, topK, idx.maxWorkers)
-	idx.mu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	idx.touchLastAccess()
-	return hits, nil
+	return []Hit{}, nil
 }
 
 func (idx *SQ8Index) searchInTx(
@@ -479,23 +573,11 @@ func (idx *SQ8Index) searchInTx(
 	filter ScopeFilter,
 	topK int,
 ) ([]Hit, error) {
-	restore, err := withInterrupt(ctx, conn)
-	if err != nil {
-		return nil, err
-	}
-	meta, err := readStoreMeta(conn)
-	restore()
-	if err != nil {
-		return nil, err
-	}
-	if meta.model != model || meta.dim == 0 || meta.dim != queryDim {
-		return []Hit{}, nil
-	}
-	localSlab, err := loadArena(ctx, conn, model, queryDim, meta.objDelGen, meta.scopePurgeGen)
-	if err != nil || localSlab == nil {
+	snap, err := loadArena(ctx, conn, model, queryDim, nil)
+	if err != nil || !snap.metaMatched || snap.slab == nil {
 		return []Hit{}, err
 	}
-	return localSlab.search(ctx, qQuery, qScale, filter, topK, idx.maxWorkers)
+	return snap.slab.search(ctx, qQuery, qScale, filter, topK, idx.maxWorkers)
 }
 
 func (idx *SQ8Index) syncAndEnsureLoaded(
@@ -505,7 +587,7 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 	queryDim uint32,
 	curDV, curChanges int64,
 	wp weak.Pointer[sqlite3.Conn],
-) (bool, error) {
+) (localSlab *arena, matched bool, err error) {
 	idx.loadMu.Lock()
 	defer idx.loadMu.Unlock()
 
@@ -519,6 +601,7 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 		curDim           uint32
 		curObjDelGen     int64
 		curScopePurgeGen int64
+		curMutEpoch      uint64
 		curTxConfirmed   uint64
 	)
 	if curSlab != nil {
@@ -527,128 +610,175 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 		curDim = uint32(curSlab.dim)
 		curObjDelGen = curSlab.objDelGen
 		curScopePurgeGen = curSlab.scopePurgeGen
+		curMutEpoch = curSlab.mutEpoch
 		curTxConfirmed = curSlab.txConfirmed
 	}
 	dirty := idx.slabDirty
-	txEpoch := idx.txMutationEpoch
+	startMutEpoch := idx.txMutationEpoch
+	startOuterTxEpoch := idx.outerTxEpoch
+	startOuterTxDoneEpoch := idx.outerTxDoneEpoch
 	curEpoch := idx.arenaEpoch
 	wm, tracked := idx.connSync[wp]
+	afterLoadRead := idx.testAfterLoadRead
+	beforeInstall := idx.testBeforeInstallLock
 	idx.mu.RUnlock()
 
-	if hasSlab && !dirty && curModel == model && curDim == queryDim &&
+	if hasSlab && !dirty &&
+		curMutEpoch == startMutEpoch &&
+		curModel == model && curDim == queryDim &&
 		tracked && wm.dataVersion == curDV && wm.totalChanges == curChanges && wm.arenaEpoch == curEpoch {
-		return true, nil
+		return nil, true, nil
 	}
 
-	restore, err := withInterrupt(ctx, conn)
-	if err != nil {
-		return false, err
-	}
-	meta, err := readStoreMeta(conn)
-	restore()
-	if err != nil {
-		return false, err
-	}
+	// Determine whether an existing loaded slab can potentially be reused without
+	// a full reload (only when clean, up to date with all mutations, and confirmed
+	// against all prior outer transactions).
+	canReuse := hasSlab &&
+		!dirty &&
+		curMutEpoch == startMutEpoch &&
+		curModel == model &&
+		curDim == queryDim &&
+		curTxConfirmed >= startOuterTxEpoch
 
-	// Query model/dimension mismatch: return empty without hydrating or mixing spaces.
-	if meta.model != model || meta.dim == 0 || meta.dim != queryDim {
-		if hasSlab && (curModel != meta.model || curDim != meta.dim) {
+	if canReuse {
+		restore, err := withInterrupt(ctx, conn)
+		if err != nil {
+			return nil, false, err
+		}
+		meta, err := readStoreMeta(conn)
+		restore()
+		if err != nil {
+			return nil, false, err
+		}
+
+		// Query model/dimension mismatch: return empty without hydrating or mixing spaces.
+		if meta.model != model || meta.dim == 0 || meta.dim != queryDim {
+			if curModel != meta.model || curDim != meta.dim {
+				idx.mu.Lock()
+				if idx.slab != nil && (idx.slab.model != meta.model || uint32(idx.slab.dim) != meta.dim) {
+					idx.slab = nil
+					idx.slabDirty = false
+					idx.lastAccessNS.Store(0)
+					idx.arenaEpoch++
+					idx.clearConnSyncLocked()
+				}
+				idx.mu.Unlock()
+			}
+			return nil, false, nil
+		}
+
+		if curObjDelGen == meta.objDelGen && curScopePurgeGen == meta.scopePurgeGen {
+			restore, err := withInterrupt(ctx, conn)
+			if err != nil {
+				return nil, false, err
+			}
+			dbCount, countErr := countVectors(conn, model, queryDim)
+			restore()
+			if countErr != nil {
+				return nil, false, countErr
+			}
+
 			idx.mu.Lock()
-			if idx.slab != nil && (idx.slab.model != meta.model || uint32(idx.slab.dim) != meta.dim) {
-				idx.slab = nil
-				idx.slabDirty = false
-				idx.lastAccessNS.Store(0)
-				idx.arenaEpoch++
-				idx.clearConnSyncLocked()
+			if idx.slab == curSlab &&
+				!idx.slabDirty &&
+				idx.arenaEpoch == curEpoch &&
+				idx.txMutationEpoch == startMutEpoch &&
+				idx.outerTxEpoch == startOuterTxEpoch &&
+				idx.slab.mutEpoch == idx.txMutationEpoch &&
+				idx.slab.txConfirmed >= idx.outerTxEpoch &&
+				int64(idx.slab.count()) == dbCount {
+				idx.recordConnSyncLocked(wp, curDV, curChanges, idx.arenaEpoch)
+				idx.mu.Unlock()
+				return nil, true, nil
 			}
 			idx.mu.Unlock()
 		}
-		return false, nil
-	}
 
-	// Determine whether an existing loaded slab can be reused without full reload.
-	needReload := !hasSlab ||
-		dirty ||
-		curModel != model ||
-		curDim != queryDim ||
-		curObjDelGen != meta.objDelGen ||
-		curScopePurgeGen != meta.scopePurgeGen ||
-		curTxConfirmed < txEpoch
-
-	if !needReload {
-		restore, err := withInterrupt(ctx, conn)
-		if err != nil {
-			return false, err
-		}
-		dbCount, countErr := countVectors(conn, model, queryDim)
-		restore()
-		if countErr != nil {
-			return false, countErr
-		}
-		// Re-check current slab count under RLock in case an autocommit UpsertTx/DeleteTx
-		// concurrently updated the slab while we queried SQLite.
+		// Re-snapshot mutation epochs right before loadArena in case a write landed
+		// while we ran the lightweight reuse checks above.
 		idx.mu.RLock()
-		if idx.slab == nil || idx.slabDirty || idx.slab != curSlab || int64(idx.slab.count()) != dbCount {
-			needReload = true
-		}
+		startMutEpoch = idx.txMutationEpoch
+		startOuterTxEpoch = idx.outerTxEpoch
+		startOuterTxDoneEpoch = idx.outerTxDoneEpoch
 		idx.mu.RUnlock()
 	}
 
-	if !needReload {
-		idx.mu.Lock()
-		if idx.slab == curSlab && !idx.slabDirty && idx.arenaEpoch == curEpoch {
-			idx.recordConnSyncLocked(wp, curDV, curChanges, idx.arenaEpoch)
-		}
-		idx.mu.Unlock()
-		return true, nil
-	}
-
 	// Full lazy hydration outside idx.mu so Stats()/concurrent readers never stall on SQLite I/O.
-	newSlab, err := loadArena(ctx, conn, model, queryDim, meta.objDelGen, meta.scopePurgeGen)
+	// loadArena captures snap.dataVersion + snap.totalChanges INSIDE its active read snapshot tx.
+	snap, err := loadArena(ctx, conn, model, queryDim, afterLoadRead)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 
-	// Re-read data_version after load in case a commit landed concurrently.
-	postDV, err := readDataVersion(conn)
+	// Verify data_version + TotalChanges AFTER loadArena's read transaction closed
+	// so any concurrent commit that landed during loadArena is detected immediately.
+	restore, err := withInterrupt(ctx, conn)
 	if err != nil {
-		return false, err
+		return nil, false, err
+	}
+	postDV, err := readDataVersion(conn)
+	restore()
+	if err != nil {
+		return nil, false, err
 	}
 	postChanges := conn.TotalChanges()
+
+	if beforeInstall != nil {
+		beforeInstall()
+	}
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	if newSlab == nil {
-		idx.slab = nil
-		if idx.txMutationEpoch == txEpoch {
-			idx.slabDirty = false
-		}
+	stale := postDV != snap.dataVersion ||
+		postChanges != snap.totalChanges ||
+		idx.txMutationEpoch != startMutEpoch
+
+	if stale {
+		// A concurrent write or Invalidate raced with loadArena. Keep slabDirty=true,
+		// do not install the stale snapshot into idx.slab, and never stamp connSync
+		// with a newer data_version. Return snap.slab for this caller to scan locally.
+		idx.slabDirty = true
 		idx.arenaEpoch++
 		idx.clearConnSyncLocked()
-		return false, nil
+		if !snap.metaMatched || snap.slab == nil {
+			return nil, false, nil
+		}
+		return snap.slab, true, nil
 	}
 
-	newSlab.txEpoch = txEpoch
-	// If an uncommitted outer tx ran before this reload, require one reload on
-	// the next observed commit advance unless this reload already saw it.
-	if txEpoch == 0 {
-		newSlab.txConfirmed = 0
-	} else if tracked && (curDV != wm.dataVersion || curChanges != wm.totalChanges) {
-		newSlab.txConfirmed = txEpoch
-	} else {
-		newSlab.txConfirmed = txEpoch - 1
+	if !snap.metaMatched {
+		if idx.slab != nil && (idx.slab.model != snap.meta.model || uint32(idx.slab.dim) != snap.meta.dim) {
+			idx.slab = nil
+			idx.slabDirty = false
+			idx.lastAccessNS.Store(0)
+			idx.arenaEpoch++
+			idx.clearConnSyncLocked()
+		}
+		return nil, false, nil
 	}
 
-	idx.slab = newSlab
-	idx.lastAccessNS.Store(idx.clock().UnixNano())
-	if idx.txMutationEpoch == txEpoch {
+	if snap.slab == nil {
+		idx.slab = nil
 		idx.slabDirty = false
+		idx.lastAccessNS.Store(0)
+		idx.arenaEpoch++
+		idx.clearConnSyncLocked()
+		return nil, false, nil
 	}
+
+	snap.slab.mutEpoch = startMutEpoch
+	snap.slab.txEpoch = startOuterTxEpoch
+	snap.slab.txConfirmed = startOuterTxDoneEpoch
+
+	idx.slab = snap.slab
+	idx.lastAccessNS.Store(idx.clock().UnixNano())
+	idx.slabDirty = false
 	idx.arenaEpoch++
 	idx.clearConnSyncLocked()
-	idx.recordConnSyncLocked(wp, postDV, postChanges, idx.arenaEpoch)
-	return true, nil
+	// Record the IN-TX snapshot watermark (never a post-tx data_version).
+	idx.recordConnSyncLocked(wp, snap.dataVersion, snap.totalChanges, idx.arenaEpoch)
+	return nil, true, nil
 }
 
 func (idx *SQ8Index) touchLastAccess() {
@@ -681,7 +811,9 @@ func (idx *SQ8Index) recordConnSyncLocked(wp weak.Pointer[sqlite3.Conn], dv, cha
 // fresh rows from SQLite.
 func (idx *SQ8Index) Invalidate() {
 	idx.mu.Lock()
+	idx.txMutationEpoch++
 	idx.slabDirty = true
+	idx.arenaEpoch++
 	idx.clearConnSyncLocked()
 	idx.mu.Unlock()
 }

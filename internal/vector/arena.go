@@ -215,6 +215,7 @@ type arena struct {
 	dim           int
 	objDelGen     int64
 	scopePurgeGen int64
+	mutEpoch      uint64
 	txEpoch       uint64
 	txConfirmed   uint64
 
