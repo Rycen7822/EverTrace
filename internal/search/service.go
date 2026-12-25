@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"evertrace/internal/codec"
 	"evertrace/internal/config"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
@@ -345,8 +346,15 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_filter"), nil
 	}
 
-	// Optional pagination cursor verification against current frontier + query binding.
-	cursorBinding := CursorBindingHash("evertrace.search.cursor", []byte(scopeLabel+"|"+prepared.Text))
+	// Optional pagination cursor verification against current frontier + canonical query binding.
+	cursorBinding, bErr := searchCursorBindingHash(
+		scopeLabel, prepared.Text, filters, prepared.Facets, req.Refs, intent, req.PageSize,
+	)
+	if bErr != nil {
+		return emptySearchResult(
+			req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_cursor",
+		), nil
+	}
 	pageOffset := 0
 	if req.Cursor != "" {
 		cFrontier, cOffset, cBind, ok := DecodeSearchCursor(req.Cursor)
@@ -2554,6 +2562,48 @@ func formatScopeLabel(ws WorkspaceSpec, anchor QueryAnchor) string {
 		return anchor.TaskID.String()
 	}
 	return "@active"
+}
+
+func searchCursorBindingHash(
+	scopeLabel string,
+	protectedText string,
+	filters ExplicitSearchFilters,
+	facets QueryFacetSet,
+	refs []string,
+	intent SearchIntent,
+	pageSize int,
+) ([32]byte, error) {
+	canonRefs := make([]string, 0, len(refs))
+	for _, r := range refs {
+		if r != "" {
+			canonRefs = append(canonRefs, r)
+		}
+	}
+	slices.Sort(canonRefs)
+	canonRefs = dedupSorted(canonRefs)
+
+	payload := struct {
+		Scope    string                `json:"scope"`
+		Text     string                `json:"text"`
+		Filters  ExplicitSearchFilters `json:"filters"`
+		Facets   QueryFacetSet         `json:"facets"`
+		Refs     []string              `json:"refs"`
+		Intent   SearchIntent          `json:"intent"`
+		PageSize int                   `json:"page_size"`
+	}{
+		Scope:    scopeLabel,
+		Text:     protectedText,
+		Filters:  filters,
+		Facets:   facets,
+		Refs:     canonRefs,
+		Intent:   intent,
+		PageSize: pageSize,
+	}
+	raw, err := codec.MarshalCanonical(payload)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return CursorBindingHash("evertrace.search.cursor", raw), nil
 }
 
 func isSearchDeadlineErr(parentCtx context.Context, phaseCtxErr, err error) bool {

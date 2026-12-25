@@ -309,3 +309,154 @@ func TestSearchPaginationStaysValidWithRealForgettingRecordWeakHits(t *testing.T
 		t.Fatalf("expected stale cursor rejection after external write, got %+v", staleRes)
 	}
 }
+
+// TestSearchCursorRejectsTamperedFiltersRefsAndPageSize verifies R2-BUG-055 (#1000):
+// reusing a NextCursor after changing explicit DSL filters (source, lifecycle,
+// statement, capture, mode, scope, temporal qualifier), Refs, or PageSize MUST
+// fail closed with StatusInvalidInput ("invalid_search_cursor"), while an
+// identical Page 2 request advances cleanly.
+func TestSearchCursorRejectsTamperedFiltersRefsAndPageSize(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "evertrace.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	repoID := model.NewRepositoryID()
+	wtID := model.NewWorktreeID()
+	repoStr, wtStr := repoID.String(), wtID.String()
+	currentness := "current"
+	lifecycle := "active"
+	trust := string(model.ContentTrustUserStatement)
+	completeness := string(model.CaptureCompletenessComplete)
+	authority := string(model.AuthorityUserExplicit)
+	kind := "atom_revision"
+
+	var obsDigest [32]byte
+	obsDigest[0] = 0x42
+	obsRef := model.SourceObservationIDFromDigest(obsDigest).String()
+
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertRepository(store.Repository{
+			RepositoryID:       repoStr,
+			RepositoryRevision: 1,
+			ObjectFormat:       "sha1",
+			CurrentPath:        "/tmp/" + repoStr,
+			RecordedAtUS:       1_000,
+			PayloadJSON:        `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorktree(store.Worktree{
+			WorktreeID:       wtStr,
+			WorktreeRevision: 1,
+			IsCurrent:        true,
+			RepositoryID:     repoStr,
+			Kind:             "main",
+			Lifecycle:        "active",
+			RecordedAtUS:     1_000,
+			PayloadJSON:      `{}`,
+		}); err != nil {
+			return err
+		}
+		for i := range 3 {
+			revID := model.NewRevisionID().String()
+			atomID := model.NewAtomID().String()
+			ts := int64(1_700_000_000_000_000 + int64(i)*1_000_000)
+			if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+				DocID:                revID,
+				RowVariant:           "object",
+				CandidateID:          &revID,
+				ObjectKind:           &kind,
+				Currentness:          &currentness,
+				SourceRef:            &atomID,
+				RepositoryID:         &repoStr,
+				WorktreeID:           &wtStr,
+				ContentTrust:         &trust,
+				CaptureCompleteness:  &completeness,
+				Authority:            &authority,
+				Lifecycle:            &lifecycle,
+				InstructionAuthority: string(model.InstructionAuthorityNone),
+				TimeDomain:           "event_time",
+				EventTimeUS:          ts,
+				RecordedAtUS:         ts,
+				Text:                 fmt.Sprintf("r2_cursor_canary entry %d", i+1),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed cursor tamper fixture: %v", err)
+	}
+
+	svc := &search.Service{Store: st}
+	baseInput := "r2_cursor_canary; filter source=user"
+	p1, err := svc.Search(ctx, search.SearchRequest{
+		RequestID: model.NewRequestID().String(),
+		Workspace: repoStr,
+		Input:     baseInput,
+		PageSize:  1,
+	})
+	if err != nil {
+		t.Fatalf("page 1 err: %v", err)
+	}
+	if p1.Status != search.StatusOk || len(p1.Items) != 1 || len(p1.NextCursor) != 56 {
+		t.Fatalf("expected valid page 1 with cursor, got %+v", p1)
+	}
+
+	tamperCases := []struct {
+		name     string
+		input    string
+		refs     []string
+		pageSize int
+	}{
+		{"filter_lifecycle_any", "r2_cursor_canary; filter lifecycle=any", nil, 1},
+		{"filter_add_lifecycle_any", "r2_cursor_canary; filter source=user lifecycle=any", nil, 1},
+		{"filter_add_lifecycle_terminal", "r2_cursor_canary; filter source=user lifecycle=terminal", nil, 1},
+		{"filter_remove_source", "r2_cursor_canary", nil, 1},
+		{"filter_change_mode", "r2_cursor_canary; filter source=user mode=deep", nil, 1},
+		{"filter_add_capture", "r2_cursor_canary; filter source=user capture=complete", nil, 1},
+		{"filter_add_statement", "r2_cursor_canary; filter source=user statement=observed_symptom", nil, 1},
+		{"filter_add_scope_wt", "r2_cursor_canary; filter source=user scope=" + wtStr, nil, 1},
+		{"temporal_qualifier", "r2_cursor_canary before 2025-01-01; filter source=user", nil, 1},
+		{"tamper_refs", baseInput, []string{obsRef}, 1},
+		{"tamper_page_size", baseInput, nil, 3},
+	}
+	for _, tc := range tamperCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			res, err := svc.Search(ctx, search.SearchRequest{
+				RequestID: model.NewRequestID().String(),
+				Workspace: repoStr,
+				Input:     tc.input,
+				Refs:      tc.refs,
+				PageSize:  tc.pageSize,
+				Cursor:    p1.NextCursor,
+			})
+			if err != nil {
+				t.Fatalf("Search(%s) err: %v", tc.name, err)
+			}
+			if res.Status != search.StatusInvalidInput || len(res.Items) != 0 ||
+				!slices.Contains(res.Warnings, "invalid_search_cursor") {
+				t.Fatalf("expected invalid_search_cursor rejection for %s, got %+v", tc.name, res)
+			}
+		})
+	}
+
+	// Identical Page 2 request MUST still advance cleanly.
+	p2, err := svc.Search(ctx, search.SearchRequest{
+		RequestID: model.NewRequestID().String(),
+		Workspace: repoStr,
+		Input:     baseInput,
+		PageSize:  1,
+		Cursor:    p1.NextCursor,
+	})
+	if err != nil {
+		t.Fatalf("identical page 2 err: %v", err)
+	}
+	if p2.Status != search.StatusOk || len(p2.Items) != 1 ||
+		p2.Items[0].ObjectRevisionRef == p1.Items[0].ObjectRevisionRef {
+		t.Fatalf("expected clean page 2 advancement, got p1=%+v p2=%+v", p1.Items, p2)
+	}
+}
