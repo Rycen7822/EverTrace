@@ -1680,3 +1680,245 @@ func TestMaintenanceConfigReloadNoABBADeadlock(t *testing.T) {
 		}
 	})
 }
+
+func TestMaintenanceWakeMemoryRejectsPurgedWorktreeAndTaskClosure(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+	nowUS := env.nowUS()
+
+	const (
+		repoActive = model.RepositoryID("repo:01984000-0000-7000-8000-000000000001")
+		repoPurged = model.RepositoryID("repo:01984000-0000-7000-8000-000000000002")
+		wtActive   = model.WorktreeID("wt:01984000-0000-7000-8000-000000000001")
+		wtPurged   = model.WorktreeID("wt:01984000-0000-7000-8000-000000000002")
+	)
+
+	type wakeCase struct {
+		name    string
+		kind    model.ProposalTargetKind
+		atomID  model.AtomID
+		procID  model.ProcedureID
+		taskID  model.TaskID
+		purged  bool
+		wtOnly  bool
+		payload string
+	}
+	cases := []wakeCase{
+		{
+			name: "active_task_ws", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			taskID: "task:01984000-0000-7000-8000-000000000101",
+		},
+		{name: "purged_wt_atom", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t), purged: true, wtOnly: true},
+		{name: "purged_wt_proc", kind: model.ProposalTargetProcedure, procID: opsMustProcID(t), purged: true, wtOnly: true},
+		{
+			name: "purged_task_ws", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			taskID: "task:01984000-0000-7000-8000-000000000102", purged: true,
+		},
+		{
+			name: "purged_task_ep", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			taskID: "task:01984000-0000-7000-8000-000000000103", purged: true,
+		},
+		{
+			name: "purged_task_att_wt", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			taskID: "task:01984000-0000-7000-8000-000000000104", purged: true,
+		},
+		{
+			name: "purged_task_binding", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			taskID: "task:01984000-0000-7000-8000-000000000105", purged: true,
+		},
+		{
+			name: "purged_task_payload_repo", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			taskID: "task:01984000-0000-7000-8000-000000000106", purged: true,
+			payload: fmt.Sprintf(`{"scope_memberships":[{"repository_instance_id":%q}]}`, repoPurged.String()),
+		},
+		{
+			name: "purged_task_payload_wt", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			taskID: "task:01984000-0000-7000-8000-000000000107", purged: true,
+			payload: fmt.Sprintf(`{"scope_memberships":[{"worktree_instance_ids":[%q]}]}`, wtPurged.String()),
+		},
+	}
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		for i, r := range []struct {
+			id  model.RepositoryID
+			wt  model.WorktreeID
+			ino int64
+		}{
+			{repoActive, wtActive, 71},
+			{repoPurged, wtPurged, 72},
+		} {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID: r.id.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
+				CommonDirDev: 1, CommonDirIno: r.ino, CurrentPath: fmt.Sprintf("/wake/r-%d", i+1),
+				RecordedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			p := fmt.Sprintf("/wake/r-%d", i+1)
+			if err := tx.UpsertWorktree(store.Worktree{
+				WorktreeID: r.wt.String(), WorktreeRevision: 1, IsCurrent: true,
+				RepositoryID: r.id.String(), Kind: "main", Lifecycle: "active",
+				CurrentPath: &p, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+		}
+		if err := opsExecSQL(tx.Conn(), `
+			INSERT INTO scope_purges (
+				repository_id, repository_revision, stage, confirmation_frontier,
+				deletion_generation, next_ordinal, purge_job_id, recorded_at_us, updated_seq, payload_json
+			) VALUES (?, 1, 'purged', 1, 1, 0, 'job:wake-purge-1', ?, 10, '{}')
+		`, repoPurged.String(), nowUS); err != nil {
+			return err
+		}
+
+		rAct, rPurg, wPurg := repoActive.String(), repoPurged.String(), wtPurged.String()
+		for _, tc := range cases {
+			if tc.taskID != "" {
+				pl := tc.payload
+				if pl == "" {
+					pl = `{}`
+				}
+				tStr := tc.taskID.String()
+				if err := tx.UpsertTask(store.Task{
+					RevisionID: model.NewRevisionID().String(), TaskID: tStr, IsCurrent: true,
+					Lifecycle: "active", CanonicalGoal: "goal-" + tc.name, CreatedAtUS: nowUS,
+					OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: pl,
+				}); err != nil {
+					return err
+				}
+				switch tc.name {
+				case "active_task_ws":
+					if err := tx.UpsertWorkstream(store.Workstream{
+						RevisionID: model.NewRevisionID().String(), WorkstreamID: model.NewWorkstreamID().String(),
+						IsCurrent: true, TaskID: tStr, RepositoryID: &rAct, Status: "active", PayloadJSON: `{}`,
+					}); err != nil {
+						return err
+					}
+				case "purged_task_ws":
+					if err := tx.UpsertWorkstream(store.Workstream{
+						RevisionID: model.NewRevisionID().String(), WorkstreamID: model.NewWorkstreamID().String(),
+						IsCurrent: true, TaskID: tStr, RepositoryID: &rPurg, Status: "active", PayloadJSON: `{}`,
+					}); err != nil {
+						return err
+					}
+				case "purged_task_ep":
+					if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+						RevisionID: model.NewRevisionID().String(), EpisodeID: model.NewWorkEpisodeID().String(),
+						IsCurrent: true, TaskID: tStr, WorkstreamID: model.NewWorkstreamID().String(),
+						RepositoryID: &rPurg, LifecycleStatus: "closed", BoundaryStatus: "confirmed",
+						SourceWatermark: 1, SemanticWatermark: 1, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+						PayloadJSON: `{}`,
+					}, "sess-wake-purged"); err != nil {
+						return err
+					}
+				case "purged_task_att_wt":
+					if err := tx.UpsertWorkAttempt(store.WorkAttempt{
+						RevisionID: model.NewRevisionID().String(), AttemptID: "att:" + model.NewRevisionID().String(),
+						IsCurrent: true, TaskID: tStr, WorkstreamID: model.NewWorkstreamID().String(),
+						WorktreeID: &wPurg, LifecycleStatus: "failed", PayloadJSON: `{}`,
+					}); err != nil {
+						return err
+					}
+				case "purged_task_binding":
+					if err := tx.UpsertWorkBinding(store.WorkBinding{
+						RecordID: "wb:wake-purged", RecordKind: "work_binding", ObjectID: "wbobj:wake-purged",
+						RevisionID: model.NewRevisionID().String(), Generation: 1, IsCurrent: true,
+						PrimaryTaskID: &tStr, RepositoryID: &rPurg, ResolutionState: "resolved",
+						RecordedAtUS: nowUS, PayloadJSON: `{}`,
+					}); err != nil {
+						return err
+					}
+				}
+			}
+
+			var objKind, objID string
+			if tc.kind == model.ProposalTargetAtom {
+				objKind, objID = "atom", tc.atomID.String()
+				a := store.Atom{
+					RevisionID: opsMustRevisionID(t).String(), AtomID: objID, IsCurrent: true,
+					Kind: "fact", ScopeKind: "task", LifecycleStatus: "active",
+					EpistemicStatus: "supported", Authority: "user_explicit",
+					Subject: "sub-" + tc.name, Predicate: "is", Text: "text-" + tc.name,
+					CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+				}
+				if tc.wtOnly {
+					a.ScopeKind = "worktree"
+					a.WorktreeID = &wPurg
+				} else {
+					tStr := tc.taskID.String()
+					a.TaskID = &tStr
+				}
+				if err := tx.UpsertAtom(a); err != nil {
+					return err
+				}
+			} else {
+				objKind, objID = "procedure", tc.procID.String()
+				if err := tx.UpsertProcedure(store.Procedure{
+					RevisionID: opsMustRevisionID(t).String(), ProcedureID: objID, IsCurrent: true,
+					ScopeKind: "worktree", WorktreeID: &wPurg, PublicationState: "active_stable",
+					Title: "Proc " + tc.name, Summary: "summary",
+					CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+				}); err != nil {
+					return err
+				}
+			}
+			if err := tx.UpsertMemoryVitality(store.MemoryVitality{
+				ObjectKind: objKind, ObjectID: objID, State: "dormant",
+				StrongUseCount: 1, WeakStreak: 3, DormantAtUS: opsPtr(nowUS - 5_000),
+				DormantReason: opsPtr("idle_expired"), FadeMultiplierBPS: 0, UpdatedAtUS: nowUS - 5_000,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed wake purge closure fixtures: %v", err)
+	}
+
+	for _, tc := range cases {
+		var target model.ObjectDeletionTarget
+		var objKind, objID string
+		if tc.kind == model.ProposalTargetAtom {
+			target = model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: tc.atomID}
+			objKind, objID = "atom", tc.atomID.String()
+		} else {
+			target = model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: tc.procID}
+			objKind, objID = "procedure", tc.procID.String()
+		}
+		res, err := env.svc.WakeMemory(ctx, WakeMemoryRequest{
+			Target:           target,
+			ExpectedFrontier: env.frontier(),
+			RequestID:        opsMustRequestID(t),
+		})
+		if err != nil {
+			t.Fatalf("%s WakeMemory error: %v", tc.name, err)
+		}
+		if tc.purged {
+			if res.Status != ipc.HumanActionUnavailable || res.Reason == nil || *res.Reason != "memory_forgotten" ||
+				res.CurrentRevisionRef != nil {
+				t.Fatalf("%s must return Unavailable(memory_forgotten) without rev ref, got %+v", tc.name, res)
+			}
+		} else {
+			if res.Status != ipc.HumanActionApplied {
+				t.Fatalf("%s expected Applied on active task, got %+v", tc.name, res)
+			}
+		}
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			v, err := rx.GetMemoryVitality(objKind, objID)
+			if err != nil {
+				return err
+			}
+			wantState := "active"
+			if tc.purged {
+				wantState = "dormant"
+			}
+			if v.State != wantState {
+				t.Fatalf("%s vitality state=%s want %s", tc.name, v.State, wantState)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%s inspect vitality: %v", tc.name, err)
+		}
+	}
+}

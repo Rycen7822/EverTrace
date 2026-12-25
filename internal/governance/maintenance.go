@@ -742,7 +742,7 @@ func (s *OpsService) WakeMemory(ctx context.Context, req WakeMemoryRequest) (*ip
 		}
 
 		var currentRevID string
-		var repoID *string
+		var repoID, wtID, taskID *string
 		if req.Target.Kind == model.ProposalTargetAtom {
 			a, err := tx.GetCurrentAtom(targetID)
 			if errors.Is(err, store.ErrNotFound) {
@@ -751,7 +751,7 @@ func (s *OpsService) WakeMemory(ctx context.Context, req WakeMemoryRequest) (*ip
 			if err != nil {
 				return "", err
 			}
-			currentRevID, repoID = a.RevisionID, a.RepositoryID
+			currentRevID, repoID, wtID, taskID = a.RevisionID, a.RepositoryID, a.WorktreeID, a.TaskID
 		} else {
 			p, err := tx.GetCurrentProcedure(targetID)
 			if errors.Is(err, store.ErrNotFound) {
@@ -760,14 +760,14 @@ func (s *OpsService) WakeMemory(ctx context.Context, req WakeMemoryRequest) (*ip
 			if err != nil {
 				return "", err
 			}
-			currentRevID, repoID = p.RevisionID, p.RepositoryID
+			currentRevID, repoID, wtID = p.RevisionID, p.RepositoryID, p.WorktreeID
 		}
-		if repoID != nil {
-			if purged, err := tx.IsRepositoryPurged(*repoID); err != nil {
-				return "", err
-			} else if purged {
-				return "", &opsNoopRollback{outcome: maintUnavailable("memory_forgotten")}
-			}
+		purged, err := opsIsScopePurgedTx(tx, repoID, wtID, taskID)
+		if err != nil {
+			return "", err
+		}
+		if purged {
+			return "", &opsNoopRollback{outcome: maintUnavailable("memory_forgotten")}
 		}
 
 		if _, err := tx.RecordStrongUse(targetKind, targetID, nowUS, false, true); err != nil {
@@ -775,6 +775,34 @@ func (s *OpsService) WakeMemory(ctx context.Context, req WakeMemoryRequest) (*ip
 		}
 		return currentRevID, nil
 	})
+}
+
+func opsIsScopePurgedTx(tx *store.Tx, repoID, wtID, taskID *string) (bool, error) {
+	if repoID != nil && *repoID != "" {
+		purged, err := tx.IsRepositoryPurged(*repoID)
+		if err != nil || purged {
+			return purged, err
+		}
+	}
+	if wtID != nil && *wtID != "" {
+		wtRepos, err := revResolveWorktreeRepos(tx, *wtID)
+		if err != nil {
+			return false, err
+		}
+		for _, rid := range wtRepos {
+			purged, err := tx.IsRepositoryPurged(rid.String())
+			if err != nil || purged {
+				return purged, err
+			}
+		}
+	}
+	if taskID != nil && *taskID != "" {
+		purged, err := tx.IsTaskPurged(*taskID)
+		if err != nil || purged {
+			return purged, err
+		}
+	}
+	return false, nil
 }
 
 // ============================================================================
