@@ -337,6 +337,183 @@ func TestWalkPageStandardAndFlatWithPaginationAndBlobsSkip(t *testing.T) {
 	}
 }
 
+func TestWalkPageSiblingEncodedCwdCursorPagination(t *testing.T) {
+	a := pi.New()
+
+	t.Run("trailing_slash_cursor_does_not_skip_dash_sibling", func(t *testing.T) {
+		tmp := makePrivateTempDir(t)
+		sessionsRoot := filepath.Join(tmp, "sessions")
+		f1 := "--ws--/2026-10-18T10-00-00-000Z_sib1.jsonl"
+		f2 := "--ws---/2026-10-18T10-00-00-000Z_sib2.jsonl"
+		writeFile0600(t, filepath.Join(sessionsRoot, f1), []byte("{}\n"))
+		writeFile0600(t, filepath.Join(sessionsRoot, f2), []byte("{}\n"))
+
+		root, err := security.OpenExternalSource(sessionsRoot)
+		if err != nil {
+			t.Fatalf("OpenExternalSource: %v", err)
+		}
+		defer root.Close()
+
+		p1, err := a.WalkPage(root, sessionsRoot, "", 1, adapter.WalkBudget{MaxEntries: 100})
+		if err != nil {
+			t.Fatalf("page 1: %v", err)
+		}
+		if p1.Exhausted || p1.NextCursor != "--ws--/" || len(p1.Entries) != 1 || p1.Entries[0].RelPath != f1 {
+			t.Fatalf("unexpected page 1: %+v", p1)
+		}
+
+		p2, err := a.WalkPage(root, sessionsRoot, p1.NextCursor, 1, adapter.WalkBudget{MaxEntries: 100})
+		if err != nil {
+			t.Fatalf("page 2: %v", err)
+		}
+		if p2.Exhausted || p2.NextCursor != "--ws---/" || len(p2.Entries) != 1 || p2.Entries[0].RelPath != f2 {
+			t.Fatalf("unexpected page 2 (sibling --ws--- skipped?): %+v", p2)
+		}
+
+		p3, err := a.WalkPage(root, sessionsRoot, p2.NextCursor, 1, adapter.WalkBudget{MaxEntries: 100})
+		if err != nil {
+			t.Fatalf("page 3: %v", err)
+		}
+		if !p3.Exhausted || len(p3.Entries) != 0 {
+			t.Fatalf("unexpected page 3: %+v", p3)
+		}
+	})
+
+	t.Run("prefix_siblings_below_slash_and_mid_dir_cursors", func(t *testing.T) {
+		tmp := makePrivateTempDir(t)
+		sessionsRoot := filepath.Join(tmp, "sessions")
+
+		// Lexicographical directory order:
+		//   "--ws--" < "--ws-- sub--" (' '=32) < "--ws---" ('-'=45) < "--ws--.sub--" ('.'=46) < "--ws--a--" ('a'=97)
+		// Note that ' ', '-', and '.' are all ASCII < '/' (47).
+		want := []string{
+			"--ws--/2026-10-18T10-00-00-000Z_s1.jsonl",
+			"--ws--/2026-10-18T11-00-00-000Z_s2.jsonl",
+			"--ws-- sub--/2026-10-18T10-00-00-000Z_s3.jsonl",
+			"--ws---/2026-10-18T10-00-00-000Z_s4.jsonl",
+			"--ws---/2026-10-18T11-00-00-000Z_s5.jsonl",
+			"--ws--.sub--/2026-10-18T10-00-00-000Z_s6.jsonl",
+			"--ws--.sub--/2026-10-18T11-00-00-000Z_s7.jsonl",
+			"--ws--a--/2026-10-18T10-00-00-000Z_s8.jsonl",
+		}
+		for _, rel := range want {
+			writeFile0600(t, filepath.Join(sessionsRoot, rel), []byte("{}\n"))
+		}
+
+		root, err := security.OpenExternalSource(sessionsRoot)
+		if err != nil {
+			t.Fatalf("OpenExternalSource: %v", err)
+		}
+		defer root.Close()
+
+		for _, limit := range []int{1, 2, 3, 10} {
+			var got []string
+			cursor := ""
+			for pages := 0; pages < 20; pages++ {
+				page, err := a.WalkPage(root, sessionsRoot, cursor, limit, adapter.WalkBudget{MaxEntries: 100})
+				if err != nil {
+					t.Fatalf("limit=%d after=%q: %v", limit, cursor, err)
+				}
+				for _, e := range page.Entries {
+					got = append(got, e.RelPath)
+				}
+				if page.Exhausted {
+					break
+				}
+				if page.NextCursor == "" || page.NextCursor == cursor {
+					t.Fatalf("limit=%d cursor failed to advance: prev=%q next=%q", limit, cursor, page.NextCursor)
+				}
+				cursor = page.NextCursor
+			}
+			if strings.Join(got, ",") != strings.Join(want, ",") {
+				t.Fatalf("limit=%d got %v, want %v", limit, got, want)
+			}
+		}
+
+		// Mid-directory cursor inside --ws-- must resume at s2 and continue into all < '/' siblings.
+		midPage, err := a.WalkPage(root, sessionsRoot, want[0], 10, adapter.WalkBudget{MaxEntries: 100})
+		if err != nil {
+			t.Fatalf("mid-dir cursor WalkPage: %v", err)
+		}
+		var midGot []string
+		for _, e := range midPage.Entries {
+			midGot = append(midGot, e.RelPath)
+		}
+		if !midPage.Exhausted || strings.Join(midGot, ",") != strings.Join(want[1:], ",") {
+			t.Fatalf("mid-dir cursor got (%v, exhausted=%v), want (%v, true)", midGot, midPage.Exhausted, want[1:])
+		}
+
+		// Directory-completion cursor "--ws--/" must skip all of --ws-- and visit all later siblings.
+		dirPage, err := a.WalkPage(root, sessionsRoot, "--ws--/", 10, adapter.WalkBudget{MaxEntries: 100})
+		if err != nil {
+			t.Fatalf("dir cursor WalkPage: %v", err)
+		}
+		var dirGot []string
+		for _, e := range dirPage.Entries {
+			dirGot = append(dirGot, e.RelPath)
+		}
+		if !dirPage.Exhausted || strings.Join(dirGot, ",") != strings.Join(want[2:], ",") {
+			t.Fatalf("dir cursor got (%v, exhausted=%v), want (%v, true)", dirGot, dirPage.Exhausted, want[2:])
+		}
+	})
+
+	t.Run("file_cursor_before_trailing_blobs_continues_to_dash_sibling", func(t *testing.T) {
+		tmp := makePrivateTempDir(t)
+		sessionsRoot := filepath.Join(tmp, "sessions")
+		f1 := "--ws--/2026-10-18T10-00-00-000Z_s1.jsonl"
+		f2 := "--ws---/2026-10-18T10-00-00-000Z_s2.jsonl"
+		writeFile0600(t, filepath.Join(sessionsRoot, f1), []byte("{}\n"))
+		mkdirMode0700(t, filepath.Join(sessionsRoot, "--ws--", "z-blobs"))
+		writeFile0600(t, filepath.Join(sessionsRoot, f2), []byte("{}\n"))
+
+		root, err := security.OpenExternalSource(sessionsRoot)
+		if err != nil {
+			t.Fatalf("OpenExternalSource: %v", err)
+		}
+		defer root.Close()
+
+		p1, err := a.WalkPage(root, sessionsRoot, "", 1, adapter.WalkBudget{MaxEntries: 100})
+		if err != nil {
+			t.Fatalf("page 1: %v", err)
+		}
+		if p1.Exhausted || p1.NextCursor != f1 || len(p1.Entries) != 1 || p1.Entries[0].RelPath != f1 {
+			t.Fatalf("unexpected page 1: %+v", p1)
+		}
+
+		p2, err := a.WalkPage(root, sessionsRoot, p1.NextCursor, 1, adapter.WalkBudget{MaxEntries: 100})
+		if err != nil {
+			t.Fatalf("page 2: %v", err)
+		}
+		if p2.Exhausted || p2.NextCursor != "--ws---/" || len(p2.Entries) != 1 || p2.Entries[0].RelPath != f2 {
+			t.Fatalf("unexpected page 2: %+v", p2)
+		}
+	})
+
+	t.Run("top_level_file_below_slash_after_dir_cursor", func(t *testing.T) {
+		tmp := makePrivateTempDir(t)
+		sessionsRoot := filepath.Join(tmp, "sessions")
+		f1 := "--ws--/2026-10-18T10-00-00-000Z_s1.jsonl"
+		flat := "2026-10-18T11-00-00-000Z_flat1.jsonl"
+		writeFile0600(t, filepath.Join(sessionsRoot, f1), []byte("{}\n"))
+		writeFile0600(t, filepath.Join(sessionsRoot, "--ws---stray.txt"), []byte("noise\n"))
+		writeFile0600(t, filepath.Join(sessionsRoot, flat), []byte("{}\n"))
+
+		root, err := security.OpenExternalSource(sessionsRoot)
+		if err != nil {
+			t.Fatalf("OpenExternalSource: %v", err)
+		}
+		defer root.Close()
+
+		p2, err := a.WalkPage(root, sessionsRoot, "--ws--/", 10, adapter.WalkBudget{MaxEntries: 100})
+		if err != nil {
+			t.Fatalf("WalkPage after --ws--/: %v", err)
+		}
+		if !p2.Exhausted || !p2.Unavailable || len(p2.Entries) != 1 || p2.Entries[0].RelPath != flat {
+			t.Fatalf("expected Unavailable=true and flat entry %q, got %+v", flat, p2)
+		}
+	})
+}
+
 func TestExtractEntryIDAndRecordSourceTimestamp(t *testing.T) {
 	header := []byte(`{"type":"session","version":3,"id":"sess1","timestamp":"2026-10-18T12:34:56.789Z","cwd":"/work"}`)
 	if id, ok := pi.ExtractEntryID(header); ok || id != "" {

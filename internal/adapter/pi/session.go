@@ -276,6 +276,7 @@ func (*Adapter) WalkPage(
 		res         adapter.WalkPageResult
 		lastScanned string
 	)
+	afterTop, afterChild, _ := strings.Cut(after, "/")
 	for _, entry := range topEntries {
 		switch entry.Type {
 		case security.EntryDirectory:
@@ -299,10 +300,10 @@ func (*Adapter) WalkPage(
 				if child.Type != security.EntryFile {
 					return adapter.WalkPageResult{}, ErrUnsupported
 				}
-				rel := entry.Name + "/" + child.Name
-				if after != "" && rel <= after {
+				if after != "" && entry.Name == afterTop && child.Name <= afterChild {
 					continue
 				}
+				rel := entry.Name + "/" + child.Name
 				lastScanned = rel
 				if _, err := SessionIDFromName(child.Name); err != nil {
 					res.Unavailable = true
@@ -324,10 +325,10 @@ func (*Adapter) WalkPage(
 			}
 
 		case security.EntryFile:
-			rel := entry.Name
-			if after != "" && rel <= after {
+			if after != "" && entry.Name <= afterTop {
 				continue
 			}
+			rel := entry.Name
 			lastScanned = rel
 			if _, err := SessionIDFromName(entry.Name); err != nil {
 				res.Unavailable = true
@@ -1204,14 +1205,17 @@ func parseLenientInt64(val []byte) (int64, bool) {
 }
 
 func completedDirectory(after, dirName string) bool {
-	if after == "" || dirName >= after {
+	if after == "" {
 		return false
 	}
-	tail, ok := strings.CutPrefix(after, dirName)
-	if !ok {
+	afterDir, afterRest, _ := strings.Cut(after, "/")
+	if afterDir > dirName {
 		return true
 	}
-	return tail == "/" || !strings.HasPrefix(tail, "/")
+	if afterDir < dirName {
+		return false
+	}
+	return afterRest == ""
 }
 
 func sessionSourceFingerprint(id security.FileIdentity) string {
