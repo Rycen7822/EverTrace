@@ -518,7 +518,8 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	// Phase 4: STRICTLY POST-AUTHORIZATION Deep Round-2 (timeout preserves Round-1!).
 	deepAllowed := effectiveMode == config.SearchModeDeep && found.Completeness != CompletenessUnknown
 	if deepAllowed && s.SemanticClient != nil && cfg.Llm.Enabled && cfg.Search.DeepMaxRounds >= 2 {
-		authorized = s.expandDeepRound2(
+		var r2CursorStale bool
+		authorized, vitalitySnap, suppression, r2CursorStale = s.expandDeepRound2(
 			ctx,
 			engine,
 			searchCtx,
@@ -528,7 +529,17 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			authorized,
 			found,
 			blockedCandidates,
+			hasCursor,
+			cursorFrontier,
+			vitalitySnap,
+			suppression,
 		)
+		if r2CursorStale {
+			return emptySearchResult(
+				req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_cursor",
+			), nil
+		}
+		searchCtx.Suppression = suppression
 	}
 
 	// Phase 5: STRICTLY POST-AUTHORIZATION Rerank + bucketed trim.
@@ -544,12 +555,16 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	// Phase 6: Classify items + Procedure bridging/routing (tracked or untracked).
 	items := make([]ServiceItem, 0, len(found.Candidates))
 	procRevSet := make(map[string]struct{})
+	procRevToID := make(map[string]string)
 	digestBridgeRefs := make(map[string]struct{})
 	classificationOmitted := make(map[string]struct{})
 
 	for _, cand := range found.Candidates {
 		if cand.ObjectKind == "procedure_revision" {
 			procRevSet[cand.CandidateID] = struct{}{}
+			if cand.SourceRef != "" {
+				procRevToID[cand.CandidateID] = cand.SourceRef
+			}
 			continue
 		}
 		if cand.ObjectKind == "semantic_digest" {
@@ -564,21 +579,44 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	// Enrich digest bridge refs from semantic_digests.selected_direct_refs (up to 12) and route procedures.
 	wroteStore := false
 	if (len(procRevSet) > 0 || len(digestBridgeRefs) > 0) && s.ProcedureRouter != nil && clk.Now().Before(deadline) {
-		procItems, omittedProcs, routedWrite := s.routeOrMatchProcedures(
+		procItems, omittedProcs, routedWrite, freshVit, freshSupp := s.routeOrMatchProcedures(
 			ctx, deadline, frontier, anchor, scopedRepo, scopeBoundary, intent, searchCtx.ProtectedQuery,
-			scopeLabel, cfg, procRevSet, digestBridgeRefs, vitalitySnap, suppression, auth, req.RequestID,
+			scopeLabel, cfg, procRevSet, procRevToID, digestBridgeRefs, vitalitySnap, suppression, auth, req.RequestID,
 		)
+		vitalitySnap = freshVit
+		suppression = freshSupp
+		searchCtx.Suppression = freshSupp
 		wroteStore = routedWrite
 		items = append(items, procItems...)
 		for id := range omittedProcs {
 			classificationOmitted[id] = struct{}{}
 		}
 	} else if len(procRevSet) > 0 && s.ProcedureRouter == nil {
-		// When no ProcedureRouter is wired, still emit authorized procedure items cleanly.
+		// When no ProcedureRouter is wired, refresh vitality/suppression/deletions after any
+		// Phase 5 rerank HTTP call before emitting authorized procedure items cleanly.
+		var liveProcCandidates []SearchCandidate
 		for _, cand := range found.Candidates {
 			if cand.ObjectKind == "procedure_revision" {
-				items = append(items, candidateToServiceItem(cand, scopeLabel, s.DeviceKey))
+				liveProcCandidates = append(liveProcCandidates, cand)
 			}
+		}
+		if clk.Now().Before(deadline) {
+			p6Ctx, cancelP6 := contextWithClockDeadline(ctx, deadline, clk)
+			_ = s.Store.WithReadTx(p6Ctx, func(rx *store.ReadTx) error {
+				if vSnap, vErr := loadEffectiveVitalityOverlay(rx, s.Vitality); vErr == nil {
+					vitalitySnap = vSnap
+				}
+				if supp, sErr := LoadCurrentSuppression(rx); sErr == nil {
+					suppression = supp
+					searchCtx.Suppression = supp
+				}
+				liveProcCandidates = filterLiveCandidates(rx, liveProcCandidates, vitalitySnap, suppression)
+				return nil
+			})
+			cancelP6()
+		}
+		for _, cand := range liveProcCandidates {
+			items = append(items, candidateToServiceItem(cand, scopeLabel, s.DeviceKey))
 		}
 	}
 
@@ -687,7 +725,11 @@ func (s *Service) expandDeepRound2(
 	authorizedR1 []SearchCandidate,
 	found *EngineResult,
 	blockedCandidates map[string]struct{},
-) []SearchCandidate {
+	hasCursor bool,
+	cursorFrontier int64,
+	vitalitySnap VitalityOverlaySnapshot,
+	suppression SuppressionSnapshot,
+) ([]SearchCandidate, VitalityOverlaySnapshot, SuppressionSnapshot, bool) {
 	clk := s.clock()
 	var usageSrc llm.DailyUsageSource
 	if s.QuotaLedger != nil && s.Store != nil {
@@ -707,7 +749,53 @@ func (s *Service) expandDeepRound2(
 		clk,
 	)
 	if len(rewrittenQueries) == 0 {
-		return authorizedR1
+		// Even when RewriteDeepQueries returns sufficient/no rewrites, refresh vitality
+		// & suppression (and re-check cursor frontier) after any Phase 4 HTTP call.
+		if clk.Now().Before(deadline) {
+			var (
+				nextVit     = vitalitySnap
+				nextSupp    = suppression
+				nextR1      = authorizedR1
+				cursorStale bool
+			)
+			callCtx, cancel := contextWithClockDeadline(ctx, deadline, clk)
+			rErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
+				if hasCursor {
+					r2Meta, mErr := rx.GetStoreMeta()
+					if mErr != nil {
+						return mErr
+					}
+					if r2Meta.SeqCounter != cursorFrontier {
+						cursorStale = true
+						return nil
+					}
+				}
+				r2Supp, sErr := LoadCurrentSuppression(rx)
+				if sErr != nil {
+					return sErr
+				}
+				r2Vit, vErr := loadEffectiveVitalityOverlay(rx, s.Vitality)
+				if vErr != nil {
+					return vErr
+				}
+				nextSupp = r2Supp
+				nextVit = r2Vit
+				nextR1 = filterLiveCandidates(rx, authorizedR1, r2Vit, r2Supp)
+				return nil
+			})
+			cancel()
+			if cursorStale {
+				return nil, vitalitySnap, suppression, true
+			}
+			if rErr == nil {
+				dropRemovedOmittedRefs(authorizedR1, nextR1, found.OmittedRefs)
+				authorizedR1 = nextR1
+				vitalitySnap = nextVit
+				suppression = nextSupp
+				setEngineVitalityOverlay(engine, vitalitySnap)
+			}
+		}
+		return authorizedR1, vitalitySnap, suppression, false
 	}
 
 	r1IDs := make(map[string]struct{}, len(authorizedR1))
@@ -736,17 +824,65 @@ func (s *Service) expandDeepRound2(
 		r2Ctx.Budget.LatencyUSRemaining = uint64(remAfter / time.Microsecond)
 
 		var (
-			r2Found *EngineResult
-			r2Auth  []SearchCandidate
-			r2Blk   map[string]struct{}
-			timed   bool
+			r2Found     *EngineResult
+			r2Auth      []SearchCandidate
+			r2Blk       map[string]struct{}
+			r2Supp      SuppressionSnapshot
+			r2Vit       VitalityOverlaySnapshot
+			nextR1      []SearchCandidate
+			nextBatches [][]SearchCandidate
+			timed       bool
+			cursorStale bool
 		)
 		callCtx, cancel := contextWithClockDeadline(ctx, deadline, clk)
 		rErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
+			if hasCursor {
+				r2Meta, mErr := rx.GetStoreMeta()
+				if mErr != nil {
+					return mErr
+				}
+				if r2Meta.SeqCounter != cursorFrontier {
+					cursorStale = true
+					return nil
+				}
+			}
+
+			// Refresh suppression and live DB vitality inside Round-2 ReadTx so any
+			// dormancy, suppression, or deletion commits during Phase 4 HTTP calls are observed.
+			var sErr error
+			r2Supp, sErr = LoadCurrentSuppression(rx)
+			if sErr != nil {
+				return sErr
+			}
+			r2Ctx.Suppression = r2Supp
+
+			var vErr error
+			r2Vit, vErr = loadEffectiveVitalityOverlay(rx, s.Vitality)
+			if vErr != nil {
+				return vErr
+			}
+			r2Engine := engine.Clone()
+			setEngineVitalityOverlay(r2Engine, r2Vit)
+
+			nextR1 = filterLiveCandidates(rx, authorizedR1, r2Vit, r2Supp)
+			if len(round2Batches) > 0 {
+				nextBatches = make([][]SearchCandidate, 0, len(round2Batches))
+				for _, b := range round2Batches {
+					if kept := filterLiveCandidates(rx, b, r2Vit, r2Supp); len(kept) > 0 {
+						nextBatches = append(nextBatches, kept)
+					}
+				}
+			}
+
 			var err error
-			r2Found, err = engine.SearchWithEmbedding(callCtx, rx, *r2Ctx, cfg.Embedding.Model, r2Emb)
+			r2Found, err = r2Engine.SearchWithEmbedding(callCtx, rx, *r2Ctx, cfg.Embedding.Model, r2Emb)
 			if err != nil {
 				return err
+			}
+			if hasCursor && r2Found.Completeness != CompletenessUnknown &&
+				r2Found.ProjectionFrontier != cursorFrontier {
+				cursorStale = true
+				return nil
 			}
 			if r2Found.Completeness == CompletenessUnknown || len(r2Found.Candidates) == 0 {
 				return nil
@@ -765,10 +901,22 @@ func (s *Service) expandDeepRound2(
 		})
 		cancel()
 
+		if cursorStale {
+			return nil, vitalitySnap, suppression, true
+		}
 		if rErr != nil || timed || !clk.Now().Before(deadline) {
 			// Never let a Round-2 timeout strip authorized Round-1 hits or emit false source_read_restricted.
 			break
 		}
+
+		dropRemovedOmittedRefs(authorizedR1, nextR1, found.OmittedRefs)
+		authorizedR1 = nextR1
+		round2Batches = nextBatches
+		vitalitySnap = r2Vit
+		suppression = r2Supp
+		baseCtx.Suppression = r2Supp
+		setEngineVitalityOverlay(engine, vitalitySnap)
+
 		if r2Found == nil || r2Found.Completeness == CompletenessUnknown {
 			continue
 		}
@@ -795,9 +943,168 @@ func (s *Service) expandDeepRound2(
 	}
 
 	if len(round2Batches) == 0 {
-		return authorizedR1
+		return authorizedR1, vitalitySnap, suppression, false
 	}
-	return FuseRoundCandidates(authorizedR1, round2Batches)
+	return FuseRoundCandidates(authorizedR1, round2Batches), vitalitySnap, suppression, false
+}
+
+func setEngineVitalityOverlay(engine *ProductionSearch, snap VitalityOverlaySnapshot) {
+	if engine == nil {
+		return
+	}
+	if len(snap.DormantIDs) > 0 || len(snap.FadeBps) > 0 {
+		engine.Vitality = &VitalitySearchOverlay{
+			Mode:    VitalityExcludeDormant,
+			Overlay: snap,
+		}
+	} else {
+		engine.Vitality = nil
+	}
+}
+
+func filterLiveCandidates(
+	rx *store.ReadTx,
+	cands []SearchCandidate,
+	vitalitySnap VitalityOverlaySnapshot,
+	suppression SuppressionSnapshot,
+) []SearchCandidate {
+	if len(cands) == 0 {
+		return cands
+	}
+	var conn *sqlite3.Conn
+	if rx != nil {
+		conn = rx.Conn()
+	}
+	kept := make([]SearchCandidate, 0, len(cands))
+	for _, c := range cands {
+		if isDormantOrSuppressedRef(c.SourceRef, vitalitySnap, suppression) ||
+			isDormantOrSuppressedRef(c.CandidateID, vitalitySnap, suppression) ||
+			isDormantOrSuppressedRef(c.DocID, vitalitySnap, suppression) {
+			continue
+		}
+		if c.SuppressionRefHash != "" {
+			if _, sup := suppression.RefHashes[c.SuppressionRefHash]; sup {
+				continue
+			}
+		}
+		if conn != nil {
+			if isObjectDeleted(conn, c.ObjectKind, c.SourceRef) ||
+				isObjectSuppressedInDB(conn, c.ObjectKind, c.SourceRef, c.CandidateID) {
+				continue
+			}
+		}
+		kept = append(kept, c)
+	}
+	return kept
+}
+
+func dropRemovedOmittedRefs(before, after []SearchCandidate, omitted map[string]struct{}) {
+	if len(omitted) == 0 || len(before) == len(after) {
+		return
+	}
+	keptIDs := make(map[string]struct{}, len(after))
+	for _, c := range after {
+		keptIDs[c.CandidateID] = struct{}{}
+	}
+	for _, c := range before {
+		if _, ok := keptIDs[c.CandidateID]; !ok {
+			delete(omitted, c.CandidateID)
+		}
+	}
+}
+
+func isObjectSuppressedInDB(conn *sqlite3.Conn, objectKind, objectID, revID string) bool {
+	if conn == nil {
+		return false
+	}
+	var targetKind string
+	switch objectKind {
+	case "atom_revision", "atom":
+		targetKind = "atom"
+	case "procedure_revision", "procedure":
+		targetKind = "procedure"
+	case "core_membership":
+		targetKind = "core_membership"
+	}
+	if targetKind != "" && objectID != "" {
+		stmt, _, err := conn.Prepare(
+			`SELECT 1 FROM suppression_hashes WHERE target_kind = ? AND target_id = ? LIMIT 1`,
+		)
+		if err == nil {
+			stmt.BindText(1, targetKind)
+			stmt.BindText(2, objectID)
+			found := stmt.Step()
+			stmt.Close()
+			if found {
+				return true
+			}
+		}
+	}
+	if objectID != "" || revID != "" {
+		stmt, _, err := conn.Prepare(`
+			SELECT 1 FROM search_docs sd
+			WHERE (sd.candidate_id = ? OR sd.source_ref = ?)
+			  AND sd.suppression_ref_hash IS NOT NULL
+			  AND EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = sd.suppression_ref_hash)
+			LIMIT 1
+		`)
+		if err == nil {
+			stmt.BindText(1, revID)
+			stmt.BindText(2, objectID)
+			found := stmt.Step()
+			stmt.Close()
+			if found {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func loadDeletedAndSuppressedProcIDs(conn *sqlite3.Conn) (map[string]struct{}, map[string]struct{}, error) {
+	deleted := make(map[string]struct{})
+	suppressed := make(map[string]struct{})
+	if conn == nil {
+		return deleted, suppressed, nil
+	}
+	delStmt, _, err := conn.Prepare(
+		`SELECT target_id, exact_revision_ids_json FROM object_deletions WHERE target_kind = 'procedure'`,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	for delStmt.Step() {
+		deleted[delStmt.ColumnText(0)] = struct{}{}
+		var exactRevs []string
+		if json.Unmarshal([]byte(delStmt.ColumnText(1)), &exactRevs) == nil {
+			for _, rev := range exactRevs {
+				if rev != "" {
+					deleted[rev] = struct{}{}
+				}
+			}
+		}
+	}
+	delErr := delStmt.Err()
+	delStmt.Close()
+	if delErr != nil {
+		return nil, nil, delErr
+	}
+
+	supStmt, _, err := conn.Prepare(
+		`SELECT target_id FROM suppression_hashes WHERE target_kind = 'procedure'`,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	for supStmt.Step() {
+		suppressed[supStmt.ColumnText(0)] = struct{}{}
+	}
+	supErr := supStmt.Err()
+	supStmt.Close()
+	if supErr != nil {
+		return nil, nil, supErr
+	}
+	return deleted, suppressed, nil
 }
 
 func (s *Service) runDormantFallback(
@@ -872,34 +1179,78 @@ func (s *Service) routeOrMatchProcedures(
 	scopeLabel string,
 	cfg config.Config,
 	procRevSet map[string]struct{},
+	procRevToID map[string]string,
 	digestBridgeRefs map[string]struct{},
 	vitalitySnap VitalityOverlaySnapshot,
 	suppression SuppressionSnapshot,
 	auth ReadAuthorizer,
 	requestID string,
-) ([]ServiceItem, map[string]struct{}, bool) {
+) ([]ServiceItem, map[string]struct{}, bool, VitalityOverlaySnapshot, SuppressionSnapshot) {
 	omitted := make(map[string]struct{})
 	callCtx, cancel := contextWithClockDeadline(ctx, deadline, s.clock())
 	defer cancel()
 
-	var procScope procScopeContext
+	var (
+		procScope         procScopeContext
+		deletedProcIDs    map[string]struct{}
+		suppressedProcIDs map[string]struct{}
+	)
 	rxErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
+		// Refresh live DB vitality, suppression, and procedure deletions after Phase 5
+		// external HTTP rerank so newly dormant/suppressed/deleted procedures NEVER leak.
+		freshVit, vErr := loadEffectiveVitalityOverlay(rx, s.Vitality)
+		if vErr != nil {
+			return vErr
+		}
+		freshSupp, sErr := LoadCurrentSuppression(rx)
+		if sErr != nil {
+			return sErr
+		}
+		delIDs, supIDs, dErr := loadDeletedAndSuppressedProcIDs(rx.Conn())
+		if dErr != nil {
+			return dErr
+		}
+		vitalitySnap = freshVit
+		suppression = freshSupp
+		deletedProcIDs = delIDs
+		suppressedProcIDs = supIDs
+
 		sc, scErr := resolveProcScopeContext(callCtx, rx, anchor, scopedRepo, scopeBoundary)
 		if scErr != nil {
 			return scErr
 		}
 		procScope = sc
 
-		// Enforce scopeBoundary strictly on any Phase 3 procedure_revision candidates
-		// before bridging or routing (never pass out-of-scope revisions to RouteTracked).
+		// Enforce scopeBoundary and fresh vitality/suppression/deletion gates on Phase 3
+		// procedure_revision candidates BEFORE bridging or calling RouteTracked/MatchUntracked.
 		for revID := range procRevSet {
+			knownProcID := procRevToID[revID]
+			if isDormantOrSuppressedRef(revID, vitalitySnap, suppression) ||
+				isDormantOrSuppressedRef(knownProcID, vitalitySnap, suppression) ||
+				hasInSet(deletedProcIDs, revID) || hasInSet(deletedProcIDs, knownProcID) ||
+				hasInSet(suppressedProcIDs, revID) || hasInSet(suppressedProcIDs, knownProcID) {
+				delete(procRevSet, revID)
+				continue
+			}
 			pRow, lookupErr := getProcedureByRevision(rx.Conn(), revID)
 			if lookupErr == nil {
+				if !pRow.IsCurrent ||
+					isDormantOrSuppressedRef(pRow.ProcedureID, vitalitySnap, suppression) ||
+					hasInSet(deletedProcIDs, pRow.ProcedureID) ||
+					hasInSet(suppressedProcIDs, pRow.ProcedureID) ||
+					isObjectSuppressedInDB(rx.Conn(), "procedure", pRow.ProcedureID, revID) {
+					delete(procRevSet, revID)
+					continue
+				}
 				effRepo, okRepo := resolveProcedureRowEffectiveRepo(rx, pRow.RepositoryID, pRow.WorktreeID)
 				if !okRepo || !procRowMatchesScope(pRow.ScopeKind, effRepo, pRow.WorktreeID, procScope) {
 					delete(procRevSet, revID)
 				}
-			} else if !errors.Is(lookupErr, store.ErrNotFound) {
+			} else if errors.Is(lookupErr, store.ErrNotFound) {
+				if isObjectSuppressedInDB(rx.Conn(), "procedure", knownProcID, revID) {
+					delete(procRevSet, revID)
+				}
+			} else {
 				delete(procRevSet, revID)
 			}
 		}
@@ -952,7 +1303,9 @@ func (s *Service) routeOrMatchProcedures(
 					continue
 				}
 				if isDormantOrSuppressedRef(revID, vitalitySnap, suppression) ||
-					isObjectDeleted(rx.Conn(), "procedure", revID) {
+					hasInSet(deletedProcIDs, revID) || hasInSet(suppressedProcIDs, revID) ||
+					isObjectDeleted(rx.Conn(), "procedure", revID) ||
+					isObjectSuppressedInDB(rx.Conn(), "procedure", "", revID) {
 					continue
 				}
 				procRevSet[revID] = struct{}{}
@@ -961,11 +1314,11 @@ func (s *Service) routeOrMatchProcedures(
 		return nil
 	})
 	if rxErr != nil {
-		return nil, omitted, false
+		return nil, omitted, false, vitalitySnap, suppression
 	}
 
 	if len(procRevSet) == 0 {
-		return nil, omitted, false
+		return nil, omitted, false, vitalitySnap, suppression
 	}
 	revList := sortedSetKeys(procRevSet)
 	for _, id := range revList {
@@ -988,7 +1341,7 @@ func (s *Service) routeOrMatchProcedures(
 			RequestID:           requestID,
 		})
 		if err != nil {
-			return nil, omitted, false
+			return nil, omitted, false, vitalitySnap, suppression
 		}
 		for _, item := range routed {
 			pidStr := item.ProcedureID.String()
@@ -996,6 +1349,8 @@ func (s *Service) routeOrMatchProcedures(
 			if _, ok := procRevSet[revStr]; !ok ||
 				isDormantOrSuppressedRef(pidStr, vitalitySnap, suppression) ||
 				isDormantOrSuppressedRef(revStr, vitalitySnap, suppression) ||
+				hasInSet(deletedProcIDs, pidStr) || hasInSet(deletedProcIDs, revStr) ||
+				hasInSet(suppressedProcIDs, pidStr) || hasInSet(suppressedProcIDs, revStr) ||
 				!procedureDraftMatchesScope(item.Draft, procScope) {
 				delete(omitted, revStr)
 				continue
@@ -1043,7 +1398,7 @@ func (s *Service) routeOrMatchProcedures(
 				Text:                 RedactOutputText(text, s.DeviceKey),
 			})
 		}
-		return items, omitted, len(items) > 0
+		return items, omitted, len(items) > 0, vitalitySnap, suppression
 	}
 
 	// Untracked skill delivery when no (workstream, episode) execution anchor exists.
@@ -1056,7 +1411,7 @@ func (s *Service) routeOrMatchProcedures(
 		IncludeProbationary: cfg.Procedure.IncludeProbationary,
 	})
 	if err != nil {
-		return nil, omitted, false
+		return nil, omitted, false, vitalitySnap, suppression
 	}
 	if len(matched) > 2 {
 		matched = matched[:2]
@@ -1067,6 +1422,8 @@ func (s *Service) routeOrMatchProcedures(
 		if _, ok := procRevSet[revStr]; !ok ||
 			isDormantOrSuppressedRef(pidStr, vitalitySnap, suppression) ||
 			isDormantOrSuppressedRef(revStr, vitalitySnap, suppression) ||
+			hasInSet(deletedProcIDs, pidStr) || hasInSet(deletedProcIDs, revStr) ||
+			hasInSet(suppressedProcIDs, pidStr) || hasInSet(suppressedProcIDs, revStr) ||
 			!procedureDraftMatchesScope(&rev.Draft, procScope) {
 			delete(omitted, revStr)
 			continue
@@ -1089,7 +1446,15 @@ func (s *Service) routeOrMatchProcedures(
 			Text:                 RedactOutputText(text, s.DeviceKey),
 		})
 	}
-	return items, omitted, false
+	return items, omitted, false, vitalitySnap, suppression
+}
+
+func hasInSet(m map[string]struct{}, key string) bool {
+	if len(m) == 0 || key == "" {
+		return false
+	}
+	_, ok := m[key]
+	return ok
 }
 
 type procScopeContext struct {
