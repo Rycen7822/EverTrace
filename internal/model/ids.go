@@ -36,17 +36,6 @@ func ValidateUUIDv7(u uuid.UUID) error {
 
 // ParseUUIDv7 parses a canonical 36-char lowercase hyphenated RFC 9562 UUIDv7.
 func ParseUUIDv7(payload string) (uuid.UUID, error) {
-	if len(payload) != 36 {
-		// Distinguish completely invalid UUIDs vs non-canonical formats where helpful.
-		u, err := uuid.Parse(payload)
-		if err != nil {
-			return uuid.Nil, ErrInvalidUUID
-		}
-		if err := ValidateUUIDv7(u); err != nil {
-			return uuid.Nil, err
-		}
-		return uuid.Nil, ErrNonCanonicalUUID
-	}
 	u, err := uuid.Parse(payload)
 	if err != nil {
 		return uuid.Nil, ErrInvalidUUID
@@ -54,7 +43,7 @@ func ParseUUIDv7(payload string) (uuid.UUID, error) {
 	if err := ValidateUUIDv7(u); err != nil {
 		return uuid.Nil, err
 	}
-	if u.String() != payload {
+	if len(payload) != 36 || u.String() != payload {
 		return uuid.Nil, ErrNonCanonicalUUID
 	}
 	return u, nil
@@ -82,24 +71,6 @@ func splitIDFamily(value, expected string) (string, error) {
 	return payload, nil
 }
 
-func parsePrefixedUUIDv7(value, prefix string) (string, error) {
-	payload, err := splitIDFamily(value, prefix)
-	if err != nil {
-		return "", err
-	}
-	if _, err := ParseUUIDv7(payload); err != nil {
-		return "", err
-	}
-	return value, nil
-}
-
-func formatPrefixedUUIDv7(prefix string, u uuid.UUID) (string, error) {
-	if err := ValidateUUIDv7(u); err != nil {
-		return "", err
-	}
-	return prefix + ":" + u.String(), nil
-}
-
 func isLowerHex64(s string) bool {
 	if len(s) != 64 {
 		return false
@@ -124,26 +95,114 @@ func parseDigest64(payload string) ([32]byte, error) {
 	return out, nil
 }
 
-func parsePrefixedDigest(value, prefix string) (string, error) {
-	payload, err := splitIDFamily(value, prefix)
+// Shared generic codecs across all 44 ID families.
+
+func newID[T ~string](p string) T { return T(p + ":" + newUUIDv7String()) }
+
+func parseID[T ~string](s, p string) (T, error) {
+	payload, err := splitIDFamily(s, p)
+	if err != nil {
+		return "", err
+	}
+	if _, err := ParseUUIDv7(payload); err != nil {
+		return "", err
+	}
+	return T(s), nil
+}
+
+func fromUUID[T ~string](p string, u uuid.UUID) (T, error) {
+	if err := ValidateUUIDv7(u); err != nil {
+		return "", err
+	}
+	return T(p + ":" + u.String()), nil
+}
+
+func validID[T ~string](id T, p string) error { _, err := parseID[T](string(id), p); return err }
+
+func marshalID[T ~string](id T, p string) ([]byte, error) {
+	if err := validID(id, p); err != nil {
+		return nil, err
+	}
+	return []byte(id), nil
+}
+
+func unmarshalID[T ~string](dst *T, b []byte, p string) error {
+	v, err := parseID[T](string(b), p)
+	if err == nil {
+		*dst = v
+	}
+	return err
+}
+
+func fromDig[T ~string](p string, d [32]byte) T { return T(p + ":" + hex.EncodeToString(d[:])) }
+
+func parseDig[T ~string](s, p string) (T, error) {
+	payload, err := splitIDFamily(s, p)
 	if err != nil {
 		return "", err
 	}
 	if !isLowerHex64(payload) {
 		return "", ErrInvalidDigestID
 	}
-	return value, nil
+	return T(s), nil
 }
 
-func formatPrefixedDigest(prefix string, digest [32]byte) string {
-	return prefix + ":" + hex.EncodeToString(digest[:])
+func validDig[T ~string](id T, p string) error { _, err := parseDig[T](string(id), p); return err }
+
+func getDig[T ~string](id T, p string) ([32]byte, error) {
+	payload, err := splitIDFamily(string(id), p)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return parseDigest64(payload)
 }
 
-func marshalValidatedString(val string, validate func() error) ([]byte, error) {
-	if err := validate(); err != nil {
+func marshalDig[T ~string](id T, p string) ([]byte, error) {
+	if err := validDig(id, p); err != nil {
 		return nil, err
 	}
-	return []byte(val), nil
+	return []byte(id), nil
+}
+
+func unmarshalDig[T ~string](dst *T, b []byte, p string) error {
+	v, err := parseDig[T](string(b), p)
+	if err == nil {
+		*dst = v
+	}
+	return err
+}
+
+func newBare[T ~string]() T { return T(newUUIDv7String()) }
+
+func parseBare[T ~string](s string) (T, error) {
+	if _, err := ParseUUIDv7(s); err != nil {
+		return "", err
+	}
+	return T(s), nil
+}
+
+func fromBareUUID[T ~string](u uuid.UUID) (T, error) {
+	if err := ValidateUUIDv7(u); err != nil {
+		return "", err
+	}
+	return T(u.String()), nil
+}
+
+func validBare[T ~string](id T) error { _, err := ParseUUIDv7(string(id)); return err }
+
+func marshalBare[T ~string](id T) ([]byte, error) {
+	if err := validBare(id); err != nil {
+		return nil, err
+	}
+	return []byte(id), nil
+}
+
+func unmarshalBare[T ~string](dst *T, b []byte) error {
+	v, err := parseBare[T](string(b))
+	if err == nil {
+		*dst = v
+	}
+	return err
 }
 
 // --- 33 Prefixed UUIDv7 ID Families ---
@@ -207,1126 +266,528 @@ type (
 
 // Constructors, parsers, validators, and TextMarshaler/TextUnmarshaler for all 44 ID families.
 
-func NewCaptureReceiptID() CaptureReceiptID { return CaptureReceiptID("cap:" + newUUIDv7String()) }
+func NewCaptureReceiptID() CaptureReceiptID { return newID[CaptureReceiptID]("cap") }
 func ParseCaptureReceiptID(s string) (CaptureReceiptID, error) {
-	v, err := parsePrefixedUUIDv7(s, "cap")
-	return CaptureReceiptID(v), err
+	return parseID[CaptureReceiptID](s, "cap")
 }
 func CaptureReceiptIDFromUUID(u uuid.UUID) (CaptureReceiptID, error) {
-	v, err := formatPrefixedUUIDv7("cap", u)
-	return CaptureReceiptID(v), err
+	return fromUUID[CaptureReceiptID]("cap", u)
 }
-func (id CaptureReceiptID) Validate() error { _, err := ParseCaptureReceiptID(string(id)); return err }
-func (id CaptureReceiptID) String() string  { return string(id) }
-func (id CaptureReceiptID) Family() string  { return "cap" }
-func (id CaptureReceiptID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *CaptureReceiptID) UnmarshalText(b []byte) error {
-	v, err := ParseCaptureReceiptID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id CaptureReceiptID) Validate() error               { return validID(id, "cap") }
+func (id CaptureReceiptID) String() string                { return string(id) }
+func (id CaptureReceiptID) Family() string                { return "cap" }
+func (id CaptureReceiptID) MarshalText() ([]byte, error)  { return marshalID(id, "cap") }
+func (id *CaptureReceiptID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "cap") }
 
 func NewCaptureOutageIntervalID() CaptureOutageIntervalID {
-	return CaptureOutageIntervalID("outage:" + newUUIDv7String())
+	return newID[CaptureOutageIntervalID]("outage")
 }
 func ParseCaptureOutageIntervalID(s string) (CaptureOutageIntervalID, error) {
-	v, err := parsePrefixedUUIDv7(s, "outage")
-	return CaptureOutageIntervalID(v), err
+	return parseID[CaptureOutageIntervalID](s, "outage")
 }
 func CaptureOutageIntervalIDFromUUID(u uuid.UUID) (CaptureOutageIntervalID, error) {
-	v, err := formatPrefixedUUIDv7("outage", u)
-	return CaptureOutageIntervalID(v), err
+	return fromUUID[CaptureOutageIntervalID]("outage", u)
 }
-func (id CaptureOutageIntervalID) Validate() error {
-	_, err := ParseCaptureOutageIntervalID(string(id))
-	return err
-}
-func (id CaptureOutageIntervalID) String() string { return string(id) }
-func (id CaptureOutageIntervalID) Family() string { return "outage" }
-func (id CaptureOutageIntervalID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *CaptureOutageIntervalID) UnmarshalText(b []byte) error {
-	v, err := ParseCaptureOutageIntervalID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id CaptureOutageIntervalID) Validate() error               { return validID(id, "outage") }
+func (id CaptureOutageIntervalID) String() string                { return string(id) }
+func (id CaptureOutageIntervalID) Family() string                { return "outage" }
+func (id CaptureOutageIntervalID) MarshalText() ([]byte, error)  { return marshalID(id, "outage") }
+func (id *CaptureOutageIntervalID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "outage") }
 
-func NewOperationID() OperationID { return OperationID("op:" + newUUIDv7String()) }
-func ParseOperationID(s string) (OperationID, error) {
-	v, err := parsePrefixedUUIDv7(s, "op")
-	return OperationID(v), err
-}
-func OperationIDFromUUID(u uuid.UUID) (OperationID, error) {
-	v, err := formatPrefixedUUIDv7("op", u)
-	return OperationID(v), err
-}
-func (id OperationID) Validate() error { _, err := ParseOperationID(string(id)); return err }
-func (id OperationID) String() string  { return string(id) }
-func (id OperationID) Family() string  { return "op" }
-func (id OperationID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *OperationID) UnmarshalText(b []byte) error {
-	v, err := ParseOperationID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewOperationID() OperationID                          { return newID[OperationID]("op") }
+func ParseOperationID(s string) (OperationID, error)       { return parseID[OperationID](s, "op") }
+func OperationIDFromUUID(u uuid.UUID) (OperationID, error) { return fromUUID[OperationID]("op", u) }
+func (id OperationID) Validate() error                     { return validID(id, "op") }
+func (id OperationID) String() string                      { return string(id) }
+func (id OperationID) Family() string                      { return "op" }
+func (id OperationID) MarshalText() ([]byte, error)        { return marshalID(id, "op") }
+func (id *OperationID) UnmarshalText(b []byte) error       { return unmarshalID(id, b, "op") }
 
-func NewScopeEffectID() ScopeEffectID { return ScopeEffectID("se:" + newUUIDv7String()) }
-func ParseScopeEffectID(s string) (ScopeEffectID, error) {
-	v, err := parsePrefixedUUIDv7(s, "se")
-	return ScopeEffectID(v), err
-}
+func NewScopeEffectID() ScopeEffectID                    { return newID[ScopeEffectID]("se") }
+func ParseScopeEffectID(s string) (ScopeEffectID, error) { return parseID[ScopeEffectID](s, "se") }
 func ScopeEffectIDFromUUID(u uuid.UUID) (ScopeEffectID, error) {
-	v, err := formatPrefixedUUIDv7("se", u)
-	return ScopeEffectID(v), err
+	return fromUUID[ScopeEffectID]("se", u)
 }
-func (id ScopeEffectID) Validate() error { _, err := ParseScopeEffectID(string(id)); return err }
-func (id ScopeEffectID) String() string  { return string(id) }
-func (id ScopeEffectID) Family() string  { return "se" }
-func (id ScopeEffectID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *ScopeEffectID) UnmarshalText(b []byte) error {
-	v, err := ParseScopeEffectID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id ScopeEffectID) Validate() error               { return validID(id, "se") }
+func (id ScopeEffectID) String() string                { return string(id) }
+func (id ScopeEffectID) Family() string                { return "se" }
+func (id ScopeEffectID) MarshalText() ([]byte, error)  { return marshalID(id, "se") }
+func (id *ScopeEffectID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "se") }
 
-func NewWorkBindingRevisionID() WorkBindingRevisionID {
-	return WorkBindingRevisionID("wb:" + newUUIDv7String())
-}
+func NewWorkBindingRevisionID() WorkBindingRevisionID { return newID[WorkBindingRevisionID]("wb") }
 func ParseWorkBindingRevisionID(s string) (WorkBindingRevisionID, error) {
-	v, err := parsePrefixedUUIDv7(s, "wb")
-	return WorkBindingRevisionID(v), err
+	return parseID[WorkBindingRevisionID](s, "wb")
 }
 func WorkBindingRevisionIDFromUUID(u uuid.UUID) (WorkBindingRevisionID, error) {
-	v, err := formatPrefixedUUIDv7("wb", u)
-	return WorkBindingRevisionID(v), err
+	return fromUUID[WorkBindingRevisionID]("wb", u)
 }
-func (id WorkBindingRevisionID) Validate() error {
-	_, err := ParseWorkBindingRevisionID(string(id))
-	return err
-}
-func (id WorkBindingRevisionID) String() string { return string(id) }
-func (id WorkBindingRevisionID) Family() string { return "wb" }
-func (id WorkBindingRevisionID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *WorkBindingRevisionID) UnmarshalText(b []byte) error {
-	v, err := ParseWorkBindingRevisionID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id WorkBindingRevisionID) Validate() error               { return validID(id, "wb") }
+func (id WorkBindingRevisionID) String() string                { return string(id) }
+func (id WorkBindingRevisionID) Family() string                { return "wb" }
+func (id WorkBindingRevisionID) MarshalText() ([]byte, error)  { return marshalID(id, "wb") }
+func (id *WorkBindingRevisionID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "wb") }
 
-func NewProcedureUsageID() ProcedureUsageID { return ProcedureUsageID("puse:" + newUUIDv7String()) }
+func NewProcedureUsageID() ProcedureUsageID { return newID[ProcedureUsageID]("puse") }
 func ParseProcedureUsageID(s string) (ProcedureUsageID, error) {
-	v, err := parsePrefixedUUIDv7(s, "puse")
-	return ProcedureUsageID(v), err
+	return parseID[ProcedureUsageID](s, "puse")
 }
 func ProcedureUsageIDFromUUID(u uuid.UUID) (ProcedureUsageID, error) {
-	v, err := formatPrefixedUUIDv7("puse", u)
-	return ProcedureUsageID(v), err
+	return fromUUID[ProcedureUsageID]("puse", u)
 }
-func (id ProcedureUsageID) Validate() error { _, err := ParseProcedureUsageID(string(id)); return err }
-func (id ProcedureUsageID) String() string  { return string(id) }
-func (id ProcedureUsageID) Family() string  { return "puse" }
-func (id ProcedureUsageID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *ProcedureUsageID) UnmarshalText(b []byte) error {
-	v, err := ParseProcedureUsageID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id ProcedureUsageID) Validate() error               { return validID(id, "puse") }
+func (id ProcedureUsageID) String() string                { return string(id) }
+func (id ProcedureUsageID) Family() string                { return "puse" }
+func (id ProcedureUsageID) MarshalText() ([]byte, error)  { return marshalID(id, "puse") }
+func (id *ProcedureUsageID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "puse") }
 
 func NewProcedureNegativeEvidenceID() ProcedureNegativeEvidenceID {
-	return ProcedureNegativeEvidenceID("pneg:" + newUUIDv7String())
+	return newID[ProcedureNegativeEvidenceID]("pneg")
 }
 func ParseProcedureNegativeEvidenceID(s string) (ProcedureNegativeEvidenceID, error) {
-	v, err := parsePrefixedUUIDv7(s, "pneg")
-	return ProcedureNegativeEvidenceID(v), err
+	return parseID[ProcedureNegativeEvidenceID](s, "pneg")
 }
 func ProcedureNegativeEvidenceIDFromUUID(u uuid.UUID) (ProcedureNegativeEvidenceID, error) {
-	v, err := formatPrefixedUUIDv7("pneg", u)
-	return ProcedureNegativeEvidenceID(v), err
+	return fromUUID[ProcedureNegativeEvidenceID]("pneg", u)
 }
-func (id ProcedureNegativeEvidenceID) Validate() error {
-	_, err := ParseProcedureNegativeEvidenceID(string(id))
-	return err
-}
-func (id ProcedureNegativeEvidenceID) String() string { return string(id) }
-func (id ProcedureNegativeEvidenceID) Family() string { return "pneg" }
-func (id ProcedureNegativeEvidenceID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
+func (id ProcedureNegativeEvidenceID) Validate() error              { return validID(id, "pneg") }
+func (id ProcedureNegativeEvidenceID) String() string               { return string(id) }
+func (id ProcedureNegativeEvidenceID) Family() string               { return "pneg" }
+func (id ProcedureNegativeEvidenceID) MarshalText() ([]byte, error) { return marshalID(id, "pneg") }
 func (id *ProcedureNegativeEvidenceID) UnmarshalText(b []byte) error {
-	v, err := ParseProcedureNegativeEvidenceID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
+	return unmarshalID(id, b, "pneg")
 }
 
-func NewSemanticDigestID() SemanticDigestID { return SemanticDigestID("sdig:" + newUUIDv7String()) }
+func NewSemanticDigestID() SemanticDigestID { return newID[SemanticDigestID]("sdig") }
 func ParseSemanticDigestID(s string) (SemanticDigestID, error) {
-	v, err := parsePrefixedUUIDv7(s, "sdig")
-	return SemanticDigestID(v), err
+	return parseID[SemanticDigestID](s, "sdig")
 }
 func SemanticDigestIDFromUUID(u uuid.UUID) (SemanticDigestID, error) {
-	v, err := formatPrefixedUUIDv7("sdig", u)
-	return SemanticDigestID(v), err
+	return fromUUID[SemanticDigestID]("sdig", u)
 }
-func (id SemanticDigestID) Validate() error { _, err := ParseSemanticDigestID(string(id)); return err }
-func (id SemanticDigestID) String() string  { return string(id) }
-func (id SemanticDigestID) Family() string  { return "sdig" }
-func (id SemanticDigestID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *SemanticDigestID) UnmarshalText(b []byte) error {
-	v, err := ParseSemanticDigestID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id SemanticDigestID) Validate() error               { return validID(id, "sdig") }
+func (id SemanticDigestID) String() string                { return string(id) }
+func (id SemanticDigestID) Family() string                { return "sdig" }
+func (id SemanticDigestID) MarshalText() ([]byte, error)  { return marshalID(id, "sdig") }
+func (id *SemanticDigestID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "sdig") }
 
 func NewSemanticDerivationRunID() SemanticDerivationRunID {
-	return SemanticDerivationRunID("srun:" + newUUIDv7String())
+	return newID[SemanticDerivationRunID]("srun")
 }
 func ParseSemanticDerivationRunID(s string) (SemanticDerivationRunID, error) {
-	v, err := parsePrefixedUUIDv7(s, "srun")
-	return SemanticDerivationRunID(v), err
+	return parseID[SemanticDerivationRunID](s, "srun")
 }
 func SemanticDerivationRunIDFromUUID(u uuid.UUID) (SemanticDerivationRunID, error) {
-	v, err := formatPrefixedUUIDv7("srun", u)
-	return SemanticDerivationRunID(v), err
+	return fromUUID[SemanticDerivationRunID]("srun", u)
 }
-func (id SemanticDerivationRunID) Validate() error {
-	_, err := ParseSemanticDerivationRunID(string(id))
-	return err
-}
-func (id SemanticDerivationRunID) String() string { return string(id) }
-func (id SemanticDerivationRunID) Family() string { return "srun" }
-func (id SemanticDerivationRunID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *SemanticDerivationRunID) UnmarshalText(b []byte) error {
-	v, err := ParseSemanticDerivationRunID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id SemanticDerivationRunID) Validate() error               { return validID(id, "srun") }
+func (id SemanticDerivationRunID) String() string                { return string(id) }
+func (id SemanticDerivationRunID) Family() string                { return "srun" }
+func (id SemanticDerivationRunID) MarshalText() ([]byte, error)  { return marshalID(id, "srun") }
+func (id *SemanticDerivationRunID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "srun") }
 
-func NewRepositoryID() RepositoryID { return RepositoryID("repo:" + newUUIDv7String()) }
-func ParseRepositoryID(s string) (RepositoryID, error) {
-	v, err := parsePrefixedUUIDv7(s, "repo")
-	return RepositoryID(v), err
-}
+func NewRepositoryID() RepositoryID                    { return newID[RepositoryID]("repo") }
+func ParseRepositoryID(s string) (RepositoryID, error) { return parseID[RepositoryID](s, "repo") }
 func RepositoryIDFromUUID(u uuid.UUID) (RepositoryID, error) {
-	v, err := formatPrefixedUUIDv7("repo", u)
-	return RepositoryID(v), err
+	return fromUUID[RepositoryID]("repo", u)
 }
-func (id RepositoryID) Validate() error { _, err := ParseRepositoryID(string(id)); return err }
-func (id RepositoryID) String() string  { return string(id) }
-func (id RepositoryID) Family() string  { return "repo" }
-func (id RepositoryID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *RepositoryID) UnmarshalText(b []byte) error {
-	v, err := ParseRepositoryID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id RepositoryID) Validate() error               { return validID(id, "repo") }
+func (id RepositoryID) String() string                { return string(id) }
+func (id RepositoryID) Family() string                { return "repo" }
+func (id RepositoryID) MarshalText() ([]byte, error)  { return marshalID(id, "repo") }
+func (id *RepositoryID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "repo") }
 
-func NewWorktreeID() WorktreeID { return WorktreeID("wt:" + newUUIDv7String()) }
-func ParseWorktreeID(s string) (WorktreeID, error) {
-	v, err := parsePrefixedUUIDv7(s, "wt")
-	return WorktreeID(v), err
-}
-func WorktreeIDFromUUID(u uuid.UUID) (WorktreeID, error) {
-	v, err := formatPrefixedUUIDv7("wt", u)
-	return WorktreeID(v), err
-}
-func (id WorktreeID) Validate() error { _, err := ParseWorktreeID(string(id)); return err }
-func (id WorktreeID) String() string  { return string(id) }
-func (id WorktreeID) Family() string  { return "wt" }
-func (id WorktreeID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *WorktreeID) UnmarshalText(b []byte) error {
-	v, err := ParseWorktreeID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewWorktreeID() WorktreeID                          { return newID[WorktreeID]("wt") }
+func ParseWorktreeID(s string) (WorktreeID, error)       { return parseID[WorktreeID](s, "wt") }
+func WorktreeIDFromUUID(u uuid.UUID) (WorktreeID, error) { return fromUUID[WorktreeID]("wt", u) }
+func (id WorktreeID) Validate() error                    { return validID(id, "wt") }
+func (id WorktreeID) String() string                     { return string(id) }
+func (id WorktreeID) Family() string                     { return "wt" }
+func (id WorktreeID) MarshalText() ([]byte, error)       { return marshalID(id, "wt") }
+func (id *WorktreeID) UnmarshalText(b []byte) error      { return unmarshalID(id, b, "wt") }
 
-func NewWorktreeSnapshotID() WorktreeSnapshotID {
-	return WorktreeSnapshotID("wts:" + newUUIDv7String())
-}
+func NewWorktreeSnapshotID() WorktreeSnapshotID { return newID[WorktreeSnapshotID]("wts") }
 func ParseWorktreeSnapshotID(s string) (WorktreeSnapshotID, error) {
-	v, err := parsePrefixedUUIDv7(s, "wts")
-	return WorktreeSnapshotID(v), err
+	return parseID[WorktreeSnapshotID](s, "wts")
 }
 func WorktreeSnapshotIDFromUUID(u uuid.UUID) (WorktreeSnapshotID, error) {
-	v, err := formatPrefixedUUIDv7("wts", u)
-	return WorktreeSnapshotID(v), err
+	return fromUUID[WorktreeSnapshotID]("wts", u)
 }
-func (id WorktreeSnapshotID) Validate() error {
-	_, err := ParseWorktreeSnapshotID(string(id))
-	return err
-}
-func (id WorktreeSnapshotID) String() string { return string(id) }
-func (id WorktreeSnapshotID) Family() string { return "wts" }
-func (id WorktreeSnapshotID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *WorktreeSnapshotID) UnmarshalText(b []byte) error {
-	v, err := ParseWorktreeSnapshotID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id WorktreeSnapshotID) Validate() error               { return validID(id, "wts") }
+func (id WorktreeSnapshotID) String() string                { return string(id) }
+func (id WorktreeSnapshotID) Family() string                { return "wts" }
+func (id WorktreeSnapshotID) MarshalText() ([]byte, error)  { return marshalID(id, "wts") }
+func (id *WorktreeSnapshotID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "wts") }
 
-func NewWorktreeTransitionID() WorktreeTransitionID {
-	return WorktreeTransitionID("wtt:" + newUUIDv7String())
-}
+func NewWorktreeTransitionID() WorktreeTransitionID { return newID[WorktreeTransitionID]("wtt") }
 func ParseWorktreeTransitionID(s string) (WorktreeTransitionID, error) {
-	v, err := parsePrefixedUUIDv7(s, "wtt")
-	return WorktreeTransitionID(v), err
+	return parseID[WorktreeTransitionID](s, "wtt")
 }
 func WorktreeTransitionIDFromUUID(u uuid.UUID) (WorktreeTransitionID, error) {
-	v, err := formatPrefixedUUIDv7("wtt", u)
-	return WorktreeTransitionID(v), err
+	return fromUUID[WorktreeTransitionID]("wtt", u)
 }
-func (id WorktreeTransitionID) Validate() error {
-	_, err := ParseWorktreeTransitionID(string(id))
-	return err
-}
-func (id WorktreeTransitionID) String() string { return string(id) }
-func (id WorktreeTransitionID) Family() string { return "wtt" }
-func (id WorktreeTransitionID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *WorktreeTransitionID) UnmarshalText(b []byte) error {
-	v, err := ParseWorktreeTransitionID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id WorktreeTransitionID) Validate() error               { return validID(id, "wtt") }
+func (id WorktreeTransitionID) String() string                { return string(id) }
+func (id WorktreeTransitionID) Family() string                { return "wtt" }
+func (id WorktreeTransitionID) MarshalText() ([]byte, error)  { return marshalID(id, "wtt") }
+func (id *WorktreeTransitionID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "wtt") }
 
-func NewIntegrationEventID() IntegrationEventID {
-	return IntegrationEventID("int:" + newUUIDv7String())
-}
+func NewIntegrationEventID() IntegrationEventID { return newID[IntegrationEventID]("int") }
 func ParseIntegrationEventID(s string) (IntegrationEventID, error) {
-	v, err := parsePrefixedUUIDv7(s, "int")
-	return IntegrationEventID(v), err
+	return parseID[IntegrationEventID](s, "int")
 }
 func IntegrationEventIDFromUUID(u uuid.UUID) (IntegrationEventID, error) {
-	v, err := formatPrefixedUUIDv7("int", u)
-	return IntegrationEventID(v), err
+	return fromUUID[IntegrationEventID]("int", u)
 }
-func (id IntegrationEventID) Validate() error {
-	_, err := ParseIntegrationEventID(string(id))
-	return err
-}
-func (id IntegrationEventID) String() string { return string(id) }
-func (id IntegrationEventID) Family() string { return "int" }
-func (id IntegrationEventID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *IntegrationEventID) UnmarshalText(b []byte) error {
-	v, err := ParseIntegrationEventID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id IntegrationEventID) Validate() error               { return validID(id, "int") }
+func (id IntegrationEventID) String() string                { return string(id) }
+func (id IntegrationEventID) Family() string                { return "int" }
+func (id IntegrationEventID) MarshalText() ([]byte, error)  { return marshalID(id, "int") }
+func (id *IntegrationEventID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "int") }
 
 func NewRecoveryCaptureRequestID() RecoveryCaptureRequestID {
-	return RecoveryCaptureRequestID("recreq:" + newUUIDv7String())
+	return newID[RecoveryCaptureRequestID]("recreq")
 }
 func ParseRecoveryCaptureRequestID(s string) (RecoveryCaptureRequestID, error) {
-	v, err := parsePrefixedUUIDv7(s, "recreq")
-	return RecoveryCaptureRequestID(v), err
+	return parseID[RecoveryCaptureRequestID](s, "recreq")
 }
 func RecoveryCaptureRequestIDFromUUID(u uuid.UUID) (RecoveryCaptureRequestID, error) {
-	v, err := formatPrefixedUUIDv7("recreq", u)
-	return RecoveryCaptureRequestID(v), err
+	return fromUUID[RecoveryCaptureRequestID]("recreq", u)
 }
-func (id RecoveryCaptureRequestID) Validate() error {
-	_, err := ParseRecoveryCaptureRequestID(string(id))
-	return err
-}
-func (id RecoveryCaptureRequestID) String() string { return string(id) }
-func (id RecoveryCaptureRequestID) Family() string { return "recreq" }
-func (id RecoveryCaptureRequestID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
+func (id RecoveryCaptureRequestID) Validate() error              { return validID(id, "recreq") }
+func (id RecoveryCaptureRequestID) String() string               { return string(id) }
+func (id RecoveryCaptureRequestID) Family() string               { return "recreq" }
+func (id RecoveryCaptureRequestID) MarshalText() ([]byte, error) { return marshalID(id, "recreq") }
 func (id *RecoveryCaptureRequestID) UnmarshalText(b []byte) error {
-	v, err := ParseRecoveryCaptureRequestID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
+	return unmarshalID(id, b, "recreq")
 }
 
-func NewRecoveryBundleID() RecoveryBundleID { return RecoveryBundleID("rec:" + newUUIDv7String()) }
+func NewRecoveryBundleID() RecoveryBundleID { return newID[RecoveryBundleID]("rec") }
 func ParseRecoveryBundleID(s string) (RecoveryBundleID, error) {
-	v, err := parsePrefixedUUIDv7(s, "rec")
-	return RecoveryBundleID(v), err
+	return parseID[RecoveryBundleID](s, "rec")
 }
 func RecoveryBundleIDFromUUID(u uuid.UUID) (RecoveryBundleID, error) {
-	v, err := formatPrefixedUUIDv7("rec", u)
-	return RecoveryBundleID(v), err
+	return fromUUID[RecoveryBundleID]("rec", u)
 }
-func (id RecoveryBundleID) Validate() error { _, err := ParseRecoveryBundleID(string(id)); return err }
-func (id RecoveryBundleID) String() string  { return string(id) }
-func (id RecoveryBundleID) Family() string  { return "rec" }
-func (id RecoveryBundleID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *RecoveryBundleID) UnmarshalText(b []byte) error {
-	v, err := ParseRecoveryBundleID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id RecoveryBundleID) Validate() error               { return validID(id, "rec") }
+func (id RecoveryBundleID) String() string                { return string(id) }
+func (id RecoveryBundleID) Family() string                { return "rec" }
+func (id RecoveryBundleID) MarshalText() ([]byte, error)  { return marshalID(id, "rec") }
+func (id *RecoveryBundleID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "rec") }
 
-func NewRecoveryApplicationID() RecoveryApplicationID {
-	return RecoveryApplicationID("recapp:" + newUUIDv7String())
-}
+func NewRecoveryApplicationID() RecoveryApplicationID { return newID[RecoveryApplicationID]("recapp") }
 func ParseRecoveryApplicationID(s string) (RecoveryApplicationID, error) {
-	v, err := parsePrefixedUUIDv7(s, "recapp")
-	return RecoveryApplicationID(v), err
+	return parseID[RecoveryApplicationID](s, "recapp")
 }
 func RecoveryApplicationIDFromUUID(u uuid.UUID) (RecoveryApplicationID, error) {
-	v, err := formatPrefixedUUIDv7("recapp", u)
-	return RecoveryApplicationID(v), err
+	return fromUUID[RecoveryApplicationID]("recapp", u)
 }
-func (id RecoveryApplicationID) Validate() error {
-	_, err := ParseRecoveryApplicationID(string(id))
-	return err
-}
-func (id RecoveryApplicationID) String() string { return string(id) }
-func (id RecoveryApplicationID) Family() string { return "recapp" }
-func (id RecoveryApplicationID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *RecoveryApplicationID) UnmarshalText(b []byte) error {
-	v, err := ParseRecoveryApplicationID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id RecoveryApplicationID) Validate() error               { return validID(id, "recapp") }
+func (id RecoveryApplicationID) String() string                { return string(id) }
+func (id RecoveryApplicationID) Family() string                { return "recapp" }
+func (id RecoveryApplicationID) MarshalText() ([]byte, error)  { return marshalID(id, "recapp") }
+func (id *RecoveryApplicationID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "recapp") }
 
-func NewTaskID() TaskID { return TaskID("task:" + newUUIDv7String()) }
-func ParseTaskID(s string) (TaskID, error) {
-	v, err := parsePrefixedUUIDv7(s, "task")
-	return TaskID(v), err
-}
-func TaskIDFromUUID(u uuid.UUID) (TaskID, error) {
-	v, err := formatPrefixedUUIDv7("task", u)
-	return TaskID(v), err
-}
-func (id TaskID) Validate() error { _, err := ParseTaskID(string(id)); return err }
-func (id TaskID) String() string  { return string(id) }
-func (id TaskID) Family() string  { return "task" }
-func (id TaskID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *TaskID) UnmarshalText(b []byte) error {
-	v, err := ParseTaskID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewTaskID() TaskID                          { return newID[TaskID]("task") }
+func ParseTaskID(s string) (TaskID, error)       { return parseID[TaskID](s, "task") }
+func TaskIDFromUUID(u uuid.UUID) (TaskID, error) { return fromUUID[TaskID]("task", u) }
+func (id TaskID) Validate() error                { return validID(id, "task") }
+func (id TaskID) String() string                 { return string(id) }
+func (id TaskID) Family() string                 { return "task" }
+func (id TaskID) MarshalText() ([]byte, error)   { return marshalID(id, "task") }
+func (id *TaskID) UnmarshalText(b []byte) error  { return unmarshalID(id, b, "task") }
 
-func NewWorkstreamID() WorkstreamID { return WorkstreamID("ws:" + newUUIDv7String()) }
-func ParseWorkstreamID(s string) (WorkstreamID, error) {
-	v, err := parsePrefixedUUIDv7(s, "ws")
-	return WorkstreamID(v), err
-}
-func WorkstreamIDFromUUID(u uuid.UUID) (WorkstreamID, error) {
-	v, err := formatPrefixedUUIDv7("ws", u)
-	return WorkstreamID(v), err
-}
-func (id WorkstreamID) Validate() error { _, err := ParseWorkstreamID(string(id)); return err }
-func (id WorkstreamID) String() string  { return string(id) }
-func (id WorkstreamID) Family() string  { return "ws" }
-func (id WorkstreamID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *WorkstreamID) UnmarshalText(b []byte) error {
-	v, err := ParseWorkstreamID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewWorkstreamID() WorkstreamID                          { return newID[WorkstreamID]("ws") }
+func ParseWorkstreamID(s string) (WorkstreamID, error)       { return parseID[WorkstreamID](s, "ws") }
+func WorkstreamIDFromUUID(u uuid.UUID) (WorkstreamID, error) { return fromUUID[WorkstreamID]("ws", u) }
+func (id WorkstreamID) Validate() error                      { return validID(id, "ws") }
+func (id WorkstreamID) String() string                       { return string(id) }
+func (id WorkstreamID) Family() string                       { return "ws" }
+func (id WorkstreamID) MarshalText() ([]byte, error)         { return marshalID(id, "ws") }
+func (id *WorkstreamID) UnmarshalText(b []byte) error        { return unmarshalID(id, b, "ws") }
 
-func NewExecutionLaneID() ExecutionLaneID { return ExecutionLaneID("lane:" + newUUIDv7String()) }
+func NewExecutionLaneID() ExecutionLaneID { return newID[ExecutionLaneID]("lane") }
 func ParseExecutionLaneID(s string) (ExecutionLaneID, error) {
-	v, err := parsePrefixedUUIDv7(s, "lane")
-	return ExecutionLaneID(v), err
+	return parseID[ExecutionLaneID](s, "lane")
 }
 func ExecutionLaneIDFromUUID(u uuid.UUID) (ExecutionLaneID, error) {
-	v, err := formatPrefixedUUIDv7("lane", u)
-	return ExecutionLaneID(v), err
+	return fromUUID[ExecutionLaneID]("lane", u)
 }
-func (id ExecutionLaneID) Validate() error { _, err := ParseExecutionLaneID(string(id)); return err }
-func (id ExecutionLaneID) String() string  { return string(id) }
-func (id ExecutionLaneID) Family() string  { return "lane" }
-func (id ExecutionLaneID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *ExecutionLaneID) UnmarshalText(b []byte) error {
-	v, err := ParseExecutionLaneID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id ExecutionLaneID) Validate() error               { return validID(id, "lane") }
+func (id ExecutionLaneID) String() string                { return string(id) }
+func (id ExecutionLaneID) Family() string                { return "lane" }
+func (id ExecutionLaneID) MarshalText() ([]byte, error)  { return marshalID(id, "lane") }
+func (id *ExecutionLaneID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "lane") }
 
-func NewWorkEpisodeID() WorkEpisodeID { return WorkEpisodeID("ep:" + newUUIDv7String()) }
-func ParseWorkEpisodeID(s string) (WorkEpisodeID, error) {
-	v, err := parsePrefixedUUIDv7(s, "ep")
-	return WorkEpisodeID(v), err
-}
+func NewWorkEpisodeID() WorkEpisodeID                    { return newID[WorkEpisodeID]("ep") }
+func ParseWorkEpisodeID(s string) (WorkEpisodeID, error) { return parseID[WorkEpisodeID](s, "ep") }
 func WorkEpisodeIDFromUUID(u uuid.UUID) (WorkEpisodeID, error) {
-	v, err := formatPrefixedUUIDv7("ep", u)
-	return WorkEpisodeID(v), err
+	return fromUUID[WorkEpisodeID]("ep", u)
 }
-func (id WorkEpisodeID) Validate() error { _, err := ParseWorkEpisodeID(string(id)); return err }
-func (id WorkEpisodeID) String() string  { return string(id) }
-func (id WorkEpisodeID) Family() string  { return "ep" }
-func (id WorkEpisodeID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *WorkEpisodeID) UnmarshalText(b []byte) error {
-	v, err := ParseWorkEpisodeID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id WorkEpisodeID) Validate() error               { return validID(id, "ep") }
+func (id WorkEpisodeID) String() string                { return string(id) }
+func (id WorkEpisodeID) Family() string                { return "ep" }
+func (id WorkEpisodeID) MarshalText() ([]byte, error)  { return marshalID(id, "ep") }
+func (id *WorkEpisodeID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "ep") }
 
-func NewOperationBurstID() OperationBurstID { return OperationBurstID("burst:" + newUUIDv7String()) }
+func NewOperationBurstID() OperationBurstID { return newID[OperationBurstID]("burst") }
 func ParseOperationBurstID(s string) (OperationBurstID, error) {
-	v, err := parsePrefixedUUIDv7(s, "burst")
-	return OperationBurstID(v), err
+	return parseID[OperationBurstID](s, "burst")
 }
 func OperationBurstIDFromUUID(u uuid.UUID) (OperationBurstID, error) {
-	v, err := formatPrefixedUUIDv7("burst", u)
-	return OperationBurstID(v), err
+	return fromUUID[OperationBurstID]("burst", u)
 }
-func (id OperationBurstID) Validate() error { _, err := ParseOperationBurstID(string(id)); return err }
-func (id OperationBurstID) String() string  { return string(id) }
-func (id OperationBurstID) Family() string  { return "burst" }
-func (id OperationBurstID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *OperationBurstID) UnmarshalText(b []byte) error {
-	v, err := ParseOperationBurstID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id OperationBurstID) Validate() error               { return validID(id, "burst") }
+func (id OperationBurstID) String() string                { return string(id) }
+func (id OperationBurstID) Family() string                { return "burst" }
+func (id OperationBurstID) MarshalText() ([]byte, error)  { return marshalID(id, "burst") }
+func (id *OperationBurstID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "burst") }
 
-func NewAttemptID() AttemptID { return AttemptID("att:" + newUUIDv7String()) }
-func ParseAttemptID(s string) (AttemptID, error) {
-	v, err := parsePrefixedUUIDv7(s, "att")
-	return AttemptID(v), err
-}
-func AttemptIDFromUUID(u uuid.UUID) (AttemptID, error) {
-	v, err := formatPrefixedUUIDv7("att", u)
-	return AttemptID(v), err
-}
-func (id AttemptID) Validate() error { _, err := ParseAttemptID(string(id)); return err }
-func (id AttemptID) String() string  { return string(id) }
-func (id AttemptID) Family() string  { return "att" }
-func (id AttemptID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *AttemptID) UnmarshalText(b []byte) error {
-	v, err := ParseAttemptID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewAttemptID() AttemptID                          { return newID[AttemptID]("att") }
+func ParseAttemptID(s string) (AttemptID, error)       { return parseID[AttemptID](s, "att") }
+func AttemptIDFromUUID(u uuid.UUID) (AttemptID, error) { return fromUUID[AttemptID]("att", u) }
+func (id AttemptID) Validate() error                   { return validID(id, "att") }
+func (id AttemptID) String() string                    { return string(id) }
+func (id AttemptID) Family() string                    { return "att" }
+func (id AttemptID) MarshalText() ([]byte, error)      { return marshalID(id, "att") }
+func (id *AttemptID) UnmarshalText(b []byte) error     { return unmarshalID(id, b, "att") }
 
 func NewCompetingAttemptGroupID() CompetingAttemptGroupID {
-	return CompetingAttemptGroupID("cmp:" + newUUIDv7String())
+	return newID[CompetingAttemptGroupID]("cmp")
 }
 func ParseCompetingAttemptGroupID(s string) (CompetingAttemptGroupID, error) {
-	v, err := parsePrefixedUUIDv7(s, "cmp")
-	return CompetingAttemptGroupID(v), err
+	return parseID[CompetingAttemptGroupID](s, "cmp")
 }
 func CompetingAttemptGroupIDFromUUID(u uuid.UUID) (CompetingAttemptGroupID, error) {
-	v, err := formatPrefixedUUIDv7("cmp", u)
-	return CompetingAttemptGroupID(v), err
+	return fromUUID[CompetingAttemptGroupID]("cmp", u)
 }
-func (id CompetingAttemptGroupID) Validate() error {
-	_, err := ParseCompetingAttemptGroupID(string(id))
-	return err
-}
-func (id CompetingAttemptGroupID) String() string { return string(id) }
-func (id CompetingAttemptGroupID) Family() string { return "cmp" }
-func (id CompetingAttemptGroupID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *CompetingAttemptGroupID) UnmarshalText(b []byte) error {
-	v, err := ParseCompetingAttemptGroupID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id CompetingAttemptGroupID) Validate() error               { return validID(id, "cmp") }
+func (id CompetingAttemptGroupID) String() string                { return string(id) }
+func (id CompetingAttemptGroupID) Family() string                { return "cmp" }
+func (id CompetingAttemptGroupID) MarshalText() ([]byte, error)  { return marshalID(id, "cmp") }
+func (id *CompetingAttemptGroupID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "cmp") }
 
-func NewResultEvidenceID() ResultEvidenceID { return ResultEvidenceID("result:" + newUUIDv7String()) }
+func NewResultEvidenceID() ResultEvidenceID { return newID[ResultEvidenceID]("result") }
 func ParseResultEvidenceID(s string) (ResultEvidenceID, error) {
-	v, err := parsePrefixedUUIDv7(s, "result")
-	return ResultEvidenceID(v), err
+	return parseID[ResultEvidenceID](s, "result")
 }
 func ResultEvidenceIDFromUUID(u uuid.UUID) (ResultEvidenceID, error) {
-	v, err := formatPrefixedUUIDv7("result", u)
-	return ResultEvidenceID(v), err
+	return fromUUID[ResultEvidenceID]("result", u)
 }
-func (id ResultEvidenceID) Validate() error { _, err := ParseResultEvidenceID(string(id)); return err }
-func (id ResultEvidenceID) String() string  { return string(id) }
-func (id ResultEvidenceID) Family() string  { return "result" }
-func (id ResultEvidenceID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *ResultEvidenceID) UnmarshalText(b []byte) error {
-	v, err := ParseResultEvidenceID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id ResultEvidenceID) Validate() error               { return validID(id, "result") }
+func (id ResultEvidenceID) String() string                { return string(id) }
+func (id ResultEvidenceID) Family() string                { return "result" }
+func (id ResultEvidenceID) MarshalText() ([]byte, error)  { return marshalID(id, "result") }
+func (id *ResultEvidenceID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "result") }
 
 // AtomID always uses prefix "atom:", NEVER "mem:".
-func NewAtomID() AtomID { return AtomID("atom:" + newUUIDv7String()) }
-func ParseAtomID(s string) (AtomID, error) {
-	v, err := parsePrefixedUUIDv7(s, "atom")
-	return AtomID(v), err
-}
-func AtomIDFromUUID(u uuid.UUID) (AtomID, error) {
-	v, err := formatPrefixedUUIDv7("atom", u)
-	return AtomID(v), err
-}
-func (id AtomID) Validate() error { _, err := ParseAtomID(string(id)); return err }
-func (id AtomID) String() string  { return string(id) }
-func (id AtomID) Family() string  { return "atom" }
-func (id AtomID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *AtomID) UnmarshalText(b []byte) error {
-	v, err := ParseAtomID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewAtomID() AtomID                          { return newID[AtomID]("atom") }
+func ParseAtomID(s string) (AtomID, error)       { return parseID[AtomID](s, "atom") }
+func AtomIDFromUUID(u uuid.UUID) (AtomID, error) { return fromUUID[AtomID]("atom", u) }
+func (id AtomID) Validate() error                { return validID(id, "atom") }
+func (id AtomID) String() string                 { return string(id) }
+func (id AtomID) Family() string                 { return "atom" }
+func (id AtomID) MarshalText() ([]byte, error)   { return marshalID(id, "atom") }
+func (id *AtomID) UnmarshalText(b []byte) error  { return unmarshalID(id, b, "atom") }
 
-func NewProcedureID() ProcedureID { return ProcedureID("proc:" + newUUIDv7String()) }
-func ParseProcedureID(s string) (ProcedureID, error) {
-	v, err := parsePrefixedUUIDv7(s, "proc")
-	return ProcedureID(v), err
-}
-func ProcedureIDFromUUID(u uuid.UUID) (ProcedureID, error) {
-	v, err := formatPrefixedUUIDv7("proc", u)
-	return ProcedureID(v), err
-}
-func (id ProcedureID) Validate() error { _, err := ParseProcedureID(string(id)); return err }
-func (id ProcedureID) String() string  { return string(id) }
-func (id ProcedureID) Family() string  { return "proc" }
-func (id ProcedureID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *ProcedureID) UnmarshalText(b []byte) error {
-	v, err := ParseProcedureID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewProcedureID() ProcedureID                          { return newID[ProcedureID]("proc") }
+func ParseProcedureID(s string) (ProcedureID, error)       { return parseID[ProcedureID](s, "proc") }
+func ProcedureIDFromUUID(u uuid.UUID) (ProcedureID, error) { return fromUUID[ProcedureID]("proc", u) }
+func (id ProcedureID) Validate() error                     { return validID(id, "proc") }
+func (id ProcedureID) String() string                      { return string(id) }
+func (id ProcedureID) Family() string                      { return "proc" }
+func (id ProcedureID) MarshalText() ([]byte, error)        { return marshalID(id, "proc") }
+func (id *ProcedureID) UnmarshalText(b []byte) error       { return unmarshalID(id, b, "proc") }
 
-func NewRevisionProposalID() RevisionProposalID {
-	return RevisionProposalID("proposal:" + newUUIDv7String())
-}
+func NewRevisionProposalID() RevisionProposalID { return newID[RevisionProposalID]("proposal") }
 func ParseRevisionProposalID(s string) (RevisionProposalID, error) {
-	v, err := parsePrefixedUUIDv7(s, "proposal")
-	return RevisionProposalID(v), err
+	return parseID[RevisionProposalID](s, "proposal")
 }
 func RevisionProposalIDFromUUID(u uuid.UUID) (RevisionProposalID, error) {
-	v, err := formatPrefixedUUIDv7("proposal", u)
-	return RevisionProposalID(v), err
+	return fromUUID[RevisionProposalID]("proposal", u)
 }
-func (id RevisionProposalID) Validate() error {
-	_, err := ParseRevisionProposalID(string(id))
-	return err
-}
-func (id RevisionProposalID) String() string { return string(id) }
-func (id RevisionProposalID) Family() string { return "proposal" }
-func (id RevisionProposalID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *RevisionProposalID) UnmarshalText(b []byte) error {
-	v, err := ParseRevisionProposalID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id RevisionProposalID) Validate() error               { return validID(id, "proposal") }
+func (id RevisionProposalID) String() string                { return string(id) }
+func (id RevisionProposalID) Family() string                { return "proposal" }
+func (id RevisionProposalID) MarshalText() ([]byte, error)  { return marshalID(id, "proposal") }
+func (id *RevisionProposalID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "proposal") }
 
-func NewCoreMembershipID() CoreMembershipID { return CoreMembershipID("coremem:" + newUUIDv7String()) }
+func NewCoreMembershipID() CoreMembershipID { return newID[CoreMembershipID]("coremem") }
 func ParseCoreMembershipID(s string) (CoreMembershipID, error) {
-	v, err := parsePrefixedUUIDv7(s, "coremem")
-	return CoreMembershipID(v), err
+	return parseID[CoreMembershipID](s, "coremem")
 }
 func CoreMembershipIDFromUUID(u uuid.UUID) (CoreMembershipID, error) {
-	v, err := formatPrefixedUUIDv7("coremem", u)
-	return CoreMembershipID(v), err
+	return fromUUID[CoreMembershipID]("coremem", u)
 }
-func (id CoreMembershipID) Validate() error { _, err := ParseCoreMembershipID(string(id)); return err }
-func (id CoreMembershipID) String() string  { return string(id) }
-func (id CoreMembershipID) Family() string  { return "coremem" }
-func (id CoreMembershipID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *CoreMembershipID) UnmarshalText(b []byte) error {
-	v, err := ParseCoreMembershipID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id CoreMembershipID) Validate() error               { return validID(id, "coremem") }
+func (id CoreMembershipID) String() string                { return string(id) }
+func (id CoreMembershipID) Family() string                { return "coremem" }
+func (id CoreMembershipID) MarshalText() ([]byte, error)  { return marshalID(id, "coremem") }
+func (id *CoreMembershipID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "coremem") }
 
-func NewWorkArtifactID() WorkArtifactID { return WorkArtifactID("art:" + newUUIDv7String()) }
-func ParseWorkArtifactID(s string) (WorkArtifactID, error) {
-	v, err := parsePrefixedUUIDv7(s, "art")
-	return WorkArtifactID(v), err
-}
+func NewWorkArtifactID() WorkArtifactID                    { return newID[WorkArtifactID]("art") }
+func ParseWorkArtifactID(s string) (WorkArtifactID, error) { return parseID[WorkArtifactID](s, "art") }
 func WorkArtifactIDFromUUID(u uuid.UUID) (WorkArtifactID, error) {
-	v, err := formatPrefixedUUIDv7("art", u)
-	return WorkArtifactID(v), err
+	return fromUUID[WorkArtifactID]("art", u)
 }
-func (id WorkArtifactID) Validate() error { _, err := ParseWorkArtifactID(string(id)); return err }
-func (id WorkArtifactID) String() string  { return string(id) }
-func (id WorkArtifactID) Family() string  { return "art" }
-func (id WorkArtifactID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *WorkArtifactID) UnmarshalText(b []byte) error {
-	v, err := ParseWorkArtifactID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id WorkArtifactID) Validate() error               { return validID(id, "art") }
+func (id WorkArtifactID) String() string                { return string(id) }
+func (id WorkArtifactID) Family() string                { return "art" }
+func (id WorkArtifactID) MarshalText() ([]byte, error)  { return marshalID(id, "art") }
+func (id *WorkArtifactID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "art") }
 
-func NewDuplicateGroupID() DuplicateGroupID { return DuplicateGroupID("dup:" + newUUIDv7String()) }
+func NewDuplicateGroupID() DuplicateGroupID { return newID[DuplicateGroupID]("dup") }
 func ParseDuplicateGroupID(s string) (DuplicateGroupID, error) {
-	v, err := parsePrefixedUUIDv7(s, "dup")
-	return DuplicateGroupID(v), err
+	return parseID[DuplicateGroupID](s, "dup")
 }
 func DuplicateGroupIDFromUUID(u uuid.UUID) (DuplicateGroupID, error) {
-	v, err := formatPrefixedUUIDv7("dup", u)
-	return DuplicateGroupID(v), err
+	return fromUUID[DuplicateGroupID]("dup", u)
 }
-func (id DuplicateGroupID) Validate() error { _, err := ParseDuplicateGroupID(string(id)); return err }
-func (id DuplicateGroupID) String() string  { return string(id) }
-func (id DuplicateGroupID) Family() string  { return "dup" }
-func (id DuplicateGroupID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *DuplicateGroupID) UnmarshalText(b []byte) error {
-	v, err := ParseDuplicateGroupID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id DuplicateGroupID) Validate() error               { return validID(id, "dup") }
+func (id DuplicateGroupID) String() string                { return string(id) }
+func (id DuplicateGroupID) Family() string                { return "dup" }
+func (id DuplicateGroupID) MarshalText() ([]byte, error)  { return marshalID(id, "dup") }
+func (id *DuplicateGroupID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "dup") }
 
-func NewRecallNeedID() RecallNeedID { return RecallNeedID("need:" + newUUIDv7String()) }
-func ParseRecallNeedID(s string) (RecallNeedID, error) {
-	v, err := parsePrefixedUUIDv7(s, "need")
-	return RecallNeedID(v), err
-}
+func NewRecallNeedID() RecallNeedID                    { return newID[RecallNeedID]("need") }
+func ParseRecallNeedID(s string) (RecallNeedID, error) { return parseID[RecallNeedID](s, "need") }
 func RecallNeedIDFromUUID(u uuid.UUID) (RecallNeedID, error) {
-	v, err := formatPrefixedUUIDv7("need", u)
-	return RecallNeedID(v), err
+	return fromUUID[RecallNeedID]("need", u)
 }
-func (id RecallNeedID) Validate() error { _, err := ParseRecallNeedID(string(id)); return err }
-func (id RecallNeedID) String() string  { return string(id) }
-func (id RecallNeedID) Family() string  { return "need" }
-func (id RecallNeedID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *RecallNeedID) UnmarshalText(b []byte) error {
-	v, err := ParseRecallNeedID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id RecallNeedID) Validate() error               { return validID(id, "need") }
+func (id RecallNeedID) String() string                { return string(id) }
+func (id RecallNeedID) Family() string                { return "need" }
+func (id RecallNeedID) MarshalText() ([]byte, error)  { return marshalID(id, "need") }
+func (id *RecallNeedID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "need") }
 
-func NewPresentationAttemptID() PresentationAttemptID {
-	return PresentationAttemptID("present:" + newUUIDv7String())
-}
+func NewPresentationAttemptID() PresentationAttemptID { return newID[PresentationAttemptID]("present") }
 func ParsePresentationAttemptID(s string) (PresentationAttemptID, error) {
-	v, err := parsePrefixedUUIDv7(s, "present")
-	return PresentationAttemptID(v), err
+	return parseID[PresentationAttemptID](s, "present")
 }
 func PresentationAttemptIDFromUUID(u uuid.UUID) (PresentationAttemptID, error) {
-	v, err := formatPrefixedUUIDv7("present", u)
-	return PresentationAttemptID(v), err
+	return fromUUID[PresentationAttemptID]("present", u)
 }
-func (id PresentationAttemptID) Validate() error {
-	_, err := ParsePresentationAttemptID(string(id))
-	return err
-}
-func (id PresentationAttemptID) String() string { return string(id) }
-func (id PresentationAttemptID) Family() string { return "present" }
-func (id PresentationAttemptID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *PresentationAttemptID) UnmarshalText(b []byte) error {
-	v, err := ParsePresentationAttemptID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id PresentationAttemptID) Validate() error               { return validID(id, "present") }
+func (id PresentationAttemptID) String() string                { return string(id) }
+func (id PresentationAttemptID) Family() string                { return "present" }
+func (id PresentationAttemptID) MarshalText() ([]byte, error)  { return marshalID(id, "present") }
+func (id *PresentationAttemptID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "present") }
 
 // 7 Prefixed 64-hex SHA-256 ID Families
 
 func SourceObservationIDFromDigest(d [32]byte) SourceObservationID {
-	return SourceObservationID(formatPrefixedDigest("obs", d))
+	return fromDig[SourceObservationID]("obs", d)
 }
 func ParseSourceObservationID(s string) (SourceObservationID, error) {
-	v, err := parsePrefixedDigest(s, "obs")
-	return SourceObservationID(v), err
+	return parseDig[SourceObservationID](s, "obs")
 }
-func (id SourceObservationID) Validate() error {
-	_, err := ParseSourceObservationID(string(id))
-	return err
-}
-func (id SourceObservationID) Digest() ([32]byte, error) {
-	p, err := splitIDFamily(string(id), "obs")
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return parseDigest64(p)
-}
-func (id SourceObservationID) String() string { return string(id) }
-func (id SourceObservationID) Family() string { return "obs" }
-func (id SourceObservationID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *SourceObservationID) UnmarshalText(b []byte) error {
-	v, err := ParseSourceObservationID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id SourceObservationID) Validate() error               { return validDig(id, "obs") }
+func (id SourceObservationID) Digest() ([32]byte, error)     { return getDig(id, "obs") }
+func (id SourceObservationID) String() string                { return string(id) }
+func (id SourceObservationID) Family() string                { return "obs" }
+func (id SourceObservationID) MarshalText() ([]byte, error)  { return marshalDig(id, "obs") }
+func (id *SourceObservationID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "obs") }
 
 func HostOccurrenceIDFromDigest(d [32]byte) HostOccurrenceID {
-	return HostOccurrenceID(formatPrefixedDigest("occ", d))
+	return fromDig[HostOccurrenceID]("occ", d)
 }
 func ParseHostOccurrenceID(s string) (HostOccurrenceID, error) {
-	v, err := parsePrefixedDigest(s, "occ")
-	return HostOccurrenceID(v), err
+	return parseDig[HostOccurrenceID](s, "occ")
 }
-func (id HostOccurrenceID) Validate() error { _, err := ParseHostOccurrenceID(string(id)); return err }
-func (id HostOccurrenceID) Digest() ([32]byte, error) {
-	p, err := splitIDFamily(string(id), "occ")
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return parseDigest64(p)
-}
-func (id HostOccurrenceID) String() string { return string(id) }
-func (id HostOccurrenceID) Family() string { return "occ" }
-func (id HostOccurrenceID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *HostOccurrenceID) UnmarshalText(b []byte) error {
-	v, err := ParseHostOccurrenceID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id HostOccurrenceID) Validate() error               { return validDig(id, "occ") }
+func (id HostOccurrenceID) Digest() ([32]byte, error)     { return getDig(id, "occ") }
+func (id HostOccurrenceID) String() string                { return string(id) }
+func (id HostOccurrenceID) Family() string                { return "occ" }
+func (id HostOccurrenceID) MarshalText() ([]byte, error)  { return marshalDig(id, "occ") }
+func (id *HostOccurrenceID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "occ") }
 
-func SourceReceiptIDFromDigest(d [32]byte) SourceReceiptID {
-	return SourceReceiptID(formatPrefixedDigest("src", d))
-}
+func SourceReceiptIDFromDigest(d [32]byte) SourceReceiptID { return fromDig[SourceReceiptID]("src", d) }
 func ParseSourceReceiptID(s string) (SourceReceiptID, error) {
-	v, err := parsePrefixedDigest(s, "src")
-	return SourceReceiptID(v), err
+	return parseDig[SourceReceiptID](s, "src")
 }
-func (id SourceReceiptID) Validate() error { _, err := ParseSourceReceiptID(string(id)); return err }
-func (id SourceReceiptID) Digest() ([32]byte, error) {
-	p, err := splitIDFamily(string(id), "src")
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return parseDigest64(p)
-}
-func (id SourceReceiptID) String() string { return string(id) }
-func (id SourceReceiptID) Family() string { return "src" }
-func (id SourceReceiptID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *SourceReceiptID) UnmarshalText(b []byte) error {
-	v, err := ParseSourceReceiptID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id SourceReceiptID) Validate() error               { return validDig(id, "src") }
+func (id SourceReceiptID) Digest() ([32]byte, error)     { return getDig(id, "src") }
+func (id SourceReceiptID) String() string                { return string(id) }
+func (id SourceReceiptID) Family() string                { return "src" }
+func (id SourceReceiptID) MarshalText() ([]byte, error)  { return marshalDig(id, "src") }
+func (id *SourceReceiptID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "src") }
 
 func WikiProjectionIDFromDigest(d [32]byte) WikiProjectionID {
-	return WikiProjectionID(formatPrefixedDigest("wiki", d))
+	return fromDig[WikiProjectionID]("wiki", d)
 }
 func ParseWikiProjectionID(s string) (WikiProjectionID, error) {
-	v, err := parsePrefixedDigest(s, "wiki")
-	return WikiProjectionID(v), err
+	return parseDig[WikiProjectionID](s, "wiki")
 }
-func (id WikiProjectionID) Validate() error { _, err := ParseWikiProjectionID(string(id)); return err }
-func (id WikiProjectionID) Digest() ([32]byte, error) {
-	p, err := splitIDFamily(string(id), "wiki")
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return parseDigest64(p)
-}
-func (id WikiProjectionID) String() string { return string(id) }
-func (id WikiProjectionID) Family() string { return "wiki" }
-func (id WikiProjectionID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *WikiProjectionID) UnmarshalText(b []byte) error {
-	v, err := ParseWikiProjectionID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id WikiProjectionID) Validate() error               { return validDig(id, "wiki") }
+func (id WikiProjectionID) Digest() ([32]byte, error)     { return getDig(id, "wiki") }
+func (id WikiProjectionID) String() string                { return string(id) }
+func (id WikiProjectionID) Family() string                { return "wiki" }
+func (id WikiProjectionID) MarshalText() ([]byte, error)  { return marshalDig(id, "wiki") }
+func (id *WikiProjectionID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "wiki") }
 
 func CoreProjectionIDFromDigest(d [32]byte) CoreProjectionID {
-	return CoreProjectionID(formatPrefixedDigest("core", d))
+	return fromDig[CoreProjectionID]("core", d)
 }
 func ParseCoreProjectionID(s string) (CoreProjectionID, error) {
-	v, err := parsePrefixedDigest(s, "core")
-	return CoreProjectionID(v), err
+	return parseDig[CoreProjectionID](s, "core")
 }
-func (id CoreProjectionID) Validate() error { _, err := ParseCoreProjectionID(string(id)); return err }
-func (id CoreProjectionID) Digest() ([32]byte, error) {
-	p, err := splitIDFamily(string(id), "core")
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return parseDigest64(p)
-}
-func (id CoreProjectionID) String() string { return string(id) }
-func (id CoreProjectionID) Family() string { return "core" }
-func (id CoreProjectionID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *CoreProjectionID) UnmarshalText(b []byte) error {
-	v, err := ParseCoreProjectionID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func (id CoreProjectionID) Validate() error               { return validDig(id, "core") }
+func (id CoreProjectionID) Digest() ([32]byte, error)     { return getDig(id, "core") }
+func (id CoreProjectionID) String() string                { return string(id) }
+func (id CoreProjectionID) Family() string                { return "core" }
+func (id CoreProjectionID) MarshalText() ([]byte, error)  { return marshalDig(id, "core") }
+func (id *CoreProjectionID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "core") }
 
-func ScenarioIDFromDigest(d [32]byte) ScenarioID {
-	return ScenarioID(formatPrefixedDigest("scenario", d))
-}
-func ParseScenarioID(s string) (ScenarioID, error) {
-	v, err := parsePrefixedDigest(s, "scenario")
-	return ScenarioID(v), err
-}
-func (id ScenarioID) Validate() error { _, err := ParseScenarioID(string(id)); return err }
-func (id ScenarioID) Digest() ([32]byte, error) {
-	p, err := splitIDFamily(string(id), "scenario")
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return parseDigest64(p)
-}
-func (id ScenarioID) String() string { return string(id) }
-func (id ScenarioID) Family() string { return "scenario" }
-func (id ScenarioID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *ScenarioID) UnmarshalText(b []byte) error {
-	v, err := ParseScenarioID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func ScenarioIDFromDigest(d [32]byte) ScenarioID    { return fromDig[ScenarioID]("scenario", d) }
+func ParseScenarioID(s string) (ScenarioID, error)  { return parseDig[ScenarioID](s, "scenario") }
+func (id ScenarioID) Validate() error               { return validDig(id, "scenario") }
+func (id ScenarioID) Digest() ([32]byte, error)     { return getDig(id, "scenario") }
+func (id ScenarioID) String() string                { return string(id) }
+func (id ScenarioID) Family() string                { return "scenario" }
+func (id ScenarioID) MarshalText() ([]byte, error)  { return marshalDig(id, "scenario") }
+func (id *ScenarioID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "scenario") }
 
-func CasIDFromDigest(d [32]byte) CasID { return CasID(formatPrefixedDigest("cas", d)) }
-func ParseCasID(s string) (CasID, error) {
-	v, err := parsePrefixedDigest(s, "cas")
-	return CasID(v), err
-}
-func (id CasID) Validate() error { _, err := ParseCasID(string(id)); return err }
-func (id CasID) Digest() ([32]byte, error) {
-	p, err := splitIDFamily(string(id), "cas")
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return parseDigest64(p)
-}
-func (id CasID) String() string               { return string(id) }
-func (id CasID) Family() string               { return "cas" }
-func (id CasID) MarshalText() ([]byte, error) { return marshalValidatedString(string(id), id.Validate) }
-func (id *CasID) UnmarshalText(b []byte) error {
-	v, err := ParseCasID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func CasIDFromDigest(d [32]byte) CasID         { return fromDig[CasID]("cas", d) }
+func ParseCasID(s string) (CasID, error)       { return parseDig[CasID](s, "cas") }
+func (id CasID) Validate() error               { return validDig(id, "cas") }
+func (id CasID) Digest() ([32]byte, error)     { return getDig(id, "cas") }
+func (id CasID) String() string                { return string(id) }
+func (id CasID) Family() string                { return "cas" }
+func (id CasID) MarshalText() ([]byte, error)  { return marshalDig(id, "cas") }
+func (id *CasID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "cas") }
 
 // 4 Bare UUIDv7 ID Families
 
-func NewCommandID() CommandID { return CommandID(newUUIDv7String()) }
-func ParseCommandID(s string) (CommandID, error) {
-	if _, err := ParseUUIDv7(s); err != nil {
-		return "", err
-	}
-	return CommandID(s), nil
-}
-func CommandIDFromUUID(u uuid.UUID) (CommandID, error) {
-	if err := ValidateUUIDv7(u); err != nil {
-		return "", err
-	}
-	return CommandID(u.String()), nil
-}
-func (id CommandID) Validate() error { _, err := ParseCommandID(string(id)); return err }
-func (id CommandID) String() string  { return string(id) }
-func (id CommandID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *CommandID) UnmarshalText(b []byte) error {
-	v, err := ParseCommandID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewCommandID() CommandID                          { return newBare[CommandID]() }
+func ParseCommandID(s string) (CommandID, error)       { return parseBare[CommandID](s) }
+func CommandIDFromUUID(u uuid.UUID) (CommandID, error) { return fromBareUUID[CommandID](u) }
+func (id CommandID) Validate() error                   { return validBare(id) }
+func (id CommandID) String() string                    { return string(id) }
+func (id CommandID) MarshalText() ([]byte, error)      { return marshalBare(id) }
+func (id *CommandID) UnmarshalText(b []byte) error     { return unmarshalBare(id, b) }
 
-func NewJobID() JobID { return JobID(newUUIDv7String()) }
-func ParseJobID(s string) (JobID, error) {
-	if _, err := ParseUUIDv7(s); err != nil {
-		return "", err
-	}
-	return JobID(s), nil
-}
-func JobIDFromUUID(u uuid.UUID) (JobID, error) {
-	if err := ValidateUUIDv7(u); err != nil {
-		return "", err
-	}
-	return JobID(u.String()), nil
-}
-func (id JobID) Validate() error              { _, err := ParseJobID(string(id)); return err }
-func (id JobID) String() string               { return string(id) }
-func (id JobID) MarshalText() ([]byte, error) { return marshalValidatedString(string(id), id.Validate) }
-func (id *JobID) UnmarshalText(b []byte) error {
-	v, err := ParseJobID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewJobID() JobID                          { return newBare[JobID]() }
+func ParseJobID(s string) (JobID, error)       { return parseBare[JobID](s) }
+func JobIDFromUUID(u uuid.UUID) (JobID, error) { return fromBareUUID[JobID](u) }
+func (id JobID) Validate() error               { return validBare(id) }
+func (id JobID) String() string                { return string(id) }
+func (id JobID) MarshalText() ([]byte, error)  { return marshalBare(id) }
+func (id *JobID) UnmarshalText(b []byte) error { return unmarshalBare(id, b) }
 
-func NewRequestID() RequestID { return RequestID(newUUIDv7String()) }
-func ParseRequestID(s string) (RequestID, error) {
-	if _, err := ParseUUIDv7(s); err != nil {
-		return "", err
-	}
-	return RequestID(s), nil
-}
-func RequestIDFromUUID(u uuid.UUID) (RequestID, error) {
-	if err := ValidateUUIDv7(u); err != nil {
-		return "", err
-	}
-	return RequestID(u.String()), nil
-}
-func (id RequestID) Validate() error { _, err := ParseRequestID(string(id)); return err }
-func (id RequestID) String() string  { return string(id) }
-func (id RequestID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *RequestID) UnmarshalText(b []byte) error {
-	v, err := ParseRequestID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewRequestID() RequestID                          { return newBare[RequestID]() }
+func ParseRequestID(s string) (RequestID, error)       { return parseBare[RequestID](s) }
+func RequestIDFromUUID(u uuid.UUID) (RequestID, error) { return fromBareUUID[RequestID](u) }
+func (id RequestID) Validate() error                   { return validBare(id) }
+func (id RequestID) String() string                    { return string(id) }
+func (id RequestID) MarshalText() ([]byte, error)      { return marshalBare(id) }
+func (id *RequestID) UnmarshalText(b []byte) error     { return unmarshalBare(id, b) }
 
-func NewRevisionID() RevisionID { return RevisionID(newUUIDv7String()) }
-func ParseRevisionID(s string) (RevisionID, error) {
-	if _, err := ParseUUIDv7(s); err != nil {
-		return "", err
-	}
-	return RevisionID(s), nil
-}
-func RevisionIDFromUUID(u uuid.UUID) (RevisionID, error) {
-	if err := ValidateUUIDv7(u); err != nil {
-		return "", err
-	}
-	return RevisionID(u.String()), nil
-}
-func (id RevisionID) Validate() error { _, err := ParseRevisionID(string(id)); return err }
-func (id RevisionID) String() string  { return string(id) }
-func (id RevisionID) MarshalText() ([]byte, error) {
-	return marshalValidatedString(string(id), id.Validate)
-}
-func (id *RevisionID) UnmarshalText(b []byte) error {
-	v, err := ParseRevisionID(string(b))
-	if err == nil {
-		*id = v
-	}
-	return err
-}
+func NewRevisionID() RevisionID                          { return newBare[RevisionID]() }
+func ParseRevisionID(s string) (RevisionID, error)       { return parseBare[RevisionID](s) }
+func RevisionIDFromUUID(u uuid.UUID) (RevisionID, error) { return fromBareUUID[RevisionID](u) }
+func (id RevisionID) Validate() error                    { return validBare(id) }
+func (id RevisionID) String() string                     { return string(id) }
+func (id RevisionID) MarshalText() ([]byte, error)       { return marshalBare(id) }
+func (id *RevisionID) UnmarshalText(b []byte) error      { return unmarshalBare(id, b) }
 
 // AnyPublicID holds any of the 36 public prefixed ID families
 // (all 40 prefixed families excluding puse:, pneg:, need:, present:).
@@ -1335,85 +796,37 @@ type AnyPublicID struct {
 	Value  string
 }
 
+type publicIDKind uint8
+
+const (
+	publicIDUUIDv7 publicIDKind = iota + 1
+	publicIDDigest
+)
+
+var publicIDFamilies = map[string]publicIDKind{
+	"obs": publicIDDigest, "occ": publicIDDigest, "src": publicIDDigest,
+	"wiki": publicIDDigest, "core": publicIDDigest, "scenario": publicIDDigest, "cas": publicIDDigest,
+	"cap": publicIDUUIDv7, "outage": publicIDUUIDv7, "op": publicIDUUIDv7, "se": publicIDUUIDv7,
+	"wb": publicIDUUIDv7, "repo": publicIDUUIDv7, "wt": publicIDUUIDv7, "wts": publicIDUUIDv7,
+	"wtt": publicIDUUIDv7, "int": publicIDUUIDv7, "recreq": publicIDUUIDv7, "rec": publicIDUUIDv7,
+	"recapp": publicIDUUIDv7, "task": publicIDUUIDv7, "ws": publicIDUUIDv7, "lane": publicIDUUIDv7,
+	"ep": publicIDUUIDv7, "burst": publicIDUUIDv7, "att": publicIDUUIDv7, "cmp": publicIDUUIDv7,
+	"result": publicIDUUIDv7, "atom": publicIDUUIDv7, "proc": publicIDUUIDv7, "proposal": publicIDUUIDv7,
+	"coremem": publicIDUUIDv7, "sdig": publicIDUUIDv7, "srun": publicIDUUIDv7, "art": publicIDUUIDv7,
+	"dup": publicIDUUIDv7,
+}
+
 func ParseAnyPublicID(s string) (AnyPublicID, error) {
 	family, _, ok := strings.Cut(s, ":")
 	if !ok {
 		return AnyPublicID{}, ErrMissingIDSeparator
 	}
 	var err error
-	switch family {
-	case "obs":
-		_, err = ParseSourceObservationID(s)
-	case "occ":
-		_, err = ParseHostOccurrenceID(s)
-	case "src":
-		_, err = ParseSourceReceiptID(s)
-	case "cap":
-		_, err = ParseCaptureReceiptID(s)
-	case "outage":
-		_, err = ParseCaptureOutageIntervalID(s)
-	case "op":
-		_, err = ParseOperationID(s)
-	case "se":
-		_, err = ParseScopeEffectID(s)
-	case "wb":
-		_, err = ParseWorkBindingRevisionID(s)
-	case "repo":
-		_, err = ParseRepositoryID(s)
-	case "wt":
-		_, err = ParseWorktreeID(s)
-	case "wts":
-		_, err = ParseWorktreeSnapshotID(s)
-	case "wtt":
-		_, err = ParseWorktreeTransitionID(s)
-	case "int":
-		_, err = ParseIntegrationEventID(s)
-	case "recreq":
-		_, err = ParseRecoveryCaptureRequestID(s)
-	case "rec":
-		_, err = ParseRecoveryBundleID(s)
-	case "recapp":
-		_, err = ParseRecoveryApplicationID(s)
-	case "task":
-		_, err = ParseTaskID(s)
-	case "ws":
-		_, err = ParseWorkstreamID(s)
-	case "lane":
-		_, err = ParseExecutionLaneID(s)
-	case "ep":
-		_, err = ParseWorkEpisodeID(s)
-	case "burst":
-		_, err = ParseOperationBurstID(s)
-	case "att":
-		_, err = ParseAttemptID(s)
-	case "cmp":
-		_, err = ParseCompetingAttemptGroupID(s)
-	case "result":
-		_, err = ParseResultEvidenceID(s)
-	case "atom":
-		_, err = ParseAtomID(s)
-	case "proc":
-		_, err = ParseProcedureID(s)
-	case "proposal":
-		_, err = ParseRevisionProposalID(s)
-	case "coremem":
-		_, err = ParseCoreMembershipID(s)
-	case "sdig":
-		_, err = ParseSemanticDigestID(s)
-	case "srun":
-		_, err = ParseSemanticDerivationRunID(s)
-	case "wiki":
-		_, err = ParseWikiProjectionID(s)
-	case "core":
-		_, err = ParseCoreProjectionID(s)
-	case "scenario":
-		_, err = ParseScenarioID(s)
-	case "art":
-		_, err = ParseWorkArtifactID(s)
-	case "dup":
-		_, err = ParseDuplicateGroupID(s)
-	case "cas":
-		_, err = ParseCasID(s)
+	switch publicIDFamilies[family] {
+	case publicIDUUIDv7:
+		_, err = parseID[string](s, family)
+	case publicIDDigest:
+		_, err = parseDig[string](s, family)
 	default:
 		return AnyPublicID{}, ErrUnknownIDFamily
 	}
