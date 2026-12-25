@@ -3053,3 +3053,107 @@ func TestDaemonHotReloadRecoveryBudgetAndRecallPreservation(t *testing.T) {
 		}
 	}
 }
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestDaemonFIFOConfigWatchRejectionAndSIGTERMExit(t *testing.T) {
+	env := newTestDaemonEnv(t, "")
+
+	// 1. Direct unit check: configWatchRejectedKey must never block on a FIFO and must
+	// still hash rejected regular files and reject symlinks cleanly.
+	fifoUnit := filepath.Join(env.root, "unit.fifo")
+	if err := syscall.Mkfifo(fifoUnit, 0o600); err != nil {
+		t.Fatalf("Mkfifo unit: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(fifoUnit) })
+
+	keyDone := make(chan string, 1)
+	go func() {
+		keyDone <- configWatchRejectedKey(fifoUnit)
+	}()
+	select {
+	case got := <-keyDone:
+		if got != "rejected:invalid_file" {
+			t.Fatalf("configWatchRejectedKey(fifo) = %q, want rejected:invalid_file", got)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("configWatchRejectedKey blocked on FIFO")
+	}
+
+	regInvalid := filepath.Join(env.root, "invalid.toml")
+	rawInvalid := []byte("broken = [")
+	if err := os.WriteFile(regInvalid, rawInvalid, 0o600); err != nil {
+		t.Fatalf("write invalid.toml: %v", err)
+	}
+	wantSum := sha256.Sum256(rawInvalid)
+	if got := configWatchRejectedKey(regInvalid); got != "rejected:"+hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("configWatchRejectedKey(regular) = %q, want rejected:%x", got, wantSum)
+	}
+
+	symPath := filepath.Join(env.root, "link.toml")
+	if err := os.Symlink(regInvalid, symPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if got := configWatchRejectedKey(symPath); got != "rejected:unreadable" {
+		t.Fatalf("configWatchRejectedKey(symlink) = %q, want rejected:unreadable", got)
+	}
+
+	// 2. End-to-end: replace config.toml with a FIFO while daemon is serving, let the
+	// background config watcher tick and log rejection, then verify SIGTERM exits cleanly
+	// and unlinks the UDS socket without hanging on <-watchDone.
+	var logs lockedLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	d, sigCh, errCh := startTestDaemon(t, env, Options{
+		ConfigPollInterval: 50 * time.Millisecond,
+		ShutdownGrace:      2 * time.Second,
+		Logger:             logger,
+	})
+
+	if err := os.Remove(env.configPath); err != nil {
+		t.Fatalf("remove config.toml: %v", err)
+	}
+	if err := syscall.Mkfifo(env.configPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo config.toml: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(env.configPath) })
+
+	// Wait until the watcher actually processes the FIFO and logs rejection.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logs.String(), "configuration watch rejected") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(logs.String(), "configuration watch rejected") {
+		t.Fatalf("expected config watcher to reject FIFO without blocking; logs:\n%s", logs.String())
+	}
+
+	sigCh <- syscall.SIGTERM
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("daemon Serve returned error on SIGTERM after FIFO config: %v", err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("daemon hung on SIGTERM after FIFO config.toml watch rejection")
+	}
+	if _, err := os.Stat(d.SocketPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected UDS socket %q unlinked on graceful SIGTERM, stat err=%v", d.SocketPath(), err)
+	}
+}

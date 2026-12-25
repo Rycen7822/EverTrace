@@ -617,7 +617,10 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	}
 	d.stopRecallWorkerPermanently(stopCtx)
 	if watchDone != nil {
-		<-watchDone
+		select {
+		case <-watchDone:
+		case <-stopCtx.Done():
+		}
 	}
 	if d.webLeases != nil {
 		_ = d.webLeases.Close(d.shutdownGrace)
@@ -975,7 +978,7 @@ func (d *Daemon) clearWatchRejection() {
 }
 
 func configWatchRejectedKey(cfgPath string) string {
-	f, err := os.OpenFile(cfgPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(cfgPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "rejected:unreadable"
 	}
