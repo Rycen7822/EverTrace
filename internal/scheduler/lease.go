@@ -21,6 +21,7 @@ import (
 	"evertrace/internal/pipeline/extract"
 	"evertrace/internal/pipeline/segment"
 	"evertrace/internal/pipeline/synthesis"
+	"evertrace/internal/search"
 	"evertrace/internal/store"
 )
 
@@ -671,14 +672,37 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 		if _, ok := synthesis.SynthesisTrigger(ep); !ok {
 			return false, nil
 		}
-		return job.TargetWatermark == int64(ep.SourceWatermark) &&
-			job.TargetGeneration == int64(ep.RevisionGeneration), nil
+		if job.TargetWatermark != int64(ep.SourceWatermark) ||
+			job.TargetGeneration != int64(ep.RevisionGeneration) {
+			return false, nil
+		}
+		blocked, err := isEpisodeScopeOrSourceBlockedInReader(rx, ep, nil, nil, nil, nil, nil)
+		if err != nil || blocked {
+			return false, err
+		}
+		return true, nil
 
 	case JobKindAssetExtraction:
-		return extract.IsCurrentTx(rx, job)
+		ok, err := extract.IsCurrentTx(rx, job)
+		if err != nil || !ok {
+			return ok, err
+		}
+		blocked, err := isAssetExtractionJobBlockedInReader(rx, job)
+		if err != nil || blocked {
+			return false, err
+		}
+		return true, nil
 
 	case JobKindProcedureDistillation:
-		return distill.IsCurrentTx(rx, job)
+		ok, err := distill.IsCurrentTx(rx, job)
+		if err != nil || !ok {
+			return ok, err
+		}
+		blocked, err := isProcedureDistillationJobBlockedInReader(rx, job)
+		if err != nil || blocked {
+			return false, err
+		}
+		return true, nil
 
 	case JobKindDeepDream:
 		if s.dream != nil {
@@ -1112,4 +1136,382 @@ func satMulI64(a, b int64) int64 {
 		return math.MaxInt64
 	}
 	return a * b
+}
+
+func isAssetExtractionJobBlockedInReader(rx *store.ReadTx, job store.Job) (bool, error) {
+	conn := rx.Conn()
+	var (
+		epRepo, epWt, epTask *string
+		epPayload            string
+		found                bool
+	)
+	stmt, _, err := conn.Prepare(
+		`SELECT repository_id, worktree_id, task_id, payload_json ` +
+			`FROM work_episodes WHERE revision_id = ? AND is_current = 1 LIMIT 1`,
+	)
+	if err != nil {
+		return false, err
+	}
+	stmt.BindText(1, job.TargetRevision)
+	if stmt.Step() {
+		found = true
+		epRepo = scanNullText(stmt, 0)
+		epWt = scanNullText(stmt, 1)
+		epTask = scanNullText(stmt, 2)
+		epPayload = stmt.ColumnText(3)
+	}
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return false, stepErr
+	}
+	if !found {
+		return true, nil
+	}
+
+	var ep model.WorkEpisode
+	if json.Unmarshal([]byte(epPayload), &ep) != nil {
+		return true, nil
+	}
+	var extraRepos, extraWts, extraTasks, extraRefs, extraInsts []string
+	if epRepo != nil && *epRepo != "" {
+		extraRepos = append(extraRepos, *epRepo)
+	}
+	if epWt != nil && *epWt != "" {
+		extraWts = append(extraWts, *epWt)
+	}
+	if epTask != nil && *epTask != "" {
+		extraTasks = append(extraTasks, *epTask)
+	}
+
+	if digestID, ok := extract.ParseDigestID(job); ok {
+		dStmt, _, dErr := conn.Prepare(
+			`SELECT repository_id, worktree_id, task_id, source_instance_id, payload_json ` +
+				`FROM semantic_digests WHERE semantic_digest_id = ? LIMIT 1`,
+		)
+		if dErr != nil {
+			return false, dErr
+		}
+		dStmt.BindText(1, digestID.String())
+		if dStmt.Step() {
+			if r := scanNullText(dStmt, 0); r != nil && *r != "" {
+				extraRepos = append(extraRepos, *r)
+			}
+			if w := scanNullText(dStmt, 1); w != nil && *w != "" {
+				extraWts = append(extraWts, *w)
+			}
+			if t := scanNullText(dStmt, 2); t != nil && *t != "" {
+				extraTasks = append(extraTasks, *t)
+			}
+			if si := scanNullText(dStmt, 3); si != nil && *si != "" {
+				extraInsts = append(extraInsts, *si)
+			}
+			var dp struct {
+				SelectedDirectRefs []string `json:"selected_direct_refs"`
+				SourceTarget       *struct {
+					SourceInstanceID string `json:"source_instance_id"`
+					RepositoryID     string `json:"repository_id"`
+					WorktreeID       string `json:"worktree_id"`
+				} `json:"source_target"`
+			}
+			if json.Unmarshal([]byte(dStmt.ColumnText(4)), &dp) == nil {
+				extraRefs = append(extraRefs, dp.SelectedDirectRefs...)
+				if dp.SourceTarget != nil {
+					if dp.SourceTarget.RepositoryID != "" {
+						extraRepos = append(extraRepos, dp.SourceTarget.RepositoryID)
+					}
+					if dp.SourceTarget.WorktreeID != "" {
+						extraWts = append(extraWts, dp.SourceTarget.WorktreeID)
+					}
+					if dp.SourceTarget.SourceInstanceID != "" {
+						extraInsts = append(extraInsts, dp.SourceTarget.SourceInstanceID)
+					}
+				}
+			}
+		}
+		dStepErr := dStmt.Err()
+		dStmt.Close()
+		if dStepErr != nil {
+			return false, dStepErr
+		}
+	}
+
+	return isEpisodeScopeOrSourceBlockedInReader(
+		rx, ep, extraRefs, extraRepos, extraWts, extraTasks, extraInsts,
+	)
+}
+
+func isProcedureDistillationJobBlockedInReader(rx *store.ReadTx, job store.Job) (bool, error) {
+	blocked, err := segment.IsRepositoryBlockedInDB(rx.Conn(), job.TargetRevision)
+	if err != nil || blocked {
+		return blocked, err
+	}
+	repoID, refs, ok, err := distill.TargetRepositoryAndRefs(rx, job)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return true, nil
+	}
+	if repoID.String() != job.TargetRevision {
+		blocked, err = segment.IsRepositoryBlockedInDB(rx.Conn(), repoID.String())
+		if err != nil || blocked {
+			return blocked, err
+		}
+	}
+	return isScopeOrSourceRefsBlockedInReader(
+		rx, []string{repoID.String()}, nil, nil, refs, nil, nil,
+	)
+}
+
+func isEpisodeScopeOrSourceBlockedInReader(
+	rx *store.ReadTx,
+	ep model.WorkEpisode,
+	extraRefs, extraRepos, extraWts, extraTasks, extraInsts []string,
+) (bool, error) {
+	repos := append([]string(nil), extraRepos...)
+	wts := append([]string(nil), extraWts...)
+	tasks := append([]string(nil), extraTasks...)
+	if ep.RepositoryInstanceID != nil && *ep.RepositoryInstanceID != "" {
+		repos = append(repos, ep.RepositoryInstanceID.String())
+	}
+	if ep.WorktreeInstanceID != nil && *ep.WorktreeInstanceID != "" {
+		wts = append(wts, ep.WorktreeInstanceID.String())
+	}
+	if ep.TaskID != "" {
+		tasks = append(tasks, ep.TaskID.String())
+	}
+	if ep.WorkstreamID != "" {
+		stmt, _, err := rx.Conn().Prepare(
+			`SELECT repository_id, worktree_id, task_id FROM workstreams WHERE workstream_id = ?`,
+		)
+		if err != nil {
+			return false, err
+		}
+		stmt.BindText(1, ep.WorkstreamID.String())
+		for stmt.Step() {
+			if r := scanNullText(stmt, 0); r != nil && *r != "" {
+				repos = append(repos, *r)
+			}
+			if w := scanNullText(stmt, 1); w != nil && *w != "" {
+				wts = append(wts, *w)
+			}
+			if t := scanNullText(stmt, 2); t != nil && *t != "" {
+				tasks = append(tasks, *t)
+			}
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return false, stepErr
+		}
+	}
+
+	refs := make([]string, 0, len(ep.SourceObservationRefs)+len(extraRefs))
+	for _, id := range ep.SourceObservationRefs {
+		refs = append(refs, id.String())
+	}
+	refs = append(refs, extraRefs...)
+	return isScopeOrSourceRefsBlockedInReader(
+		rx, repos, wts, tasks, refs, extraInsts, ep.SessionIDs,
+	)
+}
+
+func isScopeOrSourceRefsBlockedInReader(
+	rx *store.ReadTx,
+	repos, wts, tasks, refs, sourceInsts, sessionIDs []string,
+) (bool, error) {
+	conn := rx.Conn()
+	repoSet := make(map[string]struct{}, len(repos))
+	wtSet := make(map[string]struct{}, len(wts))
+	taskSet := make(map[string]struct{}, len(tasks))
+	obsSet := make(map[string]struct{}, len(refs))
+	instSet := make(map[string]struct{}, len(sourceInsts))
+	supHashSet := make(map[string]struct{})
+
+	add := func(dst map[string]struct{}, v string) {
+		if v != "" {
+			dst[v] = struct{}{}
+		}
+	}
+	for _, r := range repos {
+		add(repoSet, r)
+	}
+	for _, w := range wts {
+		add(wtSet, w)
+	}
+	for _, t := range tasks {
+		add(taskSet, t)
+	}
+	for _, si := range sourceInsts {
+		add(instSet, si)
+	}
+	for _, ref := range refs {
+		if ref == "" {
+			continue
+		}
+		if ev, err := model.ParseEvidenceCandidateRef(ref); err == nil {
+			obsSet[ev.ObservationID.String()] = struct{}{}
+			continue
+		}
+		if strings.HasPrefix(ref, "obs:") || strings.HasPrefix(ref, "src:") {
+			obsSet[ref] = struct{}{}
+		}
+	}
+
+	// Inspect linked source_records for suppression_ref_hash and controlling scopes.
+	if len(obsSet) > 0 {
+		obsIDs := sortedStringKeys(obsSet)
+		const batchSize = 64
+		for start := 0; start < len(obsIDs); start += batchSize {
+			chunk := obsIDs[start:min(start+batchSize, len(obsIDs))]
+			ph := sqlPlaceholders(len(chunk))
+			q := `SELECT source_instance_id, repository_id, worktree_id, task_id, suppression_ref_hash ` +
+				`FROM source_records WHERE source_observation_id IN (` + ph + `) OR source_receipt_id IN (` + ph + `)`
+			stmt, _, err := conn.Prepare(q)
+			if err != nil {
+				return false, err
+			}
+			for i, id := range chunk {
+				stmt.BindText(i+1, id)
+				stmt.BindText(len(chunk)+i+1, id)
+			}
+			for stmt.Step() {
+				add(instSet, stmt.ColumnText(0))
+				if r := scanNullText(stmt, 1); r != nil {
+					add(repoSet, *r)
+				}
+				if w := scanNullText(stmt, 2); w != nil {
+					add(wtSet, *w)
+				}
+				if t := scanNullText(stmt, 3); t != nil {
+					add(taskSet, *t)
+				}
+				if sh := scanNullText(stmt, 4); sh != nil {
+					add(supHashSet, *sh)
+				}
+			}
+			stepErr := stmt.Err()
+			stmt.Close()
+			if stepErr != nil {
+				return false, stepErr
+			}
+		}
+		if len(supHashSet) > 0 {
+			hashes := sortedStringKeys(supHashSet)
+			for start := 0; start < len(hashes); start += batchSize {
+				chunk := hashes[start:min(start+batchSize, len(hashes))]
+				stmt, _, err := conn.Prepare(
+					`SELECT 1 FROM suppression_hashes WHERE ref_hash IN (` + sqlPlaceholders(len(chunk)) + `) LIMIT 1`,
+				)
+				if err != nil {
+					return false, err
+				}
+				for i, h := range chunk {
+					stmt.BindText(i+1, h)
+				}
+				hit := stmt.Step()
+				stepErr := stmt.Err()
+				stmt.Close()
+				if stepErr != nil {
+					return false, stepErr
+				}
+				if hit {
+					return true, nil
+				}
+			}
+		}
+	}
+
+	// Inspect linked sessions for revoked/blocked status and controlling repository/worktree scopes.
+	if len(instSet) > 0 || len(sessionIDs) > 0 {
+		if blocked, err := inspectLeaseSessions(
+			conn, sortedStringKeys(instSet), dedupStrings(sessionIDs), repoSet, wtSet,
+		); err != nil || blocked {
+			return blocked, err
+		}
+	}
+
+	cl, err := search.ResolveScopeClosure(
+		context.Background(),
+		rx,
+		sortedStringKeys(repoSet),
+		sortedStringKeys(wtSet),
+		sortedStringKeys(taskSet),
+	)
+	if err != nil {
+		return false, err
+	}
+	if cl.InvalidRepo {
+		return true, nil
+	}
+	for rid := range cl.AllRepos {
+		blocked, bErr := segment.IsRepositoryBlockedInDB(conn, rid.String())
+		if bErr != nil || blocked {
+			return blocked, bErr
+		}
+	}
+	return false, nil
+}
+
+func inspectLeaseSessions(
+	conn *sqlite3.Conn,
+	instIDs, sessionIDs []string,
+	repoSet, wtSet map[string]struct{},
+) (bool, error) {
+	querySessions := func(col string, keys []string) (bool, error) {
+		const batchSize = 64
+		for start := 0; start < len(keys); start += batchSize {
+			chunk := keys[start:min(start+batchSize, len(keys))]
+			q := `SELECT body_state, access_decision, resolved_repository_id, resolved_worktree_id, ` +
+				`prospective_repository_id, prospective_worktree_id FROM sessions WHERE ` +
+				col + ` IN (` + sqlPlaceholders(len(chunk)) + `)`
+			stmt, _, err := conn.Prepare(q)
+			if err != nil {
+				return false, err
+			}
+			for i, k := range chunk {
+				stmt.BindText(i+1, k)
+			}
+			for stmt.Step() {
+				bodyState := stmt.ColumnText(0)
+				accDec := derefString(scanNullText(stmt, 1))
+				if isBackfillSessionBlocked(bodyState, accDec) {
+					stmt.Close()
+					return true, nil
+				}
+				for _, colIdx := range []int{2, 4} {
+					if r := scanNullText(stmt, colIdx); r != nil && *r != "" {
+						repoSet[*r] = struct{}{}
+					}
+				}
+				for _, colIdx := range []int{3, 5} {
+					if w := scanNullText(stmt, colIdx); w != nil && *w != "" {
+						wtSet[*w] = struct{}{}
+					}
+				}
+			}
+			stepErr := stmt.Err()
+			stmt.Close()
+			if stepErr != nil {
+				return false, stepErr
+			}
+		}
+		return false, nil
+	}
+
+	if len(instIDs) > 0 {
+		if blocked, err := querySessions("source_key", instIDs); err != nil || blocked {
+			return blocked, err
+		}
+		if blocked, err := querySessions("source_instance_id", instIDs); err != nil || blocked {
+			return blocked, err
+		}
+	}
+	if len(sessionIDs) > 0 {
+		if blocked, err := querySessions("session_id", sessionIDs); err != nil || blocked {
+			return blocked, err
+		}
+	}
+	return false, nil
 }
