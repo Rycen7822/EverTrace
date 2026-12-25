@@ -950,6 +950,9 @@ func (d *Daemon) handleRequestRecovery(
 	reqID model.RequestID,
 	cmd ipc.RequestRecoveryCommand,
 ) (ipc.RecoveryActionResponse, error) {
+	if err := reqID.Validate(); err != nil {
+		return ipc.RecoveryActionResponse{}, model.NewError(model.ErrorInvalidInput, "invalid request_id")
+	}
 	if !cmd.Validate() {
 		return ipc.RecoveryActionResponse{}, model.NewError(model.ErrorInvalidInput, "invalid request_recovery command")
 	}
@@ -1232,15 +1235,17 @@ func (d *Daemon) lookupDeepDreamAudit(
 	requestID, targetID string,
 ) (*ipc.DeepDreamTriggerResponse, bool, error) {
 	var (
-		found  bool
-		stored ipc.DeepDreamTriggerResponse
-		storedTarget string
+		found            bool
+		storedAction     string
+		storedTargetKind string
+		storedTarget     string
+		rawPayload       string
 	)
 	err := d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		stmt, _, err := rx.Conn().Prepare(`
-			SELECT target_id, payload_json
+			SELECT action, target_kind, target_id, payload_json
 			FROM governance_audit_events
-			WHERE request_id = ? AND action = 'trigger_deep_dream'
+			WHERE request_id = ?
 		`)
 		if err != nil {
 			return err
@@ -1248,11 +1253,10 @@ func (d *Daemon) lookupDeepDreamAudit(
 		defer stmt.Close()
 		stmt.BindText(1, requestID)
 		if stmt.Step() {
-			storedTarget = stmt.ColumnText(0)
-			raw := stmt.ColumnText(1)
-			if err := json.Unmarshal([]byte(raw), &stored); err != nil {
-				return err
-			}
+			storedAction = stmt.ColumnText(0)
+			storedTargetKind = stmt.ColumnText(1)
+			storedTarget = stmt.ColumnText(2)
+			rawPayload = stmt.ColumnText(3)
 			found = true
 		}
 		return stmt.Err()
@@ -1263,8 +1267,12 @@ func (d *Daemon) lookupDeepDreamAudit(
 	if !found {
 		return nil, false, nil
 	}
-	if storedTarget != targetID {
+	if storedAction != "trigger_deep_dream" || storedTargetKind != "deep_dream" || storedTarget != targetID {
 		return nil, false, model.NewError(model.ErrorConflict, "trigger_deep_dream request_id conflict")
+	}
+	var stored ipc.DeepDreamTriggerResponse
+	if err := json.Unmarshal([]byte(rawPayload), &stored); err != nil {
+		return nil, false, mapSubsystemErr(err)
 	}
 	return &stored, true, nil
 }
@@ -1282,7 +1290,7 @@ func (d *Daemon) persistDeepDreamAudit(
 	if err != nil {
 		return model.NewError(model.ErrorInternal, err.Error())
 	}
-	return d.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+	if err := d.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		_, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
 			AuditID:      "audit:" + aid.String(),
 			RequestID:    requestID,
@@ -1294,7 +1302,10 @@ func (d *Daemon) persistDeepDreamAudit(
 			PayloadJSON:  string(raw),
 		})
 		return err
-	})
+	}); err != nil {
+		return mapSubsystemErr(err)
+	}
+	return nil
 }
 
 func (d *Daemon) lookupRecoveryActionAudit(
@@ -1302,15 +1313,17 @@ func (d *Daemon) lookupRecoveryActionAudit(
 	requestID, targetKey string,
 ) (*ipc.RecoveryActionResponse, bool, error) {
 	var (
-		found        bool
-		stored       ipc.RecoveryActionResponse
-		storedTarget string
+		found            bool
+		storedAction     string
+		storedTargetKind string
+		storedTarget     string
+		rawPayload       string
 	)
 	err := d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		stmt, _, err := rx.Conn().Prepare(`
-			SELECT target_id, payload_json
+			SELECT action, target_kind, target_id, payload_json
 			FROM governance_audit_events
-			WHERE request_id = ? AND action = 'request_recovery'
+			WHERE request_id = ?
 		`)
 		if err != nil {
 			return err
@@ -1318,11 +1331,10 @@ func (d *Daemon) lookupRecoveryActionAudit(
 		defer stmt.Close()
 		stmt.BindText(1, requestID)
 		if stmt.Step() {
-			storedTarget = stmt.ColumnText(0)
-			raw := stmt.ColumnText(1)
-			if err := json.Unmarshal([]byte(raw), &stored); err != nil {
-				return err
-			}
+			storedAction = stmt.ColumnText(0)
+			storedTargetKind = stmt.ColumnText(1)
+			storedTarget = stmt.ColumnText(2)
+			rawPayload = stmt.ColumnText(3)
 			found = true
 		}
 		return stmt.Err()
@@ -1333,8 +1345,12 @@ func (d *Daemon) lookupRecoveryActionAudit(
 	if !found {
 		return nil, false, nil
 	}
-	if storedTarget != targetKey {
+	if storedAction != "request_recovery" || storedTargetKind != "recovery_bundle" || storedTarget != targetKey {
 		return nil, false, model.NewError(model.ErrorConflict, "request_recovery request_id conflict")
+	}
+	var stored ipc.RecoveryActionResponse
+	if err := json.Unmarshal([]byte(rawPayload), &stored); err != nil {
+		return nil, false, mapSubsystemErr(err)
 	}
 	return &stored, true, nil
 }
@@ -1352,7 +1368,7 @@ func (d *Daemon) persistRecoveryActionAudit(
 	if err != nil {
 		return model.NewError(model.ErrorInternal, err.Error())
 	}
-	return d.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+	if err := d.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		_, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
 			AuditID:      "audit:" + aid.String(),
 			RequestID:    requestID,
@@ -1364,7 +1380,10 @@ func (d *Daemon) persistRecoveryActionAudit(
 			PayloadJSON:  string(raw),
 		})
 		return err
-	})
+	}); err != nil {
+		return mapSubsystemErr(err)
+	}
+	return nil
 }
 
 // --- Error & Enum Mappers ---
