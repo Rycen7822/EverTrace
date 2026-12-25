@@ -2,10 +2,8 @@ package governance
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -386,67 +384,47 @@ func (s *OpsService) SetRepositoryAccess(ctx context.Context, req RepoAccessRequ
 		}
 	}
 
-	actor := maintActor(req.Actor)
 	contextRef := "root"
 	if req.InventoryRef != nil {
 		contextRef = req.InventoryRef.String()
 	}
-	auditAction := "repo_access_" + string(req.Action)
-	reqPayloadJSON, err := maintAuditPayload(map[string]any{
-		"repository_id":       req.RepositoryID.String(),
-		"expected_revision":   req.ExpectedRepositoryRevision,
-		"action":              string(req.Action),
-		"worktree_id":         req.WorktreeID,
-		"inventory_ref":       req.InventoryRef,
-		"expected_frontier":   req.ExpectedFrontier,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	var result *ipc.HumanActionResult
-	txErr := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		// 1. Check idempotency replay in governance_audit_events.
-		if replayed, ok, err := maintLookupAuditReplay(tx.Conn(), req.RequestID.String(), auditAction, "repository", req.RepositoryID.String(), reqPayloadJSON); err != nil {
-			return err
-		} else if ok {
-			return &opsNoopRollback{outcome: replayed}
-		}
-
-		// 2. Check repository existence, purge state, frontier & revision.
+	return s.opsRunAuditedTx(ctx, req.RequestID, req.Actor, "repo_access_"+string(req.Action), "repository", req.RepositoryID.String(), map[string]any{
+		"repository_id":     req.RepositoryID.String(),
+		"expected_revision": req.ExpectedRepositoryRevision,
+		"action":            string(req.Action),
+		"worktree_id":       req.WorktreeID,
+		"inventory_ref":     req.InventoryRef,
+		"expected_frontier": req.ExpectedFrontier,
+	}, func(tx *store.Tx, nowUS int64, _ string) (string, error) {
 		purged, err := tx.IsRepositoryPurged(req.RepositoryID.String())
 		if err != nil {
-			return err
+			return "", err
 		}
 		if purged {
-			return &opsNoopRollback{outcome: maintUnavailable("repository_purged")}
+			return "", &opsNoopRollback{outcome: maintUnavailable("repository_purged")}
 		}
 		repoRow, err := tx.GetRepository(req.RepositoryID.String())
 		if errors.Is(err, store.ErrNotFound) {
-			return &opsNoopRollback{outcome: maintUnavailable("repository_missing")}
+			return "", &opsNoopRollback{outcome: maintUnavailable("repository_missing")}
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
 
 		priorFrontier := opsUint64(tx.Seq() - 1)
 		currentRevRef := fmt.Sprintf("%s@%d", repoRow.RepositoryID, repoRow.RepositoryRevision)
 		if priorFrontier != req.ExpectedFrontier || repoRow.RepositoryRevision != int64(req.ExpectedRepositoryRevision) {
-			return &opsNoopRollback{outcome: maintConflict(&currentRevRef)}
+			return "", &opsNoopRollback{outcome: maintConflict(&currentRevRef)}
 		}
 
-		// Find active capability_inventory_v1 jobs for this repo.
 		activeJobs, err := maintListActiveInventoryJobs(tx.Conn(), req.RepositoryID.String())
 		if err != nil {
-			return err
+			return "", err
 		}
-
-		nowUS := s.opsNowUS()
-		var revisionRef string
 
 		if req.Action == ipc.RepositoryAccessDisable {
 			if repoRow.UserDisabled && len(activeJobs) == 0 {
-				return &opsNoopRollback{outcome: maintNoDelta(currentRevRef)}
+				return "", &opsNoopRollback{outcome: maintNoDelta(currentRevRef)}
 			}
 			prevRev := repoRow.RepositoryRevision
 			repoRow.PredecessorRevision = &prevRev
@@ -455,11 +433,9 @@ func (s *OpsService) SetRepositoryAccess(ctx context.Context, req RepoAccessRequ
 			repoRow.RecordedAtUS = nowUS
 			repoRow.UpdatedSeq = tx.Seq()
 			if err := tx.UpsertRepository(*repoRow); err != nil {
-				return err
+				return "", err
 			}
-			revisionRef = fmt.Sprintf("%s@%d", repoRow.RepositoryID, repoRow.RepositoryRevision)
 
-			// Revoke active capability_inventory_v1 jobs for this repository.
 			revokedTerm := `{"outcome":"failed","reason":"revoked"}`
 			for _, j := range activeJobs {
 				j.State = "failed"
@@ -467,84 +443,74 @@ func (s *OpsService) SetRepositoryAccess(ctx context.Context, req RepoAccessRequ
 				j.TerminalJSON = &revokedTerm
 				j.UpdatedSeq = tx.Seq()
 				if err := tx.UpsertJob(j); err != nil {
-					return err
+					return "", err
 				}
 			}
-		} else {
-			// Enable or Rescan.
-			wt, err := tx.GetCurrentWorktree(req.WorktreeID.String())
-			if errors.Is(err, store.ErrNotFound) {
-				return &opsNoopRollback{outcome: maintUnavailable("worktree_missing")}
-			}
-			if err != nil {
-				return err
-			}
-			if wt.RepositoryID != req.RepositoryID.String() || maintIsTerminalWorktreeLifecycle(wt.Lifecycle) || wt.CurrentPath == nil || *wt.CurrentPath == "" {
-				return &opsNoopRollback{outcome: maintUnavailable("worktree_missing")}
-			}
-			if req.InventoryRef != nil {
-				cnt, err := opsQuerySingleInt64(tx.Conn(), `
-					SELECT COUNT(*) FROM capability_inventories
-					WHERE job_id = ? AND repository_id = ? AND worktree_id = ?
-				`, req.InventoryRef.String(), req.RepositoryID.String(), wt.WorktreeID)
-				if err != nil {
-					return err
-				}
-				if cnt == 0 {
-					return model.NewError(model.ErrorInvalidInput, "referenced capability inventory does not exist")
-				}
-			}
-			enable := req.Action == ipc.RepositoryAccessEnable
-			if !enable && (repoRow.UserDisabled || repoRow.TrustRevoked) {
-				return &opsNoopRollback{outcome: maintUnavailable("repository_disabled_or_revoked")}
-			}
-
-			prefix := "capability_inventory:scan:"
-			if enable {
-				prefix = "capability_inventory:enable:"
-			}
-			target := fmt.Sprintf("%s@%d", req.RepositoryID.String(), req.ExpectedRepositoryRevision)
-
-			// Deduplicate identical already-active enable/scan job.
-			for _, j := range activeJobs {
-				if j.TargetRevision == target &&
-					strings.HasPrefix(j.IdempotencyKey, prefix) &&
-					maintInventoryJobMatches(j.IdempotencyKey, req.WorktreeID.String(), contextRef) {
-					return &opsNoopRollback{outcome: maintNoDelta(j.JobID)}
-				}
-			}
-
-			jobID := req.RequestID.String()
-			job := store.Job{
-				JobID:             jobID,
-				IdempotencyKey:    fmt.Sprintf("%s%s|%s|%s", prefix, jobID, req.WorktreeID.String(), contextRef),
-				Kind:              opsJobKindCapabilityInventory,
-				TargetRevision:    target,
-				TargetWatermark:   int64(req.ExpectedFrontier),
-				TargetGeneration:  repoRow.RepositoryRevision,
-				AlgorithmRevision: opsJobKindCapabilityInventory,
-				Priority:          0,
-				State:             "queued",
-				Attempt:           1,
-				ConfigHash:        s.activeConfigHashBytes(),
-				BudgetJSON:        `{"max_items":4096,"max_bytes":16777216,"max_wall_time_ms":30000}`,
-				OccurredAtUS:      nowUS,
-				UpdatedSeq:        tx.Seq(),
-			}
-			if err := tx.UpsertJob(job); err != nil {
-				return err
-			}
-			revisionRef = jobID
+			return fmt.Sprintf("%s@%d", repoRow.RepositoryID, repoRow.RepositoryRevision), nil
 		}
 
-		auditID, err := maintRecordAudit(tx, req.RequestID.String(), actor, auditAction, "repository", req.RepositoryID.String(), &revisionRef, nowUS, reqPayloadJSON)
+		// Enable or Rescan.
+		wt, err := tx.GetCurrentWorktree(req.WorktreeID.String())
+		if errors.Is(err, store.ErrNotFound) {
+			return "", &opsNoopRollback{outcome: maintUnavailable("worktree_missing")}
+		}
 		if err != nil {
-			return err
+			return "", err
 		}
-		result = maintApplied(revisionRef, auditID)
-		return nil
+		if wt.RepositoryID != req.RepositoryID.String() || maintIsTerminalWorktreeLifecycle(wt.Lifecycle) || wt.CurrentPath == nil || *wt.CurrentPath == "" {
+			return "", &opsNoopRollback{outcome: maintUnavailable("worktree_missing")}
+		}
+		if req.InventoryRef != nil {
+			exists, err := govExists(tx.Conn(), `
+				SELECT 1 FROM capability_inventories
+				WHERE job_id = ? AND repository_id = ? AND worktree_id = ? LIMIT 1
+			`, req.InventoryRef.String(), req.RepositoryID.String(), wt.WorktreeID)
+			if err != nil {
+				return "", err
+			}
+			if !exists {
+				return "", model.NewError(model.ErrorInvalidInput, "referenced capability inventory does not exist")
+			}
+		}
+		enable := req.Action == ipc.RepositoryAccessEnable
+		if !enable && (repoRow.UserDisabled || repoRow.TrustRevoked) {
+			return "", &opsNoopRollback{outcome: maintUnavailable("repository_disabled_or_revoked")}
+		}
+
+		prefix := "capability_inventory:scan:"
+		if enable {
+			prefix = "capability_inventory:enable:"
+		}
+		target := fmt.Sprintf("%s@%d", req.RepositoryID.String(), req.ExpectedRepositoryRevision)
+		for _, j := range activeJobs {
+			if j.TargetRevision == target &&
+				strings.HasPrefix(j.IdempotencyKey, prefix) &&
+				maintInventoryJobMatches(j.IdempotencyKey, req.WorktreeID.String(), contextRef) {
+				return "", &opsNoopRollback{outcome: maintNoDelta(j.JobID)}
+			}
+		}
+
+		jobID := req.RequestID.String()
+		if err := tx.UpsertJob(store.Job{
+			JobID:             jobID,
+			IdempotencyKey:    fmt.Sprintf("%s%s|%s|%s", prefix, jobID, req.WorktreeID.String(), contextRef),
+			Kind:              opsJobKindCapabilityInventory,
+			TargetRevision:    target,
+			TargetWatermark:   int64(req.ExpectedFrontier),
+			TargetGeneration:  repoRow.RepositoryRevision,
+			AlgorithmRevision: opsJobKindCapabilityInventory,
+			Priority:          0,
+			State:             "queued",
+			Attempt:           1,
+			ConfigHash:        s.activeConfigHashBytes(),
+			BudgetJSON:        `{"max_items":4096,"max_bytes":16777216,"max_wall_time_ms":30000}`,
+			OccurredAtUS:      nowUS,
+			UpdatedSeq:        tx.Seq(),
+		}); err != nil {
+			return "", err
+		}
+		return jobID, nil
 	})
-	return maintUnwrapTxResult(result, txErr)
 }
 
 // ============================================================================
@@ -588,63 +554,46 @@ func (s *OpsService) ForgetObject(ctx context.Context, req ForgetObjectRequest) 
 		}
 	}
 
-	actor := maintActor(req.Actor)
 	targetKind := req.Target.KindName()
 	targetID := req.Target.ObjectRef()
-	reqPayloadJSON, err := maintAuditPayload(map[string]any{
+	return s.opsRunAuditedTx(ctx, req.RequestID, req.Actor, "forget", targetKind, targetID, map[string]any{
 		"target_kind":                  targetKind,
 		"target_id":                    targetID,
 		"expected_frontier":            req.ExpectedFrontier,
 		"expected_revision_ids":        req.ExpectedRevisionIDs,
 		"expected_deletion_generation": req.ExpectedDeletionGeneration,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	var result *ipc.HumanActionResult
-	txErr := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if replayed, ok, err := maintLookupAuditReplay(tx.Conn(), req.RequestID.String(), "forget", targetKind, targetID, reqPayloadJSON); err != nil {
-			return err
-		} else if ok {
-			return &opsNoopRollback{outcome: replayed}
-		}
-
-		// Compute preview inside the exclusive write transaction (priorFrontier = tx.Seq() - 1).
+	}, func(tx *store.Tx, nowUS int64, reqPayloadJSON string) (string, error) {
 		priorFrontier := opsUint64(tx.Seq() - 1)
 		previewRes, err := maintBuildForgetPreview(tx.ReadTx, req.Target)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if previewRes.Status == DeletionPreviewNoDelta {
 			if previewRes.CurrentRevisionRef != nil {
-				return &opsNoopRollback{outcome: maintNoDelta(*previewRes.CurrentRevisionRef)}
+				return "", &opsNoopRollback{outcome: maintNoDelta(*previewRes.CurrentRevisionRef)}
 			}
-			return &opsNoopRollback{outcome: maintUnavailable("object_forget_unavailable")}
+			return "", &opsNoopRollback{outcome: maintUnavailable("object_forget_unavailable")}
 		}
 		if priorFrontier != req.ExpectedFrontier {
-			return &opsNoopRollback{outcome: maintConflict(previewRes.CurrentRevisionRef)}
+			return "", &opsNoopRollback{outcome: maintConflict(previewRes.CurrentRevisionRef)}
 		}
 		if previewRes.Status == DeletionPreviewUnavailable || previewRes.Preview == nil {
-			return &opsNoopRollback{outcome: maintUnavailable("object_forget_unavailable")}
+			return "", &opsNoopRollback{outcome: maintUnavailable("object_forget_unavailable")}
 		}
-
 		if !slices.Equal(previewRes.Preview.ExactRevisionIDs, req.ExpectedRevisionIDs) ||
 			previewRes.Preview.DeletionGeneration != req.ExpectedDeletionGeneration {
 			revStr := previewRes.Preview.CurrentRevisionID.String()
-			return &opsNoopRollback{outcome: maintConflict(&revStr)}
+			return "", &opsNoopRollback{outcome: maintConflict(&revStr)}
 		}
 
 		guards, err := maintDeriveDeletionGuards(tx.Conn(), req.Target)
 		if err != nil {
-			return err
+			return "", err
 		}
-
 		exactRevStrs := make([]string, len(req.ExpectedRevisionIDs))
 		for i, r := range req.ExpectedRevisionIDs {
 			exactRevStrs[i] = r.String()
 		}
-		nowUS := s.opsNowUS()
 		forgetRes, err := tx.ForgetObject(store.ForgetObjectRequest{
 			TargetKind:       targetKind,
 			TargetID:         targetID,
@@ -655,18 +604,10 @@ func (s *OpsService) ForgetObject(ctx context.Context, req ForgetObjectRequest) 
 			PayloadJSON:      reqPayloadJSON,
 		})
 		if err != nil {
-			return err
+			return "", err
 		}
-
-		revRef := fmt.Sprintf("deletion-generation-%d", forgetRes.DeletionGeneration)
-		auditID, err := maintRecordAudit(tx, req.RequestID.String(), actor, "forget", targetKind, targetID, &revRef, nowUS, reqPayloadJSON)
-		if err != nil {
-			return err
-		}
-		result = maintApplied(revRef, auditID)
-		return nil
+		return fmt.Sprintf("deletion-generation-%d", forgetRes.DeletionGeneration), nil
 	})
-	return maintUnwrapTxResult(result, txErr)
 }
 
 // ============================================================================
@@ -709,57 +650,42 @@ func (s *OpsService) PurgeRepository(ctx context.Context, req PurgeRepositoryReq
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid repository_revision or deletion_generation")
 	}
 
-	actor := maintActor(req.Actor)
-	reqPayloadJSON, err := maintAuditPayload(map[string]any{
+	return s.opsRunAuditedTx(ctx, req.RequestID, req.Actor, "purge_repo", "repository", req.RepositoryID.String(), map[string]any{
 		"repository_id":                req.RepositoryID.String(),
 		"repository_confirmation":      req.RepositoryConfirmation,
 		"expected_frontier":            req.ExpectedFrontier,
 		"expected_repository_revision": req.ExpectedRepositoryRevision,
 		"expected_deletion_generation": req.ExpectedDeletionGeneration,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	var result *ipc.HumanActionResult
-	txErr := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if replayed, ok, err := maintLookupAuditReplay(tx.Conn(), req.RequestID.String(), "purge_repo", "repository", req.RepositoryID.String(), reqPayloadJSON); err != nil {
-			return err
-		} else if ok {
-			return &opsNoopRollback{outcome: replayed}
-		}
-
+	}, func(tx *store.Tx, nowUS int64, reqPayloadJSON string) (string, error) {
 		priorFrontier := opsUint64(tx.Seq() - 1)
 		previewRes, err := maintBuildPurgePreview(tx.ReadTx, s.store.DataDir(), req.RepositoryID, req.ExpectedRepositoryRevision)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if previewRes.Status == DeletionPreviewNoDelta {
 			if previewRes.CurrentRevisionRef != nil {
-				return &opsNoopRollback{outcome: maintNoDelta(*previewRes.CurrentRevisionRef)}
+				return "", &opsNoopRollback{outcome: maintNoDelta(*previewRes.CurrentRevisionRef)}
 			}
-			return &opsNoopRollback{outcome: maintUnavailable("repository_purge_unavailable")}
+			return "", &opsNoopRollback{outcome: maintUnavailable("repository_purge_unavailable")}
 		}
 		if priorFrontier != req.ExpectedFrontier {
-			return &opsNoopRollback{outcome: maintConflict(previewRes.CurrentRevisionRef)}
+			return "", &opsNoopRollback{outcome: maintConflict(previewRes.CurrentRevisionRef)}
 		}
 		if previewRes.Status == DeletionPreviewUnavailable || previewRes.Preview == nil {
 			if previewRes.CurrentRevisionRef != nil {
-				// Repository exists at a different revision.
-				return &opsNoopRollback{outcome: maintConflict(previewRes.CurrentRevisionRef)}
+				return "", &opsNoopRollback{outcome: maintConflict(previewRes.CurrentRevisionRef)}
 			}
-			return &opsNoopRollback{outcome: maintUnavailable("repository_purge_unavailable")}
+			return "", &opsNoopRollback{outcome: maintUnavailable("repository_purge_unavailable")}
 		}
 		if previewRes.Preview.DeletionGeneration != req.ExpectedDeletionGeneration ||
 			previewRes.Preview.RepositoryRevision != req.ExpectedRepositoryRevision {
 			revStr := fmt.Sprintf("%s@%d", req.RepositoryID.String(), previewRes.Preview.RepositoryRevision)
-			return &opsNoopRollback{outcome: maintConflict(&revStr)}
+			return "", &opsNoopRollback{outcome: maintConflict(&revStr)}
 		}
 		if !previewRes.PermitsPending {
-			return &opsNoopRollback{outcome: maintUnavailable("repository_purge_cross_scope_dependency_blocked")}
+			return "", &opsNoopRollback{outcome: maintUnavailable("repository_purge_cross_scope_dependency_blocked")}
 		}
 
-		nowUS := s.opsNowUS()
 		purgeRes, err := tx.PurgeRepository(store.PurgeRepositoryRequest{
 			RepositoryID:       req.RepositoryID.String(),
 			RepositoryRevision: int64(req.ExpectedRepositoryRevision),
@@ -768,18 +694,10 @@ func (s *OpsService) PurgeRepository(ctx context.Context, req PurgeRepositoryReq
 			PayloadJSON:        reqPayloadJSON,
 		})
 		if err != nil {
-			return err
+			return "", err
 		}
-
-		revRef := fmt.Sprintf("repository-purge-generation-%d", purgeRes.DeletionGeneration)
-		auditID, err := maintRecordAudit(tx, req.RequestID.String(), actor, "purge_repo", "repository", req.RepositoryID.String(), &revRef, nowUS, reqPayloadJSON)
-		if err != nil {
-			return err
-		}
-		result = maintApplied(revRef, auditID)
-		return nil
+		return fmt.Sprintf("repository-purge-generation-%d", purgeRes.DeletionGeneration), nil
 	})
-	return maintUnwrapTxResult(result, txErr)
 }
 
 // ============================================================================
@@ -801,33 +719,19 @@ func (s *OpsService) WakeMemory(ctx context.Context, req WakeMemoryRequest) (*ip
 		return nil, model.NewError(model.ErrorInvalidInput, "wake_memory only supports atom and procedure targets")
 	}
 
-	actor := maintActor(req.Actor)
 	targetKind := req.Target.KindName()
 	targetID := req.Target.ObjectRef()
-	reqPayloadJSON, err := maintAuditPayload(map[string]any{
+	return s.opsRunAuditedTx(ctx, req.RequestID, req.Actor, "wake", targetKind, targetID, map[string]any{
 		"target_kind":       targetKind,
 		"target_id":         targetID,
 		"expected_frontier": req.ExpectedFrontier,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	var result *ipc.HumanActionResult
-	txErr := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if replayed, ok, err := maintLookupAuditReplay(tx.Conn(), req.RequestID.String(), "wake", targetKind, targetID, reqPayloadJSON); err != nil {
-			return err
-		} else if ok {
-			return &opsNoopRollback{outcome: replayed}
-		}
-
-		// Manual forget permanently suppresses wake.
-		delCnt, err := opsQuerySingleInt64(tx.Conn(), `SELECT COUNT(*) FROM object_deletions WHERE target_kind = ? AND target_id = ?`, targetKind, targetID)
+	}, func(tx *store.Tx, nowUS int64, _ string) (string, error) {
+		deleted, err := revIsObjectDeleted(tx, targetKind, targetID)
 		if err != nil {
-			return err
+			return "", err
 		}
-		if delCnt > 0 {
-			return &opsNoopRollback{outcome: maintUnavailable("memory_forgotten")}
+		if deleted {
+			return "", &opsNoopRollback{outcome: maintUnavailable("memory_forgotten")}
 		}
 
 		var currentRevID string
@@ -835,46 +739,35 @@ func (s *OpsService) WakeMemory(ctx context.Context, req WakeMemoryRequest) (*ip
 		if req.Target.Kind == model.ProposalTargetAtom {
 			a, err := tx.GetCurrentAtom(targetID)
 			if errors.Is(err, store.ErrNotFound) {
-				return &opsNoopRollback{outcome: maintUnavailable("memory_not_found")}
+				return "", &opsNoopRollback{outcome: maintUnavailable("memory_not_found")}
 			}
 			if err != nil {
-				return err
+				return "", err
 			}
-			currentRevID = a.RevisionID
-			repoID = a.RepositoryID
+			currentRevID, repoID = a.RevisionID, a.RepositoryID
 		} else {
 			p, err := tx.GetCurrentProcedure(targetID)
 			if errors.Is(err, store.ErrNotFound) {
-				return &opsNoopRollback{outcome: maintUnavailable("memory_not_found")}
+				return "", &opsNoopRollback{outcome: maintUnavailable("memory_not_found")}
 			}
 			if err != nil {
-				return err
+				return "", err
 			}
-			currentRevID = p.RevisionID
-			repoID = p.RepositoryID
+			currentRevID, repoID = p.RevisionID, p.RepositoryID
 		}
 		if repoID != nil {
-			purged, err := tx.IsRepositoryPurged(*repoID)
-			if err != nil {
-				return err
-			}
-			if purged {
-				return &opsNoopRollback{outcome: maintUnavailable("memory_forgotten")}
+			if purged, err := tx.IsRepositoryPurged(*repoID); err != nil {
+				return "", err
+			} else if purged {
+				return "", &opsNoopRollback{outcome: maintUnavailable("memory_forgotten")}
 			}
 		}
 
-		nowUS := s.opsNowUS()
 		if _, err := tx.RecordStrongUse(targetKind, targetID, nowUS, false, true); err != nil {
-			return err
+			return "", err
 		}
-		auditID, err := maintRecordAudit(tx, req.RequestID.String(), actor, "wake", targetKind, targetID, &currentRevID, nowUS, reqPayloadJSON)
-		if err != nil {
-			return err
-		}
-		result = maintApplied(currentRevID, auditID)
-		return nil
+		return currentRevID, nil
 	})
-	return maintUnwrapTxResult(result, txErr)
 }
 
 // ============================================================================
@@ -929,32 +822,16 @@ func (s *OpsService) EnqueueMaintenanceJob(ctx context.Context, req MaintenanceJ
 		budgetJSON = `{"max_items":100000,"max_wall_time_ms":3600000}`
 	}
 
-	actor := maintActor(req.Actor)
-	auditAction := "maintenance_" + string(req.JobKind)
-	reqPayloadJSON, err := maintAuditPayload(map[string]any{
+	return s.opsRunAuditedTx(ctx, req.RequestID, req.Actor, "maintenance_"+string(req.JobKind), "job", jobID, map[string]any{
 		"job_kind":          string(req.JobKind),
 		"backup_job_id":     req.BackupJobID,
 		"expected_frontier": req.ExpectedFrontier,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	var result *ipc.HumanActionResult
-	txErr := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if replayed, ok, err := maintLookupAuditReplay(tx.Conn(), req.RequestID.String(), auditAction, "job", jobID, reqPayloadJSON); err != nil {
-			return err
-		} else if ok {
-			return &opsNoopRollback{outcome: replayed}
-		}
-
+	}, func(tx *store.Tx, nowUS int64, _ string) (string, error) {
 		priorFrontier := opsUint64(tx.Seq() - 1)
 		if priorFrontier != req.ExpectedFrontier {
-			return &opsNoopRollback{outcome: maintConflict(nil)}
+			return "", &opsNoopRollback{outcome: maintConflict(nil)}
 		}
-
-		nowUS := s.opsNowUS()
-		job := store.Job{
+		if err := tx.UpsertJob(store.Job{
 			JobID:             jobID,
 			IdempotencyKey:    fmt.Sprintf("%s:%s", storeKind, jobID),
 			Kind:              storeKind,
@@ -969,15 +846,42 @@ func (s *OpsService) EnqueueMaintenanceJob(ctx context.Context, req MaintenanceJ
 			BudgetJSON:        budgetJSON,
 			OccurredAtUS:      nowUS,
 			UpdatedSeq:        tx.Seq(),
+		}); err != nil {
+			return "", err
 		}
-		if err := tx.UpsertJob(job); err != nil {
+		return jobID, nil
+	})
+}
+
+func (s *OpsService) opsRunAuditedTx(
+	ctx context.Context,
+	requestID model.RequestID,
+	rawActor, action, targetKind, targetID string,
+	payloadMap map[string]any,
+	fn func(tx *store.Tx, nowUS int64, reqPayloadJSON string) (string, error),
+) (*ipc.HumanActionResult, error) {
+	actor := maintActor(rawActor)
+	reqPayloadJSON, err := maintAuditPayload(payloadMap)
+	if err != nil {
+		return nil, err
+	}
+	var result *ipc.HumanActionResult
+	txErr := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if replayed, ok, err := maintLookupAuditReplay(tx, requestID.String(), action, targetKind, targetID, reqPayloadJSON); err != nil {
 			return err
+		} else if ok {
+			return &opsNoopRollback{outcome: replayed}
 		}
-		auditID, err := maintRecordAudit(tx, req.RequestID.String(), actor, auditAction, "job", jobID, &jobID, nowUS, reqPayloadJSON)
+		nowUS := s.opsNowUS()
+		revRef, err := fn(tx, nowUS, reqPayloadJSON)
 		if err != nil {
 			return err
 		}
-		result = maintApplied(jobID, auditID)
+		auditID, _, err := revRecordAudit(tx, requestID.String(), actor, action, targetKind, targetID, &revRef, nowUS, reqPayloadJSON)
+		if err != nil {
+			return err
+		}
+		result = maintApplied(revRef, auditID)
 		return nil
 	})
 	return maintUnwrapTxResult(result, txErr)
@@ -998,28 +902,18 @@ func maintBuildForgetPreview(rx *store.ReadTx, target model.ObjectDeletionTarget
 	coreAtomRetained := target.Kind == model.ProposalTargetCoreMembership
 
 	// Already deleted? -> NoDelta.
-	stmt, _, err := rx.Conn().Prepare(`SELECT deletion_generation FROM object_deletions WHERE target_kind = ? AND target_id = ?`)
-	if err != nil {
-		return nil, err
-	}
-	stmt.BindText(1, targetKind)
-	stmt.BindText(2, targetID)
-	if stmt.Step() {
-		gen := opsUint64(stmt.ColumnInt64(0))
-		stmt.Close()
+	if gen, err := govQueryRow(rx.Conn(), `SELECT deletion_generation FROM object_deletions WHERE target_kind = ? AND target_id = ?`, func(stmt *sqlite3.Stmt) (uint64, error) {
+		return opsUint64(stmt.ColumnInt64(0)), nil
+	}, targetKind, targetID); err == nil {
 		revRef := fmt.Sprintf("deletion-generation-%d", gen)
 		return &ForgetPreviewResult{
 			Frontier:                   frontier,
 			Status:                     DeletionPreviewNoDelta,
-			Preview:                    nil,
 			CurrentRevisionRef:         &revRef,
 			CoreMembershipAtomRetained: coreAtomRetained,
 		}, nil
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return nil, stepErr
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
 	}
 
 	// Collect all revisions and current revision of the target.
@@ -1104,22 +998,17 @@ func maintBuildForgetPreview(rx *store.ReadTx, target model.ObjectDeletionTarget
 }
 
 func maintLoadTargetRevisions(conn *sqlite3.Conn, query, targetID string) ([]string, string, error) {
-	stmt, _, err := conn.Prepare(query)
-	if err != nil {
-		return nil, "", err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, targetID)
 	var revs []string
 	var cur string
-	for stmt.Step() {
+	err := govForEachRow(conn, query, func(stmt *sqlite3.Stmt) error {
 		rev := stmt.ColumnText(0)
 		revs = append(revs, rev)
 		if stmt.ColumnInt64(1) != 0 {
 			cur = rev
 		}
-	}
-	if err := stmt.Err(); err != nil {
+		return nil
+	}, targetID)
+	if err != nil {
 		return nil, "", err
 	}
 	sort.Strings(revs)
@@ -1130,14 +1019,7 @@ func maintCountSuppressionImpact(conn *sqlite3.Conn, targetID string, allTargetI
 	ph := opsPlaceholders(len(allTargetIDs))
 	candSet := make(map[string]struct{})
 
-	args1 := make([]any, 0, 1+2*len(allTargetIDs))
-	args1 = append(args1, targetID)
-	for _, id := range allTargetIDs {
-		args1 = append(args1, id)
-	}
-	for _, id := range allTargetIDs {
-		args1 = append(args1, id)
-	}
+	args1 := govAppendAnyArgs(govAppendAnyArgs([]any{targetID}, allTargetIDs), allTargetIDs)
 	h1, err := opsQueryStrings(conn,
 		`SELECT DISTINCT suppression_ref_hash FROM search_docs
 		 WHERE suppression_ref_hash IS NOT NULL
@@ -1150,10 +1032,6 @@ func maintCountSuppressionImpact(conn *sqlite3.Conn, targetID string, allTargetI
 		candSet[h] = struct{}{}
 	}
 
-	args2 := make([]any, len(allTargetIDs))
-	for i, id := range allTargetIDs {
-		args2[i] = id
-	}
 	h2, err := opsQueryStrings(conn,
 		`SELECT DISTINCT sr.suppression_ref_hash
 		 FROM relations rel
@@ -1161,7 +1039,7 @@ func maintCountSuppressionImpact(conn *sqlite3.Conn, targetID string, allTargetI
 		 WHERE rel.relation_kind = 'atom_from_source_observation'
 		   AND rel.source_id IN (`+ph+`)
 		   AND sr.suppression_ref_hash IS NOT NULL`,
-		args2...)
+		govAppendAnyArgs(nil, allTargetIDs)...)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1170,11 +1048,7 @@ func maintCountSuppressionImpact(conn *sqlite3.Conn, targetID string, allTargetI
 	}
 
 	for h := range candSet {
-		cArgs := make([]any, 0, 2+len(allTargetIDs))
-		cArgs = append(cArgs, h, targetID)
-		for _, id := range allTargetIDs {
-			cArgs = append(cArgs, id)
-		}
+		cArgs := govAppendAnyArgs([]any{h, targetID}, allTargetIDs)
 		n1, err := opsQuerySingleInt64(conn, `
 			SELECT COUNT(*) FROM search_docs
 			WHERE row_variant = 'object'
@@ -1216,68 +1090,37 @@ func maintCountDownstreamImpacts(conn *sqlite3.Conn, allTargetIDs []string) (con
 	}
 	ph := opsPlaceholders(len(allTargetIDs))
 	contractMap := make(map[string]string)
-
-	// Via relations.
-	rArgs := make([]any, 0, 3*len(allTargetIDs))
-	for range 3 {
-		for _, id := range allTargetIDs {
-			rArgs = append(rArgs, id)
-		}
+	collectContracts := func(query string, args []any) error {
+		return govForEachRow(conn, query, func(stmt *sqlite3.Stmt) error {
+			contractMap[stmt.ColumnText(0)] = stmt.ColumnText(1)
+			return nil
+		}, args...)
 	}
-	stmt, _, err := conn.Prepare(`
+
+	rArgs := govAppendAnyArgs(govAppendAnyArgs(govAppendAnyArgs(nil, allTargetIDs), allTargetIDs), allTargetIDs)
+	if err := collectContracts(`
 		SELECT sc.support_contract_revision_id, sc.successor_ref
 		FROM support_contracts sc
 		JOIN relations rel ON (rel.source_id = sc.support_contract_revision_id OR rel.target_id = sc.support_contract_revision_id)
-		WHERE (rel.target_id IN (` + ph + `) OR rel.source_id IN (` + ph + `))
-		  AND sc.successor_ref NOT IN (` + ph + `)
-	`)
-	if err != nil {
+		WHERE (rel.target_id IN (`+ph+`) OR rel.source_id IN (`+ph+`))
+		  AND sc.successor_ref NOT IN (`+ph+`)
+	`, rArgs); err != nil {
 		return 0, 0, err
 	}
-	if err := opsBindArgs(stmt, rArgs); err != nil {
-		stmt.Close()
-		return 0, 0, err
-	}
-	for stmt.Step() {
-		contractMap[stmt.ColumnText(0)] = stmt.ColumnText(1)
-	}
-	if err := stmt.Err(); err != nil {
-		stmt.Close()
-		return 0, 0, err
-	}
-	stmt.Close()
 
-	// Via contract_json reference.
 	conds := make([]string, len(allTargetIDs))
-	jArgs := make([]any, 0, 2*len(allTargetIDs))
-	for i, id := range allTargetIDs {
+	for i := range allTargetIDs {
 		conds[i] = `instr(contract_json, ?) > 0`
-		jArgs = append(jArgs, id)
 	}
-	for _, id := range allTargetIDs {
-		jArgs = append(jArgs, id)
-	}
-	stmt2, _, err := conn.Prepare(`
+	jArgs := govAppendAnyArgs(govAppendAnyArgs(nil, allTargetIDs), allTargetIDs)
+	if err := collectContracts(`
 		SELECT support_contract_revision_id, successor_ref
 		FROM support_contracts
-		WHERE (` + strings.Join(conds, ` OR `) + `)
-		  AND successor_ref NOT IN (` + ph + `)
-	`)
-	if err != nil {
+		WHERE (`+strings.Join(conds, ` OR `)+`)
+		  AND successor_ref NOT IN (`+ph+`)
+	`, jArgs); err != nil {
 		return 0, 0, err
 	}
-	if err := opsBindArgs(stmt2, jArgs); err != nil {
-		stmt2.Close()
-		return 0, 0, err
-	}
-	for stmt2.Step() {
-		contractMap[stmt2.ColumnText(0)] = stmt2.ColumnText(1)
-	}
-	if err := stmt2.Err(); err != nil {
-		stmt2.Close()
-		return 0, 0, err
-	}
-	stmt2.Close()
 
 	contracts = uint32(len(contractMap))
 	if len(contractMap) == 0 {
@@ -1293,12 +1136,7 @@ func maintCountDownstreamImpacts(conn *sqlite3.Conn, allTargetIDs []string) (con
 		}
 	}
 	sph := opsPlaceholders(len(succs))
-	pArgs := make([]any, 0, 2*len(succs))
-	for range 2 {
-		for _, s := range succs {
-			pArgs = append(pArgs, s)
-		}
-	}
+	pArgs := govAppendAnyArgs(govAppendAnyArgs(nil, succs), succs)
 	n, err := opsQuerySingleInt64(conn, `
 		SELECT COUNT(*) FROM procedures
 		WHERE scope_kind = 'global'
@@ -1314,77 +1152,43 @@ func maintCountDownstreamImpacts(conn *sqlite3.Conn, allTargetIDs []string) (con
 
 func maintDeriveDeletionGuards(conn *sqlite3.Conn, target model.ObjectDeletionTarget) (model.ObjectDeletionGuards, error) {
 	targetID := target.ObjectRef()
-	var (
-		semKind  string
-		scopeID  string
-		payloads []string
-	)
-	switch target.Kind {
-	case model.ProposalTargetAtom:
-		stmt, _, err := conn.Prepare(`SELECT kind, scope_kind, COALESCE(repository_id, ''), payload_json FROM atoms WHERE atom_id = ? ORDER BY revision_id ASC`)
-		if err != nil {
-			return model.ObjectDeletionGuards{}, err
-		}
-		stmt.BindText(1, targetID)
-		for stmt.Step() {
-			semKind = stmt.ColumnText(0)
-			sk := stmt.ColumnText(1)
-			rid := stmt.ColumnText(2)
+	type guardSpec struct {
+		query       string
+		fixedSemKey string
+	}
+	specs := map[model.ProposalTargetKind]guardSpec{
+		model.ProposalTargetAtom: {
+			query: `SELECT kind, scope_kind, COALESCE(repository_id, ''), payload_json FROM atoms WHERE atom_id = ? ORDER BY revision_id ASC`,
+		},
+		model.ProposalTargetProcedure: {
+			query:       `SELECT '', scope_kind, COALESCE(repository_id, ''), payload_json FROM procedures WHERE procedure_id = ? ORDER BY revision_id ASC`,
+			fixedSemKey: "procedure",
+		},
+		model.ProposalTargetCoreMembership: {
+			query:       `SELECT '', scope_kind, COALESCE(repository_id, ''), payload_json FROM core_memberships WHERE core_membership_id = ? ORDER BY membership_revision_id ASC`,
+			fixedSemKey: "core_membership",
+		},
+	}
+
+	var semKind, scopeID string
+	var payloads []string
+	if spec, ok := specs[target.Kind]; ok {
+		if err := govForEachRow(conn, spec.query, func(stmt *sqlite3.Stmt) error {
+			if spec.fixedSemKey != "" {
+				semKind = spec.fixedSemKey
+			} else {
+				semKind = stmt.ColumnText(0)
+			}
+			sk, rid := stmt.ColumnText(1), stmt.ColumnText(2)
 			if rid != "" {
 				scopeID = sk + ":" + rid
 			} else {
 				scopeID = sk
 			}
 			payloads = append(payloads, stmt.ColumnText(3))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return model.ObjectDeletionGuards{}, stepErr
-		}
-	case model.ProposalTargetProcedure:
-		stmt, _, err := conn.Prepare(`SELECT scope_kind, COALESCE(repository_id, ''), payload_json FROM procedures WHERE procedure_id = ? ORDER BY revision_id ASC`)
-		if err != nil {
+			return nil
+		}, targetID); err != nil {
 			return model.ObjectDeletionGuards{}, err
-		}
-		stmt.BindText(1, targetID)
-		for stmt.Step() {
-			semKind = "procedure"
-			sk := stmt.ColumnText(0)
-			rid := stmt.ColumnText(1)
-			if rid != "" {
-				scopeID = sk + ":" + rid
-			} else {
-				scopeID = sk
-			}
-			payloads = append(payloads, stmt.ColumnText(2))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return model.ObjectDeletionGuards{}, stepErr
-		}
-	case model.ProposalTargetCoreMembership:
-		stmt, _, err := conn.Prepare(`SELECT scope_kind, COALESCE(repository_id, ''), payload_json FROM core_memberships WHERE core_membership_id = ? ORDER BY membership_revision_id ASC`)
-		if err != nil {
-			return model.ObjectDeletionGuards{}, err
-		}
-		stmt.BindText(1, targetID)
-		for stmt.Step() {
-			semKind = "core_membership"
-			sk := stmt.ColumnText(0)
-			rid := stmt.ColumnText(1)
-			if rid != "" {
-				scopeID = sk + ":" + rid
-			} else {
-				scopeID = sk
-			}
-			payloads = append(payloads, stmt.ColumnText(2))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return model.ObjectDeletionGuards{}, stepErr
 		}
 	}
 	if semKind == "" {
@@ -1408,38 +1212,22 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 	repoStr := repoID.String()
 
 	// Already purged? -> NoDelta.
-	stmt, _, err := rx.Conn().Prepare(`SELECT deletion_generation FROM scope_purges WHERE repository_id = ?`)
-	if err != nil {
-		return nil, err
-	}
-	stmt.BindText(1, repoStr)
-	if stmt.Step() {
-		gen := opsUint64(stmt.ColumnInt64(0))
-		stmt.Close()
+	if gen, err := govQueryRow(rx.Conn(), `SELECT deletion_generation FROM scope_purges WHERE repository_id = ?`, func(stmt *sqlite3.Stmt) (uint64, error) {
+		return opsUint64(stmt.ColumnInt64(0)), nil
+	}, repoStr); err == nil {
 		revRef := fmt.Sprintf("repository-purge-generation-%d", gen)
 		return &PurgePreviewResult{
 			Frontier:           frontier,
 			Status:             DeletionPreviewNoDelta,
-			Preview:            nil,
-			PermitsPending:     false,
 			CurrentRevisionRef: &revRef,
 		}, nil
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return nil, stepErr
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
 	}
 
 	repoRow, err := rx.GetRepository(repoStr)
 	if errors.Is(err, store.ErrNotFound) {
-		return &PurgePreviewResult{
-			Frontier:           frontier,
-			Status:             DeletionPreviewUnavailable,
-			Preview:            nil,
-			PermitsPending:     false,
-			CurrentRevisionRef: nil,
-		}, nil
+		return &PurgePreviewResult{Frontier: frontier, Status: DeletionPreviewUnavailable}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -1449,65 +1237,38 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		return &PurgePreviewResult{
 			Frontier:           frontier,
 			Status:             DeletionPreviewUnavailable,
-			Preview:            nil,
-			PermitsPending:     false,
 			CurrentRevisionRef: &actualRevRef,
 		}, nil
 	}
 
 	conn := rx.Conn()
-	countQ := func(q string, args ...any) (uint32, error) {
+	var qErr error
+	countQ := func(q string, args ...any) uint32 {
+		if qErr != nil {
+			return 0
+		}
 		n, err := opsQuerySingleInt64(conn, q, args...)
-		return uint32(opsUint64(n)), err
+		if err != nil {
+			qErr = err
+			return 0
+		}
+		return uint32(opsUint64(n))
 	}
 
-	sessCnt, err := countQ(`SELECT COUNT(*) FROM sessions WHERE resolved_repository_id = ? OR prospective_repository_id = ?`, repoStr, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	evCnt, err := countQ(`SELECT COUNT(*) FROM source_records WHERE repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	wsCnt, err := countQ(`SELECT COUNT(DISTINCT workstream_id) FROM workstreams WHERE repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	epCnt, err := countQ(`SELECT COUNT(DISTINCT episode_id) FROM work_episodes WHERE repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	attCnt, err := countQ(`SELECT COUNT(DISTINCT attempt_id) FROM work_attempts WHERE repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	atomCnt, err := countQ(`SELECT COUNT(DISTINCT atom_id) FROM atoms WHERE repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	procCnt, err := countQ(`SELECT COUNT(DISTINCT procedure_id) FROM procedures WHERE repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	resEvCnt, err := countQ(`SELECT COUNT(DISTINCT re.result_evidence_id) FROM result_evidence re JOIN work_attempts wa ON wa.attempt_id = re.attempt_id WHERE wa.repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	artCnt, err := countQ(`SELECT COUNT(DISTINCT work_artifact_id) FROM work_artifacts WHERE repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	recCnt, err := countQ(`SELECT COUNT(*) FROM recovery_bundles WHERE repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	recallTrigCnt, err := countQ(`SELECT COUNT(*) FROM recall_triggers WHERE repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
-	}
-	recallNeedCnt, err := countQ(`SELECT COUNT(*) FROM recall_needs WHERE repository_id = ?`, repoStr)
-	if err != nil {
-		return nil, err
+	sessCnt := countQ(`SELECT COUNT(*) FROM sessions WHERE resolved_repository_id = ? OR prospective_repository_id = ?`, repoStr, repoStr)
+	evCnt := countQ(`SELECT COUNT(*) FROM source_records WHERE repository_id = ?`, repoStr)
+	wsCnt := countQ(`SELECT COUNT(DISTINCT workstream_id) FROM workstreams WHERE repository_id = ?`, repoStr)
+	epCnt := countQ(`SELECT COUNT(DISTINCT episode_id) FROM work_episodes WHERE repository_id = ?`, repoStr)
+	attCnt := countQ(`SELECT COUNT(DISTINCT attempt_id) FROM work_attempts WHERE repository_id = ?`, repoStr)
+	atomCnt := countQ(`SELECT COUNT(DISTINCT atom_id) FROM atoms WHERE repository_id = ?`, repoStr)
+	procCnt := countQ(`SELECT COUNT(DISTINCT procedure_id) FROM procedures WHERE repository_id = ?`, repoStr)
+	resEvCnt := countQ(`SELECT COUNT(DISTINCT re.result_evidence_id) FROM result_evidence re JOIN work_attempts wa ON wa.attempt_id = re.attempt_id WHERE wa.repository_id = ?`, repoStr)
+	artCnt := countQ(`SELECT COUNT(DISTINCT work_artifact_id) FROM work_artifacts WHERE repository_id = ?`, repoStr)
+	recCnt := countQ(`SELECT COUNT(*) FROM recovery_bundles WHERE repository_id = ?`, repoStr)
+	recallTrigCnt := countQ(`SELECT COUNT(*) FROM recall_triggers WHERE repository_id = ?`, repoStr)
+	recallNeedCnt := countQ(`SELECT COUNT(*) FROM recall_needs WHERE repository_id = ?`, repoStr)
+	if qErr != nil {
+		return nil, qErr
 	}
 
 	// Exclusive vs shared CAS blobs.
@@ -1548,7 +1309,6 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		estBytes = &reclaimBytes
 	}
 
-	// Collect repo atom & procedure revision IDs for downstream Global cascade & blocker checks.
 	repoTargetIDs, err := opsQueryStrings(conn, `
 		SELECT revision_id FROM atoms WHERE repository_id = ?
 		UNION SELECT atom_id FROM atoms WHERE repository_id = ?
@@ -1563,10 +1323,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		return nil, err
 	}
 
-	// Check repository-derived Global dependencies (surviving global atoms referencing
-	// this repository's source observations via atom_from_source_observation OR derived
-	// from this repository's atoms via atom_derived_from).
-	repoGlobalDepCnt, err := countQ(`
+	repoGlobalDepCnt := countQ(`
 		SELECT COUNT(DISTINCT rev_id) FROM (
 			SELECT a.revision_id AS rev_id
 			FROM atoms a
@@ -1585,12 +1342,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 			  AND ra.repository_id = ?
 		)
 	`, repoStr, repoStr)
-	if err != nil {
-		return nil, err
-	}
-
-	// Check cross-scope task dependency (a task linked to both this repo and another repo).
-	crossScopeCnt, err := countQ(`
+	crossScopeCnt := countQ(`
 		SELECT COUNT(DISTINCT w1.task_id)
 		FROM workstreams w1
 		JOIN workstreams w2 ON w2.task_id = w1.task_id
@@ -1598,8 +1350,9 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		  AND w2.repository_id IS NOT NULL
 		  AND w2.repository_id <> ?
 	`, repoStr, repoStr)
-	if err != nil {
-		return nil, err
+	relCnt := countQ(`SELECT COUNT(*) FROM relations WHERE source_id = ? OR target_id = ?`, repoStr, repoStr)
+	if qErr != nil {
+		return nil, qErr
 	}
 
 	blockers := make([]RepositoryPurgeBlocker, 0)
@@ -1608,11 +1361,6 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 	}
 	if crossScopeCnt > 0 {
 		blockers = append(blockers, BlockerCrossScopeDependency)
-	}
-
-	relCnt, err := countQ(`SELECT COUNT(*) FROM relations WHERE source_id = ? OR target_id = ?`, repoStr, repoStr)
-	if err != nil {
-		return nil, err
 	}
 
 	preview := &PurgePreviewDetails{
@@ -1660,60 +1408,38 @@ func maintCASBlobSize(dataDir, casRef string) (uint64, bool) {
 }
 
 func maintListActiveInventoryJobs(conn *sqlite3.Conn, repoID string) ([]store.Job, error) {
-	stmt, _, err := conn.Prepare(`
+	return govQueryAll(conn, `
 		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
 		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
 		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
 		FROM jobs
 		WHERE kind = ? AND state IN ('queued', 'leased') AND substr(target_revision, 1, ?) = ?
 		ORDER BY updated_seq DESC, job_id DESC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, opsJobKindCapabilityInventory)
-	stmt.BindInt64(2, int64(len(repoID)+1))
-	stmt.BindText(3, repoID+"@")
-
-	out := make([]store.Job, 0)
-	for stmt.Step() {
-		var j store.Job
-		j.JobID = stmt.ColumnText(0)
-		j.IdempotencyKey = stmt.ColumnText(1)
-		j.Kind = stmt.ColumnText(2)
-		j.TargetRevision = stmt.ColumnText(3)
-		j.TargetWatermark = stmt.ColumnInt64(4)
-		j.TargetGeneration = stmt.ColumnInt64(5)
-		j.AlgorithmRevision = stmt.ColumnText(6)
-		if stmt.ColumnType(7) != sqlite3.NULL {
-			v := stmt.ColumnText(7)
-			j.ModelID = &v
-		}
-		j.Priority = stmt.ColumnInt64(8)
-		j.State = stmt.ColumnText(9)
-		j.Attempt = stmt.ColumnInt64(10)
-		if stmt.ColumnType(11) != sqlite3.NULL {
-			v := stmt.ColumnInt64(11)
-			j.LeaseUntilUS = &v
-		}
-		if stmt.ColumnType(12) != sqlite3.NULL {
-			v := stmt.ColumnInt64(12)
-			j.BackoffUntilUS = &v
+	`, func(stmt *sqlite3.Stmt) (store.Job, error) {
+		j := store.Job{
+			JobID:             stmt.ColumnText(0),
+			IdempotencyKey:    stmt.ColumnText(1),
+			Kind:              stmt.ColumnText(2),
+			TargetRevision:    stmt.ColumnText(3),
+			TargetWatermark:   stmt.ColumnInt64(4),
+			TargetGeneration:  stmt.ColumnInt64(5),
+			AlgorithmRevision: stmt.ColumnText(6),
+			ModelID:           govNullText(stmt, 7),
+			Priority:          stmt.ColumnInt64(8),
+			State:             stmt.ColumnText(9),
+			Attempt:           stmt.ColumnInt64(10),
+			LeaseUntilUS:      govNullInt64(stmt, 11),
+			BackoffUntilUS:    govNullInt64(stmt, 12),
+			BudgetJSON:        stmt.ColumnText(14),
+			TerminalJSON:      govNullText(stmt, 15),
+			OccurredAtUS:      stmt.ColumnInt64(16),
+			UpdatedSeq:        stmt.ColumnInt64(17),
 		}
 		if blob := stmt.ColumnRawBlob(13); len(blob) == 32 {
 			copy(j.ConfigHash[:], blob)
 		}
-		j.BudgetJSON = stmt.ColumnText(14)
-		if stmt.ColumnType(15) != sqlite3.NULL {
-			v := stmt.ColumnText(15)
-			j.TerminalJSON = &v
-		}
-		j.OccurredAtUS = stmt.ColumnInt64(16)
-		j.UpdatedSeq = stmt.ColumnInt64(17)
-		out = append(out, j)
-	}
-	return out, stmt.Err()
+		return j, nil
+	}, opsJobKindCapabilityInventory, len(repoID)+1, repoID+"@")
 }
 
 func maintInventoryJobMatches(idemKey, wtID, contextRef string) bool {
@@ -1722,12 +1448,7 @@ func maintInventoryJobMatches(idemKey, wtID, contextRef string) bool {
 }
 
 func maintIsTerminalWorktreeLifecycle(lifecycle string) bool {
-	switch lifecycle {
-	case "archived", "removed", "pruned":
-		return true
-	default:
-		return false
-	}
+	return lifecycle == "archived" || lifecycle == "removed" || lifecycle == "pruned"
 }
 
 func maintActor(actor string) string {
@@ -1748,65 +1469,24 @@ func maintAuditPayload(v any) (string, error) {
 }
 
 func maintLookupAuditReplay(
-	conn *sqlite3.Conn,
+	r store.Reader,
 	requestID, action, targetKind, targetID, payloadJSON string,
 ) (*ipc.HumanActionResult, bool, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT audit_id, action, target_kind, target_id, review_digest, payload_json
-		FROM governance_audit_events
-		WHERE request_id = ?
-	`)
+	ev, err := revFindAuditByRequestID(r, requestID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, requestID)
-	if !stmt.Step() {
-		return nil, false, stmt.Err()
-	}
-	auditID := stmt.ColumnText(0)
-	same := stmt.ColumnText(1) == action &&
-		stmt.ColumnText(2) == targetKind &&
-		stmt.ColumnText(3) == targetID &&
-		stmt.ColumnText(5) == payloadJSON
-	var revRef string
-	if stmt.ColumnType(4) != sqlite3.NULL {
-		revRef = stmt.ColumnText(4)
-	}
-	if !same {
+	if ev.Action != action || ev.TargetKind != targetKind || ev.TargetID != targetID || ev.PayloadJSON != payloadJSON {
 		return nil, false, model.NewError(model.ErrorIdempotencyConflict, "request_id already used with different payload")
 	}
-	return maintApplied(revRef, auditID), true, nil
-}
-
-func maintRecordAudit(
-	tx *store.Tx,
-	requestID, actor, action, targetKind, targetID string,
-	revisionRef *string,
-	occurredAtUS int64,
-	payloadJSON string,
-) (string, error) {
-	auditUUID, err := opsNewUUIDv7()
-	if err != nil {
-		return "", err
+	revRef := ""
+	if ev.ReviewDigest != nil {
+		revRef = *ev.ReviewDigest
 	}
-	auditID := "audit:" + auditUUID
-	_, err = tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-		AuditID:      auditID,
-		RequestID:    requestID,
-		Actor:        actor,
-		Action:       action,
-		TargetKind:   targetKind,
-		TargetID:     targetID,
-		ReviewDigest: revisionRef,
-		OccurredAtUS: occurredAtUS,
-		UpdatedSeq:   tx.Seq(),
-		PayloadJSON:  payloadJSON,
-	})
-	if err != nil {
-		return "", err
-	}
-	return auditID, nil
+	return maintApplied(revRef, ev.AuditID), true, nil
 }
 
 func maintApplied(revRef, auditRef string) *ipc.HumanActionResult {
@@ -1848,7 +1528,3 @@ func maintUnwrapTxResult(result *ipc.HumanActionResult, txErr error) (*ipc.Human
 	}
 	return result, nil
 }
-
-// Keep unused stdlib imports clean.
-var _ = json.Valid
-var _ = os.ErrExist
