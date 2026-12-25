@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -2108,5 +2110,455 @@ func TestDaemonConcurrentConfigReloadBackupCreateAndHealth(t *testing.T) {
 	}
 	if resp.Health.EffectiveConfigHash != d.ConfigManager().Admit().HashHex() {
 		t.Fatalf("post-round health hash=%s, want %s", resp.Health.EffectiveConfigHash, d.ConfigManager().Admit().HashHex())
+	}
+}
+
+func assertMaintenanceModeErr(t *testing.T, op string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s succeeded, want maintenance_mode error", op)
+	}
+	var domErr *model.DomainError
+	if !errors.As(err, &domErr) || domErr.Code != model.ErrorMaintenanceMode {
+		t.Fatalf("%s err = %v, want DomainError(%s)", op, err, model.ErrorMaintenanceMode)
+	}
+}
+
+func readConfigAuditState(t *testing.T, st *store.Store) (effHash [32]byte, currentJSON, lastAuditJSON string, auditCount int64) {
+	t.Helper()
+	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		meta, err := rx.GetStoreMeta()
+		if err != nil {
+			return err
+		}
+		effHash = meta.EffectiveConfigHash
+		if meta.ConfigCurrentJSON != nil {
+			currentJSON = *meta.ConfigCurrentJSON
+		}
+		if meta.ConfigAttemptJSON != nil {
+			lastAuditJSON = *meta.ConfigAttemptJSON
+		}
+		stmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM governance_audit_events`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		if stmt.Step() {
+			auditCount = stmt.ColumnInt64(0)
+		}
+		return stmt.Err()
+	}); err != nil {
+		t.Fatalf("readConfigAuditState: %v", err)
+	}
+	return effHash, currentJSON, lastAuditJSON, auditCount
+}
+
+func atomicWriteFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	tmp := fmt.Sprintf("%s.%d.tmp", path, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		t.Fatalf("write temp %s: %v", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		t.Fatalf("rename %s -> %s: %v", tmp, path, err)
+	}
+}
+
+func TestDaemonMaintenanceModeBlocksConfigWatchAndWebUICallbacks(t *testing.T) {
+	env := newTestDaemonEnv(t, "")
+	d, _, _ := startTestDaemon(t, env, Options{
+		Maintenance:        true,
+		ConfigPollInterval: 20 * time.Millisecond,
+	})
+
+	ctx := context.Background()
+	origHash := d.ConfigManager().Admit().HashHex()
+	origSemLimit := d.Semaphore().Limit()
+	snapPath := hostwire.SnapshotPath(d.DataDir())
+	origSnapBytes, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatalf("read initial runtime snapshot: %v", err)
+	}
+	var origSnapStat syscall.Stat_t
+	if err := syscall.Lstat(snapPath, &origSnapStat); err != nil {
+		t.Fatalf("stat initial runtime snapshot: %v", err)
+	}
+	origMetaHash, origCurJSON, origLastAuditJSON, origAuditCount := readConfigAuditState(t, d.Store())
+
+	// 1. Edit config.toml on disk while running in --maintenance mode.
+	editedSrc := fmt.Sprintf(
+		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"debug\"\n\n[llm]\nmax_concurrency = 7\n",
+		env.dataDir,
+	)
+	atomicWriteFile(t, env.configPath, []byte(editedSrc))
+
+	// Wait multiple poll intervals and also invoke watchConfigOnce directly.
+	time.Sleep(180 * time.Millisecond)
+	if res, skipped, wErr := d.watchConfigOnce(ctx); !skipped || res != nil || wErr != nil {
+		t.Fatalf("watchConfigOnce in --maintenance = (%+v, skipped=%v, err=%v), want (nil, true, nil)", res, skipped, wErr)
+	}
+
+	// Verify WatchOnce did NOT reload config, overwrite hook-runtime-v1.json, or commit audit rows.
+	if got := d.ConfigManager().Admit().HashHex(); got != origHash {
+		t.Fatalf("active config hash mutated in --maintenance: got %s, want %s", got, origHash)
+	}
+	if got := d.Semaphore().Limit(); got != origSemLimit {
+		t.Fatalf("semaphore limit mutated in --maintenance: got %d, want %d", got, origSemLimit)
+	}
+	afterSnapBytes, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatalf("read runtime snapshot after config edit: %v", err)
+	}
+	var afterSnapStat syscall.Stat_t
+	if err := syscall.Lstat(snapPath, &afterSnapStat); err != nil {
+		t.Fatalf("stat runtime snapshot after config edit: %v", err)
+	}
+	if !bytes.Equal(afterSnapBytes, origSnapBytes) || afterSnapStat.Ino != origSnapStat.Ino || afterSnapStat.Mtim != origSnapStat.Mtim {
+		t.Fatalf("runtime/hook-runtime-v1.json was overwritten in --maintenance mode (ino %d->%d)", origSnapStat.Ino, afterSnapStat.Ino)
+	}
+	afterMetaHash, afterCurJSON, afterLastAuditJSON, afterAuditCount := readConfigAuditState(t, d.Store())
+	if afterMetaHash != origMetaHash || afterCurJSON != origCurJSON || afterLastAuditJSON != origLastAuditJSON || afterAuditCount != origAuditCount {
+		t.Fatalf("SQLite config/audit state mutated in --maintenance: count %d->%d", origAuditCount, afterAuditCount)
+	}
+
+	// 2. HealthStatus remains available and reports maintenance mode.
+	mode, hash, err := d.HealthStatus(ctx)
+	if err != nil || mode != string(ipc.HealthModeMaintenance) || hash != origHash {
+		t.Fatalf("HealthStatus in --maintenance = (%q, %q, %v), want (%q, %q, nil)", mode, hash, err, ipc.HealthModeMaintenance, origHash)
+	}
+
+	// 3. Every non-Health WebUI callback on *Daemon MUST fail closed with maintenance_mode.
+	rawSum := sha256.Sum256([]byte(editedSrc))
+	fileHash := hex.EncodeToString(rawSum[:])
+
+	_, err = d.ConfigRead(ctx)
+	assertMaintenanceModeErr(t, "ConfigRead", err)
+	_, err = d.ConfigWriteOptimistic(ctx, model.NewRequestID().String(), editedSrc, fileHash, config.ReloadSourceWeb)
+	assertMaintenanceModeErr(t, "ConfigWriteOptimistic", err)
+	_, err = d.ConfigReload(ctx, model.NewRequestID().String(), config.ReloadSourceWeb)
+	assertMaintenanceModeErr(t, "ConfigReload", err)
+	_, err = d.TriggerDeepDream(ctx, model.NewRequestID(), nil)
+	assertMaintenanceModeErr(t, "TriggerDeepDream", err)
+	_, err = d.QueueSessionImport(ctx, model.NewRequestID().String(), "sess-maint-1")
+	assertMaintenanceModeErr(t, "QueueSessionImport", err)
+	_, err = d.RevokeSessionAccess(ctx, model.NewRequestID().String(), "sess-maint-1")
+	assertMaintenanceModeErr(t, "RevokeSessionAccess", err)
+	_, err = d.RunRegisteredHostCanary(ctx, "codex_installed", nil)
+	assertMaintenanceModeErr(t, "RunRegisteredHostCanary", err)
+
+	// Re-verify zero mutations occurred across all rejected callbacks.
+	if got := d.ConfigManager().Admit().HashHex(); got != origHash {
+		t.Fatalf("active config hash mutated after rejected WebUI callbacks: got %s, want %s", got, origHash)
+	}
+	_, _, _, finalAuditCount := readConfigAuditState(t, d.Store())
+	if finalAuditCount != origAuditCount {
+		t.Fatalf("governance_audit_events count mutated after rejected WebUI callbacks: %d -> %d", origAuditCount, finalAuditCount)
+	}
+}
+
+func TestDaemonMaintenanceBarrierBlocksWatchOnceAndWebUICallbacksUnderRace(t *testing.T) {
+	env := newTestDaemonEnv(t, "\n[llm]\nenabled = false\n")
+	d, _, _ := startTestDaemon(t, env, Options{
+		BrowseOnly:         true,
+		ConfigPollInterval: 20 * time.Millisecond,
+	})
+
+	ctx := context.Background()
+
+	// Part 1: Deterministic barrier hold proves WatchOnce and all WebUI callbacks
+	// are blocked while MaintenanceBarrier.RunExclusive is active, then resume cleanly.
+	entered := make(chan struct{})
+	releaseBarrier := make(chan struct{})
+	barrierDone := make(chan error, 1)
+	go func() {
+		barrierDone <- d.Barrier().RunExclusive(ctx, scheduler.MaintenanceHooks{}, func(_ context.Context) error {
+			close(entered)
+			<-releaseBarrier
+			return nil
+		})
+	}()
+	<-entered
+	barrierReleased := false
+	defer func() {
+		if !barrierReleased {
+			close(releaseBarrier)
+			<-barrierDone
+		}
+	}()
+
+	origHash := d.ConfigManager().Admit().HashHex()
+	snapPath := hostwire.SnapshotPath(d.DataDir())
+	origSnapBytes, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatalf("read runtime snapshot: %v", err)
+	}
+	var origSnapStat syscall.Stat_t
+	if err := syscall.Lstat(snapPath, &origSnapStat); err != nil {
+		t.Fatalf("stat runtime snapshot: %v", err)
+	}
+	_, _, _, origAuditCount := readConfigAuditState(t, d.Store())
+
+	editedSrc := fmt.Sprintf(
+		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"debug\"\n\n[llm]\nenabled = false\nmax_concurrency = 6\n",
+		env.dataDir,
+	)
+	atomicWriteFile(t, env.configPath, []byte(editedSrc))
+
+	// Wait multiple poll intervals while the exclusive barrier is held.
+	time.Sleep(150 * time.Millisecond)
+
+	// HealthStatus must stay unblocked and report maintenance mode.
+	mode, hash, err := d.HealthStatus(ctx)
+	if err != nil || mode != string(ipc.HealthModeMaintenance) || hash != origHash {
+		t.Fatalf("HealthStatus during barrier = (%q, %q, %v), want (%q, %q, nil)", mode, hash, err, ipc.HealthModeMaintenance, origHash)
+	}
+
+	// Config, runtime snapshot, and audit rows must be untouched while barrier is held.
+	if got := d.ConfigManager().Admit().HashHex(); got != origHash {
+		t.Fatalf("WatchOnce mutated config during MaintenanceBarrier: got %s, want %s", got, origHash)
+	}
+	afterSnapBytes, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatalf("read runtime snapshot during barrier: %v", err)
+	}
+	var afterSnapStat syscall.Stat_t
+	if err := syscall.Lstat(snapPath, &afterSnapStat); err != nil {
+		t.Fatalf("stat runtime snapshot during barrier: %v", err)
+	}
+	if !bytes.Equal(afterSnapBytes, origSnapBytes) || afterSnapStat.Ino != origSnapStat.Ino || afterSnapStat.Mtim != origSnapStat.Mtim {
+		t.Fatalf("runtime/hook-runtime-v1.json changed during MaintenanceBarrier")
+	}
+	_, _, _, afterAuditCount := readConfigAuditState(t, d.Store())
+	if afterAuditCount != origAuditCount {
+		t.Fatalf("governance_audit_events changed during MaintenanceBarrier: %d -> %d", origAuditCount, afterAuditCount)
+	}
+
+	// All WebUI callbacks must immediately fail closed with maintenance_mode.
+	rawSum := sha256.Sum256([]byte(editedSrc))
+	fileHash := hex.EncodeToString(rawSum[:])
+	_, err = d.ConfigRead(ctx)
+	assertMaintenanceModeErr(t, "ConfigRead(barrier)", err)
+	_, err = d.ConfigWriteOptimistic(ctx, model.NewRequestID().String(), editedSrc, fileHash, config.ReloadSourceWeb)
+	assertMaintenanceModeErr(t, "ConfigWriteOptimistic(barrier)", err)
+	_, err = d.ConfigReload(ctx, model.NewRequestID().String(), config.ReloadSourceWeb)
+	assertMaintenanceModeErr(t, "ConfigReload(barrier)", err)
+	_, err = d.TriggerDeepDream(ctx, model.NewRequestID(), nil)
+	assertMaintenanceModeErr(t, "TriggerDeepDream(barrier)", err)
+	_, err = d.QueueSessionImport(ctx, model.NewRequestID().String(), "sess-bar-1")
+	assertMaintenanceModeErr(t, "QueueSessionImport(barrier)", err)
+	_, err = d.RevokeSessionAccess(ctx, model.NewRequestID().String(), "sess-bar-1")
+	assertMaintenanceModeErr(t, "RevokeSessionAccess(barrier)", err)
+	_, err = d.RunRegisteredHostCanary(ctx, "codex_installed", nil)
+	assertMaintenanceModeErr(t, "RunRegisteredHostCanary(barrier)", err)
+
+	// Release barrier and verify the deferred on-disk config change is now picked up.
+	barrierReleased = true
+	close(releaseBarrier)
+	if err := <-barrierDone; err != nil {
+		t.Fatalf("RunExclusive: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if d.ConfigManager().Admit().HashHex() != origHash && d.Semaphore().Limit() == 6 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if d.Semaphore().Limit() != 6 {
+		t.Fatalf("watcher did not apply deferred config edit after MaintenanceBarrier release (sem limit=%d)", d.Semaphore().Limit())
+	}
+
+	// Part 2: Concurrent -race stress test across RunQuiescedBackup / RunExclusive,
+	// WatchOnce, all WebUI callbacks, and Health RPCs.
+	stressCtx, cancelStress := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelStress()
+
+	isAllowedStressErr := func(err error, allowConfigRace bool) bool {
+		if err == nil {
+			return true
+		}
+		var domErr *model.DomainError
+		if errors.As(err, &domErr) {
+			if domErr.Code == model.ErrorMaintenanceMode {
+				return true
+			}
+			if allowConfigRace && domErr.Code == model.ErrorConflict {
+				return true
+			}
+			// Confined config reads reject concurrent parent-dir mtime changes (TOCTOU)
+			// with config.ErrReloadInvalid while another worker atomically renames config.toml.
+			if allowConfigRace && domErr.Code == model.ErrorInvalidInput &&
+				strings.Contains(domErr.Message, config.ErrReloadInvalid.Error()) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var (
+		wg    sync.WaitGroup
+		stopW atomic.Bool
+		errCh = make(chan error, 8)
+	)
+
+	// Worker 1: Interleaves real quiesced backups and RunExclusive maintenance windows.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer stopW.Store(true)
+		hooks := scheduler.MaintenanceHooks{
+			PauseRecall:             d.pauseRecallForMaintenance,
+			ResumeRecall:            d.resumeRecallAfterMaintenance,
+			QuiesceRecovery:         d.quiesceRecoveryForMaintenance,
+			ResumeRecovery:          d.resumeRecoveryAfterMaintenance,
+			SanitizeRuntimeSnapshot: SanitizeRuntimeSnapshotForBackup,
+			ValidateRuntimeSnapshot: ValidateRuntimeSnapshotForBackup,
+		}
+		for i := 0; i < 12; i++ {
+			if i%4 == 0 {
+				if _, err := d.Barrier().RunQuiescedBackup(stressCtx, d.Store(), store.BackupOptions{
+					JobID: fmt.Sprintf("race-backup-%d", i),
+					NowUS: d.nowUS(),
+				}, hooks); err != nil {
+					errCh <- fmt.Errorf("RunQuiescedBackup iter %d: %w", i, err)
+					return
+				}
+			} else {
+				if err := d.Barrier().RunExclusive(stressCtx, hooks, func(_ context.Context) error {
+					time.Sleep(10 * time.Millisecond)
+					return nil
+				}); err != nil {
+					errCh <- fmt.Errorf("RunExclusive iter %d: %w", i, err)
+					return
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	// Worker 2: Continuously rewrites config.toml atomically and exercises watchConfigOnce.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stopW.Load() && i < 200; i++ {
+			doc := fmt.Sprintf(
+				"config_version = 1\n\n[runtime]\ndata_dir = %q\n\n[llm]\nenabled = false\n\n[search]\nget_token_budget = %d\n",
+				env.dataDir, 250+i,
+			)
+			tmp := fmt.Sprintf("%s.w2.%d.tmp", env.configPath, i)
+			if err := os.WriteFile(tmp, []byte(doc), 0o600); err != nil {
+				errCh <- fmt.Errorf("write tmp config %d: %w", i, err)
+				return
+			}
+			if err := os.Rename(tmp, env.configPath); err != nil {
+				_ = os.Remove(tmp)
+				errCh <- fmt.Errorf("rename config %d: %w", i, err)
+				return
+			}
+			if _, _, err := d.watchConfigOnce(stressCtx); err != nil &&
+				!errors.Is(err, config.ErrReloadConflict) &&
+				!errors.Is(err, config.ErrReloadInvalid) {
+				errCh <- fmt.Errorf("watchConfigOnce %d: %w", i, err)
+				return
+			}
+			time.Sleep(3 * time.Millisecond)
+		}
+	}()
+
+	// Worker 3: Exercises WebUI config callbacks (ConfigRead, ConfigWriteOptimistic, ConfigReload).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stopW.Load() && i < 200; i++ {
+			doc, err := d.ConfigRead(stressCtx)
+			if !isAllowedStressErr(err, true) {
+				errCh <- fmt.Errorf("ConfigRead %d: %w", i, err)
+				return
+			}
+			if err == nil && doc != nil {
+				nextSrc := fmt.Sprintf(
+					"config_version = 1\n\n[runtime]\ndata_dir = %q\n\n[llm]\nenabled = false\n\n[search]\nget_token_budget = %d\n",
+					env.dataDir, 500+i,
+				)
+				reqID := model.NewRequestID().String()
+				if _, err := d.ConfigWriteOptimistic(
+					stressCtx, reqID, nextSrc, doc.FileHash, config.ReloadSourceWeb,
+				); !isAllowedStressErr(err, true) {
+					errCh <- fmt.Errorf("ConfigWriteOptimistic %d: %w", i, err)
+					return
+				}
+			}
+			if _, err := d.ConfigReload(stressCtx, model.NewRequestID().String(), config.ReloadSourceWeb); !isAllowedStressErr(err, true) {
+				errCh <- fmt.Errorf("ConfigReload %d: %w", i, err)
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	// Worker 4: Exercises WebUI mutator callbacks (TriggerDeepDream, QueueSessionImport,
+	// RevokeSessionAccess, RunRegisteredHostCanary).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stopW.Load() && i < 150; i++ {
+			if _, err := d.TriggerDeepDream(stressCtx, model.NewRequestID(), nil); !isAllowedStressErr(err, false) {
+				errCh <- fmt.Errorf("TriggerDeepDream %d: %w", i, err)
+				return
+			}
+			if _, err := d.QueueSessionImport(stressCtx, model.NewRequestID().String(), "sess-race-1"); !isAllowedStressErr(err, false) {
+				errCh <- fmt.Errorf("QueueSessionImport %d: %w", i, err)
+				return
+			}
+			if _, err := d.RevokeSessionAccess(stressCtx, model.NewRequestID().String(), "sess-race-1"); !isAllowedStressErr(err, false) {
+				errCh <- fmt.Errorf("RevokeSessionAccess %d: %w", i, err)
+				return
+			}
+			if _, err := d.RunRegisteredHostCanary(stressCtx, "codex_installed", nil); !isAllowedStressErr(err, false) {
+				errCh <- fmt.Errorf("RunRegisteredHostCanary %d: %w", i, err)
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	// Worker 5: Continuously checks HealthStatus & UDS Health RPC remain responsive.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cli, err := ipc.Connect(stressCtx, d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+		if err != nil {
+			errCh <- fmt.Errorf("connect health cli: %w", err)
+			return
+		}
+		defer cli.Close()
+		for i := 0; !stopW.Load() && i < 300; i++ {
+			if _, h, err := d.HealthStatus(stressCtx); err != nil || h == "" {
+				errCh <- fmt.Errorf("HealthStatus %d: hash=%q err=%v", i, h, err)
+				return
+			}
+			resp, err := cli.Call(stressCtx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandHealth})
+			if err != nil || resp.Health == nil || resp.Health.EffectiveConfigHash == "" {
+				errCh <- fmt.Errorf("UDS Health %d: resp=%+v err=%v", i, resp, err)
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Post-stress sanity check: daemon returns to normal mode with consistent active hash.
+	postMode, postHash, err := d.HealthStatus(ctx)
+	if err != nil || postMode != string(ipc.HealthModeNormal) || postHash != d.ConfigManager().Admit().HashHex() {
+		t.Fatalf("post-stress HealthStatus = (%q, %q, %v), want normal/%s", postMode, postHash, err, d.ConfigManager().Admit().HashHex())
 	}
 }

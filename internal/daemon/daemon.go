@@ -575,30 +575,97 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		serverErrCh <- d.ipcServer.Serve(serverCtx, d)
 	}()
 
-	ticker := time.NewTicker(d.pollInterval)
-	defer ticker.Stop()
+	var watchDone chan struct{}
+	if !d.startupMaintenance {
+		watchDone = make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			d.runConfigWatcher(runCtx)
+		}()
+	}
 
 	var (
 		serveErr     error
 		serverExited bool
-		lastWatchErr string
 	)
 
-loop:
+	select {
+	case sig := <-d.sigCh:
+		d.logger.Info("received shutdown signal", "signal", sig.String())
+	case <-ctx.Done():
+	case err := <-serverErrCh:
+		serverExited = true
+		serveErr = err
+	}
+
+	// Graceful 2s teardown in exact Plan 04 §5 order:
+	// 1. Cancel serverCtx (broadcasts ServerStopping & drains active calls up to 2s)
+	// 2. Stop scheduler
+	// 3. Stop recall worker & config watcher
+	// 4. Close any active WebLease
+	// 5. Wait for UDS server exit & close socket
+	// 6. Drain in-flight recovery barriers
+	// 7. Close adapters, vector index, SQLite store, and signal subscription
+	cancelRun()
+	cancelServer()
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), d.shutdownGrace)
+	defer cancelStop()
+
+	if d.scheduler != nil {
+		_ = d.scheduler.Stop(stopCtx)
+	}
+	d.stopRecallWorkerPermanently(stopCtx)
+	if watchDone != nil {
+		<-watchDone
+	}
+	if d.webLeases != nil {
+		_ = d.webLeases.Close(d.shutdownGrace)
+	}
+	if !serverExited {
+		select {
+		case err := <-serverErrCh:
+			if serveErr == nil {
+				serveErr = err
+			}
+		case <-stopCtx.Done():
+			_ = d.ipcServer.Close()
+			<-serverErrCh
+		}
+	}
+	d.drainRecoveryBarriers()
+	d.cleanupResources()
+
+	if errors.Is(serveErr, context.Canceled) {
+		return nil
+	}
+	return serveErr
+}
+
+// runConfigWatcher polls config.toml on d.pollInterval when not in startup
+// maintenance mode, coordinating each poll with MaintenanceBarrier.EnterDispatch
+// so hot reloads never race with quiesced backups or store compaction.
+func (d *Daemon) runConfigWatcher(ctx context.Context) {
+	if d.startupMaintenance {
+		return
+	}
+	ticker := time.NewTicker(d.pollInterval)
+	defer ticker.Stop()
+
+	var lastWatchErr string
 	for {
 		select {
-		case sig := <-d.sigCh:
-			d.logger.Info("received shutdown signal", "signal", sig.String())
-			break loop
 		case <-ctx.Done():
-			break loop
-		case err := <-serverErrCh:
-			serverExited = true
-			serveErr = err
-			break loop
+			return
 		case <-ticker.C:
-			res, err := d.cfgMgr.WatchOnce(runCtx)
+			res, skipped, err := d.watchConfigOnce(ctx)
+			if skipped {
+				continue
+			}
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				msg := err.Error()
 				if msg != lastWatchErr {
 					d.logger.Warn("configuration watch failed", "err", err)
@@ -622,52 +689,31 @@ loop:
 				d.clearWatchRejection()
 				d.logger.Info("configuration watch restart required")
 			case config.ReloadOutcomeRejected:
-				if d.logger.Enabled(runCtx, slog.LevelWarn) && d.shouldLogWatchRejection(configWatchRejectedKey(d.configPath)) {
+				if d.logger.Enabled(ctx, slog.LevelWarn) && d.shouldLogWatchRejection(configWatchRejectedKey(d.configPath)) {
 					d.logger.Warn("configuration watch rejected", "active_hash", hex.EncodeToString(res.ActiveHash[:]))
 				}
 			}
 		}
 	}
+}
 
-	// Graceful 2s teardown in exact Plan 04 §5 order:
-	// 1. Cancel serverCtx (broadcasts ServerStopping & drains active calls up to 2s)
-	// 2. Stop scheduler
-	// 3. Stop recall worker
-	// 4. Close any active WebLease
-	// 5. Wait for UDS server exit & close socket
-	// 6. Drain in-flight recovery barriers
-	// 7. Close adapters, vector index, SQLite store, and signal subscription
-	cancelRun()
-	cancelServer()
-
-	stopCtx, cancelStop := context.WithTimeout(context.Background(), d.shutdownGrace)
-	defer cancelStop()
-
-	if d.scheduler != nil {
-		_ = d.scheduler.Stop(stopCtx)
+// watchConfigOnce executes a single guarded config poll while holding
+// MaintenanceBarrier.EnterDispatch (preserving strict lock order:
+// barrier -> cfgMgr.serial -> cfgMgr.admission -> store.writerMu).
+func (d *Daemon) watchConfigOnce(ctx context.Context) (*config.ReloadResult, bool, error) {
+	if d.startupMaintenance {
+		return nil, true, nil
 	}
-	d.stopRecallWorkerPermanently(stopCtx)
-	if d.webLeases != nil {
-		_ = d.webLeases.Close(d.shutdownGrace)
+	release, err := d.barrier.EnterDispatch()
+	if err != nil {
+		return nil, true, nil
 	}
-	if !serverExited {
-		select {
-		case err := <-serverErrCh:
-			if serveErr == nil {
-				serveErr = err
-			}
-		case <-stopCtx.Done():
-			_ = d.ipcServer.Close()
-			<-serverErrCh
-		}
+	defer release()
+	if ctx.Err() != nil {
+		return nil, true, nil
 	}
-	d.drainRecoveryBarriers()
-	d.cleanupResources()
-
-	if errors.Is(serveErr, context.Canceled) {
-		return nil
-	}
-	return serveErr
+	res, err := d.cfgMgr.WatchOnce(ctx)
+	return res, false, err
 }
 
 // Close releases resources when a Daemon was opened via Open() without calling Serve().

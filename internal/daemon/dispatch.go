@@ -104,6 +104,15 @@ func (d *Daemon) HealthStatus(_ context.Context) (mode string, configHash string
 
 // ConfigRead reads the editable config.toml text, raw file hash, and active/pending hashes.
 func (d *Daemon) ConfigRead(ctx context.Context) (*ipc.ConfigDocumentResponse, error) {
+	release, err := d.enterDispatch()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return d.configRead(ctx)
+}
+
+func (d *Daemon) configRead(ctx context.Context) (*ipc.ConfigDocumentResponse, error) {
 	src, fileHash, err := d.cfgMgr.ReadEditable(ctx)
 	if err != nil {
 		return nil, mapConfigErr(err)
@@ -120,6 +129,19 @@ func (d *Daemon) ConfigRead(ctx context.Context) (*ipc.ConfigDocumentResponse, e
 // ConfigWriteOptimistic validates and atomically writes config.toml with optimistic
 // SHA-256 verification and immediate reload.
 func (d *Daemon) ConfigWriteOptimistic(
+	ctx context.Context,
+	requestID, source, expectedFileHash string,
+	reloadSource config.ReloadSource,
+) (*ipc.ConfigReloadResponse, error) {
+	release, err := d.enterDispatch()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return d.configWriteOptimistic(ctx, requestID, source, expectedFileHash, reloadSource)
+}
+
+func (d *Daemon) configWriteOptimistic(
 	ctx context.Context,
 	requestID, source, expectedFileHash string,
 	reloadSource config.ReloadSource,
@@ -144,6 +166,19 @@ func (d *Daemon) ConfigWriteOptimistic(
 
 // ConfigReload reloads config.toml from disk with request-id idempotency.
 func (d *Daemon) ConfigReload(
+	ctx context.Context,
+	requestID string,
+	reloadSource config.ReloadSource,
+) (*ipc.ConfigReloadResponse, error) {
+	release, err := d.enterDispatch()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return d.configReload(ctx, requestID, reloadSource)
+}
+
+func (d *Daemon) configReload(
 	ctx context.Context,
 	requestID string,
 	reloadSource config.ReloadSource,
@@ -173,6 +208,19 @@ func (d *Daemon) RunRegisteredHostCanary(
 	hostID string,
 	hostConfig *string,
 ) (*ipc.HostCanaryDiagnostic, error) {
+	release, err := d.enterDispatch()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return d.runRegisteredHostCanary(ctx, hostID, hostConfig)
+}
+
+func (d *Daemon) runRegisteredHostCanary(
+	ctx context.Context,
+	hostID string,
+	hostConfig *string,
+) (*ipc.HostCanaryDiagnostic, error) {
 	diag, err := d.hostCanary.RunRegistered(ctx, hostID, hostConfig)
 	if err != nil {
 		return nil, mapSubsystemErr(err)
@@ -186,6 +234,11 @@ func (d *Daemon) QueueSessionImport(
 	ctx context.Context,
 	requestID, sessionID string,
 ) (*ipc.SessionImportAdminResponse, error) {
+	release, err := d.enterDispatch()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	return d.handleSessionImportAdmin(ctx, requestID, ipc.SessionImportAdminCommand{
 		SessionID: sessionID,
 		Action:    ipc.SessionImportQueueImport,
@@ -197,6 +250,11 @@ func (d *Daemon) RevokeSessionAccess(
 	ctx context.Context,
 	requestID, sessionID string,
 ) (*ipc.SessionImportAdminResponse, error) {
+	release, err := d.enterDispatch()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	return d.handleSessionImportAdmin(ctx, requestID, ipc.SessionImportAdminCommand{
 		SessionID: sessionID,
 		Action:    ipc.SessionImportRevokeAccess,
@@ -206,6 +264,19 @@ func (d *Daemon) RevokeSessionAccess(
 // TriggerDeepDream idempotently triggers a manual AutoDream run (all eligible repos
 // or a specific repository), returning `llm_unavailable` cleanly when LLM is disabled.
 func (d *Daemon) TriggerDeepDream(
+	ctx context.Context,
+	reqID model.RequestID,
+	repoID *model.RepositoryID,
+) (*ipc.DeepDreamTriggerResponse, error) {
+	release, err := d.enterDispatch()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return d.triggerDeepDream(ctx, reqID, repoID)
+}
+
+func (d *Daemon) triggerDeepDream(
 	ctx context.Context,
 	reqID model.RequestID,
 	repoID *model.RepositoryID,
@@ -293,25 +364,22 @@ func (d *Daemon) HandleCommand(
 		return d.dispatchObserveSessionSource(ctx, *cmd.ObserveSessionSource)
 	}
 
-	if d.startupMaintenance {
-		return ipc.Response{}, model.NewError(model.ErrorMaintenanceMode, "daemon is in maintenance mode")
-	}
-	release, err := d.barrier.EnterDispatch()
+	release, err := d.enterDispatch()
 	if err != nil {
-		return ipc.Response{}, model.NewError(model.ErrorMaintenanceMode, "daemon is in maintenance mode")
+		return ipc.Response{}, err
 	}
 	defer release()
 
 	switch cmd.Kind {
 	case ipc.CommandConfigRead:
-		doc, err := d.ConfigRead(ctx)
+		doc, err := d.configRead(ctx)
 		if err != nil {
 			return ipc.Response{}, err
 		}
 		return ipc.Response{Kind: ipc.ResponseConfigDocument, ConfigDocument: doc}, nil
 
 	case ipc.CommandConfigWrite:
-		res, err := d.ConfigWriteOptimistic(
+		res, err := d.configWriteOptimistic(
 			ctx,
 			reqID.String(),
 			cmd.ConfigWrite.Source,
@@ -324,7 +392,7 @@ func (d *Daemon) HandleCommand(
 		return ipc.Response{Kind: ipc.ResponseConfigReload, ConfigReload: res}, nil
 
 	case ipc.CommandConfigReload:
-		res, err := d.ConfigReload(ctx, reqID.String(), config.ReloadSourceCli)
+		res, err := d.configReload(ctx, reqID.String(), config.ReloadSourceCli)
 		if err != nil {
 			return ipc.Response{}, err
 		}
@@ -336,7 +404,7 @@ func (d *Daemon) HandleCommand(
 		return ipc.Response{Kind: ipc.ResponseHostCanary, HostCanary: &diag}, nil
 
 	case ipc.CommandRunRegisteredHostCanary:
-		diag, err := d.RunRegisteredHostCanary(ctx, cmd.RunRegisteredHostCanary.HostID, cmd.RunRegisteredHostCanary.HostConfig)
+		diag, err := d.runRegisteredHostCanary(ctx, cmd.RunRegisteredHostCanary.HostID, cmd.RunRegisteredHostCanary.HostConfig)
 		if err != nil {
 			return ipc.Response{}, err
 		}
@@ -404,7 +472,7 @@ func (d *Daemon) HandleCommand(
 		return ipc.Response{Kind: ipc.ResponseHumanGovernance, HumanGovernance: res}, nil
 
 	case ipc.CommandTriggerDeepDream:
-		res, err := d.TriggerDeepDream(ctx, reqID, cmd.TriggerDeepDream.RepositoryID)
+		res, err := d.triggerDeepDream(ctx, reqID, cmd.TriggerDeepDream.RepositoryID)
 		if err != nil {
 			return ipc.Response{}, err
 		}
@@ -427,12 +495,9 @@ func (d *Daemon) OnMcpReturned(
 	if cc == nil || cc.ClientKind != ipc.ClientMCP {
 		return model.NewError(model.ErrorUntrusted, "mcp_returned requires mcp client")
 	}
-	if d.startupMaintenance {
-		return model.NewError(model.ErrorMaintenanceMode, "daemon is in maintenance mode")
-	}
-	release, err := d.barrier.EnterDispatch()
+	release, err := d.enterDispatch()
 	if err != nil {
-		return model.NewError(model.ErrorMaintenanceMode, "daemon is in maintenance mode")
+		return err
 	}
 	defer release()
 
@@ -456,12 +521,9 @@ func (d *Daemon) OnWebLease(
 	if !req.Validate() {
 		return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorInvalidInput, "invalid web_lease request")
 	}
-	if d.startupMaintenance || d.barrier.IsMaintenanceActive() {
-		return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorMaintenanceMode, "daemon is in maintenance mode")
-	}
-	doneDispatch, err := d.barrier.EnterDispatch()
+	doneDispatch, err := d.enterDispatch()
 	if err != nil {
-		return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorMaintenanceMode, "daemon is in maintenance mode")
+		return ipc.WebLeaseReadyResponse{}, err
 	}
 	defer doneDispatch()
 
@@ -473,6 +535,17 @@ func (d *Daemon) OnWebLease(
 }
 
 // --- Per-RPC Handler Helpers ---
+
+func (d *Daemon) enterDispatch() (func(), error) {
+	if d.startupMaintenance {
+		return nil, model.NewError(model.ErrorMaintenanceMode, "daemon is in maintenance mode")
+	}
+	release, err := d.barrier.EnterDispatch()
+	if err != nil {
+		return nil, model.NewError(model.ErrorMaintenanceMode, "daemon is in maintenance mode")
+	}
+	return release, nil
+}
 
 func (d *Daemon) isMaintenanceMode() bool {
 	return d.startupMaintenance || d.barrier.IsMaintenanceActive()
