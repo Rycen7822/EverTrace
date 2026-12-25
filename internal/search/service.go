@@ -489,8 +489,13 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	}
 
 	// Enrich digest bridge refs from semantic_digests.selected_direct_refs (up to 12) and route procedures.
+	wroteStore := false
 	if (len(procRevSet) > 0 || len(digestBridgeRefs) > 0) && s.ProcedureRouter != nil && clk.Now().Before(deadline) {
-		procItems, omittedProcs := s.routeOrMatchProcedures(ctx, deadline, frontier, anchor, intent, searchCtx.ProtectedQuery, scopeLabel, cfg, procRevSet, digestBridgeRefs, req.RequestID)
+		procItems, omittedProcs, routedWrite := s.routeOrMatchProcedures(
+			ctx, deadline, frontier, anchor, intent, searchCtx.ProtectedQuery,
+			scopeLabel, cfg, procRevSet, digestBridgeRefs, req.RequestID,
+		)
+		wroteStore = routedWrite
 		items = append(items, procItems...)
 		for id := range omittedProcs {
 			classificationOmitted[id] = struct{}{}
@@ -527,6 +532,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	}
 
 	// Phase 8: Record weak hits (Top-3 active atom_revision / procedure_revision).
+	weakHitsWritten := false
 	if !dormantFallback && s.VitalityRecorder != nil && len(items) > 0 {
 		var atomIDs, procIDs []string
 		limit := min(len(items), 3)
@@ -543,10 +549,25 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			}
 		}
 		if len(atomIDs) > 0 {
-			_ = s.VitalityRecorder.RecordWeakHits(ctx, "atom", atomIDs, nowUS)
+			if wErr := s.VitalityRecorder.RecordWeakHits(ctx, "atom", atomIDs, nowUS); wErr == nil {
+				weakHitsWritten = true
+			}
 		}
 		if len(procIDs) > 0 {
-			_ = s.VitalityRecorder.RecordWeakHits(ctx, "procedure", procIDs, nowUS)
+			if wErr := s.VitalityRecorder.RecordWeakHits(ctx, "procedure", procIDs, nowUS); wErr == nil {
+				weakHitsWritten = true
+			}
+		}
+	}
+
+	// Refresh cursor/result frontier after Phase 3 and any read-side store writes
+	// (e.g. RecordWeakHits or RouteTracked) so NextCursor stays valid on Page 2.
+	if found.ProjectionFrontier > frontier {
+		frontier = found.ProjectionFrontier
+	}
+	if weakHitsWritten || wroteStore {
+		if latest, mErr := s.readStoreMetaFrontier(ctx); mErr == nil && latest > frontier {
+			frontier = latest
 		}
 	}
 
@@ -565,9 +586,28 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	}
 
 	cwdOnly := anchor.Strength == BindingCwdOnly
-	res := buildSearchResult(req.RequestID, scopeLabel, frontier, cwdOnly, dormantFallback, found, items, classificationOmitted, blockedCandidates)
+	res := buildSearchResult(
+		req.RequestID, scopeLabel, frontier, cwdOnly, dormantFallback,
+		found, items, classificationOmitted, blockedCandidates,
+	)
 	res.NextCursor = nextCursor
+	if nextCursor != "" {
+		res.Truncated = true
+	}
 	return res, nil
+}
+
+func (s *Service) readStoreMetaFrontier(ctx context.Context) (int64, error) {
+	var seq int64
+	err := s.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		meta, mErr := rx.GetStoreMeta()
+		if mErr != nil {
+			return mErr
+		}
+		seq = meta.SeqCounter
+		return nil
+	})
+	return seq, err
 }
 
 func (s *Service) expandDeepRound2(
@@ -765,7 +805,7 @@ func (s *Service) routeOrMatchProcedures(
 	procRevSet map[string]struct{},
 	digestBridgeRefs map[string]struct{},
 	requestID string,
-) ([]ServiceItem, map[string]struct{}) {
+) ([]ServiceItem, map[string]struct{}, bool) {
 	omitted := make(map[string]struct{})
 	callCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -801,7 +841,7 @@ func (s *Service) routeOrMatchProcedures(
 	}
 
 	if len(procRevSet) == 0 {
-		return nil, omitted
+		return nil, omitted, false
 	}
 	revList := sortedSetKeys(procRevSet)
 	for _, id := range revList {
@@ -821,7 +861,7 @@ func (s *Service) routeOrMatchProcedures(
 			RequestID:           requestID,
 		})
 		if err != nil {
-			return nil, omitted
+			return nil, omitted, false
 		}
 		for _, item := range routed {
 			apply := item.Decision == "APPLY"
@@ -867,7 +907,7 @@ func (s *Service) routeOrMatchProcedures(
 				Text:                 RedactOutputText(text, s.DeviceKey),
 			})
 		}
-		return items, omitted
+		return items, omitted, len(routed) > 0
 	}
 
 	// Untracked skill delivery when no (workstream, episode) execution anchor exists.
@@ -880,7 +920,7 @@ func (s *Service) routeOrMatchProcedures(
 		IncludeProbationary: cfg.Procedure.IncludeProbationary,
 	})
 	if err != nil {
-		return nil, omitted
+		return nil, omitted, false
 	}
 	if len(matched) > 2 {
 		matched = matched[:2]
@@ -904,7 +944,7 @@ func (s *Service) routeOrMatchProcedures(
 			Text:                 RedactOutputText(text, s.DeviceKey),
 		})
 	}
-	return items, omitted
+	return items, omitted, false
 }
 
 // SearchDue executes `@due` active recall lookup with two-phase ledger state
