@@ -20,6 +20,8 @@ import (
 	"evertrace/internal/model"
 	"evertrace/internal/pipeline/segment"
 	"evertrace/internal/pipeline/synthesis"
+	"evertrace/internal/search"
+	"evertrace/internal/security"
 	"evertrace/internal/store"
 )
 
@@ -1217,4 +1219,166 @@ func TestFullPipelineSegmentToSynthesisAndFingerprintIdempotency(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestSemanticDigestSearchDocLifecycleAndDefaultSearchHit(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	repoID := model.NewRepositoryID()
+	wtID := model.NewWorktreeID()
+	taskID := model.NewTaskID()
+	wsID := model.NewWorkstreamID()
+
+	var llmEp, microEp model.WorkEpisode
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertRepository(store.Repository{
+			RepositoryID:       repoID.String(),
+			RepositoryRevision: 1,
+			ObjectFormat:       "sha1",
+			CommonDirDev:       1,
+			CommonDirIno:       2,
+			CurrentPath:        "/home/dev/evertrace-digest-search",
+			RecordedAtUS:       1_000_000,
+			PayloadJSON:        `{}`,
+		}); err != nil {
+			return err
+		}
+
+		// Episode 1: full LLM-synthesized episode with CJK symptom ("显存爆了")
+		o1 := seedRecord(t, tx, "sess-dig-llm", "inst-dig", 1, 10_000_000, repoID, wtID, model.ObservationRoleMessage,
+			codexUserJSON("训练脚本跑到第 12 步显存爆了，需要定位 CUDA OOM 原因并调整梯度累积步数"), "", nil)
+		o2 := seedRecord(t, tx, "sess-dig-llm", "inst-dig", 2, 11_000_000, repoID, wtID, model.ObservationRoleOther,
+			codexToolCallJSON("run_command", `{"command":"python train.py --grad-accum 4"}`), `{"source_role":"tool","content_trust":"observed"}`, nil)
+		o3 := seedRecord(t, tx, "sess-dig-llm", "inst-dig", 3, 12_000_000, repoID, wtID, model.ObservationRoleOther,
+			codexToolOutJSON("exit_code=0 peak_vram=18.2GB PASS"), `{"source_role":"tool","content_trust":"observed"}`, nil)
+		llmEp = seedClosedEpisode(t, tx, "sess-dig-llm", taskID, wsID, repoID, wtID, 10, "Fix CUDA OOM", "Resolve training GPU memory spike", []string{"train.py"}, []model.SourceObservationID{o1, o2, o3}, 12_000_000)
+
+		// Episode 2: deterministic micro-episode (<= 2 messages, <= 120B)
+		m1 := seedRecord(t, tx, "sess-dig-micro", "inst-dig", 4, 20_000_000, repoID, wtID, model.ObservationRoleMessage,
+			codexUserJSON("ok"), "", nil)
+		m2 := seedRecord(t, tx, "sess-dig-micro", "inst-dig", 5, 21_000_000, repoID, wtID, model.ObservationRoleMessage,
+			codexAgentJSON("done"), "", nil)
+		microEp = seedClosedEpisode(t, tx, "sess-dig-micro", taskID, wsID, repoID, wtID, 20, "Quick Check", "micro_digest_canary_token", nil, []model.SourceObservationID{m1, m2}, 21_000_000)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+		writeChatJSON(w, `{
+			"approach": "1. 开启梯度累积后峰值显存降到 18.2GB。",
+			"key_insight": "第 12 步显存爆了由 batch_size 过大导致，改为 grad_accum=4 后稳定通过。",
+			"outcome_score": 91,
+			"has_exploration": false,
+			"has_user_correction": false,
+			"decision_delta": [{"label":"显存优化","value":"使用 grad_accum=4 避免显存爆了","evidence_indices":[0,2]}],
+			"failed_routes": [{"label":"大 batch","value":"step 12 触发 CUDA OOM 显存爆了","evidence_indices":[0]}],
+			"outcome_delta": [{"label":"VRAM","value":"peak_vram=18.2GB PASS","evidence_indices":[2]}],
+			"open_loops": [],
+			"resolved_items": [],
+			"progress_delta": [{"label":"修复","value":"解决显存爆了问题","evidence_indices":[0]}],
+			"omissions": [],
+			"completeness": "complete",
+			"atoms": []
+		}`, 320, 120)
+	})
+
+	var cfgHash [32]byte
+	cfgHash[0] = 0x77
+	nowUS := int64(30_000_000)
+
+	jobs, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, 5*time.Minute, nowUS, 8)
+	if err != nil || len(jobs) != 2 {
+		t.Fatalf("PlanJobs expected 2 jobs, got %d err=%v", len(jobs), err)
+	}
+
+	var llmDigestID, microDigestID string
+	for _, j := range jobs {
+		j.State = "leased"
+		out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, j, cfgHash, 5*time.Minute, nowUS, nil)
+		if err != nil || out.Digest == nil {
+			t.Fatalf("ExecuteJob(%s) failed: out=%+v err=%v", j.TargetRevision, out, err)
+		}
+		switch j.TargetRevision {
+		case llmEp.RevisionID.String():
+			llmDigestID = out.Digest.SemanticDigestID.String()
+		case microEp.RevisionID.String():
+			microDigestID = out.Digest.SemanticDigestID.String()
+		}
+	}
+	if llmDigestID == "" || microDigestID == "" {
+		t.Fatalf("expected both llm (%q) and micro (%q) digests synthesized", llmDigestID, microDigestID)
+	}
+
+	// 1. Inspect persisted search_docs metadata for both semantic_digest rows.
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		for label, id := range map[string]string{"llm": llmDigestID, "micro": microDigestID} {
+			doc, err := rx.GetSearchDoc(id)
+			if err != nil || doc == nil {
+				t.Fatalf("%s semantic_digest search_doc missing: id=%s err=%v", label, id, err)
+			}
+			if doc.ObjectKind == nil || *doc.ObjectKind != "semantic_digest" {
+				t.Fatalf("%s object_kind = %v, want semantic_digest", label, doc.ObjectKind)
+			}
+			if doc.Currentness == nil || *doc.Currentness != "current" {
+				t.Fatalf("%s currentness = %v, want current", label, doc.Currentness)
+			}
+			if doc.Lifecycle == nil || *doc.Lifecycle != "active" {
+				t.Fatalf("%s lifecycle = %v, want active", label, doc.Lifecycle)
+			}
+			if doc.Epistemic == nil || *doc.Epistemic != "derived" {
+				t.Fatalf("%s epistemic = %v, want derived", label, doc.Epistemic)
+			}
+			if doc.Authority == nil || *doc.Authority != "agent_inferred" {
+				t.Fatalf("%s authority = %v, want agent_inferred", label, doc.Authority)
+			}
+			if doc.SourceKind == nil || *doc.SourceKind != "object_projection" {
+				t.Fatalf("%s source_kind = %v, want object_projection", label, doc.SourceKind)
+			}
+			if doc.TimeDomain != "event_time" || doc.EventTimeUS != nowUS {
+				t.Fatalf("%s time_domain=%q event_time_us=%d, want event_time/%d", label, doc.TimeDomain, doc.EventTimeUS, nowUS)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Verify immediate hit via default internal/search (DefaultQueryFacetSet -> LifecycleActive).
+	key, err := security.LoadOrCreateDeviceKey(filepath.Join(t.TempDir(), "keys"))
+	if err != nil {
+		t.Fatalf("load device key: %v", err)
+	}
+	searchCfg := config.DefaultConfig()
+	searchCfg.Search.FastCandidateLimit = 10
+	svc := &search.Service{
+		Store:     st,
+		Config:    &searchCfg,
+		DeviceKey: key,
+	}
+
+	assertDigestHit := func(query, wantID string) {
+		t.Helper()
+		res, err := svc.Search(ctx, search.SearchRequest{
+			RequestID: model.NewRequestID().String(),
+			Workspace: repoID.String(),
+			Input:     query,
+		})
+		if err != nil {
+			t.Fatalf("search %q error: %v", query, err)
+		}
+		if res.Status != search.StatusOk {
+			t.Fatalf("search %q status = %q, want %q (warnings=%v)", query, res.Status, search.StatusOk, res.Warnings)
+		}
+		for _, it := range res.Items {
+			if it.Kind == "semantic_digest" && (it.ObjectRef == wantID || it.ObjectRevisionRef == wantID) {
+				return
+			}
+		}
+		t.Fatalf("search %q did not return semantic_digest %s under default LifecycleActive; got items=%+v", query, wantID, res.Items)
+	}
+
+	assertDigestHit("显存爆了", llmDigestID)
+	assertDigestHit("source:agent_inferred 显存爆了", llmDigestID)
+	assertDigestHit("micro_digest_canary_token", microDigestID)
 }

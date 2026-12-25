@@ -293,6 +293,8 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 			ObjectKind:            strPtr("semantic_digest"),
 			Currentness:           strPtr("current"),
 			Lifecycle:             strPtr("active"),
+			Epistemic:             strPtr("derived"),
+			Authority:             strPtr("agent_inferred"),
 			InstructionAuthority:  "none",
 			TaskID:                d.Row.TaskID,
 			RepositoryID:          d.Row.RepositoryID,

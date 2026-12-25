@@ -1545,6 +1545,17 @@ func TestMigrateV1RawDictDecodeAndRejectedSuppressionParity(t *testing.T) {
 		if err != nil || len(subHits) == 0 {
 			t.Fatalf("FTS5 CJK bigram search '原始字典' expected digest/episode hit, got %+v err=%v", subHits, err)
 		}
+		digDoc, err := rx.GetSearchDoc("search:object:object:work:semantic_digest:" + digLLM.String())
+		if err != nil || digDoc == nil {
+			t.Fatalf("migrated semantic_digest search_doc missing: doc=%+v err=%v", digDoc, err)
+		}
+		if digDoc.Lifecycle == nil || *digDoc.Lifecycle != "active" ||
+			digDoc.Epistemic == nil || *digDoc.Epistemic != "derived" ||
+			digDoc.Authority == nil || *digDoc.Authority != "agent_inferred" ||
+			digDoc.TimeDomain != "event_time" {
+			t.Fatalf("migrated semantic_digest search_doc facets mismatch: lifecycle=%v epistemic=%v authority=%v time_domain=%q",
+				digDoc.Lifecycle, digDoc.Epistemic, digDoc.Authority, digDoc.TimeDomain)
+		}
 		codeHits, err := rx.SearchFTS(store.FTSSearchRequest{Query: "S19_PARITY_TOKEN", Limit: 10})
 		if err != nil || len(codeHits) == 0 {
 			t.Fatalf("FTS5 snake_case search 'S19_PARITY_TOKEN' failed: %+v err=%v", codeHits, err)
