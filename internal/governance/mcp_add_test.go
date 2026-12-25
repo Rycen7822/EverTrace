@@ -381,6 +381,237 @@ func TestMCPAddWorkAnnotation(t *testing.T) {
 	}
 }
 
+func TestMCPAddWorkAnnotationAtomicRollbackOnFailure(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	// Seed a verified host-hook message observation in session "sess-atomic".
+	hostObsID := revTestObs(0xf1)
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		nowUS := env.clock.Add(100)
+		txt := "user prompt"
+		return tx.UpsertSourceRecord(store.SourceRecord{
+			SourceObservationID:  hostObsID.String(),
+			SourceReceiptID:      "sr:" + model.NewRevisionID().String(),
+			SourceInstanceID:     "src:host-atomic",
+			SourceRevision:       "rev:1",
+			SourceRecordIdentity: "rec:host-atomic",
+			SourceSessionRef:     "sess-atomic",
+			SourceKind:           string(model.EvidenceSourceCodexHook),
+			ObservationRole:      string(model.ObservationRoleMessage),
+			ArchiveMode:          "exact",
+			SourceSequence:       1,
+			CasRef:               "inline:test",
+			ProtectedLength:      int64(len(txt)),
+			OriginalLength:       int64(len(txt)),
+			EventTimeUS:          nowUS,
+			RecordedAtUS:         nowUS,
+			RepositoryID:         revStrPtr(env.repoID.String()),
+			SurfaceText:          &txt,
+			ReceiptJSON:          `{}`,
+			ObservationJSON:      `{"text":"user prompt"}`,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type dbCounts struct {
+		tasks, workstreams, sources, searchDocs, audits int64
+		frontier                                        uint64
+	}
+	snapshot := func() dbCounts {
+		var c dbCounts
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			c.tasks, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM tasks`)
+			if err != nil {
+				return err
+			}
+			c.workstreams, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM workstreams`)
+			if err != nil {
+				return err
+			}
+			c.sources, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM source_records`)
+			if err != nil {
+				return err
+			}
+			c.searchDocs, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM search_docs`)
+			if err != nil {
+				return err
+			}
+			c.audits, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM governance_audit_events`)
+			if err != nil {
+				return err
+			}
+			c.frontier, err = revGetFrontier(rx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	validPhase := map[string]any{
+		"phase_kind":                "verify",
+		"local_goal":                "Verify atomicity",
+		"phase_label":               "verify",
+		"primary_targets":           []string{"internal/governance"},
+		"entry_conditions":          []string{"clean state"},
+		"acceptance_boundary":       "atomic rollback",
+		"expected_state_transition": "all or nothing",
+	}
+
+	before := snapshot()
+
+	// 1. New task + new workstream carrying a bogus expected_revision -> invalid_input, ZERO persisted rows!
+	badNewTaskID := model.NewTaskID()
+	badWSID := model.NewWorkstreamID()
+	badExpRev := model.NewRevisionID().String()
+	badPayload, _ := codec.MarshalCanonical(map[string]any{
+		"kind":    "work_annotation",
+		"choice":  "root",
+		"task_id": badNewTaskID.String(),
+		"goal":    "Must not partially commit task",
+		"workstream": map[string]any{
+			"workstream_id":                badWSID.String(),
+			"expected_revision":            badExpRev,
+			"goal":                         "Invalid workstream",
+			"target_family":                "internal/governance",
+			"hypothesis_or_failure_family": "atomicity",
+			"acceptance_boundary":          "none",
+			"phase_contract":               validPhase,
+		},
+	})
+	res1, err := env.svc.MCPAdd(ctx, MCPAddRequest{
+		RequestID:    model.NewRequestID(),
+		SessionID:    "sess-atomic",
+		ExactClaim:   true,
+		RepositoryID: &env.repoID,
+		WorktreeID:   &env.wtID,
+		Refs:         []string{hostObsID.String()},
+		Input:        string(badPayload),
+	})
+	if err != nil || res1.Status != "invalid_input" || len(res1.Warnings) == 0 || res1.Warnings[0] != "invalid_workstream_target" {
+		t.Fatalf("expected invalid_input(invalid_workstream_target), got %+v err=%v", res1, err)
+	}
+	if after := snapshot(); after != before {
+		t.Fatalf("failed work_annotation committed partial rows: before=%+v after=%+v", before, after)
+	}
+
+	// 2. New task + workstream with invalid PhaseContract -> invalid_input, ZERO persisted rows!
+	badPhasePayload, _ := codec.MarshalCanonical(map[string]any{
+		"kind":    "work_annotation",
+		"choice":  "root",
+		"task_id": model.NewTaskID().String(),
+		"goal":    "Must not commit on bad phase contract",
+		"workstream": map[string]any{
+			"workstream_id":                model.NewWorkstreamID().String(),
+			"goal":                         "Bad phase",
+			"target_family":                "internal/governance",
+			"hypothesis_or_failure_family": "atomicity",
+			"acceptance_boundary":          "none",
+			"phase_contract": map[string]any{
+				"phase_kind":                "not_a_real_phase",
+				"local_goal":                "Bad",
+				"phase_label":               "bad",
+				"primary_targets":           []string{"x"},
+				"entry_conditions":          []string{"y"},
+				"acceptance_boundary":       "z",
+				"expected_state_transition": "w",
+			},
+		},
+	})
+	res2, err := env.svc.MCPAdd(ctx, MCPAddRequest{
+		RequestID:    model.NewRequestID(),
+		SessionID:    "sess-atomic",
+		ExactClaim:   true,
+		RepositoryID: &env.repoID,
+		Refs:         []string{hostObsID.String()},
+		Input:        string(badPhasePayload),
+	})
+	if err != nil || res2.Status != "invalid_input" {
+		t.Fatalf("expected invalid_input for bad phase contract, got %+v err=%v", res2, err)
+	}
+	if after := snapshot(); after != before {
+		t.Fatalf("bad phase_contract committed partial rows: before=%+v after=%+v", before, after)
+	}
+
+	// 3. Existing task goal update + stale workstream expected_revision -> conflict, existing task unchanged!
+	goodTaskID := model.NewTaskID()
+	goodWSID := model.NewWorkstreamID()
+	goodPayload, _ := codec.MarshalCanonical(map[string]any{
+		"kind":    "work_annotation",
+		"choice":  "root",
+		"task_id": goodTaskID.String(),
+		"goal":    "Original task goal",
+		"workstream": map[string]any{
+			"workstream_id":                goodWSID.String(),
+			"goal":                         "Original ws goal",
+			"target_family":                "internal/governance",
+			"hypothesis_or_failure_family": "atomicity",
+			"acceptance_boundary":          "clean",
+			"phase_contract":               validPhase,
+		},
+	})
+	created, err := env.svc.MCPAdd(ctx, MCPAddRequest{
+		RequestID:    model.NewRequestID(),
+		SessionID:    "sess-atomic",
+		ExactClaim:   true,
+		RepositoryID: &env.repoID,
+		WorktreeID:   &env.wtID,
+		Refs:         []string{hostObsID.String()},
+		Input:        string(goodPayload),
+	})
+	if err != nil || created.Status != "partial" || len(created.Items) != 2 {
+		t.Fatalf("seed work_annotation failed: %+v err=%v", created, err)
+	}
+	mid := snapshot()
+
+	conflictPayload, _ := codec.MarshalCanonical(map[string]any{
+		"kind":                   "work_annotation",
+		"choice":                 "root",
+		"task_id":                goodTaskID.String(),
+		"expected_task_revision": created.Items[0].ObjectRevisionRef,
+		"goal":                   "Updated goal that must roll back on ws conflict",
+		"workstream": map[string]any{
+			"workstream_id":                goodWSID.String(),
+			"expected_revision":            model.NewRevisionID().String(),
+			"goal":                         "Stale ws update",
+			"target_family":                "internal/governance",
+			"hypothesis_or_failure_family": "atomicity",
+			"acceptance_boundary":          "clean",
+			"phase_contract":               validPhase,
+		},
+	})
+	res3, err := env.svc.MCPAdd(ctx, MCPAddRequest{
+		RequestID:    model.NewRequestID(),
+		SessionID:    "sess-atomic",
+		ExactClaim:   true,
+		RepositoryID: &env.repoID,
+		WorktreeID:   &env.wtID,
+		Refs:         []string{hostObsID.String()},
+		Input:        string(conflictPayload),
+	})
+	if err != nil || res3.Status != "conflict" {
+		t.Fatalf("expected conflict on stale workstream revision, got %+v err=%v", res3, err)
+	}
+	if after := snapshot(); after != mid {
+		t.Fatalf("conflicted work_annotation mutated store: mid=%+v after=%+v", mid, after)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		cur, err := rx.GetCurrentTask(goodTaskID.String())
+		if err != nil {
+			return err
+		}
+		if cur.CanonicalGoal != "Original task goal" || cur.RevisionID != created.Items[0].ObjectRevisionRef {
+			t.Fatalf("existing task was partially updated despite workstream conflict: %+v", cur)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMCPOrganizeProtectedKeysCanonicalAndCoreFullAuto(t *testing.T) {
 	env := newRevTestEnv(t, WithReviewGlobalPromotion(config.GlobalPromotionConfig{
 		CoreMembership: config.PromotionFullAuto,

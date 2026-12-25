@@ -285,6 +285,38 @@ type MCPActionOutcome struct {
 	AuditRef       string
 }
 
+type revMCPNoopRollback struct {
+	out *MCPActionOutcome
+}
+
+func (e *revMCPNoopRollback) Error() string { return "governance: mcp noop rollback" }
+
+func (s *ReviewService) revWithMCPActionTx(
+	ctx context.Context,
+	fn func(tx *store.Tx) (*MCPActionOutcome, error),
+) (*MCPActionOutcome, error) {
+	var res *MCPActionOutcome
+	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		out, err := fn(tx)
+		if err != nil {
+			return err
+		}
+		if out == nil || (out.Status != "ok" && out.Status != "partial") {
+			return &revMCPNoopRollback{out: out}
+		}
+		res = out
+		return nil
+	})
+	var noop *revMCPNoopRollback
+	if errors.As(err, &noop) {
+		return noop.out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 func revMCPErrorOutcome(status, scope, reason string) *MCPActionOutcome {
 	return &MCPActionOutcome{
 		Status:       status,
@@ -775,81 +807,108 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 	}
 
 	protected := security.Protect([]byte(req.Input), s.deviceKey)
-	var out *MCPActionOutcome
-	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+	return s.revWithMCPActionTx(ctx, func(tx *store.Tx) (*MCPActionOutcome, error) {
 		// Validate submitted host-hook refs belong to this verified session.
 		roots, ok, err := revValidateWorkRootRefsTx(tx, req.SessionID, req.Refs)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !ok {
-			out = invalidWA("source_refs_unavailable")
-			return nil
+			return invalidWA("source_refs_unavailable"), nil
 		}
 
 		curTask, taskErr := tx.GetCurrentTask(decl.TaskID.String())
 		if taskErr != nil && !errors.Is(taskErr, store.ErrNotFound) {
-			return taskErr
+			return nil, taskErr
 		}
 		var curStream *store.Workstream
 		if decl.Workstream != nil {
 			if err := decl.Workstream.WorkstreamID.Validate(); err != nil {
-				out = invalidWA("invalid_workstream_target")
-				return nil
+				return invalidWA("invalid_workstream_target"), nil
 			}
 			curStream, err = revGetCurrentWorkstream(tx, decl.Workstream.WorkstreamID)
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				return err
+				return nil, err
 			}
 		}
 
 		if decl.FromTaskID != nil && decl.Choice != revWorkChoiceContinue {
-			out = invalidWA("unexpected_continuation_source")
-			return nil
+			return invalidWA("unexpected_continuation_source"), nil
 		}
 		if curTask != nil {
 			if curTask.Lifecycle == "completed" || curTask.Lifecycle == "abandoned" || curTask.Lifecycle == "merged" {
-				out = revWorkConflictOutcome(curTask, curStream)
-				return nil
+				return revWorkConflictOutcome(curTask, curStream), nil
 			}
 			goalSame := curTask.CanonicalGoal == decl.Goal
-			streamUnchanged := decl.Workstream == nil || (len(missingStream) == 0 && curStream != nil && curStream.TaskID == curTask.TaskID && revWorkstreamMatches(curStream, decl.Workstream))
+			streamUnchanged := decl.Workstream == nil ||
+				(len(missingStream) == 0 && curStream != nil &&
+					curStream.TaskID == curTask.TaskID &&
+					revWorkstreamMatches(curStream, decl.Workstream))
 			if goalSame && streamUnchanged {
-				out = revWorkResultOutcome(curTask, curStream, missingStream, "no_delta")
-				return nil
+				return nil, &revMCPNoopRollback{
+					out: revWorkResultOutcome(curTask, curStream, missingStream, "no_delta"),
+				}
 			}
 			if decl.Choice == revWorkChoiceSwitch ||
 				(decl.Choice == revWorkChoiceFork && !goalSame) ||
-				((!goalSame || len(missingStream) == 0) && (decl.ExpectedTaskRevision == nil || curTask.RevisionID != decl.ExpectedTaskRevision.String())) {
-				out = revWorkConflictOutcome(curTask, curStream)
-				return nil
+				((!goalSame || len(missingStream) == 0) &&
+					(decl.ExpectedTaskRevision == nil || curTask.RevisionID != decl.ExpectedTaskRevision.String())) {
+				return revWorkConflictOutcome(curTask, curStream), nil
 			}
 		} else {
 			if decl.ExpectedTaskRevision != nil || decl.Choice == revWorkChoiceSwitch || decl.Choice == revWorkChoiceFork {
-				out = invalidWA("invalid_new_task_target")
-				return nil
+				return invalidWA("invalid_new_task_target"), nil
 			}
 			if decl.Choice == revWorkChoiceContinue {
 				if decl.FromTaskID == nil {
-					out = invalidWA("continuation_source_missing")
-					return nil
+					return invalidWA("continuation_source_missing"), nil
 				}
 				srcTask, sErr := tx.GetCurrentTask(decl.FromTaskID.String())
 				if sErr != nil {
-					out = invalidWA("continuation_source_missing")
-					return nil
+					return invalidWA("continuation_source_missing"), nil
 				}
 				if (srcTask.Lifecycle != "completed" && srcTask.Lifecycle != "abandoned") || srcTask.CanonicalGoal != decl.Goal {
-					out = invalidWA("continuation_not_established")
-					return nil
+					return invalidWA("continuation_not_established"), nil
 				}
+			}
+		}
+
+		// Validate all workstream preconditions BEFORE mutating source_records/search_docs/tasks.
+		targetTaskID := decl.TaskID.String()
+		if len(missingStream) == 0 && decl.Workstream != nil {
+			wsDecl := decl.Workstream
+			if curStream != nil && curStream.TaskID != targetTaskID {
+				return invalidWA("invalid_workstream_target"), nil
+			}
+			if wsDecl.ParentWorkstreamID != nil {
+				parentWS, pErr := revGetCurrentWorkstream(tx, *wsDecl.ParentWorkstreamID)
+				if pErr != nil || parentWS.TaskID != targetTaskID {
+					return invalidWA("invalid_workstream_target"), nil
+				}
+			}
+			var prevRevStr string
+			if curStream != nil {
+				prevRevStr = curStream.RevisionID
+			}
+			var expRevStr string
+			if wsDecl.ExpectedRevision != nil {
+				expRevStr = wsDecl.ExpectedRevision.String()
+			}
+			if prevRevStr != expRevStr {
+				if curTask != nil {
+					return revWorkConflictOutcome(curTask, curStream), nil
+				}
+				return invalidWA("invalid_workstream_target"), nil
+			}
+			if err := wsDecl.PhaseContract.Validate(); err != nil {
+				return invalidWA("invalid_workstream"), nil
 			}
 		}
 
 		nowUS := s.revNowUS()
 		obsID, _, _, err := revCaptureMCPObservationTx(tx, req, nil, protected, nowUS)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		var savedTask store.Task
@@ -883,7 +942,7 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 				PayloadJSON:   string(payloadBytes),
 			}
 			if err := tx.UpsertTask(savedTask); err != nil {
-				return err
+				return nil, err
 			}
 			mutated = true
 		} else if curTask.CanonicalGoal != decl.Goal {
@@ -904,7 +963,7 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 			savedTask.OccurredAtUS = nowUS
 			savedTask.PayloadJSON = string(payloadBytes)
 			if err := tx.UpsertTask(savedTask); err != nil {
-				return err
+				return nil, err
 			}
 			mutated = true
 		} else {
@@ -914,37 +973,6 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 		var savedStream *store.Workstream
 		if len(missingStream) == 0 && decl.Workstream != nil {
 			wsDecl := decl.Workstream
-			if curStream != nil && curStream.TaskID != savedTask.TaskID {
-				out = invalidWA("invalid_workstream_target")
-				return nil
-			}
-			if wsDecl.ParentWorkstreamID != nil {
-				parentWS, pErr := revGetCurrentWorkstream(tx, *wsDecl.ParentWorkstreamID)
-				if pErr != nil || parentWS.TaskID != savedTask.TaskID {
-					out = invalidWA("invalid_workstream_target")
-					return nil
-				}
-			}
-			var prevRevStr string
-			if curStream != nil {
-				prevRevStr = curStream.RevisionID
-			}
-			var expRevStr string
-			if wsDecl.ExpectedRevision != nil {
-				expRevStr = wsDecl.ExpectedRevision.String()
-			}
-			if prevRevStr != expRevStr {
-				if curTask != nil {
-					out = revWorkConflictOutcome(curTask, curStream)
-					return nil
-				}
-				out = invalidWA("invalid_workstream_target")
-				return nil
-			}
-			if err := wsDecl.PhaseContract.Validate(); err != nil {
-				out = invalidWA("invalid_workstream")
-				return nil
-			}
 			wsRev := model.NewRevisionID()
 			wsPayloadBytes, _ := codec.MarshalCanonical(map[string]any{
 				"workstream_id":                wsDecl.WorkstreamID.String(),
@@ -969,7 +997,7 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 				PayloadJSON:  string(wsPayloadBytes),
 			}
 			if err := tx.UpsertWorkstream(wsRow); err != nil {
-				return err
+				return nil, err
 			}
 			savedStream = &wsRow
 			mutated = true
@@ -985,14 +1013,13 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 			"outcome":          outcomeLabel,
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
-		out = revWorkResultOutcome(&savedTask, savedStream, missingStream, outcomeLabel)
+		out := revWorkResultOutcome(&savedTask, savedStream, missingStream, outcomeLabel)
 		out.ObservationRef = obsID.String()
 		out.AuditRef = auditID
-		return nil
+		return out, nil
 	})
-	return out, err
 }
 
 func revMissingStreamFields(ws *revWorkstreamDecl) []string {
