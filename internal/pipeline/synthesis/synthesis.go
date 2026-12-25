@@ -1213,19 +1213,36 @@ func persistDigestTx(tx *store.Tx, digest model.SemanticDigest, occurredAtUS int
 		return err
 	}
 
+	if digest.Status == model.DigestStatusRejectedInvalid {
+		return nil
+	}
+
 	// Index semantic_digest in search_docs for FTS5 and SQ8 vector backfill.
+	// Matches Rust derive.rs:554,748-757,1012-1015: immutable digests normalize
+	// to lifecycle="active", epistemic="derived", authority="agent_inferred",
+	// and time_domain="event_time" when occurredAtUS > 0.
 	digID := digest.SemanticDigestID.String()
+	srcKind := "object_projection"
 	objKind := "semantic_digest"
 	cur := "current"
-	lifecycle := "terminal"
+	lifecycle := "active"
+	epistemic := "derived"
+	authority := "agent_inferred"
+	timeDomain := "none"
+	if occurredAtUS > 0 {
+		timeDomain = "event_time"
+	}
 	_, err = tx.UpsertSearchDoc(store.SearchDoc{
 		DocID:                 digID,
 		RowVariant:            "object",
 		CandidateID:           &digID,
 		SourceRef:             &digID,
+		SourceKind:            &srcKind,
 		ObjectKind:            &objKind,
 		Currentness:           &cur,
 		Lifecycle:             &lifecycle,
+		Epistemic:             &epistemic,
+		Authority:             &authority,
 		InstructionAuthority:  string(model.InstructionAuthorityNone),
 		TaskID:                taskID,
 		RepositoryID:          repoID,
@@ -1233,7 +1250,7 @@ func persistDigestTx(tx *store.Tx, digest model.SemanticDigest, occurredAtUS int
 		EventTimeUS:           occurredAtUS,
 		RecordedAtUS:          occurredAtUS,
 		SourceSequence:        int64(digest.ToWatermark),
-		TimeDomain:            "source_sequence",
+		TimeDomain:            timeDomain,
 		RetrievalCompleteness: "complete",
 		Text:                  buildDigestSearchText(digest),
 	})
