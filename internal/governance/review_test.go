@@ -1,0 +1,1502 @@
+package governance
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"evertrace/internal/codec"
+	"evertrace/internal/model"
+	"evertrace/internal/store"
+)
+
+func TestReadInboxOrderingAndFailedJob(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	obs1 := revTestObs(0x51)
+	obs2 := revTestObs(0x52)
+	obs3 := revTestObs(0x53)
+
+	// 1. Submit an explicit_add proposal (agent_claimed) first (lower seq).
+	addDraft := env.atomDraft(model.AtomKindConstraint, env.repoScope(), "demo-repo: build", "requires", "Explicit add item.", obs1)
+	addSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &addDraft}},
+		EvidenceRefs:     []string{obs1.String()},
+		SourceCohortRefs: []string{obs1.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Submit a non-explicit_add proposal (user_asserted) later (higher seq).
+	regDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "db", "uses", "Regular item.", obs2)
+	regDraft.Provenance = codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceUserAsserted}
+	regSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &regDraft}},
+		EvidenceRefs:     []string{obs2.String()},
+		SourceCohortRefs: []string{obs2.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByUser,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Submit a second explicit_add proposal even later (highest seq) + attach a failed job to regSub!
+	addDraft2 := env.atomDraft(model.AtomKindFailure, env.repoScope(), "demo-repo: ci", "warns", "Second explicit add.", obs3)
+	addSub2, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &addDraft2}},
+		EvidenceRefs:     []string{obs3.String()},
+		SourceCohortRefs: []string{obs3.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertJob(store.Job{
+			JobID:             model.NewJobID().String(),
+			IdempotencyKey:    "fail-job:" + regSub.Proposal.ProposalRevisionID.String(),
+			Kind:              "validation_v1",
+			TargetRevision:    regSub.Proposal.ProposalRevisionID.String(),
+			TargetWatermark:   tx.Seq(),
+			TargetGeneration:  1,
+			AlgorithmRevision: "v1",
+			State:             "failed",
+			Attempt:           1,
+			ConfigHash:        revTestHash(0xcc),
+			BudgetJSON:        `{}`,
+			OccurredAtUS:      env.clock.Add(100),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	inbox, err := env.svc.ReadInbox(ctx, InboxQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbox.Items) != 3 {
+		t.Fatalf("expected 3 pending items, got %d", len(inbox.Items))
+	}
+	if !inbox.HasFailedJob {
+		t.Fatalf("expected inbox.HasFailedJob=true")
+	}
+	// Both explicit_add items pinned first (newest-first: addSub2 then addSub), followed by regSub!
+	if inbox.Items[0].Proposal.ProposalID != addSub2.Proposal.ProposalID || !inbox.Items[0].ExplicitAdd {
+		t.Fatalf("items[0] expected addSub2 (explicit_add), got %+v", inbox.Items[0])
+	}
+	if inbox.Items[1].Proposal.ProposalID != addSub.Proposal.ProposalID || !inbox.Items[1].ExplicitAdd {
+		t.Fatalf("items[1] expected addSub (explicit_add), got %+v", inbox.Items[1])
+	}
+	if inbox.Items[2].Proposal.ProposalID != regSub.Proposal.ProposalID || inbox.Items[2].ExplicitAdd {
+		t.Fatalf("items[2] expected regSub, got %+v", inbox.Items[2])
+	}
+}
+
+func TestAcceptAtomAndProcedureLifecycleWithAuditAndNoSyntheticReceipt(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0x61)
+
+	// 1. Atom Create + verify governance_audit_events written AND zero source_records created!
+	atom, prop := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindConstraint, env.repoScope(), "go", "requires", "Use GOTOOLCHAIN=local.", obs))
+	if atom.Authority != model.AuthorityUserExplicit || atom.UserAuthorizationProvenance == nil || atom.UserAuthorizationProvenance.Mode != model.UserAuthWebAcceptance {
+		t.Fatalf("unexpected accepted atom authority: %+v", atom)
+	}
+	if prop.Status != model.ProposalStatusAccepted {
+		t.Fatalf("expected accepted proposal, got %s", prop.Status)
+	}
+
+	var srcCount, auditCount int64
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		s1, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM source_records`)
+		if err != nil {
+			return err
+		}
+		defer s1.Close()
+		s1.Step()
+		srcCount = s1.ColumnInt64(0)
+
+		s2, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM governance_audit_events WHERE action = 'accept'`)
+		if err != nil {
+			return err
+		}
+		defer s2.Close()
+		s2.Step()
+		auditCount = s2.ColumnInt64(0)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if srcCount != 0 {
+		t.Fatalf("Web acceptance must NOT write synthetic source_records, got %d", srcCount)
+	}
+	if auditCount != 1 {
+		t.Fatalf("expected 1 governance_audit_events row, got %d", auditCount)
+	}
+
+	// 2. Atom Deprecate + cascade competing Replace proposal on same base!
+	targetID := model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: atom.AtomID}
+	baseRev := atom.RevisionID
+
+	compDraft := env.atomDraft(model.AtomKindConstraint, env.repoScope(), "go", "requires", "Competing replacement.", obs)
+	compSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		TargetID:         &targetID,
+		BaseRevisionID:   &baseRev,
+		Operation:        model.ProposalOpReplace,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpReplace, Draft: &compDraft}},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	depSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		TargetID:         &targetID,
+		BaseRevisionID:   &baseRev,
+		Operation:        model.ProposalOpDeprecate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpDeprecate, Reason: "Superseded policy"}},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	depView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         depSub.Proposal.ProposalID,
+		ExpectedRevisionID: depSub.Proposal.ProposalRevisionID,
+	})
+	if err != nil || !depView.WebAcceptAvailable {
+		t.Fatalf("depView failed: %+v err=%v", depView, err)
+	}
+	depRes, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   depView.Frontier,
+		ProposalID:         depSub.Proposal.ProposalID,
+		ExpectedRevisionID: depSub.Proposal.ProposalRevisionID,
+		ExpectedDigest:     depView.ConfirmationDigest,
+	})
+	if err != nil || depRes.Status != ReviewStatusApplied {
+		t.Fatalf("deprecate accept failed: %+v err=%v", depRes, err)
+	}
+
+	// Verify atom is deprecated AND competing proposal was cascaded to superseded!
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		curA, _, err := revGetCurrentAtom(rx, atom.AtomID)
+		if err != nil {
+			return err
+		}
+		if curA.LifecycleStatus != model.AtomLifecycleDeprecated {
+			t.Fatalf("expected deprecated atom, got %s", curA.LifecycleStatus)
+		}
+		compCur, _, err := revGetCurrentProposal(rx, compSub.Proposal.ProposalID)
+		if err != nil {
+			return err
+		}
+		if compCur.Status != model.ProposalStatusSuperseded || compCur.ReviewReason == nil || *compCur.ReviewReason != "base_revision_changed" {
+			t.Fatalf("expected competing proposal cascaded to superseded(base_revision_changed), got %+v", compCur)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Procedure Create + Replace + Deprecate (no-draft)!
+	proc, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Deploy flow", "Standard deploy", nil, obs.String()))
+	if proc.PublicationState != model.ProcedureActiveProbationary || proc.Revision.RevisionGeneration != 1 {
+		t.Fatalf("unexpected procedure after create: %+v", proc)
+	}
+
+	procTarget := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: proc.Revision.ProcedureID}
+	procBase := proc.Revision.RevisionID
+	procDepSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetProcedure,
+		TargetID:         &procTarget,
+		BaseRevisionID:   &procBase,
+		Operation:        model.ProposalOpDeprecate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpDeprecate, Reason: "Obsolete workflow"}},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	procDepView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         procDepSub.Proposal.ProposalID,
+		ExpectedRevisionID: procDepSub.Proposal.ProposalRevisionID,
+	})
+	if err != nil || !procDepView.IsProcedureDeprecateNoDraft || !procDepView.WebAcceptAvailable {
+		t.Fatalf("procedure deprecate view failed: %+v err=%v", procDepView, err)
+	}
+	procDepRes, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   procDepView.Frontier,
+		ProposalID:         procDepSub.Proposal.ProposalID,
+		ExpectedRevisionID: procDepSub.Proposal.ProposalRevisionID,
+		ExpectedDigest:     procDepView.ConfirmationDigest,
+	})
+	if err != nil || procDepRes.Status != ReviewStatusApplied {
+		t.Fatalf("procedure deprecate accept failed: %+v err=%v", procDepRes, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		curP, err := revGetCurrentProcedure(rx, proc.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if curP.PublicationState != model.ProcedureSuperseded {
+			t.Fatalf("expected superseded procedure, got %s", curP.PublicationState)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMergeAcceptAtomAndProcedure(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0x62)
+
+	// --- Atom Merge ---
+	a1, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindFact, env.repoScope(), "db", "uses", "Uses WAL.", obs))
+	a2, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindFact, env.repoScope(), "db", "uses", "Uses busy_timeout.", obs))
+
+	mergedRefs := revNormalizeRevisions([]model.RevisionID{a1.RevisionID, a2.RevisionID})
+	mergeDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "db", "uses", "Uses SQLite WAL with busy_timeout.", obs)
+	mergeDraft.SupersedesRevisionRefs = mergedRefs
+
+	targetA := model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: a1.AtomID}
+	baseA := a1.RevisionID
+	mergeSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:     model.ProposalTargetAtom,
+		TargetID:       &targetA,
+		BaseRevisionID: &baseA,
+		Operation:      model.ProposalOpMerge,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{
+				Operation:          model.ProposalOpMerge,
+				Draft:              &mergeDraft,
+				MergedRevisionRefs: mergedRefs,
+			},
+		},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         mergeSub.Proposal.ProposalID,
+		ExpectedRevisionID: mergeSub.Proposal.ProposalRevisionID,
+	})
+	if err != nil || !view.MergeAndAcceptEligible || !view.WebAcceptAvailable {
+		t.Fatalf("expected atom merge eligible, got %+v err=%v", view, err)
+	}
+	acc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   view.Frontier,
+		ProposalID:         mergeSub.Proposal.ProposalID,
+		ExpectedRevisionID: mergeSub.Proposal.ProposalRevisionID,
+		ExpectedDigest:     view.ConfirmationDigest,
+	})
+	if err != nil || acc.Status != ReviewStatusApplied {
+		t.Fatalf("atom merge accept failed: %+v err=%v", acc, err)
+	}
+
+	// Verify a1 updated & active, a2 superseded!
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		cur1, _, err := revGetCurrentAtom(rx, a1.AtomID)
+		if err != nil {
+			return err
+		}
+		if cur1.LifecycleStatus != model.AtomLifecycleActive || cur1.Value.Text != "Uses SQLite WAL with busy_timeout." {
+			t.Fatalf("unexpected merged base atom: %+v", cur1)
+		}
+		cur2, _, err := revGetCurrentAtom(rx, a2.AtomID)
+		if err != nil {
+			return err
+		}
+		if cur2.LifecycleStatus != model.AtomLifecycleSuperseded {
+			t.Fatalf("expected non-base merged atom superseded, got %s", cur2.LifecycleStatus)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- Procedure Merge ---
+	p1, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Build A", "Build step A", nil, obs.String()))
+	p2, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Build B", "Build step B", nil, obs.String()))
+
+	procMergedRefs := revNormalizeRevisions([]model.RevisionID{p1.Revision.RevisionID, p2.Revision.RevisionID})
+	mergedProcDraft := env.procDraft(env.repoScope(), "Unified Build", "Merged build steps A+B", nil, obs.String())
+	targetP := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: p1.Revision.ProcedureID}
+	baseP := p1.Revision.RevisionID
+	procMergeSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:     model.ProposalTargetProcedure,
+		TargetID:       &targetP,
+		BaseRevisionID: &baseP,
+		Operation:      model.ProposalOpMerge,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{
+				Operation:          model.ProposalOpMerge,
+				Draft:              &mergedProcDraft,
+				MergedRevisionRefs: procMergedRefs,
+			},
+		},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         procMergeSub.Proposal.ProposalID,
+		ExpectedRevisionID: procMergeSub.Proposal.ProposalRevisionID,
+	})
+	if err != nil || !pView.MergeAndAcceptEligible || !pView.WebAcceptAvailable {
+		t.Fatalf("expected procedure merge eligible: %+v err=%v", pView, err)
+	}
+	pAcc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   pView.Frontier,
+		ProposalID:         procMergeSub.Proposal.ProposalID,
+		ExpectedRevisionID: procMergeSub.Proposal.ProposalRevisionID,
+		ExpectedDigest:     pView.ConfirmationDigest,
+	})
+	if err != nil || pAcc.Status != ReviewStatusApplied {
+		t.Fatalf("procedure merge accept failed: %+v err=%v", pAcc, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		curP1, err := revGetCurrentProcedure(rx, p1.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if curP1.PublicationState != model.ProcedureActiveProbationary || curP1.Revision.RevisionGeneration != 2 {
+			t.Fatalf("expected merged base procedure gen 2 active_probationary, got %+v", curP1)
+		}
+		curP2, err := revGetCurrentProcedure(rx, p2.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if curP2.PublicationState != model.ProcedureSuperseded {
+			t.Fatalf("expected merged secondary procedure superseded, got %s", curP2.PublicationState)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- Merge Eligibility Rejection when an input scope is inaccessible ---
+	deniedEnv := newRevTestEnv(t)
+	deniedWt := deniedEnv.wtScope()
+	deniedEnv.svc.access = revTestDenyScopeChecker{denied: deniedWt}
+	da1, _ := deniedEnv.submitAndAcceptAtom(deniedEnv.atomDraft(model.AtomKindFact, deniedEnv.repoScope(), "m", "is", "Repo fact.", obs))
+	// Seed a second active atom in denied worktree scope directly so merge spans repo + denied worktree.
+	da2 := revTestUserWebAtom(t, model.AtomKindFact, model.EpistemicUnverified, deniedWt, "m", "is", "Denied worktree fact.", nil, nil)
+	if err := deniedEnv.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return revUpsertAtomModel(tx, da2, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deniedRefs := revNormalizeRevisions([]model.RevisionID{da1.RevisionID, da2.RevisionID})
+	deniedDraft := deniedEnv.atomDraft(model.AtomKindFact, deniedEnv.repoScope(), "m", "is", "Merged denied.", obs)
+	deniedDraft.SupersedesRevisionRefs = deniedRefs
+	deniedTarget := model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: da1.AtomID}
+	deniedBase := da1.RevisionID
+	deniedSub, err := deniedEnv.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:     model.ProposalTargetAtom,
+		TargetID:       &deniedTarget,
+		BaseRevisionID: &deniedBase,
+		Operation:      model.ProposalOpMerge,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{
+				Operation:          model.ProposalOpMerge,
+				Draft:              &deniedDraft,
+				MergedRevisionRefs: deniedRefs,
+			},
+		},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deniedView, err := deniedEnv.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         deniedSub.Proposal.ProposalID,
+		ExpectedRevisionID: deniedSub.Proposal.ProposalRevisionID,
+	})
+	if err != nil || deniedView.MergeAndAcceptEligible || deniedView.WebAcceptAvailable {
+		t.Fatalf("merge with inaccessible input must be ineligible: %+v err=%v", deniedView, err)
+	}
+}
+
+type revTestDenyScopeChecker struct{ denied model.Scope }
+
+func (c revTestDenyScopeChecker) CanAccessRepository(_ context.Context, _ model.RepositoryID) (bool, error) {
+	return true, nil
+}
+
+func (c revTestDenyScopeChecker) CanAccessScope(_ context.Context, sc model.Scope) (bool, error) {
+	return sc != c.denied, nil
+}
+
+func TestPreviewAndEditAndAccept(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0x63)
+
+	// 1. Atom Preview + Edit-and-Accept preserves scope, provenance, conditions, evidence!
+	draft := env.atomDraft(model.AtomKindConstraint, env.wtScope(), "build", "requires", "Run tests.", obs)
+	draft.ApplicabilityExpr = model.ApplicabilityConstraint(model.ConstraintEq(model.FieldToolchain, model.TextValue("go")))
+	sub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft}},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	obj := "go-v2"
+	edit := model.WebAtomEdit{
+		Text:      "Always run go test -race on go-v2.",
+		Subject:   "build",
+		Predicate: "requires",
+		Object:    &obj,
+	}
+	preview, err := env.svc.PreviewAtomEdit(ctx, AtomEditPreviewReq{
+		ProposalID:         sub.Proposal.ProposalID,
+		ExpectedRevisionID: sub.Proposal.ProposalRevisionID,
+		Edit:               edit,
+	})
+	if err != nil || preview == nil || preview.EditedAtomDraft == nil {
+		t.Fatalf("PreviewAtomEdit failed: %+v err=%v", preview, err)
+	}
+	if preview.EditedAtomDraft.Scope != env.wtScope() || !preview.EditedAtomDraft.ApplicabilityExpr.Equal(draft.ApplicabilityExpr) {
+		t.Fatalf("edit preview must preserve scope and applicability_expr: %+v", preview.EditedAtomDraft)
+	}
+
+	acc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   preview.Frontier,
+		ProposalID:         sub.Proposal.ProposalID,
+		ExpectedRevisionID: sub.Proposal.ProposalRevisionID,
+		ExpectedDigest:     preview.ConfirmationDigest,
+		AtomEdit:           &edit,
+	})
+	if err != nil || acc.Status != ReviewStatusApplied {
+		t.Fatalf("Edit-and-Accept failed: %+v err=%v", acc, err)
+	}
+
+	// Verify original proposal superseded with "human_edit_superseded" & edited atom materialized with preserved scope/provenance!
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		orig, _, err := revGetCurrentProposal(rx, sub.Proposal.ProposalID)
+		if err != nil {
+			return err
+		}
+		if orig.Status != model.ProposalStatusSuperseded || orig.ReviewReason == nil || *orig.ReviewReason != "human_edit_superseded" {
+			t.Fatalf("original proposal must be superseded(human_edit_superseded), got %+v", orig)
+		}
+		editedPropRev, _ := model.ParseRevisionID(acc.CurrentRevisionRef)
+		editedProp, _, _, err := revGetProposalByRevision(rx, editedPropRev)
+		if err != nil {
+			return err
+		}
+		if editedProp.CreatedBy != model.ProposalCreatedByUser || editedProp.Status != model.ProposalStatusAccepted {
+			t.Fatalf("edited proposal must be user-created and accepted: %+v", editedProp)
+		}
+		atom, _, err := revGetCurrentAtom(rx, editedProp.Acceptance.AcceptedTarget.AtomID)
+		if err != nil {
+			return err
+		}
+		if atom.Scope != env.wtScope() || !atom.ApplicabilityExpr.Equal(draft.ApplicabilityExpr) ||
+			!slices.Contains(atom.SourceObservationRefs, obs) || atom.Value.Text != edit.Text {
+			t.Fatalf("materialized edited atom lost scope/conditions/provenance: %+v", atom)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Procedure Preview rejects stage modification when StageAlignment != nil!
+	procDraft := env.procDraft(env.repoScope(), "Aligned Proc", "Has stage alignment", nil, obs.String())
+	stepAlign := model.ProcedureStepAlignment{
+		Entry:     model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+		Progress:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+		Completed: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+	}
+	procDraft.StageAlignment = &model.ProcedureStageAlignment{
+		Main:     codec.NonNilSlice[model.ProcedureStepAlignment]{stepAlign, stepAlign},
+		Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
+	}
+	pSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetProcedure,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &procDraft}},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, badStageErr := env.svc.PreviewProcedureEdit(ctx, ProcedureEditPreviewReq{
+		ProposalID:         pSub.Proposal.ProposalID,
+		ExpectedRevisionID: pSub.Proposal.ProposalRevisionID,
+		Edit: model.WebProcedureEdit{
+			Title:   "Aligned Proc Edited",
+			Summary: procDraft.Summary,
+			Stages:  []string{"Changed stage!"},
+			Done:    procDraft.Done,
+		},
+	})
+	if badStageErr == nil {
+		t.Fatalf("expected error when editing stages with stage_alignment set")
+	}
+}
+
+func TestDisposeRejectAndDeferAllWaitingReasons(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	reasons := []model.ProposalWaitingOn{
+		model.WaitingOnNewEvidence,
+		model.WaitingOnTargetRevisionChange,
+		model.WaitingOnObjectiveVerifier,
+		model.WaitingOnConflictResolution,
+		model.WaitingOnManualReview,
+	}
+	for i, w := range reasons {
+		obs := revTestObs(byte(0x70 + i))
+		draft := env.atomDraft(model.AtomKindFact, env.repoScope(), "defer_test", "is", "Defer case "+string(w), obs)
+		sub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:       model.ProposalTargetAtom,
+			Operation:        model.ProposalOpCreate,
+			Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft}},
+			EvidenceRefs:     []string{obs.String()},
+			SourceCohortRefs: []string{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID:         sub.Proposal.ProposalID,
+			ExpectedRevisionID: sub.Proposal.ProposalRevisionID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiting := w
+		res, err := env.svc.DisposeProposal(ctx, DisposeProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   view.Frontier,
+			ProposalID:         sub.Proposal.ProposalID,
+			ExpectedRevisionID: sub.Proposal.ProposalRevisionID,
+			ExpectedDigest:     view.ConfirmationDigest,
+			WaitingOn:          &waiting,
+		})
+		if err != nil || res.Status != ReviewStatusApplied {
+			t.Fatalf("defer(%s) failed: %+v err=%v", w, res, err)
+		}
+	}
+
+	// Reject activates permanent suppression_key!
+	obsRej := revTestObs(0x7f)
+	rejDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "rej", "is", "Rejected claim.", obsRej)
+	rejReq := SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &rejDraft}},
+		EvidenceRefs:     []string{obsRej.String()},
+		SourceCohortRefs: []string{obsRej.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	}
+	sub, err := env.svc.SubmitProposal(ctx, rejReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         sub.Proposal.ProposalID,
+		ExpectedRevisionID: sub.Proposal.ProposalRevisionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejRes, err := env.svc.DisposeProposal(ctx, DisposeProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   view.Frontier,
+		ProposalID:         sub.Proposal.ProposalID,
+		ExpectedRevisionID: sub.Proposal.ProposalRevisionID,
+		ExpectedDigest:     view.ConfirmationDigest,
+		WaitingOn:          nil,
+	})
+	if err != nil || rejRes.Status != ReviewStatusApplied {
+		t.Fatalf("reject failed: %+v err=%v", rejRes, err)
+	}
+	reSub, err := env.svc.SubmitProposal(ctx, rejReq)
+	if err != nil || reSub.Kind != SubmitOutcomeNoDelta {
+		t.Fatalf("rejected proposal must remain permanently suppressed: %+v err=%v", reSub, err)
+	}
+}
+
+func TestMaxFrontierRetriesAndBackgroundTicks(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	// Case A: Background ticks advance frontier BEFORE AcceptProposal starts -> succeeds on attempt 0!
+	obsA := revTestObs(0x81)
+	dA := env.atomDraft(model.AtomKindFact, env.repoScope(), "tick", "case", "Pre-commit ticks.", obsA)
+	subA, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &dA}},
+		EvidenceRefs:     []string{obsA.String()},
+		SourceCohortRefs: []string{obsA.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewA, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         subA.Proposal.ProposalID,
+		ExpectedRevisionID: subA.Proposal.ProposalRevisionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance frontier with 5 unrelated background ticks!
+	for range 5 {
+		env.bumpBackgroundTick()
+	}
+	recheckReview, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         subA.Proposal.ProposalID,
+		ExpectedRevisionID: subA.Proposal.ProposalRevisionID,
+		ExpectedFrontier:   viewA.Frontier,
+		ExpectedDigest:     viewA.ConfirmationDigest,
+	})
+	if err != nil || recheckReview.Conflict || !recheckReview.WebAcceptAvailable {
+		t.Fatalf("ReadProposalReview must tolerate unrelated background ticks: %+v err=%v", recheckReview, err)
+	}
+	rechecked, err := env.svc.RecheckProposal(ctx, RecheckProposalReq{
+		ProposalID:         subA.Proposal.ProposalID,
+		ExpectedRevisionID: subA.Proposal.ProposalRevisionID,
+	})
+	if err != nil || rechecked.Conflict || !rechecked.WebAcceptAvailable || rechecked.Frontier <= viewA.Frontier {
+		t.Fatalf("RecheckProposal must advance to latest frontier: %+v err=%v", rechecked, err)
+	}
+	accA, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   viewA.Frontier,
+		ProposalID:         subA.Proposal.ProposalID,
+		ExpectedRevisionID: subA.Proposal.ProposalRevisionID,
+		ExpectedDigest:     viewA.ConfirmationDigest,
+	})
+	if err != nil || accA.Status != ReviewStatusApplied {
+		t.Fatalf("AcceptProposal must tolerate pre-commit background ticks: %+v err=%v", accA, err)
+	}
+
+	// Case B: 2 concurrent background ticks racing between read & write -> succeeds on 3rd attempt (MaxFrontierRetries=3)!
+	obsB := revTestObs(0x82)
+	dB := env.atomDraft(model.AtomKindFact, env.repoScope(), "tick", "case", "Retry 2 succeeds on 3rd.", obsB)
+	subB, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &dB}},
+		EvidenceRefs:     []string{obsB.String()},
+		SourceCohortRefs: []string{obsB.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewB, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         subB.Proposal.ProposalID,
+		ExpectedRevisionID: subB.Proposal.ProposalRevisionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attemptsB int
+	env.svc.revBeforeCommitHook = func(attempt int) {
+		attemptsB = attempt + 1
+		if attempt < 2 {
+			env.bumpBackgroundTick()
+		}
+	}
+	accB, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   viewB.Frontier,
+		ProposalID:         subB.Proposal.ProposalID,
+		ExpectedRevisionID: subB.Proposal.ProposalRevisionID,
+		ExpectedDigest:     viewB.ConfirmationDigest,
+	})
+	env.svc.revBeforeCommitHook = nil
+	if err != nil || accB.Status != ReviewStatusApplied || attemptsB != 3 {
+		t.Fatalf("expected success on 3rd attempt (MaxFrontierRetries=3), got acc=%+v attempts=%d err=%v", accB, attemptsB, err)
+	}
+
+	// Case C: 3 consecutive concurrent writes exhaust MaxFrontierRetries=3 -> Conflict!
+	obsC := revTestObs(0x83)
+	dC := env.atomDraft(model.AtomKindFact, env.repoScope(), "tick", "case", "Exhaust 3 retries.", obsC)
+	subC, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &dC}},
+		EvidenceRefs:     []string{obsC.String()},
+		SourceCohortRefs: []string{obsC.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewC, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         subC.Proposal.ProposalID,
+		ExpectedRevisionID: subC.Proposal.ProposalRevisionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attemptsC int
+	env.svc.revBeforeCommitHook = func(attempt int) {
+		attemptsC = attempt + 1
+		env.bumpBackgroundTick()
+	}
+	accC, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   viewC.Frontier,
+		ProposalID:         subC.Proposal.ProposalID,
+		ExpectedRevisionID: subC.Proposal.ProposalRevisionID,
+		ExpectedDigest:     viewC.ConfirmationDigest,
+	})
+	env.svc.revBeforeCommitHook = nil
+	if err != nil || accC.Status != ReviewStatusConflict || attemptsC != MaxFrontierRetries {
+		t.Fatalf("expected conflict after %d retries, got acc=%+v attempts=%d err=%v", MaxFrontierRetries, accC, attemptsC, err)
+	}
+
+	// Case D: DisposeProposal also retries up to MaxFrontierRetries=3 on concurrent background ticks!
+	var attemptsD int
+	env.svc.revBeforeCommitHook = func(attempt int) {
+		attemptsD = attempt + 1
+		if attempt < 2 {
+			env.bumpBackgroundTick()
+		}
+	}
+	dispC, err := env.svc.DisposeProposal(ctx, DisposeProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   viewC.Frontier,
+		ProposalID:         subC.Proposal.ProposalID,
+		ExpectedRevisionID: subC.Proposal.ProposalRevisionID,
+		ExpectedDigest:     viewC.ConfirmationDigest,
+	})
+	env.svc.revBeforeCommitHook = nil
+	if err != nil || dispC.Status != ReviewStatusApplied || attemptsD != 3 {
+		t.Fatalf("DisposeProposal expected success on 3rd attempt, got res=%+v attempts=%d err=%v", dispC, attemptsD, err)
+	}
+}
+
+func TestRequestIDIdempotencyForAcceptAndDispose(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs1 := revTestObs(0x88)
+	obs2 := revTestObs(0x89)
+
+	// Accept idempotency
+	d1 := env.atomDraft(model.AtomKindFact, env.repoScope(), "idem", "is", "Idempotent accept.", obs1)
+	sub1, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d1}},
+		EvidenceRefs:     []string{obs1.String()},
+		SourceCohortRefs: []string{obs1.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         sub1.Proposal.ProposalID,
+		ExpectedRevisionID: sub1.Proposal.ProposalRevisionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqID1 := model.NewRequestID()
+	accReq := AcceptProposalReq{
+		RequestID:          reqID1,
+		ReviewedFrontier:   v1.Frontier,
+		ProposalID:         sub1.Proposal.ProposalID,
+		ExpectedRevisionID: sub1.Proposal.ProposalRevisionID,
+		ExpectedDigest:     v1.ConfirmationDigest,
+	}
+	first, err := env.svc.AcceptProposal(ctx, accReq)
+	if err != nil || first.Status != ReviewStatusApplied {
+		t.Fatalf("first accept failed: %+v err=%v", first, err)
+	}
+	replay, err := env.svc.AcceptProposal(ctx, accReq)
+	if err != nil || replay.Status != ReviewStatusNoDelta || replay.CurrentRevisionRef != first.CurrentRevisionRef || replay.AuditEventRef != first.AuditEventRef {
+		t.Fatalf("accept replay failed: %+v err=%v", replay, err)
+	}
+
+	// Reusing reqID1 for a different proposal returns idempotency_conflict!
+	d2 := env.atomDraft(model.AtomKindFact, env.repoScope(), "idem", "is", "Second proposal.", obs2)
+	sub2, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d2}},
+		EvidenceRefs:     []string{obs2.String()},
+		SourceCohortRefs: []string{obs2.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         sub2.Proposal.ProposalID,
+		ExpectedRevisionID: sub2.Proposal.ProposalRevisionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badReplay, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          reqID1,
+		ReviewedFrontier:   v2.Frontier,
+		ProposalID:         sub2.Proposal.ProposalID,
+		ExpectedRevisionID: sub2.Proposal.ProposalRevisionID,
+		ExpectedDigest:     v2.ConfirmationDigest,
+	})
+	if err != nil || badReplay.Status != ReviewStatusConflict || badReplay.Reason != "idempotency_conflict" {
+		t.Fatalf("expected idempotency_conflict, got %+v err=%v", badReplay, err)
+	}
+
+	// Dispose idempotency
+	reqID2 := model.NewRequestID()
+	w := model.WaitingOnManualReview
+	dispReq := DisposeProposalReq{
+		RequestID:          reqID2,
+		ReviewedFrontier:   v2.Frontier,
+		ProposalID:         sub2.Proposal.ProposalID,
+		ExpectedRevisionID: sub2.Proposal.ProposalRevisionID,
+		ExpectedDigest:     v2.ConfirmationDigest,
+		WaitingOn:          &w,
+	}
+	dFirst, err := env.svc.DisposeProposal(ctx, dispReq)
+	if err != nil || dFirst.Status != ReviewStatusApplied {
+		t.Fatalf("first dispose failed: %+v err=%v", dFirst, err)
+	}
+	dReplay, err := env.svc.DisposeProposal(ctx, dispReq)
+	if err != nil || dReplay.Status != ReviewStatusNoDelta || dReplay.CurrentRevisionRef != dFirst.CurrentRevisionRef {
+		t.Fatalf("dispose replay failed: %+v err=%v", dReplay, err)
+	}
+}
+
+func TestCoreMembershipsAndSupportContractsFanout(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0x91)
+
+	// 1. Create two conflicting local normative atoms in same repo core scope.
+	a1, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindConstraint, env.repoScope(), "deploy", "uses", "Deploy strategy A.", obs))
+	a2, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindConstraint, env.repoScope(), "deploy", "uses", "Deploy strategy B.", obs))
+
+	// 2. Create a Global Atom and a Global Procedure supported by a1, PLUS a
+	// second Global Procedure backed by TWO supports (a1, a3) to verify support_restored!
+	a3, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindFact, env.repoScope(), "deploy", "verified", "Surviving support atom a3.", obs))
+
+	globalAtomDraft := env.atomDraft(model.AtomKindConstraint, model.GlobalScope(), "global_deploy", "requires", "Global rule backed by a1.", obs)
+	globalAtomDraft.SupportsRevisionRefs = []model.RevisionID{a1.RevisionID}
+	globalAtom, _ := env.submitAndAcceptAtom(globalAtomDraft)
+
+	globalProc, _ := env.submitAndAcceptProcedure(env.procDraft(model.GlobalScope(), "Global Deploy", "Backed by a1", []model.RevisionID{a1.RevisionID}, obs.String()))
+	if globalProc.PublicationState != model.ProcedureActiveProbationary {
+		t.Fatalf("expected global procedure active_probationary, got %s", globalProc.PublicationState)
+	}
+
+	globalProcRedundant, _ := env.submitAndAcceptProcedure(env.procDraft(model.GlobalScope(), "Global Deploy Redundant", "Backed by a1 and a3", []model.RevisionID{a1.RevisionID, a3.RevisionID}, obs.String()))
+	if globalProcRedundant.PublicationState != model.ProcedureActiveProbationary {
+		t.Fatalf("expected redundant global procedure active_probationary, got %s", globalProcRedundant.PublicationState)
+	}
+
+	// 3. Create Core Membership for a1!
+	repoCoreScope := model.CoreScopeIdentity{Kind: model.ScopeRepository, RepositoryID: env.repoID}
+	coreCreateSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetCoreMembership,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetCoreMembership,
+			CoreMembership: &model.CoreMembershipProposalPayload{
+				Action:         model.CoreActionCreate,
+				AtomRevisionID: a1.RevisionID,
+				ScopeIdentity:  repoCoreScope,
+			},
+		},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         coreCreateSub.Proposal.ProposalID,
+		ExpectedRevisionID: coreCreateSub.Proposal.ProposalRevisionID,
+	})
+	if err != nil || !ccView.WebAcceptAvailable {
+		t.Fatalf("core create review failed: %+v err=%v", ccView, err)
+	}
+	ccAcc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   ccView.Frontier,
+		ProposalID:         coreCreateSub.Proposal.ProposalID,
+		ExpectedRevisionID: coreCreateSub.Proposal.ProposalRevisionID,
+		ExpectedDigest:     ccView.ConfirmationDigest,
+	})
+	if err != nil || ccAcc.Status != ReviewStatusApplied {
+		t.Fatalf("core create accept failed: %+v err=%v", ccAcc, err)
+	}
+
+	var cm1 ReviewCoreMembership
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		members, err := revListCurrentCoreMemberships(rx)
+		if err != nil {
+			return err
+		}
+		if len(members) != 1 || !members[0].Active || members[0].AtomRevisionID != a1.RevisionID {
+			t.Fatalf("unexpected core memberships: %+v", members)
+		}
+		cm1 = members[0]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Replace Core Membership a1 -> a2!
+	// This MUST withdraw a1, replace membership to a2, fan out dependent support_contracts -> revalidation_pending,
+	// AND place globalProc into review_hold!
+	cmTarget := model.ProposalTargetID{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: cm1.CoreMembershipID}
+	cmBase := cm1.MembershipRevisionID
+	coreRepSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:     model.ProposalTargetCoreMembership,
+		TargetID:       &cmTarget,
+		BaseRevisionID: &cmBase,
+		Operation:      model.ProposalOpReplace,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetCoreMembership,
+			CoreMembership: &model.CoreMembershipProposalPayload{
+				Action:                    model.CoreActionReplace,
+				CurrentAtomRevisionID:     a1.RevisionID,
+				ReplacementAtomRevisionID: a2.RevisionID,
+				ScopeIdentity:             repoCoreScope,
+				Reason:                    "Switch to strategy B",
+			},
+		},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         coreRepSub.Proposal.ProposalID,
+		ExpectedRevisionID: coreRepSub.Proposal.ProposalRevisionID,
+	})
+	if err != nil || !crView.WebAcceptAvailable {
+		t.Fatalf("core replace review failed: %+v err=%v", crView, err)
+	}
+	crAcc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   crView.Frontier,
+		ProposalID:         coreRepSub.Proposal.ProposalID,
+		ExpectedRevisionID: coreRepSub.Proposal.ProposalRevisionID,
+		ExpectedDigest:     crView.ConfirmationDigest,
+	})
+	if err != nil || crAcc.Status != ReviewStatusApplied {
+		t.Fatalf("core replace accept failed: %+v err=%v", crAcc, err)
+	}
+
+	var globalAtomContractID, globalProcContractID, globalProcRedundantContractID model.RevisionID
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		curA1, _, err := revGetCurrentAtom(rx, a1.AtomID)
+		if err != nil {
+			return err
+		}
+		if curA1.LifecycleStatus != model.AtomLifecycleDeprecated {
+			t.Fatalf("expected old core atom a1 deprecated, got %s", curA1.LifecycleStatus)
+		}
+		curP, err := revGetCurrentProcedure(rx, globalProc.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if curP.PublicationState != model.ProcedureReviewHold {
+			t.Fatalf("expected dependent Global procedure in review_hold, got %s", curP.PublicationState)
+		}
+		curPRed, err := revGetCurrentProcedure(rx, globalProcRedundant.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if curPRed.PublicationState != model.ProcedureReviewHold {
+			t.Fatalf("expected redundant Global procedure in review_hold before reconcile, got %s", curPRed.PublicationState)
+		}
+		contracts, err := revListSupportContracts(rx)
+		if err != nil {
+			return err
+		}
+		for _, c := range contracts {
+			if c.Contract.SuccessorRevisionOrMembershipRef == globalAtom.RevisionID.String() {
+				globalAtomContractID = c.Contract.SupportContractRevisionID
+				if c.Validation == nil || c.Validation.State != SupportStateRevalidationPending {
+					t.Fatalf("expected globalAtom support contract revalidation_pending, got %+v", c.Validation)
+				}
+			}
+			if c.Contract.SuccessorRevisionOrMembershipRef == globalProc.Revision.RevisionID.String() {
+				globalProcContractID = c.Contract.SupportContractRevisionID
+				if c.Validation == nil || c.Validation.State != SupportStateRevalidationPending {
+					t.Fatalf("expected globalProc support contract revalidation_pending, got %+v", c.Validation)
+				}
+			}
+			if c.Contract.SuccessorRevisionOrMembershipRef == globalProcRedundant.Revision.RevisionID.String() {
+				globalProcRedundantContractID = c.Contract.SupportContractRevisionID
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if globalAtomContractID == "" || globalProcContractID == "" || globalProcRedundantContractID == "" {
+		t.Fatalf("expected all three global support contracts to exist")
+	}
+
+	// 5. ReconcileSupportContract: a1-only contracts become insufficient, while (a1, a3)
+	// stays valid (degraded) and restores globalProcRedundant from review_hold -> active_probationary!
+	valAtom, err := env.svc.ReconcileSupportContract(ctx, globalAtomContractID)
+	if err != nil || valAtom.State != SupportStateInsufficient {
+		t.Fatalf("expected SupportStateInsufficient after a1 withdrawn, got %+v err=%v", valAtom, err)
+	}
+	valProc, err := env.svc.ReconcileSupportContract(ctx, globalProcContractID)
+	if err != nil || valProc.State != SupportStateInsufficient {
+		t.Fatalf("expected proc SupportStateInsufficient, got %+v err=%v", valProc, err)
+	}
+	valRed, err := env.svc.ReconcileSupportContract(ctx, globalProcRedundantContractID)
+	if err != nil || valRed.State != SupportStateValid || !valRed.ProvenanceDegraded {
+		t.Fatalf("expected redundant proc SupportStateValid(degraded), got %+v err=%v", valRed, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		curPRed, err := revGetCurrentProcedure(rx, globalProcRedundant.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if curPRed.PublicationState != model.ProcedureActiveProbationary {
+			t.Fatalf("expected redundant Global procedure restored to active_probationary, got %s", curPRed.PublicationState)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Core Withdraw (CoreActionDeprecate) retires cm2 & withdraws a2!
+	var cm2 ReviewCoreMembership
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		members, err := revListCurrentCoreMemberships(rx)
+		if err != nil {
+			return err
+		}
+		cm2 = members[0]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cm2Target := model.ProposalTargetID{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: cm2.CoreMembershipID}
+	cm2Base := cm2.MembershipRevisionID
+	wdSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:     model.ProposalTargetCoreMembership,
+		TargetID:       &cm2Target,
+		BaseRevisionID: &cm2Base,
+		Operation:      model.ProposalOpDeprecate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetCoreMembership,
+			CoreMembership: &model.CoreMembershipProposalPayload{
+				Action:         model.CoreActionDeprecate,
+				AtomRevisionID: a2.RevisionID,
+				ScopeIdentity:  repoCoreScope,
+				Reason:         "Retire strategy B",
+			},
+		},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wdView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         wdSub.Proposal.ProposalID,
+		ExpectedRevisionID: wdSub.Proposal.ProposalRevisionID,
+	})
+	if err != nil || !wdView.WebAcceptAvailable {
+		t.Fatalf("core withdraw review failed: %+v err=%v", wdView, err)
+	}
+	wdAcc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   wdView.Frontier,
+		ProposalID:         wdSub.Proposal.ProposalID,
+		ExpectedRevisionID: wdSub.Proposal.ProposalRevisionID,
+		ExpectedDigest:     wdView.ConfirmationDigest,
+	})
+	if err != nil || wdAcc.Status != ReviewStatusApplied {
+		t.Fatalf("core withdraw accept failed: %+v err=%v", wdAcc, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		members, err := revListCurrentCoreMemberships(rx)
+		if err != nil {
+			return err
+		}
+		if members[0].Active {
+			t.Fatalf("expected withdrawn core membership active=false, got %+v", members[0])
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 7. Global Core DeclareConflict -> spawns ResolveConflict -> ResolveConflict(KeepCoreAtom) withdraws loser!
+	supA, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindFact, env.repoScope(), "sup", "is", "Live support atom.", obs))
+	gLeftDraft := env.atomDraft(model.AtomKindConstraint, model.GlobalScope(), "style", "requires", "Use tabs globally.", obs)
+	gLeftDraft.SupportsRevisionRefs = []model.RevisionID{supA.RevisionID}
+	gLeft, _ := env.submitAndAcceptAtom(gLeftDraft)
+
+	gRightDraft := env.atomDraft(model.AtomKindConstraint, model.GlobalScope(), "style", "requires", "Use spaces globally.", obs)
+	gRightDraft.SupportsRevisionRefs = []model.RevisionID{supA.RevisionID}
+	gRight, _ := env.submitAndAcceptAtom(gRightDraft)
+
+	leftRev, rightRev := gLeft.RevisionID, gRight.RevisionID
+	if leftRev > rightRev {
+		leftRev, rightRev = rightRev, leftRev
+	}
+	declSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetCoreMembership,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetCoreMembership,
+			CoreMembership: &model.CoreMembershipProposalPayload{
+				Action:              model.CoreActionDeclareConflict,
+				LeftAtomRevisionID:  leftRev,
+				RightAtomRevisionID: rightRev,
+				ScopeIdentity:       model.CoreScopeIdentity{Kind: model.ScopeGlobal},
+			},
+		},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	declView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         declSub.Proposal.ProposalID,
+		ExpectedRevisionID: declSub.Proposal.ProposalRevisionID,
+	})
+	if err != nil || !declView.WebAcceptAvailable || declView.CoreConflictPair == nil {
+		t.Fatalf("declare conflict review failed: %+v err=%v", declView, err)
+	}
+	declAcc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   declView.Frontier,
+		ProposalID:         declSub.Proposal.ProposalID,
+		ExpectedRevisionID: declSub.Proposal.ProposalRevisionID,
+		ExpectedDigest:     declView.ConfirmationDigest,
+	})
+	if err != nil || declAcc.Status != ReviewStatusApplied {
+		t.Fatalf("declare conflict accept failed: %+v err=%v", declAcc, err)
+	}
+
+	// Find auto-enqueued ResolveConflict proposal and resolve keeping leftRev!
+	inbox, err := env.svc.ReadInbox(ctx, InboxQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resolveProp *model.RevisionProposal
+	for i := range inbox.Items {
+		p := &inbox.Items[i].Proposal
+		if p.TargetKind == model.ProposalTargetCoreMembership &&
+			p.Payload.CoreMembership != nil &&
+			p.Payload.CoreMembership.Action == model.CoreActionResolveConflict {
+			resolveProp = p
+			break
+		}
+	}
+	if resolveProp == nil {
+		t.Fatalf("expected ResolveConflict proposal to be enqueued after DeclareConflict")
+	}
+	resView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         resolveProp.ProposalID,
+		ExpectedRevisionID: resolveProp.ProposalRevisionID,
+	})
+	if err != nil || !resView.CanKeepCoreAtom || !resView.WebAcceptAvailable {
+		t.Fatalf("resolve conflict review failed: %+v err=%v", resView, err)
+	}
+	keep := leftRev
+	resAcc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   resView.Frontier,
+		ProposalID:         resolveProp.ProposalID,
+		ExpectedRevisionID: resolveProp.ProposalRevisionID,
+		ExpectedDigest:     resView.ConfirmationDigest,
+		KeepCoreAtom:       &keep,
+	})
+	if err != nil || resAcc.Status != ReviewStatusApplied {
+		t.Fatalf("resolve conflict accept failed: %+v err=%v", resAcc, err)
+	}
+
+	// Verify loser (rightRev) is now deprecated while winner (leftRev) stays active!
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		loser, _, err := revGetAtomByRevision(rx, rightRev)
+		if err != nil {
+			return err
+		}
+		curLoser, _, err := revGetCurrentAtom(rx, loser.AtomID)
+		if err != nil {
+			return err
+		}
+		if curLoser.LifecycleStatus != model.AtomLifecycleDeprecated {
+			t.Fatalf("expected conflict loser deprecated, got %s", curLoser.LifecycleStatus)
+		}
+		winner, _, err := revGetAtomByRevision(rx, leftRev)
+		if err != nil {
+			return err
+		}
+		curWinner, _, err := revGetCurrentAtom(rx, winner.AtomID)
+		if err != nil {
+			return err
+		}
+		if curWinner.LifecycleStatus != model.AtomLifecycleActive {
+			t.Fatalf("expected conflict winner active, got %s", curWinner.LifecycleStatus)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSuspendProcedureAndNegativeEvidence(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0x95)
+
+	proc1, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Proc Suspend", "Will be suspended", nil, obs.String()))
+	suspReqID := model.NewRequestID()
+	suspRes, err := env.svc.SuspendProcedure(ctx, SuspendProcedureReq{
+		RequestID:           suspReqID,
+		ProcedureRevisionID: proc1.Revision.RevisionID,
+	})
+	if err != nil || suspRes.Status != ReviewStatusApplied {
+		t.Fatalf("SuspendProcedure failed: %+v err=%v", suspRes, err)
+	}
+	// Replay idempotency
+	suspReplay, err := env.svc.SuspendProcedure(ctx, SuspendProcedureReq{
+		RequestID:           suspReqID,
+		ProcedureRevisionID: proc1.Revision.RevisionID,
+	})
+	if err != nil || suspReplay.Status != ReviewStatusNoDelta {
+		t.Fatalf("SuspendProcedure replay failed: %+v err=%v", suspReplay, err)
+	}
+
+	// Negative evidence review: dismiss first, then confirm harm suspending proc2!
+	proc2, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Proc Negative", "Will get negative evidence", nil, obs.String()))
+	negID1 := model.NewProcedureNegativeEvidenceID()
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
+			NegativeEvidenceID:  negID1.String(),
+			ProcedureRevisionID: proc2.Revision.RevisionID.String(),
+			TaskID:              env.taskID.String(),
+			RepositoryID:        revStrPtr(env.repoID.String()),
+			Level:               "ineffective",
+			ReviewStatus:        string(model.ProcNegReviewPending),
+			PayloadJSON:         `{"note":"transient flake"}`,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dismiss keeps procedure active.
+	dismissRes, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:          model.NewRequestID(),
+		NegativeEvidenceID: negID1,
+		Decision:           NegativeDecisionDismissAttribution,
+	})
+	if err != nil || dismissRes.Status != ReviewStatusApplied {
+		t.Fatalf("dismiss negative evidence failed: %+v err=%v", dismissRes, err)
+	}
+
+	// RecordNegativeRevision opens a User-created Replace proposal linked to negative evidence!
+	revDraft := env.procDraft(env.repoScope(), "Proc Negative Fixed", "Safe updated procedure", nil, negID1.String())
+	recRes, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+		RequestID:          model.NewRequestID(),
+		NegativeEvidenceID: negID1,
+		Draft:              revDraft,
+	})
+	if err != nil || recRes.Status != ReviewStatusApplied {
+		t.Fatalf("RecordNegativeRevision failed: %+v err=%v", recRes, err)
+	}
+
+	// Confirm harm suspends proc2!
+	negID2 := model.NewProcedureNegativeEvidenceID()
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
+			NegativeEvidenceID:  negID2.String(),
+			ProcedureRevisionID: proc2.Revision.RevisionID.String(),
+			TaskID:              env.taskID.String(),
+			RepositoryID:        revStrPtr(env.repoID.String()),
+			Level:               "suspected_harm",
+			ReviewStatus:        string(model.ProcNegReviewPending),
+			PayloadJSON:         `{"note":"destructive flag"}`,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	harmReqID := model.NewRequestID()
+	harmRes, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:          harmReqID,
+		NegativeEvidenceID: negID2,
+		Decision:           NegativeDecisionConfirmHarm,
+	})
+	if err != nil || harmRes.Status != ReviewStatusApplied {
+		t.Fatalf("confirm harm failed: %+v err=%v", harmRes, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		curP, err := revGetCurrentProcedure(rx, proc2.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if curP.PublicationState != model.ProcedureSuspended {
+			t.Fatalf("expected proc2 suspended after confirm_harm, got %s", curP.PublicationState)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentReviewActionsRace(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0x9a)
+
+	d := env.atomDraft(model.AtomKindFact, env.repoScope(), "race", "is", "Concurrent accept safety.", obs)
+	sub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d}},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         sub.Proposal.ProposalID,
+		ExpectedRevisionID: sub.Proposal.ProposalRevisionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var appliedCount, noDeltaCount, conflictCount atomic.Int32
+	sharedReqID := model.NewRequestID()
+
+	var wg sync.WaitGroup
+	// 4 goroutines racing with the SAME request_id + 4 with distinct request_ids + 2 background ticks!
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			reqID := sharedReqID
+			if idx >= 4 {
+				reqID = model.NewRequestID()
+			}
+			res, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+				RequestID:          reqID,
+				ReviewedFrontier:   view.Frontier,
+				ProposalID:         sub.Proposal.ProposalID,
+				ExpectedRevisionID: sub.Proposal.ProposalRevisionID,
+				ExpectedDigest:     view.ConfirmationDigest,
+			})
+			if err != nil {
+				t.Errorf("concurrent AcceptProposal error: %v", err)
+				return
+			}
+			switch res.Status {
+			case ReviewStatusApplied:
+				appliedCount.Add(1)
+			case ReviewStatusNoDelta:
+				noDeltaCount.Add(1)
+			case ReviewStatusConflict, ReviewStatusUnavailable:
+				conflictCount.Add(1)
+			}
+		}(i)
+	}
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			env.bumpBackgroundTick()
+		}()
+	}
+	wg.Wait()
+
+	if appliedCount.Load() != 1 {
+		t.Fatalf("exactly 1 concurrent accept must apply, got applied=%d noDelta=%d conflict=%d",
+			appliedCount.Load(), noDeltaCount.Load(), conflictCount.Load())
+	}
+}
