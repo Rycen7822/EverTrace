@@ -1,11 +1,13 @@
 package search
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
 
+	"evertrace/internal/model"
 	"evertrace/internal/store"
 	"evertrace/internal/vector"
 	"github.com/ncruces/go-sqlite3"
@@ -36,6 +38,7 @@ type HardFilter struct {
 	Authority                  string
 	Lifecycle                  string
 	ObjectOnly                 bool
+	EvidenceOnly               bool
 	GlobalOnly                 bool
 	CurrentOnly                bool
 	ExcludeOpenWorkEpisodes    bool
@@ -43,7 +46,16 @@ type HardFilter struct {
 	SuppressedRefs             map[string]struct{}
 	ExcludeSuppressedDB        bool
 	EventTimeAsOf              *int64
+	EventTimeBefore            *int64
+	EventTimeAfter             *int64
 	EventTimeInterval          *[2]int64
+	SourceSeqAtMost            *uint64
+	SourceSeqBefore            *uint64
+	SourceSeqAfter             *uint64
+	ValidityAsOf               *int64
+	ValidityStartsBefore       *int64
+	ValidityStartsAfter        *int64
+	ValidityInterval           *[2]int64
 }
 
 // ToVectorScopeFilter builds the superset metadata pre-filter evaluated before
@@ -154,8 +166,14 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 	if f.GlobalOnly {
 		conds = append(conds, `s.task_id IS NULL AND s.repository_id IS NULL AND s.worktree_id IS NULL`)
 	}
+	if f.ObjectOnly && f.EvidenceOnly {
+		return nil, nil, false
+	}
 	if f.ObjectOnly {
 		conds = append(conds, `s.row_variant = 'object'`)
+	}
+	if f.EvidenceOnly {
+		conds = append(conds, `s.row_variant = 'evidence_surface'`)
 	}
 	if f.CurrentOnly {
 		conds = append(conds, `s.currentness = 'current'`)
@@ -255,16 +273,196 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 		args = append(args, ex, ex, ex, ex)
 	}
 
+	const sqlEventTimeDomain = `s.time_domain IN ('event_time', 'source_timestamp', 'event')`
 	if f.EventTimeAsOf != nil {
-		conds = append(conds, `s.time_domain = 'event_time' AND s.event_time_us <= ?`)
+		conds = append(conds, sqlEventTimeDomain+` AND s.event_time_us <= ?`)
 		args = append(args, *f.EventTimeAsOf)
 	}
+	if f.EventTimeBefore != nil {
+		conds = append(conds, sqlEventTimeDomain+` AND s.event_time_us < ?`)
+		args = append(args, *f.EventTimeBefore)
+	}
+	if f.EventTimeAfter != nil {
+		conds = append(conds, sqlEventTimeDomain+` AND s.event_time_us > ?`)
+		args = append(args, *f.EventTimeAfter)
+	}
 	if f.EventTimeInterval != nil {
-		conds = append(conds, `s.time_domain = 'event_time' AND s.event_time_us >= ? AND s.event_time_us < ?`)
+		conds = append(conds, sqlEventTimeDomain+` AND s.event_time_us >= ? AND s.event_time_us < ?`)
 		args = append(args, f.EventTimeInterval[0], f.EventTimeInterval[1])
 	}
 
+	if f.SourceSeqAtMost != nil || f.SourceSeqBefore != nil || f.SourceSeqAfter != nil {
+		if f.ObjectOnly {
+			return nil, nil, false
+		}
+		conds = append(conds, `s.row_variant = 'evidence_surface' AND s.source_sequence >= 0`)
+		if f.SourceSeqAtMost != nil && *f.SourceSeqAtMost <= math.MaxInt64 {
+			conds = append(conds, `s.source_sequence <= ?`)
+			args = append(args, int64(*f.SourceSeqAtMost))
+		}
+		if f.SourceSeqBefore != nil {
+			if *f.SourceSeqBefore == 0 {
+				return nil, nil, false
+			}
+			if *f.SourceSeqBefore <= math.MaxInt64 {
+				conds = append(conds, `s.source_sequence < ?`)
+				args = append(args, int64(*f.SourceSeqBefore))
+			}
+		}
+		if f.SourceSeqAfter != nil {
+			if *f.SourceSeqAfter >= math.MaxInt64 {
+				return nil, nil, false
+			}
+			conds = append(conds, `s.source_sequence > ?`)
+			args = append(args, int64(*f.SourceSeqAfter))
+		}
+	}
+
+	if f.ValidityAsOf != nil || f.ValidityStartsBefore != nil ||
+		f.ValidityStartsAfter != nil || f.ValidityInterval != nil {
+		if f.EvidenceOnly || !f.ObjectOnly {
+			return nil, nil, false
+		}
+		conds = append(conds, `s.row_variant = 'object' AND s.object_kind = 'atom_revision'`)
+		const (
+			sqlVFrom  = `json_extract(a.payload_json, '$.validity_interval.valid_from_us')`
+			sqlVUntil = `json_extract(a.payload_json, '$.validity_interval.valid_until_us')`
+		)
+		vConds := []string{
+			`a.revision_id = s.candidate_id`,
+			`json_valid(a.payload_json) = 1`,
+			`typeof(` + sqlVFrom + `) = 'integer'`,
+			sqlVFrom + ` >= 0`,
+			`(` + sqlVUntil + ` IS NULL OR (typeof(` + sqlVUntil + `) = 'integer' AND ` +
+				sqlVUntil + ` > ` + sqlVFrom + `))`,
+		}
+		if f.ValidityAsOf != nil {
+			vConds = append(vConds,
+				sqlVFrom+` <= ? AND (`+sqlVUntil+` IS NULL OR `+sqlVUntil+` > ?)`,
+			)
+			args = append(args, *f.ValidityAsOf, *f.ValidityAsOf)
+		}
+		if f.ValidityStartsBefore != nil {
+			vConds = append(vConds, sqlVFrom+` < ?`)
+			args = append(args, *f.ValidityStartsBefore)
+		}
+		if f.ValidityStartsAfter != nil {
+			vConds = append(vConds, sqlVFrom+` > ?`)
+			args = append(args, *f.ValidityStartsAfter)
+		}
+		if f.ValidityInterval != nil {
+			vConds = append(vConds,
+				sqlVFrom+` < ? AND (`+sqlVUntil+` IS NULL OR `+sqlVUntil+` > ?)`,
+			)
+			args = append(args, f.ValidityInterval[1], f.ValidityInterval[0])
+		}
+		conds = append(conds, `EXISTS (SELECT 1 FROM atoms a WHERE `+strings.Join(vConds, ` AND `)+`)`)
+	}
+
 	return conds, args, true
+}
+
+func isEventTimeDomain(domain string) bool {
+	return domain == "event_time" || domain == "source_timestamp" || domain == "event"
+}
+
+type sourceStreamKey struct {
+	instanceID string
+	revision   string
+}
+
+func loadAtomValidityMap(rx *store.ReadTx, revIDs []string) map[string]model.ValidityInterval {
+	out := make(map[string]model.ValidityInterval)
+	if rx == nil || len(revIDs) == 0 {
+		return out
+	}
+	dedup := make([]string, 0, len(revIDs))
+	seen := make(map[string]struct{}, len(revIDs))
+	for _, id := range revIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			dedup = append(dedup, id)
+		}
+	}
+	if len(dedup) == 0 {
+		return out
+	}
+	stmt, _, err := rx.Conn().Prepare(
+		`SELECT revision_id, payload_json FROM atoms WHERE revision_id IN (` +
+			sqlPlaceholders(len(dedup)) + `)`,
+	)
+	if err != nil {
+		return out
+	}
+	defer stmt.Close()
+	for i, id := range dedup {
+		stmt.BindText(i+1, id)
+	}
+	type rawValidityEnvelope struct {
+		ValidityInterval *struct {
+			ValidFromUS  *int64 `json:"valid_from_us"`
+			ValidUntilUS *int64 `json:"valid_until_us"`
+		} `json:"validity_interval"`
+	}
+	for stmt.Step() {
+		revID := stmt.ColumnText(0)
+		var env rawValidityEnvelope
+		if json.Unmarshal([]byte(stmt.ColumnText(1)), &env) != nil ||
+			env.ValidityInterval == nil || env.ValidityInterval.ValidFromUS == nil {
+			continue
+		}
+		vi := model.ValidityInterval{
+			ValidFromUS:  *env.ValidityInterval.ValidFromUS,
+			ValidUntilUS: env.ValidityInterval.ValidUntilUS,
+		}
+		if vi.Validate() == nil {
+			out[revID] = vi
+		}
+	}
+	return out
+}
+
+func loadSourceStreamMap(rx *store.ReadTx, obsIDs []string) map[string]sourceStreamKey {
+	out := make(map[string]sourceStreamKey)
+	if rx == nil || len(obsIDs) == 0 {
+		return out
+	}
+	dedup := make([]string, 0, len(obsIDs))
+	seen := make(map[string]struct{}, len(obsIDs))
+	for _, id := range obsIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			dedup = append(dedup, id)
+		}
+	}
+	if len(dedup) == 0 {
+		return out
+	}
+	stmt, _, err := rx.Conn().Prepare(
+		`SELECT source_observation_id, source_instance_id, source_revision ` +
+			`FROM source_records WHERE source_observation_id IN (` +
+			sqlPlaceholders(len(dedup)) + `)`,
+	)
+	if err != nil {
+		return out
+	}
+	defer stmt.Close()
+	for i, id := range dedup {
+		stmt.BindText(i+1, id)
+	}
+	for stmt.Step() {
+		out[stmt.ColumnText(0)] = sourceStreamKey{
+			instanceID: stmt.ColumnText(1),
+			revision:   stmt.ColumnText(2),
+		}
+	}
+	return out
 }
 
 // QueryStructured performs exact-ID lookups against doc_id, candidate_id, or source_ref

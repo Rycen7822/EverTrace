@@ -851,7 +851,11 @@ func (p *ProductionSearch) SearchWithEmbedding(
 	}
 
 	// Post-filter suppression, exclusions, condition literals, and convert to SearchCandidate.
-	filtered := make([]SearchCandidate, 0, len(merged))
+	type candWithDoc struct {
+		doc  store.SearchDoc
+		cand SearchCandidate
+	}
+	paired := make([]candWithDoc, 0, len(merged))
 	for _, m := range merged {
 		if isRowSuppressed(m.Doc, sctx.Suppression.RefHashes) || isRowExcluded(m.Doc, sctx) {
 			continue
@@ -860,7 +864,57 @@ func (p *ProductionSearch) SearchWithEmbedding(
 			continue
 		}
 		if cand, ok := p.docToCandidate(m.Doc, m.Origins); ok {
-			filtered = append(filtered, cand)
+			paired = append(paired, candWithDoc{doc: m.Doc, cand: cand})
+		}
+	}
+
+	var filtered []SearchCandidate
+	if len(sctx.QueryFacets.TemporalQualifiers) > 0 && len(paired) > 0 {
+		quals := sctx.QueryFacets.TemporalQualifiers
+		var valMap map[string]model.ValidityInterval
+		if needsValidityLookup(quals) {
+			revIDs := make([]string, 0, len(paired))
+			for _, item := range paired {
+				if item.cand.RowVariant == CandidateObject &&
+					item.cand.ObjectKind == "atom_revision" {
+					revIDs = append(revIDs, item.cand.CandidateID)
+				}
+			}
+			valMap = loadAtomValidityMap(rx, revIDs)
+		}
+		var streamMap map[string]sourceStreamKey
+		if refObs := collectSourceSeqRefs(quals); len(refObs) > 0 {
+			lookupIDs := make([]string, 0, len(refObs)+len(paired))
+			lookupIDs = append(lookupIDs, refObs...)
+			for _, item := range paired {
+				if item.cand.RowVariant == CandidateEvidenceSurface {
+					if obs, ok := SourceTargetObservation(item.cand.SourceRef); ok {
+						lookupIDs = append(lookupIDs, obs.String())
+					} else if obs, ok := SourceTargetObservation(item.cand.CandidateID); ok {
+						lookupIDs = append(lookupIDs, obs.String())
+					}
+				}
+			}
+			streamMap = loadSourceStreamMap(rx, lookupIDs)
+		}
+		filtered = make([]SearchCandidate, 0, len(paired))
+		for _, item := range paired {
+			if valMap != nil {
+				if vi, ok := valMap[item.cand.CandidateID]; ok {
+					cp := vi
+					item.cand.ValidityInterval = &cp
+				}
+			}
+			if !matchesTemporalQualifiers(item.doc, item.cand, quals, streamMap) {
+				continue
+			}
+			filtered = append(filtered, item.cand)
+		}
+		applyTemporalOrdering(filtered, quals, sctx.QueryFacets.AnswerShape)
+	} else {
+		filtered = make([]SearchCandidate, len(paired))
+		for i, item := range paired {
+			filtered[i] = item.cand
 		}
 	}
 
@@ -1003,18 +1057,55 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		captureLabel = string(*sctx.QueryFacets.CaptureCompleteness)
 	}
 
-	var eventAsOf *int64
-	var eventInterval *[2]int64
-	if len(sctx.QueryFacets.TemporalQualifiers) == 1 {
-		q := sctx.QueryFacets.TemporalQualifiers[0]
+	var (
+		eventAsOf       *int64
+		eventBefore     *int64
+		eventAfter      *int64
+		eventInterval   *[2]int64
+		seqAtMost       *uint64
+		seqBefore       *uint64
+		seqAfter        *uint64
+		valAsOf         *int64
+		valStartsBefore *int64
+		valStartsAfter  *int64
+		valInterval     *[2]int64
+		unsatisfiable   bool
+	)
+	for _, q := range sctx.QueryFacets.TemporalQualifiers {
 		switch q.Kind {
 		case QualifierEventTimeAsOf:
-			v := q.AtUS
-			eventAsOf = &v
+			minInt64Ptr(&eventAsOf, q.AtUS)
+		case QualifierEventTimeBefore:
+			minInt64Ptr(&eventBefore, q.AtUS)
+		case QualifierEventTimeAfter:
+			maxInt64Ptr(&eventAfter, q.AtUS)
 		case QualifierEventTimeInterval:
-			iv := [2]int64{q.StartUS, q.EndUS}
-			eventInterval = &iv
+			if !intersectInterval(&eventInterval, q.StartUS, q.EndUS) {
+				unsatisfiable = true
+			}
+		case QualifierSourceSeqAtMost:
+			minUint64Ptr(&seqAtMost, q.Sequence)
+		case QualifierSourceSeqBefore:
+			minUint64Ptr(&seqBefore, q.Sequence)
+		case QualifierSourceSeqAfter:
+			maxUint64Ptr(&seqAfter, q.Sequence)
+		case QualifierValidityAsOf:
+			v := q.AtUS
+			valAsOf = &v
+		case QualifierValidityStartsBefore:
+			minInt64Ptr(&valStartsBefore, q.AtUS)
+		case QualifierValidityStartsAfter:
+			maxInt64Ptr(&valStartsAfter, q.AtUS)
+		case QualifierValidityInterval:
+			if !intersectInterval(&valInterval, q.StartUS, q.EndUS) {
+				unsatisfiable = true
+			}
+		case QualifierOrderBy:
+			// Ordering is applied post-filter; it does not narrow HardFilter.
 		}
+	}
+	if unsatisfiable {
+		readableRefs = map[string]struct{}{}
 	}
 
 	return HardFilter{
@@ -1043,7 +1134,16 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		SuppressedRefs:             sctx.Suppression.RefHashes,
 		ExcludeSuppressedDB:        true,
 		EventTimeAsOf:              eventAsOf,
+		EventTimeBefore:            eventBefore,
+		EventTimeAfter:             eventAfter,
 		EventTimeInterval:          eventInterval,
+		SourceSeqAtMost:            seqAtMost,
+		SourceSeqBefore:            seqBefore,
+		SourceSeqAfter:             seqAfter,
+		ValidityAsOf:               valAsOf,
+		ValidityStartsBefore:       valStartsBefore,
+		ValidityStartsAfter:        valStartsAfter,
+		ValidityInterval:           valInterval,
 	}
 }
 
@@ -1063,7 +1163,8 @@ func (p *ProductionSearch) buildEvidenceFilter(sctx SearchContext) (HardFilter, 
 	f.Authority = ""
 	f.RequestedObjectKind = ""
 	f.ExcludeOpenWorkEpisodes = false
-	f.SourceKind = SearchEvidenceSurface
+	f.EvidenceOnly = true
+	f.SourceKind = ""
 	f.SourceRole = ""
 	if sctx.QueryFacets.SourceBoundary != nil {
 		if _, label, ok := EvidenceSourceRole(*sctx.QueryFacets.SourceBoundary); ok {
@@ -1107,11 +1208,11 @@ func (p *ProductionSearch) docToCandidate(doc store.SearchDoc, origins map[strin
 	}
 
 	var seqPtr, timePtr *int64
-	if doc.SourceSequence != 0 {
+	if doc.SourceSequence != 0 || doc.RowVariant == SearchEvidenceSurface {
 		v := doc.SourceSequence
 		seqPtr = &v
 	}
-	if doc.EventTimeUS != 0 {
+	if doc.EventTimeUS != 0 || isEventTimeDomain(doc.TimeDomain) {
 		v := doc.EventTimeUS
 		timePtr = &v
 	}
@@ -1205,14 +1306,267 @@ func allowsRawSources(sctx SearchContext) bool {
 	if sctx.QueryFacets.ObjectKind != "" && sctx.QueryFacets.ObjectKind != SearchEvidenceSurface {
 		return false
 	}
-	if sctx.QueryFacets.TemporalMode == TemporalAsOf {
-		for _, q := range sctx.QueryFacets.TemporalQualifiers {
-			if q.Kind == QualifierEventTimeAsOf {
+	for _, q := range sctx.QueryFacets.TemporalQualifiers {
+		switch q.Kind {
+		case QualifierValidityAsOf,
+			QualifierValidityStartsBefore,
+			QualifierValidityStartsAfter,
+			QualifierValidityInterval:
+			return false
+		case QualifierOrderBy:
+			if q.Domain == OrderByValidityStart {
+				return false
+			}
+		case QualifierEventTimeAsOf:
+			if sctx.QueryFacets.TemporalMode == TemporalAsOf && !hasExplicitSourceTarget(sctx) {
 				return false
 			}
 		}
 	}
 	return sctx.QueryFacets.LifecycleBoundary != LifecycleTerminal
+}
+
+func hasExplicitSourceTarget(sctx SearchContext) bool {
+	for _, ref := range sctx.QueryFacets.TargetAnchors {
+		if isSourceTarget(ref) {
+			return true
+		}
+	}
+	for _, ref := range sctx.QueryFacets.ExactIdentifiers {
+		if isSourceTarget(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+func minInt64Ptr(dst **int64, val int64) {
+	if *dst == nil || val < **dst {
+		v := val
+		*dst = &v
+	}
+}
+
+func maxInt64Ptr(dst **int64, val int64) {
+	if *dst == nil || val > **dst {
+		v := val
+		*dst = &v
+	}
+}
+
+func minUint64Ptr(dst **uint64, val uint64) {
+	if *dst == nil || val < **dst {
+		v := val
+		*dst = &v
+	}
+}
+
+func maxUint64Ptr(dst **uint64, val uint64) {
+	if *dst == nil || val > **dst {
+		v := val
+		*dst = &v
+	}
+}
+
+func intersectInterval(dst **[2]int64, startUS, endUS int64) bool {
+	if *dst == nil {
+		iv := [2]int64{startUS, endUS}
+		*dst = &iv
+		return startUS < endUS
+	}
+	s, e := (*dst)[0], (*dst)[1]
+	if startUS > s {
+		s = startUS
+	}
+	if endUS < e {
+		e = endUS
+	}
+	iv := [2]int64{s, e}
+	*dst = &iv
+	return s < e
+}
+
+func needsValidityLookup(quals []TemporalQualifier) bool {
+	for _, q := range quals {
+		switch q.Kind {
+		case QualifierValidityAsOf,
+			QualifierValidityStartsBefore,
+			QualifierValidityStartsAfter,
+			QualifierValidityInterval:
+			return true
+		case QualifierOrderBy:
+			if q.Domain == OrderByValidityStart {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func collectSourceSeqRefs(quals []TemporalQualifier) []string {
+	var out []string
+	for _, q := range quals {
+		switch q.Kind {
+		case QualifierSourceSeqAtMost, QualifierSourceSeqBefore, QualifierSourceSeqAfter:
+			if q.SourceRef != "" {
+				out = append(out, q.SourceRef.String())
+			}
+		}
+	}
+	return out
+}
+
+func matchesTemporalQualifiers(
+	doc store.SearchDoc,
+	cand SearchCandidate,
+	quals []TemporalQualifier,
+	streamMap map[string]sourceStreamKey,
+) bool {
+	for _, q := range quals {
+		switch q.Kind {
+		case QualifierOrderBy:
+			continue
+		case QualifierEventTimeAsOf:
+			if !isEventTimeDomain(doc.TimeDomain) || doc.EventTimeUS > q.AtUS {
+				return false
+			}
+		case QualifierEventTimeBefore:
+			if !isEventTimeDomain(doc.TimeDomain) || doc.EventTimeUS >= q.AtUS {
+				return false
+			}
+		case QualifierEventTimeAfter:
+			if !isEventTimeDomain(doc.TimeDomain) || doc.EventTimeUS <= q.AtUS {
+				return false
+			}
+		case QualifierEventTimeInterval:
+			if !isEventTimeDomain(doc.TimeDomain) ||
+				doc.EventTimeUS < q.StartUS || doc.EventTimeUS >= q.EndUS {
+				return false
+			}
+		case QualifierSourceSeqAtMost, QualifierSourceSeqBefore, QualifierSourceSeqAfter:
+			if doc.RowVariant != SearchEvidenceSurface || doc.SourceSequence < 0 {
+				return false
+			}
+			if !matchesSourceStream(q.SourceRef, cand, streamMap) {
+				return false
+			}
+			seq := uint64(doc.SourceSequence)
+			switch q.Kind {
+			case QualifierSourceSeqAtMost:
+				if seq > q.Sequence {
+					return false
+				}
+			case QualifierSourceSeqBefore:
+				if seq >= q.Sequence {
+					return false
+				}
+			case QualifierSourceSeqAfter:
+				if seq <= q.Sequence {
+					return false
+				}
+			}
+		case QualifierValidityAsOf:
+			if cand.ValidityInterval == nil || !cand.ValidityInterval.Contains(q.AtUS) {
+				return false
+			}
+		case QualifierValidityStartsBefore:
+			if cand.ValidityInterval == nil || cand.ValidityInterval.ValidFromUS >= q.AtUS {
+				return false
+			}
+		case QualifierValidityStartsAfter:
+			if cand.ValidityInterval == nil || cand.ValidityInterval.ValidFromUS <= q.AtUS {
+				return false
+			}
+		case QualifierValidityInterval:
+			if cand.ValidityInterval == nil ||
+				cand.ValidityInterval.ValidFromUS >= q.EndUS ||
+				(cand.ValidityInterval.ValidUntilUS != nil &&
+					*cand.ValidityInterval.ValidUntilUS <= q.StartUS) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func matchesSourceStream(
+	refObs model.SourceObservationID,
+	cand SearchCandidate,
+	streamMap map[string]sourceStreamKey,
+) bool {
+	if refObs == "" || len(streamMap) == 0 {
+		return true
+	}
+	refStream, hasRef := streamMap[refObs.String()]
+	if !hasRef {
+		return true
+	}
+	candObs, ok := SourceTargetObservation(cand.SourceRef)
+	if !ok {
+		candObs, ok = SourceTargetObservation(cand.CandidateID)
+	}
+	if !ok {
+		return false
+	}
+	candStream, hasCand := streamMap[candObs.String()]
+	if !hasCand {
+		return false
+	}
+	return refStream == candStream
+}
+
+func applyTemporalOrdering(
+	cands []SearchCandidate,
+	quals []TemporalQualifier,
+	shape *AnswerShape,
+) {
+	if len(cands) <= 1 {
+		return
+	}
+	var domain TemporalOrdering
+	for _, q := range quals {
+		if q.Kind == QualifierOrderBy {
+			domain = q.Domain
+			break
+		}
+	}
+	if domain == "" || domain == OrderBySupersession {
+		return
+	}
+	desc := shape != nil && *shape == AnswerLatest
+	coordOf := func(c SearchCandidate) (int64, bool) {
+		switch domain {
+		case OrderByEventTime:
+			if c.SourceTimeUS != nil {
+				return *c.SourceTimeUS, true
+			}
+		case OrderBySourceSequence:
+			if c.SourceSequence != nil {
+				return *c.SourceSequence, true
+			}
+		case OrderByValidityStart:
+			if c.ValidityInterval != nil {
+				return c.ValidityInterval.ValidFromUS, true
+			}
+		}
+		return 0, false
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		ci, oki := coordOf(cands[i])
+		cj, okj := coordOf(cands[j])
+		if oki != okj {
+			return oki
+		}
+		if oki && ci != cj {
+			if desc {
+				return ci > cj
+			}
+			return ci < cj
+		}
+		return cands[i].DocID < cands[j].DocID
+	})
 }
 
 func sourceFilter(boundary *SourceBoundary) (sourceRole string, authority string) {
