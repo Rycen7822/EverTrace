@@ -1,0 +1,822 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/ncruces/go-sqlite3"
+
+	"evertrace/internal/codec"
+	"evertrace/internal/config"
+	"evertrace/internal/importer"
+	"evertrace/internal/llm"
+	"evertrace/internal/model"
+	"evertrace/internal/pipeline/distill"
+	"evertrace/internal/pipeline/extract"
+	"evertrace/internal/pipeline/segment"
+	"evertrace/internal/pipeline/synthesis"
+	"evertrace/internal/store"
+)
+
+// RecoverExpiredLeases deterministically scans SQLite for leased jobs whose
+// lease_until_us <= nowUS and atomically re-queues them with attempt+1, clearing
+// lease_until_us, backoff_until_us, and terminal_json.
+func RecoverExpiredLeases(ctx context.Context, st *store.Store, nowUS int64) (int, error) {
+	if st == nil {
+		return 0, nil
+	}
+	recovered := 0
+	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		stmt, _, err := tx.Conn().Prepare(`
+			SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
+			       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
+			       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
+			FROM jobs
+			WHERE state = 'leased'
+			  AND lease_until_us IS NOT NULL
+			  AND lease_until_us <= ?
+			ORDER BY lease_until_us ASC, job_id ASC
+		`)
+		if err != nil {
+			return err
+		}
+		stmt.BindInt64(1, nowUS)
+		var expired []store.Job
+		for stmt.Step() {
+			expired = append(expired, scanJobRow(stmt))
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return stepErr
+		}
+
+		for _, j := range expired {
+			j.State = "queued"
+			j.Attempt++
+			j.LeaseUntilUS = nil
+			j.BackoffUntilUS = nil
+			j.TerminalJSON = nil
+			j.OccurredAtUS = nowUS
+			j.UpdatedSeq = tx.Seq()
+			if err := tx.UpsertJob(j); err != nil {
+				return err
+			}
+			recovered++
+		}
+		return nil
+	})
+	return recovered, err
+}
+
+// PlanIncompatibleJobs evicts queued/backoff (and where required leased) jobs whose
+// config_hash, model, budget, target kind, or retired kind no longer matches active
+// configuration — strictly WITHOUT acquiring a lease (attempt is preserved unchanged).
+//
+// For incompatible session_import_v1 jobs, an atomic replacement queued job with the
+// active config_hash is inserted (deduplicated by (idempotency_key, target_generation)).
+func PlanIncompatibleJobs(
+	ctx context.Context,
+	st *store.Store,
+	cfg config.Config,
+	activeConfigHash [32]byte,
+	maxWallTime time.Duration,
+	nowUS int64,
+) (int, error) {
+	if st == nil {
+		return 0, nil
+	}
+
+	var expectedSynthBudget string
+	if b, err := synthesis.SynthesisBudget(cfg.Llm, maxWallTime); err == nil {
+		if raw, mErr := codec.MarshalCanonical(b); mErr == nil {
+			expectedSynthBudget = string(raw)
+		}
+	}
+
+	evicted := 0
+	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		jobs, err := loadJobsByStates(tx.Conn(), "queued", "leased")
+		if err != nil {
+			return err
+		}
+		if len(jobs) == 0 {
+			return nil
+		}
+
+		incompatible := make([]store.Job, 0)
+		for _, job := range jobs {
+			if isJobIncompatible(job, cfg, activeConfigHash, expectedSynthBudget) {
+				incompatible = append(incompatible, job)
+			}
+		}
+		if len(incompatible) == 0 {
+			return nil
+		}
+
+		type replaceKey struct {
+			idem string
+			gen  int64
+		}
+		replaced := make(map[replaceKey]struct{})
+
+		for _, job := range incompatible {
+			var replacement *store.Job
+			if job.Kind == JobKindSessionImport {
+				alreadyHasCurrent := false
+				for _, cur := range jobs {
+					if cur.JobID != job.JobID &&
+						cur.Kind == JobKindSessionImport &&
+						cur.IdempotencyKey == job.IdempotencyKey &&
+						importJobIsCurrent(cur, activeConfigHash) {
+						alreadyHasCurrent = true
+						break
+					}
+				}
+				rk := replaceKey{idem: job.IdempotencyKey, gen: job.TargetGeneration}
+				if !alreadyHasCurrent {
+					if _, dup := replaced[rk]; !dup {
+						replaced[rk] = struct{}{}
+						rep := buildReplacementImportJob(job, activeConfigHash, nowUS)
+						replacement = &rep
+					}
+				}
+			}
+
+			ref := job.TargetRevision
+			termJSON := EncodeTerminalAudit("failed", "unsupported", &ref)
+			failed := job
+			failed.State = "failed"
+			failed.LeaseUntilUS = nil
+			failed.BackoffUntilUS = nil
+			failed.TerminalJSON = &termJSON
+			failed.OccurredAtUS = nowUS
+			failed.UpdatedSeq = tx.Seq()
+			if err := tx.UpsertJob(failed); err != nil {
+				return err
+			}
+			evicted++
+
+			if replacement != nil {
+				replacement.UpdatedSeq = tx.Seq()
+				if err := tx.UpsertJob(*replacement); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	return evicted, err
+}
+
+func isJobIncompatible(job store.Job, cfg config.Config, activeConfigHash [32]byte, expectedSynthBudget string) bool {
+	if IsRetiredJobKind(job.Kind) {
+		return true
+	}
+	switch job.Kind {
+	case JobKindSessionImport:
+		return !importJobIsCurrent(job, activeConfigHash)
+
+	case JobKindProcedurePromotion,
+		JobKindProcedureUsage,
+		JobKindDeepDream,
+		JobKindAssetExtraction,
+		JobKindProcedureDistillation:
+		return job.State == "queued" && job.ConfigHash != activeConfigHash
+
+	case JobKindSessionSegmentation:
+		if job.State != "queued" {
+			return false
+		}
+		if job.ConfigHash != activeConfigHash {
+			return true
+		}
+		if job.ModelID != nil && *job.ModelID != cfg.Llm.Model {
+			return true
+		}
+		return false
+
+	case JobKindSemanticSynthesis:
+		if isRetiredOrLegacyTarget(job) {
+			return true
+		}
+		if job.ConfigHash != activeConfigHash ||
+			job.AlgorithmRevision != JobKindSemanticSynthesis ||
+			job.ModelID == nil || *job.ModelID != cfg.Llm.Model {
+			return true
+		}
+		if expectedSynthBudget != "" && job.BudgetJSON != expectedSynthBudget {
+			return true
+		}
+		return false
+
+	default:
+		// Any other queued job with a stale config_hash (except objects_projection which is config-agnostic).
+		if job.State == "queued" && job.Kind != JobKindObjectsProjection && job.ConfigHash != activeConfigHash {
+			return true
+		}
+		return false
+	}
+}
+
+func importJobIsCurrent(job store.Job, activeConfigHash [32]byte) bool {
+	return job.Kind == JobKindSessionImport &&
+		(job.AlgorithmRevision == importer.SessionImportAlgoRev || job.AlgorithmRevision == importer.JobKindSessionImport) &&
+		job.ModelID == nil &&
+		job.ConfigHash == activeConfigHash
+}
+
+func buildReplacementImportJob(old store.Job, activeConfigHash [32]byte, nowUS int64) store.Job {
+	rep := old
+	rep.JobID = model.NewJobID().String()
+	rep.ConfigHash = activeConfigHash
+	rep.AlgorithmRevision = importer.SessionImportAlgoRev
+	rep.ModelID = nil
+	rep.State = "queued"
+	rep.Attempt = 1
+	rep.LeaseUntilUS = nil
+	rep.BackoffUntilUS = nil
+	rep.TerminalJSON = nil
+	rep.OccurredAtUS = nowUS
+	return rep
+}
+
+// ClaimJob atomically validates currency, idle gating, attempt caps, and daily LLM
+// budget (with the Commit 800d3a56 defer_llm_budget in-flight leased guard!) before
+// transitioning selected from queued -> leased.
+//
+// Returns (nil, nil) when the job was skipped, deferred, exhausted, or lost a race.
+func (s *Scheduler) ClaimJob(
+	ctx context.Context,
+	selected store.Job,
+	cfg config.Config,
+	activeConfigHash [32]byte,
+	idle *IdleTracker,
+	nowUS int64,
+) (*store.Job, error) {
+	if s.store == nil {
+		return nil, nil
+	}
+
+	// 1. Load live job row and verify currency + forced segmentation fallback in a short ReadTx.
+	var (
+		current        *store.Job
+		targetCurrent  bool
+		forcedFallback bool
+	)
+	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		j, err := rx.GetJob(selected.JobID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		current = j
+		if j.State != "queued" || j.TargetGeneration != selected.TargetGeneration {
+			return nil
+		}
+		cur, err := s.jobTargetIsCurrentInReader(rx, *j, cfg, activeConfigHash)
+		if err != nil {
+			return err
+		}
+		targetCurrent = cur
+		if cur && j.Kind == JobKindSessionSegmentation {
+			if buf, bErr := segment.DeriveSessionBuffer(rx, s.cas, j.TargetRevision, cfg.Segmentation); bErr == nil && buf != nil {
+				forcedFallback = segment.ForcesDeterministicFallback(buf, cfg.Segmentation)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	if current == nil || current.State != "queued" || current.TargetGeneration != selected.TargetGeneration {
+		return nil, nil
+	}
+	if !targetCurrent {
+		_ = s.FinishJob(ctx, *current, "failed", "stale_generation", nil, nowUS)
+		return nil, nil
+	}
+
+	// 2. Idle gating for synthesis-lane jobs.
+	if idle != nil && IsSynthesisLLMJobKind(current.Kind) {
+		if current.Kind == JobKindSessionSegmentation {
+			if !cfg.Dreaming.IdleEnabled && !forcedFallback {
+				return nil, nil
+			}
+		} else if !idle.JobReady(*current, cfg.Dreaming, nowUS) {
+			return nil, nil
+		}
+	}
+
+	llmJob := IsSynthesisLLMJobKind(current.Kind)
+	if llmJob && current.BackoffUntilUS != nil && *current.BackoffUntilUS > nowUS {
+		return nil, nil
+	}
+
+	needsModel := llmJob && (current.Kind != JobKindSessionSegmentation || current.ModelID != nil)
+	if needsModel && !cfg.Llm.Enabled && !forcedFallback {
+		return nil, nil
+	}
+	if needsModel && current.Attempt >= MaxLLMAttempts && !forcedFallback {
+		// Exhausted attempts -> terminal Failed / Unsupported (never leases again).
+		_ = s.failExhaustedLLMJob(ctx, *current, nowUS)
+		return nil, nil
+	}
+
+	budget, err := DecodeJobBudget(current.BudgetJSON)
+	if err != nil {
+		return nil, ErrStoreCorrupt
+	}
+	leaseMs := budget.MaxWallTimeMs
+	if leaseMs == 0 {
+		leaseMs = NonLLMMaxLeaseMs
+	}
+	if !llmJob && leaseMs > NonLLMMaxLeaseMs {
+		leaseMs = NonLLMMaxLeaseMs
+	}
+	leaseUntilUS := satAddI64(nowUS, satMulI64(int64(min(leaseMs, uint64(math.MaxInt64/1_000))), 1_000))
+
+	// 3. Atomic LLM budget admission + lease transition!
+	var claimed *store.Job
+	doAdmitAndLease := func() error {
+		if needsModel && !forcedFallback {
+			deferred, err := s.deferLLMBudgetLocked(ctx, *current, budget, cfg.Llm, nowUS)
+			if err != nil || deferred {
+				return err
+			}
+		}
+		return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+			live, err := tx.GetJob(current.JobID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return nil
+				}
+				return err
+			}
+			if live.State != "queued" || live.TargetGeneration != current.TargetGeneration || live.Attempt != current.Attempt {
+				return nil
+			}
+			if llmJob && live.BackoffUntilUS != nil && *live.BackoffUntilUS > nowUS {
+				return nil
+			}
+			leased := *live
+			leased.State = "leased"
+			leased.Attempt = live.Attempt + 1
+			leased.LeaseUntilUS = &leaseUntilUS
+			leased.BackoffUntilUS = nil
+			leased.OccurredAtUS = nowUS
+			leased.UpdatedSeq = tx.Seq()
+			if err := tx.UpsertJob(leased); err != nil {
+				return err
+			}
+			claimed = &leased
+			return nil
+		})
+	}
+
+	if needsModel {
+		if fl, ok := s.quota.(*llm.FileQuotaLedger); ok && fl != nil {
+			if err := fl.WithAdmissionLock(doAdmitAndLease); err != nil {
+				return nil, err
+			}
+		} else {
+			s.localAdmissionMu.Lock()
+			err := doAdmitAndLease()
+			s.localAdmissionMu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		if err := doAdmitAndLease(); err != nil {
+			return nil, err
+		}
+	}
+
+	return claimed, nil
+}
+
+// deferLLMBudgetLocked implements the Commit 800d3a56 defer_llm_budget guard:
+//   - Checks SQLite daily usage + sidecar interactive usage + ClaimReservation(budget)
+//     against cfg's daily budget.
+//   - If over budget AND ANY OTHER LLM job is currently Leased (hasInFlightLeased==true),
+//     defers silently (returns true, nil) WITHOUT writing backoff_until_us = next UTC midnight!
+//   - Only when NO other LLM job is Leased and daily budget is exhausted does it park the
+//     queued job until llm.NextUTCMidnightUS(nowUS).
+func (s *Scheduler) deferLLMBudgetLocked(
+	ctx context.Context,
+	current store.Job,
+	budget llm.JobBudget,
+	llmCfg config.LlmConfig,
+	nowUS int64,
+) (bool, error) {
+	if current.BackoffUntilUS != nil && *current.BackoffUntilUS > nowUS {
+		return true, nil
+	}
+
+	reserved := llm.ClaimReservation(budget)
+	var (
+		allowed           bool
+		hasInFlightLeased bool
+	)
+
+	if fl, ok := s.quota.(*llm.FileQuotaLedger); ok && fl != nil {
+		// Caller already holds fl.WithAdmissionLock; read SQLite + interactive directly
+		// to avoid re-entering admissionMu.
+		var persisted llm.Usage
+		if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var rErr error
+			persisted, hasInFlightLeased, rErr = llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, current.JobID)
+			return rErr
+		}); err != nil {
+			return false, err
+		}
+		total := llm.AddUsage(persisted, fl.InteractiveUsage(nowUS))
+		allowed = llm.QuotaAllowsAdditional(llmCfg, total, reserved)
+	} else if s.quota != nil {
+		src := storeDailyUsageSource{st: s.store}
+		var err error
+		allowed, hasInFlightLeased, err = s.quota.CanAdmitJobLocked(ctx, src, llmCfg, reserved, nowUS, current.JobID)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		var persisted llm.Usage
+		if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var rErr error
+			persisted, hasInFlightLeased, rErr = llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, current.JobID)
+			return rErr
+		}); err != nil {
+			return false, err
+		}
+		allowed = llm.QuotaAllowsAdditional(llmCfg, persisted, reserved)
+	}
+
+	if allowed {
+		return false, nil
+	}
+
+	// CRITICAL (Commit 800d3a56): Another in-flight Leased LLM job holds a worst-case
+	// reservation that may settle well below budget; yield without parking to UTC midnight!
+	if hasInFlightLeased {
+		return true, nil
+	}
+
+	// No other LLM job is Leased and daily budget is genuinely exhausted -> park to next UTC midnight.
+	midnight := llm.NextUTCMidnightUS(nowUS)
+	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		live, err := tx.GetJob(current.JobID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		if live.State != "queued" || live.TargetGeneration != current.TargetGeneration {
+			return nil
+		}
+		waiting := *live
+		waiting.BackoffUntilUS = &midnight
+		waiting.UpdatedSeq = tx.Seq()
+		return tx.UpsertJob(waiting)
+	})
+	return true, err
+}
+
+func (s *Scheduler) failExhaustedLLMJob(ctx context.Context, current store.Job, nowUS int64) error {
+	ref := current.TargetRevision
+	termJSON := EncodeTerminalAudit("failed", "unsupported", &ref)
+	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		live, err := tx.GetJob(current.JobID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		if live.State != "queued" || live.Attempt < MaxLLMAttempts {
+			return nil
+		}
+		term := *live
+		term.State = "failed"
+		term.LeaseUntilUS = nil
+		term.BackoffUntilUS = nil
+		term.TerminalJSON = &termJSON
+		term.OccurredAtUS = nowUS
+		term.UpdatedSeq = tx.Seq()
+		return tx.UpsertJob(term)
+	})
+}
+
+// FinishJob writes a lightweight single-row terminal job update WITHOUT reloading
+// any full store projection snapshot (Commit 642e259f anti-OOM rule).
+func (s *Scheduler) FinishJob(
+	ctx context.Context,
+	job store.Job,
+	outcome string,
+	reason string,
+	backoffUntilUS *int64,
+	nowUS int64,
+) error {
+	if s.store == nil {
+		return nil
+	}
+	state := "failed"
+	if outcome == "succeeded" {
+		state = "succeeded"
+	}
+	ref := job.TargetRevision
+	termJSON := EncodeTerminalAudit(outcome, reason, &ref)
+	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		live, err := tx.GetJob(job.JobID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		// Only update if still active (don't clobber an already-committed terminal job).
+		if live.State != "leased" && live.State != "queued" {
+			return nil
+		}
+		term := *live
+		term.State = state
+		term.LeaseUntilUS = nil
+		term.BackoffUntilUS = backoffUntilUS
+		term.TerminalJSON = &termJSON
+		term.OccurredAtUS = nowUS
+		term.UpdatedSeq = tx.Seq()
+		return tx.UpsertJob(term)
+	})
+}
+
+func (s *Scheduler) jobTargetIsCurrentInReader(
+	rx *store.ReadTx,
+	job store.Job,
+	cfg config.Config,
+	activeConfigHash [32]byte,
+) (bool, error) {
+	if IsRetiredJobKind(job.Kind) {
+		return false, nil
+	}
+	if job.Kind != JobKindObjectsProjection && job.ConfigHash != activeConfigHash {
+		return false, nil
+	}
+
+	switch job.Kind {
+	case JobKindSemanticSynthesis:
+		if isRetiredOrLegacyTarget(job) {
+			return false, nil
+		}
+		// Verify current episode revision matches watermark and generation with pending delta.
+		stmt, _, err := rx.Conn().Prepare(`
+			SELECT lifecycle_status, source_watermark, semantic_watermark, payload_json
+			FROM work_episodes
+			WHERE revision_id = ? AND is_current = 1
+		`)
+		if err != nil {
+			return false, err
+		}
+		defer stmt.Close()
+		stmt.BindText(1, job.TargetRevision)
+		if !stmt.Step() {
+			return false, stmt.Err()
+		}
+		var ep model.WorkEpisode
+		if json.Unmarshal([]byte(stmt.ColumnText(3)), &ep) != nil {
+			return false, nil
+		}
+		if _, ok := synthesis.SynthesisTrigger(ep); !ok {
+			return false, nil
+		}
+		return job.TargetWatermark == int64(ep.SourceWatermark) &&
+			job.TargetGeneration == int64(ep.RevisionGeneration), nil
+
+	case JobKindAssetExtraction:
+		return extract.IsCurrentTx(rx, job)
+
+	case JobKindProcedureDistillation:
+		return distill.IsCurrentTx(rx, job)
+
+	case JobKindDeepDream:
+		if s.dream != nil {
+			// Check inline without nested ReadTx: verify repo exists and isn't purged/blocked.
+			if _, err := model.ParseRepositoryID(job.TargetRevision); err != nil {
+				return false, nil
+			}
+			purged, err := rx.IsRepositoryPurged(job.TargetRevision)
+			if err != nil || purged {
+				return false, err
+			}
+			if repoRow, err := rx.GetRepository(job.TargetRevision); err == nil {
+				if repoRow.UserDisabled || repoRow.TrustRevoked {
+					return false, nil
+				}
+			}
+			return true, nil
+		}
+		return true, nil
+
+	case JobKindSessionSegmentation:
+		return segment.JobTargetIsCurrent(rx, s.cas, job, cfg.Segmentation, activeConfigHash)
+
+	case JobKindQuiescedBackup:
+		return job.TargetRevision == job.JobID && job.AlgorithmRevision == BackupAlgorithmRevision, nil
+
+	case JobKindQuiescedBackupVer:
+		return job.TargetRevision != "" && job.AlgorithmRevision == BackupAlgorithmRevision, nil
+
+	case JobKindCaptureArtifact:
+		return job.AlgorithmRevision == JobKindCaptureArtifact &&
+			job.ModelID == nil &&
+			job.IdempotencyKey == fmt.Sprintf("%s:%s", JobKindCaptureArtifact, job.TargetRevision), nil
+
+	default:
+		return true, nil
+	}
+}
+
+// retryFailedSegmentationJobs re-queues failed session_episode_segmentation_v1
+// jobs whose transient backoff_until_us <= nowUS (attempt < MaxLLMAttempts).
+func retryFailedSegmentationJobs(
+	ctx context.Context,
+	st *store.Store,
+	cfg config.LlmConfig,
+	activeConfigHash [32]byte,
+	nowUS int64,
+	limit int,
+) (int, error) {
+	if !cfg.Enabled || limit <= 0 || st == nil {
+		return 0, nil
+	}
+	requeued := 0
+	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		stmt, _, err := tx.Conn().Prepare(`
+			SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
+			       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
+			       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
+			FROM jobs
+			WHERE kind = ?
+			  AND state = 'failed'
+			  AND attempt < ?
+			  AND backoff_until_us IS NOT NULL
+			  AND backoff_until_us <= ?
+			ORDER BY backoff_until_us ASC, job_id ASC
+			LIMIT ?
+		`)
+		if err != nil {
+			return err
+		}
+		stmt.BindText(1, JobKindSessionSegmentation)
+		stmt.BindInt64(2, MaxLLMAttempts)
+		stmt.BindInt64(3, nowUS)
+		stmt.BindInt64(4, int64(limit))
+		var candidates []store.Job
+		for stmt.Step() {
+			candidates = append(candidates, scanJobRow(stmt))
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return stepErr
+		}
+
+		for _, j := range candidates {
+			if j.ConfigHash != activeConfigHash {
+				continue
+			}
+			if j.ModelID != nil && *j.ModelID != cfg.Model {
+				continue
+			}
+			audit, ok := DecodeTerminalAudit(j.TerminalJSON)
+			if !ok || audit.Reason != "source_unavailable" {
+				continue
+			}
+			retry := j
+			retry.State = "queued"
+			retry.Attempt++
+			retry.BackoffUntilUS = nil
+			retry.LeaseUntilUS = nil
+			retry.TerminalJSON = nil
+			retry.OccurredAtUS = nowUS
+			retry.UpdatedSeq = tx.Seq()
+			if err := tx.UpsertJob(retry); err != nil {
+				return err
+			}
+			requeued++
+		}
+		return nil
+	})
+	return requeued, err
+}
+
+type storeDailyUsageSource struct {
+	st *store.Store
+}
+
+func (s storeDailyUsageSource) DailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (llm.Usage, bool, error) {
+	var (
+		u        llm.Usage
+		inFlight bool
+	)
+	err := s.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var rErr error
+		u, inFlight, rErr = llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, excludeJobID)
+		return rErr
+	})
+	return u, inFlight, err
+}
+
+func loadJobsByStates(conn *sqlite3.Conn, states ...string) ([]store.Job, error) {
+	if len(states) == 0 {
+		return nil, nil
+	}
+	ph := make([]string, len(states))
+	for i := range states {
+		ph[i] = "?"
+	}
+	stmt, _, err := conn.Prepare(`
+		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
+		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
+		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
+		FROM jobs
+		WHERE state IN (` + strings.Join(ph, ",") + `)
+		ORDER BY priority ASC, job_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	for i, st := range states {
+		stmt.BindText(i+1, st)
+	}
+	out := make([]store.Job, 0)
+	for stmt.Step() {
+		out = append(out, scanJobRow(stmt))
+	}
+	return out, stmt.Err()
+}
+
+func scanJobRow(stmt *sqlite3.Stmt) store.Job {
+	var j store.Job
+	j.JobID = stmt.ColumnText(0)
+	j.IdempotencyKey = stmt.ColumnText(1)
+	j.Kind = stmt.ColumnText(2)
+	j.TargetRevision = stmt.ColumnText(3)
+	j.TargetWatermark = stmt.ColumnInt64(4)
+	j.TargetGeneration = stmt.ColumnInt64(5)
+	j.AlgorithmRevision = stmt.ColumnText(6)
+	if stmt.ColumnType(7) != sqlite3.NULL {
+		v := stmt.ColumnText(7)
+		j.ModelID = &v
+	}
+	j.Priority = stmt.ColumnInt64(8)
+	j.State = stmt.ColumnText(9)
+	j.Attempt = stmt.ColumnInt64(10)
+	if stmt.ColumnType(11) != sqlite3.NULL {
+		v := stmt.ColumnInt64(11)
+		j.LeaseUntilUS = &v
+	}
+	if stmt.ColumnType(12) != sqlite3.NULL {
+		v := stmt.ColumnInt64(12)
+		j.BackoffUntilUS = &v
+	}
+	if blob := stmt.ColumnRawBlob(13); len(blob) == 32 {
+		copy(j.ConfigHash[:], blob)
+	}
+	j.BudgetJSON = stmt.ColumnText(14)
+	if stmt.ColumnType(15) != sqlite3.NULL {
+		v := stmt.ColumnText(15)
+		j.TerminalJSON = &v
+	}
+	j.OccurredAtUS = stmt.ColumnInt64(16)
+	j.UpdatedSeq = stmt.ColumnInt64(17)
+	return j
+}
+
+func satAddI64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func satMulI64(a, b int64) int64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	if a > 0 && b > 0 && a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
