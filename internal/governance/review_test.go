@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -3103,5 +3104,249 @@ func TestGlobalPromotionProposalsAndReconcileEnforceSupportScopeAndHold(t *testi
 		return nil
 	}); err != nil {
 		t.Fatalf("verify restored proc: %v", err)
+	}
+}
+
+func TestNegativeEvidenceReviewAndRevisionScopeACLRedactionAndIdempotency(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0xe5)
+	nowUS := env.clock.Add(500)
+
+	const (
+		repoDis  = model.RepositoryID("repo:01983000-0000-7000-8000-000000000001")
+		repoRev  = model.RepositoryID("repo:01983000-0000-7000-8000-000000000002")
+		wtDis    = model.WorktreeID("wt:01983000-0000-7000-8000-000000000001")
+		wtRev    = model.WorktreeID("wt:01983000-0000-7000-8000-000000000002")
+		taskDis  = model.TaskID("task:01983000-0000-7000-8000-000000000011")
+		taskGood = model.TaskID("task:01983000-0000-7000-8000-000000000012")
+	)
+
+	// Seed a live Global procedure backed by an active repo support atom.
+	supAtom, _ := env.submitAndAcceptAtom(
+		env.atomDraft(model.AtomKindFact, env.repoScope(), "global-sup", "states", "active support", obs),
+	)
+	globalProc, _ := env.submitAndAcceptProcedure(
+		env.procDraft(model.GlobalScope(), "Live Global Proc", "safe workflow", []model.RevisionID{supAtom.RevisionID}, obs.String()),
+	)
+
+	negRepoDis := model.NewProcedureNegativeEvidenceID()
+	negWtRev := model.NewProcedureNegativeEvidenceID()
+	negTaskDis := model.NewProcedureNegativeEvidenceID()
+	negActive := model.NewProcedureNegativeEvidenceID()
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertRepository(store.Repository{
+			RepositoryID: repoDis.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
+			CommonDirDev: 1, CommonDirIno: 61, CurrentPath: "/neg/dis",
+			UserDisabled: true, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertRepository(store.Repository{
+			RepositoryID: repoRev.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
+			CommonDirDev: 1, CommonDirIno: 62, CurrentPath: "/neg/rev",
+			TrustRevoked: true, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		pDis, pRev := "/neg/dis", "/neg/rev"
+		if err := tx.UpsertWorktree(store.Worktree{
+			WorktreeID: wtDis.String(), WorktreeRevision: 1, IsCurrent: true,
+			RepositoryID: repoDis.String(), Kind: "main", Lifecycle: "active",
+			CurrentPath: &pDis, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorktree(store.Worktree{
+			WorktreeID: wtRev.String(), WorktreeRevision: 1, IsCurrent: true,
+			RepositoryID: repoRev.String(), Kind: "main", Lifecycle: "active",
+			CurrentPath: &pRev, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		for _, tid := range []model.TaskID{taskDis, taskGood} {
+			if err := tx.UpsertTask(store.Task{
+				RevisionID: model.NewRevisionID().String(), TaskID: tid.String(), IsCurrent: true,
+				Lifecycle: "active", CanonicalGoal: "goal-" + tid.String(), CreatedAtUS: nowUS,
+				OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+		}
+		rDisStr, tDisStr := repoDis.String(), taskDis.String()
+		rActStr, tGoodStr := env.repoID.String(), taskGood.String()
+		if err := tx.UpsertWorkstream(store.Workstream{
+			RevisionID: model.NewRevisionID().String(), WorkstreamID: model.NewWorkstreamID().String(),
+			IsCurrent: true, TaskID: tDisStr, RepositoryID: &rDisStr, Status: "active", PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkstream(store.Workstream{
+			RevisionID: model.NewRevisionID().String(), WorkstreamID: model.NewWorkstreamID().String(),
+			IsCurrent: true, TaskID: tGoodStr, RepositoryID: &rActStr, Status: "active", PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+
+		wRevStr := wtRev.String()
+		rows := []store.ProcedureNegativeEvidence{
+			// 1. Blocked via repository_id (task is active/good, procedure is Global)
+			{
+				NegativeEvidenceID: negRepoDis.String(), ProcedureRevisionID: globalProc.Revision.RevisionID.String(),
+				TaskID: tGoodStr, RepositoryID: &rDisStr, Level: "suspected", ReviewStatus: "pending", PayloadJSON: `{}`,
+			},
+			// 2. Blocked via worktree_id only (repository_id=NULL, task is active/good, procedure is Global)
+			{
+				NegativeEvidenceID: negWtRev.String(), ProcedureRevisionID: globalProc.Revision.RevisionID.String(),
+				TaskID: tGoodStr, WorktreeID: &wRevStr, Level: "suspected", ReviewStatus: "pending", PayloadJSON: `{}`,
+			},
+			// 3. Blocked via task_id closure (repository_id=NULL, worktree_id=NULL, procedure is Global)
+			{
+				NegativeEvidenceID: negTaskDis.String(), ProcedureRevisionID: globalProc.Revision.RevisionID.String(),
+				TaskID: tDisStr, Level: "suspected", ReviewStatus: "pending", PayloadJSON: `{}`,
+			},
+			// 4. Accessible negative evidence on the active repo/task
+			{
+				NegativeEvidenceID: negActive.String(), ProcedureRevisionID: globalProc.Revision.RevisionID.String(),
+				TaskID: tGoodStr, RepositoryID: &rActStr, Level: "suspected", ReviewStatus: "pending", PayloadJSON: `{}`,
+			},
+		}
+		for _, row := range rows {
+			if err := tx.UpsertProcedureNegativeEvidence(row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed negative evidence fixtures: %v", err)
+	}
+
+	// 1. ReviewNegativeEvidence (ConfirmHarm & DismissAttribution) MUST fail closed on blocked repo/worktree/task
+	//    and MUST NOT suspend the live Global procedure!
+	for _, negID := range []model.ProcedureNegativeEvidenceID{negRepoDis, negWtRev, negTaskDis} {
+		for _, dec := range []NegativeReviewDecision{NegativeDecisionConfirmHarm, NegativeDecisionDismissAttribution} {
+			res, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+				RequestID:          model.NewRequestID(),
+				NegativeEvidenceID: negID,
+				Decision:           dec,
+			})
+			if err != nil || res.Status != ReviewStatusUnavailable {
+				t.Fatalf("ReviewNegativeEvidence(%s, %s) must fail closed, got %+v err=%v", negID, dec, res, err)
+			}
+		}
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		cur, err := revGetCurrentProcedure(rx, globalProc.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if cur.PublicationState != model.ProcedureActiveProbationary {
+			t.Fatalf("live Global proc must NOT be suspended by blocked evidence, got %s", cur.PublicationState)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify Global proc still active: %v", err)
+	}
+
+	// 2. RecordNegativeRevision MUST fail closed on blocked negative evidence (repo/worktree/task)
+	//    AND when custom draft.Scope targets a blocked repo!
+	cleanCustomDraft := env.procDraft(
+		model.GlobalScope(), "Updated Global Proc", "improved steps",
+		[]model.RevisionID{supAtom.RevisionID}, obs.String(),
+	)
+	for _, negID := range []model.ProcedureNegativeEvidenceID{negRepoDis, negWtRev, negTaskDis} {
+		res, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+			RequestID:          model.NewRequestID(),
+			NegativeEvidenceID: negID,
+			Draft:              cleanCustomDraft,
+		})
+		if err != nil || res.Status != ReviewStatusUnavailable {
+			t.Fatalf("RecordNegativeRevision(%s) must fail closed, got %+v err=%v", negID, res, err)
+		}
+	}
+	blockedScopeDraft := env.procDraft(model.RepositoryScope(repoDis), "Blocked Scope Draft", "summary", nil, obs.String())
+	resBlockedDraft, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+		RequestID:          model.NewRequestID(),
+		NegativeEvidenceID: negActive,
+		Draft:              blockedScopeDraft,
+	})
+	if err != nil || resBlockedDraft.Status != ReviewStatusUnavailable {
+		t.Fatalf("RecordNegativeRevision(blocked draft scope) must fail closed, got %+v err=%v", resBlockedDraft, err)
+	}
+
+	// 3. RecordNegativeRevision with custom draft containing raw S04 secret MUST redact before persisting
+	//    and MUST NOT mutate caller's Draft slices!
+	const rawSecret = "sk-1234567890abcdef1234567890abcdef12345678"
+	secretDraft := env.procDraft(
+		model.GlobalScope(),
+		"Fix auth token handling",
+		"Use api_key="+rawSecret+" safely",
+		[]model.RevisionID{supAtom.RevisionID},
+		obs.String(),
+	)
+	secretDraft.Actions.Stages = codec.NonNilSlice[string]{"export api_key=" + rawSecret}
+	origStage := secretDraft.Actions.Stages[0]
+
+	reqID := model.NewRequestID()
+	secRes, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+		RequestID:          reqID,
+		NegativeEvidenceID: negActive,
+		Draft:              secretDraft,
+	})
+	if err != nil || secRes.Status != ReviewStatusApplied {
+		t.Fatalf("RecordNegativeRevision(secret draft) failed: %+v err=%v", secRes, err)
+	}
+	if secretDraft.Actions.Stages[0] != origStage {
+		t.Fatalf("RecordNegativeRevision mutated caller draft slice in place")
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		payloadJSON, err := govQueryRow(rx.Conn(), `
+			SELECT payload_json FROM proposals WHERE proposal_revision_id = ?
+		`, func(stmt *sqlite3.Stmt) (string, error) {
+			return stmt.ColumnText(0), nil
+		}, secRes.CurrentRevisionRef)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(payloadJSON, rawSecret) {
+			t.Fatalf("S04 leak: raw secret persisted verbatim in proposals.payload_json: %s", payloadJSON)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("inspect proposal payload for S04 redaction: %v", err)
+	}
+
+	// 4. RecordNegativeRevision idempotency:
+	//    - exact replay (same RequestID + same Draft) -> ReviewStatusNoDelta
+	//    - same RequestID + DIFFERENT Draft -> ReviewStatusConflict ("idempotency_conflict")
+	//    - same RequestID + flipped UseCurrentDraft -> ReviewStatusConflict ("idempotency_conflict")
+	replaySame, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+		RequestID:          reqID,
+		NegativeEvidenceID: negActive,
+		Draft:              secretDraft,
+	})
+	if err != nil || replaySame.Status != ReviewStatusNoDelta || replaySame.CurrentRevisionRef != secRes.CurrentRevisionRef {
+		t.Fatalf("exact replay must return NoDelta with same ref, got %+v err=%v", replaySame, err)
+	}
+
+	differentDraft := cleanCustomDraft
+	differentDraft.Title = "Completely Different Title"
+	replayDiff, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+		RequestID:          reqID,
+		NegativeEvidenceID: negActive,
+		Draft:              differentDraft,
+	})
+	if err != nil || replayDiff.Status != ReviewStatusConflict || replayDiff.Reason != "idempotency_conflict" {
+		t.Fatalf("same RequestID with different Draft must return Conflict(idempotency_conflict), got %+v err=%v", replayDiff, err)
+	}
+
+	replayFlipped, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+		RequestID:          reqID,
+		NegativeEvidenceID: negActive,
+		UseCurrentDraft:    true,
+	})
+	if err != nil || replayFlipped.Status != ReviewStatusConflict || replayFlipped.Reason != "idempotency_conflict" {
+		t.Fatalf("same RequestID with flipped UseCurrentDraft must return Conflict(idempotency_conflict), got %+v err=%v", replayFlipped, err)
 	}
 }

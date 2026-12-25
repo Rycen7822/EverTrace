@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -2351,6 +2352,54 @@ type revNegativeRevisionAuditPayload struct {
 	ProposalRevisionID       string `json:"proposal_revision_id"`
 	ExpectedFrontier         uint64 `json:"expected_frontier,omitempty"`
 	ExpectedReviewRevisionID string `json:"expected_review_revision_id,omitempty"`
+	UseCurrentDraft          bool   `json:"use_current_draft,omitempty"`
+	DraftDigest              string `json:"draft_digest,omitempty"`
+}
+
+func (s *ReviewService) revCanAccessNegativeEvidenceScope(
+	ctx context.Context, r store.Reader, repoID, wtID *string, taskID, payloadJSON string,
+) (bool, error) {
+	var rStr, wStr string
+	if repoID != nil {
+		rStr = *repoID
+	}
+	if wtID != nil {
+		wStr = *wtID
+	}
+	ok, err := s.revCanAccessScopeRefs(ctx, r, rStr, wStr, taskID)
+	if err != nil || !ok {
+		return ok, err
+	}
+	if payloadJSON != "" {
+		var raw struct {
+			LocalContext *struct {
+				RepositoryID string `json:"repository_id"`
+				WorktreeID   string `json:"worktree_id"`
+			} `json:"local_context"`
+		}
+		if json.Unmarshal([]byte(payloadJSON), &raw) == nil && raw.LocalContext != nil {
+			ok, err := s.revCanAccessScopeRefs(
+				ctx, r, raw.LocalContext.RepositoryID, raw.LocalContext.WorktreeID, "",
+			)
+			if err != nil || !ok {
+				return ok, err
+			}
+		}
+	}
+	return true, nil
+}
+
+func (s *ReviewService) revCloneAndProtectProcedureDraft(d model.ProcedureDraft) (model.ProcedureDraft, error) {
+	raw, err := codec.MarshalCanonical(d)
+	if err != nil {
+		return model.ProcedureDraft{}, err
+	}
+	var cloned model.ProcedureDraft
+	if err := codec.UnmarshalStrict(raw, &cloned); err != nil {
+		return model.ProcedureDraft{}, err
+	}
+	revProtectProcedureDraft(&cloned, s.deviceKey)
+	return cloned, nil
 }
 
 // ReviewNegativeEvidence applies a human decision to pending procedure negative
@@ -2432,15 +2481,15 @@ func (s *ReviewService) ReviewNegativeEvidence(ctx context.Context, req Negative
 			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}
 		}
 
-		if negRow.TaskID != "" {
-			ok, err := s.revCanAccessScope(ctx, tx, model.TaskScope(model.TaskID(negRow.TaskID)))
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				return nil, &revNoopRollback{
-					res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_review_source_unavailable"},
-				}
+		ok, err := s.revCanAccessNegativeEvidenceScope(
+			ctx, tx, negRow.RepositoryID, negRow.WorktreeID, negRow.TaskID, negRow.PayloadJSON,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, &revNoopRollback{
+				res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_review_source_unavailable"},
 			}
 		}
 
@@ -2533,8 +2582,22 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 			return nil, model.NewError(model.ErrorInvalidInput, "invalid expected_review_revision_id")
 		}
 	}
+	var protectedDraft model.ProcedureDraft
+	var draftDigest string
 	if !req.UseCurrentDraft {
 		if err := req.Draft.Validate(); err != nil {
+			return nil, err
+		}
+		var err error
+		protectedDraft, err = s.revCloneAndProtectProcedureDraft(req.Draft)
+		if err != nil {
+			return nil, err
+		}
+		if err := protectedDraft.Validate(); err != nil {
+			return nil, err
+		}
+		draftDigest, err = revAuthoringRequestDigest(protectedDraft)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -2546,7 +2609,9 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 				return "", false
 			}
 			if saved.ExpectedFrontier != req.ExpectedFrontier ||
-				saved.ExpectedReviewRevisionID != req.ExpectedReviewRevisionID.String() {
+				saved.ExpectedReviewRevisionID != req.ExpectedReviewRevisionID.String() ||
+				saved.UseCurrentDraft != req.UseCurrentDraft ||
+				saved.DraftDigest != draftDigest {
 				return "", false
 			}
 			return saved.ProposalRevisionID, true
@@ -2561,15 +2626,23 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 
 		type negRevisionMeta struct {
 			procRevStr     string
+			taskID         string
+			repoID         *string
+			wtID           *string
 			latestReviewID *string
+			payloadJSON    string
 		}
 		negMeta, err := govQueryRow(tx.Conn(), `
-			SELECT procedure_revision_id, latest_review_id
+			SELECT procedure_revision_id, task_id, repository_id, worktree_id, latest_review_id, payload_json
 			FROM procedure_negative_evidence WHERE negative_evidence_id = ?
 		`, func(stmt *sqlite3.Stmt) (negRevisionMeta, error) {
 			return negRevisionMeta{
 				procRevStr:     stmt.ColumnText(0),
-				latestReviewID: govNullText(stmt, 1),
+				taskID:         stmt.ColumnText(1),
+				repoID:         govNullText(stmt, 2),
+				wtID:           govNullText(stmt, 3),
+				latestReviewID: govNullText(stmt, 4),
+				payloadJSON:    stmt.ColumnText(5),
 			}, nil
 		}, req.NegativeEvidenceID.String())
 		if errors.Is(err, store.ErrNotFound) {
@@ -2587,6 +2660,16 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 			}
 		}
 
+		ok, err := s.revCanAccessNegativeEvidenceScope(
+			ctx, tx, negMeta.repoID, negMeta.wtID, negMeta.taskID, negMeta.payloadJSON,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_revision_source_unavailable"}}
+		}
+
 		procRevID, err := model.ParseRevisionID(negMeta.procRevStr)
 		if err != nil {
 			return nil, err
@@ -2601,7 +2684,7 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 		if !isCur {
 			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}
 		}
-		ok, err := s.revCanAccessScope(ctx, tx, pr.Draft.Scope)
+		ok, err = s.revCanAccessScope(ctx, tx, pr.Draft.Scope)
 		if err != nil {
 			return nil, err
 		}
@@ -2609,11 +2692,19 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_revision_source_unavailable"}}
 		}
 
-		draft := req.Draft
+		draft := protectedDraft
 		if req.UseCurrentDraft {
 			draft = pr.Draft
 			if err := draft.Validate(); err != nil {
 				return nil, err
+			}
+		} else {
+			ok, err := s.revCanAccessScope(ctx, tx, draft.Scope)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_revision_source_unavailable"}}
 			}
 		}
 		targetID := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: pr.ProcedureID}
@@ -2643,6 +2734,8 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 				ProposalRevisionID:       sub.Proposal.ProposalRevisionID.String(),
 				ExpectedFrontier:         req.ExpectedFrontier,
 				ExpectedReviewRevisionID: req.ExpectedReviewRevisionID.String(),
+				UseCurrentDraft:          req.UseCurrentDraft,
+				DraftDigest:              draftDigest,
 			})
 		if err != nil {
 			return nil, err
