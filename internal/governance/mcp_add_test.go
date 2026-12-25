@@ -173,6 +173,121 @@ func TestMCPAddRepoScopedWithoutTaskAndSecretRedaction(t *testing.T) {
 	}
 }
 
+func TestMCPAddIdempotencyReplayAndMismatchConflict(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	type dbSnap struct {
+		sources, searchDocs, proposals, audits int64
+		frontier                               uint64
+	}
+	snapshot := func() dbSnap {
+		var s dbSnap
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			if s.sources, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM source_records`); err != nil {
+				return err
+			}
+			if s.searchDocs, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM search_docs`); err != nil {
+				return err
+			}
+			if s.proposals, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM proposals`); err != nil {
+				return err
+			}
+			if s.audits, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM governance_audit_events`); err != nil {
+				return err
+			}
+			s.frontier, err = revGetFrontier(rx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	reqID := model.NewRequestID()
+	req := MCPAddRequest{
+		RequestID:    reqID,
+		RepositoryID: &env.repoID,
+		Input:        "Decision: first immutable note for MCPAdd idempotency.",
+	}
+
+	first, err := env.svc.MCPAdd(ctx, req)
+	if err != nil || first.Status != "ok" || first.Completeness != "proposal_only" || first.ProposalRef == "" {
+		t.Fatalf("first MCPAdd failed: %+v err=%v", first, err)
+	}
+	afterFirst := snapshot()
+
+	// 1. Exact identical retry replays saved MCPActionOutcome cleanly without mutating store or seq_counter!
+	replay, err := env.svc.MCPAdd(ctx, req)
+	if err != nil {
+		t.Fatalf("identical MCPAdd retry returned error: %v", err)
+	}
+	if replay.Status != first.Status ||
+		replay.Scope != first.Scope ||
+		replay.Completeness != first.Completeness ||
+		replay.ObservationRef != first.ObservationRef ||
+		replay.ProposalRef != first.ProposalRef ||
+		replay.AuditRef != first.AuditRef ||
+		len(replay.Items) != len(first.Items) ||
+		replay.Items[0] != first.Items[0] {
+		t.Fatalf("MCPAdd replay outcome mismatch:\n got=%+v\nwant=%+v", replay, first)
+	}
+	if afterReplay := snapshot(); afterReplay != afterFirst {
+		t.Fatalf("identical MCPAdd retry mutated SQLite or seq_counter: before=%+v after=%+v", afterFirst, afterReplay)
+	}
+
+	// 2. Reused request_id with mismatched input fails closed with conflict without mutating SQLite!
+	mismatchInput := req
+	mismatchInput.Input = "Decision: completely different note reusing same request_id."
+	conf1, err := env.svc.MCPAdd(ctx, mismatchInput)
+	if err != nil || conf1.Status != "conflict" || len(conf1.Warnings) == 0 || conf1.Warnings[0] != "idempotency_conflict" {
+		t.Fatalf("expected conflict(idempotency_conflict) on mismatched input, got %+v err=%v", conf1, err)
+	}
+	if afterConf1 := snapshot(); afterConf1 != afterFirst {
+		t.Fatalf("mismatched MCPAdd retry mutated SQLite: before=%+v after=%+v", afterFirst, afterConf1)
+	}
+
+	// 3. Reused request_id with mismatched task anchor fails closed with conflict without mutating SQLite!
+	mismatchTask := req
+	mismatchTask.TaskID = &env.taskID
+	conf2, err := env.svc.MCPAdd(ctx, mismatchTask)
+	if err != nil || conf2.Status != "conflict" || len(conf2.Warnings) == 0 || conf2.Warnings[0] != "idempotency_conflict" {
+		t.Fatalf("expected conflict(idempotency_conflict) on mismatched task, got %+v err=%v", conf2, err)
+	}
+	if afterConf2 := snapshot(); afterConf2 != afterFirst {
+		t.Fatalf("mismatched task MCPAdd retry mutated SQLite: before=%+v after=%+v", afterFirst, afterConf2)
+	}
+
+	// 4. Reused request_id across different action (create_atom -> mcp_add) fails closed with conflict!
+	authReqID := model.NewRequestID()
+	authRes, err := env.svc.CreateAtom(ctx, CreateAtomReq{
+		RequestID: authReqID,
+		Scope:     env.repoScope(),
+		Kind:      HumanCreateClaim,
+		Content: model.WebAtomEdit{
+			Text:      "Claim occupying authReqID.",
+			Subject:   "claim",
+			Predicate: "notes",
+		},
+	})
+	if err != nil || authRes.Status != ReviewStatusApplied {
+		t.Fatalf("seed CreateAtom failed: %+v err=%v", authRes, err)
+	}
+	afterAuth := snapshot()
+	conf3, err := env.svc.MCPAdd(ctx, MCPAddRequest{
+		RequestID:    authReqID,
+		RepositoryID: &env.repoID,
+		Input:        "Cross-action request_id reuse.",
+	})
+	if err != nil || conf3.Status != "conflict" || len(conf3.Warnings) == 0 || conf3.Warnings[0] != "idempotency_conflict" {
+		t.Fatalf("expected conflict(idempotency_conflict) on cross-action reuse, got %+v err=%v", conf3, err)
+	}
+	if afterConf3 := snapshot(); afterConf3 != afterAuth {
+		t.Fatalf("cross-action MCPAdd conflict mutated SQLite: before=%+v after=%+v", afterAuth, afterConf3)
+	}
+}
+
 func TestMCPAddWorkAnnotation(t *testing.T) {
 	env := newRevTestEnv(t)
 	ctx := context.Background()

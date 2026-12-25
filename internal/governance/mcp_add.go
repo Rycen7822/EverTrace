@@ -345,6 +345,65 @@ func IsWorkAnnotation(input string) bool {
 	return ok && k == "work_annotation"
 }
 
+type revMCPAddAuditPayload struct {
+	ObservationID     string `json:"observation_id"`
+	ReceiptID         string `json:"receipt_id"`
+	ProposalRef       string `json:"proposal_ref"`
+	Completeness      string `json:"completeness"`
+	SourceRevisionRef string `json:"source_revision_ref,omitempty"`
+	ItemScope         string `json:"item_scope,omitempty"`
+	ScopeLabel        string `json:"scope_label,omitempty"`
+	RequestDigest     string `json:"request_digest,omitempty"`
+}
+
+func revBuildMCPAddOutcome(
+	scopeLabel, itemScope, obsID, srcRev, proposalRef, auditID, completeness string,
+) (*MCPActionOutcome, error) {
+	detailsObj := struct {
+		AuthorizationStatus string  `json:"authorization_status"`
+		ProposalCreated     bool    `json:"proposal_created"`
+		ProposalRef         *string `json:"proposal_ref,omitempty"`
+	}{
+		AuthorizationStatus: "unverified",
+		ProposalCreated:     proposalRef != "",
+	}
+	if proposalRef != "" {
+		detailsObj.ProposalRef = &proposalRef
+	}
+	detailsBytes, err := codec.MarshalCanonical(detailsObj)
+	if err != nil {
+		return nil, err
+	}
+	warnings := []string{"no_atom_emitted"}
+	var nextRefs []string
+	if proposalRef != "" {
+		warnings = []string{"pending_human_review"}
+		nextRefs = []string{proposalRef}
+	}
+	return &MCPActionOutcome{
+		Status:         "ok",
+		Scope:          scopeLabel,
+		Freshness:      "current",
+		Completeness:   completeness,
+		ObservationRef: obsID,
+		ProposalRef:    proposalRef,
+		AuditRef:       auditID,
+		Warnings:       warnings,
+		NextRefs:       nextRefs,
+		Items: []MCPActionOutcomeItem{
+			{
+				Kind:              "source_observation",
+				ObjectRef:         obsID,
+				SourceRevisionRef: srcRev,
+				Scope:             itemScope,
+				ContentTrust:      model.ContentTrustAgentClaim,
+				Completeness:      "complete",
+				Text:              string(detailsBytes),
+			},
+		},
+	}, nil
+}
+
 // MCPAdd handles MCP `add`:
 //   - If input is `work_annotation` JSON, executes the ExactClaim task/workstream annotation flow.
 //   - Otherwise captures an L0 `source_records` observation (with secret protection) and
@@ -404,13 +463,30 @@ func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActi
 	protected := security.Protect([]byte(req.Input), s.deviceKey)
 	protectedText := string(protected.Protected)
 
-	var out *MCPActionOutcome
-	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+	reqDigest, err := revAuthoringRequestDigest(struct {
+		Action       string                    `json:"action"`
+		TaskID       *string                   `json:"task_id"`
+		RepositoryID *string                   `json:"repository_id"`
+		WorktreeID   *string                   `json:"worktree_id"`
+		Text         string                    `json:"text"`
+		Refs         codec.NonNilSlice[string] `json:"refs"`
+	}{
+		Action:       "mcp_add",
+		TaskID:       revOptIDStr(resolvedTask),
+		RepositoryID: revOptIDStr(req.RepositoryID),
+		WorktreeID:   revOptIDStr(req.WorktreeID),
+		Text:         protectedText,
+		Refs:         revNormalizeStrings(revProtectStrings(req.Refs, s.deviceKey)),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return s.revWithMCPActionTx(ctx, func(tx *store.Tx) (*MCPActionOutcome, error) {
 		if resolvedTask != nil {
 			t, err := tx.GetCurrentTask(resolvedTask.String())
 			if err != nil || t.Lifecycle != "active" {
-				out = unresolved()
-				return nil
+				return unresolved(), nil
 			}
 		}
 
@@ -421,22 +497,47 @@ func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActi
 		} else if resolvedTask != nil {
 			atomScope = model.TaskScope(*resolvedTask)
 		} else {
-			out = unresolved()
-			return nil
+			return unresolved(), nil
 		}
 		ok, err := s.revCanAccessScope(ctx, tx, atomScope)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !ok {
-			out = unresolved()
-			return nil
+			return unresolved(), nil
+		}
+
+		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		} else if ev != nil {
+			var saved revMCPAddAuditPayload
+			if ev.Action == "mcp_add" &&
+				codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved) == nil &&
+				saved.RequestDigest != "" && saved.RequestDigest == reqDigest {
+				replayScope := saved.ScopeLabel
+				if replayScope == "" {
+					replayScope = scopeLabel
+				}
+				replaySrcRev := saved.SourceRevisionRef
+				if replaySrcRev == "" {
+					replaySrcRev = "mcp-v1-" + req.RequestID.String()
+				}
+				replayed, rErr := revBuildMCPAddOutcome(
+					replayScope, saved.ItemScope, saved.ObservationID,
+					replaySrcRev, saved.ProposalRef, ev.AuditID, saved.Completeness,
+				)
+				if rErr != nil {
+					return nil, rErr
+				}
+				return nil, &revMCPNoopRollback{out: replayed}
+			}
+			return revMCPErrorOutcome("conflict", scopeLabel, "idempotency_conflict"), nil
 		}
 
 		nowUS := s.revNowUS()
 		obsID, recID, srcRev, err := revCaptureMCPObservationTx(tx, req, resolvedTask, protected, nowUS)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		var repoName string
@@ -472,29 +573,9 @@ func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActi
 			}
 		}
 
-		detailsObj := struct {
-			AuthorizationStatus string  `json:"authorization_status"`
-			ProposalCreated     bool    `json:"proposal_created"`
-			ProposalRef         *string `json:"proposal_ref,omitempty"`
-		}{
-			AuthorizationStatus: "unverified",
-			ProposalCreated:     proposalRef != "",
-		}
-		if proposalRef != "" {
-			detailsObj.ProposalRef = &proposalRef
-		}
-		detailsBytes, err := codec.MarshalCanonical(detailsObj)
-		if err != nil {
-			return err
-		}
-
 		completeness := "l0_only"
-		warnings := []string{"no_atom_emitted"}
-		var nextRefs []string
 		if proposalRef != "" {
 			completeness = "proposal_only"
-			warnings = []string{"pending_human_review"}
-			nextRefs = []string{proposalRef}
 		}
 
 		itemScope := ""
@@ -508,41 +589,29 @@ func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActi
 		if proposalRef != "" {
 			targetID = proposalRef
 		}
-		auditID, _, err := revRecordAudit(tx, req.RequestID.String(), "mcp_client", "mcp_add", "source_observation", targetID, nil, nowUS, map[string]any{
-			"observation_id": obsID.String(),
-			"receipt_id":     recID.String(),
-			"proposal_ref":   proposalRef,
-			"completeness":   completeness,
-		})
+		auditPayload := revMCPAddAuditPayload{
+			ObservationID:     obsID.String(),
+			ReceiptID:         recID.String(),
+			ProposalRef:       proposalRef,
+			Completeness:      completeness,
+			SourceRevisionRef: srcRev,
+			ItemScope:         itemScope,
+			ScopeLabel:        scopeLabel,
+			RequestDigest:     reqDigest,
+		}
+		auditID, _, err := revRecordAudit(
+			tx, req.RequestID.String(), "mcp_client", "mcp_add",
+			"source_observation", targetID, nil, nowUS, auditPayload,
+		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
-		out = &MCPActionOutcome{
-			Status:         "ok",
-			Scope:          scopeLabel,
-			Freshness:      "current",
-			Completeness:   completeness,
-			ObservationRef: obsID.String(),
-			ProposalRef:    proposalRef,
-			AuditRef:       auditID,
-			Warnings:       warnings,
-			NextRefs:       nextRefs,
-			Items: []MCPActionOutcomeItem{
-				{
-					Kind:              "source_observation",
-					ObjectRef:         obsID.String(),
-					SourceRevisionRef: srcRev,
-					Scope:             itemScope,
-					ContentTrust:      model.ContentTrustAgentClaim,
-					Completeness:      "complete",
-					Text:              string(detailsBytes),
-				},
-			},
-		}
-		return nil
+		return revBuildMCPAddOutcome(
+			scopeLabel, itemScope, obsID.String(),
+			srcRev, proposalRef, auditID, completeness,
+		)
 	})
-	return out, err
 }
 
 func revCaptureMCPObservationTx(
