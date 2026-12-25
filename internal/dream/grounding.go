@@ -1,0 +1,274 @@
+package dream
+
+import (
+	"encoding/json"
+	"slices"
+	"sort"
+
+	"evertrace/internal/llm"
+	"evertrace/internal/model"
+)
+
+func digestToSummary(d model.SemanticDigest) llm.DeepDreamDigestSummary {
+	directRefs := sortedUniqueStrings(d.SelectedDirectRefs)
+	if len(directRefs) > MaxProposalSourceRefs {
+		directRefs = directRefs[:MaxProposalSourceRefs]
+	}
+	var approach *string
+	if d.Application.Approach != nil {
+		s := truncateUTF8(*d.Application.Approach, 800)
+		approach = &s
+	}
+	var keyInsight *string
+	if d.Application.KeyInsight != nil {
+		s := *d.Application.KeyInsight
+		keyInsight = &s
+	}
+	var outcomeScore *uint8
+	if d.Application.OutcomeScore != nil {
+		v := *d.Application.OutcomeScore
+		outcomeScore = &v
+	}
+
+	decisions := make([]string, 0, min(len(d.Application.DecisionDelta), 6))
+	for i, item := range d.Application.DecisionDelta {
+		if i >= 6 {
+			break
+		}
+		decisions = append(decisions, item.Label+": "+item.Value)
+	}
+	failedRoutes := make([]string, 0, min(len(d.Application.FailedRoutes), 6))
+	for i, item := range d.Application.FailedRoutes {
+		if i >= 6 {
+			break
+		}
+		failedRoutes = append(failedRoutes, item.Label+": "+item.Value)
+	}
+
+	return llm.DeepDreamDigestSummary{
+		DigestID:           d.SemanticDigestID.String(),
+		CreatedAtUS:        d.CreatedAtUS,
+		KeyInsight:         keyInsight,
+		Approach:           approach,
+		OutcomeScore:       outcomeScore,
+		DecisionHighlights: decisions,
+		FailedRoutes:       failedRoutes,
+		DirectRefs:         []string(directRefs),
+	}
+}
+
+// DigestHasSuppressedDirectRef performs a FULL scan of EVERY element in
+// digest.SelectedDirectRefs (NEVER truncated to the first 4!) to block any
+// digest referencing a suppressed SourceObservationId, a suppressed
+// SourceReceiptId (`src:`), or a tombstoned RevisionID.
+func DigestHasSuppressedDirectRef(snap *repoSnapshot, digest model.SemanticDigest) bool {
+	if snap == nil {
+		return false
+	}
+	hasDeletions := snap.HasDeletions()
+	for _, direct := range digest.SelectedDirectRefs {
+		if _, err := model.ParseSourceObservationID(direct); err == nil {
+			if snap.IsObsSuppressed(direct) {
+				return true
+			}
+			if hasDeletions {
+				if _, ok := snap.SourceByObs[direct]; !ok {
+					return true
+				}
+			}
+			continue
+		}
+		if _, err := model.ParseSourceReceiptID(direct); err == nil {
+			obsID, ok := snap.SourceByReceipt[direct]
+			if !ok {
+				if hasDeletions {
+					return true
+				}
+				continue
+			}
+			if snap.IsObsSuppressed(obsID) {
+				return true
+			}
+			continue
+		}
+		if rev, err := model.ParseRevisionID(direct); err == nil {
+			if _, deleted := snap.DeletedExactRevs[rev]; deleted {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func collectGroundedDigestsAndSnippets(
+	snap *repoSnapshot,
+	citedRefs map[string]struct{},
+	clusterFeatures map[string]struct{},
+	repoID model.RepositoryID,
+) ([]llm.DeepDreamDigestSummary, []llm.DeepDreamEvidenceSnippet, []string) {
+	type rankedDigest struct {
+		cited  bool
+		sim    float64
+		seq    int64
+		digest model.SemanticDigest
+	}
+
+	ranked := make([]rankedDigest, 0, len(snap.Digests))
+	for _, entry := range snap.Digests {
+		d := entry.Digest
+		// Pre-filter tombstoned exact revisions across ALL selected_direct_refs.
+		hasDeletedRev := false
+		for _, direct := range d.SelectedDirectRefs {
+			if rev, err := model.ParseRevisionID(direct); err == nil {
+				if _, del := snap.DeletedExactRevs[rev]; del {
+					hasDeletedRev = true
+					break
+				}
+			}
+		}
+		if hasDeletedRev {
+			continue
+		}
+		_, directlyCited := citedRefs[d.SemanticDigestID.String()]
+		sim := LexicalSimilarity(clusterFeatures, digestFeatureSet(d))
+		if directlyCited || sim >= 0.12 {
+			ranked = append(ranked, rankedDigest{
+				cited:  directlyCited,
+				sim:    sim,
+				seq:    entry.Seq,
+				digest: d,
+			})
+		}
+	}
+
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].cited != ranked[j].cited {
+			return ranked[i].cited
+		}
+		if ranked[i].sim != ranked[j].sim {
+			return ranked[i].sim > ranked[j].sim
+		}
+		if ranked[i].seq != ranked[j].seq {
+			return ranked[i].seq > ranked[j].seq
+		}
+		return ranked[i].digest.SemanticDigestID < ranked[j].digest.SemanticDigestID
+	})
+
+	snippetCandidates := make([]string, 0)
+	seenCandidates := make(map[string]struct{})
+	// Deterministic iteration over citedRefs.
+	citedList := make([]string, 0, len(citedRefs))
+	for r := range citedRefs {
+		citedList = append(citedList, r)
+	}
+	slices.Sort(citedList)
+	for _, r := range citedList {
+		if obsID, ok := snap.ResolveDirectObsRef(r); ok {
+			if _, seen := seenCandidates[obsID]; !seen {
+				seenCandidates[obsID] = struct{}{}
+				snippetCandidates = append(snippetCandidates, obsID)
+			}
+		}
+	}
+
+	selectedDigests := make([]llm.DeepDreamDigestSummary, 0, MaxDigestsPerPrompt)
+	for _, item := range ranked {
+		// FULL scan of item.digest.SelectedDirectRefs for any suppressed obs/src or tombstoned rev!
+		if DigestHasSuppressedDirectRef(snap, item.digest) {
+			continue
+		}
+		selectedDigests = append(selectedDigests, digestToSummary(item.digest))
+		for i, direct := range item.digest.SelectedDirectRefs {
+			if i >= 4 {
+				break
+			}
+			if obsID, ok := snap.ResolveDirectObsRef(direct); ok {
+				if _, seen := seenCandidates[obsID]; !seen {
+					seenCandidates[obsID] = struct{}{}
+					snippetCandidates = append(snippetCandidates, obsID)
+				}
+			}
+		}
+		if len(selectedDigests) >= MaxDigestsPerPrompt {
+			break
+		}
+	}
+
+	snippets := make([]llm.DeepDreamEvidenceSnippet, 0, MaxSnippetsPerPrompt)
+	admittedObs := make([]string, 0)
+	for _, obsRef := range snippetCandidates {
+		if snap.IsObsSuppressed(obsRef) {
+			continue
+		}
+		rec, ok := snap.SourceByObs[obsRef]
+		if !ok || rec.RepositoryID == nil || *rec.RepositoryID != repoID {
+			continue
+		}
+		text, valid := validatedSurfaceText(rec)
+		if !valid {
+			continue
+		}
+		admittedObs = append(admittedObs, obsRef)
+		if len(snippets) < MaxSnippetsPerPrompt {
+			snippets = append(snippets, llm.DeepDreamEvidenceSnippet{
+				ObservationID: obsRef,
+				Text:          truncateUTF8(text, MaxSnippetBytes),
+			})
+		}
+	}
+
+	admittedObs = []string(sortedUniqueStrings(admittedObs))
+	return selectedDigests, snippets, admittedObs
+}
+
+func validatedSurfaceText(rec sourceRecordInfo) (string, bool) {
+	if rec.SurfaceJSON != nil && *rec.SurfaceJSON != "" {
+		var surf model.EvidenceSurface
+		if err := json.Unmarshal([]byte(*rec.SurfaceJSON), &surf); err == nil {
+			if err := surf.Validate(); err != nil {
+				return "", false
+			}
+			return surf.ProtectedText, true
+		}
+	}
+	if rec.SurfaceText != nil && *rec.SurfaceText != "" && len(*rec.SurfaceText) <= model.MaxEvidenceSurfaceBytes {
+		return *rec.SurfaceText, true
+	}
+	return "", false
+}
+
+func episodeEventTimeUS(snap *repoSnapshot, digest model.SemanticDigest, fallbackUS int64) int64 {
+	var maxTime int64
+	found := false
+	for _, ref := range digest.SelectedDirectRefs {
+		obsID, ok := snap.ResolveDirectObsRef(ref)
+		if !ok {
+			continue
+		}
+		if rec, ok := snap.SourceByObs[obsID]; ok {
+			if !found || rec.EventTimeUS > maxTime {
+				maxTime = rec.EventTimeUS
+				found = true
+			}
+		}
+	}
+	if found {
+		return maxTime
+	}
+	if digest.CreatedAtUS < fallbackUS {
+		return digest.CreatedAtUS
+	}
+	return fallbackUS
+}
+
+func sourceRefEventTimeInRepo(snap *repoSnapshot, repoID model.RepositoryID, ref string) (int64, bool) {
+	obsID, ok := snap.ResolveDirectObsRef(ref)
+	if !ok {
+		return 0, false
+	}
+	rec, ok := snap.SourceByObs[obsID]
+	if !ok || rec.RepositoryID == nil || *rec.RepositoryID != repoID {
+		return 0, false
+	}
+	return rec.EventTimeUS, true
+}

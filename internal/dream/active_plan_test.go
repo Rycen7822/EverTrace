@@ -1,0 +1,980 @@
+package dream
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"evertrace/internal/config"
+	"evertrace/internal/llm"
+	"evertrace/internal/model"
+	"evertrace/internal/store"
+)
+
+// TestStage2_UnhealthyProcedurePriority_AndUsageFeedback verifies that an
+// unhealthy active procedure with new negative feedback surfaces at top
+// priority in Stage 2 with populated ProcedureUsageFeedback (even with 0 digests),
+// and stops resurfacing once lastRunSeq >= latestNegativeSeq!
+func TestStage2_UnhealthyProcedurePriority_AndUsageFeedback(t *testing.T) {
+	h := newDreamHarness(t)
+	t0 := h.clk.NowUS() - int64(2*time.Hour/time.Microsecond)
+	repoScope := model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID}
+
+	obs1 := h.seedObservation(h.repoID, "s-proc-1", "Deploy procedure failed on k8s manifest validation", t0, model.SourceRoleTool, model.ContentTrustObserved, "")
+
+	proc := h.seedActiveProcedure(
+		makeProcedureDraft(
+			repoScope,
+			"Deploy Staging Manifests",
+			"Applies staging manifests with kubectl apply",
+			[]string{"deploy staging"},
+			[]string{"run kubectl apply -f staging.yaml"},
+			[]string{"check rollout status"},
+			[]string{obs1.ObsID.String()},
+		),
+		model.ProcedureActiveProbationary,
+		t0+100,
+	)
+
+	// Record procedure_usages + procedure_negative_evidence (pending + upheld + localized quarantine).
+	repoStr := h.repoID.String()
+	usagePayload, err := json.Marshal(map[string]any{
+		"stage": model.UsageStageAction,
+	})
+	if err != nil {
+		t.Fatalf("marshal usagePayload: %v", err)
+	}
+	repoCopy := h.repoID
+	localCtx := &model.ProcedureLocalContext{
+		RepositoryID:     &repoCopy,
+		Phase:            model.UsagePhaseInProgress,
+		FailureSignature: strRef("kubectl-apply-schema-err"),
+	}
+	negPayload, err := json.Marshal(map[string]any{
+		"attribution_basis": model.AttributionResolvedLocalized,
+		"local_context":     localCtx,
+	})
+	if err != nil {
+		t.Fatalf("marshal negPayload: %v", err)
+	}
+
+	err = h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		if err := tx.UpsertProcedureUsage(store.ProcedureUsage{
+			UsageRevisionID:     model.NewRevisionID().String(),
+			ProcedureUsageID:    model.NewProcedureUsageID().String(),
+			ProcedureRevisionID: proc.RevisionID.String(),
+			IsCurrent:           true,
+			TaskID:              model.NewTaskID().String(),
+			WorkstreamID:        model.NewWorkstreamID().String(),
+			RepositoryID:        &repoStr,
+			OutcomeSupported:    string(model.ProcTruthFalse),
+			PayloadJSON:         string(usagePayload),
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
+			NegativeEvidenceID:  model.NewProcedureNegativeEvidenceID().String(),
+			ProcedureRevisionID: proc.RevisionID.String(),
+			TaskID:              model.NewTaskID().String(),
+			RepositoryID:        &repoStr,
+			Level:               string(model.ProcNegativeSuspectedHarm),
+			ReviewStatus:        string(model.ProcNegReviewPending),
+			PayloadJSON:         string(negPayload),
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
+			NegativeEvidenceID:  model.NewProcedureNegativeEvidenceID().String(),
+			ProcedureRevisionID: proc.RevisionID.String(),
+			TaskID:              model.NewTaskID().String(),
+			RepositoryID:        &repoStr,
+			Level:               string(model.ProcNegativeIneffective),
+			ReviewStatus:        string(model.ProcNegReviewUpheld),
+			PayloadJSON:         "{}",
+		})
+	})
+	if err != nil {
+		t.Fatalf("seed procedure telemetry: %v", err)
+	}
+
+	var capturedInput llm.DeepDreamActiveInput
+	h.client.onActive = func(_ context.Context, in llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		capturedInput = in
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{{
+				Action:   llm.DreamActiveNoOp,
+				TargetID: proc.ProcedureID.String(),
+			}},
+		}, llm.Usage{InputTokens: 200, OutputTokens: 50, Calls: 1}, nil
+	}
+
+	// Run 1: Even with 0 digests, unhealthy procedure surfaces at top priority!
+	h.cfg.Dreaming.DeepMaxClustersPerRun = 1
+	job1 := h.makeManualLeasedJob(h.repoID)
+	out1, err := h.svc.Execute(context.Background(), job1, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 1: %v", err)
+	}
+	if out1.Stage2Clusters != 1 || h.client.ActiveCount() != 1 {
+		t.Fatalf("expected unhealthy procedure to trigger 1 Stage 2 cluster, got clusters=%d calls=%d",
+			out1.Stage2Clusters, h.client.ActiveCount())
+	}
+	if capturedInput.TargetKind != "procedure" || len(capturedInput.Items) != 1 {
+		t.Fatalf("unexpected Stage 2 input: %+v", capturedInput)
+	}
+	fb := capturedInput.Items[0].Usage
+	if fb == nil {
+		t.Fatal("expected non-nil UsageFeedback for unhealthy procedure")
+	}
+	if fb.RoutedCount != 1 || fb.ExecutedCount != 1 || fb.NegativePendingCount != 1 ||
+		fb.NegativeUpheldCount != 1 || fb.HarmfulCount != 1 || fb.IneffectiveCount != 1 ||
+		fb.QuarantinedContexts != 1 {
+		t.Fatalf("unexpected UsageFeedback telemetry: %+v", *fb)
+	}
+
+	// Run 2 (no new negative evidence): unhealthy procedure MUST NOT resurface!
+	h.clk.Advance(time.Minute)
+	job2 := h.makeManualLeasedJob(h.repoID)
+	out2, err := h.svc.Execute(context.Background(), job2, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 2: %v", err)
+	}
+	if out2.Stage2Clusters != 0 || h.client.ActiveCount() != 1 {
+		t.Fatalf("already-audited unhealthy procedure must not resurface without new negative seq: clusters=%d calls=%d",
+			out2.Stage2Clusters, h.client.ActiveCount())
+	}
+}
+
+// TestStage2_TimeMonotonicity_ReplaceDeprecate_AndFailClosedDigests verifies:
+//  1. replace & deprecate blocked when cited digest event_time_us < live.CreatedAtUS.
+//  2. replace & deprecate blocked when supporting_digests contains only unresolvable IDs (fail closed).
+//  3. replace & deprecate succeed with newer digest and emit ManualRequired proposals.
+func TestStage2_TimeMonotonicity_ReplaceDeprecate_AndFailClosedDigests(t *testing.T) {
+	h := newDreamHarness(t)
+	tBase := h.clk.NowUS() - int64(2*time.Hour/time.Microsecond)
+	repoScope := model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID}
+
+	obsOld := h.seedObservation(h.repoID, "s-old", "Old redis port 6379 config in redis.go", tBase-500_000, model.SourceRoleTool, model.ContentTrustObserved, "")
+	obsNew := h.seedObservation(h.repoID, "s-new", "Updated redis port 6380 config in redis.go after migration", tBase+500_000, model.SourceRoleTool, model.ContentTrustObserved, "")
+
+	dOld := h.seedDigest(h.repoID, "Redis port 6379 legacy config in redis.go", "inspected redis.go", []string{obsOld.ObsID.String()}, tBase-400_000, model.DigestStatusLLMEnriched)
+	dNew := h.seedDigest(h.repoID, "Redis port migrated to 6380 in redis.go", "updated redis.go", []string{obsNew.ObsID.String()}, tBase+600_000, model.DigestStatusLLMEnriched)
+
+	// Active atoms created at tBase (newer than dOld, older than dNew!).
+	atomReplace := h.seedActiveAtom(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, repoScope, "redis_client", "port", "Redis client connects to port 6379 in redis.go.", []model.SourceObservationID{obsOld.ObsID}, []string{obsOld.ObsID.String()}),
+		model.AuthorityAgentInferred,
+		tBase,
+	)
+	atomDeprecate := h.seedActiveAtom(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, repoScope, "redis_client", "legacy_mode", "Redis client uses legacy RESP2 protocol in redis.go.", []model.SourceObservationID{obsOld.ObsID}, []string{obsOld.ObsID.String()}),
+		model.AuthorityAgentInferred,
+		tBase,
+	)
+
+	// Run 1: LLM cites ONLY older digest dOld + unresolvable digest ID -> MUST reject both ops!
+	h.client.onActive = func(_ context.Context, in llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{
+				{
+					Action:            llm.DreamActiveReplace,
+					TargetID:          atomReplace.AtomID.String(),
+					SupportingDigests: []string{dOld.SemanticDigestID.String()},
+					RefinedAtom:       refinedAtom(model.AtomKindClaim, "redis_client", "port", "Redis client connects to port 6380 in redis.go."),
+				},
+				{
+					Action:            llm.DreamActiveDeprecate,
+					TargetID:          atomDeprecate.AtomID.String(),
+					SupportingDigests: []string{model.NewSemanticDigestID().String()}, // unresolvable!
+					Reason:            strRef("legacy mode removed"),
+				},
+			},
+		}, llm.Usage{InputTokens: 200, OutputTokens: 80, Calls: 1}, nil
+	}
+
+	job1 := h.makeManualLeasedJob(h.repoID)
+	out1, err := h.svc.Execute(context.Background(), job1, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 1: %v", err)
+	}
+	if out1.Applied != 0 || len(h.allCurrentProposals()) != 0 {
+		t.Fatalf("stale/unresolvable citations MUST emit 0 proposals: applied=%d props=%d", out1.Applied, len(h.allCurrentProposals()))
+	}
+
+	// Run 2: New digest arrives (bumps seq past lastRunSeq) and LLM cites newer dNew -> both ops SUCCEED!
+	h.clk.Advance(time.Minute)
+	obsNew2 := h.seedObservation(h.repoID, "s-new2", "Redis client switched to RESP3 and port 6380 in redis.go", h.clk.NowUS()-1000, model.SourceRoleTool, model.ContentTrustObserved, "")
+	dNew2 := h.seedDigest(h.repoID, "Redis client port 6380 and RESP3 in redis.go", "verified redis.go", []string{obsNew2.ObsID.String()}, h.clk.NowUS()-500, model.DigestStatusLLMEnriched)
+	_ = dNew
+
+	h.client.onActive = func(_ context.Context, in llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{
+				{
+					Action:            llm.DreamActiveReplace,
+					TargetID:          atomReplace.AtomID.String(),
+					SupportingDigests: []string{dNew2.SemanticDigestID.String()},
+					RefinedAtom:       refinedAtom(model.AtomKindClaim, "redis_client", "port", "Redis client connects to port 6380 in redis.go."),
+				},
+				{
+					Action:            llm.DreamActiveDeprecate,
+					TargetID:          atomDeprecate.AtomID.String(),
+					SupportingDigests: []string{dNew2.SemanticDigestID.String()},
+					Reason:            strRef("switched to RESP3 in redis.go"),
+				},
+			},
+		}, llm.Usage{InputTokens: 200, OutputTokens: 80, Calls: 1}, nil
+	}
+
+	job2 := h.makeManualLeasedJob(h.repoID)
+	out2, err := h.svc.Execute(context.Background(), job2, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 2: %v", err)
+	}
+	if out2.Applied != 2 {
+		t.Fatalf("expected 2 Stage 2 proposals applied with newer evidence, got %d", out2.Applied)
+	}
+	props := h.allCurrentProposals()
+	if len(props) != 2 {
+		t.Fatalf("expected 2 emitted proposals in DB, got %d", len(props))
+	}
+	for _, p := range props {
+		if p.Eligibility != model.EligibilityManualRequired || p.Status != model.ProposalStatusPending {
+			t.Fatalf("Stage 2 emitted proposal must be Pending + ManualRequired: %+v", p)
+		}
+		if p.Operation != model.ProposalOpReplace && p.Operation != model.ProposalOpDeprecate {
+			t.Fatalf("unexpected operation: %s", p.Operation)
+		}
+	}
+}
+
+// TestStage2_ActiveMerge_LossyNoNegativePairPollution_AndDormantSkip verifies:
+//  1. Corrupted/lossy Stage 2 active atom merge writes ZERO rows to deep_dream_negative_pairs.
+//  2. Dormant active items (via SQLite memory_vitality OR ForgettingBridge) are skipped in Stage 2.
+//  3. Untouched overlapping active atoms record revision-pinned "active_atom" negative pairs,
+//     suppress re-clustering on next run, and invalidate automatically when revision changes!
+func TestStage2_ActiveMerge_LossyNoNegativePairPollution_AndDormantSkip(t *testing.T) {
+	bridge := &fakeForgettingBridge{dormant: make(map[string]struct{})}
+	h := newDreamHarness(t, func(o *Options) { o.Forgetting = bridge })
+	t0 := h.clk.NowUS() - int64(time.Hour/time.Microsecond)
+	repoScope := model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID}
+
+	obs1 := h.seedObservation(h.repoID, "s1", "Rate limiter sets burst 120 and refill 30 in limiter.go", t0, model.SourceRoleTool, model.ContentTrustObserved, "")
+
+	a1 := h.seedActiveAtom(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, repoScope, "rate_limiter", "burst", "Rate limiter configures burst limit 120 requests in limiter.go.", []model.SourceObservationID{obs1.ObsID}, []string{obs1.ObsID.String()}),
+		model.AuthorityAgentInferred, t0+100,
+	)
+	a2 := h.seedActiveAtom(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, repoScope, "rate_limiter", "refill", "Rate limiter configures refill rate 30 requests per second in limiter.go.", []model.SourceObservationID{obs1.ObsID}, []string{obs1.ObsID.String()}),
+		model.AuthorityAgentInferred, t0+200,
+	)
+	aDormant := h.seedActiveAtom(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, repoScope, "rate_limiter", "dormant", "Rate limiter dormant item 99 in limiter.go.", []model.SourceObservationID{obs1.ObsID}, []string{obs1.ObsID.String()}),
+		model.AuthorityAgentInferred, t0+250,
+	)
+	bridge.dormant[aDormant.AtomID.String()] = struct{}{}
+
+	// Run 1: LLM attempts LOSSY merge of a1 + a2 (drops 120, 30, limiter.go) -> rejected + ZERO negative pairs!
+	h.client.onActive = func(_ context.Context, in llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		for _, item := range in.Items {
+			if item.ID == aDormant.AtomID.String() {
+				t.Errorf("dormant atom %s must be skipped in Stage 2!", aDormant.AtomID)
+			}
+		}
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{{
+				Action:         llm.DreamActiveMerge,
+				TargetID:       a1.AtomID.String(),
+				MergeTargetIDs: []string{a2.AtomID.String()},
+				RefinedAtom:    refinedAtom(model.AtomKindClaim, "rate_limiter", "limits", "Rate limiter controls request traffic."),
+			}},
+		}, llm.Usage{InputTokens: 180, OutputTokens: 60, Calls: 1}, nil
+	}
+
+	job1 := h.makeManualLeasedJob(h.repoID)
+	out1, err := h.svc.Execute(context.Background(), job1, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 1: %v", err)
+	}
+	if out1.Applied != 0 || h.countNegativePairs() != 0 {
+		t.Fatalf("lossy Stage 2 merge must apply 0 and write 0 negative pairs: applied=%d pairs=%d", out1.Applied, h.countNegativePairs())
+	}
+	if bridge.commitCalls != 1 {
+		t.Fatalf("expected VitalityNotifyHook called once, got %d", bridge.commitCalls)
+	}
+
+	// Run 2: New unrelated digest arrives so Stage 2 checks active overlap; because Run 1 did NOT
+	// pollute negative pairs, (a1, a2) re-enters Stage 2! LLM returns no_op -> records revision-pinned "active_atom" negative pair!
+	h.clk.Advance(time.Minute)
+	obs2 := h.seedObservation(h.repoID, "s2", "Unrelated subsystem log entry", h.clk.NowUS()-500, model.SourceRoleTool, model.ContentTrustObserved, "")
+	_ = h.seedDigest(h.repoID, "Unrelated logging update", "checked logs", []string{obs2.ObsID.String()}, h.clk.NowUS()-200, model.DigestStatusLLMEnriched)
+	h.client.onActive = func(_ context.Context, in llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{{Action: llm.DreamActiveNoOp, TargetID: a1.AtomID.String()}},
+		}, llm.Usage{InputTokens: 150, OutputTokens: 30, Calls: 1}, nil
+	}
+	job2 := h.makeManualLeasedJob(h.repoID)
+	out2, err := h.svc.Execute(context.Background(), job2, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 2: %v", err)
+	}
+	if len(out2.NegativePairs) != 1 || h.countNegativePairs() != 1 {
+		t.Fatalf("expected 1 recorded active_atom negative pair, got out=%d db=%d", len(out2.NegativePairs), h.countNegativePairs())
+	}
+
+	// Run 3: Even with ANOTHER new digest, (a1@rev1, a2@rev1) is a matching negative pair so Stage 2 skips the cluster (0 new LLM calls)!
+	h.clk.Advance(time.Minute)
+	obs3 := h.seedObservation(h.repoID, "s3", "Another unrelated subsystem note", h.clk.NowUS()-500, model.SourceRoleTool, model.ContentTrustObserved, "")
+	_ = h.seedDigest(h.repoID, "Another unrelated note", "checked notes", []string{obs3.ObsID.String()}, h.clk.NowUS()-200, model.DigestStatusLLMEnriched)
+	callsBeforeRun3 := h.client.ActiveCount()
+	job3 := h.makeManualLeasedJob(h.repoID)
+	out3, err := h.svc.Execute(context.Background(), job3, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 3: %v", err)
+	}
+	if out3.Stage2Clusters != 0 || h.client.ActiveCount() != callsBeforeRun3 {
+		t.Fatalf("negative pair must suppress re-clustering: clusters=%d calls=%d (was %d)", out3.Stage2Clusters, h.client.ActiveCount(), callsBeforeRun3)
+	}
+
+	// Run 4: Revision of a2 changes -> negative pair is AUTOMATICALLY INVALIDATED, so (a1, a2') clusters again!
+	h.clk.Advance(time.Minute)
+	a2Next := a2
+	parent := a2.RevisionID
+	a2Next.ParentRevisionID = &parent
+	a2Next.RevisionID = model.NewRevisionID()
+	a2Next.Value.Text = "Rate limiter configures refill rate 40 requests per second in limiter.go."
+	row, err := atomToStoreRow(a2Next, true, h.clk.NowUS())
+	if err != nil {
+		t.Fatalf("atomToStoreRow: %v", err)
+	}
+	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertAtom(row)
+	}); err != nil {
+		t.Fatalf("update a2 revision: %v", err)
+	}
+
+	job4 := h.makeManualLeasedJob(h.repoID)
+	out4, err := h.svc.Execute(context.Background(), job4, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 4: %v", err)
+	}
+	if out4.Stage2Clusters != 1 || h.client.ActiveCount() != callsBeforeRun3+1 {
+		t.Fatalf("revision change must invalidate negative pair and re-cluster: clusters=%d calls=%d", out4.Stage2Clusters, h.client.ActiveCount())
+	}
+
+	// Verify SQLite-backed dormancy works too when ForgettingBridge is nil!
+	hNoBridge := newDreamHarness(t)
+	obsX := hNoBridge.seedObservation(hNoBridge.repoID, "sx", "SQLite dormancy check", t0, model.SourceRoleTool, model.ContentTrustObserved, "")
+	sRepo := model.Scope{Kind: model.ScopeRepository, RepositoryID: hNoBridge.repoID}
+	dAtom1 := hNoBridge.seedActiveAtom(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, sRepo, "cache", "size_a", "Cache size A is 100 in cache.go.", []model.SourceObservationID{obsX.ObsID}, []string{obsX.ObsID.String()}),
+		model.AuthorityAgentInferred, t0+10,
+	)
+	_ = hNoBridge.seedActiveAtom(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, sRepo, "cache", "size_b", "Cache size B is 200 in cache.go.", []model.SourceObservationID{obsX.ObsID}, []string{obsX.ObsID.String()}),
+		model.AuthorityAgentInferred, t0+20,
+	)
+	if err := hNoBridge.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertMemoryVitality(store.MemoryVitality{
+			ObjectKind:        "atom",
+			ObjectID:          dAtom1.AtomID.String(),
+			State:             "dormant",
+			LastStrongUseAtUS: t0,
+			DormantAtUS:       &t0,
+			FadeMultiplierBPS: 10_000,
+			UpdatedAtUS:       t0,
+		})
+	}); err != nil {
+		t.Fatalf("UpsertMemoryVitality: %v", err)
+	}
+	jobDorm := hNoBridge.makeManualLeasedJob(hNoBridge.repoID)
+	outDorm, err := hNoBridge.svc.Execute(context.Background(), jobDorm, hNoBridge.cfg)
+	if err != nil {
+		t.Fatalf("Execute dormant SQLite test: %v", err)
+	}
+	if outDorm.Stage2Clusters != 0 {
+		t.Fatalf("expected 0 Stage 2 clusters when one of the two overlapping atoms is dormant in memory_vitality, got %d", outDorm.Stage2Clusters)
+	}
+}
+
+// TestNegativePairs_UnifiedSQLite_RevisionInvalidation_AndCap4096 verifies
+// Decision D8: ALL negative pairs live in unified evertrace.sqlite (ZERO
+// vitality.sqlite sidecar file!), enforce exact cap 4096 with oldest-first
+// eviction, and invalidate on revision mismatch.
+func TestNegativePairs_UnifiedSQLite_RevisionInvalidation_AndCap4096(t *testing.T) {
+	h := newDreamHarness(t)
+	baseTS := h.clk.NowUS()
+
+	const totalToInsert = MaxNegativePairs + 9 // 4105 > 4096
+	err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		for i := 0; i < totalToInsert; i++ {
+			left := fmt.Sprintf("atom:a-%05d", i)
+			right := fmt.Sprintf("atom:b-%05d", i)
+			if err := tx.UpsertNegativePair("active_atom", left, "rev:1", right, "rev:1", baseTS+int64(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("insert %d negative pairs: %v", totalToInsert, err)
+	}
+
+	if got := h.countNegativePairs(); got != MaxNegativePairs {
+		t.Fatalf("expected exact cap %d rows in deep_dream_negative_pairs, got %d", MaxNegativePairs, got)
+	}
+
+	// Verify oldest 9 (0..8) were evicted, newest (9..4104) retained, and revision invalidation works!
+	err = h.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		evicted, err := rx.HasMatchingNegativePair("active_atom", "atom:a-00000", "rev:1", "atom:b-00000", "rev:1")
+		if err != nil {
+			return err
+		}
+		if evicted {
+			t.Errorf("oldest pair #0 should have been evicted beyond cap %d", MaxNegativePairs)
+		}
+		kept, err := rx.HasMatchingNegativePair("active_atom", "atom:a-00009", "rev:1", "atom:b-00009", "rev:1")
+		if err != nil {
+			return err
+		}
+		if !kept {
+			t.Errorf("pair #9 should still be retained at cap %d", MaxNegativePairs)
+		}
+		// Symmetric check (right, left) matches; different revision invalidates!
+		sym, err := rx.HasMatchingNegativePair("active_atom", "atom:b-04104", "rev:1", "atom:a-04104", "rev:1")
+		if err != nil || !sym {
+			t.Errorf("newest pair symmetric lookup failed: sym=%v err=%v", sym, err)
+		}
+		staleRev, err := rx.HasMatchingNegativePair("active_atom", "atom:a-04104", "rev:2", "atom:b-04104", "rev:1")
+		if err != nil || staleRev {
+			t.Errorf("mismatched revision must invalidate negative pair: staleRev=%v err=%v", staleRev, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("verify cap 4096: %v", err)
+	}
+
+	// Decision D8 verification: ZERO vitality.sqlite file anywhere under dataDir!
+	_ = filepath.WalkDir(h.dataDir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr == nil && !d.IsDir() && d.Name() == "vitality.sqlite" {
+			t.Errorf("Decision D8 violated: found forbidden sidecar file %s", p)
+		}
+		return nil
+	})
+}
+
+// TestPlanScheduled_AndManualBypass_WithDailyQuotaEnforcement verifies:
+//  1. PlanScheduled honors deep_enabled, deep_interval, deep_min_delta, blocked repos, and active dedup.
+//  2. PlanManual / TriggerManual bypasses idle_enabled=false, deep_enabled=false, deep_interval, deep_min_delta;
+//     returns TriggerLLMUnavailable when llm.enabled=false; deduplicates TriggerAlreadyActive.
+//  3. Manual execution STILL enforces daily_call_budget:
+//     - 1st manual run succeeds & records usage in FileQuotaLedger.
+//     - 2nd manual run on same UTC day returns ErrBudgetExhausted, makes 0 LLM calls, and parks job queued
+//     with backoff_until_us = NextUTCMidnightUS when NO other LLM job is leased!
+//     - When another LLM job IS leased, defers WITHOUT setting midnight backoff (Commit 800d3a56)!
+func TestPlanScheduled_AndManualBypass_WithDailyQuotaEnforcement(t *testing.T) {
+	h := newDreamHarness(t)
+	t0 := h.clk.NowUS() - int64(time.Hour/time.Microsecond)
+	repoScope := model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID}
+
+	obs1 := h.seedObservation(h.repoID, "s1", "Quota check obs 1", t0, model.SourceRoleTool, model.ContentTrustObserved, "")
+	_ = h.seedAtomProposal(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, repoScope, "quota_mod", "rule_1", "Quota test proposal one in quota.go.", []model.SourceObservationID{obs1.ObsID}, []string{obs1.ObsID.String()}),
+		model.ProposalCreatedByAgent, model.ProposalStatusPending, []string{obs1.ObsID.String()}, []string{obs1.ObsID.String()}, t0+1000,
+	)
+
+	// 1. Scheduled planner blocked when deep_enabled=false or deep_min_delta unmet.
+	cfgOff := h.cfg
+	cfgOff.Dreaming.IdleEnabled = false
+	cfgOff.Dreaming.DeepEnabled = false
+	cfgOff.Dreaming.DeepMinDelta = 10
+	if d, ok := config.DurationFromSeconds(86400); ok {
+		cfgOff.Dreaming.DeepInterval = d
+	}
+	schedJobs, err := h.svc.PlanScheduled(context.Background(), cfgOff, h.cfgHash, h.clk.NowUS(), 4)
+	if err != nil || len(schedJobs) != 0 {
+		t.Fatalf("PlanScheduled must return 0 when deep_enabled=false: got %d err=%v", len(schedJobs), err)
+	}
+
+	// LLM disabled -> TriggerLLMUnavailable even for manual trigger!
+	cfgNoLLM := cfgOff
+	cfgNoLLM.Llm.Enabled = false
+	noLLMOut, err := h.svc.TriggerManual(context.Background(), &h.repoID, model.NewRequestID(), cfgNoLLM, h.cfgHash)
+	if err != nil || noLLMOut.Status != TriggerLLMUnavailable {
+		t.Fatalf("expected TriggerLLMUnavailable when llm.enabled=false, got status=%s err=%v", noLLMOut.Status, err)
+	}
+
+	// 2. Manual trigger bypasses idle_enabled=false, deep_enabled=false, deep_interval, deep_min_delta!
+	cfgOff.Llm.DailyCallBudget = 1
+	manOut1, err := h.svc.TriggerManual(context.Background(), &h.repoID, model.NewRequestID(), cfgOff, h.cfgHash)
+	if err != nil || manOut1.Status != TriggerQueued || len(manOut1.Jobs) != 1 || !IsManualJob(manOut1.Jobs[0]) {
+		t.Fatalf("manual trigger should bypass idle/deep/interval/min_delta gates: status=%s jobs=%d err=%v", manOut1.Status, len(manOut1.Jobs), err)
+	}
+
+	// Deduplication: triggering again while job 1 is queued returns TriggerAlreadyActive!
+	dupOut, err := h.svc.TriggerManual(context.Background(), &h.repoID, model.NewRequestID(), cfgOff, h.cfgHash)
+	if err != nil || dupOut.Status != TriggerAlreadyActive || len(dupOut.Jobs) != 0 {
+		t.Fatalf("expected TriggerAlreadyActive while active job exists, got status=%s jobs=%d err=%v", dupOut.Status, len(dupOut.Jobs), err)
+	}
+
+	// 3. Execute 1st manual run (consumes daily_call_budget=1).
+	h.client.onCleanup = func(_ context.Context, in llm.DeepDreamCleanupInput, _ llm.AdmissionFunc) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
+		return llm.DeepDreamCleanupOutput{
+			Decisions: []llm.DeepDreamCleanupDecision{{
+				ProposalID: in.Proposals[0].ProposalID,
+				Action:     llm.DreamCleanupKeep,
+			}},
+		}, llm.Usage{InputTokens: 150, OutputTokens: 40, Calls: 1, WallTimeUS: 5_000}, nil
+	}
+	job1 := h.leaseJob(manOut1.Jobs[0])
+	out1, err := h.svc.Execute(context.Background(), job1, cfgOff)
+	if err != nil {
+		t.Fatalf("1st manual Execute failed: %v", err)
+	}
+	if out1.Usage.Calls != 1 || h.client.CleanupCount() != 1 {
+		t.Fatalf("expected 1 LLM call in 1st manual run, got usage=%+v count=%d", out1.Usage, h.client.CleanupCount())
+	}
+
+	// Seed a 2nd new proposal so run 2 would have work, then trigger & execute manual job 2 on SAME UTC day!
+	h.clk.Advance(time.Minute)
+	_ = h.seedAtomProposal(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, repoScope, "quota_mod", "rule_2", "Quota test proposal two in quota.go.", []model.SourceObservationID{obs1.ObsID}, []string{obs1.ObsID.String()}),
+		model.ProposalCreatedByAgent, model.ProposalStatusPending, []string{obs1.ObsID.String()}, []string{obs1.ObsID.String()}, h.clk.NowUS()-500,
+	)
+
+	manOut2, err := h.svc.TriggerManual(context.Background(), &h.repoID, model.NewRequestID(), cfgOff, h.cfgHash)
+	if err != nil || manOut2.Status != TriggerQueued || len(manOut2.Jobs) != 1 {
+		t.Fatalf("2nd manual trigger failed: status=%s err=%v", manOut2.Status, err)
+	}
+	job2 := h.leaseJob(manOut2.Jobs[0])
+
+	// 2a. With NO other LLM job leased -> ErrBudgetExhausted + 0 LLM calls + midnight backoff!
+	out2, err := h.svc.Execute(context.Background(), job2, cfgOff)
+	if !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("2nd manual Execute MUST honor daily_call_budget and return ErrBudgetExhausted, got err=%v", err)
+	}
+	if !out2.DeferredBudget || h.client.CleanupCount() != 1 {
+		t.Fatalf("expected DeferredBudget=true and 0 new LLM calls, got out=%+v calls=%d", out2, h.client.CleanupCount())
+	}
+	wantMidnight := llm.NextUTCMidnightUS(h.clk.NowUS())
+	if out2.BackoffUntilUS == nil || *out2.BackoffUntilUS != wantMidnight {
+		t.Fatalf("expected midnight backoff %d when no other LLM job leased, got %v", wantMidnight, out2.BackoffUntilUS)
+	}
+	var parkedJob *store.Job
+	if err := h.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		var err error
+		parkedJob, err = rx.GetJob(job2.JobID)
+		return err
+	}); err != nil {
+		t.Fatalf("GetJob(job2): %v", err)
+	}
+	if parkedJob.State != "queued" || parkedJob.LeaseUntilUS != nil || parkedJob.BackoffUntilUS == nil || *parkedJob.BackoffUntilUS != wantMidnight {
+		t.Fatalf("parked job2 unexpected state: %+v", parkedJob)
+	}
+
+	// 2b. With ANOTHER LLM job currently leased -> ErrBudgetExhausted WITHOUT setting midnight backoff!
+	otherModel := "test-model-v1"
+	otherLease := h.clk.NowUS() + int64(5*time.Minute/time.Microsecond)
+	otherJob := store.Job{
+		JobID:             model.NewJobID().String(),
+		IdempotencyKey:    "asset_extraction_v1:other-test",
+		Kind:              llm.JobKindAssetExtraction,
+		TargetRevision:    h.repoID.String(),
+		TargetWatermark:   1,
+		TargetGeneration:  1,
+		AlgorithmRevision: llm.JobKindAssetExtraction,
+		ModelID:           &otherModel,
+		Priority:          3,
+		State:             "leased",
+		Attempt:           1,
+		ConfigHash:        h.cfgHash,
+		BudgetJSON:        `{"max_calls":1,"max_wall_time_ms":60000}`,
+		LeaseUntilUS:      &otherLease,
+		OccurredAtUS:      h.clk.NowUS(),
+	}
+	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertJob(otherJob)
+	}); err != nil {
+		t.Fatalf("insert other leased LLM job: %v", err)
+	}
+	// Reset job2 back to leased with cleared backoff to re-test deferral when other LLM job is leased.
+	job2.BackoffUntilUS = nil
+	job2 = h.leaseJob(job2)
+	out2b, err := h.svc.Execute(context.Background(), job2, cfgOff)
+	if !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("expected ErrBudgetExhausted with other leased job, got %v", err)
+	}
+	if out2b.BackoffUntilUS != nil {
+		t.Fatalf("MUST NOT write midnight backoff when another LLM job is leased (800d3a56), got %d", *out2b.BackoffUntilUS)
+	}
+
+	// Verify scheduled planner honors deep_interval cooldown after run 1 succeeded!
+	h.cfg.Dreaming.DeepEnabled = true
+	h.cfg.Dreaming.DeepMinDelta = 1
+	if d, ok := config.DurationFromSeconds(3600); ok {
+		h.cfg.Dreaming.DeepInterval = d
+	}
+	// Mark job2 succeeded/failed so active-job dedup doesn't mask cooldown check.
+	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		j := job2
+		j.State = "failed"
+		j.LeaseUntilUS = nil
+		return tx.UpsertJob(j)
+	}); err != nil {
+		t.Fatalf("clear job2: %v", err)
+	}
+	// Within 1h cooldown -> 0 scheduled jobs.
+	schedCooling, err := h.svc.PlanScheduled(context.Background(), h.cfg, h.cfgHash, h.clk.NowUS(), 4)
+	if err != nil || len(schedCooling) != 0 {
+		t.Fatalf("expected 0 scheduled jobs during deep_interval cooldown, got %d err=%v", len(schedCooling), err)
+	}
+	// After advancing past deep_interval -> scheduled job planned!
+	h.clk.Advance(2 * time.Hour)
+	schedReady, err := h.svc.PlanScheduled(context.Background(), h.cfg, h.cfgHash, h.clk.NowUS(), 4)
+	if err != nil || len(schedReady) != 1 || IsManualJob(schedReady[0]) {
+		t.Fatalf("expected 1 scheduled job after cooldown, got %d err=%v", len(schedReady), err)
+	}
+}
+
+// TestExecute_MidFlightAdmissionAbort_AndLeaseExpiry verifies that:
+//  1. Mid-flight observation suppression during Phase 2 HTTP call aborts Phase 3 with ErrBaseConflict.
+//  2. Expired LeaseUntilUS aborts Phase 3 with ErrLeaseExpired and writes 0 mutations.
+func TestExecute_MidFlightAdmissionAbort_AndLeaseExpiry(t *testing.T) {
+	h := newDreamHarness(t)
+	t0 := h.clk.NowUS() - int64(time.Hour/time.Microsecond)
+	repoScope := model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID}
+
+	supHash := sha256Hex("midflight-revoked-obs")
+	obs1 := h.seedObservation(h.repoID, "s-mf", "Mid-flight obs about retry policy", t0, model.SourceRoleTool, model.ContentTrustObserved, supHash)
+	prop := h.seedAtomProposal(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, repoScope, "midflight", "rule", "Mid-flight proposal text.", []model.SourceObservationID{obs1.ObsID}, []string{obs1.ObsID.String()}),
+		model.ProposalCreatedByAgent, model.ProposalStatusPending, []string{obs1.ObsID.String()}, []string{obs1.ObsID.String()}, t0+1000,
+	)
+
+	// 1. Mid-flight suppression during LLM HTTP call!
+	h.client.onCleanup = func(_ context.Context, in llm.DeepDreamCleanupInput, _ llm.AdmissionFunc) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
+		// Suppress obs1 while HTTP request is in flight!
+		if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			return tx.Conn().Exec(`INSERT OR IGNORE INTO suppression_hashes(ref_hash, target_kind, target_id) VALUES ('` + supHash + `', 'atom', 'atom:midflight')`)
+		}); err != nil {
+			t.Errorf("mid-flight insert suppression_hash: %v", err)
+		}
+		return llm.DeepDreamCleanupOutput{
+			Decisions: []llm.DeepDreamCleanupDecision{{
+				ProposalID: prop.ProposalID.String(),
+				Action:     llm.DreamCleanupReject,
+				Reason:     strRef("rejected"),
+			}},
+		}, llm.Usage{InputTokens: 100, OutputTokens: 30, Calls: 1}, nil
+	}
+
+	job1 := h.makeManualLeasedJob(h.repoID)
+	_, err := h.svc.Execute(context.Background(), job1, h.cfg)
+	if !errors.Is(err, ErrBaseConflict) {
+		t.Fatalf("expected ErrBaseConflict on mid-flight suppression, got %v", err)
+	}
+	if got := h.currentProposal(prop.ProposalID); got.Status != model.ProposalStatusPending {
+		t.Fatalf("aborted mid-flight run must leave proposal untouched, got %s", got.Status)
+	}
+
+	// 2. Lease expiry during Phase 2 HTTP call!
+	h2 := newDreamHarness(t)
+	obs2 := h2.seedObservation(h2.repoID, "s-exp", "Lease expiry obs text", t0, model.SourceRoleTool, model.ContentTrustObserved, "")
+	prop2 := h2.seedAtomProposal(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, model.Scope{Kind: model.ScopeRepository, RepositoryID: h2.repoID}, "lease_exp", "rule", "Lease expiry test text.", []model.SourceObservationID{obs2.ObsID}, []string{obs2.ObsID.String()}),
+		model.ProposalCreatedByAgent, model.ProposalStatusPending, []string{obs2.ObsID.String()}, []string{obs2.ObsID.String()}, t0+1000,
+	)
+	h2.client.onCleanup = func(_ context.Context, in llm.DeepDreamCleanupInput, _ llm.AdmissionFunc) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
+		// Advance clock past the 5-minute lease while LLM call is running!
+		h2.clk.Advance(10 * time.Minute)
+		return llm.DeepDreamCleanupOutput{
+			Decisions: []llm.DeepDreamCleanupDecision{{
+				ProposalID: prop2.ProposalID.String(),
+				Action:     llm.DreamCleanupReject,
+				Reason:     strRef("rejected"),
+			}},
+		}, llm.Usage{InputTokens: 100, OutputTokens: 30, Calls: 1}, nil
+	}
+	job2 := h2.makeManualLeasedJob(h2.repoID)
+	_, err = h2.svc.Execute(context.Background(), job2, h2.cfg)
+	if !errors.Is(err, ErrLeaseExpired) {
+		t.Fatalf("expected ErrLeaseExpired when lease expires before Phase 3 commit, got %v", err)
+	}
+	if got := h2.currentProposal(prop2.ProposalID); got.Status != model.ProposalStatusPending {
+		t.Fatalf("lease-expired run must leave proposal untouched, got %s", got.Status)
+	}
+}
+
+// TestExecute_ConcurrentReadSafety_Race runs PlanScheduled, PlanManual,
+// IsCurrent, TargetRepositoryAndRefs, and Execute concurrently under -race.
+func TestExecute_ConcurrentReadSafety_Race(t *testing.T) {
+	h := newDreamHarness(t)
+	t0 := h.clk.NowUS() - int64(time.Hour/time.Microsecond)
+	repoScope := model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID}
+
+	obs1 := h.seedObservation(h.repoID, "s-race-1", "Concurrent race safety observation", t0, model.SourceRoleTool, model.ContentTrustObserved, "")
+	d1 := h.seedDigest(h.repoID, "Race test digest", "checked concurrency", []string{obs1.ObsID.String()}, t0+1000, model.DigestStatusLLMEnriched)
+	prop := h.seedAtomProposal(
+		makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, repoScope, "race_mod", "safety", "Concurrent readers and AutoDream writer share evertrace.sqlite safely.", []model.SourceObservationID{obs1.ObsID}, []string{d1.SemanticDigestID.String()}),
+		model.ProposalCreatedByAgent, model.ProposalStatusPending, []string{d1.SemanticDigestID.String()}, []string{obs1.ObsID.String()}, t0+2000,
+	)
+
+	h.client.onCleanup = func(_ context.Context, in llm.DeepDreamCleanupInput, _ llm.AdmissionFunc) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
+		time.Sleep(15 * time.Millisecond)
+		return llm.DeepDreamCleanupOutput{
+			Decisions: []llm.DeepDreamCleanupDecision{{
+				ProposalID: prop.ProposalID.String(),
+				Action:     llm.DreamCleanupKeep,
+			}},
+		}, llm.Usage{InputTokens: 100, OutputTokens: 30, Calls: 1}, nil
+	}
+
+	job := h.makeManualLeasedJob(h.repoID)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := h.svc.Execute(context.Background(), job, h.cfg); err != nil {
+			errs <- fmt.Errorf("Execute: %w", err)
+		}
+	}()
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				if _, err := h.svc.PlanScheduled(context.Background(), h.cfg, h.cfgHash, h.clk.NowUS(), 4); err != nil {
+					errs <- fmt.Errorf("PlanScheduled: %w", err)
+					return
+				}
+				if _, err := h.svc.PlanManual(context.Background(), &h.repoID, model.NewRequestID(), h.cfg, h.cfgHash); err != nil {
+					errs <- fmt.Errorf("PlanManual: %w", err)
+					return
+				}
+				if _, err := h.svc.IsCurrent(context.Background(), job); err != nil {
+					errs <- fmt.Errorf("IsCurrent: %w", err)
+					return
+				}
+				if _, _, _, err := h.svc.TargetRepositoryAndRefs(context.Background(), job); err != nil {
+					errs <- fmt.Errorf("TargetRepositoryAndRefs: %w", err)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+// TestStage2_ActiveProcedureMerge_AndCollapseGuard verifies Stage 2 active
+// procedure merge (lossy merge writes 0 negative pairs; faithful merge emits a
+// ManualRequired Merge proposal with both MergedRevisionRefs) and
+// ProcedureRewriteCollapsesContent protection on active procedure replace!
+func TestStage2_ActiveProcedureMerge_AndCollapseGuard(t *testing.T) {
+	h := newDreamHarness(t)
+	t0 := h.clk.NowUS() - int64(2*time.Hour/time.Microsecond)
+	repoScope := model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID}
+
+	obs1 := h.seedObservation(h.repoID, "s-pm-1", "Run database migration script migrate_v2.sh with --dry-run and --timeout=300", t0, model.SourceRoleTool, model.ContentTrustObserved, "")
+	obs2 := h.seedObservation(h.repoID, "s-pm-2", "Verify schema version via sqlite3_check.sh after migrate_v2.sh", t0+1000, model.SourceRoleTool, model.ContentTrustObserved, "")
+
+	procA := h.seedActiveProcedure(
+		makeProcedureDraft(
+			repoScope,
+			"Database Migration Dry Run",
+			"Runs migrate_v2.sh dry run with --timeout=300 before production rollout",
+			[]string{"database migration dry run"},
+			[]string{"run migrate_v2.sh --dry-run --timeout=300", "inspect generated SQL plan"},
+			[]string{"confirm exit code 0"},
+			[]string{obs1.ObsID.String()},
+		),
+		model.ProcedureActiveStable,
+		t0+200,
+	)
+	procB := h.seedActiveProcedure(
+		makeProcedureDraft(
+			repoScope,
+			"Database Migration Schema Verify",
+			"Runs sqlite3_check.sh verification after migrate_v2.sh rollout",
+			[]string{"database migration schema verify"},
+			[]string{"run sqlite3_check.sh --strict", "check migration checksums"},
+			[]string{"verify schema_version matches target"},
+			[]string{obs2.ObsID.String()},
+		),
+		model.ProcedureActiveStable,
+		t0+300,
+	)
+
+	// Run 1: Lossy merge (drops migrate_v2.sh, sqlite3_check.sh, 300) -> rejected + ZERO negative pairs!
+	h.client.onActive = func(_ context.Context, in llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{{
+				Action:         llm.DreamActiveMerge,
+				TargetID:       procA.ProcedureID.String(),
+				MergeTargetIDs: []string{procB.ProcedureID.String()},
+				RefinedProcedure: &llm.ProviderProcedureContent{
+					Title:         "Database Migration",
+					Summary:       "Run migration and check database.",
+					ProcedureKind: model.ProcedureKindWorkflow,
+					When: model.ProcedureWhen{
+						Goals:    []string{"database migration"},
+						Targets:  []string{"repo"},
+						Signals:  []string{"migration"},
+						Stage:    "implement",
+						Requires: []string{},
+						Excludes: []string{},
+					},
+					ApplicabilityExpr: model.ConstraintExists(model.FieldTaskKind),
+					AvoidExpr:         model.ConstraintExists(model.FieldFailureSignature),
+					CompletionExpr:    model.ConstraintExists(model.FieldVerifierState),
+					Actions: model.ProcedureActions{
+						Stages:   []string{"run migration"},
+						Branches: []model.ProcedureBranch{},
+						Avoid:    []string{},
+					},
+					Done: model.ProcedureDone{
+						Success: []string{"done"},
+						Abort:   []string{"abort"},
+						Verify:  []string{"verify"},
+					},
+					Pitfalls: []string{},
+				},
+			}},
+		}, llm.Usage{InputTokens: 200, OutputTokens: 70, Calls: 1}, nil
+	}
+
+	job1 := h.makeManualLeasedJob(h.repoID)
+	out1, err := h.svc.Execute(context.Background(), job1, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute lossy proc merge: %v", err)
+	}
+	if out1.Applied != 0 || h.countNegativePairs() != 0 {
+		t.Fatalf("lossy procedure merge must apply 0 and write 0 negative pairs: applied=%d pairs=%d", out1.Applied, h.countNegativePairs())
+	}
+
+	// Run 2: New digest arrives + faithful union merge preserving migrate_v2.sh, --timeout=300, sqlite3_check.sh!
+	h.clk.Advance(time.Minute)
+	obs3 := h.seedObservation(h.repoID, "s-pm-3", "Combined migrate_v2.sh and sqlite3_check.sh workflow confirmed", h.clk.NowUS()-1000, model.SourceRoleTool, model.ContentTrustObserved, "")
+	d3 := h.seedDigest(h.repoID, "Database migration migrate_v2.sh and sqlite3_check.sh", "confirmed runbook", []string{obs3.ObsID.String()}, h.clk.NowUS()-500, model.DigestStatusLLMEnriched)
+
+	h.client.onActive = func(_ context.Context, in llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{{
+				Action:            llm.DreamActiveMerge,
+				TargetID:          procA.ProcedureID.String(),
+				MergeTargetIDs:    []string{procB.ProcedureID.String()},
+				SupportingDigests: []string{d3.SemanticDigestID.String()},
+				RefinedProcedure: &llm.ProviderProcedureContent{
+					Title:         "Database Migration Dry Run and Schema Verify",
+					Summary:       "Runs migrate_v2.sh --dry-run --timeout=300 and verifies with sqlite3_check.sh --strict",
+					ProcedureKind: model.ProcedureKindWorkflow,
+					When: model.ProcedureWhen{
+						Goals:    []string{"database migration dry run", "database migration schema verify"},
+						Targets:  []string{"repo"},
+						Signals:  []string{"database migration"},
+						Stage:    "implement",
+						Requires: []string{},
+						Excludes: []string{},
+					},
+					ApplicabilityExpr: model.ConstraintExists(model.FieldTaskKind),
+					AvoidExpr:         model.ConstraintExists(model.FieldFailureSignature),
+					CompletionExpr:    model.ConstraintExists(model.FieldVerifierState),
+					Actions: model.ProcedureActions{
+						Stages: []string{
+							"run migrate_v2.sh --dry-run --timeout=300",
+							"inspect generated SQL plan",
+							"run sqlite3_check.sh --strict",
+							"check migration checksums",
+						},
+						Branches: []model.ProcedureBranch{},
+						Avoid:    []string{},
+					},
+					Done: model.ProcedureDone{
+						Success: []string{"completed cleanly"},
+						Abort:   []string{"abort on error"},
+						Verify:  []string{"confirm exit code 0", "verify schema_version matches target"},
+					},
+					Pitfalls: []string{},
+				},
+			}},
+		}, llm.Usage{InputTokens: 220, OutputTokens: 90, Calls: 1}, nil
+	}
+
+	job2 := h.makeManualLeasedJob(h.repoID)
+	out2, err := h.svc.Execute(context.Background(), job2, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute faithful proc merge: %v", err)
+	}
+	if out2.Applied != 1 {
+		t.Fatalf("expected 1 faithful active procedure merge proposal, got %d", out2.Applied)
+	}
+	props := h.allCurrentProposals()
+	if len(props) != 1 || props[0].TargetKind != model.ProposalTargetProcedure ||
+		props[0].Operation != model.ProposalOpMerge ||
+		props[0].Eligibility != model.EligibilityManualRequired ||
+		len(props[0].Payload.Procedure.MergedRevisionRefs) != 2 {
+		t.Fatalf("unexpected procedure merge proposal: %+v", props)
+	}
+}
+
+// TestPlanManual_MultiRepoPurgedAndBlocked verifies that global manual triggers
+// (repoID == nil) skip purged, disabled, trust-revoked, and BlockedReposFunc
+// repositories while still queuing eligible repositories.
+func TestPlanManual_MultiRepoPurgedAndBlocked(t *testing.T) {
+	blockedByHook := model.NewRepositoryID()
+	h := newDreamHarness(t, func(o *Options) {
+		o.BlockedRepos = func(_ context.Context, ids []model.RepositoryID) (map[model.RepositoryID]struct{}, error) {
+			return map[model.RepositoryID]struct{}{blockedByHook: {}}, nil
+		}
+	})
+	t0 := h.clk.NowUS() - int64(time.Hour/time.Microsecond)
+
+	repoDisabled := model.NewRepositoryID()
+	repoPurged := model.NewRepositoryID()
+	h.seedRepository(repoDisabled, "/workspace/disabled", true, false)
+	h.seedRepository(repoPurged, "/workspace/purged", false, false)
+	h.seedRepository(blockedByHook, "/workspace/hook-blocked", false, false)
+
+	// Give every repo an active atom so all 4 have activity.
+	for _, rid := range []model.RepositoryID{h.repoID, repoDisabled, repoPurged, blockedByHook} {
+		o := h.seedObservation(rid, "s-multi-"+rid.String()[:8], "Multi repo obs", t0, model.SourceRoleTool, model.ContentTrustObserved, "")
+		h.seedActiveAtom(
+			makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, model.Scope{Kind: model.ScopeRepository, RepositoryID: rid}, "mod", "key", "Value for repo.", []model.SourceObservationID{o.ObsID}, []string{o.ObsID.String()}),
+			model.AuthorityAgentInferred, t0+100,
+		)
+	}
+
+	// Purge repoPurged via scope_purges!
+	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.Conn().Exec(`INSERT INTO scope_purges(repository_id, repository_revision, stage, confirmation_frontier, deletion_generation, purge_job_id, recorded_at_us, updated_seq, payload_json) VALUES ('` + repoPurged.String() + `', 1, 'purged', 1, 1, 'purge-1', 100, 1, '{}')`)
+	}); err != nil {
+		t.Fatalf("insert scope_purge: %v", err)
+	}
+
+	out, err := h.svc.PlanManual(context.Background(), nil, model.NewRequestID(), h.cfg, h.cfgHash)
+	if err != nil {
+		t.Fatalf("PlanManual(nil): %v", err)
+	}
+	if out.Status != TriggerQueued || len(out.Jobs) != 1 || out.Jobs[0].TargetRevision != h.repoID.String() {
+		t.Fatalf("expected only eligible h.repoID queued, got status=%s jobs=%+v", out.Status, out.Jobs)
+	}
+	if out.SkippedRepositories != 3 {
+		t.Fatalf("expected 3 skipped repos (disabled+purged+hook-blocked), got %d", out.SkippedRepositories)
+	}
+}
