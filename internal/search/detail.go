@@ -110,18 +110,21 @@ func (a *DefaultReadAuthorizer) AuthorizeCandidates(
 		return nil, nil, ErrDeadlineExhausted
 	}
 
-	repoIDs := make([]model.RepositoryID, 0, len(candidates)+1)
-	if repoCtx != nil {
-		repoIDs = append(repoIDs, *repoCtx)
+	closures, err := ResolveCandidateClosures(ctx, rx, candidates)
+	if err != nil {
+		return nil, nil, err
 	}
-	for _, c := range candidates {
-		if c.RepositoryID != "" {
-			if rid, err := model.ParseRepositoryID(c.RepositoryID); err == nil {
-				repoIDs = append(repoIDs, rid)
-			}
+
+	repoSet := make(map[model.RepositoryID]struct{}, len(candidates)+1)
+	if repoCtx != nil {
+		repoSet[*repoCtx] = struct{}{}
+	}
+	for _, cl := range closures {
+		for rid := range cl.AllRepos {
+			repoSet[rid] = struct{}{}
 		}
 	}
-	blockedRepos, err := a.BlockedRepositories(ctx, rx, repoIDs)
+	blockedRepos, err := a.BlockedRepositories(ctx, rx, sortedRepoIDKeys(repoSet))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -135,23 +138,14 @@ func (a *DefaultReadAuthorizer) AuthorizeCandidates(
 
 	authorized := make([]SearchCandidate, 0, len(candidates))
 	blockedIDs := make(map[string]struct{})
-	repoCtxBlocked := repoCtx != nil && hasRepo(blockedRepos, *repoCtx)
 
-	for _, c := range candidates {
+	for i, c := range candidates {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, nil, ErrDeadlineExhausted
 		}
-		if repoCtxBlocked {
+		if !ClosureAllowed(closures[i], repoCtx, blockedRepos) {
 			blockedIDs[c.CandidateID] = struct{}{}
 			continue
-		}
-		if c.RepositoryID != "" {
-			if rid, err := model.ParseRepositoryID(c.RepositoryID); err == nil {
-				if hasRepo(blockedRepos, rid) {
-					blockedIDs[c.CandidateID] = struct{}{}
-					continue
-				}
-			}
 		}
 		if c.SuppressionRefHash != "" {
 			if _, sup := suppressedHashes[c.SuppressionRefHash]; sup {
@@ -172,42 +166,37 @@ func (a *DefaultReadAuthorizer) AuthorizeObject(
 	ctx context.Context,
 	rx *store.ReadTx,
 	repoCtx *model.RepositoryID,
-	objectKind, objectID, _ string,
+	objectKind, objectID, revisionID string,
 	docRepoID *string,
 ) (bool, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return false, ErrDeadlineExhausted
 	}
-	var repoIDs []model.RepositoryID
-	if repoCtx != nil {
-		repoIDs = append(repoIDs, *repoCtx)
-	}
-	if docRepoID != nil && *docRepoID != "" {
-		rid, err := model.ParseRepositoryID(*docRepoID)
-		if err != nil {
-			return false, nil
-		}
-		if repoCtx != nil && rid != *repoCtx {
-			return false, nil
-		}
-		repoIDs = append(repoIDs, rid)
-	}
-	blocked, err := a.BlockedRepositories(ctx, rx, repoIDs)
+	closure, err := ResolveObjectClosure(ctx, rx, objectKind, objectID, revisionID, docRepoID)
 	if err != nil {
 		return false, err
 	}
-	if len(blocked) > 0 {
+	if closure.InvalidRepo {
+		return false, nil
+	}
+	repoSet := make(map[model.RepositoryID]struct{}, len(closure.AllRepos)+1)
+	if repoCtx != nil {
+		repoSet[*repoCtx] = struct{}{}
+	}
+	for rid := range closure.AllRepos {
+		repoSet[rid] = struct{}{}
+	}
+	blocked, err := a.BlockedRepositories(ctx, rx, sortedRepoIDKeys(repoSet))
+	if err != nil {
+		return false, err
+	}
+	if !ClosureAllowed(closure, repoCtx, blocked) {
 		return false, nil
 	}
 	if rx != nil && isObjectDeleted(rx.Conn(), objectKind, objectID) {
 		return false, nil
 	}
 	return true, nil
-}
-
-func hasRepo(m map[model.RepositoryID]struct{}, id model.RepositoryID) bool {
-	_, ok := m[id]
-	return ok
 }
 
 func isRepoPurged(conn *sqlite3.Conn, repoID string) (bool, error) {
@@ -942,6 +931,7 @@ type resolvedObject struct {
 	sourceRevRef string
 	repoID       *string
 	wtID         *string
+	taskID       *string
 	authority    string
 	contentTrust model.ContentTrust
 	completeness string
@@ -984,6 +974,11 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 
 	// 4. Work episodes (ep: current OR revision_id).
 	if ep, err := getWorkEpisodeByRef(conn, identifier); err == nil {
+		tid := ep.TaskID
+		var taskPtr *string
+		if tid != "" {
+			taskPtr = &tid
+		}
 		return &resolvedObject{
 			kind:         "work_episode",
 			partition:    PartitionEvidence,
@@ -991,6 +986,7 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 			revisionRef:  ep.RevisionID,
 			repoID:       ep.RepositoryID,
 			wtID:         ep.WorktreeID,
+			taskID:       taskPtr,
 			contentTrust: model.ContentTrustObserved,
 			completeness: "complete",
 			payloadText:  ep.PayloadJSON,
@@ -1020,6 +1016,7 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 			sourceRevRef: sr.SourceReceiptID,
 			repoID:       sr.RepositoryID,
 			wtID:         sr.WorktreeID,
+			taskID:       sr.TaskID,
 			contentTrust: model.ContentTrustObserved,
 			completeness: "complete",
 			payloadText:  text,
@@ -1030,11 +1027,13 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 	// 6. Tasks, workstreams, proposals, core memberships, procedure usages & negative evidence.
 	if strings.HasPrefix(identifier, "task:") {
 		if t, err := rx.GetCurrentTask(identifier); err == nil {
+			tid := t.TaskID
 			return &resolvedObject{
 				kind:         "task",
 				partition:    PartitionEvidence,
 				objectRef:    t.TaskID,
 				revisionRef:  t.RevisionID,
+				taskID:       &tid,
 				contentTrust: model.ContentTrustObserved,
 				completeness: "complete",
 				payloadText:  t.PayloadJSON,
@@ -1072,6 +1071,7 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 			sourceRevRef: objRef,
 			repoID:       doc.RepositoryID,
 			wtID:         doc.WorktreeID,
+			taskID:       doc.TaskID,
 			authority:    derefStr(doc.Authority),
 			contentTrust: trust,
 			completeness: derefStr(doc.CaptureCompleteness),
@@ -1099,6 +1099,7 @@ func atomRowToResolved(a store.Atom) *resolvedObject {
 		revisionRef:  a.RevisionID,
 		repoID:       a.RepositoryID,
 		wtID:         a.WorktreeID,
+		taskID:       a.TaskID,
 		authority:    a.Authority,
 		contentTrust: trustForAuthority(a.Authority),
 		completeness: "complete",
@@ -1141,6 +1142,7 @@ func digestRowToResolved(d store.SemanticDigest) *resolvedObject {
 		revisionRef:  d.SemanticDigestID,
 		repoID:       d.RepositoryID,
 		wtID:         d.WorktreeID,
+		taskID:       d.TaskID,
 		contentTrust: model.ContentTrustObserved,
 		completeness: "complete",
 		payloadText:  d.PayloadJSON,
@@ -1319,7 +1321,7 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 	// Workstream
 	if strings.HasPrefix(ref, "ws:") {
 		stmt, _, err := conn.Prepare(
-			`SELECT workstream_id, revision_id, repository_id, worktree_id, payload_json ` +
+			`SELECT workstream_id, revision_id, repository_id, worktree_id, task_id, payload_json ` +
 				`FROM workstreams WHERE workstream_id = ? AND is_current = 1 LIMIT 1`,
 		)
 		if err == nil {
@@ -1332,9 +1334,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					revisionRef:  stmt.ColumnText(1),
 					repoID:       scanOptText(stmt, 2),
 					wtID:         scanOptText(stmt, 3),
+					taskID:       scanOptText(stmt, 4),
 					contentTrust: model.ContentTrustObserved,
 					completeness: "complete",
-					payloadText:  stmt.ColumnText(4),
+					payloadText:  stmt.ColumnText(5),
 				}
 				stmt.Close()
 				return res, nil
@@ -1345,7 +1348,7 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 	// Proposal
 	if strings.HasPrefix(ref, "proposal:") {
 		stmt, _, err := conn.Prepare(
-			`SELECT proposal_id, proposal_revision_id, repository_id, worktree_id, payload_json ` +
+			`SELECT proposal_id, proposal_revision_id, repository_id, worktree_id, task_id, payload_json ` +
 				`FROM proposals WHERE proposal_id = ? AND is_current = 1 LIMIT 1`,
 		)
 		if err == nil {
@@ -1358,9 +1361,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					revisionRef:  stmt.ColumnText(1),
 					repoID:       scanOptText(stmt, 2),
 					wtID:         scanOptText(stmt, 3),
+					taskID:       scanOptText(stmt, 4),
 					contentTrust: model.ContentTrustAgentClaim,
 					completeness: "complete",
-					payloadText:  stmt.ColumnText(4),
+					payloadText:  stmt.ColumnText(5),
 				}
 				stmt.Close()
 				return res, nil
@@ -1396,7 +1400,7 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 	// Procedure usage
 	if strings.HasPrefix(ref, "puse:") {
 		stmt, _, err := conn.Prepare(
-			`SELECT procedure_usage_id, usage_revision_id, repository_id, worktree_id, payload_json ` +
+			`SELECT procedure_usage_id, usage_revision_id, repository_id, worktree_id, task_id, payload_json ` +
 				`FROM procedure_usages WHERE procedure_usage_id = ? AND is_current = 1 LIMIT 1`,
 		)
 		if err == nil {
@@ -1409,9 +1413,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					revisionRef:  stmt.ColumnText(1),
 					repoID:       scanOptText(stmt, 2),
 					wtID:         scanOptText(stmt, 3),
+					taskID:       scanOptText(stmt, 4),
 					contentTrust: model.ContentTrustObserved,
 					completeness: "complete",
-					payloadText:  stmt.ColumnText(4),
+					payloadText:  stmt.ColumnText(5),
 				}
 				stmt.Close()
 				return res, nil
@@ -1422,7 +1427,7 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 	// Procedure negative evidence
 	if strings.HasPrefix(ref, "pneg:") {
 		stmt, _, err := conn.Prepare(
-			`SELECT negative_evidence_id, repository_id, worktree_id, payload_json ` +
+			`SELECT negative_evidence_id, repository_id, worktree_id, task_id, payload_json ` +
 				`FROM procedure_negative_evidence WHERE negative_evidence_id = ? LIMIT 1`,
 		)
 		if err == nil {
@@ -1436,9 +1441,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					revisionRef:  id,
 					repoID:       scanOptText(stmt, 1),
 					wtID:         scanOptText(stmt, 2),
+					taskID:       scanOptText(stmt, 3),
 					contentTrust: model.ContentTrustObserved,
 					completeness: "complete",
-					payloadText:  stmt.ColumnText(3),
+					payloadText:  stmt.ColumnText(4),
 				}
 				stmt.Close()
 				return res, nil

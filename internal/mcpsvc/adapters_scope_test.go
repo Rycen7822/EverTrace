@@ -3,7 +3,10 @@ package mcpsvc
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"evertrace/internal/codec"
@@ -11,6 +14,7 @@ import (
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/procedure"
+	"evertrace/internal/search"
 	"evertrace/internal/store"
 )
 
@@ -380,5 +384,296 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 		return nil
 	}); err != nil {
 		t.Fatalf("WithReadTx direct adapter check: %v", err)
+	}
+}
+
+// TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure verifies R2-BUG-054 (#993)
+// under liveReadAuthorizer (AuthorizeCandidates, AuthorizeObject, CanAccessScopeInTx,
+// and search.Service with liveReadAuthorizer):
+//   - task-scoped and worktree-only docs with search_docs.repository_id IS NULL are
+//     blocked when any controlling repo across worktrees/workstreams/work_episodes/
+//     work_attempts/work_bindings/tasks.payload_json.scope_memberships is disabled;
+//   - cross-repo worktree/task docs belonging to trusted repoB are isolated from repoA.
+func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
+	env := newSvcTestEnv(t)
+	ctx := context.Background()
+	nowUS := env.clk.Now().UnixMicro()
+
+	repoDisabled := model.NewRepositoryID()
+	wtDisabled := model.NewWorktreeID()
+	disPath := filepath.Join(filepath.Dir(env.repoAPath), "repo-disabled")
+	if err := os.MkdirAll(disPath, 0o700); err != nil {
+		t.Fatalf("mkdir repo-disabled: %v", err)
+	}
+
+	taskPayload := model.NewTaskID()
+	taskWorkstream := model.NewTaskID()
+	taskEpisode := model.NewTaskID()
+	taskAttempt := model.NewTaskID()
+	taskBinding := model.NewTaskID()
+	taskB := model.NewTaskID()
+
+	rDis, wDis := repoDisabled.String(), wtDisabled.String()
+	rB, wB, wA := env.repoB.String(), env.wtB.String(), env.wtA.String()
+	tPay, tWs, tEp := taskPayload.String(), taskWorkstream.String(), taskEpisode.String()
+	tAtt, tBnd, tB := taskAttempt.String(), taskBinding.String(), taskB.String()
+
+	atomPay := model.NewAtomID()
+	revPay := model.NewRevisionID()
+	atomWtDis := model.NewAtomID()
+	revWtDis := model.NewRevisionID()
+	atomTaskB := model.NewAtomID()
+	revTaskB := model.NewRevisionID()
+	atomWtB := model.NewAtomID()
+	revWtB := model.NewRevisionID()
+	atomWtA := model.NewAtomID()
+	revWtA := model.NewRevisionID()
+	atomGlobal := model.NewAtomID()
+	revGlobal := model.NewRevisionID()
+
+	type docSpec struct {
+		candID string
+		srcRef string
+		wtID   *string
+		taskID *string
+		text   string
+	}
+	specs := []docSpec{
+		{revPay.String(), atomPay.String(), nil, &tPay, "live_nullrepo_canary SECRET_PAYLOAD"},
+		{model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tWs, "live_nullrepo_canary SECRET_WORKSTREAM"},
+		{model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tEp, "live_nullrepo_canary SECRET_EPISODE"},
+		{model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tAtt, "live_nullrepo_canary SECRET_ATTEMPT"},
+		{model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tBnd, "live_nullrepo_canary SECRET_BINDING"},
+		{revWtDis.String(), atomWtDis.String(), &wDis, nil, "live_nullrepo_canary SECRET_WT_DISABLED"},
+		{revTaskB.String(), atomTaskB.String(), nil, &tB, "live_nullrepo_canary REPOB_TASK_ONLY"},
+		{revWtB.String(), atomWtB.String(), &wB, nil, "live_nullrepo_canary REPOB_WT_ONLY"},
+		{revWtA.String(), atomWtA.String(), &wA, nil, "live_nullrepo_canary REPOA_WT_ONLY"},
+		{revGlobal.String(), atomGlobal.String(), nil, nil, "live_nullrepo_canary GLOBAL_OK"},
+	}
+
+	if err := env.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertRepository(store.Repository{
+			RepositoryID: rDis, RepositoryRevision: 1,
+			CommonDirDev: 1, CommonDirIno: 9999, CurrentPath: disPath,
+			UserDisabled: true, TrustRevoked: false, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorktree(store.Worktree{
+			WorktreeID: wDis, WorktreeRevision: 1, IsCurrent: true,
+			RepositoryID: rDis, Kind: "main", Lifecycle: "active",
+			CurrentPath: &disPath, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertTask(store.Task{
+			TaskID: tPay, RevisionID: model.NewRevisionID().String(), IsCurrent: true,
+			Lifecycle: "active", CanonicalGoal: "disabled payload task",
+			OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: `{"scope_memberships":[{"repository_instance_id":"` + rDis + `"}]}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertTask(store.Task{
+			TaskID: tB, RevisionID: model.NewRevisionID().String(), IsCurrent: true,
+			Lifecycle: "active", CanonicalGoal: "repoB task",
+			OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: `{"scope_memberships":[{"repository_instance_id":"` + rB + `"}]}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkstream(store.Workstream{
+			WorkstreamID: model.NewWorkstreamID().String(), RevisionID: model.NewRevisionID().String(),
+			IsCurrent: true, TaskID: tWs, RepositoryID: &rDis, Status: "active", PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID: model.NewRevisionID().String(), EpisodeID: model.NewWorkEpisodeID().String(),
+			IsCurrent: true, TaskID: tEp, WorkstreamID: model.NewWorkstreamID().String(),
+			RepositoryID: &rDis, LifecycleStatus: "open", BoundaryStatus: "stable",
+			SourceWatermark: 1, Actionable: true, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
+			RevisionID: model.NewRevisionID().String(), AttemptID: model.NewAttemptID().String(),
+			IsCurrent: true, TaskID: tAtt, WorkstreamID: model.NewWorkstreamID().String(),
+			RepositoryID: &rDis, LifecycleStatus: "active", Actionable: true, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkBinding(store.WorkBinding{
+			RecordID: "wb:" + model.NewRevisionID().String()[4:], RecordKind: "work_binding",
+			ObjectID: "wb:" + model.NewRevisionID().String()[4:], RevisionID: model.NewRevisionID().String(),
+			Generation: 1, IsCurrent: true, PrimaryTaskID: &tBnd, WorktreeID: &wDis,
+			ResolutionState: "resolved", RecordedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+
+		for _, a := range []store.Atom{
+			{
+				RevisionID: revPay.String(), AtomID: atomPay.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "task", TaskID: &tPay,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "SECRET_PAYLOAD",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"SECRET_PAYLOAD"}`,
+			},
+			{
+				RevisionID: revWtDis.String(), AtomID: atomWtDis.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "worktree", WorktreeID: &wDis,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "SECRET_WT_DISABLED",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"SECRET_WT_DISABLED"}`,
+			},
+			{
+				RevisionID: revTaskB.String(), AtomID: atomTaskB.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "task", TaskID: &tB,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "REPOB_TASK_ONLY",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"REPOB_TASK_ONLY"}`,
+			},
+			{
+				RevisionID: revWtB.String(), AtomID: atomWtB.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "worktree", WorktreeID: &wB,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "REPOB_WT_ONLY",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"REPOB_WT_ONLY"}`,
+			},
+			{
+				RevisionID: revWtA.String(), AtomID: atomWtA.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "worktree", WorktreeID: &wA,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "REPOA_WT_ONLY",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"REPOA_WT_ONLY"}`,
+			},
+			{
+				RevisionID: revGlobal.String(), AtomID: atomGlobal.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "global",
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "GLOBAL_OK",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"GLOBAL_OK"}`,
+			},
+		} {
+			if err := tx.UpsertAtom(a); err != nil {
+				return err
+			}
+		}
+
+		kind, cur, life := "atom_revision", "current", "active"
+		for _, sp := range specs {
+			cID, sRef := sp.candID, sp.srcRef
+			if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+				DocID: cID, RowVariant: "object", CandidateID: &cID, SourceRef: &sRef,
+				ObjectKind: &kind, Currentness: &cur, Lifecycle: &life,
+				InstructionAuthority: "none", WorktreeID: sp.wtID, TaskID: sp.taskID,
+				EventTimeUS: nowUS, RecordedAtUS: nowUS, Text: sp.text,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed live null-repo fixture: %v", err)
+	}
+
+	liveAuth := newLiveReadAuthorizer(env.st, env.svc.readAuthority, env.clk.Now)
+	if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		cands := make([]search.SearchCandidate, 0, len(specs))
+		for _, sp := range specs {
+			cands = append(cands, search.SearchCandidate{
+				CandidateID: sp.candID,
+				DocID:       sp.candID,
+				SourceRef:   sp.srcRef,
+				RowVariant:  search.CandidateObject,
+				ObjectKind:  "atom_revision",
+				Text:        sp.text,
+			})
+		}
+
+		allowNil, blkNil, err := liveAuth.AuthorizeCandidates(ctx, rx, nil, cands)
+		if err != nil {
+			return err
+		}
+		for _, c := range allowNil {
+			if strings.Contains(c.Text, "SECRET_") {
+				t.Fatalf("liveReadAuthorizer.AuthorizeCandidates(nil) leaked disabled doc: %+v", c)
+			}
+		}
+		if len(blkNil) != 6 || len(allowNil) != 4 {
+			t.Fatalf("expected 6 blocked and 4 allowed under nil repoCtx, got blk=%d allow=%d",
+				len(blkNil), len(allowNil))
+		}
+
+		allowA, blkA, err := liveAuth.AuthorizeCandidates(ctx, rx, &env.repoA, cands)
+		if err != nil {
+			return err
+		}
+		for _, c := range allowA {
+			if strings.Contains(c.Text, "SECRET_") || strings.Contains(c.Text, "REPOB_") {
+				t.Fatalf("liveReadAuthorizer.AuthorizeCandidates(repoA) leaked doc: %+v", c)
+			}
+		}
+		if len(allowA) != 2 || len(blkA) != 8 {
+			t.Fatalf("expected 2 allowed (wtA + global) and 8 blocked under repoA, got allow=%d blk=%d",
+				len(allowA), len(blkA))
+		}
+
+		for _, tc := range []struct {
+			name    string
+			repoCtx *model.RepositoryID
+			objID   string
+			revID   string
+		}{
+			{"disabled_task_unbound", nil, atomPay.String(), revPay.String()},
+			{"disabled_wt_unbound", nil, atomWtDis.String(), revWtDis.String()},
+			{"repoB_task_from_repoA", &env.repoA, atomTaskB.String(), revTaskB.String()},
+			{"repoB_wt_from_repoA", &env.repoA, atomWtB.String(), revWtB.String()},
+		} {
+			ok, aErr := liveAuth.AuthorizeObject(ctx, rx, tc.repoCtx, "atom_revision", tc.objID, tc.revID, nil)
+			if aErr != nil || ok {
+				t.Fatalf("liveReadAuthorizer.AuthorizeObject(%s) must deny: ok=%v err=%v", tc.name, ok, aErr)
+			}
+		}
+		okWtA, err := liveAuth.AuthorizeObject(ctx, rx, &env.repoA, "atom_revision", atomWtA.String(), revWtA.String(), nil)
+		if err != nil || !okWtA {
+			t.Fatalf("liveReadAuthorizer.AuthorizeObject(wtA on repoA) must allow: ok=%v err=%v", okWtA, err)
+		}
+		okGlob, err := liveAuth.AuthorizeObject(ctx, rx, &env.repoA, "atom_revision", atomGlobal.String(), revGlobal.String(), nil)
+		if err != nil || !okGlob {
+			t.Fatalf("liveReadAuthorizer.AuthorizeObject(global on repoA) must allow: ok=%v err=%v", okGlob, err)
+		}
+
+		scopeDisOK, err := liveAuth.CanAccessScopeInTx(ctx, rx, model.TaskScope(taskPayload))
+		if err != nil || scopeDisOK {
+			t.Fatalf("CanAccessScopeInTx(disabled task) must deny: ok=%v err=%v", scopeDisOK, err)
+		}
+		scopeBOK, err := liveAuth.CanAccessScopeInTx(ctx, rx, model.TaskScope(taskB))
+		if err != nil || !scopeBOK {
+			t.Fatalf("CanAccessScopeInTx(trusted repoB task) must allow: ok=%v err=%v", scopeBOK, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithReadTx live closure assertions: %v", err)
+	}
+
+	// End-to-end search.Service with liveReadAuthorizer rejects disabled task anchor fail-closed.
+	searchSvc := &search.Service{Store: env.st, Authorizer: liveAuth}
+	for _, tid := range []model.TaskID{taskPayload, taskWorkstream, taskEpisode, taskAttempt, taskBinding} {
+		tidCopy := tid
+		res, err := searchSvc.Search(ctx, search.SearchRequest{
+			RequestID: model.NewRequestID().String(),
+			Workspace: "@active",
+			Anchor:    search.QueryAnchor{Strength: search.BindingExactClaim, TaskID: &tidCopy},
+			Input:     "live_nullrepo_canary",
+		})
+		if err != nil {
+			t.Fatalf("Search(%s) err: %v", tid, err)
+		}
+		if res.Status != search.StatusUntrusted || len(res.Items) != 0 ||
+			!slices.Contains(res.Warnings, "repository_read_restricted") {
+			t.Fatalf("expected StatusUntrusted/repository_read_restricted for %s, got %+v", tid, res)
+		}
 	}
 }

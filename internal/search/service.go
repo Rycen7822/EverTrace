@@ -1148,12 +1148,29 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 		}
 		frontier = meta.SeqCounter
 
+		dueRepos := make(map[model.RepositoryID]struct{})
 		if anchor.RepositoryID != nil {
-			blocked, bErr := auth.BlockedRepositories(ctx, rx, []model.RepositoryID{*anchor.RepositoryID})
+			dueRepos[*anchor.RepositoryID] = struct{}{}
+		}
+		if anchor.TaskID != nil {
+			tRepos, _, tInv, tErr := resolveTaskScopeOwnership(ctx, rx, *anchor.TaskID)
+			if tErr != nil {
+				return tErr
+			}
+			if tInv {
+				repoBlocked = true
+				return nil
+			}
+			for rid := range tRepos {
+				dueRepos[rid] = struct{}{}
+			}
+		}
+		if len(dueRepos) > 0 {
+			blocked, bErr := auth.BlockedRepositories(ctx, rx, sortedRepoIDKeys(dueRepos))
 			if bErr != nil {
 				return bErr
 			}
-			if _, ok := blocked[*anchor.RepositoryID]; ok {
+			if len(blocked) > 0 {
 				repoBlocked = true
 				return nil
 			}
@@ -1458,18 +1475,22 @@ func (s *Service) Get(ctx context.Context, req GetRequest) (*GetResult, error) {
 			return rErr
 		}
 		if obj.repoID == nil && obj.wtID != nil && *obj.wtID != "" {
-			wt, wErr := rx.GetCurrentWorktree(*obj.wtID)
+			wtRepos, wtInv, wErr := resolveWorktreeRepoIDs(ctx, rx.Conn(), []string{*obj.wtID})
 			if wErr != nil {
-				if errors.Is(wErr, store.ErrNotFound) {
-					if anchor.RepositoryID != nil {
-						restricted = true
-						return nil
-					}
-				} else {
-					return wErr
+				return wErr
+			}
+			if wtInv[*obj.wtID] {
+				restricted = true
+				return nil
+			}
+			rids := wtRepos[*obj.wtID]
+			if len(rids) == 0 {
+				if anchor.RepositoryID != nil {
+					restricted = true
+					return nil
 				}
-			} else if wt.RepositoryID != "" {
-				r := wt.RepositoryID
+			} else if len(rids) == 1 {
+				r := rids[0].String()
 				obj.repoID = &r
 			}
 		}
@@ -1480,11 +1501,15 @@ func (s *Service) Get(ctx context.Context, req GetRequest) (*GetResult, error) {
 					restricted = true
 					return nil
 				}
-			} else if obj.kind == "task" {
-				if tid, pErr := model.ParseTaskID(obj.objectRef); pErr == nil {
-					taskRepos, _, tErr := resolveTaskScopeOwnership(rx, tid)
+			} else if obj.taskID != nil && *obj.taskID != "" {
+				if tid, pErr := model.ParseTaskID(*obj.taskID); pErr == nil {
+					taskRepos, _, tInv, tErr := resolveTaskScopeOwnership(ctx, rx, tid)
 					if tErr != nil {
 						return tErr
+					}
+					if tInv {
+						restricted = true
+						return nil
 					}
 					if len(taskRepos) > 0 {
 						if _, ok := taskRepos[*anchor.RepositoryID]; !ok {
@@ -1624,23 +1649,41 @@ func resolveAndValidateSearchScope(
 	auth ReadAuthorizer,
 ) (searchScopeCheck, error) {
 	if anchor.RepositoryID == nil && anchor.WorktreeID != nil {
-		wt, wErr := rx.GetCurrentWorktree(anchor.WorktreeID.String())
+		wtStr := anchor.WorktreeID.String()
+		wt, wErr := rx.GetCurrentWorktree(wtStr)
 		if wErr != nil {
 			if errors.Is(wErr, store.ErrNotFound) {
 				if wsSpec.Kind == WorkspaceWorktree {
 					return searchScopeCheck{scopeUnresolved: true}, nil
 				}
+				wtRepos, wtInv, rErr := resolveWorktreeRepoIDs(ctx, rx.Conn(), []string{wtStr})
+				if rErr != nil {
+					if errors.Is(rErr, ErrDeadlineExhausted) {
+						return searchScopeCheck{authTimedOut: true}, nil
+					}
+					return searchScopeCheck{}, rErr
+				}
+				if wtInv[wtStr] {
+					return searchScopeCheck{repoBlocked: true}, nil
+				}
+				if len(wtRepos[wtStr]) == 1 {
+					r := wtRepos[wtStr][0]
+					anchor.RepositoryID = &r
+				}
 			} else {
 				return searchScopeCheck{}, wErr
 			}
-		} else if wt.Lifecycle != "" && wt.Lifecycle != "active" {
-			if wsSpec.Kind == WorkspaceWorktree {
+		} else {
+			if wsSpec.Kind == WorkspaceWorktree && wt.Lifecycle != "" && wt.Lifecycle != "active" {
 				return searchScopeCheck{scopeUnresolved: true}, nil
 			}
-		} else if rid, pErr := model.ParseRepositoryID(wt.RepositoryID); pErr == nil {
-			anchor.RepositoryID = &rid
-		} else if wsSpec.Kind == WorkspaceWorktree {
-			return searchScopeCheck{scopeUnresolved: true}, nil
+			if rid, pErr := model.ParseRepositoryID(wt.RepositoryID); pErr == nil {
+				anchor.RepositoryID = &rid
+			} else if wsSpec.Kind == WorkspaceWorktree {
+				return searchScopeCheck{scopeUnresolved: true}, nil
+			} else if wt.RepositoryID != "" {
+				return searchScopeCheck{repoBlocked: true}, nil
+			}
 		}
 	}
 
@@ -1674,6 +1717,45 @@ func resolveAndValidateSearchScope(
 	}
 
 	scopedRepo := anchor.RepositoryID
+
+	// Resolve controlling repositories for anchor.TaskID (even when anchor.RepositoryID == nil)
+	// across worktrees, workstreams, work_episodes, work_attempts, work_bindings, and tasks.
+	var anchorTaskRepos map[model.RepositoryID]struct{}
+	if anchor.TaskID != nil {
+		tRepos, _, tInv, tErr := resolveTaskScopeOwnership(ctx, rx, *anchor.TaskID)
+		if tErr != nil {
+			if errors.Is(tErr, ErrDeadlineExhausted) {
+				return searchScopeCheck{authTimedOut: true}, nil
+			}
+			return searchScopeCheck{}, tErr
+		}
+		if tInv {
+			return searchScopeCheck{repoBlocked: true}, nil
+		}
+		anchorTaskRepos = tRepos
+		if len(anchorTaskRepos) > 0 {
+			repoList := sortedRepoIDKeys(anchorTaskRepos)
+			blk, timedOut, bErr := checkBlocked(repoList)
+			if bErr != nil {
+				return searchScopeCheck{}, bErr
+			}
+			if timedOut {
+				return searchScopeCheck{authTimedOut: true}, nil
+			}
+			if blk {
+				return searchScopeCheck{repoBlocked: true}, nil
+			}
+			if anchor.RepositoryID != nil {
+				if _, ok := anchorTaskRepos[*anchor.RepositoryID]; !ok {
+					return searchScopeCheck{repoBlocked: true}, nil
+				}
+			} else if len(repoList) == 1 {
+				r := repoList[0]
+				scopedRepo = &r
+			}
+		}
+	}
+
 	if filterScope == nil {
 		return searchScopeCheck{scopedRepo: scopedRepo}, nil
 	}
@@ -1683,6 +1765,11 @@ func resolveAndValidateSearchScope(
 		fRepo := filterScope.RepositoryID
 		if anchor.RepositoryID != nil && *anchor.RepositoryID != fRepo {
 			return searchScopeCheck{scopeRejected: true}, nil
+		}
+		if len(anchorTaskRepos) > 0 {
+			if _, ok := anchorTaskRepos[fRepo]; !ok {
+				return searchScopeCheck{scopeRejected: true}, nil
+			}
 		}
 		if anchor.WorktreeID != nil && anchor.TaskID == nil {
 			return searchScopeCheck{scopeRejected: true}, nil
@@ -1726,6 +1813,11 @@ func resolveAndValidateSearchScope(
 		if anchor.RepositoryID != nil && *anchor.RepositoryID != wtRepoID {
 			return searchScopeCheck{scopeRejected: true}, nil
 		}
+		if len(anchorTaskRepos) > 0 {
+			if _, ok := anchorTaskRepos[wtRepoID]; !ok {
+				return searchScopeCheck{scopeRejected: true}, nil
+			}
+		}
 		if anchor.RepositoryID == nil {
 			blk, timedOut, bErr := checkBlocked([]model.RepositoryID{wtRepoID})
 			if bErr != nil {
@@ -1745,9 +1837,15 @@ func resolveAndValidateSearchScope(
 		if anchor.TaskID != nil && *anchor.TaskID != fTask {
 			return searchScopeCheck{scopeRejected: true}, nil
 		}
-		taskRepos, taskWts, tErr := resolveTaskScopeOwnership(rx, fTask)
+		taskRepos, taskWts, taskInv, tErr := resolveTaskScopeOwnership(ctx, rx, fTask)
 		if tErr != nil {
+			if errors.Is(tErr, ErrDeadlineExhausted) {
+				return searchScopeCheck{authTimedOut: true}, nil
+			}
 			return searchScopeCheck{}, tErr
+		}
+		if taskInv {
+			return searchScopeCheck{repoBlocked: true}, nil
 		}
 		if anchor.TaskID == nil {
 			if anchor.RepositoryID != nil {
@@ -1761,11 +1859,8 @@ func resolveAndValidateSearchScope(
 				}
 			}
 		}
-		if anchor.RepositoryID == nil && len(taskRepos) > 0 {
-			repoList := make([]model.RepositoryID, 0, len(taskRepos))
-			for rid := range taskRepos {
-				repoList = append(repoList, rid)
-			}
+		if len(taskRepos) > 0 {
+			repoList := sortedRepoIDKeys(taskRepos)
 			blk, timedOut, bErr := checkBlocked(repoList)
 			if bErr != nil {
 				return searchScopeCheck{}, bErr
@@ -1776,7 +1871,7 @@ func resolveAndValidateSearchScope(
 			if blk {
 				return searchScopeCheck{repoBlocked: true}, nil
 			}
-			if len(repoList) == 1 {
+			if scopedRepo == nil && len(repoList) == 1 {
 				r := repoList[0]
 				scopedRepo = &r
 			}
@@ -1790,40 +1885,30 @@ func resolveAndValidateSearchScope(
 }
 
 func resolveTaskScopeOwnership(
+	ctx context.Context,
 	rx *store.ReadTx,
 	taskID model.TaskID,
-) (map[model.RepositoryID]struct{}, map[model.WorktreeID]struct{}, error) {
-	repos := make(map[model.RepositoryID]struct{})
-	wts := make(map[model.WorktreeID]struct{})
-	stmt, _, err := rx.Conn().Prepare(`
-		SELECT repository_id, worktree_id FROM workstreams WHERE task_id = ? AND is_current = 1
-		UNION
-		SELECT repository_id, worktree_id FROM work_episodes WHERE task_id = ? AND is_current = 1
-	`)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer stmt.Close()
+) (map[model.RepositoryID]struct{}, map[model.WorktreeID]struct{}, bool, error) {
 	tStr := taskID.String()
-	stmt.BindText(1, tStr)
-	stmt.BindText(2, tStr)
-	for stmt.Step() {
-		if rStr := scanOptText(stmt, 0); rStr != nil && *rStr != "" {
-			if rid, pErr := model.ParseRepositoryID(*rStr); pErr == nil {
-				repos[rid] = struct{}{}
-			}
-		}
-		if wStr := scanOptText(stmt, 1); wStr != nil && *wStr != "" {
-			if wid, pErr := model.ParseWorktreeID(*wStr); pErr == nil {
-				wts[wid] = struct{}{}
-			}
-		}
+	closures, err := ResolveTaskScopeClosure(ctx, rx, []string{tStr})
+	if err != nil {
+		return nil, nil, false, err
 	}
-	return repos, wts, stmt.Err()
+	cl := closures[tStr]
+	repos := cl.AllRepos
+	if repos == nil {
+		repos = make(map[model.RepositoryID]struct{})
+	}
+	wts := cl.Worktrees
+	if wts == nil {
+		wts = make(map[model.WorktreeID]struct{})
+	}
+	return repos, wts, cl.InvalidRepo, nil
 }
 
 // resolveGetScope resolves a worktree-only anchor to its owning repository and
-// enforces BlockedRepositories (disabled / trust-revoked / purged) read gates.
+// enforces BlockedRepositories (disabled / trust-revoked / purged) read gates
+// across anchor.RepositoryID, anchor.WorktreeID, and anchor.TaskID closure.
 func resolveGetScope(
 	ctx context.Context,
 	rx *store.ReadTx,
@@ -1847,12 +1932,33 @@ func resolveGetScope(
 		}
 		anchor.RepositoryID = &rid
 	}
-	if anchor.RepositoryID != nil && auth != nil {
-		blocked, bErr := auth.BlockedRepositories(ctx, rx, []model.RepositoryID{*anchor.RepositoryID})
+	checkRepos := make(map[model.RepositoryID]struct{})
+	if anchor.RepositoryID != nil {
+		checkRepos[*anchor.RepositoryID] = struct{}{}
+	}
+	if anchor.TaskID != nil {
+		tRepos, _, tInv, tErr := resolveTaskScopeOwnership(ctx, rx, *anchor.TaskID)
+		if tErr != nil {
+			return false, false, tErr
+		}
+		if tInv {
+			return false, true, nil
+		}
+		if anchor.RepositoryID != nil && len(tRepos) > 0 {
+			if _, ok := tRepos[*anchor.RepositoryID]; !ok {
+				return false, true, nil
+			}
+		}
+		for rid := range tRepos {
+			checkRepos[rid] = struct{}{}
+		}
+	}
+	if len(checkRepos) > 0 && auth != nil {
+		blocked, bErr := auth.BlockedRepositories(ctx, rx, sortedRepoIDKeys(checkRepos))
 		if bErr != nil {
 			return false, false, bErr
 		}
-		if _, isBlocked := blocked[*anchor.RepositoryID]; isBlocked {
+		if len(blocked) > 0 {
 			return false, true, nil
 		}
 	}

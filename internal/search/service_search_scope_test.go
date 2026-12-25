@@ -490,3 +490,387 @@ func TestServiceSearchPastInjectedClockDoesNotFalseTimeout(t *testing.T) {
 		t.Fatalf("expected StatusOk with 1 item despite past injected clock, got %+v", res)
 	}
 }
+
+// TestServiceSearchNullRepoTaskAndWorktreeClosure verifies R2-BUG-054 (#993):
+//   - search_docs rows with repository_id IS NULL and task_id or worktree_id are
+//     gated by controlling repository closure across worktrees, workstreams,
+//     work_episodes, work_attempts, work_bindings, and tasks.payload_json.scope_memberships;
+//   - anchor {TaskID: &taskDisabled} is rejected with StatusUntrusted even when
+//     anchor.RepositoryID == nil;
+//   - cross-repo worktree-only and task-only rows are isolated from another bound repo.
+func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+
+	repoTrusted := model.NewRepositoryID()
+	wtTrusted := model.NewWorktreeID()
+	repoOther := model.NewRepositoryID()
+	wtOther := model.NewWorktreeID()
+	repoDisabled := model.NewRepositoryID()
+	wtDisabled := model.NewWorktreeID()
+	repoRevoked := model.NewRepositoryID()
+	wtRevoked := model.NewWorktreeID()
+	repoPurged := model.NewRepositoryID()
+	wtPurged := model.NewWorktreeID()
+
+	seedRepo(t, st, repoTrusted, false, false)
+	seedWorktreeRow(t, st, wtTrusted, repoTrusted, "active")
+	seedRepo(t, st, repoOther, false, false)
+	seedWorktreeRow(t, st, wtOther, repoOther, "active")
+	seedRepo(t, st, repoDisabled, true, false)
+	seedWorktreeRow(t, st, wtDisabled, repoDisabled, "active")
+	seedRepo(t, st, repoRevoked, false, true)
+	seedWorktreeRow(t, st, wtRevoked, repoRevoked, "active")
+	seedRepo(t, st, repoPurged, false, false)
+	seedWorktreeRow(t, st, wtPurged, repoPurged, "active")
+
+	taskPayloadRepo := model.NewTaskID()
+	taskPayloadWt := model.NewTaskID()
+	taskWorkstream := model.NewTaskID()
+	taskEpisode := model.NewTaskID()
+	taskAttempt := model.NewTaskID()
+	taskBinding := model.NewTaskID()
+	taskMixed := model.NewTaskID()
+	taskOther := model.NewTaskID()
+
+	rDis, rRev, rPrg := repoDisabled.String(), repoRevoked.String(), repoPurged.String()
+	rTr, rOth := repoTrusted.String(), repoOther.String()
+	wDis, wRev, wPrg := wtDisabled.String(), wtRevoked.String(), wtPurged.String()
+	wTr, wOth := wtTrusted.String(), wtOther.String()
+
+	atomPayloadRepo := model.NewAtomID()
+	revPayloadRepo := model.NewRevisionID()
+	atomAttempt := model.NewAtomID()
+	revAttempt := model.NewRevisionID()
+	atomWtDis := model.NewAtomID()
+	revWtDis := model.NewRevisionID()
+	atomWtOth := model.NewAtomID()
+	revWtOth := model.NewRevisionID()
+	atomTaskOth := model.NewAtomID()
+	revTaskOth := model.NewRevisionID()
+	atomGlobal := model.NewAtomID()
+	revGlobal := model.NewRevisionID()
+
+	type docEntry struct {
+		label  string
+		candID string
+		srcRef string
+		wtID   *string
+		taskID *string
+		text   string
+	}
+	tPayloadRepo := taskPayloadRepo.String()
+	tPayloadWt := taskPayloadWt.String()
+	tWorkstream := taskWorkstream.String()
+	tEpisode := taskEpisode.String()
+	tAttempt := taskAttempt.String()
+	tBinding := taskBinding.String()
+	tMixed := taskMixed.String()
+	tOther := taskOther.String()
+
+	docs := []docEntry{
+		{"task_payload_repo", revPayloadRepo.String(), atomPayloadRepo.String(), nil, &tPayloadRepo,
+			"nullrepo_closure_canary SECRET_TASK_PAYLOAD_REPO"},
+		{"task_payload_wt", model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tPayloadWt,
+			"nullrepo_closure_canary SECRET_TASK_PAYLOAD_WT"},
+		{"task_workstream", model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tWorkstream,
+			"nullrepo_closure_canary SECRET_TASK_WORKSTREAM"},
+		{"task_episode", model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tEpisode,
+			"nullrepo_closure_canary SECRET_TASK_EPISODE"},
+		{"task_attempt", revAttempt.String(), atomAttempt.String(), nil, &tAttempt,
+			"nullrepo_closure_canary SECRET_TASK_ATTEMPT"},
+		{"task_binding", model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tBinding,
+			"nullrepo_closure_canary SECRET_TASK_BINDING"},
+		{"task_mixed", model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tMixed,
+			"nullrepo_closure_canary SECRET_TASK_MIXED"},
+		{"wt_disabled", revWtDis.String(), atomWtDis.String(), &wDis, nil,
+			"nullrepo_closure_canary SECRET_WT_DISABLED"},
+		{"wt_revoked", model.NewRevisionID().String(), model.NewAtomID().String(), &wRev, nil,
+			"nullrepo_closure_canary SECRET_WT_REVOKED"},
+		{"wt_purged", model.NewRevisionID().String(), model.NewAtomID().String(), &wPrg, nil,
+			"nullrepo_closure_canary SECRET_WT_PURGED"},
+		{"task_other", revTaskOth.String(), atomTaskOth.String(), nil, &tOther,
+			"nullrepo_closure_canary OTHER_REPO_TASK"},
+		{"wt_other", revWtOth.String(), atomWtOth.String(), &wOth, nil,
+			"nullrepo_closure_canary OTHER_REPO_WT"},
+		{"wt_trusted", model.NewRevisionID().String(), model.NewAtomID().String(), &wTr, nil,
+			"nullrepo_closure_canary TRUSTED_WT_ONLY"},
+		{"global_doc", revGlobal.String(), atomGlobal.String(), nil, nil,
+			"nullrepo_closure_canary GLOBAL_SHARED"},
+	}
+
+	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		stmt, _, pErr := tx.Conn().Prepare(`
+			INSERT INTO scope_purges (
+				repository_id, repository_revision, stage, confirmation_frontier,
+				deletion_generation, next_ordinal, purge_job_id, recorded_at_us, updated_seq, payload_json
+			) VALUES (?, 1, 'purged', 1, 1, 0, 'job:test-nullrepo-purge', 2000, 1, '{}')
+		`)
+		if pErr != nil {
+			return pErr
+		}
+		stmt.BindText(1, rPrg)
+		if eErr := stmt.Exec(); eErr != nil {
+			stmt.Close()
+			return eErr
+		}
+		stmt.Close()
+
+		// 1. tasks.payload_json.scope_memberships (repo & worktree-only & mixed & other)
+		taskPayloads := []struct {
+			id      string
+			payload string
+		}{
+			{tPayloadRepo, `{"scope_memberships":[{"repository_instance_id":"` + rDis + `"}]}`},
+			{tPayloadWt, `{"scope_memberships":[{"worktree_instance_ids":["` + wDis + `"]}]}`},
+			{tMixed, `{"scope_memberships":[{"repository_instance_id":"` + rTr + `"},{"repository_instance_id":"` + rDis + `"}]}`},
+			{tOther, `{"scope_memberships":[{"repository_instance_id":"` + rOth + `"}]}`},
+		}
+		for _, tp := range taskPayloads {
+			if err := tx.UpsertTask(store.Task{
+				TaskID: tp.id, RevisionID: model.NewRevisionID().String(), IsCurrent: true,
+				Lifecycle: "active", CanonicalGoal: "goal",
+				OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: tp.payload,
+			}); err != nil {
+				return err
+			}
+		}
+
+		// 2. workstreams -> repoDisabled
+		if err := tx.UpsertWorkstream(store.Workstream{
+			WorkstreamID: model.NewWorkstreamID().String(), RevisionID: model.NewRevisionID().String(),
+			IsCurrent: true, TaskID: tWorkstream, RepositoryID: &rDis, Status: "active", PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+
+		// 3. work_episodes -> repoRevoked
+		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID: model.NewRevisionID().String(), EpisodeID: model.NewWorkEpisodeID().String(),
+			IsCurrent: true, TaskID: tEpisode, WorkstreamID: model.NewWorkstreamID().String(),
+			RepositoryID: &rRev, LifecycleStatus: "open", BoundaryStatus: "stable",
+			SourceWatermark: 1, Actionable: true, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+
+		// 4. work_attempts -> repoPurged
+		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
+			RevisionID: model.NewRevisionID().String(), AttemptID: model.NewAttemptID().String(),
+			IsCurrent: true, TaskID: tAttempt, WorkstreamID: model.NewWorkstreamID().String(),
+			RepositoryID: &rPrg, LifecycleStatus: "active", Actionable: true, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+
+		// 5. work_bindings (primary_task_id, repository_id IS NULL, worktree_id = wtDisabled)
+		if err := tx.UpsertWorkBinding(store.WorkBinding{
+			RecordID: "wb:" + model.NewRevisionID().String()[4:], RecordKind: "work_binding",
+			ObjectID: "wb:" + model.NewRevisionID().String()[4:], RevisionID: model.NewRevisionID().String(),
+			Generation: 1, IsCurrent: true, PrimaryTaskID: &tBinding, WorktreeID: &wDis,
+			ResolutionState: "resolved", RecordedAtUS: 100, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+
+		// Seed atoms with repository_id = NULL for AuthorizeObject / Get checks.
+		for _, a := range []store.Atom{
+			{
+				RevisionID: revPayloadRepo.String(), AtomID: atomPayloadRepo.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "task", TaskID: &tPayloadRepo,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "SECRET_TASK_PAYLOAD_REPO",
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"SECRET_TASK_PAYLOAD_REPO"}`,
+			},
+			{
+				RevisionID: revAttempt.String(), AtomID: atomAttempt.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "task", TaskID: &tAttempt,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "SECRET_TASK_ATTEMPT",
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"SECRET_TASK_ATTEMPT"}`,
+			},
+			{
+				RevisionID: revWtDis.String(), AtomID: atomWtDis.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "worktree", WorktreeID: &wDis,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "SECRET_WT_DISABLED",
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"SECRET_WT_DISABLED"}`,
+			},
+			{
+				RevisionID: revWtOth.String(), AtomID: atomWtOth.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "worktree", WorktreeID: &wOth,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "OTHER_REPO_WT",
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"OTHER_REPO_WT"}`,
+			},
+			{
+				RevisionID: revTaskOth.String(), AtomID: atomTaskOth.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "task", TaskID: &tOther,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "OTHER_REPO_TASK",
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"OTHER_REPO_TASK"}`,
+			},
+			{
+				RevisionID: revGlobal.String(), AtomID: atomGlobal.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "global",
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "GLOBAL_SHARED",
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"GLOBAL_SHARED"}`,
+			},
+		} {
+			if err := tx.UpsertAtom(a); err != nil {
+				return err
+			}
+		}
+
+		// Seed search_docs with repository_id IS NULL.
+		for _, d := range docs {
+			sd := makeSearchDoc(d.candID, "atom_revision", d.text, nil, d.taskID)
+			sd.SourceRef = strPtr(d.srcRef)
+			sd.WorktreeID = d.wtID
+			if _, err := tx.UpsertSearchDoc(sd); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed null-repo closure fixture: %v", err)
+	}
+
+	svc := &Service{Store: st}
+
+	// 1. Anchor {TaskID: &blockedTask} (with RepositoryID == nil) MUST be rejected with StatusUntrusted.
+	blockedTaskAnchors := []struct {
+		name string
+		tid  model.TaskID
+	}{
+		{"payload_repo", taskPayloadRepo},
+		{"payload_wt", taskPayloadWt},
+		{"workstream", taskWorkstream},
+		{"episode", taskEpisode},
+		{"attempt", taskAttempt},
+		{"binding_wt", taskBinding},
+		{"mixed_trusted_and_disabled", taskMixed},
+	}
+	for _, tc := range blockedTaskAnchors {
+		t.Run("anchor_task_blocked/"+tc.name, func(t *testing.T) {
+			tid := tc.tid
+			res, err := svc.Search(ctx, SearchRequest{
+				RequestID: model.NewRequestID().String(),
+				Workspace: "@active",
+				Anchor:    QueryAnchor{Strength: BindingExactClaim, TaskID: &tid},
+				Input:     "nullrepo_closure_canary",
+			})
+			if err != nil {
+				t.Fatalf("Search err: %v", err)
+			}
+			if res.Status != StatusUntrusted || len(res.Items) != 0 ||
+				!slices.Contains(res.Warnings, "repository_read_restricted") {
+				t.Fatalf("expected StatusUntrusted/repository_read_restricted with 0 items, got %+v", res)
+			}
+		})
+	}
+
+	// 2. Unbound @active search MUST block every disabled/revoked/purged task and worktree doc.
+	t.Run("unbound_active_filters_blocked_nullrepo_docs", func(t *testing.T) {
+		res, err := svc.Search(ctx, SearchRequest{
+			RequestID: model.NewRequestID().String(),
+			Workspace: "@active",
+			Input:     "nullrepo_closure_canary",
+		})
+		if err != nil {
+			t.Fatalf("Search err: %v", err)
+		}
+		if !slices.Contains(res.Warnings, "source_read_restricted") {
+			t.Fatalf("expected source_read_restricted warning, got %+v", res.Warnings)
+		}
+		for _, it := range res.Items {
+			if strings.Contains(it.Text, "SECRET_") {
+				t.Fatalf("blocked null-repo doc leaked into unbound search: %+v", it)
+			}
+		}
+		if len(res.Items) == 0 {
+			t.Fatalf("expected trusted/global items to survive unbound search, got 0")
+		}
+	})
+
+	// 3. Direct DefaultReadAuthorizer.AuthorizeCandidates:
+	//    - repoCtx == nil blocks all SECRET_* even when SearchCandidate omits TaskID/WorktreeID;
+	//    - repoCtx == &repoTrusted ALSO blocks OTHER_REPO_TASK and OTHER_REPO_WT while allowing TRUSTED_WT_ONLY & GLOBAL.
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		auth := &DefaultReadAuthorizer{}
+		strippedCands := make([]SearchCandidate, 0, len(docs))
+		for _, d := range docs {
+			strippedCands = append(strippedCands, SearchCandidate{
+				CandidateID: d.candID,
+				DocID:       d.candID,
+				SourceRef:   d.srcRef,
+				RowVariant:  CandidateObject,
+				ObjectKind:  "atom_revision",
+				Text:        d.text,
+			})
+		}
+
+		allowUnbound, blkUnbound, err := auth.AuthorizeCandidates(ctx, rx, nil, strippedCands)
+		if err != nil {
+			return err
+		}
+		for _, c := range allowUnbound {
+			if strings.Contains(c.Text, "SECRET_") {
+				t.Fatalf("AuthorizeCandidates(nil) leaked blocked doc: %+v", c)
+			}
+		}
+		if len(blkUnbound) != 10 {
+			t.Fatalf("expected 10 blocked candidates under repoCtx=nil, got %d (%v)", len(blkUnbound), blkUnbound)
+		}
+
+		allowRepoTr, blkRepoTr, err := auth.AuthorizeCandidates(ctx, rx, &repoTrusted, strippedCands)
+		if err != nil {
+			return err
+		}
+		gotTexts := make(map[string]bool, len(allowRepoTr))
+		for _, c := range allowRepoTr {
+			gotTexts[c.Text] = true
+			if strings.Contains(c.Text, "SECRET_") || strings.Contains(c.Text, "OTHER_REPO_") {
+				t.Fatalf("AuthorizeCandidates(repoTrusted) leaked blocked/cross-repo doc: %+v", c)
+			}
+		}
+		if len(allowRepoTr) != 2 || len(blkRepoTr) != 12 {
+			t.Fatalf("expected 2 allowed (wt_trusted + global) and 12 blocked, got allow=%d blk=%d",
+				len(allowRepoTr), len(blkRepoTr))
+		}
+		if !gotTexts["nullrepo_closure_canary TRUSTED_WT_ONLY"] || !gotTexts["nullrepo_closure_canary GLOBAL_SHARED"] {
+			t.Fatalf("missing expected trusted/global docs: %v", gotTexts)
+		}
+
+		// 4. Direct DefaultReadAuthorizer.AuthorizeObject checks across all 6 closure tables.
+		denyObjCases := []struct {
+			name    string
+			repoCtx *model.RepositoryID
+			kind    string
+			objID   string
+			revID   string
+		}{
+			{"task_payload_atom_unbound", nil, "atom_revision", atomPayloadRepo.String(), revPayloadRepo.String()},
+			{"task_attempt_atom_unbound", nil, "atom_revision", atomAttempt.String(), revAttempt.String()},
+			{"wt_disabled_atom_unbound", nil, "atom_revision", atomWtDis.String(), revWtDis.String()},
+			{"task_other_atom_cross_repo", &repoTrusted, "atom_revision", atomTaskOth.String(), revTaskOth.String()},
+			{"wt_other_atom_cross_repo", &repoTrusted, "atom_revision", atomWtOth.String(), revWtOth.String()},
+			{"task_binding_obj_unbound", nil, "task", tBinding, ""},
+		}
+		for _, tc := range denyObjCases {
+			ok, aErr := auth.AuthorizeObject(ctx, rx, tc.repoCtx, tc.kind, tc.objID, tc.revID, nil)
+			if aErr != nil || ok {
+				t.Fatalf("AuthorizeObject(%s) must deny: ok=%v err=%v", tc.name, ok, aErr)
+			}
+		}
+		okGlob, aErr := auth.AuthorizeObject(ctx, rx, &repoTrusted, "atom_revision", atomGlobal.String(), revGlobal.String(), nil)
+		if aErr != nil || !okGlob {
+			t.Fatalf("AuthorizeObject(global on repoTrusted) must allow: ok=%v err=%v", okGlob, aErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithReadTx closure assertions: %v", err)
+	}
+}

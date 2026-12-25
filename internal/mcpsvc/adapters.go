@@ -248,18 +248,21 @@ func (a *liveReadAuthorizer) AuthorizeCandidates(
 		return nil, nil, search.ErrDeadlineExhausted
 	}
 
-	repoIDs := make([]model.RepositoryID, 0, len(candidates)+1)
-	if repoCtx != nil {
-		repoIDs = append(repoIDs, *repoCtx)
+	closures, err := search.ResolveCandidateClosures(ctx, rx, candidates)
+	if err != nil {
+		return nil, nil, err
 	}
-	for _, c := range candidates {
-		if c.RepositoryID != "" {
-			if rid, err := model.ParseRepositoryID(c.RepositoryID); err == nil {
-				repoIDs = append(repoIDs, rid)
-			}
+
+	repoSet := make(map[model.RepositoryID]struct{}, len(candidates)+1)
+	if repoCtx != nil {
+		repoSet[*repoCtx] = struct{}{}
+	}
+	for _, cl := range closures {
+		for rid := range cl.AllRepos {
+			repoSet[rid] = struct{}{}
 		}
 	}
-	blockedRepos, err := a.BlockedRepositories(ctx, rx, repoIDs)
+	blockedRepos, err := a.BlockedRepositories(ctx, rx, sortedLiveRepoIDs(repoSet))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -273,26 +276,14 @@ func (a *liveReadAuthorizer) AuthorizeCandidates(
 
 	authorized := make([]search.SearchCandidate, 0, len(candidates))
 	blockedIDs := make(map[string]struct{})
-	_, repoCtxBlocked := blockedRepos[derefRepoID(repoCtx)]
-	if repoCtx == nil {
-		repoCtxBlocked = false
-	}
 
-	for _, c := range candidates {
+	for i, c := range candidates {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, nil, search.ErrDeadlineExhausted
 		}
-		if repoCtxBlocked {
+		if !search.ClosureAllowed(closures[i], repoCtx, blockedRepos) {
 			blockedIDs[c.CandidateID] = struct{}{}
 			continue
-		}
-		if c.RepositoryID != "" {
-			if rid, err := model.ParseRepositoryID(c.RepositoryID); err == nil {
-				if _, blk := blockedRepos[rid]; blk {
-					blockedIDs[c.CandidateID] = struct{}{}
-					continue
-				}
-			}
 		}
 		if c.SuppressionRefHash != "" {
 			if _, sup := suppressedHashes[c.SuppressionRefHash]; sup {
@@ -314,31 +305,31 @@ func (a *liveReadAuthorizer) AuthorizeObject(
 	ctx context.Context,
 	rx *store.ReadTx,
 	repoCtx *model.RepositoryID,
-	objectKind, objectID, _ string,
+	objectKind, objectID, revisionID string,
 	docRepoID *string,
 ) (bool, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return false, search.ErrDeadlineExhausted
 	}
-	var repoIDs []model.RepositoryID
-	if repoCtx != nil {
-		repoIDs = append(repoIDs, *repoCtx)
-	}
-	if docRepoID != nil && *docRepoID != "" {
-		rid, err := model.ParseRepositoryID(*docRepoID)
-		if err != nil {
-			return false, nil
-		}
-		if repoCtx != nil && rid != *repoCtx {
-			return false, nil
-		}
-		repoIDs = append(repoIDs, rid)
-	}
-	blocked, err := a.BlockedRepositories(ctx, rx, repoIDs)
+	closure, err := search.ResolveObjectClosure(ctx, rx, objectKind, objectID, revisionID, docRepoID)
 	if err != nil {
 		return false, err
 	}
-	if len(blocked) > 0 {
+	if closure.InvalidRepo {
+		return false, nil
+	}
+	repoSet := make(map[model.RepositoryID]struct{}, len(closure.AllRepos)+1)
+	if repoCtx != nil {
+		repoSet[*repoCtx] = struct{}{}
+	}
+	for rid := range closure.AllRepos {
+		repoSet[rid] = struct{}{}
+	}
+	blocked, err := a.BlockedRepositories(ctx, rx, sortedLiveRepoIDs(repoSet))
+	if err != nil {
+		return false, err
+	}
+	if !search.ClosureAllowed(closure, repoCtx, blocked) {
 		return false, nil
 	}
 	if rx != nil && isObjectDeletedSQL(rx.Conn(), objectKind, objectID) {
@@ -371,10 +362,19 @@ func (a *liveReadAuthorizer) CanAccessRepository(ctx context.Context, repoID mod
 // CanAccessScope implements governance.ReviewAccessChecker for callers outside
 // an active store transaction.
 func (a *liveReadAuthorizer) CanAccessScope(ctx context.Context, scope model.Scope) (bool, error) {
-	if scope.RepositoryID != "" {
-		return a.CanAccessRepository(ctx, scope.RepositoryID)
+	if scope.RepositoryID == "" && scope.WorktreeID == "" && scope.TaskID == "" {
+		return true, nil
 	}
-	return true, nil
+	if a == nil || a.store == nil {
+		return false, nil
+	}
+	var allowed bool
+	err := a.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var cErr error
+		allowed, cErr = a.CanAccessScopeInTx(ctx, rx, scope)
+		return cErr
+	})
+	return allowed, err
 }
 
 // CanAccessRepositoryInTx implements governance.TxReviewAccessChecker by
@@ -399,10 +399,53 @@ func (a *liveReadAuthorizer) CanAccessRepositoryInTx(ctx context.Context, r stor
 // CanAccessScopeInTx implements governance.TxReviewAccessChecker without
 // opening a nested read transaction.
 func (a *liveReadAuthorizer) CanAccessScopeInTx(ctx context.Context, r store.Reader, scope model.Scope) (bool, error) {
-	if scope.RepositoryID != "" {
-		return a.CanAccessRepositoryInTx(ctx, r, scope.RepositoryID)
+	if scope.RepositoryID == "" && scope.WorktreeID == "" && scope.TaskID == "" {
+		return true, nil
 	}
-	return true, nil
+	if a == nil {
+		return false, nil
+	}
+	rx := storeReadTxFromReader(r)
+	if rx == nil {
+		return a.CanAccessScope(ctx, scope)
+	}
+	var repoStrs, wtStrs, taskStrs []string
+	if scope.RepositoryID != "" {
+		repoStrs = []string{scope.RepositoryID.String()}
+	}
+	if scope.WorktreeID != "" {
+		wtStrs = []string{scope.WorktreeID.String()}
+	}
+	if scope.TaskID != "" {
+		taskStrs = []string{scope.TaskID.String()}
+	}
+	closure, err := search.ResolveScopeClosure(ctx, rx, repoStrs, wtStrs, taskStrs)
+	if err != nil {
+		return false, err
+	}
+	if closure.InvalidRepo {
+		return false, nil
+	}
+	if len(closure.AllRepos) == 0 {
+		return true, nil
+	}
+	blocked, err := a.BlockedRepositories(ctx, rx, sortedLiveRepoIDs(closure.AllRepos))
+	if err != nil {
+		return false, err
+	}
+	return len(blocked) == 0, nil
+}
+
+func sortedLiveRepoIDs(m map[model.RepositoryID]struct{}) []model.RepositoryID {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]model.RepositoryID, 0, len(m))
+	for rid := range m {
+		out = append(out, rid)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func storeReadTxFromReader(r store.Reader) *store.ReadTx {
@@ -415,13 +458,6 @@ func storeReadTxFromReader(r store.Reader) *store.ReadTx {
 		}
 	}
 	return nil
-}
-
-func derefRepoID(p *model.RepositoryID) model.RepositoryID {
-	if p == nil {
-		return ""
-	}
-	return *p
 }
 
 func isRepoPurgedSQL(conn *sqlite3.Conn, repoID string) (bool, error) {
