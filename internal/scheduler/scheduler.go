@@ -707,7 +707,7 @@ func (s *Scheduler) planLLMJobs(
 ) error {
 	var planned []store.Job
 
-	// Retry failed transient/schema synthesis & segmentation jobs whose backoff elapsed.
+	// Retry failed transient/schema LLM jobs whose backoff elapsed.
 	if cfg.Llm.Enabled {
 		var synthRetries []store.Job
 		_ = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -717,7 +717,7 @@ func (s *Scheduler) planLLMJobs(
 		})
 		planned = append(planned, synthRetries...)
 
-		_, _ = retryFailedSegmentationJobs(ctx, s.store, cfg.Llm, cfgHash, nowUS, PerLaneLimit)
+		_, _ = retryFailedNonSynthesisLLMJobs(ctx, s.store, cfg, cfgHash, nowUS, PerLaneLimit)
 	}
 
 	llmClient := s.getLLMClient()
@@ -981,14 +981,35 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 	}
 
 	var (
-		activeJobs       []store.Job
-		hasActiveSession bool
+		activeJobs          []store.Job
+		supersededFailedIDs map[string]struct{}
+		hasActiveSession    bool
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
 		activeJobs, err = loadJobsByStates(rx.Conn(), "queued", "leased", "failed")
 		if err != nil {
 			return err
+		}
+		if cooldown == 0 {
+			for _, job := range activeJobs {
+				if job.State != "failed" || job.BackoffUntilUS == nil || *job.BackoffUntilUS <= nowUS {
+					continue
+				}
+				if !isFailedLLMJobRetryableForWake(job, cfg, cfgHash) {
+					continue
+				}
+				superseded, sErr := hasNewerJobGeneration(rx.Conn(), job)
+				if sErr != nil {
+					return sErr
+				}
+				if superseded {
+					if supersededFailedIDs == nil {
+						supersededFailedIDs = make(map[string]struct{})
+					}
+					supersededFailedIDs[job.JobID] = struct{}{}
+				}
+			}
 		}
 		if cfg.Dreaming.IdleEnabled && cfg.Dreaming.MaxLlmTasksPerRun != 0 && cooldown == 0 {
 			if delay, ok, qErr := segment.NextQuietWakeDelay(rx, s.cas, cfg.Segmentation, cfgHash, nowUS); qErr == nil && ok {
@@ -1015,12 +1036,24 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 			rem := max(*job.LeaseUntilUS-nowUS, int64(0))
 			minTime(now.Add(time.Duration(rem) * time.Microsecond))
 		}
-		if (job.State == "queued" || (job.State == "failed" && job.ConfigHash == cfgHash)) && job.BackoffUntilUS != nil && *job.BackoffUntilUS > nowUS {
-			isCapture := IsCaptureJob(job.Kind) || job.Kind == JobKindCaptureArtifact
-			isSynth := IsSynthesisLLMJobKind(job.Kind)
-			if isCapture || (cooldown == 0 && isSynth) {
+		if job.BackoffUntilUS == nil || *job.BackoffUntilUS <= nowUS {
+			continue
+		}
+		isCapture := IsCaptureJob(job.Kind) || job.Kind == JobKindCaptureArtifact
+		if isCapture && (job.State == "queued" || (job.State == "failed" && job.ConfigHash == cfgHash)) {
+			rem := *job.BackoffUntilUS - nowUS
+			minTime(now.Add(time.Duration(rem) * time.Microsecond))
+			continue
+		}
+		if cooldown == 0 && IsSynthesisLLMJobKind(job.Kind) {
+			if job.State == "queued" {
 				rem := *job.BackoffUntilUS - nowUS
 				minTime(now.Add(time.Duration(rem) * time.Microsecond))
+			} else if isFailedLLMJobRetryableForWake(job, cfg, cfgHash) {
+				if _, sup := supersededFailedIDs[job.JobID]; !sup {
+					rem := *job.BackoffUntilUS - nowUS
+					minTime(now.Add(time.Duration(rem) * time.Microsecond))
+				}
 			}
 		}
 	}

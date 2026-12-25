@@ -13,6 +13,7 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
+	"evertrace/internal/dream"
 	"evertrace/internal/importer"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
@@ -696,85 +697,225 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 	}
 }
 
-// retryFailedSegmentationJobs re-queues failed session_episode_segmentation_v1
-// jobs whose transient backoff_until_us <= nowUS (attempt < MaxLLMAttempts).
-func retryFailedSegmentationJobs(
+var nonSynthesisLLMRetryKinds = [...]string{
+	JobKindSessionSegmentation,
+	JobKindAssetExtraction,
+	JobKindProcedureDistillation,
+	JobKindDeepDream,
+}
+
+func isFailedNonSynthesisLLMJobEligible(job store.Job, cfg config.Config, activeConfigHash [32]byte) bool {
+	if !cfg.Llm.Enabled || job.State != "failed" || job.Attempt >= MaxLLMAttempts {
+		return false
+	}
+	if job.ConfigHash != activeConfigHash {
+		return false
+	}
+	if job.ModelID != nil && *job.ModelID != cfg.Llm.Model {
+		return false
+	}
+	switch job.Kind {
+	case JobKindSessionSegmentation, JobKindAssetExtraction:
+	case JobKindProcedureDistillation:
+		if cfg.Dreaming.ProcedureDistillationMode == config.ProcedureDistillationOff {
+			return false
+		}
+	case JobKindDeepDream:
+		if !cfg.Dreaming.DeepEnabled && !dream.IsManualJob(job) {
+			return false
+		}
+	default:
+		return false
+	}
+	audit, ok := DecodeTerminalAudit(job.TerminalJSON)
+	if !ok {
+		return false
+	}
+	return audit.Reason == "source_unavailable" || audit.Reason == "budget_exhausted"
+}
+
+func isFailedLLMJobRetryableForWake(job store.Job, cfg config.Config, activeConfigHash [32]byte) bool {
+	if !cfg.Llm.Enabled || job.State != "failed" || job.ConfigHash != activeConfigHash {
+		return false
+	}
+	if job.ModelID != nil && *job.ModelID != cfg.Llm.Model {
+		return false
+	}
+	if cfg.Dreaming.MaxLlmTasksPerRun == 0 && !dream.IsManualJob(job) {
+		return false
+	}
+	if job.Kind == JobKindSemanticSynthesis {
+		audit, ok := DecodeTerminalAudit(job.TerminalJSON)
+		if !ok {
+			return false
+		}
+		if (audit.Reason == "source_unavailable" || audit.Reason == "budget_exhausted") &&
+			job.Attempt < MaxLLMAttempts {
+			return true
+		}
+		return audit.Reason == "unsupported" && job.Attempt <= synthesis.MaxSchemaRetryAttempts
+	}
+	return isFailedNonSynthesisLLMJobEligible(job, cfg, activeConfigHash)
+}
+
+// retryFailedNonSynthesisLLMJobs re-queues failed transient non-synthesis LLM
+// jobs (session_episode_segmentation_v1, asset_extraction_v1,
+// procedure_distillation_v1, and deep_dream_v1) whose backoff_until_us <= nowUS
+// and attempt < MaxLLMAttempts.
+func retryFailedNonSynthesisLLMJobs(
 	ctx context.Context,
 	st *store.Store,
-	cfg config.LlmConfig,
+	cfg config.Config,
 	activeConfigHash [32]byte,
 	nowUS int64,
-	limit int,
+	perKindLimit int,
 ) (int, error) {
-	if !cfg.Enabled || limit <= 0 || st == nil {
+	if !cfg.Llm.Enabled || perKindLimit <= 0 || st == nil {
 		return 0, nil
 	}
 	requeued := 0
 	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		stmt, _, err := tx.Conn().Prepare(`
-			SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
-			       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
-			       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
-			FROM jobs
-			WHERE kind = ?
-			  AND state = 'failed'
-			  AND attempt < ?
-			  AND backoff_until_us IS NOT NULL
-			  AND backoff_until_us <= ?
-			ORDER BY backoff_until_us ASC, job_id ASC
-			LIMIT ?
-		`)
-		if err != nil {
-			return err
-		}
-		stmt.BindText(1, JobKindSessionSegmentation)
-		stmt.BindInt64(2, MaxLLMAttempts)
-		stmt.BindInt64(3, nowUS)
-		stmt.BindInt64(4, int64(limit))
-		var candidates []store.Job
-		for stmt.Step() {
-			candidates = append(candidates, scanJobRow(stmt))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return stepErr
-		}
-
-		for _, j := range candidates {
-			if j.ConfigHash != activeConfigHash {
+		for _, kind := range nonSynthesisLLMRetryKinds {
+			if kind == JobKindProcedureDistillation &&
+				cfg.Dreaming.ProcedureDistillationMode == config.ProcedureDistillationOff {
 				continue
 			}
-			if j.ModelID != nil && *j.ModelID != cfg.Model {
-				continue
-			}
-			audit, ok := DecodeTerminalAudit(j.TerminalJSON)
-			if !ok || audit.Reason != "source_unavailable" {
-				continue
-			}
-			superseded, err := hasNewerJobGeneration(tx.Conn(), j)
+			n, err := retryFailedLLMKindTx(tx, kind, cfg, activeConfigHash, nowUS, perKindLimit)
 			if err != nil {
 				return err
 			}
-			if superseded {
-				continue
-			}
-			retry := j
-			retry.State = "queued"
-			retry.Attempt++
-			retry.BackoffUntilUS = nil
-			retry.LeaseUntilUS = nil
-			retry.TerminalJSON = nil
-			retry.OccurredAtUS = nowUS
-			retry.UpdatedSeq = tx.Seq()
-			if err := tx.UpsertJob(retry); err != nil {
-				return err
-			}
-			requeued++
+			requeued += n
 		}
 		return nil
 	})
 	return requeued, err
+}
+
+func retryFailedLLMKindTx(
+	tx *store.Tx,
+	kind string,
+	cfg config.Config,
+	activeConfigHash [32]byte,
+	nowUS int64,
+	limit int,
+) (int, error) {
+	stmt, _, err := tx.Conn().Prepare(`
+		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
+		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
+		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
+		FROM jobs
+		WHERE kind = ?
+		  AND state = 'failed'
+		  AND config_hash = ?
+		  AND attempt < ?
+		  AND backoff_until_us IS NOT NULL
+		  AND backoff_until_us <= ?
+		ORDER BY priority ASC, backoff_until_us ASC, job_id ASC
+	`)
+	if err != nil {
+		return 0, err
+	}
+	stmt.BindText(1, kind)
+	stmt.BindBlob(2, activeConfigHash[:])
+	stmt.BindInt64(3, MaxLLMAttempts)
+	stmt.BindInt64(4, nowUS)
+	var candidates []store.Job
+	for stmt.Step() {
+		candidates = append(candidates, scanJobRow(stmt))
+	}
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return 0, stepErr
+	}
+
+	requeued := 0
+	for _, j := range candidates {
+		if requeued >= limit {
+			break
+		}
+		if !isFailedNonSynthesisLLMJobEligible(j, cfg, activeConfigHash) {
+			continue
+		}
+		superseded, err := hasNewerJobGeneration(tx.Conn(), j)
+		if err != nil {
+			return requeued, err
+		}
+		if superseded {
+			continue
+		}
+		dup, err := hasActiveOrSucceededSameGen(tx.Conn(), j)
+		if err != nil {
+			return requeued, err
+		}
+		if dup {
+			continue
+		}
+		if kind == JobKindProcedureDistillation || kind == JobKindDeepDream {
+			activeTarget, err := hasActiveJobForTarget(tx.Conn(), kind, j.TargetRevision)
+			if err != nil {
+				return requeued, err
+			}
+			if activeTarget {
+				continue
+			}
+		}
+		retry := j
+		retry.State = "queued"
+		retry.Attempt++
+		retry.BackoffUntilUS = nil
+		retry.LeaseUntilUS = nil
+		retry.TerminalJSON = nil
+		retry.OccurredAtUS = nowUS
+		retry.UpdatedSeq = tx.Seq()
+		if err := tx.UpsertJob(retry); err != nil {
+			return requeued, err
+		}
+		requeued++
+	}
+	return requeued, nil
+}
+
+func hasActiveOrSucceededSameGen(conn *sqlite3.Conn, job store.Job) (bool, error) {
+	stmt, _, err := conn.Prepare(`
+		SELECT 1
+		FROM jobs
+		WHERE kind = ?
+		  AND idempotency_key = ?
+		  AND target_generation = ?
+		  AND job_id <> ?
+		  AND state IN ('queued', 'leased', 'succeeded')
+		LIMIT 1
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, job.Kind)
+	stmt.BindText(2, job.IdempotencyKey)
+	stmt.BindInt64(3, job.TargetGeneration)
+	stmt.BindText(4, job.JobID)
+	found := stmt.Step()
+	return found, stmt.Err()
+}
+
+func hasActiveJobForTarget(conn *sqlite3.Conn, kind, targetRevision string) (bool, error) {
+	stmt, _, err := conn.Prepare(`
+		SELECT 1
+		FROM jobs
+		WHERE kind = ?
+		  AND target_revision = ?
+		  AND state IN ('queued', 'leased')
+		LIMIT 1
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, kind)
+	stmt.BindText(2, targetRevision)
+	found := stmt.Step()
+	return found, stmt.Err()
 }
 
 // hasNewerJobGeneration reports whether a strictly newer target_generation row

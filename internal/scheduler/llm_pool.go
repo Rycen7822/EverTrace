@@ -373,7 +373,7 @@ func (s *Scheduler) runAssetExtraction(
 		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 		reason := classifyNonSynthesisErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)
 		var backoff *int64
-		if timedOut || reason == "source_unavailable" {
+		if (timedOut || reason == "source_unavailable") && job.Attempt < MaxLLMAttempts {
 			b := SegmentationRetryBackoffUS(uint32(max(job.Attempt, 1)), finishNowUS)
 			backoff = &b
 		}
@@ -494,7 +494,7 @@ func (s *Scheduler) runSerialSynthesisJob(
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(jobCtx.Err(), context.DeadlineExceeded)
 			reason := classifyNonSynthesisErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)
 			var backoff *int64
-			if timedOut || reason == "source_unavailable" {
+			if (timedOut || reason == "source_unavailable") && job.Attempt < MaxLLMAttempts {
 				b := SegmentationRetryBackoffUS(uint32(max(job.Attempt, 1)), finishNowUS)
 				backoff = &b
 			}
@@ -539,7 +539,7 @@ func (s *Scheduler) runSerialSynthesisJob(
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(jobCtx.Err(), context.DeadlineExceeded) || errors.Is(err, dream.ErrTimeout)
 			reason := classifyDreamErr(err, timedOut)
 			var backoff *int64
-			if timedOut || reason == "source_unavailable" {
+			if (timedOut || reason == "source_unavailable") && job.Attempt < MaxLLMAttempts {
 				b := SegmentationRetryBackoffUS(uint32(max(job.Attempt, 1)), finishNowUS)
 				backoff = &b
 			}
