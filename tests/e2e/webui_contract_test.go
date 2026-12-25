@@ -102,7 +102,9 @@ type webuiSeed struct {
 	ProcSuspendID    string
 	ProcSuspendRev   string
 	NegEvReviewID    string
+	NegEvReviewRev   string
 	NegEvRevisionID  string
+	NegEvRevisionRev string
 	PropExplicitID   string
 	PropExplicitRev  string
 	PropLlmID        string
@@ -663,7 +665,9 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 		ProcSuspendID:    "proc:019d0000-0000-7000-8000-000000000303",
 		ProcSuspendRev:   "019d0000-0000-7000-8000-000000000313",
 		NegEvReviewID:    "pneg:019d0000-0000-7000-8000-000000000351",
+		NegEvReviewRev:   "019d0000-0000-7000-8000-000000000361",
 		NegEvRevisionID:  "pneg:019d0000-0000-7000-8000-000000000352",
+		NegEvRevisionRev: "019d0000-0000-7000-8000-000000000362",
 		PropExplicitID:   "proposal:019d0000-0000-7000-8000-000000000401",
 		PropExplicitRev:  "019d0000-0000-7000-8000-000000000411",
 		PropLlmID:        "proposal:019d0000-0000-7000-8000-000000000402",
@@ -1165,12 +1169,16 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			{
 				NegativeEvidenceID: seed.NegEvReviewID, ProcedureRevisionID: seed.ProcARev,
 				TaskID: seed.TaskAlphaID, RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-				Level: "ineffective", ReviewStatus: "pending", PayloadJSON: `{"note":"flaky network retry"}`,
+				Level: "ineffective", ReviewStatus: "pending",
+				LatestReviewID: webuiStrPtr(seed.NegEvReviewRev),
+				PayloadJSON:    `{"note":"flaky network retry"}`,
 			},
 			{
 				NegativeEvidenceID: seed.NegEvRevisionID, ProcedureRevisionID: seed.ProcBRev,
 				TaskID: seed.TaskAlphaID, RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-				Level: "ineffective", ReviewStatus: "pending", PayloadJSON: `{"note":"needs stricter check"}`,
+				Level: "ineffective", ReviewStatus: "pending",
+				LatestReviewID: webuiStrPtr(seed.NegEvRevisionRev),
+				PayloadJSON:    `{"note":"needs stricter check"}`,
 			},
 		} {
 			if err := tx.UpsertProcedureNegativeEvidence(neg); err != nil {
@@ -2072,22 +2080,64 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	curFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 
 	// --- Route 12: POST /api/negative-revision ---
-	negRevRes := cli.mustPostOK("/api/negative-revision", map[string]any{
+	negRevDet := cli.mustPostOK("/api/read", map[string]any{
+		"kind": "detail", "reference": seed.NegEvRevisionID, "revision": seed.NegEvRevisionID,
+		"frontier": curFrontier, "surface": "explorer", "object_kind": "procedure_negative_evidence",
+	})
+	negRevHTML := negRevDet["html"].(string)
+	webuiAssertNoTemplateLeak(t, "read:detail:negative_revision", negRevHTML)
+	negRevRev := webuiExtractAttr(t, negRevHTML, "data-review-revision")
+	negRevFrontier := webuiExtractAttr(t, negRevHTML, "data-frontier")
+	if negRevRev != seed.NegEvRevisionRev {
+		t.Fatalf("negative-revision detail review_revision=%q want %q", negRevRev, seed.NegEvRevisionRev)
+	}
+	negRevStale := cli.mustPostOK("/api/negative-revision", map[string]any{
 		"request_id":           webuiNewUUIDv7(t),
 		"negative_evidence_id": seed.NegEvRevisionID,
 		"review_revision":      webuiNewUUIDv7(t),
-		"frontier":             curFrontier,
+		"frontier":             negRevFrontier,
+	})
+	if negRevStale["status"] != "conflict" || negRevStale["reason"] != "optimistic_conflict" {
+		t.Fatalf("negative-revision stale review_revision expected optimistic_conflict, got %#v", negRevStale)
+	}
+	negRevRes := cli.mustPostOK("/api/negative-revision", map[string]any{
+		"request_id":           webuiNewUUIDv7(t),
+		"negative_evidence_id": seed.NegEvRevisionID,
+		"review_revision":      negRevRev,
+		"frontier":             negRevFrontier,
 	})
 	if negRevRes["status"] != "applied" {
 		t.Fatalf("negative-revision failed: %#v", negRevRes)
 	}
 
 	// --- Route 13: POST /api/negative-review ---
-	negReviewRes := cli.mustPostOK("/api/negative-review", map[string]any{
+	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
+	negReviewDet := cli.mustPostOK("/api/read", map[string]any{
+		"kind": "detail", "reference": seed.NegEvReviewID, "revision": seed.NegEvReviewID,
+		"frontier": curFrontier, "surface": "explorer", "object_kind": "procedure_negative_evidence",
+	})
+	negReviewHTML := negReviewDet["html"].(string)
+	webuiAssertNoTemplateLeak(t, "read:detail:negative_review", negReviewHTML)
+	negReviewRev := webuiExtractAttr(t, negReviewHTML, "data-review-revision")
+	negReviewFrontier := webuiExtractAttr(t, negReviewHTML, "data-frontier")
+	if negReviewRev != seed.NegEvReviewRev {
+		t.Fatalf("negative-review detail review_revision=%q want %q", negReviewRev, seed.NegEvReviewRev)
+	}
+	negReviewStale := cli.mustPostOK("/api/negative-review", map[string]any{
 		"request_id":           webuiNewUUIDv7(t),
 		"negative_evidence_id": seed.NegEvReviewID,
 		"review_revision":      webuiNewUUIDv7(t),
-		"frontier":             curFrontier,
+		"frontier":             negReviewFrontier,
+		"decision":             "dismiss_attribution",
+	})
+	if negReviewStale["status"] != "conflict" || negReviewStale["reason"] != "optimistic_conflict" {
+		t.Fatalf("negative-review stale review_revision expected optimistic_conflict, got %#v", negReviewStale)
+	}
+	negReviewRes := cli.mustPostOK("/api/negative-review", map[string]any{
+		"request_id":           webuiNewUUIDv7(t),
+		"negative_evidence_id": seed.NegEvReviewID,
+		"review_revision":      negReviewRev,
+		"frontier":             negReviewFrontier,
 		"decision":             "dismiss_attribution",
 	})
 	if negReviewRes["status"] != "applied" {
@@ -2095,6 +2145,7 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	}
 
 	// --- Route 14: POST /api/procedure-suspend ---
+	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	suspRes := cli.mustPostOK("/api/procedure-suspend", map[string]any{
 		"request_id": webuiNewUUIDv7(t),
 		"revision":   seed.ProcSuspendRev,
@@ -2105,6 +2156,7 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	}
 
 	// --- Route 15: POST /api/proposal-correction ---
+	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	corrRes := cli.mustPostOK("/api/proposal-correction", map[string]any{
 		"request_id":       webuiNewUUIDv7(t),
 		"frontier":         curFrontier,
