@@ -820,3 +820,61 @@ func TestLoadEffectiveConfigRejectsSymlinkOversizedAndFIFO(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveConfigPathEmptyEnvFailsClosedAcrossCLIAndDoctor(t *testing.T) {
+	root := t.TempDir()
+	homeDir := filepath.Join(root, "home")
+	defaultDir := filepath.Join(homeDir, ".evertrace")
+	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defaultCfg := writeTestConfig(t, defaultDir, filepath.Join(root, "data"))
+
+	lookup := func(k string) (string, bool) {
+		switch k {
+		case "HOME":
+			return homeDir, true
+		case "EVERTRACE_CONFIG":
+			return "", true
+		default:
+			return "", false
+		}
+	}
+
+	if _, err := ResolveConfigPath("", lookup); !errors.Is(err, config.ErrConfigEnvEmpty) {
+		t.Fatalf("ResolveConfigPath(empty EVERTRACE_CONFIG) got %v, want ErrConfigEnvEmpty", err)
+	}
+	if _, _, err := LoadEffectiveConfig("", lookup); !errors.Is(err, config.ErrConfigEnvEmpty) {
+		t.Fatalf("LoadEffectiveConfig(empty EVERTRACE_CONFIG) got %v, want ErrConfigEnvEmpty", err)
+	}
+
+	for _, argv := range [][]string{
+		{"--config-check"},
+		{"--config-show-effective"},
+		{"--doctor"},
+	} {
+		var out, errBuf bytes.Buffer
+		code := Run(context.Background(), argv, Deps{
+			Stdout:    &out,
+			Stderr:    &errBuf,
+			LookupEnv: lookup,
+		})
+		if code != 2 {
+			t.Fatalf("Run(%v) with EVERTRACE_CONFIG=\"\" code=%d want 2 (out=%q err=%q)", argv, code, out.String(), errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), config.ErrConfigEnvEmpty.Error()) {
+			t.Fatalf("Run(%v) stderr=%q, want %q", argv, errBuf.String(), config.ErrConfigEnvEmpty.Error())
+		}
+	}
+
+	// Explicit --config still overrides empty EVERTRACE_CONFIG.
+	var out, errBuf bytes.Buffer
+	code := Run(context.Background(), []string{"--config", defaultCfg, "--config-check"}, Deps{
+		Stdout:    &out,
+		Stderr:    &errBuf,
+		LookupEnv: lookup,
+	})
+	if code != 0 || strings.TrimSpace(out.String()) != "configuration is valid" {
+		t.Fatalf("explicit --config override failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}

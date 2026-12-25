@@ -860,6 +860,9 @@ func DiscoverPathWithEnv(explicit string, lookupEnv func(string) (string, bool))
 	if explicit != "" {
 		return explicit, nil
 	}
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
 	if v, ok := lookupEnv("EVERTRACE_CONFIG"); ok {
 		if v == "" {
 			return "", ErrConfigEnvEmpty

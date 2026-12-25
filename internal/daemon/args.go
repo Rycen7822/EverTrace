@@ -83,17 +83,11 @@ func ResolveConfigPath(explicit string, lookupEnv func(string) (string, bool)) (
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
-	if explicit != "" {
-		return filepath.Abs(explicit)
+	cfgPath, err := config.DiscoverPathWithEnv(explicit, lookupEnv)
+	if err != nil {
+		return "", err
 	}
-	if envPath, ok := lookupEnv("EVERTRACE_CONFIG"); ok && envPath != "" {
-		return filepath.Abs(envPath)
-	}
-	home, ok := lookupEnv("HOME")
-	if !ok || home == "" {
-		return "", errors.New("HOME unavailable for default EverTrace configuration")
-	}
-	return filepath.Abs(filepath.Join(home, ".evertrace", "config.toml"))
+	return filepath.Abs(cfgPath)
 }
 
 // Options configures daemon.Open and daemon.Run.

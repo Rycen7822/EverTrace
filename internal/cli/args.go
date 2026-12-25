@@ -854,20 +854,10 @@ func hasControlChars(s string) bool {
 // precedence: `--config` > `EVERTRACE_CONFIG` > `$HOME/.evertrace/config.toml`
 // (explicitly ignoring `XDG_CONFIG_HOME`).
 func ResolveConfigPath(explicit string, lookupEnv func(string) (string, bool)) (string, error) {
-	if explicit != "" {
-		return explicit, nil
-	}
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
-	if val, ok := lookupEnv("EVERTRACE_CONFIG"); ok {
-		return val, nil
-	}
-	home, ok := lookupEnv("HOME")
-	if !ok || home == "" {
-		return "", errors.New("HOME unavailable for default EverTrace configuration")
-	}
-	return filepath.Join(home, ".evertrace", "config.toml"), nil
+	return config.DiscoverPathWithEnv(explicit, lookupEnv)
 }
 
 // LoadEffectiveConfig resolves, reads, and strictly validates config.toml.
