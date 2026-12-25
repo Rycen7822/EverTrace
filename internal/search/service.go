@@ -267,6 +267,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		activeRules     map[string]struct{}
 		inheritedGlobal map[string]struct{}
 		scopeCheck      searchScopeCheck
+		phase1Overlay   searchOverlayWatermark
 	)
 	readCtx, cancelRead := contextWithClockDeadline(ctx, deadline, clk)
 	err = s.Store.WithReadTx(readCtx, func(rx *store.ReadTx) error {
@@ -287,6 +288,12 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		if sc.authTimedOut || sc.scopeUnresolved || sc.repoBlocked || sc.scopeRejected {
 			return nil
 		}
+
+		ov, ovErr := readSearchOverlayWatermark(rx)
+		if ovErr != nil {
+			return ovErr
+		}
+		phase1Overlay = ov
 
 		supp, sErr := LoadCurrentSuppression(rx)
 		if sErr != nil {
@@ -408,6 +415,8 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		authorized         []SearchCandidate
 		blockedCandidates  = make(map[string]struct{})
 		round1AuthTimedOut bool
+		phase3Watermark    searchContentWatermark
+		phase3WatermarkOK  bool
 	)
 	r1Ctx, cancelR1 := contextWithClockDeadline(ctx, deadline, clk)
 	err = s.Store.WithReadTx(r1Ctx, func(rx *store.ReadTx) error {
@@ -415,6 +424,14 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		found, sErr = engine.SearchWithEmbedding(r1Ctx, rx, searchCtx, cfg.Embedding.Model, queryEmbedding)
 		if sErr != nil {
 			return sErr
+		}
+		if found.Completeness != CompletenessUnknown {
+			_, wm, wmErr := readStoreMetaFrontierAndWatermark(rx)
+			if wmErr != nil {
+				return wmErr
+			}
+			phase3Watermark = wm
+			phase3WatermarkOK = true
 		}
 		if len(found.Candidates) == 0 {
 			return nil
@@ -569,12 +586,16 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	}
 
 	// Refresh cursor/result frontier after Phase 3 and any read-side store writes
-	// (e.g. RecordWeakHits or RouteTracked) so NextCursor stays valid on Page 2.
+	// (e.g. RecordWeakHits or RouteTracked) so NextCursor stays valid on Page 2,
+	// ONLY when no external content, access, deletion, purge, or dormancy mutation
+	// committed since Phase 3 (or overlay drift since Phase 1).
 	if found.ProjectionFrontier > frontier {
 		frontier = found.ProjectionFrontier
 	}
-	if weakHitsWritten || wroteStore {
-		if latest, mErr := s.readStoreMetaFrontier(ctx); mErr == nil && latest > frontier {
+	if (weakHitsWritten || wroteStore) && phase3WatermarkOK &&
+		phase3Watermark.overlay == phase1Overlay {
+		latest, phase8Watermark, mErr := s.readStoreMetaFrontierAndWatermark(ctx)
+		if mErr == nil && latest > frontier && phase8Watermark == phase3Watermark {
 			frontier = latest
 		}
 	}
@@ -603,19 +624,6 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		res.Truncated = true
 	}
 	return res, nil
-}
-
-func (s *Service) readStoreMetaFrontier(ctx context.Context) (int64, error) {
-	var seq int64
-	err := s.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		meta, mErr := rx.GetStoreMeta()
-		if mErr != nil {
-			return mErr
-		}
-		seq = meta.SeqCounter
-		return nil
-	})
-	return seq, err
 }
 
 func (s *Service) expandDeepRound2(
