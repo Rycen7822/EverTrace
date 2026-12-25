@@ -1,0 +1,736 @@
+package recall
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"slices"
+	"sync"
+	"time"
+
+	"evertrace/internal/codec"
+	"evertrace/internal/hostwire"
+	"evertrace/internal/ipc"
+	"evertrace/internal/model"
+	"evertrace/internal/store"
+)
+
+const (
+	// NeedPresentationTTLUS is the 30-second presentation validity window on a RecallNeed.
+	NeedPresentationTTLUS int64 = 30_000_000
+	// CueSnapshotTTLUS is the 5-second TTL ceiling for published cues in ETRUN001 v4 hook-runtime-v1.json.
+	CueSnapshotTTLUS int64 = 5_000_000
+	// MaxPublishedCues is the maximum number of cues published in RuntimeSnapshot.RecallCues.
+	MaxPublishedCues = 32
+	// MaxStateAdvancesPerBatch bounds state-advancing commits per detector worker batch.
+	MaxStateAdvancesPerBatch uint8 = 2
+)
+
+// EnsureStateAdvanceAllowed rejects a 3rd state advance within one worker batch.
+func EnsureStateAdvanceAllowed(advances uint8) error {
+	if advances >= MaxStateAdvancesPerBatch {
+		return ErrStateAdvanceExceeded
+	}
+	return nil
+}
+
+// LedgerAction represents one atomic mutation produced by the recall detector.
+type LedgerAction struct {
+	NeedRecorded        *model.RecallNeed
+	PresentationAttempt *PresentationAttemptEvent
+	RetirementReason    *string
+}
+
+// DetectCurrentContext evaluates the 3 trigger families in strict priority order:
+//  1. ProspectiveObligation (match==True && suppress==False && resolve==False, scope match, readable)
+//  2. RuntimeAnomaly (previous Passed -> current Failed)
+//  3. ExplicitOrRecovery (Compact && continuation_candidate && (open_loops || active_attempts))
+func DetectCurrentContext(
+	ctx context.Context,
+	r *store.ReadTx,
+	cur CurrentContext,
+	index *TriggerIndex,
+	checker SourceReadabilityChecker,
+	nowUS int64,
+) (*LedgerAction, error) {
+	cp := cur.Checkpoint
+	if nowUS < 0 ||
+		cp.Validate() != nil ||
+		len(cp.CaptureGapRefs) > 0 ||
+		len(cp.CaptureOutageRefs) > 0 ||
+		cp.VerifierState == model.VerifierInconclusive {
+		return nil, nil
+	}
+
+	boundaryRef := cp.StableKey()
+	var existing []*model.RecallNeed
+	for i := range cur.Needs {
+		if cur.Needs[i].BoundaryEventRef == boundaryRef {
+			existing = append(existing, &cur.Needs[i])
+		}
+	}
+	if len(existing) > 1 {
+		return nil, ErrStoreCorrupt
+	}
+
+	anchor := cur.Anchor()
+	conditions := index.Evaluate(cp.ConstraintState(), nil)
+
+	// Check if an existing ProspectiveObligation need has resolved or been suppressed.
+	if len(existing) == 1 && existing[0].TriggerFamily == model.TriggerProspectiveObligation {
+		var terminal *model.RecallObligationState
+		for _, cond := range conditions {
+			if !containsHash32(existing[0].MatchedContractIDs, cond.FutureCueContractID) {
+				continue
+			}
+			if cond.ResolveTruth == model.TruthTrue {
+				st := model.RecallObligationResolved
+				terminal = &st
+			} else if cond.SuppressTruth == model.TruthTrue && (terminal == nil || *terminal != model.RecallObligationResolved) {
+				st := model.RecallObligationCanceled
+				terminal = &st
+			}
+		}
+		if terminal != nil {
+			succ, err := TerminalNeedSuccessor(*existing[0], *terminal)
+			if err != nil {
+				return nil, err
+			}
+			reason := string(*terminal)
+			return &LedgerAction{NeedRecorded: &succ, RetirementReason: &reason}, nil
+		}
+	}
+
+	// Family 1: ProspectiveObligation
+	var matchedContracts []model.FutureCueContract
+	for _, cond := range conditions {
+		if cond.MatchTruth == model.TruthTrue &&
+			cond.SuppressTruth == model.TruthFalse &&
+			cond.ResolveTruth == model.TruthFalse {
+			entry, ok := index.Entry(cond.FutureCueContractID)
+			if ok && ScopeMatches(entry.Scope, anchor) && entry.SourceCurrentlyReadable(ctx, r, checker, nowUS) {
+				matchedContracts = append(matchedContracts, entry.Contract)
+			}
+		}
+	}
+	slices.SortFunc(matchedContracts, func(a, b model.FutureCueContract) int {
+		return bytes.Compare(a.FutureCueContractID[:], b.FutureCueContractID[:])
+	})
+
+	// Family 2: RuntimeAnomaly
+	isAnomaly := RuntimeAnomaly(cur.PreviousCheckpoint, cp)
+
+	// Family 3: ExplicitOrRecovery
+	isExplicit := cp.CreatedReason == model.CheckpointCompact &&
+		cp.ContinuationCandidate &&
+		(len(cp.OpenLoops) > 0 || len(cp.ActiveAttemptIDs) > 0)
+
+	var family model.TriggerFamily
+	switch {
+	case len(matchedContracts) > 0:
+		family = model.TriggerProspectiveObligation
+	case isAnomaly:
+		family = model.TriggerRuntimeAnomaly
+	case isExplicit:
+		family = model.TriggerExplicitOrRecovery
+	default:
+		return nil, nil
+	}
+
+	sourceRevs := make([]model.RevisionID, 0, len(matchedContracts)+1)
+	normRefs := make([]string, 0, len(matchedContracts))
+	contractIDs := make([][32]byte, 0, len(matchedContracts))
+	for _, c := range matchedContracts {
+		sourceRevs = append(sourceRevs, c.SourceRevisionID)
+		normRefs = append(normRefs, c.SourceRevisionID.String())
+		contractIDs = append(contractIDs, c.FutureCueContractID)
+	}
+	sourceRevs = append(sourceRevs, cur.Episode.RevisionID)
+	slices.Sort(sourceRevs)
+	sourceRevs = slices.Compact(sourceRevs)
+	slices.Sort(normRefs)
+	normRefs = slices.Compact(normRefs)
+
+	epRev := cur.Episode.RevisionID
+	plan := model.RecallPlan{
+		Reason:                      string(family),
+		NormativeConstraintRefs:     codec.NonNilSlice[string](normRefs),
+		RelevantEpisodeRevision:     &epRev,
+		ApplicableProcedureRevision: nil,
+		OpenLoops:                   sortedUniqueStrings(cp.OpenLoops),
+		StaleDeliveredObjects:       codec.NonNilSlice[string]{},
+		SupportingEvidenceRefs:      sortedUniqueStrings(cp.VerifierRefs),
+	}
+	if plan.Validate() != nil {
+		return nil, nil
+	}
+
+	var current *model.RecallNeed
+	if len(existing) == 1 {
+		current = existing[0]
+		if current.ObligationState != model.RecallObligationActive ||
+			(current.DeliveryState != model.RecallDeliveryDetected &&
+				current.DeliveryState != model.RecallDeliveryScheduled &&
+				current.DeliveryState != model.RecallDeliveryFailedPreEmit) {
+			return nil, nil
+		}
+	}
+
+	need := model.RecallNeed{
+		RecallNeedID:            model.NewRecallNeedID(),
+		RevisionID:              model.NewRevisionID(),
+		TriggerFamily:           family,
+		SourceRevisionIDs:       codec.NonNilSlice[model.RevisionID](sourceRevs),
+		MatchedContractIDs:      codec.NonNilSlice[[32]byte](contractIDs),
+		SessionID:               anchor.SessionID,
+		ExecutionLaneID:         anchor.ExecutionLaneID,
+		TaskID:                  anchor.TaskID,
+		WorkstreamID:            anchor.WorkstreamID,
+		EpisodeRevisionID:       anchor.EpisodeRevisionID,
+		RepositoryID:            anchor.RepositoryID,
+		WorktreeID:              anchor.WorktreeID,
+		BoundaryEventRef:        boundaryRef,
+		TriggerState:            cur.TriggerState(),
+		SourceWatermark:         cp.SourceWatermark,
+		RecallPlan:              plan,
+		DeliveryState:           model.RecallDeliveryDetected,
+		AgentResponse:           model.RecallResponseNotRetrieved,
+		ObligationState:         model.RecallObligationActive,
+		CreatedAtUS:             nowUS,
+		PresentationExpiresAtUS: nowUS + NeedPresentationTTLUS,
+	}
+	if current != nil {
+		need.RecallNeedID = current.RecallNeedID
+		parent := current.RevisionID
+		need.ParentRevisionID = &parent
+		need.DeliveryState = current.DeliveryState
+		need.AgentResponse = current.AgentResponse
+		need.CreatedAtUS = current.CreatedAtUS
+		need.PresentationExpiresAtUS = current.PresentationExpiresAtUS
+		need.ObligationExpiresAtUS = current.ObligationExpiresAtUS
+		need.ActivePresentationAttemptID = current.ActivePresentationAttemptID
+		need.ActiveRetrievalRequestID = current.ActiveRetrievalRequestID
+	}
+	if err := need.Seal(); err != nil {
+		return nil, err
+	}
+	if current != nil && current.RecallNeedHash == need.RecallNeedHash {
+		return nil, nil
+	}
+	return &LedgerAction{NeedRecorded: &need}, nil
+}
+
+// WorkerConfig configures the background 3-trigger-family recall detector worker.
+type WorkerConfig struct {
+	Store          *store.Store
+	DataDir        string
+	Runtime        *hostwire.RuntimeSnapshot
+	Clock          func() int64
+	BlockedRepos   BlockedRepoChecker
+	SourceReadable SourceReadabilityChecker
+	// PublishHook overrides writing RuntimeSnapshot to disk when non-nil (for daemon integration).
+	PublishHook func(next *hostwire.RuntimeSnapshot) error
+}
+
+// Worker runs the 3-trigger-family recall detector and publishes sealed cues to
+// ETRUN001 v4 `runtime/hook-runtime-v1.json` via internal/hostwire.
+type Worker struct {
+	store          *store.Store
+	dataDir        string
+	snapshotPath   string
+	clock          func() int64
+	blockedRepos   BlockedRepoChecker
+	sourceReadable SourceReadabilityChecker
+	publishHook    func(next *hostwire.RuntimeSnapshot) error
+
+	mu      sync.Mutex
+	runtime *hostwire.RuntimeSnapshot
+}
+
+func NewWorker(cfg WorkerConfig) (*Worker, error) {
+	if cfg.Store == nil || cfg.Runtime == nil {
+		return nil, ErrInvalidInput
+	}
+	if err := cfg.Runtime.Validate(); err != nil {
+		return nil, ErrInvalidInput
+	}
+	dataDir := cfg.DataDir
+	if dataDir == "" {
+		var err error
+		dataDir, err = cfg.Runtime.DataDir()
+		if err != nil {
+			return nil, ErrInvalidInput
+		}
+	}
+	clock := cfg.Clock
+	if clock == nil {
+		clock = func() int64 { return time.Now().UnixMicro() }
+	}
+	blocked := cfg.BlockedRepos
+	if blocked == nil {
+		blocked = DefaultBlockedRepoChecker{}
+	}
+	readable := cfg.SourceReadable
+	if readable == nil {
+		readable = DefaultSourceReadabilityChecker{}
+	}
+	cp := cloneRuntimeSnapshot(cfg.Runtime)
+	return &Worker{
+		store:          cfg.Store,
+		dataDir:        dataDir,
+		snapshotPath:   hostwire.SnapshotPath(dataDir),
+		clock:          clock,
+		blockedRepos:   blocked,
+		sourceReadable: readable,
+		publishHook:    cfg.PublishHook,
+		runtime:        cp,
+	}, nil
+}
+
+// RuntimeSnapshot returns a safe deep copy of the worker's currently published RuntimeSnapshot.
+func (w *Worker) RuntimeSnapshot() *hostwire.RuntimeSnapshot {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return cloneRuntimeSnapshot(w.runtime)
+}
+
+// Start launches the background recall worker goroutine.
+// It runs an initial pass with abandonClaims=true (cleaning orphaned ClaimedForBoundary
+// attempts from prior runs), then wakes whenever notify fires until ctx is canceled or notify closes.
+func (w *Worker) Start(ctx context.Context, notify <-chan struct{}) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		startup := true
+		for {
+			if err := w.ProcessBatch(ctx, startup); err != nil && ctx.Err() == nil {
+				// Retry once on transient error (matching detector.rs:284-305).
+				_ = w.ProcessBatch(ctx, startup)
+			}
+			startup = false
+			if notify == nil {
+				<-ctx.Done()
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case _, ok := <-notify:
+				if !ok {
+					return
+				}
+			}
+		}
+	}()
+	return done
+}
+
+// ProcessBatch evaluates all active contexts, advances up to 2 state batches,
+// cleans up expired/orphaned claims, and publishes up to 32 sealed cues to
+// ETRUN001 v4 `runtime/hook-runtime-v1.json`.
+func (w *Worker) ProcessBatch(ctx context.Context, abandonClaims bool) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	var stateAdvances uint8
+	for {
+		nowUS := w.clock()
+		var actions []LedgerAction
+
+		err := w.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			contexts, err := LoadCurrentContexts(rx, MaxPublishedCues)
+			if err != nil {
+				return err
+			}
+			index, err := LoadTriggerIndex(rx)
+			if err != nil {
+				return err
+			}
+			repoIDs := collectContextRepoIDs(contexts)
+			blocked, err := w.blockedRepos.BlockedRepositories(ctx, rx, repoIDs)
+			if err != nil {
+				return err
+			}
+
+			for _, cur := range contexts {
+				if cur.Episode.RepositoryInstanceID != nil {
+					if _, isBlocked := blocked[*cur.Episode.RepositoryInstanceID]; isBlocked {
+						continue
+					}
+				}
+				terminalized := false
+				for _, need := range cur.Needs {
+					val, err := CurrentNeedValidity(cur, need, index, nowUS)
+					if err != nil {
+						return err
+					}
+					switch val.Kind {
+					case ValidityTerminal:
+						succ, err := TerminalNeedSuccessor(need, val.TerminalState)
+						if err != nil {
+							return err
+						}
+						reason := string(val.TerminalState)
+						actions = append(actions, LedgerAction{NeedRecorded: &succ, RetirementReason: &reason})
+						terminalized = true
+						continue
+					case ValidityUnavailable:
+						continue
+					}
+
+					// Refresh expired unclaimed need (+30s TTL).
+					if need.PresentationExpiresAtUS <= nowUS &&
+						need.ActivePresentationAttemptID == nil &&
+						(need.DeliveryState == model.RecallDeliveryDetected ||
+							need.DeliveryState == model.RecallDeliveryScheduled ||
+							need.DeliveryState == model.RecallDeliveryFailedPreEmit) {
+						succ := need
+						parent := need.RevisionID
+						succ.ParentRevisionID = &parent
+						succ.RevisionID = model.NewRevisionID()
+						succ.PresentationExpiresAtUS = nowUS + NeedPresentationTTLUS
+						if err := succ.Seal(); err != nil {
+							return err
+						}
+						actions = append(actions, LedgerAction{NeedRecorded: &succ})
+						terminalized = true
+						continue
+					}
+
+					// Startup or timeout cleanup of orphaned ClaimedForBoundary attempts.
+					if need.DeliveryState == model.RecallDeliveryClaimedForBoundary &&
+						(abandonClaims || need.PresentationExpiresAtUS <= nowUS) &&
+						need.ActivePresentationAttemptID != nil {
+						actions = append(actions, LedgerAction{
+							PresentationAttempt: &PresentationAttemptEvent{
+								PresentationAttemptID: *need.ActivePresentationAttemptID,
+								RecallNeedID:          need.RecallNeedID,
+								RecallNeedHash:        need.RecallNeedHash,
+								BoundaryEventRef:      need.BoundaryEventRef,
+								State:                 ipc.PresentationPresentationUnknown,
+								OccurredAtUS:          nowUS,
+							},
+						})
+					}
+				}
+
+				if !terminalized {
+					act, err := DetectCurrentContext(ctx, rx, cur, index, w.sourceReadable, nowUS)
+					if err != nil {
+						return err
+					}
+					if act != nil {
+						actions = append(actions, *act)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+
+		if len(actions) > 0 {
+			if err := EnsureStateAdvanceAllowed(stateAdvances); err != nil {
+				return err
+			}
+			if err := w.commitActions(ctx, actions, nowUS); err != nil {
+				return err
+			}
+			stateAdvances++
+			continue
+		}
+
+		return w.publishCuesLocked(ctx, nowUS)
+	}
+}
+
+func (w *Worker) commitActions(ctx context.Context, actions []LedgerAction, nowUS int64) error {
+	return w.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		for _, act := range actions {
+			if act.NeedRecorded != nil {
+				if err := persistRecallNeedTx(tx, *act.NeedRecorded, act.RetirementReason, nowUS); err != nil {
+					return err
+				}
+			}
+			if act.PresentationAttempt != nil {
+				if err := applyPresentationAttemptTx(tx, *act.PresentationAttempt); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
+	var cues []hostwire.RecallCueSnapshot
+	err := w.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		if w.runtime.RecallCueGate != hostwire.RecallCueGateActive {
+			return nil
+		}
+		manifest := w.runtime.RecallCueAdapterManifestID
+		if manifest == "" {
+			return ErrStoreCorrupt
+		}
+		contexts, err := LoadCurrentContexts(rx, MaxPublishedCues)
+		if err != nil {
+			return err
+		}
+		if len(contexts) == 0 {
+			return nil
+		}
+		index, err := LoadTriggerIndex(rx)
+		if err != nil {
+			return err
+		}
+		blocked, err := w.blockedRepos.BlockedRepositories(ctx, rx, collectContextRepoIDs(contexts))
+		if err != nil {
+			return err
+		}
+
+		for _, cur := range contexts {
+			if cur.Episode.RepositoryInstanceID != nil {
+				if _, isBlocked := blocked[*cur.Episode.RepositoryInstanceID]; isBlocked {
+					continue
+				}
+			}
+			if !slices.Contains(cur.Lane.AdapterManifestIDs, manifest) {
+				continue
+			}
+			for _, need := range cur.Needs {
+				if need.ObligationState != model.RecallObligationActive ||
+					need.PresentationExpiresAtUS <= nowUS ||
+					need.ActivePresentationAttemptID != nil ||
+					(need.DeliveryState != model.RecallDeliveryDetected &&
+						need.DeliveryState != model.RecallDeliveryScheduled &&
+						need.DeliveryState != model.RecallDeliveryFailedPreEmit) {
+					continue
+				}
+				if !index.SourcesCurrentlyReadable(ctx, rx, need, w.sourceReadable, nowUS) {
+					continue
+				}
+
+				var reusable *hostwire.RecallCueSnapshot
+				if need.DeliveryState != model.RecallDeliveryFailedPreEmit {
+					for i := range w.runtime.RecallCues {
+						c := w.runtime.RecallCues[i]
+						if c.SessionID == cur.Lane.HostSessionID &&
+							c.ExecutionLaneID == cur.Lane.ExecutionLaneID.String() &&
+							c.RecallNeedHash == hostwire.Digest32(need.RecallNeedHash) &&
+							c.ExpiresAtUs > nowUS {
+							cp := c
+							reusable = &cp
+							break
+						}
+					}
+				}
+				if reusable != nil {
+					cues = append(cues, *reusable)
+					continue
+				}
+
+				expiresAt := need.PresentationExpiresAtUS
+				if capExp := nowUS + CueSnapshotTTLUS; capExp < expiresAt {
+					expiresAt = capExp
+				}
+				cue := hostwire.RecallCueSnapshot{
+					SessionID:             cur.Lane.HostSessionID,
+					ExecutionLaneID:       cur.Lane.ExecutionLaneID.String(),
+					HostLaneKey:           cur.Lane.HostLaneKey,
+					AdapterManifestID:     manifest,
+					RuntimeGeneration:     w.runtime.Generation,
+					RecallNeedHash:        hostwire.Digest32(need.RecallNeedHash),
+					PresentationAttemptID: model.NewPresentationAttemptID().String(),
+					ExpiresAtUs:           expiresAt,
+				}
+				cue.Seal()
+				if !cue.Validate() {
+					return ErrStoreCorrupt
+				}
+				cues = append(cues, cue)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	slices.SortFunc(cues, func(a, b hostwire.RecallCueSnapshot) int {
+		if c := cmp.Compare(a.SessionID, b.SessionID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.ExecutionLaneID, b.ExecutionLaneID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.PresentationAttemptID, b.PresentationAttemptID)
+	})
+	if len(cues) > MaxPublishedCues {
+		return ErrInvalidInput
+	}
+
+	if slices.Equal(w.runtime.RecallCues, cues) {
+		return nil
+	}
+	next := cloneRuntimeSnapshot(w.runtime)
+	next.RecallCues = cues
+	if w.publishHook != nil {
+		if err := w.publishHook(next); err != nil {
+			return err
+		}
+	} else {
+		if err := next.Publish(w.snapshotPath); err != nil {
+			return err
+		}
+	}
+	// Only update in-memory runtime snapshot AFTER publish succeeds!
+	w.runtime = next
+	return nil
+}
+
+func persistRecallNeedTx(tx *store.Tx, need model.RecallNeed, retirementReason *string, nowUS int64) error {
+	raw, err := json.Marshal(need)
+	if err != nil {
+		return err
+	}
+	var repoStr, wtStr, attStr *string
+	if need.RepositoryID != nil {
+		v := need.RepositoryID.String()
+		repoStr = &v
+	}
+	if need.WorktreeID != nil {
+		v := need.WorktreeID.String()
+		wtStr = &v
+	}
+	if need.ActivePresentationAttemptID != nil {
+		v := need.ActivePresentationAttemptID.String()
+		attStr = &v
+	}
+	if err := tx.UpsertRecallNeed(store.RecallNeed{
+		RecallNeedID:                need.RecallNeedID.String(),
+		RevisionID:                  need.RevisionID.String(),
+		SessionID:                   need.SessionID,
+		ExecutionLaneID:             need.ExecutionLaneID.String(),
+		TaskID:                      need.TaskID.String(),
+		WorkstreamID:                need.WorkstreamID.String(),
+		EpisodeRevisionID:           need.EpisodeRevisionID.String(),
+		RepositoryID:                repoStr,
+		WorktreeID:                  wtStr,
+		ObligationState:             string(need.ObligationState),
+		DeliveryState:               string(need.DeliveryState),
+		AgentResponse:               string(need.AgentResponse),
+		ActivePresentationAttemptID: attStr,
+		ActiveRetrievalRequestID:    need.ActiveRetrievalRequestID,
+		PayloadJSON:                 string(raw),
+	}); err != nil {
+		return err
+	}
+	_, err = tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
+		RecallNeedID:     need.RecallNeedID.String(),
+		EventKind:        "need_recorded",
+		RetirementReason: retirementReason,
+		OccurredAtUS:     nowUS,
+		PayloadJSON:      string(raw),
+	})
+	return err
+}
+
+func applyPresentationAttemptTx(tx *store.Tx, ev PresentationAttemptEvent) error {
+	row, err := tx.GetRecallNeed(ev.RecallNeedID.String())
+	if err != nil {
+		return err
+	}
+	var need model.RecallNeed
+	if err := json.Unmarshal([]byte(row.PayloadJSON), &need); err != nil {
+		return ErrStoreCorrupt
+	}
+	attID := ev.PresentationAttemptID
+	switch ev.State {
+	case ipc.PresentationClaimedForBoundary:
+		need.DeliveryState = model.RecallDeliveryClaimedForBoundary
+		need.ActivePresentationAttemptID = &attID
+	case ipc.PresentationEmitted:
+		need.DeliveryState = model.RecallDeliveryEmitted
+		need.ActivePresentationAttemptID = &attID
+	case ipc.PresentationHostPresented:
+		need.DeliveryState = model.RecallDeliveryHostPresented
+		need.ActivePresentationAttemptID = &attID
+	case ipc.PresentationPresentationUnknown:
+		need.DeliveryState = model.RecallDeliveryPresentationUnknown
+		need.ActivePresentationAttemptID = &attID
+	case ipc.PresentationFailedPreEmit:
+		need.DeliveryState = model.RecallDeliveryFailedPreEmit
+		need.ActivePresentationAttemptID = nil
+	default:
+		return ErrInvalidInput
+	}
+	if err := need.Validate(); err != nil {
+		return err
+	}
+	evJSON, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
+		RecallNeedID: ev.RecallNeedID.String(),
+		EventKind:    "presentation_attempt",
+		OccurredAtUS: ev.OccurredAtUS,
+		PayloadJSON:  string(evJSON),
+	}); err != nil {
+		return err
+	}
+	needJSON, err := json.Marshal(need)
+	if err != nil {
+		return err
+	}
+	var attStr *string
+	if need.ActivePresentationAttemptID != nil {
+		v := need.ActivePresentationAttemptID.String()
+		attStr = &v
+	}
+	updatedRow := *row
+	updatedRow.DeliveryState = string(need.DeliveryState)
+	updatedRow.ActivePresentationAttemptID = attStr
+	updatedRow.UpdatedSeq = 0
+	updatedRow.PayloadJSON = string(needJSON)
+	return tx.UpsertRecallNeed(updatedRow)
+}
+
+func collectContextRepoIDs(contexts []CurrentContext) []model.RepositoryID {
+	seen := make(map[model.RepositoryID]struct{})
+	var out []model.RepositoryID
+	for _, c := range contexts {
+		if c.Episode.RepositoryInstanceID != nil {
+			id := *c.Episode.RepositoryInstanceID
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+func containsHash32(list [][32]byte, target [32]byte) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneRuntimeSnapshot(s *hostwire.RuntimeSnapshot) *hostwire.RuntimeSnapshot {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if len(s.RecallCues) > 0 {
+		cp.RecallCues = slices.Clone(s.RecallCues)
+	} else {
+		cp.RecallCues = nil
+	}
+	return &cp
+}
