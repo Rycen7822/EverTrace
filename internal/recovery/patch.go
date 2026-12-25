@@ -22,78 +22,288 @@ import (
 	"evertrace/internal/security"
 )
 
+type patchParseState uint8
+
+const (
+	patchStateStart patchParseState = iota
+	patchStateExtHeader
+	patchStateExpectPlus
+	patchStateExpectHunk
+	patchStateInHunk
+)
+
 // StrictPatchTarget validates a single-file unified diff patch and returns its
-// relative target path. Rejects multi-file diffs, renames/copies/new/deleted
-// files, binary patches, non-ASCII/unsafe path bytes, `.`/`..`, absolute paths,
-// and `.git` at ANY directory depth.
+// relative target path. It tracks unified diff hunk headers and line counts so
+// hunk body lines (e.g. deleting `-- comment` / `--- rule` or adding `++ expr`
+// / `+++ marker`) are never misinterpreted as file-level headers, while
+// strictly rejecting multi-file diffs, renames/copies/new/deleted files,
+// symlink/submodule modes, binary patches, malformed or truncated hunks,
+// non-ASCII/unsafe path bytes, `.`/`..`, absolute paths, and `.git` at ANY
+// directory depth.
 func StrictPatchTarget(patch []byte) (string, bool) {
-	if !utf8.Valid(patch) {
+	if len(patch) == 0 || !utf8.Valid(patch) || bytes.IndexByte(patch, 0) >= 0 {
 		return "", false
 	}
+
+	// Strip a single trailing newline so the final '\n' terminator does not
+	// produce a spurious empty line after the last hunk.
+	text := strings.TrimSuffix(string(patch), "\n")
+	rawLines := strings.Split(text, "\n")
+
 	var (
-		target    string
-		hasTarget bool
-		oldHeader string
-		hasOld    bool
-		newHeader string
-		hasNew    bool
+		state          = patchStateStart
+		target         string
+		hasOldMode     bool
+		hasNewMode     bool
+		hasIndex       bool
+		hunkCount      int
+		oldRem         int
+		newRem         int
+		allowNoNewline bool
+		afterEOF       bool
 	)
-	for _, rawLine := range strings.Split(string(patch), "\n") {
+
+	for _, rawLine := range rawLines {
 		line := strings.TrimSuffix(rawLine, "\r")
-		switch {
-		case strings.HasPrefix(line, "diff --git a/"):
-			val := strings.TrimPrefix(line, "diff --git a/")
+		switch state {
+		case patchStateStart:
+			val, ok := strings.CutPrefix(line, "diff --git a/")
+			if !ok {
+				return "", false
+			}
 			left, right, ok := strings.Cut(val, " b/")
-			if !ok || hasTarget || left != right {
+			if !ok || left != right || !isValidStrictPatchTarget(left) {
 				return "", false
 			}
 			target = left
-			hasTarget = true
-		case strings.HasPrefix(line, "--- a/"):
-			if hasOld {
+			state = patchStateExtHeader
+
+		case patchStateExtHeader:
+			switch {
+			case strings.HasPrefix(line, "old mode "):
+				mode := strings.TrimPrefix(line, "old mode ")
+				if hasOldMode || hasNewMode || hasIndex || !isAllowedRegularFileMode(mode) {
+					return "", false
+				}
+				hasOldMode = true
+			case strings.HasPrefix(line, "new mode "):
+				mode := strings.TrimPrefix(line, "new mode ")
+				if !hasOldMode || hasNewMode || hasIndex || !isAllowedRegularFileMode(mode) {
+					return "", false
+				}
+				hasNewMode = true
+			case strings.HasPrefix(line, "index "):
+				if hasIndex || hasOldMode != hasNewMode || !isValidIndexHeader(line, hasOldMode) {
+					return "", false
+				}
+				hasIndex = true
+			case line == "--- a/"+target:
+				if hasOldMode != hasNewMode {
+					return "", false
+				}
+				state = patchStateExpectPlus
+			default:
+				// Rejects new/deleted file mode, rename/copy, similarity/dissimilarity,
+				// binary headers, symlink/submodule modes, mismatched `--- ` paths, or
+				// any other unexpected header outside hunks.
 				return "", false
 			}
-			oldHeader = strings.TrimPrefix(line, "--- a/")
-			hasOld = true
-		case strings.HasPrefix(line, "+++ b/"):
-			if hasNew {
+
+		case patchStateExpectPlus:
+			if line != "+++ b/"+target {
 				return "", false
 			}
-			newHeader = strings.TrimPrefix(line, "+++ b/")
-			hasNew = true
-		case strings.HasPrefix(line, "--- "),
-			strings.HasPrefix(line, "+++ "),
-			strings.HasPrefix(line, "rename from "),
-			strings.HasPrefix(line, "rename to "),
-			strings.HasPrefix(line, "copy from "),
-			strings.HasPrefix(line, "copy to "),
-			strings.HasPrefix(line, "new file mode "),
-			strings.HasPrefix(line, "deleted file mode "),
-			strings.HasPrefix(line, "GIT binary patch"),
-			strings.HasPrefix(line, "Binary files "):
-			return "", false
+			state = patchStateExpectHunk
+
+		case patchStateExpectHunk:
+			if line == `\ No newline at end of file` {
+				if !allowNoNewline {
+					return "", false
+				}
+				allowNoNewline = false
+				afterEOF = true
+				continue
+			}
+			if afterEOF {
+				return "", false
+			}
+			_, oldCount, _, newCount, ok := parseUnifiedHunkHeader(line)
+			if !ok {
+				return "", false
+			}
+			hunkCount++
+			oldRem = oldCount
+			newRem = newCount
+			allowNoNewline = false
+			state = patchStateInHunk
+
+		case patchStateInHunk:
+			if line == `\ No newline at end of file` {
+				if !allowNoNewline {
+					return "", false
+				}
+				allowNoNewline = false
+				afterEOF = true
+				continue
+			}
+			if len(line) == 0 {
+				return "", false
+			}
+			switch line[0] {
+			case ' ':
+				if oldRem <= 0 || newRem <= 0 {
+					return "", false
+				}
+				oldRem--
+				newRem--
+				allowNoNewline = oldRem == 0 && newRem == 0
+			case '-':
+				if oldRem <= 0 {
+					return "", false
+				}
+				oldRem--
+				allowNoNewline = oldRem == 0
+			case '+':
+				if newRem <= 0 {
+					return "", false
+				}
+				newRem--
+				allowNoNewline = newRem == 0
+			default:
+				return "", false
+			}
+			if oldRem == 0 && newRem == 0 {
+				state = patchStateExpectHunk
+			}
 		}
 	}
-	if !hasTarget || !hasOld || !hasNew || oldHeader != target || newHeader != target {
+
+	if state != patchStateExpectHunk || hunkCount == 0 {
 		return "", false
 	}
+	return target, true
+}
+
+func isValidStrictPatchTarget(target string) bool {
 	if target == "" || len(target) > 4096 || target[0] == '/' || target[len(target)-1] == '/' || strings.Contains(target, "//") {
-		return "", false
+		return false
 	}
 	for i := 0; i < len(target); i++ {
 		b := target[i]
 		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
 			b == '/' || b == '_' || b == '-' || b == '.'
 		if !ok {
-			return "", false
+			return false
 		}
 	}
 	for _, seg := range strings.Split(target, "/") {
-		if seg == "" || seg == "." || seg == ".." || seg == ".git" {
-			return "", false
+		if seg == "" || seg == "." || seg == ".." || strings.EqualFold(seg, ".git") {
+			return false
 		}
 	}
-	return target, true
+	return true
+}
+
+func isAllowedRegularFileMode(mode string) bool {
+	return mode == "100644" || mode == "100755"
+}
+
+func isValidIndexHeader(line string, hasModeChange bool) bool {
+	rest, ok := strings.CutPrefix(line, "index ")
+	if !ok {
+		return false
+	}
+	hashes, mode, hasSpace := strings.Cut(rest, " ")
+	if hasSpace {
+		if hasModeChange || !isAllowedRegularFileMode(mode) {
+			return false
+		}
+	}
+	oldHash, newHash, ok := strings.Cut(hashes, "..")
+	if !ok || !isGitHexHash(oldHash) || !isGitHexHash(newHash) {
+		return false
+	}
+	return true
+}
+
+func isGitHexHash(s string) bool {
+	if len(s) < 4 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseUnifiedHunkHeader(line string) (oldStart, oldCount, newStart, newCount int, ok bool) {
+	rest, found := strings.CutPrefix(line, "@@ -")
+	if !found {
+		return 0, 0, 0, 0, false
+	}
+	oldPart, afterOld, found := strings.Cut(rest, " +")
+	if !found {
+		return 0, 0, 0, 0, false
+	}
+	newPart, tail, found := strings.Cut(afterOld, " @@")
+	if !found {
+		return 0, 0, 0, 0, false
+	}
+	if tail != "" && tail[0] != ' ' {
+		return 0, 0, 0, 0, false
+	}
+	oldStart, oldCount, ok = parseUnifiedHunkRange(oldPart)
+	if !ok {
+		return 0, 0, 0, 0, false
+	}
+	newStart, newCount, ok = parseUnifiedHunkRange(newPart)
+	if !ok {
+		return 0, 0, 0, 0, false
+	}
+	if oldCount == 0 && newCount == 0 {
+		return 0, 0, 0, 0, false
+	}
+	if (oldCount > 0 && oldStart == 0) || (newCount > 0 && newStart == 0) {
+		return 0, 0, 0, 0, false
+	}
+	return oldStart, oldCount, newStart, newCount, true
+}
+
+func parseUnifiedHunkRange(s string) (start, count int, ok bool) {
+	startStr, countStr, hasComma := strings.Cut(s, ",")
+	start, ok = parseNonNegDecimal(startStr)
+	if !ok {
+		return 0, 0, false
+	}
+	if !hasComma {
+		return start, 1, true
+	}
+	count, ok = parseNonNegDecimal(countStr)
+	if !ok {
+		return 0, 0, false
+	}
+	return start, count, true
+}
+
+func parseNonNegDecimal(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 9 {
+		return 0, false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		n = n*10 + int(b-'0')
+	}
+	return n, true
 }
 
 // ResolveCanonicalTargetPath resolves rawPath by canonicalizing its deepest
@@ -179,6 +389,9 @@ func (s *RecoveryBarrierService) ApplySupervisedPatch(
 	}
 	if !found {
 		return ApplyPatchResult{Status: PatchRejected, Reason: "bundle_not_found"}, ErrBundleNotFound
+	}
+	if rec.WorktreeID.Validate() != nil || rec.WorktreeID != req.WorktreeID {
+		return ApplyPatchResult{Status: PatchRejected, Reason: "worktree_mismatch"}, ErrPatchRejected
 	}
 	var meta BundleMetadata
 	if err := json.Unmarshal([]byte(rec.MetadataJSON), &meta); err != nil {

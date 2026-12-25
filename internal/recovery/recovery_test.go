@@ -589,3 +589,406 @@ func TestBarrierFIFONoHangBudgetsAndZipBombGuard(t *testing.T) {
 		t.Fatalf("expected ErrBundleCorrupt when zstd exceeds maxBytes, got %v", err)
 	}
 }
+
+func TestSupervisedPatchRejectsCrossWorktreeApply(t *testing.T) {
+	repoDirA, key := setupRecoveryRepo(t)
+	repoDirB, _ := setupRecoveryRepo(t)
+	store := newMemBundleStore()
+	svc, err := NewRecoveryBarrierService(store, key, DefaultCaptureBudget())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	repoID := model.NewRepositoryID()
+	wtA := model.NewWorktreeID()
+	wtB := model.NewWorktreeID()
+
+	// Edit tracked.txt in worktree A, capture Complete bundle, then reset worktree A.
+	editedA := []byte("line1\nworktree-a-only-edit\n")
+	if err := os.WriteFile(filepath.Join(repoDirA, "tracked.txt"), editedA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	capResp, err := svc.EvaluateAndCapture(ctx, RecoveryBarrierReq{
+		RepositoryID:     repoID,
+		WorktreeID:       wtA,
+		WorktreeRoot:     repoDirA,
+		DestructiveClass: codex.ClassGitResetHard,
+	})
+	if err != nil || capResp.Status != StatusComplete {
+		t.Fatalf("capture in wtA failed: (%+v, %v)", capResp, err)
+	}
+	runGitRec(t, repoDirA, "reset", "--hard", "-q")
+
+	origB, err := os.ReadFile(filepath.Join(repoDirB, "tracked.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Even when wtB's fence is busy, mismatched worktree must be rejected first as worktree_mismatch.
+	releaseB, err := svc.Fence().TryAcquire(wtB)
+	if err != nil {
+		t.Fatalf("TryAcquire(wtB): %v", err)
+	}
+	resBusy, err := svc.ApplySupervisedPatch(ctx, ApplyPatchReq{
+		BundleID:     capResp.BundleID,
+		WorktreeID:   wtB,
+		WorktreeRoot: repoDirB,
+	})
+	releaseB()
+	if !errors.Is(err, ErrPatchRejected) || resBusy.Status != PatchRejected || resBusy.Reason != "worktree_mismatch" || resBusy.TargetPath != "" {
+		t.Fatalf("expected worktree_mismatch before fence check, got (%+v, %v)", resBusy, err)
+	}
+
+	// Cross-worktree apply with free fence must be rejected with zero mutation in worktree B.
+	resCross, err := svc.ApplySupervisedPatch(ctx, ApplyPatchReq{
+		BundleID:     capResp.BundleID,
+		WorktreeID:   wtB,
+		WorktreeRoot: repoDirB,
+	})
+	if !errors.Is(err, ErrPatchRejected) || resCross.Status != PatchRejected || resCross.Reason != "worktree_mismatch" || resCross.TargetPath != "" {
+		t.Fatalf("expected cross-worktree rejection, got (%+v, %v)", resCross, err)
+	}
+	afterB, err := os.ReadFile(filepath.Join(repoDirB, "tracked.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterB, origB) {
+		t.Fatalf("worktree B was mutated by worktree A bundle: got %q want %q", afterB, origB)
+	}
+
+	// Cross-worktree check must happen before opening req.WorktreeRoot.
+	resNoOpen, err := svc.ApplySupervisedPatch(ctx, ApplyPatchReq{
+		BundleID:     capResp.BundleID,
+		WorktreeID:   wtB,
+		WorktreeRoot: filepath.Join(repoDirB, "nonexistent-root"),
+	})
+	if !errors.Is(err, ErrPatchRejected) || resNoOpen.Reason != "worktree_mismatch" {
+		t.Fatalf("expected worktree_mismatch before opening WorktreeRoot, got (%+v, %v)", resNoOpen, err)
+	}
+
+	// Applying the same bundle to its owning worktree A succeeds cleanly.
+	resMatch, err := svc.ApplySupervisedPatch(ctx, ApplyPatchReq{
+		BundleID:     capResp.BundleID,
+		WorktreeID:   wtA,
+		WorktreeRoot: repoDirA,
+	})
+	if err != nil || resMatch.Status != PatchApplied || resMatch.TargetPath != "tracked.txt" {
+		t.Fatalf("expected matching wtA apply to succeed, got (%+v, %v)", resMatch, err)
+	}
+	restoredA, err := os.ReadFile(filepath.Join(repoDirA, "tracked.txt"))
+	if err != nil || !bytes.Equal(restoredA, editedA) {
+		t.Fatalf("worktree A not restored: got %q want %q (err=%v)", restoredA, editedA, err)
+	}
+}
+
+func TestStrictPatchTargetHunkAwareParsing(t *testing.T) {
+	validCases := []struct {
+		name   string
+		target string
+		patch  string
+	}{
+		{
+			name:   "sql_comments_and_markdown_rules_and_plus_markers",
+			target: "query.sql",
+			patch: "diff --git a/query.sql b/query.sql\n" +
+				"index aa95ee6..e59d974 100644\n" +
+				"--- a/query.sql\n" +
+				"+++ b/query.sql\n" +
+				"@@ -1,3 +1,3 @@\n" +
+				"--- initial comment\n" +
+				"---- rule\n" +
+				"+++ expr\n" +
+				"++++ marker\n" +
+				" SELECT 1;\n",
+		},
+		{
+			name:   "header_lookalikes_inside_hunk_body",
+			target: "docs/patch_examples.md",
+			patch: "diff --git a/docs/patch_examples.md b/docs/patch_examples.md\n" +
+				"index 1234567..89abcdef 100644\n" +
+				"--- a/docs/patch_examples.md\n" +
+				"+++ b/docs/patch_examples.md\n" +
+				"@@ -1,5 +1,5 @@\n" +
+				"--- a/other.txt\n" +
+				"-rename from x.txt\n" +
+				"-Binary files a/x and b/x differ\n" +
+				"-GIT binary patch\n" +
+				"-diff --git a/other.txt b/other.txt\n" +
+				"+++ b/other.txt\n" +
+				"+rename to y.txt\n" +
+				"+Binary files a/y and b/y differ\n" +
+				"+GIT binary patch\n" +
+				"+diff --git a/other.txt b/other.txt\n",
+		},
+		{
+			name:   "multi_hunk_with_heading_and_no_newline_both_sides",
+			target: "pkg/main.go",
+			patch: "diff --git a/pkg/main.go b/pkg/main.go\n" +
+				"index 75ada4d..ca577e3 100644\n" +
+				"--- a/pkg/main.go\n" +
+				"+++ b/pkg/main.go\n" +
+				"@@ -1,2 +1,2 @@ func add(a + b) // @@ tag @@\n" +
+				"--- old\n" +
+				"+++ new\n" +
+				" keep\n" +
+				"@@ -10 +10 @@\n" +
+				"-tail\n" +
+				"\\ No newline at end of file\n" +
+				"+tail-edited\n" +
+				"\\ No newline at end of file\n",
+		},
+		{
+			name:   "empty_file_to_single_line_no_newline",
+			target: "empty.txt",
+			patch: "diff --git a/empty.txt b/empty.txt\n" +
+				"index e69de29..9c59e24 100644\n" +
+				"--- a/empty.txt\n" +
+				"+++ b/empty.txt\n" +
+				"@@ -0,0 +1 @@\n" +
+				"+first\n" +
+				"\\ No newline at end of file\n",
+		},
+		{
+			name:   "truncate_file_to_empty",
+			target: "blank.txt",
+			patch: "diff --git a/blank.txt b/blank.txt\n" +
+				"index 2911345..e69de29 100644\n" +
+				"--- a/blank.txt\n" +
+				"+++ b/blank.txt\n" +
+				"@@ -1,2 +0,0 @@\n" +
+				"--- header\n" +
+				"-\n",
+		},
+		{
+			name:   "regular_file_mode_change_with_content_edit",
+			target: "run.sh",
+			patch: "diff --git a/run.sh b/run.sh\n" +
+				"old mode 100644\n" +
+				"new mode 100755\n" +
+				"index aa95ee6..e59d974\n" +
+				"--- a/run.sh\n" +
+				"+++ b/run.sh\n" +
+				"@@ -1 +1 @@\n" +
+				"-echo a\n" +
+				"+echo b\n",
+		},
+		{
+			name:   "crlf_context_eof_no_newline",
+			target: "win.txt",
+			patch: "diff --git a/win.txt b/win.txt\r\n" +
+				"--- a/win.txt\r\n" +
+				"+++ b/win.txt\r\n" +
+				"@@ -1,2 +1,2 @@\r\n" +
+				"--- old\r\n" +
+				"+++ new\r\n" +
+				" tail\r\n" +
+				"\\ No newline at end of file\r\n",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			got, ok := StrictPatchTarget([]byte(tc.patch))
+			if !ok || got != tc.target {
+				t.Fatalf("StrictPatchTarget(%s) = (%q, %v), want (%q, true)", tc.name, got, ok, tc.target)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name  string
+		patch string
+	}{
+		{
+			name: "multi_file_after_hunk",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n" +
+				"diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-c\n+d\n",
+		},
+		{
+			name: "second_file_headers_without_diff_git_after_hunk",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n" +
+				"--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-c\n+d\n",
+		},
+		{
+			name: "rename_headers",
+			patch: "diff --git a/a.txt b/a.txt\nrename from a.txt\nrename to b.txt\n" +
+				"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n",
+		},
+		{
+			name: "copy_headers",
+			patch: "diff --git a/a.txt b/a.txt\ncopy from a.txt\ncopy to b.txt\n" +
+				"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n",
+		},
+		{
+			name: "binary_files_header",
+			patch: "diff --git a/a.bin b/a.bin\nindex 1111111..2222222 100644\n" +
+				"Binary files a/a.bin and b/a.bin differ\n",
+		},
+		{
+			name: "git_binary_patch_after_headers",
+			patch: "diff --git a/a.bin b/a.bin\n--- a/a.bin\n+++ b/a.bin\nGIT binary patch\nliteral 1\n",
+		},
+		{
+			name: "symlink_index_mode",
+			patch: "diff --git a/link b/link\nindex 1111111..2222222 120000\n" +
+				"--- a/link\n+++ b/link\n@@ -1 +1 @@\n-/etc/a\n+/etc/b\n",
+		},
+		{
+			name: "symlink_new_mode",
+			patch: "diff --git a/f.txt b/f.txt\nold mode 100644\nnew mode 120000\n" +
+				"--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+/etc/passwd\n",
+		},
+		{
+			name: "submodule_index_mode",
+			patch: "diff --git a/sub b/sub\nindex 1111111..2222222 160000\n" +
+				"--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-Subproject commit 1111\n+Subproject commit 2222\n",
+		},
+		{
+			name: "truncated_hunk",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n" +
+				"@@ -1,3 +1,3 @@\n-old\n+new\n",
+		},
+		{
+			name: "overflowing_hunk_deletes",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n" +
+				"@@ -1 +1 @@\n-old1\n-old2\n+new\n",
+		},
+		{
+			name: "extra_body_line_after_hunk",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n" +
+				"@@ -1 +1 @@\n-old\n+new\n+stray\n",
+		},
+		{
+			name:  "zero_hunks_header_only",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n",
+		},
+		{
+			name:  "zero_count_both_sides",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +0,0 @@\n",
+		},
+		{
+			name:  "zero_start_with_positive_count",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,1 +1,1 @@\n-a\n+b\n",
+		},
+		{
+			name:  "malformed_hunk_header_tail",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@garbage\n-a\n+b\n",
+		},
+		{
+			name: "duplicate_no_newline_marker",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n" +
+				"@@ -1 +1 @@\n-a\n\\ No newline at end of file\n\\ No newline at end of file\n+b\n",
+		},
+		{
+			name: "mid_hunk_no_newline_marker",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n" +
+				"@@ -1,2 +1,2 @@\n-a\n\\ No newline at end of file\n-b\n+c\n+d\n",
+		},
+		{
+			name: "hunk_after_eof_no_newline",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n" +
+				"@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n@@ -2 +2 @@\n-c\n+d\n",
+		},
+		{
+			name:  "nul_byte_in_patch",
+			patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\x00\n",
+		},
+		{
+			name:  "git_dir_case_variant",
+			patch: "diff --git a/sub/.GIT/config b/sub/.GIT/config\n--- a/sub/.GIT/config\n+++ b/sub/.GIT/config\n@@ -1 +1 @@\n-a\n+b\n",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if got, ok := StrictPatchTarget([]byte(tc.patch)); ok {
+				t.Fatalf("StrictPatchTarget(%s) unexpectedly accepted %q", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestSupervisedPatchAppliesDiffWithDashAndPlusPrefixedLines(t *testing.T) {
+	repoDir, key := setupRecoveryRepo(t)
+	store := newMemBundleStore()
+	svc, err := NewRecoveryBarrierService(store, key, DefaultCaptureBudget())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	repoID := model.NewRepositoryID()
+	wtID := model.NewWorktreeID()
+
+	// Commit a SQL/Markdown file with `-- ` and `--- ` lines, plus a no-trailing-newline file.
+	sqlPath := filepath.Join(repoDir, "query.sql")
+	initialSQL := []byte("-- initial comment\n--- rule\nSELECT 1;\n")
+	if err := os.WriteFile(sqlPath, initialSQL, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noNLPath := filepath.Join(repoDir, "tail.sql")
+	initialNoNL := []byte("-- tail comment")
+	if err := os.WriteFile(noNLPath, initialNoNL, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitRec(t, repoDir, "add", "query.sql", "tail.sql")
+	runGitRec(t, repoDir, "commit", "-q", "-m", "add sql fixtures")
+
+	// 1. Delete `-- initial comment` & `--- rule`, add `++ expr` & `+++ marker`.
+	editedSQL := []byte("++ expr\n+++ marker\nSELECT 1;\n")
+	if err := os.WriteFile(sqlPath, editedSQL, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	capResp, err := svc.EvaluateAndCapture(ctx, RecoveryBarrierReq{
+		RepositoryID:     repoID,
+		WorktreeID:       wtID,
+		WorktreeRoot:     repoDir,
+		DestructiveClass: codex.ClassGitResetHard,
+	})
+	if err != nil || capResp.Status != StatusComplete {
+		t.Fatalf("capture query.sql failed: (%+v, %v)", capResp, err)
+	}
+	runGitRec(t, repoDir, "reset", "--hard", "-q")
+
+	applyRes, err := svc.ApplySupervisedPatch(ctx, ApplyPatchReq{
+		BundleID:     capResp.BundleID,
+		WorktreeID:   wtID,
+		WorktreeRoot: repoDir,
+	})
+	if err != nil || applyRes.Status != PatchApplied || applyRes.TargetPath != "query.sql" {
+		t.Fatalf("ApplySupervisedPatch(query.sql) failed: (%+v, %v)", applyRes, err)
+	}
+	restoredSQL, err := os.ReadFile(sqlPath)
+	if err != nil || !bytes.Equal(restoredSQL, editedSQL) {
+		t.Fatalf("query.sql not restored: got %q want %q (err=%v)", restoredSQL, editedSQL, err)
+	}
+	runGitRec(t, repoDir, "reset", "--hard", "-q")
+
+	// 2. No-trailing-newline file deleting `-- tail comment` and adding `+++ marker` (also no trailing newline).
+	editedNoNL := []byte("+++ marker")
+	if err := os.WriteFile(noNLPath, editedNoNL, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	capNoNL, err := svc.EvaluateAndCapture(ctx, RecoveryBarrierReq{
+		RepositoryID:     repoID,
+		WorktreeID:       wtID,
+		WorktreeRoot:     repoDir,
+		DestructiveClass: codex.ClassGitResetHard,
+	})
+	if err != nil || capNoNL.Status != StatusComplete {
+		t.Fatalf("capture tail.sql failed: (%+v, %v)", capNoNL, err)
+	}
+	runGitRec(t, repoDir, "reset", "--hard", "-q")
+
+	applyNoNL, err := svc.ApplySupervisedPatch(ctx, ApplyPatchReq{
+		BundleID:     capNoNL.BundleID,
+		WorktreeID:   wtID,
+		WorktreeRoot: repoDir,
+	})
+	if err != nil || applyNoNL.Status != PatchApplied || applyNoNL.TargetPath != "tail.sql" {
+		t.Fatalf("ApplySupervisedPatch(tail.sql) failed: (%+v, %v)", applyNoNL, err)
+	}
+	restoredNoNL, err := os.ReadFile(noNLPath)
+	if err != nil || !bytes.Equal(restoredNoNL, editedNoNL) {
+		t.Fatalf("tail.sql not restored: got %q want %q (err=%v)", restoredNoNL, editedNoNL, err)
+	}
+}
