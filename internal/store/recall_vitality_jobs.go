@@ -558,11 +558,20 @@ func (r *ReadTx) LatestJobByIdempotencyKey(kind, idempotencyKey string) (*Job, e
 // LeaseNextJob atomically selects the highest-priority eligible queued job
 // ordered by (priority ASC, COALESCE(backoff_until_us, 0) ASC, updated_seq ASC)
 // — matching idx_jobs_sched where lower numeric priority = higher priority —
-// and transitions it to 'leased'.
+// and transitions it to 'leased' (preserving attempt).
+// Queued rows superseded by any strictly newer target_generation row for the
+// same (kind, idempotency_key) — regardless of the newer row's state — are
+// excluded via idx_jobs_idem_gen so stale generations can never be leased.
 func (tx *Tx) LeaseNextJob(nowUS, leaseUntilUS int64, kinds []string) (*Job, error) {
 	conds := []string{
 		`state = 'queued'`,
 		`(backoff_until_us IS NULL OR backoff_until_us <= ?)`,
+		`NOT EXISTS (` +
+			`SELECT 1 FROM jobs j2 ` +
+			`WHERE j2.kind = jobs.kind ` +
+			`AND j2.idempotency_key = jobs.idempotency_key ` +
+			`AND j2.target_generation > jobs.target_generation` +
+			`)`,
 	}
 	args := []any{nowUS}
 	if len(kinds) > 0 {
