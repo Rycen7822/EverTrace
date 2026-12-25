@@ -1,0 +1,1650 @@
+//go:build linux
+
+package daemon
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"evertrace/internal/codec"
+	"evertrace/internal/hostwire"
+	"evertrace/internal/ipc"
+	"evertrace/internal/model"
+	"evertrace/internal/procedure"
+	"evertrace/internal/recovery"
+	"evertrace/internal/scheduler"
+	"evertrace/internal/store"
+)
+
+const testBuildVersion = "test-daemon-v2"
+
+type testDaemonEnv struct {
+	root       string
+	home       string
+	dataDir    string
+	configPath string
+	lookupEnv  func(string) (string, bool)
+}
+
+func newTestDaemonEnv(t *testing.T, extraTOML string) *testDaemonEnv {
+	t.Helper()
+	// Use short /tmp directory to stay well under Linux UNIX_PATH_MAX (108 bytes).
+	root, err := os.MkdirTemp("/tmp", "etd-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+
+	home := filepath.Join(root, "h")
+	dataDir := filepath.Join(root, "d")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatalf("mkdir dataDir: %v", err)
+	}
+
+	cfgPath := filepath.Join(root, "config.toml")
+	src := fmt.Sprintf("config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n%s", dataDir, extraTOML)
+	if err := os.WriteFile(cfgPath, []byte(src), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	envMap := map[string]string{
+		"HOME":                 home,
+		"EVERTRACE_CONFIG":     cfgPath,
+		"EVERTRACE_TEST_TOKEN": "sk-test-dummy-token-000000000000",
+	}
+	return &testDaemonEnv{
+		root:       root,
+		home:       home,
+		dataDir:    dataDir,
+		configPath: cfgPath,
+		lookupEnv: func(k string) (string, bool) {
+			v, ok := envMap[k]
+			return v, ok
+		},
+	}
+}
+
+func startTestDaemon(t *testing.T, env *testDaemonEnv, opts Options) (*Daemon, chan os.Signal, <-chan error) {
+	t.Helper()
+	sigCh := make(chan os.Signal, 4)
+	if opts.ConfigPath == "" {
+		opts.ConfigPath = env.configPath
+	}
+	if opts.BuildVersion == "" {
+		opts.BuildVersion = testBuildVersion
+	}
+	if opts.LookupEnv == nil {
+		opts.LookupEnv = env.lookupEnv
+	}
+	if opts.SignalCh == nil {
+		opts.SignalCh = sigCh
+	}
+	if opts.ConfigPollInterval <= 0 {
+		opts.ConfigPollInterval = 100 * time.Millisecond
+	}
+	if opts.ShutdownGrace <= 0 {
+		opts.ShutdownGrace = 2 * time.Second
+	}
+
+	d, err := Open(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("daemon.Open: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	doneCh := make(chan struct{})
+	go func() {
+		errCh <- d.Serve(context.Background())
+		close(doneCh)
+	}()
+
+	// Wait briefly until socket responds to Health.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		c, cErr := ipc.Connect(context.Background(), d.SocketPath(), opts.BuildVersion, ipc.ClientCLI, time.Second)
+		if cErr == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	t.Cleanup(func() {
+		select {
+		case sigCh <- syscall.SIGTERM:
+		default:
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Errorf("daemon did not shut down within 5s")
+		}
+	})
+	return d, sigCh, errCh
+}
+
+func TestParseStartupArgsAndResolveConfigPath(t *testing.T) {
+	args, err := ParseStartupArgs([]string{"--version"})
+	if err != nil || !args.Version {
+		t.Fatalf("ParseStartupArgs(--version) = %+v, %v", args, err)
+	}
+	if _, err := ParseStartupArgs([]string{"--version", "--maintenance"}); err == nil {
+		t.Fatalf("expected --version with other flags to fail")
+	}
+
+	args, err = ParseStartupArgs([]string{"--verify-journal", "--config", "/tmp/c.toml", "--browse-only", "--maintenance"})
+	if err != nil || args.ConfigPath != "/tmp/c.toml" || !args.VerifyJournal || !args.BrowseOnly || !args.Maintenance {
+		t.Fatalf("unexpected parsed args: %+v, %v", args, err)
+	}
+	for _, bad := range [][]string{
+		{"--config"},
+		{"--config", ""},
+		{"--maintenance", "--maintenance"},
+		{"--unknown"},
+	} {
+		if _, err := ParseStartupArgs(bad); err == nil {
+			t.Fatalf("expected ParseStartupArgs(%v) to fail", bad)
+		}
+	}
+
+	env := map[string]string{
+		"HOME":             "/home/alice",
+		"EVERTRACE_CONFIG": "/etc/evertrace/custom.toml",
+	}
+	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
+
+	p, err := ResolveConfigPath("/explicit/config.toml", lookup)
+	if err != nil || p != "/explicit/config.toml" {
+		t.Fatalf("explicit precedence failed: %q, %v", p, err)
+	}
+	p, err = ResolveConfigPath("", lookup)
+	if err != nil || p != "/etc/evertrace/custom.toml" {
+		t.Fatalf("EVERTRACE_CONFIG precedence failed: %q, %v", p, err)
+	}
+	delete(env, "EVERTRACE_CONFIG")
+	p, err = ResolveConfigPath("", lookup)
+	if err != nil || p != "/home/alice/.evertrace/config.toml" {
+		t.Fatalf("HOME default precedence failed: %q, %v", p, err)
+	}
+	delete(env, "HOME")
+	if _, err := ResolveConfigPath("", lookup); err == nil {
+		t.Fatalf("expected missing HOME to fail")
+	}
+}
+
+func TestDaemonBootHealthAndDualWriterLock(t *testing.T) {
+	env := newTestDaemonEnv(t, "")
+	d, sigCh, errCh := startTestDaemon(t, env, Options{})
+
+	// Verify runtime snapshot published with mode 0600.
+	snapPath := hostwire.SnapshotPath(d.DataDir())
+	info, err := os.Lstat(snapPath)
+	if err != nil {
+		t.Fatalf("stat runtime snapshot: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("snapshot perms = %04o, want 0600", info.Mode().Perm())
+	}
+	snap, err := hostwire.LoadRuntimeSnapshot(snapPath)
+	if err != nil || snap.Generation != 1 {
+		t.Fatalf("LoadRuntimeSnapshot: snap=%+v err=%v", snap, err)
+	}
+
+	// Verify Health RPC over UDS.
+	cli, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		t.Fatalf("ipc.Connect: %v", err)
+	}
+	defer cli.Close()
+
+	resp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandHealth})
+	if err != nil {
+		t.Fatalf("Health RPC: %v", err)
+	}
+	if resp.Kind != ipc.ResponseHealth || resp.Health == nil || !resp.Health.Validate() {
+		t.Fatalf("invalid Health response: %+v", resp)
+	}
+	if resp.Health.Mode != ipc.HealthModeNormal || resp.Health.EffectiveConfigHash != d.ConfigManager().Admit().HashHex() {
+		t.Fatalf("unexpected Health payload: %+v", resp.Health)
+	}
+
+	// Dual-layer lock: a second daemon on the same data_dir MUST fail.
+	if d2, err := Open(context.Background(), Options{
+		ConfigPath:   env.configPath,
+		BuildVersion: testBuildVersion,
+		LookupEnv:    env.lookupEnv,
+		SignalCh:     make(chan os.Signal, 1),
+	}); err == nil {
+		d2.Close()
+		t.Fatalf("expected second daemon on same data_dir to fail writer lock")
+	}
+
+	// Graceful SIGTERM shutdown unlinks socket.
+	sockPath := d.SocketPath()
+	sigCh <- syscall.SIGTERM
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("daemon Serve returned err on SIGTERM: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatalf("daemon did not exit after SIGTERM")
+	}
+	if _, err := os.Lstat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected socket %q to be removed on graceful shutdown, err=%v", sockPath, err)
+	}
+}
+
+func TestDaemonPreRegisteredSignalRetainedDuringStartup(t *testing.T) {
+	env := newTestDaemonEnv(t, "")
+	sigCh := make(chan os.Signal, 2)
+	// Simulate SIGTERM arriving before Serve() starts.
+	sigCh <- syscall.SIGTERM
+
+	d, err := Open(context.Background(), Options{
+		ConfigPath:   env.configPath,
+		BuildVersion: testBuildVersion,
+		LookupEnv:    env.lookupEnv,
+		SignalCh:     sigCh,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- d.Serve(context.Background()) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned error on pre-registered SIGTERM: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Serve ignored pre-registered SIGTERM")
+	}
+}
+
+func TestDaemonConfigReadWriteReloadAndPoll(t *testing.T) {
+	env := newTestDaemonEnv(t, "")
+	d, _, _ := startTestDaemon(t, env, Options{ConfigPollInterval: 50 * time.Millisecond})
+
+	cli, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer cli.Close()
+
+	// 1. ConfigRead
+	readResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
+	if err != nil || readResp.ConfigDocument == nil {
+		t.Fatalf("ConfigRead: resp=%+v err=%v", readResp, err)
+	}
+	doc := readResp.ConfigDocument
+	origHash := doc.ActiveHash
+
+	// 2. Optimistic conflict on wrong file hash.
+	_, err = cli.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           doc.Source,
+			ExpectedFileHash: strings.Repeat("0", 64),
+		},
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
+		t.Fatalf("expected conflict on wrong ExpectedFileHash, got %v", err)
+	}
+
+	// 3. Trip circuit breaker, then hot-reload via ConfigWrite changing max_concurrency & log_level.
+	const testEndpoint = "https://circuit-test.invalid"
+	for i := 0; i < 4; i++ {
+		d.CircuitBreaker().RecordTransportFailure(testEndpoint)
+	}
+	if d.CircuitBreaker().CooldownRemaining(testEndpoint) <= 0 {
+		t.Fatalf("expected circuit breaker to be in cooldown before reload")
+	}
+
+	updatedSrc := fmt.Sprintf("config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"debug\"\n\n[llm]\nmax_concurrency = 3\n", env.dataDir)
+	writeReqID := model.NewRequestID()
+	writeResp, err := cli.Call(context.Background(), writeReqID, ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           updatedSrc,
+			ExpectedFileHash: doc.FileHash,
+		},
+	})
+	if err != nil || writeResp.ConfigReload == nil {
+		t.Fatalf("ConfigWrite: resp=%+v err=%v", writeResp, err)
+	}
+	if writeResp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+		t.Fatalf("ConfigWrite outcome = %s, want applied", writeResp.ConfigReload.Outcome)
+	}
+	if d.ConfigManager().Admit().HashHex() == origHash {
+		t.Fatalf("expected active config hash to change after ConfigWrite")
+	}
+	if d.CircuitBreaker().CooldownRemaining(testEndpoint) != 0 {
+		t.Fatalf("expected circuit breaker to reset on successful config reload")
+	}
+	if got := d.Semaphore().Limit(); got != 3 {
+		t.Fatalf("DynamicSemaphore limit = %d, want 3", got)
+	}
+	if snap := d.RuntimeSnapshot(); snap == nil || snap.EffectiveConfigHash != d.ConfigManager().Admit().Hash() {
+		t.Fatalf("RuntimeSnapshot effective config hash not updated after ConfigWrite")
+	}
+
+	// 4. RestartRequired when runtime.data_dir changes.
+	otherDataDir := filepath.Join(env.root, "d2")
+	restartSrc := fmt.Sprintf("config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"debug\"\n\n[llm]\nmax_concurrency = 3\n", otherDataDir)
+	if err := os.WriteFile(env.configPath, []byte(restartSrc), 0o600); err != nil {
+		t.Fatalf("write restart config: %v", err)
+	}
+	reloadReqID := model.NewRequestID()
+	reloadResp, err := cli.Call(context.Background(), reloadReqID, ipc.Command{Kind: ipc.CommandConfigReload})
+	if err != nil || reloadResp.ConfigReload == nil {
+		t.Fatalf("ConfigReload: resp=%+v err=%v", reloadResp, err)
+	}
+	if reloadResp.ConfigReload.Outcome != ipc.ConfigReloadRestartRequired || reloadResp.ConfigReload.PendingHash == nil {
+		t.Fatalf("expected RestartRequired with PendingHash, got %+v", reloadResp.ConfigReload)
+	}
+
+	// Verify idempotent replay with same request_id returns identical result.
+	replayResp, err := cli.Call(context.Background(), reloadReqID, ipc.Command{Kind: ipc.CommandConfigReload})
+	if err != nil || replayResp.ConfigReload == nil || replayResp.ConfigReload.Outcome != ipc.ConfigReloadRestartRequired {
+		t.Fatalf("ConfigReload replay mismatch: resp=%+v err=%v", replayResp, err)
+	}
+
+	// 5. Background file poll picks up on-disk hot-reload without RPC!
+	beforePollHash := d.ConfigManager().Admit().HashHex()
+	pollSrc := fmt.Sprintf("config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"warn\"\n\n[llm]\nmax_concurrency = 2\n", env.dataDir)
+	if err := os.WriteFile(env.configPath, []byte(pollSrc), 0o600); err != nil {
+		t.Fatalf("write poll config: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if d.ConfigManager().Admit().HashHex() != beforePollHash && d.Semaphore().Limit() == 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if d.Semaphore().Limit() != 2 {
+		t.Fatalf("1s background config poll did not apply updated config (sem limit=%d)", d.Semaphore().Limit())
+	}
+}
+
+func TestDaemonMcpBindingCallReturnedAndRecallCue(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	env := newTestDaemonEnv(t, "")
+	const manifestID = "manifest-recall-test-v1"
+	d, _, _ := startTestDaemon(t, env, Options{
+		RecallCueAdapterManifestID: manifestID,
+	})
+
+	// Create a real git repository + register repo/worktree + active_stable procedure
+	// so IssueMcpBinding -> McpCall(search) returns a procedure card and queues
+	// pending_mcp_returns for McpReturned!
+	repoDir := filepath.Join(env.root, "mcp-repo")
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatalf("mkdir mcp-repo: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", repoDir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	var gitStat syscall.Stat_t
+	if err := syscall.Lstat(filepath.Join(repoDir, ".git"), &gitStat); err != nil {
+		t.Fatalf("stat .git: %v", err)
+	}
+
+	repoID := model.NewRepositoryID()
+	wtID := model.NewWorktreeID()
+	laneID := model.NewExecutionLaneID()
+	taskID := model.NewTaskID()
+	taskRevID := model.NewRevisionID()
+	wsID := model.NewWorkstreamID()
+	wsRevID := model.NewRevisionID()
+	epID := model.NewWorkEpisodeID()
+	epRevID := model.NewRevisionID()
+	attID := model.NewAttemptID()
+	attRevID := model.NewRevisionID()
+	opID := model.NewOperationID()
+	bindID := model.NewWorkBindingRevisionID()
+	procID := model.NewProcedureID()
+	procRevID := model.NewRevisionID()
+	nowUS := time.Now().UnixMicro()
+
+	phase := model.PhaseContract{
+		LocalGoal:               "zebrafish deployment rollout",
+		PhaseKind:               model.PhaseImplement,
+		PhaseLabel:              "implement",
+		PrimaryTargets:          codec.NonNilSlice[string]{"zebrafish"},
+		EntryConditions:         codec.NonNilSlice[string]{"bound"},
+		AcceptanceBoundary:      "zebrafish smoke ok",
+		ExpectedStateTransition: "verified",
+	}
+	cpRec := procedure.WorkCheckpointRecord{
+		EpisodeID:             epID,
+		EpisodeRevisionID:     epRevID,
+		SourceWatermark:       10,
+		ActiveAttemptIDs:      []model.AttemptID{attID},
+		AttemptRevisionRefs:   []procedure.CheckpointAttemptRef{{AttemptID: attID, RevisionID: attRevID}},
+		PhaseContract:         phase,
+		OpenLoops:             []string{},
+		VerifierState:         model.VerifierUnverified,
+		VerifierRefs:          []string{},
+		CreatedReason:         model.CheckpointManual,
+		ContinuationCandidate: false,
+		AlgorithmRevision:     1,
+	}
+	cpKey := cpRec.StableKey()
+	epRec := model.WorkEpisode{
+		EpisodeID:                  epID,
+		RevisionID:                 epRevID,
+		RevisionGeneration:         1,
+		TaskID:                     taskID,
+		WorkstreamID:               wsID,
+		RepositoryInstanceID:       &repoID,
+		WorktreeInstanceID:         &wtID,
+		PhaseContract:              phase,
+		SessionIDs:                 codec.NonNilSlice[string]{"sess-1"},
+		ExecutionLaneIDs:           codec.NonNilSlice[model.ExecutionLaneID]{laneID},
+		LifecycleStatus:            model.EpisodeOpen,
+		BoundaryStatus:             model.BoundaryProvisional,
+		SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
+		CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
+		CheckpointRefs:             codec.NonNilSlice[string]{cpKey},
+		SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
+		SourceWatermark:            10,
+		ConfirmationWatermark:      0,
+	}
+	attRec := procedure.AttemptRecord{
+		AttemptID:          attID,
+		RevisionID:         attRevID,
+		RevisionGeneration: 1,
+		TaskID:             taskID,
+		WorkstreamID:       wsID,
+		EpisodeID:          &epID,
+		RepositoryID:       &repoID,
+		WorktreeIDs:        []model.WorktreeID{wtID},
+		ExecutionStatus:    procedure.ExecRunning,
+		AdoptionStatus:     procedure.AdoptionCandidate,
+		Verification:       model.VerifierUnverified,
+		LifecycleStatus:    procedure.AttemptLifecycleActive,
+		StrategyContract: procedure.StrategyContract{
+			AcceptanceBoundaryRef: "zebrafish smoke ok",
+			ExpectedEffect:        "verified",
+		},
+		SourceWatermark: 10,
+	}
+	procObj := model.ProcedureRevision{
+		ProcedureID:        procID,
+		RevisionID:         procRevID,
+		RevisionGeneration: 1,
+		SourceWatermark:    1,
+		CreatedAtUS:        nowUS,
+		Draft: model.ProcedureDraft{
+			Scope:              model.RepositoryScope(repoID),
+			Title:              "Zebrafish Deployment Checklist",
+			Summary:            "Always run zebrafish smoke verification before rollout.",
+			Kind:               model.ProcedureKindWorkflow,
+			ConditionIRVersion: 1,
+			ApplicabilityExpr:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+			AvoidExpr:          model.ConstraintExists(model.FieldFailureSignature),
+			CompletionExpr:     model.ConstraintEq(model.FieldVerifierState, model.TextValue(string(model.VerifierPassed))),
+			StageAlignment: &model.ProcedureStageAlignment{
+				Main: []model.ProcedureStepAlignment{
+					{
+						Entry:     model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseImplement))),
+						Progress:  model.ConstraintEq(model.FieldPhase, model.TextValue("implement")),
+						Completed: model.ConstraintEq(model.FieldVerifierState, model.TextValue(string(model.VerifierPassed))),
+					},
+				},
+				Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
+			},
+			When: model.ProcedureWhen{
+				Goals:    codec.NonNilSlice[string]{"zebrafish"},
+				Targets:  codec.NonNilSlice[string]{"zebrafish"},
+				Signals:  codec.NonNilSlice[string]{"zebrafish"},
+				Stage:    "implement",
+				Requires: codec.NonNilSlice[string]{},
+				Excludes: codec.NonNilSlice[string]{},
+			},
+			Actions: model.ProcedureActions{
+				Stages:   codec.NonNilSlice[string]{"Run zebrafish smoke check"},
+				Avoid:    codec.NonNilSlice[string]{},
+				Branches: codec.NonNilSlice[model.ProcedureBranch]{},
+			},
+			Done: model.ProcedureDone{
+				Success: codec.NonNilSlice[string]{"zebrafish smoke ok"},
+				Abort:   codec.NonNilSlice[string]{"zebrafish smoke error"},
+				Verify:  codec.NonNilSlice[string]{"confirm zebrafish status"},
+			},
+			Pitfalls:            codec.NonNilSlice[string]{},
+			EvidenceRefs:        codec.NonNilSlice[string]{"ref:zebrafish-1"},
+			SupportRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+		},
+	}
+	if err := procObj.Validate(); err != nil {
+		t.Fatalf("procObj.Validate: %v", err)
+	}
+	laneJSON, _ := json.Marshal(map[string]any{
+		"execution_lane_id":    laneID.String(),
+		"host_session_id":      "sess-1",
+		"agent_id":             "codex",
+		"host_lane_key":        "main",
+		"status":               "active",
+		"adapter_manifest_ids": []string{"codex-local-v1"},
+		"operation_ids":        []string{opID.String()},
+	})
+	taskJSON, _ := json.Marshal(map[string]any{
+		"task_id":           taskID.String(),
+		"revision_id":       taskRevID.String(),
+		"lifecycle":         "active",
+		"canonical_goal":    "zebrafish deployment rollout",
+		"request_root_refs": []string{"req:root-1"},
+	})
+	wsJSON, _ := json.Marshal(map[string]any{
+		"workstream_id":               wsID.String(),
+		"task_id":                     taskID.String(),
+		"status":                      "active",
+		"execution_lane_ids":          []string{laneID.String()},
+		"active_episode_id":           epID.String(),
+		"repository_instance_id":      repoID.String(),
+		"active_worktree_instance_id": wtID.String(),
+	})
+	epJSON, _ := json.Marshal(epRec)
+	cpJSON, _ := json.Marshal(cpRec)
+	attJSON, _ := json.Marshal(attRec)
+	bindJSON, _ := json.Marshal(map[string]any{
+		"work_binding_revision_id": bindID.String(),
+		"operation_id":             opID.String(),
+		"assignment_status":        "resolved",
+		"task_id":                  taskID.String(),
+		"workstream_id":            wsID.String(),
+		"episode_id":               epID.String(),
+		"scope_effect_refs":        []string{},
+	})
+	procJSON, err := json.Marshal(procObj)
+	if err != nil {
+		t.Fatalf("marshal procedure: %v", err)
+	}
+	repoIDStr := repoID.String()
+	wtIDStr := wtID.String()
+	epIDStr := epID.String()
+	taskIDStr := taskID.String()
+	wsIDStr := wsID.String()
+	if err := d.Store().WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		if err := tx.UpsertRepository(store.Repository{
+			RepositoryID:       repoIDStr,
+			RepositoryRevision: 1,
+			ObjectFormat:       "sha1",
+			CommonDirDev:       int64(gitStat.Dev),
+			CommonDirIno:       int64(gitStat.Ino),
+			CurrentPath:        repoDir,
+			RecordedAtUS:       nowUS,
+			PayloadJSON:        `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorktree(store.Worktree{
+			WorktreeID:       wtIDStr,
+			WorktreeRevision: 1,
+			IsCurrent:        true,
+			RepositoryID:     repoIDStr,
+			Kind:             "main",
+			Lifecycle:        "active",
+			CurrentPath:      &repoDir,
+			RecordedAtUS:     nowUS,
+			PayloadJSON:      `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertCaptureLane(store.CaptureLane{
+			ExecutionLaneID: laneID.String(),
+			LaneRevision:    1,
+			Status:          "active",
+			LaneJSON:        string(laneJSON),
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertTask(store.Task{
+			RevisionID:    taskRevID.String(),
+			TaskID:        taskIDStr,
+			IsCurrent:     true,
+			Lifecycle:     "active",
+			CanonicalGoal: "zebrafish deployment rollout",
+			CreatedAtUS:   nowUS,
+			OccurredAtUS:  nowUS,
+			IngestedAtUS:  nowUS,
+			PayloadJSON:   string(taskJSON),
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkstream(store.Workstream{
+			RevisionID:   wsRevID.String(),
+			WorkstreamID: wsIDStr,
+			IsCurrent:    true,
+			TaskID:       taskIDStr,
+			RepositoryID: &repoIDStr,
+			WorktreeID:   &wtIDStr,
+			Status:       "active",
+			PayloadJSON:  string(wsJSON),
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
+			RevisionID:      attRevID.String(),
+			AttemptID:       attID.String(),
+			IsCurrent:       true,
+			TaskID:          taskIDStr,
+			WorkstreamID:    wsIDStr,
+			EpisodeID:       &epIDStr,
+			RepositoryID:    &repoIDStr,
+			WorktreeID:      &wtIDStr,
+			LifecycleStatus: "active",
+			Actionable:      true,
+			PayloadJSON:     string(attJSON),
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
+			CheckpointKey:     cpKey,
+			EpisodeRevisionID: epRevID.String(),
+			PayloadJSON:       string(cpJSON),
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID:      epRevID.String(),
+			EpisodeID:       epIDStr,
+			IsCurrent:       true,
+			TaskID:          taskIDStr,
+			WorkstreamID:    wsIDStr,
+			RepositoryID:    &repoIDStr,
+			WorktreeID:      &wtIDStr,
+			LifecycleStatus: string(model.EpisodeOpen),
+			BoundaryStatus:  string(model.BoundaryProvisional),
+			SourceWatermark: 10,
+			OccurredAtUS:    nowUS,
+			IngestedAtUS:    nowUS,
+			PayloadJSON:     string(epJSON),
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkBinding(store.WorkBinding{
+			RecordID:            bindID.String(),
+			RecordKind:          "work_binding",
+			ObjectID:            opID.String(),
+			RevisionID:          bindID.String(),
+			Generation:          1,
+			IsCurrent:           true,
+			PrimaryTaskID:       &taskIDStr,
+			PrimaryWorkstreamID: &wsIDStr,
+			EpisodeID:           &epIDStr,
+			RepositoryID:        &repoIDStr,
+			WorktreeID:          &wtIDStr,
+			ResolutionState:     "resolved",
+			RecordedAtUS:        nowUS,
+			PayloadJSON:         string(bindJSON),
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertProcedure(store.Procedure{
+			RevisionID:       procRevID.String(),
+			ProcedureID:      procID.String(),
+			IsCurrent:        true,
+			ScopeKind:        string(model.ScopeRepository),
+			RepositoryID:     &repoIDStr,
+			PublicationState: string(model.ProcedureActiveStable),
+			Title:            procObj.Draft.Title,
+			Summary:          procObj.Draft.Summary,
+			CreatedAtUS:      nowUS,
+			OccurredAtUS:     nowUS,
+			IngestedAtUS:     nowUS,
+			PayloadJSON:      string(procJSON),
+		}); err != nil {
+			return err
+		}
+		objKind := "procedure_revision"
+		cur := "current"
+		life := "active"
+		auth := "objective_evidence"
+		ct := string(model.ContentTrustObserved)
+		comp := "complete"
+		candID := procRevID.String()
+		srcRef := procID.String()
+		_, err := tx.UpsertSearchDoc(store.SearchDoc{
+			DocID:                 "obj:" + procRevID.String(),
+			RowVariant:            "object",
+			CandidateID:           &candID,
+			SourceRef:             &srcRef,
+			ObjectKind:            &objKind,
+			Currentness:           &cur,
+			Lifecycle:             &life,
+			Authority:             &auth,
+			InstructionAuthority:  string(model.InstructionAuthorityNone),
+			ContentTrust:          &ct,
+			CaptureCompleteness:   &comp,
+			RepositoryID:          &repoIDStr,
+			EventTimeUS:           nowUS,
+			RecordedAtUS:          nowUS,
+			TimeDomain:            "event_time",
+			RetrievalCompleteness: "complete",
+			Text:                  "Zebrafish Deployment Checklist Always run zebrafish smoke verification before rollout.",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed procedure: %v", err)
+	}
+
+	// 1. IssueMcpBinding via ClientHook (binding active execution anchor).
+	hook, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientHook, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect hook: %v", err)
+	}
+	defer hook.Close()
+
+	agentCodex := "codex"
+	bindResp, err := hook.RequestMcpBinding(context.Background(), ipc.McpBindingIssueCommand{
+		SessionID: "sess-1",
+		TurnID:    "turn-1",
+		ToolUseID: "tool-1",
+		AgentID:   &agentCodex,
+		BoundCwd:  &repoDir,
+		OriginalInput: model.McpToolInput{
+			Action:    model.McpActionSearch,
+			Workspace: "@active",
+			Input:     "zebrafish",
+			Refs:      codec.NonNilSlice[string]{},
+		},
+		LauncherProtocolRevision: 1,
+	})
+	if err != nil || !strings.HasPrefix(bindResp.BoundWorkspace, "@bound:v1:") {
+		t.Fatalf("IssueMcpBinding: resp=%+v err=%v", bindResp, err)
+	}
+
+	// 2. McpCall(search) consuming the issued @bound:v1:... workspace + McpReturned over ClientMCP.
+	mcpClient, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientMCP, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect mcp: %v", err)
+	}
+	defer mcpClient.Close()
+
+	searchReqID := model.NewRequestID()
+	searchResp, err := mcpClient.Call(context.Background(), searchReqID, ipc.Command{
+		Kind: ipc.CommandMcpCall,
+		McpCall: &ipc.McpCallCommand{
+			Input: model.McpToolInput{
+				Action:    model.McpActionSearch,
+				Workspace: bindResp.BoundWorkspace,
+				Input:     "zebrafish",
+				Refs:      codec.NonNilSlice[string]{},
+			},
+			ClientCwd: repoDir,
+		},
+	})
+	if err != nil || searchResp.Kind != ipc.ResponseMcpResult || searchResp.McpResult == nil {
+		t.Fatalf("McpCall(search): resp=%+v err=%v", searchResp, err)
+	}
+	if len(searchResp.McpResult.Items.Procedures) != 1 {
+		t.Fatalf("expected 1 tracked procedure card in search result, got %+v", searchResp.McpResult)
+	}
+
+	readUsageStage := func() model.ProcedureUsageStage {
+		t.Helper()
+		var stage model.ProcedureUsageStage
+		if err := d.Store().WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(`SELECT payload_json FROM procedure_usages WHERE procedure_revision_id = ? AND is_current = 1`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			stmt.BindText(1, procRevID.String())
+			if !stmt.Step() {
+				t.Fatalf("no current procedure_usages row for %s", procRevID)
+			}
+			var u model.ProcedureUsageRevision
+			if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &u); err != nil {
+				return err
+			}
+			stage = u.Stage
+			return nil
+		}); err != nil {
+			t.Fatalf("readUsageStage: %v", err)
+		}
+		return stage
+	}
+	if got := readUsageStage(); got != model.UsageStageRouted {
+		t.Fatalf("usage stage before McpReturned = %q, want routed", got)
+	}
+
+	ackResp, err := mcpClient.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind:        ipc.CommandMcpReturned,
+		McpReturned: &ipc.McpReturnedCommand{RequestID: searchReqID},
+	})
+	if err != nil || ackResp.Kind != ipc.ResponseMcpReturned {
+		t.Fatalf("McpReturned: resp=%+v err=%v", ackResp, err)
+	}
+	if got := readUsageStage(); got != model.UsageStageReturned {
+		t.Fatalf("usage stage after McpReturned = %q, want returned", got)
+	}
+
+	// 3. RecallCue fail-closed on unpublished cue (even with valid ETC1 checksum).
+	snap := d.RuntimeSnapshot()
+	if snap == nil || snap.RecallCueGate != hostwire.RecallCueGateActive {
+		t.Fatalf("expected RecallCueGate active on snapshot, got %+v", snap)
+	}
+	hwCue := hostwire.RecallCueSnapshot{
+		SessionID:             "sess-unpub",
+		ExecutionLaneID:       model.NewExecutionLaneID().String(),
+		HostLaneKey:           "codex:main",
+		AdapterManifestID:     manifestID,
+		RuntimeGeneration:     snap.Generation,
+		RecallNeedHash:        hostwire.Digest32(sha256.Sum256([]byte("need-1"))),
+		PresentationAttemptID: model.NewPresentationAttemptID().String(),
+		ExpiresAtUs:           time.Now().Add(time.Minute).UnixMicro(),
+	}
+	hwCue.Checksum = hwCue.ComputeChecksum()
+	_, err = hook.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandRecallCue,
+		RecallCue: &ipc.RecallCueCommand{
+			Action: ipc.RecallCueAuthorize,
+			Snapshot: model.RecallCueSnapshot{
+				SessionID:             hwCue.SessionID,
+				ExecutionLaneID:       model.ExecutionLaneID(hwCue.ExecutionLaneID),
+				HostLaneKey:           hwCue.HostLaneKey,
+				AdapterManifestID:     hwCue.AdapterManifestID,
+				RuntimeGeneration:     hwCue.RuntimeGeneration,
+				RecallNeedHash:        [32]byte(hwCue.RecallNeedHash),
+				PresentationAttemptID: model.PresentationAttemptID(hwCue.PresentationAttemptID),
+				ExpiresAtUS:           hwCue.ExpiresAtUs,
+				Checksum:              [32]byte(hwCue.Checksum),
+			},
+		},
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
+		t.Fatalf("expected untrusted error for unpublished recall cue, got %v", err)
+	}
+}
+
+func TestDaemonObserveSessionSourceAndImportAdmin(t *testing.T) {
+	env := newTestDaemonEnv(t, "")
+	d, _, _ := startTestDaemon(t, env, Options{})
+
+	// Create a realistic Codex rollout JSONL transcript under a sessions/ dir.
+	sessDir := filepath.Join(env.home, ".codex", "sessions", "2026", "12", "25")
+	if err := os.MkdirAll(sessDir, 0o700); err != nil {
+		t.Fatalf("mkdir sessions: %v", err)
+	}
+	sessID := "01950000-0000-7000-8000-000000000001"
+	transcriptPath := filepath.Join(sessDir, "rollout-2026-12-25T00-00-00-"+sessID+".jsonl")
+	wsDir := filepath.Join(env.root, "ws")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	lines := strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":"2026-12-25T00:00:00Z","type":"session_meta","payload":{"id":%q,"timestamp":"2026-12-25T00:00:00Z","cwd":%q,"originator":"codex_cli_rs"}}`, sessID, wsDir),
+		`{"timestamp":"2026-12-25T00:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"hello evertrace"}}`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(transcriptPath, []byte(lines), 0o600); err != nil {
+		t.Fatalf("write rollout: %v", err)
+	}
+
+	hook, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientHook, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect hook: %v", err)
+	}
+	defer hook.Close()
+
+	obsResp, err := hook.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandObserveSessionSource,
+		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
+			SessionID:       sessID,
+			TranscriptPath:  transcriptPath,
+			FreshSessionCwd: &wsDir,
+		},
+	})
+	if err != nil || obsResp.Kind != ipc.ResponseSessionSourceObserved || obsResp.SessionSourceObserved == nil {
+		t.Fatalf("ObserveSessionSource: resp=%+v err=%v", obsResp, err)
+	}
+
+	// SessionImportAdmin over ClientCLI (RevokeAccess then QueueImport).
+	cli, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect cli: %v", err)
+	}
+	defer cli.Close()
+
+	adminReqID := model.NewRequestID()
+	admResp, err := cli.Call(context.Background(), adminReqID, ipc.Command{
+		Kind: ipc.CommandSessionImportAdmin,
+		SessionImportAdmin: &ipc.SessionImportAdminCommand{
+			SessionID: sessID,
+			Action:    ipc.SessionImportRevokeAccess,
+		},
+	})
+	if err != nil || admResp.Kind != ipc.ResponseSessionImportAdmin || admResp.SessionImportAdmin == nil {
+		t.Fatalf("SessionImportAdmin: resp=%+v err=%v", admResp, err)
+	}
+	// Idempotent replay with same request_id must succeed identically.
+	replayResp, err := cli.Call(context.Background(), adminReqID, ipc.Command{
+		Kind: ipc.CommandSessionImportAdmin,
+		SessionImportAdmin: &ipc.SessionImportAdminCommand{
+			SessionID: sessID,
+			Action:    ipc.SessionImportRevokeAccess,
+		},
+	})
+	if err != nil || replayResp.SessionImportAdmin == nil || replayResp.SessionImportAdmin.Status != admResp.SessionImportAdmin.Status {
+		t.Fatalf("SessionImportAdmin replay: resp=%+v err=%v", replayResp, err)
+	}
+}
+
+func TestDaemonRecoveryBarrierRequestRecoveryAndStartupReconcile(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	env := newTestDaemonEnv(t, "")
+	wtDir := filepath.Join(env.root, "repo-wt")
+	if err := os.MkdirAll(wtDir, 0o700); err != nil {
+		t.Fatalf("mkdir repo-wt: %v", err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", wtDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-q")
+	targetFile := filepath.Join(wtDir, "hello.txt")
+	if err := os.WriteFile(targetFile, []byte("line1\nline2\n"), 0o600); err != nil {
+		t.Fatalf("write hello.txt: %v", err)
+	}
+	runGit("add", "hello.txt")
+	runGit("commit", "-q", "-m", "init")
+	// Introduce a tracked modification to capture.
+	if err := os.WriteFile(targetFile, []byte("line1\nline2-modified\n"), 0o600); err != nil {
+		t.Fatalf("modify hello.txt: %v", err)
+	}
+
+	// Pre-seed an orphaned pending recovery_bundle BEFORE daemon boot to verify startup reconciliation.
+	orphanBundleID := model.NewRecoveryBundleID()
+	orphanReqID := model.NewRecoveryCaptureRequestID()
+	repoID := model.NewRepositoryID()
+	wtID := model.NewWorktreeID()
+	{
+		st, err := store.OpenWriter(env.dataDir)
+		if err != nil {
+			t.Fatalf("pre-open store: %v", err)
+		}
+		var gitStat syscall.Stat_t
+		if err := syscall.Lstat(filepath.Join(wtDir, ".git"), &gitStat); err != nil {
+			_ = st.Close()
+			t.Fatalf("stat .git: %v", err)
+		}
+		nowUS := time.Now().UnixMicro()
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID:       repoID.String(),
+				RepositoryRevision: 1,
+				ObjectFormat:       "sha1",
+				CommonDirDev:       int64(gitStat.Dev),
+				CommonDirIno:       int64(gitStat.Ino),
+				CurrentPath:        wtDir,
+				RecordedAtUS:       nowUS,
+				PayloadJSON:        `{}`,
+			}); err != nil {
+				return err
+			}
+			if err := tx.UpsertWorktree(store.Worktree{
+				WorktreeID:       wtID.String(),
+				WorktreeRevision: 1,
+				IsCurrent:        true,
+				RepositoryID:     repoID.String(),
+				Kind:             "main",
+				Lifecycle:        "active",
+				CurrentPath:      &wtDir,
+				RecordedAtUS:     nowUS,
+				PayloadJSON:      `{}`,
+			}); err != nil {
+				return err
+			}
+			return tx.UpsertRecoveryBundle(store.RecoveryBundle{
+				BundleID:     orphanBundleID.String(),
+				RequestID:    orphanReqID.String(),
+				RepositoryID: repoID.String(),
+				WorktreeID:   wtID.String(),
+				Status:       string(recovery.StatusPending),
+				CreatedAtUS:  nowUS - 10_000_000,
+				MetadataJSON: `{}`,
+			})
+		}); err != nil {
+			_ = st.Close()
+			t.Fatalf("seed repo/worktree/orphan: %v", err)
+		}
+		_ = st.Close()
+	}
+
+	d, _, _ := startTestDaemon(t, env, Options{
+		RecoveryAdapterManifestID: "manifest-rec-test",
+	})
+
+	// 1. Verify startup reconciled orphaned pending bundle -> timed_out.
+	var orphanStatus string
+	if err := d.Store().WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		b, err := rx.GetRecoveryBundle(orphanBundleID.String())
+		if err != nil {
+			return err
+		}
+		orphanStatus = b.Status
+		return nil
+	}); err != nil {
+		t.Fatalf("read orphan bundle: %v", err)
+	}
+	if orphanStatus != string(recovery.StatusTimedOut) {
+		t.Fatalf("orphan bundle status = %q, want timed_out", orphanStatus)
+	}
+
+	// 2. Seed a pending request bound to wtID and invoke CommandRecoveryBarrier over ClientHook.
+	barReqID := model.NewRecoveryCaptureRequestID()
+	pendingBid := model.NewRecoveryBundleID()
+	if err := d.Store().WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertRecoveryBundle(store.RecoveryBundle{
+			BundleID:     pendingBid.String(),
+			RequestID:    barReqID.String(),
+			RepositoryID: repoID.String(),
+			WorktreeID:   wtID.String(),
+			Status:       string(recovery.StatusPending),
+			CreatedAtUS:  time.Now().UnixMicro(),
+			MetadataJSON: `{"adapter_manifest_id":"manifest-rec-test","destructive_class":"git_reset_hard","command_digest":"cmd-1"}`,
+		})
+	}); err != nil {
+		t.Fatalf("seed pending barrier request: %v", err)
+	}
+
+	hook, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientHook, 5*time.Second)
+	if err != nil {
+		t.Fatalf("Connect hook: %v", err)
+	}
+	defer hook.Close()
+
+	loc := ipc.RecoveryBarrierLocator{
+		SpoolRecordID:            "spool-rec-1",
+		RecoveryCaptureRequestID: barReqID,
+		PendingRevisionID:        model.NewRevisionID(),
+	}
+	term, err := hook.RequestRecoveryBarrier(context.Background(), loc)
+	if err != nil {
+		t.Fatalf("RequestRecoveryBarrier: %v", err)
+	}
+	if !term.Validate() || term.Status != ipc.RecoveryRequestComplete || term.RecoveryBundleID == nil {
+		t.Fatalf("unexpected RecoveryTerminalResponse: %+v", term)
+	}
+
+	// Replay same barrier locator -> idempotent complete with same bundle ID.
+	term2, err := hook.RequestRecoveryBarrier(context.Background(), loc)
+	if err != nil || term2.RecoveryBundleID == nil || *term2.RecoveryBundleID != *term.RecoveryBundleID {
+		t.Fatalf("RecoveryBarrier replay mismatch: %+v vs %+v, err=%v", term2, term, err)
+	}
+
+	// 3. Revert tracked file and apply captured patch via CommandRequestRecovery.
+	runGit("checkout", "--", "hello.txt")
+	cli, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientCLI, 5*time.Second)
+	if err != nil {
+		t.Fatalf("Connect cli: %v", err)
+	}
+	defer cli.Close()
+
+	applyReqID := model.NewRequestID()
+	applyResp, err := cli.Call(context.Background(), applyReqID, ipc.Command{
+		Kind: ipc.CommandRequestRecovery,
+		RequestRecovery: &ipc.RequestRecoveryCommand{
+			RecoveryBundleID:         *term.RecoveryBundleID,
+			TargetWorktreeInstanceID: wtID,
+			ApplicationKind:          ipc.RecoveryApplicationPatch,
+		},
+	})
+	if err != nil || applyResp.RecoveryAction == nil || !applyResp.RecoveryAction.Validate() {
+		t.Fatalf("RequestRecovery: resp=%+v err=%v", applyResp, err)
+	}
+	if applyResp.RecoveryAction.ApplicationStatus == nil || *applyResp.RecoveryAction.ApplicationStatus != ipc.RecoveryApplicationApplied {
+		t.Fatalf("expected patch applied, got %+v", applyResp.RecoveryAction)
+	}
+	restored, err := os.ReadFile(targetFile)
+	if err != nil || string(restored) != "line1\nline2-modified\n" {
+		t.Fatalf("restored file content = %q, err=%v", string(restored), err)
+	}
+
+	// Replay with same request_id -> Replayed=true.
+	replayApply, err := cli.Call(context.Background(), applyReqID, ipc.Command{
+		Kind: ipc.CommandRequestRecovery,
+		RequestRecovery: &ipc.RequestRecoveryCommand{
+			RecoveryBundleID:         *term.RecoveryBundleID,
+			TargetWorktreeInstanceID: wtID,
+			ApplicationKind:          ipc.RecoveryApplicationPatch,
+		},
+	})
+	if err != nil || replayApply.RecoveryAction == nil || !replayApply.RecoveryAction.Replayed {
+		t.Fatalf("RequestRecovery replay expected Replayed=true, got %+v, err=%v", replayApply, err)
+	}
+
+	// Unsupported ApplicationKind -> UnsupportedReason.
+	unsupResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandRequestRecovery,
+		RequestRecovery: &ipc.RequestRecoveryCommand{
+			RecoveryBundleID:         *term.RecoveryBundleID,
+			TargetWorktreeInstanceID: wtID,
+			ApplicationKind:          ipc.RecoveryApplicationMixed,
+		},
+	})
+	if err != nil || unsupResp.RecoveryAction == nil ||
+		unsupResp.RecoveryAction.UnsupportedReason == nil ||
+		*unsupResp.RecoveryAction.UnsupportedReason != ipc.RecoveryUnsupportedApplicationKind {
+		t.Fatalf("expected unsupported_application_kind, got %+v, err=%v", unsupResp, err)
+	}
+}
+
+func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T) {
+	env := newTestDaemonEnv(t, "\n[llm]\nenabled = false\n")
+	d, _, _ := startTestDaemon(t, env, Options{
+		RecallCueAdapterManifestID: "manifest-sanitizer-test",
+	})
+
+	// 1. Unit verify SanitizeRuntimeSnapshotForBackup strips recall cues while preserving ETRUN001 v4 validity.
+	snap := d.RuntimeSnapshot()
+	cue := hostwire.RecallCueSnapshot{
+		SessionID:             "sess-san",
+		ExecutionLaneID:       model.NewExecutionLaneID().String(),
+		HostLaneKey:           "codex:main",
+		AdapterManifestID:     "manifest-sanitizer-test",
+		RuntimeGeneration:     snap.Generation,
+		RecallNeedHash:        hostwire.Digest32(sha256.Sum256([]byte("san"))),
+		PresentationAttemptID: model.NewPresentationAttemptID().String(),
+		ExpiresAtUs:           time.Now().Add(time.Minute).UnixMicro(),
+	}
+	cue.Checksum = cue.ComputeChecksum()
+	snap.RecallCues = []hostwire.RecallCueSnapshot{cue}
+	rawSnap, err := snap.Encode()
+	if err != nil {
+		t.Fatalf("encode snap with cue: %v", err)
+	}
+	sanitizedBytes, err := SanitizeRuntimeSnapshotForBackup(rawSnap)
+	if err != nil {
+		t.Fatalf("SanitizeRuntimeSnapshotForBackup: %v", err)
+	}
+	if err := ValidateRuntimeSnapshotForBackup(sanitizedBytes); err != nil {
+		t.Fatalf("ValidateRuntimeSnapshotForBackup: %v", err)
+	}
+	decodedSan, err := hostwire.DecodeSnapshot(sanitizedBytes)
+	if err != nil || len(decodedSan.RecallCues) != 0 {
+		t.Fatalf("expected RecallCues stripped in backup snapshot, got len=%d err=%v", len(decodedSan.RecallCues), err)
+	}
+	// Publish the snapshot with a live cue on disk so the quiesced backup test below
+	// proves QuiesceForBackup calls our SanitizeRuntimeSnapshotForBackup callback end-to-end!
+	if err := snap.Publish(hostwire.SnapshotPath(d.DataDir())); err != nil {
+		t.Fatalf("publish live snap with cue: %v", err)
+	}
+
+	cli, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientCLI, 5*time.Second)
+	if err != nil {
+		t.Fatalf("Connect cli: %v", err)
+	}
+	defer cli.Close()
+
+	// 2. TriggerDeepDream when LLM disabled -> llm_unavailable + idempotent replay + conflict on different target.
+	ddReqID := model.NewRequestID()
+	ddResp, err := cli.Call(context.Background(), ddReqID, ipc.Command{
+		Kind:             ipc.CommandTriggerDeepDream,
+		TriggerDeepDream: &ipc.TriggerDeepDreamCommand{},
+	})
+	if err != nil || ddResp.DeepDreamTriggered == nil || ddResp.DeepDreamTriggered.Status != ipc.DeepDreamLLMUnavailable {
+		t.Fatalf("TriggerDeepDream(disabled): resp=%+v err=%v", ddResp, err)
+	}
+	ddReplay, err := cli.Call(context.Background(), ddReqID, ipc.Command{
+		Kind:             ipc.CommandTriggerDeepDream,
+		TriggerDeepDream: &ipc.TriggerDeepDreamCommand{},
+	})
+	if err != nil || ddReplay.DeepDreamTriggered == nil || ddReplay.DeepDreamTriggered.Status != ipc.DeepDreamLLMUnavailable {
+		t.Fatalf("TriggerDeepDream replay: resp=%+v err=%v", ddReplay, err)
+	}
+	otherRepo := model.NewRepositoryID()
+	if _, err := cli.Call(context.Background(), ddReqID, ipc.Command{
+		Kind:             ipc.CommandTriggerDeepDream,
+		TriggerDeepDream: &ipc.TriggerDeepDreamCommand{RepositoryID: &otherRepo},
+	}); err == nil {
+		t.Fatalf("expected conflict when replaying TriggerDeepDream request_id with different repo")
+	}
+
+	// 3. HumanGovernance Read(State) & Read(Diagnostics).
+	stateResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandHumanGovernance,
+		HumanGovernance: &ipc.HumanGovernanceRequest{
+			Operation: ipc.HumanGovernanceRead,
+			Read:      &ipc.HumanReadRequest{Kind: ipc.HumanReadState},
+		},
+	})
+	if err != nil || stateResp.HumanGovernance == nil || stateResp.HumanGovernance.State == nil {
+		t.Fatalf("HumanGovernance Read(State): resp=%+v err=%v", stateResp, err)
+	}
+	frontier := stateResp.HumanGovernance.State.Frontier
+
+	diagResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandHumanGovernance,
+		HumanGovernance: &ipc.HumanGovernanceRequest{
+			Operation: ipc.HumanGovernanceRead,
+			Read:      &ipc.HumanReadRequest{Kind: ipc.HumanReadDiagnostics},
+		},
+	})
+	if err != nil || diagResp.HumanGovernance == nil || diagResp.HumanGovernance.Diagnostics == nil || !diagResp.HumanGovernance.Diagnostics.Validate() {
+		t.Fatalf("HumanGovernance Read(Diagnostics): resp=%+v err=%v", diagResp, err)
+	}
+	if len(diagResp.HumanGovernance.RegisteredHosts) != 3 {
+		t.Fatalf("expected 3 registered hosts (codex, pi, agy), got %d", len(diagResp.HumanGovernance.RegisteredHosts))
+	}
+
+	// 4. HostCanary RPCs.
+	canaryResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandRunRegisteredHostCanary,
+		RunRegisteredHostCanary: &ipc.RunRegisteredHostCanaryCommand{
+			HostID: "codex_installed",
+		},
+	})
+	if err != nil || canaryResp.HostCanary == nil || canaryResp.HostCanary.Status != ipc.HostCanaryUnavailable {
+		t.Fatalf("RunRegisteredHostCanary(codex_installed): resp=%+v err=%v", canaryResp, err)
+	}
+
+	// 5. Enqueue CreateBackup via HumanGovernance (refresh frontier right before acting,
+	// retrying on benign background frontier bump) -> scheduler executes quiesced backup with sanitizer!
+	var backupReqID model.RequestID
+	var bkAction *ipc.HumanActionResult
+	for attempt := 0; attempt < 5; attempt++ {
+		stResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{
+			Kind: ipc.CommandHumanGovernance,
+			HumanGovernance: &ipc.HumanGovernanceRequest{
+				Operation: ipc.HumanGovernanceRead,
+				Read:      &ipc.HumanReadRequest{Kind: ipc.HumanReadState},
+			},
+		})
+		if err != nil || stResp.HumanGovernance == nil || stResp.HumanGovernance.State == nil {
+			t.Fatalf("refresh Read(State): resp=%+v err=%v", stResp, err)
+		}
+		frontier = stResp.HumanGovernance.State.Frontier
+		backupReqID = model.NewRequestID()
+		bkResp, err := cli.Call(context.Background(), backupReqID, ipc.Command{
+			Kind: ipc.CommandHumanGovernance,
+			HumanGovernance: &ipc.HumanGovernanceRequest{
+				Operation:        ipc.HumanGovernanceAct,
+				ExpectedFrontier: frontier,
+				Action:           &ipc.HumanActionRequest{Kind: ipc.HumanActionCreateBackup},
+			},
+		})
+		if err != nil || bkResp.HumanGovernance == nil || bkResp.HumanGovernance.Action == nil {
+			t.Fatalf("HumanGovernance CreateBackup: resp=%+v err=%v", bkResp, err)
+		}
+		bkAction = bkResp.HumanGovernance.Action
+		if bkAction.Status == ipc.HumanActionApplied {
+			break
+		}
+		if bkAction.Status != ipc.HumanActionConflict {
+			t.Fatalf("HumanGovernance CreateBackup unexpected action=%+v", bkAction)
+		}
+	}
+	if bkAction == nil || bkAction.Status != ipc.HumanActionApplied {
+		t.Fatalf("HumanGovernance CreateBackup did not apply: %+v", bkAction)
+	}
+
+	// Wait for scheduler to finish the backup job and verify backed-up runtime snapshot was sanitized!
+	backupDir := filepath.Join(d.DataDir(), "backups", "backup-"+backupReqID.String())
+	deadline := time.Now().Add(5 * time.Second)
+	var jobState string
+	for time.Now().Before(deadline) {
+		_ = d.Store().WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			j, err := rx.GetJob(backupReqID.String())
+			if err == nil {
+				jobState = j.State
+			}
+			return nil
+		})
+		if jobState == "succeeded" || jobState == "failed" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if jobState != "succeeded" {
+		t.Fatalf("expected quiesced backup job to succeed, got state=%q", jobState)
+	}
+	backedSnap, err := hostwire.LoadRuntimeSnapshot(filepath.Join(backupDir, store.RuntimeSnapshotRelPath))
+	if err != nil {
+		t.Fatalf("load backed-up runtime snapshot: %v", err)
+	}
+	if len(backedSnap.RecallCues) != 0 {
+		t.Fatalf("expected backed-up runtime snapshot to have 0 recall cues (sanitized), got %d", len(backedSnap.RecallCues))
+	}
+}
+
+func TestDaemonWebLeaseSingleActiveAndImmediateEOFShutdown(t *testing.T) {
+	env := newTestDaemonEnv(t, "")
+
+	var (
+		startCount     atomic.Int32
+		shutdownCount  atomic.Int32
+		shutdownCalled = make(chan time.Duration, 4)
+	)
+	starter := WebLeaseStarterFunc(func(_ context.Context, _ uint16) (string, func(context.Context) error, error) {
+		n := startCount.Add(1)
+		port := 18470 + int(n)
+		return fmt.Sprintf("127.0.0.1:%d", port), func(ctx context.Context) error {
+			shutdownCount.Add(1)
+			dl, ok := ctx.Deadline()
+			var rem time.Duration
+			if ok {
+				rem = time.Until(dl)
+			}
+			shutdownCalled <- rem
+			return nil
+		}, nil
+	})
+
+	d, _, _ := startTestDaemon(t, env, Options{WebLeaseStarter: starter})
+	activeHash := d.ConfigManager().Admit().HashHex()
+
+	// 1. Wrong config_hash -> Conflict.
+	webBad, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientWeb, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect webBad: %v", err)
+	}
+	_, err = webBad.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind:     ipc.CommandWebLease,
+		WebLease: &ipc.WebLeaseCommand{Port: 0, ConfigHash: strings.Repeat("a", 64)},
+	})
+	_ = webBad.Close()
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
+		t.Fatalf("expected Conflict on config_hash mismatch, got %v", err)
+	}
+
+	// 2. Acquire active WebLease.
+	web1, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientWeb, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect web1: %v", err)
+	}
+	resp1, err := web1.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind:     ipc.CommandWebLease,
+		WebLease: &ipc.WebLeaseCommand{Port: 0, ConfigHash: activeHash},
+	})
+	if err != nil || resp1.Kind != ipc.ResponseWebLeaseReady || resp1.WebLeaseReady == nil {
+		t.Fatalf("WebLease #1: resp=%+v err=%v", resp1, err)
+	}
+	if resp1.WebLeaseReady.Port != 18471 || resp1.WebLeaseReady.URL != "http://127.0.0.1:18471/" {
+		t.Fatalf("unexpected WebLeaseReady: %+v", resp1.WebLeaseReady)
+	}
+
+	// 3. Second concurrent WebLease MUST fail with Conflict.
+	web2, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientWeb, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect web2: %v", err)
+	}
+	_, err = web2.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind:     ipc.CommandWebLease,
+		WebLease: &ipc.WebLeaseCommand{Port: 0, ConfigHash: activeHash},
+	})
+	_ = web2.Close()
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
+		t.Fatalf("expected Conflict on concurrent WebLease, got %v", err)
+	}
+
+	// 4. Close web1 UDS socket -> shutdown(2s) MUST fire immediately on EOF!
+	closedAt := time.Now()
+	_ = web1.Close()
+
+	select {
+	case rem := <-shutdownCalled:
+		elapsed := time.Since(closedAt)
+		if elapsed > 1*time.Second {
+			t.Fatalf("WebLease shutdown took %v after UDS EOF, expected immediate", elapsed)
+		}
+		if rem <= 500*time.Millisecond || rem > 2500*time.Millisecond {
+			t.Fatalf("WebLease shutdown context deadline remaining = %v, want ~2s", rem)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("WebLease shutdown was NOT called on UDS EOF")
+	}
+
+	// Wait briefly for slot release, then acquire a fresh WebLease.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && d.webLeases.Active() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	web3, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientWeb, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect web3: %v", err)
+	}
+	defer web3.Close()
+	resp3, err := web3.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind:     ipc.CommandWebLease,
+		WebLease: &ipc.WebLeaseCommand{Port: 0, ConfigHash: activeHash},
+	})
+	if err != nil || resp3.WebLeaseReady == nil || resp3.WebLeaseReady.Port != 18472 {
+		t.Fatalf("WebLease #2 after EOF release: resp=%+v err=%v", resp3, err)
+	}
+}
+
+func TestDaemonMaintenanceStartupAndRuntimeBarrier(t *testing.T) {
+	// Part A: --maintenance startup mode.
+	envMaint := newTestDaemonEnv(t, "")
+	dMaint, _, _ := startTestDaemon(t, envMaint, Options{Maintenance: true})
+
+	cliM, err := ipc.Connect(context.Background(), dMaint.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect maintenance cli: %v", err)
+	}
+	defer cliM.Close()
+
+	hResp, err := cliM.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandHealth})
+	if err != nil || hResp.Health == nil || hResp.Health.Mode != ipc.HealthModeMaintenance {
+		t.Fatalf("startup --maintenance Health = %+v, err=%v", hResp, err)
+	}
+	if _, err := cliM.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead}); err == nil {
+		t.Fatalf("expected ConfigRead to fail with maintenance_mode")
+	} else if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorMaintenanceMode {
+		t.Fatalf("ConfigRead err = %v, want maintenance_mode", err)
+	}
+
+	// Part B: Runtime MaintenanceBarrier quiesce on normal daemon.
+	envNorm := newTestDaemonEnv(t, "")
+	dNorm, _, _ := startTestDaemon(t, envNorm, Options{
+		WebLeaseStarter: WebLeaseStarterFunc(func(_ context.Context, _ uint16) (string, func(context.Context) error, error) {
+			return "127.0.0.1:18490", func(context.Context) error { return nil }, nil
+		}),
+	})
+
+	entered := make(chan struct{})
+	releaseBarrier := make(chan struct{})
+	barrierDone := make(chan error, 1)
+	go func() {
+		barrierDone <- dNorm.Barrier().RunExclusive(context.Background(), scheduler.MaintenanceHooks{}, func(_ context.Context) error {
+			close(entered)
+			<-releaseBarrier
+			return nil
+		})
+	}()
+	<-entered
+
+	cliN, err := ipc.Connect(context.Background(), dNorm.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect normal cli: %v", err)
+	}
+	defer cliN.Close()
+
+	// Health bypasses dispatch gate and reports HealthModeMaintenance.
+	hMaint, err := cliN.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandHealth})
+	if err != nil || hMaint.Health == nil || hMaint.Health.Mode != ipc.HealthModeMaintenance {
+		t.Fatalf("runtime maintenance Health = %+v, err=%v", hMaint, err)
+	}
+	// Non-Health RPC rejected with maintenance_mode.
+	if _, err := cliN.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead}); err == nil {
+		t.Fatalf("expected ConfigRead rejected during runtime maintenance")
+	} else if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorMaintenanceMode {
+		t.Fatalf("runtime maintenance ConfigRead err = %v, want maintenance_mode", err)
+	}
+	// WebLease rejected during maintenance.
+	webM, err := ipc.Connect(context.Background(), dNorm.SocketPath(), testBuildVersion, ipc.ClientWeb, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect webM: %v", err)
+	}
+	_, err = webM.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind:     ipc.CommandWebLease,
+		WebLease: &ipc.WebLeaseCommand{Port: 0, ConfigHash: dNorm.ConfigManager().Admit().HashHex()},
+	})
+	_ = webM.Close()
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorMaintenanceMode {
+		t.Fatalf("runtime maintenance WebLease err = %v, want maintenance_mode", err)
+	}
+
+	close(releaseBarrier)
+	if err := <-barrierDone; err != nil {
+		t.Fatalf("barrierDone: %v", err)
+	}
+
+	// After barrier releases, normal mode resumes.
+	hNorm, err := cliN.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandHealth})
+	if err != nil || hNorm.Health == nil || hNorm.Health.Mode != ipc.HealthModeNormal {
+		t.Fatalf("post-maintenance Health = %+v, err=%v", hNorm, err)
+	}
+}
+
+func TestDaemonBrowseOnlyVerifyJournalAndZeroGoroutineLeak(t *testing.T) {
+	// 1. --browse-only boots in normal health mode with scheduler paused.
+	envBrowse := newTestDaemonEnv(t, "")
+	dBrowse, _, _ := startTestDaemon(t, envBrowse, Options{BrowseOnly: true, VerifyJournal: true})
+	if !dBrowse.Scheduler().Paused() {
+		t.Fatalf("expected scheduler paused in --browse-only mode")
+	}
+	cli, err := ipc.Connect(context.Background(), dBrowse.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect browse-only cli: %v", err)
+	}
+	hResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandHealth})
+	_ = cli.Close()
+	if err != nil || hResp.Health == nil || !hResp.Health.Validate() {
+		t.Fatalf("--browse-only Health = %+v, err=%v", hResp, err)
+	}
+
+	// 2. --verify-journal fails closed when FTS5 parity is broken.
+	envCorrupt := newTestDaemonEnv(t, "")
+	{
+		st, err := store.OpenWriter(envCorrupt.dataDir)
+		if err != nil {
+			t.Fatalf("open corrupt fixture store: %v", err)
+		}
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+				DocID:                 "doc-parity-1",
+				RowVariant:            "object",
+				InstructionAuthority:  string(model.InstructionAuthorityNone),
+				TimeDomain:            "none",
+				RetrievalCompleteness: "complete",
+				Text:                  "parity test document",
+			}); err != nil {
+				return err
+			}
+			// Deliberately break FTS5 parity.
+			return tx.Conn().Exec(`DELETE FROM search_fts`)
+		}); err != nil {
+			_ = st.Close()
+			t.Fatalf("corrupt FTS parity: %v", err)
+		}
+		_ = st.Close()
+	}
+	if dBad, err := Open(context.Background(), Options{
+		ConfigPath:    envCorrupt.configPath,
+		VerifyJournal: true,
+		BuildVersion:  testBuildVersion,
+		LookupEnv:     envCorrupt.lookupEnv,
+		SignalCh:      make(chan os.Signal, 1),
+	}); err == nil {
+		dBad.Close()
+		t.Fatalf("expected --verify-journal to reject broken FTS5 parity")
+	}
+
+	// 3. Goroutine leak check across full boot -> RPC -> SIGTERM teardown.
+	runtime.GC()
+	time.Sleep(50 * time.Millisecond)
+	baseline := runtime.NumGoroutine()
+
+	envLeak := newTestDaemonEnv(t, "")
+	sigCh := make(chan os.Signal, 2)
+	dLeak, err := Open(context.Background(), Options{
+		ConfigPath:         envLeak.configPath,
+		BuildVersion:       testBuildVersion,
+		LookupEnv:          envLeak.lookupEnv,
+		SignalCh:           sigCh,
+		ConfigPollInterval: 50 * time.Millisecond,
+		WebLeaseStarter: WebLeaseStarterFunc(func(_ context.Context, _ uint16) (string, func(context.Context) error, error) {
+			return "127.0.0.1:18499", func(context.Context) error { return nil }, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("Open leak test daemon: %v", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- dLeak.Serve(context.Background()) }()
+
+	// Wait for listener and exercise Health + WebLease.
+	c, err := ipc.Connect(context.Background(), dLeak.SocketPath(), testBuildVersion, ipc.ClientWeb, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect leak test web: %v", err)
+	}
+	if _, err := c.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind:     ipc.CommandWebLease,
+		WebLease: &ipc.WebLeaseCommand{Port: 0, ConfigHash: dLeak.ConfigManager().Admit().HashHex()},
+	}); err != nil {
+		t.Fatalf("WebLease in leak test: %v", err)
+	}
+
+	// Trigger SIGTERM while WebLease is active to verify teardown cleans everything!
+	sigCh <- syscall.SIGTERM
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("Serve error in leak test: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatalf("leak test daemon did not stop within 4s")
+	}
+	_ = c.Close()
+
+	// Poll briefly for exiting goroutines to finish unwinding.
+	leakDeadline := time.Now().Add(2 * time.Second)
+	var after int
+	for time.Now().Before(leakDeadline) {
+		runtime.GC()
+		after = runtime.NumGoroutine()
+		if after <= baseline {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if after > baseline {
+		t.Fatalf("goroutine leak detected: baseline=%d after=%d", baseline, after)
+	}
+}
