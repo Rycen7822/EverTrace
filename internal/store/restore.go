@@ -1,0 +1,676 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"evertrace/internal/model"
+	"github.com/google/uuid"
+	"github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
+	"golang.org/x/sys/unix"
+)
+
+// CurrentLedger captures the irreversible deletion & scope-purge tombstones
+// read from the live active store before swapping in a restored backup.
+type CurrentLedger struct {
+	ObjectDeletionGeneration int64
+	ScopePurgeGeneration     int64
+	ObjectDeletions          []ObjectDeletion
+	SuppressionHashes        []SuppressionHash
+	ScopePurges              []ScopePurge
+}
+
+// RestoreOfflineOptions configures RestoreOffline.
+type RestoreOfflineOptions struct {
+	DataDir   string
+	BackupDir string
+	JobID     string
+	// ConfigPath is the optional active config.toml path (may be external OR nested inside DataDir).
+	ConfigPath string
+	// BackupConfigPath is the optional replacement config.toml to swap in atomically.
+	BackupConfigPath string
+	// SanitizeRuntimeSnapshot optionally clears recall_cues in restored runtime/hook-runtime-v1.json.
+	SanitizeRuntimeSnapshot func([]byte) ([]byte, error)
+	// ValidateRuntimeSnapshot optionally validates runtime/hook-runtime-v1.json during VerifyBackup.
+	ValidateRuntimeSnapshot func([]byte) error
+	// BeforeConfigSwapHook is an optional test hook (e.g. to inject config swap failure and verify rollback).
+	BeforeConfigSwapHook func() error
+}
+
+// RestoreResult summarizes a completed offline restore.
+type RestoreResult struct {
+	JobID                      string
+	DataDir                    string
+	RollbackDir                string
+	ImportedObjectDeletions    int
+	ImportedScopePurges        int
+	ResetLeasedJobs            int
+	DowngradedRecallBoundaries int
+}
+
+// RestoreOffline restores a verified immutable backup into opts.DataDir while
+// continuously holding SiblingWriterLock:
+//  1. Acquires & holds SiblingWriterLock (rejecting any live daemon).
+//  2. Verifies opts.BackupDir via VerifyBackup (?immutable=1, SHA-256, FTS parity).
+//  3. Reads live CurrentLedger (object_deletions + suppression_hashes + scope_purges)
+//     from the active store BEFORE swapping.
+//  4. Stages candidate into `<parent>/<data_dir>.restore-<job_id>` (preserving
+//     live `keys/`), sanitizes runtime snapshot (clearing recall_cues), and merges
+//     CurrentLedger into the candidate DB — re-executing every hard object forget
+//     and repository scope purge so forgotten/purged data and vectors NEVER resurrect!
+//  5. Resets all `state='leased'` jobs to `'queued'` (preserving `attempt` and
+//     `backoff_until_us`) and transitions `delivery_state='claimed_for_boundary'`
+//     recall needs to `'presentation_unknown'` (preserving `'emitted'` evidence).
+//  6. Atomically swaps `rename(active, rollback-<job_id>)` -> `rename(candidate, active)`,
+//     rebinds lock inode, fsyncs parent, verifies restored DB, and atomically swaps
+//     config.toml (including configs nested inside data_dir). Permanently preserves
+//     `rollback-<job_id>` on success; attempts full rollback on failure.
+func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreResult, error) {
+	ensureFTS5Registered()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if opts.DataDir == "" || opts.BackupDir == "" {
+		return nil, fmt.Errorf("%w: restore requires data_dir and backup_dir", ErrInvalidInput)
+	}
+	jobID := opts.JobID
+	if jobID == "" {
+		u, err := uuid.NewV7()
+		if err != nil {
+			return nil, err
+		}
+		jobID = u.String()
+	}
+	if !isSafeJobID(jobID) {
+		return nil, fmt.Errorf("%w: invalid restore job_id %q", ErrInvalidInput, jobID)
+	}
+
+	// Step 1: Continuously hold SiblingWriterLock across the entire restore & swap.
+	lock, err := AcquireSiblingWriterLock(opts.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+
+	activeDir := lock.DataDir()
+	parentDir := filepath.Dir(activeDir)
+	baseName := filepath.Base(activeDir)
+
+	// Step 2: Verify backup directory with ?immutable=1 BEFORE touching anything.
+	manifest, err := VerifyBackup(opts.BackupDir, VerifyBackupOptions{
+		ValidateRuntimeSnapshot: opts.ValidateRuntimeSnapshot,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Step 3: Read live CurrentLedger from active DB (if present).
+	ledger, err := readLiveCurrentLedger(activeDir)
+	if err != nil {
+		return nil, fmt.Errorf("store: read live tombstone ledger before restore: %w", err)
+	}
+
+	// Snapshot active data_dir identity and optional existing config bytes for rollback safety.
+	var origActiveSt unix.Stat_t
+	if err := unix.Lstat(activeDir, &origActiveSt); err != nil {
+		return nil, fmt.Errorf("store: stat active data_dir: %w", err)
+	}
+
+	var (
+		hasConfigSwap bool
+		configNested  bool
+		newConfigRaw  []byte
+		oldConfigRaw  []byte
+		hadOldConfig  bool
+	)
+	if opts.ConfigPath != "" && opts.BackupConfigPath != "" {
+		hasConfigSwap = true
+		cleanCfg := filepath.Clean(opts.ConfigPath)
+		configNested = isPathInsideDir(cleanCfg, activeDir)
+		raw, err := os.ReadFile(opts.BackupConfigPath)
+		if err != nil {
+			return nil, fmt.Errorf("store: read backup config: %w", err)
+		}
+		newConfigRaw = raw
+		if orig, err := os.ReadFile(cleanCfg); err == nil {
+			oldConfigRaw = orig
+			hadOldConfig = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("store: read active config: %w", err)
+		}
+	}
+
+	// Step 4: Stage candidate directory `<parent>/<base>.restore-<job_id>`.
+	candidateDir := filepath.Join(parentDir, baseName+".restore-"+jobID)
+	rollbackDir := filepath.Join(parentDir, baseName+".rollback-"+jobID)
+	if _, err := os.Lstat(candidateDir); err == nil {
+		return nil, fmt.Errorf("%w: restore staging dir %q already exists", ErrConflict, candidateDir)
+	}
+	if _, err := os.Lstat(rollbackDir); err == nil {
+		return nil, fmt.Errorf("%w: rollback dir %q already exists", ErrConflict, rollbackDir)
+	}
+	if err := os.Mkdir(candidateDir, 0o700); err != nil {
+		return nil, fmt.Errorf("store: mkdir restore candidate: %w", err)
+	}
+	if err := os.Chmod(candidateDir, 0o700); err != nil {
+		_ = os.RemoveAll(candidateDir)
+		return nil, err
+	}
+
+	swapped := false
+	defer func() {
+		if !swapped {
+			_ = os.RemoveAll(candidateDir)
+		}
+	}()
+
+	// Copy verified backup files into candidate (0600/0700).
+	for _, entry := range manifest.Files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		src := filepath.Join(opts.BackupDir, filepath.FromSlash(entry.RelPath))
+		dst := filepath.Join(candidateDir, filepath.FromSlash(entry.RelPath))
+		if err := ensurePrivateParentDirs(candidateDir, filepath.Dir(dst)); err != nil {
+			return nil, err
+		}
+		if entry.RelPath == RuntimeSnapshotRelPath && opts.SanitizeRuntimeSnapshot != nil {
+			raw, err := os.ReadFile(src)
+			if err != nil {
+				return nil, err
+			}
+			sanitized, err := opts.SanitizeRuntimeSnapshot(raw)
+			if err != nil {
+				return nil, fmt.Errorf("store: sanitize restored runtime snapshot: %w", err)
+			}
+			if err := writePrivateFileSynced(dst, sanitized); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := copyPrivateFileSynced(src, dst); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Preserve live `keys/` directory (backups deliberately exclude keys/).
+	if err := copyOptionalPrivateSubtree(filepath.Join(activeDir, "keys"), filepath.Join(candidateDir, "keys")); err != nil {
+		return nil, fmt.Errorf("store: preserve live keys during restore: %w", err)
+	}
+
+	// Step 5: Open candidate DB, merge CurrentLedger (anti-resurrection!), reset
+	// leased jobs -> queued, transition claimed_for_boundary -> presentation_unknown.
+	candDBPath := filepath.Join(candidateDir, storeSubdirName, dbFileName)
+	importedObjDels, importedPurges, resetJobs, downgradedRecall, err := prepareCandidateDB(candDBPath, ledger)
+	if err != nil {
+		return nil, fmt.Errorf("%w: prepare candidate DB: %v", ErrRestoreFailed, err)
+	}
+
+	var candSt unix.Stat_t
+	if err := unix.Lstat(candidateDir, &candSt); err != nil {
+		return nil, err
+	}
+
+	// Step 6: Atomic swap `active -> rollback-<job_id>`, `candidate -> active`.
+	if err := lock.ValidateHeld(); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(activeDir, rollbackDir); err != nil {
+		return nil, fmt.Errorf("%w: rename active to rollback: %v", ErrRestoreFailed, err)
+	}
+	if err := os.Rename(candidateDir, activeDir); err != nil {
+		// Attempt immediate recovery of activeDir.
+		rbErr := os.Rename(rollbackDir, activeDir)
+		_ = fsyncDirPath(parentDir)
+		return nil, &RestoreError{
+			Cause:             fmt.Errorf("rename candidate to active: %w", err),
+			RollbackDir:       rollbackDir,
+			ResidualCandidate: candidateDir,
+			RollbackFailed:    rbErr != nil,
+		}
+	}
+	swapped = true
+	if err := fsyncDirPath(parentDir); err != nil {
+		return nil, &RestoreError{Cause: err, RollbackDir: rollbackDir}
+	}
+	if err := lock.RebindRestoredRoot(candSt.Dev, candSt.Ino); err != nil {
+		return nil, rollbackSwappedRoot(lock, activeDir, rollbackDir, candidateDir, parentDir, origActiveSt.Dev, origActiveSt.Ino, err)
+	}
+
+	// Verify active restored DB opens cleanly and passes FTS parity + quick_check.
+	if err := verifyActiveRestoredDB(filepath.Join(activeDir, storeSubdirName, dbFileName)); err != nil {
+		return nil, rollbackSwappedRoot(lock, activeDir, rollbackDir, candidateDir, parentDir, origActiveSt.Dev, origActiveSt.Ino, err)
+	}
+
+	// Step 7: Atomic config swap (handles both external config.toml and config nested inside data_dir).
+	if hasConfigSwap {
+		if opts.BeforeConfigSwapHook != nil {
+			if hookErr := opts.BeforeConfigSwapHook(); hookErr != nil {
+				return nil, rollbackSwappedRoot(lock, activeDir, rollbackDir, candidateDir, parentDir, origActiveSt.Dev, origActiveSt.Ino, hookErr)
+			}
+		}
+		if err := atomicReplaceConfigFile(filepath.Clean(opts.ConfigPath), newConfigRaw); err != nil {
+			// Restore external config if needed, and roll back data_dir.
+			if !configNested && hadOldConfig {
+				_ = atomicReplaceConfigFile(filepath.Clean(opts.ConfigPath), oldConfigRaw)
+			}
+			return nil, rollbackSwappedRoot(lock, activeDir, rollbackDir, candidateDir, parentDir, origActiveSt.Dev, origActiveSt.Ino, err)
+		}
+	}
+
+	return &RestoreResult{
+		JobID:                      jobID,
+		DataDir:                    activeDir,
+		RollbackDir:                rollbackDir,
+		ImportedObjectDeletions:    importedObjDels,
+		ImportedScopePurges:        importedPurges,
+		ResetLeasedJobs:            resetJobs,
+		DowngradedRecallBoundaries: downgradedRecall,
+	}, nil
+}
+
+func rollbackSwappedRoot(
+	lock *SiblingWriterLock,
+	activeDir, rollbackDir, candidateDir, parentDir string,
+	origDev, origIno uint64,
+	cause error,
+) error {
+	failedMove := os.Rename(activeDir, candidateDir)
+	if failedMove != nil {
+		return &RestoreError{
+			Cause:             cause,
+			RollbackDir:       rollbackDir,
+			ResidualCandidate: activeDir,
+			RollbackFailed:    true,
+		}
+	}
+	rbMove := os.Rename(rollbackDir, activeDir)
+	_ = fsyncDirPath(parentDir)
+	if rbMove != nil {
+		return &RestoreError{
+			Cause:             cause,
+			RollbackDir:       rollbackDir,
+			ResidualCandidate: candidateDir,
+			RollbackFailed:    true,
+		}
+	}
+	rebindErr := lock.RebindRestoredRoot(origDev, origIno)
+	return &RestoreError{
+		Cause:             cause,
+		RollbackDir:       "",
+		ResidualCandidate: candidateDir,
+		RollbackFailed:    rebindErr != nil,
+	}
+}
+
+func readLiveCurrentLedger(activeDir string) (*CurrentLedger, error) {
+	dbPath := filepath.Join(activeDir, storeSubdirName, dbFileName)
+	if _, err := os.Lstat(dbPath); errors.Is(err, os.ErrNotExist) {
+		return &CurrentLedger{}, nil
+	}
+	conn, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READONLY|sqlite3.OPEN_NOFOLLOW)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if err := applyReaderPragmas(conn); err != nil {
+		return nil, err
+	}
+
+	meta, err := (&ReadTx{conn: conn}).GetStoreMeta()
+	if err != nil {
+		return nil, err
+	}
+	objDels, err := listObjectDeletionsConn(conn)
+	if err != nil {
+		return nil, err
+	}
+	suppHashes, err := listSuppressionHashesConn(conn)
+	if err != nil {
+		return nil, err
+	}
+	scopePurges, err := listScopePurgesConn(conn)
+	if err != nil {
+		return nil, err
+	}
+
+	return &CurrentLedger{
+		ObjectDeletionGeneration: meta.ObjectDeletionGeneration,
+		ScopePurgeGeneration:     meta.ScopePurgeGeneration,
+		ObjectDeletions:          objDels,
+		SuppressionHashes:        suppHashes,
+		ScopePurges:              scopePurges,
+	}, nil
+}
+
+func prepareCandidateDB(candDBPath string, ledger *CurrentLedger) (importedDels, importedPurges, resetJobs, downgradedRecall int, err error) {
+	conn, err := sqlite3.OpenFlags(candDBPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	if err := applyWriterPragmas(conn); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if err := validatePhysicalSchema(conn); err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	if err := conn.Exec(`BEGIN IMMEDIATE`); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	committed := false
+	defer func() {
+		if !committed && !conn.GetAutocommit() {
+			_ = conn.Exec(`ROLLBACK`)
+		}
+	}()
+
+	seq, err := bumpSeqCounter(conn)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	// Ensure candidate deletion/purge generations are >= live ledger generations.
+	if ledger != nil {
+		if err := execSQL(conn, `
+			UPDATE store_meta
+			SET object_deletion_generation = MAX(object_deletion_generation, ?),
+			    scope_purge_generation     = MAX(scope_purge_generation, ?)
+			WHERE id = 1
+		`, ledger.ObjectDeletionGeneration, ledger.ScopePurgeGeneration); err != nil {
+			return 0, 0, 0, 0, err
+		}
+
+		// Merge live object_deletions + re-execute physical erasure so forgotten
+		// atoms/procedures/core_memberships & vectors NEVER resurrect!
+		for _, od := range ledger.ObjectDeletions {
+			var exactRevs []string
+			_ = json.Unmarshal([]byte(od.ExactRevisionIDsJSON), &exactRevs)
+			// Find suppression hashes belonging to this deletion in live ledger.
+			var candHashes []string
+			for _, sh := range ledger.SuppressionHashes {
+				if sh.TargetKind == od.TargetKind && sh.TargetID == od.TargetID {
+					candHashes = append(candHashes, sh.RefHash)
+				}
+			}
+			// Preserve monotonic unique deletion_generation cleanly (bump if candidate already used it for another target).
+			delGen := od.DeletionGeneration
+			conflictCnt, err := querySingleInt64(conn, `
+				SELECT COUNT(*) FROM object_deletions
+				WHERE deletion_generation = ? AND NOT (target_kind = ? AND target_id = ?)
+			`, delGen, od.TargetKind, od.TargetID)
+			if err != nil {
+				return 0, 0, 0, 0, err
+			}
+			if conflictCnt > 0 {
+				delGen, err = bumpObjectDeletionGeneration(conn)
+				if err != nil {
+					return 0, 0, 0, 0, err
+				}
+			}
+			_, err = applyObjectForgetInConn(conn, seq, delGen, od.PurgeJobID, od.RecordedAtUS, od.PayloadJSON, ForgetObjectRequest{
+				TargetKind: od.TargetKind,
+				TargetID:   od.TargetID,
+				PurgeJobID: od.PurgeJobID,
+				Guards: model.ObjectDeletionGuards{
+					SemanticKindHash:          od.SemanticKindHash,
+					CanonicalPayloadHash:      od.CanonicalPayloadHash,
+					ScopeIdentityHash:         od.ScopeIdentityHash,
+					SourceDerivationGuardHash: od.SourceDerivationGuardHash,
+				},
+				ExactRevisionIDs:              exactRevs,
+				CandidateSuppressionRefHashes: candHashes,
+				RecordedAtUS:                  od.RecordedAtUS,
+				PayloadJSON:                   od.PayloadJSON,
+			})
+			if err != nil {
+				return 0, 0, 0, 0, err
+			}
+			importedDels++
+		}
+
+		// Ensure all live suppression hashes are present in candidate.
+		for _, sh := range ledger.SuppressionHashes {
+			if err := execSQL(conn, `
+				INSERT INTO suppression_hashes (ref_hash, target_kind, target_id)
+				VALUES (?, ?, ?) ON CONFLICT(ref_hash) DO NOTHING
+			`, sh.RefHash, sh.TargetKind, sh.TargetID); err != nil {
+				return 0, 0, 0, 0, err
+			}
+		}
+
+		// Merge live scope_purges + physically erase full repository closures so
+		// purged repositories NEVER resurrect!
+		for _, sp := range ledger.ScopePurges {
+			purgeGen := sp.DeletionGeneration
+			conflictCnt, err := querySingleInt64(conn, `
+				SELECT COUNT(*) FROM scope_purges
+				WHERE deletion_generation = ? AND repository_id <> ?
+			`, purgeGen, sp.RepositoryID)
+			if err != nil {
+				return 0, 0, 0, 0, err
+			}
+			if conflictCnt > 0 {
+				purgeGen, err = bumpScopePurgeGeneration(conn)
+				if err != nil {
+					return 0, 0, 0, 0, err
+				}
+			}
+			_, err = applyRepositoryPurgeInConn(conn, seq, purgeGen, sp.RepositoryRevision, sp.PurgeJobID, sp.RecordedAtUS, sp.PayloadJSON, sp.RepositoryID)
+			if err != nil {
+				return 0, 0, 0, 0, err
+			}
+			importedPurges++
+		}
+	}
+
+	// Advance any pre-existing pending object_deletions or incomplete scope_purges inside backup itself.
+	pendingODs, err := listObjectDeletionsConn(conn)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	for _, od := range pendingODs {
+		if od.Phase == "pending" {
+			var exactRevs []string
+			_ = json.Unmarshal([]byte(od.ExactRevisionIDsJSON), &exactRevs)
+			if _, err := applyObjectForgetInConn(conn, seq, od.DeletionGeneration, od.PurgeJobID, od.RecordedAtUS, od.PayloadJSON, ForgetObjectRequest{
+				TargetKind: od.TargetKind,
+				TargetID:   od.TargetID,
+				PurgeJobID: od.PurgeJobID,
+				Guards: model.ObjectDeletionGuards{
+					SemanticKindHash:          od.SemanticKindHash,
+					CanonicalPayloadHash:      od.CanonicalPayloadHash,
+					ScopeIdentityHash:         od.ScopeIdentityHash,
+					SourceDerivationGuardHash: od.SourceDerivationGuardHash,
+				},
+				ExactRevisionIDs: exactRevs,
+				RecordedAtUS:     od.RecordedAtUS,
+				PayloadJSON:      od.PayloadJSON,
+			}); err != nil {
+				return 0, 0, 0, 0, err
+			}
+		}
+	}
+
+	// Reset all Leased jobs -> Queued (preserving attempt & backoff_until_us!).
+	if err := execSQL(conn, `
+		UPDATE jobs
+		SET state = 'queued', lease_until_us = NULL, updated_seq = ?
+		WHERE state = 'leased'
+	`, seq); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	resetJobs = int(conn.Changes())
+
+	// Transition ClaimedForBoundary recall needs -> PresentationUnknown
+	// (preserving already 'emitted' / 'host_presented' evidence!).
+	if err := execSQL(conn, `
+		UPDATE recall_needs
+		SET delivery_state = 'presentation_unknown', updated_seq = ?
+		WHERE delivery_state = 'claimed_for_boundary'
+	`, seq); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	downgradedRecall = int(conn.Changes())
+
+	// Also downgrade retrieval_claimed -> retrieval_unknown on restore.
+	if err := execSQL(conn, `
+		UPDATE recall_needs
+		SET agent_response = 'retrieval_unknown', updated_seq = ?
+		WHERE agent_response = 'retrieval_claimed'
+	`, seq); err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	// Commit transaction cleanly, then checkpoint WAL and tighten any sidecar permissions.
+	if err := conn.Exec(`COMMIT`); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	committed = true
+	if _, err := checkpointWALTruncate(conn); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if storeFD, fdErr := unix.Open(filepath.Dir(candDBPath), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0); fdErr == nil {
+		_, _ = tightenSidecars0600At(storeFD, uint32(os.Geteuid()))
+		_ = unix.Close(storeFD)
+	}
+	return importedDels, importedPurges, resetJobs, downgradedRecall, nil
+}
+
+func verifyActiveRestoredDB(dbPath string) error {
+	uri := (&url.URL{Scheme: "file", Path: dbPath, RawQuery: "immutable=1"}).String()
+	conn, err := sqlite3.OpenFlags(uri, sqlite3.OPEN_READONLY|sqlite3.OPEN_URI|sqlite3.OPEN_NOFOLLOW)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := fts5.Register(conn); err != nil {
+		return err
+	}
+	if err := validatePhysicalSchema(conn); err != nil {
+		return err
+	}
+	docsCnt, ftsCnt, ok, err := checkFTSParityConn(conn)
+	if err != nil || !ok {
+		return fmt.Errorf("%w: restored FTS parity docs=%d fts=%d err=%v", ErrStoreCorrupt, docsCnt, ftsCnt, err)
+	}
+	qc, err := queryPragmaText(conn, `PRAGMA quick_check`)
+	if err != nil || strings.ToLower(qc) != "ok" {
+		return fmt.Errorf("%w: restored quick_check=%q err=%v", ErrStoreCorrupt, qc, err)
+	}
+	return nil
+}
+
+func copyPrivateFileSynced(src, dst string) error {
+	fd, err := unix.Open(src, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	in := os.NewFile(uintptr(fd), src)
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := out.Chmod(0o600); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func copyOptionalPrivateSubtree(srcDir, dstDir string) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(srcDir, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("%w: %q is not a directory", ErrUnsafePath, srcDir)
+	}
+	if err := ensurePrivateDirPath(dstDir); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	for _, de := range entries {
+		sPath := filepath.Join(srcDir, de.Name())
+		dPath := filepath.Join(dstDir, de.Name())
+		var est unix.Stat_t
+		if err := unix.Lstat(sPath, &est); err != nil {
+			return err
+		}
+		switch est.Mode & unix.S_IFMT {
+		case unix.S_IFDIR:
+			if err := copyOptionalPrivateSubtree(sPath, dPath); err != nil {
+				return err
+			}
+		case unix.S_IFREG:
+			if err := copyPrivateFileSynced(sPath, dPath); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("%w: unsupported file type in %q", ErrUnsafePath, sPath)
+		}
+	}
+	return fsyncDirPath(dstDir)
+}
+
+func atomicReplaceConfigFile(cfgPath string, data []byte) error {
+	parent := filepath.Dir(cfgPath)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return err
+	}
+	u, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(parent, ".config-restore-"+u.String()+".tmp")
+	if err := writePrivateFileSynced(tmpPath, data); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, cfgPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Chmod(cfgPath, 0o600); err != nil {
+		return err
+	}
+	return fsyncDirPath(parent)
+}
+
+func isPathInsideDir(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
