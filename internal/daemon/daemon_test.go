@@ -2562,3 +2562,264 @@ func TestDaemonMaintenanceBarrierBlocksWatchOnceAndWebUICallbacksUnderRace(t *te
 		t.Fatalf("post-stress HealthStatus = (%q, %q, %v), want normal/%s", postMode, postHash, err, d.ConfigManager().Admit().HashHex())
 	}
 }
+
+func TestDaemonConfigIdempotencyValidationAndConflict(t *testing.T) {
+	ctx := context.Background()
+	env := newTestDaemonEnv(t, "")
+	d, _, _ := startTestDaemon(t, env, Options{})
+
+	cli, err := ipc.Connect(ctx, d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer cli.Close()
+
+	readResp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
+	if err != nil || readResp.ConfigDocument == nil {
+		t.Fatalf("ConfigRead: resp=%+v err=%v", readResp, err)
+	}
+	origFileHash := readResp.ConfigDocument.FileHash
+
+	srcA := fmt.Sprintf("config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"debug\"\n\n[llm]\nmax_concurrency = 3\n", env.dataDir)
+	srcB := fmt.Sprintf("config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"warn\"\n\n[llm]\nmax_concurrency = 4\n", env.dataDir)
+
+	// 1. Initial ConfigWrite succeeds and records action='config_write' with request fingerprint.
+	writeReqID := model.NewRequestID()
+	writeResp, err := cli.Call(ctx, writeReqID, ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           srcA,
+			ExpectedFileHash: origFileHash,
+		},
+	})
+	if err != nil || writeResp.ConfigReload == nil || writeResp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+		t.Fatalf("initial ConfigWrite: resp=%+v err=%v", writeResp, err)
+	}
+	appliedHash := writeResp.ConfigReload.ActiveHash
+
+	var (
+		storedAction  string
+		storedPayload persistedConfigReloadPayload
+	)
+	if err := d.Store().WithReadTx(ctx, func(rx *store.ReadTx) error {
+		stmt, _, err := rx.Conn().Prepare(`SELECT action, payload_json FROM governance_audit_events WHERE request_id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		stmt.BindText(1, writeReqID.String())
+		if !stmt.Step() {
+			return fmt.Errorf("missing audit row for %s", writeReqID)
+		}
+		storedAction = stmt.ColumnText(0)
+		return json.Unmarshal([]byte(stmt.ColumnText(1)), &storedPayload)
+	}); err != nil {
+		t.Fatalf("read config_write audit row: %v", err)
+	}
+	wantSrcSum := sha256.Sum256([]byte(srcA))
+	if storedAction != "config_write" ||
+		storedPayload.Operation != config.ReloadOperationWrite ||
+		storedPayload.SourceSHA256 != hex.EncodeToString(wantSrcSum[:]) ||
+		storedPayload.ExpectedFileHash != origFileHash ||
+		storedPayload.RequestFingerprint == "" {
+		t.Fatalf("unexpected persisted config_write audit: action=%q payload=%+v", storedAction, storedPayload)
+	}
+
+	// 2. Identical retry with same request_id + source + expected_file_hash replays applied
+	// even though on-disk config.toml now has a new raw SHA-256.
+	replayResp, err := cli.Call(ctx, writeReqID, ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           srcA,
+			ExpectedFileHash: origFileHash,
+		},
+	})
+	if err != nil || replayResp.ConfigReload == nil ||
+		replayResp.ConfigReload.Outcome != ipc.ConfigReloadApplied ||
+		replayResp.ConfigReload.ActiveHash != appliedHash {
+		t.Fatalf("identical ConfigWrite replay mismatch: resp=%+v err=%v", replayResp, err)
+	}
+
+	// 3. Reusing request_id with invalid TOML (even with bogus expected_file_hash) MUST fail with invalid_input.
+	_, err = cli.Call(ctx, writeReqID, ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           "broken = [",
+			ExpectedFileHash: strings.Repeat("0", 64),
+		},
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorInvalidInput {
+		t.Fatalf("expected invalid_input for invalid TOML reusing request_id, got %v", err)
+	}
+
+	// 4. Reusing request_id with malformed expected_file_hash MUST fail with invalid_input.
+	_, err = cli.Call(ctx, writeReqID, ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           srcA,
+			ExpectedFileHash: "not-a-hex64-digest",
+		},
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorInvalidInput {
+		t.Fatalf("expected invalid_input for malformed expected_file_hash reusing request_id, got %v", err)
+	}
+
+	// 5. Reusing request_id with different valid config body MUST fail with conflict.
+	_, err = cli.Call(ctx, writeReqID, ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           srcB,
+			ExpectedFileHash: origFileHash,
+		},
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
+		t.Fatalf("expected conflict for differing body reusing request_id, got %v", err)
+	}
+
+	// 6. Reusing request_id with different valid expected_file_hash MUST fail with conflict.
+	afterRead, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
+	if err != nil || afterRead.ConfigDocument == nil {
+		t.Fatalf("ConfigRead after write: resp=%+v err=%v", afterRead, err)
+	}
+	for _, otherHash := range []string{strings.Repeat("0", 64), afterRead.ConfigDocument.FileHash} {
+		_, err = cli.Call(ctx, writeReqID, ipc.Command{
+			Kind: ipc.CommandConfigWrite,
+			ConfigWrite: &ipc.ConfigWriteCommand{
+				Source:           srcA,
+				ExpectedFileHash: otherHash,
+			},
+		})
+		if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
+			t.Fatalf("expected conflict for differing expected_file_hash %q reusing request_id, got %v", otherHash, err)
+		}
+	}
+
+	// 7. Cross-operation collision: ConfigReload reusing ConfigWrite request_id MUST fail with conflict.
+	_, err = cli.Call(ctx, writeReqID, ipc.Command{Kind: ipc.CommandConfigReload})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
+		t.Fatalf("expected conflict when ConfigReload reuses ConfigWrite request_id, got %v", err)
+	}
+
+	// 8. ConfigReload commits action='config_reload', replays on ConfigReload, and conflicts on ConfigWrite.
+	reloadReqID := model.NewRequestID()
+	reloadResp, err := cli.Call(ctx, reloadReqID, ipc.Command{Kind: ipc.CommandConfigReload})
+	if err != nil || reloadResp.ConfigReload == nil || reloadResp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+		t.Fatalf("ConfigReload: resp=%+v err=%v", reloadResp, err)
+	}
+	reloadReplay, err := cli.Call(ctx, reloadReqID, ipc.Command{Kind: ipc.CommandConfigReload})
+	if err != nil || reloadReplay.ConfigReload == nil ||
+		reloadReplay.ConfigReload.Outcome != ipc.ConfigReloadApplied ||
+		reloadReplay.ConfigReload.ActiveHash != reloadResp.ConfigReload.ActiveHash {
+		t.Fatalf("ConfigReload replay mismatch: resp=%+v err=%v", reloadReplay, err)
+	}
+	_, err = cli.Call(ctx, reloadReqID, ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           srcB,
+			ExpectedFileHash: afterRead.ConfigDocument.FileHash,
+		},
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
+		t.Fatalf("expected conflict when ConfigWrite reuses ConfigReload request_id, got %v", err)
+	}
+	_, err = cli.Call(ctx, reloadReqID, ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           "broken = [",
+			ExpectedFileHash: afterRead.ConfigDocument.FileHash,
+		},
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorInvalidInput {
+		t.Fatalf("expected invalid_input when invalid ConfigWrite reuses ConfigReload request_id, got %v", err)
+	}
+
+	// 9. Backward compatibility: legacy config_reload audit row without fingerprint fields
+	// still replays for ConfigReload, but MUST return conflict for ConfigWrite.
+	legacyReqID := model.NewRequestID()
+	legacyPayload, err := json.Marshal(struct {
+		ActiveHash [32]byte             `json:"active_hash"`
+		Outcome    config.ReloadOutcome `json:"outcome"`
+	}{
+		ActiveHash: appliedHash,
+		Outcome:    config.ReloadOutcomeApplied,
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy payload: %v", err)
+	}
+	if err := d.Store().WithWriteTx(ctx, func(tx *store.Tx) error {
+		_, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
+			AuditID:      "audit:legacy-config-reload",
+			RequestID:    legacyReqID.String(),
+			Actor:        "cli_admin",
+			Action:       "config_reload",
+			TargetKind:   "config",
+			TargetID:     "config.toml",
+			OccurredAtUS: time.Now().UnixMicro(),
+			PayloadJSON:  string(legacyPayload),
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("insert legacy audit row: %v", err)
+	}
+	legacyReplay, err := cli.Call(ctx, legacyReqID, ipc.Command{Kind: ipc.CommandConfigReload})
+	if err != nil || legacyReplay.ConfigReload == nil ||
+		legacyReplay.ConfigReload.Outcome != ipc.ConfigReloadApplied ||
+		legacyReplay.ConfigReload.ActiveHash != appliedHash {
+		t.Fatalf("legacy ConfigReload replay failed: resp=%+v err=%v", legacyReplay, err)
+	}
+	_, err = cli.Call(ctx, legacyReqID, ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           srcB,
+			ExpectedFileHash: afterRead.ConfigDocument.FileHash,
+		},
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
+		t.Fatalf("expected conflict when ConfigWrite reuses legacy config_reload request_id, got %v", err)
+	}
+
+	// 10. Cross-subsystem request_id collision (non-config audit row) MUST fail with conflict
+	// before modifying config.toml.
+	otherActionReqID := model.NewRequestID()
+	if err := d.Store().WithWriteTx(ctx, func(tx *store.Tx) error {
+		_, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
+			AuditID:      "audit:other-subsystem-reqid",
+			RequestID:    otherActionReqID.String(),
+			Actor:        "cli_admin",
+			Action:       "trigger_deep_dream",
+			TargetKind:   "deep_dream",
+			TargetID:     "global",
+			OccurredAtUS: time.Now().UnixMicro(),
+			PayloadJSON:  `{"status":"queued"}`,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("insert other-action audit row: %v", err)
+	}
+	_, err = cli.Call(ctx, otherActionReqID, ipc.Command{
+		Kind: ipc.CommandConfigWrite,
+		ConfigWrite: &ipc.ConfigWriteCommand{
+			Source:           srcB,
+			ExpectedFileHash: afterRead.ConfigDocument.FileHash,
+		},
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
+		t.Fatalf("expected conflict when ConfigWrite reuses non-config request_id, got %v", err)
+	}
+	_, err = cli.Call(ctx, otherActionReqID, ipc.Command{Kind: ipc.CommandConfigReload})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
+		t.Fatalf("expected conflict when ConfigReload reuses non-config request_id, got %v", err)
+	}
+
+	// Verify config.toml and live active config were NEVER mutated by any invalid/conflicting request.
+	diskBytes, err := os.ReadFile(env.configPath)
+	if err != nil {
+		t.Fatalf("read config.toml: %v", err)
+	}
+	if string(diskBytes) != srcA {
+		t.Fatalf("config.toml mutated by rejected/conflicting requests:\ngot:\n%s\nwant:\n%s", string(diskBytes), srcA)
+	}
+	if d.ConfigManager().Admit().Hash() != appliedHash {
+		t.Fatalf("active config hash mutated after rejected/conflicting requests")
+	}
+}

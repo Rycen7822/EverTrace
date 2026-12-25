@@ -981,39 +981,101 @@ func configWatchRejectedKey(cfgPath string) string {
 }
 
 type persistedConfigReloadPayload struct {
-	ActiveHash  [32]byte             `json:"active_hash"`
-	PendingHash *[32]byte            `json:"pending_hash,omitempty"`
-	Outcome     config.ReloadOutcome `json:"outcome"`
+	ActiveHash         [32]byte               `json:"active_hash"`
+	PendingHash        *[32]byte              `json:"pending_hash,omitempty"`
+	Outcome            config.ReloadOutcome   `json:"outcome"`
+	Operation          config.ReloadOperation `json:"operation,omitempty"`
+	SourceSHA256       string                 `json:"source_sha256,omitempty"`
+	ExpectedFileHash   string                 `json:"expected_file_hash,omitempty"`
+	RequestFingerprint string                 `json:"request_fingerprint,omitempty"`
 }
 
-func (d *Daemon) replayConfigAudit(ctx context.Context, requestID string) (*config.ReloadResult, error) {
-	if requestID == "" {
+func configAuditPayloadMatchesRequest(
+	payload persistedConfigReloadPayload,
+	expectedOp config.ReloadOperation,
+	sourceSHA256, expectedFileHash, expectedFingerprint string,
+) bool {
+	switch expectedOp {
+	case config.ReloadOperationWrite:
+		return payload.Operation == config.ReloadOperationWrite &&
+			payload.SourceSHA256 != "" &&
+			payload.SourceSHA256 == sourceSHA256 &&
+			payload.ExpectedFileHash != "" &&
+			payload.ExpectedFileHash == expectedFileHash &&
+			payload.RequestFingerprint != "" &&
+			payload.RequestFingerprint == expectedFingerprint
+	case config.ReloadOperationReload:
+		// Backward compatibility: legacy config_reload audit rows written before request
+		// fingerprinting omitted operation/source_sha256/expected_file_hash/request_fingerprint.
+		if payload.Operation == "" && payload.RequestFingerprint == "" &&
+			payload.SourceSHA256 == "" && payload.ExpectedFileHash == "" {
+			return true
+		}
+		return payload.Operation == config.ReloadOperationReload &&
+			payload.SourceSHA256 == "" &&
+			payload.ExpectedFileHash == "" &&
+			payload.RequestFingerprint == expectedFingerprint
+	default:
+		return false
+	}
+}
+
+func (d *Daemon) replayConfigAudit(ctx context.Context, req config.ReloadRequest) (*config.ReloadResult, error) {
+	if req.RequestID == "" {
 		return nil, nil
 	}
+	expectedOp := req.Operation
+	if expectedOp == "" {
+		expectedOp = config.ReloadOperationReload
+	}
+	expectedAction := string(expectedOp)
+	expectedFingerprint := req.Fingerprint()
+
 	var (
-		found   bool
-		payload persistedConfigReloadPayload
+		found            bool
+		storedAction     string
+		storedTargetKind string
+		storedTargetID   string
+		rawPayload       string
 	)
 	err := d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		stmt, _, err := rx.Conn().Prepare(`
-			SELECT payload_json FROM governance_audit_events
-			WHERE request_id = ? AND action = 'config_reload'
+			SELECT action, target_kind, target_id, payload_json
+			FROM governance_audit_events
+			WHERE request_id = ?
 		`)
 		if err != nil {
 			return err
 		}
 		defer stmt.Close()
-		stmt.BindText(1, requestID)
+		stmt.BindText(1, req.RequestID)
 		if stmt.Step() {
-			if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &payload); err != nil {
-				return err
-			}
+			storedAction = stmt.ColumnText(0)
+			storedTargetKind = stmt.ColumnText(1)
+			storedTargetID = stmt.ColumnText(2)
+			rawPayload = stmt.ColumnText(3)
 			found = true
 		}
 		return stmt.Err()
 	})
 	if err != nil || !found {
 		return nil, err
+	}
+	if storedAction != expectedAction || storedTargetKind != "config" || storedTargetID != "config.toml" {
+		return nil, fmt.Errorf(
+			"%w: request_id %q already used for %s (%s/%s)",
+			config.ErrReloadConflict, req.RequestID, storedAction, storedTargetKind, storedTargetID,
+		)
+	}
+	var payload persistedConfigReloadPayload
+	if err := json.Unmarshal([]byte(rawPayload), &payload); err != nil {
+		return nil, err
+	}
+	if !configAuditPayloadMatchesRequest(payload, expectedOp, req.SourceSHA256, req.ExpectedFileHash, expectedFingerprint) {
+		return nil, fmt.Errorf(
+			"%w: request_id %q payload mismatch for %s",
+			config.ErrReloadConflict, req.RequestID, expectedAction,
+		)
 	}
 	return &config.ReloadResult{
 		ActiveHash:  payload.ActiveHash,
@@ -1064,10 +1126,27 @@ func (d *Daemon) commitConfigAudit(ctx context.Context, audit config.ReloadAudit
 			cp := audit.EffectiveConfigHash
 			pending = &cp
 		}
+		op := audit.Operation
+		if op == "" {
+			op = config.ReloadOperationReload
+		}
+		fingerprint := audit.RequestFingerprint
+		if fingerprint == "" {
+			fingerprint = (config.ReloadRequest{
+				RequestID:        audit.RequestID,
+				Operation:        op,
+				SourceSHA256:     audit.SourceSHA256,
+				ExpectedFileHash: audit.ExpectedFileHash,
+			}).Fingerprint()
+		}
 		resPayload, err := json.Marshal(persistedConfigReloadPayload{
-			ActiveHash:  activeHash,
-			PendingHash: pending,
-			Outcome:     audit.Outcome,
+			ActiveHash:         activeHash,
+			PendingHash:        pending,
+			Outcome:            audit.Outcome,
+			Operation:          op,
+			SourceSHA256:       audit.SourceSHA256,
+			ExpectedFileHash:   audit.ExpectedFileHash,
+			RequestFingerprint: fingerprint,
 		})
 		if err != nil {
 			return err
@@ -1080,7 +1159,7 @@ func (d *Daemon) commitConfigAudit(ctx context.Context, audit config.ReloadAudit
 			AuditID:      "audit:" + aid.String(),
 			RequestID:    audit.RequestID,
 			Actor:        actor,
-			Action:       "config_reload",
+			Action:       string(op),
 			TargetKind:   "config",
 			TargetID:     "config.toml",
 			OccurredAtUS: d.nowUS(),

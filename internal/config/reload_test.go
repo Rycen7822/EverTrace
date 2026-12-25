@@ -542,28 +542,52 @@ func TestManagerIdempotencyReplay(t *testing.T) {
 	ctx := context.Background()
 	_, cfgPath, initial := setupManagerFixture(t)
 
-	committed := make(map[string]ReloadResult)
+	type recordedEntry struct {
+		op          ReloadOperation
+		fingerprint string
+		res         ReloadResult
+	}
+	committed := make(map[string]recordedEntry)
 	var mu sync.Mutex
 	var commitCalls int
+	var replayCalls int
 
 	hooks := ManagerHooks{
-		ReplayAudit: func(_ context.Context, requestID string) (*ReloadResult, error) {
+		ReplayAudit: func(_ context.Context, req ReloadRequest) (*ReloadResult, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			if res, ok := committed[requestID]; ok {
-				cp := res
-				return &cp, nil
+			replayCalls++
+			entry, ok := committed[req.RequestID]
+			if !ok {
+				return nil, nil
 			}
-			return nil, nil
+			if entry.op != req.Operation || entry.fingerprint != req.Fingerprint() {
+				return nil, ErrReloadConflict
+			}
+			cp := entry.res
+			return &cp, nil
 		},
 		CommitAudit: func(_ context.Context, audit ReloadAudit) error {
 			mu.Lock()
 			defer mu.Unlock()
 			commitCalls++
 			if audit.RequestID != "" {
-				committed[audit.RequestID] = ReloadResult{
-					ActiveHash: audit.EffectiveConfigHash,
-					Outcome:    audit.Outcome,
+				var pending *[32]byte
+				active := audit.PreviousConfigHash
+				if audit.Outcome == ReloadOutcomeApplied {
+					active = audit.EffectiveConfigHash
+				} else if audit.Outcome == ReloadOutcomeRestartRequired {
+					cp := audit.EffectiveConfigHash
+					pending = &cp
+				}
+				committed[audit.RequestID] = recordedEntry{
+					op:          audit.Operation,
+					fingerprint: audit.RequestFingerprint,
+					res: ReloadResult{
+						ActiveHash:  active,
+						PendingHash: pending,
+						Outcome:     audit.Outcome,
+					},
 				}
 			}
 			return nil
@@ -575,17 +599,100 @@ func TestManagerIdempotencyReplay(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	const reqID = "01960000-0000-7000-8000-000000000099"
-	res1, err := mgr.ReloadWithRequestID(ctx, ReloadSourceCli, reqID)
+	// 1. config_reload idempotent replay skips second commit.
+	const reloadReqID = "01960000-0000-7000-8000-000000000099"
+	res1, err := mgr.ReloadWithRequestID(ctx, ReloadSourceCli, reloadReqID)
 	if err != nil || res1.Outcome != ReloadOutcomeApplied {
 		t.Fatalf("first reload failed: %+v %v", res1, err)
 	}
-	res2, err := mgr.ReloadWithRequestID(ctx, ReloadSourceCli, reqID)
+	res2, err := mgr.ReloadWithRequestID(ctx, ReloadSourceCli, reloadReqID)
 	if err != nil || res2.Outcome != res1.Outcome || res2.ActiveHash != res1.ActiveHash {
 		t.Fatalf("replayed reload mismatch: got %+v %v", res2, err)
 	}
 	if commitCalls != 1 {
 		t.Fatalf("expected idempotent replay to skip second commit, got %d commits", commitCalls)
+	}
+
+	// 2. config_write with fresh request_id commits with ReloadOperationWrite and replays identically
+	// even after the on-disk file hash has changed.
+	_, origFileHash, err := mgr.ReadEditable(ctx)
+	if err != nil {
+		t.Fatalf("ReadEditable: %v", err)
+	}
+	cfgA := initial.Config()
+	cfgA.Search.GetTokenBudget = 321
+	effA, err := NewEffectiveConfig(cfgA)
+	if err != nil {
+		t.Fatalf("NewEffectiveConfig A: %v", err)
+	}
+	srcA, err := effA.ToTOML()
+	if err != nil {
+		t.Fatalf("ToTOML A: %v", err)
+	}
+	cfgB := initial.Config()
+	cfgB.Search.GetTokenBudget = 654
+	effB, err := NewEffectiveConfig(cfgB)
+	if err != nil {
+		t.Fatalf("NewEffectiveConfig B: %v", err)
+	}
+	srcB, err := effB.ToTOML()
+	if err != nil {
+		t.Fatalf("ToTOML B: %v", err)
+	}
+
+	const writeReqID = "01960000-0000-7000-8000-000000000100"
+	w1, err := mgr.WriteOptimisticWithSource(ctx, srcA, origFileHash, ReloadSourceCli, writeReqID)
+	if err != nil || w1.Outcome != ReloadOutcomeApplied || w1.ActiveHash != effA.Hash() {
+		t.Fatalf("first WriteOptimisticWithSource failed: %+v %v", w1, err)
+	}
+	if commitCalls != 2 {
+		t.Fatalf("expected 2 commits after first write, got %d", commitCalls)
+	}
+	wReplay, err := mgr.WriteOptimisticWithSource(ctx, srcA, origFileHash, ReloadSourceCli, writeReqID)
+	if err != nil || wReplay.Outcome != w1.Outcome || wReplay.ActiveHash != w1.ActiveHash {
+		t.Fatalf("identical WriteOptimisticWithSource replay failed: %+v %v", wReplay, err)
+	}
+	if commitCalls != 2 {
+		t.Fatalf("expected identical write replay to skip commit, got %d", commitCalls)
+	}
+
+	// 3. Invalid TOML or malformed expected_file_hash MUST fail with ErrReloadInvalid BEFORE ReplayAudit.
+	beforeInvalidReplays := replayCalls
+	if _, err := mgr.WriteOptimisticWithSource(
+		ctx, "broken = [", strings.Repeat("0", 64), ReloadSourceCli, writeReqID,
+	); !errors.Is(err, ErrReloadInvalid) {
+		t.Fatalf("expected ErrReloadInvalid for invalid TOML reusing request_id, got %v", err)
+	}
+	for _, badHash := range []string{"", "not-a-hash", strings.Repeat("A", 64), strings.Repeat("0", 63)} {
+		if _, err := mgr.WriteOptimisticWithSource(ctx, srcA, badHash, ReloadSourceCli, writeReqID); !errors.Is(err, ErrReloadInvalid) {
+			t.Fatalf("expected ErrReloadInvalid for malformed expected_file_hash %q, got %v", badHash, err)
+		}
+	}
+	if replayCalls != beforeInvalidReplays {
+		t.Fatalf("ReplayAudit must not be called for invalid inputs: calls %d -> %d", beforeInvalidReplays, replayCalls)
+	}
+
+	// 4. Valid conflicting payloads (different body, different expected_file_hash) MUST fail with ErrReloadConflict.
+	if _, err := mgr.WriteOptimisticWithSource(ctx, srcB, origFileHash, ReloadSourceCli, writeReqID); !errors.Is(err, ErrReloadConflict) {
+		t.Fatalf("expected ErrReloadConflict for differing body reusing request_id, got %v", err)
+	}
+	if _, err := mgr.WriteOptimisticWithSource(ctx, srcA, strings.Repeat("0", 64), ReloadSourceCli, writeReqID); !errors.Is(err, ErrReloadConflict) {
+		t.Fatalf("expected ErrReloadConflict for differing expected_file_hash reusing request_id, got %v", err)
+	}
+
+	// 5. Cross-operation reuse (config_write <-> config_reload) MUST fail with ErrReloadConflict.
+	if _, err := mgr.ReloadWithRequestID(ctx, ReloadSourceCli, writeReqID); !errors.Is(err, ErrReloadConflict) {
+		t.Fatalf("expected ErrReloadConflict when config_reload reuses config_write request_id, got %v", err)
+	}
+	_, currentFileHash, err := mgr.ReadEditable(ctx)
+	if err != nil {
+		t.Fatalf("ReadEditable current: %v", err)
+	}
+	if _, err := mgr.WriteOptimisticWithSource(ctx, srcB, currentFileHash, ReloadSourceCli, reloadReqID); !errors.Is(err, ErrReloadConflict) {
+		t.Fatalf("expected ErrReloadConflict when config_write reuses config_reload request_id, got %v", err)
+	}
+	if mgr.Admit().Hash() != effA.Hash() {
+		t.Fatal("rejected/conflicting replay attempts mutated active config")
 	}
 }
 

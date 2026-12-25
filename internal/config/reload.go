@@ -51,6 +51,40 @@ const (
 	ReloadSourceWatcher ReloadSource = "watcher"
 )
 
+// ReloadOperation distinguishes configuration reload mutations for idempotency auditing.
+type ReloadOperation string
+
+const (
+	ReloadOperationReload ReloadOperation = "config_reload"
+	ReloadOperationWrite  ReloadOperation = "config_write"
+)
+
+// ReloadRequest identifies one idempotent configuration mutation request for audit replay
+// and conflict detection.
+type ReloadRequest struct {
+	RequestID        string
+	Operation        ReloadOperation
+	SourceSHA256     string
+	ExpectedFileHash string
+}
+
+// Fingerprint returns a deterministic SHA-256 hex digest over the operation kind,
+// exact source digest, and expected file hash.
+func (r ReloadRequest) Fingerprint() string {
+	op := r.Operation
+	if op == "" {
+		op = ReloadOperationReload
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte("evertrace.config_request.v1\x00"))
+	_, _ = h.Write([]byte(op))
+	_, _ = h.Write([]byte{'\x00'})
+	_, _ = h.Write([]byte(r.SourceSHA256))
+	_, _ = h.Write([]byte{'\x00'})
+	_, _ = h.Write([]byte(r.ExpectedFileHash))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // ReloadResult summarizes the active and pending hashes after a reload attempt.
 type ReloadResult struct {
 	ActiveHash  [32]byte
@@ -61,6 +95,10 @@ type ReloadResult struct {
 // ReloadAudit describes one configuration reload audit event passed to Manager hooks.
 type ReloadAudit struct {
 	RequestID           string
+	Operation           ReloadOperation `json:"Operation,omitempty"`
+	SourceSHA256        string          `json:"SourceSHA256,omitempty"`
+	ExpectedFileHash    string          `json:"ExpectedFileHash,omitempty"`
+	RequestFingerprint  string          `json:"RequestFingerprint,omitempty"`
 	ConfigVersion       uint32
 	EffectiveConfigHash [32]byte
 	PreviousConfigHash  [32]byte
@@ -76,8 +114,10 @@ type ReloadCallback func(cfg *EffectiveConfig)
 // ManagerHooks integrates Manager with runtime snapshot publication, audit persistence,
 // and idempotency replay without coupling internal/config to SQLite or HTTP.
 type ManagerHooks struct {
-	// ReplayAudit returns a previously committed ReloadResult for requestID, or (nil, nil) if none.
-	ReplayAudit func(ctx context.Context, requestID string) (*ReloadResult, error)
+	// ReplayAudit returns a previously committed ReloadResult when req matches an existing
+	// audit record (same RequestID, Operation, and request fingerprint), (nil, nil) if none,
+	// or ErrReloadConflict when RequestID was already committed for a different operation or payload.
+	ReplayAudit func(ctx context.Context, req ReloadRequest) (*ReloadResult, error)
 	// Prepare validates or pre-builds derived engine state before taking the admission write lock.
 	Prepare func(ctx context.Context, prev, next *EffectiveConfig) error
 	// PublishRuntime atomically publishes runtime snapshot updates while holding the admission write lock.
@@ -276,7 +316,7 @@ func (m *Manager) WatchOnce(ctx context.Context) (*ReloadResult, error) {
 	if observedEqual(m.observed, input) {
 		return nil, nil
 	}
-	res, err := m.reloadLocked(ctx, ReloadSourceWatcher, "")
+	res, err := m.reloadLocked(ctx, ReloadSourceWatcher, ReloadRequest{Operation: ReloadOperationReload})
 	if err != nil {
 		return nil, err
 	}
@@ -293,13 +333,17 @@ func (m *Manager) ReloadWithRequestID(ctx context.Context, source ReloadSource, 
 	m.serial.Lock()
 	defer m.serial.Unlock()
 
-	if replayed, err := m.replayedAudit(ctx, requestID); err != nil || replayed != nil {
+	req := ReloadRequest{
+		RequestID: requestID,
+		Operation: ReloadOperationReload,
+	}
+	if replayed, err := m.replayedAudit(ctx, req); err != nil || replayed != nil {
 		if err != nil {
 			return ReloadResult{}, err
 		}
 		return *replayed, nil
 	}
-	return m.reloadLocked(ctx, source, requestID)
+	return m.reloadLocked(ctx, source, req)
 }
 
 // ReadEditable reads the current config file (capped at 128 KiB) and returns its UTF-8 text
@@ -329,20 +373,27 @@ func (m *Manager) WriteOptimisticWithSource(
 	reloadSource ReloadSource,
 	requestID string,
 ) (ReloadResult, error) {
-	m.serial.Lock()
-	defer m.serial.Unlock()
-
-	if replayed, err := m.replayedAudit(ctx, requestID); err != nil || replayed != nil {
-		if err != nil {
-			return ReloadResult{}, err
-		}
-		return *replayed, nil
-	}
-	if len(source) > MaxEditableConfigBytes || !utf8.ValidString(source) {
+	if len(source) > MaxEditableConfigBytes || !utf8.ValidString(source) || !isLowerHex64(expectedRawFileSHA256) {
 		return ReloadResult{}, ErrReloadInvalid
 	}
 	if _, err := ParseTOML(source); err != nil {
 		return ReloadResult{}, ErrReloadInvalid
+	}
+
+	m.serial.Lock()
+	defer m.serial.Unlock()
+
+	req := ReloadRequest{
+		RequestID:        requestID,
+		Operation:        ReloadOperationWrite,
+		SourceSHA256:     rawFileSHA256Hex([]byte(source)),
+		ExpectedFileHash: expectedRawFileSHA256,
+	}
+	if replayed, err := m.replayedAudit(ctx, req); err != nil || replayed != nil {
+		if err != nil {
+			return ReloadResult{}, err
+		}
+		return *replayed, nil
 	}
 	previous, err := readConfinedConfig(ctx, m.configPath)
 	if err != nil {
@@ -418,17 +469,42 @@ func (m *Manager) WriteOptimisticWithSource(
 		_ = dir.Sync()
 		_ = dir.Close()
 	}
-	return m.reloadLocked(ctx, reloadSource, requestID)
+	return m.reloadLocked(ctx, reloadSource, req)
 }
 
-func (m *Manager) replayedAudit(ctx context.Context, requestID string) (*ReloadResult, error) {
-	if requestID == "" || m.hooks.ReplayAudit == nil {
+func (m *Manager) replayedAudit(ctx context.Context, req ReloadRequest) (*ReloadResult, error) {
+	if req.RequestID == "" || m.hooks.ReplayAudit == nil {
 		return nil, nil
 	}
-	return m.hooks.ReplayAudit(ctx, requestID)
+	return m.hooks.ReplayAudit(ctx, req)
 }
 
-func (m *Manager) reloadLocked(ctx context.Context, source ReloadSource, requestID string) (ReloadResult, error) {
+func newReloadAudit(
+	req ReloadRequest,
+	cfgVersion uint32,
+	effHash, prevHash [32]byte,
+	outcome ReloadOutcome,
+	source ReloadSource,
+) ReloadAudit {
+	audit := ReloadAudit{
+		RequestID:           req.RequestID,
+		Operation:           req.Operation,
+		SourceSHA256:        req.SourceSHA256,
+		ExpectedFileHash:    req.ExpectedFileHash,
+		ConfigVersion:       cfgVersion,
+		EffectiveConfigHash: effHash,
+		PreviousConfigHash:  prevHash,
+		Outcome:             outcome,
+		Source:              source,
+		Actor:               currentActor(),
+	}
+	if req.RequestID != "" {
+		audit.RequestFingerprint = req.Fingerprint()
+	}
+	return audit
+}
+
+func (m *Manager) reloadLocked(ctx context.Context, source ReloadSource, req ReloadRequest) (ReloadResult, error) {
 	m.stateMu.Lock()
 	old := m.active
 	m.pendingHash = nil
@@ -443,15 +519,14 @@ func (m *Manager) reloadLocked(ctx context.Context, source ReloadSource, request
 	}
 	if candidate == nil {
 		if m.hooks.CommitAudit != nil {
-			audit := ReloadAudit{
-				RequestID:           requestID,
-				ConfigVersion:       old.Config().ConfigVersion,
-				EffectiveConfigHash: old.Hash(),
-				PreviousConfigHash:  old.Hash(),
-				Outcome:             ReloadOutcomeRejected,
-				Source:              source,
-				Actor:               currentActor(),
-			}
+			audit := newReloadAudit(
+				req,
+				old.Config().ConfigVersion,
+				old.Hash(),
+				old.Hash(),
+				ReloadOutcomeRejected,
+				source,
+			)
 			if err := m.hooks.CommitAudit(ctx, audit); err != nil {
 				return ReloadResult{}, err
 			}
@@ -471,15 +546,14 @@ func (m *Manager) reloadLocked(ctx context.Context, source ReloadSource, request
 	if candidate.Config().Runtime.DataDir != old.Config().Runtime.DataDir {
 		candHash := candidate.Hash()
 		if m.hooks.CommitAudit != nil {
-			audit := ReloadAudit{
-				RequestID:           requestID,
-				ConfigVersion:       candidate.Config().ConfigVersion,
-				EffectiveConfigHash: candHash,
-				PreviousConfigHash:  old.Hash(),
-				Outcome:             ReloadOutcomeRestartRequired,
-				Source:              source,
-				Actor:               currentActor(),
-			}
+			audit := newReloadAudit(
+				req,
+				candidate.Config().ConfigVersion,
+				candHash,
+				old.Hash(),
+				ReloadOutcomeRestartRequired,
+				source,
+			)
 			if err := m.hooks.CommitAudit(ctx, audit); err != nil {
 				return ReloadResult{}, err
 			}
@@ -503,15 +577,14 @@ func (m *Manager) reloadLocked(ctx context.Context, source ReloadSource, request
 		}
 	}
 
-	appliedAudit := ReloadAudit{
-		RequestID:           requestID,
-		ConfigVersion:       candidate.Config().ConfigVersion,
-		EffectiveConfigHash: candidate.Hash(),
-		PreviousConfigHash:  old.Hash(),
-		Outcome:             ReloadOutcomeApplied,
-		Source:              source,
-		Actor:               currentActor(),
-	}
+	appliedAudit := newReloadAudit(
+		req,
+		candidate.Config().ConfigVersion,
+		candidate.Hash(),
+		old.Hash(),
+		ReloadOutcomeApplied,
+		source,
+	)
 
 	m.admission.Lock()
 	if m.beforeWriteLockReRead != nil {
@@ -552,6 +625,7 @@ func (m *Manager) reloadLocked(ctx context.Context, source ReloadSource, request
 				m.hooks.ApplyConfig(old)
 			}
 			rejectedAudit := ReloadAudit{
+				Operation:           req.Operation,
 				ConfigVersion:       candidate.Config().ConfigVersion,
 				EffectiveConfigHash: candidate.Hash(),
 				PreviousConfigHash:  old.Hash(),
@@ -624,6 +698,19 @@ func readConfinedConfig(ctx context.Context, path string) (*observedFile, error)
 func rawFileSHA256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func currentActor() string {
