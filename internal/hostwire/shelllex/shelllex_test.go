@@ -201,3 +201,87 @@ func TestProbeVsNotAdmittedVsMatchedWorktreeResolution(t *testing.T) {
 		t.Fatalf("overridden cwd + uncovered target = %+v, want Probe", overriddenCwd)
 	}
 }
+
+func TestRemoveEndOfOptionsCombinedFlagsAndEmptySemicolonSegments(t *testing.T) {
+	// BUG-027: `--` terminates rm options so dash-prefixed filenames are classified as targets.
+	for _, tc := range []struct {
+		cmd        string
+		targetPath string
+	}{
+		{"rm -- -f", "/repo/-f"},
+		{"rm -- -secret.txt", "/repo/-secret.txt"},
+		{"rm -fd -- -secret.txt", "/repo/-secret.txt"},
+	} {
+		res := classify(tc.cmd, tracked(tc.targetPath))
+		if res.DetectionStatus != codex.DetectionMatched ||
+			res.DestructiveClass != codex.ClassTrackedFileRemove ||
+			!slices.Equal(res.TargetPaths, []string{tc.targetPath}) {
+			t.Errorf("ClassifyBashCommand(%q) = %+v, want Matched([%s])", tc.cmd, res, tc.targetPath)
+		}
+		pre := shelllex.ClassifyBashPretoolCommand("fp", tc.cmd, "/repo", true, "/repo")
+		if pre.DetectionStatus != codex.DetectionMatched ||
+			pre.DestructiveClass != codex.ClassTrackedFileRemove ||
+			!slices.Equal(pre.TargetPaths, []string{tc.targetPath}) {
+			t.Errorf("ClassifyBashPretoolCommand(%q) = %+v, want Matched([%s])", tc.cmd, pre, tc.targetPath)
+		}
+	}
+
+	// BUG-033: Combined short flags without -r (and -v/--verbose) match non-recursive tracked file removal.
+	for _, cmd := range []string{
+		"rm -fd a.txt",
+		"rm -df a.txt",
+		"rm -fv a.txt",
+		"rm -vf a.txt",
+		"rm -fdv a.txt",
+		"rm --verbose a.txt",
+	} {
+		res := classify(cmd, tracked("/repo/a.txt"))
+		if res.DetectionStatus != codex.DetectionMatched ||
+			res.DestructiveClass != codex.ClassTrackedFileRemove ||
+			!slices.Equal(res.TargetPaths, []string{"/repo/a.txt"}) {
+			t.Errorf("ClassifyBashCommand(%q) = %+v, want Matched([/repo/a.txt])", cmd, res)
+		}
+	}
+	rmRFV := classify("rm -rfv src", tracked("/repo/src/lib.rs"))
+	if rmRFV.DetectionStatus != codex.DetectionMatched ||
+		rmRFV.DestructiveClass != codex.ClassTrackedFileRemove ||
+		!slices.Equal(rmRFV.TargetPaths, []string{"/repo/src/lib.rs"}) {
+		t.Fatalf("rm -rfv src = %+v, want Matched([/repo/src/lib.rs])", rmRFV)
+	}
+	if badOpt := classify("rm -z a.txt", tracked("/repo/a.txt")); badOpt.DetectionStatus != codex.DetectionUnsupported ||
+		badOpt.ReasonCode != "unsupported_remove_options" {
+		t.Fatalf("rm -z a.txt = %+v, want Unsupported(unsupported_remove_options)", badOpt)
+	}
+
+	// BUG-035: Whitespace-separated empty semicolon segments `; ;` must emit SegmentComplexShell.
+	for _, cmd := range []string{
+		"echo a ; ; git reset --hard",
+		"echo a ;\t; git reset --hard",
+		"echo a ; ;",
+		"; echo a",
+		";",
+	} {
+		segs := shelllex.SplitBashChain(cmd, "/repo")
+		hasComplex := slices.ContainsFunc(segs, func(s shelllex.Segment) bool {
+			return s.Kind == shelllex.SegmentComplexShell && s.Reason == "complex_shell"
+		})
+		if !hasComplex {
+			t.Errorf("SplitBashChain(%q) = %+v, want SegmentComplexShell(complex_shell)", cmd, segs)
+		}
+		res := classify(cmd)
+		if res.DetectionStatus != codex.DetectionUnknown || res.ReasonCode != "complex_shell" {
+			t.Errorf("ClassifyBashCommand(%q) = %+v, want Unknown(complex_shell)", cmd, res)
+		}
+	}
+
+	// Valid single trailing semicolon still parses cleanly without emitting SegmentComplexShell.
+	for _, cmd := range []string{"echo a;", "echo a ; "} {
+		segs := shelllex.SplitBashChain(cmd, "/repo")
+		if len(segs) != 1 || segs[0].Kind != shelllex.SegmentCommand || segs[0].Program != "echo" {
+			t.Errorf("SplitBashChain(%q) = %+v, want single echo SegmentCommand", cmd, segs)
+		}
+	}
+	if res := classify("rm a.rs ; ", tracked("/repo/a.rs")); res.DetectionStatus != codex.DetectionMatched {
+		t.Fatalf("rm a.rs ; = %+v, want Matched", res)
+	}
+}

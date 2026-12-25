@@ -490,13 +490,13 @@ func classifyRecursiveRM(
 			switch {
 			case arg == "--recursive":
 				recursive = true
-			case arg == "--force" || arg == "--dir":
+			case arg == "--force" || arg == "--dir" || arg == "--verbose":
 			case !strings.HasPrefix(arg, "--") && len(arg) > 1:
-				for _, ch := range arg[1:] {
-					switch ch {
+				for i := 1; i < len(arg); i++ {
+					switch arg[i] {
 					case 'r', 'R':
 						recursive = true
-					case 'f', 'd':
+					case 'f', 'd', 'v':
 					default:
 						return codex.UnsupportedClassification(fp, "unsupported_remove_options")
 					}
@@ -780,7 +780,7 @@ func lexRawSegments(command string) []rawSegment {
 			if i+1 < len(command) && command[i+1] == ';' {
 				return []rawSegment{{complexReason: "complex_shell"}}
 			}
-			lx.finishSegment(false)
+			lx.finishSegment(true)
 			lx.expectSegment = false
 			i++
 		case '&':

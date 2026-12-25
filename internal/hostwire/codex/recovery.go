@@ -187,8 +187,13 @@ func ClassifyCodexPretoolCandidate(payload, observedCwd string) DestructiveClass
 	prog, _ := programBasename(cmd.Program)
 	var protectedPaths []ProtectedPath
 	if prog == "rm" || prog == "unlink" || prog == "rmdir" {
+		endOfOpts := false
 		for _, arg := range cmd.Args {
-			if strings.HasPrefix(arg, "-") {
+			if !endOfOpts && arg == "--" {
+				endOfOpts = true
+				continue
+			}
+			if !endOfOpts && strings.HasPrefix(arg, "-") {
 				continue
 			}
 			if resolved, ok := ResolvePath(cmd.Cwd, arg); ok {
@@ -306,17 +311,20 @@ func classifyGit(input DestructiveCommandInput, fp string) DestructiveClassifica
 }
 
 func classifyRemove(input DestructiveCommandInput, fp string) DestructiveClassification {
-	for _, arg := range input.Args {
-		if strings.HasPrefix(arg, "-") &&
-			arg != "--" && arg != "-f" && arg != "--force" && arg != "-d" && arg != "--dir" {
-			return UnsupportedClassification(fp, "unsupported_remove_options")
-		}
-	}
+	endOfOpts := false
 	var rawTargets []string
 	for _, arg := range input.Args {
-		if !strings.HasPrefix(arg, "-") && arg != "--" {
-			rawTargets = append(rawTargets, arg)
+		if !endOfOpts && arg == "--" {
+			endOfOpts = true
+			continue
 		}
+		if !endOfOpts && strings.HasPrefix(arg, "-") {
+			if !isSupportedNonRecursiveRemoveOption(arg) {
+				return UnsupportedClassification(fp, "unsupported_remove_options")
+			}
+			continue
+		}
+		rawTargets = append(rawTargets, arg)
 	}
 	if len(rawTargets) == 0 {
 		return UnsupportedClassification(fp, "missing_file_target")
@@ -357,6 +365,24 @@ func classifyRemove(input DestructiveCommandInput, fp string) DestructiveClassif
 		targets = append(targets, target)
 	}
 	return MatchedClassification(fp, class, input.WorktreeRoot, targets, ScopeStandard)
+}
+
+func isSupportedNonRecursiveRemoveOption(arg string) bool {
+	switch arg {
+	case "--force", "--dir", "--verbose":
+		return true
+	}
+	if strings.HasPrefix(arg, "--") || len(arg) < 2 || arg[0] != '-' {
+		return false
+	}
+	for i := 1; i < len(arg); i++ {
+		switch arg[i] {
+		case 'f', 'd', 'v':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func classifyCleanScope(args []string) (UntrackedCaptureScope, bool) {
