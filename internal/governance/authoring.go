@@ -2,6 +2,8 @@ package governance
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"slices"
 	"strings"
 
@@ -71,6 +73,16 @@ type revAuthoringAuditPayload struct {
 	ProcKind           model.ProcedureKind `json:"proc_kind,omitempty"`
 	Title              string              `json:"title,omitempty"`
 	Text               string              `json:"text,omitempty"`
+	RequestDigest      string              `json:"request_digest,omitempty"`
+}
+
+func revAuthoringRequestDigest(v any) (string, error) {
+	raw, err := codec.MarshalCanonical(v)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // ReadCreationScope checks whether scope (Repository, Worktree, or non-terminal Task)
@@ -305,10 +317,27 @@ func (s *ReviewService) CreateAtom(ctx context.Context, req CreateAtomReq) (*Rev
 	if err := val.Validate(); err != nil {
 		return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "invalid_atom_proposal"}, nil
 	}
+	reqDigest, err := revAuthoringRequestDigest(struct {
+		Action  string            `json:"action"`
+		Scope   model.Scope       `json:"scope"`
+		Kind    HumanCreationKind `json:"kind"`
+		Content model.WebAtomEdit `json:"content"`
+	}{
+		Action:  "create_atom",
+		Scope:   req.Scope,
+		Kind:    req.Kind,
+		Content: content,
+	})
+	if err != nil {
+		return nil, err
+	}
 
 	return s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "create_atom", "atom",
 		func(saved revAuthoringAuditPayload) bool {
-			return saved.Scope == req.Scope && saved.AtomKind == req.Kind && saved.Text == content.Text
+			return saved.Scope == req.Scope &&
+				saved.AtomKind == req.Kind &&
+				saved.Text == content.Text &&
+				saved.RequestDigest == reqDigest
 		},
 		func(tx *store.Tx, propID model.RevisionProposalID) (*revAuthoredProposalStep, *ReviewActionResult, int64, string, error) {
 			ok, _, err := s.revCheckCreationScopeTx(ctx, tx, req.Scope)
@@ -354,7 +383,12 @@ func (s *ReviewService) CreateAtom(ctx context.Context, req CreateAtomReq) (*Rev
 					ProposalID:             &propID,
 					CheckDeletionAdmission: true,
 				},
-				audit: revAuthoringAuditPayload{Scope: req.Scope, AtomKind: req.Kind, Text: content.Text},
+				audit: revAuthoringAuditPayload{
+					Scope:         req.Scope,
+					AtomKind:      req.Kind,
+					Text:          content.Text,
+					RequestDigest: reqDigest,
+				},
 			}, nil, nowUS, auditID, nil
 		},
 	)
@@ -374,12 +408,27 @@ func (s *ReviewService) CorrectAtom(ctx context.Context, req CorrectAtomReq) (*R
 	}
 
 	content := revProtectWebAtomEdit(req.Content, s.deviceKey)
+	reqDigest, err := revAuthoringRequestDigest(struct {
+		Action         string            `json:"action"`
+		AtomID         string            `json:"atom_id"`
+		BaseRevisionID string            `json:"base_revision_id"`
+		Content        model.WebAtomEdit `json:"content"`
+	}{
+		Action:         "correct_atom",
+		AtomID:         req.AtomID.String(),
+		BaseRevisionID: req.BaseRevisionID.String(),
+		Content:        content,
+	})
+	if err != nil {
+		return nil, err
+	}
 
 	return s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "correct_atom", "atom",
 		func(saved revAuthoringAuditPayload) bool {
 			return saved.AtomID == req.AtomID.String() &&
 				saved.BaseRevisionID == req.BaseRevisionID.String() &&
-				saved.Text == content.Text
+				saved.Text == content.Text &&
+				saved.RequestDigest == reqDigest
 		},
 		func(tx *store.Tx, propID model.RevisionProposalID) (*revAuthoredProposalStep, *ReviewActionResult, int64, string, error) {
 			base, _, err := revGetCurrentAtom(tx, req.AtomID)
@@ -461,6 +510,7 @@ func (s *ReviewService) CorrectAtom(ctx context.Context, req CorrectAtomReq) (*R
 					AtomID:         base.AtomID.String(),
 					BaseRevisionID: base.RevisionID.String(),
 					Text:           content.Text,
+					RequestDigest:  reqDigest,
 				},
 				// Contract (§4.2 row 15 / webui-api §2.2): CorrectAtom records strong use in memory_vitality!
 				afterSubmit: func(tx *store.Tx, atUS int64) error {
@@ -487,19 +537,49 @@ func (s *ReviewService) CreateProcedureSeed(ctx context.Context, req CreateProce
 
 	title := strings.TrimSpace(revProtectString(req.Title, s.deviceKey))
 	desc := strings.TrimSpace(revProtectString(req.Description, s.deviceKey))
-	stage := strings.TrimSpace(revProtectString(req.Stage, s.deviceKey))
+	rawStage := strings.TrimSpace(revProtectString(req.Stage, s.deviceKey))
+	rawStages := revProtectStrings(req.Stages, s.deviceKey)
+	rawGoals := revProtectStrings(req.Goals, s.deviceKey)
+	rawExcludes := revProtectStrings(req.Excludes, s.deviceKey)
+
+	reqDigest, err := revAuthoringRequestDigest(struct {
+		Action       string                    `json:"action"`
+		RepositoryID string                    `json:"repository_id"`
+		Kind         model.ProcedureKind       `json:"kind"`
+		Title        string                    `json:"title"`
+		Description  string                    `json:"description"`
+		Stage        string                    `json:"stage"`
+		Goals        codec.NonNilSlice[string] `json:"goals"`
+		Excludes     codec.NonNilSlice[string] `json:"excludes"`
+		Stages       codec.NonNilSlice[string] `json:"stages"`
+	}{
+		Action:       "seed_procedure",
+		RepositoryID: req.RepositoryID.String(),
+		Kind:         req.Kind,
+		Title:        title,
+		Description:  desc,
+		Stage:        rawStage,
+		Goals:        codec.NonNilSlice[string](rawGoals),
+		Excludes:     codec.NonNilSlice[string](rawExcludes),
+		Stages:       codec.NonNilSlice[string](rawStages),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	stage := rawStage
 	if stage == "" {
 		stage = "implement"
 	}
-	stages := revProtectStrings(req.Stages, s.deviceKey)
+	stages := rawStages
 	if len(stages) == 0 {
 		stages = []string{"Review repository evidence and refine steps on next maintenance pass."}
 	}
-	goals := revProtectStrings(req.Goals, s.deviceKey)
+	goals := rawGoals
 	if len(goals) == 0 && title != "" {
 		goals = []string{title}
 	}
-	excludes := revProtectStrings(req.Excludes, s.deviceKey)
+	excludes := rawExcludes
 	if excludes == nil {
 		excludes = []string{}
 	}
@@ -550,7 +630,10 @@ func (s *ReviewService) CreateProcedureSeed(ctx context.Context, req CreateProce
 	repoScope := model.RepositoryScope(req.RepositoryID)
 	return s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "seed_procedure", "procedure",
 		func(saved revAuthoringAuditPayload) bool {
-			return saved.Scope == repoScope && saved.ProcKind == req.Kind && saved.Title == title
+			return saved.Scope == repoScope &&
+				saved.ProcKind == req.Kind &&
+				saved.Title == title &&
+				saved.RequestDigest == reqDigest
 		},
 		func(tx *store.Tx, propID model.RevisionProposalID) (*revAuthoredProposalStep, *ReviewActionResult, int64, string, error) {
 			ok, _, err := s.revCheckCreationScopeTx(ctx, tx, repoScope)
@@ -586,7 +669,12 @@ func (s *ReviewService) CreateProcedureSeed(ctx context.Context, req CreateProce
 					ProposalID:             &propID,
 					CheckDeletionAdmission: true,
 				},
-				audit: revAuthoringAuditPayload{Scope: repoScope, ProcKind: req.Kind, Title: title},
+				audit: revAuthoringAuditPayload{
+					Scope:         repoScope,
+					ProcKind:      req.Kind,
+					Title:         title,
+					RequestDigest: reqDigest,
+				},
 			}, nil, nowUS, auditID, nil
 		},
 	)

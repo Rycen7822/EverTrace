@@ -401,3 +401,146 @@ func TestAuthoringS04SecretRedaction(t *testing.T) {
 	}
 	assertNoSecretLeaksInStore(t, ctx, env.store, canaries)
 }
+
+func TestAuthoringIdempotencyStrictPayloadComparison(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	assertIdempConflict := func(label string, res *ReviewActionResult, err error) {
+		t.Helper()
+		if err != nil || res == nil || res.Status != ReviewStatusConflict || res.Reason != "idempotency_conflict" {
+			t.Fatalf("%s: expected idempotency_conflict, got res=%+v err=%v", label, res, err)
+		}
+	}
+
+	// 1. CreateAtom: mutating Subject, Predicate, or Object with same RequestID must return idempotency_conflict.
+	objA := "obj-a"
+	objB := "obj-b"
+	createReq := CreateAtomReq{
+		RequestID: model.NewRequestID(),
+		Scope:     env.repoScope(),
+		Kind:      HumanCreateConstraint,
+		Content: model.WebAtomEdit{
+			Text:      "Canonical constraint text.",
+			Subject:   "subj-x",
+			Predicate: "requires",
+			Object:    &objA,
+		},
+	}
+	res, err := env.svc.CreateAtom(ctx, createReq)
+	if err != nil || res.Status != ReviewStatusApplied {
+		t.Fatalf("CreateAtom failed: res=%+v err=%v", res, err)
+	}
+	if replay, err := env.svc.CreateAtom(ctx, createReq); err != nil || replay.Status != ReviewStatusNoDelta {
+		t.Fatalf("CreateAtom exact replay expected NoDelta, got %+v err=%v", replay, err)
+	}
+
+	diffSubj := createReq
+	diffSubj.Content.Subject = "different-subj-x"
+	r, err := env.svc.CreateAtom(ctx, diffSubj)
+	assertIdempConflict("CreateAtom.Subject", r, err)
+
+	diffPred := createReq
+	diffPred.Content.Predicate = "forbids"
+	r, err = env.svc.CreateAtom(ctx, diffPred)
+	assertIdempConflict("CreateAtom.Predicate", r, err)
+
+	diffObjVal := createReq
+	diffObjVal.Content.Object = &objB
+	r, err = env.svc.CreateAtom(ctx, diffObjVal)
+	assertIdempConflict("CreateAtom.ObjectValue", r, err)
+
+	diffObjNil := createReq
+	diffObjNil.Content.Object = nil
+	r, err = env.svc.CreateAtom(ctx, diffObjNil)
+	assertIdempConflict("CreateAtom.ObjectNil", r, err)
+
+	// 2. CorrectAtom: mutating Subject, Predicate, or Object with same RequestID must return idempotency_conflict.
+	obs := revTestObs(0xf9)
+	baseAtom, _ := env.submitAndAcceptAtom(
+		env.atomDraft(model.AtomKindFact, env.repoScope(), "db", "uses", "Uses WAL.", obs),
+	)
+	corrReq := CorrectAtomReq{
+		RequestID:      model.NewRequestID(),
+		AtomID:         baseAtom.AtomID,
+		BaseRevisionID: baseAtom.RevisionID,
+		Content: model.WebAtomEdit{
+			Text:      "Uses SQLite WAL mode.",
+			Subject:   "db-orig",
+			Predicate: "uses",
+			Object:    &objA,
+		},
+	}
+	corrRes, err := env.svc.CorrectAtom(ctx, corrReq)
+	if err != nil || corrRes.Status != ReviewStatusApplied {
+		t.Fatalf("CorrectAtom failed: %+v err=%v", corrRes, err)
+	}
+	if replay, err := env.svc.CorrectAtom(ctx, corrReq); err != nil || replay.Status != ReviewStatusNoDelta {
+		t.Fatalf("CorrectAtom exact replay expected NoDelta, got %+v err=%v", replay, err)
+	}
+
+	cSubj := corrReq
+	cSubj.Content.Subject = "db-different"
+	r, err = env.svc.CorrectAtom(ctx, cSubj)
+	assertIdempConflict("CorrectAtom.Subject", r, err)
+
+	cPred := corrReq
+	cPred.Content.Predicate = "requires"
+	r, err = env.svc.CorrectAtom(ctx, cPred)
+	assertIdempConflict("CorrectAtom.Predicate", r, err)
+
+	cObj := corrReq
+	cObj.Content.Object = &objB
+	r, err = env.svc.CorrectAtom(ctx, cObj)
+	assertIdempConflict("CorrectAtom.Object", r, err)
+
+	cObjNil := corrReq
+	cObjNil.Content.Object = nil
+	r, err = env.svc.CorrectAtom(ctx, cObjNil)
+	assertIdempConflict("CorrectAtom.ObjectNil", r, err)
+
+	// 3. CreateProcedureSeed: mutating Description, Stage, Goals, Excludes, or Stages must return idempotency_conflict.
+	seedReq := CreateProcedureSeedReq{
+		RequestID:    model.NewRequestID(),
+		RepositoryID: env.repoID,
+		Kind:         model.ProcedureKindWorkflow,
+		Title:        "Release runbook",
+		Description:  "Original description",
+		Stage:        "verify",
+		Goals:        []string{"Ship clean release"},
+		Excludes:     []string{"Dirty tree"},
+		Stages:       []string{"Run vet", "Run race tests"},
+	}
+	seedRes, err := env.svc.CreateProcedureSeed(ctx, seedReq)
+	if err != nil || seedRes.Status != ReviewStatusApplied {
+		t.Fatalf("CreateProcedureSeed failed: %+v err=%v", seedRes, err)
+	}
+	if replay, err := env.svc.CreateProcedureSeed(ctx, seedReq); err != nil || replay.Status != ReviewStatusNoDelta {
+		t.Fatalf("CreateProcedureSeed exact replay expected NoDelta, got %+v err=%v", replay, err)
+	}
+
+	sDesc := seedReq
+	sDesc.Description = "Mutated description"
+	r, err = env.svc.CreateProcedureSeed(ctx, sDesc)
+	assertIdempConflict("CreateProcedureSeed.Description", r, err)
+
+	sStage := seedReq
+	sStage.Stage = "implement"
+	r, err = env.svc.CreateProcedureSeed(ctx, sStage)
+	assertIdempConflict("CreateProcedureSeed.Stage", r, err)
+
+	sGoals := seedReq
+	sGoals.Goals = []string{"Different goal"}
+	r, err = env.svc.CreateProcedureSeed(ctx, sGoals)
+	assertIdempConflict("CreateProcedureSeed.Goals", r, err)
+
+	sExcl := seedReq
+	sExcl.Excludes = []string{"Different exclude"}
+	r, err = env.svc.CreateProcedureSeed(ctx, sExcl)
+	assertIdempConflict("CreateProcedureSeed.Excludes", r, err)
+
+	sStages := seedReq
+	sStages.Stages = []string{"Run vet", "Skip tests"}
+	r, err = env.svc.CreateProcedureSeed(ctx, sStages)
+	assertIdempConflict("CreateProcedureSeed.Stages", r, err)
+}
