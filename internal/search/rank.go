@@ -2,12 +2,14 @@ package search
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"time"
 
 	"evertrace/internal/model"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 // VitalitySearchMode selects whether dormant memories are hidden or targeted.
@@ -643,6 +645,11 @@ func (p *ProductionSearch) SearchWithEmbedding(
 
 	meta, err := rx.GetStoreMeta()
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, context.Canceled) ||
+			errors.Is(err, sqlite3.INTERRUPT) {
+			return nil, err
+		}
 		return nil, ErrStore
 	}
 	projectionFrontier := meta.SeqCounter

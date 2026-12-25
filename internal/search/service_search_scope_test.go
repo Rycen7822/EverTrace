@@ -874,3 +874,118 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 		t.Fatalf("WithReadTx closure assertions: %v", err)
 	}
 }
+
+type interruptOnDeadlineAuth struct {
+	inner            DefaultReadAuthorizer
+	interruptPhase1  bool
+	interruptPhase3  bool
+	waitParentCancel bool
+}
+
+func (a *interruptOnDeadlineAuth) BlockedRepositories(
+	ctx context.Context,
+	rx *store.ReadTx,
+	repoIDs []model.RepositoryID,
+) (map[model.RepositoryID]struct{}, error) {
+	if a.interruptPhase1 || a.waitParentCancel {
+		<-ctx.Done()
+		// Execute a SQLite statement on the interrupted connection so ncruces
+		// returns raw sqlite3.INTERRUPT (exercising search-side defense-in-depth).
+		if err := rx.Conn().Exec(`SELECT 1`); err != nil {
+			return nil, err
+		}
+		return nil, ctx.Err()
+	}
+	return a.inner.BlockedRepositories(ctx, rx, repoIDs)
+}
+
+func (a *interruptOnDeadlineAuth) AuthorizeCandidates(
+	ctx context.Context,
+	rx *store.ReadTx,
+	repoCtx *model.RepositoryID,
+	candidates []SearchCandidate,
+) ([]SearchCandidate, map[string]struct{}, error) {
+	if a.interruptPhase3 {
+		<-ctx.Done()
+		if err := rx.Conn().Exec(`SELECT 1`); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, ctx.Err()
+	}
+	return a.inner.AuthorizeCandidates(ctx, rx, repoCtx, candidates)
+}
+
+func (a *interruptOnDeadlineAuth) AuthorizeObject(
+	ctx context.Context,
+	rx *store.ReadTx,
+	repoCtx *model.RepositoryID,
+	objectKind, objectID, revisionID string,
+	docRepoID *string,
+) (bool, error) {
+	return a.inner.AuthorizeObject(ctx, rx, repoCtx, objectKind, objectID, revisionID, docRepoID)
+}
+
+// TestServiceSearchExpiredInternalDeadlineReturnsPartial verifies R2-BUG-053 (#989):
+// when the internal readCtx (Phase 1) or r1Ctx (Phase 3) DeadlineOverride expires
+// mid-query (even when SQLite surfaces raw sqlite3.INTERRUPT), Service.Search
+// returns (StatusPartial / "search_deadline_exhausted", nil) instead of an error,
+// while explicit parent ctx cancellation still returns an error.
+func TestServiceSearchExpiredInternalDeadlineReturnsPartial(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+	repoID := model.NewRepositoryID()
+	seedRepo(t, st, repoID, false, false)
+
+	rStr := repoID.String()
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		doc := makeSearchDoc(model.NewRevisionID().String(), "atom_revision",
+			"deadline_interrupt_canary payload", &rStr, nil)
+		_, err := tx.UpsertSearchDoc(doc)
+		return err
+	}); err != nil {
+		t.Fatalf("seed deadline doc: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		auth ReadAuthorizer
+	}{
+		{"phase1_readCtx_sqlite_interrupt", &interruptOnDeadlineAuth{interruptPhase1: true}},
+		{"phase3_r1Ctx_sqlite_interrupt", &interruptOnDeadlineAuth{interruptPhase3: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &Service{Store: st, Authorizer: tc.auth}
+			res, err := svc.Search(ctx, SearchRequest{
+				RequestID:        model.NewRequestID().String(),
+				Workspace:        repoID.String(),
+				Input:            "deadline_interrupt_canary",
+				DeadlineOverride: 15 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("expected graceful StatusPartial, got error: %v", err)
+			}
+			if res.Status != StatusPartial || res.Completeness != CompletenessPartial ||
+				!slices.Contains(res.Warnings, "search_deadline_exhausted") {
+				t.Fatalf("expected StatusPartial/search_deadline_exhausted, got %+v", res)
+			}
+		})
+	}
+
+	t.Run("parent_ctx_cancel_still_returns_error", func(t *testing.T) {
+		pCtx, cancel := context.WithCancel(ctx)
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+		svc := &Service{Store: st, Authorizer: &interruptOnDeadlineAuth{waitParentCancel: true}}
+		res, err := svc.Search(pCtx, SearchRequest{
+			RequestID:        model.NewRequestID().String(),
+			Workspace:        repoID.String(),
+			Input:            "deadline_interrupt_canary",
+			DeadlineOverride: 5 * time.Second,
+		})
+		if err == nil {
+			t.Fatalf("expected error on explicit parent ctx cancel, got res=%+v", res)
+		}
+	})
+}

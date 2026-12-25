@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"evertrace/internal/model"
 	"evertrace/internal/security"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 // Service orchestrates EverTrace's hybrid Search, @due Recall, Get, and
@@ -320,10 +322,13 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		}
 		return nil
 	})
+	readCtxErr := readCtx.Err()
 	cancelRead()
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+		if isSearchDeadlineErr(ctx, readCtxErr, err) {
+			return emptySearchResult(
+				req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted",
+			), nil
 		}
 		return nil, err
 	}
@@ -420,10 +425,13 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		}
 		return nil
 	})
+	r1CtxErr := r1Ctx.Err()
 	cancelR1()
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+		if isSearchDeadlineErr(ctx, r1CtxErr, err) {
+			return emptySearchResult(
+				req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted",
+			), nil
 		}
 		return nil, err
 	}
@@ -1318,7 +1326,7 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 		suppEngine.Clock = s.clock()
 		suppEngine.ProcedureRevisions = map[string]struct{}{}
 		suppCtx, cancelSupp := context.WithTimeout(ctx, 250*time.Millisecond)
-		_ = s.Store.WithReadTx(suppCtx, func(rx *store.ReadTx) error {
+		suppErr := s.Store.WithReadTx(suppCtx, func(rx *store.ReadTx) error {
 			supp, sErr := LoadCurrentSuppression(rx)
 			if sErr != nil {
 				completeness = CompletenessPartial
@@ -1369,7 +1377,14 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 			warnings = append(warnings, sortedSetKeys(found.DegradedReasons)...)
 			return nil
 		})
+		suppCtxErr := suppCtx.Err()
 		cancelSupp()
+		if suppErr != nil || (ctx.Err() == nil && errors.Is(suppCtxErr, context.DeadlineExceeded)) {
+			completeness = CompletenessPartial
+			if !slices.Contains(warnings, "recall_supplement_unavailable") {
+				warnings = append(warnings, "recall_supplement_unavailable")
+			}
+		}
 	}
 
 	// Phase 2 ledger commit: Returned.
@@ -2539,6 +2554,19 @@ func formatScopeLabel(ws WorkspaceSpec, anchor QueryAnchor) string {
 		return anchor.TaskID.String()
 	}
 	return "@active"
+}
+
+func isSearchDeadlineErr(parentCtx context.Context, phaseCtxErr, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDeadlineExhausted) {
+		return true
+	}
+	if parentCtx != nil && parentCtx.Err() != nil {
+		return false
+	}
+	return errors.Is(phaseCtxErr, context.DeadlineExceeded) || errors.Is(err, sqlite3.INTERRUPT)
 }
 
 func emptySearchResult(requestID string, status ServiceStatus, scope string, comp RetrievalCompleteness, warnings ...string) *SearchResult {
