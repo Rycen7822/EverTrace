@@ -598,6 +598,7 @@ type SourceCatalogQuery struct {
 	AfterCursor      string // composite "{updated_at_us}:{source_key}"
 	IncludeSubagents bool
 	ImportedOnly     bool
+	UnassignedOnly   bool
 	SessionID        string // exact match (overrides subagent hiding)
 	SourceInstanceID string // exact match (overrides subagent hiding)
 	SessionIDPrefix  string // >= 4 chars prefix match
@@ -654,6 +655,9 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 	}
 	if q.ImportedOnly {
 		conds = append(conds, `s.body_state IN ('imported', 'partial')`)
+	}
+	if q.UnassignedOnly {
+		conds = append(conds, `s.resolved_repository_id IS NULL AND s.resolved_worktree_id IS NULL`)
 	}
 	if q.SessionID != "" {
 		conds = append(conds, `s.session_id = ?`)
@@ -793,6 +797,17 @@ type SourceArchiveRevisionCursor struct {
 	SourceRevision string
 }
 
+// CountSourceArchiveRevisions returns the exact number of retained source archive
+// revisions (source_watermarks rows) for sourceInstanceID.
+func (r *ReadTx) CountSourceArchiveRevisions(sourceInstanceID string) (int64, error) {
+	if sourceInstanceID == "" {
+		return 0, fmt.Errorf("%w: empty source_instance_id", ErrInvalidInput)
+	}
+	return querySingleInt64(r.conn,
+		`SELECT COUNT(*) FROM source_watermarks WHERE source_instance_id = ?`,
+		sourceInstanceID)
+}
+
 // ListSourceArchiveRevisions (Query #9): ordered by
 // (is_current DESC, admission_seq DESC, source_sequence DESC, source_revision DESC).
 func (r *ReadTx) ListSourceArchiveRevisions(
@@ -803,6 +818,9 @@ func (r *ReadTx) ListSourceArchiveRevisions(
 ) ([]SourceArchiveRevisionItem, bool, error) {
 	if sourceInstanceID == "" {
 		return nil, false, fmt.Errorf("%w: empty source_instance_id", ErrInvalidInput)
+	}
+	if after != nil && after.SourceRevision == "" {
+		return nil, false, fmt.Errorf("%w: empty source_archive revision cursor", ErrInvalidInput)
 	}
 	if limit <= 0 {
 		limit = 64
@@ -1011,15 +1029,9 @@ type SourceArchiveRecordsQuery struct {
 	Limit            int
 }
 
-// ListSourceArchiveRecords (Query #10): ordered by (source_sequence ASC, source_receipt_id ASC)
-// with optional [FromSequence, UntilSequence) bounds.
-func (r *ReadTx) ListSourceArchiveRecords(q SourceArchiveRecordsQuery) ([]SourceRecord, bool, error) {
+func buildSourceArchiveRecordsWhere(q SourceArchiveRecordsQuery) ([]string, []any, error) {
 	if q.SourceInstanceID == "" || q.SourceRevision == "" {
-		return nil, false, fmt.Errorf("%w: source_archive records require source_instance_id and source_revision", ErrInvalidInput)
-	}
-	limit := q.Limit
-	if limit <= 0 {
-		limit = 100
+		return nil, nil, fmt.Errorf("%w: source_archive records require source_instance_id and source_revision", ErrInvalidInput)
 	}
 	conds := []string{
 		`sr.source_instance_id = ?`,
@@ -1035,7 +1047,36 @@ func (r *ReadTx) ListSourceArchiveRecords(q SourceArchiveRecordsQuery) ([]Source
 		conds = append(conds, `sr.source_sequence < ?`)
 		args = append(args, *q.UntilSequence)
 	}
+	return conds, args, nil
+}
+
+// CountSourceArchiveRecords returns the exact number of visible source_records
+// matching q's source_instance_id, source_revision, and [FromSequence, UntilSequence) bounds.
+func (r *ReadTx) CountSourceArchiveRecords(q SourceArchiveRecordsQuery) (int64, error) {
+	conds, args, err := buildSourceArchiveRecordsWhere(q)
+	if err != nil {
+		return 0, err
+	}
+	return querySingleInt64(r.conn,
+		`SELECT COUNT(*) FROM source_records sr WHERE `+strings.Join(conds, ` AND `),
+		args...)
+}
+
+// ListSourceArchiveRecords (Query #10): ordered by (source_sequence ASC, source_receipt_id ASC)
+// with optional [FromSequence, UntilSequence) bounds.
+func (r *ReadTx) ListSourceArchiveRecords(q SourceArchiveRecordsQuery) ([]SourceRecord, bool, error) {
+	conds, args, err := buildSourceArchiveRecordsWhere(q)
+	if err != nil {
+		return nil, false, err
+	}
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 100
+	}
 	if q.After != nil {
+		if q.After.SourceReceiptID == "" {
+			return nil, false, fmt.Errorf("%w: empty source_archive record cursor", ErrInvalidInput)
+		}
 		conds = append(conds, `(sr.source_sequence > ? OR (sr.source_sequence = ? AND sr.source_receipt_id > ?))`)
 		args = append(args, q.After.SourceSequence, q.After.SourceSequence, q.After.SourceReceiptID)
 	}

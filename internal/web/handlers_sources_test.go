@@ -402,3 +402,521 @@ func TestSessionEpisodesWebUISuppressesForgottenObservations(t *testing.T) {
 		t.Errorf("sibling page 2 leaked forgotten episode")
 	}
 }
+
+// TestSourceCatalogUnassignedOnlyPaginationAndExactCount covers BUG-011:
+// unassigned_only must filter inside SQL WHERE before COUNT and LIMIT so newer
+// assigned sessions cannot push unassigned sessions off page 1 or inflate matching_count.
+func TestSourceCatalogUnassignedOnlyPaginationAndExactCount(t *testing.T) {
+	env := newTestEnv(t, nil)
+	seedRepoAndWorktree(t, env.store, filepath.Join(env.dir, "AssignedRepo"))
+
+	ctx := context.Background()
+	repoStr := testRepoID
+	revHex := strings.Repeat("a", 64)
+	assignedInst := "session-rollout:sess-assigned-newest:live"
+	unassignedInst1 := "session-rollout:sess-unassigned-1:live"
+	unassignedInst2 := "session-rollout:sess-unassigned-2:live"
+	assignedTitle := "ASSIGNED_NEWEST_SESSION"
+	unassignedTitle1 := "UNASSIGNED_SESSION_ONE"
+	unassignedTitle2 := "UNASSIGNED_SESSION_TWO"
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		for _, sess := range []store.Session{
+			{
+				SourceKey: assignedInst, SessionID: "sess-assigned-newest",
+				SourceInstanceID: &assignedInst, Revision: 1,
+				SourcePath: filepath.Join(env.dir, "a.jsonl"), SourceFormat: "codex_session_jsonl",
+				SourceRevision: revHex, SourceFingerprint: revHex, Title: &assignedTitle,
+				MetadataState: "indexed", BodyState: "imported",
+				WorkspaceResolutionKind: "repository", ResolvedRepositoryID: &repoStr,
+				UpdatedAtUS: 3_000_000, MetadataJSON: "{}",
+			},
+			{
+				SourceKey: unassignedInst1, SessionID: "sess-unassigned-1",
+				SourceInstanceID: &unassignedInst1, Revision: 1,
+				SourcePath: filepath.Join(env.dir, "u1.jsonl"), SourceFormat: "codex_session_jsonl",
+				SourceRevision: revHex, SourceFingerprint: revHex, Title: &unassignedTitle1,
+				MetadataState: "indexed", BodyState: "not_imported",
+				WorkspaceResolutionKind: "unresolved",
+				UpdatedAtUS:             2_000_000, MetadataJSON: "{}",
+			},
+			{
+				SourceKey: unassignedInst2, SessionID: "sess-unassigned-2",
+				SourceInstanceID: &unassignedInst2, Revision: 1,
+				SourcePath: filepath.Join(env.dir, "u2.jsonl"), SourceFormat: "codex_session_jsonl",
+				SourceRevision: revHex, SourceFingerprint: revHex, Title: &unassignedTitle2,
+				MetadataState: "indexed", BodyState: "not_imported",
+				WorkspaceResolutionKind: "unresolved",
+				UpdatedAtUS:             1_000_000, MetadataJSON: "{}",
+			},
+		} {
+			if err := tx.UpsertSession(sess); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed catalog sessions: %v", err)
+	}
+
+	cookie, csrf := env.login()
+
+	// Page 1 with unassigned_only=true and limit=1 must return UNASSIGNED_SESSION_ONE (not 0 items!) and exact matching_count="2".
+	c1, r1, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind":  "source_catalog",
+		"query": map[string]any{"unassigned_only": true},
+		"limit": 1,
+	})
+	if c1 != 200 {
+		t.Fatalf("source_catalog unassigned page 1 failed: %d %v", c1, r1)
+	}
+	if r1["count"] != float64(1) || r1["matching_count"] != "2" || r1["next_cursor"] == nil {
+		t.Fatalf("unassigned page 1 mismatch: count=%v matching=%v next=%v", r1["count"], r1["matching_count"], r1["next_cursor"])
+	}
+	html1, _ := r1["html"].(string)
+	if !strings.Contains(html1, unassignedTitle1) || strings.Contains(html1, assignedTitle) {
+		t.Fatalf("unassigned page 1 html mismatch:\n%s", html1)
+	}
+
+	// Page 2 advances cleanly to UNASSIGNED_SESSION_TWO and terminates.
+	c2, r2, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind":  "source_catalog",
+		"query": map[string]any{"unassigned_only": true},
+		"after": r1["next_cursor"],
+		"limit": 1,
+	})
+	if c2 != 200 {
+		t.Fatalf("source_catalog unassigned page 2 failed: %d %v", c2, r2)
+	}
+	if r2["count"] != float64(1) || r2["matching_count"] != "2" || r2["next_cursor"] != nil {
+		t.Fatalf("unassigned page 2 mismatch: count=%v matching=%v next=%v", r2["count"], r2["matching_count"], r2["next_cursor"])
+	}
+	html2, _ := r2["html"].(string)
+	if !strings.Contains(html2, unassignedTitle2) || strings.Contains(html2, assignedTitle) {
+		t.Fatalf("unassigned page 2 html mismatch:\n%s", html2)
+	}
+
+	// selection.kind="unassigned" also applies SQL unassigned filter.
+	cSel, rSel, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind":  "source_catalog",
+		"query": map[string]any{"selection": map[string]any{"kind": "unassigned"}},
+		"limit": 1,
+	})
+	if cSel != 200 || rSel["count"] != float64(1) || rSel["matching_count"] != "2" {
+		t.Fatalf("selection.kind=unassigned mismatch: code=%d count=%v matching=%v", cSel, rSel["count"], rSel["matching_count"])
+	}
+}
+
+// TestRevisionsSourcesAndArchiveRevisionsPagination covers BUG-014:
+// handleReadRevisions, handleReadSourceArchive(kind="revisions"), and handleReadSources
+// must parse and apply the after cursor so pagination advances deterministically and terminates.
+func TestRevisionsSourcesAndArchiveRevisionsPagination(t *testing.T) {
+	env := newTestEnv(t, nil)
+	seedRepoAndWorktree(t, env.store, filepath.Join(env.dir, "PagRepo"))
+
+	ctx := context.Background()
+	repoStr := testRepoID
+	const (
+		atomID = "atom:01960000-0000-7000-8000-000000000410"
+		rev1   = "01960000-0000-7000-8000-000000000411"
+		rev2   = "01960000-0000-7000-8000-000000000412"
+		rev3   = "01960000-0000-7000-8000-000000000413"
+		instID = "session-rollout:sess-arc-revs:live"
+	)
+	obs1 := "obs:" + strings.Repeat("1", 64)
+	obs2 := "obs:" + strings.Repeat("2", 64)
+	relTarget := "atom:01960000-0000-7000-8000-000000000499"
+	arcRevCur := strings.Repeat("c", 64)
+	arcRevMid := strings.Repeat("b", 64)
+	arcRevOld := strings.Repeat("a", 64)
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		// Seed 3 revisions of the same atom with strictly increasing UpdatedSeq.
+		for idx, spec := range []struct {
+			revID     string
+			seq       int64
+			isCurrent bool
+		}{
+			{rev1, 10, false},
+			{rev2, 20, false},
+			{rev3, 30, true},
+		} {
+			a := sampleAtom(atomID, spec.revID, "sub", "revision text", model.RepositoryScope(testRepoID))
+			a.EvidenceRefs = codec.NonNilSlice[string]{}
+			a.SourceObservationRefs = codec.NonNilSlice[model.SourceObservationID]{
+				model.SourceObservationID(obs1),
+				model.SourceObservationID(obs2),
+			}
+			raw, err := codec.MarshalCanonical(a)
+			if err != nil {
+				return err
+			}
+			if err := tx.UpsertAtom(store.Atom{
+				RevisionID:      spec.revID,
+				AtomID:          atomID,
+				IsCurrent:       spec.isCurrent,
+				Kind:            "claim",
+				ScopeKind:       "repository",
+				RepositoryID:    &repoStr,
+				LifecycleStatus: "active",
+				EpistemicStatus: "unverified",
+				Authority:       "agent_inferred",
+				Subject:         "sub",
+				Predicate:       "pred",
+				Text:            "revision text",
+				CreatedAtUS:     int64(1000 + idx),
+				OccurredAtUS:    int64(1000 + idx),
+				IngestedAtUS:    int64(1000 + idx),
+				UpdatedSeq:      spec.seq,
+				PayloadJSON:     string(raw),
+			}); err != nil {
+				return err
+			}
+		}
+		// Add an outgoing relation on rev3 so handleReadSources has 3 distinct direct links
+		// (2 source observations + 1 outgoing relation), verifying relation scan isn't truncated by limit=1.
+		if err := tx.UpsertRelation(store.Relation{
+			RelationKind: "supports",
+			SourceID:     rev3,
+			TargetID:     relTarget,
+			UpdatedSeq:   31,
+		}); err != nil {
+			return err
+		}
+
+		// Seed session + 3 source_watermarks for source_archive kind="revisions" pagination.
+		instCopy := instID
+		if err := tx.UpsertSession(store.Session{
+			SourceKey: instID, SessionID: "sess-arc-revs", SourceInstanceID: &instCopy,
+			Revision: 1, SourcePath: filepath.Join(env.dir, "revs.jsonl"),
+			SourceFormat: "codex_session_jsonl", SourceRevision: arcRevCur, SourceFingerprint: arcRevCur,
+			MetadataState: "indexed", BodyState: "imported",
+			WorkspaceResolutionKind: "repository", ResolvedRepositoryID: &repoStr,
+			UpdatedAtUS: 1000, MetadataJSON: "{}",
+		}); err != nil {
+			return err
+		}
+		for _, wm := range []store.SourceWatermark{
+			{SourceInstanceID: instID, SourceRevision: arcRevCur, AdmissionSeq: 1, SourceSequence: 10},
+			{SourceInstanceID: instID, SourceRevision: arcRevMid, AdmissionSeq: 5, SourceSequence: 50},
+			{SourceInstanceID: instID, SourceRevision: arcRevOld, AdmissionSeq: 2, SourceSequence: 20},
+		} {
+			if err := tx.UpsertSourceWatermark(wm); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed pagination fixtures: %v", err)
+	}
+
+	cookie, csrf := env.login()
+
+	// 1. /api/read kind="revisions" with limit=1 across 3 revisions -> rev3, rev2, rev1 then nil cursor.
+	wantRevs := []string{rev3, rev2, rev1}
+	var after any
+	frontier := "0"
+	for i, wantRev := range wantRevs {
+		c, r, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+			"kind":      "revisions",
+			"reference": atomID,
+			"revision":  rev3,
+			"frontier":  frontier,
+			"after":     after,
+			"limit":     1,
+		})
+		if c != 200 {
+			t.Fatalf("revisions page %d failed: %d %v", i+1, c, r)
+		}
+		if r["matching_count"] != "3" {
+			t.Fatalf("revisions page %d matching_count=%v, want 3", i+1, r["matching_count"])
+		}
+		h, _ := r["html"].(string)
+		if !strings.Contains(h, `data-revision="`+wantRev+`"`) {
+			t.Fatalf("revisions page %d missing %s:\n%s", i+1, wantRev, h)
+		}
+		for j, other := range wantRevs {
+			if j != i && strings.Contains(h, `data-revision="`+other+`"`) {
+				t.Fatalf("revisions page %d unexpectedly contained %s:\n%s", i+1, other, h)
+			}
+		}
+		if i < len(wantRevs)-1 {
+			if r["next_cursor"] == nil {
+				t.Fatalf("revisions page %d expected non-nil next_cursor", i+1)
+			}
+			after = r["next_cursor"]
+			frontier = r["frontier"].(string)
+		} else if r["next_cursor"] != nil {
+			t.Fatalf("revisions final page expected nil next_cursor, got %v", r["next_cursor"])
+		}
+	}
+	// Invalid cursor rejected with 400; future frontier returns conflict.
+	if cBad, _, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind": "revisions", "reference": atomID, "revision": rev3, "frontier": "0", "after": "{bad", "limit": 1,
+	}); cBad != 400 {
+		t.Fatalf("revisions invalid cursor expected 400, got %d", cBad)
+	}
+	if cConf, rConf, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind": "revisions", "reference": atomID, "revision": rev3, "frontier": "999999999", "limit": 1,
+	}); cConf != 200 || rConf["conflict"] != true {
+		t.Fatalf("revisions future frontier expected conflict=true, got %d %v", cConf, rConf)
+	}
+
+	// 2. /api/read kind="source_archive" (query.kind="revisions") with limit=1 across 3 revisions.
+	wantArcRevs := []string{arcRevCur, arcRevMid, arcRevOld}
+	after = nil
+	for i, wantArcRev := range wantArcRevs {
+		c, r, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+			"kind": "source_archive",
+			"query": map[string]any{
+				"kind":               "revisions",
+				"source_instance_id": instID,
+			},
+			"after": after,
+			"limit": 1,
+		})
+		if c != 200 {
+			t.Fatalf("source_archive revisions page %d failed: %d %v", i+1, c, r)
+		}
+		if r["matching_count"] != "3" {
+			t.Fatalf("source_archive revisions page %d matching_count=%v, want 3", i+1, r["matching_count"])
+		}
+		basis, _ := r["count_basis"].(map[string]any)
+		if basis["unit"] != "archive_revision" || basis["accuracy"] != "exact" {
+			t.Fatalf("source_archive revisions count_basis mismatch: %v", basis)
+		}
+		h, _ := r["html"].(string)
+		if !strings.Contains(h, `data-archive-total-pages="3"`) {
+			t.Fatalf("source_archive revisions page %d missing data-archive-total-pages=3:\n%s", i+1, h)
+		}
+		if !strings.Contains(h, `data-archive-revision="`+wantArcRev+`"`) {
+			t.Fatalf("source_archive revisions page %d missing %s:\n%s", i+1, wantArcRev, h)
+		}
+		if i < len(wantArcRevs)-1 {
+			if r["next_cursor"] == nil {
+				t.Fatalf("source_archive revisions page %d expected non-nil next_cursor", i+1)
+			}
+			after = r["next_cursor"]
+		} else if r["next_cursor"] != nil {
+			t.Fatalf("source_archive revisions final page expected nil next_cursor, got %v", r["next_cursor"])
+		}
+	}
+
+	// 3. /api/read kind="sources" with limit=1 across 3 direct links -> advances and terminates cleanly.
+	wantLinks := []string{obs1, obs2, relTarget}
+	after = nil
+	frontier = "0"
+	for i, wantLink := range wantLinks {
+		c, r, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+			"kind":      "sources",
+			"reference": atomID,
+			"revision":  rev3,
+			"frontier":  frontier,
+			"after":     after,
+			"limit":     1,
+		})
+		if c != 200 {
+			t.Fatalf("sources page %d failed: %d %v", i+1, c, r)
+		}
+		if r["matching_count"] != "3" {
+			t.Fatalf("sources page %d matching_count=%v, want 3", i+1, r["matching_count"])
+		}
+		h, _ := r["html"].(string)
+		if !strings.Contains(h, `data-link-key="`+wantLink+`"`) {
+			t.Fatalf("sources page %d missing link %s:\n%s", i+1, wantLink, h)
+		}
+		if i < len(wantLinks)-1 {
+			if r["next_cursor"] == nil {
+				t.Fatalf("sources page %d expected non-nil next_cursor", i+1)
+			}
+			after = r["next_cursor"]
+			frontier = r["frontier"].(string)
+		} else if r["next_cursor"] != nil {
+			t.Fatalf("sources final page expected nil next_cursor, got %v", r["next_cursor"])
+		}
+	}
+	if cBad, _, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind": "sources", "reference": atomID, "revision": rev3, "frontier": "0", "after": "{bad", "limit": 1,
+	}); cBad != 400 {
+		t.Fatalf("sources invalid cursor expected 400, got %d", cBad)
+	}
+}
+
+// TestSessionEpisodesEnforcesExpectedFrontierOnPage1 covers BUG-015:
+// session_episodes must return {"conflict": true} when expected_frontier > current frontier
+// even on page 1 (after == nil).
+func TestSessionEpisodesEnforcesExpectedFrontierOnPage1(t *testing.T) {
+	env := newTestEnv(t, nil)
+	seedRepoAndWorktree(t, env.store, filepath.Join(env.dir, "EpFrontierRepo"))
+	cookie, csrf := env.login()
+
+	// Page 1 (after == nil) with impossible future expected_frontier must return conflict=true.
+	cFuture, rFuture, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind":              "session_episodes",
+		"session_id":        "sess-any",
+		"after":             nil,
+		"expected_frontier": "999999999",
+		"limit":             12,
+	})
+	if cFuture != 200 || rFuture["conflict"] != true {
+		t.Fatalf("session_episodes page 1 future expected_frontier expected conflict=true, got %d %v", cFuture, rFuture)
+	}
+
+	// Page 1 with expected_frontier <= current frontier succeeds normally.
+	cOK, rOK, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind":              "session_episodes",
+		"session_id":        "sess-any",
+		"after":             nil,
+		"expected_frontier": "0",
+		"limit":             12,
+	})
+	if cOK != 200 || rOK["conflict"] != nil || rOK["state"] != "ready" {
+		t.Fatalf("session_episodes page 1 valid expected_frontier failed: %d %v", cOK, rOK)
+	}
+}
+
+// TestSourceArchiveRecordsMatchingCountAndTotalPages covers BUG-016:
+// source_archive(kind="records") must return exact SQL matching_count (not sliced len(rows))
+// and accurate TotalPages (not hardcoded 2) across full and sequence-filtered queries.
+func TestSourceArchiveRecordsMatchingCountAndTotalPages(t *testing.T) {
+	env := newTestEnv(t, nil)
+	seedRepoAndWorktree(t, env.store, filepath.Join(env.dir, "ArcRecRepo"))
+
+	ctx := context.Background()
+	repoStr := testRepoID
+	instID := "session-rollout:sess-arc-recs:live"
+	srcRev := strings.Repeat("d", 64)
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		instCopy := instID
+		if err := tx.UpsertSession(store.Session{
+			SourceKey: instID, SessionID: "sess-arc-recs", SourceInstanceID: &instCopy,
+			Revision: 1, SourcePath: filepath.Join(env.dir, "recs.jsonl"),
+			SourceFormat: "codex_session_jsonl", SourceRevision: srcRev, SourceFingerprint: srcRev,
+			MetadataState: "indexed", BodyState: "imported",
+			WorkspaceResolutionKind: "repository", ResolvedRepositoryID: &repoStr,
+			UpdatedAtUS: 1000, MetadataJSON: "{}",
+		}); err != nil {
+			return err
+		}
+		for seq := int64(1); seq <= 5; seq++ {
+			txt := `{"type":"message","role":"user","content":"turn message"}`
+			if err := tx.UpsertSourceRecord(store.SourceRecord{
+				SourceObservationID:  "obs:" + strings.Repeat("0", 63) + string(rune('0'+seq)),
+				SourceReceiptID:      "src:" + strings.Repeat("0", 63) + string(rune('0'+seq)),
+				SourceInstanceID:     instID,
+				SourceRevision:       srcRev,
+				SourceRecordIdentity: "rec-" + string(rune('0'+seq)),
+				SourceSessionRef:     "sess-arc-recs",
+				SourceKind:           "codex_session_jsonl",
+				ObservationRole:      "message",
+				ArchiveMode:          "exact",
+				SourceSequence:       seq,
+				CasRef:               "cas:" + string(rune('0'+seq)),
+				ProtectedLength:      int64(len(txt)),
+				OriginalLength:       int64(len(txt)),
+				EventTimeUS:          1_700_000_000_000_000 + seq*1000,
+				RecordedAtUS:         1_700_000_000_000_000 + seq*1000,
+				RepositoryID:         &repoStr,
+				SurfaceText:          &txt,
+				ReceiptJSON:          `{}`,
+				ObservationJSON:      `{"source_role":"user"}`,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed archive records: %v", err)
+	}
+
+	cookie, csrf := env.login()
+
+	// 5 records with limit=2 -> 3 pages, every page reports exact matching_count="5" and data-archive-total-pages="3".
+	var after any
+	var page1Cursor any
+	for pageNum := 1; pageNum <= 3; pageNum++ {
+		c, r, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+			"kind": "source_archive",
+			"query": map[string]any{
+				"kind":               "records",
+				"source_instance_id": instID,
+				"source_revision":    srcRev,
+			},
+			"after": after,
+			"limit": 2,
+		})
+		if c != 200 {
+			t.Fatalf("archive records page %d failed: %d %v", pageNum, c, r)
+		}
+		if r["matching_count"] != "5" {
+			t.Fatalf("archive records page %d matching_count=%v, want 5", pageNum, r["matching_count"])
+		}
+		h, _ := r["html"].(string)
+		if !strings.Contains(h, `data-archive-total-pages="3"`) || !strings.Contains(h, "共 5 条记录") {
+			t.Fatalf("archive records page %d missing total pages=3 / count=5:\n%s", pageNum, h)
+		}
+		if pageNum < 3 {
+			if r["next_cursor"] == nil {
+				t.Fatalf("archive records page %d expected non-nil next_cursor", pageNum)
+			}
+			if pageNum == 1 {
+				page1Cursor = r["next_cursor"]
+			}
+			after = r["next_cursor"]
+		} else if r["next_cursor"] != nil {
+			t.Fatalf("archive records final page expected nil next_cursor, got %v", r["next_cursor"])
+		}
+	}
+
+	// Reusing page 1 cursor under a different sequence filter must be rejected with 400.
+	if cMismatch, _, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind": "source_archive",
+		"query": map[string]any{
+			"kind":               "records",
+			"source_instance_id": instID,
+			"source_revision":    srcRev,
+			"from_sequence":      "2",
+			"until_sequence":     "4",
+		},
+		"after": page1Cursor,
+		"limit": 1,
+	}); cMismatch != 400 {
+		t.Fatalf("expected 400 when reusing unfiltered archive cursor on filtered query, got %d", cMismatch)
+	}
+
+	// Sequence range [2, 4) has 2 records; with limit=1, page 1 reports matching_count="2", next_cursor!=nil, total-pages="2".
+	cR1, rR1, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind": "source_archive",
+		"query": map[string]any{
+			"kind":               "records",
+			"source_instance_id": instID,
+			"source_revision":    srcRev,
+			"from_sequence":      "2",
+			"until_sequence":     "4",
+		},
+		"limit": 1,
+	})
+	if cR1 != 200 || rR1["matching_count"] != "2" || rR1["next_cursor"] == nil {
+		t.Fatalf("filtered archive page 1 mismatch: code=%d matching=%v next=%v", cR1, rR1["matching_count"], rR1["next_cursor"])
+	}
+	if !strings.Contains(rR1["html"].(string), `data-archive-total-pages="2"`) {
+		t.Fatalf("filtered archive page 1 missing data-archive-total-pages=2")
+	}
+
+	cR2, rR2, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind": "source_archive",
+		"query": map[string]any{
+			"kind":               "records",
+			"source_instance_id": instID,
+			"source_revision":    srcRev,
+			"from_sequence":      "2",
+			"until_sequence":     "4",
+		},
+		"after": rR1["next_cursor"],
+		"limit": 1,
+	})
+	if cR2 != 200 || rR2["matching_count"] != "2" || rR2["next_cursor"] != nil {
+		t.Fatalf("filtered archive page 2 mismatch: code=%d matching=%v next=%v", cR2, rR2["matching_count"], rR2["next_cursor"])
+	}
+}
