@@ -1,0 +1,77 @@
+{{- if .Job}}
+{{- $job := .Job}}
+<div class="detail-title">
+  <div class="badges">
+    <span class="status-pill status-pill-{{.Status.StateTone}}">{{.Status.StateLabel}}</span>
+    <span class="badge">后台任务</span>
+  </div>
+  <h2>{{zhEnum $job.Kind}}</h2>
+  <div class="job-id-row">
+    <code class="inline-code" title="{{$job.JobID}}">{{$job.JobID}}</code>
+    <button type="button" class="button button-sm" data-copy-text="{{$job.JobID}}">复制任务 ID</button>
+  </div>
+</div>
+<section>
+  <h3>任务概览</h3>
+  <dl class="observation-facts">
+    <dt>当前状态</dt><dd>{{.Status.DetailStateLabel}}</dd>
+    <dt>创建时间</dt><dd>{{if .CreatedLabel}}{{.CreatedLabel}}{{else}}未记录{{end}}</dd>
+    <dt>完成说明</dt><dd>{{if $job.TerminalReason}}{{zhEnum $job.TerminalReason}}{{else}}执行中或尚未结束{{end}}</dd>
+    <dt>{{if eq $job.Kind "session_import_v1"}}已处理批次{{else}}尝试次数{{end}}</dt><dd>{{$job.Attempt}}</dd>
+    <dt>使用模型</dt><dd>{{if $job.ModelID}}{{$job.ModelID}}{{else}}未调用大模型{{end}}</dd>
+    {{- if $job.BackoffUntilUS}}
+    <dt>下次重试</dt>
+    <dd title="{{$job.BackoffUntilUS}}">{{localTime $job.BackoffUntilUS}}</dd>
+    {{- end}}
+  </dl>
+  <details class="compact-meta">
+    <summary>调度技术详情</summary>
+    <dl class="observation-facts">
+      <dt>任务类型标识</dt><dd><code class="inline-code">{{$job.Kind}}</code></dd>
+      <dt>结果引用</dt><dd>{{if $job.TerminalResultRef}}{{$job.TerminalResultRef}}{{else}}无{{end}}</dd>
+      <dt>目标版本</dt><dd>{{$job.TargetRevision}}</dd>
+      <dt>位置 / 代次</dt><dd>{{$job.TargetWatermark}} / {{$job.TargetGeneration}}</dd>
+      <dt>租约截至</dt>
+      <dd title="{{if $job.LeaseUntilUS}}{{$job.LeaseUntilUS}}{{end}}">
+        {{- if $job.LeaseUntilUS}}{{localTime $job.LeaseUntilUS}}{{else}}无{{end -}}
+      </dd>
+      <dt>算法版本</dt><dd>v{{$job.AlgorithmRevision}}</dd>
+    </dl>
+  </details>
+</section>
+{{- with .Result}}
+{{- if eq .Kind "backup"}}
+<section>
+  <h3>备份结果</h3>
+  <dl class="observation-facts">
+    <dt>校验方式</dt><dd>{{if .VerifyJob}}已完成独立校验{{else}}发布前已自动校验{{end}}</dd>
+    <dt>备份水位</dt><dd>#{{.Backup.Frontier}}</dd>
+    <dt>备份文件与大小</dt>
+    <dd>{{.Backup.FileCount}} 个文件 · {{humanBytes .Backup.TotalBytes}}</dd>
+    <dt>空间预检</dt>
+    <dd>需 {{humanBytes .Backup.RequiredSpaceBytes}} / 当时可用 {{humanBytes .Backup.AvailableSpaceBytesAtPreflight}}</dd>
+  </dl>
+  <details class="compact-meta">
+    <summary>原始备份元数据</summary>
+    <pre>{{pretty .RawSummary}}</pre>
+  </details>
+</section>
+{{- else if eq .Kind "gc"}}
+<section>
+  <h3>清理结果</h3>
+  <p>
+    共扫描 {{.GC.ExaminedFiles}} 个文件，标记 {{.GC.MarkedCandidates}} 个候选，
+    实际回收 {{.GC.DeletedCount}} 个文件（释放 {{humanBytes .GC.DeletedBytes}}），
+    跳过未知文件 {{.GC.UnknownCount}} 个。
+  </p>
+  <details class="compact-meta"><summary>清理水位与校验明细</summary><pre>{{pretty .RawSummary}}</pre></details>
+</section>
+{{- else if eq .Kind "history_cleanup_unverified"}}
+<p class="muted">历史清理暂不可用。</p>
+{{- else if eq .Kind "unavailable"}}
+<p class="muted">当前无法读取结果摘要。</p>
+{{- end}}
+{{- end}}
+{{- else}}
+<div class="empty">没有找到这份记录，或当前无法读取。</div>
+{{- end}}

@@ -1,0 +1,37 @@
+{{- range .MainJobs}}
+<button class="memory-item" data-key="runtime:job:{{.JobID}}" data-revision=""
+  data-kind="job" data-object="runtime:job:{{.JobID}}" data-surface="system" data-job-state="{{.State}}">
+  <div class="item-topline job-item-topline">
+    <span class="job-item-title">{{zhEnum .Kind}}</span>
+    <span class="status-pill status-pill-{{.Status.StateTone}}">{{.Status.StateLabel}}</span>
+  </div>
+  <p class="muted" title="{{.TargetRevision}}">
+    目标 {{shortRef .TargetRevision}} · {{if eq .Kind "session_import_v1"}}已处理批次{{else}}尝试{{end}} {{.Attempt}}
+    {{- if .TerminalReason}} · {{zhEnum .TerminalReason}}
+    {{- else if .BackoffUntilUS}} · 重试于 {{localTime .BackoffUntilUS}}{{end}}
+  </p>
+  <div class="item-meta">
+    {{- if .CreatedLabel}}<span>{{.CreatedLabel}}</span> · {{end}}
+    <span title="{{.JobID}}">任务 {{shortRef .JobID}}</span>
+  </div>
+</button>
+{{- else}}
+{{- if not .NormJobs}}<div class="empty">当前没有已保存的后台任务记录。</div>{{end}}
+{{- end}}
+{{- if .NormJobs}}
+<details class="compact-meta">
+  <summary>后台格式整理任务（{{len .NormJobs}} 条）</summary>
+  {{- range .NormJobs}}
+  <button class="memory-item" data-key="runtime:job:{{.JobID}}" data-revision=""
+    data-kind="job" data-object="runtime:job:{{.JobID}}" data-surface="system" data-job-state="{{.State}}">
+    <div class="item-topline job-item-topline">
+      <span class="job-item-title">{{zhEnum .Kind}}</span>
+      <span class="status-pill status-pill-{{.Status.StateTone}}">{{.Status.StateLabel}}</span>
+    </div>
+    <p class="muted" title="{{.TargetRevision}}">
+      {{- if .CreatedLabel}}{{.CreatedLabel}} · {{end}}{{shortRef .TargetRevision}} · {{shortRef .JobID}}
+    </p>
+  </button>
+  {{- end}}
+</details>
+{{- end}}

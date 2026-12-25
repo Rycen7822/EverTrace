@@ -1,0 +1,23 @@
+{{- if not .Item}}
+<div class="empty">没有找到这份记录，或当前无法读取。未用其它任务、当前修订或空正文代替。</div>
+{{- else}}
+{{- $item := .Item}}
+<div class="detail-title">
+  <div class="badges">
+    <span class="badge">{{zhEnum $item.Category}}</span>
+    <span class="badge">{{zhEnum $item.ObjectKind}}</span>
+  </div>
+  <h2>{{$item.Headline}}</h2>
+  <p class="muted" title="{{$item.TitleRef}}">
+    {{shortRef $item.DisplayRef}}
+  </p>
+</div>
+{{- if eq .Surface "inbox"}}
+{{- if .ProposalReview}}{{template "proposal_review.html" .ProposalReview}}{{end}}
+{{- range .ExtraSections}}
+<section><h3>{{.Label}}</h3><pre>{{pretty .Value}}</pre></section>
+{{- end}}
+{{- else}}
+<p>这份记录不是任务详情；没有转为其它系统操作。</p>
+{{- end}}
+{{- end}}

@@ -1,0 +1,190 @@
+{{- define "episode_pager" -}}
+<div class="episode-pager" data-episode-pager>
+  <div class="episode-pager-nav">
+    <button class="button button-sm" type="button" data-session-episodes-first disabled>首页</button>
+    <button class="button button-sm" type="button" data-session-episodes-prev disabled>上一页</button>
+    <span class="page-num" data-session-episodes-page-info>第 1 / {{.TotalPages}} 页</span>
+    <button class="button button-sm" type="button"
+      {{if .NextCursor}}data-session-episodes-next="{{.NextCursor}}"{{else}}data-session-episodes-next-btn disabled{{end}}
+      data-session-id="{{.SessionID}}"
+      data-source-instance-id="{{.SourceInstanceID}}"
+      data-frontier="{{.Frontier}}">下一页</button>
+  </div>
+  {{- if .ShowSize}}
+  <label class="episode-pager-size">每页
+    <select data-session-episodes-limit aria-label="每页显示片段数">
+      <option value="12"{{if eq .PageLimit 12}} selected{{end}}>12 条</option>
+      <option value="20"{{if eq .PageLimit 20}} selected{{end}}>20 条</option>
+      <option value="32"{{if eq .PageLimit 32}} selected{{end}}>32 条</option>
+    </select>
+  </label>
+  {{- end}}
+</div>
+{{- end -}}
+{{- if .Item}}
+{{- $item := .Item}}
+<div class="source-catalog-detail">
+<div class="source-detail-head">
+  <h2>{{$item.Heading}} <span class="source-host-label">{{$item.HostLabel}}{{if $item.IsSubagent}} · 子会话{{end}}</span></h2>
+  <p class="muted source-subtitle">
+    <span class="source-status source-status-{{$item.BodyTone}}">{{$item.BodyLabel}}</span>
+    {{- if and $item.Title $item.ProjectName}} · {{$item.ProjectName}}{{end -}}
+    {{- if $item.TimeRangeLabel}} · {{$item.TimeRangeLabel}}{{end -}}
+    {{- if $item.SizeLabel}} · <span title="{{$item.FileSize}} 字节">{{$item.SizeLabel}}</span>{{end}}
+    · <span class="mono-inline" title="{{$item.SessionID}}">{{$item.ShortSessionID}}</span>
+    <button type="button" class="text-action" data-copy-text="{{$item.SessionID}}" title="复制完整会话 ID">复制 ID</button>
+  </p>
+  {{- if $item.WorkspaceHint}}<p class="source-workspace-path" title="{{$item.WorkspaceHint}}">{{$item.WorkspaceHint}}</p>{{end}}
+</div>
+<div class="detail-actions source-primary-actions">
+  {{- if $item.HasArchive}}
+    <button class="button{{if and (ne $item.BodyState "queued") (ne $item.BodyState "importing")}} button-primary{{end}}" type="button"
+      data-archive-revision="{{$item.SourceRevision}}"
+      data-archive-source="{{$item.SourceInstanceID}}">查看原始对话</button>
+    <span class="session-actions">
+      {{- if $item.CanQueueImport}}
+        <button type="button" class="text-action" data-session-import="queue_import"
+          data-session-id="{{$item.SessionID}}">
+          {{- if $item.HasUnimportedTail}}导入新增内容{{else if eq $item.BodyState "partial"}}继续导入{{else}}重新导入{{end -}}
+        </button>
+      {{- end}}
+      <button type="button" class="text-action" data-archive-revisions="{{$item.SourceInstanceID}}">历史版本</button>
+      {{- if $item.CanRevokeAccess}}
+        <button type="button" class="text-action text-action-danger" data-session-import="revoke_access"
+          data-session-id="{{$item.SessionID}}">撤销读取授权</button>
+      {{- end}}
+    </span>
+  {{- else}}
+    {{- if eq $item.BodyState "not_imported"}}
+      <button class="button button-primary" type="button" data-session-import="queue_import"
+        data-session-id="{{$item.SessionID}}">导入此会话</button>
+    {{- else if eq $item.BodyState "failed"}}
+      <button class="button button-primary" type="button" data-session-import="queue_import"
+        data-session-id="{{$item.SessionID}}">重试导入</button>
+    {{- else if eq $item.BodyState "blocked_unapproved"}}
+      <button class="button button-primary" type="button" data-session-import="queue_import"
+        data-session-id="{{$item.SessionID}}">重新授权并导入</button>
+    {{- end}}
+    {{- if $item.CanRevokeAccess}}
+      <span class="session-actions">
+        <button type="button" class="text-action text-action-danger" data-session-import="revoke_access"
+          data-session-id="{{$item.SessionID}}">撤销读取授权</button>
+      </span>
+    {{- end}}
+  {{- end}}
+</div>
+{{- if .ShowTimeline}}
+{{- $tl := .Timeline}}
+<section class="episode-timeline" data-session-episodes
+  data-timeline-state="{{$tl.State}}"
+  data-session-id="{{$item.SessionID}}"
+  data-source-instance-id="{{$item.SourceInstanceID}}"
+  data-frontier="{{$tl.Frontier}}"
+  data-total-count="{{.TotalItems}}"
+  data-initial-count="{{.InitialCount}}"
+  data-page-limit="{{.PageLimit}}"
+  data-order="{{if .Descending}}desc{{else}}asc{{end}}">
+  <div class="episode-timeline-head">
+    <h3>工作片段</h3>
+    <div class="episode-timeline-head-right">
+      {{- if and (eq $tl.State "ready") (or $tl.Episodes $tl.LegacyDigests)}}
+      <label class="episode-order-control">排序
+        <select data-session-episodes-order aria-label="工作片段时间排序">
+          <option value="desc"{{if .Descending}} selected{{end}}>最新在前</option>
+          <option value="asc"{{if not .Descending}} selected{{end}}>最早在前</option>
+        </select>
+      </label>
+      {{- end}}
+      <div class="episode-timeline-badges">
+        {{- if eq $tl.State "ready"}}
+          {{- if $tl.Episodes}}
+            <span class="badge">{{.BadgeCount}} 个片段</span>
+          {{- else if $tl.LegacyDigests}}
+            <span class="badge">历史摘要 {{.BadgeCount}} 条</span>
+          {{- end}}
+          {{- if gt $tl.PendingUncutCount 0}}
+            <span class="badge episode-pending-badge">待整理消息 {{$tl.PendingUncutCount}} 条</span>
+          {{- end}}
+        {{- else}}
+          <span class="badge">{{$tl.State}}</span>
+        {{- end}}
+      </div>
+    </div>
+  </div>
+  {{- if eq $tl.State "access_denied"}}
+    <div class="episode-empty">
+      <p class="muted">该会话当前无读取许可或仓库信任受限，未展示片段与摘要内容。</p>
+    </div>
+  {{- else if eq $tl.State "missing"}}
+    <div class="episode-empty">
+      <p class="muted">该会话尚无已保留的片段或摘要记录。</p>
+    </div>
+  {{- else if ne $tl.State "ready"}}
+    <div class="episode-empty">
+      <p class="muted">片段进度当前不可读取（状态：{{$tl.State}}）。</p>
+    </div>
+  {{- else if $tl.Episodes}}
+    {{- if .ShowPager}}{{template "episode_pager" (dict "ShowSize" true "TotalPages" .TotalPages "NextCursor" $tl.NextCursor "SessionID" $item.SessionID "SourceInstanceID" $item.SourceInstanceID "Frontier" $tl.Frontier "PageLimit" .PageLimit)}}{{end}}
+    <div class="episode-timeline-list" data-session-episodes-list>
+      {{template "session_episodes_items.html" .EpisodesItems}}
+    </div>
+    {{- if .ShowPager}}{{template "episode_pager" (dict "ShowSize" false "TotalPages" .TotalPages "NextCursor" $tl.NextCursor "SessionID" $item.SessionID "SourceInstanceID" $item.SourceInstanceID "Frontier" $tl.Frontier "PageLimit" .PageLimit)}}{{end}}
+  {{- else if $tl.LegacyDigests}}
+    <p class="muted episode-fallback-note">该会话尚未切分为工作片段，以下展示已保留的历史会话摘要。</p>
+    {{- if .ShowPager}}{{template "episode_pager" (dict "ShowSize" true "TotalPages" .TotalPages "NextCursor" $tl.NextCursor "SessionID" $item.SessionID "SourceInstanceID" $item.SourceInstanceID "Frontier" $tl.Frontier "PageLimit" .PageLimit)}}{{end}}
+    <div class="episode-timeline-list" data-session-episodes-list>
+      {{template "session_episodes_items.html" .EpisodesItems}}
+    </div>
+    {{- if .ShowPager}}{{template "episode_pager" (dict "ShowSize" false "TotalPages" .TotalPages "NextCursor" $tl.NextCursor "SessionID" $item.SessionID "SourceInstanceID" $item.SourceInstanceID "Frontier" $tl.Frontier "PageLimit" .PageLimit)}}{{end}}
+  {{- else}}
+    <div class="episode-empty">
+      {{- if gt $tl.PendingUncutCount 0}}
+        <p class="muted">已导入 {{$tl.PendingUncutCount}} 条消息，等待后台自动切分为工作片段。</p>
+      {{- else if or (eq $item.BodyState "queued") (eq $item.BodyState "importing")}}
+        <p class="muted">正在后台导入对话内容，完成后会自动整理工作片段。</p>
+      {{- else}}
+        <p class="muted">该会话暂无已生成的工作片段。</p>
+      {{- end}}
+    </div>
+  {{- end}}
+</section>
+{{- else}}
+<p class="source-state-note muted">
+  {{- if eq $item.BodyState "not_imported" -}}
+    该会话尚未导入。导入后可查看原始对话，后台也会自动切分工作片段并提炼记忆。
+  {{- else if eq $item.BodyState "queued" -}}
+    已加入导入队列，等待后台处理。
+  {{- else if eq $item.BodyState "importing" -}}
+    正在后台导入对话内容，完成后会自动整理工作片段。
+  {{- else if eq $item.BodyState "failed" -}}
+    上次导入失败，可点击上方「重试导入」，或在「系统 → 后台任务」中查看失败原因。
+  {{- else if eq $item.BodyState "blocked_unapproved" -}}
+    已撤销该会话的读取授权，如需重新导入可点击上方「重新授权并导入」。
+  {{- else if eq $item.BodyState "blocked_untrusted" -}}
+    所属项目尚未允许读取，请先前往「系统 → 项目权限」开启授权后再导入。
+  {{- else if eq $item.BodyState "blocked_scope_unresolved" -}}
+    无法自动确定该会话所属项目，暂不能导入。
+  {{- else -}}
+    暂无可展示的对话内容。
+  {{- end -}}
+</p>
+{{- end}}
+<details class="compact-meta">
+<summary>详细信息</summary>
+<dl class="source-metadata">
+<dt>会话 ID</dt><dd>{{$item.SessionID}}</dd>
+{{- if $item.WorkspaceHint}}<dt>工作目录</dt><dd>{{$item.WorkspaceHint}}</dd>{{end}}
+<dt>来源客户端</dt><dd>{{$item.HostLabel}}（{{$item.SourceFormat}}）</dd>
+<dt>导入状态</dt><dd>{{$item.BodyLabel}}</dd>
+{{- if $item.SizeLabel}}<dt>文件大小</dt><dd>{{$item.SizeLabel}}（{{$item.FileSize}} 字节）</dd>{{end}}
+{{- if $item.HasArchive}}<dt>归档进度</dt><dd>{{$item.ProgressLabel}}</dd>{{end}}
+<dt>项目归属</dt><dd>{{zhEnum $item.WorkspaceResolutionKind}}</dd>
+{{- if $item.JobID}}<dt>当前任务</dt><dd>{{$item.JobID}} · {{$item.JobState}}</dd>{{end}}
+<dt>来源标识</dt><dd>{{$item.SourceInstanceID}}</dd>
+<dt>文件版本</dt><dd>{{$item.SourceRevision}}</dd>
+</dl>
+</details>
+</div>
+{{- else -}}
+<div class="empty"><h3>选择一个会话</h3><p>从列表中选择会话，即可查看导入状态、工作片段和原始对话。</p></div>
+{{- end}}
