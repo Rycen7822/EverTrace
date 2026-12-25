@@ -243,8 +243,9 @@ func ClassifyBashPretoolCommand(
 // extracted from a bash command chain, plus whether any segment could execute
 // with an unknown working directory (requiring fail-closed Probe resolution).
 type ShellChainTargets struct {
-	Targets       []string
-	HasUnknownCwd bool
+	Targets         []string
+	HasUnknownCwd   bool
+	ancestorTargets []string
 }
 
 // ExtractShellChainTargets extracts candidate target paths and unknown-CWD
@@ -287,7 +288,7 @@ func extractShellChainTargetsDepth(
 		res := classifySegment(seg, input)
 		switch res.DetectionStatus {
 		case codex.DetectionMatched:
-			appendMatchedTargets(seg, res, &out)
+			appendMatchedTargets(seg, res, knownWorktreeRoots, &out)
 		case codex.DetectionUnknown:
 			appendUnknownCommandTargetsDepth(seg, knownWorktreeRoots, depth, &out)
 		case codex.DetectionUnsupported:
@@ -304,7 +305,12 @@ func ExtractMatchedSegmentTargets(command, startCwd string, knownWorktreeRoots [
 	return ExtractShellChainTargets(command, startCwd, knownWorktreeRoots).Targets
 }
 
-func appendMatchedTargets(seg Segment, res codex.DestructiveClassification, out *ShellChainTargets) {
+func appendMatchedTargets(
+	seg Segment,
+	res codex.DestructiveClassification,
+	knownWorktreeRoots []string,
+	out *ShellChainTargets,
+) {
 	switch {
 	case res.DestructiveClass == codex.ClassGitWorktreeRemove:
 		if res.TargetWorktree != "" {
@@ -315,7 +321,16 @@ func appendMatchedTargets(seg Segment, res codex.DestructiveClassification, out 
 			out.HasUnknownCwd = true
 		}
 	case len(res.TargetPaths) > 0:
-		out.Targets = append(out.Targets, res.TargetPaths...)
+		allowAncestor := baseName(seg.Program) == "rm" && isRecursiveRemoveArgs(seg.Args)
+		for _, p := range res.TargetPaths {
+			if p == "/" {
+				out.HasUnknownCwd = true
+			}
+			out.Targets = append(out.Targets, p)
+			if allowAncestor {
+				appendAncestorWorktrees(p, knownWorktreeRoots, out)
+			}
+		}
 	default:
 		if seg.CwdKnown && seg.EffectiveCwd != "" {
 			out.Targets = append(out.Targets, seg.EffectiveCwd)
@@ -347,7 +362,10 @@ func appendUnknownCommandTargetsDepth(
 			}
 			return
 		}
-		extractedAny := appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, out)
+		allowAncestor := progName == "rm" && isRecursiveRemoveArgs(seg.Args)
+		extractedAny := appendResolvedPathTargets(
+			seg.EffectiveCwd, seg.CwdKnown, rawTargets, knownWorktreeRoots, allowAncestor, out,
+		)
 		if !extractedAny && seg.CwdKnown && seg.EffectiveCwd != "" {
 			out.Targets = append(out.Targets, seg.EffectiveCwd)
 		}
@@ -357,7 +375,7 @@ func appendUnknownCommandTargetsDepth(
 			if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
 				for _, raw := range extractRemoveTargets(seg.Args[2:]) {
 					if strings.HasPrefix(raw, "/") {
-						appendResolvedPathTargets("", false, []string{raw}, out)
+						appendResolvedPathTargets("", false, []string{raw}, knownWorktreeRoots, false, out)
 					}
 				}
 			}
@@ -365,7 +383,7 @@ func appendUnknownCommandTargetsDepth(
 		}
 		if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
 			rawTargets := extractRemoveTargets(seg.Args[2:])
-			if appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, out) {
+			if appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, knownWorktreeRoots, false, out) {
 				return
 			}
 		}
@@ -403,13 +421,16 @@ func appendUnsupportedCandidateTargets(
 		if res.ReasonCode == "unsupported_remove_options" {
 			rawTargets := extractRemoveTargets(seg.Args)
 			if len(rawTargets) > 0 {
-				appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, out)
+				allowAncestor := progName == "rm" && isRecursiveRemoveArgs(seg.Args)
+				appendResolvedPathTargets(
+					seg.EffectiveCwd, seg.CwdKnown, rawTargets, knownWorktreeRoots, allowAncestor, out,
+				)
 			}
 		}
 	case "mv":
 		rawTargets := extractMoveTargets(seg.Args)
 		if len(rawTargets) > 0 {
-			appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, out)
+			appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, knownWorktreeRoots, true, out)
 		}
 	case "git":
 		if res.ReasonCode == "git_global_options_unsupported" {
@@ -517,15 +538,15 @@ func appendGitGlobalOptTargets(
 	subRes := classifySegment(subSeg, subInput)
 	switch subRes.DetectionStatus {
 	case codex.DetectionMatched:
-		appendMatchedTargets(subSeg, subRes, out)
+		appendMatchedTargets(subSeg, subRes, knownWorktreeRoots, out)
 		if len(extraTargets) > 0 {
-			appendResolvedPathTargets(gitCwd, gitCwdKnown, extraTargets, out)
+			appendResolvedPathTargets(gitCwd, gitCwdKnown, extraTargets, knownWorktreeRoots, false, out)
 		}
 		out.Targets = append(out.Targets, dotDotParents...)
 	case codex.DetectionUnknown:
-		appendUnknownCommandTargets(subSeg, out)
+		appendUnknownCommandTargetsDepth(subSeg, knownWorktreeRoots, 0, out)
 		if len(extraTargets) > 0 {
-			appendResolvedPathTargets(gitCwd, gitCwdKnown, extraTargets, out)
+			appendResolvedPathTargets(gitCwd, gitCwdKnown, extraTargets, knownWorktreeRoots, false, out)
 		}
 		out.Targets = append(out.Targets, dotDotParents...)
 	}
@@ -535,6 +556,8 @@ func appendResolvedPathTargets(
 	cwd string,
 	cwdKnown bool,
 	rawTargets []string,
+	knownWorktreeRoots []string,
+	allowAncestor bool,
 	out *ShellChainTargets,
 ) bool {
 	extractedAny := false
@@ -553,11 +576,60 @@ func appendResolvedPathTargets(
 		}
 		out.Targets = append(out.Targets, resolved)
 		extractedAny = true
+		if allowAncestor {
+			appendAncestorWorktrees(resolved, knownWorktreeRoots, out)
+		}
 		if parent, ok := parentBeforeDotDot(cwd, raw); ok && parent != resolved {
 			out.Targets = append(out.Targets, parent)
+			if allowAncestor {
+				appendAncestorWorktrees(parent, knownWorktreeRoots, out)
+			}
 		}
 	}
 	return extractedAny
+}
+
+func appendAncestorWorktrees(resolved string, knownWorktreeRoots []string, out *ShellChainTargets) {
+	if resolved == "" {
+		return
+	}
+	out.ancestorTargets = append(out.ancestorTargets, resolved)
+	for _, root := range knownWorktreeRoots {
+		if normRoot, ok := codex.NormalizeAbsolutePath(root); ok &&
+			normRoot != resolved && codex.PathHasPrefix(normRoot, resolved) {
+			out.Targets = append(out.Targets, normRoot)
+		}
+	}
+}
+
+func isRecursiveRemoveArgs(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			return false
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			continue
+		}
+		if arg == "--recursive" ||
+			(!strings.HasPrefix(arg, "--") && strings.ContainsAny(arg[1:], "rR")) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStrictAncestorOfAnyRoot(path string, roots []string) bool {
+	normPath, ok := codex.NormalizeAbsolutePath(path)
+	if !ok {
+		return false
+	}
+	for _, root := range roots {
+		if normRoot, ok := codex.NormalizeAbsolutePath(root); ok &&
+			normRoot != normPath && codex.PathHasPrefix(normRoot, normPath) {
+			return true
+		}
+	}
+	return false
 }
 
 func parentBeforeDotDot(cwd, raw string) (string, bool) {
@@ -698,6 +770,11 @@ func ResolveShellChainWorktree(
 	extracted := ExtractShellChainTargets(command, effectiveCwd, activeWorktreeRoots)
 	if extracted.HasUnknownCwd {
 		return WorktreeDecision{Outcome: OutcomeProbe}
+	}
+	for _, target := range extracted.ancestorTargets {
+		if isStrictAncestorOfAnyRoot(canon(target), activeWorktreeRoots) {
+			return WorktreeDecision{Outcome: OutcomeProbe}
+		}
 	}
 	matchedTargets := extracted.Targets
 	if len(matchedTargets) == 0 {

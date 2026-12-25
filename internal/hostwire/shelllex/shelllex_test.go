@@ -806,3 +806,92 @@ func TestR3Bug022TrailingComplexSegmentsAndBenignControls(t *testing.T) {
 		}
 	}
 }
+
+func TestR4Bug001AncestorDirectoryDeleteMoveAndGlobTargets(t *testing.T) {
+	singleWork := []string{"/work/admitted-repo"}
+	twoWork := []string{"/work/repoA", "/work/repoB"}
+
+	// Ancestor-targeting rm/mv/glob commands must expand contained worktrees and fail closed to Probe.
+	for _, tc := range []struct {
+		cmd       string
+		cwd       string
+		roots     []string
+		wantRoots []string
+	}{
+		{"rm -rf /work", "/tmp", singleWork, singleWork},
+		{"rm -r /work", "/tmp", singleWork, singleWork},
+		{"rm --recursive /work", "/tmp", singleWork, singleWork},
+		{"rm -rf /work/sub/..", "/tmp", singleWork, singleWork},
+		{"rm -rfi /work", "/tmp", singleWork, singleWork},
+		{"cd / && rm -rf work", "/tmp", singleWork, singleWork},
+		{"mv /work /tmp/gone", "/tmp", singleWork, singleWork},
+		{"mv -t /tmp/gone /work", "/tmp", singleWork, singleWork},
+		{"env mv /work /tmp/gone", "/tmp", singleWork, singleWork},
+		{"(mv /work /tmp/gone)", "/tmp", singleWork, singleWork},
+		{"rm -rf /work", "/tmp", twoWork, twoWork},
+		{"rm /tmp/x && rm -rf /work/repo*/a.txt", "/tmp", twoWork, twoWork},
+		{"rm /work/repoA/x && rm -rf /work/repo*/a.txt", "/work/repoA", twoWork, twoWork},
+		{"rm /work/repoA/x && rm -rf /work/{repoA,repoB}/a.txt", "/work/repoA", twoWork, twoWork},
+		{"rm /work/repoA/x && rm -rf /work", "/work/repoA", twoWork, twoWork},
+	} {
+		ext := shelllex.ExtractShellChainTargets(tc.cmd, tc.cwd, tc.roots)
+		for _, wantRoot := range tc.wantRoots {
+			if !slices.Contains(ext.Targets, wantRoot) {
+				t.Errorf("ExtractShellChainTargets(%q, %s) = %v, missing %q", tc.cmd, tc.cwd, ext.Targets, wantRoot)
+			}
+		}
+		dec := shelllex.ResolveShellChainWorktree(tc.cmd, tc.cwd, tc.cwd, tc.roots, nil)
+		if dec.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("ResolveShellChainWorktree(%q, %s) = %+v, want Probe", tc.cmd, tc.cwd, dec)
+		}
+	}
+
+	// Root delete and symlinked ancestor target also fail closed to Probe.
+	if dec := shelllex.ResolveShellChainWorktree("rm -rf /", "/tmp", "/tmp", singleWork, nil); dec.Outcome != shelllex.OutcomeProbe {
+		t.Fatalf("rm -rf / = %+v, want Probe", dec)
+	}
+	symAnc := shelllex.ResolveShellChainWorktree(
+		"rm -rf /tmp/link_to_work",
+		"/tmp",
+		"/tmp",
+		singleWork,
+		func(p string) (string, bool) {
+			if p == "/tmp/link_to_work" {
+				return "/work", true
+			}
+			return p, true
+		},
+	)
+	if symAnc.Outcome != shelllex.OutcomeProbe {
+		t.Fatalf("symlinked ancestor rm -rf = %+v, want Probe", symAnc)
+	}
+
+	// Benign controls and single-worktree targets stay unaffected.
+	for _, tc := range []struct {
+		cmd   string
+		cwd   string
+		roots []string
+	}{
+		{"ls -la /work", "/tmp", singleWork},
+		{"ls -la /work", "/work", singleWork},
+		{"ls -la | grep foo", "/work", singleWork},
+		{"rm /work/scratch.txt", "/tmp", singleWork},
+		{"mv /work/a.txt /work/b.txt", "/tmp", singleWork},
+		{"rm -rf /work", "/tmp", []string{"/other/repo"}},
+	} {
+		dec := shelllex.ResolveShellChainWorktree(tc.cmd, tc.cwd, tc.cwd, tc.roots, nil)
+		if dec.Outcome != shelllex.OutcomeNotAdmitted {
+			t.Errorf("benign ResolveShellChainWorktree(%q, %s) = %+v, want NotAdmitted", tc.cmd, tc.cwd, dec)
+		}
+	}
+	for _, cmd := range []string{
+		"rm -rf /work/admitted-repo",
+		"rm -rf /work/admitted-repo/sub",
+		"rm -rf /work/admitted-repo/*.go",
+	} {
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/tmp", "/tmp", singleWork, nil)
+		if dec.Outcome != shelllex.OutcomeMatched || dec.WorktreeRoot != "/work/admitted-repo" {
+			t.Errorf("single-root ResolveShellChainWorktree(%q) = %+v, want Matched(/work/admitted-repo)", cmd, dec)
+		}
+	}
+}

@@ -1118,15 +1118,13 @@ func appendComplexPathTarget(
 		return false
 	}
 	out.Targets = append(out.Targets, resolved)
+	if allowAncestorMatch || isGlob {
+		appendAncestorWorktrees(resolved, knownWorktreeRoots, out)
+	}
 	if parent, ok := parentBeforeDotDot(cwd, raw); ok && parent != resolved {
 		out.Targets = append(out.Targets, parent)
-	}
-	if (allowAncestorMatch || isGlob) && len(knownWorktreeRoots) > 0 {
-		for _, root := range knownWorktreeRoots {
-			if normRoot, ok := codex.NormalizeAbsolutePath(root); ok &&
-				normRoot != resolved && codex.PathHasPrefix(normRoot, resolved) {
-				out.Targets = append(out.Targets, normRoot)
-			}
+		if allowAncestorMatch || isGlob {
+			appendAncestorWorktrees(parent, knownWorktreeRoots, out)
 		}
 	}
 	return true
@@ -1234,7 +1232,7 @@ func appendComplexInnerCommandTargets(
 		if sawXargs {
 			out.HasUnknownCwd = true
 		}
-		appendComplexMoveOrCopyTargets(args, cmdCwd, cmdCwdKnown, knownWorktreeRoots, out)
+		appendComplexMoveOrCopyTargets(args, progName == "mv", cmdCwd, cmdCwdKnown, knownWorktreeRoots, out)
 	case "truncate", "shred":
 		if sawXargs {
 			out.HasUnknownCwd = true
@@ -1287,6 +1285,7 @@ func appendShellInterpreterScriptTargets(
 			if cmdCwdKnown && cmdCwd != "" {
 				nested := extractShellChainTargetsDepth(args[i+1].text, cmdCwd, knownWorktreeRoots, depth+1)
 				out.Targets = append(out.Targets, nested.Targets...)
+				out.ancestorTargets = append(out.ancestorTargets, nested.ancestorTargets...)
 			}
 			return
 		}
@@ -1333,11 +1332,16 @@ func appendComplexRemoveTargets(
 
 func appendComplexMoveOrCopyTargets(
 	args []complexToken,
+	isMove bool,
 	cmdCwd string,
 	cmdCwdKnown bool,
 	knownWorktreeRoots []string,
 	out *ShellChainTargets,
 ) {
+	allowAncestor := isMove
+	if !isMove {
+		allowAncestor = isRecursiveCopyTokens(args)
+	}
 	endOfOpts := false
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
@@ -1354,21 +1358,42 @@ func appendComplexMoveOrCopyTargets(
 			case a == "-t" || a == "--target-directory":
 				if i+1 < len(args) {
 					i++
-					appendComplexPathTarget(cmdCwd, cmdCwdKnown, args[i], knownWorktreeRoots, false, out)
+					appendComplexPathTarget(cmdCwd, cmdCwdKnown, args[i], knownWorktreeRoots, allowAncestor, out)
 				}
 			case strings.HasPrefix(a, "--target-directory="):
 				if dir := strings.TrimPrefix(a, "--target-directory="); dir != "" {
-					appendComplexPathTarget(cmdCwd, cmdCwdKnown, derivedOptArgToken(tok, dir), knownWorktreeRoots, false, out)
+					appendComplexPathTarget(
+						cmdCwd, cmdCwdKnown, derivedOptArgToken(tok, dir), knownWorktreeRoots, allowAncestor, out,
+					)
 				}
 			case strings.HasPrefix(a, "-t") && len(a) > 2:
-				appendComplexPathTarget(cmdCwd, cmdCwdKnown, derivedOptArgToken(tok, a[2:]), knownWorktreeRoots, false, out)
+				appendComplexPathTarget(
+					cmdCwd, cmdCwdKnown, derivedOptArgToken(tok, a[2:]), knownWorktreeRoots, allowAncestor, out,
+				)
 			case a == "-S" || a == "--suffix":
 				i++
 			}
 			continue
 		}
-		appendComplexPathTarget(cmdCwd, cmdCwdKnown, tok, knownWorktreeRoots, false, out)
+		appendComplexPathTarget(cmdCwd, cmdCwdKnown, tok, knownWorktreeRoots, allowAncestor, out)
 	}
+}
+
+func isRecursiveCopyTokens(args []complexToken) bool {
+	for _, tok := range args {
+		a := tok.text
+		if a == "--" {
+			return false
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		if a == "--recursive" || a == "--archive" ||
+			(!strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "rRa")) {
+			return true
+		}
+	}
+	return false
 }
 
 func appendComplexPositionalTargets(
@@ -1458,7 +1483,7 @@ func appendComplexFindTargets(
 	}
 	if len(roots) == 0 {
 		if cmdCwdKnown && cmdCwd != "" {
-			out.Targets = append(out.Targets, cmdCwd)
+			appendComplexPathTarget(cmdCwd, true, complexToken{text: "."}, knownWorktreeRoots, true, out)
 		} else {
 			out.HasUnknownCwd = true
 		}
@@ -1658,13 +1683,13 @@ func appendComplexGitTargets(
 	subRes := classifySegment(subSeg, subInput)
 	switch subRes.DetectionStatus {
 	case codex.DetectionMatched:
-		appendMatchedTargets(subSeg, subRes, out)
+		appendMatchedTargets(subSeg, subRes, knownWorktreeRoots, out)
 		for _, et := range extraTargets {
 			appendComplexPathTarget(gitCwd, gitCwdKnown, et, knownWorktreeRoots, false, out)
 		}
 		out.Targets = append(out.Targets, dotDotParents...)
 	case codex.DetectionUnknown:
-		appendUnknownCommandTargets(subSeg, out)
+		appendUnknownCommandTargetsDepth(subSeg, knownWorktreeRoots, 0, out)
 		for _, et := range extraTargets {
 			appendComplexPathTarget(gitCwd, gitCwdKnown, et, knownWorktreeRoots, false, out)
 		}

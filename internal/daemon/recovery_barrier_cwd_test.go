@@ -542,3 +542,201 @@ func TestCanonicalizeExistingBarrierPathSymlinkEdges(t *testing.T) {
 		t.Fatalf(">40-hop chain err = %v, want errBarrierSymlinkLoop", err)
 	}
 }
+
+func TestDaemonRecoveryBarrierFailsClosedOnAncestorTargets(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	env := newTestDaemonEnv(t, "")
+	workDir := filepath.Join(env.root, "work")
+	repoA := filepath.Join(workDir, "repoA")
+	repoB := filepath.Join(workDir, "repoB")
+	outsideDir := filepath.Join(env.root, "outside")
+	for _, dir := range []string{repoA, repoB, outsideDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	initRepo := func(dir string) {
+		t.Helper()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+			}
+		}
+		runGit("init", "-q")
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "a.txt")
+		runGit("commit", "-q", "-m", "init")
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initRepo(repoA)
+	initRepo(repoB)
+
+	linkToWork := filepath.Join(outsideDir, "link-to-work")
+	if err := os.Symlink(workDir, linkToWork); err != nil {
+		t.Fatalf("symlink linkToWork: %v", err)
+	}
+
+	wtAID := model.NewWorktreeID()
+	wtBID := model.NewWorktreeID()
+	admit := func(st *store.Store, wID model.WorktreeID, dir string) {
+		t.Helper()
+		var gitStat syscall.Stat_t
+		if err := syscall.Lstat(filepath.Join(dir, ".git"), &gitStat); err != nil {
+			t.Fatal(err)
+		}
+		rID := model.NewRepositoryID()
+		nowUS := time.Now().UnixMicro()
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID:       rID.String(),
+				RepositoryRevision: 1,
+				ObjectFormat:       "sha1",
+				CommonDirDev:       int64(gitStat.Dev),
+				CommonDirIno:       int64(gitStat.Ino),
+				CurrentPath:        dir,
+				RecordedAtUS:       nowUS,
+				PayloadJSON:        `{}`,
+			}); err != nil {
+				return err
+			}
+			return tx.UpsertWorktree(store.Worktree{
+				WorktreeID:       wID.String(),
+				WorktreeRevision: 1,
+				IsCurrent:        true,
+				RepositoryID:     rID.String(),
+				Kind:             "main",
+				Lifecycle:        "active",
+				CurrentPath:      &dir,
+				RecordedAtUS:     nowUS,
+				PayloadJSON:      `{}`,
+			})
+		}); err != nil {
+			t.Fatalf("admit %s: %v", dir, err)
+		}
+	}
+	{
+		st, err := store.OpenWriter(env.dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admit(st, wtAID, repoA)
+		admit(st, wtBID, repoB)
+		_ = st.Close()
+	}
+
+	d, _, _ := startTestDaemon(t, env, Options{RecoveryAdapterManifestID: "manifest-r4-001"})
+	cc := &ipc.ConnContext{
+		ClientKind: ipc.ClientHook,
+		PeerCred: &ipc.PeerCredentials{
+			PID: int32(os.Getpid()),
+			UID: uint32(os.Geteuid()),
+		},
+	}
+
+	// Direct resolveAdmittedWorktreeForPeer must fail closed with ErrorScopeUnresolved
+	// whenever any target candidate is a strict ancestor of an active admitted worktree.
+	for _, tc := range []struct {
+		name string
+		loc  ipc.RecoveryBarrierLocator
+	}{
+		{"single_ancestor", ipc.RecoveryBarrierLocator{TargetPath: workDir}},
+		{"outside_plus_ancestor", ipc.RecoveryBarrierLocator{
+			TargetPath:  filepath.Join(outsideDir, "x"),
+			TargetPaths: []string{filepath.Join(outsideDir, "x"), workDir},
+		}},
+		{"repoA_plus_ancestor", ipc.RecoveryBarrierLocator{
+			TargetPath:  filepath.Join(repoA, "x"),
+			TargetPaths: []string{filepath.Join(repoA, "x"), workDir},
+		}},
+		{"symlink_to_ancestor", ipc.RecoveryBarrierLocator{TargetPath: linkToWork}},
+		{"filesystem_root", ipc.RecoveryBarrierLocator{TargetPath: "/"}},
+	} {
+		_, _, _, ok, err := d.resolveAdmittedWorktreeForPeer(context.Background(), cc, tc.loc)
+		if ok || err == nil {
+			t.Fatalf("%s: resolveAdmittedWorktreeForPeer = (ok=%v, err=%v), want ErrorScopeUnresolved", tc.name, ok, err)
+		}
+		if code, hasCode := ipc.ErrorCodeOf(err); !hasCode || code != model.ErrorScopeUnresolved {
+			t.Fatalf("%s: err = %v, want ErrorScopeUnresolved", tc.name, err)
+		}
+	}
+
+	// End-to-end live hook + daemon barrier check.
+	hookBin := filepath.Join(t.TempDir(), "evertrace-hook")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", hookBin, "../../cmd/evertrace-hook")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build evertrace-hook: %v\n%s", err, out)
+	}
+	snapPath := hostwire.SnapshotPath(d.DataDir())
+
+	runPiBash := func(procCwd, payloadCwd, command, id string) string {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"host_kind": "pi", "cwd": payloadCwd, "hook_event_name": "PreToolUse",
+			"model": "claude", "permission_mode": "default", "session_id": "r4-001",
+			"tool_input": map[string]any{"command": command}, "tool_name": "bash",
+			"tool_use_id": id, "transcript_path": nil, "turn_id": "turn-1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(hookBin, "--runtime-snapshot", snapPath)
+		cmd.Dir = procCwd
+		cmd.Stdin = bytes.NewReader(raw)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("evertrace-hook %q: %v stderr=%q", command, err, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %q", stderr.String())
+		}
+		return stdout.String()
+	}
+
+	denyCases := []struct {
+		cwd string
+		cmd string
+	}{
+		{outsideDir, "rm -rf " + workDir},
+		{outsideDir, "rm -rf " + linkToWork},
+		{outsideDir, "rm " + filepath.Join(outsideDir, "x") + " && mv " + workDir + " " + filepath.Join(outsideDir, "gone")},
+		{outsideDir, "rm " + filepath.Join(outsideDir, "x") + " && rm -rf " + workDir + "/repo*/a.txt"},
+		{repoA, "rm " + filepath.Join(repoA, "x") + " && rm -rf " + workDir + "/repo*/a.txt"},
+		{repoA, "rm " + filepath.Join(repoA, "x") + " && rm -rf " + workDir + "/{repoA,repoB}/a.txt"},
+		{repoA, "rm " + filepath.Join(repoA, "x") + " && rm -rf " + workDir},
+	}
+	for i, tc := range denyCases {
+		out := runPiBash(tc.cwd, tc.cwd, tc.cmd, "call_r4_001_deny_"+string(rune('a'+i)))
+		if !strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("live hook (%q) = %q, want deny", tc.cmd, out)
+		}
+	}
+
+	// Benign controls still allow cleanly.
+	for i, tc := range []struct{ cwd, cmd string }{
+		{outsideDir, "ls -la " + workDir},
+		{workDir, "ls -la " + workDir},
+		{outsideDir, "rm " + filepath.Join(workDir, "scratch.txt")},
+	} {
+		out := runPiBash(tc.cwd, tc.cwd, tc.cmd, "call_r4_001_allow_"+string(rune('a'+i)))
+		if !strings.Contains(out, `"permissionDecision":"allow"`) {
+			t.Errorf("benign live hook (%q) = %q, want allow", tc.cmd, out)
+		}
+	}
+}

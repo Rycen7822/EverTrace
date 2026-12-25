@@ -1107,6 +1107,12 @@ func (d *Daemon) resolveAdmittedWorktreeForPeer(
 				return "", "", "", false, model.NewError(model.ErrorScopeUnresolved, "ambiguous admitted worktree match for recovery target")
 			}
 			if !found {
+				if isStrictAncestorOfAdmittedWorktree(canon, worktrees) {
+					return "", "", "", false, model.NewError(
+						model.ErrorScopeUnresolved,
+						"recovery target is a strict ancestor of an admitted worktree",
+					)
+				}
 				continue
 			}
 			if matched == nil {
@@ -1281,6 +1287,18 @@ func matchDeepestAdmittedWorktree(
 		return admittedWorktreeEntry{}, false, tied
 	}
 	return best, true, false
+}
+
+func isStrictAncestorOfAdmittedWorktree(
+	canonPath string,
+	worktrees []admittedWorktreeEntry,
+) bool {
+	for _, wt := range worktrees {
+		if wt.root != canonPath && hwcodex.PathHasPrefix(wt.root, canonPath) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- Audit Idempotency Helpers ---
