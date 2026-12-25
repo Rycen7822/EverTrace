@@ -77,7 +77,11 @@ func NormalizeRemoteLocator(raw string) (string, bool) {
 	}
 
 	if strings.HasPrefix(raw, "/") {
-		return "file://" + raw, true
+		p := strings.TrimRight(raw, "/")
+		if p == "" {
+			p = "/"
+		}
+		return "file://" + p, true
 	}
 
 	// SCP-style locator: [user@]host:path -> ssh://host/path.
@@ -89,15 +93,10 @@ func NormalizeRemoteLocator(raw string) (string, bool) {
 	if strings.ContainsAny(userHost, " \t") || strings.ContainsAny(path, " \t") {
 		return "", false
 	}
-	if !strings.Contains(userHost, "@") {
-		// Detect `user:pass@host:path` where `:` split between user and pass.
-		if atIdx := strings.IndexByte(path, '@'); atIdx >= 0 {
-			slashIdx := strings.IndexByte(path, '/')
-			colonIdx := strings.IndexByte(path[atIdx+1:], ':')
-			if colonIdx >= 0 && (slashIdx < 0 || atIdx < slashIdx) {
-				return "", false
-			}
-		}
+	// Reject `user:pass@host:path` (including passwords containing `/`, `@`, or `:`,
+	// or usernames containing `@`), where the first `:` split between user and pass.
+	if atIdx := strings.IndexByte(path, '@'); atIdx >= 0 && strings.IndexByte(path[atIdx+1:], ':') >= 0 {
+		return "", false
 	}
 	host := userHost
 	if at := strings.LastIndexByte(userHost, '@'); at >= 0 {

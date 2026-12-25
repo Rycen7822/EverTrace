@@ -299,14 +299,22 @@ func TestRemoteFingerprintsFailClosedOnPasswordsAndNormalizePorts(t *testing.T) 
 		"https://user:secret@example.com/org/repo.git",
 		"https://user:@example.com/org/repo.git",
 		"user:secret@example.com:org/repo.git",
+		"user:p/ass@github.com:org/repo.git",
+		"user:p/a/s@github.com:org/repo@v2.git",
+		"user:p@ss/word@github.com:org/repo.git",
+		"alice@corp:p/ass@github.com:org/repo.git",
+		"user:@github.com:org/repo.git",
 		"https://example.com/bad\nline",
 		"not a url with spaces",
 	} {
+		if norm, ok := NormalizeRemoteLocator(cred); ok || norm != "" {
+			t.Fatalf("NormalizeRemoteLocator must fail closed for %q, got (%q, %v)", cred, norm, ok)
+		}
 		fp, err := RemoteFingerprint(cred)
 		if err == nil || fp != "" {
 			t.Fatalf("expected fail-closed error for %q, got (%q, %v)", cred, fp, err)
 		}
-		if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "example.com") {
+		if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "p/ass") || strings.Contains(err.Error(), "example.com") {
 			t.Fatalf("error leaked sensitive remote input: %v", err)
 		}
 	}
@@ -321,6 +329,22 @@ func TestRemoteFingerprintsFailClosedOnPasswordsAndNormalizePorts(t *testing.T) 
 	}
 	if strings.Contains(scp, "example.com") {
 		t.Fatalf("fingerprint leaked host: %q", scp)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"git@example.com:org/repo@v2.git", "ssh://example.com/org/repo@v2.git"},
+		{"git@example.com:org/a:b.git", "ssh://example.com/org/a:b.git"},
+		{"/abs/repo/", "file:///abs/repo"},
+		{"/abs/repo///", "file:///abs/repo"},
+		{"file:///abs/repo/", "file:///abs/repo"},
+		{"/", "file:///"},
+	} {
+		got, ok := NormalizeRemoteLocator(tc.raw)
+		if !ok || got != tc.want {
+			t.Fatalf("NormalizeRemoteLocator(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
+		}
 	}
 
 	httpsDefaultPort, err := RemoteFingerprint("https://user@Example.COM:443/org/repo.git/")
@@ -342,6 +366,14 @@ func TestRemoteFingerprintsFailClosedOnPasswordsAndNormalizePorts(t *testing.T) 
 	localFP, err := RemoteFingerprint("/srv/repos/a.git")
 	if err != nil || !ValidRemoteFingerprint(localFP) {
 		t.Fatalf("local path fingerprint failed: (%q, %v)", localFP, err)
+	}
+	localSlashFP, err := RemoteFingerprint("/srv/repos/a.git/")
+	if err != nil || localSlashFP != localFP {
+		t.Fatalf("local trailing slash must match bare path: %q vs %q (%v)", localSlashFP, localFP, err)
+	}
+	fileSlashFP, err := RemoteFingerprint("file:///srv/repos/a.git/")
+	if err != nil || fileSlashFP != localSlashFP {
+		t.Fatalf("file:/// trailing slash must match /abs/path/: %q vs %q (%v)", fileSlashFP, localSlashFP, err)
 	}
 }
 
