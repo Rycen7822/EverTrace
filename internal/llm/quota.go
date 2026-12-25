@@ -272,13 +272,14 @@ func WithQuotaClock(c Clock) QuotaOption {
 // FileQuotaLedger manages both admission serialization and the atomic 0600
 // sidecar ledger at <data_dir>/runtime/interactive_llm_daily_usage.json.
 type FileQuotaLedger struct {
-	admissionMu sync.Mutex
-	stateMu     sync.Mutex
-	clock       Clock
-	quotaPath   string
-	utcDay      int64
-	committed   Usage
-	reserved    Usage
+	admissionMu    sync.Mutex
+	stateMu        sync.Mutex
+	clock          Clock
+	quotaPath      string
+	dayInitialized bool
+	utcDay         int64
+	committed      Usage
+	reserved       Usage
 }
 
 var _ QuotaLedger = (*FileQuotaLedger)(nil)
@@ -326,6 +327,7 @@ func (l *FileQuotaLedger) loadExisting() {
 		return
 	}
 	l.utcDay = persisted.UTCDay
+	l.dayInitialized = true
 	l.committed = Usage{
 		InputTokens:  persisted.InputTokens,
 		OutputTokens: persisted.OutputTokens,
@@ -334,12 +336,36 @@ func (l *FileQuotaLedger) loadExisting() {
 	}
 }
 
-func (l *FileQuotaLedger) syncDayLocked(utcDay int64) {
-	if l.utcDay != utcDay {
+// syncDayLocked monotonically advances l.utcDay forward and resets daily
+// counters when utcDay is newer than l.utcDay. It returns false without
+// mutating l when utcDay is strictly older than l.utcDay.
+func (l *FileQuotaLedger) syncDayLocked(utcDay int64) bool {
+	if !l.dayInitialized {
+		l.utcDay = utcDay
+		l.dayInitialized = true
+		l.committed = Usage{}
+		l.reserved = Usage{}
+		return true
+	}
+	if utcDay < l.utcDay {
+		return false
+	}
+	if utcDay > l.utcDay {
 		l.utcDay = utcDay
 		l.committed = Usage{}
 		l.reserved = Usage{}
 	}
+	return true
+}
+
+func dayStartUS(day int64) int64 {
+	if day > math.MaxInt64/UTCDayUS {
+		return math.MaxInt64
+	}
+	if day < math.MinInt64/UTCDayUS {
+		return math.MinInt64
+	}
+	return day * UTCDayUS
 }
 
 func (l *FileQuotaLedger) persistLocked() error {
@@ -404,7 +430,8 @@ func (l *FileQuotaLedger) persistLocked() error {
 	return nil
 }
 
-// ReloadDayIfNeeded clears sidecar counters if nowUS falls in a different UTC day.
+// ReloadDayIfNeeded advances the sidecar ledger and clears counters if nowUS
+// falls in a newer UTC day. Stale timestamps from older UTC days are no-ops.
 func (l *FileQuotaLedger) ReloadDayIfNeeded(nowUS int64) error {
 	day := UTCDay(nowUS)
 	l.stateMu.Lock()
@@ -413,14 +440,17 @@ func (l *FileQuotaLedger) ReloadDayIfNeeded(nowUS int64) error {
 	return nil
 }
 
-// InteractiveUsage returns the current sidecar (committed + reserved) usage for nowUS's UTC day.
+// InteractiveUsage returns the current sidecar (committed + reserved) usage for
+// nowUS's UTC day. Stale timestamps from older UTC days return Usage{} without
+// mutating the ledger.
 func (l *FileQuotaLedger) InteractiveUsage(nowUS int64) Usage {
 	day := UTCDay(nowUS)
 	l.stateMu.Lock()
-	l.syncDayLocked(day)
-	total := AddUsage(l.committed, l.reserved)
-	l.stateMu.Unlock()
-	return total
+	defer l.stateMu.Unlock()
+	if !l.syncDayLocked(day) {
+		return Usage{}
+	}
+	return AddUsage(l.committed, l.reserved)
 }
 
 // WithAdmissionLock executes fn while holding the serialized LLM quota admission mutex.
@@ -488,7 +518,6 @@ func (l *FileQuotaLedger) ReserveDeepSearch(
 	reserveDeadline time.Time,
 ) (*DeepSearchReservation, error) {
 	now := l.clock.Now()
-	nowUS := l.clock.NowUS()
 
 	if !reserveDeadline.IsZero() {
 		rem := reserveDeadline.Sub(now)
@@ -508,40 +537,64 @@ func (l *FileQuotaLedger) ReserveDeepSearch(
 	l.admissionMu.Lock()
 	defer l.admissionMu.Unlock()
 
-	var persisted Usage
-	if src != nil {
-		var err error
-		persisted, _, err = src.DailyLLMUsage(ctx, nowUS, "")
-		if err != nil {
+	nowUS := l.clock.NowUS()
+	day := UTCDay(nowUS)
+
+	for {
+		l.stateMu.Lock()
+		if l.dayInitialized && day < l.utcDay {
+			day = l.utcDay
+			nowUS = dayStartUS(day)
+		}
+		l.stateMu.Unlock()
+
+		var persisted Usage
+		if src != nil {
+			var err error
+			persisted, _, err = src.DailyLLMUsage(ctx, nowUS, "")
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		l.stateMu.Lock()
+		if !l.syncDayLocked(day) {
+			day = l.utcDay
+			nowUS = dayStartUS(day)
+			l.stateMu.Unlock()
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		current := AddUsage(persisted, AddUsage(l.committed, l.reserved))
+		if !QuotaAllowsAdditional(cfg, current, need) {
+			l.stateMu.Unlock()
+			return nil, ErrBudgetExhausted
+		}
+		l.reserved = AddUsage(l.reserved, need)
+		if err := l.persistLocked(); err != nil {
+			l.reserved = SubUsage(l.reserved, need)
+			l.stateMu.Unlock()
 			return nil, err
 		}
-	}
+		l.stateMu.Unlock()
 
-	day := UTCDay(nowUS)
-	l.stateMu.Lock()
-	defer l.stateMu.Unlock()
-
-	l.syncDayLocked(day)
-	current := AddUsage(persisted, AddUsage(l.committed, l.reserved))
-	if !QuotaAllowsAdditional(cfg, current, need) {
-		return nil, ErrBudgetExhausted
+		return &DeepSearchReservation{
+			ledger:   l,
+			utcDay:   day,
+			reserved: need,
+			started:  now,
+		}, nil
 	}
-	l.reserved = AddUsage(l.reserved, need)
-	if err := l.persistLocked(); err != nil {
-		l.reserved = SubUsage(l.reserved, need)
-		return nil, err
-	}
-
-	return &DeepSearchReservation{
-		ledger:   l,
-		utcDay:   day,
-		reserved: need,
-		started:  now,
-	}, nil
 }
 
 // RecordExtraUsage records actual consumption from non-synthesis background LLM jobs
 // (segmentation, extraction, distillation, deep_dream) into the sidecar daily ledger.
+// Stale timestamps from older UTC days are no-ops so they never roll back or wipe
+// the current UTC day's counters or sidecar file.
 func (l *FileQuotaLedger) RecordExtraUsage(ctx context.Context, used Usage, nowUS int64) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -554,7 +607,9 @@ func (l *FileQuotaLedger) RecordExtraUsage(ctx context.Context, used Usage, nowU
 	day := UTCDay(nowUS)
 	l.stateMu.Lock()
 	defer l.stateMu.Unlock()
-	l.syncDayLocked(day)
+	if !l.syncDayLocked(day) {
+		return nil
+	}
 	l.committed = AddUsage(l.committed, used)
 	return l.persistLocked()
 }
@@ -634,7 +689,7 @@ func (r *DeepSearchReservation) settle(actual Usage) error {
 	l := r.ledger
 	l.stateMu.Lock()
 	defer l.stateMu.Unlock()
-	if l.utcDay != r.utcDay {
+	if !l.dayInitialized || l.utcDay != r.utcDay {
 		return nil
 	}
 	l.reserved = SubUsage(l.reserved, r.reserved)
