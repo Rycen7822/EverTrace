@@ -1042,3 +1042,411 @@ func TestExportCoreMembershipAndProcedureRepairGates(t *testing.T) {
 	expAssertStatus(t, env.svc, cmPropID.String(), ipc.HumanExportDenied, "disabled cmProp")
 	expAssertStatus(t, env.svc, repProc.String(), ipc.HumanExportPublished, "repaired proc v2")
 }
+
+type expTaskLinkedFixture struct {
+	taskID    model.TaskID
+	atomID    model.AtomID
+	atomRev   model.RevisionID
+	procID    model.ProcedureID
+	procSupID model.ProcedureID
+	propID    model.RevisionProposalID
+	digestID  model.SemanticDigestID
+}
+
+func expSeedTaskLinkedObjects(
+	t *testing.T,
+	env *opsTestEnv,
+	taskPayloadJSON string,
+	obsSeed byte,
+	linkFn func(tx *store.Tx, taskID model.TaskID, nowUS int64) error,
+) expTaskLinkedFixture {
+	t.Helper()
+	ctx := context.Background()
+	nowUS := env.nowUS()
+
+	fx := expTaskLinkedFixture{
+		taskID:    model.NewTaskID(),
+		atomID:    opsMustAtomID(t),
+		atomRev:   opsMustRevisionID(t),
+		procID:    opsMustProcID(t),
+		procSupID: opsMustProcID(t),
+		propID:    model.NewRevisionProposalID(),
+		digestID:  model.NewSemanticDigestID(),
+	}
+	taskRev := opsMustRevisionID(t)
+	taskStr := fx.taskID.String()
+	obsID := model.SourceObservationIDFromDigest([32]byte{obsSeed})
+
+	procRev := opsMustRevisionID(t)
+	procJSON := expTestProcPayload(
+		t, fx.procID, procRev, nil, model.TaskScope(fx.taskID),
+		nil, []string{obsID.String()}, nowUS,
+	)
+	procSupRev := opsMustRevisionID(t)
+	procSupJSON := expTestProcPayload(
+		t, fx.procSupID, procSupRev, nil, model.GlobalScope(),
+		[]model.RevisionID{fx.atomRev}, []string{obsID.String()}, nowUS,
+	)
+
+	propRev := opsMustRevisionID(t)
+	propJSON := expTestProposalPayload(
+		t, fx.propID, propRev,
+		model.ProposalTargetAtom, model.ProposalOpCreate,
+		model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{
+				Operation: model.ProposalOpCreate,
+				Draft:     expTestAtomDraft(model.TaskScope(fx.taskID), obsID, nil, nowUS),
+			},
+		},
+		[]string{obsID.String()}, nowUS,
+	)
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertTask(store.Task{
+			RevisionID: taskRev.String(), TaskID: taskStr, IsCurrent: true,
+			Lifecycle: "active", CanonicalGoal: "task closure goal",
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: taskPayloadJSON,
+		}); err != nil {
+			return err
+		}
+		if linkFn != nil {
+			if err := linkFn(tx, fx.taskID, nowUS); err != nil {
+				return err
+			}
+		}
+		// Atom with repository_id = NULL, linked solely via task_id.
+		if err := tx.UpsertAtom(store.Atom{
+			RevisionID: fx.atomRev.String(), AtomID: fx.atomID.String(), IsCurrent: true,
+			Kind: "fact", ScopeKind: "task", RepositoryID: nil, TaskID: &taskStr,
+			LifecycleStatus: "active", EpistemicStatus: "confirmed", Authority: "user_explicit",
+			Subject: "task-secret", Predicate: "states", Text: "linked only via task",
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: fmt.Sprintf(`{"atom_id":%q,"revision_id":%q,"scope":{"kind":"task","task_id":%q}}`,
+				fx.atomID.String(), fx.atomRev.String(), taskStr),
+		}); err != nil {
+			return err
+		}
+		// Procedure directly scoped to task_id in draft.scope + global procedure supported by task atom.
+		if err := tx.UpsertProcedure(store.Procedure{
+			RevisionID: procRev.String(), ProcedureID: fx.procID.String(), IsCurrent: true,
+			ScopeKind: "global", RepositoryID: nil, PublicationState: "active_probationary",
+			Title: "Task Scoped Proc", Summary: "linked via draft.scope.task_id",
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: procJSON,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertProcedure(store.Procedure{
+			RevisionID: procSupRev.String(), ProcedureID: fx.procSupID.String(), IsCurrent: true,
+			ScopeKind: "global", RepositoryID: nil, PublicationState: "active_probationary",
+			Title: "Task Atom Backed Proc", Summary: "linked via support_revision_refs",
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: procSupJSON,
+		}); err != nil {
+			return err
+		}
+		// Proposal with repository_id = NULL, linked via task_id.
+		if err := tx.UpsertProposal(store.Proposal{
+			ProposalRevisionID: propRev.String(), ProposalID: fx.propID.String(), IsCurrent: true,
+			TargetKind: "atom", Operation: "create", Status: "pending", CreatedBy: "agent",
+			ScopeKind: opsPtr("task"), RepositoryID: nil, TaskID: &taskStr,
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: propJSON,
+		}); err != nil {
+			return err
+		}
+		// SemanticDigest with repository_id = NULL, linked via task_id.
+		return tx.UpsertSemanticDigest(store.SemanticDigest{
+			SemanticDigestID: fx.digestID.String(), Status: "deterministic_only",
+			TriggerKind: "source_messages", FromWatermark: 0, ToWatermark: 1,
+			RepositoryID: nil, TaskID: &taskStr,
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: fmt.Sprintf(`{"semantic_digest_id":%q,"task_id":%q}`,
+				fx.digestID.String(), taskStr),
+		})
+	}); err != nil {
+		t.Fatalf("seed task-linked objects: %v", err)
+	}
+	return fx
+}
+
+func expAssertTaskFixtureStatus(
+	t *testing.T,
+	svc *OpsService,
+	fx expTaskLinkedFixture,
+	want ipc.HumanExportStatus,
+	prefix string,
+) {
+	t.Helper()
+	expAssertStatus(t, svc, fx.taskID.String(), want, prefix+"/task")
+	expAssertStatus(t, svc, fx.atomID.String(), want, prefix+"/atom")
+	expAssertStatus(t, svc, fx.procID.String(), want, prefix+"/procedure-scope")
+	expAssertStatus(t, svc, fx.procSupID.String(), want, prefix+"/procedure-support")
+	expAssertStatus(t, svc, fx.propID.String(), want, prefix+"/proposal")
+	expAssertStatus(t, svc, fx.digestID.String(), want, prefix+"/digest")
+}
+
+func TestExportFullTaskRepositoryClosureAccessGates(t *testing.T) {
+	type vectorSpec struct {
+		name               string
+		taskPayload        func(repoID model.RepositoryID, wtID model.WorktreeID) string
+		linkFn             func(repoID model.RepositoryID, wtID model.WorktreeID) func(*store.Tx, model.TaskID, int64) error
+		skipFullPurgeCheck bool
+	}
+
+	vectors := []vectorSpec{
+		{
+			name:        "work_bindings_repo",
+			taskPayload: func(model.RepositoryID, model.WorktreeID) string { return `{}` },
+			linkFn: func(repoID model.RepositoryID, _ model.WorktreeID) func(*store.Tx, model.TaskID, int64) error {
+				return func(tx *store.Tx, taskID model.TaskID, nowUS int64) error {
+					rStr := repoID.String()
+					tStr := taskID.String()
+					wbID := "wb:" + opsMustUUIDv7(t)
+					return tx.UpsertWorkBinding(store.WorkBinding{
+						RecordID: wbID, RecordKind: "work_binding", ObjectID: wbID,
+						RevisionID: opsMustRevisionID(t).String(), Generation: 1, IsCurrent: true,
+						PrimaryTaskID: &tStr, RepositoryID: &rStr,
+						ResolutionState: "resolved", RecordedAtUS: nowUS, PayloadJSON: `{}`,
+					})
+				}
+			},
+		},
+		{
+			name:               "work_bindings_worktree",
+			skipFullPurgeCheck: true,
+			taskPayload:        func(model.RepositoryID, model.WorktreeID) string { return `{}` },
+			linkFn: func(_ model.RepositoryID, wtID model.WorktreeID) func(*store.Tx, model.TaskID, int64) error {
+				return func(tx *store.Tx, taskID model.TaskID, nowUS int64) error {
+					wStr := wtID.String()
+					tStr := taskID.String()
+					wbID := "wb:" + opsMustUUIDv7(t)
+					return tx.UpsertWorkBinding(store.WorkBinding{
+						RecordID: wbID, RecordKind: "work_binding", ObjectID: wbID,
+						RevisionID: opsMustRevisionID(t).String(), Generation: 1, IsCurrent: true,
+						PrimaryTaskID: &tStr, RepositoryID: nil, WorktreeID: &wStr,
+						ResolutionState: "resolved", RecordedAtUS: nowUS, PayloadJSON: `{}`,
+					})
+				}
+			},
+		},
+		{
+			name:        "work_attempts_repo",
+			taskPayload: func(model.RepositoryID, model.WorktreeID) string { return `{}` },
+			linkFn: func(repoID model.RepositoryID, _ model.WorktreeID) func(*store.Tx, model.TaskID, int64) error {
+				return func(tx *store.Tx, taskID model.TaskID, _ int64) error {
+					rStr := repoID.String()
+					return tx.UpsertWorkAttempt(store.WorkAttempt{
+						RevisionID: opsMustRevisionID(t).String(), AttemptID: model.NewAttemptID().String(),
+						IsCurrent: true, TaskID: taskID.String(), WorkstreamID: model.NewWorkstreamID().String(),
+						RepositoryID: &rStr, LifecycleStatus: "active", PayloadJSON: `{}`,
+					})
+				}
+			},
+		},
+		{
+			name:        "work_attempts_worktree",
+			taskPayload: func(model.RepositoryID, model.WorktreeID) string { return `{}` },
+			linkFn: func(_ model.RepositoryID, wtID model.WorktreeID) func(*store.Tx, model.TaskID, int64) error {
+				return func(tx *store.Tx, taskID model.TaskID, _ int64) error {
+					wStr := wtID.String()
+					return tx.UpsertWorkAttempt(store.WorkAttempt{
+						RevisionID: opsMustRevisionID(t).String(), AttemptID: model.NewAttemptID().String(),
+						IsCurrent: true, TaskID: taskID.String(), WorkstreamID: model.NewWorkstreamID().String(),
+						RepositoryID: nil, WorktreeID: &wStr, LifecycleStatus: "active", PayloadJSON: `{}`,
+					})
+				}
+			},
+		},
+		{
+			name: "scope_memberships_repo_instance_id",
+			taskPayload: func(repoID model.RepositoryID, _ model.WorktreeID) string {
+				return fmt.Sprintf(`{"scope_memberships":[{"repository_instance_id":%q}]}`, repoID.String())
+			},
+		},
+		{
+			name: "scope_memberships_repo_id",
+			taskPayload: func(repoID model.RepositoryID, _ model.WorktreeID) string {
+				return fmt.Sprintf(`{"scope_memberships":[{"repository_id":%q}]}`, repoID.String())
+			},
+		},
+		{
+			name: "scope_memberships_worktree_instance_id",
+			taskPayload: func(_ model.RepositoryID, wtID model.WorktreeID) string {
+				return fmt.Sprintf(`{"scope_memberships":[{"worktree_instance_id":%q}]}`, wtID.String())
+			},
+		},
+		{
+			name: "scope_memberships_worktree_id",
+			taskPayload: func(_ model.RepositoryID, wtID model.WorktreeID) string {
+				return fmt.Sprintf(`{"scope_memberships":[{"worktree_id":%q}]}`, wtID.String())
+			},
+		},
+		{
+			name: "scope_memberships_worktree_instance_ids",
+			taskPayload: func(_ model.RepositoryID, wtID model.WorktreeID) string {
+				return fmt.Sprintf(`{"scope_memberships":[{"worktree_instance_ids":[%q]}]}`, wtID.String())
+			},
+		},
+		{
+			name: "task_direct_repo_and_worktree_fields",
+			taskPayload: func(_ model.RepositoryID, wtID model.WorktreeID) string {
+				return fmt.Sprintf(`{"worktree_id":%q}`, wtID.String())
+			},
+		},
+	}
+
+	for idx, vec := range vectors {
+		t.Run(vec.name, func(t *testing.T) {
+			env := newOpsTestEnv(t)
+			ctx := context.Background()
+			nowUS := env.nowUS()
+
+			repoR1 := opsMustRepoID(t)
+			repoR2 := opsMustRepoID(t)
+			opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 1, false, false, nowUS)
+			opsSeedRepo(t, env.store, repoR2, "/workspace/r2", 1, false, false, nowUS)
+
+			wtR1 := opsMustWorktreeID(t)
+			wtR2 := opsMustWorktreeID(t)
+			opsSeedWorktree(t, env.store, wtR1, repoR1, "active", "/workspace/r1", 1, nowUS)
+			opsSeedWorktree(t, env.store, wtR2, repoR2, "active", "/workspace/r2", 1, nowUS)
+
+			var linkR1, linkR2 func(*store.Tx, model.TaskID, int64) error
+			if vec.linkFn != nil {
+				linkR1 = vec.linkFn(repoR1, wtR1)
+				linkR2 = vec.linkFn(repoR2, wtR2)
+			}
+			fxR1 := expSeedTaskLinkedObjects(t, env, vec.taskPayload(repoR1, wtR1), byte(0x70+idx), linkR1)
+			fxR2 := expSeedTaskLinkedObjects(t, env, vec.taskPayload(repoR2, wtR2), byte(0x90+idx), linkR2)
+
+			// Baseline: both active repos publish cleanly.
+			expAssertTaskFixtureStatus(t, env.svc, fxR1, ipc.HumanExportPublished, "baseline-R1")
+			expAssertTaskFixtureStatus(t, env.svc, fxR2, ipc.HumanExportPublished, "baseline-R2")
+
+			// Gate 1: user_disabled on R1 denies all R1 task-closure objects; R2 still publishes.
+			opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 2, true, false, env.nowUS())
+			expAssertTaskFixtureStatus(t, env.svc, fxR1, ipc.HumanExportDenied, "disabled-R1")
+			expAssertTaskFixtureStatus(t, env.svc, fxR2, ipc.HumanExportPublished, "disabled-R2")
+
+			// Gate 2: trust_revoked on R1 denies all R1 task-closure objects; R2 still publishes.
+			opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 3, false, true, env.nowUS())
+			expAssertTaskFixtureStatus(t, env.svc, fxR1, ipc.HumanExportDenied, "revoked-R1")
+			expAssertTaskFixtureStatus(t, env.svc, fxR2, ipc.HumanExportPublished, "revoked-R2")
+
+			// Gate 3a: scope_purges tombstone (with rows still present) denies all R1 objects.
+			opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 4, false, false, env.nowUS())
+			if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+				stmt, _, err := tx.Conn().Prepare(`
+					INSERT INTO scope_purges (
+						repository_id, repository_revision, stage, confirmation_frontier,
+						deletion_generation, next_ordinal, purge_job_id,
+						recorded_at_us, updated_seq, payload_json
+					) VALUES (?, 4, 'purged', 1, 1, 0, 'job:test-purge', ?, 1, '{}')
+				`)
+				if err != nil {
+					return err
+				}
+				defer stmt.Close()
+				stmt.BindText(1, repoR1.String())
+				stmt.BindInt64(2, env.nowUS())
+				return stmt.Exec()
+			}); err != nil {
+				t.Fatalf("insert scope_purges: %v", err)
+			}
+			expAssertTaskFixtureStatus(t, env.svc, fxR1, ipc.HumanExportDenied, "scope-purge-tombstone-R1")
+			expAssertTaskFixtureStatus(t, env.svc, fxR2, ipc.HumanExportPublished, "scope-purge-tombstone-R2")
+
+			// Gate 3b: unresolved worktree fail-closed after worktrees row deletion under scope_purges.
+			if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+				stmt, _, err := tx.Conn().Prepare(`DELETE FROM worktrees WHERE worktree_id = ?`)
+				if err != nil {
+					return err
+				}
+				defer stmt.Close()
+				stmt.BindText(1, wtR1.String())
+				return stmt.Exec()
+			}); err != nil {
+				t.Fatalf("delete wtR1: %v", err)
+			}
+			expAssertTaskFixtureStatus(t, env.svc, fxR1, ipc.HumanExportDenied, "unresolved-wt-purge-R1")
+			expAssertTaskFixtureStatus(t, env.svc, fxR2, ipc.HumanExportPublished, "unresolved-wt-purge-R2")
+
+			// Gate 3c: full PurgeRepository(R1) denies surviving global procedures and never publishes R1 objects.
+			if !vec.skipFullPurgeCheck {
+				if _, err := env.store.PurgeRepository(ctx, store.PurgeRepositoryRequest{
+					RepositoryID:       repoR1.String(),
+					RepositoryRevision: 4,
+					RecordedAtUS:       env.nowUS(),
+				}); err != nil {
+					t.Fatalf("PurgeRepository(R1): %v", err)
+				}
+				expAssertStatus(t, env.svc, fxR1.procID.String(), ipc.HumanExportDenied, "full-purge-R1/proc-scope")
+				expAssertStatus(t, env.svc, fxR1.procSupID.String(), ipc.HumanExportDenied, "full-purge-R1/proc-sup")
+				for _, ref := range []string{
+					fxR1.taskID.String(), fxR1.atomID.String(),
+					fxR1.propID.String(), fxR1.digestID.String(),
+				} {
+					res := env.svc.Export(ctx, []ipc.HumanExportSelection{{ObjectRef: ref}}, true)
+					if res.Status != ipc.HumanExportDenied && res.Status != ipc.HumanExportConflict {
+						t.Fatalf("full-purge-R1(%s): got status=%q want denied or conflict", ref, res.Status)
+					}
+				}
+				expAssertTaskFixtureStatus(t, env.svc, fxR2, ipc.HumanExportPublished, "full-purge-R2")
+			}
+		})
+	}
+}
+
+func TestExportMultiRepoTaskMixedActiveAndRestrictedDenied(t *testing.T) {
+	env := newOpsTestEnv(t)
+	nowUS := env.nowUS()
+
+	repoBlocked := opsMustRepoID(t)
+	repoActive := opsMustRepoID(t)
+	opsSeedRepo(t, env.store, repoBlocked, "/workspace/blocked", 1, false, false, nowUS)
+	opsSeedRepo(t, env.store, repoActive, "/workspace/active", 1, false, false, nowUS)
+	wtBlocked := opsMustWorktreeID(t)
+	opsSeedWorktree(t, env.store, wtBlocked, repoBlocked, "active", "/workspace/blocked", 1, nowUS)
+
+	// Task belongs to active repo via workstreams AND blocked repo via work_bindings worktree + scope_memberships.
+	fx := expSeedTaskLinkedObjects(
+		t, env,
+		fmt.Sprintf(`{"scope_memberships":[{"worktree_instance_ids":[%q]}]}`, wtBlocked.String()),
+		0xb1,
+		func(tx *store.Tx, taskID model.TaskID, ts int64) error {
+			actStr := repoActive.String()
+			tStr := taskID.String()
+			wStr := wtBlocked.String()
+			if err := tx.UpsertWorkstream(store.Workstream{
+				RevisionID: opsMustRevisionID(t).String(), WorkstreamID: model.NewWorkstreamID().String(),
+				IsCurrent: true, TaskID: tStr, RepositoryID: &actStr, Status: "active", PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			wbID := "wb:" + opsMustUUIDv7(t)
+			return tx.UpsertWorkBinding(store.WorkBinding{
+				RecordID: wbID, RecordKind: "work_binding", ObjectID: wbID,
+				RevisionID: opsMustRevisionID(t).String(), Generation: 1, IsCurrent: true,
+				PrimaryTaskID: &tStr, RepositoryID: nil, WorktreeID: &wStr,
+				ResolutionState: "resolved", RecordedAtUS: ts, PayloadJSON: `{}`,
+			})
+		},
+	)
+
+	expAssertTaskFixtureStatus(t, env.svc, fx, ipc.HumanExportPublished, "mixed-baseline")
+
+	opsSeedRepo(t, env.store, repoBlocked, "/workspace/blocked", 2, true, false, env.nowUS())
+	expAssertTaskFixtureStatus(t, env.svc, fx, ipc.HumanExportDenied, "mixed-disabled")
+
+	opsSeedRepo(t, env.store, repoBlocked, "/workspace/blocked", 3, false, true, env.nowUS())
+	expAssertTaskFixtureStatus(t, env.svc, fx, ipc.HumanExportDenied, "mixed-revoked")
+
+	if _, err := env.store.PurgeRepository(context.Background(), store.PurgeRepositoryRequest{
+		RepositoryID:       repoBlocked.String(),
+		RepositoryRevision: 3,
+		RecordedAtUS:       env.nowUS(),
+	}); err != nil {
+		t.Fatalf("PurgeRepository(repoBlocked): %v", err)
+	}
+	expAssertTaskFixtureStatus(t, env.svc, fx, ipc.HumanExportDenied, "mixed-purged")
+}
