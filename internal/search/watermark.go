@@ -69,6 +69,12 @@ type searchContentWatermark struct {
 	workstreamsMaxSeq     int64
 	procNegEvidenceCount  int64
 	procNegEvidenceMaxSeq int64
+	tasksCount            int64
+	tasksMaxSeq           int64
+	workAttemptsCount     int64
+	workAttemptsMaxSeq    int64
+	workBindingsCount     int64
+	workBindingsMaxSeq    int64
 }
 
 const searchOverlayWatermarkCols = `
@@ -133,7 +139,10 @@ const searchContentWatermarkSQL = `SELECT
   sr.cnt, sr.max_seq,
   ep.cnt, ep.max_seq,
   ws.cnt, ws.max_seq,
-  pn.cnt, pn.max_seq
+  pn.cnt, pn.max_seq,
+  tk.cnt, tk.max_seq,
+  wa.cnt, wa.max_seq,
+  wb.cnt, wb.max_seq
 FROM store_meta sm` + searchOverlayWatermarkJoins + `
 CROSS JOIN (
   SELECT COUNT(*) AS cnt,
@@ -185,6 +194,18 @@ CROSS JOIN (
   SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_seq), 0) AS max_seq
   FROM procedure_negative_evidence
 ) pn
+CROSS JOIN (
+  SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_seq), 0) AS max_seq
+  FROM tasks
+) tk
+CROSS JOIN (
+  SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_seq), 0) AS max_seq
+  FROM work_attempts
+) wa
+CROSS JOIN (
+  SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_seq), 0) AS max_seq
+  FROM work_bindings
+) wb
 WHERE sm.id = 1`
 
 func scanSearchOverlayWatermark(stmt *sqlite3.Stmt, base int) searchOverlayWatermark {
@@ -275,6 +296,12 @@ func readStoreMetaFrontierAndWatermark(rx *store.ReadTx) (int64, searchContentWa
 		workstreamsMaxSeq:     stmt.ColumnInt64(45),
 		procNegEvidenceCount:  stmt.ColumnInt64(46),
 		procNegEvidenceMaxSeq: stmt.ColumnInt64(47),
+		tasksCount:            stmt.ColumnInt64(48),
+		tasksMaxSeq:           stmt.ColumnInt64(49),
+		workAttemptsCount:     stmt.ColumnInt64(50),
+		workAttemptsMaxSeq:    stmt.ColumnInt64(51),
+		workBindingsCount:     stmt.ColumnInt64(52),
+		workBindingsMaxSeq:    stmt.ColumnInt64(53),
 	}
 	return seq, wm, nil
 }

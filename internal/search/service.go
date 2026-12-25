@@ -301,11 +301,11 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		}
 		suppression = supp
 
-		if s.Vitality != nil {
-			vitalitySnap = s.Vitality.OverlaySnapshot()
-		} else if dbSnap, vErr := LoadVitalityOverlayFromDB(rx); vErr == nil {
-			vitalitySnap = dbSnap
+		vSnap, vErr := loadEffectiveVitalityOverlay(rx, s.Vitality)
+		if vErr != nil {
+			return vErr
 		}
+		vitalitySnap = vSnap
 
 		// Active normative rule resolution runs when no narrowing filter, no target anchors,
 		// and query is not a bare target reference. Mode filter does NOT suppress this!
@@ -363,11 +363,17 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		), nil
 	}
 	pageOffset := 0
+	var (
+		hasCursor      bool
+		cursorFrontier int64
+	)
 	if req.Cursor != "" {
 		cFrontier, cOffset, cBind, ok := DecodeSearchCursor(req.Cursor)
 		if !ok || int64(cFrontier) != frontier || cBind != [16]byte(cursorBinding[:16]) {
 			return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_cursor"), nil
 		}
+		hasCursor = true
+		cursorFrontier = int64(cFrontier)
 		pageOffset = int(cOffset)
 	}
 
@@ -415,15 +421,55 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		authorized         []SearchCandidate
 		blockedCandidates  = make(map[string]struct{})
 		round1AuthTimedOut bool
+		cursorStale        bool
 		phase3Watermark    searchContentWatermark
 		phase3WatermarkOK  bool
 	)
 	r1Ctx, cancelR1 := contextWithClockDeadline(ctx, deadline, clk)
 	err = s.Store.WithReadTx(r1Ctx, func(rx *store.ReadTx) error {
+		if hasCursor {
+			p3Meta, mErr := rx.GetStoreMeta()
+			if mErr != nil {
+				return mErr
+			}
+			if p3Meta.SeqCounter != cursorFrontier {
+				cursorStale = true
+				return nil
+			}
+		}
+
+		// Refresh suppression and live DB vitality inside Phase 3 ReadTx so any
+		// dormancy/suppression commits during Phase 2 HTTP embedding are observed.
+		p3Supp, suppErr := LoadCurrentSuppression(rx)
+		if suppErr != nil {
+			return suppErr
+		}
+		suppression = p3Supp
+		searchCtx.Suppression = p3Supp
+
+		p3Vitality, vErr := loadEffectiveVitalityOverlay(rx, s.Vitality)
+		if vErr != nil {
+			return vErr
+		}
+		vitalitySnap = p3Vitality
+		if len(vitalitySnap.DormantIDs) > 0 || len(vitalitySnap.FadeBps) > 0 {
+			engine.Vitality = &VitalitySearchOverlay{
+				Mode:    VitalityExcludeDormant,
+				Overlay: vitalitySnap,
+			}
+		} else {
+			engine.Vitality = nil
+		}
+
 		var sErr error
 		found, sErr = engine.SearchWithEmbedding(r1Ctx, rx, searchCtx, cfg.Embedding.Model, queryEmbedding)
 		if sErr != nil {
 			return sErr
+		}
+		if hasCursor && found.Completeness != CompletenessUnknown &&
+			found.ProjectionFrontier != cursorFrontier {
+			cursorStale = true
+			return nil
 		}
 		if found.Completeness != CompletenessUnknown {
 			_, wm, wmErr := readStoreMetaFrontierAndWatermark(rx)
@@ -459,6 +505,11 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			), nil
 		}
 		return nil, err
+	}
+	if cursorStale {
+		return emptySearchResult(
+			req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_cursor",
+		), nil
 	}
 	if round1AuthTimedOut {
 		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
