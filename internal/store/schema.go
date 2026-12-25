@@ -25,7 +25,7 @@ const (
 	// Empirical Step 0 Exp 3 connection tuning constants.
 	WriterCacheSizeKiB     = -16384   // 16 MiB
 	ReaderCacheSizeKiB     = -4096    // 4 MiB
-	WriterBusyTimeoutMs    = 0        // single writer: fail fast on unexpected contention
+	WriterBusyTimeoutMs    = 2000     // 2s writer busy timeout (rides out post-SIGKILL -shm OFDLCK delayed_fput)
 	ReaderBusyTimeoutMs    = 2000     // 2s reader busy timeout
 	WALAutoCheckpointPages = 8000     // ~32 MiB WAL auto-checkpoint threshold
 	JournalSizeLimitBytes  = 67108864 // 64 MiB
@@ -93,10 +93,10 @@ func applyWriterPragmas(conn *sqlite3.Conn) error {
 		return fmt.Errorf("store: register fts5 on writer: %w", err)
 	}
 	pragmas := fmt.Sprintf(`
+		PRAGMA busy_timeout = %d;
 		PRAGMA journal_mode = WAL;
 		PRAGMA synchronous = FULL;
 		PRAGMA foreign_keys = ON;
-		PRAGMA busy_timeout = %d;
 		PRAGMA cache_size = %d;
 		PRAGMA mmap_size = 0;
 		PRAGMA wal_autocheckpoint = %d;
@@ -138,9 +138,9 @@ func applyReaderPragmas(conn *sqlite3.Conn) error {
 		return fmt.Errorf("store: register fts5 on reader: %w", err)
 	}
 	pragmas := fmt.Sprintf(`
+		PRAGMA busy_timeout = %d;
 		PRAGMA query_only = ON;
 		PRAGMA foreign_keys = ON;
-		PRAGMA busy_timeout = %d;
 		PRAGMA cache_size = %d;
 		PRAGMA mmap_size = 0;
 		PRAGMA temp_store = MEMORY;

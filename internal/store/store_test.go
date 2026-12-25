@@ -4,7 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/ncruces/go-sqlite3"
 )
 
 func TestStoreWithReadTxSnapshotIsolationAndWALCheckpointRelease(t *testing.T) {
@@ -317,5 +322,137 @@ func TestStoreWithReadTxReleasesWALMarkOnErrorAndPanic(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("WithReadTx after panic failed: %v", err)
+	}
+}
+
+func TestStoreWriterBusyTimeoutRidesOutTransientContention(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	if WriterBusyTimeoutMs < 500 {
+		t.Fatalf("WriterBusyTimeoutMs = %d, want >= 500", WriterBusyTimeoutMs)
+	}
+
+	// 1. Verify writer PRAGMA busy_timeout is non-zero (>= 500) and matches WriterBusyTimeoutMs.
+	dataDir := filepath.Join(t.TempDir(), "data")
+	s, err := Open(dataDir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+		bt, err := queryPragmaInt64(tx.Conn(), `PRAGMA busy_timeout`)
+		if err != nil {
+			return err
+		}
+		if bt != WriterBusyTimeoutMs || bt < 500 {
+			return fmt.Errorf("writer PRAGMA busy_timeout = %d, want %d (>= 500)", bt, WriterBusyTimeoutMs)
+		}
+		return tx.UpsertTask(Task{
+			RevisionID:    "rev-busy-seed",
+			TaskID:        "task:busy-seed",
+			IsCurrent:     true,
+			Lifecycle:     "active",
+			CanonicalGoal: "seed before busy test",
+			CreatedAtUS:   100,
+			OccurredAtUS:  100,
+			IngestedAtUS:  100,
+			PayloadJSON:   `{}`,
+		})
+	}); err != nil {
+		t.Fatalf("seed write tx: %v", err)
+	}
+
+	// 2. Transient WAL_WRITE_LOCK contention during WithWriteTx (models post-SIGKILL
+	//    mmap-backed -shm OFDLCK held briefly by kernel delayed_fput): a separate SQLite
+	//    connection holds BEGIN IMMEDIATE for ~80ms then rolls back cleanly without
+	//    writing. WithWriteTx must wait it out and succeed without SQLITE_BUSY.
+	holdLock := func(dbPath string, hold time.Duration) (started <-chan struct{}, done <-chan error) {
+		stCh := make(chan struct{})
+		errCh := make(chan error, 1)
+		go func() {
+			ext, openErr := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
+			if openErr != nil {
+				close(stCh)
+				errCh <- fmt.Errorf("open contender conn: %w", openErr)
+				return
+			}
+			defer ext.Close()
+			if err := ext.Exec(`PRAGMA busy_timeout = 2000; BEGIN IMMEDIATE;`); err != nil {
+				close(stCh)
+				errCh <- fmt.Errorf("contender BEGIN IMMEDIATE: %w", err)
+				return
+			}
+			// Match production 0600 sidecar permissions when recreating -wal/-shm.
+			for _, suffix := range []string{"-wal", "-shm"} {
+				_ = os.Chmod(dbPath+suffix, 0o600)
+			}
+			close(stCh)
+			time.Sleep(hold)
+			errCh <- ext.Exec(`ROLLBACK`)
+		}()
+		return stCh, errCh
+	}
+
+	started, holderDone := holdLock(s.DBPath(), 80*time.Millisecond)
+	<-started
+	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+		return tx.UpsertTask(Task{
+			RevisionID:    "rev-busy-after-lock",
+			TaskID:        "task:busy-after-lock",
+			IsCurrent:     true,
+			Lifecycle:     "active",
+			CanonicalGoal: "committed after transient lock",
+			CreatedAtUS:   200,
+			OccurredAtUS:  200,
+			IngestedAtUS:  200,
+			PayloadJSON:   `{}`,
+		})
+	}); err != nil {
+		t.Fatalf("WithWriteTx failed under transient writer lock contention: %v", err)
+	}
+	if err := <-holderDone; err != nil {
+		t.Fatalf("lock holder rollback: %v", err)
+	}
+	if s.Poisoned() {
+		t.Fatalf("store unexpectedly poisoned after transient lock contention")
+	}
+
+	// 3. Reopening an existing store while a transient write lock is still held
+	//    (post-SIGKILL restart recovery) must also succeed cleanly without SQLITE_BUSY.
+	dbPath := s.DBPath()
+	if err := s.Close(); err != nil {
+		t.Fatalf("close store before restart test: %v", err)
+	}
+
+	started2, holderDone2 := holdLock(dbPath, 80*time.Millisecond)
+	<-started2
+	s2, err := OpenWriter(dataDir)
+	if err != nil {
+		<-holderDone2
+		t.Fatalf("OpenWriter failed under transient writer lock contention: %v", err)
+	}
+	t.Cleanup(func() { _ = s2.Close() })
+	if err := s2.WithWriteTx(ctx, func(tx *Tx) error {
+		return tx.UpsertTask(Task{
+			RevisionID:    "rev-busy-post-restart",
+			TaskID:        "task:busy-post-restart",
+			IsCurrent:     true,
+			Lifecycle:     "active",
+			CanonicalGoal: "post-restart commit",
+			CreatedAtUS:   300,
+			OccurredAtUS:  300,
+			IngestedAtUS:  300,
+			PayloadJSON:   `{}`,
+		})
+	}); err != nil {
+		t.Fatalf("post-restart WithWriteTx failed: %v", err)
+	}
+	if err := <-holderDone2; err != nil {
+		t.Fatalf("lock holder 2 rollback: %v", err)
+	}
+	if s2.Poisoned() {
+		t.Fatalf("reopened store unexpectedly poisoned")
 	}
 }
