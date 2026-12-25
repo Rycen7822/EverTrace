@@ -231,3 +231,257 @@ func TestPooledROInvalidationInterruptAndRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func assertWALTruncatesCleanly(t *testing.T, writer *sqlite3.Conn, dbPath string) {
+	t.Helper()
+	nLog, nCkpt, err := writer.WALCheckpoint("main", sqlite3.CHECKPOINT_TRUNCATE)
+	if err != nil || nLog != 0 || nCkpt != 0 {
+		t.Fatalf("expected unblocked CHECKPOINT_TRUNCATE (nLog=0,nCkpt=0), got nLog=%d nCkpt=%d err=%v",
+			nLog, nCkpt, err)
+	}
+	if st, err := os.Stat(dbPath + "-wal"); err == nil && st.Size() != 0 {
+		t.Fatalf("expected -wal truncated to 0 bytes after checkpoint, got %d", st.Size())
+	}
+}
+
+func TestPooledROWithConnRollsBackLeakedTxOnError(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "app")
+	if err := os.MkdirAll(dbDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	dbPath, writer := createWALTestDB(t, dbDir)
+	defer writer.Close()
+
+	pool, err := OpenPooledRO(dbPath, 1, 100)
+	if err != nil {
+		t.Fatalf("OpenPooledRO: %v", err)
+	}
+	defer pool.Close()
+
+	sentinel := errors.New("callback failed mid-tx")
+
+	// 1. Callback opens BEGIN DEFERRED, queries, and returns error without ROLLBACK.
+	//    The rolled-back connection returned to the idle pool must be in autocommit mode.
+	var firstConn *sqlite3.Conn
+	err = pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
+		firstConn = conn
+		if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
+			return err
+		}
+		if _, err := QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`); err != nil {
+			return err
+		}
+		if conn.GetAutocommit() {
+			t.Fatalf("expected active read tx inside callback")
+		}
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel error, got %v", err)
+	}
+
+	pool.mu.Lock()
+	idleLen := len(pool.idle)
+	var idleConn *sqlite3.Conn
+	if idleLen > 0 {
+		idleConn = pool.idle[0].conn
+	}
+	pool.mu.Unlock()
+	if idleLen != 1 || idleConn != firstConn {
+		t.Fatalf("expected rolled-back conn returned to idle pool, idleLen=%d same=%v",
+			idleLen, idleConn == firstConn)
+	}
+	if !idleConn.GetAutocommit() {
+		t.Fatalf("expected idle pooled conn to have GetAutocommit() == true")
+	}
+
+	err = pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
+		if !conn.GetAutocommit() {
+			t.Fatalf("expected GetAutocommit() == true on next WithConn")
+		}
+		if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
+			return err
+		}
+		return conn.Exec(`ROLLBACK`)
+	})
+	if err != nil {
+		t.Fatalf("subsequent WithConn after leaked tx: %v", err)
+	}
+
+	// 2. Writer appends while callback holds an open read tx and returns error without ROLLBACK.
+	//    ROLLBACK in WithConn defer must immediately release the pinned WAL read mark.
+	err = pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
+		if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
+			return err
+		}
+		if n, err := QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`); err != nil || n != 1 {
+			t.Fatalf("snapshot count=%d err=%v, want 1", n, err)
+		}
+		if err := writer.Exec(`INSERT INTO items(id, val) VALUES (2, 'beta')`); err != nil {
+			t.Fatalf("writer insert during read tx: %v", err)
+		}
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel error, got %v", err)
+	}
+
+	assertWALTruncatesCleanly(t, writer, dbPath)
+
+	var seen int64
+	err = pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
+		if !conn.GetAutocommit() {
+			t.Fatalf("expected GetAutocommit() == true after WAL-pinned error tx")
+		}
+		var qErr error
+		seen, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
+		return qErr
+	})
+	if err != nil || seen != 2 {
+		t.Fatalf("post-checkpoint count=%d err=%v, want 2", seen, err)
+	}
+}
+
+func TestPooledROWithConnPanicAndCancelMidTxDiscardConn(t *testing.T) {
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "app")
+	if err := os.MkdirAll(dbDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	dbPath, writer := createWALTestDB(t, dbDir)
+	defer writer.Close()
+
+	pool, err := OpenPooledRO(dbPath, 1, 100)
+	if err != nil {
+		t.Fatalf("OpenPooledRO: %v", err)
+	}
+	defer pool.Close()
+
+	runPanickingTx := func(label string, insertSQL string, leakStmt bool) *sqlite3.Conn {
+		t.Helper()
+		var panickedConn *sqlite3.Conn
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
+				panickedConn = conn
+				if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
+					t.Fatalf("%s: begin: %v", label, err)
+				}
+				stmt, _, err := conn.Prepare(`SELECT val FROM items`)
+				if err != nil {
+					t.Fatalf("%s: prepare: %v", label, err)
+				}
+				if !leakStmt {
+					defer stmt.Close()
+				}
+				if !stmt.Step() {
+					t.Fatalf("%s: step: %v", label, stmt.Err())
+				}
+				if err := writer.Exec(insertSQL); err != nil {
+					t.Fatalf("%s: writer insert: %v", label, err)
+				}
+				panic(label)
+			})
+		}()
+		if recovered != label {
+			t.Fatalf("%s: expected panic %q, got %v", label, label, recovered)
+		}
+		return panickedConn
+	}
+
+	// 1. Panic mid-tx with closed statement -> rolled back, discarded, pool healthy.
+	panicked1 := runPanickingTx("panic-mid-tx", `INSERT INTO items(id, val) VALUES (2, 'beta')`, false)
+	pool.mu.Lock()
+	idleCount := len(pool.idle)
+	pool.mu.Unlock()
+	if idleCount != 0 {
+		t.Fatalf("expected panicked connection to be discarded, got %d idle", idleCount)
+	}
+	assertWALTruncatesCleanly(t, writer, dbPath)
+
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), time.Second)
+	defer checkCancel()
+	var afterPanic1 *sqlite3.Conn
+	var count int64
+	err = pool.WithConn(checkCtx, func(conn *sqlite3.Conn) error {
+		afterPanic1 = conn
+		if !conn.GetAutocommit() {
+			t.Fatalf("expected clean autocommit connection after panic")
+		}
+		var qErr error
+		count, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
+		return qErr
+	})
+	if err != nil || count != 2 || afterPanic1 == panicked1 {
+		t.Fatalf("after panic 1: count=%d err=%v sameConn=%v", count, err, afterPanic1 == panicked1)
+	}
+
+	// 2. Panic mid-tx with an unfinalized active statement -> statement finalized,
+	//    tx rolled back, connection closed, WAL mark released, pool usable.
+	panicked2 := runPanickingTx("panic-leaked-stmt", `INSERT INTO items(id, val) VALUES (3, 'gamma')`, true)
+	pool.mu.Lock()
+	idleCount = len(pool.idle)
+	pool.mu.Unlock()
+	if idleCount != 0 {
+		t.Fatalf("expected panicked+leaked-stmt conn discarded, got %d idle", idleCount)
+	}
+	assertWALTruncatesCleanly(t, writer, dbPath)
+
+	var afterPanic2 *sqlite3.Conn
+	err = pool.WithConn(checkCtx, func(conn *sqlite3.Conn) error {
+		afterPanic2 = conn
+		if !conn.GetAutocommit() {
+			t.Fatalf("expected clean autocommit connection after leaked-stmt panic")
+		}
+		var qErr error
+		count, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
+		return qErr
+	})
+	if err != nil || count != 3 || afterPanic2 == panicked2 {
+		t.Fatalf("after panic 2: count=%d err=%v sameConn=%v", count, err, afterPanic2 == panicked2)
+	}
+
+	// 3. Cancelled context mid-tx -> interrupt cleared before ROLLBACK, conn discarded.
+	cctx, ccancel := context.WithCancel(context.Background())
+	var cancelledConn *sqlite3.Conn
+	err = pool.WithConn(cctx, func(conn *sqlite3.Conn) error {
+		cancelledConn = conn
+		if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
+			return err
+		}
+		if _, err := QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`); err != nil {
+			return err
+		}
+		if err := writer.Exec(`INSERT INTO items(id, val) VALUES (4, 'delta')`); err != nil {
+			return err
+		}
+		ccancel()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("cancelled-mid-tx WithConn returned unexpected err: %v", err)
+	}
+	pool.mu.Lock()
+	idleCount = len(pool.idle)
+	pool.mu.Unlock()
+	if idleCount != 0 {
+		t.Fatalf("expected cancelled-ctx connection to be discarded, got %d idle", idleCount)
+	}
+	assertWALTruncatesCleanly(t, writer, dbPath)
+
+	var afterCancel *sqlite3.Conn
+	err = pool.WithConn(checkCtx, func(conn *sqlite3.Conn) error {
+		afterCancel = conn
+		if !conn.GetAutocommit() {
+			t.Fatalf("expected clean autocommit connection after cancelled tx")
+		}
+		var qErr error
+		count, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
+		return qErr
+	})
+	if err != nil || count != 4 || afterCancel == cancelledConn {
+		t.Fatalf("after cancel: count=%d err=%v sameConn=%v", count, err, afterCancel == cancelledConn)
+	}
+}

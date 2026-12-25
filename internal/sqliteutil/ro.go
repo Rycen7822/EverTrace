@@ -183,7 +183,10 @@ func OpenPooledRO(dbPath string, capacity int, busyTimeoutMs int) (*PooledRO, er
 
 // WithConn validates the current WAL/SHM stamp, checks out or opens a matching
 // read-only connection, attaches ctx interruption via SetInterrupt, and invokes fn.
-func (p *PooledRO) WithConn(ctx context.Context, fn func(conn *sqlite3.Conn) error) error {
+// Any transaction left open by fn is rolled back before returning the connection
+// to the idle pool; panicked, interrupted, or dirty connections are closed and
+// discarded.
+func (p *PooledRO) WithConn(ctx context.Context, fn func(conn *sqlite3.Conn) error) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -206,15 +209,57 @@ func (p *PooledRO) WithConn(ctx context.Context, fn func(conn *sqlite3.Conn) err
 	}
 
 	oldCtx := pc.conn.SetInterrupt(ctx)
-	fnErr := fn(pc.conn)
-	pc.conn.SetInterrupt(oldCtx)
+	panicked := true
+	var interrupted bool
+	defer func() {
+		// Clear interrupt before ROLLBACK so a cancelled ctx cannot abort
+		// cleanup and leave a WAL read mark pinned.
+		pc.conn.SetInterrupt(context.Background())
+		var rbErr error
+		if !pc.conn.GetAutocommit() {
+			rbErr = pc.conn.Exec(`ROLLBACK`)
+		}
+		dirty := panicked || interrupted || ctx.Err() != nil ||
+			rbErr != nil || !pc.conn.GetAutocommit() || hasOpenStmts(pc.conn)
+		pc.conn.SetInterrupt(oldCtx)
+		if dirty {
+			closeConn(pc.conn)
+			if !panicked && retErr == nil && rbErr != nil {
+				retErr = fmt.Errorf("sqliteutil: rollback read tx: %w", rbErr)
+			}
+			return
+		}
+		p.release(pc)
+	}()
 
-	if fnErr != nil && (errors.Is(fnErr, sqlite3.INTERRUPT) || ctx.Err() != nil) {
-		_ = pc.conn.Close()
-		return fnErr
+	fnErr := fn(pc.conn)
+	panicked = false
+	if fnErr != nil && errors.Is(fnErr, sqlite3.INTERRUPT) {
+		interrupted = true
 	}
-	p.release(pc)
 	return fnErr
+}
+
+func hasOpenStmts(conn *sqlite3.Conn) bool {
+	for range conn.Stmts() {
+		return true
+	}
+	return false
+}
+
+func closeConn(conn *sqlite3.Conn) {
+	var dangling []*sqlite3.Stmt
+	for stmt := range conn.Stmts() {
+		dangling = append(dangling, stmt)
+	}
+	for _, stmt := range dangling {
+		_ = stmt.Close()
+	}
+	if len(dangling) > 0 && !conn.GetAutocommit() {
+		conn.SetInterrupt(context.Background())
+		_ = conn.Exec(`ROLLBACK`)
+	}
+	_ = conn.Close()
 }
 
 func (p *PooledRO) acquire(stamp SidecarStamp) (pooledConn, error) {
