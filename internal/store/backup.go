@@ -321,10 +321,12 @@ type VerifyBackupOptions struct {
 }
 
 // VerifyBackup performs full immutable verification of a backup directory:
-//   - Rejects symlinks, `..`, duplicate paths, excluded paths (keys/, backups/,
-//     .staging-*, .*.tmp, *.sock, -wal/-shm), missing files, and extra files/dirs
-//     not in manifest.json.
-//   - Re-hashes every regular file SHA-256 and verifies size matches manifest.json.
+//   - Rejects symlinked ancestors, non-0700 or non-euid backup root/subdirs,
+//     non-0600 or non-euid manifest/files, symlinks, `..`, duplicate paths,
+//     excluded paths (keys/, backups/, .staging-*, .*.tmp, *.sock, -wal/-shm),
+//     missing files, and extra files/dirs not in manifest.json.
+//   - Opens manifest.json and every regular file via O_NOFOLLOW with pre/post
+//     identity checks, re-hashes SHA-256, and verifies sizes match manifest.json.
 //   - Opens store/evertrace.sqlite via `file:<url>?immutable=1`
 //     (OPEN_READONLY|OPEN_URI|OPEN_NOFOLLOW) and asserts ZERO -wal/-shm sidecars
 //     were created, schema is valid, store_meta matches manifest, search_docs ==
@@ -332,26 +334,17 @@ type VerifyBackupOptions struct {
 func VerifyBackup(backupDir string, opts VerifyBackupOptions) (*BackupManifest, error) {
 	ensureFTS5Registered()
 
-	cleanDir := filepath.Clean(backupDir)
-	var dirSt unix.Stat_t
-	if err := unix.Lstat(cleanDir, &dirSt); err != nil {
-		return nil, fmt.Errorf("%w: lstat backup dir: %v", ErrBackupCorrupt, err)
-	}
-	if dirSt.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return nil, fmt.Errorf("%w: backup path is not a directory", ErrBackupCorrupt)
-	}
-
-	manifestPath := filepath.Join(cleanDir, BackupManifestFileName)
-	var mSt unix.Stat_t
-	if err := unix.Lstat(manifestPath, &mSt); err != nil {
-		return nil, fmt.Errorf("%w: missing manifest.json: %v", ErrBackupCorrupt, err)
-	}
-	if mSt.Mode&unix.S_IFMT != unix.S_IFREG || mSt.Size > BackupMaxManifestBytes {
-		return nil, fmt.Errorf("%w: invalid manifest.json type or size", ErrBackupCorrupt)
-	}
-	rawManifest, err := os.ReadFile(manifestPath)
+	euid := uint32(os.Geteuid())
+	rootFD, rootSt, err := openPrivateBackupRoot(backupDir)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read manifest.json: %v", ErrBackupCorrupt, err)
+		return nil, err
+	}
+	defer unix.Close(rootFD)
+	rootID := security.FileIdentityFromStat(&rootSt)
+
+	rawManifest, manifestID, err := readPrivateBackupManifestAt(rootFD, euid)
+	if err != nil {
+		return nil, err
 	}
 	var manifest BackupManifest
 	if err := codec.UnmarshalStrict(rawManifest, &manifest); err != nil {
@@ -385,30 +378,27 @@ func VerifyBackup(backupDir string, opts VerifyBackupOptions) (*BackupManifest, 
 		return nil, fmt.Errorf("%w: manifest missing %s", ErrBackupCorrupt, dbRel)
 	}
 
-	// Walk actual directory tree (max depth 256, zero symlinks, zero extra files/dirs).
+	// Walk actual directory tree via pinned fds (max depth 256, zero symlinks,
+	// owned 0700 dirs, owned 0600 regular files, zero extra files/dirs).
 	actualFiles := make(map[string]struct{}, len(manifest.Files))
-	var walk func(rel string, depth int) error
-	walk = func(rel string, depth int) error {
+	var dbFileID security.FileIdentity
+	var hasDBFileID bool
+	var walk func(dirFD int, rel string, depth int) error
+	walk = func(dirFD int, rel string, depth int) error {
 		if depth > BackupMaxDirDepth {
 			return fmt.Errorf("%w: backup directory depth exceeds %d", ErrBackupCorrupt, BackupMaxDirDepth)
 		}
-		abs := cleanDir
-		if rel != "" {
-			abs = filepath.Join(cleanDir, filepath.FromSlash(rel))
-		}
-		entries, err := os.ReadDir(abs)
+		names, err := readDirNamesNoFollow(dirFD)
 		if err != nil {
 			return fmt.Errorf("%w: readdir %q: %v", ErrBackupCorrupt, rel, err)
 		}
-		for _, de := range entries {
-			name := de.Name()
+		for _, name := range names {
 			childRel := name
 			if rel != "" {
 				childRel = rel + "/" + name
 			}
-			childAbs := filepath.Join(abs, name)
 			var st unix.Stat_t
-			if err := unix.Lstat(childAbs, &st); err != nil {
+			if err := restoreFstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 				return fmt.Errorf("%w: lstat %q: %v", ErrBackupCorrupt, childRel, err)
 			}
 			switch st.Mode & unix.S_IFMT {
@@ -416,11 +406,53 @@ func VerifyBackup(backupDir string, opts VerifyBackupOptions) (*BackupManifest, 
 				if _, ok := expectedDirs[childRel]; !ok {
 					return fmt.Errorf("%w: unexpected directory %q in backup", ErrBackupCorrupt, childRel)
 				}
-				if err := walk(childRel, depth+1); err != nil {
+				if err := validatePrivateBackupDirStat(&st, euid, childRel); err != nil {
 					return err
 				}
+				childID := security.FileIdentityFromStat(&st)
+				childFD, err := restoreOpenatNoEINTR(
+					dirFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+				)
+				if err != nil {
+					return fmt.Errorf("%w (%w): open dir %q: %v", ErrBackupCorrupt, ErrUnsafePath, childRel, err)
+				}
+				var openSt unix.Stat_t
+				if err := restoreFstatNoEINTR(childFD, &openSt); err != nil {
+					_ = unix.Close(childFD)
+					return fmt.Errorf("%w: fstat dir %q: %v", ErrBackupCorrupt, childRel, err)
+				}
+				if err := validatePrivateBackupDirStat(&openSt, euid, childRel); err != nil {
+					_ = unix.Close(childFD)
+					return err
+				}
+				if !security.FileIdentityFromStat(&openSt).SameFile(childID) {
+					_ = unix.Close(childFD)
+					return fmt.Errorf("%w (%w): dir %q changed during open", ErrBackupCorrupt, ErrUnsafePath, childRel)
+				}
+				walkErr := walk(childFD, childRel, depth+1)
+				var afterSt, entSt unix.Stat_t
+				afterErr := restoreFstatNoEINTR(childFD, &afterSt)
+				entErr := restoreFstatatNoEINTR(dirFD, name, &entSt, unix.AT_SYMLINK_NOFOLLOW)
+				_ = unix.Close(childFD)
+				if walkErr != nil {
+					return walkErr
+				}
+				if afterErr != nil || entErr != nil ||
+					validatePrivateBackupDirStat(&afterSt, euid, childRel) != nil ||
+					validatePrivateBackupDirStat(&entSt, euid, childRel) != nil ||
+					!security.FileIdentityFromStat(&afterSt).SameFile(childID) ||
+					!security.FileIdentityFromStat(&entSt).SameFile(childID) {
+					return fmt.Errorf("%w (%w): dir %q changed during verify", ErrBackupCorrupt, ErrUnsafePath, childRel)
+				}
 			case unix.S_IFREG:
+				if err := validatePrivateBackupFileStat(&st, euid, childRel); err != nil {
+					return err
+				}
+				fileID := security.FileIdentityFromStat(&st)
 				if childRel == BackupManifestFileName {
+					if !fileID.SameStamp(manifestID) {
+						return fmt.Errorf("%w (%w): manifest.json changed during verify", ErrBackupCorrupt, ErrUnsafePath)
+					}
 					continue
 				}
 				if isExcludedBackupPath(childRel) {
@@ -434,26 +466,34 @@ func VerifyBackup(backupDir string, opts VerifyBackupOptions) (*BackupManifest, 
 					return fmt.Errorf("%w: size mismatch for %q: got=%d want=%d",
 						ErrBackupCorrupt, childRel, st.Size, expected.Size)
 				}
-				sumHex, raw, err := hashFileNoFollow(childAbs, childRel == RuntimeSnapshotRelPath && opts.ValidateRuntimeSnapshot != nil)
+				keepBytes := childRel == RuntimeSnapshotRelPath && opts.ValidateRuntimeSnapshot != nil
+				sumHex, raw, err := hashFileNoFollowAt(dirFD, name, childRel, fileID, euid, keepBytes)
 				if err != nil {
-					return fmt.Errorf("%w: hash %q: %v", ErrBackupCorrupt, childRel, err)
+					return err
 				}
 				if sumHex != expected.SHA256 {
 					return fmt.Errorf("%w: sha256 mismatch for %q", ErrBackupCorrupt, childRel)
 				}
-				if childRel == RuntimeSnapshotRelPath && opts.ValidateRuntimeSnapshot != nil {
+				if keepBytes {
 					if err := opts.ValidateRuntimeSnapshot(raw); err != nil {
 						return fmt.Errorf("%w: invalid runtime snapshot: %v", ErrBackupCorrupt, err)
 					}
 				}
+				if childRel == dbRel {
+					dbFileID = fileID
+					hasDBFileID = true
+				}
 				actualFiles[childRel] = struct{}{}
 			default:
-				return fmt.Errorf("%w: unsupported file type (e.g. symlink/fifo) at %q", ErrBackupCorrupt, childRel)
+				return fmt.Errorf(
+					"%w (%w): unsupported file type (e.g. symlink/fifo) at %q",
+					ErrBackupCorrupt, ErrUnsafePath, childRel,
+				)
 			}
 		}
 		return nil
 	}
-	if err := walk("", 0); err != nil {
+	if err := walk(rootFD, "", 0); err != nil {
 		return nil, err
 	}
 	if len(actualFiles) != len(expectedFiles) {
@@ -461,14 +501,29 @@ func VerifyBackup(backupDir string, opts VerifyBackupOptions) (*BackupManifest, 
 			ErrBackupCorrupt, len(actualFiles), len(expectedFiles))
 	}
 
-	// Open backup SQLite with ?immutable=1 and assert zero -wal/-shm sidecars.
-	dbAbs := filepath.Join(cleanDir, storeSubdirName, dbFileName)
+	// Pin store/ dir via rootFD and assert zero -wal/-shm sidecars before and after ?immutable=1.
+	storeFD, err := restoreOpenatNoEINTR(
+		rootFD, storeSubdirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("%w (%w): open backup store dir: %v", ErrBackupCorrupt, ErrUnsafePath, err)
+	}
+	defer unix.Close(storeFD)
+	var storeSt unix.Stat_t
+	if err := restoreFstatNoEINTR(storeFD, &storeSt); err != nil {
+		return nil, fmt.Errorf("%w: fstat backup store dir: %v", ErrBackupCorrupt, err)
+	}
+	if err := validatePrivateBackupDirStat(&storeSt, euid, storeSubdirName); err != nil {
+		return nil, err
+	}
 	for _, suffix := range []string{"-wal", "-shm"} {
-		if _, err := os.Lstat(dbAbs + suffix); !errors.Is(err, os.ErrNotExist) {
+		var sideSt unix.Stat_t
+		if err := restoreFstatatNoEINTR(storeFD, dbFileName+suffix, &sideSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
 			return nil, fmt.Errorf("%w: backup contains sidecar %s%s", ErrBackupCorrupt, dbFileName, suffix)
 		}
 	}
 
+	dbAbs := filepath.Join(backupDir, storeSubdirName, dbFileName)
 	uri := (&url.URL{Scheme: "file", Path: dbAbs, RawQuery: "immutable=1"}).String()
 	conn, err := sqlite3.OpenFlags(uri, sqlite3.OPEN_READONLY|sqlite3.OPEN_URI|sqlite3.OPEN_NOFOLLOW)
 	if err != nil {
@@ -483,10 +538,28 @@ func VerifyBackup(backupDir string, opts VerifyBackupOptions) (*BackupManifest, 
 		return nil, fmt.Errorf("%w: close immutable backup sqlite: %v", ErrBackupCorrupt, closeErr)
 	}
 
-	// Confirm opening with ?immutable=1 created ZERO -wal or -shm files!
+	// Confirm opening with ?immutable=1 created ZERO -wal or -shm files and identities stayed intact.
 	for _, suffix := range []string{"-wal", "-shm"} {
-		if _, err := os.Lstat(dbAbs + suffix); !errors.Is(err, os.ErrNotExist) {
+		var sideSt unix.Stat_t
+		if err := restoreFstatatNoEINTR(storeFD, dbFileName+suffix, &sideSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
 			return nil, fmt.Errorf("%w: immutable verify created sidecar %s%s", ErrBackupCorrupt, dbFileName, suffix)
+		}
+	}
+	if err := revalidatePrivateBackupRoot(backupDir, rootFD, rootID, euid); err != nil {
+		return nil, err
+	}
+	var mAfterSt unix.Stat_t
+	if err := restoreFstatatNoEINTR(rootFD, BackupManifestFileName, &mAfterSt, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+		validatePrivateBackupFileStat(&mAfterSt, euid, BackupManifestFileName) != nil ||
+		!security.FileIdentityFromStat(&mAfterSt).SameStamp(manifestID) {
+		return nil, fmt.Errorf("%w (%w): manifest.json changed during verify", ErrBackupCorrupt, ErrUnsafePath)
+	}
+	if hasDBFileID {
+		var dbAfterSt unix.Stat_t
+		if err := restoreFstatatNoEINTR(storeFD, dbFileName, &dbAfterSt, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+			validatePrivateBackupFileStat(&dbAfterSt, euid, dbRel) != nil ||
+			!security.FileIdentityFromStat(&dbAfterSt).SameStamp(dbFileID) {
+			return nil, fmt.Errorf("%w (%w): backup db changed during verify", ErrBackupCorrupt, ErrUnsafePath)
 		}
 	}
 	return &manifest, nil
@@ -749,27 +822,244 @@ func availableDiskBytes(dir string, override *uint64) (uint64, error) {
 	return uint64(st.Bavail) * uint64(st.Bsize), nil
 }
 
-func hashFileNoFollow(absPath string, keepBytes bool) (string, []byte, error) {
-	fd, err := unix.Open(absPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return "", nil, err
+func validatePrivateBackupDirStat(st *unix.Stat_t, euid uint32, displayPath string) error {
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("%w (%w): backup dir %q is not a directory", ErrBackupCorrupt, ErrUnsafePath, displayPath)
 	}
-	f := os.NewFile(uintptr(fd), absPath)
+	if st.Uid != euid || st.Mode&0o7777 != 0o700 {
+		return fmt.Errorf(
+			"%w (%w): backup dir %q must be owned 0700 (owner=%d mode=%#o)",
+			ErrBackupCorrupt, ErrUnsafePath, displayPath, st.Uid, st.Mode&0o7777,
+		)
+	}
+	return nil
+}
+
+func validatePrivateBackupFileStat(st *unix.Stat_t, euid uint32, displayPath string) error {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("%w (%w): backup file %q is not a regular file", ErrBackupCorrupt, ErrUnsafePath, displayPath)
+	}
+	if st.Uid != euid || st.Mode&0o7777 != 0o600 {
+		return fmt.Errorf(
+			"%w (%w): backup file %q must be owned 0600 (owner=%d mode=%#o)",
+			ErrBackupCorrupt, ErrUnsafePath, displayPath, st.Uid, st.Mode&0o7777,
+		)
+	}
+	return nil
+}
+
+func openPrivateBackupRoot(dir string) (int, unix.Stat_t, error) {
+	parts, err := security.ValidateLexicalAbsolutePath(dir)
+	if err != nil || len(parts) == 0 {
+		return -1, unix.Stat_t{}, fmt.Errorf("%w (%w): invalid backup dir %q", ErrBackupCorrupt, ErrUnsafePath, dir)
+	}
+	curFD, err := restoreOpenatNoEINTR(
+		unix.AT_FDCWD, "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+	)
+	if err != nil {
+		return -1, unix.Stat_t{}, fmt.Errorf("%w (%w): open root: %v", ErrBackupCorrupt, ErrUnsafePath, err)
+	}
+	for _, comp := range parts {
+		nextFD, err := restoreOpenatNoEINTR(
+			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+		)
+		_ = unix.Close(curFD)
+		if err != nil {
+			return -1, unix.Stat_t{}, fmt.Errorf(
+				"%w (%w): open backup ancestor %q: %w", ErrBackupCorrupt, ErrUnsafePath, comp, err,
+			)
+		}
+		var st unix.Stat_t
+		if err := restoreFstatNoEINTR(nextFD, &st); err != nil {
+			_ = unix.Close(nextFD)
+			return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat backup ancestor %q: %v", ErrBackupCorrupt, comp, err)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			_ = unix.Close(nextFD)
+			return -1, unix.Stat_t{}, fmt.Errorf(
+				"%w (%w): backup ancestor %q is not a directory", ErrBackupCorrupt, ErrUnsafePath, comp,
+			)
+		}
+		curFD = nextFD
+	}
+	var st unix.Stat_t
+	if err := restoreFstatNoEINTR(curFD, &st); err != nil {
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat backup dir %q: %v", ErrBackupCorrupt, dir, err)
+	}
+	if err := validatePrivateBackupDirStat(&st, uint32(os.Geteuid()), dir); err != nil {
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, err
+	}
+	return curFD, st, nil
+}
+
+func revalidatePrivateBackupRoot(
+	dir string,
+	rootFD int,
+	expected security.FileIdentity,
+	euid uint32,
+) error {
+	var heldSt unix.Stat_t
+	if err := restoreFstatNoEINTR(rootFD, &heldSt); err != nil {
+		return fmt.Errorf("%w: fstat pinned backup root: %v", ErrBackupCorrupt, err)
+	}
+	if err := validatePrivateBackupDirStat(&heldSt, euid, dir); err != nil {
+		return err
+	}
+	if !security.FileIdentityFromStat(&heldSt).SameFile(expected) {
+		return fmt.Errorf("%w (%w): pinned backup root identity changed", ErrBackupCorrupt, ErrUnsafePath)
+	}
+	checkFD, checkSt, err := openPrivateBackupRoot(dir)
+	if err != nil {
+		return err
+	}
+	_ = unix.Close(checkFD)
+	if !security.FileIdentityFromStat(&checkSt).SameFile(expected) {
+		return fmt.Errorf("%w (%w): backup root replaced during verify", ErrBackupCorrupt, ErrUnsafePath)
+	}
+	return nil
+}
+
+func readPrivateBackupManifestAt(rootFD int, euid uint32) ([]byte, security.FileIdentity, error) {
+	var preSt unix.Stat_t
+	if err := restoreFstatatNoEINTR(rootFD, BackupManifestFileName, &preSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: missing manifest.json: %v", ErrBackupCorrupt, err)
+	}
+	if err := validatePrivateBackupFileStat(&preSt, euid, BackupManifestFileName); err != nil {
+		return nil, security.FileIdentity{}, err
+	}
+	if preSt.Size < 0 || preSt.Size > BackupMaxManifestBytes {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: invalid manifest.json size %d", ErrBackupCorrupt, preSt.Size)
+	}
+	preID := security.FileIdentityFromStat(&preSt)
+
+	fd, err := restoreOpenatNoEINTR(
+		rootFD, BackupManifestFileName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0,
+	)
+	if err != nil {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w (%w): open manifest.json: %v", ErrBackupCorrupt, ErrUnsafePath, err)
+	}
+	f := os.NewFile(uintptr(fd), BackupManifestFileName)
 	defer f.Close()
 
-	if keepBytes {
-		raw, err := io.ReadAll(f)
-		if err != nil {
-			return "", nil, err
-		}
-		sum := sha256.Sum256(raw)
-		return hex.EncodeToString(sum[:]), raw, nil
+	var openSt unix.Stat_t
+	if err := restoreFstatNoEINTR(fd, &openSt); err != nil {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: fstat manifest.json: %v", ErrBackupCorrupt, err)
 	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if err := validatePrivateBackupFileStat(&openSt, euid, BackupManifestFileName); err != nil {
+		return nil, security.FileIdentity{}, err
+	}
+	if !security.FileIdentityFromStat(&openSt).SameStamp(preID) {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w (%w): manifest.json changed on open", ErrBackupCorrupt, ErrUnsafePath)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, BackupMaxManifestBytes+1))
+	if err != nil {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: read manifest.json: %v", ErrBackupCorrupt, err)
+	}
+	if int64(len(raw)) > BackupMaxManifestBytes || int64(len(raw)) != preSt.Size {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: manifest.json size mismatch", ErrBackupCorrupt)
+	}
+	var afterSt, entSt unix.Stat_t
+	if err := restoreFstatNoEINTR(fd, &afterSt); err != nil {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: re-fstat manifest.json: %v", ErrBackupCorrupt, err)
+	}
+	if err := restoreFstatatNoEINTR(rootFD, BackupManifestFileName, &entSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: re-stat manifest.json: %v", ErrBackupCorrupt, err)
+	}
+	if validatePrivateBackupFileStat(&afterSt, euid, BackupManifestFileName) != nil ||
+		validatePrivateBackupFileStat(&entSt, euid, BackupManifestFileName) != nil ||
+		!security.FileIdentityFromStat(&afterSt).SameStamp(preID) ||
+		!security.FileIdentityFromStat(&entSt).SameStamp(preID) {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w (%w): manifest.json changed during read", ErrBackupCorrupt, ErrUnsafePath)
+	}
+	return raw, preID, nil
+}
+
+func readDirNamesNoFollow(dirFD int) ([]string, error) {
+	scanFD, err := restoreOpenatNoEINTR(
+		dirFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(scanFD), "")
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func hashFileNoFollowAt(
+	dirFD int,
+	name string,
+	relPath string,
+	expectedID security.FileIdentity,
+	euid uint32,
+	keepBytes bool,
+) (string, []byte, error) {
+	fd, err := restoreOpenatNoEINTR(
+		dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0,
+	)
+	if err != nil {
+		return "", nil, fmt.Errorf("%w (%w): open %q: %v", ErrBackupCorrupt, ErrUnsafePath, relPath, err)
+	}
+	f := os.NewFile(uintptr(fd), relPath)
+	defer f.Close()
+
+	var openSt unix.Stat_t
+	if err := restoreFstatNoEINTR(fd, &openSt); err != nil {
+		return "", nil, fmt.Errorf("%w: fstat %q: %v", ErrBackupCorrupt, relPath, err)
+	}
+	if err := validatePrivateBackupFileStat(&openSt, euid, relPath); err != nil {
 		return "", nil, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil, nil
+	if !security.FileIdentityFromStat(&openSt).SameStamp(expectedID) {
+		return "", nil, fmt.Errorf("%w (%w): %q changed on open", ErrBackupCorrupt, ErrUnsafePath, relPath)
+	}
+
+	var sumHex string
+	var raw []byte
+	if keepBytes {
+		data, err := io.ReadAll(io.LimitReader(f, expectedID.Size+1))
+		if err != nil {
+			return "", nil, fmt.Errorf("%w: read %q: %v", ErrBackupCorrupt, relPath, err)
+		}
+		if int64(len(data)) != expectedID.Size {
+			return "", nil, fmt.Errorf("%w: size changed while reading %q", ErrBackupCorrupt, relPath)
+		}
+		sum := sha256.Sum256(data)
+		sumHex = hex.EncodeToString(sum[:])
+		raw = data
+	} else {
+		h := sha256.New()
+		n, err := io.Copy(h, io.LimitReader(f, expectedID.Size+1))
+		if err != nil {
+			return "", nil, fmt.Errorf("%w: hash %q: %v", ErrBackupCorrupt, relPath, err)
+		}
+		if n != expectedID.Size {
+			return "", nil, fmt.Errorf("%w: size changed while hashing %q", ErrBackupCorrupt, relPath)
+		}
+		sumHex = hex.EncodeToString(h.Sum(nil))
+	}
+
+	var afterSt, entSt unix.Stat_t
+	if err := restoreFstatNoEINTR(fd, &afterSt); err != nil {
+		return "", nil, fmt.Errorf("%w: re-fstat %q: %v", ErrBackupCorrupt, relPath, err)
+	}
+	if err := restoreFstatatNoEINTR(dirFD, name, &entSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return "", nil, fmt.Errorf("%w: re-stat %q: %v", ErrBackupCorrupt, relPath, err)
+	}
+	if validatePrivateBackupFileStat(&afterSt, euid, relPath) != nil ||
+		validatePrivateBackupFileStat(&entSt, euid, relPath) != nil ||
+		!security.FileIdentityFromStat(&afterSt).SameStamp(expectedID) ||
+		!security.FileIdentityFromStat(&entSt).SameStamp(expectedID) {
+		return "", nil, fmt.Errorf("%w (%w): %q changed during hash", ErrBackupCorrupt, ErrUnsafePath, relPath)
+	}
+	return sumHex, raw, nil
 }
 
 func ensurePrivateDirPath(dir string) error {
