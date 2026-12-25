@@ -11,8 +11,10 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net"
 	"os"
 	"strconv"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -236,6 +238,16 @@ func (s *Server) ackMcpReturns(ctx context.Context, returned []model.RequestID) 
 	}
 }
 
+func (s *Server) dropClient(returned *[]model.RequestID) {
+	if s.client != nil {
+		_ = s.client.Close()
+		s.client = nil
+	}
+	if returned != nil {
+		*returned = (*returned)[:0]
+	}
+}
+
 func isWireError(err error) bool {
 	if err == nil {
 		return false
@@ -246,6 +258,56 @@ func isWireError(err error) bool {
 	}
 	var wePtr *ipc.WireError
 	return errors.As(err, &wePtr) && wePtr != nil
+}
+
+func shouldRetryStaleConn(action model.McpAction, err error) bool {
+	if err == nil || isWireError(err) || errors.Is(err, ipc.ErrTimeout) || errors.Is(err, ipc.ErrFrameTimeout) {
+		return false
+	}
+	// NotificationServerStopping surfaces as ErrUnexpectedMessage when an idle
+	// daemon began shutting down before reading the command; reconnecting once
+	// is safe for all actions (including add/organize).
+	if errors.Is(err, ipc.ErrUnexpectedMessage) {
+		return true
+	}
+	// If writing the request itself failed on a dead/closed UDS socket, the old
+	// daemon never received the command, so reconnecting once is safe for every
+	// action (including add/organize).
+	if isWriteDisconnectError(err) {
+		return true
+	}
+	// Read-side EOF/reset after a completed write could occur if the old daemon
+	// died mid-flight; only retry read-only actions (search/get) to avoid
+	// silently duplicating a mutating add/organize request.
+	if action == model.McpActionSearch || action == model.McpActionGet {
+		return isReadDisconnectError(err)
+	}
+	return false
+}
+
+func isWriteDisconnectError(err error) bool {
+	if errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || opErr.Op != "write" {
+		return false
+	}
+	return errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ENOTCONN) ||
+		errors.Is(err, syscall.ESHUTDOWN) ||
+		errors.Is(err, net.ErrClosed)
+}
+
+func isReadDisconnectError(err error) bool {
+	return errors.Is(err, ipc.ErrFrameClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ENOTCONN) ||
+		errors.Is(err, net.ErrClosed)
 }
 
 func (s *Server) dispatchLine(ctx context.Context, line []byte, returned *[]model.RequestID, out *bytes.Buffer) {
@@ -475,6 +537,7 @@ func (s *Server) handleToolsCall(
 		return
 	}
 
+	reused := s.client != nil
 	if s.client == nil {
 		conn, err := ipc.Connect(ctx, s.socketPath, s.buildVersion, ipc.ClientMCP, s.frameTimeout)
 		if err != nil {
@@ -484,27 +547,36 @@ func (s *Server) handleToolsCall(
 		s.client = conn
 	}
 
-	reqID := model.NewRequestID()
-	resp, err := s.client.Call(ctx, reqID, ipc.Command{
+	cmd := ipc.Command{
 		Kind: ipc.CommandMcpCall,
 		McpCall: &ipc.McpCallCommand{
 			Input:     input,
 			ClientCwd: s.clientCwd,
 		},
-	})
+	}
+
+	reqID := model.NewRequestID()
+	resp, err := s.client.Call(ctx, reqID, cmd)
+	if err != nil && reused && ctx.Err() == nil && shouldRetryStaleConn(input.Action, err) {
+		s.dropClient(returned)
+		conn, connErr := ipc.Connect(ctx, s.socketPath, s.buildVersion, ipc.ClientMCP, s.frameTimeout)
+		if connErr != nil {
+			writeErrorResponse(out, id, -32603, "daemon unavailable")
+			return
+		}
+		s.client = conn
+		reqID = model.NewRequestID()
+		resp, err = s.client.Call(ctx, reqID, cmd)
+	}
 	if err != nil {
 		if !isWireError(err) {
-			_ = s.client.Close()
-			s.client = nil
-			*returned = (*returned)[:0]
+			s.dropClient(returned)
 		}
 		writeErrorResponse(out, id, -32603, "daemon request failed")
 		return
 	}
 	if resp.Kind != ipc.ResponseMcpResult || resp.McpResult == nil {
-		_ = s.client.Close()
-		s.client = nil
-		*returned = (*returned)[:0]
+		s.dropClient(returned)
 		writeErrorResponse(out, id, -32603, "unexpected daemon response")
 		return
 	}

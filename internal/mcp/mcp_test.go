@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1434,4 +1435,615 @@ func TestStdioUntrackedSkillSearchEmitsZeroMcpReturned(t *testing.T) {
 	if len(returnCalls) != 1 || len(returnCalls[0]) != 1 || returnCalls[0][0] != testRev2 {
 		t.Fatalf("returnCalls = %+v, want [[%s]]", returnCalls, testRev2)
 	}
+}
+
+type interactiveMCP struct {
+	t      *testing.T
+	inW    *io.PipeWriter
+	lines  chan string
+	errs   chan error
+	done   chan error
+	closed bool
+}
+
+func startInteractiveMCP(t *testing.T, h *mcpHarness) *interactiveMCP {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	srv := mcp.NewServer(mcp.Options{
+		SocketPath:   filepath.Join(h.data, ipc.SocketRelPath),
+		ClientCwd:    h.root,
+		BuildVersion: buildinfo.Version,
+		FrameTimeout: 2 * time.Second,
+	})
+	done := make(chan error, 1)
+	go func() {
+		err := srv.Serve(context.Background(), inR, outW)
+		_ = srv.Close()
+		_ = outW.Close()
+		done <- err
+	}()
+
+	lines := make(chan string, 16)
+	errs := make(chan error, 1)
+	go func() {
+		br := bufio.NewReader(outR)
+		for {
+			line, err := br.ReadString('\n')
+			if len(line) > 0 {
+				lines <- line
+			}
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					errs <- err
+				}
+				close(lines)
+				return
+			}
+		}
+	}()
+
+	c := &interactiveMCP{
+		t:     t,
+		inW:   inW,
+		lines: lines,
+		errs:  errs,
+		done:  done,
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+func (c *interactiveMCP) sendNoReply(msg any) {
+	c.t.Helper()
+	if _, err := io.WriteString(c.inW, formatLines(msg)); err != nil {
+		c.t.Fatalf("write stdin: %v", err)
+	}
+}
+
+func (c *interactiveMCP) roundTrip(msg any) map[string]any {
+	c.t.Helper()
+	c.sendNoReply(msg)
+	select {
+	case line, ok := <-c.lines:
+		if !ok {
+			c.t.Fatal("mcp stdout closed before response")
+		}
+		var decoded any
+		if err := json.Unmarshal([]byte(line), &decoded); err != nil {
+			c.t.Fatalf("decode stdout line %q: %v", line, err)
+		}
+		return asMap(c.t, decoded)
+	case err := <-c.errs:
+		c.t.Fatalf("read stdout: %v", err)
+	case <-time.After(5 * time.Second):
+		c.t.Fatal("timed out waiting for mcp response")
+	}
+	return nil
+}
+
+func (c *interactiveMCP) initSession() {
+	c.t.Helper()
+	resp := c.roundTrip(jsonrpcInit("2025-11-25", "test"))
+	if _, ok := resp["result"]; !ok {
+		c.t.Fatalf("initialize failed: %#v", resp)
+	}
+	c.sendNoReply(jsonrpcInitialized())
+}
+
+func (c *interactiveMCP) Close() {
+	if c.closed {
+		return
+	}
+	c.closed = true
+	_ = c.inW.Close()
+	select {
+	case err := <-c.done:
+		if err != nil {
+			c.t.Errorf("Server.Serve exited with error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		c.t.Errorf("Server.Serve did not exit after stdin EOF")
+	}
+}
+
+func (h *mcpHarness) startStoppableUDS(t *testing.T, buildID string, handler ipc.CommandHandler) func() {
+	t.Helper()
+	srv, err := ipc.BindServer(h.data, ipc.DefaultServerOptions(buildID))
+	if err != nil {
+		t.Fatalf("BindServer(%s): %v", buildID, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = srv.Serve(ctx, handler)
+		close(done)
+	}()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Errorf("UDS server %s did not shut down in time", buildID)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+func TestStdioMCPTransparentlyReconnectsAfterCleanDaemonRestart(t *testing.T) {
+	h := newMCPHarness(t)
+
+	type callRecord struct {
+		server string
+		connID uint64
+		action model.McpAction
+		input  string
+	}
+	type ackRecord struct {
+		server string
+		connID uint64
+		rev    string
+	}
+	var (
+		mu    sync.Mutex
+		calls []callRecord
+		acks  []ackRecord
+		ackCh = make(chan ackRecord, 8)
+	)
+	makeHandler := func(tag string) ipc.Handlers {
+		return ipc.Handlers{
+			Handle: func(_ context.Context, cc *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+				if cmd.Kind != ipc.CommandMcpCall || cmd.McpCall == nil {
+					return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected cmd")
+				}
+				mu.Lock()
+				calls = append(calls, callRecord{
+					server: tag,
+					connID: cc.ConnID,
+					action: cmd.McpCall.Input.Action,
+					input:  cmd.McpCall.Input.Input,
+				})
+				mu.Unlock()
+
+				var procs []ipc.McpItem
+				if cmd.McpCall.Input.Action == model.McpActionSearch {
+					procs = []ipc.McpItem{procedureItem(nil, revForInput(cmd.McpCall.Input.Input), tag+":"+cmd.McpCall.Input.Input)}
+				}
+				return ipc.Response{
+					Kind:      ipc.ResponseMcpResult,
+					McpResult: mcpOKEnvelope(reqID, cmd.McpCall.Input.Workspace, procs, nil),
+				}, nil
+			},
+			McpReturn: func(_ context.Context, cc *ipc.ConnContext, _ model.RequestID, _ model.RequestID, revs []model.RevisionID) error {
+				rec := ackRecord{server: tag, connID: cc.ConnID, rev: revs[0].String()}
+				mu.Lock()
+				acks = append(acks, rec)
+				mu.Unlock()
+				ackCh <- rec
+				return nil
+			},
+		}
+	}
+
+	waitAck := func(wantServer, wantRev string) {
+		t.Helper()
+		select {
+		case got := <-ackCh:
+			if got.server != wantServer || got.rev != wantRev {
+				t.Fatalf("ack = %+v, want server=%s rev=%s", got, wantServer, wantRev)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for McpReturned ack on %s (%s)", wantServer, wantRev)
+		}
+	}
+
+	stop1 := h.startStoppableUDS(t, "restart-1", makeHandler("srv1"))
+	session := startInteractiveMCP(t, h)
+	session.initSession()
+
+	// 1. First search opens persistent UDS socket on srv1 and delivers McpReturned.
+	r1 := session.roundTrip(jsonrpcToolCall(2, "search", "first", nil))
+	if res := asMap(t, r1["result"]); res["isError"] != false {
+		t.Fatalf("call 1 failed: %#v", r1)
+	}
+	waitAck("srv1", testRev1)
+
+	// 2. Cleanly restart daemon on the exact same UDS path (srv1 -> srv2).
+	stop1()
+	stop2 := h.startStoppableUDS(t, "restart-2", makeHandler("srv2"))
+
+	// 3. First tool call after restart must transparently reconnect and succeed (not -32603).
+	r2 := session.roundTrip(jsonrpcToolCall(3, "search", "second", nil))
+	if _, hasErr := r2["error"]; hasErr {
+		t.Fatalf("call 2 after clean restart returned error instead of reconnecting: %#v", r2)
+	}
+	if res := asMap(t, r2["result"]); res["isError"] != false {
+		t.Fatalf("call 2 result unexpected: %#v", r2)
+	}
+	waitAck("srv2", testRev2)
+
+	// 4. Subsequent call reuses srv2's persistent connection.
+	r3 := session.roundTrip(jsonrpcToolCall(4, "get", "expand", []string{"atom:1"}))
+	if res := asMap(t, r3["result"]); res["isError"] != false {
+		t.Fatalf("call 3 failed: %#v", r3)
+	}
+
+	// 5. Clean restart again (srv2 -> srv3) followed by mutating `add`: old socket
+	// is dead before write, so reconnecting once is safe and succeeds.
+	stop2()
+	stop3 := h.startStoppableUDS(t, "restart-3", makeHandler("srv3"))
+	r4 := session.roundTrip(jsonrpcToolCall(5, "add", "remember restart fix", nil))
+	if _, hasErr := r4["error"]; hasErr {
+		t.Fatalf("add call after clean restart returned error: %#v", r4)
+	}
+	if res := asMap(t, r4["result"]); res["isError"] != false {
+		t.Fatalf("add call result unexpected: %#v", r4)
+	}
+
+	// 6. Stop daemon without restarting: tool calls must fail cleanly with -32603 and never hang.
+	stop3()
+	start := time.Now()
+	r5 := session.roundTrip(jsonrpcToolCall(6, "search", "while-down", nil))
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("call while daemon down took too long: %v", elapsed)
+	}
+	if errObj := asMap(t, r5["error"]); errObj["code"].(float64) != -32603 {
+		t.Fatalf("call 5 error = %#v, want -32603", errObj)
+	}
+
+	r6 := session.roundTrip(jsonrpcToolCall(7, "search", "still-down", nil))
+	if errObj := asMap(t, r6["error"]); errObj["code"].(float64) != -32603 {
+		t.Fatalf("call 6 error = %#v, want -32603", errObj)
+	}
+
+	session.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 4 {
+		t.Fatalf("calls = %+v, want 4 calls", calls)
+	}
+	if calls[0].server != "srv1" || calls[1].server != "srv2" || calls[2].server != "srv2" || calls[3].server != "srv3" {
+		t.Fatalf("unexpected server sequence: %+v", calls)
+	}
+	if calls[1].connID != calls[2].connID {
+		t.Fatalf("expected srv2 calls to reuse one persistent conn, got %+v", calls[1:3])
+	}
+	if len(acks) != 2 || acks[0].server != "srv1" || acks[0].rev != testRev1 || acks[1].server != "srv2" || acks[1].rev != testRev2 {
+		t.Fatalf("unexpected McpReturned acks across restart: %+v", acks)
+	}
+}
+
+func acceptRawMCPHandshake(ln *net.UnixListener, buildID string) (*net.UnixConn, error) {
+	conn, err := ln.AcceptUnix()
+	if err != nil {
+		return nil, fmt.Errorf("AcceptUnix: %w", err)
+	}
+	var hs ipc.ClientEnvelope
+	if err := ipc.ReadFrameDeadline(conn, ipc.MaxFrameBytes, 2*time.Second, &hs); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("ReadFrame handshake: %w", err)
+	}
+	if hs.Kind != ipc.ClientEnvelopeHandshake || hs.Handshake == nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("expected handshake, got %#v", hs)
+	}
+	ack := ipc.ServerEnvelope{
+		Kind: ipc.ServerEnvelopeHandshakeAck,
+		HandshakeAck: &ipc.HandshakeAck{
+			ProtocolVersion: ipc.ProtocolVersion,
+			BuildID:         buildID,
+			MaxFrame:        ipc.MaxFrameBytes,
+		},
+	}
+	if err := ipc.WriteFrameDeadline(conn, ack, ipc.MaxFrameBytes, 2*time.Second); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("WriteFrame handshake ack: %w", err)
+	}
+	return conn, nil
+}
+
+func respondRawMcpOK(conn *net.UnixConn) (ipc.CommandEnvelope, error) {
+	var msg ipc.ClientEnvelope
+	if err := ipc.ReadFrameDeadline(conn, ipc.MaxFrameBytes, 2*time.Second, &msg); err != nil {
+		return ipc.CommandEnvelope{}, fmt.Errorf("ReadFrame command: %w", err)
+	}
+	if msg.Kind != ipc.ClientEnvelopeCommand || msg.Command == nil || msg.Command.Command.McpCall == nil {
+		return ipc.CommandEnvelope{}, fmt.Errorf("expected McpCall command, got %#v", msg)
+	}
+	resp := ipc.ServerEnvelope{
+		Kind: ipc.ServerEnvelopeResponse,
+		Response: &ipc.ResponseEnvelope{
+			RequestID: msg.Command.RequestID,
+			Response: ipc.Response{
+				Kind:      ipc.ResponseMcpResult,
+				McpResult: mcpOKEnvelope(msg.Command.RequestID, msg.Command.Command.McpCall.Input.Workspace, nil, nil),
+			},
+		},
+	}
+	if err := ipc.WriteFrameDeadline(conn, resp, ipc.MaxFrameBytes, 2*time.Second); err != nil {
+		return ipc.CommandEnvelope{}, fmt.Errorf("WriteFrame response: %w", err)
+	}
+	return *msg.Command, nil
+}
+
+func listenRawTestSocket(t *testing.T, h *mcpHarness) *net.UnixListener {
+	t.Helper()
+	sockPath := filepath.Join(h.data, ipc.SocketRelPath)
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	})
+	return ln
+}
+
+func TestStdioMCPReconnectGuardsStoppingWireErrorAndMidFlightDisconnect(t *testing.T) {
+	t.Run("queued_server_stopping_retries_once", func(t *testing.T) {
+		h := newMCPHarness(t)
+		ln := listenRawTestSocket(t, h)
+
+		stoppingSent := make(chan struct{})
+		releaseConn1 := make(chan struct{})
+		conn2Done := make(chan ipc.CommandEnvelope, 1)
+		srvErr := make(chan error, 1)
+
+		go func() {
+			c1, err := acceptRawMCPHandshake(ln, "raw-1")
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			defer c1.Close()
+			if _, err := respondRawMcpOK(c1); err != nil {
+				srvErr <- err
+				return
+			}
+
+			// Push NotificationServerStopping while keeping c1 open so client's write
+			// succeeds and client's read receives ErrUnexpectedMessage.
+			notif := ipc.ServerEnvelope{
+				Kind:         ipc.ServerEnvelopeNotification,
+				Notification: &ipc.NotificationEnvelope{Notification: ipc.NotificationServerStopping},
+			}
+			if err := ipc.WriteFrameDeadline(c1, notif, ipc.MaxFrameBytes, 2*time.Second); err != nil {
+				srvErr <- fmt.Errorf("write ServerStopping: %w", err)
+				return
+			}
+			close(stoppingSent)
+
+			c2, err := acceptRawMCPHandshake(ln, "raw-2")
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			defer c2.Close()
+			cmd2, err := respondRawMcpOK(c2)
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			conn2Done <- cmd2
+			<-releaseConn1
+			srvErr <- nil
+		}()
+
+		session := startInteractiveMCP(t, h)
+		session.initSession()
+
+		r1 := session.roundTrip(jsonrpcToolCall(2, "get", "warm", []string{"atom:1"}))
+		if res := asMap(t, r1["result"]); res["isError"] != false {
+			t.Fatalf("warm call failed: %#v", r1)
+		}
+		select {
+		case <-stoppingSent:
+		case err := <-srvErr:
+			t.Fatalf("raw server error before ServerStopping: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ServerStopping")
+		}
+
+		// Mutating `add` is safe to retry once on queued NotificationServerStopping
+		// because the old daemon exited before reading it.
+		r2 := session.roundTrip(jsonrpcToolCall(3, "add", "after-stopping", nil))
+		close(releaseConn1)
+		if _, hasErr := r2["error"]; hasErr {
+			t.Fatalf("add after ServerStopping failed: %#v", r2)
+		}
+		if res := asMap(t, r2["result"]); res["isError"] != false {
+			t.Fatalf("add result unexpected: %#v", r2)
+		}
+
+		if err := <-srvErr; err != nil {
+			t.Fatalf("raw server error: %v", err)
+		}
+		select {
+		case cmd2 := <-conn2Done:
+			if cmd2.Command.McpCall.Input.Action != model.McpActionAdd || cmd2.Command.McpCall.Input.Input != "after-stopping" {
+				t.Fatalf("unexpected conn2 cmd: %+v", cmd2)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for conn2 command")
+		}
+	})
+
+	t.Run("wire_error_not_retried_and_keeps_connection", func(t *testing.T) {
+		h := newMCPHarness(t)
+		var (
+			mu      sync.Mutex
+			connIDs []uint64
+			errHits int
+		)
+		h.startStoppableUDS(t, "wire-err", ipc.Handlers{
+			Handle: func(_ context.Context, cc *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+				mu.Lock()
+				connIDs = append(connIDs, cc.ConnID)
+				isErrCall := cmd.McpCall.Input.Input == "fail-wire"
+				if isErrCall {
+					errHits++
+				}
+				mu.Unlock()
+				if isErrCall {
+					return ipc.Response{}, model.NewError(model.ErrorInternal, "simulated wire error")
+				}
+				return ipc.Response{
+					Kind:      ipc.ResponseMcpResult,
+					McpResult: mcpOKEnvelope(reqID, cmd.McpCall.Input.Workspace, nil, nil),
+				}, nil
+			},
+		})
+
+		session := startInteractiveMCP(t, h)
+		session.initSession()
+
+		r1 := session.roundTrip(jsonrpcToolCall(2, "get", "warm", []string{"atom:1"}))
+		if res := asMap(t, r1["result"]); res["isError"] != false {
+			t.Fatalf("warm call failed: %#v", r1)
+		}
+		r2 := session.roundTrip(jsonrpcToolCall(3, "search", "fail-wire", nil))
+		if errObj := asMap(t, r2["error"]); errObj["code"].(float64) != -32603 {
+			t.Fatalf("wire error call = %#v, want -32603", r2)
+		}
+		r3 := session.roundTrip(jsonrpcToolCall(4, "get", "after-wire", []string{"atom:1"}))
+		if res := asMap(t, r3["result"]); res["isError"] != false {
+			t.Fatalf("after-wire call failed: %#v", r3)
+		}
+		session.Close()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if errHits != 1 {
+			t.Fatalf("wire error call was executed %d times, want 1 (no retry)", errHits)
+		}
+		if len(connIDs) != 3 || connIDs[0] != connIDs[1] || connIDs[1] != connIDs[2] {
+			t.Fatalf("expected all 3 calls on 1 persistent conn, got %v", connIDs)
+		}
+	})
+
+	t.Run("mid_flight_eof_retries_read_but_not_mutating_add", func(t *testing.T) {
+		h := newMCPHarness(t)
+		ln := listenRawTestSocket(t, h)
+
+		var (
+			mu         sync.Mutex
+			addSeen    int
+			searchSeen int
+		)
+		srvErr := make(chan error, 1)
+		go func() {
+			// Conn 1: warm get OK, then accept `add` and close mid-flight (EOF on read).
+			c1, err := acceptRawMCPHandshake(ln, "mid-1")
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			if _, err := respondRawMcpOK(c1); err != nil {
+				_ = c1.Close()
+				srvErr <- err
+				return
+			}
+			var addMsg ipc.ClientEnvelope
+			if err := ipc.ReadFrameDeadline(c1, ipc.MaxFrameBytes, 2*time.Second, &addMsg); err != nil {
+				_ = c1.Close()
+				srvErr <- fmt.Errorf("read add on c1: %w", err)
+				return
+			}
+			mu.Lock()
+			addSeen++
+			mu.Unlock()
+			_ = c1.Close()
+
+			// Conn 2: warm get OK, then accept `search` and close mid-flight (EOF on read).
+			c2, err := acceptRawMCPHandshake(ln, "mid-2")
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			if _, err := respondRawMcpOK(c2); err != nil {
+				_ = c2.Close()
+				srvErr <- err
+				return
+			}
+			var searchMsg ipc.ClientEnvelope
+			if err := ipc.ReadFrameDeadline(c2, ipc.MaxFrameBytes, 2*time.Second, &searchMsg); err != nil {
+				_ = c2.Close()
+				srvErr <- fmt.Errorf("read search on c2: %w", err)
+				return
+			}
+			mu.Lock()
+			searchSeen++
+			mu.Unlock()
+			_ = c2.Close()
+
+			// Conn 3: receives the single read-only retry for `search` and succeeds.
+			c3, err := acceptRawMCPHandshake(ln, "mid-3")
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			defer c3.Close()
+			cmd3, err := respondRawMcpOK(c3)
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			if cmd3.Command.McpCall.Input.Action == model.McpActionSearch {
+				mu.Lock()
+				searchSeen++
+				mu.Unlock()
+			}
+			srvErr <- nil
+		}()
+
+		session := startInteractiveMCP(t, h)
+		session.initSession()
+
+		// Warm conn 1 -> mid-flight EOF on `add` must NOT retry (prevents duplicate write).
+		r1 := session.roundTrip(jsonrpcToolCall(2, "get", "warm-1", []string{"atom:1"}))
+		if res := asMap(t, r1["result"]); res["isError"] != false {
+			t.Fatalf("warm-1 failed: %#v", r1)
+		}
+		rAdd := session.roundTrip(jsonrpcToolCall(3, "add", "do-not-duplicate", nil))
+		if errObj := asMap(t, rAdd["error"]); errObj["code"].(float64) != -32603 {
+			t.Fatalf("mid-flight EOF add = %#v, want -32603 without duplicate retry", rAdd)
+		}
+
+		// Warm conn 2 -> mid-flight EOF on `search` retries once on conn 3 and succeeds.
+		r2 := session.roundTrip(jsonrpcToolCall(4, "get", "warm-2", []string{"atom:1"}))
+		if res := asMap(t, r2["result"]); res["isError"] != false {
+			t.Fatalf("warm-2 failed: %#v", r2)
+		}
+		rSearch := session.roundTrip(jsonrpcToolCall(5, "search", "read-retry", nil))
+		if _, hasErr := rSearch["error"]; hasErr {
+			t.Fatalf("mid-flight EOF search failed instead of retrying once: %#v", rSearch)
+		}
+		if res := asMap(t, rSearch["result"]); res["isError"] != false {
+			t.Fatalf("mid-flight EOF search result unexpected: %#v", rSearch)
+		}
+
+		session.Close()
+		if err := <-srvErr; err != nil {
+			t.Fatalf("raw server error: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if addSeen != 1 {
+			t.Fatalf("addSeen = %d, want 1 (mid-flight EOF on add must not duplicate)", addSeen)
+		}
+		if searchSeen != 2 {
+			t.Fatalf("searchSeen = %d, want 2 (read-only search retries once)", searchSeen)
+		}
+	})
 }
