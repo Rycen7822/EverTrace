@@ -2,12 +2,18 @@ package governance
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"evertrace/internal/codec"
+	"evertrace/internal/config"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
@@ -1209,4 +1215,468 @@ func TestMaintenanceRepoDerivedGlobalSemanticObjectsBlockRepositoryPurge(t *test
 	if err != nil || blockedRes.Status != ipc.HumanActionUnavailable {
 		t.Fatalf("expected Unavailable on global semantic object blockers, got (%+v, %v)", blockedRes, err)
 	}
+}
+
+func TestMaintenanceConfigReloadNoABBADeadlock(t *testing.T) {
+	ctx := context.Background()
+
+	setupFixture := func(
+		t *testing.T,
+		applyHook func(*config.EffectiveConfig),
+		commitHook func(context.Context, *store.Store, config.ReloadAudit) error,
+		clockFn func() time.Time,
+	) (*store.Store, *config.Manager, *OpsService, string, *config.EffectiveConfig) {
+		t.Helper()
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			t.Fatalf("mkdir dataDir: %v", err)
+		}
+		if err := os.Chmod(dataDir, 0o700); err != nil {
+			t.Fatalf("chmod dataDir: %v", err)
+		}
+		cfgPath := filepath.Join(base, "config.toml")
+		cfg := config.DefaultConfig()
+		cfg.Runtime.DataDir = dataDir
+		initial, err := config.NewEffectiveConfig(cfg)
+		if err != nil {
+			t.Fatalf("NewEffectiveConfig: %v", err)
+		}
+		raw, err := initial.ToTOML()
+		if err != nil {
+			t.Fatalf("ToTOML: %v", err)
+		}
+		if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+			t.Fatalf("WriteFile config.toml: %v", err)
+		}
+
+		st, err := store.OpenWriter(dataDir)
+		if err != nil {
+			t.Fatalf("OpenWriter: %v", err)
+		}
+
+		hooks := config.ManagerHooks{
+			ApplyConfig: applyHook,
+			CommitAudit: func(c context.Context, audit config.ReloadAudit) error {
+				if commitHook != nil {
+					return commitHook(c, st, audit)
+				}
+				return st.WithWriteTx(c, func(tx *store.Tx) error {
+					return tx.UpdateConfigAudit(int64(audit.ConfigVersion), audit.EffectiveConfigHash, nil, nil)
+				})
+			},
+		}
+		mgr, err := config.NewManager(cfgPath, initial, hooks)
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("NewManager: %v", err)
+		}
+		svc, err := NewOpsService(st, OpsServiceOptions{
+			Config:        initial,
+			ConfigManager: mgr,
+			Clock:         clockFn,
+		})
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("NewOpsService: %v", err)
+		}
+		return st, mgr, svc, cfgPath, initial
+	}
+
+	writeNextConfig := func(t *testing.T, cfgPath string, base *config.EffectiveConfig, budget uint32) *config.EffectiveConfig {
+		t.Helper()
+		nextCfg := base.Config()
+		nextCfg.Search.GetTokenBudget = budget
+		nextEff, err := config.NewEffectiveConfig(nextCfg)
+		if err != nil {
+			t.Fatalf("NewEffectiveConfig next: %v", err)
+		}
+		nextRaw, err := nextEff.ToTOML()
+		if err != nil {
+			t.Fatalf("ToTOML next: %v", err)
+		}
+		if err := os.WriteFile(cfgPath, []byte(nextRaw), 0o600); err != nil {
+			t.Fatalf("WriteFile next config: %v", err)
+		}
+		return nextEff
+	}
+
+	t.Run("enqueue_maintenance_job_barrier", func(t *testing.T) {
+		opsInWriteTx := make(chan struct{})
+		reloadInAdmission := make(chan struct{})
+		var opsOnce, reloadOnce sync.Once
+		fixedNow := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+		st, mgr, svc, cfgPath, initial := setupFixture(
+			t,
+			func(_ *config.EffectiveConfig) {
+				reloadOnce.Do(func() { close(reloadInAdmission) })
+			},
+			nil,
+			func() time.Time {
+				opsOnce.Do(func() {
+					close(opsInWriteTx)
+					select {
+					case <-reloadInAdmission:
+					case <-time.After(2 * time.Second):
+					}
+				})
+				return fixedNow
+			},
+		)
+
+		nextEff := writeNextConfig(t, cfgPath, initial, 321)
+		rs, err := svc.ReadState(ctx)
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("ReadState: %v", err)
+		}
+
+		reqID := opsMustRequestID(t)
+		opsDone := make(chan error, 1)
+		reloadDone := make(chan error, 1)
+
+		go func() {
+			res, err := svc.EnqueueMaintenanceJob(ctx, MaintenanceJobRequest{
+				RequestID:        reqID,
+				ExpectedFrontier: rs.Frontier,
+				JobKind:          MaintenanceJobCreateBackup,
+				Actor:            "cli_admin",
+			})
+			if err != nil {
+				opsDone <- err
+				return
+			}
+			if res.Status != ipc.HumanActionApplied {
+				opsDone <- fmt.Errorf("unexpected enqueue status: %+v", res)
+				return
+			}
+			opsDone <- nil
+		}()
+
+		go func() {
+			select {
+			case <-opsInWriteTx:
+			case <-time.After(2 * time.Second):
+				reloadDone <- errors.New("timed out waiting for ops tx entry")
+				return
+			}
+			res, err := mgr.Reload(ctx, config.ReloadSourceCli)
+			if err != nil {
+				reloadDone <- err
+				return
+			}
+			if res.Outcome != config.ReloadOutcomeApplied || res.ActiveHash != nextEff.Hash() {
+				reloadDone <- fmt.Errorf("unexpected reload result: %+v", res)
+				return
+			}
+			reloadDone <- nil
+		}()
+
+		deadline := time.After(2 * time.Second)
+		for i := 0; i < 2; i++ {
+			select {
+			case err := <-opsDone:
+				if err != nil {
+					t.Fatalf("EnqueueMaintenanceJob failed: %v", err)
+				}
+			case err := <-reloadDone:
+				if err != nil {
+					t.Fatalf("Reload failed: %v", err)
+				}
+			case <-deadline:
+				t.Fatalf("ABBA deadlock detected between config.Manager.Reload and OpsService.EnqueueMaintenanceJob")
+			}
+		}
+		defer func() { _ = st.Close() }()
+
+		if got := mgr.Admit().Hash(); got != nextEff.Hash() {
+			t.Fatalf("post-reload Admit hash mismatch: got %x want %x", got, nextEff.Hash())
+		}
+		var job *store.Job
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var getErr error
+			job, getErr = rx.GetJob(reqID.String())
+			return getErr
+		}); err != nil {
+			t.Fatalf("GetJob: %v", err)
+		}
+		if job.ConfigHash != initial.Hash() {
+			t.Fatalf("job ConfigHash = %x, want pre-reload admitted %x", job.ConfigHash, initial.Hash())
+		}
+	})
+
+	t.Run("set_repository_access_barrier", func(t *testing.T) {
+		opsInWriteTx := make(chan struct{})
+		reloadInAdmission := make(chan struct{})
+		var armed atomic.Bool
+		var opsOnce, reloadOnce sync.Once
+		fixedNow := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+
+		st, mgr, svc, cfgPath, initial := setupFixture(
+			t,
+			func(_ *config.EffectiveConfig) {
+				if armed.Load() {
+					reloadOnce.Do(func() { close(reloadInAdmission) })
+				}
+			},
+			nil,
+			func() time.Time {
+				if armed.Load() {
+					opsOnce.Do(func() {
+						close(opsInWriteTx)
+						select {
+						case <-reloadInAdmission:
+						case <-time.After(2 * time.Second):
+						}
+					})
+				}
+				return fixedNow
+			},
+		)
+
+		repoID := opsMustRepoID(t)
+		wtID := opsMustWorktreeID(t)
+		opsSeedRepo(t, st, repoID, "/workspace/abba-repo", 1, false, false, fixedNow.UnixMicro())
+		opsSeedWorktree(t, st, wtID, repoID, "active", "/workspace/abba-repo", 1, fixedNow.UnixMicro())
+
+		nextEff := writeNextConfig(t, cfgPath, initial, 654)
+		rs, err := svc.ReadState(ctx)
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("ReadState: %v", err)
+		}
+
+		armed.Store(true)
+		reqID := opsMustRequestID(t)
+		opsDone := make(chan error, 1)
+		reloadDone := make(chan error, 1)
+
+		go func() {
+			res, err := svc.SetRepositoryAccess(ctx, RepoAccessRequest{
+				RequestID:                  reqID,
+				ExpectedFrontier:           rs.Frontier,
+				RepositoryID:               repoID,
+				ExpectedRepositoryRevision: 1,
+				Action:                     ipc.RepositoryAccessRescan,
+				WorktreeID:                 &wtID,
+				Actor:                      "cli_admin",
+			})
+			if err != nil {
+				opsDone <- err
+				return
+			}
+			if res.Status != ipc.HumanActionApplied {
+				opsDone <- fmt.Errorf("unexpected repo access status: %+v", res)
+				return
+			}
+			opsDone <- nil
+		}()
+
+		go func() {
+			select {
+			case <-opsInWriteTx:
+			case <-time.After(2 * time.Second):
+				reloadDone <- errors.New("timed out waiting for repo access tx entry")
+				return
+			}
+			res, err := mgr.Reload(ctx, config.ReloadSourceCli)
+			if err != nil {
+				reloadDone <- err
+				return
+			}
+			if res.Outcome != config.ReloadOutcomeApplied || res.ActiveHash != nextEff.Hash() {
+				reloadDone <- fmt.Errorf("unexpected reload result: %+v", res)
+				return
+			}
+			reloadDone <- nil
+		}()
+
+		deadline := time.After(2 * time.Second)
+		for i := 0; i < 2; i++ {
+			select {
+			case err := <-opsDone:
+				if err != nil {
+					t.Fatalf("SetRepositoryAccess failed: %v", err)
+				}
+			case err := <-reloadDone:
+				if err != nil {
+					t.Fatalf("Reload failed: %v", err)
+				}
+			case <-deadline:
+				t.Fatalf("ABBA deadlock detected between config.Manager.Reload and OpsService.SetRepositoryAccess")
+			}
+		}
+		defer func() { _ = st.Close() }()
+
+		if got := mgr.Admit().Hash(); got != nextEff.Hash() {
+			t.Fatalf("post-reload Admit hash mismatch: got %x want %x", got, nextEff.Hash())
+		}
+		var job *store.Job
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var getErr error
+			job, getErr = rx.GetJob(reqID.String())
+			return getErr
+		}); err != nil {
+			t.Fatalf("GetJob: %v", err)
+		}
+		if job.ConfigHash != initial.Hash() {
+			t.Fatalf("job ConfigHash = %x, want pre-reload admitted %x", job.ConfigHash, initial.Hash())
+		}
+	})
+
+	t.Run("in_flight_reload_rollback_gating", func(t *testing.T) {
+		inCommitAudit := make(chan struct{})
+		releaseAudit := make(chan struct{})
+		var auditOnce sync.Once
+		errAuditFail := errors.New("simulated audit failure")
+
+		st, mgr, svc, cfgPath, initial := setupFixture(
+			t,
+			nil,
+			func(_ context.Context, _ *store.Store, audit config.ReloadAudit) error {
+				if audit.Outcome == config.ReloadOutcomeApplied {
+					auditOnce.Do(func() { close(inCommitAudit) })
+					<-releaseAudit
+					return errAuditFail
+				}
+				return nil
+			},
+			func() time.Time { return time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC) },
+		)
+		defer func() { _ = st.Close() }()
+
+		_ = writeNextConfig(t, cfgPath, initial, 777)
+		rs, err := svc.ReadState(ctx)
+		if err != nil {
+			t.Fatalf("ReadState: %v", err)
+		}
+
+		reloadDone := make(chan error, 1)
+		go func() {
+			_, err := mgr.Reload(ctx, config.ReloadSourceCli)
+			reloadDone <- err
+		}()
+		<-inCommitAudit
+
+		reqID := opsMustRequestID(t)
+		opsDone := make(chan error, 1)
+		go func() {
+			res, err := svc.EnqueueMaintenanceJob(ctx, MaintenanceJobRequest{
+				RequestID:        reqID,
+				ExpectedFrontier: rs.Frontier,
+				JobKind:          MaintenanceJobCreateBackup,
+				Actor:            "cli_admin",
+			})
+			if err != nil {
+				opsDone <- err
+				return
+			}
+			if res.Status != ipc.HumanActionApplied {
+				opsDone <- fmt.Errorf("unexpected status after rollback: %+v", res)
+				return
+			}
+			opsDone <- nil
+		}()
+
+		// EnqueueMaintenanceJob must wait for admission gating rather than observing the uncommitted reload hash.
+		select {
+		case err := <-opsDone:
+			t.Fatalf("EnqueueMaintenanceJob completed before in-flight reload commit/rollback (err=%v)", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(releaseAudit)
+		if err := <-reloadDone; !errors.Is(err, errAuditFail) {
+			t.Fatalf("expected simulated audit error, got %v", err)
+		}
+		if err := <-opsDone; err != nil {
+			t.Fatalf("EnqueueMaintenanceJob after rollback failed: %v", err)
+		}
+
+		var job *store.Job
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var getErr error
+			job, getErr = rx.GetJob(reqID.String())
+			return getErr
+		}); err != nil {
+			t.Fatalf("GetJob: %v", err)
+		}
+		if job.ConfigHash != initial.Hash() {
+			t.Fatalf("job stamped with rolled-back config hash: got %x want %x", job.ConfigHash, initial.Hash())
+		}
+	})
+
+	t.Run("concurrent_stress", func(t *testing.T) {
+		st, mgr, svc, cfgPath, initial := setupFixture(t, nil, nil, nil)
+		defer func() { _ = st.Close() }()
+
+		repoID := opsMustRepoID(t)
+		wtID := opsMustWorktreeID(t)
+		nowUS := time.Now().UnixMicro()
+		opsSeedRepo(t, st, repoID, "/workspace/stress-repo", 1, false, false, nowUS)
+		opsSeedWorktree(t, st, wtID, repoID, "active", "/workspace/stress-repo", 1, nowUS)
+
+		const iters = 25
+		var wg sync.WaitGroup
+		wg.Add(4)
+
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				_ = writeNextConfig(t, cfgPath, initial, uint32(100+i))
+				_, _ = mgr.Reload(ctx, config.ReloadSourceCli)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				rs, err := svc.ReadState(ctx)
+				if err != nil {
+					continue
+				}
+				_, _ = svc.EnqueueMaintenanceJob(ctx, MaintenanceJobRequest{
+					RequestID:        opsMustRequestID(t),
+					ExpectedFrontier: rs.Frontier,
+					JobKind:          MaintenanceJobCreateBackup,
+					Actor:            "cli_admin",
+				})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				rs, err := svc.ReadState(ctx)
+				if err != nil {
+					continue
+				}
+				_, _ = svc.SetRepositoryAccess(ctx, RepoAccessRequest{
+					RequestID:                  opsMustRequestID(t),
+					ExpectedFrontier:           rs.Frontier,
+					RepositoryID:               repoID,
+					ExpectedRepositoryRevision: 1,
+					Action:                     ipc.RepositoryAccessRescan,
+					WorktreeID:                 &wtID,
+					Actor:                      "cli_admin",
+				})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters*4; i++ {
+				_ = mgr.Admit().Hash()
+			}
+		}()
+
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("concurrent config reload + governance maintenance stress deadlocked")
+		}
+	})
 }

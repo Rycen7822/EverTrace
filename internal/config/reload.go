@@ -86,7 +86,9 @@ type ManagerHooks struct {
 	RollbackRuntime func(ctx context.Context, prev *EffectiveConfig) error
 	// ApplyConfig pushes the swapped config into downstream in-memory engine state under the write lock.
 	ApplyConfig func(cfg *EffectiveConfig)
-	// CommitAudit persists the ReloadAudit record. Returning an error during Applied triggers rollback.
+	// CommitAudit persists the ReloadAudit record. During Applied reloads this runs while holding
+	// the admission write lock (and triggers rollback on error), so store write transactions MUST NOT
+	// re-enter Admit(), Pin(), or any other Manager locking method.
 	CommitAudit func(ctx context.Context, audit ReloadAudit) error
 }
 
@@ -104,9 +106,15 @@ func observedEqual(a, b *observedFile) bool {
 
 // Manager coordinates concurrent config admission, hot-reload, file watching, and optimistic edits.
 //
-// Lock hierarchy (strictly ordered to prevent deadlocks):
+// Lock hierarchy (strictly ordered to prevent ABBA deadlocks):
 //
-//	serial -> admission -> stateMu
+//	serial -> admission -> { stateMu, ManagerHooks locks (e.g. store.writerMu, runtime snapMu, subsystem mu) }
+//
+// Strict invariant: PublishRuntime, RollbackRuntime, ApplyConfig, and Applied CommitAudit execute
+// while holding admission.Lock(). Therefore callers MUST NEVER invoke Admit(), Pin(), Reload*(),
+// WatchOnce(), WriteOptimistic*(), or RunSerialized() while holding store.writerMu (inside any
+// WithWriteTx callback) or any other lock acquired by ManagerHooks. Capture admitted config
+// snapshots/hashes BEFORE entering write transactions.
 type Manager struct {
 	configPath string
 	hooks      ManagerHooks
@@ -163,6 +171,7 @@ func (m *Manager) OnReload(cb ReloadCallback) {
 }
 
 // Admit takes the admission read lock to fix and return the current immutable EffectiveConfig snapshot.
+// Callers MUST NOT call Admit while holding store.writerMu (inside WithWriteTx) or any ManagerHooks lock.
 func (m *Manager) Admit() *EffectiveConfig {
 	m.admission.RLock()
 	m.stateMu.Lock()

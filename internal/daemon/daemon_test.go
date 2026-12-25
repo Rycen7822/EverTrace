@@ -1974,3 +1974,139 @@ func TestDaemonDynamicLogLevelAndDedupedConfigWatchRejection(t *testing.T) {
 	}
 	waitForCount("configuration watch rejected", 2)
 }
+
+func TestDaemonConcurrentConfigReloadBackupCreateAndHealth(t *testing.T) {
+	env := newTestDaemonEnv(t, "")
+	d, _, _ := startTestDaemon(t, env, Options{
+		BrowseOnly:         true,
+		ConfigPollInterval: time.Hour,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	const iters = 15
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+
+	// Worker 1: hot-reloads config.toml via UDS CommandConfigReload.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cli, err := ipc.Connect(ctx, d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+		if err != nil {
+			errCh <- fmt.Errorf("connect reload cli: %w", err)
+			return
+		}
+		defer cli.Close()
+		for i := 0; i < iters; i++ {
+			doc := fmt.Sprintf("config_version = 1\n\n[runtime]\ndata_dir = %q\n\n[search]\nget_token_budget = %d\n", env.dataDir, 200+i)
+			if err := os.WriteFile(env.configPath, []byte(doc), 0o600); err != nil {
+				errCh <- fmt.Errorf("write config iter %d: %w", i, err)
+				return
+			}
+			resp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
+			if err != nil || resp.ConfigReload == nil || resp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+				errCh <- fmt.Errorf("ConfigReload iter %d: resp=%+v err=%v", i, resp, err)
+				return
+			}
+		}
+	}()
+
+	// Worker 2: concurrently invokes HumanGovernance create_backup over UDS IPC.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cli, err := ipc.Connect(ctx, d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+		if err != nil {
+			errCh <- fmt.Errorf("connect backup cli: %w", err)
+			return
+		}
+		defer cli.Close()
+		for i := 0; i < iters; i++ {
+			stResp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{
+				Kind: ipc.CommandHumanGovernance,
+				HumanGovernance: &ipc.HumanGovernanceRequest{
+					Operation: ipc.HumanGovernanceRead,
+					Read:      &ipc.HumanReadRequest{Kind: ipc.HumanReadState},
+				},
+			})
+			if err != nil || stResp.HumanGovernance == nil || stResp.HumanGovernance.State == nil {
+				errCh <- fmt.Errorf("HumanReadState iter %d: resp=%+v err=%v", i, stResp, err)
+				return
+			}
+			actResp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{
+				Kind: ipc.CommandHumanGovernance,
+				HumanGovernance: &ipc.HumanGovernanceRequest{
+					Operation:        ipc.HumanGovernanceAct,
+					ExpectedFrontier: stResp.HumanGovernance.State.Frontier,
+					Action:           &ipc.HumanActionRequest{Kind: ipc.HumanActionCreateBackup},
+				},
+			})
+			if err != nil || actResp.HumanGovernance == nil || actResp.HumanGovernance.Action == nil {
+				errCh <- fmt.Errorf("CreateBackup iter %d: resp=%+v err=%v", i, actResp, err)
+				return
+			}
+		}
+	}()
+
+	// Worker 3: concurrently polls CommandHealth + RuntimeSnapshot (both touch cfgMgr.Admit / d.snapMu).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cli, err := ipc.Connect(ctx, d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+		if err != nil {
+			errCh <- fmt.Errorf("connect health cli: %w", err)
+			return
+		}
+		defer cli.Close()
+		for i := 0; i < iters*2; i++ {
+			resp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandHealth})
+			if err != nil || resp.Health == nil || resp.Health.EffectiveConfigHash == "" {
+				errCh <- fmt.Errorf("Health iter %d: resp=%+v err=%v", i, resp, err)
+				return
+			}
+			_ = d.RuntimeSnapshot()
+		}
+	}()
+
+	// Worker 4: concurrently exercises publishRuntimeSnapshotFromRecall under cfgMgr.RunSerialized.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		baseSnap := d.RuntimeSnapshot()
+		if baseSnap == nil {
+			errCh <- fmt.Errorf("initial RuntimeSnapshot is nil")
+			return
+		}
+		for i := 0; i < iters; i++ {
+			cp := *baseSnap
+			if err := d.publishRuntimeSnapshotFromRecall(&cp); err != nil {
+				errCh <- fmt.Errorf("publishRuntimeSnapshotFromRecall iter %d: %w", i, err)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Post-round health check must succeed immediately with the active config hash.
+	cli, err := ipc.Connect(ctx, d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		t.Fatalf("post-round connect: %v", err)
+	}
+	defer cli.Close()
+	resp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandHealth})
+	if err != nil || resp.Health == nil {
+		t.Fatalf("post-round Health: resp=%+v err=%v", resp, err)
+	}
+	if resp.Health.EffectiveConfigHash != d.ConfigManager().Admit().HashHex() {
+		t.Fatalf("post-round health hash=%s, want %s", resp.Health.EffectiveConfigHash, d.ConfigManager().Admit().HashHex())
+	}
+}

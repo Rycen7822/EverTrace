@@ -389,6 +389,12 @@ func (s *OpsService) SetRepositoryAccess(ctx context.Context, req RepoAccessRequ
 	if req.InventoryRef != nil {
 		contextRef = req.InventoryRef.String()
 	}
+	// Capture the admitted config hash BEFORE acquiring store.writerMu (WithWriteTx)
+	// to preserve the strict lock order: cfgMgr.admission -> store.writerMu.
+	var cfgHash [32]byte
+	if req.Action != ipc.RepositoryAccessDisable {
+		cfgHash = s.activeConfigHashBytes()
+	}
 	return s.opsRunAuditedTx(ctx, req.RequestID, req.Actor, "repo_access_"+string(req.Action), "repository", req.RepositoryID.String(), map[string]any{
 		"repository_id":     req.RepositoryID.String(),
 		"expected_revision": req.ExpectedRepositoryRevision,
@@ -503,7 +509,7 @@ func (s *OpsService) SetRepositoryAccess(ctx context.Context, req RepoAccessRequ
 			Priority:          0,
 			State:             "queued",
 			Attempt:           1,
-			ConfigHash:        s.activeConfigHashBytes(),
+			ConfigHash:        cfgHash,
 			BudgetJSON:        `{"max_items":4096,"max_bytes":16777216,"max_wall_time_ms":30000}`,
 			OccurredAtUS:      nowUS,
 			UpdatedSeq:        tx.Seq(),
@@ -823,6 +829,10 @@ func (s *OpsService) EnqueueMaintenanceJob(ctx context.Context, req MaintenanceJ
 		budgetJSON = `{"max_items":100000,"max_wall_time_ms":3600000}`
 	}
 
+	// Capture the admitted config hash BEFORE acquiring store.writerMu (WithWriteTx)
+	// to preserve the strict lock order: cfgMgr.admission -> store.writerMu.
+	cfgHash := s.activeConfigHashBytes()
+
 	return s.opsRunAuditedTx(ctx, req.RequestID, req.Actor, "maintenance_"+string(req.JobKind), "job", jobID, map[string]any{
 		"job_kind":          string(req.JobKind),
 		"backup_job_id":     req.BackupJobID,
@@ -843,7 +853,7 @@ func (s *OpsService) EnqueueMaintenanceJob(ctx context.Context, req MaintenanceJ
 			Priority:          100,
 			State:             "queued",
 			Attempt:           1,
-			ConfigHash:        s.activeConfigHashBytes(),
+			ConfigHash:        cfgHash,
 			BudgetJSON:        budgetJSON,
 			OccurredAtUS:      nowUS,
 			UpdatedSeq:        tx.Seq(),
@@ -854,6 +864,9 @@ func (s *OpsService) EnqueueMaintenanceJob(ctx context.Context, req MaintenanceJ
 	})
 }
 
+// opsRunAuditedTx executes fn inside store.WithWriteTx (holding store.writerMu).
+// Lock-order invariant: fn MUST NOT call activeConfig(), activeConfigHashBytes(),
+// or cfgMgr.Admit(); capture any needed config snapshot BEFORE calling opsRunAuditedTx.
 func (s *OpsService) opsRunAuditedTx(
 	ctx context.Context,
 	requestID model.RequestID,

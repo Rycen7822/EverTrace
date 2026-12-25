@@ -209,6 +209,10 @@ func (s *OpsService) ConfigStatus() (activeHash string, pendingHash *string, res
 	return config.DefaultEffectiveConfig().HashHex(), nil, false
 }
 
+// activeConfig returns the admitted EffectiveConfig snapshot via cfgMgr.Admit().
+// Lock-order invariant: MUST NOT be called while holding store.writerMu
+// (inside WithWriteTx/opsRunAuditedTx) because config reloads acquire
+// cfgMgr.admission.Lock() before CommitAudit enters store.WithWriteTx.
 func (s *OpsService) activeConfig() *config.EffectiveConfig {
 	s.mu.RLock()
 	mgr := s.cfgMgr
@@ -225,6 +229,8 @@ func (s *OpsService) activeConfig() *config.EffectiveConfig {
 	return config.DefaultEffectiveConfig()
 }
 
+// activeConfigHashBytes returns activeConfig().Hash().
+// MUST be called BEFORE entering WithWriteTx/opsRunAuditedTx (never inside).
 func (s *OpsService) activeConfigHashBytes() [32]byte {
 	return s.activeConfig().Hash()
 }

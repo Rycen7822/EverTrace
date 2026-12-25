@@ -814,6 +814,19 @@ func (d *Daemon) publishRuntimeSnapshotFromRecall(next *hostwire.RuntimeSnapshot
 		return errors.New("nil recall runtime snapshot")
 	}
 	return d.cfgMgr.RunSerialized(func() error {
+		// Capture admitted config hash BEFORE acquiring d.snapMu to preserve strict
+		// lock order: cfgMgr.serial -> cfgMgr.admission -> d.snapMu -> opsSvc.mu.
+		var (
+			effHash    [32]byte
+			hasEffHash bool
+		)
+		if d.cfgMgr != nil {
+			if eff := d.cfgMgr.Admit(); eff != nil {
+				effHash = eff.Hash()
+				hasEffHash = true
+			}
+		}
+
 		d.snapMu.Lock()
 		defer d.snapMu.Unlock()
 
@@ -821,10 +834,8 @@ func (d *Daemon) publishRuntimeSnapshotFromRecall(next *hostwire.RuntimeSnapshot
 		if len(next.RecallCues) > 0 {
 			cp.RecallCues = append([]hostwire.RecallCueSnapshot(nil), next.RecallCues...)
 		}
-		if d.cfgMgr != nil {
-			if eff := d.cfgMgr.Admit(); eff != nil {
-				cp.EffectiveConfigHash = eff.Hash()
-			}
+		if hasEffHash {
+			cp.EffectiveConfigHash = effHash
 		}
 		if err := cp.Publish(hostwire.SnapshotPath(d.dataDir)); err != nil {
 			return err
@@ -965,6 +976,9 @@ func (d *Daemon) replayConfigAudit(ctx context.Context, requestID string) (*conf
 	}, nil
 }
 
+// commitConfigAudit runs under cfgMgr.admission.Lock() on Applied reloads (lock order:
+// cfgMgr.serial -> cfgMgr.admission -> store.writerMu). Callers holding store.writerMu
+// must never call back into cfgMgr.Admit() or other Manager locking methods.
 func (d *Daemon) commitConfigAudit(ctx context.Context, audit config.ReloadAudit) error {
 	auditRaw, err := json.Marshal(audit)
 	if err != nil {
