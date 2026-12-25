@@ -488,6 +488,9 @@ func (e *ProposalEmitter) SubmitProposal(
 	}
 
 	if e.DeletionAdmission != nil {
+		if e.DeletionAdmission.SourceRefsSuppressed(cohortRefs) {
+			return false, nil
+		}
 		decision, err := e.DeletionAdmission.ClassifyProposal(candidate, baseAtom)
 		if err != nil {
 			return false, err
@@ -609,6 +612,9 @@ func (e *ProposalEmitter) EmitPendingSuccessor(
 		}
 	}
 	if e.DeletionAdmission != nil {
+		if e.DeletionAdmission.SourceRefsSuppressed(next.SourceCohortRefs) {
+			return nil, nil
+		}
 		decision, err := e.DeletionAdmission.ClassifyProposal(next, baseAtom)
 		if err != nil {
 			return nil, nil

@@ -330,6 +330,10 @@ func LoadGroundedObsSnippets(
 	if len(orderedRefs) == 0 || maxItems <= 0 || maxBytes <= 0 {
 		return nil, nil
 	}
+	blocked, err := IsRepositoryBlocked(r, repoID)
+	if err != nil || blocked {
+		return nil, err
+	}
 
 	// Preserve caller priority order while resolving src: -> obs: and deduplicating.
 	resolved := make([]string, 0, len(orderedRefs))
@@ -483,6 +487,10 @@ func candidateSnippets(r store.Reader, refs []string, repoID model.RepositoryID)
 // CollectRepoCandidates gathers all Active atoms and open Pending|Validating|Deferred
 // Create|Replace atom proposals in repoID, attaching up to 2x320B grounded obs snippets.
 func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]CandidateEntry, error) {
+	blocked, err := IsRepositoryBlocked(r, repoID)
+	if err != nil || blocked {
+		return nil, err
+	}
 	out := make([]CandidateEntry, 0)
 
 	// 1. Active repository atoms.
@@ -493,6 +501,11 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 		  AND a.lifecycle_status = 'active'
 		  AND a.repository_id = ?
 		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = a.repository_id)
+		  AND NOT EXISTS (
+		    SELECT 1 FROM repositories r
+		    WHERE r.repository_id = a.repository_id
+		      AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		  )
 		  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'atom' AND od.target_id = a.atom_id)
 		ORDER BY a.atom_id ASC
 	`, repoID.String())
@@ -506,6 +519,13 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 			continue
 		}
 		if rID, ok := AtomScopeRepo(atom.Scope); !ok || rID != repoID {
+			continue
+		}
+		atomBlocked, err := RefsBlockedInDB(r, nil, CollectAtomRefs(atom))
+		if err != nil {
+			return nil, err
+		}
+		if atomBlocked {
 			continue
 		}
 		refs := make([]string, 0, len(atom.SourceObservationRefs)+len(atom.EvidenceRefs))
@@ -539,6 +559,18 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 		  AND p.target_kind = 'atom'
 		  AND p.status IN ('pending', 'validating', 'deferred')
 		  AND (p.repository_id = ? OR p.repository_id IS NULL)
+		  AND (p.repository_id IS NULL OR (
+		    NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id)
+		    AND NOT EXISTS (
+		      SELECT 1 FROM repositories r
+		      WHERE r.repository_id = p.repository_id
+		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		    )
+		  ))
+		  AND (p.target_id IS NULL OR NOT EXISTS (
+		    SELECT 1 FROM object_deletions od
+		    WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id
+		  ))
 		ORDER BY p.proposal_id ASC
 	`, repoID.String())
 	if err != nil {
@@ -558,6 +590,13 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 			continue
 		}
 		if rID, ok := AtomScopeRepo(draft.Scope); !ok || rID != repoID {
+			continue
+		}
+		propBlocked, err := RefsBlockedInDB(r, nil, CollectProposalRefs(prop))
+		if err != nil {
+			return nil, err
+		}
+		if propBlocked {
 			continue
 		}
 		refs := make([]string, 0, len(draft.EvidenceRefs)+len(prop.SourceCohortRefs))

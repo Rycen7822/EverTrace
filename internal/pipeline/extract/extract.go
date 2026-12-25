@@ -453,7 +453,11 @@ func PrepareSingleHopDrafts(digest model.SemanticDigest) []PreparedDraft {
 // for repoID from the repositories table.
 func RepositoryDisplayName(r store.Reader, repoID model.RepositoryID) *string {
 	rawPath, err := sqliteutil.QueryOne(r.Conn(),
-		`SELECT current_path FROM repositories WHERE repository_id = ?`,
+		`SELECT current_path FROM repositories
+		 WHERE repository_id = ?
+		   AND user_disabled = 0
+		   AND trust_revoked = 0
+		   AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = repositories.repository_id)`,
 		func(stmt *sqlite3.Stmt) (string, error) { return stmt.ColumnText(0), nil },
 		repoID.String(),
 	)
@@ -525,7 +529,9 @@ func NewService(
 	clock llm.Clock,
 ) *Service {
 	if vecIdx == nil && st != nil {
-		vecIdx = st.VectorIndex()
+		if idx := st.VectorIndex(); idx != nil {
+			vecIdx = idx
+		}
 	}
 	if clock == nil {
 		clock = llm.SystemClock{}
@@ -614,6 +620,13 @@ func PlanJobsTx(
 				continue
 			}
 			if !DigestEligibleForAtomReconcile(digest, ep) {
+				continue
+			}
+			blocked, err := DigestBlockedInDB(r, ep, digest)
+			if err != nil {
+				return nil, err
+			}
+			if blocked {
 				continue
 			}
 			key := IdempotencyKey(digestID)
@@ -717,9 +730,9 @@ func (s *Service) Execute(
 		return Outcome{}, ErrBaseConflict
 	}
 
-	allSourceRefs := sortedUniqueStrings(digest.SelectedDirectRefs)
+	baseAccess := DigestAccessInput(episode, digest)
 	checkAll := func(callCtx context.Context) error {
-		return CheckRefsChunked(callCtx, allSourceRefs, admit)
+		return CheckAccess(callCtx, s.store, baseAccess, admit)
 	}
 	maxOut := resolveJobMaxOutputTokens(job.BudgetJSON, MaxOutputTokens)
 
@@ -732,6 +745,15 @@ func (s *Service) Execute(
 	if digest.SchemaVersion >= model.SingleHopSchemaVersion {
 		preparedDrafts = PrepareSingleHopDrafts(digest)
 	} else {
+		if err := checkAll(ctx); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return Outcome{Usage: totalUsage}, err
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return Outcome{Usage: totalUsage}, ctxErr
+			}
+			return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
+		}
 		targets := episode.PhaseContract.PrimaryTargets
 		if len(targets) > MaxPrimaryTargets {
 			targets = targets[:MaxPrimaryTargets]
@@ -761,7 +783,7 @@ func (s *Service) Execute(
 			if errors.Is(err, llm.ErrSchema) {
 				return Outcome{Usage: totalUsage}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 			}
-			return Outcome{Usage: totalUsage}, fmt.Errorf("%w: %w", ErrBaseConflict, err)
+			return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
 		}
 		totalUsage = llm.AddUsage(totalUsage, usage)
 		preparedDrafts = PrepareExtractedDrafts(out, episode, digest, occurredAtUS)
@@ -776,18 +798,35 @@ func (s *Service) Execute(
 	if len(preparedDrafts) > 0 && episode.RepositoryInstanceID != nil {
 		repoID := *episode.RepositoryInstanceID
 
-		// 3a: Short ReadTx to collect candidate pool with 2x320B grounded snippets.
+		// 3a: Short ReadTx to verify access + collect candidate pool with 2x320B grounded snippets.
 		var pool []CandidateEntry
+		var blocked bool
 		if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 			var err error
+			blocked, err = AccessBlockedInDB(rx, baseAccess)
+			if err != nil || blocked {
+				return err
+			}
 			pool, err = CollectRepoCandidates(rx, repoID)
 			return err
 		}); err != nil {
-			return Outcome{}, err
+			return Outcome{Usage: totalUsage}, err
+		}
+		if blocked {
+			return Outcome{Usage: totalUsage}, ErrBaseConflict
 		}
 
-		// 3b: Optional semantic vector recall (HTTP embed outside any DB tx, then short ReadTx vector search).
-		semanticRankMaps := s.semanticCandidateRanks(ctx, cfg.Embedding, repoID, preparedDrafts, pool)
+		// 3b: Optional semantic vector recall (pre-HTTP gate, embed outside DB tx, short ReadTx search).
+		semanticRankMaps, err := s.semanticCandidateRanks(ctx, cfg.Embedding, repoID, preparedDrafts, pool, checkAll)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return Outcome{Usage: totalUsage}, err
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return Outcome{Usage: totalUsage}, ctxErr
+			}
+			return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
+		}
 		if err := ctx.Err(); err != nil {
 			return Outcome{Usage: totalUsage}, err
 		}
@@ -809,13 +848,26 @@ func (s *Service) Execute(
 			}
 		}
 
-		// 3c: LLM ReconcileAssets call (outside DB tx).
+		// 3c: LLM ReconcileAssets call (pre-HTTP direct SQLite gate + outside DB tx).
 		if len(groups) > 0 {
+			reconcileAccess := extendAccessWithCandidates(baseAccess, offered)
+			checkReconcile := func(callCtx context.Context) error {
+				return CheckAccess(callCtx, s.store, reconcileAccess, admit)
+			}
+			if err := checkReconcile(ctx); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return Outcome{Usage: totalUsage}, err
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return Outcome{Usage: totalUsage}, ctxErr
+				}
+				return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
+			}
 			recMaxOut := min(maxOut, ReconcileMaxOutputTokens)
 			recOut, recUsage, err := s.client.ReconcileAssets(ctx, llm.AssetReconcileInput{
 				RepositoryName: repositoryName,
 				Groups:         groups,
-			}, recMaxOut, checkAll)
+			}, recMaxOut, checkReconcile)
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return Outcome{Usage: totalUsage}, err
@@ -826,7 +878,7 @@ func (s *Service) Execute(
 				if !errors.Is(err, llm.ErrSchema) {
 					slog.Warn("asset reconcile failed with retryable error; aborting write to prevent duplicates",
 						"digest", digestID, "error", err)
-					return Outcome{Usage: totalUsage}, fmt.Errorf("%w: %w", ErrBaseConflict, err)
+					return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
 				}
 				reconcileFailed = true
 				slog.Warn("asset reconcile returned invalid schema; using conservative fallback",
@@ -838,15 +890,18 @@ func (s *Service) Execute(
 		}
 	}
 
-	// Phase 4: Post-HTTP admission check before committing.
+	// Phase 4: Post-HTTP direct SQLite + optional callback admission check before committing.
 	if err := ctx.Err(); err != nil {
 		return Outcome{Usage: totalUsage}, err
 	}
-	if err := CheckRefsChunked(ctx, allSourceRefs, admit); err != nil {
+	if err := checkAll(ctx); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return Outcome{Usage: totalUsage}, err
 		}
-		return Outcome{Usage: totalUsage}, fmt.Errorf("%w: %v", ErrBaseConflict, err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Outcome{Usage: totalUsage}, ctxErr
+		}
+		return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
 	}
 
 	// Phase 5: Single atomic write transaction for all proposals + terminal job state.
@@ -864,12 +919,19 @@ func (s *Service) Execute(
 		if !leaseOK {
 			return ErrBaseConflict
 		}
-		// Re-check target currency under the write lock.
+		// Re-check target currency and access/suppression/deletion gates under the write lock.
 		stillCurrent, err := IsCurrentTx(tx, job)
 		if err != nil {
 			return err
 		}
 		if !stillCurrent {
+			return ErrBaseConflict
+		}
+		blocked, err := AccessBlockedInDB(tx, baseAccess)
+		if err != nil {
+			return err
+		}
+		if blocked {
 			return ErrBaseConflict
 		}
 
@@ -913,7 +975,7 @@ func (s *Service) Execute(
 		terminal.UpdatedSeq = 0
 		return tx.UpsertJob(terminal)
 	}); err != nil {
-		return Outcome{}, err
+		return Outcome{Usage: totalUsage}, err
 	}
 
 	return Outcome{
@@ -925,16 +987,44 @@ func (s *Service) Execute(
 	}, nil
 }
 
+func extendAccessWithCandidates(base AccessCheckInput, offered [][]RankedCandidate) AccessCheckInput {
+	refs := slices.Clone(base.DBRefs)
+	for _, group := range offered {
+		for _, rc := range group {
+			refs = append(refs, CollectCandidateRefs(rc.Entry)...)
+		}
+	}
+	return AccessCheckInput{
+		RepoIDs:     base.RepoIDs,
+		WorktreeIDs: base.WorktreeIDs,
+		DBRefs:      sortedUniqueStrings(refs),
+		AdmitRefs:   base.AdmitRefs,
+	}
+}
+
+func wrapBaseConflict(err error) error {
+	if errors.Is(err, ErrBaseConflict) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrBaseConflict, err)
+}
+
 func (s *Service) semanticCandidateRanks(
 	ctx context.Context,
 	embCfg config.EmbeddingConfig,
 	repoID model.RepositoryID,
 	drafts []PreparedDraft,
 	pool []CandidateEntry,
-) []map[string]int {
+	checkAdmit func(context.Context) error,
+) ([]map[string]int, error) {
 	out := make([]map[string]int, len(drafts))
 	if !embCfg.Enabled || s.embClient == nil || len(drafts) == 0 || len(pool) == 0 {
-		return out
+		return out, nil
+	}
+	if checkAdmit != nil {
+		if err := checkAdmit(ctx); err != nil {
+			return nil, err
+		}
 	}
 	batchCap := max(int(s.embClient.BatchSize()), 1)
 	queryCount := min(len(drafts), batchCap)
@@ -951,7 +1041,7 @@ func (s *Service) semanticCandidateRanks(
 	vectors, err := s.embClient.EmbedBatch(embedCtx, queries)
 	cancel()
 	if err != nil || len(vectors) != queryCount {
-		return out
+		return out, nil
 	}
 
 	poolIDs := make(map[string]struct{}, len(pool))
@@ -1001,7 +1091,7 @@ func (s *Service) semanticCandidateRanks(
 		}
 		return nil
 	})
-	return out
+	return out, nil
 }
 
 func loadRepoCandidateDocMap(r store.Reader, repoID model.RepositoryID) (map[string]string, error) {
@@ -1040,7 +1130,14 @@ func resolveTargetTx(r store.Reader, job store.Job) (model.SemanticDigestID, mod
 		SELECT e.payload_json
 		FROM work_episodes e
 		WHERE e.revision_id = ? AND e.is_current = 1
-		  AND (e.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))
+		  AND (e.repository_id IS NULL OR (
+		    NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id)
+		    AND NOT EXISTS (
+		      SELECT 1 FROM repositories r
+		      WHERE r.repository_id = e.repository_id
+		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		    )
+		  ))
 	`, job.TargetRevision)
 	if err != nil {
 		if errors.Is(err, errDecodeJSON) {
@@ -1052,10 +1149,19 @@ func resolveTargetTx(r store.Reader, job store.Job) (model.SemanticDigestID, mod
 		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
 	}
 
-	digest, err := loadJSONOne[model.SemanticDigest](r,
-		`SELECT payload_json FROM semantic_digests WHERE semantic_digest_id = ?`,
-		digestID.String(),
-	)
+	digest, err := loadJSONOne[model.SemanticDigest](r, `
+		SELECT d.payload_json
+		FROM semantic_digests d
+		WHERE d.semantic_digest_id = ?
+		  AND (d.repository_id IS NULL OR (
+		    NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id)
+		    AND NOT EXISTS (
+		      SELECT 1 FROM repositories r
+		      WHERE r.repository_id = d.repository_id
+		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		    )
+		  ))
+	`, digestID.String())
 	if err != nil {
 		if errors.Is(err, errDecodeJSON) {
 			return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
@@ -1063,6 +1169,13 @@ func resolveTargetTx(r store.Reader, job store.Job) (model.SemanticDigestID, mod
 		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, err
 	}
 	if digest == nil || !DigestEligibleForAtomReconcile(*digest, *ep) {
+		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
+	}
+	blocked, err := DigestBlockedInDB(r, *ep, *digest)
+	if err != nil {
+		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, err
+	}
+	if blocked {
 		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
 	}
 	return digestID, *ep, *digest, true, nil
@@ -1076,6 +1189,24 @@ func loadCurrentClosedEpisodes(r store.Reader) ([]model.WorkEpisode, error) {
 		  AND e.lifecycle_status = 'closed'
 		  AND e.repository_id IS NOT NULL
 		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id)
+		  AND NOT EXISTS (
+		    SELECT 1 FROM repositories r
+		    WHERE r.repository_id = e.repository_id
+		      AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		  )
+		  AND (e.worktree_id IS NULL OR (
+		    NOT EXISTS (
+		      SELECT 1 FROM worktrees w
+		      JOIN scope_purges sp ON sp.repository_id = w.repository_id
+		      WHERE w.worktree_id = e.worktree_id
+		    )
+		    AND NOT EXISTS (
+		      SELECT 1 FROM worktrees w
+		      JOIN repositories r ON r.repository_id = w.repository_id
+		      WHERE w.worktree_id = e.worktree_id
+		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		    )
+		  ))
 		ORDER BY e.episode_id ASC
 	`)
 }
@@ -1085,7 +1216,14 @@ func loadSemanticDigestsMap(r store.Reader) (map[model.SemanticDigestID]model.Se
 		SELECT d.payload_json
 		FROM semantic_digests d
 		WHERE d.repository_id IS NULL
-		   OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id)
+		   OR (
+		     NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id)
+		     AND NOT EXISTS (
+		       SELECT 1 FROM repositories r
+		       WHERE r.repository_id = d.repository_id
+		         AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		     )
+		   )
 	`)
 	if err != nil {
 		return nil, err

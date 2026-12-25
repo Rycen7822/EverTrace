@@ -215,6 +215,24 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 		WHERE e.is_current = 1
 		  AND e.repository_id IS NOT NULL
 		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id)
+		  AND NOT EXISTS (
+		    SELECT 1 FROM repositories r
+		    WHERE r.repository_id = e.repository_id
+		      AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		  )
+		  AND (e.worktree_id IS NULL OR (
+		    NOT EXISTS (
+		      SELECT 1 FROM worktrees w
+		      JOIN scope_purges sp ON sp.repository_id = w.repository_id
+		      WHERE w.worktree_id = e.worktree_id
+		    )
+		    AND NOT EXISTS (
+		      SELECT 1 FROM worktrees w
+		      JOIN repositories r ON r.repository_id = w.repository_id
+		      WHERE w.worktree_id = e.worktree_id
+		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		    )
+		  ))
 	`)
 	if err != nil {
 		return nil, err
@@ -241,7 +259,14 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 		SELECT d.updated_seq, d.payload_json
 		FROM semantic_digests d
 		WHERE d.repository_id IS NULL
-		   OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id)
+		   OR (
+		     NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id)
+		     AND NOT EXISTS (
+		       SELECT 1 FROM repositories r
+		       WHERE r.repository_id = d.repository_id
+		         AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		     )
+		   )
 	`)
 	if err != nil {
 		return nil, err
@@ -261,12 +286,25 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 	}
 	digStmt.Close()
 
+	repoBlockedCache := make(map[model.RepositoryID]bool)
 	byRepo := make(map[model.RepositoryID][]RepoDigestEntry)
 	for _, ep := range episodes {
 		if ep.RepositoryInstanceID == nil {
 			continue
 		}
 		repoID := *ep.RepositoryInstanceID
+		isBlocked, cached := repoBlockedCache[repoID]
+		if !cached {
+			var bErr error
+			isBlocked, bErr = extract.IsRepositoryBlocked(r, repoID)
+			if bErr != nil {
+				return nil, bErr
+			}
+			repoBlockedCache[repoID] = isBlocked
+		}
+		if isBlocked {
+			continue
+		}
 		for _, digestRef := range ep.SemanticDigestRefs {
 			digestID, err := model.ParseSemanticDigestID(digestRef)
 			if err != nil {
@@ -278,6 +316,13 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 			}
 			// CRITICAL (24281f95): Use DigestHasDistillationSignal, NEVER DigestEligibleForAtomReconcile!
 			if !extract.DigestHasDistillationSignal(ds.digest, ep) {
+				continue
+			}
+			blocked, err := extract.DigestBlockedInDB(r, ep, ds.digest)
+			if err != nil {
+				return nil, err
+			}
+			if blocked {
 				continue
 			}
 			byRepo[repoID] = append(byRepo[repoID], RepoDigestEntry{
@@ -311,6 +356,10 @@ func CollectExistingProcedures(
 	repoID model.RepositoryID,
 	withUsage bool,
 ) ([]ExistingProcedureEntry, error) {
+	blocked, err := extract.IsRepositoryBlocked(r, repoID)
+	if err != nil || blocked {
+		return nil, err
+	}
 	out := make([]ExistingProcedureEntry, 0)
 
 	// 1. Current repository procedures.
@@ -320,6 +369,11 @@ func CollectExistingProcedures(
 		WHERE p.is_current = 1
 		  AND p.repository_id = ?
 		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id)
+		  AND NOT EXISTS (
+		    SELECT 1 FROM repositories r
+		    WHERE r.repository_id = p.repository_id
+		      AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		  )
 		  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'procedure' AND od.target_id = p.procedure_id)
 		ORDER BY p.procedure_id ASC
 	`)
@@ -351,6 +405,13 @@ func CollectExistingProcedures(
 
 	for i := range procs {
 		pr := procs[i]
+		procBlocked, err := extract.RefsBlockedInDB(r, nil, extract.CollectProcedureRefs(pr.rev))
+		if err != nil {
+			return nil, err
+		}
+		if procBlocked {
+			continue
+		}
 		var usage *llm.ProcedureUsageFeedback
 		if withUsage {
 			var uErr error
@@ -381,12 +442,25 @@ func CollectExistingProcedures(
 		  AND p.target_kind = 'procedure'
 		  AND p.status IN ('pending', 'validating', 'deferred')
 		  AND (p.repository_id = ? OR p.repository_id IS NULL)
+		  AND (p.repository_id IS NULL OR (
+		    NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id)
+		    AND NOT EXISTS (
+		      SELECT 1 FROM repositories r
+		      WHERE r.repository_id = p.repository_id
+		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
+		    )
+		  ))
+		  AND (p.target_id IS NULL OR NOT EXISTS (
+		    SELECT 1 FROM object_deletions od
+		    WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id
+		  ))
 		ORDER BY p.proposal_id ASC
 	`)
 	if err != nil {
 		return nil, err
 	}
 	propStmt.BindText(1, repoID.String())
+	var props []model.RevisionProposal
 	for propStmt.Step() {
 		var prop model.RevisionProposal
 		if err := json.Unmarshal([]byte(propStmt.ColumnText(0)), &prop); err != nil {
@@ -399,6 +473,24 @@ func CollectExistingProcedures(
 		if rID, ok := extract.ProcedureScopeRepo(draft.Scope); !ok || rID != repoID {
 			continue
 		}
+		props = append(props, prop)
+	}
+	if err := propStmt.Err(); err != nil {
+		propStmt.Close()
+		return nil, err
+	}
+	propStmt.Close()
+
+	for i := range props {
+		prop := props[i]
+		propBlocked, err := extract.RefsBlockedInDB(r, nil, extract.CollectProposalRefs(prop))
+		if err != nil {
+			return nil, err
+		}
+		if propBlocked {
+			continue
+		}
+		draft := *prop.Payload.Procedure.Draft
 		propCopy := prop
 		out = append(out, ExistingProcedureEntry{
 			CandidateID:  prop.ProposalID.String(),
@@ -412,11 +504,6 @@ func CollectExistingProcedures(
 			PendingProp:  &propCopy,
 		})
 	}
-	if err := propStmt.Err(); err != nil {
-		propStmt.Close()
-		return nil, err
-	}
-	propStmt.Close()
 
 	return out, nil
 }
@@ -672,6 +759,13 @@ func PlanJobsTx(
 	modelID := cfg.Llm.Model
 	planned := make([]store.Job, 0, min(limit, len(repoIDs)))
 	for _, repoID := range repoIDs {
+		blocked, err := extract.IsRepositoryBlocked(r, repoID)
+		if err != nil {
+			return nil, err
+		}
+		if blocked {
+			continue
+		}
 		entries := byRepo[repoID]
 		repoKey := repoID.String()
 
@@ -758,6 +852,13 @@ func selectBatchAndHistory(r store.Reader, job store.Job) (model.RepositoryID, [
 	if err != nil {
 		return "", nil, nil, false, nil
 	}
+	blocked, err := extract.IsRepositoryBlocked(r, repoID)
+	if err != nil {
+		return "", nil, nil, false, err
+	}
+	if blocked {
+		return "", nil, nil, false, nil
+	}
 	byRepo, err := CollectRepoDigests(r)
 	if err != nil {
 		return "", nil, nil, false, err
@@ -788,6 +889,25 @@ func selectBatchAndHistory(r store.Reader, job store.Job) (model.RepositoryID, [
 	}
 	if len(newBatch) > MaxBatchDigests {
 		newBatch = newBatch[:MaxBatchDigests]
+	}
+	existingProcs, err := CollectExistingProcedures(r, repoID, false)
+	if err != nil {
+		return "", nil, nil, false, err
+	}
+	if len(existingProcs) > 0 {
+		if len(newBatch) < MinNewDigestsIncremental {
+			return "", nil, nil, false, nil
+		}
+	} else {
+		successCount := 0
+		for _, e := range newBatch {
+			if !e.IsFailureOnly {
+				successCount++
+			}
+		}
+		if len(newBatch) < MinNewDigestsInitial || successCount < MinSuccessDigestsInitial {
+			return "", nil, nil, false, nil
+		}
 	}
 	return repoID, newBatch, history, true, nil
 }
@@ -1660,8 +1780,32 @@ func (s *Service) Execute(
 		return Outcome{}, ErrBaseConflict
 	}
 
-	// Phase 2: Optional embedding (HTTP outside DB tx) + pre-LLM hybrid topic clustering.
-	digestVecs, existingVecs := s.embedDistillationTexts(ctx, cfg.Embedding, rawNewBatch, history, allExisting)
+	// Phase 2: Pre-HTTP direct SQLite gate + optional embedding (outside DB tx) + pre-LLM clustering.
+	preEmbedAccess := buildClusterAccessInput(repoID, rawNewBatch, historyTail(history), existingHead(allExisting))
+	checkPreEmbed := func(callCtx context.Context) error {
+		return extract.CheckAccess(callCtx, s.store, preEmbedAccess, admit)
+	}
+	if err := checkPreEmbed(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Outcome{}, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Outcome{}, ctxErr
+		}
+		return Outcome{}, wrapBaseConflict(err)
+	}
+	digestVecs, existingVecs, err := s.embedDistillationTexts(
+		ctx, cfg.Embedding, rawNewBatch, history, allExisting, checkPreEmbed,
+	)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Outcome{}, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Outcome{}, ctxErr
+		}
+		return Outcome{}, wrapBaseConflict(err)
+	}
 	if err := ctx.Err(); err != nil {
 		return Outcome{}, err
 	}
@@ -1669,7 +1813,7 @@ func (s *Service) Execute(
 	if cluster == nil {
 		// Isolated unrelated digests (or Off/SeededOnly with no match): advance watermark with 0 LLM cost!
 		resultRef := fmt.Sprintf("%s:0", repoID)
-		if err := s.commitTerminalJob(ctx, job, occurredAtUS, resultRef); err != nil {
+		if err := s.commitTerminalJob(ctx, job, preEmbedAccess, occurredAtUS, resultRef); err != nil {
 			return Outcome{}, err
 		}
 		return Outcome{
@@ -1730,13 +1874,22 @@ func (s *Service) Execute(
 		SupportingDigests:   promptSupport,
 	}
 
-	allSourceRefs := collectSourceRefs(newBatch, supporting)
+	promptAccess := buildClusterAccessInput(repoID, newBatch, supporting, existingForPrompt)
 	checkAll := func(callCtx context.Context) error {
-		return extract.CheckRefsChunked(callCtx, allSourceRefs, admit)
+		return extract.CheckAccess(callCtx, s.store, promptAccess, admit)
 	}
 	maxOut := resolveJobMaxOutputTokens(job.BudgetJSON, MaxOutputTokens)
 
-	// Phase 4: LLM DistillProcedures call (outside DB tx).
+	// Phase 4: Pre-HTTP direct SQLite gate + LLM DistillProcedures call (outside DB tx).
+	if err := checkAll(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Outcome{}, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Outcome{}, ctxErr
+		}
+		return Outcome{}, wrapBaseConflict(err)
+	}
 	distillOut, usage, err := s.client.DistillProcedures(ctx, input, maxOut, checkAll)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1749,18 +1902,21 @@ func (s *Service) Execute(
 		if errors.Is(err, llm.ErrSchema) {
 			return Outcome{Usage: usage}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 		}
-		return Outcome{Usage: usage}, fmt.Errorf("%w: %w", ErrBaseConflict, err)
+		return Outcome{Usage: usage}, wrapBaseConflict(err)
 	}
 
-	// Phase 5: Post-HTTP admission check.
+	// Phase 5: Post-HTTP direct SQLite + optional callback admission check.
 	if err := ctx.Err(); err != nil {
 		return Outcome{Usage: usage}, err
 	}
-	if err := extract.CheckRefsChunked(ctx, allSourceRefs, admit); err != nil {
+	if err := checkAll(ctx); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return Outcome{Usage: usage}, err
 		}
-		return Outcome{Usage: usage}, fmt.Errorf("%w: %v", ErrBaseConflict, err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Outcome{Usage: usage}, ctxErr
+		}
+		return Outcome{Usage: usage}, wrapBaseConflict(err)
 	}
 
 	ops := distillOut.Ops
@@ -1787,6 +1943,13 @@ func (s *Service) Execute(
 			return err
 		}
 		if !stillCurrent {
+			return ErrBaseConflict
+		}
+		blocked, err := extract.AccessBlockedInDB(tx, promptAccess)
+		if err != nil {
+			return err
+		}
+		if blocked {
 			return ErrBaseConflict
 		}
 
@@ -1870,7 +2033,7 @@ func (s *Service) Execute(
 		resultRef = fmt.Sprintf("%s:%d", repoID, applied)
 		return upsertSucceededJob(tx, job, occurredAtUS, resultRef)
 	}); err != nil {
-		return Outcome{}, err
+		return Outcome{Usage: usage}, err
 	}
 
 	return Outcome{
@@ -1882,7 +2045,13 @@ func (s *Service) Execute(
 	}, nil
 }
 
-func (s *Service) commitTerminalJob(ctx context.Context, job store.Job, occurredAtUS int64, resultRef string) error {
+func (s *Service) commitTerminalJob(
+	ctx context.Context,
+	job store.Job,
+	access extract.AccessCheckInput,
+	occurredAtUS int64,
+	resultRef string,
+) error {
 	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		leaseOK, err := liveJobLeaseMatches(tx, job)
 		if err != nil {
@@ -1898,8 +2067,88 @@ func (s *Service) commitTerminalJob(ctx context.Context, job store.Job, occurred
 		if !stillCurrent {
 			return ErrBaseConflict
 		}
+		blocked, err := extract.AccessBlockedInDB(tx, access)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return ErrBaseConflict
+		}
 		return upsertSucceededJob(tx, job, occurredAtUS, resultRef)
 	})
+}
+
+func historyTail(history []RepoDigestEntry) []RepoDigestEntry {
+	if len(history) <= MaxClusterHistoryDigests {
+		return history
+	}
+	return history[len(history)-MaxClusterHistoryDigests:]
+}
+
+func existingHead(existing []ExistingProcedureEntry) []ExistingProcedureEntry {
+	if len(existing) <= MaxExistingProcedures {
+		return existing
+	}
+	return existing[:MaxExistingProcedures]
+}
+
+func buildClusterAccessInput(
+	repoID model.RepositoryID,
+	newBatch []RepoDigestEntry,
+	supporting []RepoDigestEntry,
+	existing []ExistingProcedureEntry,
+) extract.AccessCheckInput {
+	repos := []model.RepositoryID{repoID}
+	var wts []model.WorktreeID
+	dbRefs := make([]string, 0, len(newBatch)*4+len(supporting)*4+len(existing)*2)
+	admitRefs := make([]string, 0, len(newBatch)*4+len(supporting)*4)
+
+	addEntries := func(entries []RepoDigestEntry) {
+		for _, e := range entries {
+			in := extract.DigestAccessInput(e.Episode, e.Digest)
+			for _, r := range in.RepoIDs {
+				if !slices.Contains(repos, r) {
+					repos = append(repos, r)
+				}
+			}
+			for _, wt := range in.WorktreeIDs {
+				if !slices.Contains(wts, wt) {
+					wts = append(wts, wt)
+				}
+			}
+			dbRefs = append(dbRefs, in.DBRefs...)
+			admitRefs = append(admitRefs, in.AdmitRefs...)
+		}
+	}
+	addEntries(newBatch)
+	addEntries(supporting)
+
+	for _, ex := range existing {
+		switch ex.TargetKind {
+		case ExistingTargetActive:
+			if ex.ActiveProc != nil {
+				dbRefs = append(dbRefs, extract.CollectProcedureRefs(*ex.ActiveProc)...)
+			}
+		case ExistingTargetPending:
+			if ex.PendingProp != nil {
+				dbRefs = append(dbRefs, extract.CollectProposalRefs(*ex.PendingProp)...)
+			}
+		}
+	}
+
+	return extract.AccessCheckInput{
+		RepoIDs:     repos,
+		WorktreeIDs: wts,
+		DBRefs:      sortedUniqueStrings(dbRefs),
+		AdmitRefs:   sortedUniqueStrings(admitRefs),
+	}
+}
+
+func wrapBaseConflict(err error) error {
+	if errors.Is(err, ErrBaseConflict) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrBaseConflict, err)
 }
 
 func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
@@ -1947,11 +2196,12 @@ func (s *Service) embedDistillationTexts(
 	newBatch []RepoDigestEntry,
 	history []RepoDigestEntry,
 	existing []ExistingProcedureEntry,
-) (map[string][]float32, map[string][]float32) {
+	checkAdmit func(context.Context) error,
+) (map[string][]float32, map[string][]float32, error) {
 	digestVecs := make(map[string][]float32)
 	existingVecs := make(map[string][]float32)
 	if !embCfg.Enabled || s.embClient == nil {
-		return digestVecs, existingVecs
+		return digestVecs, existingVecs, nil
 	}
 
 	batchCap := max(int(s.embClient.BatchSize()), 1)
@@ -1982,6 +2232,11 @@ func (s *Service) embedDistillationTexts(
 		budget = EmbeddingTimeoutCap
 	}
 	for start := 0; start < len(items); start += batchCap {
+		if checkAdmit != nil {
+			if err := checkAdmit(ctx); err != nil {
+				return nil, nil, err
+			}
+		}
 		end := min(start+batchCap, len(items))
 		chunk := items[start:end]
 		texts := make([]string, len(chunk))
@@ -2002,7 +2257,7 @@ func (s *Service) embedDistillationTexts(
 			}
 		}
 	}
-	return digestVecs, existingVecs
+	return digestVecs, existingVecs, nil
 }
 
 func resolveJobMaxOutputTokens(budgetJSON string, fallback uint64) uint64 {
