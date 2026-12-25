@@ -647,6 +647,92 @@ func TestEmbeddingClientRemoteKeylessDedupAnd8MiBCap(t *testing.T) {
 	}
 }
 
+func TestEmbeddingClientRejectsNonNumericVectorTokens(t *testing.T) {
+	t.Parallel()
+
+	const dims = 64
+	buildVecJSON := func(fill string, overrides map[int]string) string {
+		parts := make([]string, dims)
+		for i := range parts {
+			parts[i] = fill
+		}
+		for idx, tok := range overrides {
+			parts[idx] = tok
+		}
+		return `{"data":[{"index":0,"embedding":[` + strings.Join(parts, ",") + `]}]}`
+	}
+
+	var responseBody atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, responseBody.Load().(string))
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig().Embedding
+	cfg.Enabled = true
+	cfg.BaseURL = mustTestBaseURL(t, srv.URL+"/v1/embeddings")
+	cfg.APIKeyEnv = ""
+	cfg.Dimensions = dims
+	cfg.BatchSize = 4
+	cfg.Timeout = mustTestDur(t, "1s")
+
+	client, err := NewEmbeddingClient(cfg)
+	if err != nil {
+		t.Fatalf("NewEmbeddingClient: %v", err)
+	}
+
+	// Valid finite numeric array with integer, negative, zero, and scientific tokens.
+	responseBody.Store(buildVecJSON("0.25", map[int]string{
+		0: "-1.5",
+		1: "0",
+		2: "-0",
+		3: "2.5e-2",
+		4: "3.4e38",
+	}))
+	vecs, err := client.EmbedBatch(context.Background(), []string{"ok"})
+	if err != nil {
+		t.Fatalf("EmbedBatch valid numeric array: %v", err)
+	}
+	if len(vecs) != 1 || len(vecs[0]) != dims || vecs[0][0] != -1.5 || vecs[0][3] != float32(2.5e-2) || vecs[0][63] != 0.25 {
+		t.Fatalf("unexpected decoded vector: len=%d first=%v", len(vecs), vecs[0][:5])
+	}
+
+	rejected := []struct {
+		name string
+		body string
+	}{
+		{name: "all_string_numbers", body: buildVecJSON(`"0.25"`, nil)},
+		{name: "single_string_number", body: buildVecJSON("0.25", map[int]string{63: `"0.25"`})},
+		{name: "string_nan", body: buildVecJSON("0.25", map[int]string{0: `"NaN"`})},
+		{name: "string_infinity", body: buildVecJSON("0.25", map[int]string{0: `"Infinity"`})},
+		{name: "bool_true", body: buildVecJSON("0.25", map[int]string{0: "true"})},
+		{name: "bool_false", body: buildVecJSON("0.25", map[int]string{1: "false"})},
+		{name: "null_element", body: buildVecJSON("0.25", map[int]string{2: "null"})},
+		{name: "object_element", body: buildVecJSON("0.25", map[int]string{3: "{}"})},
+		{name: "array_element", body: buildVecJSON("0.25", map[int]string{4: "[0.25]"})},
+		{name: "float32_pos_inf", body: buildVecJSON("0.25", map[int]string{5: "1e39"})},
+		{name: "float32_neg_inf", body: buildVecJSON("0.25", map[int]string{6: "-1e39"})},
+		{name: "float64_overflow", body: buildVecJSON("0.25", map[int]string{7: "1e309"})},
+		{name: "raw_nan_token", body: buildVecJSON("0.25", map[int]string{8: "NaN"})},
+		{name: "raw_inf_token", body: buildVecJSON("0.25", map[int]string{9: "Infinity"})},
+	}
+
+	for _, tc := range rejected {
+		responseBody.Store(tc.body)
+		if _, err := client.EmbedBatch(context.Background(), []string{"x"}); !errors.Is(err, ErrSchema) {
+			t.Errorf("%s: got err=%v, want %v", tc.name, err, ErrSchema)
+		}
+	}
+
+	// Direct parseFiniteFloat32 edge checks (trailing tokens, invalid JSON number syntax).
+	for _, raw := range []string{`"0.25"`, `null`, `true`, `{}`, `[]`, `0.25 0.5`, `+0.25`, `01`, `1e39`, `NaN`} {
+		if _, err := parseFiniteFloat32([]byte(raw)); !errors.Is(err, ErrSchema) {
+			t.Errorf("parseFiniteFloat32(%s): got err=%v, want %v", raw, err, ErrSchema)
+		}
+	}
+}
+
 func TestRerankClientDualSchemaKeylessAnd256KiBCap(t *testing.T) {
 	t.Parallel()
 

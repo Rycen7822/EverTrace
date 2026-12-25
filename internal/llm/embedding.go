@@ -3,13 +3,10 @@ package llm
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -222,23 +219,14 @@ func parseEmbeddingResponse(body []byte, expectedCount, expectedDims int) ([][]f
 }
 
 func parseFiniteFloat32Array(raw []byte, expectedDims int) ([]float32, error) {
-	var nums []json.Number
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&nums); err != nil {
-		return nil, ErrSchema
-	}
-	if len(nums) != expectedDims {
+	elems, err := decodeArrayElements(raw)
+	if err != nil || len(elems) != expectedDims {
 		return nil, ErrSchema
 	}
 	out := make([]float32, expectedDims)
-	for i, n := range nums {
-		f64, err := strconv.ParseFloat(string(n), 64)
+	for i, elem := range elems {
+		f32, err := parseFiniteFloat32(elem)
 		if err != nil {
-			return nil, ErrSchema
-		}
-		f32 := float32(f64)
-		if math.IsNaN(float64(f32)) || math.IsInf(float64(f32), 0) {
 			return nil, ErrSchema
 		}
 		out[i] = f32

@@ -3,8 +3,10 @@ package llm
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"slices"
@@ -208,18 +210,19 @@ func parseRerankResponse(body []byte, docCount, topN int) ([]RerankScore, error)
 }
 
 func parseFiniteFloat32(raw []byte) (float32, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || (trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9')) {
+	dec := jsontext.NewDecoder(
+		bytes.NewReader(raw),
+		jsontext.AllowInvalidUTF8(false),
+	)
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != jsontext.KindNumber {
 		return 0, ErrSchema
 	}
-	var num json.Number
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if err := dec.Decode(&num); err != nil {
-		return 0, ErrSchema
-	}
-	f64, err := strconv.ParseFloat(string(num), 64)
+	f64, err := strconv.ParseFloat(tok.String(), 64)
 	if err != nil {
+		return 0, ErrSchema
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return 0, ErrSchema
 	}
 	f32 := float32(f64)
