@@ -543,10 +543,12 @@ func bumpSeqCounter(conn *sqlite3.Conn) (int64, error) {
 	return stmt.ColumnInt64(0), nil
 }
 
-// WithReadTx executes fn on a pooled read-only connection under fence.RLock().
+// WithReadTx executes fn inside a deferred SQLite read transaction
+// (BEGIN DEFERRED) on a pooled read-only connection under fence.RLock(),
+// providing WAL snapshot isolation across all queries executed inside fn.
 // Strict lock order: fence.RLock() BEFORE readerSem permit acquisition.
 // Context cancellation is wired via conn.SetInterrupt(ctx).
-func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) error {
+func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -578,19 +580,45 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) error
 	}
 
 	oldCtx := conn.SetInterrupt(ctx)
+	var (
+		completed bool
+		discard   bool
+	)
+	defer func() {
+		// Restore interrupt before ROLLBACK so a cancelled ctx cannot abort
+		// cleanup and leave a WAL read mark pinned.
+		conn.SetInterrupt(oldCtx)
+		var rbErr error
+		if !conn.GetAutocommit() {
+			rbErr = conn.Exec(`ROLLBACK`)
+		}
+		if !completed || discard || rbErr != nil || !conn.GetAutocommit() {
+			// Discard panicked, interrupted, or dirty connections rather than
+			// returning them to the pool with active statements or an open tx.
+			_ = conn.Close()
+			if completed && retErr == nil && rbErr != nil {
+				retErr = fmt.Errorf("store: rollback read tx: %w", rbErr)
+			}
+			return
+		}
+		s.releasePooledReader(conn)
+	}()
+
+	if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
+		discard = true
+		completed = true
+		if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
+			return fmt.Errorf("store: begin read tx: %w (%w)", ctx.Err(), err)
+		}
+		return fmt.Errorf("store: begin read tx: %w", err)
+	}
+
 	rx := &ReadTx{ctx: ctx, conn: conn, store: s}
 	fnErr := fn(rx)
-	conn.SetInterrupt(oldCtx)
-
+	completed = true
 	if fnErr != nil && (errors.Is(fnErr, sqlite3.INTERRUPT) || ctx.Err() != nil) {
-		// Discard interrupted connection rather than risking dirty statement state.
-		_ = conn.Close()
-		return fnErr
+		discard = true
 	}
-	if !conn.GetAutocommit() {
-		_ = conn.Exec(`ROLLBACK`)
-	}
-	s.releasePooledReader(conn)
 	return fnErr
 }
 
