@@ -3,6 +3,7 @@ package migrate
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,6 +114,7 @@ func Migrate(ctx context.Context, opts MigrateOptions) (*MigrationReport, error)
 	report.LegacyFrontier = legacyFrontier
 
 	useJournalFallback := (journalFrontier > metaFrontier) || (journalFrontier > 0 && objRowCount == 0)
+	overlayObjectRows := useJournalFallback && objRowCount > 0
 	report.UsedJournalFallback = useJournalFallback
 	if useJournalFallback {
 		report.Warnings = append(report.Warnings, fmt.Sprintf(
@@ -122,7 +124,9 @@ func Migrate(ctx context.Context, opts MigrateOptions) (*MigrationReport, error)
 	}
 
 	// Pre-pass on journal_events (timestamps without decompressing cold evidence, plus recall ledger & historical revisions).
-	jData, err := scanLegacyJournal(ctx, srcRO.conn, dec, useJournalFallback, report)
+	jData, err := scanLegacyJournal(
+		ctx, srcRO.conn, dec, useJournalFallback, overlayObjectRows, metaFrontier, report,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -158,27 +162,31 @@ func Migrate(ctx context.Context, opts MigrateOptions) (*MigrationReport, error)
 	// Single atomic transaction into Go v2 store.Store on staged target dir.
 	err = dstStore.WithWriteTx(ctx, func(tx *store.Tx) error {
 		m := &migrator{
-			ctx:                ctx,
-			src:                srcRO.conn,
-			dec:                dec,
-			tx:                 tx,
-			report:             report,
-			jData:              jData,
-			useJournalFallback: useJournalFallback,
-			includeRawEvidence: opts.IncludeRawEvidence,
-			deletedTargets:     make(map[string]bool),
-			deletedObjectIDs:   make(map[string]bool),
-			deletedRevs:        make(map[string]bool),
-			purgedRepos:        make(map[string]bool),
-			purgedWorktrees:    make(map[string]bool),
-			purgedRevs:         make(map[string]bool),
-			suppressedHashes:   make(map[string]bool),
-			worktreeRepoMap:    make(map[string]string),
-			liveAtoms:          make(map[string]bool),
-			liveProcedures:     make(map[string]bool),
-			liveProposals:      make(map[string]bool),
-			liveEntityIDs:      make(map[string]bool),
-			referencedObsIDs:   make(map[string]bool),
+			ctx:                   ctx,
+			src:                   srcRO.conn,
+			dec:                   dec,
+			tx:                    tx,
+			report:                report,
+			jData:                 jData,
+			useJournalFallback:    useJournalFallback,
+			overlayObjectRows:     overlayObjectRows,
+			includeRawEvidence:    opts.IncludeRawEvidence,
+			deletedTargets:        make(map[string]bool),
+			deletedObjectIDs:      make(map[string]bool),
+			deletedRevs:           make(map[string]bool),
+			purgedRepos:           make(map[string]bool),
+			purgedWorktrees:       make(map[string]bool),
+			purgedRevs:            make(map[string]bool),
+			suppressedHashes:      make(map[string]bool),
+			worktreeRepoMap:       make(map[string]string),
+			liveAtoms:             make(map[string]bool),
+			liveProcedures:        make(map[string]bool),
+			liveProposals:         make(map[string]bool),
+			liveEntityIDs:         make(map[string]bool),
+			referencedObsIDs:      make(map[string]bool),
+			nonCurrentAtomRevs:    make(map[string]bool),
+			validSupportBySucc:    make(map[string]supportValidationInfo),
+			supportContractCounts: make(map[string]int),
 			searchInputs: &searchRebuildInputs{
 				suppressedHashes: make(map[string]bool),
 			},
@@ -511,7 +519,13 @@ type journalScanData struct {
 	historicalWTs      []legacyObjectRow
 	historicalWTTrans  []legacyObjectRow
 	fallbackRows       map[string]legacyObjectRow // populated only when useJournalFallback == true
+	fallbackProcStates map[string]string          // procedure_revision_id -> latest to_state in fallback replay
 	fallbackRelations  []store.Relation
+}
+
+type supportValidationInfo struct {
+	depGen int64
+	state  string
 }
 
 func readLegacyStoreMeta(conn *sqlite3.Conn) (frontier int64, schemaVer int64, err error) {
@@ -550,6 +564,8 @@ func scanLegacyJournal(
 	conn *sqlite3.Conn,
 	dec *LegacyPayloadDecoder,
 	useJournalFallback bool,
+	overlayObjectRows bool,
+	metaFrontier int64,
 	report *MigrationReport,
 ) (*journalScanData, error) {
 	data := &journalScanData{
@@ -557,6 +573,18 @@ func scanLegacyJournal(
 	}
 	if useJournalFallback {
 		data.fallbackRows = make(map[string]legacyObjectRow)
+		data.fallbackProcStates = make(map[string]string)
+	}
+
+	lookupExisting := func(rowID string) (*legacyObjectRow, error) {
+		if r, ok := data.fallbackRows[rowID]; ok {
+			cp := r
+			return &cp, nil
+		}
+		if !overlayObjectRows {
+			return nil, nil
+		}
+		return loadLegacyObjectRowExact(conn, dec, rowID)
 	}
 
 	// First scan only non-payload metadata unless the event needs decoding, avoiding
@@ -589,7 +617,8 @@ func scanLegacyJournal(
 			data.seqTimes[seq] = seqTimestamp{OccurredAtUS: occUS, IngestedAtUS: ingUS}
 		}
 
-		needDecode := useJournalFallback ||
+		replayEvent := useJournalFallback && (!overlayObjectRows || seq > metaFrontier)
+		needDecode := replayEvent ||
 			evType == "recall_ledger_recorded_v1" ||
 			evType == "task_recorded_v1" ||
 			evType == "workstream_recorded_v1" ||
@@ -637,8 +666,10 @@ func scanLegacyJournal(
 			data.historicalWTTrans = append(data.historicalWTTrans, row)
 		}
 
-		if useJournalFallback {
-			applyJournalEventToFallback(evType, row, data)
+		if replayEvent {
+			if err := applyJournalEventToFallback(evType, row, data, lookupExisting); err != nil {
+				return nil, err
+			}
 		} else {
 			report.Counts.SkippedJournalEvents++
 		}
@@ -666,10 +697,15 @@ func isHotTimestampEvent(evType string) bool {
 	}
 }
 
-func applyJournalEventToFallback(evType string, row legacyObjectRow, data *journalScanData) {
+func applyJournalEventToFallback(
+	evType string,
+	row legacyObjectRow,
+	data *journalScanData,
+	lookupExisting func(string) (*legacyObjectRow, error),
+) error {
 	kind, val, ok := unwrapJournalPayload(row.PayloadJSON)
 	if !ok {
-		return
+		return nil
 	}
 	var m map[string]any
 	_ = json.Unmarshal(val, &m)
@@ -723,6 +759,13 @@ func applyJournalEventToFallback(evType string, row legacyObjectRow, data *journ
 			row.ObjectID = id
 			data.fallbackRows[row.RowID] = row
 		}
+	case "capability_inventory_recorded":
+		if id := str("job_id"); id != "" {
+			row.RowID = "object:evidence:capability_inventory:" + id
+			row.ObjectKind = "capability_inventory"
+			row.ObjectID = id
+			data.fallbackRows[row.RowID] = row
+		}
 	case "task_recorded":
 		if id := str("task_id"); id != "" {
 			row.RowID = "object:work:task:" + id
@@ -737,6 +780,47 @@ func applyJournalEventToFallback(evType string, row legacyObjectRow, data *journ
 			row.ObjectID = id
 			data.fallbackRows[row.RowID] = row
 		}
+	case "execution_lane_recorded":
+		if id := str("execution_lane_id"); id != "" {
+			row.RowID = "object:work:execution_lane:" + id
+			row.ObjectKind = "execution_lane"
+			row.ObjectID = id
+			data.fallbackRows[row.RowID] = row
+		}
+	case "capture_receipt_recorded":
+		if laneID := str("execution_lane_id"); laneID != "" {
+			row.RowID = "object:evidence:capture_receipt:" + laneID
+			row.ObjectKind = "capture_receipt"
+			row.ObjectID = laneID
+			data.fallbackRows[row.RowID] = row
+		}
+	case "capture_gap_marker_recorded":
+		if id := str("marker_id"); id != "" {
+			row.RowID = "object:evidence:capture_gap_marker:" + id
+			row.ObjectKind = "capture_gap_marker"
+			row.ObjectID = id
+			data.fallbackRows[row.RowID] = row
+		}
+	case "attempt_recorded":
+		if revID := str("revision_id"); revID != "" {
+			row.RowID = "object:work:attempt:" + revID
+			row.ObjectKind = "attempt"
+			row.ObjectID = str("attempt_id")
+			row.CurrentRevID = revID
+			data.fallbackRows[row.RowID] = row
+		}
+	case "work_artifact_recorded":
+		applyWorkArtifactToFallback(m, row, data)
+	case "result_evidence_recorded":
+		if revID := str("revision_id"); revID != "" {
+			row.RowID = "object:work:result_evidence:" + revID
+			row.ObjectKind = "result_evidence"
+			row.ObjectID = str("result_evidence_id")
+			row.CurrentRevID = revID
+			data.fallbackRows[row.RowID] = row
+		}
+	case "work_binding_recorded":
+		applyWorkBindingToFallback(m, row, data)
 	case "work_episode_recorded":
 		if id := str("revision_id"); id != "" {
 			row.RowID = "object:work:work_episode:" + id
@@ -748,6 +832,16 @@ func applyJournalEventToFallback(evType string, row legacyObjectRow, data *journ
 		if epRev := str("episode_revision_id"); epRev != "" {
 			row.RowID = "object:work:work_checkpoint:" + epRev
 			row.ObjectKind = "work_checkpoint"
+			data.fallbackRows[row.RowID] = row
+		}
+	case "scenario_recorded":
+		id := str("revision_id")
+		if id == "" {
+			id = str("scenario_id")
+		}
+		if id != "" {
+			row.RowID = "object:work:scenario:" + id
+			row.ObjectKind = "scenario"
 			data.fallbackRows[row.RowID] = row
 		}
 	case "atom_recorded":
@@ -770,6 +864,9 @@ func applyJournalEventToFallback(evType string, row legacyObjectRow, data *journ
 			row.ObjectKind = "procedure_state_event"
 			data.fallbackRows[row.RowID] = row
 		}
+		if procRev, toState := str("procedure_revision_id"), str("to_state"); procRev != "" && toState != "" {
+			data.fallbackProcStates[procRev] = toState
+		}
 	case "procedure_usage_recorded":
 		if id := str("usage_revision_id"); id != "" {
 			row.RowID = "object:procedure_usage:" + id
@@ -783,7 +880,11 @@ func applyJournalEventToFallback(evType string, row legacyObjectRow, data *journ
 			data.fallbackRows[row.RowID] = row
 		}
 	case "procedure_negative_review_recorded":
-		if id := str("review_id"); id != "" {
+		id := str("review_event_id")
+		if id == "" {
+			id = str("review_id")
+		}
+		if id != "" {
 			row.RowID = "object:procedure_negative_review:" + id
 			row.ObjectKind = "procedure_negative_review"
 			data.fallbackRows[row.RowID] = row
@@ -854,8 +955,428 @@ func applyJournalEventToFallback(evType string, row legacyObjectRow, data *journ
 			row.RowID = "runtime:job:" + id
 			data.fallbackRows[row.RowID] = row
 		}
+	case "config_audit":
+		applyConfigAuditToFallback(m, row, data)
+	case "session_import_event_recorded":
+		if err := applySessionImportEventToFallback(val, row, data, lookupExisting); err != nil {
+			return err
+		}
+	case "session_import_current":
+		sourceKey := str("source_instance_id")
+		if sourceKey == "" {
+			sourceKey = str("session_id")
+		}
+		if sourceKey != "" {
+			row.RowID = "runtime:session_import:" + sourceKey
+			row.ObjectKind = "session_import_current"
+			row.PayloadJSON = cloneBytes(val)
+			data.fallbackRows[row.RowID] = row
+		}
+	case "recall_ledger_recorded":
+		if err := applyRecallLedgerEventToFallback(val, row, data, lookupExisting); err != nil {
+			return err
+		}
+	case "recall_need":
+		if id := str("recall_need_id"); id != "" {
+			row.RowID = "runtime:recall_need:" + id
+			row.ObjectKind = "recall_need"
+			data.fallbackRows[row.RowID] = row
+		}
+	case "recall_trigger", "recall_trigger_index":
+		id := str("contract_id")
+		if id == "" {
+			var fcc struct {
+				ID [32]byte `json:"future_cue_contract_id"`
+			}
+			if json.Unmarshal(val, &fcc) == nil && fcc.ID != ([32]byte{}) {
+				id = hex.EncodeToString(fcc.ID[:])
+			}
+		}
+		if id != "" {
+			row.RowID = "projection:recall_trigger:" + id
+			row.ObjectKind = "recall_trigger_index"
+			data.fallbackRows[row.RowID] = row
+		}
 	}
 	_ = evType
+	return nil
+}
+
+func applyWorkArtifactToFallback(m map[string]any, row legacyObjectRow, data *journalScanData) {
+	revMap, ok := m["revision"].(map[string]any)
+	if !ok {
+		return
+	}
+	revID, _ := revMap["revision_id"].(string)
+	if revID == "" {
+		return
+	}
+	if scopeMap, ok := revMap["scope"].(map[string]any); ok {
+		if row.RepositoryID == nil {
+			if rid, _ := scopeMap["repository_instance_id"].(string); rid != "" {
+				row.RepositoryID = strPtr(rid)
+			} else if rid, _ := scopeMap["repository_id"].(string); rid != "" {
+				row.RepositoryID = strPtr(rid)
+			}
+		}
+		if row.WorktreeID == nil {
+			if wid, _ := scopeMap["worktree_instance_id"].(string); wid != "" {
+				row.WorktreeID = strPtr(wid)
+			} else if wid, _ := scopeMap["worktree_id"].(string); wid != "" {
+				row.WorktreeID = strPtr(wid)
+			}
+		}
+		if row.TaskID == nil {
+			if tid, _ := scopeMap["task_id"].(string); tid != "" {
+				row.TaskID = strPtr(tid)
+			}
+		}
+	}
+	row.RowID = "object:work:work_artifact:" + revID
+	row.ObjectKind = "work_artifact"
+	if id, _ := m["work_artifact_id"].(string); id != "" {
+		row.ObjectID = id
+	}
+	row.CurrentRevID = revID
+	data.fallbackRows[row.RowID] = row
+}
+
+func applyWorkBindingToFallback(m map[string]any, row legacyObjectRow, data *journalScanData) {
+	revID, _ := m["work_binding_revision_id"].(string)
+	if revID == "" {
+		return
+	}
+	if primary, ok := m["primary_binding"].(map[string]any); ok {
+		if row.TaskID == nil {
+			if tid, _ := primary["task_id"].(string); tid != "" {
+				row.TaskID = strPtr(tid)
+			}
+		}
+		if row.WorkstreamID == nil {
+			if wsid, _ := primary["workstream_id"].(string); wsid != "" {
+				row.WorkstreamID = strPtr(wsid)
+			}
+		}
+	}
+	objID, _ := m["work_binding_id"].(string)
+	if objID == "" {
+		objID = revID
+	}
+	row.RowID = "object:work:work_binding:" + revID
+	row.ObjectKind = "work_binding"
+	row.ObjectID = objID
+	row.CurrentRevID = revID
+	data.fallbackRows[row.RowID] = row
+}
+
+func applyConfigAuditToFallback(m map[string]any, row legacyObjectRow, data *journalScanData) {
+	reload, hasReload := m["reload"].(map[string]any)
+	isApplied := !hasReload
+	if hasReload {
+		outcome, _ := reload["outcome"].(string)
+		isApplied = outcome == "applied"
+	}
+	if isApplied {
+		curRow := row
+		curRow.RowID = "runtime:config:current"
+		curRow.ObjectKind = "config_audit"
+		data.fallbackRows[curRow.RowID] = curRow
+	}
+	if hasReload {
+		attRow := row
+		attRow.RowID = "runtime:config:attempt"
+		attRow.ObjectKind = "config_audit"
+		data.fallbackRows[attRow.RowID] = attRow
+	}
+}
+
+func applySessionImportEventToFallback(
+	val json.RawMessage,
+	row legacyObjectRow,
+	data *journalScanData,
+	lookupExisting func(string) (*legacyObjectRow, error),
+) error {
+	var ev struct {
+		SessionID        string  `json:"session_id"`
+		SourceInstanceID *string `json:"source_instance_id"`
+		Revision         int64   `json:"revision"`
+		Event            struct {
+			Kind      string          `json:"kind"`
+			Metadata  json.RawMessage `json:"metadata"`
+			Decision  *string         `json:"decision"`
+			BodyState string          `json:"body_state"`
+		} `json:"event"`
+	}
+	if err := json.Unmarshal(val, &ev); err != nil || ev.SessionID == "" {
+		return nil
+	}
+	sourceKey := ev.SessionID
+	if ev.SourceInstanceID != nil && *ev.SourceInstanceID != "" {
+		sourceKey = *ev.SourceInstanceID
+	}
+	rowID := "runtime:session_import:" + sourceKey
+
+	existing, err := lookupExisting(rowID)
+	if err != nil {
+		return err
+	}
+
+	var cur map[string]any
+	if existing != nil {
+		if parsed, pErr := unmarshalJSONMapPreserveNumbers(unwrapValueOrRaw(existing.PayloadJSON)); pErr == nil && parsed != nil {
+			cur = parsed
+		}
+	}
+
+	switch ev.Event.Kind {
+	case "metadata_observed":
+		newMeta, pErr := unmarshalJSONMapPreserveNumbers(ev.Event.Metadata)
+		if pErr != nil || newMeta == nil {
+			return nil
+		}
+		if cur == nil {
+			cur = map[string]any{
+				"session_id":       ev.SessionID,
+				"revision":         ev.Revision,
+				"metadata":         newMeta,
+				"access_decision":  nil,
+				"body_state":       "not_imported",
+				"source_event_seq": row.Seq,
+			}
+			if ev.SourceInstanceID != nil && *ev.SourceInstanceID != "" {
+				cur["source_instance_id"] = *ev.SourceInstanceID
+			}
+		} else {
+			oldMeta, _ := cur["metadata"].(map[string]any)
+			sourceChanged := sessionMetadataSourceChanged(oldMeta, newMeta)
+			hasRestrict := newMeta["repository_read_restrictions"] != nil
+			wsKind, _ := newMeta["workspace_resolution_kind"].(string)
+			oldAccess, _ := cur["access_decision"].(string)
+			if (sourceChanged || (!hasRestrict && wsKind != "non_repository")) &&
+				!(hasRestrict && oldAccess == "revoked") {
+				cur["access_decision"] = nil
+			}
+			cur["revision"] = ev.Revision
+			cur["metadata"] = newMeta
+			cur["source_event_seq"] = row.Seq
+		}
+		if rid, _ := newMeta["resolved_repository_instance_id"].(string); rid != "" {
+			row.RepositoryID = strPtr(rid)
+		}
+		if wid, _ := newMeta["resolved_worktree_instance_id"].(string); wid != "" {
+			row.WorktreeID = strPtr(wid)
+		}
+	case "access_decision":
+		if cur == nil || ev.Event.Decision == nil {
+			return nil
+		}
+		cur["revision"] = ev.Revision
+		cur["access_decision"] = *ev.Event.Decision
+		cur["source_event_seq"] = row.Seq
+	case "body_state_advanced":
+		if cur == nil || ev.Event.BodyState == "" {
+			return nil
+		}
+		cur["revision"] = ev.Revision
+		cur["body_state"] = ev.Event.BodyState
+		cur["source_event_seq"] = row.Seq
+	default:
+		return nil
+	}
+
+	encoded, err := json.Marshal(cur)
+	if err != nil {
+		return fmt.Errorf("migrate: marshal fallback session_import %q: %w", rowID, err)
+	}
+	outRow := row
+	if existing != nil {
+		if outRow.RepositoryID == nil {
+			outRow.RepositoryID = existing.RepositoryID
+		}
+		if outRow.WorktreeID == nil {
+			outRow.WorktreeID = existing.WorktreeID
+		}
+	}
+	outRow.RowID = rowID
+	outRow.ObjectKind = "session_import_current"
+	outRow.SessionID = strPtr(ev.SessionID)
+	outRow.PayloadJSON = encoded
+	data.fallbackRows[rowID] = outRow
+	return nil
+}
+
+func sessionMetadataSourceChanged(oldMeta, newMeta map[string]any) bool {
+	if oldMeta == nil || newMeta == nil {
+		return false
+	}
+	oldRev, _ := oldMeta["source_revision"].(string)
+	newRev, _ := newMeta["source_revision"].(string)
+	if oldRev != newRev {
+		return true
+	}
+	oldSize, _ := jsonNumberInt64(oldMeta["file_size"])
+	newSize, _ := jsonNumberInt64(newMeta["file_size"])
+	if newSize < oldSize {
+		return true
+	}
+	oldPath, _ := oldMeta["source_path"].(string)
+	newPath, _ := newMeta["source_path"].(string)
+	oldMtime, _ := jsonNumberInt64(oldMeta["file_mtime_us"])
+	newMtime, _ := jsonNumberInt64(newMeta["file_mtime_us"])
+	return newPath == oldPath && newSize == oldSize && oldMtime != newMtime
+}
+
+func applyRecallLedgerEventToFallback(
+	val json.RawMessage,
+	row legacyObjectRow,
+	data *journalScanData,
+	lookupExisting func(string) (*legacyObjectRow, error),
+) error {
+	var env struct {
+		Kind    string          `json:"kind"`
+		Need    json.RawMessage `json:"need"`
+		Attempt json.RawMessage `json:"attempt"`
+		Outcome json.RawMessage `json:"outcome"`
+	}
+	if err := json.Unmarshal(val, &env); err != nil {
+		return nil
+	}
+	switch env.Kind {
+	case "need_recorded":
+		var hdr struct {
+			RecallNeedID string  `json:"recall_need_id"`
+			RevisionID   string  `json:"revision_id"`
+			RepositoryID *string `json:"repository_id"`
+			WorktreeID   *string `json:"worktree_id"`
+			SessionID    string  `json:"session_id"`
+		}
+		if err := json.Unmarshal(env.Need, &hdr); err != nil || hdr.RecallNeedID == "" {
+			return nil
+		}
+		outRow := row
+		outRow.RowID = "runtime:recall_need:" + hdr.RecallNeedID
+		outRow.ObjectKind = "recall_need"
+		outRow.CurrentRevID = hdr.RevisionID
+		if outRow.RepositoryID == nil {
+			outRow.RepositoryID = hdr.RepositoryID
+		}
+		if outRow.WorktreeID == nil {
+			outRow.WorktreeID = hdr.WorktreeID
+		}
+		if outRow.SessionID == nil && hdr.SessionID != "" {
+			outRow.SessionID = strPtr(hdr.SessionID)
+		}
+		outRow.PayloadJSON = cloneBytes(env.Need)
+		data.fallbackRows[outRow.RowID] = outRow
+	case "presentation_attempt":
+		var att struct {
+			RecallNeedID          string `json:"recall_need_id"`
+			PresentationAttemptID string `json:"presentation_attempt_id"`
+			State                 string `json:"state"`
+		}
+		if err := json.Unmarshal(env.Attempt, &att); err != nil || att.RecallNeedID == "" {
+			return nil
+		}
+		rowID := "runtime:recall_need:" + att.RecallNeedID
+		existing, err := lookupExisting(rowID)
+		if err != nil || existing == nil {
+			return err
+		}
+		needMap, pErr := unmarshalJSONMapPreserveNumbers(unwrapRecallNeedPayload(existing.PayloadJSON))
+		if pErr != nil || needMap == nil {
+			return nil
+		}
+		switch att.State {
+		case "claimed_for_boundary":
+			needMap["delivery_state"] = string(model.RecallDeliveryClaimedForBoundary)
+			if att.PresentationAttemptID != "" {
+				needMap["active_presentation_attempt_id"] = att.PresentationAttemptID
+			}
+		case "failed_pre_emit":
+			needMap["delivery_state"] = string(model.RecallDeliveryFailedPreEmit)
+			needMap["active_presentation_attempt_id"] = nil
+		case "emitted":
+			needMap["delivery_state"] = string(model.RecallDeliveryEmitted)
+		case "host_presented":
+			needMap["delivery_state"] = string(model.RecallDeliveryHostPresented)
+		case "presentation_unknown":
+			needMap["delivery_state"] = string(model.RecallDeliveryPresentationUnknown)
+		default:
+			return nil
+		}
+		encoded, err := json.Marshal(needMap)
+		if err != nil {
+			return fmt.Errorf("migrate: marshal fallback recall_need %q: %w", rowID, err)
+		}
+		outRow := *existing
+		outRow.Seq = row.Seq
+		outRow.PayloadJSON = encoded
+		data.fallbackRows[rowID] = outRow
+	case "retrieval_outcome":
+		var out struct {
+			RecallNeedID string `json:"recall_need_id"`
+			RequestID    string `json:"request_id"`
+			State        string `json:"state"`
+		}
+		if err := json.Unmarshal(env.Outcome, &out); err != nil || out.RecallNeedID == "" {
+			return nil
+		}
+		rowID := "runtime:recall_need:" + out.RecallNeedID
+		existing, err := lookupExisting(rowID)
+		if err != nil || existing == nil {
+			return err
+		}
+		needMap, pErr := unmarshalJSONMapPreserveNumbers(unwrapRecallNeedPayload(existing.PayloadJSON))
+		if pErr != nil || needMap == nil {
+			return nil
+		}
+		switch out.State {
+		case "claimed":
+			needMap["agent_response"] = string(model.RecallResponseRetrievalClaimed)
+			if out.RequestID != "" {
+				needMap["active_retrieval_request_id"] = out.RequestID
+			}
+		case "returned":
+			needMap["agent_response"] = string(model.RecallResponseRetrievalReturned)
+		case "unknown":
+			needMap["agent_response"] = string(model.RecallResponseRetrievalUnknown)
+		default:
+			return nil
+		}
+		encoded, err := json.Marshal(needMap)
+		if err != nil {
+			return fmt.Errorf("migrate: marshal fallback recall_need %q: %w", rowID, err)
+		}
+		outRow := *existing
+		outRow.Seq = row.Seq
+		outRow.PayloadJSON = encoded
+		data.fallbackRows[rowID] = outRow
+	}
+	return nil
+}
+
+func unmarshalJSONMapPreserveNumbers(raw []byte) (map[string]any, error) {
+	var out map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func jsonNumberInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	default:
+		return 0, false
+	}
 }
 
 // ============================================================================
@@ -870,6 +1391,7 @@ type migrator struct {
 	report             *MigrationReport
 	jData              *journalScanData
 	useJournalFallback bool
+	overlayObjectRows  bool
 	includeRawEvidence bool
 
 	maxObjDeletionGen int64
@@ -885,12 +1407,16 @@ type migrator struct {
 	suppressedHashes map[string]bool
 
 	// Cross-step lookup tables.
-	worktreeRepoMap  map[string]string
-	liveAtoms        map[string]bool
-	liveProcedures   map[string]bool
-	liveProposals    map[string]bool
-	liveEntityIDs    map[string]bool
-	referencedObsIDs map[string]bool
+	worktreeRepoMap       map[string]string
+	liveAtoms             map[string]bool
+	liveProcedures        map[string]bool
+	liveProposals         map[string]bool
+	liveEntityIDs         map[string]bool
+	referencedObsIDs      map[string]bool
+	nonCurrentAtomRevs    map[string]bool
+	fallbackCurrentAtoms  []store.Atom
+	validSupportBySucc    map[string]supportValidationInfo
+	supportContractCounts map[string]int
 
 	// Config audit extracted from runtime:config:*
 	configVersion     int64
@@ -902,7 +1428,10 @@ type migrator struct {
 }
 
 func (m *migrator) queryPrefixRows(prefix string) ([]legacyObjectRow, error) {
-	if m.useJournalFallback {
+	if !m.useJournalFallback {
+		return m.queryPrefixObjectRows(prefix)
+	}
+	if !m.overlayObjectRows {
 		var rows []legacyObjectRow
 		for rowID, r := range m.jData.fallbackRows {
 			if strings.HasPrefix(rowID, prefix) {
@@ -913,6 +1442,31 @@ func (m *migrator) queryPrefixRows(prefix string) ([]legacyObjectRow, error) {
 		return rows, nil
 	}
 
+	sqlRows, err := m.queryPrefixObjectRows(prefix)
+	if err != nil {
+		return nil, err
+	}
+	merged := make(map[string]legacyObjectRow, len(sqlRows))
+	for _, r := range sqlRows {
+		merged[r.RowID] = r
+	}
+	for rowID, r := range m.jData.fallbackRows {
+		if !strings.HasPrefix(rowID, prefix) {
+			continue
+		}
+		if prev, exists := merged[rowID]; !exists || r.Seq > prev.Seq {
+			merged[rowID] = r
+		}
+	}
+	out := make([]legacyObjectRow, 0, len(merged))
+	for _, r := range merged {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].RowID < out[j].RowID })
+	return out, nil
+}
+
+func (m *migrator) queryPrefixObjectRows(prefix string) ([]legacyObjectRow, error) {
 	upper := prefixUpperBound(prefix)
 	stmt, _, err := m.src.Prepare(`
 		SELECT row_id, object_kind, object_id, current_revision_id,
@@ -970,13 +1524,32 @@ func (m *migrator) queryPrefixRows(prefix string) ([]legacyObjectRow, error) {
 }
 
 func (m *migrator) queryExactRow(rowID string) (*legacyObjectRow, error) {
-	if m.useJournalFallback {
-		if r, ok := m.jData.fallbackRows[rowID]; ok {
-			return &r, nil
-		}
-		return nil, nil
+	if !m.useJournalFallback {
+		return loadLegacyObjectRowExact(m.src, m.dec, rowID)
 	}
-	stmt, _, err := m.src.Prepare(`
+	fb, hasFB := m.jData.fallbackRows[rowID]
+	if !m.overlayObjectRows {
+		if !hasFB {
+			return nil, nil
+		}
+		return &fb, nil
+	}
+	sqlRow, err := loadLegacyObjectRowExact(m.src, m.dec, rowID)
+	if err != nil {
+		return nil, err
+	}
+	if hasFB && (sqlRow == nil || fb.Seq > sqlRow.Seq) {
+		return &fb, nil
+	}
+	return sqlRow, nil
+}
+
+func loadLegacyObjectRowExact(
+	conn *sqlite3.Conn,
+	dec *LegacyPayloadDecoder,
+	rowID string,
+) (*legacyObjectRow, error) {
+	stmt, _, err := conn.Prepare(`
 		SELECT row_id, object_kind, object_id, current_revision_id,
 		       lifecycle, epistemic, authority, publication_state, support_state,
 		       repository_id, worktree_id, task_id, workstream_id, session_id,
@@ -997,7 +1570,7 @@ func (m *migrator) queryExactRow(rowID string) (*legacyObjectRow, error) {
 		return nil, err
 	}
 	rawType := stmt.ColumnText(15)
-	decoded, err := m.dec.Decode(rawType, readPayloadColumnBytes(stmt, rawType, 16))
+	decoded, err := dec.Decode(rawType, readPayloadColumnBytes(stmt, rawType, 16))
 	if err != nil {
 		return nil, err
 	}
@@ -1022,7 +1595,7 @@ func (m *migrator) queryExactRow(rowID string) (*legacyObjectRow, error) {
 }
 
 func (m *migrator) countPrefixRows(prefix string) (int, error) {
-	if m.useJournalFallback {
+	if m.useJournalFallback && !m.overlayObjectRows {
 		n := 0
 		for rowID := range m.jData.fallbackRows {
 			if strings.HasPrefix(rowID, prefix) {
@@ -1032,8 +1605,29 @@ func (m *migrator) countPrefixRows(prefix string) (int, error) {
 		return n, nil
 	}
 	upper := prefixUpperBound(prefix)
-	n, err := querySingleInt64(m.src, `SELECT COUNT(*) FROM object_rows WHERE row_id >= ? AND row_id < ?`, prefix, upper)
-	return int(n), err
+	n, err := querySingleInt64(
+		m.src,
+		`SELECT COUNT(*) FROM object_rows WHERE row_id >= ? AND row_id < ?`,
+		prefix, upper,
+	)
+	if err != nil || !m.overlayObjectRows {
+		return int(n), err
+	}
+	for rowID := range m.jData.fallbackRows {
+		if !strings.HasPrefix(rowID, prefix) {
+			continue
+		}
+		exists, qErr := querySingleInt64(
+			m.src, `SELECT EXISTS(SELECT 1 FROM object_rows WHERE row_id = ?)`, rowID,
+		)
+		if qErr != nil {
+			return 0, qErr
+		}
+		if exists == 0 {
+			n++
+		}
+	}
+	return int(n), nil
 }
 
 func prefixUpperBound(prefix string) string {
@@ -1499,16 +2093,32 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 	for _, r := range invRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var inv struct {
-			JobID              string `json:"job_id"`
-			RepositoryID       string `json:"repository_id"`
-			WorktreeID         string `json:"worktree_id"`
-			Cwd                string `json:"cwd"`
+			JobID        string `json:"job_id"`
+			RepositoryID string `json:"repository_id"`
+			WorktreeID   string `json:"worktree_id"`
+			Cwd          string `json:"cwd"`
+			Context      *struct {
+				RepositoryID string `json:"repository_id"`
+				WorktreeID   string `json:"worktree_id"`
+				Cwd          string `json:"cwd"`
+			} `json:"context"`
 			RepositoryRevision int64  `json:"repository_revision"`
 			SnapshotCasRef     string `json:"snapshot_cas_ref"`
 			RecordedAtUS       int64  `json:"recorded_at_us"`
 		}
 		if err := json.Unmarshal(rawVal, &inv); err != nil {
 			return fmt.Errorf("migrate: parse capability_inventory %q: %w", r.RowID, err)
+		}
+		if inv.Context != nil {
+			if inv.RepositoryID == "" {
+				inv.RepositoryID = inv.Context.RepositoryID
+			}
+			if inv.WorktreeID == "" {
+				inv.WorktreeID = inv.Context.WorktreeID
+			}
+			if inv.Cwd == "" {
+				inv.Cwd = inv.Context.Cwd
+			}
 		}
 		if m.purgedRepos[inv.RepositoryID] || m.purgedWorktrees[inv.WorktreeID] {
 			m.report.Counts.FilteredPurgedRepoRows++
@@ -2041,7 +2651,14 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			if pa.row.LifecycleStatus == "active" {
 				m.report.Counts.AtomsActive++
 				m.report.Counts.AtomKinds[pa.row.Kind]++
+				if m.useJournalFallback {
+					m.fallbackCurrentAtoms = append(m.fallbackCurrentAtoms, pa.row)
+				}
+			} else {
+				m.nonCurrentAtomRevs[pa.row.RevisionID] = true
 			}
+		} else {
+			m.nonCurrentAtomRevs[pa.row.RevisionID] = true
 		}
 	}
 
@@ -2086,6 +2703,11 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			continue
 		}
 		pubState := r.PublicationState
+		if m.useJournalFallback {
+			if st, ok := m.jData.fallbackProcStates[p.RevisionID]; ok && st != "" {
+				pubState = st
+			}
+		}
 		if pubState == "" {
 			pubState = "active_probationary"
 		}
@@ -2263,11 +2885,15 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var rev struct {
 			ReviewID           string `json:"review_id"`
+			ReviewEventID      string `json:"review_event_id"`
 			NegativeEvidenceID string `json:"negative_evidence_id"`
 			Status             string `json:"status"`
 		}
 		if err := json.Unmarshal(rawVal, &rev); err != nil {
 			return fmt.Errorf("migrate: parse procedure_negative_review %q: %w", r.RowID, err)
+		}
+		if rev.ReviewID == "" {
+			rev.ReviewID = rev.ReviewEventID
 		}
 		if prev, exists := latestReview[rev.NegativeEvidenceID]; !exists || r.Seq > prev.seq || (r.Seq == prev.seq && rev.ReviewID > prev.reviewID) {
 			latestReview[rev.NegativeEvidenceID] = negReviewInfo{
@@ -2466,6 +3092,7 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			UpdatedSeq:                r.Seq,
 			ContractJSON:              string(rawVal),
 		}
+		m.supportContractCounts[sc.SuccessorRef]++
 		if lv, ok := latestVal[sc.SupportContractRevisionID]; ok {
 			rec.CurrentValidationID = strPtr(lv.valID)
 			rec.DependencyGeneration = lv.depGen
@@ -2473,6 +3100,12 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			rec.ValidationJSON = strPtr(lv.rawJSON)
 			if lv.seq > rec.UpdatedSeq {
 				rec.UpdatedSeq = lv.seq
+			}
+			if lv.state == "valid" {
+				m.validSupportBySucc[sc.SuccessorRef] = supportValidationInfo{
+					depGen: lv.depGen,
+					state:  lv.state,
+				}
 			}
 		}
 		if err := m.tx.UpsertSupportContract(rec); err != nil {
@@ -3206,6 +3839,7 @@ func (m *migrator) migrateRecallAndJobsAndConfig() error {
 	if err != nil {
 		return err
 	}
+	seenTriggerSrcRev := make(map[string]bool)
 	for _, r := range trigRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var tr struct {
@@ -3223,7 +3857,20 @@ func (m *migrator) migrateRecallAndJobsAndConfig() error {
 		if tr.ContractID == "" {
 			tr.ContractID = strings.TrimPrefix(r.RowID, "projection:recall_trigger:")
 		}
+		if tr.RepositoryID == nil {
+			tr.RepositoryID = r.RepositoryID
+		}
+		if tr.WorktreeID == nil {
+			tr.WorktreeID = r.WorktreeID
+		}
+		if tr.TaskID == nil {
+			tr.TaskID = r.TaskID
+		}
+		if tr.SupportState == nil {
+			tr.SupportState = r.SupportState
+		}
 		if tr.SourceRevisionID == "" || m.deletedRevs[tr.SourceRevisionID] || m.purgedRevs[tr.SourceRevisionID] ||
+			(m.useJournalFallback && m.nonCurrentAtomRevs[tr.SourceRevisionID]) ||
 			m.isRepoPurged(tr.RepositoryID) || m.isWorktreePurged(tr.WorktreeID) {
 			m.report.Counts.FilteredDeletedObjects++
 			continue
@@ -3240,7 +3887,13 @@ func (m *migrator) migrateRecallAndJobsAndConfig() error {
 		}); err != nil {
 			return fmt.Errorf("migrate: upsert recall_trigger %s: %w", tr.ContractID, err)
 		}
+		seenTriggerSrcRev[tr.SourceRevisionID] = true
 		m.report.Counts.RecallTriggers++
+	}
+	if m.useJournalFallback {
+		if err := m.compileFallbackRecallTriggers(seenTriggerSrcRev); err != nil {
+			return err
+		}
 	}
 
 	// Recall Needs (downgrade claimed_for_boundary -> presentation_unknown, retrieval_claimed -> retrieval_unknown)
@@ -3250,7 +3903,7 @@ func (m *migrator) migrateRecallAndJobsAndConfig() error {
 	}
 	liveNeedIDs := make(map[string]bool)
 	for _, r := range needRows {
-		rawVal := unwrapValueOrRaw(r.PayloadJSON)
+		rawVal := unwrapRecallNeedPayload(r.PayloadJSON)
 		var n struct {
 			RecallNeedID                string  `json:"recall_need_id"`
 			RevisionID                  string  `json:"revision_id"`
@@ -3584,7 +4237,7 @@ func (m *migrator) migrateSourceRecords() error {
 	}
 
 	// IncludeRawEvidence == true: stream ALL source_receipt rows in bounded 500-row keyset batches.
-	if m.useJournalFallback {
+	if m.useJournalFallback && !m.overlayObjectRows {
 		recRows, err := m.queryPrefixRows("object:evidence:source_receipt:")
 		if err != nil {
 			return err
@@ -3607,6 +4260,7 @@ func (m *migrator) migrateSourceRecords() error {
 		return nil
 	}
 
+	seenReceipts := make(map[string]bool)
 	prefix := "object:evidence:source_receipt:"
 	upper := prefixUpperBound(prefix)
 	cursor := prefix
@@ -3673,6 +4327,13 @@ func (m *migrator) migrateSourceRecords() error {
 		for i := range batch {
 			recRow := &batch[i]
 			cursor = recRow.RowID
+			if m.overlayObjectRows {
+				seenReceipts[recRow.RowID] = true
+				if fb, ok := m.jData.fallbackRows[recRow.RowID]; ok && fb.Seq > recRow.Seq {
+					cp := fb
+					recRow = &cp
+				}
+			}
 			obsID := extractReceiptObservationID(recRow.PayloadJSON)
 			if obsID == "" {
 				continue
@@ -3695,6 +4356,37 @@ func (m *migrator) migrateSourceRecords() error {
 
 		if len(batch) < rawEvidenceBatchSize {
 			break
+		}
+	}
+
+	if m.overlayObjectRows {
+		var extra []legacyObjectRow
+		for rowID, r := range m.jData.fallbackRows {
+			if strings.HasPrefix(rowID, prefix) && !seenReceipts[rowID] {
+				extra = append(extra, r)
+			}
+		}
+		sort.Slice(extra, func(i, j int) bool { return extra[i].RowID < extra[j].RowID })
+		for i := range extra {
+			recRow := &extra[i]
+			obsID := extractReceiptObservationID(recRow.PayloadJSON)
+			if obsID == "" {
+				continue
+			}
+			obsRow, err := m.queryExactRow("object:evidence:source_observation:" + obsID)
+			if err != nil {
+				return err
+			}
+			if obsRow == nil {
+				continue
+			}
+			surfRow, err := m.queryExactRow("projection:evidence_surface:" + obsID)
+			if err != nil {
+				return err
+			}
+			if err := m.insertMigratedSourceRecord(recRow, obsRow, surfRow); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -3907,6 +4599,73 @@ func unwrapValueOrRaw(raw []byte) json.RawMessage {
 		return val
 	}
 	return raw
+}
+
+// unwrapRecallNeedPayload unwraps both synthetic `{"kind":"recall_need","value":{...}}` and
+// canonical Rust `{"kind":"recall_ledger_recorded","value":{"kind":"need_recorded","need":{...}}}`
+// payloads into the bare RecallNeed JSON object.
+func unwrapRecallNeedPayload(raw []byte) json.RawMessage {
+	rawVal := unwrapValueOrRaw(raw)
+	var env struct {
+		Kind string          `json:"kind"`
+		Need json.RawMessage `json:"need"`
+	}
+	if json.Unmarshal(rawVal, &env) == nil && env.Kind == "need_recorded" && len(env.Need) > 0 {
+		return env.Need
+	}
+	return rawVal
+}
+
+func (m *migrator) compileFallbackRecallTriggers(seenSrcRev map[string]bool) error {
+	for _, atomRow := range m.fallbackCurrentAtoms {
+		if seenSrcRev[atomRow.RevisionID] || atomRow.UpdatedSeq <= 0 {
+			continue
+		}
+		var modelAtom model.Atom
+		if err := codec.UnmarshalStrict([]byte(atomRow.PayloadJSON), &modelAtom); err != nil {
+			continue
+		}
+		var depGenPtr *uint64
+		var supportState *string
+		if modelAtom.Scope.Kind == model.ScopeGlobal {
+			if m.supportContractCounts[atomRow.RevisionID] != 1 {
+				continue
+			}
+			info, ok := m.validSupportBySucc[atomRow.RevisionID]
+			if !ok || info.state != "valid" || info.depGen <= 0 {
+				continue
+			}
+			g := uint64(info.depGen)
+			depGenPtr = &g
+			supportState = strPtr("valid")
+		}
+		contract, _, ok := model.CompileAtomFutureCue(
+			modelAtom, true, depGenPtr, uint64(atomRow.UpdatedSeq),
+		)
+		if !ok {
+			continue
+		}
+		payloadBytes, err := codec.MarshalCanonical(contract)
+		if err != nil {
+			return fmt.Errorf("migrate: marshal fallback recall_trigger %s: %w", atomRow.RevisionID, err)
+		}
+		contractID := hex.EncodeToString(contract.FutureCueContractID[:])
+		if err := m.tx.UpsertRecallTrigger(store.RecallTrigger{
+			ContractID:       contractID,
+			SourceRevisionID: atomRow.RevisionID,
+			RepositoryID:     atomRow.RepositoryID,
+			WorktreeID:       atomRow.WorktreeID,
+			TaskID:           atomRow.TaskID,
+			SupportState:     supportState,
+			SourceWatermark:  atomRow.UpdatedSeq,
+			PayloadJSON:      string(payloadBytes),
+		}); err != nil {
+			return fmt.Errorf("migrate: upsert fallback recall_trigger %s: %w", contractID, err)
+		}
+		seenSrcRev[atomRow.RevisionID] = true
+		m.report.Counts.RecallTriggers++
+	}
+	return nil
 }
 
 func normalizeLegacyProcedureJSON(raw json.RawMessage) ([]byte, error) {

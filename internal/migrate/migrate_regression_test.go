@@ -1094,3 +1094,866 @@ func TestMigrateTiedSeqRevisionsSingleCurrentParity(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestMigrateJournalFallbackOverlayPreservesObjectRows verifies R2-BUG-001 (#847):
+// when journalFrontier > metaFrontier && objRowCount > 0, useJournalFallback
+// preserves ALL existing projected object_rows up to metaFrontier (repositories,
+// sessions, recall_needs + recall_ledger_events, recall_triggers, work_attempts,
+// work_artifacts, result_evidence, work_bindings, capability_inventories,
+// capture_lanes/receipts/gaps, config:current, and raw source_records) while
+// overlaying ONLY journal_events with seq > metaFrontier cleanly on top.
+func TestMigrateJournalFallbackOverlayPreservesObjectRows(t *testing.T) {
+	b := newLegacyDBBuilder(t, 8)
+
+	repoID := model.NewRepositoryID()
+	wtID := model.NewWorktreeID()
+	taskID := model.NewTaskID()
+	wsID := model.NewWorkstreamID()
+	laneID := model.NewExecutionLaneID()
+	epRev := model.NewRevisionID()
+
+	// 1. Projected repo, worktree, and config:current (version 7) in object_rows.
+	seqRepo := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:repository:" + repoID.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "repository", ObjectID: strPtr(repoID.String()),
+		RepositoryID: strPtr(repoID.String()),
+		PayloadJSON: wrapEnvelope("repository_instance_recorded", map[string]any{
+			"repository_id": repoID.String(), "repository_revision": 1,
+			"current_path": "/tmp/r2-fallback-repo", "recorded_at_us": 1000,
+		}),
+		Seq: seqRepo, CodecTag: TagZstdDictV1,
+	})
+	seqWT := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:worktree:" + wtID.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "worktree", ObjectID: strPtr(wtID.String()),
+		RepositoryID: strPtr(repoID.String()), WorktreeID: strPtr(wtID.String()),
+		PayloadJSON: wrapEnvelope("worktree_instance_recorded", map[string]any{
+			"worktree_instance_id": wtID.String(), "worktree_revision": 1,
+			"repository_instance_id": repoID.String(), "kind": "primary",
+			"lifecycle": "active", "recorded_at_us": 1000,
+		}),
+		Seq: seqWT, CodecTag: TagZstdDictV1,
+	})
+	seqCfg := b.nextSeq()
+	wantCfgHash := [32]byte{0x77, 0x01, 0x02}
+	b.addObjectRow(legacyObjInsert{
+		RowID: "runtime:config:current", RowClass: "runtime", ObjectKind: "config_audit",
+		PayloadJSON: wrapEnvelope("config_audit", map[string]any{
+			"config_version":        7,
+			"effective_config_hash": wantCfgHash,
+		}),
+		Seq: seqCfg, CodecTag: TagZstdDictV1,
+	})
+
+	// 2. Two sessions in object_rows: sessKeep stays untouched, sessAdvance gets seq > metaFrontier delta.
+	seqSess1 := b.nextSeq()
+	sessKeepRaw, err := codec.MarshalCanonical(map[string]any{
+		"session_id": "sess-keep", "source_instance_id": "session-pi:keep", "revision": 1,
+		"access_decision": nil, "body_state": "imported", "source_event_seq": seqSess1,
+		"metadata": map[string]any{
+			"source_path": "/tmp/keep.jsonl", "source_format": "pi_session_jsonl",
+			"workspace_resolution_kind":       "repository",
+			"resolved_repository_instance_id": repoID.String(),
+			"resolved_worktree_instance_id":   wtID.String(),
+			"file_size":                       512, "file_mtime_us": 2000,
+			"source_fingerprint": "fp-keep", "source_revision": "rev1",
+			"parser_version": 2, "metadata_state": "ready",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.addObjectRow(legacyObjInsert{
+		RowID: "runtime:session_import:session-pi:keep", RowClass: "runtime",
+		ObjectKind: "session_import_current", SessionID: strPtr("sess-keep"),
+		RepositoryID: strPtr(repoID.String()), PayloadJSON: string(sessKeepRaw),
+		Seq: seqSess1, CodecTag: TagZstdDictV1,
+	})
+
+	seqSess2 := b.nextSeq()
+	sessAdvRaw, err := codec.MarshalCanonical(map[string]any{
+		"session_id": "sess-adv", "source_instance_id": "session-pi:adv", "revision": 1,
+		"access_decision": nil, "body_state": "not_imported", "source_event_seq": seqSess2,
+		"metadata": map[string]any{
+			"source_path": "/tmp/adv.jsonl", "source_format": "pi_session_jsonl",
+			"workspace_resolution_kind":       "repository",
+			"resolved_repository_instance_id": repoID.String(),
+			"resolved_worktree_instance_id":   wtID.String(),
+			"file_size":                       1024, "file_mtime_us": 2100,
+			"source_fingerprint": "fp-adv", "source_revision": "rev1",
+			"parser_version": 2, "metadata_state": "ready",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.addObjectRow(legacyObjInsert{
+		RowID: "runtime:session_import:session-pi:adv", RowClass: "runtime",
+		ObjectKind: "session_import_current", SessionID: strPtr("sess-adv"),
+		RepositoryID: strPtr(repoID.String()), PayloadJSON: string(sessAdvRaw),
+		Seq: seqSess2, CodecTag: TagZstdDictV1,
+	})
+
+	// 3. Two recall_needs in object_rows (one in canonical Rust recall_ledger_recorded envelope,
+	// one synthetic recall_need envelope) + recall_trigger + seq <= metaFrontier recall ledger event.
+	needKeep := model.NewRecallNeedID()
+	needUpdate := model.NewRecallNeedID()
+	srcRev := model.NewRevisionID()
+	seqNeed1 := b.nextSeq()
+	needKeepPayload := wrapEnvelope("recall_ledger_recorded", map[string]any{
+		"kind": "need_recorded",
+		"need": map[string]any{
+			"recall_need_id": needKeep.String(), "revision_id": model.NewRevisionID().String(),
+			"session_id": "sess-keep", "execution_lane_id": laneID.String(),
+			"task_id": taskID.String(), "workstream_id": wsID.String(),
+			"episode_revision_id": epRev.String(), "repository_id": repoID.String(),
+			"worktree_id": wtID.String(), "obligation_state": "active",
+			"delivery_state": "emitted", "agent_response": "not_retrieved",
+		},
+	})
+	b.addObjectRow(legacyObjInsert{
+		RowID: "runtime:recall_need:" + needKeep.String(), RowClass: "runtime",
+		ObjectKind: "recall_need", RepositoryID: strPtr(repoID.String()),
+		PayloadJSON: needKeepPayload, Seq: seqNeed1, CodecTag: TagZstdDictV1,
+	})
+	b.addJournalEvent(seqNeed1, "recall_ledger_recorded_v1", 2200, 2201, needKeepPayload, TagZstdDictV1)
+
+	seqNeed2 := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "runtime:recall_need:" + needUpdate.String(), RowClass: "runtime",
+		ObjectKind: "recall_need", RepositoryID: strPtr(repoID.String()),
+		PayloadJSON: wrapEnvelope("recall_need", map[string]any{
+			"recall_need_id": needUpdate.String(), "revision_id": model.NewRevisionID().String(),
+			"session_id": "sess-adv", "execution_lane_id": laneID.String(),
+			"task_id": taskID.String(), "workstream_id": wsID.String(),
+			"episode_revision_id": epRev.String(), "repository_id": repoID.String(),
+			"obligation_state": "active", "delivery_state": "detected",
+			"agent_response": "not_retrieved",
+		}),
+		Seq: seqNeed2, CodecTag: TagZstdDictV1,
+	})
+
+	seqTrig := b.nextSeq()
+	trigID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	b.addObjectRow(legacyObjInsert{
+		RowID: "projection:recall_trigger:" + trigID, RowClass: "projection",
+		ObjectKind: "recall_trigger_index", RepositoryID: strPtr(repoID.String()),
+		PayloadJSON: wrapEnvelope("recall_trigger", map[string]any{
+			"source_revision_id": srcRev.String(), "source_watermark": seqTrig,
+		}),
+		Seq: seqTrig, CodecTag: TagZstdDictV1,
+	})
+
+	// 4. Work attempts, work_artifacts, result_evidence, work_bindings, capability_inventory,
+	// execution_lane, capture_receipt, capture_gap_marker in object_rows.
+	attID := model.NewAttemptID()
+	attRev := model.NewRevisionID()
+	seqAtt := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:attempt:" + attRev.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "attempt", ObjectID: strPtr(attID.String()),
+		CurrentRevID: strPtr(attRev.String()), RepositoryID: strPtr(repoID.String()),
+		PayloadJSON: wrapEnvelope("attempt_recorded", map[string]any{
+			"attempt_id": attID.String(), "revision_id": attRev.String(),
+			"task_id": taskID.String(), "workstream_id": wsID.String(),
+			"repository_instance_id": repoID.String(), "lifecycle_status": "active",
+		}),
+		Seq: seqAtt, CodecTag: TagZstdDictV1,
+	})
+
+	artID := model.NewWorkArtifactID()
+	artRev := model.NewRevisionID()
+	seqArt := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:work_artifact:" + artRev.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "work_artifact", ObjectID: strPtr(artID.String()),
+		CurrentRevID: strPtr(artRev.String()), RepositoryID: strPtr(repoID.String()),
+		PayloadJSON: wrapEnvelope("work_artifact_recorded", map[string]any{
+			"work_artifact_id": artID.String(),
+			"revision": map[string]any{
+				"revision_id": artRev.String(), "payload_status": "available", "created_at_us": 2300,
+			},
+		}),
+		Seq: seqArt, CodecTag: TagZstdDictV1,
+	})
+
+	resID := model.NewResultEvidenceID()
+	resRev := model.NewRevisionID()
+	seqRes := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:result_evidence:" + resRev.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "result_evidence", ObjectID: strPtr(resID.String()),
+		CurrentRevID: strPtr(resRev.String()), RepositoryID: strPtr(repoID.String()),
+		PayloadJSON: wrapEnvelope("result_evidence_recorded", map[string]any{
+			"result_evidence_id": resID.String(), "revision_id": resRev.String(),
+			"attempt_id": attID.String(), "completeness": "complete", "created_at_us": 2310,
+		}),
+		Seq: seqRes, CodecTag: TagZstdDictV1,
+	})
+
+	wbRev := "wb:01960000-0000-7000-8000-000000847001"
+	seqWB := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:work_binding:" + wbRev, RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "work_binding",
+		RepositoryID: strPtr(repoID.String()), TaskID: strPtr(taskID.String()),
+		PayloadJSON: wrapEnvelope("work_binding_recorded", map[string]any{
+			"work_binding_revision_id": wbRev, "work_binding_id": wbRev,
+			"revision_generation": 1, "assignment_status": "resolved", "recorded_at_us": 2320,
+		}),
+		Seq: seqWB, CodecTag: TagZstdDictV1,
+	})
+
+	invJob := model.NewJobID()
+	seqInv := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:evidence:capability_inventory:" + invJob.String(), RowClass: "object",
+		ObjectFamily: strPtr("evidence"), ObjectKind: "capability_inventory",
+		ObjectID: strPtr(invJob.String()),
+		PayloadJSON: wrapEnvelope("capability_inventory_recorded", map[string]any{
+			"job_id": invJob.String(),
+			"context": map[string]any{
+				"repository_id": repoID.String(),
+				"worktree_id":   wtID.String(),
+				"cwd":           "/tmp/r2-fallback-repo",
+			},
+			"repository_revision": 1,
+			"snapshot_cas_ref":    "1111111111111111111111111111111111111111111111111111111111111111",
+			"recorded_at_us":      2330,
+		}),
+		Seq: seqInv, CodecTag: TagZstdDictV1,
+	})
+
+	capRecRev := model.NewCaptureReceiptID()
+	seqLane := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:execution_lane:" + laneID.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "execution_lane", ObjectID: strPtr(laneID.String()),
+		RepositoryID: strPtr(repoID.String()),
+		PayloadJSON: wrapEnvelope("execution_lane_recorded", map[string]any{
+			"execution_lane_id": laneID.String(), "lane_revision": 1, "status": "active",
+			"active_capture_receipt_revision_id": capRecRev.String(),
+		}),
+		Seq: seqLane, CodecTag: TagZstdDictV1,
+	})
+	seqCapRec := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:evidence:capture_receipt:" + laneID.String(), RowClass: "object",
+		ObjectFamily: strPtr("evidence"), ObjectKind: "capture_receipt", ObjectID: strPtr(laneID.String()),
+		PayloadJSON: wrapEnvelope("capture_receipt_recorded", map[string]any{
+			"capture_receipt_revision_id": capRecRev.String(), "execution_lane_id": laneID.String(),
+		}),
+		Seq: seqCapRec, CodecTag: TagZstdDictV1,
+	})
+	seqGap := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:evidence:capture_gap_marker:gap-1", RowClass: "object",
+		ObjectFamily: strPtr("evidence"), ObjectKind: "capture_gap_marker", ObjectID: strPtr("gap-1"),
+		PayloadJSON: wrapEnvelope("capture_gap_marker_recorded", map[string]any{
+			"marker_id": "gap-1", "session_ref": "sess-keep",
+			"reconciled": false, "reconciliation_revision": 1,
+		}),
+		Seq: seqGap, CodecTag: TagZstdDictV1,
+	})
+
+	// 5. Projected source_record in object_rows (seq <= metaFrontier).
+	obsOld, _ := model.DeriveSourceObservationID("session-pi:keep", "rev1", "bytes:0..64")
+	recOld, _ := model.DeriveSourceReceiptID("session-pi:keep", "rev1", "bytes:0..64")
+	seqRecOld := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:evidence:source_receipt:" + recOld.String(), RowClass: "object",
+		ObjectFamily: strPtr("evidence"), ObjectKind: "source_receipt", ObjectID: strPtr(recOld.String()),
+		SessionID: strPtr("sess-keep"), RepositoryID: strPtr(repoID.String()),
+		PayloadJSON: wrapEnvelope("source_receipt_recorded", map[string]any{
+			"source_receipt_id": recOld.String(), "source_observation_id": obsOld.String(),
+			"source_instance_id": "session-pi:keep", "source_revision": "rev1",
+			"source_record_identity": "bytes:0..64", "source_session_ref": "sess-keep",
+			"source_kind": "pi_session_jsonl", "identity_domain": "pi-session-jsonl-v1",
+			"observation_role": "message", "archive_mode": "external_indexed", "source_sequence": 1,
+			"cas_ref":          "2222222222222222222222222222222222222222222222222222222222222222",
+			"protected_length": 12, "original_length": 12,
+			"event_time_us": 2400, "recorded_at_us": 2400,
+			"repository_instance_id": repoID.String(), "worktree_instance_id": wtID.String(),
+		}),
+		Seq: seqRecOld, CodecTag: TagZstdDictV1,
+	})
+	seqObsOld := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:evidence:source_observation:" + obsOld.String(), RowClass: "object",
+		ObjectFamily: strPtr("evidence"), ObjectKind: "source_observation", ObjectID: strPtr(obsOld.String()),
+		PayloadJSON: wrapEnvelope("source_observation_recorded", map[string]any{
+			"source_observation_id": obsOld.String(), "source_receipt_ref": recOld.String(),
+		}),
+		Seq: seqObsOld, CodecTag: TagZstdDictV1,
+	})
+
+	// Seal store_meta at metaFrontier BEFORE appending unprojected journal_events!
+	metaFrontier := b.seq
+	b.sealMeta(metaFrontier)
+
+	// ---- Unprojected journal_events (seq > metaFrontier) ----
+	// A. New atom_recorded at seq > metaFrontier.
+	atomID := model.NewAtomID()
+	atomRev := model.NewRevisionID()
+	seqNewAtom := b.nextSeq()
+	b.addJournalEvent(seqNewAtom, "atom_recorded_v1", 3000, 3001, wrapEnvelope("atom_recorded", map[string]any{
+		"atom_id": atomID.String(), "revision_id": atomRev.String(), "kind": "constraint",
+		"epistemic_status": "verified", "lifecycle_status": "active", "authority": "user_explicit",
+		"value": map[string]any{
+			"text": "R2_BUG_001_UNPROJECTED_ATOM_SURVIVED", "subject": "migrate", "predicate": "overlay",
+		},
+		"scope":         map[string]any{"kind": "repository", "repository_instance_id": repoID.String()},
+		"created_at_us": 3000,
+	}), TagZstdDictV1)
+
+	// B. Stateful session_import_event_recorded advancing sess-adv body_state -> imported.
+	seqSessAdv := b.nextSeq()
+	b.addJournalEvent(seqSessAdv, "session_import_event_recorded_v1", 3010, 3011,
+		wrapEnvelope("session_import_event_recorded", map[string]any{
+			"session_id": "sess-adv", "source_instance_id": "session-pi:adv",
+			"revision": 2, "predecessor_revision": 1, "occurred_at_us": 3010,
+			"event": map[string]any{
+				"kind": "body_state_advanced", "body_state": "imported", "reason": "import_completed",
+			},
+		}), TagZstdDictV1)
+
+	// C. Stateful recall_ledger_recorded (presentation_attempt claimed_for_boundary on needUpdate).
+	presAttID := model.NewPresentationAttemptID()
+	seqPresAtt := b.nextSeq()
+	b.addJournalEvent(seqPresAtt, "recall_ledger_recorded_v1", 3020, 3021,
+		wrapEnvelope("recall_ledger_recorded", map[string]any{
+			"kind": "presentation_attempt",
+			"attempt": map[string]any{
+				"presentation_attempt_id": presAttID.String(),
+				"recall_need_id":          needUpdate.String(),
+				"state":                   "claimed_for_boundary",
+				"occurred_at_us":          3020,
+			},
+		}), TagZstdDictV1)
+
+	// D. Rejected config reload attempt at seq > metaFrontier must NOT wipe config_version=7!
+	seqCfgRej := b.nextSeq()
+	b.addJournalEvent(seqCfgRej, "config_audit_v1", 3030, 3031,
+		wrapEnvelope("config_audit", map[string]any{
+			"config_version":        8,
+			"effective_config_hash": [32]byte{0x88},
+			"reload": map[string]any{
+				"previous_config_hash": wantCfgHash,
+				"outcome":              "rejected",
+				"source":               "cli",
+				"actor":                "test",
+			},
+		}), TagZstdDictV1)
+
+	// E. New source_receipt + source_observation at seq > metaFrontier.
+	obsNew, _ := model.DeriveSourceObservationID("session-pi:adv", "rev1", "bytes:0..64")
+	recNew, _ := model.DeriveSourceReceiptID("session-pi:adv", "rev1", "bytes:0..64")
+	seqRecNew := b.nextSeq()
+	b.addJournalEvent(seqRecNew, "source_receipt_recorded_v1", 3040, 3041,
+		wrapEnvelope("source_receipt_recorded", map[string]any{
+			"source_receipt_id": recNew.String(), "source_observation_id": obsNew.String(),
+			"source_instance_id": "session-pi:adv", "source_revision": "rev1",
+			"source_record_identity": "bytes:0..64", "source_session_ref": "sess-adv",
+			"source_kind": "pi_session_jsonl", "identity_domain": "pi-session-jsonl-v1",
+			"observation_role": "message", "archive_mode": "external_indexed", "source_sequence": 1,
+			"cas_ref":          "3333333333333333333333333333333333333333333333333333333333333333",
+			"protected_length": 14, "original_length": 14,
+			"event_time_us": 3040, "recorded_at_us": 3040,
+			"repository_instance_id": repoID.String(), "worktree_instance_id": wtID.String(),
+		}), TagZstdDictV1)
+	seqObsNew := b.nextSeq()
+	b.addJournalEvent(seqObsNew, "source_observation_recorded_v1", 3042, 3043,
+		wrapEnvelope("source_observation_recorded", map[string]any{
+			"source_observation_id": obsNew.String(), "source_receipt_ref": recNew.String(),
+		}), TagZstdDictV1)
+
+	finalFrontier := b.seq
+	b.checkpointAndClose()
+
+	targetDir := filepath.Join(filepath.Dir(b.dataDir), "v2-r2-bug001-overlay")
+	rep, err := Migrate(context.Background(), MigrateOptions{
+		SourceDataDir:      b.dataDir,
+		TargetDataDir:      targetDir,
+		IncludeRawEvidence: true,
+	})
+	if err != nil {
+		t.Fatalf("Migrate overlay fallback failed: %v", err)
+	}
+	if !rep.UsedJournalFallback || rep.LegacyFrontier != int64(finalFrontier) {
+		t.Fatalf("expected UsedJournalFallback=true frontier=%d, got %+v", finalFrontier, rep)
+	}
+	c := rep.Counts
+	if c.Repositories != 1 || c.Worktrees != 1 || c.Sessions != 2 || c.RecallNeeds != 2 ||
+		c.RecallLedgerEvents != 2 || c.RecallTriggers != 1 || c.AtomsActive != 1 ||
+		c.WorkAttempts != 1 || c.WorkArtifacts != 1 || c.ResultEvidence != 1 ||
+		c.WorkBindings != 1 || c.CapabilityInventories != 1 || c.CaptureLanes != 1 ||
+		c.CaptureGaps != 1 || c.SourceRecords != 2 {
+		t.Fatalf("overlay fallback lost rows: %+v", c)
+	}
+
+	st, err := store.OpenWriter(targetDir)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		meta, err := rx.GetStoreMeta()
+		if err != nil {
+			return err
+		}
+		if meta.SeqCounter != int64(finalFrontier) || meta.ConfigVersion != 7 ||
+			meta.EffectiveConfigHash != wantCfgHash ||
+			meta.ConfigCurrentJSON == nil || meta.ConfigAttemptJSON == nil {
+			t.Fatalf("store_meta config audit corrupted: %+v", meta)
+		}
+
+		sKeep, err := rx.GetSession("session-pi:keep", true)
+		if err != nil || sKeep.BodyState != "imported" || sKeep.Revision != 1 {
+			t.Fatalf("untouched session corrupted: %+v err=%v", sKeep, err)
+		}
+		sAdv, err := rx.GetSession("session-pi:adv", true)
+		if err != nil || sAdv.BodyState != "imported" || sAdv.Revision != 2 || sAdv.UpdatedSeq != int64(seqSessAdv) {
+			t.Fatalf("overlaid session did not advance cleanly: %+v err=%v", sAdv, err)
+		}
+
+		rnKeep, err := rx.GetRecallNeed(needKeep.String())
+		if err != nil || rnKeep.DeliveryState != "emitted" {
+			t.Fatalf("untouched canonical recall_need corrupted: %+v err=%v", rnKeep, err)
+		}
+		rnUpd, err := rx.GetRecallNeed(needUpdate.String())
+		if err != nil || rnUpd.DeliveryState != "presentation_unknown" ||
+			rnUpd.ActivePresentationAttemptID == nil || *rnUpd.ActivePresentationAttemptID != presAttID.String() {
+			t.Fatalf("overlaid recall_need not updated/downgraded cleanly: %+v err=%v", rnUpd, err)
+		}
+
+		invs, err := rx.ListCapabilityInventories(repoID.String(), wtID.String(), "/tmp/r2-fallback-repo", 10)
+		if err != nil || len(invs) != 1 || invs[0].JobID != invJob.String() {
+			t.Fatalf("capability_inventory lost in overlay fallback: %+v err=%v", invs, err)
+		}
+
+		hits, err := rx.SearchFTS(store.FTSSearchRequest{
+			Query: "R2_BUG_001_UNPROJECTED_ATOM_SURVIVED", Limit: 5,
+		})
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("unprojected seq > metaFrontier atom missing in FTS: hits=%+v err=%v", hits, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMigrateJournalFallbackFullReplayAllEventKinds verifies the objRowCount == 0
+// full journal replay path covers all previously omitted event kinds:
+// session_import_event_recorded, recall_ledger_recorded, FutureCueContract
+// recall_triggers compiled from active normative WebAcceptance atoms,
+// work_attempts/artifacts/results/bindings, capability_inventory, execution_lane,
+// capture_{receipt,gap_marker}, procedure_state/negative_review (review_event_id),
+// config_audit (current + attempt), and scenario_recorded.
+func TestMigrateJournalFallbackFullReplayAllEventKinds(t *testing.T) {
+	b := newLegacyDBBuilder(t, 8)
+	b.sealMeta(0) // objRowCount == 0 full journal replay!
+
+	repoID := model.NewRepositoryID()
+	wtID := model.NewWorktreeID()
+	taskID := model.NewTaskID()
+	taskRev := model.NewRevisionID()
+	wsID := model.NewWorkstreamID()
+	wsRev := model.NewRevisionID()
+	laneID := model.NewExecutionLaneID()
+	epRev := model.NewRevisionID()
+	obsRef, _ := model.DeriveSourceObservationID("session-pi:full", "rev1", "bytes:0..64")
+
+	// 1. Repo, worktree, task, workstream (ONLY in journal_events, ZERO object_rows).
+	b.addJournalEvent(b.nextSeq(), "repository_instance_recorded_v1", 1000, 1001,
+		wrapEnvelope("repository_instance_recorded", map[string]any{
+			"repository_id": repoID.String(), "repository_revision": 1,
+			"current_path": "/tmp/full-replay", "recorded_at_us": 1000,
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "worktree_instance_recorded_v1", 1010, 1011,
+		wrapEnvelope("worktree_instance_recorded", map[string]any{
+			"worktree_instance_id": wtID.String(), "worktree_revision": 1,
+			"repository_instance_id": repoID.String(), "kind": "primary",
+			"lifecycle": "active", "recorded_at_us": 1010,
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "task_recorded_v1", 1020, 1021,
+		wrapEnvelope("task_recorded", map[string]any{
+			"task_id": taskID.String(), "revision_id": taskRev.String(),
+			"lifecycle": "active", "canonical_goal": "full replay", "created_at_us": 1020,
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "workstream_recorded_v1", 1030, 1031,
+		wrapEnvelope("workstream_recorded", map[string]any{
+			"workstream_id": wsID.String(), "revision_id": wsRev.String(),
+			"task_id": taskID.String(), "repository_instance_id": repoID.String(),
+			"active_worktree_instance_id": wtID.String(), "status": "active",
+		}), TagZstdDictV1)
+
+	// 2. Session import full event lifecycle: metadata_observed -> access_decision -> body_state_advanced.
+	b.addJournalEvent(b.nextSeq(), "session_import_event_recorded_v1", 1040, 1041,
+		wrapEnvelope("session_import_event_recorded", map[string]any{
+			"session_id": "sess-full", "source_instance_id": "session-pi:full",
+			"revision": 1, "predecessor_revision": nil, "occurred_at_us": 1040,
+			"event": map[string]any{
+				"kind": "metadata_observed",
+				"metadata": map[string]any{
+					"source_path": "/tmp/full.jsonl", "source_format": "pi_session_jsonl",
+					"workspace_resolution_kind": "non_repository",
+					"file_size":                 2048, "file_mtime_us": 1040,
+					"source_fingerprint": "fp-full", "source_revision": "rev1",
+					"parser_version": 2, "metadata_state": "ready",
+				},
+			},
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "session_import_event_recorded_v1", 1042, 1043,
+		wrapEnvelope("session_import_event_recorded", map[string]any{
+			"session_id": "sess-full", "source_instance_id": "session-pi:full",
+			"revision": 2, "predecessor_revision": 1, "occurred_at_us": 1042,
+			"event": map[string]any{"kind": "access_decision", "decision": "approved"},
+		}), TagZstdDictV1)
+	seqSessFinal := b.nextSeq()
+	b.addJournalEvent(seqSessFinal, "session_import_event_recorded_v1", 1044, 1045,
+		wrapEnvelope("session_import_event_recorded", map[string]any{
+			"session_id": "sess-full", "source_instance_id": "session-pi:full",
+			"revision": 3, "predecessor_revision": 2, "occurred_at_us": 1044,
+			"event": map[string]any{
+				"kind": "body_state_advanced", "body_state": "imported", "reason": "import_completed",
+			},
+		}), TagZstdDictV1)
+
+	// 3. Capability inventory, execution lane, capture receipt, capture gap marker.
+	invJob := model.NewJobID()
+	b.addJournalEvent(b.nextSeq(), "capability_inventory_recorded_v1", 1050, 1051,
+		wrapEnvelope("capability_inventory_recorded", map[string]any{
+			"job_id": invJob.String(),
+			"context": map[string]any{
+				"repository_id": repoID.String(),
+				"worktree_id":   wtID.String(),
+				"cwd":           "/tmp/full-replay",
+			},
+			"repository_revision": 1,
+			"snapshot_cas_ref":    "4444444444444444444444444444444444444444444444444444444444444444",
+			"recorded_at_us":      1050,
+		}), TagZstdDictV1)
+	capRecID := model.NewCaptureReceiptID()
+	b.addJournalEvent(b.nextSeq(), "execution_lane_recorded_v1", 1060, 1061,
+		wrapEnvelope("execution_lane_recorded", map[string]any{
+			"execution_lane_id": laneID.String(), "lane_revision": 2, "status": "unresolved",
+			"active_capture_receipt_revision_id": capRecID.String(),
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "capture_receipt_recorded_v1", 1062, 1063,
+		wrapEnvelope("capture_receipt_recorded", map[string]any{
+			"capture_receipt_revision_id": capRecID.String(), "execution_lane_id": laneID.String(),
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "capture_gap_marker_recorded_v1", 1064, 1065,
+		wrapEnvelope("capture_gap_marker_recorded", map[string]any{
+			"marker_id": "gap-full-1", "session_ref": "sess-full",
+			"reconciled": true, "reconciliation_revision": 2,
+		}), TagZstdDictV1)
+
+	// 4. Work attempt, work artifact (nested scope), result evidence, work binding (nested primary_binding).
+	attID := model.NewAttemptID()
+	attRev := model.NewRevisionID()
+	b.addJournalEvent(b.nextSeq(), "attempt_recorded_v1", 1070, 1071,
+		wrapEnvelope("attempt_recorded", map[string]any{
+			"attempt_id": attID.String(), "revision_id": attRev.String(),
+			"task_id": taskID.String(), "workstream_id": wsID.String(),
+			"repository_instance_id": repoID.String(), "lifecycle_status": "active",
+		}), TagZstdDictV1)
+	artID := model.NewWorkArtifactID()
+	artRev := model.NewRevisionID()
+	b.addJournalEvent(b.nextSeq(), "work_artifact_recorded_v1", 1072, 1073,
+		wrapEnvelope("work_artifact_recorded", map[string]any{
+			"work_artifact_id": artID.String(),
+			"revision": map[string]any{
+				"revision_id": artRev.String(), "payload_status": "available", "created_at_us": 1072,
+				"scope": map[string]any{
+					"kind": "worktree", "repository_instance_id": repoID.String(),
+					"worktree_instance_id": wtID.String(),
+				},
+			},
+		}), TagZstdDictV1)
+	resID := model.NewResultEvidenceID()
+	resRev := model.NewRevisionID()
+	b.addJournalEvent(b.nextSeq(), "result_evidence_recorded_v1", 1074, 1075,
+		wrapEnvelope("result_evidence_recorded", map[string]any{
+			"result_evidence_id": resID.String(), "revision_id": resRev.String(),
+			"attempt_id": attID.String(), "completeness": "complete", "created_at_us": 1074,
+		}), TagZstdDictV1)
+	wbRev := "wb:01960000-0000-7000-8000-000000847002"
+	b.addJournalEvent(b.nextSeq(), "work_binding_recorded_v1", 1076, 1077,
+		wrapEnvelope("work_binding_recorded", map[string]any{
+			"work_binding_revision_id": wbRev, "revision_generation": 1,
+			"assignment_status": "resolved", "recorded_at_us": 1076,
+			"primary_binding": map[string]any{
+				"task_id": taskID.String(), "workstream_id": wsID.String(),
+			},
+		}), TagZstdDictV1)
+
+	// 5. Normative WebAcceptance atom -> compiles FutureCueContract recall_trigger in full replay!
+	atomVal := model.AtomValue{
+		Text: "Always verify migration parity.", Subject: "migrate", Predicate: "verify",
+	}
+	valHash, err := atomVal.ExactHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	propID := model.NewRevisionProposalID()
+	propRev := model.NewRevisionID()
+	accRef := "web-accept-full"
+	cueAtom := model.Atom{
+		AtomID:             model.NewAtomID(),
+		RevisionID:         model.NewRevisionID(),
+		Kind:               model.AtomKindConstraint,
+		EpistemicStatus:    model.EpistemicNotApplicable,
+		LifecycleStatus:    model.AtomLifecycleActive,
+		Authority:          model.AuthorityUserExplicit,
+		Value:              atomVal,
+		Scope:              model.TaskScope(taskID),
+		ConditionIRVersion: 1,
+		ApplicabilityExpr: model.ApplicabilityConstraint(
+			model.ConstraintEq(model.FieldPhaseKind, model.TextValue("verify")),
+		),
+		FutureCueLifecycleExprs: &model.FutureCueLifecycleExprs{
+			SuppressExpr: model.ConstraintEq(model.FieldVerifierState, model.TextValue("passed")),
+			ResolveExpr:  model.ConstraintEq(model.FieldPhaseKind, model.TextValue("deliver")),
+		},
+		ValidityInterval: model.ValidityInterval{ValidFromUS: 1080},
+		Provenance:       codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceUserAsserted},
+		UserAuthorizationProvenance: &model.UserAuthorizationProvenance{
+			Mode: model.UserAuthWebAcceptance, UserSourceObservationRef: obsRef,
+			SourceMessageHash: [32]byte{1}, ExactValueHash: valHash,
+			AuthorizedScopeCeiling: model.TaskScope(taskID), AcceptanceEventRef: &accRef,
+		},
+		SourceObservationRefs:      codec.NonNilSlice[model.SourceObservationID]{obsRef},
+		AcceptedProposalID:         &propID,
+		AcceptedProposalRevisionID: &propRev,
+		CreatedAtUS:                1080,
+	}
+	if err := cueAtom.Validate(); err != nil {
+		t.Fatalf("cueAtom.Validate: %v", err)
+	}
+	b.addJournalEvent(b.nextSeq(), "atom_recorded_v1", 1080, 1081,
+		wrapEnvelope("atom_recorded", cueAtom), TagZstdDictV1)
+
+	// 6. Procedure + procedure_state (active_stable) + negative_evidence + negative_review (review_event_id).
+	procID := model.NewProcedureID()
+	procRev := model.NewRevisionID()
+	b.addJournalEvent(b.nextSeq(), "procedure_revision_recorded_v1", 1090, 1091,
+		wrapEnvelope("procedure_revision_recorded", map[string]any{
+			"procedure_id": procID.String(), "revision_id": procRev.String(),
+			"draft": map[string]any{
+				"scope": map[string]any{"kind": "repository", "repository_id": repoID.String()},
+				"title": "Full Replay Proc", "summary": "Promoted via state event",
+			},
+			"created_at_us": 1090,
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "procedure_state_recorded_v1", 1092, 1093,
+		wrapEnvelope("procedure_state_recorded", map[string]any{
+			"state_event_id": model.NewRevisionID().String(), "procedure_revision_id": procRev.String(),
+			"to_state": "active_stable", "reason": "promoted", "created_at_us": 1092,
+		}), TagZstdDictV1)
+	negID := model.NewProcedureNegativeEvidenceID()
+	negRevID := model.NewRevisionID()
+	b.addJournalEvent(b.nextSeq(), "procedure_negative_evidence_recorded_v1", 1094, 1095,
+		wrapEnvelope("procedure_negative_evidence_recorded", map[string]any{
+			"negative_evidence_id": negID.String(), "procedure_revision_id": procRev.String(),
+			"task_id": taskID.String(), "level": "hard",
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "procedure_negative_review_recorded_v1", 1096, 1097,
+		wrapEnvelope("procedure_negative_review_recorded", map[string]any{
+			"review_event_id": negRevID.String(), "negative_evidence_id": negID.String(),
+			"status": "dismissed",
+		}), TagZstdDictV1)
+
+	// 7. Recall ledger full replay: need_recorded -> presentation_attempt (emitted) -> retrieval_outcome (claimed).
+	needID := model.NewRecallNeedID()
+	presAtt := model.NewPresentationAttemptID()
+	b.addJournalEvent(b.nextSeq(), "recall_ledger_recorded_v1", 1100, 1101,
+		wrapEnvelope("recall_ledger_recorded", map[string]any{
+			"kind": "need_recorded",
+			"need": map[string]any{
+				"recall_need_id": needID.String(), "revision_id": model.NewRevisionID().String(),
+				"session_id": "sess-full", "execution_lane_id": laneID.String(),
+				"task_id": taskID.String(), "workstream_id": wsID.String(),
+				"episode_revision_id": epRev.String(), "repository_id": repoID.String(),
+				"obligation_state": "active", "delivery_state": "detected",
+				"agent_response": "not_retrieved",
+			},
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "recall_ledger_recorded_v1", 1102, 1103,
+		wrapEnvelope("recall_ledger_recorded", map[string]any{
+			"kind": "presentation_attempt",
+			"attempt": map[string]any{
+				"presentation_attempt_id": presAtt.String(),
+				"recall_need_id":          needID.String(),
+				"state":                   "emitted",
+			},
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "recall_ledger_recorded_v1", 1104, 1105,
+		wrapEnvelope("recall_ledger_recorded", map[string]any{
+			"kind": "retrieval_outcome",
+			"outcome": map[string]any{
+				"request_id":     "req-full-1",
+				"recall_need_id": needID.String(),
+				"state":          "claimed",
+			},
+		}), TagZstdDictV1)
+
+	// 8. Config audit (applied v9, followed by rejected v10 attempt) + dormant scenario.
+	cfgHash9 := [32]byte{0x09, 0xaa}
+	b.addJournalEvent(b.nextSeq(), "config_audit_v1", 1110, 1111,
+		wrapEnvelope("config_audit", map[string]any{
+			"config_version": 9, "effective_config_hash": cfgHash9,
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "config_audit_v1", 1112, 1113,
+		wrapEnvelope("config_audit", map[string]any{
+			"config_version": 10, "effective_config_hash": [32]byte{0x0a},
+			"reload": map[string]any{
+				"previous_config_hash": cfgHash9, "outcome": "rejected",
+				"source": "watcher", "actor": "daemon",
+			},
+		}), TagZstdDictV1)
+	b.addJournalEvent(b.nextSeq(), "scenario_recorded_v1", 1114, 1115,
+		wrapEnvelope("scenario_recorded", map[string]any{
+			"scenario_id": "scenario:1", "revision_id": model.NewRevisionID().String(),
+		}), TagZstdDictV1)
+
+	finalFrontier := b.seq
+	b.checkpointAndClose()
+
+	targetDir := filepath.Join(filepath.Dir(b.dataDir), "v2-r2-bug001-full-replay")
+	rep, err := Migrate(context.Background(), MigrateOptions{
+		SourceDataDir: b.dataDir,
+		TargetDataDir: targetDir,
+	})
+	if err != nil {
+		t.Fatalf("Migrate full replay failed: %v", err)
+	}
+	if !rep.UsedJournalFallback || rep.LegacyFrontier != int64(finalFrontier) {
+		t.Fatalf("unexpected full replay header: %+v", rep)
+	}
+	c := rep.Counts
+	if c.Repositories != 1 || c.Worktrees != 1 || c.Tasks != 1 || c.Workstreams != 1 ||
+		c.Sessions != 1 || c.CapabilityInventories != 1 || c.CaptureLanes != 1 || c.CaptureGaps != 1 ||
+		c.WorkAttempts != 1 || c.WorkArtifacts != 1 || c.ResultEvidence != 1 || c.WorkBindings != 1 ||
+		c.AtomsActive != 1 || c.RecallTriggers != 1 || c.ProceduresCurrent != 1 ||
+		c.ProcedureStateEvents != 1 || c.ProcedureNegativeEvidence != 1 ||
+		c.RecallNeeds != 1 || c.RecallLedgerEvents != 3 || c.SkippedScenarios != 1 {
+		t.Fatalf("full journal replay counts mismatch: %+v", c)
+	}
+
+	st, err := store.OpenWriter(targetDir)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		meta, err := rx.GetStoreMeta()
+		if err != nil {
+			return err
+		}
+		if meta.ConfigVersion != 9 || meta.EffectiveConfigHash != cfgHash9 ||
+			meta.ConfigCurrentJSON == nil || meta.ConfigAttemptJSON == nil {
+			t.Fatalf("full replay store_meta config mismatch: %+v", meta)
+		}
+
+		sess, err := rx.GetSession("session-pi:full", true)
+		if err != nil || sess.Revision != 3 || sess.BodyState != "imported" ||
+			sess.AccessDecision == nil || *sess.AccessDecision != "approved" ||
+			sess.UpdatedSeq != int64(seqSessFinal) {
+			t.Fatalf("full replay session mismatch: %+v err=%v", sess, err)
+		}
+
+		rn, err := rx.GetRecallNeed(needID.String())
+		if err != nil || rn.DeliveryState != "emitted" || rn.AgentResponse != "retrieval_unknown" ||
+			rn.ActiveRetrievalRequestID == nil || *rn.ActiveRetrievalRequestID != "req-full-1" {
+			t.Fatalf("full replay recall_need mismatch: %+v err=%v", rn, err)
+		}
+
+		proc, err := rx.GetCurrentProcedure(procID.String())
+		if err != nil || proc.PublicationState != "active_stable" {
+			t.Fatalf("full replay procedure state not applied: %+v err=%v", proc, err)
+		}
+
+		var negStatus string
+		var negRev string
+		stmt, _, err := rx.Conn().Prepare(
+			`SELECT review_status, latest_review_id FROM procedure_negative_evidence WHERE negative_evidence_id = ?`,
+		)
+		if err != nil {
+			return err
+		}
+		stmt.BindText(1, negID.String())
+		if !stmt.Step() {
+			stmt.Close()
+			t.Fatal("missing procedure_negative_evidence row")
+		}
+		negStatus = stmt.ColumnText(0)
+		negRev = stmt.ColumnText(1)
+		stmt.Close()
+		if negStatus != "dismissed" || negRev != negRevID.String() {
+			t.Fatalf("negative review not applied: status=%q rev=%q", negStatus, negRev)
+		}
+
+		var laneReceipt string
+		lStmt, _, err := rx.Conn().Prepare(
+			`SELECT receipt_json FROM capture_lanes WHERE execution_lane_id = ?`,
+		)
+		if err != nil {
+			return err
+		}
+		lStmt.BindText(1, laneID.String())
+		if !lStmt.Step() {
+			lStmt.Close()
+			t.Fatal("missing capture_lanes row")
+		}
+		laneReceipt = lStmt.ColumnText(0)
+		lStmt.Close()
+		if laneReceipt == "" {
+			t.Fatal("capture_lanes missing joined capture_receipt payload")
+		}
+
+		var artRepo string
+		aStmt, _, err := rx.Conn().Prepare(
+			`SELECT repository_id FROM work_artifacts WHERE revision_id = ?`,
+		)
+		if err != nil {
+			return err
+		}
+		aStmt.BindText(1, artRev.String())
+		if !aStmt.Step() {
+			aStmt.Close()
+			t.Fatal("missing work_artifacts row")
+		}
+		artRepo = aStmt.ColumnText(0)
+		aStmt.Close()
+		if artRepo != repoID.String() {
+			t.Fatalf("work_artifact scope repository_id = %q, want %q", artRepo, repoID)
+		}
+
+		var wbTask string
+		wStmt, _, err := rx.Conn().Prepare(
+			`SELECT primary_task_id FROM work_bindings WHERE record_id = ?`,
+		)
+		if err != nil {
+			return err
+		}
+		wStmt.BindText(1, wbRev)
+		if !wStmt.Step() {
+			wStmt.Close()
+			t.Fatal("missing work_bindings row")
+		}
+		wbTask = wStmt.ColumnText(0)
+		wStmt.Close()
+		if wbTask != taskID.String() {
+			t.Fatalf("work_binding primary_task_id = %q, want %q", wbTask, taskID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
