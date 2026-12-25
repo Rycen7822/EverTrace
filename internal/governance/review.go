@@ -58,21 +58,47 @@ func (s *ReviewService) ReadInbox(ctx context.Context, q InboxQuery) (*InboxPage
 			return err
 		}
 		if q.Automatic {
-			rows, hasMore, err := rx.ListAutomaticAcceptanceRefs(q.AfterProposalRevID, limit)
-			if err != nil {
-				return err
-			}
-			items := make([]InboxEntry, 0, len(rows))
-			for _, row := range rows {
-				var p model.RevisionProposal
-				if err := codec.UnmarshalStrict([]byte(row.PayloadJSON), &p); err != nil {
-					return fmt.Errorf("%w: decode automatic proposal: %v", store.ErrStoreCorrupt, err)
+			items := make([]InboxEntry, 0, limit)
+			hasMore := false
+			cursor := q.AfterProposalRevID
+			for {
+				rows, rawMore, err := rx.ListAutomaticAcceptanceRefs(cursor, limit)
+				if err != nil {
+					return err
 				}
-				items = append(items, InboxEntry{
-					Proposal:    p,
-					ExplicitAdd: revIsExplicitAddProposal(p),
-					UpdatedSeq:  row.UpdatedSeq,
-				})
+				for _, row := range rows {
+					var p model.RevisionProposal
+					if err := codec.UnmarshalStrict([]byte(row.PayloadJSON), &p); err != nil {
+						return fmt.Errorf("%w: decode automatic proposal: %v", store.ErrStoreCorrupt, err)
+					}
+					dbRepo, dbWt := "", ""
+					if row.RepositoryID != nil {
+						dbRepo = *row.RepositoryID
+					}
+					if row.WorktreeID != nil {
+						dbWt = *row.WorktreeID
+					}
+					ok, err := s.revCanAccessInboxProposal(ctx, rx, dbRepo, dbWt, p)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						continue
+					}
+					if len(items) == limit {
+						hasMore = true
+						break
+					}
+					items = append(items, InboxEntry{
+						Proposal:    p,
+						ExplicitAdd: revIsExplicitAddProposal(p),
+						UpdatedSeq:  row.UpdatedSeq,
+					})
+				}
+				if hasMore || !rawMore || len(rows) == 0 {
+					break
+				}
+				cursor = rows[len(rows)-1].ProposalRevisionID
 			}
 			page = &InboxPage{
 				Frontier:     frontier,
@@ -84,24 +110,56 @@ func (s *ReviewService) ReadInbox(ctx context.Context, q InboxQuery) (*InboxPage
 		}
 
 		// Pending + Deferred inbox ordered newest-first, then stable-pin explicit_add first.
-		all, err := govQueryAll(rx.Conn(), `
-			SELECT p.updated_seq, p.payload_json
+		// Excludes scope-purged, user-disabled, and trust-revoked repositories (direct or via worktree).
+		type rawInboxRow struct {
+			entry  InboxEntry
+			repoID string
+			wtID   string
+		}
+		rawRows, err := govQueryAll(rx.Conn(), `
+			SELECT p.updated_seq, p.payload_json, COALESCE(p.repository_id, ''), COALESCE(p.worktree_id, '')
 			FROM proposals p
 			WHERE p.is_current = 1
 			  AND p.status IN ('pending', 'deferred')
-			  AND (p.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id))
-			  AND (p.target_id IS NULL OR NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id))
+			  AND (p.repository_id IS NULL OR (
+			    NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id)
+			    AND NOT EXISTS (SELECT 1 FROM repositories r WHERE r.repository_id = p.repository_id
+			      AND (r.user_disabled = 1 OR r.trust_revoked = 1))
+			  ))
+			  AND (p.worktree_id IS NULL OR (
+			    NOT EXISTS (SELECT 1 FROM worktrees w JOIN scope_purges sp ON sp.repository_id = w.repository_id
+			      WHERE w.worktree_id = p.worktree_id AND w.is_current = 1)
+			    AND NOT EXISTS (SELECT 1 FROM worktrees w JOIN repositories r ON r.repository_id = w.repository_id
+			      WHERE w.worktree_id = p.worktree_id AND w.is_current = 1
+			      AND (r.user_disabled = 1 OR r.trust_revoked = 1))
+			  ))
+			  AND (p.target_id IS NULL OR NOT EXISTS (SELECT 1 FROM object_deletions od
+			    WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id))
 			ORDER BY p.updated_seq DESC, p.proposal_revision_id DESC
-		`, func(stmt *sqlite3.Stmt) (InboxEntry, error) {
+		`, func(stmt *sqlite3.Stmt) (rawInboxRow, error) {
 			p, err := govDecodeStrict[model.RevisionProposal](stmt.ColumnText(1), "inbox proposal")
-			return InboxEntry{
-				Proposal:    p,
-				ExplicitAdd: revIsExplicitAddProposal(p),
-				UpdatedSeq:  stmt.ColumnInt64(0),
+			return rawInboxRow{
+				entry: InboxEntry{
+					Proposal:    p,
+					ExplicitAdd: revIsExplicitAddProposal(p),
+					UpdatedSeq:  stmt.ColumnInt64(0),
+				},
+				repoID: stmt.ColumnText(2),
+				wtID:   stmt.ColumnText(3),
 			}, err
 		})
 		if err != nil {
 			return err
+		}
+		all := make([]InboxEntry, 0, len(rawRows))
+		for _, r := range rawRows {
+			ok, err := s.revCanAccessInboxProposal(ctx, rx, r.repoID, r.wtID, r.entry.Proposal)
+			if err != nil {
+				return err
+			}
+			if ok {
+				all = append(all, r.entry)
+			}
 		}
 
 		// Stable sort: explicit_add (agent_claimed) pinned first; time-descending preserved inside each group.
@@ -144,6 +202,81 @@ func revIsExplicitAddProposal(p model.RevisionProposal) bool {
 		return slices.Contains(p.Payload.Atom.Draft.Provenance, model.ProvenanceAgentClaimed)
 	}
 	return false
+}
+
+func (s *ReviewService) revResolveWorktreeRepo(r store.Reader, wtID string) (model.RepositoryID, error) {
+	if wtID == "" {
+		return "", nil
+	}
+	repoStr, err := govQueryRow(r.Conn(), `
+		SELECT repository_id FROM worktrees WHERE worktree_id = ? AND is_current = 1 LIMIT 1
+	`, func(stmt *sqlite3.Stmt) (string, error) {
+		return stmt.ColumnText(0), nil
+	}, wtID)
+	if err == store.ErrNotFound {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return model.RepositoryID(repoStr), nil
+}
+
+func (s *ReviewService) revCanAccessResolvedScope(ctx context.Context, r store.Reader, sc model.Scope) (bool, error) {
+	if sc.RepositoryID == "" && sc.WorktreeID != "" {
+		repoID, err := s.revResolveWorktreeRepo(r, sc.WorktreeID.String())
+		if err != nil {
+			return false, err
+		}
+		sc.RepositoryID = repoID
+	}
+	return s.revCanAccessScope(ctx, r, sc)
+}
+
+func (s *ReviewService) revCanAccessInboxProposal(
+	ctx context.Context, r store.Reader, dbRepoID, dbWtID string, p model.RevisionProposal,
+) (bool, error) {
+	if dbRepoID != "" {
+		ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(model.RepositoryID(dbRepoID)))
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
+	if dbWtID != "" {
+		repoID, err := s.revResolveWorktreeRepo(r, dbWtID)
+		if err != nil {
+			return false, err
+		}
+		if repoID != "" {
+			ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(repoID))
+			if err != nil || !ok {
+				return ok, err
+			}
+		}
+	}
+	if sc := revProposalScope(p); sc != nil {
+		ok, err := s.revCanAccessResolvedScope(ctx, r, *sc)
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
+	if p.BaseRevisionID != nil {
+		switch p.TargetKind {
+		case model.ProposalTargetAtom:
+			if a, _, err := revGetAtomByRevision(r, *p.BaseRevisionID); err == nil && a != nil {
+				return s.revCanAccessResolvedScope(ctx, r, a.Scope)
+			}
+		case model.ProposalTargetProcedure:
+			if pr, _, _, err := revGetProcedureByRevision(r, *p.BaseRevisionID); err == nil && pr != nil {
+				return s.revCanAccessResolvedScope(ctx, r, pr.Draft.Scope)
+			}
+		case model.ProposalTargetCoreMembership:
+			if cm, _, err := revGetCoreMembershipByRevision(r, *p.BaseRevisionID); err == nil && cm != nil {
+				return s.revCanAccessResolvedScope(ctx, r, cm.ScopeIdentity.AsScope())
+			}
+		}
+	}
+	return true, nil
 }
 
 // --- Proposal Review, Recheck & Edit Preview ---

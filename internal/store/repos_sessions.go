@@ -603,6 +603,7 @@ type SourceCatalogQuery struct {
 	SourceInstanceID string // exact match (overrides subagent hiding)
 	SessionIDPrefix  string // >= 4 chars prefix match
 	RepositoryID     string
+	WorktreeID       string
 	Host             string
 }
 
@@ -645,7 +646,15 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 
 	conds := []string{
 		`s.source_missing = 0`,
-		`(s.resolved_repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = s.resolved_repository_id))`,
+		repoReadableCond("s.resolved_repository_id"),
+		worktreeReadableCond("s.resolved_worktree_id"),
+		repoReadableCond("s.prospective_repository_id"),
+		worktreeReadableCond("s.prospective_worktree_id"),
+		`NOT EXISTS (` +
+			`SELECT 1 FROM source_records sr_chk` +
+			` WHERE sr_chk.source_instance_id = COALESCE(s.source_instance_id, s.source_key)` +
+			` AND (` + repoBlockedCond("sr_chk.repository_id") +
+			` OR ` + worktreeBlockedCond("sr_chk.worktree_id") + `))`,
 	}
 	var args []any
 
@@ -674,6 +683,10 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 	if q.RepositoryID != "" {
 		conds = append(conds, `s.resolved_repository_id = ?`)
 		args = append(args, q.RepositoryID)
+	}
+	if q.WorktreeID != "" {
+		conds = append(conds, `s.resolved_worktree_id = ?`)
+		args = append(args, q.WorktreeID)
 	}
 	if q.Host != "" {
 		conds = append(conds, `s.host = ?`)
@@ -797,19 +810,21 @@ type SourceArchiveRevisionCursor struct {
 	SourceRevision string
 }
 
-// CountSourceArchiveRevisions returns the exact number of retained source archive
+// CountSourceArchiveRevisions returns the exact number of readable retained source archive
 // revisions (source_watermarks rows) for sourceInstanceID.
 func (r *ReadTx) CountSourceArchiveRevisions(sourceInstanceID string) (int64, error) {
 	if sourceInstanceID == "" {
 		return 0, fmt.Errorf("%w: empty source_instance_id", ErrInvalidInput)
 	}
 	return querySingleInt64(r.conn,
-		`SELECT COUNT(*) FROM source_watermarks WHERE source_instance_id = ?`,
+		`SELECT COUNT(*) FROM source_watermarks sw WHERE sw.source_instance_id = ? AND `+
+			sourceInstanceReadableCond("sw.source_instance_id"),
 		sourceInstanceID)
 }
 
 // ListSourceArchiveRevisions (Query #9): ordered by
-// (is_current DESC, admission_seq DESC, source_sequence DESC, source_revision DESC).
+// (is_current DESC, admission_seq DESC, source_sequence DESC, source_revision DESC),
+// excluding source instances belonging to purged, user_disabled, or trust_revoked repositories.
 func (r *ReadTx) ListSourceArchiveRevisions(
 	sourceInstanceID string,
 	currentRevision string,
@@ -838,7 +853,10 @@ func (r *ReadTx) ListSourceArchiveRevisions(
 		stmt.Close()
 	}
 
-	conds := []string{`source_instance_id = ?`}
+	conds := []string{
+		`sw.source_instance_id = ?`,
+		sourceInstanceReadableCond("sw.source_instance_id"),
+	}
 	args := []any{currentRevision, sourceInstanceID}
 	if after != nil {
 		curInt := int64(0)
@@ -846,10 +864,10 @@ func (r *ReadTx) ListSourceArchiveRevisions(
 			curInt = 1
 		}
 		conds = append(conds, `(
-			(CASE WHEN source_revision = ? THEN 1 ELSE 0 END) < ?
-			OR ((CASE WHEN source_revision = ? THEN 1 ELSE 0 END) = ? AND admission_seq < ?)
-			OR ((CASE WHEN source_revision = ? THEN 1 ELSE 0 END) = ? AND admission_seq = ? AND source_sequence < ?)
-			OR ((CASE WHEN source_revision = ? THEN 1 ELSE 0 END) = ? AND admission_seq = ? AND source_sequence = ? AND source_revision < ?)
+			(CASE WHEN sw.source_revision = ? THEN 1 ELSE 0 END) < ?
+			OR ((CASE WHEN sw.source_revision = ? THEN 1 ELSE 0 END) = ? AND sw.admission_seq < ?)
+			OR ((CASE WHEN sw.source_revision = ? THEN 1 ELSE 0 END) = ? AND sw.admission_seq = ? AND sw.source_sequence < ?)
+			OR ((CASE WHEN sw.source_revision = ? THEN 1 ELSE 0 END) = ? AND sw.admission_seq = ? AND sw.source_sequence = ? AND sw.source_revision < ?)
 		)`)
 		args = append(args,
 			currentRevision, curInt,
@@ -861,13 +879,13 @@ func (r *ReadTx) ListSourceArchiveRevisions(
 	args = append(args, int64(limit+1))
 
 	stmt, _, err := r.conn.Prepare(`
-		SELECT source_instance_id, source_revision, previous_revision, revision_mode,
-		       admission_seq, source_sequence, confirmed_prefix_digest,
-		       earlier_fence_byte, earlier_through_byte, earlier_prefix_digest, updated_seq,
-		       CASE WHEN source_revision = ? THEN 1 ELSE 0 END AS is_current
-		FROM source_watermarks
+		SELECT sw.source_instance_id, sw.source_revision, sw.previous_revision, sw.revision_mode,
+		       sw.admission_seq, sw.source_sequence, sw.confirmed_prefix_digest,
+		       sw.earlier_fence_byte, sw.earlier_through_byte, sw.earlier_prefix_digest, sw.updated_seq,
+		       CASE WHEN sw.source_revision = ? THEN 1 ELSE 0 END AS is_current
+		FROM source_watermarks sw
 		WHERE ` + strings.Join(conds, ` AND `) + `
-		ORDER BY is_current DESC, admission_seq DESC, source_sequence DESC, source_revision DESC
+		ORDER BY is_current DESC, sw.admission_seq DESC, sw.source_sequence DESC, sw.source_revision DESC
 		LIMIT ?
 	`)
 	if err != nil {
@@ -1036,7 +1054,9 @@ func buildSourceArchiveRecordsWhere(q SourceArchiveRecordsQuery) ([]string, []an
 	conds := []string{
 		`sr.source_instance_id = ?`,
 		`sr.source_revision = ?`,
-		`(sr.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = sr.repository_id))`,
+		repoReadableCond("sr.repository_id"),
+		worktreeReadableCond("sr.worktree_id"),
+		sourceInstanceReadableCond("sr.source_instance_id"),
 	}
 	args := []any{q.SourceInstanceID, q.SourceRevision}
 	if q.FromSequence != nil {

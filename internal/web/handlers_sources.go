@@ -336,6 +336,7 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 
 	var (
 		frontier       uint64
+		catalogState   = "ready"
 		entries        []SourceCatalogEntryView
 		groups         []SourceCatalogGroupView
 		selectedEntry  *SourceCatalogEntryView
@@ -351,6 +352,47 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 		}
 		frontier = uint64(max(meta.SeqCounter, 0))
 
+		// Gate explicit scope selections before querying catalog or exact source detail.
+		switch q.Selection.Kind {
+		case "repository":
+			purged, pErr := rx.IsRepositoryPurged(q.Selection.RepositoryID)
+			if pErr != nil {
+				return pErr
+			}
+			if purged {
+				catalogState = "missing"
+				return nil
+			}
+			ok, aErr := isRepositoryReadableTx(rx, q.Selection.RepositoryID)
+			if aErr != nil {
+				return aErr
+			}
+			if !ok {
+				catalogState = "access_denied"
+				return nil
+			}
+		case "worktree":
+			ok, aErr := isScopeReadableTx(rx, "", q.Selection.WorktreeID)
+			if aErr != nil {
+				return aErr
+			}
+			if !ok {
+				catalogState = "access_denied"
+				return nil
+			}
+		case "task":
+			ok, aErr := isTaskReadableTx(rx, q.Selection.TaskID)
+			if aErr != nil {
+				return aErr
+			}
+			if !ok {
+				catalogState = "access_denied"
+				return nil
+			}
+		case "global":
+			return nil
+		}
+
 		sq := store.SourceCatalogQuery{
 			Limit:            limit,
 			AfterCursor:      afterPos,
@@ -358,6 +400,7 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 			ImportedOnly:     q.ImportedOnly,
 			UnassignedOnly:   q.UnassignedOnly || q.Selection.Kind == "unassigned",
 			RepositoryID:     q.Selection.RepositoryID,
+			WorktreeID:       q.Selection.WorktreeID,
 		}
 		if q.SessionID != nil {
 			if len(*q.SessionID) >= 4 {
@@ -391,14 +434,16 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 			}
 		}
 
-		// Exact lookup if selected source_instance_id wasn't on current filtered page.
+		// Exact lookup if selected source_instance_id wasn't on current filtered page;
+		// preserve active selection/session filters so exact lookup cannot bypass scope gating.
 		if selectedID != nil && selectedEntry == nil {
-			exactPage, err := rx.ListSourceCatalog(store.SourceCatalogQuery{
-				SourceInstanceID: *selectedID,
-				IncludeSubagents: true,
-				ImportedOnly:     false,
-				Limit:            1,
-			})
+			exactQ := sq
+			exactQ.SourceInstanceID = *selectedID
+			exactQ.IncludeSubagents = true
+			exactQ.ImportedOnly = false
+			exactQ.AfterCursor = ""
+			exactQ.Limit = 1
+			exactPage, err := rx.ListSourceCatalog(exactQ)
 			if err == nil && len(exactPage.Items) == 1 {
 				e := buildSourceCatalogEntryView(exactPage.Items[0])
 				selectedEntry = &e
@@ -417,6 +462,26 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 		}
 
 		if selectedEntry != nil {
+			sessOK, aErr := isSessionReadableTx(rx, selectedEntry.SessionID, selectedEntry.SourceInstanceID)
+			if aErr != nil {
+				return aErr
+			}
+			if !sessOK {
+				detailVM := SourceCatalogDetailData{
+					Item:         selectedEntry,
+					ShowTimeline: true,
+					Timeline: &SessionTimelineMetaView{
+						State:    "access_denied",
+						Frontier: strconv.FormatUint(frontier, 10),
+					},
+					EpisodesItems: SessionEpisodesItemsData{State: "access_denied"},
+					PageLimit:     12,
+					TotalPages:    1,
+					Descending:    true,
+				}
+				timelineDetail = &detailVM
+				return nil
+			}
 			epPage, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{
 				SessionID:        selectedEntry.SessionID,
 				SourceInstanceID: selectedEntry.SourceInstanceID,
@@ -436,7 +501,7 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 	}
 
 	listHTML, err := s.renderTemplate("source_catalog.html", SourceCatalogData{
-		State:  "ready",
+		State:  catalogState,
 		Groups: groups,
 	})
 	if err != nil {
@@ -456,6 +521,12 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 		v := selectedEntry.SourceInstanceID
 		selectedOut = &v
 	}
+	var matchingOut any
+	accuracy := "unknown"
+	if catalogState == "ready" {
+		matchingOut = strconv.FormatInt(totalCount, 10)
+		accuracy = "exact"
+	}
 	return map[string]any{
 		"html":           listHTML,
 		"detail_html":    detailHTML,
@@ -463,12 +534,12 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 		"frontier":       strconv.FormatUint(frontier, 10),
 		"next_cursor":    nextCursor,
 		"count":          len(entries),
-		"state":          "ready",
-		"matching_count": strconv.FormatInt(totalCount, 10),
+		"state":          catalogState,
+		"matching_count": matchingOut,
 		"count_basis": map[string]any{
 			"unit":      "source_instance",
 			"time_kind": "current",
-			"accuracy":  "exact",
+			"accuracy":  accuracy,
 		},
 	}, nil
 }
@@ -769,9 +840,10 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 	}
 
 	var (
-		frontier   uint64
-		epPage     *store.SessionEpisodesPage
-		totalCount int
+		frontier     uint64
+		epPage       *store.SessionEpisodesPage
+		totalCount   int
+		accessDenied bool
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		meta, err := rx.GetStoreMeta()
@@ -785,6 +857,14 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 		srcInst := ""
 		if sourceInstanceID != nil {
 			srcInst = *sourceInstanceID
+		}
+		allowed, aErr := isSessionReadableTx(rx, sessionID, srcInst)
+		if aErr != nil {
+			return aErr
+		}
+		if !allowed {
+			accessDenied = true
+			return nil
 		}
 		epPage, err = rx.ListSessionEpisodes(store.SessionEpisodesQuery{
 			SessionID:        sessionID,
@@ -803,6 +883,24 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 			return map[string]any{"conflict": true}, nil
 		}
 		return nil, err
+	}
+
+	if accessDenied {
+		htmlStr, err := s.renderTemplate("session_episodes_items.html", SessionEpisodesItemsData{
+			State: "access_denied",
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"html":                htmlStr,
+			"state":               "access_denied",
+			"frontier":            strconv.FormatUint(frontier, 10),
+			"next_cursor":         nil,
+			"count":               0,
+			"matching_count":      nil,
+			"pending_uncut_count": int64(0),
+		}, nil
 	}
 
 	itemsVM := buildSessionEpisodesItems(epPage, startIndex, descending)
@@ -1055,6 +1153,15 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 			return err
 		}
 		frontier = uint64(max(meta.SeqCounter, 0))
+		allowed, aErr := isSourceInstanceReadableTx(rx, srcInstID)
+		if aErr != nil {
+			return aErr
+		}
+		if !allowed {
+			vm.State = "access_denied"
+			vm.TotalPages = 1
+			return nil
+		}
 		if qKind == "revisions" {
 			totalRevs, err := rx.CountSourceArchiveRevisions(srcInstID)
 			if err != nil {
@@ -1118,6 +1225,13 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 			}
 		}
 		for _, rec := range recs {
+			recOK, aErr := isSourceRecordReadableTx(rx, &rec)
+			if aErr != nil {
+				return aErr
+			}
+			if !recOK {
+				continue
+			}
 			text := s.readSourceRecordText(ctx, rec, archivePreviewBytes)
 			suppressed := rec.SuppressionRefHash != nil
 			if suppressed {
@@ -1210,17 +1324,23 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 	if qKind == "revisions" {
 		countUnit = "archive_revision"
 	}
+	var matchOut any
+	accuracy := "unknown"
+	if vm.State == "ready" {
+		matchOut = strconv.FormatInt(matchCnt, 10)
+		accuracy = "exact"
+	}
 	return map[string]any{
 		"html":           htmlStr,
 		"query":          queryOut,
 		"frontier":       strconv.FormatUint(frontier, 10),
 		"next_cursor":    nextCur,
 		"state":          vm.State,
-		"matching_count": strconv.FormatInt(matchCnt, 10),
+		"matching_count": matchOut,
 		"count_basis": map[string]any{
 			"unit":      countUnit,
 			"time_kind": "current",
-			"accuracy":  "exact",
+			"accuracy":  accuracy,
 		},
 	}, nil
 }
@@ -1496,6 +1616,7 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 
 	var (
 		frontier uint64
+		status   = "ready"
 		items    []SourceLinkItemView
 		unavail  []UnavailableSourceGroupView
 	)
@@ -1508,6 +1629,18 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 		if frontier < *reqFrontier {
 			return store.ErrConflict
 		}
+		found, denied, aErr := checkSourceRootAccessTx(rx, ref, rev)
+		if aErr != nil {
+			return aErr
+		}
+		if denied {
+			status = "access_denied"
+			return nil
+		}
+		if !found {
+			status = "missing"
+			return nil
+		}
 		seen := make(map[string]struct{})
 		addLink := func(targetRef, objKind string) {
 			if targetRef == "" {
@@ -1517,6 +1650,9 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 				return
 			}
 			seen[targetRef] = struct{}{}
+			if ok, lErr := isLinkedTargetReadableTx(rx, targetRef); lErr != nil || !ok {
+				return
+			}
 			if objKind == "" {
 				objKind = inferKindFromRef(targetRef)
 			}
@@ -1610,6 +1746,16 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 		negs, err := listProcedureNegativesForRevision(rx, rev)
 		if err == nil {
 			for _, n := range negs {
+				nRepo, nWt := "", ""
+				if n.RepositoryID != nil {
+					nRepo = *n.RepositoryID
+				}
+				if n.WorktreeID != nil {
+					nWt = *n.WorktreeID
+				}
+				if ok, aErr := isScopeReadableTx(rx, nRepo, nWt); aErr != nil || !ok {
+					continue
+				}
 				addLink(n.NegativeEvidenceID, "procedure_negative_evidence")
 			}
 		}
@@ -1619,6 +1765,25 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 			return map[string]any{"conflict": true}, nil
 		}
 		return nil, err
+	}
+
+	if status != "ready" {
+		htmlStr, err := s.renderTemplate("sources.html", SourcesData{Status: status})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"html":           htmlStr,
+			"frontier":       strconv.FormatUint(frontier, 10),
+			"next_cursor":    nil,
+			"status":         status,
+			"matching_count": nil,
+			"count_basis": map[string]any{
+				"unit":      "direct_reference_result",
+				"accuracy":  "unknown",
+				"time_kind": "current",
+			},
+		}, nil
 	}
 
 	totalCount := int64(len(items))
@@ -1775,6 +1940,7 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 	lineageKind, objectID := resolveLineageTarget(ref)
 	var (
 		frontier   uint64
+		status     = "ready"
 		items      []RevisionItemView
 		nextCur    any
 		totalCount int64
@@ -1788,6 +1954,18 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 		if frontier < *reqFrontier {
 			return store.ErrConflict
 		}
+		found, denied, aErr := checkRecordTargetAccessTx(rx, ref, rev)
+		if aErr != nil {
+			return aErr
+		}
+		if denied {
+			status = "access_denied"
+			return nil
+		}
+		if !found {
+			status = "missing"
+			return nil
+		}
 		if lineageKind == "" {
 			// Infer from revision ID in tables.
 			lineageKind, objectID = inferLineageFromRevision(rx, rev)
@@ -1798,7 +1976,7 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 			}
 			return nil
 		}
-		totalCount, err = rx.CountRevisions(lineageKind, objectID)
+		totalCount, err = rx.CountReadableRevisions(lineageKind, objectID)
 		if err != nil {
 			return err
 		}
@@ -1859,7 +2037,7 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 	}
 
 	htmlStr, err := s.renderTemplate("revisions.html", RevisionsData{
-		Status:         "ready",
+		Status:         status,
 		MatchingCount:  totalCount,
 		SourceRevision: rev,
 		Items:          items,
@@ -1867,13 +2045,279 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 	if err != nil {
 		return nil, err
 	}
+	var matchingOut any
+	if status == "ready" {
+		matchingOut = strconv.FormatInt(totalCount, 10)
+	}
 	return map[string]any{
 		"html":           htmlStr,
 		"frontier":       strconv.FormatUint(frontier, 10),
 		"next_cursor":    nextCur,
-		"matching_count": strconv.FormatInt(totalCount, 10),
-		"state":          "ready",
+		"matching_count": matchingOut,
+		"state":          status,
 	}, nil
+}
+
+func isTaskReadableTx(rx *store.ReadTx, taskID string) (bool, error) {
+	if taskID == "" {
+		return true, nil
+	}
+	stmt, _, err := rx.Conn().Prepare(`
+		SELECT COALESCE(repository_id, ''), COALESCE(worktree_id, '')
+		FROM workstreams
+		WHERE task_id = ? AND is_current = 1
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, taskID)
+	for stmt.Step() {
+		ok, aErr := isScopeReadableTx(rx, stmt.ColumnText(0), stmt.ColumnText(1))
+		if aErr != nil || !ok {
+			return ok, aErr
+		}
+	}
+	return true, stmt.Err()
+}
+
+func isSourceInstanceReadableTx(rx *store.ReadTx, srcInstID string) (bool, error) {
+	if srcInstID == "" {
+		return true, nil
+	}
+	stmt, _, err := rx.Conn().Prepare(`
+		SELECT COALESCE(resolved_repository_id, ''), COALESCE(resolved_worktree_id, ''),
+		       COALESCE(prospective_repository_id, ''), COALESCE(prospective_worktree_id, ''),
+		       COALESCE(access_decision, '')
+		FROM sessions
+		WHERE source_instance_id = ? OR source_key = ?
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, srcInstID)
+	stmt.BindText(2, srcInstID)
+	for stmt.Step() {
+		if stmt.ColumnText(4) == "revoked" {
+			return false, nil
+		}
+		ok, aErr := isScopeReadableTx(rx, stmt.ColumnText(0), stmt.ColumnText(1))
+		if aErr != nil || !ok {
+			return ok, aErr
+		}
+		ok, aErr = isScopeReadableTx(rx, stmt.ColumnText(2), stmt.ColumnText(3))
+		if aErr != nil || !ok {
+			return ok, aErr
+		}
+	}
+	if err := stmt.Err(); err != nil {
+		return false, err
+	}
+	recStmt, _, err := rx.Conn().Prepare(`
+		SELECT DISTINCT COALESCE(repository_id, ''), COALESCE(worktree_id, '')
+		FROM source_records
+		WHERE source_instance_id = ?
+		  AND (repository_id IS NOT NULL OR worktree_id IS NOT NULL)
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer recStmt.Close()
+	recStmt.BindText(1, srcInstID)
+	for recStmt.Step() {
+		ok, aErr := isScopeReadableTx(rx, recStmt.ColumnText(0), recStmt.ColumnText(1))
+		if aErr != nil || !ok {
+			return ok, aErr
+		}
+	}
+	return true, recStmt.Err()
+}
+
+func isSessionReadableTx(rx *store.ReadTx, sessionID, srcInstID string) (bool, error) {
+	if srcInstID != "" {
+		ok, err := isSourceInstanceReadableTx(rx, srcInstID)
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
+	if sessionID == "" {
+		return true, nil
+	}
+	stmt, _, err := rx.Conn().Prepare(`
+		SELECT COALESCE(resolved_repository_id, ''), COALESCE(resolved_worktree_id, ''),
+		       COALESCE(prospective_repository_id, ''), COALESCE(prospective_worktree_id, ''),
+		       COALESCE(access_decision, '')
+		FROM sessions
+		WHERE session_id = ?
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, sessionID)
+	for stmt.Step() {
+		if stmt.ColumnText(4) == "revoked" {
+			return false, nil
+		}
+		ok, aErr := isScopeReadableTx(rx, stmt.ColumnText(0), stmt.ColumnText(1))
+		if aErr != nil || !ok {
+			return ok, aErr
+		}
+		ok, aErr = isScopeReadableTx(rx, stmt.ColumnText(2), stmt.ColumnText(3))
+		if aErr != nil || !ok {
+			return ok, aErr
+		}
+	}
+	if err := stmt.Err(); err != nil {
+		return false, err
+	}
+	epStmt, _, err := rx.Conn().Prepare(`
+		SELECT DISTINCT COALESCE(e.repository_id, ''), COALESCE(e.worktree_id, ''),
+		       COALESCE(ws.repository_id, ''), COALESCE(ws.worktree_id, '')
+		FROM episode_sessions es
+		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
+		LEFT JOIN workstreams ws ON ws.workstream_id = e.workstream_id AND ws.is_current = 1
+		WHERE es.session_id = ? AND e.lifecycle_status <> 'superseded'
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer epStmt.Close()
+	epStmt.BindText(1, sessionID)
+	for epStmt.Step() {
+		ok, aErr := isScopeReadableTx(rx, epStmt.ColumnText(0), epStmt.ColumnText(1))
+		if aErr != nil || !ok {
+			return ok, aErr
+		}
+		ok, aErr = isScopeReadableTx(rx, epStmt.ColumnText(2), epStmt.ColumnText(3))
+		if aErr != nil || !ok {
+			return ok, aErr
+		}
+	}
+	if err := epStmt.Err(); err != nil {
+		return false, err
+	}
+	srStmt, _, err := rx.Conn().Prepare(`
+		SELECT DISTINCT COALESCE(repository_id, ''), COALESCE(worktree_id, '')
+		FROM source_records
+		WHERE source_session_ref = ?
+		  AND (repository_id IS NOT NULL OR worktree_id IS NOT NULL)
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer srStmt.Close()
+	srStmt.BindText(1, sessionID)
+	for srStmt.Step() {
+		ok, aErr := isScopeReadableTx(rx, srStmt.ColumnText(0), srStmt.ColumnText(1))
+		if aErr != nil || !ok {
+			return ok, aErr
+		}
+	}
+	return true, srStmt.Err()
+}
+
+func checkRecordTargetAccessTx(rx *store.ReadTx, ref, rev string) (found, denied bool, err error) {
+	_, _, revFound, revDenied, err := lookupRecordPayloadChecked(rx, rev, rev)
+	if err != nil {
+		return false, false, err
+	}
+	if revDenied {
+		return true, true, nil
+	}
+	if ref != "" && ref != rev {
+		_, _, refFound, refDenied, err := lookupRecordPayloadChecked(rx, ref, ref)
+		if err != nil {
+			return false, false, err
+		}
+		if refDenied {
+			return true, true, nil
+		}
+		return revFound || refFound, false, nil
+	}
+	return revFound, false, nil
+}
+
+func checkNegativeEvidenceAccessTx(rx *store.ReadTx, id string) (found, denied bool, err error) {
+	stmt, _, err := rx.Conn().Prepare(`
+		SELECT COALESCE(repository_id, ''), COALESCE(worktree_id, '')
+		FROM procedure_negative_evidence
+		WHERE negative_evidence_id = ? OR latest_review_id = ?
+		LIMIT 1
+	`)
+	if err != nil {
+		return false, false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, id)
+	stmt.BindText(2, id)
+	if !stmt.Step() {
+		return false, false, stmt.Err()
+	}
+	ok, aErr := isScopeReadableTx(rx, stmt.ColumnText(0), stmt.ColumnText(1))
+	if aErr != nil {
+		return false, false, aErr
+	}
+	return true, !ok, nil
+}
+
+func checkSourceRootAccessTx(rx *store.ReadTx, ref, rev string) (found, denied bool, err error) {
+	found, denied, err = checkRecordTargetAccessTx(rx, ref, rev)
+	if err != nil || denied {
+		return found, denied, err
+	}
+	if rec, sErr := lookupSourceRecord(rx, ref, rev); sErr != nil {
+		return false, false, sErr
+	} else if rec != nil {
+		ok, aErr := isSourceRecordReadableTx(rx, rec)
+		if aErr != nil {
+			return false, false, aErr
+		}
+		if !ok {
+			return true, true, nil
+		}
+		found = true
+	}
+	for _, id := range []string{rev, ref} {
+		if id == "" {
+			continue
+		}
+		nFound, nDenied, nErr := checkNegativeEvidenceAccessTx(rx, id)
+		if nErr != nil {
+			return false, false, nErr
+		}
+		if nDenied {
+			return true, true, nil
+		}
+		if nFound {
+			found = true
+		}
+	}
+	return found, false, nil
+}
+
+func isLinkedTargetReadableTx(rx *store.ReadTx, targetRef string) (bool, error) {
+	if targetRef == "" {
+		return false, nil
+	}
+	if rec, err := lookupSourceRecord(rx, targetRef, targetRef); err != nil {
+		return false, err
+	} else if rec != nil {
+		return isSourceRecordReadableTx(rx, rec)
+	}
+	_, _, _, denied, err := lookupRecordPayloadChecked(rx, targetRef, targetRef)
+	if err != nil {
+		return false, err
+	}
+	if denied {
+		return false, nil
+	}
+	_, nDenied, err := checkNegativeEvidenceAccessTx(rx, targetRef)
+	if err != nil {
+		return false, err
+	}
+	return !nDenied, nil
 }
 
 func resolveLineageTarget(ref string) (kind, objectID string) {

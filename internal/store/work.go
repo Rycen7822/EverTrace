@@ -228,7 +228,13 @@ type SessionEpisodesPage struct {
 	PageBytes         int
 }
 
-const sessionEpisodeBaseWhere = `es.session_id = ? AND e.lifecycle_status <> 'superseded' AND (e.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))`
+var sessionEpisodeBaseWhere = `es.session_id = ? AND e.lifecycle_status <> 'superseded'` +
+	` AND ` + repoReadableCond("e.repository_id") +
+	` AND ` + worktreeReadableCond("e.worktree_id") +
+	` AND ` + sessionReadableCond("es.session_id") +
+	` AND NOT EXISTS (` +
+	`SELECT 1 FROM workstreams ws_chk WHERE ws_chk.workstream_id = e.workstream_id AND ws_chk.is_current = 1` +
+	` AND (` + repoBlockedCond("ws_chk.repository_id") + ` OR ` + worktreeBlockedCond("ws_chk.worktree_id") + `))`
 
 type episodeSuppressionPayload struct {
 	SourceObservationRefs []string `json:"source_observation_refs"`
@@ -614,6 +620,18 @@ func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPa
 		maxBytes = SessionEpisodesMaxPageBytes
 	}
 
+	if q.SourceInstanceID != "" {
+		readable, err := querySingleInt64(r.conn,
+			`SELECT CASE WHEN `+sourceInstanceReadableCond("?")+` THEN 1 ELSE 0 END`,
+			q.SourceInstanceID, q.SourceInstanceID, q.SourceInstanceID)
+		if err != nil {
+			return nil, err
+		}
+		if readable == 0 {
+			return &SessionEpisodesPage{Items: make([]SessionEpisodeCard, 0)}, nil
+		}
+	}
+
 	supp, err := r.loadSessionEpisodeSuppression()
 	if err != nil {
 		return nil, err
@@ -670,9 +688,10 @@ func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPa
 		SELECT COUNT(*) FROM source_records sr
 		WHERE sr.source_session_ref = ?
 		  AND sr.source_sequence > ?
-		  AND (sr.repository_id IS NULL OR NOT EXISTS (
-		      SELECT 1 FROM scope_purges sp WHERE sp.repository_id = sr.repository_id
-		  ))
+		  AND `+repoReadableCond("sr.repository_id")+`
+		  AND `+worktreeReadableCond("sr.worktree_id")+`
+		  AND `+sessionReadableCond("sr.source_session_ref")+`
+		  AND `+sourceInstanceReadableCond("sr.source_instance_id")+`
 		  AND (sr.suppression_ref_hash IS NULL OR NOT EXISTS (
 		      SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = sr.suppression_ref_hash
 		  ))
@@ -707,7 +726,8 @@ func (r *ReadTx) listEpisodeDigestsWithSuppression(episodeID string, supp *sessi
 		FROM semantic_digests d
 		WHERE d.episode_id = ?
 		  AND d.status <> 'rejected_invalid'
-		  AND (d.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id))
+		  AND ` + repoReadableCond("d.repository_id") + `
+		  AND ` + worktreeReadableCond("d.worktree_id") + `
 		ORDER BY d.from_watermark ASC, d.to_watermark ASC, d.semantic_digest_id ASC
 	`)
 	if err != nil {
@@ -746,7 +766,9 @@ func (r *ReadTx) listLegacySourceDigestsWithSuppression(sourceInstanceID string,
 		FROM semantic_digests d
 		WHERE d.source_instance_id = ? AND d.episode_id IS NULL
 		  AND d.status <> 'rejected_invalid'
-		  AND (d.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id))
+		  AND ` + repoReadableCond("d.repository_id") + `
+		  AND ` + worktreeReadableCond("d.worktree_id") + `
+		  AND ` + sourceInstanceReadableCond("d.source_instance_id") + `
 		ORDER BY d.from_watermark %s, d.semantic_digest_id %s
 	`, dir, dir))
 	if err != nil {

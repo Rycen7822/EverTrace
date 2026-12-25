@@ -455,29 +455,35 @@ func scanProposal(stmt *sqlite3.Stmt) Proposal {
 
 // ListAutomaticAcceptanceRefs (Query #12): newest-first ORDER BY proposal_revision_id DESC
 // filtered to status='accepted' AND acceptance_authority IN
-// ('core_automatic', 'objective_evidence', 'deep_dream_descriptive').
+// ('core_automatic', 'objective_evidence', 'deep_dream_descriptive'),
+// excluding scope-purged, user-disabled, trust-revoked repos and deleted targets.
 func (r *ReadTx) ListAutomaticAcceptanceRefs(afterProposalRevID string, limit int) ([]Proposal, bool, error) {
 	if limit <= 0 || limit > 64 {
 		limit = 64
 	}
 	conds := []string{
-		`status = 'accepted'`,
-		`acceptance_authority IN ('core_automatic', 'objective_evidence', 'deep_dream_descriptive')`,
+		`p.status = 'accepted'`,
+		`p.acceptance_authority IN ('core_automatic', 'objective_evidence', 'deep_dream_descriptive')`,
+		repoReadableCond("p.repository_id"),
+		worktreeReadableCond("p.worktree_id"),
+		`(p.target_id IS NULL OR NOT EXISTS (` +
+			`SELECT 1 FROM object_deletions od WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id` +
+			`))`,
 	}
 	var args []any
 	if afterProposalRevID != "" {
-		conds = append(conds, `proposal_revision_id < ?`)
+		conds = append(conds, `p.proposal_revision_id < ?`)
 		args = append(args, afterProposalRevID)
 	}
 	args = append(args, int64(limit+1))
 	stmt, _, err := r.conn.Prepare(`
-		SELECT proposal_revision_id, proposal_id, is_current, target_kind, target_id,
-		       base_revision_id, operation, status, created_by, acceptance_authority,
-		       review_reason, scope_kind, repository_id, worktree_id, task_id,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM proposals
+		SELECT p.proposal_revision_id, p.proposal_id, p.is_current, p.target_kind, p.target_id,
+		       p.base_revision_id, p.operation, p.status, p.created_by, p.acceptance_authority,
+		       p.review_reason, p.scope_kind, p.repository_id, p.worktree_id, p.task_id,
+		       p.created_at_us, p.occurred_at_us, p.ingested_at_us, p.updated_seq, p.payload_json
+		FROM proposals p
 		WHERE ` + strings.Join(conds, ` AND `) + `
-		ORDER BY proposal_revision_id DESC
+		ORDER BY p.proposal_revision_id DESC
 		LIMIT ?
 	`)
 	if err != nil {
@@ -744,6 +750,56 @@ func worktreeReadableCond(col string) string {
 		` WHERE w.worktree_id = ` + col + ` AND w.is_current = 1` +
 		` AND (r.user_disabled = 1 OR r.trust_revoked = 1))` +
 		`))`
+}
+
+// repoBlockedCond matches non-NULL repository IDs that are scope-purged, user_disabled, or trust_revoked.
+func repoBlockedCond(col string) string {
+	return `(` + col + ` IS NOT NULL AND (` +
+		`EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = ` + col + `)` +
+		` OR EXISTS (SELECT 1 FROM repositories r WHERE r.repository_id = ` + col +
+		` AND (r.user_disabled = 1 OR r.trust_revoked = 1))` +
+		`))`
+}
+
+// worktreeBlockedCond matches non-NULL worktree IDs whose current repository is purged, disabled, or revoked.
+func worktreeBlockedCond(col string) string {
+	return `(` + col + ` IS NOT NULL AND (` +
+		`EXISTS (SELECT 1 FROM worktrees w JOIN scope_purges sp ON sp.repository_id = w.repository_id` +
+		` WHERE w.worktree_id = ` + col + ` AND w.is_current = 1)` +
+		` OR EXISTS (SELECT 1 FROM worktrees w JOIN repositories r ON r.repository_id = w.repository_id` +
+		` WHERE w.worktree_id = ` + col + ` AND w.is_current = 1` +
+		` AND (r.user_disabled = 1 OR r.trust_revoked = 1))` +
+		`))`
+}
+
+// sourceInstanceReadableCond excludes source instances tied to any purged, disabled, or revoked repository
+// via either sessions or retained source_records.
+func sourceInstanceReadableCond(col string) string {
+	return `NOT EXISTS (` +
+		`SELECT 1 FROM sessions s_chk` +
+		` WHERE (s_chk.source_instance_id = ` + col + ` OR s_chk.source_key = ` + col + `)` +
+		` AND (` + repoBlockedCond("s_chk.resolved_repository_id") +
+		` OR ` + worktreeBlockedCond("s_chk.resolved_worktree_id") +
+		` OR ` + repoBlockedCond("s_chk.prospective_repository_id") +
+		` OR ` + worktreeBlockedCond("s_chk.prospective_worktree_id") + `)` +
+		`) AND NOT EXISTS (` +
+		`SELECT 1 FROM source_records sr_chk` +
+		` WHERE sr_chk.source_instance_id = ` + col +
+		` AND (` + repoBlockedCond("sr_chk.repository_id") +
+		` OR ` + worktreeBlockedCond("sr_chk.worktree_id") + `)` +
+		`)`
+}
+
+// sessionReadableCond excludes sessions tied to any purged, disabled, or revoked repository.
+func sessionReadableCond(col string) string {
+	return `NOT EXISTS (` +
+		`SELECT 1 FROM sessions s_chk` +
+		` WHERE s_chk.session_id = ` + col +
+		` AND (` + repoBlockedCond("s_chk.resolved_repository_id") +
+		` OR ` + worktreeBlockedCond("s_chk.resolved_worktree_id") +
+		` OR ` + repoBlockedCond("s_chk.prospective_repository_id") +
+		` OR ` + worktreeBlockedCond("s_chk.prospective_worktree_id") + `)` +
+		`)`
 }
 
 // repoNotPurgedCond excludes rows belonging to scope-purged repositories while
@@ -1719,50 +1775,78 @@ type RevisionItem struct {
 	PayloadJSON string
 }
 
+func revisionLineageReadableSQL(kind, objectID string) (selectSQL, countSQL string, args []any, err error) {
+	var from, conds string
+	switch kind {
+	case "atom":
+		from = `atoms a`
+		selectSQL = `SELECT 'atom', a.atom_id, a.revision_id, a.is_current, a.updated_seq, a.payload_json FROM ` + from
+		conds = repoReadableCond("a.repository_id") + ` AND ` + worktreeReadableCond("a.worktree_id")
+		if objectID != "" {
+			conds += ` AND a.atom_id = ?`
+			args = append(args, objectID)
+		}
+	case "proposal":
+		from = `proposals p`
+		selectSQL = `SELECT 'proposal', p.proposal_id, p.proposal_revision_id, p.is_current, p.updated_seq, p.payload_json FROM ` + from
+		conds = repoReadableCond("p.repository_id") + ` AND ` + worktreeReadableCond("p.worktree_id")
+		if objectID != "" {
+			conds += ` AND p.proposal_id = ?`
+			args = append(args, objectID)
+		}
+	case "procedure":
+		from = `procedures pr`
+		selectSQL = `SELECT 'procedure', pr.procedure_id, pr.revision_id, pr.is_current, pr.updated_seq, pr.payload_json FROM ` + from
+		conds = repoReadableCond("pr.repository_id") + ` AND ` + worktreeReadableCond("pr.worktree_id")
+		if objectID != "" {
+			conds += ` AND pr.procedure_id = ?`
+			args = append(args, objectID)
+		}
+	case "core_membership":
+		from = `core_memberships c`
+		selectSQL = `SELECT 'core_membership', c.core_membership_id, c.membership_revision_id, c.is_current, c.updated_seq, c.payload_json FROM ` + from
+		conds = repoReadableCond("c.repository_id")
+		if objectID != "" {
+			conds += ` AND c.core_membership_id = ?`
+			args = append(args, objectID)
+		}
+	case "semantic_digest":
+		from = `semantic_digests d`
+		selectSQL = `SELECT 'semantic_digest', d.semantic_digest_id, d.semantic_digest_id, 1, d.updated_seq, d.payload_json FROM ` + from
+		conds = repoReadableCond("d.repository_id") + ` AND ` + worktreeReadableCond("d.worktree_id")
+		if objectID != "" {
+			conds += ` AND d.semantic_digest_id = ?`
+			args = append(args, objectID)
+		}
+	default:
+		return "", "", nil, fmt.Errorf("%w: unknown revision lineage kind %q", ErrInvalidInput, kind)
+	}
+	selectSQL += ` WHERE ` + conds + ` ORDER BY updated_seq DESC, 3 ASC`
+	countSQL = `SELECT COUNT(*) FROM ` + from + ` WHERE ` + conds
+	return selectSQL, countSQL, args, nil
+}
+
+// CountReadableRevisions returns the exact count of readable stored revisions for (kind, objectID),
+// excluding scope-purged, user-disabled, and trust-revoked repositories.
+func (r *ReadTx) CountReadableRevisions(kind, objectID string) (int64, error) {
+	_, countSQL, args, err := revisionLineageReadableSQL(kind, objectID)
+	if err != nil {
+		return 0, err
+	}
+	return querySingleInt64(r.conn, countSQL, args...)
+}
+
 // ListRevisions (Query #7): ordered by (updated_seq DESC, revision_id ASC)
 // across atom, proposal, procedure, core_membership, and semantic_digest lineages
-// with strict found_after cursor validation.
+// with strict found_after cursor validation and readable-repository filtering.
 func (r *ReadTx) ListRevisions(kind, objectID string, after *RevisionCursor, limit int) ([]RevisionItem, bool, error) {
 	if limit <= 0 {
 		limit = 64
 	}
-	var q string
-	var args []any
-	switch kind {
-	case "atom":
-		q = `SELECT 'atom', atom_id, revision_id, is_current, updated_seq, payload_json FROM atoms`
-		if objectID != "" {
-			q += ` WHERE atom_id = ?`
-			args = append(args, objectID)
-		}
-	case "proposal":
-		q = `SELECT 'proposal', proposal_id, proposal_revision_id, is_current, updated_seq, payload_json FROM proposals`
-		if objectID != "" {
-			q += ` WHERE proposal_id = ?`
-			args = append(args, objectID)
-		}
-	case "procedure":
-		q = `SELECT 'procedure', procedure_id, revision_id, is_current, updated_seq, payload_json FROM procedures`
-		if objectID != "" {
-			q += ` WHERE procedure_id = ?`
-			args = append(args, objectID)
-		}
-	case "core_membership":
-		q = `SELECT 'core_membership', core_membership_id, membership_revision_id, is_current, updated_seq, payload_json FROM core_memberships`
-		if objectID != "" {
-			q += ` WHERE core_membership_id = ?`
-			args = append(args, objectID)
-		}
-	case "semantic_digest":
-		q = `SELECT 'semantic_digest', semantic_digest_id, semantic_digest_id, 1, updated_seq, payload_json FROM semantic_digests`
-		if objectID != "" {
-			q += ` WHERE semantic_digest_id = ?`
-			args = append(args, objectID)
-		}
-	default:
-		return nil, false, fmt.Errorf("%w: unknown revision lineage kind %q", ErrInvalidInput, kind)
+	q, _, args, err := revisionLineageReadableSQL(kind, objectID)
+	if err != nil {
+		return nil, false, err
 	}
-	q += ` ORDER BY updated_seq DESC, 3 ASC`
 
 	stmt, _, err := r.conn.Prepare(q)
 	if err != nil {
