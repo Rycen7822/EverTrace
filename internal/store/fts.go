@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -703,6 +704,9 @@ func (s *Store) Optimize(ctx context.Context) error {
 	}
 	s.writerMu.Lock()
 	defer s.writerMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.closed.Load() {
 		return ErrStoreClosed
 	}
@@ -716,10 +720,26 @@ func (s *Store) Optimize(ctx context.Context) error {
 		return err
 	}
 	oldCtx := s.writer.SetInterrupt(ctx)
-	defer s.writer.SetInterrupt(oldCtx)
+	defer func() {
+		if s.writer != nil {
+			s.writer.SetInterrupt(oldCtx)
+		}
+	}()
 
-	if err := s.writer.Exec(`INSERT INTO search_fts(search_fts) VALUES('optimize'); PRAGMA optimize;`); err != nil {
-		return fmt.Errorf("store: optimize: %w", err)
+	execErr := s.writer.Exec(`INSERT INTO search_fts(search_fts) VALUES('optimize'); PRAGMA optimize;`)
+	// Clear interrupt before housekeeping/rollback so caller cancellation never poisons the store.
+	s.writer.SetInterrupt(context.Background())
+	s.writeEpoch.Add(1)
+	if execErr != nil {
+		if !s.writer.GetAutocommit() {
+			if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
+				return s.poisonWriterLocked(fmt.Errorf("rollback after optimize failed: %v (orig: %v)", rbErr, execErr))
+			}
+		}
+		if errors.Is(execErr, sqlite3.INTERRUPT) && ctx.Err() != nil {
+			return fmt.Errorf("store: optimize: %w (%w)", ctx.Err(), execErr)
+		}
+		return fmt.Errorf("store: optimize: %w", execErr)
 	}
 	return s.checkDataVersionLocked()
 }
@@ -746,6 +766,9 @@ func (s *Store) Compact(ctx context.Context) error {
 	s.writerMu.Lock()
 	defer s.writerMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.closed.Load() {
 		return ErrStoreClosed
 	}
@@ -763,20 +786,48 @@ func (s *Store) Compact(ctx context.Context) error {
 	}
 
 	oldCtx := s.writer.SetInterrupt(ctx)
-	defer s.writer.SetInterrupt(oldCtx)
+	defer func() {
+		if s.writer != nil {
+			s.writer.SetInterrupt(oldCtx)
+		}
+	}()
 
-	if err := s.writer.Exec(`INSERT INTO search_fts(search_fts) VALUES('optimize'); PRAGMA optimize; VACUUM;`); err != nil {
-		return fmt.Errorf("store: compact vacuum: %w", err)
+	execErr := s.writer.Exec(`INSERT INTO search_fts(search_fts) VALUES('optimize'); PRAGMA optimize; VACUUM;`)
+	// Clear interrupt before housekeeping/rollback/data_version refresh so routine
+	// caller cancellation never aborts PRAGMA data_version and poisons the store.
+	s.writer.SetInterrupt(context.Background())
+	s.writeEpoch.Add(1)
+	if execErr != nil {
+		if !s.writer.GetAutocommit() {
+			if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
+				return s.poisonWriterLocked(fmt.Errorf("rollback after compact failed: %v (orig: %v)", rbErr, execErr))
+			}
+		}
+		if errors.Is(execErr, sqlite3.INTERRUPT) && ctx.Err() != nil {
+			return fmt.Errorf("store: compact vacuum: %w (%w)", ctx.Err(), execErr)
+		}
+		return fmt.Errorf("store: compact vacuum: %w", execErr)
 	}
 	// After VACUUM, refresh our baseline data_version on the writer connection.
 	dv, err := queryPragmaInt64(s.writer, `PRAGMA data_version`)
 	if err != nil {
+		if isContextInterruptErr(err) {
+			return err
+		}
 		return s.poisonWriterLocked(err)
 	}
 	s.dataVer = dv
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.writer.SetInterrupt(ctx)
 	busy, err := checkpointWALTruncate(s.writer)
+	s.writer.SetInterrupt(context.Background())
 	if err != nil {
+		if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
+			return fmt.Errorf("store: compact checkpoint: %w (%w)", ctx.Err(), err)
+		}
 		return fmt.Errorf("store: compact checkpoint: %w", err)
 	}
 	if busy != 0 {

@@ -406,6 +406,12 @@ func (s *Store) tightenSidecarsIfNeededLocked() error {
 	return nil
 }
 
+func isContextInterruptErr(err error) bool {
+	return errors.Is(err, sqlite3.INTERRUPT) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
 func (s *Store) poisonWriterLocked(cause error) error {
 	s.poisoned.Store(true)
 	if s.writer != nil {
@@ -425,8 +431,15 @@ func (s *Store) checkDataVersionLocked() error {
 	if s.writer == nil {
 		return ErrStoreCorrupt
 	}
+	// Run internal PRAGMA data_version under a clean interrupt context so routine
+	// caller cancellation can never abort housekeeping and poison the store.
+	oldCtx := s.writer.SetInterrupt(context.Background())
 	dv, err := queryPragmaInt64(s.writer, `PRAGMA data_version`)
+	s.writer.SetInterrupt(oldCtx)
 	if err != nil {
+		if isContextInterruptErr(err) {
+			return err
+		}
 		return s.poisonWriterLocked(err)
 	}
 	if dv != s.dataVer {
@@ -456,6 +469,9 @@ func (s *Store) WithWriteTx(ctx context.Context, fn func(tx *Tx) error) error {
 	s.writerMu.Lock()
 	defer s.writerMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.closed.Load() {
 		return ErrStoreClosed
 	}
@@ -472,24 +488,62 @@ func (s *Store) WithWriteTx(ctx context.Context, fn func(tx *Tx) error) error {
 	oldCtx := s.writer.SetInterrupt(ctx)
 	defer func() {
 		if s.writer != nil {
-			s.writer.SetInterrupt(oldCtx)
+			s.writer.SetInterrupt(context.Background())
+			if !s.writer.GetAutocommit() {
+				if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
+					_ = s.poisonWriterLocked(fmt.Errorf("rollback in defer failed: %v", rbErr))
+				}
+			}
+			if s.writer != nil {
+				s.writer.SetInterrupt(oldCtx)
+			}
 		}
 	}()
 
 	if err := s.writer.Exec(`BEGIN IMMEDIATE`); err != nil {
+		s.writer.SetInterrupt(context.Background())
+		if !s.writer.GetAutocommit() {
+			if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
+				return s.poisonWriterLocked(fmt.Errorf("rollback after begin immediate failed: %v (orig: %v)", rbErr, err))
+			}
+		}
+		if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
+			return fmt.Errorf("store: begin immediate: %w (%w)", ctx.Err(), err)
+		}
 		return fmt.Errorf("store: begin immediate: %w", err)
 	}
 
 	// Re-check PRAGMA data_version inside BEGIN IMMEDIATE (after SQLite refreshes
-	// WAL index header) to catch external writes that raced right before BEGIN.
+	// WAL index header) under a clean interrupt context to catch external writes
+	// that raced right before BEGIN without letting caller cancellation poison s.
+	s.writer.SetInterrupt(context.Background())
 	if err := s.checkDataVersionLocked(); err != nil {
+		if s.writer != nil && !s.writer.GetAutocommit() {
+			_ = s.writer.Exec(`ROLLBACK`)
+		}
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		if !s.writer.GetAutocommit() {
+			if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
+				return s.poisonWriterLocked(fmt.Errorf("rollback after ctx cancel failed: %v (orig: %v)", rbErr, err))
+			}
+		}
+		return err
+	}
+	s.writer.SetInterrupt(ctx)
 
 	seq, err := bumpSeqCounter(s.writer)
 	if err != nil {
-		if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
-			return s.poisonWriterLocked(fmt.Errorf("rollback after seq bump failed: %v (orig: %v)", rbErr, err))
+		// Clear interrupt before rollback so cancelled ctx never aborts ROLLBACK.
+		s.writer.SetInterrupt(context.Background())
+		if !s.writer.GetAutocommit() {
+			if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
+				return s.poisonWriterLocked(fmt.Errorf("rollback after seq bump failed: %v (orig: %v)", rbErr, err))
+			}
+		}
+		if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
+			return fmt.Errorf("store: bump seq: %w (%w)", ctx.Err(), err)
 		}
 		return err
 	}

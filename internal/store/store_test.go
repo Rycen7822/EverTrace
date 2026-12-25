@@ -689,3 +689,227 @@ func TestStorePooledReadTxFTS5IntegrityCheckAfterWriterCommits(t *testing.T) {
 		}
 	})
 }
+
+func TestStoreCallerCancelNeverPoisonsWriter(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+
+	assertHealthy := func(t *testing.T, s *Store, tag string) {
+		t.Helper()
+		if s.Poisoned() {
+			t.Fatalf("%s: store was poisoned by routine caller cancellation", tag)
+		}
+		if err := s.WithWriteTx(bg, func(tx *Tx) error {
+			_, err := tx.UpsertSearchDoc(SearchDoc{
+				DocID:                "doc:health-" + tag,
+				RowVariant:           "object",
+				InstructionAuthority: "none",
+				Text:                 "health check write after " + tag,
+			})
+			return err
+		}); err != nil {
+			t.Fatalf("%s: follow-up WithWriteTx failed: %v", tag, err)
+		}
+		if err := s.WithReadTx(bg, func(rx *ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(`PRAGMA integrity_check`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			var rows []string
+			for stmt.Step() {
+				rows = append(rows, stmt.ColumnText(0))
+			}
+			if err := stmt.Err(); err != nil {
+				return err
+			}
+			if len(rows) != 1 || rows[0] != "ok" {
+				return fmt.Errorf("integrity_check = %v, want [ok]", rows)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("%s: follow-up WithReadTx integrity_check failed: %v", tag, err)
+		}
+	}
+
+	// 1. WithWriteTx: blocked on writerMu cancellation, mid-callback cancel, and tight-timeout sweep.
+	t.Run("with_write_tx", func(t *testing.T) {
+		s := openTestStore(t)
+
+		// 1a. Context expires while waiting on s.writerMu.Lock().
+		holderEntered := make(chan struct{})
+		releaseHolder := make(chan struct{})
+		holderDone := make(chan error, 1)
+		go func() {
+			holderDone <- s.WithWriteTx(bg, func(tx *Tx) error {
+				close(holderEntered)
+				<-releaseHolder
+				return nil
+			})
+		}()
+		<-holderEntered
+
+		waitCtx, waitCancel := context.WithTimeout(bg, 25*time.Millisecond)
+		defer waitCancel()
+		waitErrCh := make(chan error, 1)
+		go func() {
+			waitErrCh <- s.WithWriteTx(waitCtx, func(tx *Tx) error {
+				return errors.New("callback should not run after waitCtx expired")
+			})
+		}()
+		time.Sleep(50 * time.Millisecond)
+		close(releaseHolder)
+		if err := <-holderDone; err != nil {
+			t.Fatalf("holder WithWriteTx: %v", err)
+		}
+		if err := <-waitErrCh; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded after writerMu wait, got %v", err)
+		}
+		assertHealthy(t, s, "writetx-wait-mu")
+
+		// 1b. Explicit cancel inside fn(tx) during SQL query -> must roll back cleanly without poisoning.
+		cbCtx, cbCancel := context.WithCancel(bg)
+		cbErr := s.WithWriteTx(cbCtx, func(tx *Tx) error {
+			cbCancel()
+			return tx.Conn().Exec(`WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT sum(x) FROM cnt`)
+		})
+		if cbErr == nil || errors.Is(cbErr, ErrStoreCorrupt) {
+			t.Fatalf("expected non-corrupt interrupt error from cancelled fn(tx), got %v", cbErr)
+		}
+		assertHealthy(t, s, "writetx-mid-fn")
+
+		// 1c. Tight-timeout sweep hitting BEGIN IMMEDIATE / post-BEGIN data_version / bumpSeqCounter / fn / COMMIT.
+		var sawInterrupt int
+		for i := range 60 {
+			dur := time.Duration((i%20)+1) * 50 * time.Microsecond
+			cctx, cancel := context.WithTimeout(bg, dur)
+			err := s.WithWriteTx(cctx, func(tx *Tx) error {
+				_, err := tx.UpsertSearchDoc(SearchDoc{
+					DocID:                fmt.Sprintf("doc:cancel-wt-%02d", i),
+					RowVariant:           "object",
+					InstructionAuthority: "none",
+					Text:                 fmt.Sprintf("tight timeout write tx iteration %d payload", i),
+				})
+				return err
+			})
+			cancel()
+			if errors.Is(err, ErrStoreCorrupt) || s.Poisoned() {
+				t.Fatalf("iter %d (timeout %v): WithWriteTx poisoned store: err=%v poisoned=%v", i, dur, err, s.Poisoned())
+			}
+			if err != nil {
+				sawInterrupt++
+			}
+		}
+		if sawInterrupt == 0 {
+			t.Logf("note: tight-timeout WithWriteTx sweep completed all iterations before deadline")
+		}
+		assertHealthy(t, s, "writetx-sweep")
+	})
+
+	// 2. Optimize: blocked on writerMu cancellation + tight-timeout sweep.
+	t.Run("optimize", func(t *testing.T) {
+		s := openTestStore(t)
+		if err := s.WithWriteTx(bg, func(tx *Tx) error {
+			for i := range 80 {
+				if _, err := tx.UpsertSearchDoc(SearchDoc{
+					DocID:                fmt.Sprintf("doc:opt-seed-%03d", i),
+					RowVariant:           "object",
+					InstructionAuthority: "none",
+					Text:                 fmt.Sprintf("optimize fts corpus token%03d alpha beta gamma delta", i),
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed optimize corpus: %v", err)
+		}
+
+		for i := range 40 {
+			// Insert a fresh doc periodically so FTS5 optimize has segments to merge.
+			if i%5 == 0 {
+				if err := s.WithWriteTx(bg, func(tx *Tx) error {
+					_, err := tx.UpsertSearchDoc(SearchDoc{
+						DocID:                fmt.Sprintf("doc:opt-extra-%03d", i),
+						RowVariant:           "object",
+						InstructionAuthority: "none",
+						Text:                 fmt.Sprintf("extra segment merge doc%03d epsilon zeta", i),
+					})
+					return err
+				}); err != nil {
+					t.Fatalf("iter %d seed extra doc: %v", i, err)
+				}
+			}
+
+			dur := time.Duration((i%15)+1) * 100 * time.Microsecond
+			cctx, cancel := context.WithTimeout(bg, dur)
+			err := s.Optimize(cctx)
+			cancel()
+			if errors.Is(err, ErrStoreCorrupt) || s.Poisoned() {
+				t.Fatalf("iter %d (timeout %v): Optimize poisoned store: err=%v poisoned=%v", i, dur, err, s.Poisoned())
+			}
+		}
+		assertHealthy(t, s, "optimize-sweep")
+	})
+
+	// 3. Compact: blocked on fence.Lock() cancellation + tight-timeout VACUUM/checkpoint sweep.
+	t.Run("compact", func(t *testing.T) {
+		s := openTestStore(t)
+		if err := s.WithWriteTx(bg, func(tx *Tx) error {
+			for i := range 120 {
+				if _, err := tx.UpsertSearchDoc(SearchDoc{
+					DocID:                fmt.Sprintf("doc:cmp-seed-%03d", i),
+					RowVariant:           "object",
+					InstructionAuthority: "none",
+					Text:                 fmt.Sprintf("compact vacuum corpus document %03d alpha beta gamma delta epsilon", i),
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed compact corpus: %v", err)
+		}
+
+		// 3a. Context expires while waiting on fence.Lock() held by PinnedReadLease.
+		lease, err := s.AcquirePinnedReadLease(bg)
+		if err != nil {
+			t.Fatalf("AcquirePinnedReadLease: %v", err)
+		}
+		cctxWait, cancelWait := context.WithTimeout(bg, 25*time.Millisecond)
+		defer cancelWait()
+		compactWaitDone := make(chan error, 1)
+		go func() {
+			compactWaitDone <- s.Compact(cctxWait)
+		}()
+		time.Sleep(50 * time.Millisecond)
+		if err := lease.Release(); err != nil {
+			t.Fatalf("lease.Release: %v", err)
+		}
+		if err := <-compactWaitDone; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded after fence wait, got %v", err)
+		}
+		assertHealthy(t, s, "compact-wait-fence")
+
+		// 3b. Tight-timeout sweep across FTS optimize + VACUUM + data_version refresh + checkpoint.
+		var sawCompactInterrupt int
+		for i := range 30 {
+			dur := time.Duration((i%15)+1) * 500 * time.Microsecond
+			cctx, cancel := context.WithTimeout(bg, dur)
+			err := s.Compact(cctx)
+			cancel()
+			if errors.Is(err, ErrStoreCorrupt) || s.Poisoned() {
+				t.Fatalf("iter %d (timeout %v): Compact poisoned store: err=%v poisoned=%v", i, dur, err, s.Poisoned())
+			}
+			if err != nil {
+				sawCompactInterrupt++
+			}
+			// Verify immediately after EVERY cancelled/completed Compact that writer data_version
+			// stays consistent and subsequent WithWriteTx does NOT trigger false external-write poison!
+			assertHealthy(t, s, fmt.Sprintf("compact-iter-%02d", i))
+		}
+		if sawCompactInterrupt == 0 {
+			t.Logf("note: tight-timeout Compact sweep completed all iterations before deadline")
+		}
+	})
+}
