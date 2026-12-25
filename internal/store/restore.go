@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
@@ -67,8 +68,10 @@ type RestoreResult struct {
 //     live `keys/`), sanitizes runtime snapshot (clearing recall_cues), and merges
 //     CurrentLedger into the candidate DB — re-executing every hard object forget
 //     and repository scope purge so forgotten/purged data and vectors NEVER resurrect!
-//  5. Resets all `state='leased'` jobs to `'queued'` (preserving `attempt` and
-//     `backoff_until_us`) and transitions `delivery_state='claimed_for_boundary'`
+//  5. Finalizes the backup's own leased `quiesced_backup_create_v1` job to
+//     `'succeeded'` (with terminal audit and cleared lease/backoff), resets all
+//     remaining `state='leased'` jobs to `'queued'` (preserving `attempt` and
+//     `backoff_until_us`), and transitions `delivery_state='claimed_for_boundary'`
 //     recall needs to `'presentation_unknown'` (preserving `'emitted'` evidence).
 //  6. Atomically swaps `rename(active, rollback-<job_id>)` -> `rename(candidate, active)`,
 //     rebinds lock inode, fsyncs parent, verifies restored DB, and atomically swaps
@@ -210,10 +213,11 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 		return nil, fmt.Errorf("store: preserve live keys during restore: %w", err)
 	}
 
-	// Step 5: Open candidate DB, merge CurrentLedger (anti-resurrection!), reset
-	// leased jobs -> queued, transition claimed_for_boundary -> presentation_unknown.
+	// Step 5: Open candidate DB, merge CurrentLedger (anti-resurrection!), finalize
+	// the backup's own quiesced_backup_create_v1 job, reset remaining leased jobs
+	// -> queued, transition claimed_for_boundary -> presentation_unknown.
 	candDBPath := filepath.Join(candidateDir, storeSubdirName, dbFileName)
-	importedObjDels, importedPurges, resetJobs, downgradedRecall, err := prepareCandidateDB(candDBPath, ledger)
+	importedObjDels, importedPurges, resetJobs, downgradedRecall, err := prepareCandidateDB(candDBPath, ledger, manifest)
 	if err != nil {
 		return nil, fmt.Errorf("%w: prepare candidate DB: %v", ErrRestoreFailed, err)
 	}
@@ -355,7 +359,11 @@ func readLiveCurrentLedger(activeDir string) (*CurrentLedger, error) {
 	}, nil
 }
 
-func prepareCandidateDB(candDBPath string, ledger *CurrentLedger) (importedDels, importedPurges, resetJobs, downgradedRecall int, err error) {
+func prepareCandidateDB(
+	candDBPath string,
+	ledger *CurrentLedger,
+	manifest *BackupManifest,
+) (importedDels, importedPurges, resetJobs, downgradedRecall int, err error) {
 	conn, err := sqlite3.OpenFlags(candDBPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
 	if err != nil {
 		return 0, 0, 0, 0, err
@@ -508,7 +516,16 @@ func prepareCandidateDB(candDBPath string, ledger *CurrentLedger) (importedDels,
 		}
 	}
 
-	// Reset all Leased jobs -> Queued (preserving attempt & backoff_until_us!).
+	nowUS := time.Now().UnixMicro()
+
+	// Finalize the backup's own leased quiesced_backup_create_v1 job BEFORE
+	// resetting remaining leased jobs to queued so post-restore boots do not
+	// spuriously re-execute the already-completed backup.
+	if err := finalizeSelfBackupJob(conn, seq, nowUS, manifest); err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	// Reset all remaining Leased jobs -> Queued (preserving attempt & backoff_until_us!).
 	if err := execSQL(conn, `
 		UPDATE jobs
 		SET state = 'queued', lease_until_us = NULL, updated_seq = ?
@@ -522,7 +539,7 @@ func prepareCandidateDB(candDBPath string, ledger *CurrentLedger) (importedDels,
 	// RetrievalClaimed -> RetrievalUnknown across BOTH SQL columns AND payload_json
 	// (preserving active attempt/request IDs and already 'emitted'/'host_presented'
 	// evidence!), and append matching recall_ledger_events.
-	downgradedRecall, err = downgradeClaimedRecallNeeds(conn, seq, time.Now().UnixMicro())
+	downgradedRecall, err = downgradeClaimedRecallNeeds(conn, seq, nowUS)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
@@ -540,6 +557,50 @@ func prepareCandidateDB(candDBPath string, ledger *CurrentLedger) (importedDels,
 		_ = unix.Close(storeFD)
 	}
 	return importedDels, importedPurges, resetJobs, downgradedRecall, nil
+}
+
+const quiescedBackupCreateJobKind = "quiesced_backup_create_v1"
+
+type restoreJobTerminalAudit struct {
+	Outcome   string  `json:"outcome"`
+	Reason    string  `json:"reason"`
+	ResultRef *string `json:"result_ref,omitempty"`
+}
+
+// finalizeSelfBackupJob transitions the backup's own leased
+// quiesced_backup_create_v1 job to terminal succeeded before other leased jobs
+// are reset to queued. QuiesceForBackup snapshots store/evertrace.sqlite while
+// the backup job is still leased, so leaving it leased would cause RestoreOffline
+// to requeue it and re-run the backup on the next daemon boot.
+func finalizeSelfBackupJob(conn *sqlite3.Conn, seq, nowUS int64, manifest *BackupManifest) error {
+	if manifest == nil || manifest.JobID == "" {
+		return nil
+	}
+	backupJobID := manifest.JobID
+	termBytes, err := codec.MarshalCanonical(restoreJobTerminalAudit{
+		Outcome:   "succeeded",
+		Reason:    "completed",
+		ResultRef: &backupJobID,
+	})
+	if err != nil {
+		return err
+	}
+	completedAtUS := nowUS
+	if manifest.CreatedAtUS > 0 {
+		completedAtUS = manifest.CreatedAtUS
+	}
+	return execSQL(conn, `
+		UPDATE jobs
+		SET state = 'succeeded',
+		    lease_until_us = NULL,
+		    backoff_until_us = NULL,
+		    terminal_json = ?,
+		    occurred_at_us = MAX(occurred_at_us, ?),
+		    updated_seq = ?
+		WHERE kind = ?
+		  AND state = 'leased'
+		  AND (job_id = ? OR target_revision = ?)
+	`, string(termBytes), completedAtUS, seq, quiescedBackupCreateJobKind, backupJobID, backupJobID)
 }
 
 type restorePresentationAttemptEvent struct {
