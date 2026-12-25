@@ -589,6 +589,9 @@ func (s *Store) WithWriteTx(ctx context.Context, fn func(tx *Tx) error) error {
 				return s.poisonWriterLocked(fmt.Errorf("rollback failed: %v (orig: %v)", rbErr, fnErr))
 			}
 		}
+		if errors.Is(fnErr, sqlite3.INTERRUPT) && ctx.Err() != nil {
+			return fmt.Errorf("%w (%w)", ctx.Err(), fnErr)
+		}
 		return fnErr
 	}
 
@@ -709,6 +712,9 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) (retE
 	completed = true
 	if fnErr != nil && (errors.Is(fnErr, sqlite3.INTERRUPT) || ctx.Err() != nil) {
 		discard = true
+		if errors.Is(fnErr, sqlite3.INTERRUPT) && ctx.Err() != nil {
+			return fmt.Errorf("%w (%w)", ctx.Err(), fnErr)
+		}
 	}
 	return fnErr
 }
