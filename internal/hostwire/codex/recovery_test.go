@@ -471,3 +471,52 @@ func TestClassifyGitFlagAliasesWorktreeOptionsAndCleanPathspecs(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyExecWrappersFailClosedAsComplexShell(t *testing.T) {
+	base := codex.DestructiveCommandInput{
+		Args:         []string{"git", "reset", "--hard"},
+		Cwd:          "/repo",
+		WorktreeRoot: "/repo",
+	}
+	for _, prog := range []string{
+		"env",
+		"/usr/bin/env",
+		"sudo",
+		"/usr/bin/sudo",
+		"xargs",
+		"/usr/bin/xargs",
+		"nohup",
+		"/usr/bin/nohup",
+		"timeout",
+		"/usr/bin/timeout",
+		"nice",
+		"/usr/bin/nice",
+		"ionice",
+		"/usr/bin/ionice",
+		"stdbuf",
+		"/usr/bin/stdbuf",
+		"time",
+		"/usr/bin/time",
+	} {
+		in := base
+		in.Program = prog
+		res := codex.ClassifyDestructiveCommand(in)
+		if res.DetectionStatus != codex.DetectionUnknown || res.ReasonCode != "complex_shell" {
+			t.Errorf("ClassifyDestructiveCommand(program=%q) = %+v, want Unknown(complex_shell)", prog, res)
+		}
+		payload := `{"program":"` + prog + `","args":["git","reset","--hard"],"cwd":"/repo"}`
+		pre := codex.ClassifyCodexPretoolCandidate(payload, "/repo")
+		if pre.DetectionStatus != codex.DetectionUnknown || pre.ReasonCode != "complex_shell" {
+			t.Errorf("ClassifyCodexPretoolCandidate(program=%q) = %+v, want Unknown(complex_shell)", prog, pre)
+		}
+	}
+
+	// Non-wrapper benign program remains Unsupported.
+	in := base
+	in.Program = "/usr/bin/echo"
+	in.Args = []string{"hello"}
+	if res := codex.ClassifyDestructiveCommand(in); res.DetectionStatus != codex.DetectionUnsupported ||
+		res.ReasonCode != "unsupported_tool" {
+		t.Fatalf("echo = %+v, want Unsupported(unsupported_tool)", res)
+	}
+}

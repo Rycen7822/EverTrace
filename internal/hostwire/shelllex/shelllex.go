@@ -96,7 +96,8 @@ func SplitBashChain(command, observedCwd string) []Segment {
 		first := raw.tokens[0]
 		if first.hasUnquotedTilde ||
 			isEnvAssignment(first.text, first.unquotedEq) ||
-			isShellKeywordOrWrapper(first.text) {
+			isShellKeywordOrWrapper(first.text) ||
+			isExecWrapperBasename(baseName(first.text)) {
 			cwdKnown = false
 			out = append(out, Segment{
 				Kind:   SegmentComplexShell,
@@ -923,7 +924,17 @@ func isShellKeywordOrWrapper(word string) bool {
 	switch word {
 	case "if", "then", "else", "elif", "fi",
 		"for", "while", "until", "case", "esac", "do", "done",
-		"select", "function", "!", "eval", "exec", "env", "sudo", "xargs":
+		"select", "function", "!", "eval", "exec",
+		"command", "builtin", "pushd", "popd", "time", "source", ".":
+		return true
+	default:
+		return false
+	}
+}
+
+func isExecWrapperBasename(name string) bool {
+	switch name {
+	case "env", "sudo", "xargs", "nohup", "timeout", "nice", "ionice", "stdbuf", "time":
 		return true
 	default:
 		return false

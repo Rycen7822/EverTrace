@@ -384,3 +384,66 @@ func TestMixedRemoveTargetsAndDestructiveGitAliasesAndPathspecs(t *testing.T) {
 		}
 	}
 }
+
+func TestBuiltinAndAbsoluteExecWrapperComplexShellAndCWDInvalidation(t *testing.T) {
+	// R2-BUG-013: absolute/bare exec wrappers, execution builtins, and CWD-mutating
+	// builtins must emit SegmentComplexShell / Unknown(complex_shell) and invalidate CWD.
+	for _, cmd := range []string{
+		"/usr/bin/env git reset --hard",
+		"/usr/bin/sudo git reset --hard",
+		"/usr/bin/xargs rm",
+		"/usr/bin/nohup git reset --hard",
+		"/usr/bin/timeout 10 git reset --hard",
+		"/usr/bin/nice -n 10 git reset --hard",
+		"/usr/bin/ionice -c3 git reset --hard",
+		"/usr/bin/stdbuf -o0 git reset --hard",
+		"/usr/bin/time git reset --hard",
+		"command git reset --hard",
+		"builtin cd /wt-other && git reset --hard",
+		"command cd /wt-other && git reset --hard",
+		"pushd /wt-other && git reset --hard",
+		"popd && git reset --hard",
+		"nohup git reset --hard",
+		"timeout 10 git reset --hard",
+		"nice git reset --hard",
+		"ionice -c3 git reset --hard",
+		"stdbuf -o0 git reset --hard",
+		"time git reset --hard",
+		"source ./env.sh && git reset --hard",
+		". ./env.sh && git reset --hard",
+	} {
+		res := classify(cmd, tracked("/repo/a.txt"))
+		if res.DetectionStatus != codex.DetectionUnknown || res.ReasonCode != "complex_shell" {
+			t.Errorf("ClassifyBashCommand(%q) = %+v, want Unknown(complex_shell)", cmd, res)
+		}
+		pre := shelllex.ClassifyBashPretoolCommand("fp", cmd, "/repo", true, "/repo")
+		if pre.DetectionStatus != codex.DetectionUnknown || pre.ReasonCode != "complex_shell" {
+			t.Errorf("ClassifyBashPretoolCommand(%q) = %+v, want Unknown(complex_shell)", cmd, pre)
+		}
+	}
+
+	// CWD-mutating builtins must NOT mis-attribute subsequent destructive segments to /repo.
+	for _, cmd := range []string{
+		"command cd /wt-other && git reset --hard",
+		"builtin cd /wt-other && git reset --hard",
+		"pushd /wt-other && git reset --hard",
+		"popd && git reset --hard",
+		"command cd /wt-other && rm a.txt",
+	} {
+		if targets := shelllex.ExtractMatchedSegmentTargets(cmd, "/repo", []string{"/repo", "/wt-other"}); len(targets) != 0 {
+			t.Errorf("ExtractMatchedSegmentTargets(%q) = %v, want empty (unknown CWD)", cmd, targets)
+		}
+	}
+
+	// Safe controls: normal scripts (including ./path) and static cd remain unaffected.
+	for _, cmd := range []string{
+		"./scripts/build.sh",
+		"cargo test",
+		"echo hello",
+	} {
+		res := classify(cmd)
+		if res.DetectionStatus != codex.DetectionUnsupported {
+			t.Errorf("ClassifyBashCommand(%q) = %+v, want Unsupported", cmd, res)
+		}
+	}
+}

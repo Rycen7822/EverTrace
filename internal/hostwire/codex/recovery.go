@@ -135,7 +135,8 @@ func ClassifyDestructiveCommand(input DestructiveCommandInput) DestructiveClassi
 		return UnknownClassification(fp, "dynamic_wrapper")
 	}
 	switch program {
-	case "sh", "bash", "zsh", "fish", "cmd", "powershell":
+	case "sh", "bash", "zsh", "fish", "cmd", "powershell",
+		"env", "sudo", "xargs", "nohup", "timeout", "nice", "ionice", "stdbuf", "time":
 		return UnknownClassification(fp, "complex_shell")
 	case "git":
 		return classifyGit(input, fp)
