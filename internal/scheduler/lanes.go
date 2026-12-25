@@ -116,6 +116,17 @@ func SelectJobs(
 ) ([]ScheduledJob, error) {
 	optionalAllowed := capture == CaptureNormal && !ordinaryPending
 
+	maxGen := make(map[jobDedupKey]int64, len(jobs))
+	for _, job := range jobs {
+		if !IsExecutableJobKind(job.Kind) {
+			continue
+		}
+		key := jobDedupKey{kind: job.Kind, idempotencyKey: job.IdempotencyKey}
+		if prev, exists := maxGen[key]; !exists || job.TargetGeneration > prev {
+			maxGen[key] = job.TargetGeneration
+		}
+	}
+
 	active := make(map[jobDedupKey]store.Job, len(jobs))
 	for _, job := range jobs {
 		if job.State != "queued" {
@@ -124,10 +135,13 @@ func SelectJobs(
 		if !IsExecutableJobKind(job.Kind) {
 			continue
 		}
+		key := jobDedupKey{kind: job.Kind, idempotencyKey: job.IdempotencyKey}
+		if mg, exists := maxGen[key]; exists && job.TargetGeneration < mg {
+			continue
+		}
 		if IsSynthesisLLMJobKind(job.Kind) && job.BackoffUntilUS != nil && *job.BackoffUntilUS > nowUS {
 			continue
 		}
-		key := jobDedupKey{kind: job.Kind, idempotencyKey: job.IdempotencyKey}
 		if existing, exists := active[key]; exists {
 			if existing.TargetGeneration == job.TargetGeneration {
 				return nil, ErrStoreCorrupt

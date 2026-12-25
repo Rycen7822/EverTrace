@@ -366,6 +366,22 @@ func (s *Scheduler) ClaimJob(
 			if llmJob && live.BackoffUntilUS != nil && *live.BackoffUntilUS > nowUS {
 				return nil
 			}
+			superseded, err := hasNewerJobGeneration(tx.Conn(), *live)
+			if err != nil {
+				return err
+			}
+			if superseded {
+				ref := live.TargetRevision
+				termJSON := EncodeTerminalAudit("failed", "stale_generation", &ref)
+				stale := *live
+				stale.State = "failed"
+				stale.LeaseUntilUS = nil
+				stale.BackoffUntilUS = nil
+				stale.TerminalJSON = &termJSON
+				stale.OccurredAtUS = nowUS
+				stale.UpdatedSeq = tx.Seq()
+				return tx.UpsertJob(stale)
+			}
 			leased := *live
 			leased.State = "leased"
 			leased.Attempt = live.Attempt + 1
@@ -374,6 +390,9 @@ func (s *Scheduler) ClaimJob(
 			leased.OccurredAtUS = nowUS
 			leased.UpdatedSeq = tx.Seq()
 			if err := tx.UpsertJob(leased); err != nil {
+				return err
+			}
+			if err := supersedeOlderQueuedJobs(tx, leased, nowUS); err != nil {
 				return err
 			}
 			claimed = &leased
@@ -548,6 +567,7 @@ func (s *Scheduler) FinishJob(
 		if live.State != "leased" && live.State != "queued" {
 			return nil
 		}
+		wasLeased := live.State == "leased"
 		term := *live
 		term.State = state
 		term.LeaseUntilUS = nil
@@ -555,7 +575,13 @@ func (s *Scheduler) FinishJob(
 		term.TerminalJSON = &termJSON
 		term.OccurredAtUS = nowUS
 		term.UpdatedSeq = tx.Seq()
-		return tx.UpsertJob(term)
+		if err := tx.UpsertJob(term); err != nil {
+			return err
+		}
+		if wasLeased {
+			return supersedeOlderQueuedJobs(tx, term, nowUS)
+		}
+		return nil
 	})
 }
 
@@ -569,6 +595,13 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 		return false, nil
 	}
 	if job.Kind != JobKindObjectsProjection && job.ConfigHash != activeConfigHash {
+		return false, nil
+	}
+	superseded, err := hasNewerJobGeneration(rx.Conn(), job)
+	if err != nil {
+		return false, err
+	}
+	if superseded {
 		return false, nil
 	}
 
@@ -701,6 +734,13 @@ func retryFailedSegmentationJobs(
 			if !ok || audit.Reason != "source_unavailable" {
 				continue
 			}
+			superseded, err := hasNewerJobGeneration(tx.Conn(), j)
+			if err != nil {
+				return err
+			}
+			if superseded {
+				continue
+			}
 			retry := j
 			retry.State = "queued"
 			retry.Attempt++
@@ -717,6 +757,78 @@ func retryFailedSegmentationJobs(
 		return nil
 	})
 	return requeued, err
+}
+
+// hasNewerJobGeneration reports whether a strictly newer target_generation row
+// already exists for (job.Kind, job.IdempotencyKey), backed by covering index
+// idx_jobs_idem_gen (kind, idempotency_key, target_generation DESC).
+// Once a higher generation exists (queued, leased, succeeded, or failed), older
+// generations are permanently superseded while retries at the current generation
+// (==) and newer generations (>) remain eligible.
+func hasNewerJobGeneration(conn *sqlite3.Conn, job store.Job) (bool, error) {
+	stmt, _, err := conn.Prepare(`
+		SELECT 1
+		FROM jobs
+		WHERE kind = ?
+		  AND idempotency_key = ?
+		  AND target_generation > ?
+		LIMIT 1
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, job.Kind)
+	stmt.BindText(2, job.IdempotencyKey)
+	stmt.BindInt64(3, job.TargetGeneration)
+	found := stmt.Step()
+	return found, stmt.Err()
+}
+
+// supersedeOlderQueuedJobs atomically transitions any older queued rows for
+// (current.Kind, current.IdempotencyKey) with target_generation < current.TargetGeneration
+// to failed/stale_generation so they are never left queued or claimed later.
+func supersedeOlderQueuedJobs(tx *store.Tx, current store.Job, nowUS int64) error {
+	stmt, _, err := tx.Conn().Prepare(`
+		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
+		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
+		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
+		FROM jobs
+		WHERE kind = ?
+		  AND idempotency_key = ?
+		  AND target_generation < ?
+		  AND state = 'queued'
+	`)
+	if err != nil {
+		return err
+	}
+	stmt.BindText(1, current.Kind)
+	stmt.BindText(2, current.IdempotencyKey)
+	stmt.BindInt64(3, current.TargetGeneration)
+	var staleJobs []store.Job
+	for stmt.Step() {
+		staleJobs = append(staleJobs, scanJobRow(stmt))
+	}
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return stepErr
+	}
+
+	for _, stale := range staleJobs {
+		ref := stale.TargetRevision
+		termJSON := EncodeTerminalAudit("failed", "stale_generation", &ref)
+		stale.State = "failed"
+		stale.LeaseUntilUS = nil
+		stale.BackoffUntilUS = nil
+		stale.TerminalJSON = &termJSON
+		stale.OccurredAtUS = nowUS
+		stale.UpdatedSeq = tx.Seq()
+		if err := tx.UpsertJob(stale); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type storeDailyUsageSource struct {
