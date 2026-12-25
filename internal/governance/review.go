@@ -156,18 +156,6 @@ func revIsExplicitAddProposal(p model.RevisionProposal) bool {
 	return false
 }
 
-func revHasFailedJob(r store.Reader) (bool, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT 1 FROM jobs WHERE state = 'failed' LIMIT 1`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	if stmt.Step() {
-		return true, nil
-	}
-	return false, stmt.Err()
-}
-
 // --- Proposal Review, Recheck & Edit Preview ---
 
 // ProposalReviewQuery queries a single open or deferred proposal for human review.
