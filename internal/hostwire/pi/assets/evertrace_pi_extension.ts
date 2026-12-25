@@ -10,6 +10,7 @@ const EVERTRACE_TOOL = "mcp__evertrace__evertrace";
 const MAX_PAYLOAD_BYTES = 64 * 1024;
 const MAX_ACTIVE_BASH_BYTES = 256 * 1024;
 const MAX_TOOL_INPUT_BYTES = 16 * 1024;
+const MAX_HOOK_INPUT_BYTES = 1024 * 1024;
 const VALID_START_REASONS = new Set(["startup", "new", "resume", "fork", "reload"]);
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
@@ -69,10 +70,13 @@ function invokeHook(payload: unknown, timeoutMs: number): HookResult {
       ? { ok, out: parsed as Record<string, unknown> } : { ok: false, out: null };
   } catch { return { ok: false, out: null }; }
 }
+function hookSpecific(out: Record<string, unknown> | null): Record<string, unknown> | null {
+  const s = out?.hookSpecificOutput;
+  return s && typeof s === "object" && !Array.isArray(s) ? s as Record<string, unknown> : null;
+}
 function recoveryDecision(res: HookResult): { block: true; reason: string } | null {
-  const specific = res.out?.hookSpecificOutput;
-  if (specific && typeof specific === "object" && !Array.isArray(specific)) {
-    const rec = specific as Record<string, unknown>;
+  const rec = hookSpecific(res.out);
+  if (rec) {
     if (rec.permissionDecision === "deny") {
       const reason = typeof rec.permissionDecisionReason === "string" && rec.permissionDecisionReason
         ? rec.permissionDecisionReason : "Blocked by EverTrace recovery barrier";
@@ -138,10 +142,22 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
     if (toolName === EVERTRACE_TOOL) {
       if (!info || !toolCallId) return undefined;
       const envelope = { ...baseEvent(info, "PreToolUse"), turn_id: ensureTurnId(), tool_name: toolName, tool_use_id: toolCallId };
-      const { out } = invokeHook({ ...envelope, tool_input: event.input ?? {} }, 2000);
-      const specific = out?.hookSpecificOutput as Record<string, unknown> | undefined;
-      const bound = (specific?.updatedInput as Record<string, unknown> | undefined)?.workspace;
-      if (typeof bound === "string" && bound.startsWith("@bound:v1:")
+      let payload = "";
+      try { payload = JSON.stringify({ ...envelope, tool_input: event.input ?? {} }) ?? ""; } catch { payload = ""; }
+      if (!payload) return { block: true, reason: "Blocked by EverTrace: invalid tool input" };
+      const oversized = Buffer.byteLength(payload, "utf8") > MAX_HOOK_INPUT_BYTES;
+      const { ok, out } = invokeHook(payload, 2000);
+      const rec = hookSpecific(out);
+      if (rec?.permissionDecision === "deny") {
+        const reason = typeof rec.permissionDecisionReason === "string" && rec.permissionDecisionReason
+          ? rec.permissionDecisionReason : "Blocked by EverTrace";
+        return { block: true, reason };
+      }
+      if (oversized && !(ok && rec?.permissionDecision === "allow")) {
+        return { block: true, reason: "Blocked by EverTrace: hook input exceeded size limit." };
+      }
+      const bound = (rec?.updatedInput as Record<string, unknown> | undefined)?.workspace;
+      if (ok && typeof bound === "string" && bound.startsWith("@bound:v1:")
         && event.input && typeof event.input === "object" && !Array.isArray(event.input)) {
         (event.input as Record<string, unknown>).workspace = bound;
       }

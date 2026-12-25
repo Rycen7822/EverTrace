@@ -847,3 +847,133 @@ func TestHookNativeNodeJSPiExtensionEndToEndWithRealCompiledDaemon(t *testing.T)
 
 	hookBindAssertZeroSpoolAndCASFiles(t, env)
 }
+
+// Regression test for BUG-004: evertrace_pi_extension.ts must honor
+// permissionDecision=deny (and fail closed on >1 MiB oversized payloads) for
+// mcp__evertrace__evertrace tool_call events while keeping @bound:v1: rewrite
+// intact when allowed.
+func TestHookNativePiExtensionDeniesEvertraceMCPOnPermissionDecisionDenyAndOversized(t *testing.T) {
+	bins := testkit.BuildBinaries(t)
+	realHook := bins.Require(t, "evertrace-hook")
+	env := testkit.NewEnv(t)
+
+	ctxSpec := testkit.PiContextSpec{
+		Cwd:       env.Root,
+		SessionID: "sid-pi-mcp-deny",
+	}
+
+	// 1. Real Node.js extension + real compiled evertrace-hook on oversized (>1 MiB) MCP call
+	// MUST block regardless of RecoveryGate (Disabled or Active) and even on multi-MiB EPIPE stdin.
+	realRunner := testkit.NewPiExtensionRunner(t, realHook, env.SnapshotPath)
+	for _, tc := range []struct {
+		name     string
+		gate     hostwire.RecoveryGateMode
+		manifest string
+		padBytes int
+	}{
+		{"disabled_1MiB_plus", hostwire.RecoveryGateDisabled, "", hwcodex.MaxCaptureHookInput + 1024},
+		{"active_2MiB_epipe", hostwire.RecoveryGateActive, "native-hook-v1-generation-1", 2 * hwcodex.MaxCaptureHookInput},
+	} {
+		env.PublishSnapshot(t, testkit.SnapshotOptions{
+			Generation:                 1,
+			RecoveryGate:               tc.gate,
+			RecoveryAdapterManifestID:  tc.manifest,
+			RecoveryPreflightTimeoutMs: 500,
+			RecallCueGate:              hostwire.RecallCueGateDisabled,
+		})
+		res := realRunner.RunToolCall(t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-"+tc.name, map[string]any{
+			"action":    "search",
+			"workspace": "@active",
+			"input":     strings.Repeat("Z", tc.padBytes),
+			"refs":      []string{},
+		})
+		if !res.Blocked || !strings.Contains(res.Reason, "exceeded size limit") {
+			t.Fatalf("%s: expected oversized MCP call to be blocked with size limit reason, got %+v", tc.name, res)
+		}
+		if gotWS, _ := res.MutatedInput["workspace"].(string); gotWS != "@active" {
+			t.Fatalf("%s: denied MCP call must not mutate workspace, got %q", tc.name, gotWS)
+		}
+	}
+
+	// 2. Normal-sized MCP call with real evertrace-hook while daemon is offline (empty stdout)
+	// remains fail-open (not blocked, workspace unchanged).
+	offlineRes := realRunner.RunToolCall(t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-offline", map[string]any{
+		"action":    "search",
+		"workspace": "@active",
+		"input":     "needle",
+		"refs":      []string{},
+	})
+	if offlineRes.Blocked {
+		t.Fatalf("offline normal-sized MCP call unexpectedly blocked: %+v", offlineRes)
+	}
+	if gotWS, _ := offlineRes.MutatedInput["workspace"].(string); gotWS != "@active" {
+		t.Fatalf("offline normal-sized MCP call mutated workspace: %q", gotWS)
+	}
+
+	// 3. Explicit permissionDecision=deny (with and without reason, and even with updatedInput)
+	// MUST block and must NOT mutate workspace.
+	stubsDir := filepath.Join(env.Root, "stubs")
+	denyWithReason := testkit.WriteStubHookScript(t, stubsDir, "hook-mcp-deny-reason.sh",
+		"#!/bin/sh\nprintf '%s' '"+
+			`{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",`+
+			`"permissionDecisionReason":"Blocked by policy",`+
+			`"updatedInput":{"workspace":"@bound:v1:01234567890123456789012345678901"}}}`+
+			"'\nexit 0\n")
+	denyNoReason := testkit.WriteStubHookScript(t, stubsDir, "hook-mcp-deny-default.sh",
+		`#!/bin/sh
+printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"}}'
+exit 0
+`)
+	allowRewrite := testkit.WriteStubHookScript(t, stubsDir, "hook-mcp-allow-rewrite.sh",
+		"#!/bin/sh\nprintf '%s' '"+
+			`{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow",`+
+			`"updatedInput":{"workspace":"@bound:v1:01234567890123456789012345678901"}}}`+
+			"'\nexit 0\n")
+	missingHook := filepath.Join(stubsDir, "hook-missing.sh")
+
+	denyRes := testkit.NewPiExtensionRunner(t, denyWithReason, env.SnapshotPath).RunToolCall(
+		t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-deny-reason", map[string]any{
+			"action": "search", "workspace": "@active", "input": "needle", "refs": []string{},
+		},
+	)
+	if !denyRes.Blocked || denyRes.Reason != "Blocked by policy" {
+		t.Fatalf("expected deny with custom reason, got %+v", denyRes)
+	}
+	if gotWS, _ := denyRes.MutatedInput["workspace"].(string); gotWS != "@active" {
+		t.Fatalf("denied MCP call must not apply updatedInput.workspace, got %q", gotWS)
+	}
+
+	denyDefRes := testkit.NewPiExtensionRunner(t, denyNoReason, env.SnapshotPath).RunToolCall(
+		t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-deny-default", map[string]any{
+			"action": "search", "workspace": "@active", "input": "needle", "refs": []string{},
+		},
+	)
+	if !denyDefRes.Blocked || denyDefRes.Reason == "" {
+		t.Fatalf("expected deny with fallback reason, got %+v", denyDefRes)
+	}
+
+	// 4. Oversized (>1 MiB) MCP call still fails closed when hook executable is missing.
+	missingOverRes := testkit.NewPiExtensionRunner(t, missingHook, env.SnapshotPath).RunToolCall(
+		t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-missing-oversized", map[string]any{
+			"action": "search", "workspace": "@active", "input": strings.Repeat("Q", hwcodex.MaxCaptureHookInput+1024), "refs": []string{},
+		},
+	)
+	if !missingOverRes.Blocked || !strings.Contains(missingOverRes.Reason, "exceeded size limit") {
+		t.Fatalf("oversized MCP call with missing hook expected fail-closed block, got %+v", missingOverRes)
+	}
+
+	// 5. Allowed MCP call with updatedInput.workspace still rewrites workspace in-place.
+	allowRes := testkit.NewPiExtensionRunner(t, allowRewrite, env.SnapshotPath).RunToolCall(
+		t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-allow-rewrite", map[string]any{
+			"action": "search", "workspace": "@active", "input": "needle", "refs": []string{},
+		},
+	)
+	if allowRes.Blocked {
+		t.Fatalf("allowed MCP call unexpectedly blocked: %+v", allowRes)
+	}
+	if gotWS, _ := allowRes.MutatedInput["workspace"].(string); gotWS != "@bound:v1:01234567890123456789012345678901" {
+		t.Fatalf("expected allowed MCP call to rewrite workspace, got %q", gotWS)
+	}
+
+	hookBindAssertZeroSpoolAndCASFiles(t, env)
+}
