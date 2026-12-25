@@ -1839,7 +1839,7 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 
 		nowUS := s.revNowUS()
 		// When global_promotion.core_membership == full_auto on Global Core creation, enqueue core_automatic_v1 job.
-		if isCore && s.globalPromotion.CoreMembership == config.PromotionFullAuto &&
+		if isCore && s.liveGlobalPromotion().CoreMembership == config.PromotionFullAuto &&
 			payload.CoreMembership.Action == model.CoreActionCreate &&
 			payload.CoreMembership.ScopeIdentity.Kind == model.ScopeGlobal {
 			targetRev := sub.Proposal.ProposalRevisionID.String()
@@ -1859,7 +1859,7 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 				Priority:          0,
 				State:             "queued",
 				Attempt:           1,
-				ConfigHash:        s.configHash,
+				ConfigHash:        s.liveConfigHash(),
 				BudgetJSON:        string(budgetBytes),
 				OccurredAtUS:      nowUS,
 			}); err != nil {
