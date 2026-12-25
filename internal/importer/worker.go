@@ -292,6 +292,16 @@ func (w *ImportWorker) processOneJob(
 		_ = w.failJobTerminal(ctx, job, sourceKey, nil, "", "source_missing")
 		return 0, true, nil
 	}
+	if isSessionRevoked(*sess) {
+		w.clearSessionCaches(sourceKey)
+		_ = w.failJobTerminal(ctx, job, sourceKey, nil, "", "revoked")
+		return 0, true, nil
+	}
+	if sess.BodyState == BodyStateBlockedUnapproved || sess.BodyState == BodyStateBlockedScopeUnresolved {
+		w.clearSessionCaches(sourceKey)
+		_ = w.failJobTerminal(ctx, job, sourceKey, nil, "", "read_not_allowed")
+		return 0, true, nil
+	}
 
 	meta := decodeSessionMetadata(sess.MetadataJSON)
 	hostAdapter := w.deps.adapterForFormat(sess.SourceFormat)
@@ -498,47 +508,165 @@ func (w *ImportWorker) processOneJob(
 		return scanRes.consumed, false, mapConfinedErr(err)
 	}
 
-	// Single atomic SQLite write transaction: source_records + search_docs + work_bindings +
-	// source_watermarks + sessions.body_state + jobs.state!
-	var committedWM store.SourceWatermark
+	// Single atomic SQLite write transaction: re-read live session & job BEFORE
+	// committing any observations so concurrent RevokeAccess / purge / replacement
+	// aborts cleanly with zero observations written and zero session clobbering!
+	var (
+		committedWM store.SourceWatermark
+		aborted     bool
+		clearCaches bool
+	)
 	err = w.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		adv, err := w.deps.Ingest.CommitExternalBatch(ctx, tx, batch)
+		live, err := getLiveSessionTx(tx, sourceKey)
+		if err != nil {
+			return err
+		}
+		liveJob, err := getLiveJobTx(tx, job.JobID)
+		if err != nil {
+			return err
+		}
+		if liveJob != nil && isTerminalJobState(liveJob.State) {
+			aborted = true
+			clearCaches = true
+			return nil
+		}
+		if live == nil {
+			aborted = true
+			clearCaches = true
+			return failJobIfActiveTx(tx, job, "session_deleted")
+		}
+		if isSessionRevoked(*live) {
+			aborted = true
+			clearCaches = true
+			return failJobIfActiveTx(tx, job, "revoked")
+		}
+		if live.SourceMissing {
+			aborted = true
+			clearCaches = true
+			return failJobIfActiveTx(tx, job, "source_missing")
+		}
+		if live.SourceRevision != sess.SourceRevision || live.BodyState == BodyStateSourceReplaced {
+			aborted = true
+			clearCaches = true
+			return failJobIfActiveTx(tx, job, "source_replaced")
+		}
+		if live.BodyState == BodyStateBlockedUntrusted ||
+			live.BodyState == BodyStateBlockedUnapproved ||
+			live.BodyState == BodyStateBlockedScopeUnresolved {
+			aborted = true
+			clearCaches = true
+			return failJobIfActiveTx(tx, job, "read_not_allowed")
+		}
+		if live.WorkspaceResolutionKind == WorkspaceResolutionUnavailable || live.WorkspaceResolutionKind == WorkspaceResolutionAmbiguous {
+			aborted = true
+			clearCaches = true
+			return failJobIfActiveTx(tx, job, "scope_unresolved")
+		}
+
+		liveMeta := decodeSessionMetadata(live.MetadataJSON)
+		if purged, blocked, err := checkLiveSessionRepoBlockTx(tx, *live, liveMeta); err != nil {
+			return err
+		} else if blocked {
+			aborted = true
+			clearCaches = true
+			reason := "read_not_allowed"
+			live.BodyState = BodyStateBlockedUntrusted
+			if purged {
+				reason = "repository_purged"
+				live.BodyState = BodyStateBlockedUnapproved
+			}
+			liveMeta.BodyStateReason = reason
+			live.Revision++
+			live.MetadataJSON = encodeSessionMetadata(liveMeta)
+			live.UpdatedSeq = tx.Seq()
+			if err := tx.UpsertSession(*live); err != nil {
+				return err
+			}
+			return failJobIfActiveTx(tx, job, reason)
+		}
+
+		// Guard against a concurrent worker already advancing the watermark past our scan start.
+		liveWM, err := loadWatermarkForSession(tx.Conn(), *live)
+		if err != nil {
+			return err
+		}
+		switch chosen.kind {
+		case RangeWhole:
+			if liveWM != nil && liveWM.SourceSequence > chosen.start {
+				aborted = true
+				return nil
+			}
+		case RangeProspectiveSuffix:
+			if durableWatermarkEnd(liveWM, liveMeta) > chosen.start {
+				aborted = true
+				return nil
+			}
+		case RangeHistoricalPrefix:
+			if liveMeta.ProspectiveOrigin != nil && liveMeta.ProspectiveOrigin.RecordStart != nil {
+				if durablePrefixEnd(liveWM, *liveMeta.ProspectiveOrigin.RecordStart) > chosen.start {
+					aborted = true
+					return nil
+				}
+			}
+		}
+
+		txBatch := batch
+		txBatch.RepositoryID = live.ResolvedRepositoryID
+		txBatch.WorktreeID = live.ResolvedWorktreeID
+		if liveMeta.ProspectiveOrigin != nil && liveMeta.ProspectiveOrigin.RecordStart != nil && *liveMeta.ProspectiveOrigin.RecordStart > 0 {
+			f := *liveMeta.ProspectiveOrigin.RecordStart
+			txBatch.OriginFence = &f
+		} else {
+			txBatch.OriginFence = nil
+		}
+
+		adv, err := w.deps.Ingest.CommitExternalBatch(ctx, tx, txBatch)
 		if err != nil {
 			return err
 		}
 		committedWM = adv.Watermark
 
-		nextRanges := pendingImportRanges(*sess, meta, &committedWM, fileID.Size)
+		targetSize := fileID.Size
+		if live.FileSize > targetSize {
+			targetSize = live.FileSize
+		}
+		nextRanges := pendingImportRanges(*live, liveMeta, &committedWM, targetSize)
 		allComplete := len(nextRanges) == 0 && scanRes.pausedOversized == nil && scanRes.eofOversized == nil
 
-		sess.FileSize = fileID.Size
-		sess.FileMtimeUS = identityMtimeUS(*fileID)
-		sess.SourceFingerprint = cand.Fingerprint
-		sess.UpdatedAtUS = store.ComputeSessionUpdatedAtUS(sess.StartedAtUS, sess.EndedAtUS, sess.FileMtimeUS)
-		sess.Revision++
-
-		if allComplete {
-			sess.BodyState = BodyStateImported
-			meta.BodyStateReason = "completed"
-			job.State = "succeeded"
-			job.LeaseUntilUS = nil
-			term := fmt.Sprintf(`{"outcome":"succeeded","reason":"completed","result_ref":%q}`, job.IdempotencyKey)
-			job.TerminalJSON = &term
-		} else {
-			sess.BodyState = BodyStatePartial
-			meta.BodyStateReason = "budget_exhausted"
-			job.State = "queued"
-			job.LeaseUntilUS = nil
+		if fileID.Size >= live.FileSize {
+			live.FileSize = fileID.Size
+			live.FileMtimeUS = identityMtimeUS(*fileID)
+			live.SourceFingerprint = cand.Fingerprint
+			live.UpdatedAtUS = store.ComputeSessionUpdatedAtUS(live.StartedAtUS, live.EndedAtUS, live.FileMtimeUS)
 		}
-		job.TargetWatermark = committedWM.SourceSequence
-		job.UpdatedSeq = tx.Seq()
-		sess.MetadataJSON = encodeSessionMetadata(meta)
-		sess.UpdatedSeq = tx.Seq()
+		live.Revision++
 
-		if err := tx.UpsertSession(*sess); err != nil {
+		jobOut := job
+		if liveJob != nil {
+			jobOut = *liveJob
+		}
+		if allComplete {
+			live.BodyState = BodyStateImported
+			liveMeta.BodyStateReason = "completed"
+			jobOut.State = "succeeded"
+			jobOut.LeaseUntilUS = nil
+			term := fmt.Sprintf(`{"outcome":"succeeded","reason":"completed","result_ref":%q}`, jobOut.IdempotencyKey)
+			jobOut.TerminalJSON = &term
+		} else {
+			live.BodyState = BodyStatePartial
+			liveMeta.BodyStateReason = "budget_exhausted"
+			jobOut.State = "queued"
+			jobOut.LeaseUntilUS = nil
+		}
+		jobOut.TargetWatermark = committedWM.SourceSequence
+		jobOut.UpdatedSeq = tx.Seq()
+		live.MetadataJSON = encodeSessionMetadata(liveMeta)
+		live.UpdatedSeq = tx.Seq()
+
+		if err := tx.UpsertSession(*live); err != nil {
 			return err
 		}
-		return tx.UpsertJob(job)
+		return tx.UpsertJob(jobOut)
 	})
 	if err != nil {
 		if ingest.IsPurgeError(err) {
@@ -547,6 +675,12 @@ func (w *ImportWorker) processOneJob(
 			return scanRes.consumed, true, nil
 		}
 		return scanRes.consumed, false, err
+	}
+	if aborted {
+		if clearCaches {
+			w.clearSessionCaches(sourceKey)
+		}
+		return scanRes.consumed, true, nil
 	}
 
 	// Record Pi fork prefix progress after durable commit.
@@ -1087,32 +1221,42 @@ func (w *ImportWorker) markSourceReplaced(
 	ctx context.Context,
 	job store.Job,
 	sess store.Session,
-	meta SessionMetadataBlob,
+	_ SessionMetadataBlob,
 	id security.FileIdentity,
 ) error {
 	w.clearSessionCaches(sess.SourceKey)
 	fp := sessionSourceFingerprint(id)
-	sess.BodyState = BodyStateSourceReplaced
-	sess.SourceFingerprint = fp
-	sess.SourceRevision = fp
-	sess.FileSize = id.Size
-	sess.FileMtimeUS = identityMtimeUS(id)
-	sess.Revision++
-	meta.BodyStateReason = "source_replaced"
-	sess.MetadataJSON = encodeSessionMetadata(meta)
-
-	term := fmt.Sprintf(`{"outcome":"failed","reason":"source_replaced","result_ref":%q}`, job.IdempotencyKey)
-	job.State = "failed"
-	job.LeaseUntilUS = nil
-	job.TerminalJSON = &term
 
 	return w.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		sess.UpdatedSeq = tx.Seq()
-		job.UpdatedSeq = tx.Seq()
-		if err := tx.UpsertSession(sess); err != nil {
+		live, err := getLiveSessionTx(tx, sess.SourceKey)
+		if err != nil {
 			return err
 		}
-		return tx.UpsertJob(job)
+		if live == nil {
+			return failJobIfActiveTx(tx, job, "session_deleted")
+		}
+		if isSessionRevoked(*live) {
+			return failJobIfActiveTx(tx, job, "revoked")
+		}
+		if live.SourceRevision != sess.SourceRevision {
+			return failJobIfActiveTx(tx, job, "source_replaced")
+		}
+
+		liveMeta := decodeSessionMetadata(live.MetadataJSON)
+		live.BodyState = BodyStateSourceReplaced
+		live.SourceFingerprint = fp
+		live.SourceRevision = fp
+		live.FileSize = id.Size
+		live.FileMtimeUS = identityMtimeUS(id)
+		live.UpdatedAtUS = store.ComputeSessionUpdatedAtUS(live.StartedAtUS, live.EndedAtUS, live.FileMtimeUS)
+		live.Revision++
+		liveMeta.BodyStateReason = "source_replaced"
+		live.MetadataJSON = encodeSessionMetadata(liveMeta)
+		live.UpdatedSeq = tx.Seq()
+		if err := tx.UpsertSession(*live); err != nil {
+			return err
+		}
+		return failJobIfActiveTx(tx, job, "source_replaced")
 	})
 }
 
@@ -1124,24 +1268,30 @@ func (w *ImportWorker) failJobTerminal(
 	bodyState string,
 	reason string,
 ) error {
-	term := fmt.Sprintf(`{"outcome":"failed","reason":%q,"result_ref":%q}`, reason, job.IdempotencyKey)
-	job.State = "failed"
-	job.LeaseUntilUS = nil
-	job.TerminalJSON = &term
 	return w.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		failReason := reason
 		if sess != nil && bodyState != "" {
-			meta := decodeSessionMetadata(sess.MetadataJSON)
-			meta.BodyStateReason = reason
-			sess.BodyState = bodyState
-			sess.Revision++
-			sess.MetadataJSON = encodeSessionMetadata(meta)
-			sess.UpdatedSeq = tx.Seq()
-			if err := tx.UpsertSession(*sess); err != nil {
+			live, err := getLiveSessionTx(tx, sourceKey)
+			if err != nil {
 				return err
 			}
+			if live != nil {
+				if isSessionRevoked(*live) {
+					failReason = "revoked"
+				} else {
+					liveMeta := decodeSessionMetadata(live.MetadataJSON)
+					liveMeta.BodyStateReason = reason
+					live.BodyState = bodyState
+					live.Revision++
+					live.MetadataJSON = encodeSessionMetadata(liveMeta)
+					live.UpdatedSeq = tx.Seq()
+					if err := tx.UpsertSession(*live); err != nil {
+						return err
+					}
+				}
+			}
 		}
-		job.UpdatedSeq = tx.Seq()
-		return tx.UpsertJob(job)
+		return failJobIfActiveTx(tx, job, failReason)
 	})
 }
 
@@ -1149,28 +1299,80 @@ func (w *ImportWorker) completeSessionEmptyRange(
 	ctx context.Context,
 	job store.Job,
 	sess store.Session,
-	meta SessionMetadataBlob,
+	_ SessionMetadataBlob,
 	id security.FileIdentity,
 ) error {
-	sess.BodyState = BodyStateImported
-	sess.FileSize = id.Size
-	sess.FileMtimeUS = identityMtimeUS(id)
-	sess.Revision++
-	meta.BodyStateReason = "completed"
-	sess.MetadataJSON = encodeSessionMetadata(meta)
-
-	term := fmt.Sprintf(`{"outcome":"succeeded","reason":"completed","result_ref":%q}`, job.IdempotencyKey)
-	job.State = "succeeded"
-	job.LeaseUntilUS = nil
-	job.TerminalJSON = &term
-
 	return w.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		sess.UpdatedSeq = tx.Seq()
-		job.UpdatedSeq = tx.Seq()
-		if err := tx.UpsertSession(sess); err != nil {
+		live, err := getLiveSessionTx(tx, sess.SourceKey)
+		if err != nil {
 			return err
 		}
-		return tx.UpsertJob(job)
+		liveJob, err := getLiveJobTx(tx, job.JobID)
+		if err != nil {
+			return err
+		}
+		if liveJob != nil && isTerminalJobState(liveJob.State) {
+			return nil
+		}
+		if live == nil {
+			return failJobIfActiveTx(tx, job, "session_deleted")
+		}
+		if isSessionRevoked(*live) {
+			return failJobIfActiveTx(tx, job, "revoked")
+		}
+		if live.SourceMissing {
+			return failJobIfActiveTx(tx, job, "source_missing")
+		}
+		if live.SourceRevision != sess.SourceRevision || live.BodyState == BodyStateSourceReplaced {
+			return failJobIfActiveTx(tx, job, "source_replaced")
+		}
+		if live.BodyState == BodyStateBlockedUntrusted ||
+			live.BodyState == BodyStateBlockedUnapproved ||
+			live.BodyState == BodyStateBlockedScopeUnresolved {
+			return failJobIfActiveTx(tx, job, "read_not_allowed")
+		}
+		if live.WorkspaceResolutionKind == WorkspaceResolutionUnavailable || live.WorkspaceResolutionKind == WorkspaceResolutionAmbiguous {
+			return failJobIfActiveTx(tx, job, "scope_unresolved")
+		}
+
+		liveMeta := decodeSessionMetadata(live.MetadataJSON)
+		liveWM, err := loadWatermarkForSession(tx.Conn(), *live)
+		if err != nil {
+			return err
+		}
+		targetSize := id.Size
+		if live.FileSize > targetSize {
+			targetSize = live.FileSize
+		}
+		if len(pendingImportRanges(*live, liveMeta, liveWM, targetSize)) > 0 {
+			// File grew concurrently; leave job queued for next pass.
+			return nil
+		}
+
+		if id.Size >= live.FileSize {
+			live.FileSize = id.Size
+			live.FileMtimeUS = identityMtimeUS(id)
+			live.UpdatedAtUS = store.ComputeSessionUpdatedAtUS(live.StartedAtUS, live.EndedAtUS, live.FileMtimeUS)
+		}
+		live.BodyState = BodyStateImported
+		live.Revision++
+		liveMeta.BodyStateReason = "completed"
+		live.MetadataJSON = encodeSessionMetadata(liveMeta)
+		live.UpdatedSeq = tx.Seq()
+		if err := tx.UpsertSession(*live); err != nil {
+			return err
+		}
+
+		jobOut := job
+		if liveJob != nil {
+			jobOut = *liveJob
+		}
+		term := fmt.Sprintf(`{"outcome":"succeeded","reason":"completed","result_ref":%q}`, jobOut.IdempotencyKey)
+		jobOut.State = "succeeded"
+		jobOut.LeaseUntilUS = nil
+		jobOut.TerminalJSON = &term
+		jobOut.UpdatedSeq = tx.Seq()
+		return tx.UpsertJob(jobOut)
 	})
 }
 

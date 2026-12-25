@@ -271,106 +271,155 @@ func (a *Admin) queueOne(ctx context.Context, sourceKey string) (bool, error) {
 		}
 	}
 
-	approved := AccessDecisionApproved
-	sess.AccessDecision = &approved
-	sess.BodyState = BodyStateQueued
-	sess.Revision++
-	meta.BodyStateReason = "manual_queue"
-	sess.MetadataJSON = encodeSessionMetadata(meta)
-
 	nowUS := a.deps.nowUS()
+	didChange := false
 	err := a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		if disc != nil && disc.Resolution != nil {
 			if err := persistRepositoryResolution(tx, *disc.Resolution); err != nil {
 				return err
 			}
 		}
-		sess.UpdatedSeq = tx.Seq()
-		if err := tx.UpsertSession(*sess); err != nil {
+
+		// Re-read the live session row inside WithWriteTx to avoid clobbering
+		// concurrent metadata/file/revocation/purge transitions.
+		live, err := getLiveSessionTx(tx, sourceKey)
+		if err != nil {
 			return err
 		}
-		_, err := enqueueSessionImportJob(tx, sess.SourceKey, sess.SourceRevision, sess.FileSize, a.deps.ConfigHash, nowUS)
-		return err
+		if live == nil {
+			return store.ErrNotFound
+		}
+		if live.SourceMissing {
+			return ErrUnavailable
+		}
+
+		latestJob, err := tx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(sourceKey))
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if latestJob != nil && (latestJob.State == "queued" || latestJob.State == "leased") {
+			return nil
+		}
+
+		liveMeta := decodeSessionMetadata(live.MetadataJSON)
+		liveMeta.RepositoryReadRestrictions = mergeRepositoryReadRestrictions(liveMeta.RepositoryReadRestrictions, meta.RepositoryReadRestrictions)
+		if live.WorkspaceResolutionKind != WorkspaceResolutionNonRepository && disc != nil && disc.RepositoryID != nil {
+			live.WorkspaceResolutionKind = disc.Kind
+			live.ResolvedRepositoryID = disc.RepositoryID
+			live.ResolvedWorktreeID = disc.WorktreeID
+		}
+
+		liveWM, err := loadWatermarkForSession(tx.Conn(), *live)
+		if err != nil {
+			return err
+		}
+		if live.BodyState == BodyStateImported && isDurablyImportedThrough(liveMeta, liveWM, live.FileSize) {
+			return nil
+		}
+
+		if live.ResolvedRepositoryID != nil && *live.ResolvedRepositoryID != "" && isSessionRevoked(*live) {
+			return ErrUnavailable
+		}
+		if _, blocked, err := checkLiveSessionRepoBlockTx(tx, *live, liveMeta); err != nil {
+			return err
+		} else if blocked {
+			return ErrUnavailable
+		}
+
+		// Re-check ADR-0001 #2 against live prospective_origin state.
+		if liveMeta.ProspectiveOrigin != nil && liveMeta.ProspectiveOrigin.Closed {
+			isAgy := live.SourceFormat == "agy_transcript_jsonl_v1"
+			isNonRepo := live.WorkspaceResolutionKind == WorkspaceResolutionNonRepository
+			isAllowedAgyClosed := isAgy &&
+				live.WorkspaceResolutionKind == WorkspaceResolutionRepository &&
+				live.MetadataState == MetadataStateIndexed
+			if !isNonRepo && !isAllowedAgyClosed {
+				return ErrUnavailable
+			}
+		}
+
+		approved := AccessDecisionApproved
+		live.AccessDecision = &approved
+		live.BodyState = BodyStateQueued
+		live.Revision++
+		liveMeta.BodyStateReason = "manual_queue"
+		live.MetadataJSON = encodeSessionMetadata(liveMeta)
+		live.UpdatedSeq = tx.Seq()
+		if err := tx.UpsertSession(*live); err != nil {
+			return err
+		}
+		if _, err := enqueueSessionImportJob(tx, live.SourceKey, live.SourceRevision, live.FileSize, a.deps.ConfigHash, nowUS); err != nil {
+			return err
+		}
+		didChange = true
+		return nil
 	})
 	if err != nil {
 		return false, err
 	}
-	return true, nil
+	return didChange, nil
 }
 
 func (a *Admin) revokeOne(ctx context.Context, sourceKey string) (bool, error) {
-	var (
-		sess      *store.Session
-		hasWM     bool
-		activeJob bool
-	)
-	if err := a.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var err error
-		sess, err = loadSessionByKey(rx.Conn(), sourceKey)
+	didChange := false
+	err := a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		live, err := getLiveSessionTx(tx, sourceKey)
 		if err != nil {
 			return err
 		}
-		if sess == nil {
+		if live == nil {
 			return store.ErrNotFound
 		}
-		instID := derefStr(sess.SourceInstanceID)
+		instID := derefStr(live.SourceInstanceID)
 		if instID == "" {
-			instID = sess.SourceKey
+			instID = live.SourceKey
 		}
-		hasWM, err = hasAnyWatermark(rx.Conn(), instID)
+		hasWM, err := hasAnyWatermark(tx.Conn(), instID)
 		if err != nil {
 			return err
 		}
-		j, err := rx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(sourceKey))
-		if err != nil && err != store.ErrNotFound {
+		j, err := tx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(sourceKey))
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
-		if j != nil && (j.State == "queued" || j.State == "leased") {
-			activeJob = true
+		activeJob := j != nil && (j.State == "queued" || j.State == "leased")
+
+		meta := decodeSessionMetadata(live.MetadataJSON)
+		hasPriorAdmission := live.AccessDecision != nil || meta.ProspectiveOrigin != nil || hasWM
+		if !hasPriorAdmission {
+			return ErrUnavailable
 		}
+
+		alreadyRevoked := isSessionRevoked(*live) &&
+			live.BodyState == BodyStateBlockedUnapproved && !activeJob
+		if alreadyRevoked {
+			return nil
+		}
+
+		revoked := AccessDecisionRevoked
+		live.AccessDecision = &revoked
+		live.BodyState = normalizeRevokedBodyState(live.BodyState)
+		if meta.ProspectiveOrigin != nil {
+			meta.ProspectiveOrigin.Closed = true
+			live.ProspectiveOriginClosed = boolPtr(true)
+		}
+		meta.BodyStateReason = "revoked"
+		live.Revision++
+		live.MetadataJSON = encodeSessionMetadata(meta)
+		live.UpdatedSeq = tx.Seq()
+		if err := tx.UpsertSession(*live); err != nil {
+			return err
+		}
+		if _, err := failActiveSessionImportJobs(tx, live.SourceKey, "revoked"); err != nil {
+			return err
+		}
+		didChange = true
 		return nil
-	}); err != nil {
-		return false, err
-	}
-
-	meta := decodeSessionMetadata(sess.MetadataJSON)
-	hasPriorAdmission := sess.AccessDecision != nil || meta.ProspectiveOrigin != nil || hasWM
-	if !hasPriorAdmission {
-		return false, ErrUnavailable
-	}
-
-	alreadyRevoked := sess.AccessDecision != nil && *sess.AccessDecision == AccessDecisionRevoked &&
-		sess.BodyState == BodyStateBlockedUnapproved && !activeJob
-	if alreadyRevoked {
-		return false, nil
-	}
-
-	revoked := AccessDecisionRevoked
-	sess.AccessDecision = &revoked
-	switch sess.BodyState {
-	case BodyStateQueued, BodyStateImporting, BodyStateImported, BodyStatePartial, BodyStateNotImported:
-		sess.BodyState = BodyStateBlockedUnapproved
-	}
-	if meta.ProspectiveOrigin != nil {
-		meta.ProspectiveOrigin.Closed = true
-		sess.ProspectiveOriginClosed = boolPtr(true)
-	}
-	meta.BodyStateReason = "revoked"
-	sess.Revision++
-	sess.MetadataJSON = encodeSessionMetadata(meta)
-
-	err := a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		sess.UpdatedSeq = tx.Seq()
-		if err := tx.UpsertSession(*sess); err != nil {
-			return err
-		}
-		_, err := failActiveSessionImportJobs(tx, sess.SourceKey, "revoked")
-		return err
 	})
 	if err != nil {
 		return false, err
 	}
-	return true, nil
+	return didChange, nil
 }
 
 type adminAuditPayload struct {
