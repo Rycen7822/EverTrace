@@ -3,22 +3,27 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"evertrace/internal/codec"
+	"evertrace/internal/config"
 	"evertrace/internal/hostwire"
+	"evertrace/internal/importer"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/procedure"
@@ -1647,4 +1652,325 @@ func TestDaemonBrowseOnlyVerifyJournalAndZeroGoroutineLeak(t *testing.T) {
 	if after > baseline {
 		t.Fatalf("goroutine leak detected: baseline=%d after=%d", baseline, after)
 	}
+}
+
+func TestDaemonObserveCodexChildSessionWithAgentID(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	env := newTestDaemonEnv(t, "")
+	codexHome := filepath.Join(env.root, "codex")
+	sessDir := filepath.Join(codexHome, "sessions", "2026", "10", "17")
+	if err := os.MkdirAll(sessDir, 0o700); err != nil {
+		t.Fatalf("mkdir codex sessions: %v", err)
+	}
+	if err := os.Chmod(codexHome, 0o700); err != nil {
+		t.Fatalf("chmod codexHome: %v", err)
+	}
+
+	workspace := filepath.Join(env.root, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatalf("mkdir workspace: %v", err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", workspace}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-q", "-b", "main")
+	runGit("commit", "--allow-empty", "-qm", "source locator")
+	wsCanon, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(workspace): %v", err)
+	}
+	head := runGit("rev-parse", "HEAD")
+
+	// Mark workspace trusted in CODEX_HOME/config.toml so ObserveSource tracks prospectively.
+	trustTOML := fmt.Sprintf("[projects.%q]\ntrust_level = \"trusted\"\n", wsCanon)
+	if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(trustTOML), 0o600); err != nil {
+		t.Fatalf("write codex config.toml: %v", err)
+	}
+
+	origLookup := env.lookupEnv
+	env.lookupEnv = func(k string) (string, bool) {
+		if k == "CODEX_HOME" {
+			return codexHome, true
+		}
+		return origLookup(k)
+	}
+
+	d, _, _ := startTestDaemon(t, env, Options{})
+
+	rootThread := "019d0000-0000-7000-8000-0000000000c1"
+	childThread := "019d0000-0000-7000-8000-0000000000c2"
+	wrongThread := "019d0000-0000-7000-8000-0000000000c3"
+
+	rootTranscript := filepath.Join(sessDir, "rollout-2026-10-17T00-00-00-"+rootThread+".jsonl")
+	rootHeader := fmt.Sprintf(
+		`{"timestamp":"2026-10-17T00:00:00Z","type":"session_meta","payload":{"id":%q,"session_id":%q,"cwd":%q,"git":{"commit_hash":%q}}}`+"\n",
+		rootThread, rootThread, wsCanon, head,
+	)
+	if err := os.WriteFile(rootTranscript, []byte(rootHeader), 0o600); err != nil {
+		t.Fatalf("write root rollout: %v", err)
+	}
+
+	childTranscript := filepath.Join(sessDir, "rollout-2026-10-17T00-00-00-"+childThread+".jsonl")
+	childHeader := fmt.Sprintf(
+		`{"timestamp":"2026-10-17T00:00:00Z","type":"session_meta","payload":{"id":%q,"session_id":%q,"cwd":%q,"git":{"commit_hash":%q}}}`+"\n",
+		childThread, rootThread, wsCanon, head,
+	)
+	if err := os.WriteFile(childTranscript, []byte(childHeader), 0o600); err != nil {
+		t.Fatalf("write child rollout: %v", err)
+	}
+
+	hook, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientHook, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect hook: %v", err)
+	}
+	defer hook.Close()
+
+	// 1. Observe root thread (agent_id = nil).
+	rootResp, err := hook.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandObserveSessionSource,
+		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
+			SessionID:      rootThread,
+			TranscriptPath: rootTranscript,
+		},
+	})
+	if err != nil || rootResp.Kind != ipc.ResponseSessionSourceObserved || rootResp.SessionSourceObserved == nil || !rootResp.SessionSourceObserved.Changed {
+		t.Fatalf("root ObserveSessionSource: resp=%+v err=%v", rootResp, err)
+	}
+
+	// 2. Observe child thread (session_id = rootThread, agent_id = childThread).
+	childResp, err := hook.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandObserveSessionSource,
+		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
+			SessionID:      rootThread,
+			AgentID:        &childThread,
+			TranscriptPath: childTranscript,
+		},
+	})
+	if err != nil || childResp.Kind != ipc.ResponseSessionSourceObserved || childResp.SessionSourceObserved == nil || !childResp.SessionSourceObserved.Changed {
+		t.Fatalf("child ObserveSessionSource: resp=%+v err=%v", childResp, err)
+	}
+
+	// 3. Mismatched AgentID must still be rejected as invalid_input.
+	_, err = hook.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandObserveSessionSource,
+		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
+			SessionID:      rootThread,
+			AgentID:        &wrongThread,
+			TranscriptPath: childTranscript,
+		},
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorInvalidInput {
+		t.Fatalf("expected invalid_input for mismatched AgentID, got %v", err)
+	}
+
+	// 4. Verify both root and child sessions were persisted under their own thread IDs with prospective origins.
+	type checkCase struct {
+		thread     string
+		transcript string
+	}
+	for _, tc := range []checkCase{
+		{thread: rootThread, transcript: rootTranscript},
+		{thread: childThread, transcript: childTranscript},
+	} {
+		sourceKey := "session-rollout:" + tc.thread + ":" + tc.thread
+		var (
+			gotSessionID  string
+			gotSourcePath string
+			gotMetaJSON   string
+			found         bool
+		)
+		if err := d.Store().WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(`SELECT session_id, source_path, metadata_json FROM sessions WHERE source_key = ?`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			stmt.BindText(1, sourceKey)
+			if stmt.Step() {
+				found = true
+				gotSessionID = stmt.ColumnText(0)
+				gotSourcePath = stmt.ColumnText(1)
+				gotMetaJSON = stmt.ColumnText(2)
+			}
+			return stmt.Err()
+		}); err != nil {
+			t.Fatalf("query session %s: %v", sourceKey, err)
+		}
+		if !found {
+			t.Fatalf("expected session row for %s", sourceKey)
+		}
+		if gotSessionID != tc.thread {
+			t.Fatalf("session_id for %s = %q, want %q (must use filename/child thread, not root)", sourceKey, gotSessionID, tc.thread)
+		}
+		if filepath.Base(gotSourcePath) != filepath.Base(tc.transcript) {
+			t.Fatalf("source_path for %s = %q, want basename %q", sourceKey, gotSourcePath, filepath.Base(tc.transcript))
+		}
+		var meta importer.SessionMetadataBlob
+		if err := json.Unmarshal([]byte(gotMetaJSON), &meta); err != nil {
+			t.Fatalf("unmarshal metadata_json for %s: %v", sourceKey, err)
+		}
+		if meta.ProspectiveOrigin == nil || meta.ProspectiveOrigin.Closed || meta.ProspectiveOrigin.ObservedEnd != 0 || meta.ProspectiveOrigin.RecordStart == nil || *meta.ProspectiveOrigin.RecordStart != 0 {
+			t.Fatalf("unexpected prospective_origin for %s: %+v", sourceKey, meta.ProspectiveOrigin)
+		}
+	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestDaemonDynamicLogLevelAndDedupedConfigWatchRejection(t *testing.T) {
+	env := newTestDaemonEnv(t, "")
+	logBuf := &syncLogBuffer{}
+	d, _, _ := startTestDaemon(t, env, Options{
+		ConfigPollInterval: 40 * time.Millisecond,
+		LogWriter:          logBuf,
+	})
+
+	cli, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect cli: %v", err)
+	}
+	defer cli.Close()
+
+	renderConfig := func(level string) string {
+		return fmt.Sprintf("config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = %q\n", env.dataDir, level)
+	}
+
+	// 1. Dynamic log_level transitions via ConfigWrite: error -> info -> error.
+	//    Only the "info" write should emit "configuration result".
+	for _, level := range []string{"error", "info", "error"} {
+		readResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
+		if err != nil || readResp.ConfigDocument == nil {
+			t.Fatalf("ConfigRead (%s): resp=%+v err=%v", level, readResp, err)
+		}
+		writeResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{
+			Kind: ipc.CommandConfigWrite,
+			ConfigWrite: &ipc.ConfigWriteCommand{
+				Source:           renderConfig(level),
+				ExpectedFileHash: readResp.ConfigDocument.FileHash,
+			},
+		})
+		if err != nil || writeResp.ConfigReload == nil || writeResp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+			t.Fatalf("ConfigWrite (%s): resp=%+v err=%v", level, writeResp, err)
+		}
+	}
+	if got := strings.Count(logBuf.String(), "configuration result"); got != 1 {
+		t.Fatalf("configuration result log count = %d, want 1\nlogs:\n%s", got, logBuf.String())
+	}
+
+	// 2. Write invalid TOML, trigger ConfigReload while still at error level -> Rejected,
+	//    still suppressed at error level.
+	if err := os.WriteFile(env.configPath, []byte("invalid["), 0o600); err != nil {
+		t.Fatalf("write invalid config: %v", err)
+	}
+	rejResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
+	if err != nil || rejResp.ConfigReload == nil || rejResp.ConfigReload.Outcome != ipc.ConfigReloadRejected {
+		t.Fatalf("ConfigReload invalid: resp=%+v err=%v", rejResp, err)
+	}
+	if got := strings.Count(logBuf.String(), "configuration result"); got != 1 {
+		t.Fatalf("configuration result log count after error-level reload = %d, want 1\nlogs:\n%s", got, logBuf.String())
+	}
+
+	// 3. Restore valid config with log_level = "info" via ConfigReload -> Applied & observable.
+	if err := os.WriteFile(env.configPath, []byte(renderConfig("info")), 0o600); err != nil {
+		t.Fatalf("restore valid config: %v", err)
+	}
+	restoredResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
+	if err != nil || restoredResp.ConfigReload == nil || restoredResp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+		t.Fatalf("ConfigReload restore: resp=%+v err=%v", restoredResp, err)
+	}
+	if got := strings.Count(logBuf.String(), "configuration result"); got != 2 {
+		t.Fatalf("configuration result log count after info restore = %d, want 2\nlogs:\n%s", got, logBuf.String())
+	}
+
+	// 4. Write invalid TOML and verify background watcher logs "configuration watch rejected" ONCE,
+	//    even across multiple poll ticks and an mtime touch with identical invalid content.
+	if err := os.WriteFile(env.configPath, []byte("invalid["), 0o600); err != nil {
+		t.Fatalf("write invalid watched config: %v", err)
+	}
+	waitForCount := func(substr string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Count(logBuf.String(), substr) >= want {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %q count >= %d (got %d)\nlogs:\n%s",
+			substr, want, strings.Count(logBuf.String(), substr), logBuf.String())
+	}
+	waitForCount("configuration watch rejected", 1)
+
+	// Wait multiple poll intervals and also bump mtime on identical invalid content -> must stay deduped at 1.
+	time.Sleep(200 * time.Millisecond)
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(env.configPath, future, future); err != nil {
+		t.Fatalf("Chtimes invalid config: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := strings.Count(logBuf.String(), "configuration watch rejected"); got != 1 {
+		t.Fatalf("configuration watch rejected count = %d, want 1 (must dedupe until recovery)\nlogs:\n%s", got, logBuf.String())
+	}
+
+	// 5. Recover via watched on-disk valid config changing log_level -> "warn":
+	//    dynamic slog.LevelVar must update to Warn AND clear rejection dedupe state.
+	if err := os.WriteFile(env.configPath, []byte(renderConfig("warn")), 0o600); err != nil {
+		t.Fatalf("write warn recovery config: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if d.ConfigManager().Admit().Config().Runtime.LogLevel == config.LogLevelWarn && d.logLevel.Level() == slog.LevelWarn {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if d.logLevel.Level() != slog.LevelWarn {
+		t.Fatalf("dynamic slog.LevelVar = %v, want %v after watched reload", d.logLevel.Level(), slog.LevelWarn)
+	}
+	// At warn level, an explicit ConfigReload INFO "configuration result" must be suppressed.
+	if _, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload}); err != nil {
+		t.Fatalf("ConfigReload at warn level: %v", err)
+	}
+	if got := strings.Count(logBuf.String(), "configuration result"); got != 2 {
+		t.Fatalf("configuration result log count at warn level = %d, want 2\nlogs:\n%s", got, logBuf.String())
+	}
+
+	// 6. Breaking config.toml again AFTER recovery must log "configuration watch rejected" a second time.
+	if err := os.WriteFile(env.configPath, []byte("invalid["), 0o600); err != nil {
+		t.Fatalf("write second invalid watched config: %v", err)
+	}
+	waitForCount("configuration watch rejected", 2)
 }

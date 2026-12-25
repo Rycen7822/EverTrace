@@ -4,9 +4,12 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -144,6 +147,10 @@ type Daemon struct {
 	recoveryGateMu sync.RWMutex
 	recoveryPaused atomic.Bool
 
+	// Config watch rejection deduplication state (cleared on config recovery).
+	watchRejectMu      sync.Mutex
+	lastWatchRejectKey string
+
 	// Pre-registered OS signal channel.
 	sigCh      <-chan os.Signal
 	ownedSigCh chan os.Signal
@@ -208,7 +215,11 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	logLevel.Set(mapConfigLogLevel(initialCfg.Config().Runtime.LogLevel))
 	logger := opts.Logger
 	if logger == nil {
-		logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: logLevel}))
+		logWriter := opts.LogWriter
+		if logWriter == nil {
+			logWriter = os.Stderr
+		}
+		logger = slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{Level: logLevel}))
 	}
 
 	// Step 4: Enforce strict 0077 umask and resolve canonical data_dir.
@@ -590,14 +601,30 @@ loop:
 			if err != nil {
 				msg := err.Error()
 				if msg != lastWatchErr {
-					d.logger.Warn("config watch reload failed", "err", err)
+					d.logger.Warn("configuration watch failed", "err", err)
 					lastWatchErr = msg
 				}
 				continue
 			}
 			lastWatchErr = ""
-			if res != nil && res.Outcome == config.ReloadOutcomeApplied && d.scheduler != nil {
-				d.scheduler.WakeNow()
+			if res == nil {
+				continue
+			}
+			switch res.Outcome {
+			case config.ReloadOutcomeApplied:
+				d.clearWatchRejection()
+				d.syncLogLevel()
+				d.logger.Info("configuration watch applied")
+				if d.scheduler != nil {
+					d.scheduler.WakeNow()
+				}
+			case config.ReloadOutcomeRestartRequired:
+				d.clearWatchRejection()
+				d.logger.Info("configuration watch restart required")
+			case config.ReloadOutcomeRejected:
+				if d.logger.Enabled(runCtx, slog.LevelWarn) && d.shouldLogWatchRejection(configWatchRejectedKey(d.configPath)) {
+					d.logger.Warn("configuration watch rejected", "active_hash", hex.EncodeToString(res.ActiveHash[:]))
+				}
 			}
 		}
 	}
@@ -848,6 +875,52 @@ func (d *Daemon) applyLiveConfig(eff *config.EffectiveConfig) {
 	if d.mcpSvc != nil {
 		d.mcpSvc.UpdateConfig(cfg, eff.Hash())
 	}
+}
+
+func (d *Daemon) syncLogLevel() {
+	if d.logLevel == nil || d.cfgMgr == nil {
+		return
+	}
+	if eff := d.cfgMgr.Admit(); eff != nil {
+		d.logLevel.Set(mapConfigLogLevel(eff.Config().Runtime.LogLevel))
+	}
+}
+
+func (d *Daemon) shouldLogWatchRejection(key string) bool {
+	d.watchRejectMu.Lock()
+	defer d.watchRejectMu.Unlock()
+	if key == "" {
+		key = "rejected"
+	}
+	if d.lastWatchRejectKey == key {
+		return false
+	}
+	d.lastWatchRejectKey = key
+	return true
+}
+
+func (d *Daemon) clearWatchRejection() {
+	d.watchRejectMu.Lock()
+	d.lastWatchRejectKey = ""
+	d.watchRejectMu.Unlock()
+}
+
+func configWatchRejectedKey(cfgPath string) string {
+	f, err := os.OpenFile(cfgPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "rejected:unreadable"
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > config.MaxConfinedConfigBytes {
+		return "rejected:invalid_file"
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, config.MaxConfinedConfigBytes+1))
+	if err != nil || n > config.MaxConfinedConfigBytes {
+		return "rejected:unreadable"
+	}
+	return "rejected:" + hex.EncodeToString(h.Sum(nil))
 }
 
 type persistedConfigReloadPayload struct {
