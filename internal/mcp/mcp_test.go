@@ -1119,3 +1119,113 @@ func TestStdioMCPBatchWireErrorOnReturnKeepsConnectionAndConfirmsNext(t *testing
 		t.Fatalf("confirms = %+v", confirms)
 	}
 }
+
+func TestStdioMCPRejectsInvalidIDTypesAndPreservesStdoutPurity(t *testing.T) {
+	h := newMCPHarness(t)
+
+	initLine, err := codec.MarshalCanonical(jsonrpcInit("2025-11-25", "codex"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initializedLine, err := codec.MarshalCanonical(jsonrpcInitialized())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mix invalid id types (object, array, bools, non-finite number, raw CR inside
+	// object/array, invalid id combined with bad jsonrpc version) with valid id types
+	// (string with escaped CR/LF, unicode-escaped string, number with surrounding CR
+	// whitespace, negative/float/large numbers, null) plus a mixed batch.
+	lines := []string{
+		string(initLine),
+		string(initializedLine),
+		`{"jsonrpc":"2.0","id":{"bad":1},"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":[1,2],"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":false,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":1e309,"method":"ping"}`,
+		"{\"jsonrpc\":\"2.0\",\"id\":{\"a\":\r1},\"method\":\"ping\"}",
+		"{\"jsonrpc\":\"2.0\",\"id\":[1,\r2],\"method\":\"ping\"}",
+		`{"jsonrpc":"1.0","id":{"bad":1},"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":"a\r\nb","method":"ping"}`,
+		`{"jsonrpc":"2.0","id":"\u0061","method":"ping"}`,
+		"{\"jsonrpc\":\"2.0\",\"id\":\r42\r,\"method\":\"ping\"}",
+		`{"jsonrpc":"2.0","id":-7,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":1.5,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+		`[{"jsonrpc":"2.0","id":{"bad":1},"method":"ping"},` +
+			`{"jsonrpc":"2.0","id":[1,2],"method":"ping"},` +
+			`{"jsonrpc":"2.0","id":true,"method":"ping"},` +
+			`{"jsonrpc":"2.0","id":99,"method":"ping"}]`,
+	}
+	payload := strings.Join(lines, "\n") + "\n"
+
+	srv := mcp.NewServer(mcp.Options{
+		SocketPath:   filepath.Join(h.data, ipc.SocketRelPath),
+		ClientCwd:    h.root,
+		BuildVersion: buildinfo.Version,
+		FrameTimeout: 2 * time.Second,
+	})
+	defer srv.Close()
+	var stdout bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(payload), &stdout); err != nil {
+		t.Fatalf("Server.Serve: %v", err)
+	}
+
+	// Stdout purity: never emit raw '\r' anywhere, and every non-empty line must be
+	// a single self-contained valid JSON frame.
+	if bytes.ContainsRune(stdout.Bytes(), '\r') {
+		t.Fatalf("stdout contains raw CR byte: %q", stdout.String())
+	}
+
+	msgs := parseJSONLines(t, stdout.String())
+	// 1 init + 8 invalid id responses + 6 valid id responses + 1 batch = 16 lines.
+	if len(msgs) != 16 || bytes.Count(stdout.Bytes(), []byte{'\n'}) != 16 {
+		t.Fatalf("got %d stdout lines (%d LF), want 16:\n%s", len(msgs), bytes.Count(stdout.Bytes(), []byte{'\n'}), stdout.String())
+	}
+
+	// Indices 1..8 must all be -32600 "invalid request" with id: null (never echoing invalid id).
+	for i := 1; i <= 8; i++ {
+		m := asMap(t, msgs[i])
+		if _, hasResult := m["result"]; hasResult {
+			t.Fatalf("msg[%d] unexpectedly succeeded: %#v", i, m)
+		}
+		if m["id"] != nil {
+			t.Fatalf("msg[%d] id = %#v, want nil", i, m["id"])
+		}
+		errObj := asMap(t, m["error"])
+		if errObj["code"].(float64) != -32600 || errObj["message"] != "invalid request" {
+			t.Fatalf("msg[%d] error = %#v, want -32600 invalid request", i, errObj)
+		}
+	}
+
+	// Indices 9..14 must succeed and preserve the JSON-RPC id value.
+	wantValidIDs := []any{"a\r\nb", "a", float64(42), float64(-7), float64(1.5), nil}
+	for off, wantID := range wantValidIDs {
+		m := asMap(t, msgs[9+off])
+		if _, hasErr := m["error"]; hasErr {
+			t.Fatalf("valid msg[%d] unexpectedly errored: %#v", 9+off, m)
+		}
+		if m["id"] != wantID {
+			t.Fatalf("valid msg[%d] id = %#v (%T), want %#v (%T)", 9+off, m["id"], m["id"], wantID, wantID)
+		}
+		if _, hasResult := m["result"]; !hasResult {
+			t.Fatalf("valid msg[%d] missing result: %#v", 9+off, m)
+		}
+	}
+
+	// Index 15: mixed batch (3 invalid id items -> -32600 id:null; 1 valid id 99 -> result).
+	batch := asSlice(t, msgs[15])
+	if len(batch) != 4 {
+		t.Fatalf("batch len = %d, want 4: %#v", len(batch), batch)
+	}
+	for i := 0; i < 3; i++ {
+		item := asMap(t, batch[i])
+		if item["id"] != nil || asMap(t, item["error"])["code"].(float64) != -32600 {
+			t.Fatalf("batch[%d] = %#v, want -32600 with id:null", i, item)
+		}
+	}
+	if last := asMap(t, batch[3]); last["id"].(float64) != 99 || last["result"] == nil {
+		t.Fatalf("batch[3] = %#v, want id=99 result", last)
+	}
+}

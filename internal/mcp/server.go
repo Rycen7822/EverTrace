@@ -10,7 +10,9 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"io"
+	"math"
 	"os"
+	"strconv"
 	"time"
 	"unicode/utf8"
 
@@ -525,7 +527,7 @@ func (s *Server) handleToolsCall(
 	// Emit dual content[0].text + structuredContent from the exact same compact
 	// canonical JSON bytes so both representations are guaranteed byte-identical.
 	out.WriteString(`{"jsonrpc":"2.0","id":`)
-	out.Write(id)
+	writeCanonicalID(out, id)
 	out.WriteString(`,"result":{"content":[{"type":"text","text":`)
 	out.Write(textJSON)
 	out.WriteString(`}],"structuredContent":`)
@@ -632,6 +634,60 @@ func decodeJSONString(raw json.RawMessage) (string, bool) {
 	return s, true
 }
 
+// validateJSONRPCID strictly validates a JSON-RPC 2.0 request ID (JSON string,
+// finite JSON number, or JSON null) and returns its canonical single-line JSON
+// encoding guaranteed to contain no raw CR/LF or control bytes.
+func validateJSONRPCID(raw json.RawMessage) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !utf8.Valid(trimmed) {
+		return nil, false
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowInvalidUTF8(false))
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return nil, false
+	}
+	kind := tok.Kind()
+	var strVal string
+	if kind == '"' {
+		strVal = tok.String()
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	switch kind {
+	case 'n':
+		return rawNullID, true
+	case '"':
+		canon, err := codec.MarshalCanonical(strVal)
+		if err != nil || bytes.ContainsAny(canon, "\r\n") {
+			return nil, false
+		}
+		return json.RawMessage(canon), true
+	case '0':
+		for _, b := range trimmed {
+			if b <= 0x20 || b >= 0x7f {
+				return nil, false
+			}
+		}
+		f, err := strconv.ParseFloat(string(trimmed), 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		return append(json.RawMessage(nil), trimmed...), true
+	default:
+		return nil, false
+	}
+}
+
+func writeCanonicalID(out *bytes.Buffer, id json.RawMessage) {
+	canon, ok := validateJSONRPCID(id)
+	if !ok {
+		canon = rawNullID
+	}
+	out.Write(canon)
+}
+
 func parseJSONRPCEnvelope(kind jsontext.Kind, raw json.RawMessage) (method string, id json.RawMessage, hasID bool, ok bool) {
 	_, id, hasID, method, ok = parseJSONRPCObject(kind, raw)
 	return method, id, hasID, ok
@@ -647,7 +703,11 @@ func parseJSONRPCObject(kind jsontext.Kind, raw json.RawMessage) (fields map[str
 	}
 	idVal, idPresent := fields["id"]
 	if idPresent {
-		id = idVal
+		canonID, idOK := validateJSONRPCID(idVal)
+		if !idOK {
+			return nil, rawNullID, false, "", false
+		}
+		id = canonID
 		hasID = true
 	} else {
 		id = rawNullID
@@ -665,22 +725,19 @@ func parseJSONRPCObject(kind jsontext.Kind, raw json.RawMessage) (fields map[str
 
 func writeSuccessRaw(out *bytes.Buffer, id json.RawMessage, resultJSON []byte) {
 	out.WriteString(`{"jsonrpc":"2.0","id":`)
-	out.Write(id)
+	writeCanonicalID(out, id)
 	out.WriteString(`,"result":`)
 	out.Write(resultJSON)
 	out.WriteByte('}')
 }
 
 func writeErrorResponse(out *bytes.Buffer, id json.RawMessage, code int, message string) {
-	if len(id) == 0 {
-		id = rawNullID
-	}
 	msgBytes, err := codec.MarshalCanonical(message)
 	if err != nil {
 		msgBytes = []byte(`"internal error"`)
 	}
 	out.WriteString(`{"jsonrpc":"2.0","id":`)
-	out.Write(id)
+	writeCanonicalID(out, id)
 	out.WriteString(`,"error":{"code":`)
 	writeInt(out, code)
 	out.WriteString(`,"message":`)
