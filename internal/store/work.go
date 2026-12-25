@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"github.com/ncruces/go-sqlite3"
@@ -227,10 +228,343 @@ type SessionEpisodesPage struct {
 	PageBytes         int
 }
 
+const sessionEpisodeBaseWhere = `es.session_id = ? AND e.lifecycle_status <> 'superseded' AND (e.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))`
+
+type episodeSuppressionPayload struct {
+	SourceObservationRefs []string `json:"source_observation_refs"`
+}
+
+type digestDeltaRefs struct {
+	DirectRefs []string `json:"direct_refs"`
+}
+
+type digestSuppressionPayload struct {
+	EpisodeID          *string  `json:"episode_id"`
+	EpisodeRevisionID  *string  `json:"episode_revision_id"`
+	SelectedDirectRefs []string `json:"selected_direct_refs"`
+	Application        struct {
+		ProgressDelta []digestDeltaRefs `json:"progress_delta"`
+		DecisionDelta []digestDeltaRefs `json:"decision_delta"`
+		FailedRoutes  []digestDeltaRefs `json:"failed_routes"`
+		ResolvedItems []digestDeltaRefs `json:"resolved_items"`
+		OpenLoops     []digestDeltaRefs `json:"open_loops"`
+		OutcomeDelta  []digestDeltaRefs `json:"outcome_delta"`
+		Omissions     []digestDeltaRefs `json:"omissions"`
+	} `json:"application"`
+}
+
+type sessionEpisodeSuppression struct {
+	suppressedRefs    map[string]struct{} // source_observation_id, source_receipt_id, and ref_hash
+	suppressedObjects map[string]struct{} // directly suppressed work_episode / semantic_digest IDs or revision IDs
+}
+
+func (s *sessionEpisodeSuppression) empty() bool {
+	return s == nil || (len(s.suppressedRefs) == 0 && len(s.suppressedObjects) == 0)
+}
+
+func (s *sessionEpisodeSuppression) isRefSuppressed(ref string) bool {
+	if s == nil || ref == "" {
+		return false
+	}
+	_, ok := s.suppressedRefs[ref]
+	return ok
+}
+
+func (s *sessionEpisodeSuppression) isObjectSuppressed(ids ...string) bool {
+	if s == nil || len(s.suppressedObjects) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := s.suppressedObjects[id]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sessionEpisodeSuppression) isEpisodeSuppressed(ep WorkEpisode) bool {
+	if ep.LifecycleStatus == "superseded" {
+		return true
+	}
+	if s.empty() {
+		return false
+	}
+	if s.isObjectSuppressed(
+		ep.EpisodeID,
+		ep.RevisionID,
+		"work_episode:"+ep.RevisionID,
+		"work_episode:"+ep.EpisodeID,
+	) {
+		return true
+	}
+	if ep.PayloadJSON == "" || ep.PayloadJSON == "{}" {
+		return false
+	}
+	var payload episodeSuppressionPayload
+	if err := json.Unmarshal([]byte(ep.PayloadJSON), &payload); err != nil {
+		return true
+	}
+	for _, ref := range payload.SourceObservationRefs {
+		if s.isRefSuppressed(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *sessionEpisodeSuppression) isDigestSuppressed(d SemanticDigest) bool {
+	if d.Status == "rejected_invalid" {
+		return true
+	}
+	if s.empty() {
+		return false
+	}
+	if s.isObjectSuppressed(
+		d.SemanticDigestID,
+		"semantic_digest:"+d.SemanticDigestID,
+	) {
+		return true
+	}
+	if d.EpisodeID != nil && s.isObjectSuppressed(*d.EpisodeID, "work_episode:"+*d.EpisodeID) {
+		return true
+	}
+	if d.PayloadJSON == "" || d.PayloadJSON == "{}" {
+		return false
+	}
+	var payload digestSuppressionPayload
+	if err := json.Unmarshal([]byte(d.PayloadJSON), &payload); err != nil {
+		return true
+	}
+	if payload.EpisodeID != nil && s.isObjectSuppressed(*payload.EpisodeID, "work_episode:"+*payload.EpisodeID) {
+		return true
+	}
+	if payload.EpisodeRevisionID != nil && s.isObjectSuppressed(*payload.EpisodeRevisionID, "work_episode:"+*payload.EpisodeRevisionID) {
+		return true
+	}
+	for _, ref := range payload.SelectedDirectRefs {
+		if s.isRefSuppressed(ref) {
+			return true
+		}
+	}
+	for _, group := range [][]digestDeltaRefs{
+		payload.Application.ProgressDelta,
+		payload.Application.DecisionDelta,
+		payload.Application.FailedRoutes,
+		payload.Application.ResolvedItems,
+		payload.Application.OpenLoops,
+		payload.Application.OutcomeDelta,
+		payload.Application.Omissions,
+	} {
+		for _, item := range group {
+			for _, ref := range item.DirectRefs {
+				if s.isRefSuppressed(ref) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (r *ReadTx) loadSessionEpisodeSuppression() (*sessionEpisodeSuppression, error) {
+	stmt, _, err := r.conn.Prepare(`SELECT ref_hash, target_kind, target_id FROM suppression_hashes`)
+	if err != nil {
+		return nil, err
+	}
+	supp := &sessionEpisodeSuppression{}
+	hasHashes := false
+	for stmt.Step() {
+		if !hasHashes {
+			hasHashes = true
+			supp.suppressedRefs = make(map[string]struct{})
+			supp.suppressedObjects = make(map[string]struct{})
+		}
+		refHash := stmt.ColumnText(0)
+		targetKind := stmt.ColumnText(1)
+		targetID := stmt.ColumnText(2)
+		if refHash != "" {
+			supp.suppressedRefs[refHash] = struct{}{}
+			supp.suppressedObjects[refHash] = struct{}{}
+		}
+		if targetID != "" && (targetKind == "work_episode" || targetKind == "semantic_digest") {
+			supp.suppressedObjects[targetID] = struct{}{}
+		}
+	}
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return nil, stepErr
+	}
+	if !hasHashes {
+		return supp, nil
+	}
+
+	// Resolve every source_records observation & receipt whose suppression_ref_hash is suppressed.
+	// Explicit IS NOT NULL ensures SQLite uses partial index idx_source_records_suppression.
+	srStmt, _, err := r.conn.Prepare(`
+		SELECT sr.source_observation_id, sr.source_receipt_id
+		FROM suppression_hashes sh
+		JOIN source_records sr ON sr.suppression_ref_hash = sh.ref_hash
+		WHERE sr.suppression_ref_hash IS NOT NULL
+	`)
+	if err != nil {
+		return nil, err
+	}
+	for srStmt.Step() {
+		if obsID := srStmt.ColumnText(0); obsID != "" {
+			supp.suppressedRefs[obsID] = struct{}{}
+		}
+		if recID := srStmt.ColumnText(1); recID != "" {
+			supp.suppressedRefs[recID] = struct{}{}
+		}
+	}
+	stepErr = srStmt.Err()
+	srStmt.Close()
+	if stepErr != nil {
+		return nil, stepErr
+	}
+
+	// Resolve any work_episode / semantic_digest search_docs directly carrying a suppressed hash.
+	// Explicit IS NOT NULL ensures SQLite uses partial index idx_search_docs_supp.
+	sdStmt, _, err := r.conn.Prepare(`
+		SELECT sd.doc_id, sd.candidate_id, sd.source_ref
+		FROM suppression_hashes sh
+		JOIN search_docs sd ON sd.suppression_ref_hash = sh.ref_hash
+		WHERE sd.suppression_ref_hash IS NOT NULL
+		  AND sd.object_kind IN ('work_episode', 'semantic_digest')
+	`)
+	if err != nil {
+		return nil, err
+	}
+	for sdStmt.Step() {
+		if docID := sdStmt.ColumnText(0); docID != "" {
+			supp.suppressedObjects[docID] = struct{}{}
+		}
+		if candID := scanNullText(sdStmt, 1); candID != nil && *candID != "" {
+			supp.suppressedObjects[*candID] = struct{}{}
+		}
+		if srcRef := scanNullText(sdStmt, 2); srcRef != nil && *srcRef != "" {
+			supp.suppressedObjects[*srcRef] = struct{}{}
+		}
+	}
+	stepErr = sdStmt.Err()
+	sdStmt.Close()
+	if stepErr != nil {
+		return nil, stepErr
+	}
+
+	return supp, nil
+}
+
+// CountSessionEpisodes returns the exact count of visible work episodes for
+// sessionID, using the exact same scope-purge, lifecycle, and suppression_hashes
+// filters as ListSessionEpisodes so pagination totals never drift.
+func (r *ReadTx) CountSessionEpisodes(sessionID string) (int64, error) {
+	if sessionID == "" {
+		return 0, fmt.Errorf("%w: count_session_episodes requires session_id", ErrInvalidInput)
+	}
+	supp, err := r.loadSessionEpisodeSuppression()
+	if err != nil {
+		return 0, err
+	}
+	if supp.empty() {
+		return querySingleInt64(r.conn, `
+			SELECT COUNT(*)
+			FROM episode_sessions es
+			JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
+			WHERE `+sessionEpisodeBaseWhere, sessionID)
+	}
+	stmt, _, err := r.conn.Prepare(`
+		SELECT e.revision_id, e.episode_id, e.is_current, e.task_id, e.workstream_id, e.repository_id, e.worktree_id,
+		       e.lifecycle_status, e.boundary_status, e.source_watermark, e.semantic_watermark,
+		       e.has_open_loops, e.open_loop_count, e.actionable, e.started_at_us, e.ended_at_us,
+		       e.occurred_at_us, e.ingested_at_us, e.updated_seq, e.payload_json
+		FROM episode_sessions es
+		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
+		WHERE ` + sessionEpisodeBaseWhere)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, sessionID)
+	var total int64
+	for stmt.Step() {
+		ep := scanWorkEpisode(stmt)
+		if supp.isEpisodeSuppressed(ep) {
+			continue
+		}
+		total++
+	}
+	if err := stmt.Err(); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+func (r *ReadTx) collectVisibleSessionEpisodes(
+	q SessionEpisodesQuery,
+	supp *sessionEpisodeSuppression,
+	limit int,
+) ([]WorkEpisode, bool, error) {
+	dir := `DESC`
+	cmpOp := `<`
+	if !q.Descending {
+		dir = `ASC`
+		cmpOp = `>`
+	}
+
+	where := sessionEpisodeBaseWhere
+	args := []any{q.SessionID}
+	if q.After != nil {
+		where += fmt.Sprintf(` AND (es.source_watermark %s ? OR (es.source_watermark = ? AND es.episode_id %s ?))`, cmpOp, cmpOp)
+		args = append(args, q.After.SourceWatermark, q.After.SourceWatermark, q.After.EpisodeID)
+	}
+
+	stmt, _, err := r.conn.Prepare(fmt.Sprintf(`
+		SELECT e.revision_id, e.episode_id, e.is_current, e.task_id, e.workstream_id, e.repository_id, e.worktree_id,
+		       e.lifecycle_status, e.boundary_status, e.source_watermark, e.semantic_watermark,
+		       e.has_open_loops, e.open_loop_count, e.actionable, e.started_at_us, e.ended_at_us,
+		       e.occurred_at_us, e.ingested_at_us, e.updated_seq, e.payload_json
+		FROM episode_sessions es
+		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
+		WHERE %s
+		ORDER BY es.source_watermark %s, es.episode_id %s
+	`, where, dir, dir))
+	if err != nil {
+		return nil, false, err
+	}
+	defer stmt.Close()
+	if err := bindAnyArgs(stmt, args); err != nil {
+		return nil, false, err
+	}
+
+	candidates := make([]WorkEpisode, 0, min(limit, 64))
+	hasMore := false
+	for stmt.Step() {
+		ep := scanWorkEpisode(stmt)
+		if supp.isEpisodeSuppressed(ep) {
+			continue
+		}
+		if len(candidates) >= limit {
+			hasMore = true
+			break
+		}
+		candidates = append(candidates, ep)
+	}
+	if err := stmt.Err(); err != nil {
+		return nil, false, err
+	}
+	return candidates, hasMore, nil
+}
+
 // ListSessionEpisodes (Query #11): ordered by (source_watermark, episode_id)
 // DESC or ASC (`Descending` toggle), enforcing the 224 KiB page byte budget,
-// attaching per-episode digests in ASC watermark order and computing
-// pending_uncut_count excluding suppressed observations.
+// attaching per-episode digests in ASC watermark order, excluding suppressed
+// episodes/digests/legacy digests, and computing pending_uncut_count excluding
+// suppressed observations.
 func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPage, error) {
 	if q.SessionID == "" {
 		return nil, fmt.Errorf("%w: session_episodes requires session_id", ErrInvalidInput)
@@ -244,57 +578,20 @@ func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPa
 		maxBytes = SessionEpisodesMaxPageBytes
 	}
 
-	dir := `DESC`
-	cmpOp := `<`
-	if !q.Descending {
-		dir = `ASC`
-		cmpOp = `>`
-	}
-
-	where := `es.session_id = ? AND (e.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))`
-	args := []any{q.SessionID}
-	if q.After != nil {
-		where += fmt.Sprintf(` AND (es.source_watermark %s ? OR (es.source_watermark = ? AND es.episode_id %s ?))`, cmpOp, cmpOp)
-		args = append(args, q.After.SourceWatermark, q.After.SourceWatermark, q.After.EpisodeID)
-	}
-	args = append(args, int64(limit+1))
-
-	stmt, _, err := r.conn.Prepare(fmt.Sprintf(`
-		SELECT e.revision_id, e.episode_id, e.is_current, e.task_id, e.workstream_id, e.repository_id, e.worktree_id,
-		       e.lifecycle_status, e.boundary_status, e.source_watermark, e.semantic_watermark,
-		       e.has_open_loops, e.open_loop_count, e.actionable, e.started_at_us, e.ended_at_us,
-		       e.occurred_at_us, e.ingested_at_us, e.updated_seq, e.payload_json
-		FROM episode_sessions es
-		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
-		WHERE %s
-		ORDER BY es.source_watermark %s, es.episode_id %s
-		LIMIT ?
-	`, where, dir, dir))
+	supp, err := r.loadSessionEpisodeSuppression()
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, err
-	}
 
-	var candidates []WorkEpisode
-	for stmt.Step() {
-		candidates = append(candidates, scanWorkEpisode(stmt))
-	}
-	if err := stmt.Err(); err != nil {
+	candidates, hasMore, err := r.collectVisibleSessionEpisodes(q, supp, limit)
+	if err != nil {
 		return nil, err
-	}
-
-	hasMore := len(candidates) > limit
-	if hasMore {
-		candidates = candidates[:limit]
 	}
 
 	items := make([]SessionEpisodeCard, 0, len(candidates))
 	pageBytes := 0
 	for i, ep := range candidates {
-		digests, err := r.listEpisodeDigests(ep.EpisodeID)
+		digests, err := r.listEpisodeDigestsWithSuppression(ep.EpisodeID, supp)
 		if err != nil {
 			return nil, err
 		}
@@ -322,14 +619,18 @@ func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPa
 	// Legacy source-level digests (episode_id IS NULL) ordered by (from_watermark, semantic_digest_id) matching direction.
 	var legacyDigests []SemanticDigest
 	if q.SourceInstanceID != "" {
-		legacyDigests, err = r.listLegacySourceDigests(q.SourceInstanceID, q.Descending)
+		legacyDigests, err = r.listLegacySourceDigestsWithSuppression(q.SourceInstanceID, q.Descending, supp)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	// Pending uncut source records above max episode watermark for this session, excluding suppressed records.
-	maxWM, err := querySingleInt64(r.conn, `SELECT COALESCE(MAX(source_watermark), 0) FROM episode_sessions WHERE session_id = ?`, q.SessionID)
+	maxWM, err := querySingleInt64(r.conn, `
+		SELECT COALESCE(MAX(es.source_watermark), 0)
+		FROM episode_sessions es
+		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
+		WHERE `+sessionEpisodeBaseWhere, q.SessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -337,6 +638,9 @@ func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPa
 		SELECT COUNT(*) FROM source_records sr
 		WHERE sr.source_session_ref = ?
 		  AND sr.source_sequence > ?
+		  AND (sr.repository_id IS NULL OR NOT EXISTS (
+		      SELECT 1 FROM scope_purges sp WHERE sp.repository_id = sr.repository_id
+		  ))
 		  AND (sr.suppression_ref_hash IS NULL OR NOT EXISTS (
 		      SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = sr.suppression_ref_hash
 		  ))
@@ -356,13 +660,23 @@ func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPa
 }
 
 func (r *ReadTx) listEpisodeDigests(episodeID string) ([]SemanticDigest, error) {
+	supp, err := r.loadSessionEpisodeSuppression()
+	if err != nil {
+		return nil, err
+	}
+	return r.listEpisodeDigestsWithSuppression(episodeID, supp)
+}
+
+func (r *ReadTx) listEpisodeDigestsWithSuppression(episodeID string, supp *sessionEpisodeSuppression) ([]SemanticDigest, error) {
 	stmt, _, err := r.conn.Prepare(`
 		SELECT semantic_digest_id, episode_id, source_instance_id, status, trigger_kind,
 		       from_watermark, to_watermark, repository_id, worktree_id, task_id,
 		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM semantic_digests
-		WHERE episode_id = ?
-		ORDER BY from_watermark ASC, to_watermark ASC, semantic_digest_id ASC
+		FROM semantic_digests d
+		WHERE d.episode_id = ?
+		  AND d.status <> 'rejected_invalid'
+		  AND (d.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id))
+		ORDER BY d.from_watermark ASC, d.to_watermark ASC, d.semantic_digest_id ASC
 	`)
 	if err != nil {
 		return nil, err
@@ -371,12 +685,24 @@ func (r *ReadTx) listEpisodeDigests(episodeID string) ([]SemanticDigest, error) 
 	stmt.BindText(1, episodeID)
 	out := make([]SemanticDigest, 0)
 	for stmt.Step() {
-		out = append(out, scanSemanticDigest(stmt))
+		d := scanSemanticDigest(stmt)
+		if supp.isDigestSuppressed(d) {
+			continue
+		}
+		out = append(out, d)
 	}
 	return out, stmt.Err()
 }
 
 func (r *ReadTx) listLegacySourceDigests(sourceInstanceID string, descending bool) ([]SemanticDigest, error) {
+	supp, err := r.loadSessionEpisodeSuppression()
+	if err != nil {
+		return nil, err
+	}
+	return r.listLegacySourceDigestsWithSuppression(sourceInstanceID, descending, supp)
+}
+
+func (r *ReadTx) listLegacySourceDigestsWithSuppression(sourceInstanceID string, descending bool, supp *sessionEpisodeSuppression) ([]SemanticDigest, error) {
 	dir := `DESC`
 	if !descending {
 		dir = `ASC`
@@ -385,9 +711,11 @@ func (r *ReadTx) listLegacySourceDigests(sourceInstanceID string, descending boo
 		SELECT semantic_digest_id, episode_id, source_instance_id, status, trigger_kind,
 		       from_watermark, to_watermark, repository_id, worktree_id, task_id,
 		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM semantic_digests
-		WHERE source_instance_id = ? AND episode_id IS NULL
-		ORDER BY from_watermark %s, semantic_digest_id %s
+		FROM semantic_digests d
+		WHERE d.source_instance_id = ? AND d.episode_id IS NULL
+		  AND d.status <> 'rejected_invalid'
+		  AND (d.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id))
+		ORDER BY d.from_watermark %s, d.semantic_digest_id %s
 	`, dir, dir))
 	if err != nil {
 		return nil, err
@@ -396,7 +724,11 @@ func (r *ReadTx) listLegacySourceDigests(sourceInstanceID string, descending boo
 	stmt.BindText(1, sourceInstanceID)
 	out := make([]SemanticDigest, 0)
 	for stmt.Step() {
-		out = append(out, scanSemanticDigest(stmt))
+		d := scanSemanticDigest(stmt)
+		if supp.isDigestSuppressed(d) {
+			continue
+		}
+		out = append(out, d)
 	}
 	return out, stmt.Err()
 }

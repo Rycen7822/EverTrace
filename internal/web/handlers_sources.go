@@ -611,22 +611,11 @@ func buildSessionEpisodesItems(page *store.SessionEpisodesPage, startIndex int, 
 }
 
 func countSessionEpisodesTotal(rx *store.ReadTx, sessionID string) int {
-	stmt, _, err := rx.Conn().Prepare(`
-		SELECT COUNT(*)
-		FROM episode_sessions es
-		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
-		WHERE es.session_id = ?
-		  AND (e.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))
-	`)
+	n, err := rx.CountSessionEpisodes(sessionID)
 	if err != nil {
 		return 0
 	}
-	defer stmt.Close()
-	stmt.BindText(1, sessionID)
-	if stmt.Step() {
-		return int(stmt.ColumnInt64(0))
-	}
-	return 0
+	return int(n)
 }
 
 func buildSourceCatalogDetailData(
