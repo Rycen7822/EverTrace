@@ -841,12 +841,47 @@ func (d *revWorkAnnotationDecl) protectFields(key *security.DeviceKey) {
 	}
 }
 
+type revWorkAnnotationAuditPayload struct {
+	TaskID               string   `json:"task_id,omitempty"`
+	TaskRevisionID       string   `json:"task_revision_id"`
+	TaskGoal             string   `json:"task_goal,omitempty"`
+	WorkstreamID         string   `json:"workstream_id,omitempty"`
+	WorkstreamRevisionID string   `json:"workstream_revision_id,omitempty"`
+	WorkstreamPayload    string   `json:"workstream_payload,omitempty"`
+	ObservationID        string   `json:"observation_id"`
+	Outcome              string   `json:"outcome"`
+	MissingStream        []string `json:"missing_stream,omitempty"`
+	RequestDigest        string   `json:"request_digest,omitempty"`
+}
+
+func revBuildWorkAnnotationOutcome(saved revWorkAnnotationAuditPayload, auditID string) *MCPActionOutcome {
+	task := &store.Task{
+		TaskID:        saved.TaskID,
+		RevisionID:    saved.TaskRevisionID,
+		CanonicalGoal: saved.TaskGoal,
+	}
+	var ws *store.Workstream
+	if saved.WorkstreamID != "" {
+		ws = &store.Workstream{
+			WorkstreamID: saved.WorkstreamID,
+			RevisionID:   saved.WorkstreamRevisionID,
+			TaskID:       saved.TaskID,
+			PayloadJSON:  saved.WorkstreamPayload,
+		}
+	}
+	out := revWorkResultOutcome(task, ws, saved.MissingStream, saved.Outcome)
+	out.ObservationRef = saved.ObservationID
+	out.AuditRef = auditID
+	return out
+}
+
 func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddRequest) (*MCPActionOutcome, error) {
+	const workScope = "explicit_work_evidence"
 	invalidWA := func(reason string) *MCPActionOutcome {
-		return revMCPErrorOutcome("invalid_input", "explicit_work_evidence", reason)
+		return revMCPErrorOutcome("invalid_input", workScope, reason)
 	}
 	if !req.ExactClaim || req.SessionID == "" {
-		return revMCPErrorOutcome("scope_unresolved", "explicit_work_evidence", "scope_unresolved"), nil
+		return revMCPErrorOutcome("scope_unresolved", workScope, "scope_unresolved"), nil
 	}
 
 	var decl revWorkAnnotationDecl
@@ -876,13 +911,44 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 	}
 
 	protected := security.Protect([]byte(req.Input), s.deviceKey)
+	reqDigest, err := revAuthoringRequestDigest(struct {
+		Action       string                    `json:"action"`
+		SessionID    string                    `json:"session_id"`
+		RepositoryID *string                   `json:"repository_id"`
+		WorktreeID   *string                   `json:"worktree_id"`
+		Refs         codec.NonNilSlice[string] `json:"refs"`
+		Decl         revWorkAnnotationDecl     `json:"decl"`
+	}{
+		Action:       "work_annotation",
+		SessionID:    req.SessionID,
+		RepositoryID: revOptIDStr(req.RepositoryID),
+		WorktreeID:   revOptIDStr(req.WorktreeID),
+		Refs:         revNormalizeStrings(revProtectStrings(req.Refs, s.deviceKey)),
+		Decl:         decl,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	return s.revWithMCPActionTx(ctx, func(tx *store.Tx) (*MCPActionOutcome, error) {
-		// Validate submitted host-hook refs belong to this verified session.
-		roots, ok, err := revValidateWorkRootRefsTx(tx, req.SessionID, req.Refs)
+		// Enforce repository/worktree access gates on caller anchor before any state lookup or replay.
+		if ok, err := s.revCanAccessRepoWorktreeTx(
+			ctx, tx, revOptIDStr(req.RepositoryID), revOptIDStr(req.WorktreeID),
+		); err != nil {
+			return nil, err
+		} else if !ok {
+			return revMCPErrorOutcome("untrusted", workScope, "repository_read_restricted"), nil
+		}
+
+		// Validate submitted host-hook refs belong to this verified session and accessible repos/worktrees.
+		roots, rootStatus, err := s.revValidateWorkRootRefsTx(ctx, tx, req.SessionID, req.Refs)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
+		switch rootStatus {
+		case revWorkRootDenied:
+			return revMCPErrorOutcome("untrusted", workScope, "repository_read_restricted"), nil
+		case revWorkRootInvalid:
 			return invalidWA("source_refs_unavailable"), nil
 		}
 
@@ -890,6 +956,14 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 		if taskErr != nil && !errors.Is(taskErr, store.ErrNotFound) {
 			return nil, taskErr
 		}
+		if curTask != nil {
+			if ok, err := s.revCanAccessWorkTaskTx(ctx, tx, curTask); err != nil {
+				return nil, err
+			} else if !ok {
+				return revMCPErrorOutcome("scope_unresolved", workScope, "scope_unresolved"), nil
+			}
+		}
+
 		var curStream *store.Workstream
 		if decl.Workstream != nil {
 			if err := decl.Workstream.WorkstreamID.Validate(); err != nil {
@@ -899,6 +973,37 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return nil, err
 			}
+			if curStream != nil {
+				if ok, err := s.revCanAccessRepoWorktreeTx(ctx, tx, curStream.RepositoryID, curStream.WorktreeID); err != nil {
+					return nil, err
+				} else if !ok {
+					return revMCPErrorOutcome("scope_unresolved", workScope, "scope_unresolved"), nil
+				}
+			}
+		}
+		if decl.FromTaskID != nil {
+			if fromTask, fErr := tx.GetCurrentTask(decl.FromTaskID.String()); fErr == nil {
+				if ok, err := s.revCanAccessWorkTaskTx(ctx, tx, fromTask); err != nil {
+					return nil, err
+				} else if !ok {
+					return revMCPErrorOutcome("scope_unresolved", workScope, "scope_unresolved"), nil
+				}
+			} else if !errors.Is(fErr, store.ErrNotFound) {
+				return nil, fErr
+			}
+		}
+
+		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		} else if ev != nil {
+			var saved revWorkAnnotationAuditPayload
+			if ev.Action == "work_annotation" &&
+				codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved) == nil &&
+				saved.RequestDigest != "" && saved.RequestDigest == reqDigest {
+				replayed := revBuildWorkAnnotationOutcome(saved, ev.AuditID)
+				return nil, &revMCPNoopRollback{out: replayed}
+			}
+			return revMCPErrorOutcome("conflict", workScope, "idempotency_conflict"), nil
 		}
 
 		if decl.FromTaskID != nil && decl.Choice != revWorkChoiceContinue {
@@ -953,6 +1058,11 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 				parentWS, pErr := revGetCurrentWorkstream(tx, *wsDecl.ParentWorkstreamID)
 				if pErr != nil || parentWS.TaskID != targetTaskID {
 					return invalidWA("invalid_workstream_target"), nil
+				}
+				if ok, err := s.revCanAccessRepoWorktreeTx(ctx, tx, parentWS.RepositoryID, parentWS.WorktreeID); err != nil {
+					return nil, err
+				} else if !ok {
+					return revMCPErrorOutcome("scope_unresolved", workScope, "scope_unresolved"), nil
 				}
 			}
 			var prevRevStr string
@@ -1076,18 +1186,28 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 		if mutated {
 			outcomeLabel = "recorded_agent_claim"
 		}
-		auditID, _, err := revRecordAudit(tx, req.RequestID.String(), "mcp_client", "work_annotation", "task", savedTask.TaskID, nil, nowUS, map[string]any{
-			"task_revision_id": savedTask.RevisionID,
-			"observation_id":   obsID.String(),
-			"outcome":          outcomeLabel,
-		})
+		auditPayload := revWorkAnnotationAuditPayload{
+			TaskID:         savedTask.TaskID,
+			TaskRevisionID: savedTask.RevisionID,
+			TaskGoal:       savedTask.CanonicalGoal,
+			ObservationID:  obsID.String(),
+			Outcome:        outcomeLabel,
+			MissingStream:  slices.Clone(missingStream),
+			RequestDigest:  reqDigest,
+		}
+		if savedStream != nil {
+			auditPayload.WorkstreamID = savedStream.WorkstreamID
+			auditPayload.WorkstreamRevisionID = savedStream.RevisionID
+			auditPayload.WorkstreamPayload = savedStream.PayloadJSON
+		}
+		auditID, _, err := revRecordAudit(
+			tx, req.RequestID.String(), "mcp_client", "work_annotation",
+			"task", savedTask.TaskID, nil, nowUS, auditPayload,
+		)
 		if err != nil {
 			return nil, err
 		}
-		out := revWorkResultOutcome(&savedTask, savedStream, missingStream, outcomeLabel)
-		out.ObservationRef = obsID.String()
-		out.AuditRef = auditID
-		return out, nil
+		return revBuildWorkAnnotationOutcome(auditPayload, auditID), nil
 	})
 }
 
@@ -1158,19 +1278,200 @@ func revWorkstreamMatches(ws *store.Workstream, decl *revWorkstreamDecl) bool {
 		decl.PhaseContract != nil && saved.PhaseContract != nil && saved.PhaseContract.Equal(*decl.PhaseContract)
 }
 
-func revValidateWorkRootRefsTx(r store.Reader, sessionID string, refs []string) ([]string, bool, error) {
+type revWorkRootStatus uint8
+
+const (
+	revWorkRootOK revWorkRootStatus = iota
+	revWorkRootInvalid
+	revWorkRootDenied
+)
+
+func (s *ReviewService) revCanAccessRepoWorktreeTx(
+	ctx context.Context,
+	r store.Reader,
+	repoIDStr, wtIDStr *string,
+) (bool, error) {
+	var resolvedRepo *model.RepositoryID
+	if repoIDStr != nil && *repoIDStr != "" {
+		rid, err := model.ParseRepositoryID(*repoIDStr)
+		if err != nil {
+			return false, nil
+		}
+		ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(rid))
+		if err != nil || !ok {
+			return ok, err
+		}
+		resolvedRepo = &rid
+	}
+	if wtIDStr != nil && *wtIDStr != "" {
+		wid, err := model.ParseWorktreeID(*wtIDStr)
+		if err != nil {
+			return false, nil
+		}
+		if resolvedRepo != nil {
+			ok, err := s.revCanAccessScope(ctx, r, model.WorktreeScope(*resolvedRepo, wid))
+			if err != nil || !ok {
+				return ok, err
+			}
+		}
+		wtRepos, err := opsQueryStrings(
+			r.Conn(),
+			`SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`,
+			wid.String(),
+		)
+		if err != nil {
+			return false, err
+		}
+		if resolvedRepo == nil && len(wtRepos) == 0 {
+			return false, nil
+		}
+		for _, rs := range wtRepos {
+			rid, err := model.ParseRepositoryID(rs)
+			if err != nil {
+				return false, nil
+			}
+			if ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(rid)); err != nil || !ok {
+				return ok, err
+			}
+			if ok, err := s.revCanAccessScope(ctx, r, model.WorktreeScope(rid, wid)); err != nil || !ok {
+				return ok, err
+			}
+		}
+	}
+	return true, nil
+}
+
+func (s *ReviewService) revCanAccessWorkTaskTx(
+	ctx context.Context,
+	r store.Reader,
+	task *store.Task,
+) (bool, error) {
+	if task == nil {
+		return true, nil
+	}
+	tid, err := model.ParseTaskID(task.TaskID)
+	if err != nil {
+		return false, nil
+	}
+	if ok, err := s.revCanAccessScope(ctx, r, model.TaskScope(tid)); err != nil || !ok {
+		return ok, err
+	}
+
+	type repoWtPair struct {
+		repoID *string
+		wtID   *string
+	}
+	pairs, err := govQueryAll(r.Conn(), `
+		SELECT repository_id, worktree_id FROM workstreams WHERE task_id = ?
+		UNION
+		SELECT repository_id, worktree_id FROM work_episodes WHERE task_id = ?
+		UNION
+		SELECT repository_id, worktree_id FROM work_attempts WHERE task_id = ?
+		UNION
+		SELECT repository_id, worktree_id FROM work_bindings WHERE primary_task_id = ?
+	`, func(stmt *sqlite3.Stmt) (repoWtPair, error) {
+		return repoWtPair{
+			repoID: govNullText(stmt, 0),
+			wtID:   govNullText(stmt, 1),
+		}, nil
+	}, task.TaskID, task.TaskID, task.TaskID, task.TaskID)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range pairs {
+		if ok, err := s.revCanAccessRepoWorktreeTx(ctx, r, p.repoID, p.wtID); err != nil || !ok {
+			return ok, err
+		}
+	}
+
+	taskPayloads, err := opsQueryStrings(r.Conn(), `SELECT payload_json FROM tasks WHERE task_id = ?`, task.TaskID)
+	if err != nil {
+		return false, err
+	}
+	for _, raw := range taskPayloads {
+		var tp struct {
+			ScopeMemberships []struct {
+				RepositoryInstanceID *string  `json:"repository_instance_id"`
+				RepositoryID         *string  `json:"repository_id"`
+				WorktreeInstanceID   *string  `json:"worktree_instance_id"`
+				WorktreeID           *string  `json:"worktree_id"`
+				WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
+			} `json:"scope_memberships"`
+			RequestRootRefs []string `json:"request_root_refs"`
+		}
+		if json.Unmarshal([]byte(raw), &tp) != nil {
+			continue
+		}
+		for _, sm := range tp.ScopeMemberships {
+			repoID := sm.RepositoryInstanceID
+			if repoID == nil || *repoID == "" {
+				repoID = sm.RepositoryID
+			}
+			if ok, err := s.revCanAccessRepoWorktreeTx(ctx, r, repoID, sm.WorktreeInstanceID); err != nil || !ok {
+				return ok, err
+			}
+			if ok, err := s.revCanAccessRepoWorktreeTx(ctx, r, repoID, sm.WorktreeID); err != nil || !ok {
+				return ok, err
+			}
+			for _, wt := range sm.WorktreeInstanceIDs {
+				wtCopy := wt
+				if ok, err := s.revCanAccessRepoWorktreeTx(ctx, r, repoID, &wtCopy); err != nil || !ok {
+					return ok, err
+				}
+			}
+		}
+		for _, ref := range tp.RequestRootRefs {
+			row, rErr := govQueryRow(r.Conn(), `
+				SELECT repository_id, worktree_id
+				FROM source_records
+				WHERE (source_observation_id = ? OR source_receipt_id = ?)
+				  AND (suppression_ref_hash IS NULL OR NOT EXISTS (
+				      SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = suppression_ref_hash
+				  ))
+				LIMIT 1
+			`, func(stmt *sqlite3.Stmt) (repoWtPair, error) {
+				return repoWtPair{
+					repoID: govNullText(stmt, 0),
+					wtID:   govNullText(stmt, 1),
+				}, nil
+			}, ref, ref)
+			if errors.Is(rErr, store.ErrNotFound) {
+				return false, nil
+			}
+			if rErr != nil {
+				return false, rErr
+			}
+			if ok, err := s.revCanAccessRepoWorktreeTx(ctx, r, row.repoID, row.wtID); err != nil || !ok {
+				return ok, err
+			}
+		}
+	}
+	return true, nil
+}
+
+func (s *ReviewService) revValidateWorkRootRefsTx(
+	ctx context.Context,
+	r store.Reader,
+	sessionID string,
+	refs []string,
+) ([]string, revWorkRootStatus, error) {
 	type refRow struct {
 		obsID, sess string
 		srcKind     model.EvidenceSourceKind
 		obsRole     model.ObservationRole
+		repoID      *string
+		wtID        *string
 	}
 	roots := make([]string, 0, len(refs))
 	for _, ref := range refs {
 		row, err := govQueryRow(r.Conn(), `
-			SELECT source_observation_id, source_session_ref, source_kind, observation_role
+			SELECT source_observation_id, source_session_ref, source_kind,
+			       observation_role, repository_id, worktree_id
 			FROM source_records
 			WHERE (source_observation_id = ? OR source_receipt_id = ?)
-			  AND (suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = suppression_ref_hash))
+			  AND (suppression_ref_hash IS NULL OR NOT EXISTS (
+			      SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = suppression_ref_hash
+			  ))
 			LIMIT 1
 		`, func(stmt *sqlite3.Stmt) (refRow, error) {
 			return refRow{
@@ -1178,20 +1479,27 @@ func revValidateWorkRootRefsTx(r store.Reader, sessionID string, refs []string) 
 				sess:    stmt.ColumnText(1),
 				srcKind: model.EvidenceSourceKind(stmt.ColumnText(2)),
 				obsRole: model.ObservationRole(stmt.ColumnText(3)),
+				repoID:  govNullText(stmt, 4),
+				wtID:    govNullText(stmt, 5),
 			}, nil
 		}, ref, ref)
-		if err == store.ErrNotFound {
-			return nil, false, nil
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, revWorkRootInvalid, nil
 		}
 		if err != nil {
-			return nil, false, err
+			return nil, revWorkRootInvalid, err
 		}
 		if row.sess != sessionID || !row.srcKind.IsHostHook() || row.obsRole != model.ObservationRoleMessage {
-			return nil, false, nil
+			return nil, revWorkRootInvalid, nil
+		}
+		if ok, err := s.revCanAccessRepoWorktreeTx(ctx, r, row.repoID, row.wtID); err != nil {
+			return nil, revWorkRootInvalid, err
+		} else if !ok {
+			return nil, revWorkRootDenied, nil
 		}
 		roots = append(roots, row.obsID)
 	}
-	return revNormalizeStrings(roots), true, nil
+	return revNormalizeStrings(roots), revWorkRootOK, nil
 }
 
 func revWorkResultOutcome(task *store.Task, ws *store.Workstream, warnings []string, outcome string) *MCPActionOutcome {

@@ -2425,3 +2425,679 @@ func TestMCPOrganizeDeniedInvalidAndNoDeltaDoNotBumpSeqCounter(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPAddWorkAnnotationBlockedAndPurgedRepoDenied(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	repoDisabled := model.NewRepositoryID()
+	repoRevoked := model.NewRepositoryID()
+	repoPurged := model.NewRepositoryID()
+	wtDisabled := model.NewWorktreeID()
+	wtRevoked := model.NewWorktreeID()
+	wtPurged := model.NewWorktreeID()
+
+	obsUnbound := revTestObs(0xe2)
+	obsActive := revTestObs(0xe3)
+	obsDisabled := revTestObs(0xe4)
+	obsRevoked := revTestObs(0xe5)
+	obsPurged := revTestObs(0xe6)
+
+	taskByWS := model.NewTaskID()
+	taskByMembership := model.NewTaskID()
+	taskCompletedRevoked := model.NewTaskID()
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		nowUS := env.clock.Add(100)
+		for i, r := range []struct {
+			id       model.RepositoryID
+			wt       model.WorktreeID
+			disabled bool
+			revoked  bool
+			path     string
+		}{
+			{repoDisabled, wtDisabled, true, false, "/tmp/evertrace-wa-disabled"},
+			{repoRevoked, wtRevoked, false, true, "/tmp/evertrace-wa-revoked"},
+			{repoPurged, wtPurged, false, false, "/tmp/evertrace-wa-purged"},
+		} {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID:       r.id.String(),
+				RepositoryRevision: 1,
+				ObjectFormat:       "sha1",
+				CommonDirDev:       1,
+				CommonDirIno:       int64(300 + i),
+				CurrentPath:        r.path,
+				UserDisabled:       r.disabled,
+				TrustRevoked:       r.revoked,
+				RecordedAtUS:       nowUS,
+				PayloadJSON:        `{}`,
+			}); err != nil {
+				return err
+			}
+			if r.id != repoPurged {
+				p := r.path
+				if err := tx.UpsertWorktree(store.Worktree{
+					WorktreeID:       r.wt.String(),
+					WorktreeRevision: 1,
+					IsCurrent:        true,
+					RepositoryID:     r.id.String(),
+					Kind:             "main",
+					Lifecycle:        "active",
+					CurrentPath:      &p,
+					RecordedAtUS:     nowUS,
+					PayloadJSON:      `{}`,
+				}); err != nil {
+					return err
+				}
+			}
+		}
+
+		seedObs := func(id model.SourceObservationID, tag string, repoID *model.RepositoryID) error {
+			txt := "prompt " + tag
+			return tx.UpsertSourceRecord(store.SourceRecord{
+				SourceObservationID:  id.String(),
+				SourceReceiptID:      "sr:" + model.NewRevisionID().String(),
+				SourceInstanceID:     "src:wa-" + tag,
+				SourceRevision:       "rev:1",
+				SourceRecordIdentity: "rec:wa-" + tag,
+				SourceSessionRef:     "sess-wa-acl",
+				SourceKind:           string(model.EvidenceSourceCodexHook),
+				ObservationRole:      string(model.ObservationRoleMessage),
+				ArchiveMode:          "exact",
+				SourceSequence:       1,
+				CasRef:               "inline:" + tag,
+				ProtectedLength:      int64(len(txt)),
+				OriginalLength:       int64(len(txt)),
+				EventTimeUS:          nowUS,
+				RecordedAtUS:         nowUS,
+				RepositoryID:         revOptIDStr(repoID),
+				SurfaceText:          &txt,
+				ReceiptJSON:          `{}`,
+				ObservationJSON:      `{"text":"prompt"}`,
+			})
+		}
+		if err := seedObs(obsUnbound, "unbound", nil); err != nil {
+			return err
+		}
+		if err := seedObs(obsActive, "active", &env.repoID); err != nil {
+			return err
+		}
+		if err := seedObs(obsDisabled, "disabled", &repoDisabled); err != nil {
+			return err
+		}
+		if err := seedObs(obsRevoked, "revoked", &repoRevoked); err != nil {
+			return err
+		}
+		if err := seedObs(obsPurged, "purged", &repoPurged); err != nil {
+			return err
+		}
+
+		// Task linked via workstream to disabled repo.
+		if err := tx.UpsertTask(store.Task{
+			RevisionID:    model.NewRevisionID().String(),
+			TaskID:        taskByWS.String(),
+			IsCurrent:     true,
+			Lifecycle:     "active",
+			CanonicalGoal: "Old disabled goal",
+			CreatedAtUS:   nowUS,
+			OccurredAtUS:  nowUS,
+			IngestedAtUS:  nowUS,
+			PayloadJSON:   `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkstream(store.Workstream{
+			RevisionID:   model.NewRevisionID().String(),
+			WorkstreamID: model.NewWorkstreamID().String(),
+			IsCurrent:    true,
+			TaskID:       taskByWS.String(),
+			RepositoryID: revStrPtr(repoDisabled.String()),
+			Status:       "active",
+			PayloadJSON:  `{}`,
+		}); err != nil {
+			return err
+		}
+
+		// Task linked via payload_json.scope_memberships to purged repo.
+		memBytes, _ := codec.MarshalCanonical(map[string]any{
+			"scope_memberships": []map[string]any{
+				{"repository_instance_id": repoPurged.String()},
+			},
+		})
+		if err := tx.UpsertTask(store.Task{
+			RevisionID:    model.NewRevisionID().String(),
+			TaskID:        taskByMembership.String(),
+			IsCurrent:     true,
+			Lifecycle:     "active",
+			CanonicalGoal: "Purged membership task",
+			CreatedAtUS:   nowUS,
+			OccurredAtUS:  nowUS,
+			IngestedAtUS:  nowUS,
+			PayloadJSON:   string(memBytes),
+		}); err != nil {
+			return err
+		}
+
+		// Completed continuation source task linked via scope_memberships to revoked repo.
+		revBytes, _ := codec.MarshalCanonical(map[string]any{
+			"scope_memberships": []map[string]any{
+				{"repository_instance_id": repoRevoked.String()},
+			},
+		})
+		if err := tx.UpsertTask(store.Task{
+			RevisionID:    model.NewRevisionID().String(),
+			TaskID:        taskCompletedRevoked.String(),
+			IsCurrent:     true,
+			Lifecycle:     "completed",
+			CanonicalGoal: "Closed revoked goal",
+			CreatedAtUS:   nowUS,
+			OccurredAtUS:  nowUS,
+			IngestedAtUS:  nowUS,
+			PayloadJSON:   string(revBytes),
+		}); err != nil {
+			return err
+		}
+
+		return opsExecSQL(tx.Conn(), `
+			INSERT INTO scope_purges (
+				repository_id, repository_revision, stage, confirmation_frontier,
+				deletion_generation, next_ordinal, purge_job_id, terminal_audit_ref,
+				recorded_at_us, updated_seq, payload_json
+			) VALUES (?, 1, 'purged', ?, 1, 0, ?, NULL, ?, ?, '{}')
+		`, repoPurged.String(), tx.Seq(), model.NewJobID().String(), nowUS, tx.Seq())
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type dbSnap struct {
+		tasks, workstreams, sources, searchDocs, audits int64
+		frontier                                        uint64
+	}
+	snapshot := func() dbSnap {
+		var s dbSnap
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			if s.tasks, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM tasks`); err != nil {
+				return err
+			}
+			if s.workstreams, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM workstreams`); err != nil {
+				return err
+			}
+			if s.sources, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM source_records`); err != nil {
+				return err
+			}
+			if s.searchDocs, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM search_docs`); err != nil {
+				return err
+			}
+			if s.audits, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM governance_audit_events`); err != nil {
+				return err
+			}
+			s.frontier, err = revGetFrontier(rx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	makeRootJSON := func(tid model.TaskID, goal string) string {
+		raw, err := codec.MarshalCanonical(map[string]any{
+			"kind":    "work_annotation",
+			"choice":  "root",
+			"task_id": tid.String(),
+			"goal":    goal,
+			"workstream": map[string]any{
+				"workstream_id":                model.NewWorkstreamID().String(),
+				"goal":                         "Must not persist",
+				"target_family":                "internal/governance",
+				"hypothesis_or_failure_family": "acl",
+				"acceptance_boundary":          "denied",
+				"phase_contract": map[string]any{
+					"phase_kind":                "verify",
+					"local_goal":                "Denied test",
+					"phase_label":               "verify",
+					"primary_targets":           []string{"internal/governance"},
+					"entry_conditions":          []string{"blocked"},
+					"acceptance_boundary":       "denied",
+					"expected_state_transition": "none",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	contJSON, err := codec.MarshalCanonical(map[string]any{
+		"kind":         "work_annotation",
+		"choice":       "continue",
+		"task_id":      model.NewTaskID().String(),
+		"from_task_id": taskCompletedRevoked.String(),
+		"goal":         "Closed revoked goal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseline := snapshot()
+
+	cases := []struct {
+		name       string
+		req        MCPAddRequest
+		wantStatus string
+	}{
+		{
+			name: "req_repo_disabled",
+			req: MCPAddRequest{
+				RequestID:    model.NewRequestID(),
+				SessionID:    "sess-wa-acl",
+				ExactClaim:   true,
+				RepositoryID: &repoDisabled,
+				WorktreeID:   &wtDisabled,
+				Refs:         []string{obsUnbound.String()},
+				Input:        makeRootJSON(model.NewTaskID(), "Disabled repo annotation"),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "req_repo_revoked",
+			req: MCPAddRequest{
+				RequestID:    model.NewRequestID(),
+				SessionID:    "sess-wa-acl",
+				ExactClaim:   true,
+				RepositoryID: &repoRevoked,
+				WorktreeID:   &wtRevoked,
+				Refs:         []string{obsUnbound.String()},
+				Input:        makeRootJSON(model.NewTaskID(), "Revoked repo annotation"),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "req_repo_purged",
+			req: MCPAddRequest{
+				RequestID:    model.NewRequestID(),
+				SessionID:    "sess-wa-acl",
+				ExactClaim:   true,
+				RepositoryID: &repoPurged,
+				Refs:         []string{obsUnbound.String()},
+				Input:        makeRootJSON(model.NewTaskID(), "Purged repo annotation"),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "req_wt_only_disabled",
+			req: MCPAddRequest{
+				RequestID:  model.NewRequestID(),
+				SessionID:  "sess-wa-acl",
+				ExactClaim: true,
+				WorktreeID: &wtDisabled,
+				Refs:       []string{obsUnbound.String()},
+				Input:      makeRootJSON(model.NewTaskID(), "Disabled wt annotation"),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "req_wt_only_purged_missing",
+			req: MCPAddRequest{
+				RequestID:  model.NewRequestID(),
+				SessionID:  "sess-wa-acl",
+				ExactClaim: true,
+				WorktreeID: &wtPurged,
+				Refs:       []string{obsUnbound.String()},
+				Input:      makeRootJSON(model.NewTaskID(), "Purged wt annotation"),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "root_source_disabled_repo",
+			req: MCPAddRequest{
+				RequestID:  model.NewRequestID(),
+				SessionID:  "sess-wa-acl",
+				ExactClaim: true,
+				Refs:       []string{obsDisabled.String()},
+				Input:      makeRootJSON(model.NewTaskID(), "Disabled root obs"),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "root_source_revoked_repo",
+			req: MCPAddRequest{
+				RequestID:  model.NewRequestID(),
+				SessionID:  "sess-wa-acl",
+				ExactClaim: true,
+				Refs:       []string{obsRevoked.String()},
+				Input:      makeRootJSON(model.NewTaskID(), "Revoked root obs"),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "root_source_purged_repo",
+			req: MCPAddRequest{
+				RequestID:  model.NewRequestID(),
+				SessionID:  "sess-wa-acl",
+				ExactClaim: true,
+				Refs:       []string{obsPurged.String()},
+				Input:      makeRootJSON(model.NewTaskID(), "Purged root obs"),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "existing_task_workstream_disabled_repo",
+			req: MCPAddRequest{
+				RequestID:    model.NewRequestID(),
+				SessionID:    "sess-wa-acl",
+				ExactClaim:   true,
+				RepositoryID: &env.repoID,
+				Refs:         []string{obsActive.String()},
+				Input:        makeRootJSON(taskByWS, "Attempt hijack disabled task"),
+			},
+			wantStatus: "scope_unresolved",
+		},
+		{
+			name: "existing_task_membership_purged_repo",
+			req: MCPAddRequest{
+				RequestID:    model.NewRequestID(),
+				SessionID:    "sess-wa-acl",
+				ExactClaim:   true,
+				RepositoryID: &env.repoID,
+				Refs:         []string{obsActive.String()},
+				Input:        makeRootJSON(taskByMembership, "Attempt hijack purged task"),
+			},
+			wantStatus: "scope_unresolved",
+		},
+		{
+			name: "continuation_from_revoked_task",
+			req: MCPAddRequest{
+				RequestID:    model.NewRequestID(),
+				SessionID:    "sess-wa-acl",
+				ExactClaim:   true,
+				RepositoryID: &env.repoID,
+				Refs:         []string{obsActive.String()},
+				Input:        string(contJSON),
+			},
+			wantStatus: "scope_unresolved",
+		},
+	}
+
+	for _, tc := range cases {
+		out, err := env.svc.MCPAdd(ctx, tc.req)
+		if err != nil {
+			t.Fatalf("%s returned error: %v", tc.name, err)
+		}
+		if out.Status != tc.wantStatus {
+			t.Fatalf("%s: status=%q, want %q (out=%+v)", tc.name, out.Status, tc.wantStatus, out)
+		}
+		if after := snapshot(); after != baseline {
+			t.Fatalf("%s mutated DB or bumped seq_counter: before=%+v after=%+v", tc.name, baseline, after)
+		}
+	}
+}
+
+func TestMCPAddWorkAnnotationIdempotencyReplayAndMismatchConflict(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	obs1 := revTestObs(0xfa)
+	obs2 := revTestObs(0xfb)
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		nowUS := env.clock.Add(100)
+		for i, id := range []model.SourceObservationID{obs1, obs2} {
+			txt := "user prompt"
+			tag := "wa-idem-1"
+			if i == 1 {
+				tag = "wa-idem-2"
+			}
+			if err := tx.UpsertSourceRecord(store.SourceRecord{
+				SourceObservationID:  id.String(),
+				SourceReceiptID:      "sr:" + model.NewRevisionID().String(),
+				SourceInstanceID:     "src:" + tag,
+				SourceRevision:       "rev:1",
+				SourceRecordIdentity: "rec:" + tag,
+				SourceSessionRef:     "sess-wa-idem",
+				SourceKind:           string(model.EvidenceSourceCodexHook),
+				ObservationRole:      string(model.ObservationRoleMessage),
+				ArchiveMode:          "exact",
+				SourceSequence:       int64(i + 1),
+				CasRef:               "inline:" + tag,
+				ProtectedLength:      int64(len(txt)),
+				OriginalLength:       int64(len(txt)),
+				EventTimeUS:          nowUS,
+				RecordedAtUS:         nowUS,
+				RepositoryID:         revStrPtr(env.repoID.String()),
+				WorktreeID:           revStrPtr(env.wtID.String()),
+				SurfaceText:          &txt,
+				ReceiptJSON:          `{}`,
+				ObservationJSON:      `{"text":"user prompt"}`,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type dbSnap struct {
+		tasks, workstreams, sources, searchDocs, audits int64
+		frontier                                        uint64
+	}
+	snapshot := func() dbSnap {
+		var s dbSnap
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			if s.tasks, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM tasks`); err != nil {
+				return err
+			}
+			if s.workstreams, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM workstreams`); err != nil {
+				return err
+			}
+			if s.sources, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM source_records`); err != nil {
+				return err
+			}
+			if s.searchDocs, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM search_docs`); err != nil {
+				return err
+			}
+			if s.audits, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM governance_audit_events`); err != nil {
+				return err
+			}
+			s.frontier, err = revGetFrontier(rx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	taskID := model.NewTaskID()
+	wsID := model.NewWorkstreamID()
+	waBytes, err := codec.MarshalCanonical(map[string]any{
+		"kind":    "work_annotation",
+		"choice":  "root",
+		"task_id": taskID.String(),
+		"goal":    "Idempotent work annotation goal",
+		"workstream": map[string]any{
+			"workstream_id":                wsID.String(),
+			"goal":                         "Idempotent stream goal",
+			"target_family":                "internal/governance",
+			"hypothesis_or_failure_family": "idempotency",
+			"acceptance_boundary":          "replays cleanly",
+			"phase_contract": map[string]any{
+				"phase_kind":                "verify",
+				"local_goal":                "Verify replay",
+				"phase_label":               "verify",
+				"primary_targets":           []string{"internal/governance"},
+				"entry_conditions":          []string{"db open"},
+				"acceptance_boundary":       "zero duplicate rows",
+				"expected_state_transition": "replayed",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req1 := MCPAddRequest{
+		RequestID:    model.NewRequestID(),
+		SessionID:    "sess-wa-idem",
+		ExactClaim:   true,
+		RepositoryID: &env.repoID,
+		WorktreeID:   &env.wtID,
+		Refs:         []string{obs1.String()},
+		Input:        string(waBytes),
+	}
+	first, err := env.svc.MCPAdd(ctx, req1)
+	if err != nil || first.Status != "partial" || first.ObservationRef == "" || first.AuditRef == "" || len(first.Items) != 2 {
+		t.Fatalf("first work_annotation failed: %+v err=%v", first, err)
+	}
+	afterFirst := snapshot()
+
+	// 1. Exact identical retry replays full outcome (preserving ObservationRef/AuditRef/recorded_agent_claim) with 0 delta!
+	replay1, err := env.svc.MCPAdd(ctx, req1)
+	if err != nil {
+		t.Fatalf("identical work_annotation retry returned error: %v", err)
+	}
+	assertSameMCPOutcome(t, "work_annotation immediate retry", replay1, first)
+	if after := snapshot(); after != afterFirst {
+		t.Fatalf("identical work_annotation retry mutated DB or seq_counter: before=%+v after=%+v", afterFirst, after)
+	}
+
+	// 2. Update the task to a new revision, then retry original req1: STILL replays original outcome cleanly!
+	updateBytes, _ := codec.MarshalCanonical(map[string]any{
+		"kind":                   "work_annotation",
+		"choice":                 "root",
+		"task_id":                taskID.String(),
+		"expected_task_revision": first.Items[0].ObjectRevisionRef,
+		"goal":                   "Updated work annotation goal",
+	})
+	updated, err := env.svc.MCPAdd(ctx, MCPAddRequest{
+		RequestID:    model.NewRequestID(),
+		SessionID:    "sess-wa-idem",
+		ExactClaim:   true,
+		RepositoryID: &env.repoID,
+		WorktreeID:   &env.wtID,
+		Refs:         []string{obs1.String()},
+		Input:        string(updateBytes),
+	})
+	if err != nil || updated.Status != "partial" || updated.Items[0].ObjectRevisionRef == first.Items[0].ObjectRevisionRef {
+		t.Fatalf("task update work_annotation failed: %+v err=%v", updated, err)
+	}
+	afterUpdate := snapshot()
+	replayAfterUpdate, err := env.svc.MCPAdd(ctx, req1)
+	if err != nil {
+		t.Fatalf("post-update work_annotation retry returned error: %v", err)
+	}
+	assertSameMCPOutcome(t, "work_annotation post-update retry", replayAfterUpdate, first)
+	if after := snapshot(); after != afterUpdate {
+		t.Fatalf("post-update work_annotation retry mutated DB or seq_counter: before=%+v after=%+v", afterUpdate, after)
+	}
+
+	// 3. Reused request_id with mismatched task_id / goal / refs / anchor returns structured conflict (NO raw ErrConflict)!
+	otherTaskBytes, _ := codec.MarshalCanonical(map[string]any{
+		"kind":    "work_annotation",
+		"choice":  "root",
+		"task_id": model.NewTaskID().String(),
+		"goal":    "Different task reusing req1.RequestID",
+	})
+	mismatches := []struct {
+		name string
+		req  MCPAddRequest
+	}{
+		{
+			name: "different_task_id",
+			req: MCPAddRequest{
+				RequestID:    req1.RequestID,
+				SessionID:    "sess-wa-idem",
+				ExactClaim:   true,
+				RepositoryID: &env.repoID,
+				WorktreeID:   &env.wtID,
+				Refs:         []string{obs1.String()},
+				Input:        string(otherTaskBytes),
+			},
+		},
+		{
+			name: "different_refs",
+			req: MCPAddRequest{
+				RequestID:    req1.RequestID,
+				SessionID:    "sess-wa-idem",
+				ExactClaim:   true,
+				RepositoryID: &env.repoID,
+				WorktreeID:   &env.wtID,
+				Refs:         []string{obs2.String()},
+				Input:        string(waBytes),
+			},
+		},
+		{
+			name: "different_worktree_anchor",
+			req: MCPAddRequest{
+				RequestID:    req1.RequestID,
+				SessionID:    "sess-wa-idem",
+				ExactClaim:   true,
+				RepositoryID: &env.repoID,
+				WorktreeID:   nil,
+				Refs:         []string{obs1.String()},
+				Input:        string(waBytes),
+			},
+		},
+	}
+	for _, tc := range mismatches {
+		got, err := env.svc.MCPAdd(ctx, tc.req)
+		if err != nil {
+			t.Fatalf("mismatch %s returned raw error: %v", tc.name, err)
+		}
+		if got.Status != "conflict" || len(got.Warnings) == 0 || got.Warnings[0] != "idempotency_conflict" {
+			t.Fatalf("mismatch %s expected conflict(idempotency_conflict), got %+v", tc.name, got)
+		}
+		if after := snapshot(); after != afterUpdate {
+			t.Fatalf("mismatch %s mutated DB or seq_counter: before=%+v after=%+v", tc.name, afterUpdate, after)
+		}
+	}
+
+	// 4. Cross-action reuse (MCPAdd memory note -> work_annotation) returns structured conflict(idempotency_conflict)!
+	noteReqID := model.NewRequestID()
+	noteOut, err := env.svc.MCPAdd(ctx, MCPAddRequest{
+		RequestID:    noteReqID,
+		RepositoryID: &env.repoID,
+		Input:        "Decision: occupy noteReqID before work_annotation reuse.",
+	})
+	if err != nil || noteOut.Status != "ok" {
+		t.Fatalf("seed MCPAdd note failed: %+v err=%v", noteOut, err)
+	}
+	afterNote := snapshot()
+	crossOut, err := env.svc.MCPAdd(ctx, MCPAddRequest{
+		RequestID:    noteReqID,
+		SessionID:    "sess-wa-idem",
+		ExactClaim:   true,
+		RepositoryID: &env.repoID,
+		WorktreeID:   &env.wtID,
+		Refs:         []string{obs1.String()},
+		Input:        string(otherTaskBytes),
+	})
+	if err != nil {
+		t.Fatalf("cross-action note->work_annotation returned raw error: %v", err)
+	}
+	if crossOut.Status != "conflict" || len(crossOut.Warnings) == 0 || crossOut.Warnings[0] != "idempotency_conflict" {
+		t.Fatalf("cross-action expected conflict(idempotency_conflict), got %+v", crossOut)
+	}
+	if after := snapshot(); after != afterNote {
+		t.Fatalf("cross-action conflict mutated DB or seq_counter: before=%+v after=%+v", afterNote, after)
+	}
+
+	// 5. After repo is revoked, exact retry of req1 MUST be denied (never replay revoked repo metadata)!
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return opsExecSQL(tx.Conn(), `UPDATE repositories SET trust_revoked = 1 WHERE repository_id = ?`, env.repoID.String())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterRevoke := snapshot()
+	revokedReplay, err := env.svc.MCPAdd(ctx, req1)
+	if err != nil {
+		t.Fatalf("post-revoke work_annotation retry returned raw error: %v", err)
+	}
+	if revokedReplay.Status != "untrusted" {
+		t.Fatalf("post-revoke retry expected untrusted, got %+v", revokedReplay)
+	}
+	if after := snapshot(); after != afterRevoke {
+		t.Fatalf("post-revoke retry mutated DB or seq_counter: before=%+v after=%+v", afterRevoke, after)
+	}
+}
