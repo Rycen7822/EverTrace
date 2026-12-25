@@ -662,8 +662,10 @@ func TestOfflineRestoreImportsLiveTombstonesNoResurrection(t *testing.T) {
 
 		// Recall needs: ClaimedForBoundary -> PresentationUnknown; Emitted preserved!
 		n1, err := rx.GetRecallNeed("need:claimed")
-		if err != nil || n1.DeliveryState != "presentation_unknown" || n1.AgentResponse != "retrieval_unknown" {
-			t.Fatalf("claimed recall need not downgraded: %+v err=%v", n1, err)
+		if err != nil || n1.DeliveryState != "presentation_unknown" || n1.AgentResponse != "retrieval_unknown" ||
+			!strings.Contains(n1.PayloadJSON, `"delivery_state":"presentation_unknown"`) ||
+			!strings.Contains(n1.PayloadJSON, `"agent_response":"retrieval_unknown"`) {
+			t.Fatalf("claimed recall need not downgraded in SQL + payload_json: %+v err=%v", n1, err)
 		}
 		n2, err := rx.GetRecallNeed("need:emitted")
 		if err != nil || n2.DeliveryState != "emitted" || n2.AgentResponse != "retrieval_returned" {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"evertrace/internal/model"
 	"github.com/google/uuid"
@@ -517,23 +518,12 @@ func prepareCandidateDB(candDBPath string, ledger *CurrentLedger) (importedDels,
 	}
 	resetJobs = int(conn.Changes())
 
-	// Transition ClaimedForBoundary recall needs -> PresentationUnknown
-	// (preserving already 'emitted' / 'host_presented' evidence!).
-	if err := execSQL(conn, `
-		UPDATE recall_needs
-		SET delivery_state = 'presentation_unknown', updated_seq = ?
-		WHERE delivery_state = 'claimed_for_boundary'
-	`, seq); err != nil {
-		return 0, 0, 0, 0, err
-	}
-	downgradedRecall = int(conn.Changes())
-
-	// Also downgrade retrieval_claimed -> retrieval_unknown on restore.
-	if err := execSQL(conn, `
-		UPDATE recall_needs
-		SET agent_response = 'retrieval_unknown', updated_seq = ?
-		WHERE agent_response = 'retrieval_claimed'
-	`, seq); err != nil {
+	// Transition ClaimedForBoundary recall needs -> PresentationUnknown and
+	// RetrievalClaimed -> RetrievalUnknown across BOTH SQL columns AND payload_json
+	// (preserving active attempt/request IDs and already 'emitted'/'host_presented'
+	// evidence!), and append matching recall_ledger_events.
+	downgradedRecall, err = downgradeClaimedRecallNeeds(conn, seq, time.Now().UnixMicro())
+	if err != nil {
 		return 0, 0, 0, 0, err
 	}
 
@@ -550,6 +540,194 @@ func prepareCandidateDB(candDBPath string, ledger *CurrentLedger) (importedDels,
 		_ = unix.Close(storeFD)
 	}
 	return importedDels, importedPurges, resetJobs, downgradedRecall, nil
+}
+
+type restorePresentationAttemptEvent struct {
+	PresentationAttemptID string   `json:"presentation_attempt_id"`
+	RecallNeedID          string   `json:"recall_need_id"`
+	RecallNeedHash        [32]byte `json:"recall_need_hash"`
+	BoundaryEventRef      string   `json:"boundary_event_ref"`
+	State                 string   `json:"state"`
+	OccurredAtUS          int64    `json:"occurred_at_us"`
+}
+
+type restoreRetrievalOutcomeEvent struct {
+	RequestID      string   `json:"request_id"`
+	RecallNeedID   string   `json:"recall_need_id"`
+	RecallNeedHash [32]byte `json:"recall_need_hash"`
+	AgentResponse  string   `json:"agent_response"`
+	State          string   `json:"state"`
+	OccurredAtUS   int64    `json:"occurred_at_us"`
+}
+
+// downgradeClaimedRecallNeeds downgrades in-flight recall presentation claims
+// (`claimed_for_boundary` -> `presentation_unknown`) and retrieval claims
+// (`retrieval_claimed` -> `retrieval_unknown`) in BOTH SQL columns and
+// `recall_needs.payload_json`, preserving `active_presentation_attempt_id` and
+// `active_retrieval_request_id` (required by model.RecallNeed.Validate()) and
+// appending matching events to `recall_ledger_events`.
+func downgradeClaimedRecallNeeds(conn *sqlite3.Conn, seq, nowUS int64) (int, error) {
+	type claimedRow struct {
+		recallNeedID                string
+		deliveryState               string
+		agentResponse               string
+		activePresentationAttemptID *string
+		activeRetrievalRequestID    *string
+		payloadJSON                 string
+	}
+	stmt, _, err := conn.Prepare(`
+		SELECT recall_need_id, delivery_state, agent_response,
+		       active_presentation_attempt_id, active_retrieval_request_id, payload_json
+		FROM recall_needs
+		WHERE delivery_state = 'claimed_for_boundary'
+		   OR agent_response = 'retrieval_claimed'
+		ORDER BY recall_need_id ASC
+	`)
+	if err != nil {
+		return 0, err
+	}
+	var rows []claimedRow
+	for stmt.Step() {
+		rows = append(rows, claimedRow{
+			recallNeedID:                stmt.ColumnText(0),
+			deliveryState:               stmt.ColumnText(1),
+			agentResponse:               stmt.ColumnText(2),
+			activePresentationAttemptID: scanNullText(stmt, 3),
+			activeRetrievalRequestID:    scanNullText(stmt, 4),
+			payloadJSON:                 stmt.ColumnText(5),
+		})
+	}
+	stepErr := stmt.Err()
+	_ = stmt.Close()
+	if stepErr != nil {
+		return 0, stepErr
+	}
+
+	downgradedRecall := 0
+	for _, r := range rows {
+		var payloadObj map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(r.payloadJSON), &payloadObj); err != nil || payloadObj == nil {
+			return 0, fmt.Errorf("%w: invalid recall_needs.payload_json for %q: %v", ErrStoreCorrupt, r.recallNeedID, err)
+		}
+		var meta struct {
+			RecallNeedHash              [32]byte `json:"recall_need_hash"`
+			BoundaryEventRef            string   `json:"boundary_event_ref"`
+			ActivePresentationAttemptID *string  `json:"active_presentation_attempt_id"`
+			ActiveRetrievalRequestID    *string  `json:"active_retrieval_request_id"`
+		}
+		if err := json.Unmarshal([]byte(r.payloadJSON), &meta); err != nil {
+			return 0, fmt.Errorf("%w: decode recall_needs metadata for %q: %v", ErrStoreCorrupt, r.recallNeedID, err)
+		}
+
+		downgradeDelivery := r.deliveryState == string(model.RecallDeliveryClaimedForBoundary)
+		downgradeResponse := r.agentResponse == string(model.RecallResponseRetrievalClaimed)
+
+		nextDelivery := r.deliveryState
+		nextResponse := r.agentResponse
+		nextAttID := r.activePresentationAttemptID
+		nextReqID := r.activeRetrievalRequestID
+
+		attID := ""
+		if r.activePresentationAttemptID != nil && *r.activePresentationAttemptID != "" {
+			attID = *r.activePresentationAttemptID
+		} else if meta.ActivePresentationAttemptID != nil && *meta.ActivePresentationAttemptID != "" {
+			attID = *meta.ActivePresentationAttemptID
+		}
+		reqID := ""
+		if r.activeRetrievalRequestID != nil && *r.activeRetrievalRequestID != "" {
+			reqID = *r.activeRetrievalRequestID
+		} else if meta.ActiveRetrievalRequestID != nil && *meta.ActiveRetrievalRequestID != "" {
+			reqID = *meta.ActiveRetrievalRequestID
+		}
+
+		if downgradeDelivery {
+			nextDelivery = string(model.RecallDeliveryPresentationUnknown)
+			payloadObj["delivery_state"] = json.RawMessage(`"presentation_unknown"`)
+			if attID != "" {
+				attCopy := attID
+				nextAttID = &attCopy
+				rawAtt, err := json.Marshal(attID)
+				if err != nil {
+					return 0, err
+				}
+				payloadObj["active_presentation_attempt_id"] = rawAtt
+			}
+			downgradedRecall++
+		}
+		if downgradeResponse {
+			nextResponse = string(model.RecallResponseRetrievalUnknown)
+			payloadObj["agent_response"] = json.RawMessage(`"retrieval_unknown"`)
+			if reqID != "" {
+				reqCopy := reqID
+				nextReqID = &reqCopy
+				rawReq, err := json.Marshal(reqID)
+				if err != nil {
+					return 0, err
+				}
+				payloadObj["active_retrieval_request_id"] = rawReq
+			}
+		}
+
+		updatedPayload, err := json.Marshal(payloadObj)
+		if err != nil {
+			return 0, err
+		}
+		if err := execSQL(conn, `
+			UPDATE recall_needs
+			SET delivery_state = ?,
+			    agent_response = ?,
+			    active_presentation_attempt_id = ?,
+			    active_retrieval_request_id = ?,
+			    updated_seq = ?,
+			    payload_json = ?
+			WHERE recall_need_id = ?
+		`, nextDelivery, nextResponse, nextAttID, nextReqID, seq, string(updatedPayload), r.recallNeedID); err != nil {
+			return 0, err
+		}
+
+		if downgradeDelivery && attID != "" {
+			evJSON, err := json.Marshal(restorePresentationAttemptEvent{
+				PresentationAttemptID: attID,
+				RecallNeedID:          r.recallNeedID,
+				RecallNeedHash:        meta.RecallNeedHash,
+				BoundaryEventRef:      meta.BoundaryEventRef,
+				State:                 string(model.RecallDeliveryPresentationUnknown),
+				OccurredAtUS:          nowUS,
+			})
+			if err != nil {
+				return 0, err
+			}
+			if err := execSQL(conn, `
+				INSERT INTO recall_ledger_events (
+					recall_need_id, event_kind, retirement_reason, occurred_at_us, source_seq, payload_json
+				) VALUES (?, 'presentation_attempt', NULL, ?, ?, ?)
+			`, r.recallNeedID, nowUS, seq, string(evJSON)); err != nil {
+				return 0, err
+			}
+		}
+
+		if downgradeResponse && reqID != "" {
+			evJSON, err := json.Marshal(restoreRetrievalOutcomeEvent{
+				RequestID:      reqID,
+				RecallNeedID:   r.recallNeedID,
+				RecallNeedHash: meta.RecallNeedHash,
+				AgentResponse:  string(model.RecallResponseRetrievalUnknown),
+				State:          "unknown",
+				OccurredAtUS:   nowUS,
+			})
+			if err != nil {
+				return 0, err
+			}
+			if err := execSQL(conn, `
+				INSERT INTO recall_ledger_events (
+					recall_need_id, event_kind, retirement_reason, occurred_at_us, source_seq, payload_json
+				) VALUES (?, 'retrieval_outcome', NULL, ?, ?, ?)
+			`, r.recallNeedID, nowUS, seq, string(evJSON)); err != nil {
+				return 0, err
+			}
+		}
+	}
+	return downgradedRecall, nil
 }
 
 func verifyActiveRestoredDB(dbPath string) error {
