@@ -7,14 +7,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf16"
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/model"
+	"evertrace/internal/security"
 )
 
 // ErrInvalidTranscriptRecord indicates a JSONL line is not a valid AGY
@@ -25,114 +24,13 @@ const (
 	// SurfaceFastPathMargin matches Rust's 1024-byte margin against
 	// JSON float/escape re-serialization expansion near the 16 KiB cap.
 	SurfaceFastPathMargin = 1024
-
-	redactionToken = "[REDACTED]"
 )
-
-var agyHostMetadataTags = [2][2]string{
-	{"<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"},
-	{"<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"},
-}
 
 // NormalizeUserInput strips AGY host wrapper tags (`<ADDITIONAL_METADATA>`,
 // `<USER_SETTINGS_CHANGE>`, and outer `<USER_REQUEST>`) while preserving
 // literal tags written by the user inside the outer `<USER_REQUEST>...</USER_REQUEST>`.
 func NormalizeUserInput(raw string) string {
-	if open, closeIdx, ok := findOuterUserRequest(raw); ok {
-		before := stripHostMetadata(raw[:open])
-		body := raw[open+len("<USER_REQUEST>") : closeIdx]
-		after := stripHostMetadata(raw[closeIdx+len("</USER_REQUEST>"):])
-		return strings.TrimSpace(before + body + after)
-	}
-	text := stripHostMetadata(raw)
-	unwrapped := unwrapTagPair(text, "<USER_REQUEST>", "</USER_REQUEST>")
-	if unwrapped == raw {
-		return raw
-	}
-	return strings.TrimSpace(unwrapped)
-}
-
-func agyUserInputHasTags(s string) bool {
-	return strings.Contains(s, "<USER_REQUEST>") ||
-		strings.Contains(s, "</USER_REQUEST>") ||
-		strings.Contains(s, "<ADDITIONAL_METADATA>") ||
-		strings.Contains(s, "<USER_SETTINGS_CHANGE>")
-}
-
-func findOuterUserRequest(raw string) (int, int, bool) {
-	pos := 0
-	for {
-		rest := raw[pos:]
-		trimmed := strings.TrimLeftFunc(rest, unicode.IsSpace)
-		pos += len(rest) - len(trimmed)
-		rest = raw[pos:]
-		advanced := false
-		for _, pair := range agyHostMetadataTags {
-			if strings.HasPrefix(rest, pair[0]) {
-				after := rest[len(pair[0]):]
-				end := strings.Index(after, pair[1])
-				if end >= 0 {
-					pos += len(pair[0]) + end + len(pair[1])
-					advanced = true
-					break
-				}
-			}
-		}
-		if !advanced {
-			break
-		}
-	}
-	openRel := strings.Index(raw[pos:], "<USER_REQUEST>")
-	if openRel < 0 {
-		return 0, 0, false
-	}
-	open := pos + openRel
-	bodyStart := open + len("<USER_REQUEST>")
-	closeRel := strings.LastIndex(raw[bodyStart:], "</USER_REQUEST>")
-	if closeRel < 0 {
-		return 0, 0, false
-	}
-	return open, bodyStart + closeRel, true
-}
-
-func stripHostMetadata(input string) string {
-	acc := input
-	for _, pair := range agyHostMetadataTags {
-		acc = stripXMLBlock(acc, pair[0], pair[1])
-	}
-	return acc
-}
-
-func stripXMLBlock(input, openTag, closeTag string) string {
-	if !strings.Contains(input, openTag) {
-		return input
-	}
-	var out strings.Builder
-	out.Grow(len(input))
-	rest := input
-	for {
-		start := strings.Index(rest, openTag)
-		if start < 0 {
-			out.WriteString(rest)
-			return out.String()
-		}
-		out.WriteString(rest[:start])
-		afterOpen := rest[start+len(openTag):]
-		end := strings.Index(afterOpen, closeTag)
-		if end >= 0 {
-			rest = afterOpen[end+len(closeTag):]
-		} else {
-			// Unclosed truncated metadata block at tail.
-			return out.String()
-		}
-	}
-}
-
-func unwrapTagPair(input, openTag, closeTag string) string {
-	if !strings.Contains(input, openTag) && !strings.Contains(input, closeTag) {
-		return input
-	}
-	return strings.ReplaceAll(strings.ReplaceAll(input, openTag, ""), closeTag, "")
+	return security.NormalizeAGYUserInput(raw)
 }
 
 // RecordSourceTimestamp reads the fixed top-level RFC3339 `"created_at"`
@@ -179,9 +77,9 @@ func ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
 			contentRaw = val
 			hasContent = true
 		case fieldThinking:
-			hasThinking = rawJSONStringHasNonSpace(val)
+			hasThinking = jsonscan.HasNonEmptyString(val)
 		case fieldError:
-			hasError = rawJSONStringHasNonSpace(val)
+			hasError = jsonscan.HasNonEmptyString(val)
 		case fieldToolCalls:
 			hasToolCalls = jsonscan.IsNonEmptyArray(val)
 		}
@@ -203,7 +101,7 @@ func ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
 				hasUserContent = true
 			}
 		} else if recordType == "PLANNER_RESPONSE" {
-			contentNonWS = rawJSONStringHasNonSpace(contentRaw)
+			contentNonWS = jsonscan.HasNonEmptyString(contentRaw)
 		}
 	}
 
@@ -339,107 +237,16 @@ func classifyFieldName(name string) rootFieldTag {
 	}
 }
 
-// rawJSONStringHasNonSpace reports whether val is a JSON string literal
-// containing at least one non-whitespace rune, without allocating.
-func rawJSONStringHasNonSpace(val []byte) bool {
-	if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
-		return false
-	}
-	inner := val[1 : len(val)-1]
-	i := 0
-	for i < len(inner) {
-		c := inner[i]
-		if c == '\\' {
-			if i+1 >= len(inner) {
-				return false
-			}
-			switch inner[i+1] {
-			case 't', 'n', 'r':
-				i += 2
-				continue
-			case '"', '\\', '/', 'b', 'f':
-				return true
-			case 'u':
-				if i+6 > len(inner) {
-					return false
-				}
-				u1, ok := parseHex4Bytes(inner[i+2 : i+6])
-				if !ok {
-					return false
-				}
-				i += 6
-				var r rune
-				if utf16.IsSurrogate(rune(u1)) {
-					if u1 >= 0xDC00 || i+6 > len(inner) || inner[i] != '\\' || inner[i+1] != 'u' {
-						return false
-					}
-					u2, ok := parseHex4Bytes(inner[i+2 : i+6])
-					if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
-						return false
-					}
-					i += 6
-					r = utf16.DecodeRune(rune(u1), rune(u2))
-				} else {
-					r = rune(u1)
-				}
-				if !unicode.IsSpace(r) {
-					return true
-				}
-				continue
-			default:
-				return false
-			}
-		}
-		if c < utf8.RuneSelf {
-			if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\v' && c != '\f' {
-				return true
-			}
-			i++
-			continue
-		}
-		r, sz := utf8.DecodeRune(inner[i:])
-		if r == utf8.RuneError && sz == 1 {
-			return false
-		}
-		if !unicode.IsSpace(r) {
-			return true
-		}
-		i += sz
-	}
-	return false
-}
-
-func parseHex4Bytes(b []byte) (uint16, bool) {
-	if len(b) != 4 {
-		return 0, false
-	}
-	var v uint16
-	for _, c := range b {
-		n, ok := hexNibble(c)
-		if !ok {
-			return 0, false
-		}
-		v = (v << 4) | uint16(n)
-	}
-	return v, true
-}
-
 func rawJSONStringHasAGYTags(val []byte) bool {
 	if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
 		return false
 	}
 	inner := val[1 : len(val)-1]
-	if bytes.IndexByte(inner, '\\') < 0 {
-		return bytes.Contains(inner, []byte("<USER_REQUEST>")) ||
-			bytes.Contains(inner, []byte("</USER_REQUEST>")) ||
-			bytes.Contains(inner, []byte("<ADDITIONAL_METADATA>")) ||
-			bytes.Contains(inner, []byte("<USER_SETTINGS_CHANGE>"))
-	}
-	s, ok := jsonscan.ParseLenientString(val)
-	if !ok {
+	if bytes.IndexByte(inner, '<') < 0 && bytes.IndexByte(inner, '\\') < 0 {
 		return false
 	}
-	return agyUserInputHasTags(s)
+	s, ok := jsonscan.ParseLenientString(val)
+	return ok && security.NormalizeAGYUserInput(s) != s
 }
 
 // SanitizeForSurface implements adapter.SessionAdapter.
@@ -568,7 +375,7 @@ func SanitizeForSurface(protected []byte, maxBytes int) ([]byte, bool) {
 				hasNormalizedUserContent = true
 				changed = true
 				if idx, ok := keptByKey["content"]; ok {
-					encoded, encErr := marshalCompactJSONString(norm)
+					encoded, encErr := jsonscan.MarshalCompactNoEscape(norm)
 					if encErr != nil {
 						return nil, false
 					}
@@ -875,105 +682,49 @@ type compactInput struct {
 }
 
 func compactSurfaceFields(in compactInput, maxBytes int) ([]byte, bool) {
-	out := make(map[string]any, 8)
-	out["type"] = in.recordType
-
-	if isValidJSONNumberBytes(in.stepIndexRaw) {
-		out["step_index"] = json.RawMessage(bytes.TrimSpace(in.stepIndexRaw))
-	}
-	for _, pair := range [3]struct {
-		key string
-		raw []byte
-	}{
-		{"source", in.sourceRaw},
-		{"status", in.statusRaw},
-		{"created_at", in.createdAtRaw},
-	} {
-		if s, ok := decodeShortJSONString(pair.raw, 128); ok {
-			out[pair.key] = s
-		}
-	}
-
-	baseBytes, err := marshalCompactNoEscape(out)
-	if err != nil || len(baseBytes) > maxBytes {
-		return nil, false
-	}
-	outLen := len(baseBytes)
-	baseLen := outLen
+	source, _ := decodeShortJSONString(in.sourceRaw, 128)
+	status, _ := decodeShortJSONString(in.statusRaw, 128)
+	createdAt, _ := decodeShortJSONString(in.createdAtRaw, 128)
 
 	var (
 		contentStr   string
 		contentTrunc bool
-		hasContent   bool
 	)
 	if in.hasNormalizedContent {
-		if strings.TrimSpace(in.normalizedContent) != "" {
-			contentStr = in.normalizedContent
-			hasContent = true
-		}
-	} else if len(in.contentRaw) > 0 && rawJSONStringHasNonSpace(in.contentRaw) {
+		contentStr = in.normalizedContent
+	} else if len(in.contentRaw) > 0 && jsonscan.HasNonEmptyString(in.contentRaw) {
 		// Decode at most maxBytes+64 bytes so even a 10 MiB content string
-		// allocates only ~16 KiB during compaction!
-		s, truncated, ok := decodeJSONStringPrefix(in.contentRaw, maxBytes+64)
-		if ok {
+		// allocates only ~16 KiB during compaction.
+		if s, truncated, ok := jsonscan.DecodeStringPrefix(in.contentRaw, maxBytes+64); ok {
 			contentStr = s
 			contentTrunc = truncated
-			hasContent = true
 		}
 	}
 
 	var (
 		errStr   string
 		errTrunc bool
-		hasError bool
 	)
-	if len(in.errorRaw) > 0 && rawJSONStringHasNonSpace(in.errorRaw) {
-		s, truncated, ok := decodeJSONStringPrefix(in.errorRaw, maxBytes+64)
-		if ok {
+	if len(in.errorRaw) > 0 && jsonscan.HasNonEmptyString(in.errorRaw) {
+		if s, truncated, ok := jsonscan.DecodeStringPrefix(in.errorRaw, maxBytes+64); ok {
 			errStr = s
 			errTrunc = truncated
-			hasError = true
 		}
 	}
 
-	toolCalls := extractFirstToolCalls(in.toolCallsRaw, 16)
-	hasToolCalls := len(toolCalls) > 0
-
-	remainingAfterBase := maxBytes - baseLen
-	errorBudget := 0
-	if hasError {
-		if hasContent || hasToolCalls {
-			errorBudget = min(remainingAfterBase, 1024)
-		} else {
-			errorBudget = remainingAfterBase
-		}
-	}
-	toolsBudget := 0
-	if hasToolCalls {
-		rem := max(remainingAfterBase-errorBudget, 0)
-		if hasContent {
-			toolsBudget = min(rem, 2048)
-		} else {
-			toolsBudget = rem
-		}
-	}
-
-	if hasError {
-		insertBoundedJSONString(out, &outLen, "error", errStr, errTrunc, baseLen+errorBudget)
-	}
-	if hasToolCalls {
-		toolsLimit := min(outLen+toolsBudget, maxBytes)
-		insertBoundedToolCalls(out, &outLen, toolCalls, toolsLimit)
-	}
-	if hasContent {
-		insertBoundedJSONString(out, &outLen, "content", contentStr, contentTrunc, maxBytes)
-	}
-
-	finalBytes, err := marshalCompactNoEscape(out)
-	if err != nil || len(finalBytes) > maxBytes {
-		return nil, false
-	}
-	return finalBytes, true
+	return buildCompactFromStreamed(
+		in.recordType,
+		bytes.TrimSpace(in.stepIndexRaw),
+		source,
+		status,
+		createdAt,
+		contentStr,
+		contentTrunc,
+		errStr,
+		errTrunc,
+		extractFirstToolCalls(in.toolCallsRaw, 16),
+		maxBytes,
+	)
 }
 
 func isValidJSONNumberBytes(raw []byte) bool {
@@ -994,114 +745,6 @@ func decodeShortJSONString(raw []byte, maxLen int) (string, bool) {
 		return "", false
 	}
 	return jsonscan.DecodeStringBounded(raw, span, maxLen)
-}
-
-// decodeJSONStringPrefix decodes up to maxDecoded bytes of a valid JSON string
-// literal without copying the full multi-MB input. Returns (prefix, truncated, ok).
-func decodeJSONStringPrefix(raw []byte, maxDecoded int) (string, bool, bool) {
-	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-		return "", false, false
-	}
-	inner := raw[1 : len(raw)-1]
-	if bytes.IndexByte(inner, '\\') < 0 {
-		if len(inner) <= maxDecoded {
-			return string(inner), false, true
-		}
-		end := maxDecoded
-		for end > 0 && end < len(inner) && !utf8.RuneStart(inner[end]) {
-			end--
-		}
-		return string(inner[:end]), true, true
-	}
-
-	var b strings.Builder
-	b.Grow(min(len(inner), maxDecoded))
-	i := 0
-	for i < len(inner) {
-		c := inner[i]
-		if c != '\\' {
-			if c < utf8.RuneSelf {
-				if b.Len()+1 > maxDecoded {
-					return b.String(), true, true
-				}
-				b.WriteByte(c)
-				i++
-				continue
-			}
-			r, sz := utf8.DecodeRune(inner[i:])
-			if r == utf8.RuneError && sz == 1 {
-				return "", false, false
-			}
-			if b.Len()+sz > maxDecoded {
-				return b.String(), true, true
-			}
-			b.Write(inner[i : i+sz])
-			i += sz
-			continue
-		}
-		if i+1 >= len(inner) {
-			return "", false, false
-		}
-		var outByte byte
-		switch inner[i+1] {
-		case '"':
-			outByte = '"'
-		case '\\':
-			outByte = '\\'
-		case '/':
-			outByte = '/'
-		case 'b':
-			outByte = '\b'
-		case 'f':
-			outByte = '\f'
-		case 'n':
-			outByte = '\n'
-		case 'r':
-			outByte = '\r'
-		case 't':
-			outByte = '\t'
-		case 'u':
-			if i+6 > len(inner) {
-				return "", false, false
-			}
-			u1, ok := parseHex4Bytes(inner[i+2 : i+6])
-			if !ok {
-				return "", false, false
-			}
-			i += 6
-			var r rune
-			if utf16.IsSurrogate(rune(u1)) {
-				if u1 >= 0xDC00 || i+6 > len(inner) || inner[i] != '\\' || inner[i+1] != 'u' {
-					return "", false, false
-				}
-				u2, ok := parseHex4Bytes(inner[i+2 : i+6])
-				if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
-					return "", false, false
-				}
-				i += 6
-				r = utf16.DecodeRune(rune(u1), rune(u2))
-			} else {
-				r = rune(u1)
-			}
-			n := utf8.RuneLen(r)
-			if n < 0 {
-				return "", false, false
-			}
-			if b.Len()+n > maxDecoded {
-				return b.String(), true, true
-			}
-			b.WriteRune(r)
-			continue
-		default:
-			return "", false, false
-		}
-		if b.Len()+1 > maxDecoded {
-			return b.String(), true, true
-		}
-		b.WriteByte(outByte)
-		i += 2
-	}
-	return b.String(), false, true
 }
 
 func extractFirstToolCalls(raw []byte, maxCount int) [][]byte {
@@ -1150,40 +793,6 @@ func jsonEscapedRuneLen(r rune) int {
 	}
 }
 
-// avoidSplitRedaction backs end up before any `[REDACTED]` marker it would
-// bisect, guaranteeing compacted surfaces never emit partial `[REDACT` tokens.
-func avoidSplitRedaction(text string, end int) int {
-	if end <= 0 {
-		return 0
-	}
-	if end > len(text) {
-		end = len(text)
-	}
-	offset := 0
-	for {
-		idx := strings.Index(text[offset:], redactionToken)
-		if idx < 0 {
-			return end
-		}
-		start := offset + idx
-		if start >= end {
-			return end
-		}
-		if start+len(redactionToken) > end {
-			return start
-		}
-		offset = start + len(redactionToken)
-	}
-}
-
-func safePrefixEnd(text string, maxRaw int) int {
-	end := min(len(text), maxRaw)
-	for end > 0 && end < len(text) && !utf8.RuneStart(text[end]) {
-		end--
-	}
-	return avoidSplitRedaction(text, end)
-}
-
 func fitJSONString(value string, forceTruncated bool, maxJSONBytes int) (string, int, bool) {
 	const quotesLen = 2
 	if maxJSONBytes < quotesLen {
@@ -1193,8 +802,8 @@ func fitJSONString(value string, forceTruncated bool, maxJSONBytes int) (string,
 	truncEnd := 0
 	truncEncoded := quotesLen
 	fitsFull := !forceTruncated
-	for idx, r := range value {
-		rLen := utf8.RuneLen(r)
+	for idx := 0; idx < len(value); {
+		r, rLen := utf8.DecodeRuneInString(value[idx:])
 		nextTotal := totalEncoded + jsonEscapedRuneLen(r)
 		if nextTotal+3 <= maxJSONBytes {
 			truncEnd = idx + rLen
@@ -1205,19 +814,24 @@ func fitJSONString(value string, forceTruncated bool, maxJSONBytes int) (string,
 			fitsFull = false
 			break
 		}
+		idx += rLen
 	}
 	if fitsFull {
 		return value, totalEncoded, true
 	}
-	safeEnd := avoidSplitRedaction(value, truncEnd)
+	// Delegate UTF-8 boundary + [REDACTED] non-bisection to canonical internal/security.
+	safePrefix := security.TruncatePreviewSafe(value, truncEnd)
+	safeEnd := len(safePrefix)
 	if safeEnd == 0 {
 		return "", 0, false
 	}
 	trimmedEncoded := 0
-	for _, r := range value[safeEnd:truncEnd] {
+	for idx := safeEnd; idx < truncEnd; {
+		r, rLen := utf8.DecodeRuneInString(value[idx:truncEnd])
 		trimmedEncoded += jsonEscapedRuneLen(r)
+		idx += rLen
 	}
-	return value[:safeEnd] + "...", truncEncoded - trimmedEncoded + 3, true
+	return safePrefix + "...", truncEncoded - trimmedEncoded + 3, true
 }
 
 func insertBoundedJSONString(
@@ -1276,13 +890,12 @@ func insertBoundedToolCalls(out map[string]any, outLen *int, calls [][]byte, max
 
 		rawName := "tool"
 		if len(rawNameVal) > 0 {
-			if s, _, ok := decodeJSONStringPrefix(rawNameVal, 256); ok && strings.TrimSpace(s) != "" {
+			if s, _, ok := jsonscan.DecodeStringPrefix(rawNameVal, 256); ok && strings.TrimSpace(s) != "" {
 				rawName = strings.TrimSpace(s)
 			}
 		}
-		nameEnd := safePrefixEnd(rawName, 128)
 		entry := map[string]any{
-			"name": rawName[:nameEnd],
+			"name": security.TruncatePreviewSafe(rawName, 128),
 		}
 		if len(rawArgsVal) > 0 {
 			bw := boundedBuf{limit: 256}
@@ -1316,20 +929,6 @@ func insertBoundedToolCalls(out map[string]any, outLen *int, calls [][]byte, max
 	}
 }
 
-func marshalCompactJSONString(s string) ([]byte, error) {
-	return marshalCompactNoEscape(s)
-}
-
 func marshalCompactNoEscape(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	b := buf.Bytes()
-	if len(b) > 0 && b[len(b)-1] == '\n' {
-		b = b[:len(b)-1]
-	}
-	return b, nil
+	return jsonscan.MarshalCompactNoEscape(v)
 }
