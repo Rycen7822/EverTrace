@@ -3,9 +3,9 @@ package pi
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 
 	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/hostwire/shelllex"
 )
 
@@ -83,12 +83,12 @@ type PretoolPayload struct {
 // ParsePretoolPayload parses either a full Pi NativeToolUse JSON envelope or a
 // raw `{"command":"..."}` object in a single JSON pass.
 func ParsePretoolPayload(payload string) (PretoolPayload, bool) {
-	obj, ok := parseJSONObjectExact([]byte(payload))
-	if !ok {
+	obj, err := jsonscan.DecodeExactJSONObject([]byte(payload))
+	if err != nil {
 		return PretoolPayload{}, false
 	}
 	if rawToolName, hasToolName := obj["tool_name"]; hasToolName {
-		toolName, ok := decodeJSONStringExact(rawToolName)
+		toolName, ok := jsonscan.DecodeJSONStringExact(rawToolName)
 		if !ok || toolName == "" {
 			return PretoolPayload{}, false
 		}
@@ -100,7 +100,7 @@ func ParsePretoolPayload(payload string) (PretoolPayload, bool) {
 			hasCwd bool
 		)
 		if rawCwd, exists := obj["cwd"]; exists {
-			if s, ok := decodeJSONStringExact(rawCwd); ok {
+			if s, ok := jsonscan.DecodeJSONStringExact(rawCwd); ok {
 				cwd = s
 				hasCwd = true
 			}
@@ -110,15 +110,15 @@ func ParsePretoolPayload(payload string) (PretoolPayload, bool) {
 			if !exists {
 				return PretoolPayload{}, false
 			}
-			inputObj, ok := parseJSONObjectExact(rawInput)
-			if !ok {
+			inputObj, err := jsonscan.DecodeExactJSONObject(rawInput)
+			if err != nil {
 				return PretoolPayload{}, false
 			}
 			rawCmd, exists := inputObj["command"]
 			if !exists {
 				return PretoolPayload{}, false
 			}
-			cmd, ok := decodeJSONStringExact(rawCmd)
+			cmd, ok := jsonscan.DecodeJSONStringExact(rawCmd)
 			if !ok {
 				return PretoolPayload{}, false
 			}
@@ -141,7 +141,7 @@ func ParsePretoolPayload(payload string) (PretoolPayload, bool) {
 	if !exists {
 		return PretoolPayload{}, false
 	}
-	cmd, ok := decodeJSONStringExact(rawCmd)
+	cmd, ok := jsonscan.DecodeJSONStringExact(rawCmd)
 	if !ok {
 		return PretoolPayload{}, false
 	}
@@ -193,8 +193,8 @@ func CheckActiveBashPayload(rawPayload []byte) (string, bool) {
 // `"_truncated": true` (emitted by evertrace_pi_extension.ts when a non-bash
 // tool input exceeds 16 KiB).
 func IsTruncatedToolInput(toolInput json.RawMessage) bool {
-	obj, ok := parseJSONObjectExact(toolInput)
-	if !ok {
+	obj, err := jsonscan.DecodeExactJSONObject(toolInput)
+	if err != nil {
 		return false
 	}
 	raw, exists := obj["_truncated"]
@@ -295,56 +295,4 @@ func RenderPreToolUseDeny(reason string) ([]byte, error) {
 // RenderPreToolUseUpdatedInput renders a Pi PreToolUse EverTrace MCP rewrite response.
 func RenderPreToolUseUpdatedInput(updated any) ([]byte, error) {
 	return codex.RenderPreToolUseUpdatedInput(updated)
-}
-
-func parseJSONObjectExact(data []byte) (map[string]json.RawMessage, bool) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, false
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return nil, false
-	}
-	fields := make(map[string]json.RawMessage)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, false
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, false
-		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return nil, false
-		}
-		fields[key] = raw
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, false
-	}
-	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return nil, false
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, false
-	}
-	return fields, true
-}
-
-func decodeJSONStringExact(raw json.RawMessage) (string, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '"' {
-		return "", false
-	}
-	var s string
-	if err := json.Unmarshal(trimmed, &s); err != nil {
-		return "", false
-	}
-	return s, true
 }

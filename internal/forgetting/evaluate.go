@@ -360,6 +360,13 @@ func isGovernedAtom(
 	return true
 }
 
+func isAgentClaimedAtomCreate(ap *model.AtomProposalPayload) bool {
+	return ap != nil &&
+		ap.Operation == model.ProposalOpCreate &&
+		ap.Draft != nil &&
+		slices.Contains(ap.Draft.Provenance, model.ProvenanceAgentClaimed)
+}
+
 // isExplicitAgentAdd detects Exemption #7: AtomProposalPayload::Create containing AtomProvenance::AgentClaimed.
 func isExplicitAgentAdd(prop store.Proposal) bool {
 	if prop.TargetKind != string(model.ProposalTargetAtom) || prop.Operation != string(model.ProposalOpCreate) {
@@ -371,28 +378,18 @@ func isExplicitAgentAdd(prop store.Proposal) bool {
 	}
 	// Case 1: Full model.RevisionProposal JSON.
 	var full model.RevisionProposal
-	if json.Unmarshal([]byte(raw), &full) == nil &&
-		full.Payload.Kind == model.ProposalTargetAtom &&
-		full.Payload.Atom != nil &&
-		full.Payload.Atom.Operation == model.ProposalOpCreate &&
-		full.Payload.Atom.Draft != nil {
-		return slices.Contains(full.Payload.Atom.Draft.Provenance, model.ProvenanceAgentClaimed)
+	if json.Unmarshal([]byte(raw), &full) == nil && full.Payload.Kind == model.ProposalTargetAtom && full.Payload.Atom != nil {
+		return isAgentClaimedAtomCreate(full.Payload.Atom)
 	}
 	// Case 2: Bare model.ProposalPayload JSON.
 	var payload model.ProposalPayload
-	if json.Unmarshal([]byte(raw), &payload) == nil &&
-		payload.Kind == model.ProposalTargetAtom &&
-		payload.Atom != nil &&
-		payload.Atom.Operation == model.ProposalOpCreate &&
-		payload.Atom.Draft != nil {
-		return slices.Contains(payload.Atom.Draft.Provenance, model.ProvenanceAgentClaimed)
+	if json.Unmarshal([]byte(raw), &payload) == nil && payload.Kind == model.ProposalTargetAtom && payload.Atom != nil {
+		return isAgentClaimedAtomCreate(payload.Atom)
 	}
 	// Case 3: Direct model.AtomProposalPayload JSON.
 	var atomPayload model.AtomProposalPayload
-	if json.Unmarshal([]byte(raw), &atomPayload) == nil &&
-		atomPayload.Operation == model.ProposalOpCreate &&
-		atomPayload.Draft != nil {
-		return slices.Contains(atomPayload.Draft.Provenance, model.ProvenanceAgentClaimed)
+	if json.Unmarshal([]byte(raw), &atomPayload) == nil {
+		return isAgentClaimedAtomCreate(&atomPayload)
 	}
 	return false
 }

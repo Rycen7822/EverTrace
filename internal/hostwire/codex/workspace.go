@@ -5,16 +5,15 @@
 package codex
 
 import (
-	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
-	"io"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"evertrace/internal/hostwire/jsonscan"
 )
 
 const (
@@ -155,7 +154,7 @@ type CanonicalBindingCall struct {
 // keys, unknown-field rejection, duplicate-key rejection, and defaults
 // (`workspace = "@active"`, `refs = []`).
 func (c *CanonicalBindingCall) UnmarshalJSON(data []byte) error {
-	fields, err := decodeExactJSONObject(data)
+	fields, err := jsonscan.DecodeUniqueJSONObject(data)
 	if err != nil {
 		return ErrInvalidCall
 	}
@@ -170,22 +169,28 @@ func (c *CanonicalBindingCall) UnmarshalJSON(data []byte) error {
 	for k, raw := range fields {
 		switch k {
 		case "action":
-			if err := decodeStrictString(raw, &action); err != nil {
+			s, ok := jsonscan.DecodeJSONStringExact(raw)
+			if !ok {
 				return ErrInvalidCall
 			}
+			action = s
 			hasAction = true
 		case "workspace":
-			if err := decodeStrictString(raw, &workspace); err != nil {
+			s, ok := jsonscan.DecodeJSONStringExact(raw)
+			if !ok {
 				return ErrInvalidCall
 			}
+			workspace = s
 		case "input":
-			if err := decodeStrictString(raw, &input); err != nil {
+			s, ok := jsonscan.DecodeJSONStringExact(raw)
+			if !ok {
 				return ErrInvalidCall
 			}
+			input = s
 			hasInput = true
 		case "refs":
-			parsedRefs, err := decodeStrictStringSlice(raw)
-			if err != nil {
+			parsedRefs, ok := jsonscan.DecodeJSONStringSliceExact(raw)
+			if !ok {
 				return ErrInvalidCall
 			}
 			refs = parsedRefs
@@ -217,7 +222,7 @@ func (c CanonicalBindingCall) MarshalJSON() ([]byte, error) {
 		Input     string   `json:"input"`
 		Refs      []string `json:"refs"`
 	}
-	return marshalCompactNoEscapeHTML(wire{
+	return jsonscan.MarshalCompactNoEscape(wire{
 		Action:    c.Action,
 		Workspace: c.Workspace,
 		Input:     c.Input,
@@ -269,7 +274,7 @@ func (c CanonicalBindingCall) CanonicalBytes() ([]byte, error) {
 		Input     string   `json:"input"`
 		Refs      []string `json:"refs"`
 	}
-	out, err := marshalCompactNoEscapeHTML(canonicalRef{
+	out, err := jsonscan.MarshalCompactNoEscape(canonicalRef{
 		Action:    c.Action,
 		Workspace: pub.Canonical(),
 		Input:     c.Input,
@@ -531,102 +536,4 @@ func validBoundedText(value string, maxBytes int) bool {
 		}
 	}
 	return true
-}
-
-func marshalCompactNoEscapeHTML(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	out := buf.Bytes()
-	if len(out) > 0 && out[len(out)-1] == '\n' {
-		out = out[:len(out)-1]
-	}
-	return out, nil
-}
-
-func decodeExactJSONObject(data []byte) (map[string]json.RawMessage, error) {
-	if !utf8.Valid(data) {
-		return nil, ErrInvalidCall
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return nil, ErrInvalidCall
-	}
-	fields := make(map[string]json.RawMessage)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, ErrInvalidCall
-		}
-		if _, dup := fields[key]; dup {
-			return nil, ErrInvalidCall
-		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return nil, err
-		}
-		fields[key] = raw
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return nil, ErrInvalidCall
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, ErrInvalidCall
-	}
-	return fields, nil
-}
-
-func decodeStrictString(raw json.RawMessage, dst *string) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '"' {
-		return ErrInvalidCall
-	}
-	return json.Unmarshal(trimmed, dst)
-}
-
-func decodeStrictOptString(raw json.RawMessage) (*string, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if bytes.Equal(trimmed, []byte("null")) {
-		return nil, nil
-	}
-	var s string
-	if err := decodeStrictString(trimmed, &s); err != nil {
-		return nil, err
-	}
-	return &s, nil
-}
-
-func decodeStrictStringSlice(raw json.RawMessage) ([]string, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return nil, ErrInvalidCall
-	}
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
-		return nil, ErrInvalidCall
-	}
-	out := make([]string, len(rawItems))
-	for i, item := range rawItems {
-		if err := decodeStrictString(item, &out[i]); err != nil {
-			return nil, ErrInvalidCall
-		}
-	}
-	return out, nil
 }

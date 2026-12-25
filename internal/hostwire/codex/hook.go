@@ -110,115 +110,131 @@ type NativeToolUse struct {
 	AgentType       *string              `json:"agent_type,omitempty"`
 }
 
+type nativeCommonFields struct {
+	hostKind       NativeHostKind
+	cwd            string
+	hookEventName  string
+	model          string
+	permissionMode NativePermissionMode
+	sessionID      string
+	transcriptPath *string
+}
+
+func takeRequiredString(fields map[string]json.RawMessage, key string) (string, bool) {
+	raw, exists := fields[key]
+	if !exists {
+		return "", false
+	}
+	delete(fields, key)
+	return jsonscan.DecodeJSONStringExact(raw)
+}
+
+func takeOptionalString(fields map[string]json.RawMessage, key string) (*string, bool) {
+	raw, exists := fields[key]
+	if !exists {
+		return nil, true
+	}
+	delete(fields, key)
+	return jsonscan.DecodeJSONOptStringExact(raw)
+}
+
+func takeOptionalAgentFields(fields map[string]json.RawMessage) (*string, *string, bool) {
+	agentID, ok := takeOptionalString(fields, "agent_id")
+	if !ok {
+		return nil, nil, false
+	}
+	agentType, ok := takeOptionalString(fields, "agent_type")
+	if !ok {
+		return nil, nil, false
+	}
+	return agentID, agentType, true
+}
+
+func parseNativeCommon(data []byte) (nativeCommonFields, map[string]json.RawMessage, error) {
+	fields, err := jsonscan.DecodeUniqueJSONObject(data)
+	if err != nil {
+		return nativeCommonFields{}, nil, ErrInvalidCall
+	}
+	c := nativeCommonFields{hostKind: HostCodex}
+	if raw, exists := fields["host_kind"]; exists {
+		delete(fields, "host_kind")
+		s, ok := jsonscan.DecodeJSONStringExact(raw)
+		if !ok || !NativeHostKind(s).Valid() {
+			return nativeCommonFields{}, nil, ErrInvalidCall
+		}
+		c.hostKind = NativeHostKind(s)
+	}
+	var ok bool
+	if c.cwd, ok = takeRequiredString(fields, "cwd"); !ok {
+		return nativeCommonFields{}, nil, ErrInvalidCall
+	}
+	if c.hookEventName, ok = takeRequiredString(fields, "hook_event_name"); !ok {
+		return nativeCommonFields{}, nil, ErrInvalidCall
+	}
+	if c.model, ok = takeRequiredString(fields, "model"); !ok {
+		return nativeCommonFields{}, nil, ErrInvalidCall
+	}
+	permStr, ok := takeRequiredString(fields, "permission_mode")
+	if !ok || !NativePermissionMode(permStr).Valid() {
+		return nativeCommonFields{}, nil, ErrInvalidCall
+	}
+	c.permissionMode = NativePermissionMode(permStr)
+	if c.sessionID, ok = takeRequiredString(fields, "session_id"); !ok {
+		return nativeCommonFields{}, nil, ErrInvalidCall
+	}
+	if c.transcriptPath, ok = takeOptionalString(fields, "transcript_path"); !ok {
+		return nativeCommonFields{}, nil, ErrInvalidCall
+	}
+	return c, fields, nil
+}
+
 // ParseNativeToolUse strictly parses a NativeToolUse JSON envelope, enforcing
 // exact field names, unknown/duplicate field rejection, and the strict
 // `tool_response` presence invariant.
 func ParseNativeToolUse(data []byte) (*NativeToolUse, error) {
-	fields, err := decodeExactJSONObject(data)
+	common, fields, err := parseNativeCommon(data)
 	if err != nil {
 		return nil, ErrInvalidCall
 	}
-	out := &NativeToolUse{HostKind: HostCodex}
-	var (
-		hasCwd, hasEvent, hasModel, hasPerm, hasSession bool
-		hasInput, hasName, hasUseID, hasTurn            bool
-	)
-	for k, raw := range fields {
-		switch k {
-		case "host_kind":
-			var s string
-			if err := decodeStrictString(raw, &s); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hk := NativeHostKind(s)
-			if !hk.Valid() {
-				return nil, ErrInvalidCall
-			}
-			out.HostKind = hk
-		case "cwd":
-			if err := decodeStrictString(raw, &out.Cwd); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasCwd = true
-		case "hook_event_name":
-			var s string
-			if err := decodeStrictString(raw, &s); err != nil {
-				return nil, ErrInvalidCall
-			}
-			ev := NativeToolUseEvent(s)
-			if ev != EventPreToolUse && ev != EventPostToolUse {
-				return nil, ErrInvalidCall
-			}
-			out.HookEventName = ev
-			hasEvent = true
-		case "model":
-			if err := decodeStrictString(raw, &out.Model); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasModel = true
-		case "permission_mode":
-			var s string
-			if err := decodeStrictString(raw, &s); err != nil {
-				return nil, ErrInvalidCall
-			}
-			pm := NativePermissionMode(s)
-			if !pm.Valid() {
-				return nil, ErrInvalidCall
-			}
-			out.PermissionMode = pm
-			hasPerm = true
-		case "session_id":
-			if err := decodeStrictString(raw, &out.SessionID); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasSession = true
-		case "tool_input":
-			out.ToolInput = append(json.RawMessage(nil), bytes.TrimSpace(raw)...)
-			hasInput = true
-		case "tool_response":
-			out.ToolResponse = append(json.RawMessage(nil), bytes.TrimSpace(raw)...)
-			out.HasToolResponse = true
-		case "tool_name":
-			if err := decodeStrictString(raw, &out.ToolName); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasName = true
-		case "tool_use_id":
-			if err := decodeStrictString(raw, &out.ToolUseID); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasUseID = true
-		case "transcript_path":
-			opt, err := decodeStrictOptString(raw)
-			if err != nil {
-				return nil, ErrInvalidCall
-			}
-			out.TranscriptPath = opt
-		case "turn_id":
-			if err := decodeStrictString(raw, &out.TurnID); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasTurn = true
-		case "agent_id":
-			opt, err := decodeStrictOptString(raw)
-			if err != nil {
-				return nil, ErrInvalidCall
-			}
-			out.AgentID = opt
-		case "agent_type":
-			opt, err := decodeStrictOptString(raw)
-			if err != nil {
-				return nil, ErrInvalidCall
-			}
-			out.AgentType = opt
-		default:
-			return nil, ErrInvalidCall
-		}
-	}
-	if !hasCwd || !hasEvent || !hasModel || !hasPerm || !hasSession || !hasInput || !hasName || !hasUseID || !hasTurn {
+	ev := NativeToolUseEvent(common.hookEventName)
+	if ev != EventPreToolUse && ev != EventPostToolUse {
 		return nil, ErrInvalidCall
 	}
-	if (out.HookEventName == EventPostToolUse) != out.HasToolResponse {
+	rawInput, hasInput := fields["tool_input"]
+	if !hasInput {
+		return nil, ErrInvalidCall
+	}
+	delete(fields, "tool_input")
+
+	out := &NativeToolUse{
+		HostKind:       common.hostKind,
+		Cwd:            common.cwd,
+		HookEventName:  ev,
+		Model:          common.model,
+		PermissionMode: common.permissionMode,
+		SessionID:      common.sessionID,
+		ToolInput:      append(json.RawMessage(nil), bytes.TrimSpace(rawInput)...),
+		TranscriptPath: common.transcriptPath,
+	}
+	if rawResp, hasResp := fields["tool_response"]; hasResp {
+		delete(fields, "tool_response")
+		out.ToolResponse = append(json.RawMessage(nil), bytes.TrimSpace(rawResp)...)
+		out.HasToolResponse = true
+	}
+	var ok bool
+	if out.ToolName, ok = takeRequiredString(fields, "tool_name"); !ok {
+		return nil, ErrInvalidCall
+	}
+	if out.ToolUseID, ok = takeRequiredString(fields, "tool_use_id"); !ok {
+		return nil, ErrInvalidCall
+	}
+	if out.TurnID, ok = takeRequiredString(fields, "turn_id"); !ok {
+		return nil, ErrInvalidCall
+	}
+	if out.AgentID, out.AgentType, ok = takeOptionalAgentFields(fields); !ok {
+		return nil, ErrInvalidCall
+	}
+	if len(fields) != 0 || (out.HookEventName == EventPostToolUse) != out.HasToolResponse {
 		return nil, ErrInvalidCall
 	}
 	return out, nil
@@ -259,7 +275,7 @@ func (n NativeToolUse) MarshalJSON() ([]byte, error) {
 		}
 		tr = &resp
 	}
-	return marshalCompactNoEscapeHTML(wire{
+	return jsonscan.MarshalCompactNoEscape(wire{
 		HostKind:       hk,
 		Cwd:            n.Cwd,
 		HookEventName:  n.HookEventName,
@@ -307,72 +323,23 @@ type NativeSessionStart struct {
 
 // ParseNativeSessionStart strictly parses and validates a NativeSessionStart envelope.
 func ParseNativeSessionStart(data []byte) (*NativeSessionStart, error) {
-	fields, err := decodeExactJSONObject(data)
+	common, fields, err := parseNativeCommon(data)
 	if err != nil {
 		return nil, ErrInvalidCall
 	}
-	out := &NativeSessionStart{HostKind: HostCodex}
-	var hasCwd, hasEvent, hasModel, hasPerm, hasSession, hasSource bool
-	for k, raw := range fields {
-		switch k {
-		case "host_kind":
-			var s string
-			if err := decodeStrictString(raw, &s); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hk := NativeHostKind(s)
-			if !hk.Valid() {
-				return nil, ErrInvalidCall
-			}
-			out.HostKind = hk
-		case "cwd":
-			if err := decodeStrictString(raw, &out.Cwd); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasCwd = true
-		case "hook_event_name":
-			if err := decodeStrictString(raw, &out.HookEventName); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasEvent = true
-		case "model":
-			if err := decodeStrictString(raw, &out.Model); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasModel = true
-		case "permission_mode":
-			var s string
-			if err := decodeStrictString(raw, &s); err != nil {
-				return nil, ErrInvalidCall
-			}
-			pm := NativePermissionMode(s)
-			if !pm.Valid() {
-				return nil, ErrInvalidCall
-			}
-			out.PermissionMode = pm
-			hasPerm = true
-		case "session_id":
-			if err := decodeStrictString(raw, &out.SessionID); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasSession = true
-		case "source":
-			if err := decodeStrictString(raw, &out.Source); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasSource = true
-		case "transcript_path":
-			opt, err := decodeStrictOptString(raw)
-			if err != nil {
-				return nil, ErrInvalidCall
-			}
-			out.TranscriptPath = opt
-		default:
-			return nil, ErrInvalidCall
-		}
-	}
-	if !hasCwd || !hasEvent || !hasModel || !hasPerm || !hasSession || !hasSource {
+	source, ok := takeRequiredString(fields, "source")
+	if !ok || len(fields) != 0 {
 		return nil, ErrInvalidCall
+	}
+	out := &NativeSessionStart{
+		HostKind:       common.hostKind,
+		Cwd:            common.cwd,
+		HookEventName:  common.hookEventName,
+		Model:          common.model,
+		PermissionMode: common.permissionMode,
+		SessionID:      common.sessionID,
+		Source:         source,
+		TranscriptPath: common.transcriptPath,
 	}
 	if err := out.ValidateHostFields(); err != nil {
 		return nil, err
@@ -425,89 +392,34 @@ type NativeInputSubmission struct {
 
 // ParseNativeInputSubmission strictly parses and validates UserPromptSubmit.
 func ParseNativeInputSubmission(data []byte) (*NativeInputSubmission, error) {
-	fields, err := decodeExactJSONObject(data)
-	if err != nil {
+	common, fields, err := parseNativeCommon(data)
+	if err != nil || common.hookEventName != "UserPromptSubmit" {
 		return nil, ErrInvalidCall
 	}
-	out := &NativeInputSubmission{HostKind: HostCodex}
-	var hasCwd, hasEvent, hasModel, hasPerm, hasSession, hasTurn, hasPrompt bool
-	for k, raw := range fields {
-		switch k {
-		case "host_kind":
-			var s string
-			if err := decodeStrictString(raw, &s); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hk := NativeHostKind(s)
-			if !hk.Valid() {
-				return nil, ErrInvalidCall
-			}
-			out.HostKind = hk
-		case "cwd":
-			if err := decodeStrictString(raw, &out.Cwd); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasCwd = true
-		case "hook_event_name":
-			if err := decodeStrictString(raw, &out.HookEventName); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasEvent = true
-		case "model":
-			if err := decodeStrictString(raw, &out.Model); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasModel = true
-		case "permission_mode":
-			var s string
-			if err := decodeStrictString(raw, &s); err != nil {
-				return nil, ErrInvalidCall
-			}
-			pm := NativePermissionMode(s)
-			if !pm.Valid() {
-				return nil, ErrInvalidCall
-			}
-			out.PermissionMode = pm
-			hasPerm = true
-		case "session_id":
-			if err := decodeStrictString(raw, &out.SessionID); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasSession = true
-		case "turn_id":
-			if err := decodeStrictString(raw, &out.TurnID); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasTurn = true
-		case "transcript_path":
-			opt, err := decodeStrictOptString(raw)
-			if err != nil {
-				return nil, ErrInvalidCall
-			}
-			out.TranscriptPath = opt
-		case "agent_id":
-			opt, err := decodeStrictOptString(raw)
-			if err != nil {
-				return nil, ErrInvalidCall
-			}
-			out.AgentID = opt
-		case "agent_type":
-			opt, err := decodeStrictOptString(raw)
-			if err != nil {
-				return nil, ErrInvalidCall
-			}
-			out.AgentType = opt
-		case "prompt":
-			if err := decodeStrictString(raw, &out.Prompt); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasPrompt = true
-		default:
-			return nil, ErrInvalidCall
-		}
-	}
-	if !hasCwd || !hasEvent || !hasModel || !hasPerm || !hasSession || !hasTurn || !hasPrompt || out.HookEventName != "UserPromptSubmit" {
+	turnID, ok := takeRequiredString(fields, "turn_id")
+	if !ok {
 		return nil, ErrInvalidCall
+	}
+	prompt, ok := takeRequiredString(fields, "prompt")
+	if !ok {
+		return nil, ErrInvalidCall
+	}
+	agentID, agentType, ok := takeOptionalAgentFields(fields)
+	if !ok || len(fields) != 0 {
+		return nil, ErrInvalidCall
+	}
+	out := &NativeInputSubmission{
+		HostKind:       common.hostKind,
+		Cwd:            common.cwd,
+		HookEventName:  common.hookEventName,
+		Model:          common.model,
+		PermissionMode: common.permissionMode,
+		SessionID:      common.sessionID,
+		TurnID:         turnID,
+		TranscriptPath: common.transcriptPath,
+		AgentID:        agentID,
+		AgentType:      agentType,
+		Prompt:         prompt,
 	}
 	if err := out.ValidateHostFields(); err != nil {
 		return nil, err
@@ -535,79 +447,28 @@ type NativeStop struct {
 
 // ParseNativeStop strictly parses and validates a NativeStop envelope.
 func ParseNativeStop(data []byte) (*NativeStop, error) {
-	fields, err := decodeExactJSONObject(data)
+	common, fields, err := parseNativeCommon(data)
 	if err != nil {
 		return nil, ErrInvalidCall
 	}
-	out := &NativeStop{HostKind: HostCodex}
-	var hasCwd, hasEvent, hasModel, hasPerm, hasSession bool
-	for k, raw := range fields {
-		switch k {
-		case "host_kind":
-			var s string
-			if err := decodeStrictString(raw, &s); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hk := NativeHostKind(s)
-			if !hk.Valid() {
-				return nil, ErrInvalidCall
-			}
-			out.HostKind = hk
-		case "cwd":
-			if err := decodeStrictString(raw, &out.Cwd); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasCwd = true
-		case "hook_event_name":
-			if err := decodeStrictString(raw, &out.HookEventName); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasEvent = true
-		case "model":
-			if err := decodeStrictString(raw, &out.Model); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasModel = true
-		case "permission_mode":
-			var s string
-			if err := decodeStrictString(raw, &s); err != nil {
-				return nil, ErrInvalidCall
-			}
-			pm := NativePermissionMode(s)
-			if !pm.Valid() {
-				return nil, ErrInvalidCall
-			}
-			out.PermissionMode = pm
-			hasPerm = true
-		case "session_id":
-			if err := decodeStrictString(raw, &out.SessionID); err != nil {
-				return nil, ErrInvalidCall
-			}
-			hasSession = true
-		case "turn_id":
-			opt, err := decodeStrictOptString(raw)
-			if err != nil {
-				return nil, ErrInvalidCall
-			}
-			out.TurnID = opt
-		case "transcript_path":
-			opt, err := decodeStrictOptString(raw)
-			if err != nil {
-				return nil, ErrInvalidCall
-			}
-			out.TranscriptPath = opt
-		case "reason":
-			opt, err := decodeStrictOptString(raw)
-			if err != nil {
-				return nil, ErrInvalidCall
-			}
-			out.Reason = opt
-		default:
-			return nil, ErrInvalidCall
-		}
-	}
-	if !hasCwd || !hasEvent || !hasModel || !hasPerm || !hasSession {
+	turnID, ok := takeOptionalString(fields, "turn_id")
+	if !ok {
 		return nil, ErrInvalidCall
+	}
+	reason, ok := takeOptionalString(fields, "reason")
+	if !ok || len(fields) != 0 {
+		return nil, ErrInvalidCall
+	}
+	out := &NativeStop{
+		HostKind:       common.hostKind,
+		Cwd:            common.cwd,
+		HookEventName:  common.hookEventName,
+		Model:          common.model,
+		PermissionMode: common.permissionMode,
+		SessionID:      common.sessionID,
+		TurnID:         turnID,
+		TranscriptPath: common.transcriptPath,
+		Reason:         reason,
 	}
 	if err := out.ValidateHostFields(); err != nil {
 		return nil, err
@@ -667,7 +528,7 @@ func (o NativePreToolUseOutput) ToJSON() ([]byte, error) {
 	if o.HookSpecificOutput.HookEventName != EventPreToolUse {
 		return nil, ErrInvalidCall
 	}
-	return marshalCompactNoEscapeHTML(o)
+	return jsonscan.MarshalCompactNoEscape(o)
 }
 
 // RenderPreToolUseUpdatedInput renders a Codex/Pi PreToolUse rewrite response.

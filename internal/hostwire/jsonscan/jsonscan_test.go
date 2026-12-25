@@ -179,3 +179,55 @@ func TestScanJSONLBoundedLines(t *testing.T) {
 		t.Fatalf("expected ErrLineTooLong, got %v", err)
 	}
 }
+
+func TestExactJSONObjectPrefixAndMarshalHelpers(t *testing.T) {
+	// Duplicate keys: DecodeExactJSONObject uses last-value-wins, DecodeUniqueJSONObject rejects.
+	dup := []byte(`{"k":"first","k":"second"}`)
+	if fields, err := jsonscan.DecodeExactJSONObject(dup); err != nil {
+		t.Fatalf("DecodeExactJSONObject(dup) failed: %v", err)
+	} else if s, ok := jsonscan.DecodeJSONStringExact(fields["k"]); !ok || s != "second" {
+		t.Fatalf("DecodeJSONStringExact = (%q, %v), want second", s, ok)
+	}
+	if _, err := jsonscan.DecodeUniqueJSONObject(dup); err == nil {
+		t.Fatal("DecodeUniqueJSONObject must reject duplicate keys")
+	}
+	if _, err := jsonscan.DecodeUniqueJSONObject([]byte("{\"k\":\"\xff\"}")); err == nil {
+		t.Fatal("DecodeUniqueJSONObject must reject invalid UTF-8")
+	}
+	if _, err := jsonscan.DecodeExactJSONObject([]byte(`{"k":"v"} trailing`)); err == nil {
+		t.Fatal("DecodeExactJSONObject must reject trailing tokens")
+	}
+
+	if opt, ok := jsonscan.DecodeJSONOptStringExact([]byte(` null `)); !ok || opt != nil {
+		t.Fatalf("DecodeJSONOptStringExact(null) = (%v, %v)", opt, ok)
+	}
+	if opt, ok := jsonscan.DecodeJSONOptStringExact([]byte(`"ok"`)); !ok || opt == nil || *opt != "ok" {
+		t.Fatalf("DecodeJSONOptStringExact(\"ok\") = (%v, %v)", opt, ok)
+	}
+	if _, ok := jsonscan.DecodeJSONOptStringExact([]byte(`123`)); ok {
+		t.Fatal("DecodeJSONOptStringExact(123) must fail")
+	}
+	if xs, ok := jsonscan.DecodeJSONStringSliceExact([]byte(`["a","b"]`)); !ok || len(xs) != 2 || xs[0] != "a" || xs[1] != "b" {
+		t.Fatalf("DecodeJSONStringSliceExact = (%#v, %v)", xs, ok)
+	}
+	if _, ok := jsonscan.DecodeJSONStringSliceExact([]byte(`["a",1]`)); ok {
+		t.Fatal("DecodeJSONStringSliceExact non-string element must fail")
+	}
+
+	// DecodeStringPrefix: UTF-8 rune boundary + escape truncation without copying full input.
+	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`"ab中cd"`), 4); !ok || !trunc || s != "ab" {
+		t.Fatalf("DecodeStringPrefix unescaped UTF-8 = (%q, %v, %v), want (\"ab\", true, true)", s, trunc, ok)
+	}
+	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`"a\nb\uD83D\uDE00z"`), 4); !ok || !trunc || s != "a\nb" {
+		t.Fatalf("DecodeStringPrefix escaped surrogate = (%q, %v, %v), want (\"a\\nb\", true, true)", s, trunc, ok)
+	}
+	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`"ok"`), 10); !ok || trunc || s != "ok" {
+		t.Fatalf("DecodeStringPrefix full = (%q, %v, %v), want (\"ok\", false, true)", s, trunc, ok)
+	}
+
+	// MarshalCompactNoEscape preserves '<', '>', '&' without HTML escaping or trailing newline.
+	enc, err := jsonscan.MarshalCompactNoEscape(map[string]string{"expr": "a < b && c > d"})
+	if err != nil || string(enc) != `{"expr":"a < b && c > d"}` {
+		t.Fatalf("MarshalCompactNoEscape = (%q, %v)", enc, err)
+	}
+}

@@ -18,6 +18,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire/jsonscan"
 	"golang.org/x/sys/unix"
 )
 
@@ -217,11 +219,11 @@ func (c RecallCueSnapshot) ComputeChecksum() Digest32 {
 // Validate verifies all field constraints and the ETC1 checksum of a cue.
 func (c RecallCueSnapshot) Validate() bool {
 	if !validBoundedNoControl(c.SessionID, maxRecallTextBytes) ||
-		!validPrefixedUUIDv7(c.ExecutionLaneID, "lane") ||
+		!codex.ValidPrefixedUUIDv7(c.ExecutionLaneID, "lane") ||
 		!validBoundedNoControl(c.HostLaneKey, maxRecallTextBytes) ||
 		!validBoundedNoControl(c.AdapterManifestID, maxRecallTextBytes) ||
 		c.RuntimeGeneration == 0 ||
-		!validPrefixedUUIDv7(c.PresentationAttemptID, "present") ||
+		!codex.ValidPrefixedUUIDv7(c.PresentationAttemptID, "present") ||
 		c.ExpiresAtUs <= 0 {
 		return false
 	}
@@ -229,44 +231,28 @@ func (c RecallCueSnapshot) Validate() bool {
 }
 
 func decodeRecallCueStrict(raw []byte) (RecallCueSnapshot, error) {
-	if !utf8.Valid(raw) {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	fields, err := decodeExactJSONObject(raw)
-	if err != nil {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	const expectedFields = 9
-	if len(fields) != expectedFields {
+	fields, err := jsonscan.DecodeUniqueJSONObject(raw)
+	if err != nil || len(fields) != 9 {
 		return RecallCueSnapshot{}, ErrSnapshotInvalid
 	}
 	var cue RecallCueSnapshot
-	if err := unmarshalStrictJSON(fields["session_id"], &cue.SessionID); err != nil {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	if err := unmarshalStrictJSON(fields["execution_lane_id"], &cue.ExecutionLaneID); err != nil {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	if err := unmarshalStrictJSON(fields["host_lane_key"], &cue.HostLaneKey); err != nil {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	if err := unmarshalStrictJSON(fields["adapter_manifest_id"], &cue.AdapterManifestID); err != nil {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	if err := unmarshalStrictJSON(fields["runtime_generation"], &cue.RuntimeGeneration); err != nil {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	if err := unmarshalStrictJSON(fields["recall_need_hash"], &cue.RecallNeedHash); err != nil {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	if err := unmarshalStrictJSON(fields["presentation_attempt_id"], &cue.PresentationAttemptID); err != nil {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	if err := unmarshalStrictJSON(fields["expires_at_us"], &cue.ExpiresAtUs); err != nil {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	if err := unmarshalStrictJSON(fields["checksum"], &cue.Checksum); err != nil {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
+	for _, spec := range []struct {
+		key string
+		dst any
+	}{
+		{"session_id", &cue.SessionID},
+		{"execution_lane_id", &cue.ExecutionLaneID},
+		{"host_lane_key", &cue.HostLaneKey},
+		{"adapter_manifest_id", &cue.AdapterManifestID},
+		{"runtime_generation", &cue.RuntimeGeneration},
+		{"recall_need_hash", &cue.RecallNeedHash},
+		{"presentation_attempt_id", &cue.PresentationAttemptID},
+		{"expires_at_us", &cue.ExpiresAtUs},
+		{"checksum", &cue.Checksum},
+	} {
+		if err := unmarshalStrictJSON(fields[spec.key], spec.dst); err != nil {
+			return RecallCueSnapshot{}, ErrSnapshotInvalid
+		}
 	}
 	return cue, nil
 }
@@ -505,7 +491,7 @@ func (s *RuntimeSnapshot) Encode() ([]byte, error) {
 	}
 	writeU16BE(&buf, uint16(len(s.RecallCues)))
 	for _, cue := range s.RecallCues {
-		encoded, err := marshalNoEscapeHTML(cue)
+		encoded, err := jsonscan.MarshalCompactNoEscape(cue)
 		if err != nil || len(encoded) > math.MaxUint32 {
 			return nil, ErrSnapshotInvalid
 		}
@@ -935,92 +921,6 @@ func validBoundedNoControl(s string, maxBytes int) bool {
 		}
 	}
 	return true
-}
-
-func validPrefixedUUIDv7(value, prefix string) bool {
-	head, rest, ok := strings.Cut(value, ":")
-	if !ok || head != prefix || len(rest) != 36 {
-		return false
-	}
-	for i := 0; i < 36; i++ {
-		b := rest[i]
-		switch i {
-		case 8, 13, 18, 23:
-			if b != '-' {
-				return false
-			}
-		case 14:
-			if b != '7' {
-				return false
-			}
-		case 19:
-			if b != '8' && b != '9' && b != 'a' && b != 'b' {
-				return false
-			}
-		default:
-			if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func marshalNoEscapeHTML(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	out := buf.Bytes()
-	if len(out) > 0 && out[len(out)-1] == '\n' {
-		out = out[:len(out)-1]
-	}
-	return out, nil
-}
-
-func decodeExactJSONObject(data []byte) (map[string]json.RawMessage, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return nil, ErrSnapshotInvalid
-	}
-	fields := make(map[string]json.RawMessage)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, ErrSnapshotInvalid
-		}
-		if _, dup := fields[key]; dup {
-			return nil, ErrSnapshotInvalid
-		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return nil, err
-		}
-		fields[key] = raw
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return nil, ErrSnapshotInvalid
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, ErrSnapshotInvalid
-	}
-	return fields, nil
 }
 
 func unmarshalStrictJSON(raw json.RawMessage, dst any) error {

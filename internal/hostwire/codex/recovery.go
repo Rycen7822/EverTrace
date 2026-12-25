@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"path/filepath"
 	"strings"
+
+	"evertrace/internal/hostwire/jsonscan"
 )
 
 // RecoveryClassifierRevision matches Rust RECOVERY_CLASSIFIER_REVISION = 1.
@@ -153,23 +155,23 @@ type CodexLocalCommandPayload struct {
 
 // ParseCodexPretoolPayload strictly parses `{program, args, cwd}` rejecting unknown fields.
 func ParseCodexPretoolPayload(payload string) (CodexLocalCommandPayload, bool) {
-	fields, err := decodeExactJSONObject([]byte(payload))
+	fields, err := jsonscan.DecodeUniqueJSONObject([]byte(payload))
 	if err != nil || len(fields) != 3 {
 		return CodexLocalCommandPayload{}, false
 	}
-	var out CodexLocalCommandPayload
-	if err := decodeStrictString(fields["program"], &out.Program); err != nil {
+	prog, ok := jsonscan.DecodeJSONStringExact(fields["program"])
+	if !ok {
 		return CodexLocalCommandPayload{}, false
 	}
-	args, err := decodeStrictStringSlice(fields["args"])
-	if err != nil {
+	args, ok := jsonscan.DecodeJSONStringSliceExact(fields["args"])
+	if !ok {
 		return CodexLocalCommandPayload{}, false
 	}
-	out.Args = args
-	if err := decodeStrictString(fields["cwd"], &out.Cwd); err != nil {
+	cwd, ok := jsonscan.DecodeJSONStringExact(fields["cwd"])
+	if !ok {
 		return CodexLocalCommandPayload{}, false
 	}
-	return out, true
+	return CodexLocalCommandPayload{Program: prog, Args: args, Cwd: cwd}, true
 }
 
 // ClassifyCodexPretoolCandidate produces a lexical hook-side candidate classification
