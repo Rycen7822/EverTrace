@@ -3,8 +3,11 @@ package governance
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
+	"time"
 
+	"evertrace/internal/codec"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
@@ -715,5 +718,495 @@ func TestMaintenanceWakeMemoryAndMaintenanceJobEnqueue(t *testing.T) {
 		if err != nil || replay.Status != ipc.HumanActionApplied || *replay.AuditEventRef != *res.AuditEventRef {
 			t.Fatalf("EnqueueMaintenanceJob(%s) replay failed: (%+v, %v)", req.JobKind, replay, err)
 		}
+	}
+}
+
+// TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge verifies Trap #21
+// (Rust maintenance.rs:1173 repository_derived_global_proposal_blocks_repository_purge):
+//   - repo-local pending proposals under ScopeRepository(R1) do NOT block purging R1
+//   - unrelated pending Global proposals referencing another repo R2 do NOT block R1
+//   - pending Global atom/procedure proposals referencing R1's obs:/src:/atom/procedure/
+//     work_episode/semantic_digest DO increment RepositoryDerivedGlobalDependencyCount,
+//     add BlockerRepoDerivedGlobalDep (PermitsPending == false), and cause
+//     PurgeRepository to return HumanActionUnavailable while preserving the proposals.
+func TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+	nowUS := env.nowUS()
+
+	revSvc := NewReviewService(env.store, WithReviewClock(func() time.Time {
+		return time.UnixMicro(env.nowUS())
+	}))
+
+	repo1 := opsMustRepoID(t)
+	repo2 := opsMustRepoID(t)
+	repo1Str := repo1.String()
+	repo2Str := repo2.String()
+	opsSeedRepo(t, env.store, repo1, "/workspace/repo-r1", 1, false, false, nowUS)
+	opsSeedRepo(t, env.store, repo2, "/workspace/repo-r2", 1, false, false, nowUS)
+
+	obsR1 := model.SourceObservationIDFromDigest(revTestHash(0x11))
+	srcR1 := model.SourceReceiptIDFromDigest(revTestHash(0x12))
+	obsR2 := model.SourceObservationIDFromDigest(revTestHash(0x21))
+	srcR2 := model.SourceReceiptIDFromDigest(revTestHash(0x22))
+	obsGlobal := model.SourceObservationIDFromDigest(revTestHash(0x31))
+
+	taskR1 := model.NewTaskID()
+	wsR1 := model.NewWorkstreamID()
+	epR1 := model.NewWorkEpisodeID()
+	epR1Rev := opsMustRevisionID(t)
+	digR1 := model.NewSemanticDigestID()
+
+	atomR1ID := opsMustAtomID(t)
+	atomR1Rev := opsMustRevisionID(t)
+	opsSeedAtom(t, env.store, atomR1ID, atomR1Rev, "repository", &repo1, "user_explicit", "r1-fact", "repo1 fact", "", nowUS)
+
+	procR1ID := opsMustProcID(t)
+	procR1Rev := opsMustRevisionID(t)
+	opsSeedProcedure(t, env.store, procR1ID, procR1Rev, "repository", &repo1, "active_stable", "R1 Proc", "repo1 proc", "", nowUS)
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertSourceRecord(store.SourceRecord{
+			SourceObservationID: obsR1.String(), SourceReceiptID: srcR1.String(),
+			SourceInstanceID: "si:r1", SourceRevision: "r1", SourceRecordIdentity: "u1",
+			SourceSessionRef: "s1", SourceKind: "codex_session", ObservationRole: "user",
+			ArchiveMode: "external_indexed", SourceSequence: 1, CasRef: "blake3:11",
+			EventTimeUS: nowUS, RecordedAtUS: nowUS, RepositoryID: &repo1Str,
+			ReceiptJSON: `{}`, ObservationJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertSourceRecord(store.SourceRecord{
+			SourceObservationID: obsR2.String(), SourceReceiptID: srcR2.String(),
+			SourceInstanceID: "si:r2", SourceRevision: "r1", SourceRecordIdentity: "u2",
+			SourceSessionRef: "s2", SourceKind: "codex_session", ObservationRole: "user",
+			ArchiveMode: "external_indexed", SourceSequence: 1, CasRef: "blake3:22",
+			EventTimeUS: nowUS, RecordedAtUS: nowUS, RepositoryID: &repo2Str,
+			ReceiptJSON: `{}`, ObservationJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID: epR1Rev.String(), EpisodeID: epR1.String(), IsCurrent: true,
+			TaskID: taskR1.String(), WorkstreamID: wsR1.String(), RepositoryID: &repo1Str,
+			LifecycleStatus: "open", BoundaryStatus: "confirmed",
+			SourceWatermark: 1, SemanticWatermark: 1,
+			OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertSemanticDigest(store.SemanticDigest{
+			SemanticDigestID: digR1.String(), EpisodeID: opsPtr(epR1.String()),
+			Status: "accepted", TriggerKind: "episode_close",
+			FromWatermark: 0, ToWatermark: 1, RepositoryID: &repo1Str,
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: `{}`,
+		})
+	}); err != nil {
+		t.Fatalf("seed R1/R2 fixtures: %v", err)
+	}
+
+	makeAtomDraft := func(scope model.Scope, subj, text string, obsRefs []model.SourceObservationID, evRefs []string, supportRevs []model.RevisionID) model.AtomDraft {
+		return model.AtomDraft{
+			Kind:            model.AtomKindFact,
+			EpistemicStatus: model.EpistemicUnverified,
+			Value: model.AtomValue{
+				Text:                 text,
+				Subject:              subj,
+				Predicate:            "states",
+				Qualifiers:           codec.NonNilSlice[model.SemanticQualifier]{},
+				CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+			},
+			Scope:                   scope,
+			ApplicabilityExpr:       model.ApplicabilityAlways(),
+			ValidityInterval:        model.ValidityInterval{ValidFromUS: 1_000_000},
+			Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceAgentClaimed},
+			SourceObservationRefs:   revNormalizeObservations(obsRefs),
+			EvidenceRefs:            revNormalizeStrings(evRefs),
+			SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
+			SupportsRevisionRefs:    revNormalizeRevisions(supportRevs),
+			ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+		}
+	}
+	makeProcDraft := func(scope model.Scope, title string, supportRefs []model.RevisionID, evRefs []string) model.ProcedureDraft {
+		return model.ProcedureDraft{
+			Scope:   scope,
+			Title:   title,
+			Summary: "summary for " + title,
+			Kind:    model.ProcedureKindWorkflow,
+			When: model.ProcedureWhen{
+				Goals:    codec.NonNilSlice[string]{title},
+				Targets:  codec.NonNilSlice[string]{},
+				Signals:  codec.NonNilSlice[string]{},
+				Stage:    "implement",
+				Requires: codec.NonNilSlice[string]{},
+				Excludes: codec.NonNilSlice[string]{},
+			},
+			ConditionIRVersion: 1,
+			ApplicabilityExpr:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+			AvoidExpr:          model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+			CompletionExpr:     model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+			Actions: model.ProcedureActions{
+				Stages:   codec.NonNilSlice[string]{"Step 1: run"},
+				Branches: codec.NonNilSlice[model.ProcedureBranch]{},
+				Avoid:    codec.NonNilSlice[string]{},
+			},
+			Done: model.ProcedureDone{
+				Success: codec.NonNilSlice[string]{"passed"},
+				Abort:   codec.NonNilSlice[string]{"failed"},
+				Verify:  codec.NonNilSlice[string]{"go test"},
+			},
+			Pitfalls:            codec.NonNilSlice[string]{},
+			EvidenceRefs:        revNormalizeStrings(evRefs),
+			SupportRevisionRefs: revNormalizeRevisions(supportRefs),
+		}
+	}
+
+	// 1. Repo-local pending proposal under ScopeRepository(R1) MUST NOT block purging R1.
+	localDraft := makeAtomDraft(model.RepositoryScope(repo1), "local-fact", "local evidence", []model.SourceObservationID{obsR1}, []string{srcR1.String()}, nil)
+	if sub, err := revSvc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &localDraft}},
+		EvidenceRefs:     []string{srcR1.String()},
+		SourceCohortRefs: []string{srcR1.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	}); err != nil || sub.Kind != SubmitOutcomeRevision {
+		t.Fatalf("submit local proposal: (%+v, %v)", sub, err)
+	}
+
+	// Unrelated pending Global proposal referencing R2 MUST NOT block purging R1.
+	r2GlobalDraft := makeAtomDraft(model.GlobalScope(), "r2-global", "derived from r2 only", []model.SourceObservationID{obsR2}, []string{srcR2.String()}, nil)
+	r2GlobalSub, err := revSvc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &r2GlobalDraft}},
+		EvidenceRefs:     []string{srcR2.String()},
+		SourceCohortRefs: []string{srcR2.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil || r2GlobalSub.Kind != SubmitOutcomeRevision || r2GlobalSub.Proposal == nil {
+		t.Fatalf("submit R2 global proposal: (%+v, %v)", r2GlobalSub, err)
+	}
+
+	localPrev, err := env.svc.PurgePreview(ctx, repo1, 1)
+	if err != nil {
+		t.Fatalf("PurgePreview(repo1, local only): %v", err)
+	}
+	if !localPrev.PermitsPending || localPrev.Preview == nil ||
+		localPrev.Preview.RepositoryDerivedGlobalDependencyCount != 0 ||
+		slices.Contains(localPrev.Preview.Blockers, BlockerRepoDerivedGlobalDep) {
+		t.Fatalf("expected clean PurgePreview with only local/R2 proposals, got %+v (preview=%+v)", localPrev, localPrev.Preview)
+	}
+
+	// 2. Pending Global atom proposal referencing R1's obs:/src: MUST block PurgePreview & PurgeRepository.
+	globalAtomDraft := makeAtomDraft(model.GlobalScope(), "global-from-r1", "derived from r1", []model.SourceObservationID{obsR1}, []string{srcR1.String()}, nil)
+	globalAtomSub, err := revSvc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &globalAtomDraft}},
+		EvidenceRefs:     []string{srcR1.String()},
+		SourceCohortRefs: []string{srcR1.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil || globalAtomSub.Kind != SubmitOutcomeRevision || globalAtomSub.Proposal == nil {
+		t.Fatalf("submit global atom proposal: (%+v, %v)", globalAtomSub, err)
+	}
+
+	blockedPrev, err := env.svc.PurgePreview(ctx, repo1, 1)
+	if err != nil {
+		t.Fatalf("PurgePreview(repo1, global atom proposal): %v", err)
+	}
+	if blockedPrev.PermitsPending || blockedPrev.Preview == nil ||
+		blockedPrev.Preview.RepositoryDerivedGlobalDependencyCount != 1 ||
+		!slices.Contains(blockedPrev.Preview.Blockers, BlockerRepoDerivedGlobalDep) {
+		t.Fatalf("expected blocked PurgePreview(count=1), got %+v (preview=%+v)", blockedPrev, blockedPrev.Preview)
+	}
+
+	blockedRes, err := env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
+		RepositoryID:               repo1,
+		RepositoryConfirmation:     repo1Str,
+		ExpectedRepositoryRevision: 1,
+		ExpectedDeletionGeneration: blockedPrev.Preview.DeletionGeneration,
+		ExpectedFrontier:           blockedPrev.Frontier,
+		RequestID:                  opsMustRequestID(t),
+	})
+	if err != nil || blockedRes.Status != ipc.HumanActionUnavailable {
+		t.Fatalf("expected HumanActionUnavailable on blocked PurgeRepository, got (%+v, %v)", blockedRes, err)
+	}
+	// Verify repo1 is NOT purged and the pending Global proposal is preserved.
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		if purged, err := rx.IsRepositoryPurged(repo1Str); err != nil || purged {
+			t.Fatalf("blocked repo1 must not be purged: (%v, %v)", purged, err)
+		}
+		prop, _, err := revGetCurrentProposal(rx, globalAtomSub.Proposal.ProposalID)
+		if err != nil || prop.Status != model.ProposalStatusPending {
+			t.Fatalf("pending global proposal must be preserved, got (%+v, %v)", prop, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify blocked state: %v", err)
+	}
+
+	// Rejecting the pending Global atom proposal clears that blocker.
+	if _, err := revSvc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
+		ProposalID:   globalAtomSub.Proposal.ProposalID,
+		NextStatus:   model.ProposalStatusRejected,
+		ReviewReason: revStrPtr("rejected_before_purge"),
+	}); err != nil {
+		t.Fatalf("reject global atom proposal: %v", err)
+	}
+
+	// 3. Pending Global procedure proposal referencing R1's atom revision + pending Global atom proposals
+	// referencing R1's procedure, work_episode, and semantic_digest MUST each increment the blocker count.
+	globalProcDraft := makeProcDraft(model.GlobalScope(), "Global Proc From R1", []model.RevisionID{atomR1Rev}, []string{srcR1.String()})
+	globalProcSub, err := revSvc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetProcedure,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &globalProcDraft}},
+		EvidenceRefs:     []string{srcR1.String()},
+		SourceCohortRefs: []string{srcR1.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil || globalProcSub.Kind != SubmitOutcomeRevision || globalProcSub.Proposal == nil {
+		t.Fatalf("submit global procedure proposal: (%+v, %v)", globalProcSub, err)
+	}
+
+	epGlobalDraft := makeAtomDraft(model.GlobalScope(), "ep-global", "derived from r1 episode", []model.SourceObservationID{obsGlobal}, []string{epR1.String()}, nil)
+	epGlobalSub, err := revSvc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &epGlobalDraft}},
+		EvidenceRefs:     []string{epR1.String()},
+		SourceCohortRefs: []string{epR1.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil || epGlobalSub.Kind != SubmitOutcomeRevision || epGlobalSub.Proposal == nil {
+		t.Fatalf("submit episode-ref global proposal: (%+v, %v)", epGlobalSub, err)
+	}
+
+	digGlobalDraft := makeAtomDraft(model.GlobalScope(), "dig-global", "derived from r1 digest", []model.SourceObservationID{obsGlobal}, []string{digR1.String()}, nil)
+	digGlobalSub, err := revSvc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &digGlobalDraft}},
+		EvidenceRefs:     []string{digR1.String()},
+		SourceCohortRefs: []string{digR1.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil || digGlobalSub.Kind != SubmitOutcomeRevision || digGlobalSub.Proposal == nil {
+		t.Fatalf("submit digest-ref global proposal: (%+v, %v)", digGlobalSub, err)
+	}
+
+	procRefDraft := makeAtomDraft(model.GlobalScope(), "proc-ref-global", "derived from r1 proc", []model.SourceObservationID{obsGlobal}, []string{procR1ID.String()}, nil)
+	procRefSub, err := revSvc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:       model.ProposalTargetAtom,
+		Operation:        model.ProposalOpCreate,
+		Payload:          model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &procRefDraft}},
+		EvidenceRefs:     []string{procR1ID.String()},
+		SourceCohortRefs: []string{procR1ID.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil || procRefSub.Kind != SubmitOutcomeRevision || procRefSub.Proposal == nil {
+		t.Fatalf("submit proc-ref global proposal: (%+v, %v)", procRefSub, err)
+	}
+
+	multiPrev, err := env.svc.PurgePreview(ctx, repo1, 1)
+	if err != nil {
+		t.Fatalf("PurgePreview(repo1, 4 global proposals): %v", err)
+	}
+	if multiPrev.PermitsPending || multiPrev.Preview == nil ||
+		multiPrev.Preview.RepositoryDerivedGlobalDependencyCount != 4 ||
+		!slices.Contains(multiPrev.Preview.Blockers, BlockerRepoDerivedGlobalDep) {
+		t.Fatalf("expected count=4 blocked preview, got %+v (preview=%+v)", multiPrev, multiPrev.Preview)
+	}
+
+	blockedProcRes, err := env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
+		RepositoryID:               repo1,
+		RepositoryConfirmation:     repo1Str,
+		ExpectedRepositoryRevision: 1,
+		ExpectedDeletionGeneration: multiPrev.Preview.DeletionGeneration,
+		ExpectedFrontier:           multiPrev.Frontier,
+		RequestID:                  opsMustRequestID(t),
+	})
+	if err != nil || blockedProcRes.Status != ipc.HumanActionUnavailable {
+		t.Fatalf("expected Unavailable with pending Global procedure/episode/digest proposals, got (%+v, %v)", blockedProcRes, err)
+	}
+
+	// Reject all 4 R1-derived Global proposals -> PurgePreview becomes clean and PurgeRepository succeeds,
+	// while R2's unrelated pending Global proposal remains untouched.
+	for _, pid := range []model.RevisionProposalID{
+		globalProcSub.Proposal.ProposalID,
+		epGlobalSub.Proposal.ProposalID,
+		digGlobalSub.Proposal.ProposalID,
+		procRefSub.Proposal.ProposalID,
+	} {
+		if _, err := revSvc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
+			ProposalID:   pid,
+			NextStatus:   model.ProposalStatusRejected,
+			ReviewReason: revStrPtr("cleared"),
+		}); err != nil {
+			t.Fatalf("reject proposal %s: %v", pid, err)
+		}
+	}
+
+	cleanPrev, err := env.svc.PurgePreview(ctx, repo1, 1)
+	if err != nil {
+		t.Fatalf("PurgePreview(repo1, cleared): %v", err)
+	}
+	if !cleanPrev.PermitsPending || cleanPrev.Preview == nil || cleanPrev.Preview.RepositoryDerivedGlobalDependencyCount != 0 {
+		t.Fatalf("expected clean PurgePreview after clearing global proposals, got %+v (preview=%+v)", cleanPrev, cleanPrev.Preview)
+	}
+
+	purgeRes, err := env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
+		RepositoryID:               repo1,
+		RepositoryConfirmation:     repo1Str,
+		ExpectedRepositoryRevision: 1,
+		ExpectedDeletionGeneration: cleanPrev.Preview.DeletionGeneration,
+		ExpectedFrontier:           cleanPrev.Frontier,
+		RequestID:                  opsMustRequestID(t),
+	})
+	if err != nil || purgeRes.Status != ipc.HumanActionApplied {
+		t.Fatalf("PurgeRepository(repo1) after clearing blockers failed: (%+v, %v)", purgeRes, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		prop, _, err := revGetCurrentProposal(rx, r2GlobalSub.Proposal.ProposalID)
+		if err != nil || prop.Status != model.ProposalStatusPending {
+			t.Fatalf("unrelated R2 global proposal must remain pending, got (%+v, %v)", prop, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify R2 proposal preserved: %v", err)
+	}
+}
+
+// TestMaintenanceRepoDerivedGlobalSemanticObjectsBlockRepositoryPurge verifies
+// active Global procedures, core_memberships, and support_contracts derived from R1
+// block PurgePreview & PurgeRepository (while repo-local core_membership + contract do not).
+func TestMaintenanceRepoDerivedGlobalSemanticObjectsBlockRepositoryPurge(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+	nowUS := env.nowUS()
+
+	repo1 := opsMustRepoID(t)
+	repo1Str := repo1.String()
+	opsSeedRepo(t, env.store, repo1, "/workspace/repo-sem", 1, false, false, nowUS)
+
+	atomR1ID := opsMustAtomID(t)
+	atomR1Rev := opsMustRevisionID(t)
+	opsSeedAtom(t, env.store, atomR1ID, atomR1Rev, "repository", &repo1, "user_explicit", "r1-base", "base atom", "", nowUS)
+
+	// Repo-local core_membership + owned support_contract MUST NOT block purging R1.
+	localCoreID := opsMustCoreID(t)
+	localCoreRev := opsMustRevisionID(t)
+	localSCID := opsMustRevisionID(t)
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertCoreMembership(store.CoreMembership{
+			MembershipRevisionID: localCoreRev.String(),
+			CoreMembershipID:     localCoreID.String(),
+			IsCurrent:            true,
+			ScopeKind:            "repository",
+			RepositoryID:         &repo1Str,
+			AtomRevisionID:       atomR1Rev.String(),
+			SupportContractRef:   localSCID.String(),
+			Active:               true,
+			OccurredAtUS:         nowUS,
+			IngestedAtUS:         nowUS,
+			PayloadJSON:          `{}`,
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertSupportContract(store.SupportContract{
+			SupportContractRevisionID: localSCID.String(),
+			SuccessorRef:              localCoreRev.String(),
+			ValidationState:           opsPtr("valid"),
+			ContractJSON:              fmt.Sprintf(`{"successor_revision_or_membership_ref":%q,"support_revision_refs":[%q]}`, localCoreRev.String(), atomR1Rev.String()),
+		})
+	}); err != nil {
+		t.Fatalf("seed local core_membership + support_contract: %v", err)
+	}
+
+	localPrev, err := env.svc.PurgePreview(ctx, repo1, 1)
+	if err != nil {
+		t.Fatalf("PurgePreview(local core): %v", err)
+	}
+	if !localPrev.PermitsPending || localPrev.Preview == nil || localPrev.Preview.RepositoryDerivedGlobalDependencyCount != 0 {
+		t.Fatalf("repo-local core_membership + contract must not block purge, got %+v (preview=%+v)", localPrev, localPrev.Preview)
+	}
+
+	// Add:
+	// 1. Active Global procedure referencing atomR1Rev in draft.support_revision_refs (+ owned support_contract -> still counted once!)
+	// 2. Active Global core_membership referencing atomR1Rev
+	// 3. Standalone Global support_contract referencing atomR1Rev
+	globalProcID := opsMustProcID(t)
+	globalProcRev := opsMustRevisionID(t)
+	procSCID := opsMustRevisionID(t)
+	opsSeedProcedure(t, env.store, globalProcID, globalProcRev, "global", nil, "active_stable", "Global Proc", "uses r1 atom",
+		fmt.Sprintf(`{"procedure_id":%q,"revision_id":%q,"draft":{"support_revision_refs":[%q]}}`, globalProcID.String(), globalProcRev.String(), atomR1Rev.String()), nowUS)
+
+	globalCoreID := opsMustCoreID(t)
+	globalCoreRev := opsMustRevisionID(t)
+	globalCoreSCID := opsMustRevisionID(t)
+	standaloneSCID := opsMustRevisionID(t)
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertSupportContract(store.SupportContract{
+			SupportContractRevisionID: procSCID.String(),
+			SuccessorRef:              globalProcRev.String(),
+			ValidationState:           opsPtr("valid"),
+			ContractJSON:              fmt.Sprintf(`{"successor_revision_or_membership_ref":%q,"support_revision_refs":[%q]}`, globalProcRev.String(), atomR1Rev.String()),
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertCoreMembership(store.CoreMembership{
+			MembershipRevisionID: globalCoreRev.String(),
+			CoreMembershipID:     globalCoreID.String(),
+			IsCurrent:            true,
+			ScopeKind:            "global",
+			AtomRevisionID:       atomR1Rev.String(),
+			SupportContractRef:   globalCoreSCID.String(),
+			Active:               true,
+			OccurredAtUS:         nowUS,
+			IngestedAtUS:         nowUS,
+			PayloadJSON:          `{}`,
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertSupportContract(store.SupportContract{
+			SupportContractRevisionID: standaloneSCID.String(),
+			SuccessorRef:              opsMustRevisionID(t).String(),
+			ValidationState:           opsPtr("valid"),
+			ContractJSON:              fmt.Sprintf(`{"support_revision_refs":[%q]}`, atomR1Rev.String()),
+		})
+	}); err != nil {
+		t.Fatalf("seed global semantic blockers: %v", err)
+	}
+
+	blockedPrev, err := env.svc.PurgePreview(ctx, repo1, 1)
+	if err != nil {
+		t.Fatalf("PurgePreview(global semantic objects): %v", err)
+	}
+	if blockedPrev.PermitsPending || blockedPrev.Preview == nil ||
+		blockedPrev.Preview.RepositoryDerivedGlobalDependencyCount != 3 ||
+		!slices.Contains(blockedPrev.Preview.Blockers, BlockerRepoDerivedGlobalDep) {
+		t.Fatalf("expected blocked preview count=3 (global proc + global core + standalone sc), got %+v (preview=%+v)", blockedPrev, blockedPrev.Preview)
+	}
+
+	blockedRes, err := env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
+		RepositoryID:               repo1,
+		RepositoryConfirmation:     repo1Str,
+		ExpectedRepositoryRevision: 1,
+		ExpectedDeletionGeneration: blockedPrev.Preview.DeletionGeneration,
+		ExpectedFrontier:           blockedPrev.Frontier,
+		RequestID:                  opsMustRequestID(t),
+	})
+	if err != nil || blockedRes.Status != ipc.HumanActionUnavailable {
+		t.Fatalf("expected Unavailable on global semantic object blockers, got (%+v, %v)", blockedRes, err)
 	}
 }
