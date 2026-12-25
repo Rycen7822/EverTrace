@@ -693,6 +693,7 @@ func (s *Server) queryFilteredMemories(
 			Limit:         4096,
 		}
 		if q.TimeRange != nil {
+			sq.TimeBasis = q.TimeRange.Basis
 			sq.FromTimeUS = q.TimeRange.FromUS
 			sq.UntilTimeUS = q.TimeRange.UntilUS
 		}
@@ -1353,6 +1354,9 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 
 	afterCursor := ""
 	if s, ok := afterRaw.(string); ok {
+		if !strings.HasPrefix(s, "object:work:") {
+			return nil, errInvalidInput()
+		}
 		afterCursor = s
 	}
 
@@ -1403,6 +1407,9 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 				}
 			}
 			if !foundParent {
+				if afterCursor != "" {
+					return errInvalidInput()
+				}
 				parentAvailable = false
 				return nil
 			}
@@ -1435,7 +1442,11 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 			}
 		}
 
-		all := make([]ScopeItemView, 0, len(rawItems))
+		type scopeEntry struct {
+			cursorKey string
+			view      ScopeItemView
+		}
+		all := make([]scopeEntry, 0, len(rawItems))
 		lowerFilter := strings.ToLower(nameFilter)
 		for _, it := range rawItems {
 			// Match parent hierarchy:
@@ -1468,25 +1479,33 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 				!strings.Contains(strings.ToLower(view.PathHint), lowerFilter) {
 				continue
 			}
-			all = append(all, view)
+			all = append(all, scopeEntry{cursorKey: it.CursorKey, view: view})
 		}
 		total = int64(len(all))
 
 		start := 0
 		if afterCursor != "" {
+			found := false
 			for i, sc := range all {
-				if sc.Label == afterCursor {
+				if sc.cursorKey == afterCursor {
 					start = i + 1
+					found = true
 					break
 				}
+			}
+			if !found {
+				return errInvalidInput()
 			}
 		}
 		rem := all[start:]
 		if len(rem) > limit {
-			nextCur = rem[limit-1].Label
+			nextCur = rem[limit-1].cursorKey
 			rem = rem[:limit]
 		}
-		items = rem
+		items = make([]ScopeItemView, 0, len(rem))
+		for _, sc := range rem {
+			items = append(items, sc.view)
+		}
 		return nil
 	}); err != nil {
 		if err == store.ErrConflict {

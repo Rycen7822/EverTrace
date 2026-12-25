@@ -535,3 +535,240 @@ func TestDisabledAndRevokedRepoBlockedAcrossListAllOverviewDetailContent(t *test
 		t.Fatalf("allowed repo1 content failed: code=%d resp=%v", cOkCon, rOkCon)
 	}
 }
+
+func TestListTimeRangeBasisRecordedVsEvent(t *testing.T) {
+	env := newTestEnv(t, nil)
+	cookie, csrf := env.login()
+
+	const (
+		repo1   = "repo:01960000-0000-7000-8000-000000000901"
+		wt1     = "wt:01960000-0000-7000-8000-000000000901"
+		task1   = "task:01960000-0000-7000-8000-000000000901"
+		atom1ID = "atom:01960000-0000-7000-8000-000000000911"
+		atom1Rv = "01960000-0000-7000-8000-000000000911"
+		atom2ID = "atom:01960000-0000-7000-8000-000000000912"
+		atom2Rv = "01960000-0000-7000-8000-000000000912"
+	)
+	seedRepoWithFixture(t, env.store, repo1, wt1, task1, filepath.Join(env.dir, "tr-repo"), false, false)
+
+	seedWithTimes := func(a model.Atom, occurredUS, ingestedUS int64) {
+		raw, err := codec.MarshalCanonical(a)
+		if err != nil {
+			t.Fatalf("marshal atom: %v", err)
+		}
+		rCopy := repo1
+		if err := env.store.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			return tx.UpsertAtom(store.Atom{
+				RevisionID: a.RevisionID.String(), AtomID: a.AtomID.String(), IsCurrent: true,
+				Kind: string(a.Kind), ScopeKind: "repository", RepositoryID: &rCopy,
+				LifecycleStatus: string(a.LifecycleStatus), EpistemicStatus: string(a.EpistemicStatus),
+				Authority: string(a.Authority), Subject: a.Value.Subject,
+				Predicate: a.Value.Predicate, Text: a.Value.Text,
+				CreatedAtUS: ingestedUS, OccurredAtUS: occurredUS, IngestedAtUS: ingestedUS,
+				PayloadJSON: string(raw),
+			})
+		}); err != nil {
+			t.Fatalf("upsert atom: %v", err)
+		}
+	}
+
+	// ATOM1: occurred=1_700_000_010_000_000 (in event window), ingested=1_700_000_002_000_000 (outside recorded window).
+	// ATOM2: occurred=1_700_000_001_000_000 (outside event window), ingested=1_700_000_009_000_000 (in recorded window).
+	seedWithTimes(sampleAtom(atom1ID, atom1Rv, "SUB_EV", "ATOM1_EVENT_WINDOW", model.RepositoryScope(repo1)),
+		1_700_000_010_000_000, 1_700_000_002_000_000)
+	seedWithTimes(sampleAtom(atom2ID, atom2Rv, "SUB_REC", "ATOM2_RECORDED_WINDOW", model.RepositoryScope(repo1)),
+		1_700_000_001_000_000, 1_700_000_009_000_000)
+
+	// 1. basis="recorded", from_us="1700000005000000" -> MUST return ATOM2 and omit ATOM1!
+	cRec, rRec, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind": "list",
+		"query": map[string]any{
+			"selection": map[string]any{"kind": "repository", "repository_id": repo1},
+			"time_range": map[string]any{
+				"basis":    "recorded",
+				"from_us":  "1700000005000000",
+				"until_us": nil,
+			},
+		},
+	})
+	if cRec != 200 {
+		t.Fatalf("list(recorded) failed: %d %v", cRec, rRec)
+	}
+	recHTML := rRec["html"].(string)
+	if !strings.Contains(recHTML, "ATOM2_RECORDED_WINDOW") || strings.Contains(recHTML, "ATOM1_EVENT_WINDOW") {
+		t.Fatalf("list(recorded) expected ATOM2 only, got:\n%s", recHTML)
+	}
+
+	// 2. basis="event", from_us="1700000005000000" -> MUST return ATOM1 and omit ATOM2!
+	cEv, rEv, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind": "list",
+		"query": map[string]any{
+			"selection": map[string]any{"kind": "repository", "repository_id": repo1},
+			"time_range": map[string]any{
+				"basis":    "event",
+				"from_us":  "1700000005000000",
+				"until_us": nil,
+			},
+		},
+	})
+	if cEv != 200 {
+		t.Fatalf("list(event) failed: %d %v", cEv, rEv)
+	}
+	evHTML := rEv["html"].(string)
+	if !strings.Contains(evHTML, "ATOM1_EVENT_WINDOW") || strings.Contains(evHTML, "ATOM2_RECORDED_WINDOW") {
+		t.Fatalf("list(event) expected ATOM1 only, got:\n%s", evHTML)
+	}
+}
+
+func TestScopesPaginationDuplicateLabelsAndRejectsBogusCursor(t *testing.T) {
+	env := newTestEnv(t, nil)
+	cookie, csrf := env.login()
+
+	const (
+		repoA = "repo:01960000-0000-7000-8000-000000001001"
+		repoB = "repo:01960000-0000-7000-8000-000000001002"
+		repoC = "repo:01960000-0000-7000-8000-000000001003"
+		wtA   = "wt:01960000-0000-7000-8000-000000001001"
+		wtB   = "wt:01960000-0000-7000-8000-000000001002"
+		wtC   = "wt:01960000-0000-7000-8000-000000001003"
+		taskA = "task:01960000-0000-7000-8000-000000001001"
+		taskB = "task:01960000-0000-7000-8000-000000001002"
+		taskC = "task:01960000-0000-7000-8000-000000001003"
+	)
+	// Two repositories sharing identical basename "app"!
+	seedRepoWithFixture(t, env.store, repoA, wtA, taskA, filepath.Join(env.dir, "a", "app"), false, false)
+	seedRepoWithFixture(t, env.store, repoB, wtB, taskB, filepath.Join(env.dir, "b", "app"), false, false)
+	seedRepoWithFixture(t, env.store, repoC, wtC, taskC, filepath.Join(env.dir, "c", "other"), false, false)
+
+	// 1. Paginate with limit=1 across all root scopes (3 repos + 3 tasks = 6 items) — MUST terminate without looping!
+	var cursor any
+	seenRepos := map[string]bool{}
+	seenCursors := map[string]bool{}
+	pages := 0
+	for {
+		pages++
+		if pages > 10 {
+			t.Fatalf("scopes pagination looped infinitely across duplicate basename 'app'!")
+		}
+		code, resp, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+			"kind":  "scopes",
+			"query": map[string]any{"parent": nil, "name": ""},
+			"after": cursor,
+			"limit": 1,
+		})
+		if code != 200 {
+			t.Fatalf("scopes page %d failed: %d %v", pages, code, resp)
+		}
+		html := resp["html"].(string)
+		for _, rid := range []string{repoA, repoB, repoC} {
+			if strings.Contains(html, rid) {
+				if seenRepos[rid] {
+					t.Fatalf("scopes pagination repeated repo %s on page %d", rid, pages)
+				}
+				seenRepos[rid] = true
+			}
+		}
+		nc := resp["next_cursor"]
+		if nc == nil {
+			break
+		}
+		ncStr, ok := nc.(string)
+		if !ok || !strings.HasPrefix(ncStr, "object:work:") {
+			t.Fatalf("expected canonical object:work: cursor, got %#v", nc)
+		}
+		if seenCursors[ncStr] {
+			t.Fatalf("scopes pagination repeated cursor %q on page %d", ncStr, pages)
+		}
+		seenCursors[ncStr] = true
+		cursor = ncStr
+	}
+	if pages != 6 {
+		t.Fatalf("expected exactly 6 pages for 3 repos + 3 tasks, got %d", pages)
+	}
+	for _, rid := range []string{repoA, repoB, repoC} {
+		if !seenRepos[rid] {
+			t.Fatalf("scopes pagination missed repo %s", rid)
+		}
+	}
+
+	// 2. Reject bogus/unseen/display-label cursors with HTTP 400 invalid_input!
+	for _, badCur := range []string{
+		"nonexistent-scope-cursor-xyz",
+		"app",
+		"object:work:repository:repo:01960000-0000-7000-8000-000000009999",
+	} {
+		code, resp, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+			"kind":  "scopes",
+			"query": map[string]any{"parent": nil, "name": ""},
+			"after": badCur,
+		})
+		if code != 400 || resp["error"] != "invalid_input" {
+			t.Fatalf("scopes bogus cursor %q expected 400 invalid_input, got %d %v", badCur, code, resp)
+		}
+	}
+}
+
+func TestReadJobsRejectsMismatchedDataIdentityCursor(t *testing.T) {
+	env := newTestEnv(t, nil)
+	cookie, csrf := env.login()
+
+	jobID := newUUIDv7String()
+	if err := env.store.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertJob(store.Job{
+			JobID: jobID, IdempotencyKey: "idem-jobs-cur", Kind: "semantic_synthesis_v1",
+			TargetRevision: "rev-1", AlgorithmRevision: "1", State: "queued",
+			Attempt: 1, BudgetJSON: "{}",
+		})
+	}); err != nil {
+		t.Fatalf("seed job: %v", err)
+	}
+
+	state, err := env.srv.readCurrentState(context.Background())
+	if err != nil {
+		t.Fatalf("readCurrentState: %v", err)
+	}
+
+	// 1. Mismatched DataIdentity (wrong incarnation) MUST return {"conflict": true}!
+	badIdentity := state.DataIdentity
+	badIdentity.Incarnation++
+	badCurBytes, _ := codec.MarshalCanonical(map[string]any{
+		"frontier":      state.Frontier,
+		"data_identity": badIdentity,
+		"after":         jobID,
+	})
+	cBad, rBad, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind":  "jobs",
+		"after": string(badCurBytes),
+	})
+	if cBad != 200 || rBad["conflict"] != true {
+		t.Fatalf("jobs cursor with wrong DataIdentity expected 200 conflict=true, got %d %v", cBad, rBad)
+	}
+
+	// 2. Cursor frontier > current frontier MUST return {"conflict": true}!
+	futureCurBytes, _ := codec.MarshalCanonical(map[string]any{
+		"frontier":      state.Frontier + 100,
+		"data_identity": state.DataIdentity,
+		"after":         jobID,
+	})
+	cFut, rFut, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind":  "jobs",
+		"after": string(futureCurBytes),
+	})
+	if cFut != 200 || rFut["conflict"] != true {
+		t.Fatalf("jobs cursor with future frontier expected 200 conflict=true, got %d %v", cFut, rFut)
+	}
+
+	// 3. Matching DataIdentity and valid frontier succeeds without conflict!
+	okCurBytes, _ := codec.MarshalCanonical(map[string]any{
+		"frontier":      state.Frontier,
+		"data_identity": state.DataIdentity,
+		"after":         jobID,
+	})
+	cOk, rOk, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+		"kind":  "jobs",
+		"after": string(okCurBytes),
+	})
+	if cOk != 200 || rOk["conflict"] == true {
+		t.Fatalf("jobs cursor with valid DataIdentity failed: %d %v", cOk, rOk)
+	}
+}

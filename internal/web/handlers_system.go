@@ -625,6 +625,7 @@ func (s *Server) handleReadJobs(ctx context.Context, payload map[string]any) (an
 		return nil, parseErrInvalidRead()
 	}
 
+	var state *ipc.ObjectReadState
 	afterJobID := ""
 	if afterStr, ok := afterRaw.(string); ok {
 		var cur struct {
@@ -637,6 +638,13 @@ func (s *Server) handleReadJobs(ctx context.Context, payload map[string]any) (an
 		}
 		if expectedFrontier != nil && *expectedFrontier != cur.Frontier {
 			return nil, errInvalidInput()
+		}
+		state, err = s.readCurrentState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
+			return map[string]any{"conflict": true}, nil
 		}
 		afterJobID = cur.After
 	}
@@ -684,7 +692,9 @@ func (s *Server) handleReadJobs(ctx context.Context, payload map[string]any) (an
 
 	var nextCur any
 	if page.NextCursor != nil {
-		state, _ := s.readCurrentState(ctx)
+		if state == nil {
+			state, _ = s.readCurrentState(ctx)
+		}
 		if state != nil {
 			if b, mErr := json.Marshal(map[string]any{
 				"frontier":      page.Frontier,

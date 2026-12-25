@@ -370,3 +370,127 @@ func TestOverviewWorkAndReviewScopeTimeRangeAndExactTotalCount(t *testing.T) {
 		t.Fatalf("read tx: %v", err)
 	}
 }
+
+func TestListMemoriesTimeRangeBasisRecordedVsEvent(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	const repoID = "repo:01960000-0000-7000-8000-000000000201"
+	rCopy := repoID
+
+	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+		if err := tx.UpsertRepository(Repository{
+			RepositoryID: repoID, RepositoryRevision: 1, ObjectFormat: "sha1",
+			CommonDirDev: 1, CommonDirIno: 21, CurrentPath: "/repos/timerange",
+			RecordedAtUS: 1000, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		// ATOM1: high occurred_at_us (10_000), low ingested_at_us (2_000).
+		if err := tx.UpsertAtom(Atom{
+			RevisionID: "arev-tr-1", AtomID: "atom:tr1", IsCurrent: true,
+			Kind: "fact", ScopeKind: "repository", RepositoryID: &rCopy,
+			LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+			Subject: "s1", Predicate: "p1", Text: "ATOM1_EVENT_IN",
+			CreatedAtUS: 2000, OccurredAtUS: 10_000, IngestedAtUS: 2_000, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		// ATOM2: low occurred_at_us (1_000), high ingested_at_us (9_000).
+		if err := tx.UpsertAtom(Atom{
+			RevisionID: "arev-tr-2", AtomID: "atom:tr2", IsCurrent: true,
+			Kind: "fact", ScopeKind: "repository", RepositoryID: &rCopy,
+			LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+			Subject: "s2", Predicate: "p2", Text: "ATOM2_RECORDED_IN",
+			CreatedAtUS: 9000, OccurredAtUS: 1_000, IngestedAtUS: 9_000, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		// PROC1: low occurred_at_us (1_500), mid-high ingested_at_us (8_500).
+		if err := tx.UpsertProcedure(Procedure{
+			RevisionID: "prev-tr-1", ProcedureID: "proc:tr1", IsCurrent: true,
+			ScopeKind: "repository", RepositoryID: &rCopy, PublicationState: "active_stable",
+			Title: "P", Summary: "S", CreatedAtUS: 8500, OccurredAtUS: 1_500, IngestedAtUS: 8_500,
+			PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		// DIGEST1 & PROP1: low occurred_at_us, high ingested_at_us.
+		if err := tx.UpsertSemanticDigest(SemanticDigest{
+			SemanticDigestID: "sdig:tr1", Status: "llm_enriched", TriggerKind: "episode_final",
+			FromWatermark: 1, ToWatermark: 2, RepositoryID: &rCopy,
+			CreatedAtUS: 8200, OccurredAtUS: 1_200, IngestedAtUS: 8_200, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertProposal(Proposal{
+			ProposalRevisionID: "proprev-tr1", ProposalID: "proposal:tr1", IsCurrent: true,
+			TargetKind: "atom", Operation: "create", Status: "pending", CreatedBy: "agent",
+			RepositoryID: &rCopy, CreatedAtUS: 8300, OccurredAtUS: 1_300, IngestedAtUS: 8_300,
+			PayloadJSON: `{}`,
+		})
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+		from5k := int64(5_000)
+
+		// basis="recorded", from=5000 -> ATOM2 + PROC1 (NOT ATOM1!).
+		recAll, _, err := rx.ListMemories(MemoryBrowseQuery{
+			Filter: MemoryFilterAll, TimeBasis: "recorded", FromTimeUS: &from5k, Limit: 20,
+		})
+		if err != nil {
+			return err
+		}
+		if len(recAll) != 2 {
+			t.Fatalf("recorded from=5000 expected 2 items (atom:tr2, proc:tr1), got %d: %+v", len(recAll), recAll)
+		}
+		for _, it := range recAll {
+			if it.ObjectID == "atom:tr1" {
+				t.Fatalf("recorded from=5000 unexpectedly included atom:tr1 (ingested=2000)")
+			}
+		}
+
+		// basis="recorded", from=5000 on summaries & references -> includes sdig:tr1 & proposal:tr1.
+		recDig, _, err := rx.ListMemories(MemoryBrowseQuery{
+			Filter: MemoryFilterSummaries, TimeBasis: "recorded", FromTimeUS: &from5k, Limit: 20,
+		})
+		if err != nil || len(recDig) != 1 || recDig[0].ObjectID != "sdig:tr1" {
+			t.Fatalf("recorded summaries mismatch: %+v err=%v", recDig, err)
+		}
+		recProp, _, err := rx.ListMemories(MemoryBrowseQuery{
+			Filter: MemoryFilterReferences, TimeBasis: "recorded", FromTimeUS: &from5k, Limit: 20,
+		})
+		if err != nil || len(recProp) != 1 || recProp[0].ObjectID != "proposal:tr1" {
+			t.Fatalf("recorded references mismatch: %+v err=%v", recProp, err)
+		}
+
+		// basis="event", from=5000 -> ONLY ATOM1!
+		evAll, _, err := rx.ListMemories(MemoryBrowseQuery{
+			Filter: MemoryFilterAll, TimeBasis: "event", FromTimeUS: &from5k, Limit: 20,
+		})
+		if err != nil {
+			return err
+		}
+		if len(evAll) != 1 || evAll[0].ObjectID != "atom:tr1" {
+			t.Fatalf("event from=5000 expected only atom:tr1, got %+v", evAll)
+		}
+
+		// Bounded window [8000, 8600] on basis="recorded" -> ONLY proc:tr1 (ingested=8500).
+		from8k, until86 := int64(8_000), int64(8_600)
+		winRec, _, err := rx.ListMemories(MemoryBrowseQuery{
+			Filter: MemoryFilterAll, TimeBasis: "recorded",
+			FromTimeUS: &from8k, UntilTimeUS: &until86, Limit: 20,
+		})
+		if err != nil {
+			return err
+		}
+		if len(winRec) != 1 || winRec[0].ObjectID != "proc:tr1" {
+			t.Fatalf("recorded [8000,8600] expected only proc:tr1, got %+v", winRec)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("read tx: %v", err)
+	}
+}

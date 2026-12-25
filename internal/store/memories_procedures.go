@@ -1039,6 +1039,7 @@ type MemoryBrowseQuery struct {
 	WorktreeID    string
 	TaskID        string
 	IncludeGlobal bool
+	TimeBasis     string // "" | "event" | "recorded"
 	FromTimeUS    *int64
 	UntilTimeUS   *int64
 	After         *MemoryBrowseCursor
@@ -1055,6 +1056,7 @@ type MemoryBrowseItem struct {
 	WorktreeID   *string
 	TaskID       *string
 	OccurredAtUS int64
+	IngestedAtUS int64
 	UpdatedSeq   int64
 	PayloadJSON  string
 }
@@ -1098,7 +1100,8 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 	if include("atom") {
 		parts = append(parts, `
 			SELECT 'atom:' || a.revision_id AS row_id, 'atom' AS kind, a.atom_id AS object_id, a.revision_id,
-			       a.scope_kind, a.repository_id, a.worktree_id, a.task_id, a.occurred_at_us, a.updated_seq, a.payload_json
+			       a.scope_kind, a.repository_id, a.worktree_id, a.task_id,
+			       a.occurred_at_us, a.ingested_at_us, a.updated_seq, a.payload_json
 			FROM atoms a
 			WHERE a.is_current = 1
 			  AND `+repoReadableCond("a.repository_id")+`
@@ -1109,7 +1112,8 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 	if include("procedure") {
 		parts = append(parts, `
 			SELECT 'procedure:' || p.revision_id AS row_id, 'procedure' AS kind, p.procedure_id AS object_id, p.revision_id,
-			       p.scope_kind, p.repository_id, p.worktree_id, NULL AS task_id, p.occurred_at_us, p.updated_seq, p.payload_json
+			       p.scope_kind, p.repository_id, p.worktree_id, NULL AS task_id,
+			       p.occurred_at_us, p.ingested_at_us, p.updated_seq, p.payload_json
 			FROM procedures p
 			WHERE p.is_current = 1
 			  AND `+repoReadableCond("p.repository_id")+`
@@ -1122,7 +1126,7 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 			SELECT 'core_membership:' || c.membership_revision_id AS row_id, 'core_membership' AS kind,
 			       c.core_membership_id AS object_id, c.membership_revision_id AS revision_id,
 			       c.scope_kind, c.repository_id, NULL AS worktree_id, NULL AS task_id,
-			       c.occurred_at_us, c.updated_seq, c.payload_json
+			       c.occurred_at_us, c.ingested_at_us, c.updated_seq, c.payload_json
 			FROM core_memberships c
 			WHERE c.is_current = 1
 			  AND `+repoReadableCond("c.repository_id")+`
@@ -1141,7 +1145,8 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 			         WHEN d.repository_id IS NOT NULL THEN 'repository'
 			         ELSE 'global'
 			       END AS scope_kind,
-			       d.repository_id, d.worktree_id, d.task_id, d.occurred_at_us, d.updated_seq, d.payload_json
+			       d.repository_id, d.worktree_id, d.task_id,
+			       d.occurred_at_us, d.ingested_at_us, d.updated_seq, d.payload_json
 			FROM semantic_digests d
 			WHERE `+repoReadableCond("d.repository_id")+`
 			  AND `+worktreeReadableCond("d.worktree_id")+`
@@ -1158,7 +1163,8 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 			           WHEN pr.repository_id IS NOT NULL THEN 'repository'
 			           ELSE 'global'
 			         END) AS scope_kind,
-			       pr.repository_id, pr.worktree_id, pr.task_id, pr.occurred_at_us, pr.updated_seq, pr.payload_json
+			       pr.repository_id, pr.worktree_id, pr.task_id,
+			       pr.occurred_at_us, pr.ingested_at_us, pr.updated_seq, pr.payload_json
 			FROM proposals pr
 			WHERE pr.is_current = 1
 			  AND `+repoReadableCond("pr.repository_id")+`
@@ -1190,16 +1196,23 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 		}
 		conds = append(conds, `(`+strings.Join(scopeParts, ` OR `)+`)`)
 	}
+	timeCol := `m.occurred_at_us`
+	if q.TimeBasis == "recorded" {
+		timeCol = `m.ingested_at_us`
+	} else if q.TimeBasis != "" && q.TimeBasis != "event" {
+		return nil, false, fmt.Errorf("%w: unknown memory browse time basis %q", ErrInvalidInput, q.TimeBasis)
+	}
 	if q.FromTimeUS != nil {
-		conds = append(conds, `m.occurred_at_us >= ?`)
+		conds = append(conds, timeCol+` >= ?`)
 		args = append(args, *q.FromTimeUS)
 	}
 	if q.UntilTimeUS != nil {
-		conds = append(conds, `m.occurred_at_us <= ?`)
+		conds = append(conds, timeCol+` <= ?`)
 		args = append(args, *q.UntilTimeUS)
 	}
 
-	baseSQL := `SELECT m.row_id, m.kind, m.object_id, m.revision_id, m.scope_kind, m.repository_id, m.worktree_id, m.task_id, m.occurred_at_us, m.updated_seq, m.payload_json FROM (` +
+	baseSQL := `SELECT m.row_id, m.kind, m.object_id, m.revision_id, m.scope_kind,` +
+		` m.repository_id, m.worktree_id, m.task_id, m.occurred_at_us, m.ingested_at_us, m.updated_seq, m.payload_json FROM (` +
 		strings.Join(parts, ` UNION ALL `) + `) m`
 	if len(conds) > 0 {
 		baseSQL += ` WHERE ` + strings.Join(conds, ` AND `)
@@ -1240,8 +1253,9 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 			WorktreeID:   scanNullText(stmt, 6),
 			TaskID:       scanNullText(stmt, 7),
 			OccurredAtUS: stmt.ColumnInt64(8),
-			UpdatedSeq:   stmt.ColumnInt64(9),
-			PayloadJSON:  stmt.ColumnText(10),
+			IngestedAtUS: stmt.ColumnInt64(9),
+			UpdatedSeq:   stmt.ColumnInt64(10),
+			PayloadJSON:  stmt.ColumnText(11),
 		})
 	}
 	if err := stmt.Err(); err != nil {
