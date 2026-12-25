@@ -2077,6 +2077,7 @@ type taskScopeMembershipPayload struct {
 	WorktreeInstanceID   *string  `json:"worktree_instance_id"`
 	WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
 	WorktreeID           *string  `json:"worktree_id"`
+	WorktreeIDs          []string `json:"worktree_ids"`
 }
 
 func (m taskScopeMembershipPayload) repoIDs() []string {
@@ -2099,6 +2100,11 @@ func (m taskScopeMembershipPayload) worktreeIDs() []string {
 		out = append(out, *m.WorktreeID)
 	}
 	for _, id := range m.WorktreeInstanceIDs {
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	for _, id := range m.WorktreeIDs {
 		if id != "" {
 			out = append(out, id)
 		}

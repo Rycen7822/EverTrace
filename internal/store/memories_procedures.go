@@ -849,17 +849,6 @@ func worktreeNotPurgedCond(col string) string {
 		` WHERE w.worktree_id = ` + col + ` AND w.is_current = 1))`
 }
 
-type taskScopeMembershipPayload struct {
-	ScopeMemberships []struct {
-		RepositoryInstanceID *string  `json:"repository_instance_id"`
-		RepositoryID         *string  `json:"repository_id"`
-		WorktreeInstanceID   *string  `json:"worktree_instance_id"`
-		WorktreeID           *string  `json:"worktree_id"`
-		WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
-		WorktreeIDs          []string `json:"worktree_ids"`
-	} `json:"scope_memberships"`
-}
-
 // ResolveTaskScopeLinks resolves all controlling repository IDs and linked worktree
 // IDs for taskID across all 6 closure sources: workstreams, work_episodes,
 // work_attempts, work_bindings, tasks.payload_json.scope_memberships, and worktrees.
@@ -917,7 +906,7 @@ func (r *ReadTx) ResolveTaskScopeLinks(taskID string) (repos []string, worktrees
 	}
 	tStmt.BindText(1, taskID)
 	for tStmt.Step() {
-		var tp taskScopeMembershipPayload
+		var tp taskScopePayload
 		if json.Unmarshal([]byte(tStmt.ColumnText(0)), &tp) == nil {
 			for _, sm := range tp.ScopeMemberships {
 				if sm.RepositoryInstanceID != nil {
@@ -1046,7 +1035,7 @@ func (r *ReadTx) ListWorktreeLinkedTaskIDs(worktreeID string) ([]string, error) 
 	}
 	for tStmt.Step() {
 		tid := tStmt.ColumnText(0)
-		var tp taskScopeMembershipPayload
+		var tp taskScopePayload
 		if json.Unmarshal([]byte(tStmt.ColumnText(1)), &tp) == nil {
 			for _, sm := range tp.ScopeMemberships {
 				matched := (sm.WorktreeInstanceID != nil && *sm.WorktreeInstanceID == worktreeID) ||
