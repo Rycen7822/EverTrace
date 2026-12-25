@@ -57,7 +57,10 @@ var securityHeaders = [][2]string{
 var sensitiveHeaders = []string{
 	"Host",
 	"Origin",
+	"Referer",
+	"Sec-Fetch-Site",
 	"Cookie",
+	"Content-Type",
 	"X-Evertrace-Web",
 	"X-Evertrace-Csrf",
 	"Content-Length",
@@ -155,7 +158,7 @@ func validateHeaders(r *http.Request) bool {
 		count++
 		totalBytes += len("Host") + len(r.Host) + 4
 	}
-	if len(r.TransferEncoding) > 1 {
+	if len(r.TransferEncoding)+len(r.Header.Values("Transfer-Encoding")) > 1 {
 		return false
 	}
 	if len(r.TransferEncoding) == 1 {
@@ -180,12 +183,30 @@ func validateHeaders(r *http.Request) bool {
 }
 
 func validateOriginAndReferer(r *http.Request, expectedOrigin string) bool {
-	origin := r.Header.Get("Origin")
-	if origin != "" && origin != expectedOrigin {
+	origins := r.Header.Values("Origin")
+	if len(origins) > 1 {
 		return false
 	}
-	if ref := r.Header.Get("Referer"); ref != "" {
-		if ref != expectedOrigin && !strings.HasPrefix(ref, expectedOrigin+"/") {
+	for _, origin := range origins {
+		if origin != "" && origin != expectedOrigin {
+			return false
+		}
+	}
+	referers := r.Header.Values("Referer")
+	if len(referers) > 1 {
+		return false
+	}
+	for _, ref := range referers {
+		if ref != "" && ref != expectedOrigin && !strings.HasPrefix(ref, expectedOrigin+"/") {
+			return false
+		}
+	}
+	fetchSites := r.Header.Values("Sec-Fetch-Site")
+	if len(fetchSites) > 1 {
+		return false
+	}
+	for _, site := range fetchSites {
+		if site != "" && site != "same-origin" && site != "none" {
 			return false
 		}
 	}
@@ -194,12 +215,12 @@ func validateOriginAndReferer(r *http.Request, expectedOrigin string) bool {
 
 func (s *Server) extractSessionCookie(r *http.Request) (string, bool) {
 	name := s.cookieName()
-	raw := r.Header.Get("Cookie")
-	if raw == "" {
+	cookies := r.Header.Values("Cookie")
+	if len(cookies) != 1 || cookies[0] == "" {
 		return "", false
 	}
 	var matched []string
-	for _, part := range strings.Split(raw, ";") {
+	for _, part := range strings.Split(cookies[0], ";") {
 		trimmed := strings.TrimSpace(part)
 		k, v, ok := strings.Cut(trimmed, "=")
 		if ok && k == name {

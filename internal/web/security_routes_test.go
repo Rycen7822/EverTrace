@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -657,6 +658,139 @@ func TestSecurityGuardsAndSessionLifecycle(t *testing.T) {
 	if c, _, _ := env.getAPI(cookie3, "/api/status"); c != http.StatusUnauthorized {
 		t.Errorf("expected 401 after 8h absolute TTL, got %d", c)
 	}
+}
+
+func TestSecurityGuardsRejectDuplicateRefererAndSmuggledHeaders(t *testing.T) {
+	env := newTestEnv(t, nil)
+	cookie, csrf := env.login()
+
+	type headerPair struct{ k, v string }
+	cases := []struct {
+		name     string
+		headers  []headerPair
+		wantCode int
+		wantErr  string
+	}{
+		{
+			name:     "single same-origin Referer allowed",
+			headers:  []headerPair{{"Referer", "http://127.0.0.1:8765/"}},
+			wantCode: http.StatusOK,
+		},
+		{
+			name: "duplicate Referer same-origin then cross-origin rejected",
+			headers: []headerPair{
+				{"Referer", "http://127.0.0.1:8765/"},
+				{"Referer", "http://evil.example/smuggled"},
+			},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "invalid_headers",
+		},
+		{
+			name: "duplicate same-origin Referer rejected",
+			headers: []headerPair{
+				{"Referer", "http://127.0.0.1:8765/"},
+				{"Referer", "http://127.0.0.1:8765/memories"},
+			},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "invalid_headers",
+		},
+		{
+			name: "duplicate Origin same-origin then cross-origin rejected",
+			headers: []headerPair{
+				{"Origin", "http://127.0.0.1:8765"},
+				{"Origin", "http://evil.example"},
+			},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "invalid_headers",
+		},
+		{
+			name:     "Sec-Fetch-Site same-origin allowed",
+			headers:  []headerPair{{"Sec-Fetch-Site", "same-origin"}},
+			wantCode: http.StatusOK,
+		},
+		{
+			name:     "Sec-Fetch-Site none allowed",
+			headers:  []headerPair{{"Sec-Fetch-Site", "none"}},
+			wantCode: http.StatusOK,
+		},
+		{
+			name:     "Sec-Fetch-Site cross-site rejected",
+			headers:  []headerPair{{"Sec-Fetch-Site", "cross-site"}},
+			wantCode: http.StatusForbidden,
+			wantErr:  "wrong_origin",
+		},
+		{
+			name:     "Sec-Fetch-Site same-site rejected",
+			headers:  []headerPair{{"Sec-Fetch-Site", "same-site"}},
+			wantCode: http.StatusForbidden,
+			wantErr:  "wrong_origin",
+		},
+		{
+			name: "duplicate Sec-Fetch-Site rejected",
+			headers: []headerPair{
+				{"Sec-Fetch-Site", "same-origin"},
+				{"Sec-Fetch-Site", "cross-site"},
+			},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "invalid_headers",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/", nil)
+			req.Host = "127.0.0.1:8765"
+			for _, h := range tc.headers {
+				req.Header.Add(h.k, h.v)
+			}
+			rec := httptest.NewRecorder()
+			env.srv.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status=%d, want %d (body=%s)", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			assertSecurityHeaders(t, rec.Header())
+			if tc.wantErr != "" {
+				var out map[string]string
+				if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out["error"] != tc.wantErr {
+					t.Fatalf("error body=%q, want %q", rec.Body.String(), tc.wantErr)
+				}
+			}
+		})
+	}
+
+	// Raw HTTP/1.1 wire parsing with mixed-case duplicate Referer headers must also reject.
+	rawWire := "GET /api/status HTTP/1.1\r\n" +
+		"Host: 127.0.0.1:8765\r\n" +
+		"X-EverTrace-Web: 1\r\n" +
+		"Cookie: " + cookie.Name + "=" + cookie.Value + "\r\n" +
+		"Referer: http://127.0.0.1:8765/\r\n" +
+		"referer: http://evil.example/smuggled\r\n\r\n"
+	wireReq, err := http.ReadRequest(bufio.NewReader(strings.NewReader(rawWire)))
+	if err != nil {
+		t.Fatalf("http.ReadRequest: %v", err)
+	}
+	wireRec := httptest.NewRecorder()
+	env.srv.ServeHTTP(wireRec, wireReq)
+	if wireRec.Code != http.StatusBadRequest {
+		t.Fatalf("wire duplicate Referer status=%d, want 400 (body=%s)", wireRec.Code, wireRec.Body.String())
+	}
+	assertSecurityHeaders(t, wireRec.Header())
+
+	// Duplicate Content-Type on authenticated POST must reject before JSON parsing.
+	reqDupCT := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/read", strings.NewReader(`{"kind":"list"}`))
+	reqDupCT.Host = "127.0.0.1:8765"
+	reqDupCT.Header.Set("Origin", "http://127.0.0.1:8765")
+	reqDupCT.Header.Add("Content-Type", "application/json")
+	reqDupCT.Header.Add("Content-Type", "text/plain")
+	reqDupCT.Header.Set("X-EverTrace-Web", "1")
+	reqDupCT.Header.Set("X-EverTrace-CSRF", csrf)
+	reqDupCT.AddCookie(cookie)
+	recDupCT := httptest.NewRecorder()
+	env.srv.ServeHTTP(recDupCT, reqDupCT)
+	if recDupCT.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate Content-Type status=%d, want 400 (body=%s)", recDupCT.Code, recDupCT.Body.String())
+	}
+	assertSecurityHeaders(t, recDupCT.Header())
 }
 
 // --- 3. Real TCP Loopback Server: Ephemeral Port 0, 16-Connection Cap & Graceful Shutdown ---
