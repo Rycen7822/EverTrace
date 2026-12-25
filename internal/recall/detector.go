@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -335,6 +336,8 @@ func (w *Worker) ProcessBatch(ctx context.Context, abandonClaims bool) error {
 	defer w.mu.Unlock()
 
 	var stateAdvances uint8
+	var staleRetries uint8
+	const maxStaleRetries uint8 = 2
 	for {
 		nowUS := w.clock()
 		var actions []LedgerAction
@@ -436,8 +439,16 @@ func (w *Worker) ProcessBatch(ctx context.Context, abandonClaims bool) error {
 			if err := EnsureStateAdvanceAllowed(stateAdvances); err != nil {
 				return err
 			}
-			if err := w.commitActions(ctx, actions, nowUS); err != nil {
+			committed, err := w.commitActions(ctx, actions, nowUS)
+			if err != nil {
 				return err
+			}
+			if committed == 0 {
+				staleRetries++
+				if staleRetries > maxStaleRetries {
+					return ErrStateAdvanceExceeded
+				}
+				continue
 			}
 			stateAdvances++
 			continue
@@ -447,22 +458,33 @@ func (w *Worker) ProcessBatch(ctx context.Context, abandonClaims bool) error {
 	}
 }
 
-func (w *Worker) commitActions(ctx context.Context, actions []LedgerAction, nowUS int64) error {
-	return w.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+func (w *Worker) commitActions(ctx context.Context, actions []LedgerAction, nowUS int64) (int, error) {
+	committed := 0
+	err := w.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		committed = 0
 		for _, act := range actions {
 			if act.NeedRecorded != nil {
-				if err := persistRecallNeedTx(tx, *act.NeedRecorded, act.RetirementReason, nowUS); err != nil {
+				didCommit, err := persistRecallNeedTx(tx, *act.NeedRecorded, act.RetirementReason, nowUS)
+				if err != nil {
 					return err
+				}
+				if didCommit {
+					committed++
 				}
 			}
 			if act.PresentationAttempt != nil {
-				if err := applyPresentationAttemptTx(tx, *act.PresentationAttempt); err != nil {
+				didCommit, err := abandonOrphanPresentationAttemptTx(tx, *act.PresentationAttempt)
+				if err != nil {
 					return err
+				}
+				if didCommit {
+					committed++
 				}
 			}
 		}
 		return nil
 	})
+	return committed, err
 }
 
 func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
@@ -592,51 +614,266 @@ func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
 	return nil
 }
 
-func persistRecallNeedTx(tx *store.Tx, need model.RecallNeed, retirementReason *string, nowUS int64) error {
-	raw, err := json.Marshal(need)
+func isUnclaimedDeliveryState(st model.RecallDeliveryState) bool {
+	return st == model.RecallDeliveryDetected ||
+		st == model.RecallDeliveryScheduled ||
+		st == model.RecallDeliveryFailedPreEmit
+}
+
+func isEpisodeCurrentOpenTx(r *store.ReadTx, epRevID model.RevisionID) (bool, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT 1 FROM work_episodes
+		WHERE revision_id = ? AND is_current = 1 AND lifecycle_status = 'open'
+		LIMIT 1
+	`)
 	if err != nil {
-		return err
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, epRevID.String())
+	if stmt.Step() {
+		return true, nil
+	}
+	return false, stmt.Err()
+}
+
+func hasActiveNeedForBoundaryTx(
+	r *store.ReadTx,
+	sessionID string,
+	laneID model.ExecutionLaneID,
+	epRevID model.RevisionID,
+	boundaryRef string,
+) (bool, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT payload_json FROM recall_needs
+		WHERE session_id = ?
+		  AND execution_lane_id = ?
+		  AND episode_revision_id = ?
+		  AND obligation_state = 'active'
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, sessionID)
+	stmt.BindText(2, laneID.String())
+	stmt.BindText(3, epRevID.String())
+	for stmt.Step() {
+		var existing model.RecallNeed
+		if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &existing); err != nil {
+			return false, ErrStoreCorrupt
+		}
+		if existing.ObligationState == model.RecallObligationActive && existing.BoundaryEventRef == boundaryRef {
+			return true, nil
+		}
+	}
+	return false, stmt.Err()
+}
+
+func persistRecallNeedTx(tx *store.Tx, need model.RecallNeed, retirementReason *string, nowUS int64) (bool, error) {
+	row, err := tx.GetRecallNeed(need.RecallNeedID.String())
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false, err
+	}
+	exists := err == nil && row != nil
+
+	var toWrite model.RecallNeed
+
+	if need.ObligationState != model.RecallObligationActive || retirementReason != nil {
+		// Terminal retirement: re-read live state so concurrent SearchDue/CueService
+		// mutations are preserved and already-terminal rows are never overwritten.
+		if need.ObligationState == model.RecallObligationActive {
+			return false, ErrInvalidInput
+		}
+		if !exists {
+			return false, nil
+		}
+		var live model.RecallNeed
+		if err := json.Unmarshal([]byte(row.PayloadJSON), &live); err != nil {
+			return false, ErrStoreCorrupt
+		}
+		if row.ObligationState != string(model.RecallObligationActive) || live.ObligationState != model.RecallObligationActive {
+			return false, nil
+		}
+		succ, err := TerminalNeedSuccessor(live, need.ObligationState)
+		if err != nil {
+			return false, err
+		}
+		toWrite = succ
+		if retirementReason == nil {
+			reason := string(need.ObligationState)
+			retirementReason = &reason
+		}
+	} else if need.ParentRevisionID != nil {
+		// Active need update or TTL refresh: re-read live state, never resurrect terminal
+		// rows, abort if CueService already claimed the cue or the episode was superseded,
+		// and preserve concurrent SearchDue/CueService fields and revision lineage.
+		if !exists {
+			return false, nil
+		}
+		var live model.RecallNeed
+		if err := json.Unmarshal([]byte(row.PayloadJSON), &live); err != nil {
+			return false, ErrStoreCorrupt
+		}
+		if row.ObligationState != string(model.RecallObligationActive) || live.ObligationState != model.RecallObligationActive {
+			return false, nil
+		}
+		epCurrent, err := isEpisodeCurrentOpenTx(tx.ReadTx, need.EpisodeRevisionID)
+		if err != nil {
+			return false, err
+		}
+		if !epCurrent {
+			return false, nil
+		}
+		if live.ActivePresentationAttemptID != nil || !isUnclaimedDeliveryState(live.DeliveryState) ||
+			row.ActivePresentationAttemptID != nil || !isUnclaimedDeliveryState(model.RecallDeliveryState(row.DeliveryState)) {
+			return false, nil
+		}
+		if need.RecallNeedHash == live.RecallNeedHash {
+			// Pure TTL refresh: skip if another writer already extended TTL past nowUS.
+			if live.PresentationExpiresAtUS > nowUS {
+				return false, nil
+			}
+			succ := live
+			parent := live.RevisionID
+			succ.ParentRevisionID = &parent
+			succ.RevisionID = model.NewRevisionID()
+			succ.PresentationExpiresAtUS = need.PresentationExpiresAtUS
+			if err := succ.Seal(); err != nil {
+				return false, err
+			}
+			toWrite = succ
+		} else {
+			// Content/contract revision update: merge live delivery/retrieval state and lineage.
+			succ := need
+			parent := live.RevisionID
+			succ.ParentRevisionID = &parent
+			if succ.RevisionID == live.RevisionID {
+				succ.RevisionID = model.NewRevisionID()
+			}
+			succ.DeliveryState = live.DeliveryState
+			succ.ActivePresentationAttemptID = live.ActivePresentationAttemptID
+			succ.AgentResponse = live.AgentResponse
+			succ.ActiveRetrievalRequestID = live.ActiveRetrievalRequestID
+			succ.CreatedAtUS = live.CreatedAtUS
+			succ.PresentationExpiresAtUS = live.PresentationExpiresAtUS
+			succ.ObligationExpiresAtUS = live.ObligationExpiresAtUS
+			if err := succ.Seal(); err != nil {
+				return false, err
+			}
+			toWrite = succ
+		}
+	} else {
+		// Brand-new active need: never collide with an existing need or dead/superseded episode.
+		if exists {
+			return false, nil
+		}
+		epCurrent, err := isEpisodeCurrentOpenTx(tx.ReadTx, need.EpisodeRevisionID)
+		if err != nil {
+			return false, err
+		}
+		if !epCurrent {
+			return false, nil
+		}
+		dup, err := hasActiveNeedForBoundaryTx(tx.ReadTx, need.SessionID, need.ExecutionLaneID, need.EpisodeRevisionID, need.BoundaryEventRef)
+		if err != nil {
+			return false, err
+		}
+		if dup {
+			return false, nil
+		}
+		toWrite = need
+	}
+
+	if err := toWrite.Validate(); err != nil {
+		return false, err
+	}
+	raw, err := json.Marshal(toWrite)
+	if err != nil {
+		return false, err
 	}
 	var repoStr, wtStr, attStr *string
-	if need.RepositoryID != nil {
-		v := need.RepositoryID.String()
+	if toWrite.RepositoryID != nil {
+		v := toWrite.RepositoryID.String()
 		repoStr = &v
 	}
-	if need.WorktreeID != nil {
-		v := need.WorktreeID.String()
+	if toWrite.WorktreeID != nil {
+		v := toWrite.WorktreeID.String()
 		wtStr = &v
 	}
-	if need.ActivePresentationAttemptID != nil {
-		v := need.ActivePresentationAttemptID.String()
+	if toWrite.ActivePresentationAttemptID != nil {
+		v := toWrite.ActivePresentationAttemptID.String()
 		attStr = &v
 	}
 	if err := tx.UpsertRecallNeed(store.RecallNeed{
-		RecallNeedID:                need.RecallNeedID.String(),
-		RevisionID:                  need.RevisionID.String(),
-		SessionID:                   need.SessionID,
-		ExecutionLaneID:             need.ExecutionLaneID.String(),
-		TaskID:                      need.TaskID.String(),
-		WorkstreamID:                need.WorkstreamID.String(),
-		EpisodeRevisionID:           need.EpisodeRevisionID.String(),
+		RecallNeedID:                toWrite.RecallNeedID.String(),
+		RevisionID:                  toWrite.RevisionID.String(),
+		SessionID:                   toWrite.SessionID,
+		ExecutionLaneID:             toWrite.ExecutionLaneID.String(),
+		TaskID:                      toWrite.TaskID.String(),
+		WorkstreamID:                toWrite.WorkstreamID.String(),
+		EpisodeRevisionID:           toWrite.EpisodeRevisionID.String(),
 		RepositoryID:                repoStr,
 		WorktreeID:                  wtStr,
-		ObligationState:             string(need.ObligationState),
-		DeliveryState:               string(need.DeliveryState),
-		AgentResponse:               string(need.AgentResponse),
+		ObligationState:             string(toWrite.ObligationState),
+		DeliveryState:               string(toWrite.DeliveryState),
+		AgentResponse:               string(toWrite.AgentResponse),
 		ActivePresentationAttemptID: attStr,
-		ActiveRetrievalRequestID:    need.ActiveRetrievalRequestID,
+		ActiveRetrievalRequestID:    toWrite.ActiveRetrievalRequestID,
 		PayloadJSON:                 string(raw),
 	}); err != nil {
-		return err
+		return false, err
 	}
 	_, err = tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
-		RecallNeedID:     need.RecallNeedID.String(),
+		RecallNeedID:     toWrite.RecallNeedID.String(),
 		EventKind:        "need_recorded",
 		RetirementReason: retirementReason,
 		OccurredAtUS:     nowUS,
 		PayloadJSON:      string(raw),
 	})
-	return err
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func abandonOrphanPresentationAttemptTx(tx *store.Tx, ev PresentationAttemptEvent) (bool, error) {
+	if ev.State != ipc.PresentationPresentationUnknown {
+		return false, ErrInvalidInput
+	}
+	row, err := tx.GetRecallNeed(ev.RecallNeedID.String())
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	var need model.RecallNeed
+	if err := json.Unmarshal([]byte(row.PayloadJSON), &need); err != nil {
+		return false, ErrStoreCorrupt
+	}
+	// Only abandon if still active, episode is still current/open, and still holding
+	// this exact ClaimedForBoundary attempt.
+	if row.ObligationState != string(model.RecallObligationActive) ||
+		need.ObligationState != model.RecallObligationActive ||
+		need.RecallNeedHash != ev.RecallNeedHash ||
+		row.DeliveryState != string(model.RecallDeliveryClaimedForBoundary) ||
+		need.DeliveryState != model.RecallDeliveryClaimedForBoundary ||
+		need.ActivePresentationAttemptID == nil ||
+		*need.ActivePresentationAttemptID != ev.PresentationAttemptID {
+		return false, nil
+	}
+	epCurrent, err := isEpisodeCurrentOpenTx(tx.ReadTx, need.EpisodeRevisionID)
+	if err != nil {
+		return false, err
+	}
+	if !epCurrent {
+		return false, nil
+	}
+	if err := applyPresentationAttemptTx(tx, ev); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func applyPresentationAttemptTx(tx *store.Tx, ev PresentationAttemptEvent) error {
@@ -648,21 +885,50 @@ func applyPresentationAttemptTx(tx *store.Tx, ev PresentationAttemptEvent) error
 	if err := json.Unmarshal([]byte(row.PayloadJSON), &need); err != nil {
 		return ErrStoreCorrupt
 	}
+	if row.ObligationState != string(model.RecallObligationActive) ||
+		need.ObligationState != model.RecallObligationActive ||
+		need.RecallNeedHash != ev.RecallNeedHash {
+		return ErrStore
+	}
 	attID := ev.PresentationAttemptID
 	switch ev.State {
 	case ipc.PresentationClaimedForBoundary:
+		if need.ActivePresentationAttemptID != nil || !isUnclaimedDeliveryState(need.DeliveryState) {
+			return ErrStore
+		}
 		need.DeliveryState = model.RecallDeliveryClaimedForBoundary
 		need.ActivePresentationAttemptID = &attID
 	case ipc.PresentationEmitted:
+		if need.DeliveryState != model.RecallDeliveryClaimedForBoundary ||
+			need.ActivePresentationAttemptID == nil ||
+			*need.ActivePresentationAttemptID != attID {
+			return ErrStore
+		}
 		need.DeliveryState = model.RecallDeliveryEmitted
 		need.ActivePresentationAttemptID = &attID
 	case ipc.PresentationHostPresented:
+		if need.DeliveryState != model.RecallDeliveryClaimedForBoundary ||
+			need.ActivePresentationAttemptID == nil ||
+			*need.ActivePresentationAttemptID != attID {
+			return ErrStore
+		}
 		need.DeliveryState = model.RecallDeliveryHostPresented
 		need.ActivePresentationAttemptID = &attID
 	case ipc.PresentationPresentationUnknown:
+		if (need.DeliveryState != model.RecallDeliveryClaimedForBoundary &&
+			need.DeliveryState != model.RecallDeliveryEmitted) ||
+			need.ActivePresentationAttemptID == nil ||
+			*need.ActivePresentationAttemptID != attID {
+			return ErrStore
+		}
 		need.DeliveryState = model.RecallDeliveryPresentationUnknown
 		need.ActivePresentationAttemptID = &attID
 	case ipc.PresentationFailedPreEmit:
+		if need.DeliveryState != model.RecallDeliveryClaimedForBoundary ||
+			need.ActivePresentationAttemptID == nil ||
+			*need.ActivePresentationAttemptID != attID {
+			return ErrStore
+		}
 		need.DeliveryState = model.RecallDeliveryFailedPreEmit
 		need.ActivePresentationAttemptID = nil
 	default:

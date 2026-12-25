@@ -975,11 +975,14 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 			if jErr := json.Unmarshal([]byte(stmt.ColumnText(0)), &need); jErr != nil {
 				continue
 			}
+			if need.ObligationState != model.RecallObligationActive {
+				continue
+			}
 			if need.ObligationExpiresAtUS != nil && *need.ObligationExpiresAtUS <= nowUS {
 				continue
 			}
 			isNotRetrieved := need.AgentResponse == model.RecallResponseNotRetrieved
-			isIdempotentRetry := need.ActiveRetrievalRequestID != nil &&
+			isIdempotentRetry := req.RequestID != "" && need.ActiveRetrievalRequestID != nil &&
 				*need.ActiveRetrievalRequestID == req.RequestID &&
 				(need.AgentResponse == model.RecallResponseRetrievalClaimed || need.AgentResponse == model.RecallResponseRetrievalReturned)
 			if isNotRetrieved || isIdempotentRetry {
@@ -1019,17 +1022,34 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 	case RecallUnavailable:
 		return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete, "recall_need_not_current"), nil
 	case RecallTerminal:
-		_ = s.transitionRecallNeedTerminal(ctx, need, validation.TerminalState, nowUS)
+		_ = s.transitionRecallNeedTerminal(ctx, need.RecallNeedID, validation.TerminalState, nowUS)
 		return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
 	}
 
+	claimReqID := req.RequestID
+	if claimReqID == "" {
+		claimReqID = model.NewRequestID().String()
+	}
+
 	// Phase 1 ledger commit: Claimed (unless already Returned for idempotent replay).
-	alreadyReturned := need.ActiveRetrievalRequestID != nil &&
-		*need.ActiveRetrievalRequestID == req.RequestID &&
+	alreadyReturned := req.RequestID != "" && need.ActiveRetrievalRequestID != nil &&
+		*need.ActiveRetrievalRequestID == claimReqID &&
 		need.AgentResponse == model.RecallResponseRetrievalReturned
 	if !alreadyReturned {
-		if err := s.updateRecallAgentResponse(ctx, need, model.RecallResponseRetrievalClaimed, req.RequestID, nowUS); err != nil {
+		liveNeed, outcome, err := s.updateRecallAgentResponse(ctx, need.RecallNeedID, model.RecallResponseRetrievalClaimed, claimReqID, nowUS)
+		if err != nil {
 			return nil, err
+		}
+		switch outcome {
+		case recallUpdateNotClaimable:
+			return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
+		case recallUpdateUnavailable:
+			return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete, "recall_need_not_current"), nil
+		case recallUpdateAlreadyReturned:
+			need = liveNeed
+			alreadyReturned = true
+		case recallUpdateCommitted:
+			need = liveNeed
 		}
 	}
 
@@ -1037,7 +1057,7 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 	planBytes, err := json.Marshal(need.RecallPlan)
 	if err != nil {
 		if !alreadyReturned {
-			_ = s.updateRecallAgentResponse(ctx, need, model.RecallResponseRetrievalUnknown, req.RequestID, nowUS)
+			_, _, _ = s.updateRecallAgentResponse(ctx, need.RecallNeedID, model.RecallResponseRetrievalUnknown, claimReqID, nowUS)
 		}
 		return nil, err
 	}
@@ -1131,8 +1151,18 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 
 	// Phase 2 ledger commit: Returned.
 	if !alreadyReturned {
-		if err := s.updateRecallAgentResponse(ctx, need, model.RecallResponseRetrievalReturned, req.RequestID, nowUS); err != nil {
+		liveNeed, outcome, err := s.updateRecallAgentResponse(ctx, need.RecallNeedID, model.RecallResponseRetrievalReturned, claimReqID, nowUS)
+		if err != nil {
 			return nil, err
+		}
+		switch outcome {
+		case recallUpdateNotClaimable:
+			return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
+		case recallUpdateUnavailable:
+			return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete, "recall_need_not_current"), nil
+		case recallUpdateCommitted, recallUpdateAlreadyReturned:
+			need = liveNeed
+			items[0].ObjectRevisionRef = need.RevisionID.String()
 		}
 	}
 
@@ -1378,121 +1408,272 @@ func (s *Service) getCodeEvolutionChain(
 
 // --- Recall Ledger Write Helpers ---
 
+type recallResponseUpdateOutcome uint8
+
+const (
+	recallUpdateCommitted recallResponseUpdateOutcome = iota
+	recallUpdateAlreadyReturned
+	recallUpdateNotClaimable
+	recallUpdateUnavailable
+)
+
+func retireRecallNeedTx(
+	tx *store.Tx,
+	row *store.RecallNeed,
+	live model.RecallNeed,
+	terminalState model.RecallObligationState,
+	nowUS int64,
+) error {
+	if terminalState == "" || terminalState == model.RecallObligationActive {
+		return ErrInvalidQuery
+	}
+	if row.ObligationState != string(model.RecallObligationActive) || live.ObligationState != model.RecallObligationActive {
+		return nil
+	}
+	parent := live.RevisionID
+	live.ParentRevisionID = &parent
+	live.RevisionID = model.NewRevisionID()
+	live.ObligationState = terminalState
+	if err := live.Seal(); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(live)
+	if err != nil {
+		return err
+	}
+	updatedRow := *row
+	updatedRow.RevisionID = live.RevisionID.String()
+	updatedRow.ObligationState = string(terminalState)
+	updatedRow.UpdatedSeq = 0
+	updatedRow.PayloadJSON = string(payload)
+	if err := tx.UpsertRecallNeed(updatedRow); err != nil {
+		return err
+	}
+	reason := string(terminalState)
+	_, err = tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
+		RecallNeedID:     live.RecallNeedID.String(),
+		EventKind:        "need_recorded",
+		RetirementReason: &reason,
+		OccurredAtUS:     nowUS,
+		PayloadJSON:      string(payload),
+	})
+	return err
+}
+
 func (s *Service) updateRecallAgentResponse(
 	ctx context.Context,
-	need model.RecallNeed,
+	needID model.RecallNeedID,
 	resp model.RecallAgentResponse,
 	requestID string,
 	nowUS int64,
-) error {
-	return s.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		need.AgentResponse = resp
+) (model.RecallNeed, recallResponseUpdateOutcome, error) {
+	var (
+		updated model.RecallNeed
+		outcome = recallUpdateCommitted
+	)
+	err := s.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		row, err := tx.GetRecallNeed(needID.String())
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				outcome = recallUpdateNotClaimable
+				return nil
+			}
+			return err
+		}
+		var live model.RecallNeed
+		if err := json.Unmarshal([]byte(row.PayloadJSON), &live); err != nil {
+			return ErrCorrupt
+		}
+		// Never resurrect or mutate a non-active need.
+		if row.ObligationState != string(model.RecallObligationActive) || live.ObligationState != model.RecallObligationActive {
+			outcome = recallUpdateNotClaimable
+			return nil
+		}
+
+		rowMatchesReq := row.ActiveRetrievalRequestID != nil && *row.ActiveRetrievalRequestID == requestID
+		liveMatchesReq := live.ActiveRetrievalRequestID != nil && *live.ActiveRetrievalRequestID == requestID
+		ownedByReq := rowMatchesReq && liveMatchesReq
+
+		switch resp {
+		case model.RecallResponseRetrievalClaimed:
+			if live.ObligationExpiresAtUS != nil && *live.ObligationExpiresAtUS <= nowUS {
+				if err := retireRecallNeedTx(tx, row, live, model.RecallObligationExpired, nowUS); err != nil {
+					return err
+				}
+				outcome = recallUpdateNotClaimable
+				return nil
+			}
+			if s.RecallValidator != nil {
+				vOut, vErr := s.RecallValidator.RevalidateForDelivery(ctx, tx.ReadTx, live, nowUS)
+				if vErr != nil {
+					return vErr
+				}
+				switch vOut.Kind {
+				case RecallUnavailable:
+					outcome = recallUpdateUnavailable
+					return nil
+				case RecallTerminal:
+					if err := retireRecallNeedTx(tx, row, live, vOut.TerminalState, nowUS); err != nil {
+						return err
+					}
+					outcome = recallUpdateNotClaimable
+					return nil
+				}
+			}
+			if ownedByReq &&
+				row.AgentResponse == string(model.RecallResponseRetrievalReturned) &&
+				live.AgentResponse == model.RecallResponseRetrievalReturned {
+				// Concurrent idempotent retry already completed Phase 2; never downgrade back to Claimed.
+				updated = live
+				outcome = recallUpdateAlreadyReturned
+				return nil
+			}
+			if ownedByReq &&
+				row.AgentResponse == string(model.RecallResponseRetrievalClaimed) &&
+				live.AgentResponse == model.RecallResponseRetrievalClaimed {
+				// Idempotent retry already holds Claimed for this exact request_id.
+				updated = live
+				outcome = recallUpdateCommitted
+				return nil
+			}
+			if row.AgentResponse != string(model.RecallResponseNotRetrieved) ||
+				live.AgentResponse != model.RecallResponseNotRetrieved ||
+				row.ActiveRetrievalRequestID != nil ||
+				live.ActiveRetrievalRequestID != nil {
+				outcome = recallUpdateNotClaimable
+				return nil
+			}
+
+		case model.RecallResponseRetrievalReturned:
+			if !ownedByReq {
+				outcome = recallUpdateNotClaimable
+				return nil
+			}
+			if row.AgentResponse == string(model.RecallResponseRetrievalReturned) &&
+				live.AgentResponse == model.RecallResponseRetrievalReturned {
+				// Idempotent replay already committed Returned for this request_id.
+				updated = live
+				outcome = recallUpdateAlreadyReturned
+				return nil
+			}
+			if row.AgentResponse != string(model.RecallResponseRetrievalClaimed) ||
+				live.AgentResponse != model.RecallResponseRetrievalClaimed {
+				outcome = recallUpdateNotClaimable
+				return nil
+			}
+			if live.ObligationExpiresAtUS != nil && *live.ObligationExpiresAtUS <= nowUS {
+				if err := retireRecallNeedTx(tx, row, live, model.RecallObligationExpired, nowUS); err != nil {
+					return err
+				}
+				outcome = recallUpdateNotClaimable
+				return nil
+			}
+			if s.RecallValidator != nil {
+				vOut, vErr := s.RecallValidator.RevalidateForDelivery(ctx, tx.ReadTx, live, nowUS)
+				if vErr != nil {
+					return vErr
+				}
+				switch vOut.Kind {
+				case RecallUnavailable:
+					outcome = recallUpdateUnavailable
+					return nil
+				case RecallTerminal:
+					if err := retireRecallNeedTx(tx, row, live, vOut.TerminalState, nowUS); err != nil {
+						return err
+					}
+					outcome = recallUpdateNotClaimable
+					return nil
+				}
+			}
+
+		case model.RecallResponseRetrievalUnknown:
+			if !ownedByReq ||
+				row.AgentResponse != string(model.RecallResponseRetrievalClaimed) ||
+				live.AgentResponse != model.RecallResponseRetrievalClaimed {
+				outcome = recallUpdateNotClaimable
+				return nil
+			}
+
+		default:
+			return ErrInvalidQuery
+		}
+
+		// Mutate only retrieval response fields on the fresh live row so concurrent
+		// DeliveryState, ActivePresentationAttemptID, and RevisionID updates are preserved.
 		reqCopy := requestID
-		need.ActiveRetrievalRequestID = &reqCopy
-		payload, err := json.Marshal(need)
+		live.AgentResponse = resp
+		live.ActiveRetrievalRequestID = &reqCopy
+		payload, err := json.Marshal(live)
 		if err != nil {
 			return err
 		}
-		var repoStr, wtStr, attStr *string
-		if need.RepositoryID != nil {
-			v := need.RepositoryID.String()
-			repoStr = &v
-		}
-		if need.WorktreeID != nil {
-			v := need.WorktreeID.String()
-			wtStr = &v
-		}
-		if need.ActivePresentationAttemptID != nil {
-			v := need.ActivePresentationAttemptID.String()
-			attStr = &v
-		}
-		if err := tx.UpsertRecallNeed(store.RecallNeed{
-			RecallNeedID:                need.RecallNeedID.String(),
-			RevisionID:                  need.RevisionID.String(),
-			SessionID:                   need.SessionID,
-			ExecutionLaneID:             need.ExecutionLaneID.String(),
-			TaskID:                      need.TaskID.String(),
-			WorkstreamID:                need.WorkstreamID.String(),
-			EpisodeRevisionID:           need.EpisodeRevisionID.String(),
-			RepositoryID:                repoStr,
-			WorktreeID:                  wtStr,
-			ObligationState:             string(need.ObligationState),
-			DeliveryState:               string(need.DeliveryState),
-			AgentResponse:               string(resp),
-			ActivePresentationAttemptID: attStr,
-			ActiveRetrievalRequestID:    &reqCopy,
-			PayloadJSON:                 string(payload),
-		}); err != nil {
+		updatedRow := *row
+		updatedRow.AgentResponse = string(resp)
+		updatedRow.ActiveRetrievalRequestID = &reqCopy
+		updatedRow.UpdatedSeq = 0
+		updatedRow.PayloadJSON = string(payload)
+		if err := tx.UpsertRecallNeed(updatedRow); err != nil {
 			return err
 		}
-		evPayload, _ := json.Marshal(map[string]any{
+		evPayload, err := json.Marshal(map[string]any{
 			"request_id":     requestID,
-			"recall_need_id": need.RecallNeedID.String(),
+			"recall_need_id": live.RecallNeedID.String(),
 			"agent_response": string(resp),
 		})
-		_, err = tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
-			RecallNeedID: need.RecallNeedID.String(),
+		if err != nil {
+			return err
+		}
+		if _, err := tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
+			RecallNeedID: live.RecallNeedID.String(),
 			EventKind:    "retrieval_outcome",
 			OccurredAtUS: nowUS,
 			PayloadJSON:  string(evPayload),
-		})
-		return err
+		}); err != nil {
+			return err
+		}
+		updated = live
+		outcome = recallUpdateCommitted
+		return nil
 	})
+	return updated, outcome, err
 }
 
 func (s *Service) transitionRecallNeedTerminal(
 	ctx context.Context,
-	need model.RecallNeed,
+	needID model.RecallNeedID,
 	terminalState model.RecallObligationState,
 	nowUS int64,
 ) error {
+	if terminalState == "" || terminalState == model.RecallObligationActive {
+		return ErrInvalidQuery
+	}
 	return s.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		need.ObligationState = terminalState
-		payload, err := json.Marshal(need)
+		row, err := tx.GetRecallNeed(needID.String())
 		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
 			return err
 		}
-		var repoStr, wtStr, attStr *string
-		if need.RepositoryID != nil {
-			v := need.RepositoryID.String()
-			repoStr = &v
+		var live model.RecallNeed
+		if err := json.Unmarshal([]byte(row.PayloadJSON), &live); err != nil {
+			return ErrCorrupt
 		}
-		if need.WorktreeID != nil {
-			v := need.WorktreeID.String()
-			wtStr = &v
+		if row.ObligationState != string(model.RecallObligationActive) || live.ObligationState != model.RecallObligationActive {
+			return nil
 		}
-		if need.ActivePresentationAttemptID != nil {
-			v := need.ActivePresentationAttemptID.String()
-			attStr = &v
+		targetState := terminalState
+		if s.RecallValidator != nil {
+			vOut, vErr := s.RecallValidator.RevalidateForDelivery(ctx, tx.ReadTx, live, nowUS)
+			if vErr != nil {
+				return vErr
+			}
+			if vOut.Kind != RecallTerminal {
+				return nil
+			}
+			targetState = vOut.TerminalState
 		}
-		if err := tx.UpsertRecallNeed(store.RecallNeed{
-			RecallNeedID:                need.RecallNeedID.String(),
-			RevisionID:                  need.RevisionID.String(),
-			SessionID:                   need.SessionID,
-			ExecutionLaneID:             need.ExecutionLaneID.String(),
-			TaskID:                      need.TaskID.String(),
-			WorkstreamID:                need.WorkstreamID.String(),
-			EpisodeRevisionID:           need.EpisodeRevisionID.String(),
-			RepositoryID:                repoStr,
-			WorktreeID:                  wtStr,
-			ObligationState:             string(terminalState),
-			DeliveryState:               string(need.DeliveryState),
-			AgentResponse:               string(need.AgentResponse),
-			ActivePresentationAttemptID: attStr,
-			ActiveRetrievalRequestID:    need.ActiveRetrievalRequestID,
-			PayloadJSON:                 string(payload),
-		}); err != nil {
-			return err
-		}
-		reason := string(terminalState)
-		_, err = tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
-			RecallNeedID:     need.RecallNeedID.String(),
-			EventKind:        "need_recorded",
-			RetirementReason: &reason,
-			OccurredAtUS:     nowUS,
-			PayloadJSON:      string(payload),
-		})
-		return err
+		return retireRecallNeedTx(tx, row, live, targetState, nowUS)
 	})
 }
 
