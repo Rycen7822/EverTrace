@@ -600,11 +600,11 @@ func PlanJobs(
 			}
 		}
 		if llmAvailable && cfg.Llm.Enabled {
-			persisted, _, err := llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, "")
+			persisted, _, err := rx.ReadDailyLLMUsage(ctx, nowUS, "")
 			if err != nil {
 				return fmt.Errorf("%w: read daily usage: %v", ErrStore, err)
 			}
-			dailyUsage = persisted
+			dailyUsage = llm.UsageFromDerivationQuota(persisted)
 			if fl, ok := ledger.(*llm.FileQuotaLedger); ok && fl != nil {
 				dailyUsage = llm.AddUsage(dailyUsage, fl.InteractiveUsage(nowUS))
 			}

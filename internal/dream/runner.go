@@ -414,10 +414,11 @@ func (s *Service) checkDailyQuotaInReadTx(
 	llmCfg config.LlmConfig,
 	nowUS int64,
 ) (allowed bool, remainingCalls uint32, hasOtherInFlight bool, err error) {
-	sqliteUsage, otherInFlight, err := llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, job.JobID)
+	rawUsage, otherInFlight, err := rx.ReadDailyLLMUsage(ctx, nowUS, job.JobID)
 	if err != nil {
 		return false, 0, false, err
 	}
+	sqliteUsage := llm.UsageFromDerivationQuota(rawUsage)
 
 	// If this job is already leased in SQLite, ReadSQLiteDailyLLMUsage included its
 	// own ClaimReservation; subtract it so we check budget cleanly against all OTHER usage.

@@ -2,7 +2,6 @@ package repo
 
 import (
 	"context"
-	"fmt"
 	"unicode/utf8"
 
 	toml "github.com/pelletier/go-toml/v2"
@@ -23,19 +22,11 @@ func ParseCodexRepositoryTrust(configBytes []byte, canonicalRepoPath string) (mo
 	if err := toml.Unmarshal(configBytes, &doc); err != nil {
 		return model.TrustUnknown, ErrInvalidEvidence
 	}
-	rawProjects, ok := doc["projects"]
+	projects, ok := doc["projects"].(map[string]any)
 	if !ok {
 		return model.TrustUnknown, nil
 	}
-	projects, ok := rawProjects.(map[string]any)
-	if !ok {
-		return model.TrustUnknown, nil
-	}
-	rawProject, ok := projects[canonicalRepoPath]
-	if !ok {
-		return model.TrustUnknown, nil
-	}
-	project, ok := rawProject.(map[string]any)
+	project, ok := projects[canonicalRepoPath].(map[string]any)
 	if !ok {
 		return model.TrustUnknown, nil
 	}
@@ -56,21 +47,7 @@ func ParseCodexRepositoryTrust(configBytes []byte, canonicalRepoPath string) (mo
 // ReadCodexRepositoryTrustAt reads `<codexHome>/config.toml` via confined
 // stamp-cached access and returns TrustEvidence for repoPath.
 func ReadCodexRepositoryTrustAt(ctx context.Context, codexHome, repoPath string) model.TrustEvidence {
-	if repoPath == "" {
-		return unknownTrustEvidence()
-	}
-	file, ok := readConfinedOwnerFile(ctx, codexHome, "config.toml")
-	if !ok {
-		return unknownTrustEvidence()
-	}
-	state, err := ParseCodexRepositoryTrust(file.bytes, repoPath)
-	if err != nil {
-		return unknownTrustEvidence()
-	}
-	return model.TrustEvidence{
-		State:                   state,
-		CanonicalRepositoryPath: repoPath,
-		HostKind:                "codex",
-		EvidenceRefs:            []string{fmt.Sprintf("codex_config:%d:%d", file.identity.Dev, file.identity.Ino)},
-	}
+	return readConfinedHostTrust(ctx, codexHome, "config.toml", repoPath, "codex", "codex_config", func(raw []byte) (model.TrustState, error) {
+		return ParseCodexRepositoryTrust(raw, repoPath)
+	})
 }
