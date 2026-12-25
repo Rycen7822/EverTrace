@@ -1729,14 +1729,8 @@ func (c *CatalogService) RefreshActive(ctx context.Context) (RefreshStats, error
 			Fingerprint:    sessionSourceFingerprint(*foundID),
 			SourceRevision: sessionSourceRevision(*foundID),
 		}
-		ReconcileSourceRevision(sess, &cand)
-		revRotated := cand.SourceRevision != sess.SourceRevision
-
-		sess.FileSize = foundID.Size
-		sess.FileMtimeUS = identityMtimeUS(*foundID)
-		sess.SourceFingerprint = cand.Fingerprint
-		sess.SourceRevision = cand.SourceRevision
-		sess.UpdatedAtUS = store.ComputeSessionUpdatedAtUS(sess.StartedAtUS, sess.EndedAtUS, sess.FileMtimeUS)
+		ReconcileSourceRevision(origSess, &cand)
+		revRotated := cand.SourceRevision != origSess.SourceRevision
 
 		if revRotated {
 			didUpdate := false
@@ -1770,7 +1764,10 @@ func (c *CatalogService) RefreshActive(ctx context.Context) (RefreshStats, error
 			continue
 		}
 
-		hasComplete, err := HasCompleteAppendedRecord(ctx, foundRoot, sess.SourcePath, *foundID, sess, meta, watermarks[sess.SourceKey], hostAdapter.TailScanCap(), c.tailProbes, c.deps.now())
+		hasComplete, err := HasCompleteAppendedRecord(
+			ctx, foundRoot, origSess.SourcePath, *foundID, origSess, meta,
+			watermarks[origSess.SourceKey], hostAdapter.TailScanCap(), c.tailProbes, c.deps.now(),
+		)
 		if err != nil {
 			continue
 		}
@@ -1823,7 +1820,7 @@ func (c *CatalogService) RefreshActive(ctx context.Context) (RefreshStats, error
 					stats.Queued++
 				}
 			}
-		} else if sess.FileSize != foundID.Size {
+		} else if origSess.FileSize != foundID.Size {
 			didUpdate := false
 			if err := c.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
 				live, err := getLiveSessionTx(tx, origSess.SourceKey)

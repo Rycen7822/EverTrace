@@ -1368,3 +1368,203 @@ func TestPiInventoryScanQuantumDiscoversTrustedSubdirSkillsAndShortCircuitsUntru
 		}
 	}
 }
+
+func TestRefreshActivePersistsPartialAppendFileMetadataWithoutQueueing(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	ws := filepath.Join(h.homeDir, "ws-partial-append")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+
+	tid := "e7000000-0000-4000-8000-000000000001"
+	p := writeCodexRollout(t, h.codexRoot, "2026/06/01", tid, ws, nil,
+		`{"timestamp":"2026-06-01T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"complete first line"}}`,
+	)
+	obs, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
+		HostKind:       adapter.HostCodex,
+		SessionID:      tid,
+		TranscriptPath: p,
+		Cwd:            ws,
+	})
+	if err != nil || obs.Status != ObserveTracked {
+		t.Fatalf("ObserveSource: (%+v, %v)", obs, err)
+	}
+	if n, err := h.worker.ProcessQueuedOnce(ctx, 4); err != nil || n != 1 {
+		t.Fatalf("ProcessQueuedOnce initial: (%d, %v)", n, err)
+	}
+
+	var initialSess store.Session
+	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		s, err := rx.GetSession(obs.SourceKey, false)
+		if err != nil {
+			return err
+		}
+		initialSess = *s
+		return nil
+	}); err != nil {
+		t.Fatalf("load initial session: %v", err)
+	}
+	if initialSess.BodyState != BodyStateImported {
+		t.Fatalf("expected BodyStateImported, got %s", initialSess.BodyState)
+	}
+
+	// Append a partial (newline-less) line so the file grows on disk without completing a record.
+	partialPrefix := `{"timestamp":"2026-06-01T10:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"partial in flight`
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open rollout partial append: %v", err)
+	}
+	if _, err := f.WriteString(partialPrefix); err != nil {
+		_ = f.Close()
+		t.Fatalf("write partial append: %v", err)
+	}
+	_ = f.Close()
+
+	fiPartial, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("stat partial rollout: %v", err)
+	}
+	if fiPartial.Size() <= initialSess.FileSize {
+		t.Fatalf("expected file size to grow: before=%d after=%d", initialSess.FileSize, fiPartial.Size())
+	}
+
+	// RefreshActive MUST persist updated file_size/file_mtime_us/source_fingerprint
+	// WITHOUT queueing a new import job!
+	st1, err := h.catalog.RefreshActive(ctx)
+	if err != nil {
+		t.Fatalf("RefreshActive after partial append: %v", err)
+	}
+	if st1.Updated != 1 || st1.Queued != 0 {
+		t.Fatalf("expected Updated=1 Queued=0 on partial append, got %+v", st1)
+	}
+
+	var afterPartial store.Session
+	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		s, err := rx.GetSession(obs.SourceKey, false)
+		if err != nil {
+			return err
+		}
+		afterPartial = *s
+		j, err := rx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(obs.SourceKey))
+		if err != nil {
+			return err
+		}
+		if j.State != "succeeded" {
+			return fmt.Errorf("expected no newly queued job for partial append, got latest job state=%s", j.State)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify partial append persistence: %v", err)
+	}
+	if afterPartial.FileSize != fiPartial.Size() {
+		t.Fatalf("expected sessions.file_size updated to %d, got %d", fiPartial.Size(), afterPartial.FileSize)
+	}
+	if afterPartial.SourceFingerprint == initialSess.SourceFingerprint {
+		t.Fatalf("expected sessions.source_fingerprint updated after partial append")
+	}
+	if afterPartial.BodyState != BodyStateImported {
+		t.Fatalf("expected body_state preserved as imported during partial append, got %s", afterPartial.BodyState)
+	}
+	if afterPartial.Revision <= initialSess.Revision {
+		t.Fatalf("expected revision incremented: before=%d after=%d", initialSess.Revision, afterPartial.Revision)
+	}
+
+	// Second RefreshActive with no further growth MUST be a clean no-op (zero churn).
+	st2, err := h.catalog.RefreshActive(ctx)
+	if err != nil {
+		t.Fatalf("second RefreshActive unchanged: %v", err)
+	}
+	if st2.Updated != 0 || st2.Queued != 0 {
+		t.Fatalf("expected Updated=0 Queued=0 when unchanged, got %+v", st2)
+	}
+
+	// Completing the line with '\n' MUST trigger queueing & import on the next RefreshActive.
+	f, err = os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open rollout finish partial: %v", err)
+	}
+	if _, err := f.WriteString(`"}}` + "\n"); err != nil {
+		_ = f.Close()
+		t.Fatalf("write finish partial: %v", err)
+	}
+	_ = f.Close()
+
+	st3, err := h.catalog.RefreshActive(ctx)
+	if err != nil {
+		t.Fatalf("RefreshActive after newline completion: %v", err)
+	}
+	if st3.Updated != 1 || st3.Queued != 1 {
+		t.Fatalf("expected Updated=1 Queued=1 after newline completion, got %+v", st3)
+	}
+	if n, err := h.worker.ProcessQueuedOnce(ctx, 4); err != nil || n != 1 {
+		t.Fatalf("ProcessQueuedOnce after newline completion: (%d, %v)", n, err)
+	}
+	fiFinal, _ := os.Stat(p)
+	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		s, err := rx.GetSession(obs.SourceKey, false)
+		if err != nil {
+			return err
+		}
+		if s.BodyState != BodyStateImported || s.FileSize != fiFinal.Size() {
+			return fmt.Errorf("expected Imported at size %d, got body=%s size=%d", fiFinal.Size(), s.BodyState, s.FileSize)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify completed partial import: %v", err)
+	}
+
+	// Concurrent RevokeAccess during RefreshActive partial-append persistence MUST NOT be clobbered!
+	f, err = os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open rollout second partial: %v", err)
+	}
+	if _, err := f.WriteString(
+		`{"timestamp":"2026-06-01T10:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"partial during revoke`,
+	); err != nil {
+		_ = f.Close()
+		t.Fatalf("write second partial: %v", err)
+	}
+	_ = f.Close()
+
+	inTail := make(chan struct{})
+	releaseTail := make(chan struct{})
+	var armed atomic.Bool
+	armed.Store(true)
+	h.deps.Adapters[adapter.HostCodex] = &hookHostAdapter{
+		HostAdapter: h.codexAd,
+		onTailScanCap: func() {
+			if armed.CompareAndSwap(true, false) {
+				close(inTail)
+				<-releaseTail
+			}
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := h.catalog.RefreshActive(ctx)
+		errCh <- err
+	}()
+
+	<-inTail
+	revRes, err := h.admin.RevokeAccess(ctx, "req-revoke-during-partial-active", []string{obs.SourceKey})
+	if err != nil || revRes.Status != AdminStatusRevoked {
+		close(releaseTail)
+		t.Fatalf("RevokeAccess during partial RefreshActive: (%+v, %v)", revRes, err)
+	}
+	var revokedRev int64
+	_ = h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		s, err := rx.GetSession(obs.SourceKey, true)
+		if err == nil {
+			revokedRev = s.Revision
+		}
+		return err
+	})
+	close(releaseTail)
+	if err := <-errCh; err != nil {
+		t.Fatalf("RefreshActive error during partial revoke race: %v", err)
+	}
+	assertRevokedSessionState(t, ctx, h.store, obs.SourceKey, revokedRev)
+}
