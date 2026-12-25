@@ -185,6 +185,121 @@ func TestListMemoriesAndOverviewExcludeDisabledRevokedPurgedRepos(t *testing.T) 
 				t.Fatalf("ListOverviewReviewPage(all) leaked blocked repo %s: %+v", *it.RepositoryID, it)
 			}
 		}
+
+		// ListInbox (purge-only): retains active, user_disabled, trust_revoked, and global
+		// pending/actionable items (7 total) while still excluding scope_purges.
+		inbox, _, err := rx.ListInbox("", 50)
+		if err != nil {
+			return err
+		}
+		if len(inbox) != 7 {
+			t.Fatalf("ListInbox expected 7 non-purged items, got %d: %+v", len(inbox), inbox)
+		}
+		seenInbox := make(map[string]bool, len(inbox))
+		for _, it := range inbox {
+			seenInbox[it.ObjectID] = true
+			if it.RepositoryID != nil && *it.RepositoryID == repoPurged {
+				t.Fatalf("ListInbox leaked scope-purged repo %s: %+v", *it.RepositoryID, it)
+			}
+		}
+		for _, wantID := range []string{"proposal:1", "proposal:2", "proposal:3", "proposal:global", "ep:1", "ep:2", "ep:3"} {
+			if !seenInbox[wantID] {
+				t.Fatalf("ListInbox missing expected non-purged item %s: %+v", wantID, inbox)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("read tx: %v", err)
+	}
+}
+
+func TestListInboxWorktreeProposalsPurgeOnlyVsOverviewReadable(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	const (
+		repoActive   = "repo:01960000-0000-7000-8000-000000000301"
+		repoDisabled = "repo:01960000-0000-7000-8000-000000000302"
+		repoRevoked  = "repo:01960000-0000-7000-8000-000000000303"
+		repoPurged   = "repo:01960000-0000-7000-8000-000000000304"
+		wtActive     = "wt:01960000-0000-7000-8000-000000000301"
+		wtDisabled   = "wt:01960000-0000-7000-8000-000000000302"
+		wtRevoked    = "wt:01960000-0000-7000-8000-000000000303"
+		wtPurged     = "wt:01960000-0000-7000-8000-000000000304"
+	)
+
+	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+		specs := []struct {
+			repoID   string
+			wtID     string
+			disabled bool
+			revoked  bool
+			ino      int64
+		}{
+			{repoActive, wtActive, false, false, 31},
+			{repoDisabled, wtDisabled, true, false, 32},
+			{repoRevoked, wtRevoked, false, true, 33},
+			{repoPurged, wtPurged, false, false, 34},
+		}
+		for i, sp := range specs {
+			if err := tx.UpsertRepository(Repository{
+				RepositoryID: sp.repoID, RepositoryRevision: 1, ObjectFormat: "sha1",
+				CommonDirDev: 1, CommonDirIno: sp.ino, CurrentPath: fmt.Sprintf("/repos/wt-%d", i+1),
+				UserDisabled: sp.disabled, TrustRevoked: sp.revoked, RecordedAtUS: 1000, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			if err := tx.UpsertWorktree(Worktree{
+				WorktreeID: sp.wtID, WorktreeRevision: 1, IsCurrent: true, RepositoryID: sp.repoID,
+				Kind: "main", Lifecycle: "active", RecordedAtUS: 1000, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			wtCopy := sp.wtID
+			if err := tx.UpsertProposal(Proposal{
+				ProposalRevisionID: fmt.Sprintf("wtprop-rev-%d", i+1),
+				ProposalID:         fmt.Sprintf("proposal:wt-%d", i+1),
+				IsCurrent:          true, TargetKind: "atom", Operation: "create", Status: "pending",
+				CreatedBy: "agent", ScopeKind: strPtr("worktree"), WorktreeID: &wtCopy,
+				CreatedAtUS: 1000, OccurredAtUS: 1000, IngestedAtUS: 1000, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+		}
+		return execSQL(tx.conn, `
+			INSERT INTO scope_purges (
+				repository_id, repository_revision, stage, confirmation_frontier,
+				deletion_generation, next_ordinal, purge_job_id, recorded_at_us, updated_seq, payload_json
+			) VALUES (?, 1, 'purged', 1, 1, 0, 'job:purge-wt-1', 1000, 10, '{}')
+		`, repoPurged)
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+		inbox, _, err := rx.ListInbox("", 20)
+		if err != nil {
+			return err
+		}
+		if len(inbox) != 3 {
+			t.Fatalf("ListInbox expected 3 worktree proposals (active+disabled+revoked), got %d: %+v", len(inbox), inbox)
+		}
+		seen := make(map[string]bool, len(inbox))
+		for _, it := range inbox {
+			seen[it.ObjectID] = true
+		}
+		if !seen["proposal:wt-1"] || !seen["proposal:wt-2"] || !seen["proposal:wt-3"] || seen["proposal:wt-4"] {
+			t.Fatalf("ListInbox worktree purge-only mismatch: %+v", inbox)
+		}
+
+		rev, err := rx.ListOverviewReviewPage(OverviewReviewQuery{SelectionKind: "all", Limit: 20})
+		if err != nil {
+			return err
+		}
+		if rev.TotalCount != 1 || len(rev.Items) != 1 || rev.Items[0].ObjectID != "proposal:wt-1" {
+			t.Fatalf("ListOverviewReviewPage expected only active worktree proposal:wt-1, got total=%d items=%+v",
+				rev.TotalCount, rev.Items)
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("read tx: %v", err)

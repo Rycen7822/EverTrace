@@ -746,13 +746,27 @@ func worktreeReadableCond(col string) string {
 		`))`
 }
 
+// repoNotPurgedCond excludes rows belonging to scope-purged repositories while
+// retaining user_disabled and trust_revoked repositories for the review inbox.
+func repoNotPurgedCond(col string) string {
+	return `(` + col + ` IS NULL OR NOT EXISTS (` +
+		`SELECT 1 FROM scope_purges sp WHERE sp.repository_id = ` + col + `))`
+}
+
+// worktreeNotPurgedCond excludes rows whose worktree belongs to a purged repository.
+func worktreeNotPurgedCond(col string) string {
+	return `(` + col + ` IS NULL OR NOT EXISTS (` +
+		`SELECT 1 FROM worktrees w JOIN scope_purges sp ON sp.repository_id = w.repository_id` +
+		` WHERE w.worktree_id = ` + col + ` AND w.is_current = 1))`
+}
+
 // ListInbox (Query #2): ordered by (updated_seq DESC, row_id DESC), excluding
 // deleted targets, purged repos, non-actionable items, and superseded/resumed attempts.
 func (r *ReadTx) ListInbox(afterRowID string, limit int) ([]InboxItem, bool, error) {
 	if limit <= 0 {
 		limit = 64
 	}
-	all, err := r.collectInboxItems()
+	all, err := r.collectInboxItems(false)
 	if err != nil {
 		return nil, false, err
 	}
@@ -785,7 +799,13 @@ func (r *ReadTx) ListInbox(afterRowID string, limit int) ([]InboxItem, bool, err
 	return rem, hasMore, nil
 }
 
-func (r *ReadTx) collectInboxItems() ([]InboxItem, error) {
+func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
+	repoCond := repoNotPurgedCond
+	wtCond := worktreeNotPurgedCond
+	if readableOnly {
+		repoCond = repoReadableCond
+		wtCond = worktreeReadableCond
+	}
 	q := `
 		SELECT row_id, item_kind, object_id, scope_kind, repository_id, worktree_id, task_id,
 		       updated_seq, occurred_at_us, ingested_at_us, payload_json FROM (
@@ -803,8 +823,8 @@ func (r *ReadTx) collectInboxItems() ([]InboxItem, error) {
 			FROM proposals p
 			WHERE p.is_current = 1
 			  AND p.status IN ('pending', 'deferred')
-			  AND ` + repoReadableCond("p.repository_id") + `
-			  AND ` + worktreeReadableCond("p.worktree_id") + `
+			  AND ` + repoCond("p.repository_id") + `
+			  AND ` + wtCond("p.worktree_id") + `
 			  AND (p.target_id IS NULL OR NOT EXISTS (
 			    SELECT 1 FROM object_deletions od WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id
 			  ))
@@ -822,8 +842,8 @@ func (r *ReadTx) collectInboxItems() ([]InboxItem, error) {
 			       pn.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, pn.payload_json
 			FROM procedure_negative_evidence pn
 			WHERE pn.review_status = 'pending'
-			  AND ` + repoReadableCond("pn.repository_id") + `
-			  AND ` + worktreeReadableCond("pn.worktree_id") + `
+			  AND ` + repoCond("pn.repository_id") + `
+			  AND ` + wtCond("pn.worktree_id") + `
 
 			UNION ALL
 			SELECT 'worktree_transition:' || wt.worktree_transition_id || ':' || wt.transition_revision AS row_id,
@@ -836,7 +856,7 @@ func (r *ReadTx) collectInboxItems() ([]InboxItem, error) {
 			LEFT JOIN worktrees wt_to ON wt_to.worktree_id = wt.to_worktree_id AND wt_to.is_current = 1
 			LEFT JOIN worktrees wt_from ON wt_from.worktree_id = wt.from_worktree_id AND wt_from.is_current = 1
 			WHERE wt.is_current = 1 AND wt.actionable = 1
-			  AND ` + repoReadableCond("COALESCE(wt_to.repository_id, wt_from.repository_id)") + `
+			  AND ` + repoCond("COALESCE(wt_to.repository_id, wt_from.repository_id)") + `
 
 			UNION ALL
 			SELECT 'work_episode:' || ep.revision_id AS row_id, 'work_episode' AS item_kind,
@@ -851,8 +871,8 @@ func (r *ReadTx) collectInboxItems() ([]InboxItem, error) {
 			       ep.updated_seq, ep.occurred_at_us, ep.ingested_at_us, ep.payload_json
 			FROM work_episodes ep
 			WHERE ep.is_current = 1 AND ep.actionable = 1
-			  AND ` + repoReadableCond("ep.repository_id") + `
-			  AND ` + worktreeReadableCond("ep.worktree_id") + `
+			  AND ` + repoCond("ep.repository_id") + `
+			  AND ` + wtCond("ep.worktree_id") + `
 
 			UNION ALL
 			SELECT 'work_attempt:' || wa.revision_id AS row_id, 'work_attempt' AS item_kind,
@@ -871,8 +891,8 @@ func (r *ReadTx) collectInboxItems() ([]InboxItem, error) {
 			    SELECT 1 FROM work_attempts wa2
 			    WHERE wa2.is_current = 1 AND wa2.resumes_from_attempt_id = wa.attempt_id
 			  )
-			  AND ` + repoReadableCond("wa.repository_id") + `
-			  AND ` + worktreeReadableCond("wa.worktree_id") + `
+			  AND ` + repoCond("wa.repository_id") + `
+			  AND ` + wtCond("wa.worktree_id") + `
 
 			UNION ALL
 			SELECT 'support_contract:' || sc.support_contract_revision_id AS row_id, 'support_contract' AS item_kind,
@@ -1377,7 +1397,7 @@ func (r *ReadTx) ListOverviewReviewPage(q OverviewReviewQuery) (*OverviewReviewR
 	if q.TimeBasis != "" && q.TimeBasis != "event" && q.TimeBasis != "recorded" {
 		return nil, fmt.Errorf("%w: unknown overview review time basis %q", ErrInvalidInput, q.TimeBasis)
 	}
-	all, err := r.collectInboxItems()
+	all, err := r.collectInboxItems(true)
 	if err != nil {
 		return nil, err
 	}
