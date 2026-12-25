@@ -14,11 +14,14 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
+	"evertrace/internal/security"
 	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/ext/fts5"
 	"golang.org/x/sys/unix"
 )
+
+const maxRestoreConfigBytes = 1 << 20
 
 // CurrentLedger captures the irreversible deletion & scope-purge tombstones
 // read from the live active store before swapping in a restored backup.
@@ -131,28 +134,13 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 		return nil, fmt.Errorf("store: stat active data_dir: %w", err)
 	}
 
-	var (
-		hasConfigSwap bool
-		configNested  bool
-		newConfigRaw  []byte
-		oldConfigRaw  []byte
-		hadOldConfig  bool
-	)
+	var configPlan *restoreConfigPlan
 	if opts.ConfigPath != "" && opts.BackupConfigPath != "" {
-		hasConfigSwap = true
-		cleanCfg := filepath.Clean(opts.ConfigPath)
-		configNested = isPathInsideDir(cleanCfg, activeDir)
-		raw, err := os.ReadFile(opts.BackupConfigPath)
+		configPlan, err = prepareRestoreConfigPlan(activeDir, opts.ConfigPath, opts.BackupConfigPath)
 		if err != nil {
-			return nil, fmt.Errorf("store: read backup config: %w", err)
+			return nil, err
 		}
-		newConfigRaw = raw
-		if orig, err := os.ReadFile(cleanCfg); err == nil {
-			oldConfigRaw = orig
-			hadOldConfig = true
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("store: read active config: %w", err)
-		}
+		defer configPlan.Close()
 	}
 
 	// Step 4: Stage candidate directory `<parent>/<base>.restore-<job_id>`.
@@ -179,18 +167,28 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 		}
 	}()
 
+	backupRootFD, err := restoreOpenatNoEINTR(
+		unix.AT_FDCWD,
+		filepath.Clean(opts.BackupDir),
+		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC,
+		0,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("%w: open backup dir: %v", ErrUnsafePath, err)
+	}
+	defer unix.Close(backupRootFD)
+
 	// Copy verified backup files into candidate (0600/0700).
 	for _, entry := range manifest.Files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		src := filepath.Join(opts.BackupDir, filepath.FromSlash(entry.RelPath))
 		dst := filepath.Join(candidateDir, filepath.FromSlash(entry.RelPath))
 		if err := ensurePrivateParentDirs(candidateDir, filepath.Dir(dst)); err != nil {
 			return nil, err
 		}
 		if entry.RelPath == RuntimeSnapshotRelPath && opts.SanitizeRuntimeSnapshot != nil {
-			raw, err := os.ReadFile(src)
+			raw, err := readBackupFileNoFollow(backupRootFD, entry.RelPath)
 			if err != nil {
 				return nil, err
 			}
@@ -202,7 +200,7 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 				return nil, err
 			}
 		} else {
-			if err := copyPrivateFileSynced(src, dst); err != nil {
+			if err := copyBackupFilePrivateSynced(backupRootFD, entry.RelPath, dst); err != nil {
 				return nil, err
 			}
 		}
@@ -259,18 +257,20 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 	}
 
 	// Step 7: Atomic config swap (handles both external config.toml and config nested inside data_dir).
-	if hasConfigSwap {
+	if configPlan != nil {
 		if opts.BeforeConfigSwapHook != nil {
 			if hookErr := opts.BeforeConfigSwapHook(); hookErr != nil {
-				return nil, rollbackSwappedRoot(lock, activeDir, rollbackDir, candidateDir, parentDir, origActiveSt.Dev, origActiveSt.Ino, hookErr)
+				return nil, rollbackSwappedRoot(
+					lock, activeDir, rollbackDir, candidateDir, parentDir,
+					origActiveSt.Dev, origActiveSt.Ino, hookErr,
+				)
 			}
 		}
-		if err := atomicReplaceConfigFile(filepath.Clean(opts.ConfigPath), newConfigRaw); err != nil {
-			// Restore external config if needed, and roll back data_dir.
-			if !configNested && hadOldConfig {
-				_ = atomicReplaceConfigFile(filepath.Clean(opts.ConfigPath), oldConfigRaw)
-			}
-			return nil, rollbackSwappedRoot(lock, activeDir, rollbackDir, candidateDir, parentDir, origActiveSt.Dev, origActiveSt.Ino, err)
+		if err := applyRestoreConfigSwap(configPlan); err != nil {
+			return nil, rollbackSwappedRoot(
+				lock, activeDir, rollbackDir, candidateDir, parentDir,
+				origActiveSt.Dev, origActiveSt.Ino, err,
+			)
 		}
 	}
 
@@ -922,13 +922,104 @@ func verifyActiveRestoredDB(dbPath string) error {
 }
 
 func copyPrivateFileSynced(src, dst string) error {
-	fd, err := unix.Open(src, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := restoreOpenatNoEINTR(
+		unix.AT_FDCWD, src, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0,
+	)
 	if err != nil {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return fmt.Errorf("%w: open source %q: %v", ErrUnsafePath, src, err)
+		}
 		return err
+	}
+	var st unix.Stat_t
+	if err := restoreFstatNoEINTR(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return fmt.Errorf("%w: source %q is not a regular file", ErrUnsafePath, src)
 	}
 	in := os.NewFile(uintptr(fd), src)
 	defer in.Close()
+	return copyOpenFilePrivateSynced(in, dst)
+}
 
+func copyBackupFilePrivateSynced(backupRootFD int, relPath, dst string) error {
+	in, err := openRelRegularFileNoFollow(backupRootFD, relPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	return copyOpenFilePrivateSynced(in, dst)
+}
+
+func readBackupFileNoFollow(backupRootFD int, relPath string) ([]byte, error) {
+	in, err := openRelRegularFileNoFollow(backupRootFD, relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
+	return io.ReadAll(in)
+}
+
+func openRelRegularFileNoFollow(rootFD int, relPath string) (*os.File, error) {
+	parts, err := security.ValidateStrictRelativePath(relPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid backup relative path %q", ErrUnsafePath, relPath)
+	}
+	curFD := rootFD
+	var opened []int
+	defer func() {
+		for _, fd := range opened {
+			_ = unix.Close(fd)
+		}
+	}()
+	for _, comp := range parts[:len(parts)-1] {
+		nextFD, err := restoreOpenatNoEINTR(
+			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+		)
+		if err != nil {
+			if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+				return nil, fmt.Errorf("%w: backup ancestor %q: %v", ErrUnsafePath, comp, err)
+			}
+			return nil, err
+		}
+		var st unix.Stat_t
+		if err := restoreFstatNoEINTR(nextFD, &st); err != nil {
+			_ = unix.Close(nextFD)
+			return nil, err
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			_ = unix.Close(nextFD)
+			return nil, fmt.Errorf("%w: backup ancestor %q is not a directory", ErrUnsafePath, comp)
+		}
+		opened = append(opened, nextFD)
+		curFD = nextFD
+	}
+	leaf := parts[len(parts)-1]
+	fd, err := restoreOpenatNoEINTR(
+		curFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0,
+	)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.EISDIR) {
+			return nil, fmt.Errorf("%w: open backup file %q: %v", ErrUnsafePath, relPath, err)
+		}
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := restoreFstatNoEINTR(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("%w: backup file %q is not a regular file", ErrUnsafePath, relPath)
+	}
+	return os.NewFile(uintptr(fd), relPath), nil
+}
+
+func copyOpenFilePrivateSynced(in *os.File, dst string) error {
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
@@ -989,27 +1080,604 @@ func copyOptionalPrivateSubtree(srcDir, dstDir string) error {
 	return fsyncDirPath(dstDir)
 }
 
-func atomicReplaceConfigFile(cfgPath string, data []byte) error {
-	parent := filepath.Dir(cfgPath)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return err
+type restoreConfigPlan struct {
+	cfgPath        string
+	cfgParent      string
+	cfgBase        string
+	configNested   bool
+	newConfigRaw   []byte
+	oldConfigRaw   []byte
+	hadOldConfig   bool
+	pinnedParentFD int
+	pinnedParentID security.FileIdentity
+}
+
+func (p *restoreConfigPlan) Close() {
+	if p != nil && p.pinnedParentFD >= 0 {
+		_ = unix.Close(p.pinnedParentFD)
+		p.pinnedParentFD = -1
 	}
-	u, err := uuid.NewV7()
+}
+
+func prepareRestoreConfigPlan(activeDir, cfgPath, backupCfgPath string) (*restoreConfigPlan, error) {
+	backupParts, err := security.ValidateLexicalAbsolutePath(backupCfgPath)
+	if err != nil || len(backupParts) < 2 {
+		return nil, fmt.Errorf("%w: invalid backup config path %q", ErrUnsafePath, backupCfgPath)
+	}
+	cfgParts, err := security.ValidateLexicalAbsolutePath(cfgPath)
+	if err != nil || len(cfgParts) < 2 {
+		return nil, fmt.Errorf("%w: invalid config path %q", ErrUnsafePath, cfgPath)
+	}
+
+	backupParent := filepath.Dir(backupCfgPath)
+	backupBase := filepath.Base(backupCfgPath)
+	backupParentFD, _, err := openOwnedPrivateDir(backupParent)
+	if err != nil {
+		return nil, fmt.Errorf("store: validate backup config parent: %w", err)
+	}
+	newConfigRaw, _, readErr := readPrivateRegularFileAt(
+		backupParentFD, backupBase, backupCfgPath, maxRestoreConfigBytes,
+	)
+	_ = unix.Close(backupParentFD)
+	if readErr != nil {
+		return nil, fmt.Errorf("store: read backup config: %w", readErr)
+	}
+
+	cfgParent := filepath.Dir(cfgPath)
+	cfgBase := filepath.Base(cfgPath)
+	configNested := isPathInsideDir(cfgPath, activeDir)
+	cfgParentFD, parentSt, parentExists, err := inspectOwnedPrivateParent(cfgParent)
+	if err != nil {
+		return nil, fmt.Errorf("store: validate config parent: %w", err)
+	}
+
+	plan := &restoreConfigPlan{
+		cfgPath:        cfgPath,
+		cfgParent:      cfgParent,
+		cfgBase:        cfgBase,
+		configNested:   configNested,
+		newConfigRaw:   newConfigRaw,
+		pinnedParentFD: -1,
+	}
+	if parentExists {
+		orig, _, err := readPrivateRegularFileAt(cfgParentFD, cfgBase, cfgPath, maxRestoreConfigBytes)
+		if err == nil {
+			plan.oldConfigRaw = orig
+			plan.hadOldConfig = true
+		} else if !errors.Is(err, unix.ENOENT) {
+			_ = unix.Close(cfgParentFD)
+			return nil, fmt.Errorf("store: read active config: %w", err)
+		}
+		if configNested {
+			// Active directory inode changes during root swap; Step 7 re-opens under the new activeDir.
+			_ = unix.Close(cfgParentFD)
+		} else {
+			plan.pinnedParentFD = cfgParentFD
+			plan.pinnedParentID = security.FileIdentityFromStat(&parentSt)
+		}
+	}
+	return plan, nil
+}
+
+func applyRestoreConfigSwap(plan *restoreConfigPlan) error {
+	euid := uint32(os.Geteuid())
+	if !plan.configNested && plan.pinnedParentFD >= 0 {
+		if err := revalidateOwnedPrivateParent(
+			plan.pinnedParentFD, plan.cfgParent, plan.pinnedParentID, euid,
+		); err != nil {
+			return err
+		}
+		replaced, err := atomicReplaceConfigFileAt(
+			plan.pinnedParentFD, plan.cfgParent, plan.pinnedParentID, plan.cfgBase, plan.newConfigRaw,
+		)
+		if err != nil {
+			if replaced && plan.hadOldConfig {
+				_, _ = atomicReplaceConfigFileAt(
+					plan.pinnedParentFD, plan.cfgParent, plan.pinnedParentID, plan.cfgBase, plan.oldConfigRaw,
+				)
+			}
+			return err
+		}
+		return nil
+	}
+
+	dirFD, dirSt, err := openOrCreateOwnedPrivateDir(plan.cfgParent)
 	if err != nil {
 		return err
 	}
-	tmpPath := filepath.Join(parent, ".config-restore-"+u.String()+".tmp")
-	if err := writePrivateFileSynced(tmpPath, data); err != nil {
+	defer unix.Close(dirFD)
+	dirID := security.FileIdentityFromStat(&dirSt)
+	replaced, err := atomicReplaceConfigFileAt(dirFD, plan.cfgParent, dirID, plan.cfgBase, plan.newConfigRaw)
+	if err != nil {
+		if !plan.configNested && replaced && plan.hadOldConfig {
+			_, _ = atomicReplaceConfigFileAt(dirFD, plan.cfgParent, dirID, plan.cfgBase, plan.oldConfigRaw)
+		}
 		return err
 	}
-	if err := os.Rename(tmpPath, cfgPath); err != nil {
-		_ = os.Remove(tmpPath)
+	return nil
+}
+
+func validateOwnedPrivateDirStat(st *unix.Stat_t, euid uint32, displayPath string) error {
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return fmt.Errorf("%w: %q is not a directory", ErrUnsafePath, displayPath)
+	}
+	if st.Uid != euid || st.Mode&0o022 != 0 {
+		return fmt.Errorf(
+			"%w: dir %q unsafe owner=%d mode=%#o",
+			ErrUnsafePath, displayPath, st.Uid, st.Mode&0o7777,
+		)
+	}
+	return nil
+}
+
+func validatePrivateConfigStat(st *unix.Stat_t, euid uint32, displayPath string) error {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("%w: config %q is not a regular file", ErrUnsafePath, displayPath)
+	}
+	if st.Uid != euid {
+		return fmt.Errorf("%w: config %q wrong owner %d", ErrUnsafePath, displayPath, st.Uid)
+	}
+	if st.Mode&0o7777 != 0o600 {
+		return fmt.Errorf(
+			"%w: config %q mode %#o must be 0600",
+			ErrUnsafePath, displayPath, st.Mode&0o7777,
+		)
+	}
+	return nil
+}
+
+func openOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
+	parts, err := security.ValidateLexicalAbsolutePath(dir)
+	if err != nil || len(parts) == 0 {
+		return -1, unix.Stat_t{}, fmt.Errorf("%w: invalid dir %q", ErrUnsafePath, dir)
+	}
+	curFD, err := restoreOpenatNoEINTR(
+		unix.AT_FDCWD, "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+	)
+	if err != nil {
+		return -1, unix.Stat_t{}, fmt.Errorf("%w: open root: %v", ErrUnsafePath, err)
+	}
+	for _, comp := range parts {
+		nextFD, err := restoreOpenatNoEINTR(
+			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+		)
+		_ = unix.Close(curFD)
+		if err != nil {
+			return -1, unix.Stat_t{}, fmt.Errorf("%w: open ancestor %q: %w", ErrUnsafePath, comp, err)
+		}
+		var st unix.Stat_t
+		if err := restoreFstatNoEINTR(nextFD, &st); err != nil {
+			_ = unix.Close(nextFD)
+			return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat ancestor %q: %v", ErrUnsafePath, comp, err)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			_ = unix.Close(nextFD)
+			return -1, unix.Stat_t{}, fmt.Errorf("%w: ancestor %q is not a directory", ErrUnsafePath, comp)
+		}
+		curFD = nextFD
+	}
+	var st unix.Stat_t
+	if err := restoreFstatNoEINTR(curFD, &st); err != nil {
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat dir %q: %v", ErrUnsafePath, dir, err)
+	}
+	if err := validateOwnedPrivateDirStat(&st, uint32(os.Geteuid()), dir); err != nil {
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, err
+	}
+	return curFD, st, nil
+}
+
+// inspectOwnedPrivateParent walks dir from "/" using O_DIRECTORY|O_NOFOLLOW without
+// creating missing directories. If dir exists, it returns a pinned dirFD and exists=true.
+// If a trailing suffix of dir does not exist, it validates the deepest existing ancestor
+// is symlink-free, euid-owned, and non-group/world-writable, then returns (-1, zero, false, nil).
+func inspectOwnedPrivateParent(dir string) (int, unix.Stat_t, bool, error) {
+	parts, err := security.ValidateLexicalAbsolutePath(dir)
+	if err != nil || len(parts) == 0 {
+		return -1, unix.Stat_t{}, false, fmt.Errorf("%w: invalid dir %q", ErrUnsafePath, dir)
+	}
+	euid := uint32(os.Geteuid())
+	curFD, err := restoreOpenatNoEINTR(
+		unix.AT_FDCWD, "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+	)
+	if err != nil {
+		return -1, unix.Stat_t{}, false, fmt.Errorf("%w: open root: %v", ErrUnsafePath, err)
+	}
+	for i, comp := range parts {
+		nextFD, err := restoreOpenatNoEINTR(
+			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+		)
+		if err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				var missSt unix.Stat_t
+				if stErr := restoreFstatatNoEINTR(curFD, comp, &missSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(stErr, unix.ENOENT) {
+					_ = unix.Close(curFD)
+					return -1, unix.Stat_t{}, false, fmt.Errorf("%w: unsafe ancestor %q", ErrUnsafePath, comp)
+				}
+				if i == 0 {
+					_ = unix.Close(curFD)
+					return -1, unix.Stat_t{}, false, fmt.Errorf("%w: root ancestor is not owned private", ErrUnsafePath)
+				}
+				var ancSt unix.Stat_t
+				if fErr := restoreFstatNoEINTR(curFD, &ancSt); fErr != nil {
+					_ = unix.Close(curFD)
+					return -1, unix.Stat_t{}, false, fmt.Errorf("%w: fstat ancestor: %v", ErrUnsafePath, fErr)
+				}
+				_ = unix.Close(curFD)
+				if vErr := validateOwnedPrivateDirStat(&ancSt, euid, dir); vErr != nil {
+					return -1, unix.Stat_t{}, false, vErr
+				}
+				return -1, unix.Stat_t{}, false, nil
+			}
+			_ = unix.Close(curFD)
+			return -1, unix.Stat_t{}, false, fmt.Errorf("%w: open ancestor %q: %v", ErrUnsafePath, comp, err)
+		}
+		_ = unix.Close(curFD)
+		var st unix.Stat_t
+		if err := restoreFstatNoEINTR(nextFD, &st); err != nil {
+			_ = unix.Close(nextFD)
+			return -1, unix.Stat_t{}, false, fmt.Errorf("%w: fstat ancestor %q: %v", ErrUnsafePath, comp, err)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			_ = unix.Close(nextFD)
+			return -1, unix.Stat_t{}, false, fmt.Errorf("%w: ancestor %q is not a directory", ErrUnsafePath, comp)
+		}
+		curFD = nextFD
+	}
+	var st unix.Stat_t
+	if err := restoreFstatNoEINTR(curFD, &st); err != nil {
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, false, fmt.Errorf("%w: fstat dir %q: %v", ErrUnsafePath, dir, err)
+	}
+	if err := validateOwnedPrivateDirStat(&st, euid, dir); err != nil {
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, false, err
+	}
+	return curFD, st, true, nil
+}
+
+// openOrCreateOwnedPrivateDir walks dir from "/" using O_DIRECTORY|O_NOFOLLOW.
+// Missing trailing components are created with mkdirat(..., 0o700) + fchmod(0o700)
+// ONLY after verifying the existing ancestor chain is symlink-free and owned-private.
+func openOrCreateOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
+	parts, err := security.ValidateLexicalAbsolutePath(dir)
+	if err != nil || len(parts) == 0 {
+		return -1, unix.Stat_t{}, fmt.Errorf("%w: invalid dir %q", ErrUnsafePath, dir)
+	}
+	euid := uint32(os.Geteuid())
+	curFD, err := restoreOpenatNoEINTR(
+		unix.AT_FDCWD, "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+	)
+	if err != nil {
+		return -1, unix.Stat_t{}, fmt.Errorf("%w: open root: %v", ErrUnsafePath, err)
+	}
+	creating := false
+	for i, comp := range parts {
+		if !creating {
+			nextFD, err := restoreOpenatNoEINTR(
+				curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+			)
+			if err == nil {
+				_ = unix.Close(curFD)
+				var st unix.Stat_t
+				if fErr := restoreFstatNoEINTR(nextFD, &st); fErr != nil {
+					_ = unix.Close(nextFD)
+					return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat ancestor %q: %v", ErrUnsafePath, comp, fErr)
+				}
+				if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+					_ = unix.Close(nextFD)
+					return -1, unix.Stat_t{}, fmt.Errorf("%w: ancestor %q is not a directory", ErrUnsafePath, comp)
+				}
+				curFD = nextFD
+				continue
+			}
+			if !errors.Is(err, unix.ENOENT) {
+				_ = unix.Close(curFD)
+				return -1, unix.Stat_t{}, fmt.Errorf("%w: open ancestor %q: %v", ErrUnsafePath, comp, err)
+			}
+			var missSt unix.Stat_t
+			if stErr := restoreFstatatNoEINTR(curFD, comp, &missSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(stErr, unix.ENOENT) {
+				_ = unix.Close(curFD)
+				return -1, unix.Stat_t{}, fmt.Errorf("%w: unsafe ancestor %q", ErrUnsafePath, comp)
+			}
+			if i == 0 {
+				_ = unix.Close(curFD)
+				return -1, unix.Stat_t{}, fmt.Errorf("%w: root ancestor is not owned private", ErrUnsafePath)
+			}
+			var ancSt unix.Stat_t
+			if fErr := restoreFstatNoEINTR(curFD, &ancSt); fErr != nil {
+				_ = unix.Close(curFD)
+				return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat ancestor: %v", ErrUnsafePath, fErr)
+			}
+			if vErr := validateOwnedPrivateDirStat(&ancSt, euid, dir); vErr != nil {
+				_ = unix.Close(curFD)
+				return -1, unix.Stat_t{}, vErr
+			}
+			creating = true
+		}
+
+		if err := unix.Mkdirat(curFD, comp, 0o700); err != nil {
+			_ = unix.Close(curFD)
+			return -1, unix.Stat_t{}, fmt.Errorf("store: mkdir config parent %q: %w", comp, err)
+		}
+		nextFD, err := restoreOpenatNoEINTR(
+			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+		)
+		if err != nil {
+			_ = unix.Close(curFD)
+			return -1, unix.Stat_t{}, fmt.Errorf("%w: open created dir %q: %v", ErrUnsafePath, comp, err)
+		}
+		if err := restoreFchmodNoEINTR(nextFD, 0o700); err != nil {
+			_ = unix.Close(nextFD)
+			_ = unix.Close(curFD)
+			return -1, unix.Stat_t{}, err
+		}
+		if err := restoreFsyncNoEINTR(nextFD); err != nil {
+			_ = unix.Close(nextFD)
+			_ = unix.Close(curFD)
+			return -1, unix.Stat_t{}, err
+		}
+		if err := restoreFsyncNoEINTR(curFD); err != nil {
+			_ = unix.Close(nextFD)
+			_ = unix.Close(curFD)
+			return -1, unix.Stat_t{}, err
+		}
+		_ = unix.Close(curFD)
+		curFD = nextFD
+	}
+
+	var st unix.Stat_t
+	if err := restoreFstatNoEINTR(curFD, &st); err != nil {
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat dir %q: %v", ErrUnsafePath, dir, err)
+	}
+	if err := validateOwnedPrivateDirStat(&st, euid, dir); err != nil {
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, err
+	}
+	return curFD, st, nil
+}
+
+func revalidateOwnedPrivateParent(
+	dirFD int,
+	parentPath string,
+	expected security.FileIdentity,
+	euid uint32,
+) error {
+	var heldSt unix.Stat_t
+	if err := restoreFstatNoEINTR(dirFD, &heldSt); err != nil {
+		return fmt.Errorf("%w: fstat pinned config parent: %v", ErrUnsafePath, err)
+	}
+	if err := validateOwnedPrivateDirStat(&heldSt, euid, parentPath); err != nil {
 		return err
 	}
-	if err := os.Chmod(cfgPath, 0o600); err != nil {
+	if !security.FileIdentityFromStat(&heldSt).SameFile(expected) {
+		return fmt.Errorf("%w: pinned config parent identity mismatch", ErrUnsafePath)
+	}
+	checkFD, checkSt, err := openOwnedPrivateDir(parentPath)
+	if err != nil {
 		return err
 	}
-	return fsyncDirPath(parent)
+	_ = unix.Close(checkFD)
+	if !security.FileIdentityFromStat(&checkSt).SameFile(expected) {
+		return fmt.Errorf("%w: config parent directory replaced during restore", ErrUnsafePath)
+	}
+	return nil
+}
+
+func validateExistingConfigAt(dirFD int, name string, euid uint32, displayPath string) error {
+	var st unix.Stat_t
+	err := restoreFstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return fmt.Errorf("%w: stat config %q: %v", ErrUnsafePath, displayPath, err)
+	}
+	return validatePrivateConfigStat(&st, euid, displayPath)
+}
+
+func readPrivateRegularFileAt(
+	dirFD int,
+	name string,
+	displayPath string,
+	maxBytes int64,
+) ([]byte, security.FileIdentity, error) {
+	euid := uint32(os.Geteuid())
+	var preSt unix.Stat_t
+	if err := restoreFstatatNoEINTR(dirFD, name, &preSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, security.FileIdentity{}, err
+		}
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: stat config %q: %v", ErrUnsafePath, displayPath, err)
+	}
+	if err := validatePrivateConfigStat(&preSt, euid, displayPath); err != nil {
+		return nil, security.FileIdentity{}, err
+	}
+	fd, err := restoreOpenatNoEINTR(
+		dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0,
+	)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, security.FileIdentity{}, err
+		}
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: open config %q: %v", ErrUnsafePath, displayPath, err)
+	}
+	f := os.NewFile(uintptr(fd), displayPath)
+	defer f.Close()
+
+	var beforeSt unix.Stat_t
+	if err := restoreFstatNoEINTR(fd, &beforeSt); err != nil {
+		return nil, security.FileIdentity{}, err
+	}
+	if err := validatePrivateConfigStat(&beforeSt, euid, displayPath); err != nil {
+		return nil, security.FileIdentity{}, err
+	}
+	beforeID := security.FileIdentityFromStat(&beforeSt)
+	if !beforeID.SameFile(security.FileIdentityFromStat(&preSt)) {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: config %q changed during open", ErrUnsafePath, displayPath)
+	}
+	if beforeSt.Size > maxBytes {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: config %q exceeds %d bytes", ErrInvalidInput, displayPath, maxBytes)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, security.FileIdentity{}, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: config %q exceeds %d bytes", ErrInvalidInput, displayPath, maxBytes)
+	}
+	var afterSt, entrySt unix.Stat_t
+	if err := restoreFstatNoEINTR(fd, &afterSt); err != nil {
+		return nil, security.FileIdentity{}, err
+	}
+	if err := restoreFstatatNoEINTR(dirFD, name, &entrySt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: re-stat config %q: %v", ErrUnsafePath, displayPath, err)
+	}
+	if !security.FileIdentityFromStat(&afterSt).SameStamp(beforeID) ||
+		!security.FileIdentityFromStat(&entrySt).SameStamp(beforeID) {
+		return nil, security.FileIdentity{}, fmt.Errorf("%w: config %q changed during read", ErrUnsafePath, displayPath)
+	}
+	return raw, beforeID, nil
+}
+
+func atomicReplaceConfigFileAt(
+	dirFD int,
+	parentPath string,
+	expectedParent security.FileIdentity,
+	baseName string,
+	data []byte,
+) (bool, error) {
+	euid := uint32(os.Geteuid())
+	displayPath := filepath.Join(parentPath, baseName)
+	if err := validateExistingConfigAt(dirFD, baseName, euid, displayPath); err != nil {
+		return false, err
+	}
+	u, err := uuid.NewV7()
+	if err != nil {
+		return false, err
+	}
+	tmpName := ".config-restore-" + u.String() + ".tmp"
+	tmpFD, err := restoreOpenatNoEINTR(
+		dirFD,
+		tmpName,
+		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC,
+		0o600,
+	)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return false, fmt.Errorf("%w: create config temp file: %v", ErrUnsafePath, err)
+		}
+		return false, err
+	}
+	renamed := false
+	defer func() {
+		if tmpFD >= 0 {
+			_ = unix.Close(tmpFD)
+		}
+		if !renamed {
+			_ = unix.Unlinkat(dirFD, tmpName, 0)
+		}
+	}()
+
+	if err := restoreFchmodNoEINTR(tmpFD, 0o600); err != nil {
+		return false, err
+	}
+	if err := restoreWriteAllFD(tmpFD, data); err != nil {
+		return false, err
+	}
+	if err := restoreFsyncNoEINTR(tmpFD); err != nil {
+		return false, err
+	}
+	if err := unix.Close(tmpFD); err != nil {
+		tmpFD = -1
+		return false, err
+	}
+	tmpFD = -1
+
+	if err := revalidateOwnedPrivateParent(dirFD, parentPath, expectedParent, euid); err != nil {
+		return false, err
+	}
+	if err := validateExistingConfigAt(dirFD, baseName, euid, displayPath); err != nil {
+		return false, err
+	}
+	if err := restoreRenameatNoEINTR(dirFD, tmpName, dirFD, baseName); err != nil {
+		return false, err
+	}
+	renamed = true
+	if err := restoreFsyncNoEINTR(dirFD); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func restoreOpenatNoEINTR(dirFD int, name string, flags int, mode uint32) (int, error) {
+	for {
+		fd, err := unix.Openat(dirFD, name, flags, mode)
+		if !errors.Is(err, unix.EINTR) {
+			return fd, err
+		}
+	}
+}
+
+func restoreFstatNoEINTR(fd int, st *unix.Stat_t) error {
+	for {
+		err := unix.Fstat(fd, st)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func restoreFstatatNoEINTR(dirFD int, name string, st *unix.Stat_t, flags int) error {
+	for {
+		err := unix.Fstatat(dirFD, name, st, flags)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func restoreFchmodNoEINTR(fd int, mode uint32) error {
+	for {
+		err := unix.Fchmod(fd, mode)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func restoreFsyncNoEINTR(fd int) error {
+	for {
+		err := unix.Fsync(fd)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func restoreRenameatNoEINTR(oldDirFD int, oldName string, newDirFD int, newName string) error {
+	for {
+		err := unix.Renameat(oldDirFD, oldName, newDirFD, newName)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func restoreWriteAllFD(fd int, buf []byte) error {
+	for len(buf) > 0 {
+		n, err := unix.Write(fd, buf)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		buf = buf[n:]
+	}
+	return nil
 }
 
 func isPathInsideDir(p, dir string) bool {
