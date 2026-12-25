@@ -62,49 +62,100 @@ func isScopeReadableTx(rx *store.ReadTx, repoID, worktreeID string) (bool, error
 	return true, nil
 }
 
-func isModelScopeReadableTx(rx *store.ReadTx, dbRepoID, dbWtID string, sc model.Scope) (bool, error) {
-	ok, err := isScopeReadableTx(rx, dbRepoID, dbWtID)
+func isScopeWithTaskReadableTx(rx *store.ReadTx, repoID, worktreeID, taskID string) (bool, error) {
+	ok, err := isScopeReadableTx(rx, repoID, worktreeID)
 	if err != nil || !ok {
 		return ok, err
 	}
-	return isScopeReadableTx(rx, sc.RepositoryID.String(), sc.WorktreeID.String())
+	if taskID != "" {
+		return rx.IsTaskReadable(taskID)
+	}
+	return true, nil
 }
 
-func isProposalReadableTx(rx *store.ReadTx, dbRepoID, dbWtID string, p *model.RevisionProposal) (bool, error) {
-	ok, err := isScopeReadableTx(rx, dbRepoID, dbWtID)
+func isModelScopeReadableTx(rx *store.ReadTx, dbRepoID, dbWtID, dbTaskID string, sc model.Scope) (bool, error) {
+	ok, err := isScopeWithTaskReadableTx(rx, dbRepoID, dbWtID, dbTaskID)
+	if err != nil || !ok {
+		return ok, err
+	}
+	return isScopeWithTaskReadableTx(rx, sc.RepositoryID.String(), sc.WorktreeID.String(), sc.TaskID.String())
+}
+
+func isDigestReadableTx(
+	rx *store.ReadTx, d *model.SemanticDigest, dbRepoID, dbWtID, dbTaskID, dbEpID string,
+) (bool, error) {
+	ok, err := isScopeWithTaskReadableTx(rx, dbRepoID, dbWtID, dbTaskID)
+	if err != nil || !ok {
+		return ok, err
+	}
+	epRef := ""
+	if d != nil && d.EpisodeRevisionID != nil {
+		epRef = d.EpisodeRevisionID.String()
+	} else if dbEpID != "" {
+		epRef = dbEpID
+	} else if d != nil && d.EpisodeID != nil {
+		epRef = d.EpisodeID.String()
+	}
+	if epRef != "" {
+		if ep, epRID, epWID, epTID, eErr := lookupWorkEpisodeWithScope(rx, epRef); eErr == nil && ep != nil {
+			taskID := epTID
+			if taskID == "" {
+				taskID = ep.TaskID.String()
+			}
+			return isScopeWithTaskReadableTx(rx, epRID, epWID, taskID)
+		}
+	}
+	return true, nil
+}
+
+func isProposalReadableTx(
+	rx *store.ReadTx, dbRepoID, dbWtID, dbTaskID string, p *model.RevisionProposal,
+) (bool, error) {
+	ok, err := isScopeWithTaskReadableTx(rx, dbRepoID, dbWtID, dbTaskID)
 	if err != nil || !ok || p == nil {
 		return ok, err
 	}
 	switch p.Payload.Kind {
 	case model.ProposalTargetAtom:
 		if p.Payload.Atom != nil && p.Payload.Atom.Draft != nil {
-			return isScopeReadableTx(rx,
+			ok, err = isScopeWithTaskReadableTx(rx,
 				p.Payload.Atom.Draft.Scope.RepositoryID.String(),
 				p.Payload.Atom.Draft.Scope.WorktreeID.String(),
+				p.Payload.Atom.Draft.Scope.TaskID.String(),
 			)
+			if err != nil || !ok {
+				return ok, err
+			}
 		}
 	case model.ProposalTargetProcedure:
 		if p.Payload.Procedure != nil && p.Payload.Procedure.Draft != nil {
-			return isScopeReadableTx(rx,
+			ok, err = isScopeWithTaskReadableTx(rx,
 				p.Payload.Procedure.Draft.Scope.RepositoryID.String(),
 				p.Payload.Procedure.Draft.Scope.WorktreeID.String(),
+				p.Payload.Procedure.Draft.Scope.TaskID.String(),
 			)
+			if err != nil || !ok {
+				return ok, err
+			}
 		}
 	case model.ProposalTargetCoreMembership:
 		if p.Payload.CoreMembership != nil {
-			return isRepositoryReadableTx(rx, p.Payload.CoreMembership.ScopeIdentity.RepositoryID.String())
+			ok, err = isRepositoryReadableTx(rx, p.Payload.CoreMembership.ScopeIdentity.RepositoryID.String())
+			if err != nil || !ok {
+				return ok, err
+			}
 		}
 	}
-	if dbRepoID == "" && dbWtID == "" && p.BaseRevisionID != nil {
+	if p.BaseRevisionID != nil {
 		baseRev := p.BaseRevisionID.String()
 		switch p.TargetKind {
 		case model.ProposalTargetAtom:
-			if a, rID, wID, _, _, err := lookupAtomRowMetaWithScope(rx, baseRev); err == nil && a != nil {
-				return isModelScopeReadableTx(rx, rID, wID, a.Scope)
+			if a, rID, wID, tID, _, _, err := lookupAtomRowMetaWithScope(rx, baseRev); err == nil && a != nil {
+				return isModelScopeReadableTx(rx, rID, wID, tID, a.Scope)
 			}
 		case model.ProposalTargetProcedure:
 			if pr, rID, wID, _, _, _, err := lookupProcedureWithScope(rx, baseRev); err == nil && pr != nil {
-				return isModelScopeReadableTx(rx, rID, wID, pr.Draft.Scope)
+				return isModelScopeReadableTx(rx, rID, wID, "", pr.Draft.Scope)
 			}
 		case model.ProposalTargetCoreMembership:
 			if cm, rID, err := lookupCoreMembershipWithScope(rx, baseRev); err == nil && cm != nil {
@@ -123,14 +174,17 @@ func isSourceRecordReadableTx(rx *store.ReadTx, rec *store.SourceRecord) (bool, 
 	if rec == nil {
 		return false, nil
 	}
-	repoID, wtID := "", ""
+	repoID, wtID, taskID := "", "", ""
 	if rec.RepositoryID != nil {
 		repoID = *rec.RepositoryID
 	}
 	if rec.WorktreeID != nil {
 		wtID = *rec.WorktreeID
 	}
-	ok, err := isScopeReadableTx(rx, repoID, wtID)
+	if rec.TaskID != nil {
+		taskID = *rec.TaskID
+	}
+	ok, err := isScopeWithTaskReadableTx(rx, repoID, wtID, taskID)
 	if err != nil || !ok {
 		return ok, err
 	}
@@ -198,36 +252,37 @@ func lookupAtomByRevision(rx *store.ReadTx, revOrID string) (*model.Atom, error)
 }
 
 func lookupAtomRowMeta(rx *store.ReadTx, revOrID string) (a *model.Atom, isCurrent bool, supportState string, err error) {
-	a, _, _, isCurrent, supportState, err = lookupAtomRowMetaWithScope(rx, revOrID)
+	a, _, _, _, isCurrent, supportState, err = lookupAtomRowMetaWithScope(rx, revOrID)
 	return a, isCurrent, supportState, err
 }
 
 func lookupAtomRowMetaWithScope(
 	rx *store.ReadTx, revOrID string,
-) (a *model.Atom, repoID, wtID string, isCurrent bool, supportState string, err error) {
+) (a *model.Atom, repoID, wtID, taskID string, isCurrent bool, supportState string, err error) {
 	stmt, _, err := rx.Conn().Prepare(`
-		SELECT is_current, support_state, repository_id, worktree_id, payload_json FROM atoms
+		SELECT is_current, support_state, repository_id, worktree_id, task_id, payload_json FROM atoms
 		WHERE revision_id = ? OR (atom_id = ? AND is_current = 1)
 		LIMIT 1
 	`)
 	if err != nil {
-		return nil, "", "", false, "", err
+		return nil, "", "", "", false, "", err
 	}
 	defer stmt.Close()
 	stmt.BindText(1, revOrID)
 	stmt.BindText(2, revOrID)
 	if !stmt.Step() {
-		return nil, "", "", false, "", stmt.Err()
+		return nil, "", "", "", false, "", stmt.Err()
 	}
 	isCurrent = stmt.ColumnInt64(0) != 0
 	supportState = scanOptionalText(stmt, 1)
 	repoID = scanOptionalText(stmt, 2)
 	wtID = scanOptionalText(stmt, 3)
+	taskID = scanOptionalText(stmt, 4)
 	var atomObj model.Atom
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(4)), &atomObj); err != nil {
-		return nil, "", "", false, "", err
+	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(5)), &atomObj); err != nil {
+		return nil, "", "", "", false, "", err
 	}
-	return &atomObj, repoID, wtID, isCurrent, supportState, nil
+	return &atomObj, repoID, wtID, taskID, isCurrent, supportState, nil
 }
 
 func lookupProcedureByRevision(
@@ -268,90 +323,96 @@ func lookupProcedureWithScope(
 }
 
 func lookupWorkEpisodeByRevision(rx *store.ReadTx, revOrID string) (*model.WorkEpisode, error) {
-	ep, _, _, err := lookupWorkEpisodeWithScope(rx, revOrID)
+	ep, _, _, _, err := lookupWorkEpisodeWithScope(rx, revOrID)
 	return ep, err
 }
 
-func lookupWorkEpisodeWithScope(rx *store.ReadTx, revOrID string) (*model.WorkEpisode, string, string, error) {
+func lookupWorkEpisodeWithScope(rx *store.ReadTx, revOrID string) (*model.WorkEpisode, string, string, string, error) {
 	stmt, _, err := rx.Conn().Prepare(`
-		SELECT repository_id, worktree_id, payload_json FROM work_episodes
+		SELECT repository_id, worktree_id, task_id, payload_json FROM work_episodes
 		WHERE revision_id = ? OR (episode_id = ? AND is_current = 1)
 		LIMIT 1
 	`)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", "", err
 	}
 	defer stmt.Close()
 	stmt.BindText(1, revOrID)
 	stmt.BindText(2, revOrID)
 	if !stmt.Step() {
-		return nil, "", "", stmt.Err()
+		return nil, "", "", "", stmt.Err()
 	}
 	repoID := scanOptionalText(stmt, 0)
 	wtID := scanOptionalText(stmt, 1)
+	taskID := scanOptionalText(stmt, 2)
 	var ep model.WorkEpisode
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(2)), &ep); err != nil {
-		return nil, "", "", err
+	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(3)), &ep); err != nil {
+		return nil, "", "", "", err
 	}
-	return &ep, repoID, wtID, nil
+	return &ep, repoID, wtID, taskID, nil
 }
 
 func lookupDigestByID(rx *store.ReadTx, digestID string) (*model.SemanticDigest, error) {
-	d, _, _, err := lookupDigestWithScope(rx, digestID)
+	d, _, _, _, _, err := lookupDigestWithScope(rx, digestID)
 	return d, err
 }
 
-func lookupDigestWithScope(rx *store.ReadTx, digestID string) (*model.SemanticDigest, string, string, error) {
+func lookupDigestWithScope(
+	rx *store.ReadTx, digestID string,
+) (*model.SemanticDigest, string, string, string, string, error) {
 	stmt, _, err := rx.Conn().Prepare(`
-		SELECT repository_id, worktree_id, payload_json
+		SELECT repository_id, worktree_id, task_id, episode_id, payload_json
 		FROM semantic_digests
 		WHERE semantic_digest_id = ?
 		LIMIT 1
 	`)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", "", "", err
 	}
 	defer stmt.Close()
 	stmt.BindText(1, digestID)
 	if !stmt.Step() {
-		return nil, "", "", stmt.Err()
+		return nil, "", "", "", "", stmt.Err()
 	}
 	repoID := scanOptionalText(stmt, 0)
 	wtID := scanOptionalText(stmt, 1)
+	taskID := scanOptionalText(stmt, 2)
+	epID := scanOptionalText(stmt, 3)
 	var d model.SemanticDigest
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(2)), &d); err != nil {
-		return nil, "", "", err
+	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(4)), &d); err != nil {
+		return nil, "", "", "", "", err
 	}
-	return &d, repoID, wtID, nil
+	return &d, repoID, wtID, taskID, epID, nil
 }
 
 func lookupProposalByRevision(rx *store.ReadTx, revOrID string) (*model.RevisionProposal, error) {
-	p, _, _, err := lookupProposalWithScope(rx, revOrID)
+	p, _, _, _, err := lookupProposalWithScope(rx, revOrID)
 	return p, err
 }
 
-func lookupProposalWithScope(rx *store.ReadTx, revOrID string) (*model.RevisionProposal, string, string, error) {
+func lookupProposalWithScope(rx *store.ReadTx, revOrID string) (*model.RevisionProposal, string, string, string, error) {
 	stmt, _, err := rx.Conn().Prepare(`
-		SELECT repository_id, worktree_id, payload_json FROM proposals
+		SELECT repository_id, worktree_id, task_id, payload_json FROM proposals
 		WHERE proposal_revision_id = ? OR (proposal_id = ? AND is_current = 1)
 		LIMIT 1
 	`)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", "", err
 	}
 	defer stmt.Close()
 	stmt.BindText(1, revOrID)
 	stmt.BindText(2, revOrID)
 	if !stmt.Step() {
-		return nil, "", "", stmt.Err()
+		return nil, "", "", "", stmt.Err()
 	}
 	repoID := scanOptionalText(stmt, 0)
 	wtID := scanOptionalText(stmt, 1)
+	taskID := scanOptionalText(stmt, 2)
 	var p model.RevisionProposal
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(2)), &p); err != nil {
-		return nil, "", "", err
+	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(3)), &p); err != nil {
+		return nil, "", "", "", err
 	}
-	return &p, repoID, wtID, nil
+	return &p, repoID, wtID, taskID, nil
 }
 
 func lookupCoreMembershipByRevision(rx *store.ReadTx, revOrID string) (*governance.ReviewCoreMembership, error) {
@@ -466,8 +527,8 @@ func lookupRecordPayloadChecked(
 	if target == "" {
 		target = ref
 	}
-	if a, rID, wID, _, _, qErr := lookupAtomRowMetaWithScope(rx, target); qErr == nil && a != nil {
-		ok, aErr := isModelScopeReadableTx(rx, rID, wID, a.Scope)
+	if a, rID, wID, tID, _, _, qErr := lookupAtomRowMetaWithScope(rx, target); qErr == nil && a != nil {
+		ok, aErr := isModelScopeReadableTx(rx, rID, wID, tID, a.Scope)
 		if aErr != nil {
 			return nil, nil, false, false, aErr
 		}
@@ -478,7 +539,7 @@ func lookupRecordPayloadChecked(
 		return []byte(a.Value.Text), b, true, false, nil
 	}
 	if pr, rID, wID, _, _, _, qErr := lookupProcedureWithScope(rx, target); qErr == nil && pr != nil {
-		ok, aErr := isModelScopeReadableTx(rx, rID, wID, pr.Draft.Scope)
+		ok, aErr := isModelScopeReadableTx(rx, rID, wID, "", pr.Draft.Scope)
 		if aErr != nil {
 			return nil, nil, false, false, aErr
 		}
@@ -488,8 +549,12 @@ func lookupRecordPayloadChecked(
 		b, _ := json.MarshalIndent(pr, "", "  ")
 		return []byte(pr.Draft.Summary), b, true, false, nil
 	}
-	if ep, rID, wID, qErr := lookupWorkEpisodeWithScope(rx, target); qErr == nil && ep != nil {
-		ok, aErr := isScopeReadableTx(rx, rID, wID)
+	if ep, rID, wID, tID, qErr := lookupWorkEpisodeWithScope(rx, target); qErr == nil && ep != nil {
+		taskID := tID
+		if taskID == "" {
+			taskID = ep.TaskID.String()
+		}
+		ok, aErr := isScopeWithTaskReadableTx(rx, rID, wID, taskID)
 		if aErr != nil {
 			return nil, nil, false, false, aErr
 		}
@@ -508,18 +573,10 @@ func lookupRecordPayloadChecked(
 		b, _ := json.MarshalIndent(ep, "", "  ")
 		return []byte(sb.String()), b, true, false, nil
 	}
-	if d, rID, wID, qErr := lookupDigestWithScope(rx, target); qErr == nil && d != nil {
-		ok, aErr := isScopeReadableTx(rx, rID, wID)
+	if d, rID, wID, tID, epID, qErr := lookupDigestWithScope(rx, target); qErr == nil && d != nil {
+		ok, aErr := isDigestReadableTx(rx, d, rID, wID, tID, epID)
 		if aErr != nil {
 			return nil, nil, false, false, aErr
-		}
-		if ok && rID == "" && wID == "" && d.EpisodeRevisionID != nil {
-			if _, epRID, epWID, eErr := lookupWorkEpisodeWithScope(rx, d.EpisodeRevisionID.String()); eErr == nil {
-				ok, aErr = isScopeReadableTx(rx, epRID, epWID)
-				if aErr != nil {
-					return nil, nil, false, false, aErr
-				}
-			}
 		}
 		if !ok {
 			return nil, nil, false, true, nil
@@ -531,8 +588,8 @@ func lookupRecordPayloadChecked(
 		}
 		return []byte(txt), b, true, false, nil
 	}
-	if p, rID, wID, qErr := lookupProposalWithScope(rx, target); qErr == nil && p != nil {
-		ok, aErr := isProposalReadableTx(rx, rID, wID, p)
+	if p, rID, wID, tID, qErr := lookupProposalWithScope(rx, target); qErr == nil && p != nil {
+		ok, aErr := isProposalReadableTx(rx, rID, wID, tID, p)
 		if aErr != nil {
 			return nil, nil, false, false, aErr
 		}
@@ -843,8 +900,8 @@ func (s *Server) buildWorkEpisodeContentView(ctx context.Context, rx *store.Read
 	var digests []EpisodeDigestCardView
 	maxDigests := min(len(ep.SemanticDigestRefs), 4)
 	for _, dRef := range ep.SemanticDigestRefs[:maxDigests] {
-		if d, dRID, dWID, err := lookupDigestWithScope(rx, dRef); err == nil && d != nil {
-			if ok, aErr := isScopeReadableTx(rx, dRID, dWID); aErr != nil || !ok {
+		if d, dRID, dWID, dTID, dEpID, err := lookupDigestWithScope(rx, dRef); err == nil && d != nil {
+			if ok, aErr := isDigestReadableTx(rx, d, dRID, dWID, dTID, dEpID); aErr != nil || !ok {
 				continue
 			}
 			raw, _ := codec.MarshalCanonical(d)
@@ -1160,11 +1217,11 @@ func enrichSourceDigestsTx(rx *store.ReadTx, evidenceRefs []string) []SourceDige
 	}
 	var out []SourceDigestPillView
 	for _, ref := range digestRefs {
-		d, dRID, dWID, err := lookupDigestWithScope(rx, ref)
+		d, dRID, dWID, dTID, dEpID, err := lookupDigestWithScope(rx, ref)
 		if err != nil || d == nil {
 			continue
 		}
-		if ok, aErr := isScopeReadableTx(rx, dRID, dWID); aErr != nil || !ok {
+		if ok, aErr := isDigestReadableTx(rx, d, dRID, dWID, dTID, dEpID); aErr != nil || !ok {
 			continue
 		}
 		epLabel := ""
@@ -1602,11 +1659,11 @@ func (s *Server) handleReadObjectDetail(
 
 		switch objKind {
 		case "atom_revision":
-			a, rID, wID, isCur, suppState, err := lookupAtomRowMetaWithScope(rx, target)
+			a, rID, wID, tID, isCur, suppState, err := lookupAtomRowMetaWithScope(rx, target)
 			if err != nil || a == nil {
 				return err
 			}
-			allowed, aErr := isModelScopeReadableTx(rx, rID, wID, a.Scope)
+			allowed, aErr := isModelScopeReadableTx(rx, rID, wID, tID, a.Scope)
 			if aErr != nil || !allowed {
 				return aErr
 			}
@@ -1688,7 +1745,7 @@ func (s *Server) handleReadObjectDetail(
 			if err != nil || pr == nil {
 				return err
 			}
-			allowed, aErr := isModelScopeReadableTx(rx, rID, wID, pr.Draft.Scope)
+			allowed, aErr := isModelScopeReadableTx(rx, rID, wID, "", pr.Draft.Scope)
 			if aErr != nil || !allowed {
 				return aErr
 			}
@@ -1810,11 +1867,15 @@ func (s *Server) handleReadObjectDetail(
 			}
 
 		case "work_episode":
-			ep, rID, wID, err := lookupWorkEpisodeWithScope(rx, target)
+			ep, rID, wID, tID, err := lookupWorkEpisodeWithScope(rx, target)
 			if err != nil || ep == nil {
 				return err
 			}
-			allowed, aErr := isScopeReadableTx(rx, rID, wID)
+			taskID := tID
+			if taskID == "" {
+				taskID = ep.TaskID.String()
+			}
+			allowed, aErr := isScopeWithTaskReadableTx(rx, rID, wID, taskID)
 			if aErr != nil || !allowed {
 				return aErr
 			}
@@ -1841,23 +1902,17 @@ func (s *Server) handleReadObjectDetail(
 			}
 
 		case "semantic_digest":
-			d, rID, wID, err := lookupDigestWithScope(rx, target)
+			d, rID, wID, tID, epID, err := lookupDigestWithScope(rx, target)
 			if err != nil || d == nil {
 				return err
 			}
-			allowed, aErr := isScopeReadableTx(rx, rID, wID)
+			allowed, aErr := isDigestReadableTx(rx, d, rID, wID, tID, epID)
 			if aErr != nil || !allowed {
 				return aErr
 			}
 			epLabel, epGoal := "", ""
 			if d.EpisodeRevisionID != nil {
-				if ep, epRID, epWID, eErr := lookupWorkEpisodeWithScope(rx, d.EpisodeRevisionID.String()); eErr == nil && ep != nil {
-					if rID == "" && wID == "" {
-						allowed, aErr = isScopeReadableTx(rx, epRID, epWID)
-						if aErr != nil || !allowed {
-							return aErr
-						}
-					}
+				if ep, _, _, _, eErr := lookupWorkEpisodeWithScope(rx, d.EpisodeRevisionID.String()); eErr == nil && ep != nil {
 					epLabel = ep.PhaseContract.PhaseLabel
 					epGoal = ep.PhaseContract.LocalGoal
 				}
@@ -1886,11 +1941,11 @@ func (s *Server) handleReadObjectDetail(
 			}
 
 		case "revision_proposal_revision":
-			p, rID, wID, err := lookupProposalWithScope(rx, target)
+			p, rID, wID, tID, err := lookupProposalWithScope(rx, target)
 			if err != nil || p == nil {
 				return err
 			}
-			allowed, aErr := isProposalReadableTx(rx, rID, wID, p)
+			allowed, aErr := isProposalReadableTx(rx, rID, wID, tID, p)
 			if aErr != nil || !allowed {
 				return aErr
 			}
@@ -1934,13 +1989,13 @@ func (s *Server) handleReadObjectDetail(
 			if row.WorktreeID != nil {
 				negWt = *row.WorktreeID
 			}
-			allowed, aErr := isScopeReadableTx(rx, negRepo, negWt)
+			allowed, aErr := isScopeWithTaskReadableTx(rx, negRepo, negWt, row.TaskID)
 			if aErr != nil || !allowed {
 				return aErr
 			}
-			if negRepo == "" && negWt == "" && row.ProcedureRevisionID != "" {
+			if row.ProcedureRevisionID != "" {
 				if pr, pRID, pWID, _, _, _, pErr := lookupProcedureWithScope(rx, row.ProcedureRevisionID); pErr == nil && pr != nil {
-					allowed, aErr = isModelScopeReadableTx(rx, pRID, pWID, pr.Draft.Scope)
+					allowed, aErr = isModelScopeReadableTx(rx, pRID, pWID, "", pr.Draft.Scope)
 					if aErr != nil || !allowed {
 						return aErr
 					}
@@ -1976,7 +2031,7 @@ func (s *Server) handleReadObjectDetail(
 			// Resolve review payload from procedure_negative_evidence.latest_review_json.
 			stmt, _, qErr := rx.Conn().Prepare(`
 				SELECT negative_evidence_id, review_status, latest_review_id, latest_review_json,
-				       repository_id, worktree_id, procedure_revision_id
+				       repository_id, worktree_id, task_id, procedure_revision_id
 				FROM procedure_negative_evidence
 				WHERE latest_review_id = ? OR negative_evidence_id = ?
 				LIMIT 1
@@ -1994,6 +2049,7 @@ func (s *Server) handleReadObjectDetail(
 				reviewJSON string
 				negRepo    string
 				negWt      string
+				negTask    string
 				procRevID  string
 			)
 			if stmt.Step() {
@@ -2007,7 +2063,8 @@ func (s *Server) handleReadObjectDetail(
 				reviewJSON = scanOptionalText(stmt, 3)
 				negRepo = scanOptionalText(stmt, 4)
 				negWt = scanOptionalText(stmt, 5)
-				procRevID = scanOptionalText(stmt, 6)
+				negTask = scanOptionalText(stmt, 6)
+				procRevID = scanOptionalText(stmt, 7)
 			}
 			stepErr := stmt.Err()
 			stmt.Close()
@@ -2015,13 +2072,13 @@ func (s *Server) handleReadObjectDetail(
 				return stepErr
 			}
 			if foundNeg {
-				allowed, aErr := isScopeReadableTx(rx, negRepo, negWt)
+				allowed, aErr := isScopeWithTaskReadableTx(rx, negRepo, negWt, negTask)
 				if aErr != nil || !allowed {
 					return aErr
 				}
-				if negRepo == "" && negWt == "" && procRevID != "" {
+				if procRevID != "" {
 					if pr, pRID, pWID, _, _, _, pErr := lookupProcedureWithScope(rx, procRevID); pErr == nil && pr != nil {
-						allowed, aErr = isModelScopeReadableTx(rx, pRID, pWID, pr.Draft.Scope)
+						allowed, aErr = isModelScopeReadableTx(rx, pRID, pWID, "", pr.Draft.Scope)
 						if aErr != nil || !allowed {
 							return aErr
 						}

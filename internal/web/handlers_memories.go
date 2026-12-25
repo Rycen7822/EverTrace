@@ -663,6 +663,14 @@ func (s *Server) queryFilteredMemories(
 		if rErr != nil || r == nil || r.UserDisabled || r.TrustRevoked {
 			return 0, nil, false, nil
 		}
+	} else if q.Selection.Kind == "task" {
+		ok, tErr := rx.IsTaskReadable(q.Selection.TaskID)
+		if tErr != nil {
+			return 0, nil, false, tErr
+		}
+		if !ok {
+			return 0, nil, false, nil
+		}
 	}
 
 	var filters []store.MemoryBrowseFilter

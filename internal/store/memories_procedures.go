@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -456,12 +457,13 @@ func scanProposal(stmt *sqlite3.Stmt) Proposal {
 // ListAutomaticAcceptanceRefs (Query #12): newest-first ORDER BY proposal_revision_id DESC
 // filtered to status='accepted' AND acceptance_authority IN
 // ('core_automatic', 'objective_evidence', 'deep_dream_descriptive'),
-// excluding scope-purged, user-disabled, trust-revoked repos and deleted targets.
+// excluding scope-purged, user-disabled, trust-revoked repos (direct, via worktree,
+// or via the 6-table task closure) and deleted targets.
 func (r *ReadTx) ListAutomaticAcceptanceRefs(afterProposalRevID string, limit int) ([]Proposal, bool, error) {
 	if limit <= 0 || limit > 64 {
 		limit = 64
 	}
-	conds := []string{
+	baseConds := []string{
 		`p.status = 'accepted'`,
 		`p.acceptance_authority IN ('core_automatic', 'objective_evidence', 'deep_dream_descriptive')`,
 		repoReadableCond("p.repository_id"),
@@ -470,36 +472,67 @@ func (r *ReadTx) ListAutomaticAcceptanceRefs(afterProposalRevID string, limit in
 			`SELECT 1 FROM object_deletions od WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id` +
 			`))`,
 	}
-	var args []any
-	if afterProposalRevID != "" {
-		conds = append(conds, `p.proposal_revision_id < ?`)
-		args = append(args, afterProposalRevID)
+	batchSize := limit + 1
+	cursor := afterProposalRevID
+	taskCache := make(map[string]bool)
+	out := make([]Proposal, 0, batchSize)
+
+	for len(out) < batchSize {
+		conds := append([]string(nil), baseConds...)
+		var args []any
+		if cursor != "" {
+			conds = append(conds, `p.proposal_revision_id < ?`)
+			args = append(args, cursor)
+		}
+		args = append(args, int64(batchSize))
+		stmt, _, err := r.conn.Prepare(`
+			SELECT p.proposal_revision_id, p.proposal_id, p.is_current, p.target_kind, p.target_id,
+			       p.base_revision_id, p.operation, p.status, p.created_by, p.acceptance_authority,
+			       p.review_reason, p.scope_kind, p.repository_id, p.worktree_id, p.task_id,
+			       p.created_at_us, p.occurred_at_us, p.ingested_at_us, p.updated_seq, p.payload_json
+			FROM proposals p
+			WHERE ` + strings.Join(conds, ` AND `) + `
+			ORDER BY p.proposal_revision_id DESC
+			LIMIT ?
+		`)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := bindAnyArgs(stmt, args); err != nil {
+			stmt.Close()
+			return nil, false, err
+		}
+		batch := make([]Proposal, 0, batchSize)
+		for stmt.Step() {
+			batch = append(batch, scanProposal(stmt))
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return nil, false, stepErr
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, prop := range batch {
+			ok, err := r.isMemoryPayloadReadable("proposal", prop.TaskID, prop.BaseRevisionID, prop.PayloadJSON, taskCache)
+			if err != nil {
+				return nil, false, err
+			}
+			if !ok {
+				continue
+			}
+			out = append(out, prop)
+			if len(out) >= batchSize {
+				break
+			}
+		}
+		if len(batch) < batchSize {
+			break
+		}
+		cursor = batch[len(batch)-1].ProposalRevisionID
 	}
-	args = append(args, int64(limit+1))
-	stmt, _, err := r.conn.Prepare(`
-		SELECT p.proposal_revision_id, p.proposal_id, p.is_current, p.target_kind, p.target_id,
-		       p.base_revision_id, p.operation, p.status, p.created_by, p.acceptance_authority,
-		       p.review_reason, p.scope_kind, p.repository_id, p.worktree_id, p.task_id,
-		       p.created_at_us, p.occurred_at_us, p.ingested_at_us, p.updated_seq, p.payload_json
-		FROM proposals p
-		WHERE ` + strings.Join(conds, ` AND `) + `
-		ORDER BY p.proposal_revision_id DESC
-		LIMIT ?
-	`)
-	if err != nil {
-		return nil, false, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, false, err
-	}
-	out := make([]Proposal, 0)
-	for stmt.Step() {
-		out = append(out, scanProposal(stmt))
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, false, err
-	}
+
 	hasMore := len(out) > limit
 	if hasMore {
 		out = out[:limit]
@@ -816,6 +849,488 @@ func worktreeNotPurgedCond(col string) string {
 		` WHERE w.worktree_id = ` + col + ` AND w.is_current = 1))`
 }
 
+type taskScopeMembershipPayload struct {
+	ScopeMemberships []struct {
+		RepositoryInstanceID *string  `json:"repository_instance_id"`
+		RepositoryID         *string  `json:"repository_id"`
+		WorktreeInstanceID   *string  `json:"worktree_instance_id"`
+		WorktreeID           *string  `json:"worktree_id"`
+		WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
+		WorktreeIDs          []string `json:"worktree_ids"`
+	} `json:"scope_memberships"`
+}
+
+// ResolveTaskControllingRepos resolves all controlling repository IDs for taskID
+// across all 6 closure sources: workstreams, work_episodes, work_attempts,
+// work_bindings, tasks.payload_json.scope_memberships, and worktrees.
+func (r *ReadTx) ResolveTaskControllingRepos(taskID string) ([]string, error) {
+	if r == nil || r.conn == nil || taskID == "" {
+		return nil, nil
+	}
+	repoSet := make(map[string]struct{})
+	wtSet := make(map[string]struct{})
+	addRepo := func(s string) {
+		if s != "" {
+			repoSet[s] = struct{}{}
+		}
+	}
+	addWt := func(s string) {
+		if s != "" {
+			wtSet[s] = struct{}{}
+		}
+	}
+
+	// Sources 1-4: workstreams, work_episodes, work_attempts, work_bindings.
+	stmt, _, err := r.conn.Prepare(`
+		SELECT repository_id, worktree_id FROM workstreams WHERE task_id = ?
+		UNION
+		SELECT repository_id, worktree_id FROM work_episodes WHERE task_id = ?
+		UNION
+		SELECT repository_id, worktree_id FROM work_attempts WHERE task_id = ?
+		UNION
+		SELECT repository_id, worktree_id FROM work_bindings WHERE primary_task_id = ?
+	`)
+	if err != nil {
+		return nil, err
+	}
+	for i := 1; i <= 4; i++ {
+		stmt.BindText(i, taskID)
+	}
+	for stmt.Step() {
+		if repo := scanNullText(stmt, 0); repo != nil {
+			addRepo(*repo)
+		}
+		if wt := scanNullText(stmt, 1); wt != nil {
+			addWt(*wt)
+		}
+	}
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return nil, stepErr
+	}
+
+	// Source 5: tasks.payload_json.scope_memberships.
+	tStmt, _, err := r.conn.Prepare(`SELECT payload_json FROM tasks WHERE task_id = ?`)
+	if err != nil {
+		return nil, err
+	}
+	tStmt.BindText(1, taskID)
+	for tStmt.Step() {
+		var tp taskScopeMembershipPayload
+		if json.Unmarshal([]byte(tStmt.ColumnText(0)), &tp) == nil {
+			for _, sm := range tp.ScopeMemberships {
+				if sm.RepositoryInstanceID != nil {
+					addRepo(*sm.RepositoryInstanceID)
+				}
+				if sm.RepositoryID != nil {
+					addRepo(*sm.RepositoryID)
+				}
+				if sm.WorktreeInstanceID != nil {
+					addWt(*sm.WorktreeInstanceID)
+				}
+				if sm.WorktreeID != nil {
+					addWt(*sm.WorktreeID)
+				}
+				for _, w := range sm.WorktreeInstanceIDs {
+					addWt(w)
+				}
+				for _, w := range sm.WorktreeIDs {
+					addWt(w)
+				}
+			}
+		}
+	}
+	tErr := tStmt.Err()
+	tStmt.Close()
+	if tErr != nil {
+		return nil, tErr
+	}
+
+	// Source 6: worktree_id -> worktrees.repository_id.
+	if len(wtSet) > 0 {
+		wtIDs := make([]string, 0, len(wtSet))
+		for wid := range wtSet {
+			wtIDs = append(wtIDs, wid)
+		}
+		sort.Strings(wtIDs)
+		const batchSize = 64
+		for start := 0; start < len(wtIDs); start += batchSize {
+			end := min(start+batchSize, len(wtIDs))
+			batch := wtIDs[start:end]
+			ph := strings.Repeat("?,", len(batch))
+			ph = ph[:len(ph)-1]
+			wStmt, _, err := r.conn.Prepare(
+				`SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id IN (` + ph + `)`,
+			)
+			if err != nil {
+				return nil, err
+			}
+			for i, wid := range batch {
+				wStmt.BindText(i+1, wid)
+			}
+			for wStmt.Step() {
+				if repo := scanNullText(wStmt, 0); repo != nil {
+					addRepo(*repo)
+				}
+			}
+			wErr := wStmt.Err()
+			wStmt.Close()
+			if wErr != nil {
+				return nil, wErr
+			}
+		}
+	}
+
+	if len(repoSet) == 0 {
+		return nil, nil
+	}
+	repos := make([]string, 0, len(repoSet))
+	for rid := range repoSet {
+		repos = append(repos, rid)
+	}
+	sort.Strings(repos)
+	return repos, nil
+}
+
+// ResolveTaskControllingRepos resolves controlling repository IDs for taskID on any store.Reader.
+func ResolveTaskControllingRepos(r Reader, taskID string) ([]string, error) {
+	if r == nil {
+		return nil, nil
+	}
+	return r.readTx().ResolveTaskControllingRepos(taskID)
+}
+
+func (r *ReadTx) isRepoBlocked(repoID string) (bool, error) {
+	if r == nil || r.conn == nil || repoID == "" {
+		return false, nil
+	}
+	n, err := querySingleInt64(r.conn, `
+		SELECT EXISTS (SELECT 1 FROM scope_purges WHERE repository_id = ?)
+		    OR EXISTS (
+		         SELECT 1 FROM repositories
+		         WHERE repository_id = ? AND (user_disabled = 1 OR trust_revoked = 1)
+		       )
+	`, repoID, repoID)
+	if err != nil {
+		return false, err
+	}
+	return n != 0, nil
+}
+
+func (r *ReadTx) isWorktreeBlocked(wtID string) (bool, error) {
+	if r == nil || r.conn == nil || wtID == "" {
+		return false, nil
+	}
+	stmt, _, err := r.conn.Prepare(`SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`)
+	if err != nil {
+		return false, err
+	}
+	stmt.BindText(1, wtID)
+	var repos []string
+	for stmt.Step() {
+		if rid := scanNullText(stmt, 0); rid != nil && *rid != "" {
+			repos = append(repos, *rid)
+		}
+	}
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return false, stepErr
+	}
+	for _, rid := range repos {
+		blocked, err := r.isRepoBlocked(rid)
+		if err != nil || blocked {
+			return blocked, err
+		}
+	}
+	return false, nil
+}
+
+// IsTaskReadable returns false if ANY controlling repository of taskID across the
+// 6-table closure is user_disabled, trust_revoked, or present in scope_purges.
+func (r *ReadTx) IsTaskReadable(taskID string) (bool, error) {
+	if r == nil || r.conn == nil || taskID == "" {
+		return true, nil
+	}
+	repos, err := r.ResolveTaskControllingRepos(taskID)
+	if err != nil {
+		return false, err
+	}
+	for _, rid := range repos {
+		blocked, err := r.isRepoBlocked(rid)
+		if err != nil {
+			return false, err
+		}
+		if blocked {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// IsTaskReadable checks task readability across the 6-table closure on any store.Reader.
+func IsTaskReadable(r Reader, taskID string) (bool, error) {
+	if r == nil {
+		return true, nil
+	}
+	return r.readTx().IsTaskReadable(taskID)
+}
+
+// IsTaskPurged returns true if ANY controlling repository of taskID across the
+// 6-table closure is present in scope_purges.
+func (r *ReadTx) IsTaskPurged(taskID string) (bool, error) {
+	if r == nil || r.conn == nil || taskID == "" {
+		return false, nil
+	}
+	repos, err := r.ResolveTaskControllingRepos(taskID)
+	if err != nil {
+		return false, err
+	}
+	for _, rid := range repos {
+		purged, err := r.IsRepositoryPurged(rid)
+		if err != nil {
+			return false, err
+		}
+		if purged {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (r *ReadTx) isTaskReadableCached(taskID string, cache map[string]bool) (bool, error) {
+	if taskID == "" {
+		return true, nil
+	}
+	if ok, seen := cache[taskID]; seen {
+		return ok, nil
+	}
+	ok, err := r.IsTaskReadable(taskID)
+	if err != nil {
+		return false, err
+	}
+	cache[taskID] = ok
+	return ok, nil
+}
+
+func (r *ReadTx) isTaskPurgedCached(taskID string, cache map[string]bool) (bool, error) {
+	if taskID == "" {
+		return false, nil
+	}
+	if purged, seen := cache[taskID]; seen {
+		return purged, nil
+	}
+	purged, err := r.IsTaskPurged(taskID)
+	if err != nil {
+		return false, err
+	}
+	cache[taskID] = purged
+	return purged, nil
+}
+
+func (r *ReadTx) isScopeTupleReadable(repoID, wtID, taskID string, taskCache map[string]bool) (bool, error) {
+	if repoID != "" {
+		blocked, err := r.isRepoBlocked(repoID)
+		if err != nil || blocked {
+			return !blocked, err
+		}
+	}
+	if wtID != "" {
+		blocked, err := r.isWorktreeBlocked(wtID)
+		if err != nil || blocked {
+			return !blocked, err
+		}
+	}
+	if taskID != "" {
+		return r.isTaskReadableCached(taskID, taskCache)
+	}
+	return true, nil
+}
+
+func (r *ReadTx) isWorkEpisodeRefReadable(epRef string, taskCache map[string]bool) (bool, error) {
+	if epRef == "" {
+		return true, nil
+	}
+	stmt, _, err := r.conn.Prepare(`
+		SELECT COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, '')
+		FROM work_episodes
+		WHERE revision_id = ? OR (episode_id = ? AND is_current = 1)
+		LIMIT 1
+	`)
+	if err != nil {
+		return false, err
+	}
+	stmt.BindText(1, epRef)
+	stmt.BindText(2, epRef)
+	var repoID, wtID, taskID string
+	found := stmt.Step()
+	if found {
+		repoID = stmt.ColumnText(0)
+		wtID = stmt.ColumnText(1)
+		taskID = stmt.ColumnText(2)
+	}
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil || !found {
+		return true, stepErr
+	}
+	return r.isScopeTupleReadable(repoID, wtID, taskID, taskCache)
+}
+
+func (r *ReadTx) isBaseRevisionReadable(targetKind, baseRevID string, taskCache map[string]bool) (bool, error) {
+	if baseRevID == "" {
+		return true, nil
+	}
+	var q string
+	switch targetKind {
+	case "atom":
+		q = `SELECT COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, '') FROM atoms WHERE revision_id = ? LIMIT 1`
+	case "procedure":
+		q = `SELECT COALESCE(repository_id, ''), COALESCE(worktree_id, ''), '' FROM procedures WHERE revision_id = ? LIMIT 1`
+	case "core_membership":
+		q = `SELECT COALESCE(repository_id, ''), '', '' FROM core_memberships WHERE membership_revision_id = ? LIMIT 1`
+	default:
+		return true, nil
+	}
+	stmt, _, err := r.conn.Prepare(q)
+	if err != nil {
+		return false, err
+	}
+	stmt.BindText(1, baseRevID)
+	var repoID, wtID, taskID string
+	found := stmt.Step()
+	if found {
+		repoID = stmt.ColumnText(0)
+		wtID = stmt.ColumnText(1)
+		taskID = stmt.ColumnText(2)
+	}
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil || !found {
+		return true, stepErr
+	}
+	return r.isScopeTupleReadable(repoID, wtID, taskID, taskCache)
+}
+
+type scopeFieldsJSON struct {
+	RepositoryID string `json:"repository_id"`
+	WorktreeID   string `json:"worktree_id"`
+	TaskID       string `json:"task_id"`
+}
+
+func (r *ReadTx) isMemoryPayloadReadable(
+	kind string, taskID, auxID *string, payloadJSON string, taskCache map[string]bool,
+) (bool, error) {
+	if taskID != nil && *taskID != "" {
+		ok, err := r.isTaskReadableCached(*taskID, taskCache)
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
+	switch kind {
+	case "atom":
+		var ap struct {
+			Scope scopeFieldsJSON `json:"scope"`
+		}
+		if json.Unmarshal([]byte(payloadJSON), &ap) == nil {
+			return r.isScopeTupleReadable(ap.Scope.RepositoryID, ap.Scope.WorktreeID, ap.Scope.TaskID, taskCache)
+		}
+	case "procedure":
+		var pp struct {
+			Draft struct {
+				Scope scopeFieldsJSON `json:"scope"`
+			} `json:"draft"`
+		}
+		if json.Unmarshal([]byte(payloadJSON), &pp) == nil {
+			return r.isScopeTupleReadable(
+				pp.Draft.Scope.RepositoryID, pp.Draft.Scope.WorktreeID, pp.Draft.Scope.TaskID, taskCache,
+			)
+		}
+	case "semantic_digest":
+		if auxID != nil && *auxID != "" {
+			ok, err := r.isWorkEpisodeRefReadable(*auxID, taskCache)
+			if err != nil || !ok {
+				return ok, err
+			}
+		}
+		var dp struct {
+			EpisodeID         *string `json:"episode_id"`
+			EpisodeRevisionID *string `json:"episode_revision_id"`
+		}
+		if json.Unmarshal([]byte(payloadJSON), &dp) == nil {
+			if dp.EpisodeRevisionID != nil && *dp.EpisodeRevisionID != "" {
+				ok, err := r.isWorkEpisodeRefReadable(*dp.EpisodeRevisionID, taskCache)
+				if err != nil || !ok {
+					return ok, err
+				}
+			} else if dp.EpisodeID != nil && *dp.EpisodeID != "" && (auxID == nil || *dp.EpisodeID != *auxID) {
+				ok, err := r.isWorkEpisodeRefReadable(*dp.EpisodeID, taskCache)
+				if err != nil || !ok {
+					return ok, err
+				}
+			}
+		}
+	case "proposal":
+		var prp struct {
+			TargetKind     string  `json:"target_kind"`
+			BaseRevisionID *string `json:"base_revision_id"`
+			Payload        struct {
+				Kind string `json:"kind"`
+				Atom *struct {
+					Draft *struct {
+						Scope scopeFieldsJSON `json:"scope"`
+					} `json:"draft"`
+				} `json:"atom"`
+				Procedure *struct {
+					Draft *struct {
+						Scope scopeFieldsJSON `json:"scope"`
+					} `json:"draft"`
+				} `json:"procedure"`
+				CoreMembership *struct {
+					ScopeIdentity struct {
+						RepositoryID string `json:"repository_id"`
+					} `json:"scope_identity"`
+				} `json:"core_membership"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal([]byte(payloadJSON), &prp) == nil {
+			if prp.Payload.Atom != nil && prp.Payload.Atom.Draft != nil {
+				sc := prp.Payload.Atom.Draft.Scope
+				ok, err := r.isScopeTupleReadable(sc.RepositoryID, sc.WorktreeID, sc.TaskID, taskCache)
+				if err != nil || !ok {
+					return ok, err
+				}
+			}
+			if prp.Payload.Procedure != nil && prp.Payload.Procedure.Draft != nil {
+				sc := prp.Payload.Procedure.Draft.Scope
+				ok, err := r.isScopeTupleReadable(sc.RepositoryID, sc.WorktreeID, sc.TaskID, taskCache)
+				if err != nil || !ok {
+					return ok, err
+				}
+			}
+			if prp.Payload.CoreMembership != nil {
+				ok, err := r.isScopeTupleReadable(
+					prp.Payload.CoreMembership.ScopeIdentity.RepositoryID, "", "", taskCache,
+				)
+				if err != nil || !ok {
+					return ok, err
+				}
+			}
+			baseRev := ""
+			if auxID != nil && *auxID != "" {
+				baseRev = *auxID
+			} else if prp.BaseRevisionID != nil {
+				baseRev = *prp.BaseRevisionID
+			}
+			if baseRev != "" {
+				return r.isBaseRevisionReadable(prp.TargetKind, baseRev, taskCache)
+			}
+		}
+	}
+	return true, nil
+}
+
 // ListInbox (Query #2): ordered by (updated_seq DESC, row_id DESC), excluding
 // deleted targets, purged repos, non-actionable items, and superseded/resumed attempts.
 func (r *ReadTx) ListInbox(afterRowID string, limit int) ([]InboxItem, bool, error) {
@@ -971,10 +1486,9 @@ func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	out := make([]InboxItem, 0)
+	raw := make([]InboxItem, 0)
 	for stmt.Step() {
-		out = append(out, InboxItem{
+		raw = append(raw, InboxItem{
 			RowID:        stmt.ColumnText(0),
 			ItemKind:     stmt.ColumnText(1),
 			ObjectID:     stmt.ColumnText(2),
@@ -988,7 +1502,45 @@ func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
 			PayloadJSON:  stmt.ColumnText(10),
 		})
 	}
-	return out, stmt.Err()
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return nil, stepErr
+	}
+	taskCache := make(map[string]bool)
+	out := make([]InboxItem, 0, len(raw))
+	for _, it := range raw {
+		if readableOnly {
+			if it.ItemKind == "proposal" {
+				ok, err := r.isMemoryPayloadReadable("proposal", it.TaskID, nil, it.PayloadJSON, taskCache)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					continue
+				}
+			} else if it.TaskID != nil && *it.TaskID != "" {
+				ok, err := r.isTaskReadableCached(*it.TaskID, taskCache)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					continue
+				}
+			}
+		} else if it.TaskID != nil && *it.TaskID != "" {
+			// Keep store.ListInbox purge-only (#829/#861): exclude only purged task repos.
+			purged, err := r.isTaskPurgedCached(*it.TaskID, taskCache)
+			if err != nil {
+				return nil, err
+			}
+			if purged {
+				continue
+			}
+		}
+		out = append(out, it)
+	}
+	return out, nil
 }
 
 type ScopeDirectoryItem struct {
@@ -1176,7 +1728,7 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 	if include("atom") {
 		parts = append(parts, `
 			SELECT 'atom:' || a.revision_id AS row_id, 'atom' AS kind, a.atom_id AS object_id, a.revision_id,
-			       a.scope_kind, a.repository_id, a.worktree_id, a.task_id,
+			       a.scope_kind, a.repository_id, a.worktree_id, a.task_id, NULL AS aux_id,
 			       a.occurred_at_us, a.ingested_at_us, a.updated_seq, a.payload_json
 			FROM atoms a
 			WHERE a.is_current = 1
@@ -1188,7 +1740,7 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 	if include("procedure") {
 		parts = append(parts, `
 			SELECT 'procedure:' || p.revision_id AS row_id, 'procedure' AS kind, p.procedure_id AS object_id, p.revision_id,
-			       p.scope_kind, p.repository_id, p.worktree_id, NULL AS task_id,
+			       p.scope_kind, p.repository_id, p.worktree_id, NULL AS task_id, NULL AS aux_id,
 			       p.occurred_at_us, p.ingested_at_us, p.updated_seq, p.payload_json
 			FROM procedures p
 			WHERE p.is_current = 1
@@ -1201,7 +1753,7 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 		parts = append(parts, `
 			SELECT 'core_membership:' || c.membership_revision_id AS row_id, 'core_membership' AS kind,
 			       c.core_membership_id AS object_id, c.membership_revision_id AS revision_id,
-			       c.scope_kind, c.repository_id, NULL AS worktree_id, NULL AS task_id,
+			       c.scope_kind, c.repository_id, NULL AS worktree_id, NULL AS task_id, NULL AS aux_id,
 			       c.occurred_at_us, c.ingested_at_us, c.updated_seq, c.payload_json
 			FROM core_memberships c
 			WHERE c.is_current = 1
@@ -1221,7 +1773,7 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 			         WHEN d.repository_id IS NOT NULL THEN 'repository'
 			         ELSE 'global'
 			       END AS scope_kind,
-			       d.repository_id, d.worktree_id, d.task_id,
+			       d.repository_id, d.worktree_id, d.task_id, d.episode_id AS aux_id,
 			       d.occurred_at_us, d.ingested_at_us, d.updated_seq, d.payload_json
 			FROM semantic_digests d
 			WHERE `+repoReadableCond("d.repository_id")+`
@@ -1239,7 +1791,7 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 			           WHEN pr.repository_id IS NOT NULL THEN 'repository'
 			           ELSE 'global'
 			         END) AS scope_kind,
-			       pr.repository_id, pr.worktree_id, pr.task_id,
+			       pr.repository_id, pr.worktree_id, pr.task_id, pr.base_revision_id AS aux_id,
 			       pr.occurred_at_us, pr.ingested_at_us, pr.updated_seq, pr.payload_json
 			FROM proposals pr
 			WHERE pr.is_current = 1
@@ -1288,7 +1840,8 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 	}
 
 	baseSQL := `SELECT m.row_id, m.kind, m.object_id, m.revision_id, m.scope_kind,` +
-		` m.repository_id, m.worktree_id, m.task_id, m.occurred_at_us, m.ingested_at_us, m.updated_seq, m.payload_json FROM (` +
+		` m.repository_id, m.worktree_id, m.task_id, m.aux_id,` +
+		` m.occurred_at_us, m.ingested_at_us, m.updated_seq, m.payload_json FROM (` +
 		strings.Join(parts, ` UNION ALL `) + `) m`
 	if len(conds) > 0 {
 		baseSQL += ` WHERE ` + strings.Join(conds, ` AND `)
@@ -1312,30 +1865,52 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 	if err != nil {
 		return nil, false, err
 	}
-	defer stmt.Close()
 	if err := bindAnyArgs(stmt, args); err != nil {
+		stmt.Close()
 		return nil, false, err
 	}
 
-	all := make([]MemoryBrowseItem, 0)
+	type rawBrowseRow struct {
+		item  MemoryBrowseItem
+		auxID *string
+	}
+	raw := make([]rawBrowseRow, 0)
 	for stmt.Step() {
-		all = append(all, MemoryBrowseItem{
-			RowID:        stmt.ColumnText(0),
-			Kind:         stmt.ColumnText(1),
-			ObjectID:     stmt.ColumnText(2),
-			RevisionID:   stmt.ColumnText(3),
-			ScopeKind:    stmt.ColumnText(4),
-			RepositoryID: scanNullText(stmt, 5),
-			WorktreeID:   scanNullText(stmt, 6),
-			TaskID:       scanNullText(stmt, 7),
-			OccurredAtUS: stmt.ColumnInt64(8),
-			IngestedAtUS: stmt.ColumnInt64(9),
-			UpdatedSeq:   stmt.ColumnInt64(10),
-			PayloadJSON:  stmt.ColumnText(11),
+		raw = append(raw, rawBrowseRow{
+			item: MemoryBrowseItem{
+				RowID:        stmt.ColumnText(0),
+				Kind:         stmt.ColumnText(1),
+				ObjectID:     stmt.ColumnText(2),
+				RevisionID:   stmt.ColumnText(3),
+				ScopeKind:    stmt.ColumnText(4),
+				RepositoryID: scanNullText(stmt, 5),
+				WorktreeID:   scanNullText(stmt, 6),
+				TaskID:       scanNullText(stmt, 7),
+				OccurredAtUS: stmt.ColumnInt64(9),
+				IngestedAtUS: stmt.ColumnInt64(10),
+				UpdatedSeq:   stmt.ColumnInt64(11),
+				PayloadJSON:  stmt.ColumnText(12),
+			},
+			auxID: scanNullText(stmt, 8),
 		})
 	}
-	if err := stmt.Err(); err != nil {
-		return nil, false, err
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return nil, false, stepErr
+	}
+
+	taskCache := make(map[string]bool)
+	all := make([]MemoryBrowseItem, 0, len(raw))
+	for _, rw := range raw {
+		ok, err := r.isMemoryPayloadReadable(rw.item.Kind, rw.item.TaskID, rw.auxID, rw.item.PayloadJSON, taskCache)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			continue
+		}
+		all = append(all, rw.item)
 	}
 
 	start := 0
@@ -1453,6 +2028,15 @@ func (r *ReadTx) ListOverviewReviewPage(q OverviewReviewQuery) (*OverviewReviewR
 	if q.TimeBasis != "" && q.TimeBasis != "event" && q.TimeBasis != "recorded" {
 		return nil, fmt.Errorf("%w: unknown overview review time basis %q", ErrInvalidInput, q.TimeBasis)
 	}
+	if resolveOverviewSelectionKind(q.SelectionKind, q.RepositoryID, q.WorktreeID, q.TaskID) == "task" {
+		ok, err := r.IsTaskReadable(q.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return &OverviewReviewResult{}, nil
+		}
+	}
 	all, err := r.collectInboxItems(true)
 	if err != nil {
 		return nil, err
@@ -1547,6 +2131,13 @@ func (r *ReadTx) ListOverviewWorkQuery(q OverviewWorkQuery) (*OverviewWorkResult
 		conds = append(conds, `e.worktree_id = ?`)
 		args = append(args, q.WorktreeID)
 	case "task":
+		ok, err := r.IsTaskReadable(q.TaskID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return &OverviewWorkResult{}, nil
+		}
 		conds = append(conds, `e.task_id = ?`)
 		args = append(args, q.TaskID)
 	default:
@@ -1569,24 +2160,9 @@ func (r *ReadTx) ListOverviewWorkQuery(q OverviewWorkQuery) (*OverviewWorkResult
 	}
 
 	baseWhere := strings.Join(conds, ` AND `)
-	openWhere := baseWhere + ` AND e.has_open_loops = 1`
 	orderBy := `e.updated_seq DESC, e.revision_id ASC`
 	if q.UseEventTime {
 		orderBy = `e.occurred_at_us DESC, e.updated_seq DESC, e.revision_id ASC`
-	}
-
-	workCount, err := querySingleInt64(r.conn, `SELECT COUNT(*) FROM work_episodes e WHERE `+baseWhere, args...)
-	if err != nil {
-		return nil, err
-	}
-	openWorkCount, err := querySingleInt64(r.conn, `SELECT COUNT(*) FROM work_episodes e WHERE `+openWhere, args...)
-	if err != nil {
-		return nil, err
-	}
-	loopCount, err := querySingleInt64(r.conn,
-		`SELECT COALESCE(SUM(e.open_loop_count), 0) FROM work_episodes e WHERE `+openWhere, args...)
-	if err != nil {
-		return nil, err
 	}
 
 	stmt, _, err := r.conn.Prepare(`
@@ -1595,29 +2171,54 @@ func (r *ReadTx) ListOverviewWorkQuery(q OverviewWorkQuery) (*OverviewWorkResult
 		       e.has_open_loops, e.open_loop_count, e.actionable, e.started_at_us, e.ended_at_us,
 		       e.occurred_at_us, e.ingested_at_us, e.updated_seq, e.payload_json
 		FROM work_episodes e
-		WHERE ` + openWhere + `
+		WHERE ` + baseWhere + `
 		ORDER BY ` + orderBy + `
-		LIMIT ?
 	`)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	itemArgs := append(append([]any(nil), args...), int64(limit))
-	if err := bindAnyArgs(stmt, itemArgs); err != nil {
+	if err := bindAnyArgs(stmt, args); err != nil {
+		stmt.Close()
 		return nil, err
 	}
 
-	var eps []WorkEpisode
+	var allEps []WorkEpisode
 	for stmt.Step() {
-		eps = append(eps, scanWorkEpisode(stmt))
+		allEps = append(allEps, scanWorkEpisode(stmt))
 	}
-	if err := stmt.Err(); err != nil {
-		return nil, err
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return nil, stepErr
 	}
 
-	items := make([]OverviewWorkItem, 0, len(eps))
-	for _, ep := range eps {
+	taskCache := make(map[string]bool)
+	var (
+		workCount     int64
+		openWorkCount int64
+		loopCount     int64
+		openEps       []WorkEpisode
+	)
+	for _, ep := range allEps {
+		ok, err := r.isTaskReadableCached(ep.TaskID, taskCache)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		workCount++
+		if ep.HasOpenLoops {
+			openWorkCount++
+			loopCount += ep.OpenLoopCount
+			if len(openEps) < limit {
+				openEps = append(openEps, ep)
+			}
+		}
+	}
+
+	items := make([]OverviewWorkItem, 0, len(openEps))
+	for _, ep := range openEps {
 		lastRun, err := r.getLatestDerivationRun(ep.EpisodeID)
 		if err != nil {
 			return nil, err
@@ -1775,12 +2376,13 @@ type RevisionItem struct {
 	PayloadJSON string
 }
 
-func revisionLineageReadableSQL(kind, objectID string) (selectSQL, countSQL string, args []any, err error) {
+func revisionLineageReadableSQL(kind, objectID string) (selectSQL string, args []any, err error) {
 	var from, conds string
 	switch kind {
 	case "atom":
 		from = `atoms a`
-		selectSQL = `SELECT 'atom', a.atom_id, a.revision_id, a.is_current, a.updated_seq, a.payload_json FROM ` + from
+		selectSQL = `SELECT 'atom', a.atom_id, a.revision_id, a.is_current, a.updated_seq,` +
+			` a.payload_json, a.task_id, NULL FROM ` + from
 		conds = repoReadableCond("a.repository_id") + ` AND ` + worktreeReadableCond("a.worktree_id")
 		if objectID != "" {
 			conds += ` AND a.atom_id = ?`
@@ -1788,7 +2390,8 @@ func revisionLineageReadableSQL(kind, objectID string) (selectSQL, countSQL stri
 		}
 	case "proposal":
 		from = `proposals p`
-		selectSQL = `SELECT 'proposal', p.proposal_id, p.proposal_revision_id, p.is_current, p.updated_seq, p.payload_json FROM ` + from
+		selectSQL = `SELECT 'proposal', p.proposal_id, p.proposal_revision_id, p.is_current, p.updated_seq,` +
+			` p.payload_json, p.task_id, p.base_revision_id FROM ` + from
 		conds = repoReadableCond("p.repository_id") + ` AND ` + worktreeReadableCond("p.worktree_id")
 		if objectID != "" {
 			conds += ` AND p.proposal_id = ?`
@@ -1796,7 +2399,8 @@ func revisionLineageReadableSQL(kind, objectID string) (selectSQL, countSQL stri
 		}
 	case "procedure":
 		from = `procedures pr`
-		selectSQL = `SELECT 'procedure', pr.procedure_id, pr.revision_id, pr.is_current, pr.updated_seq, pr.payload_json FROM ` + from
+		selectSQL = `SELECT 'procedure', pr.procedure_id, pr.revision_id, pr.is_current, pr.updated_seq,` +
+			` pr.payload_json, NULL, NULL FROM ` + from
 		conds = repoReadableCond("pr.repository_id") + ` AND ` + worktreeReadableCond("pr.worktree_id")
 		if objectID != "" {
 			conds += ` AND pr.procedure_id = ?`
@@ -1804,7 +2408,8 @@ func revisionLineageReadableSQL(kind, objectID string) (selectSQL, countSQL stri
 		}
 	case "core_membership":
 		from = `core_memberships c`
-		selectSQL = `SELECT 'core_membership', c.core_membership_id, c.membership_revision_id, c.is_current, c.updated_seq, c.payload_json FROM ` + from
+		selectSQL = `SELECT 'core_membership', c.core_membership_id, c.membership_revision_id, c.is_current,` +
+			` c.updated_seq, c.payload_json, NULL, NULL FROM ` + from
 		conds = repoReadableCond("c.repository_id")
 		if objectID != "" {
 			conds += ` AND c.core_membership_id = ?`
@@ -1812,62 +2417,94 @@ func revisionLineageReadableSQL(kind, objectID string) (selectSQL, countSQL stri
 		}
 	case "semantic_digest":
 		from = `semantic_digests d`
-		selectSQL = `SELECT 'semantic_digest', d.semantic_digest_id, d.semantic_digest_id, 1, d.updated_seq, d.payload_json FROM ` + from
+		selectSQL = `SELECT 'semantic_digest', d.semantic_digest_id, d.semantic_digest_id, 1, d.updated_seq,` +
+			` d.payload_json, d.task_id, d.episode_id FROM ` + from
 		conds = repoReadableCond("d.repository_id") + ` AND ` + worktreeReadableCond("d.worktree_id")
 		if objectID != "" {
 			conds += ` AND d.semantic_digest_id = ?`
 			args = append(args, objectID)
 		}
 	default:
-		return "", "", nil, fmt.Errorf("%w: unknown revision lineage kind %q", ErrInvalidInput, kind)
+		return "", nil, fmt.Errorf("%w: unknown revision lineage kind %q", ErrInvalidInput, kind)
 	}
 	selectSQL += ` WHERE ` + conds + ` ORDER BY updated_seq DESC, 3 ASC`
-	countSQL = `SELECT COUNT(*) FROM ` + from + ` WHERE ` + conds
-	return selectSQL, countSQL, args, nil
+	return selectSQL, args, nil
+}
+
+func (r *ReadTx) collectReadableRevisions(kind, objectID string) ([]RevisionItem, error) {
+	q, args, err := revisionLineageReadableSQL(kind, objectID)
+	if err != nil {
+		return nil, err
+	}
+	stmt, _, err := r.conn.Prepare(q)
+	if err != nil {
+		return nil, err
+	}
+	if err := bindAnyArgs(stmt, args); err != nil {
+		stmt.Close()
+		return nil, err
+	}
+	type rawRevRow struct {
+		item   RevisionItem
+		taskID *string
+		auxID  *string
+	}
+	raw := make([]rawRevRow, 0)
+	for stmt.Step() {
+		raw = append(raw, rawRevRow{
+			item: RevisionItem{
+				Kind:        stmt.ColumnText(0),
+				ObjectID:    stmt.ColumnText(1),
+				RevisionID:  stmt.ColumnText(2),
+				IsCurrent:   scanBool(stmt, 3),
+				UpdatedSeq:  stmt.ColumnInt64(4),
+				PayloadJSON: stmt.ColumnText(5),
+			},
+			taskID: scanNullText(stmt, 6),
+			auxID:  scanNullText(stmt, 7),
+		})
+	}
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return nil, stepErr
+	}
+
+	taskCache := make(map[string]bool)
+	all := make([]RevisionItem, 0, len(raw))
+	for _, rw := range raw {
+		ok, err := r.isMemoryPayloadReadable(rw.item.Kind, rw.taskID, rw.auxID, rw.item.PayloadJSON, taskCache)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		all = append(all, rw.item)
+	}
+	return all, nil
 }
 
 // CountReadableRevisions returns the exact count of readable stored revisions for (kind, objectID),
-// excluding scope-purged, user-disabled, and trust-revoked repositories.
+// excluding scope-purged, user-disabled, and trust-revoked repositories (direct, via worktree,
+// or via the 6-table task closure).
 func (r *ReadTx) CountReadableRevisions(kind, objectID string) (int64, error) {
-	_, countSQL, args, err := revisionLineageReadableSQL(kind, objectID)
+	all, err := r.collectReadableRevisions(kind, objectID)
 	if err != nil {
 		return 0, err
 	}
-	return querySingleInt64(r.conn, countSQL, args...)
+	return int64(len(all)), nil
 }
 
 // ListRevisions (Query #7): ordered by (updated_seq DESC, revision_id ASC)
 // across atom, proposal, procedure, core_membership, and semantic_digest lineages
-// with strict found_after cursor validation and readable-repository filtering.
+// with strict found_after cursor validation and readable-repository/task filtering.
 func (r *ReadTx) ListRevisions(kind, objectID string, after *RevisionCursor, limit int) ([]RevisionItem, bool, error) {
 	if limit <= 0 {
 		limit = 64
 	}
-	q, _, args, err := revisionLineageReadableSQL(kind, objectID)
+	all, err := r.collectReadableRevisions(kind, objectID)
 	if err != nil {
-		return nil, false, err
-	}
-
-	stmt, _, err := r.conn.Prepare(q)
-	if err != nil {
-		return nil, false, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, false, err
-	}
-	all := make([]RevisionItem, 0)
-	for stmt.Step() {
-		all = append(all, RevisionItem{
-			Kind:        stmt.ColumnText(0),
-			ObjectID:    stmt.ColumnText(1),
-			RevisionID:  stmt.ColumnText(2),
-			IsCurrent:   scanBool(stmt, 3),
-			UpdatedSeq:  stmt.ColumnInt64(4),
-			PayloadJSON: stmt.ColumnText(5),
-		})
-	}
-	if err := stmt.Err(); err != nil {
 		return nil, false, err
 	}
 

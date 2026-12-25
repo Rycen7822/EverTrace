@@ -1766,7 +1766,7 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 				if n.WorktreeID != nil {
 					nWt = *n.WorktreeID
 				}
-				if ok, aErr := isScopeReadableTx(rx, nRepo, nWt); aErr != nil || !ok {
+				if ok, aErr := isScopeWithTaskReadableTx(rx, nRepo, nWt, n.TaskID); aErr != nil || !ok {
 					continue
 				}
 				addLink(n.NegativeEvidenceID, "procedure_negative_evidence")
@@ -2072,26 +2072,7 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 }
 
 func isTaskReadableTx(rx *store.ReadTx, taskID string) (bool, error) {
-	if taskID == "" {
-		return true, nil
-	}
-	stmt, _, err := rx.Conn().Prepare(`
-		SELECT COALESCE(repository_id, ''), COALESCE(worktree_id, '')
-		FROM workstreams
-		WHERE task_id = ? AND is_current = 1
-	`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, taskID)
-	for stmt.Step() {
-		ok, aErr := isScopeReadableTx(rx, stmt.ColumnText(0), stmt.ColumnText(1))
-		if aErr != nil || !ok {
-			return ok, aErr
-		}
-	}
-	return true, stmt.Err()
+	return rx.IsTaskReadable(taskID)
 }
 
 func isSourceInstanceReadableTx(rx *store.ReadTx, srcInstID string) (bool, error) {
@@ -2128,10 +2109,10 @@ func isSourceInstanceReadableTx(rx *store.ReadTx, srcInstID string) (bool, error
 		return false, err
 	}
 	recStmt, _, err := rx.Conn().Prepare(`
-		SELECT DISTINCT COALESCE(repository_id, ''), COALESCE(worktree_id, '')
+		SELECT DISTINCT COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, '')
 		FROM source_records
 		WHERE source_instance_id = ?
-		  AND (repository_id IS NOT NULL OR worktree_id IS NOT NULL)
+		  AND (repository_id IS NOT NULL OR worktree_id IS NOT NULL OR task_id IS NOT NULL)
 	`)
 	if err != nil {
 		return false, err
@@ -2139,7 +2120,7 @@ func isSourceInstanceReadableTx(rx *store.ReadTx, srcInstID string) (bool, error
 	defer recStmt.Close()
 	recStmt.BindText(1, srcInstID)
 	for recStmt.Step() {
-		ok, aErr := isScopeReadableTx(rx, recStmt.ColumnText(0), recStmt.ColumnText(1))
+		ok, aErr := isScopeWithTaskReadableTx(rx, recStmt.ColumnText(0), recStmt.ColumnText(1), recStmt.ColumnText(2))
 		if aErr != nil || !ok {
 			return ok, aErr
 		}
@@ -2187,6 +2168,7 @@ func isSessionReadableTx(rx *store.ReadTx, sessionID, srcInstID string) (bool, e
 	}
 	epStmt, _, err := rx.Conn().Prepare(`
 		SELECT DISTINCT COALESCE(e.repository_id, ''), COALESCE(e.worktree_id, ''),
+		       COALESCE(e.task_id, ''),
 		       COALESCE(ws.repository_id, ''), COALESCE(ws.worktree_id, '')
 		FROM episode_sessions es
 		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
@@ -2199,11 +2181,11 @@ func isSessionReadableTx(rx *store.ReadTx, sessionID, srcInstID string) (bool, e
 	defer epStmt.Close()
 	epStmt.BindText(1, sessionID)
 	for epStmt.Step() {
-		ok, aErr := isScopeReadableTx(rx, epStmt.ColumnText(0), epStmt.ColumnText(1))
+		ok, aErr := isScopeWithTaskReadableTx(rx, epStmt.ColumnText(0), epStmt.ColumnText(1), epStmt.ColumnText(2))
 		if aErr != nil || !ok {
 			return ok, aErr
 		}
-		ok, aErr = isScopeReadableTx(rx, epStmt.ColumnText(2), epStmt.ColumnText(3))
+		ok, aErr = isScopeReadableTx(rx, epStmt.ColumnText(3), epStmt.ColumnText(4))
 		if aErr != nil || !ok {
 			return ok, aErr
 		}
@@ -2212,10 +2194,10 @@ func isSessionReadableTx(rx *store.ReadTx, sessionID, srcInstID string) (bool, e
 		return false, err
 	}
 	srStmt, _, err := rx.Conn().Prepare(`
-		SELECT DISTINCT COALESCE(repository_id, ''), COALESCE(worktree_id, '')
+		SELECT DISTINCT COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, '')
 		FROM source_records
 		WHERE source_session_ref = ?
-		  AND (repository_id IS NOT NULL OR worktree_id IS NOT NULL)
+		  AND (repository_id IS NOT NULL OR worktree_id IS NOT NULL OR task_id IS NOT NULL)
 	`)
 	if err != nil {
 		return false, err
@@ -2223,7 +2205,7 @@ func isSessionReadableTx(rx *store.ReadTx, sessionID, srcInstID string) (bool, e
 	defer srStmt.Close()
 	srStmt.BindText(1, sessionID)
 	for srStmt.Step() {
-		ok, aErr := isScopeReadableTx(rx, srStmt.ColumnText(0), srStmt.ColumnText(1))
+		ok, aErr := isScopeWithTaskReadableTx(rx, srStmt.ColumnText(0), srStmt.ColumnText(1), srStmt.ColumnText(2))
 		if aErr != nil || !ok {
 			return ok, aErr
 		}
@@ -2254,7 +2236,8 @@ func checkRecordTargetAccessTx(rx *store.ReadTx, ref, rev string) (found, denied
 
 func checkNegativeEvidenceAccessTx(rx *store.ReadTx, id string) (found, denied bool, err error) {
 	stmt, _, err := rx.Conn().Prepare(`
-		SELECT COALESCE(repository_id, ''), COALESCE(worktree_id, '')
+		SELECT COALESCE(repository_id, ''), COALESCE(worktree_id, ''),
+		       COALESCE(task_id, ''), COALESCE(procedure_revision_id, '')
 		FROM procedure_negative_evidence
 		WHERE negative_evidence_id = ? OR latest_review_id = ?
 		LIMIT 1
@@ -2262,15 +2245,26 @@ func checkNegativeEvidenceAccessTx(rx *store.ReadTx, id string) (found, denied b
 	if err != nil {
 		return false, false, err
 	}
-	defer stmt.Close()
 	stmt.BindText(1, id)
 	stmt.BindText(2, id)
 	if !stmt.Step() {
-		return false, false, stmt.Err()
+		stepErr := stmt.Err()
+		stmt.Close()
+		return false, false, stepErr
 	}
-	ok, aErr := isScopeReadableTx(rx, stmt.ColumnText(0), stmt.ColumnText(1))
+	repoID, wtID, taskID, procRevID := stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2), stmt.ColumnText(3)
+	stmt.Close()
+	ok, aErr := isScopeWithTaskReadableTx(rx, repoID, wtID, taskID)
 	if aErr != nil {
 		return false, false, aErr
+	}
+	if ok && procRevID != "" {
+		if pr, pRID, pWID, _, _, _, pErr := lookupProcedureWithScope(rx, procRevID); pErr == nil && pr != nil {
+			ok, aErr = isModelScopeReadableTx(rx, pRID, pWID, "", pr.Draft.Scope)
+			if aErr != nil {
+				return false, false, aErr
+			}
+		}
 	}
 	return true, !ok, nil
 }

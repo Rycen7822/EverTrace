@@ -71,14 +71,17 @@ func (s *ReviewService) ReadInbox(ctx context.Context, q InboxQuery) (*InboxPage
 					if err := codec.UnmarshalStrict([]byte(row.PayloadJSON), &p); err != nil {
 						return fmt.Errorf("%w: decode automatic proposal: %v", store.ErrStoreCorrupt, err)
 					}
-					dbRepo, dbWt := "", ""
+					dbRepo, dbWt, dbTask := "", "", ""
 					if row.RepositoryID != nil {
 						dbRepo = *row.RepositoryID
 					}
 					if row.WorktreeID != nil {
 						dbWt = *row.WorktreeID
 					}
-					ok, err := s.revCanAccessInboxProposal(ctx, rx, dbRepo, dbWt, p)
+					if row.TaskID != nil {
+						dbTask = *row.TaskID
+					}
+					ok, err := s.revCanAccessInboxProposal(ctx, rx, dbRepo, dbWt, dbTask, p)
 					if err != nil {
 						return err
 					}
@@ -110,14 +113,17 @@ func (s *ReviewService) ReadInbox(ctx context.Context, q InboxQuery) (*InboxPage
 		}
 
 		// Pending + Deferred inbox ordered newest-first, then stable-pin explicit_add first.
-		// Excludes scope-purged, user-disabled, and trust-revoked repositories (direct or via worktree).
+		// Excludes scope-purged, user-disabled, and trust-revoked repositories
+		// (direct, via worktree, or via the 6-table task closure).
 		type rawInboxRow struct {
 			entry  InboxEntry
 			repoID string
 			wtID   string
+			taskID string
 		}
 		rawRows, err := govQueryAll(rx.Conn(), `
-			SELECT p.updated_seq, p.payload_json, COALESCE(p.repository_id, ''), COALESCE(p.worktree_id, '')
+			SELECT p.updated_seq, p.payload_json, COALESCE(p.repository_id, ''),
+			       COALESCE(p.worktree_id, ''), COALESCE(p.task_id, '')
 			FROM proposals p
 			WHERE p.is_current = 1
 			  AND p.status IN ('pending', 'deferred')
@@ -146,6 +152,7 @@ func (s *ReviewService) ReadInbox(ctx context.Context, q InboxQuery) (*InboxPage
 				},
 				repoID: stmt.ColumnText(2),
 				wtID:   stmt.ColumnText(3),
+				taskID: stmt.ColumnText(4),
 			}, err
 		})
 		if err != nil {
@@ -153,7 +160,7 @@ func (s *ReviewService) ReadInbox(ctx context.Context, q InboxQuery) (*InboxPage
 		}
 		all := make([]InboxEntry, 0, len(rawRows))
 		for _, r := range rawRows {
-			ok, err := s.revCanAccessInboxProposal(ctx, rx, r.repoID, r.wtID, r.entry.Proposal)
+			ok, err := s.revCanAccessInboxProposal(ctx, rx, r.repoID, r.wtID, r.taskID, r.entry.Proposal)
 			if err != nil {
 				return err
 			}
@@ -209,7 +216,7 @@ func (s *ReviewService) revResolveWorktreeRepo(r store.Reader, wtID string) (mod
 		return "", nil
 	}
 	repoStr, err := govQueryRow(r.Conn(), `
-		SELECT repository_id FROM worktrees WHERE worktree_id = ? AND is_current = 1 LIMIT 1
+		SELECT repository_id FROM worktrees WHERE worktree_id = ? ORDER BY is_current DESC LIMIT 1
 	`, func(stmt *sqlite3.Stmt) (string, error) {
 		return stmt.ColumnText(0), nil
 	}, wtID)
@@ -222,6 +229,29 @@ func (s *ReviewService) revResolveWorktreeRepo(r store.Reader, wtID string) (mod
 	return model.RepositoryID(repoStr), nil
 }
 
+func (s *ReviewService) revCanAccessTask(ctx context.Context, r store.Reader, taskID string) (bool, error) {
+	if taskID == "" {
+		return true, nil
+	}
+	ok, err := store.IsTaskReadable(r, taskID)
+	if err != nil || !ok {
+		return ok, err
+	}
+	if s.access != nil {
+		repos, err := store.ResolveTaskControllingRepos(r, taskID)
+		if err != nil {
+			return false, err
+		}
+		for _, rid := range repos {
+			ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(model.RepositoryID(rid)))
+			if err != nil || !ok {
+				return ok, err
+			}
+		}
+	}
+	return true, nil
+}
+
 func (s *ReviewService) revCanAccessResolvedScope(ctx context.Context, r store.Reader, sc model.Scope) (bool, error) {
 	if sc.RepositoryID == "" && sc.WorktreeID != "" {
 		repoID, err := s.revResolveWorktreeRepo(r, sc.WorktreeID.String())
@@ -230,11 +260,17 @@ func (s *ReviewService) revCanAccessResolvedScope(ctx context.Context, r store.R
 		}
 		sc.RepositoryID = repoID
 	}
+	if sc.TaskID != "" {
+		ok, err := s.revCanAccessTask(ctx, r, sc.TaskID.String())
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
 	return s.revCanAccessScope(ctx, r, sc)
 }
 
 func (s *ReviewService) revCanAccessInboxProposal(
-	ctx context.Context, r store.Reader, dbRepoID, dbWtID string, p model.RevisionProposal,
+	ctx context.Context, r store.Reader, dbRepoID, dbWtID, dbTaskID string, p model.RevisionProposal,
 ) (bool, error) {
 	if dbRepoID != "" {
 		ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(model.RepositoryID(dbRepoID)))
@@ -252,6 +288,12 @@ func (s *ReviewService) revCanAccessInboxProposal(
 			if err != nil || !ok {
 				return ok, err
 			}
+		}
+	}
+	if dbTaskID != "" {
+		ok, err := s.revCanAccessTask(ctx, r, dbTaskID)
+		if err != nil || !ok {
+			return ok, err
 		}
 	}
 	if sc := revProposalScope(p); sc != nil {
@@ -473,15 +515,28 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 		digestFrontier = revDigestFrontier(q.ExpectedFrontier, frontier)
 	}
 
-	// Check scope access.
-	if sc := revProposalScope(*prop); sc != nil {
-		ok, err := s.revCanAccessScope(ctx, r, *sc)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return &ProposalReviewView{Frontier: frontier, AccessDenied: true}, nil
-		}
+	// Check scope access (DB columns, draft scope, and base revision via worktree & 6-table task closure).
+	type propScopeCols struct{ repoID, wtID, taskID string }
+	pCols, colErr := govQueryRow(r.Conn(), `
+		SELECT COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, '')
+		FROM proposals
+		WHERE proposal_revision_id = ?
+	`, func(stmt *sqlite3.Stmt) (propScopeCols, error) {
+		return propScopeCols{
+			repoID: stmt.ColumnText(0),
+			wtID:   stmt.ColumnText(1),
+			taskID: stmt.ColumnText(2),
+		}, nil
+	}, prop.ProposalRevisionID.String())
+	if colErr != nil && !errors.Is(colErr, store.ErrNotFound) {
+		return nil, colErr
+	}
+	ok, err := s.revCanAccessInboxProposal(ctx, r, pCols.repoID, pCols.wtID, pCols.taskID, *prop)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return &ProposalReviewView{Frontier: frontier, AccessDenied: true}, nil
 	}
 
 	out := &ProposalReviewView{
@@ -507,7 +562,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 			if err != nil || !isCur || a.AtomID != prop.TargetID.AtomID {
 				baseCurrent = false
 			} else {
-				ok, err := s.revCanAccessScope(ctx, r, a.Scope)
+				ok, err := s.revCanAccessResolvedScope(ctx, r, a.Scope)
 				if err != nil {
 					return nil, err
 				}
@@ -522,7 +577,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 			if err != nil || !isCur || pr.ProcedureID != prop.TargetID.ProcedureID {
 				baseCurrent = false
 			} else {
-				ok, err := s.revCanAccessScope(ctx, r, pr.Draft.Scope)
+				ok, err := s.revCanAccessResolvedScope(ctx, r, pr.Draft.Scope)
 				if err != nil {
 					return nil, err
 				}
@@ -538,7 +593,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 			if err != nil || !isCur || cm.CoreMembershipID != prop.TargetID.CoreMembershipID || !cm.Active {
 				baseCurrent = false
 			} else {
-				ok, err := s.revCanAccessScope(ctx, r, cm.ScopeIdentity.AsScope())
+				ok, err := s.revCanAccessResolvedScope(ctx, r, cm.ScopeIdentity.AsScope())
 				if err != nil {
 					return nil, err
 				}
@@ -590,7 +645,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 			if mergeOK {
 				// web_merge_accessible_at: every merged input MUST be accessible!
 				for _, a := range atoms {
-					ok, err := s.revCanAccessScope(ctx, r, a.Scope)
+					ok, err := s.revCanAccessResolvedScope(ctx, r, a.Scope)
 					if err != nil {
 						return nil, err
 					}
@@ -647,7 +702,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 			mergeOK := open && baseCurrent && mErr == nil
 			if mergeOK {
 				for _, pr := range procs {
-					ok, err := s.revCanAccessScope(ctx, r, pr.Revision.Draft.Scope)
+					ok, err := s.revCanAccessResolvedScope(ctx, r, pr.Revision.Draft.Scope)
 					if err != nil {
 						return nil, err
 					}
@@ -689,7 +744,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 			if out.BaseCoreMembership != nil && out.BaseCoreMembership.AtomRevisionID == pl.AtomRevisionID {
 				a, isCur, err := revGetAtomByRevision(r, pl.AtomRevisionID)
 				if err == nil && isCur && CoreScopePermitsAtom(pl.ScopeIdentity, *a) && a.Authority == model.AuthorityUserExplicit {
-					ok, err := s.revCanAccessScope(ctx, r, a.Scope)
+					ok, err := s.revCanAccessResolvedScope(ctx, r, a.Scope)
 					if err != nil {
 						return nil, err
 					}
@@ -713,7 +768,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 				}
 				if err1 == nil && oldCur && newAtom != nil && !alreadyActive &&
 					CoreMatchesProtectedConflictPair(pl.ScopeIdentity, *oldAtom, *newAtom) {
-					ok, err := s.revCanAccessScope(ctx, r, oldAtom.Scope)
+					ok, err := s.revCanAccessResolvedScope(ctx, r, oldAtom.Scope)
 					if err != nil {
 						return nil, err
 					}
@@ -729,11 +784,11 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 			left, lCur, errL := revGetAtomByRevision(r, pl.LeftAtomRevisionID)
 			right, rCur, errR := revGetAtomByRevision(r, pl.RightAtomRevisionID)
 			if errL == nil && errR == nil && lCur && rCur {
-				okL, err := s.revCanAccessScope(ctx, r, left.Scope)
+				okL, err := s.revCanAccessResolvedScope(ctx, r, left.Scope)
 				if err != nil {
 					return nil, err
 				}
-				okR, err := s.revCanAccessScope(ctx, r, right.Scope)
+				okR, err := s.revCanAccessResolvedScope(ctx, r, right.Scope)
 				if err != nil {
 					return nil, err
 				}
@@ -798,7 +853,7 @@ func (s *ReviewService) revResolveCoreCandidate(
 			return nil, nil
 		}
 	}
-	ok, err := s.revCanAccessScope(ctx, r, cand.Scope)
+	ok, err := s.revCanAccessResolvedScope(ctx, r, cand.Scope)
 	if err != nil || !ok {
 		return nil, err
 	}
@@ -2266,7 +2321,7 @@ func (s *ReviewService) SuspendProcedure(ctx context.Context, req SuspendProcedu
 		if err != nil {
 			return nil, err
 		}
-		ok, err := s.revCanAccessScope(ctx, tx, pr.Draft.Scope)
+		ok, err := s.revCanAccessResolvedScope(ctx, tx, pr.Draft.Scope)
 		if err != nil {
 			return nil, err
 		}
@@ -2297,11 +2352,11 @@ func (s *ReviewService) SuspendProcedure(ctx context.Context, req SuspendProcedu
 		auditID, _, err := revRecordAudit(
 			tx, req.RequestID.String(), "web_user", "procedure_suspend", "procedure",
 			pr.RevisionID.String(), nil, nowUS, revSuspendAuditPayload{
-			ProcedureID:         pr.ProcedureID.String(),
-			ProcedureRevisionID: pr.RevisionID.String(),
-			StateEventID:        stateEvID.String(),
-			ExpectedFrontier:    req.ExpectedFrontier,
-		})
+				ProcedureID:         pr.ProcedureID.String(),
+				ProcedureRevisionID: pr.RevisionID.String(),
+				StateEventID:        stateEvID.String(),
+				ExpectedFrontier:    req.ExpectedFrontier,
+			})
 		if err != nil {
 			return nil, err
 		}
@@ -2434,6 +2489,18 @@ func (s *ReviewService) ReviewNegativeEvidence(ctx context.Context, req Negative
 			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}
 		}
 
+		if negRow.TaskID != "" {
+			ok, err := s.revCanAccessTask(ctx, tx, negRow.TaskID)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, &revNoopRollback{
+					res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_review_source_unavailable"},
+				}
+			}
+		}
+
 		var linkedProc *model.ProcedureRevision
 		var linkedPub model.ProcedurePublicationState
 		var linkedCur bool
@@ -2443,12 +2510,14 @@ func (s *ReviewService) ReviewNegativeEvidence(ctx context.Context, req Negative
 				return nil, pErr
 			}
 			if pErr == nil {
-				ok, err := s.revCanAccessScope(ctx, tx, pr.Draft.Scope)
+				ok, err := s.revCanAccessResolvedScope(ctx, tx, pr.Draft.Scope)
 				if err != nil {
 					return nil, err
 				}
 				if !ok {
-					return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_review_source_unavailable"}}
+					return nil, &revNoopRollback{
+						res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_review_source_unavailable"},
+					}
 				}
 				linkedProc, linkedPub, linkedCur = pr, pub, isCur
 			}
@@ -2491,11 +2560,11 @@ func (s *ReviewService) ReviewNegativeEvidence(ctx context.Context, req Negative
 		auditID, _, err := revRecordAudit(
 			tx, req.RequestID.String(), "web_user", "negative_review", "procedure_negative_evidence",
 			req.NegativeEvidenceID.String(), nil, nowUS, revNegativeReviewAuditPayload{
-			ReviewID:                 reviewIDStr,
-			Decision:                 req.Decision,
-			ExpectedFrontier:         req.ExpectedFrontier,
-			ExpectedReviewRevisionID: req.ExpectedReviewRevisionID.String(),
-		})
+				ReviewID:                 reviewIDStr,
+				Decision:                 req.Decision,
+				ExpectedFrontier:         req.ExpectedFrontier,
+				ExpectedReviewRevisionID: req.ExpectedReviewRevisionID.String(),
+			})
 		if err != nil {
 			return nil, err
 		}
@@ -2589,7 +2658,7 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 		if !isCur {
 			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}
 		}
-		ok, err := s.revCanAccessScope(ctx, tx, pr.Draft.Scope)
+		ok, err := s.revCanAccessResolvedScope(ctx, tx, pr.Draft.Scope)
 		if err != nil {
 			return nil, err
 		}
@@ -2627,11 +2696,11 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 		auditID, _, err := revRecordAudit(
 			tx, req.RequestID.String(), "web_user", "negative_revision", "procedure_negative_evidence",
 			req.NegativeEvidenceID.String(), nil, nowUS, revNegativeRevisionAuditPayload{
-			ProposalID:               sub.Proposal.ProposalID.String(),
-			ProposalRevisionID:       sub.Proposal.ProposalRevisionID.String(),
-			ExpectedFrontier:         req.ExpectedFrontier,
-			ExpectedReviewRevisionID: req.ExpectedReviewRevisionID.String(),
-		})
+				ProposalID:               sub.Proposal.ProposalID.String(),
+				ProposalRevisionID:       sub.Proposal.ProposalRevisionID.String(),
+				ExpectedFrontier:         req.ExpectedFrontier,
+				ExpectedReviewRevisionID: req.ExpectedReviewRevisionID.String(),
+			})
 		if err != nil {
 			return nil, err
 		}
