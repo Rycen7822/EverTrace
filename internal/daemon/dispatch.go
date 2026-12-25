@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"evertrace/internal/adapter"
@@ -1094,9 +1095,12 @@ func (d *Daemon) resolveAdmittedWorktreeForPeer(
 	if len(candidates) > 0 {
 		var matched *admittedWorktreeEntry
 		for _, rawTarget := range candidates {
-			canon, ok := canonicalizeExistingBarrierPath(rawTarget)
-			if !ok {
-				continue
+			canon, err := canonicalizeExistingBarrierPath(rawTarget)
+			if err != nil {
+				return "", "", "", false, model.NewError(
+					model.ErrorScopeUnresolved,
+					"recovery target path could not be safely canonicalized",
+				)
 			}
 			wt, found, ambiguous := matchDeepestAdmittedWorktree(canon, worktrees)
 			if ambiguous {
@@ -1179,25 +1183,76 @@ func (d *Daemon) loadActiveAdmittedWorktrees(ctx context.Context) ([]admittedWor
 	return out, nil
 }
 
-func canonicalizeExistingBarrierPath(rawPath string) (string, bool) {
+const (
+	maxBarrierSymlinkHops    = 40
+	maxBarrierPathComponents = 4096
+)
+
+var errBarrierSymlinkLoop = errors.New("recovery barrier symlink hop limit exceeded")
+
+func canonicalizeExistingBarrierPath(rawPath string) (string, error) {
 	if !hwcodex.ValidLexicalAbsolutePath(rawPath) {
-		return "", false
+		return "", errors.New("invalid barrier target path")
 	}
-	cur := filepath.Clean(rawPath)
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil && resolved != "" {
-			return filepath.Clean(resolved), true
+	parts := splitBarrierPathParts(rawPath)
+	resolved := "/"
+	hops := 0
+
+	for len(parts) > 0 {
+		comp := parts[0]
+		parts = parts[1:]
+		if comp == "" || comp == "." {
+			continue
 		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", false
+		if comp == ".." {
+			resolved = filepath.Dir(resolved)
+			continue
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", false
+		next := filepath.Join(resolved, comp)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				resolved = next
+				continue
+			}
+			return "", err
 		}
-		cur = parent
+		if info.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxBarrierSymlinkHops {
+				return "", errBarrierSymlinkLoop
+			}
+			linkTarget, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			if linkTarget == "" || strings.IndexByte(linkTarget, 0) >= 0 {
+				return "", errors.New("invalid symlink target in barrier path")
+			}
+			targetParts := splitBarrierPathParts(linkTarget)
+			if len(targetParts)+len(parts) > maxBarrierPathComponents {
+				return "", errBarrierSymlinkLoop
+			}
+			if filepath.IsAbs(linkTarget) {
+				resolved = "/"
+			}
+			parts = append(targetParts, parts...)
+			continue
+		}
+		resolved = next
 	}
+	return filepath.Clean(resolved), nil
+}
+
+func splitBarrierPathParts(p string) []string {
+	raw := strings.Split(p, "/")
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg != "" && seg != "." {
+			out = append(out, seg)
+		}
+	}
+	return out
 }
 
 func matchDeepestAdmittedWorktree(

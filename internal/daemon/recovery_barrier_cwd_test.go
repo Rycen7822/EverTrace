@@ -279,7 +279,7 @@ func TestDaemonRecoveryBarrierResolvesTargetPathWhenHookCwdDiffers(t *testing.T)
 		"host_kind": "pi", "cwd": parentDir, "hook_event_name": "PreToolUse",
 		"model": "claude", "permission_mode": "default", "session_id": "bug006-pi",
 		"tool_input": map[string]any{"command": "cd repo-a && git reset --hard && cd ../repo-b && git reset --hard"},
-		"tool_name": "bash", "tool_use_id": "call_cross_wt", "transcript_path": nil, "turn_id": "turn-1",
+		"tool_name":  "bash", "tool_use_id": "call_cross_wt", "transcript_path": nil, "turn_id": "turn-1",
 	})
 	if !strings.Contains(out, `"permissionDecision":"deny"`) {
 		t.Fatalf("cross-worktree command must fail closed (deny), got %q", out)
@@ -363,5 +363,182 @@ func TestDaemonRecoveryBarrierResolvesTargetPathWhenHookCwdDiffers(t *testing.T)
 	}
 	if afterB := bundleCountForWT(wtBID); afterB != beforeB+1 {
 		t.Fatalf("legacy omitted TargetPath bundlesDelta = %d, want 1", afterB-beforeB)
+	}
+
+	// 10. R2-BUG-020: dangling symlinks pointing into admitted repoA MUST resolve to repoA
+	// and capture a real recovery bundle (never climbing out to unadmittedDir and allowing).
+	outsideDir := filepath.Join(parentDir, "outside")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatalf("mkdir outsideDir: %v", err)
+	}
+	danglingAbs := filepath.Join(outsideDir, "dangling_link.txt")
+	if err := os.Symlink(filepath.Join(repoA, "brand_new_target.txt"), danglingAbs); err != nil {
+		t.Fatalf("symlink danglingAbs: %v", err)
+	}
+	danglingRel := filepath.Join(outsideDir, "rel_dangling.txt")
+	if err := os.Symlink("../repo-a/new-sub/rel_target.txt", danglingRel); err != nil {
+		t.Fatalf("symlink danglingRel: %v", err)
+	}
+	chainTail := filepath.Join(outsideDir, "chain_tail.txt")
+	if err := os.Symlink("../repo-a/chain_new.txt", chainTail); err != nil {
+		t.Fatalf("symlink chainTail: %v", err)
+	}
+	chainHead := filepath.Join(outsideDir, "chain_head.txt")
+	if err := os.Symlink("chain_tail.txt", chainHead); err != nil {
+		t.Fatalf("symlink chainHead: %v", err)
+	}
+	danglingUnadmitted := filepath.Join(outsideDir, "dangling_unadmitted.txt")
+	if err := os.Symlink(filepath.Join(unadmittedDir, "brand_new_unadmitted.txt"), danglingUnadmitted); err != nil {
+		t.Fatalf("symlink danglingUnadmitted: %v", err)
+	}
+	loopA := filepath.Join(outsideDir, "loop_a.txt")
+	loopB := filepath.Join(outsideDir, "loop_b.txt")
+	if err := os.Symlink("loop_b.txt", loopA); err != nil {
+		t.Fatalf("symlink loopA: %v", err)
+	}
+	if err := os.Symlink("loop_a.txt", loopB); err != nil {
+		t.Fatalf("symlink loopB: %v", err)
+	}
+
+	// 10a. Pi write targeting danglingAbs with cwd=outsideDir -> captures bundle on repoA.
+	before = bundleCountForWT(wtAID)
+	out = runHook(outsideDir, map[string]any{
+		"host_kind": "pi", "cwd": outsideDir, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "bug020-pi",
+		"tool_input": map[string]any{"path": danglingAbs, "content": "hi"}, "tool_name": "write",
+		"tool_use_id": "call_pi_dangling_abs", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("Pi danglingAbs write expected allow after capture, got %q", out)
+	}
+	if after := bundleCountForWT(wtAID); after != before+1 {
+		t.Fatalf("Pi danglingAbs write bundlesDelta = %d, want 1", after-before)
+	}
+
+	// 10b. AGY write_file targeting danglingAbs with cwd=outsideDir -> captures bundle on repoA.
+	before = bundleCountForWT(wtAID)
+	out = runHook(outsideDir, map[string]any{
+		"hookEventName": "PreToolUse", "conversationId": convID, "cwd": outsideDir, "stepIdx": 3,
+		"toolCall": map[string]any{
+			"id": "call_agy_dangling_abs", "name": "write_file",
+			"args": map[string]any{"Path": danglingAbs, "Content": "hi"},
+		},
+	})
+	if !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("AGY danglingAbs write_file expected allow after capture, got %q", out)
+	}
+	if after := bundleCountForWT(wtAID); after != before+1 {
+		t.Fatalf("AGY danglingAbs write_file bundlesDelta = %d, want 1", after-before)
+	}
+
+	// 10c. Relative & chained dangling symlinks into repoA also capture recovery bundles.
+	for i, linkPath := range []string{danglingRel, chainHead} {
+		before = bundleCountForWT(wtAID)
+		out = runHook(outsideDir, map[string]any{
+			"host_kind": "pi", "cwd": outsideDir, "hook_event_name": "PreToolUse",
+			"model": "claude", "permission_mode": "default", "session_id": "bug020-pi",
+			"tool_input": map[string]any{"path": linkPath, "content": "hi"}, "tool_name": "write",
+			"tool_use_id": "call_pi_dangling_chain_" + string(rune('0'+i)), "transcript_path": nil, "turn_id": "turn-1",
+		})
+		if !strings.Contains(out, `"permissionDecision":"allow"`) {
+			t.Fatalf("Pi dangling link %s expected allow after capture, got %q", linkPath, out)
+		}
+		if after := bundleCountForWT(wtAID); after != before+1 {
+			t.Fatalf("Pi dangling link %s bundlesDelta = %d, want 1", linkPath, after-before)
+		}
+	}
+
+	// 10d. Dangling symlink pointing to unadmitted target still allows with 0 bundles captured.
+	beforeA, beforeB = bundleCountForWT(wtAID), bundleCountForWT(wtBID)
+	out = runHook(outsideDir, map[string]any{
+		"host_kind": "pi", "cwd": outsideDir, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "bug020-pi",
+		"tool_input": map[string]any{"path": danglingUnadmitted, "content": "hi"}, "tool_name": "write",
+		"tool_use_id": "call_pi_dangling_unadmitted", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("Pi danglingUnadmitted expected allow, got %q", out)
+	}
+	if bundleCountForWT(wtAID) != beforeA || bundleCountForWT(wtBID) != beforeB {
+		t.Fatalf("danglingUnadmitted must capture 0 bundles: A=%d->%d B=%d->%d",
+			beforeA, bundleCountForWT(wtAID), beforeB, bundleCountForWT(wtBID))
+	}
+
+	// 10e. Symlink loop MUST fail closed (deny via hook AND ErrorScopeUnresolved over IPC).
+	out = runHook(outsideDir, map[string]any{
+		"host_kind": "pi", "cwd": outsideDir, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "bug020-pi",
+		"tool_input": map[string]any{"path": loopA, "content": "hi"}, "tool_name": "write",
+		"tool_use_id": "call_pi_symlink_loop", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if !strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Fatalf("symlink loop must fail closed (deny), got %q", out)
+	}
+	hookLoop, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientHook, 5*time.Second)
+	if err != nil {
+		t.Fatalf("Connect hookLoop: %v", err)
+	}
+	defer hookLoop.Close()
+
+	_, err = hookLoop.RequestRecoveryBarrier(context.Background(), ipc.RecoveryBarrierLocator{
+		SpoolRecordID:            "spool-symlink-loop",
+		RecoveryCaptureRequestID: model.NewRecoveryCaptureRequestID(),
+		PendingRevisionID:        model.NewRevisionID(),
+		TargetPath:               loopA,
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorScopeUnresolved {
+		t.Fatalf("symlink loop barrier err = %v, want ErrorScopeUnresolved", err)
+	}
+}
+
+func TestCanonicalizeExistingBarrierPathSymlinkEdges(t *testing.T) {
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("EvalSymlinks root: %v", err)
+	}
+	repoSub := filepath.Join(realRoot, "repo-a", "sub")
+	outside := filepath.Join(realRoot, "outside")
+	for _, d := range []string{repoSub, outside} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// Symlink target with intermediate dir symlink followed by `..` MUST resolve
+	// component-by-component (POSIX order), landing inside repo-a rather than outside.
+	dirLink := filepath.Join(outside, "dir_to_repo_sub")
+	if err := os.Symlink(repoSub, dirLink); err != nil {
+		t.Fatalf("symlink dirLink: %v", err)
+	}
+	sneaky := filepath.Join(outside, "sneaky")
+	if err := os.Symlink(dirLink+"/../new.txt", sneaky); err != nil {
+		t.Fatalf("symlink sneaky: %v", err)
+	}
+	got, err := canonicalizeExistingBarrierPath(sneaky)
+	want := filepath.Join(realRoot, "repo-a", "new.txt")
+	if err != nil || got != want {
+		t.Fatalf("canonicalizeExistingBarrierPath(sneaky) = (%q, %v), want (%q, nil)", got, err, want)
+	}
+
+	// Self-loop and >40-hop chain must return errBarrierSymlinkLoop.
+	selfLoop := filepath.Join(outside, "self")
+	if err := os.Symlink("self", selfLoop); err != nil {
+		t.Fatalf("symlink self: %v", err)
+	}
+	if _, err := canonicalizeExistingBarrierPath(selfLoop); !errors.Is(err, errBarrierSymlinkLoop) {
+		t.Fatalf("self-loop err = %v, want errBarrierSymlinkLoop", err)
+	}
+
+	prev := filepath.Join(realRoot, "repo-a", "deep_new.txt")
+	for i := 0; i <= maxBarrierSymlinkHops; i++ {
+		link := filepath.Join(outside, "hop_"+string(rune('a'+(i%26)))+"_"+string(rune('0'+(i/26))))
+		if err := os.Symlink(prev, link); err != nil {
+			t.Fatalf("symlink hop %d: %v", i, err)
+		}
+		prev = link
+	}
+	if _, err := canonicalizeExistingBarrierPath(prev); !errors.Is(err, errBarrierSymlinkLoop) {
+		t.Fatalf(">40-hop chain err = %v, want errBarrierSymlinkLoop", err)
 	}
 }
