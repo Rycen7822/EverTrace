@@ -1033,3 +1033,338 @@ func TestGitRepoAutoTrackAndBlockedUntrustedRecovery(t *testing.T) {
 		t.Fatalf("expected tracked Repository + queued, got (%+v, %v)", obsTrusted, err)
 	}
 }
+
+func writeAgySummaryDBForTest(t *testing.T, agyAppDir string, rows map[string]string) {
+	t.Helper()
+	dbPath := filepath.Join(agyAppDir, "conversation_summaries.db")
+	conn, err := sqlite3.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open agy summary db: %v", err)
+	}
+	defer func() {
+		_ = conn.Close()
+		_ = os.Chmod(dbPath, 0o600)
+	}()
+	if err := conn.Exec(`
+		CREATE TABLE IF NOT EXISTS conversation_summaries (
+			conversation_id text PRIMARY KEY,
+			workspace_uris text NOT NULL,
+			project_id text NOT NULL DEFAULT '',
+			parent_conversation_id text NOT NULL DEFAULT '',
+			nesting_depth integer NOT NULL DEFAULT 0,
+			agent_name text NOT NULL DEFAULT '',
+			title text NOT NULL DEFAULT '',
+			preview text NOT NULL DEFAULT ''
+		);
+	`); err != nil {
+		t.Fatalf("create conversation_summaries table: %v", err)
+	}
+	for convID, wsPath := range rows {
+		urisJSON, err := json.Marshal([]string{"file://" + wsPath})
+		if err != nil {
+			t.Fatalf("marshal workspace_uris: %v", err)
+		}
+		stmt, _, err := conn.Prepare(`
+			INSERT INTO conversation_summaries (conversation_id, workspace_uris, title)
+			VALUES (?, ?, 'agy test')
+		`)
+		if err != nil {
+			t.Fatalf("prepare insert summary: %v", err)
+		}
+		stmt.BindText(1, convID)
+		stmt.BindText(2, string(urisJSON))
+		if err := stmt.Exec(); err != nil {
+			_ = stmt.Close()
+			t.Fatalf("insert summary %s: %v", convID, err)
+		}
+		_ = stmt.Close()
+	}
+}
+
+func TestCatalogRefreshSameUnseenGitRepoDeduplicatesRepositoryAndQueueImportSucceeds(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	// Create a brand-new previously unseen Git repository and trust it across hosts.
+	repoDir := filepath.Join(h.homeDir, "multi-host-unseen-repo")
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	runGitCmd(t, repoDir, "init")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGitCmd(t, repoDir, "add", "README.md")
+	runGitCmd(t, repoDir, "commit", "-m", "init")
+
+	codexCfg := fmt.Sprintf("[projects.%q]\ntrust_level = \"trusted\"\n", repoDir)
+	if err := os.WriteFile(filepath.Join(h.codexHome, "config.toml"), []byte(codexCfg), 0o600); err != nil {
+		t.Fatalf("write codex config.toml: %v", err)
+	}
+	piTrust, err := json.Marshal(map[string]any{repoDir: true})
+	if err != nil {
+		t.Fatalf("marshal pi trust.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(h.piAgentDir, "trust.json"), piTrust, 0o600); err != nil {
+		t.Fatalf("write pi trust.json: %v", err)
+	}
+	repo.ResetTrustCaches()
+
+	// Place 4 sessions (Codex + Pi parent + Pi /fork child + AGY) in the SAME unseen Git repo!
+	codexID := "82000000-0000-4000-8000-000000000001"
+	writeCodexRollout(t, h.codexRoot, "2026/06/01", codexID, repoDir, nil,
+		`{"timestamp":"2026-06-01T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"codex in shared repo"}}`,
+	)
+	piParentID := "pi-shared-parent"
+	piParentPath := writePiTranscript(t, h.piRoot, "--shared-repo--", piParentID, repoDir, "",
+		`{"type":"message","id":"m1","timestamp":"2026-06-01T10:00:02Z","message":{"role":"user","content":"pi parent in shared repo"}}`,
+	)
+	piForkID := "pi-shared-fork"
+	writePiTranscript(t, h.piRoot, "--shared-repo--", piForkID, repoDir, piParentPath,
+		`{"type":"message","id":"m1","timestamp":"2026-06-01T10:00:02Z","message":{"role":"user","content":"pi parent in shared repo"}}`,
+		`{"type":"message","id":"m2","timestamp":"2026-06-01T10:00:03Z","message":{"role":"user","content":"pi fork in shared repo"}}`,
+	)
+	agyID := "82000000-0000-4000-8000-000000000004"
+	writeAgyTranscript(t, h.agyRoot, agyID,
+		`{"type":"USER_INPUT","step_index":0,"created_at":"2026-06-01T10:00:04Z","content":"agy in shared repo"}`,
+	)
+	writeAgySummaryDBForTest(t, h.agyAppDir, map[string]string{agyID: repoDir})
+
+	// Single Refresh() discovers all 4 sessions and MUST create exactly ONE repository & worktree row!
+	st, err := h.catalog.Refresh(ctx)
+	if err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if st.Updated < 4 {
+		t.Fatalf("expected >=4 updated sessions, got %+v", st)
+	}
+
+	var (
+		repoCount int
+		wtCount   int
+		allKeys   []string
+		sharedID  string
+		sharedWT  string
+	)
+	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		rStmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM repositories`)
+		if err != nil {
+			return err
+		}
+		if rStmt.Step() {
+			repoCount = rStmt.ColumnInt(0)
+		}
+		_ = rStmt.Close()
+
+		wStmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM worktrees WHERE is_current = 1`)
+		if err != nil {
+			return err
+		}
+		if wStmt.Step() {
+			wtCount = wStmt.ColumnInt(0)
+		}
+		_ = wStmt.Close()
+
+		sessions, err := listAllSessions(rx.Conn())
+		if err != nil {
+			return err
+		}
+		if len(sessions) != 4 {
+			return fmt.Errorf("expected 4 catalog sessions, got %d", len(sessions))
+		}
+		for _, s := range sessions {
+			if s.WorkspaceResolutionKind != WorkspaceResolutionRepository {
+				return fmt.Errorf("session %s expected repository resolution, got %s", s.SourceKey, s.WorkspaceResolutionKind)
+			}
+			if s.ResolvedRepositoryID == nil || *s.ResolvedRepositoryID == "" || s.ResolvedWorktreeID == nil || *s.ResolvedWorktreeID == "" {
+				return fmt.Errorf("session %s missing repo/worktree binding: repo=%v wt=%v", s.SourceKey, s.ResolvedRepositoryID, s.ResolvedWorktreeID)
+			}
+			if sharedID == "" {
+				sharedID = *s.ResolvedRepositoryID
+				sharedWT = *s.ResolvedWorktreeID
+			} else if *s.ResolvedRepositoryID != sharedID || *s.ResolvedWorktreeID != sharedWT {
+				return fmt.Errorf("session %s resolved to (%s, %s), want shared (%s, %s)",
+					s.SourceKey, *s.ResolvedRepositoryID, *s.ResolvedWorktreeID, sharedID, sharedWT)
+			}
+			allKeys = append(allKeys, s.SourceKey)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify deduplicated repository rows: %v", err)
+	}
+	if repoCount != 1 || wtCount != 1 {
+		t.Fatalf("expected exactly 1 repository and 1 current worktree row, got repos=%d worktrees=%d", repoCount, wtCount)
+	}
+
+	// Admin.QueueImport MUST succeed for all 4 sessions (no ResolutionAmbiguous collision!).
+	qRes, err := h.admin.QueueImport(ctx, "req-shared-repo-import", allKeys)
+	if err != nil {
+		t.Fatalf("QueueImport failed: %v", err)
+	}
+	if qRes.Status != AdminStatusQueued || len(qRes.Changed) != 4 || len(qRes.Unavailable) != 0 {
+		t.Fatalf("expected all 4 sessions queued cleanly, got %+v", qRes)
+	}
+	if _, err := h.worker.ProcessQueuedOnce(ctx, 10); err != nil {
+		t.Fatalf("ProcessQueuedOnce: %v", err)
+	}
+	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		for _, key := range allKeys {
+			s, err := rx.GetSession(key, false)
+			if err != nil {
+				return err
+			}
+			if s.BodyState != BodyStateImported {
+				return fmt.Errorf("session %s expected BodyStateImported, got %s", key, s.BodyState)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify imported sessions: %v", err)
+	}
+}
+
+func TestPiInventoryScanQuantumDiscoversTrustedSubdirSkillsAndShortCircuitsUntrusted(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	repoDir := filepath.Join(h.homeDir, "pi-inv-repo")
+	trustedSub := filepath.Join(repoDir, "trusted-sub")
+	untrustedSub := filepath.Join(repoDir, "untrusted-sub")
+	for _, d := range []string{repoDir, trustedSub, untrustedSub} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	runGitCmd(t, repoDir, "init")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("pi inv\n"), 0o600); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGitCmd(t, repoDir, "add", "README.md")
+	runGitCmd(t, repoDir, "commit", "-m", "initial")
+
+	trustJSON, err := json.Marshal(map[string]any{
+		repoDir:      true,
+		untrustedSub: false,
+	})
+	if err != nil {
+		t.Fatalf("marshal trust.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(h.piAgentDir, "trust.json"), trustJSON, 0o600); err != nil {
+		t.Fatalf("write trust.json: %v", err)
+	}
+
+	// Trusted subdir concrete Pi skill (with embedded secret), prompt, extension, and excluded EverTrace extension.
+	secret := "sk_prod_pi_inventory_secret_888999000"
+	skillPath := filepath.Join(trustedSub, ".pi", "skills", "deploy", "SKILL.md")
+	promptPath := filepath.Join(trustedSub, ".pi", "prompts", "release.md")
+	extPath := filepath.Join(trustedSub, ".pi", "extensions", "lint", "index.ts")
+	managedExtPath := filepath.Join(h.piAgentDir, "extensions", "evertrace", "index.ts")
+	for _, f := range []struct {
+		path string
+		body string
+	}{
+		{skillPath, "---\nname: deploy\ndescription: \"Deploy using token=" + secret + " safely\"\n---\nRun deploy.\n"},
+		{promptPath, "Release checklist.\n"},
+		{extPath, "export default function lint() {}\n"},
+		{managedExtPath, "export default function evertrace() {}\n"},
+		// Untrusted subdir has malformed settings.json + blocked skill: MUST short-circuit BEFORE reading settings.json!
+		{filepath.Join(untrustedSub, ".pi", "settings.json"), "{invalid"},
+		{filepath.Join(untrustedSub, ".pi", "skills", "blocked", "SKILL.md"), "---\nname: blocked\ndescription: blocked\n---\n"},
+	} {
+		if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(f.path), err)
+		}
+		if err := os.WriteFile(f.path, []byte(f.body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", f.path, err)
+		}
+	}
+
+	repoID := model.NewRepositoryID().String()
+	wtID := model.NewWorktreeID().String()
+
+	// 1. Trusted subdir scan discovers `<trustedSub>/.pi/skills/deploy/SKILL.md` + prompt + extension.
+	res, err := h.inventory.ScanQuantum(ctx, InventoryScanReq{
+		HostKind:      adapter.HostPi,
+		RepositoryID:  repoID,
+		WorktreeID:    wtID,
+		WorktreeRoot:  repoDir,
+		Cwd:           trustedSub,
+		HomeDir:       h.homeDir,
+		HostConfigDir: h.piAgentDir,
+		TrustEvidence: model.TrustEvidence{State: model.TrustTrusted},
+	})
+	if err != nil {
+		t.Fatalf("ScanQuantum(HostPi trustedSub) failed: %v", err)
+	}
+	if !res.SelectionsObserved {
+		t.Fatalf("expected SelectionsObserved=true for trustedSub")
+	}
+
+	var foundSkill *CapabilitySignature
+	var foundPrompt, foundExt bool
+	for i := range res.Signatures {
+		sig := &res.Signatures[i]
+		if sig.SourcePath == managedExtPath {
+			t.Fatalf("managed evertrace extension must NOT appear in signatures: %+v", sig)
+		}
+		switch {
+		case sig.AssetKind == adapter.AssetKindSkill && sig.SourcePath == skillPath:
+			foundSkill = sig
+		case sig.AssetKind == adapter.AssetKindPrompt && sig.SourcePath == promptPath:
+			foundPrompt = true
+		case sig.AssetKind == adapter.AssetKindExtension && sig.SourcePath == extPath:
+			foundExt = true
+		}
+	}
+	if foundSkill == nil {
+		t.Fatalf("expected Pi skill signature for %s, got %+v", skillPath, res.Signatures)
+	}
+	if foundSkill.Scope != "cwd" || foundSkill.AuthoredName != "deploy" {
+		t.Fatalf("unexpected Pi skill signature fields: %+v", foundSkill)
+	}
+	if strings.Contains(foundSkill.AuthoredDescription, secret) || !strings.Contains(foundSkill.AuthoredDescription, "[REDACTED]") || foundSkill.RedactedSpans == 0 {
+		t.Fatalf("expected secret redacted before frontmatter parse, got %+v", foundSkill)
+	}
+	if !foundPrompt || !foundExt {
+		t.Fatalf("expected Pi prompt & extension signatures, got prompt=%v ext=%v (sigs=%+v)", foundPrompt, foundExt, res.Signatures)
+	}
+
+	// Snapshot is current initially, remains current across git commit `.git` mtime churn, and invalidates on SKILL.md edit.
+	if cur, err := h.inventory.IsSnapshotCurrent(ctx, res.SnapshotID); err != nil || !cur {
+		t.Fatalf("expected Pi snapshot current immediately, got (%v, %v)", cur, err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("updated\n"), 0o600); err != nil {
+		t.Fatalf("update README: %v", err)
+	}
+	runGitCmd(t, repoDir, "add", "README.md")
+	runGitCmd(t, repoDir, "commit", "-m", "second commit")
+	if cur, err := h.inventory.IsSnapshotCurrent(ctx, res.SnapshotID); err != nil || !cur {
+		t.Fatalf("expected Pi snapshot still current after git commit, got (%v, %v)", cur, err)
+	}
+	if err := os.WriteFile(skillPath, []byte("---\nname: deploy\ndescription: edited\n---\nChanged.\n"), 0o600); err != nil {
+		t.Fatalf("edit SKILL.md: %v", err)
+	}
+	if cur, err := h.inventory.IsSnapshotCurrent(ctx, res.SnapshotID); err != nil || cur {
+		t.Fatalf("expected Pi snapshot invalidated after SKILL.md edit, got (%v, %v)", cur, err)
+	}
+
+	// 2. Untrusted subdir scan MUST short-circuit BEFORE malformed `<untrustedSub>/.pi/settings.json` and return 0 skill signatures!
+	untrustedRes, err := h.inventory.ScanQuantum(ctx, InventoryScanReq{
+		HostKind:      adapter.HostPi,
+		RepositoryID:  repoID,
+		WorktreeID:    wtID,
+		WorktreeRoot:  repoDir,
+		Cwd:           untrustedSub,
+		HomeDir:       h.homeDir,
+		HostConfigDir: h.piAgentDir,
+		TrustEvidence: model.TrustEvidence{State: model.TrustTrusted},
+	})
+	if err != nil {
+		t.Fatalf("ScanQuantum(HostPi untrustedSub) must short-circuit before malformed settings.json, got: %v", err)
+	}
+	for _, sig := range untrustedRes.Signatures {
+		if sig.AssetKind == adapter.AssetKindSkill {
+			t.Fatalf("untrusted subdir must NOT emit skill signatures, got %+v", sig)
+		}
+	}
+}

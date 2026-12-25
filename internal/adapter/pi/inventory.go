@@ -13,12 +13,17 @@ import (
 	"evertrace/internal/adapter"
 	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/model"
+	"evertrace/internal/security"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
-	maxSettingsFileBytes int64 = 256 * 1024
-	maxSettingsArrayLen        = 256
-	maxSettingsEntryLen        = 1024
+	maxSettingsFileBytes     int64 = 256 * 1024
+	maxSettingsArrayLen            = 256
+	maxSettingsEntryLen            = 1024
+	maxSkillDepth                  = 6
+	defaultMaxInventoryItems       = 4096
 )
 
 var (
@@ -573,11 +578,20 @@ func PlanInventoryWithFlags(
 	flags ResourceFlags,
 	budget *adapter.PlanBudget,
 ) (adapter.FiniteAssetPlan, error) {
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return adapter.FiniteAssetPlan{}, ctx.Err()
 	}
 	if budget != nil && !budget.Deadline.IsZero() && time.Now().After(budget.Deadline) {
 		return adapter.FiniteAssetPlan{}, ErrInventoryBudget
+	}
+	walkCtx := ctx
+	if budget != nil && !budget.Deadline.IsZero() {
+		var cancel context.CancelFunc
+		walkCtx, cancel = context.WithDeadline(ctx, budget.Deadline)
+		defer cancel()
 	}
 	if req.DynamicCLIFlag {
 		flags.SelectionsObserved = false
@@ -706,33 +720,62 @@ func PlanInventoryWithFlags(
 		MarkerProofs:       markers,
 	}
 
-	maxItems := 0
+	remainingItems := defaultMaxInventoryItems
 	if budget != nil && budget.MaxItems > 0 {
-		maxItems = budget.MaxItems
+		remainingItems = budget.MaxItems
 	}
-	addAsset := func(a adapter.PlannedAsset) error {
-		if maxItems > 0 && len(out.Assets) >= maxItems {
+	consumeItem := func() error {
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return ErrInventoryBudget
+			}
+			return ctx.Err()
+		}
+		if budget != nil && !budget.Deadline.IsZero() && !time.Now().Before(budget.Deadline) {
 			return ErrInventoryBudget
 		}
-		out.Assets = append(out.Assets, a)
+		if remainingItems <= 0 {
+			return ErrInventoryBudget
+		}
+		remainingItems--
 		return nil
 	}
 
+	type assetDedupKey struct {
+		scope   string
+		absPath string
+		kind    adapter.AssetKind
+	}
+	seenAssets := make(map[assetDedupKey]struct{})
+	appendUniqueAsset := func(a adapter.PlannedAsset) {
+		key := assetDedupKey{
+			scope:   a.Scope,
+			absPath: filepath.Join(a.RootDir, filepath.FromSlash(a.RelPath)),
+			kind:    a.Kind,
+		}
+		if _, dup := seenAssets[key]; dup {
+			return
+		}
+		seenAssets[key] = struct{}{}
+		out.Assets = append(out.Assets, a)
+	}
+
 	for _, instr := range detailed.InstructionFiles {
+		if err := consumeItem(); err != nil {
+			return adapter.FiniteAssetPlan{}, err
+		}
 		kind := adapter.AssetKindContextDoc
 		base := filepath.Base(instr.Path)
 		if base == "SYSTEM.md" || base == "APPEND_SYSTEM.md" {
 			kind = adapter.AssetKindPrompt
 		}
-		if err := addAsset(adapter.PlannedAsset{
+		appendUniqueAsset(adapter.PlannedAsset{
 			Kind:     kind,
 			RootDir:  filepath.Dir(instr.Path),
 			RelPath:  base,
 			Scope:    string(instr.Scope),
 			Optional: true,
-		}); err != nil {
-			return adapter.FiniteAssetPlan{}, err
-		}
+		})
 	}
 
 	for _, r := range detailed.Roots {
@@ -746,18 +789,225 @@ func PlanInventoryWithFlags(
 		if r.Scope == InventoryScopeRepository && hwcodex.PathHasPrefix(r.Root, filepath.Join(normCwd, ".pi")) {
 			scope = "cwd"
 		}
-		if err := addAsset(adapter.PlannedAsset{
-			Kind:     r.AssetKind,
-			RootDir:  r.Root,
-			RelPath:  ".",
-			Scope:    scope,
-			Optional: true,
-		}); err != nil {
+		if err := collectPiRootAssets(
+			walkCtx,
+			ctx,
+			r,
+			scope,
+			normAgent,
+			selection,
+			&remainingItems,
+			consumeItem,
+			appendUniqueAsset,
+		); err != nil {
 			return adapter.FiniteAssetPlan{}, err
 		}
 	}
 
 	return out, nil
+}
+
+func collectPiRootAssets(
+	walkCtx context.Context,
+	parentCtx context.Context,
+	r AssetRootDescriptor,
+	scope string,
+	normAgent string,
+	selection SourceSelection,
+	remainingItems *int,
+	consumeItem func() error,
+	appendUniqueAsset func(adapter.PlannedAsset),
+) error {
+	if r.ResourceKind == ResourceExtensions && IsManagedEvertraceExtension(r.Root, normAgent) {
+		return nil
+	}
+
+	var st unix.Stat_t
+	if err := unix.Fstatat(unix.AT_FDCWD, r.Root, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return checkAncestorsNoSymlink(r.Root)
+		}
+		return ErrInventoryParse
+	}
+
+	mapWalkErr := func(err error) error {
+		if errors.Is(err, security.ErrDeadline) || errors.Is(err, context.DeadlineExceeded) {
+			if parentCtx.Err() != nil && !errors.Is(parentCtx.Err(), context.DeadlineExceeded) {
+				return parentCtx.Err()
+			}
+			return ErrInventoryBudget
+		}
+		if errors.Is(err, security.ErrLimitExceeded) {
+			return ErrInventoryBudget
+		}
+		return ErrInventoryParse
+	}
+
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG:
+		parentDir := filepath.Dir(r.Root)
+		base := filepath.Base(r.Root)
+		parentRoot, err := security.OpenExternalSource(parentDir)
+		if err != nil {
+			return mapWalkErr(err)
+		}
+		defer parentRoot.Close()
+
+		fileID, err := parentRoot.ProbeRegularFile(walkCtx, base)
+		if err != nil {
+			return mapWalkErr(err)
+		}
+		if fileID == nil {
+			return nil
+		}
+		if err := consumeItem(); err != nil {
+			return err
+		}
+		if !selection.AssetEnabled(r.Scope, r.ResourceKind, r.Root, r.SelectorBaseDir, normAgent) {
+			return nil
+		}
+		appendUniqueAsset(adapter.PlannedAsset{
+			Kind:     r.AssetKind,
+			RootDir:  parentDir,
+			RelPath:  base,
+			Scope:    scope,
+			Optional: false,
+		})
+		return nil
+
+	case unix.S_IFDIR:
+		root, err := security.OpenExternalSource(r.Root)
+		if err != nil {
+			return mapWalkErr(err)
+		}
+		defer root.Close()
+
+		var walk func(rel string, depth int) error
+		walk = func(rel string, depth int) error {
+			include := func(name string) bool {
+				if strings.HasPrefix(name, ".") || name == "node_modules" {
+					return false
+				}
+				if r.ResourceKind == ResourceExtensions {
+					childRel := name
+					if rel != "" {
+						childRel = rel + "/" + name
+					}
+					absPath := filepath.Join(r.Root, filepath.FromSlash(childRel))
+					if IsManagedEvertraceExtension(absPath, normAgent) {
+						return false
+					}
+				}
+				return true
+			}
+
+			windowLimit := *remainingItems
+			if windowLimit <= 0 {
+				windowLimit = 1
+			}
+			entries, hasMore, err := root.ListDirectoryWindow(walkCtx, rel, "", windowLimit, include)
+			if err != nil {
+				return mapWalkErr(err)
+			}
+
+			for _, e := range entries {
+				if err := consumeItem(); err != nil {
+					return err
+				}
+				childRel := e.Name
+				if rel != "" {
+					childRel = rel + "/" + e.Name
+				}
+				absPath := filepath.Join(r.Root, filepath.FromSlash(childRel))
+
+				switch e.Type {
+				case security.EntryUnsupported:
+					return ErrInventoryParse
+				case security.EntryDirectory:
+					switch r.ResourceKind {
+					case ResourceSkills:
+						if depth >= maxSkillDepth {
+							return ErrInventoryBudget
+						}
+						if err := walk(childRel, depth+1); err != nil {
+							return err
+						}
+					case ResourceExtensions:
+						if depth == 0 {
+							if err := walk(childRel, 1); err != nil {
+								return err
+							}
+						}
+					case ResourcePrompts:
+						// Pi prompts only scan depth-0 regular .md files.
+					}
+				case security.EntryFile:
+					matched := false
+					switch r.ResourceKind {
+					case ResourceSkills:
+						matched = e.Name == "SKILL.md" || (depth == 0 && strings.HasSuffix(e.Name, ".md"))
+					case ResourcePrompts:
+						matched = depth == 0 && strings.HasSuffix(e.Name, ".md")
+					case ResourceExtensions:
+						if depth == 0 {
+							matched = strings.HasSuffix(e.Name, ".ts") || strings.HasSuffix(e.Name, ".js")
+						} else if depth == 1 {
+							matched = e.Name == "index.ts" || e.Name == "index.js"
+						}
+					}
+					if !matched {
+						continue
+					}
+					if !selection.AssetEnabled(r.Scope, r.ResourceKind, absPath, r.SelectorBaseDir, normAgent) {
+						continue
+					}
+					appendUniqueAsset(adapter.PlannedAsset{
+						Kind:     r.AssetKind,
+						RootDir:  r.Root,
+						RelPath:  childRel,
+						Scope:    scope,
+						Optional: false,
+					})
+				}
+			}
+			if hasMore {
+				return ErrInventoryBudget
+			}
+			return nil
+		}
+
+		if err := walk("", 0); err != nil {
+			return err
+		}
+		if err := root.Revalidate(); err != nil {
+			return mapWalkErr(err)
+		}
+		return nil
+
+	default:
+		return ErrInventoryParse
+	}
+}
+
+func checkAncestorsNoSymlink(path string) error {
+	cur := filepath.Dir(path)
+	for {
+		var st unix.Stat_t
+		err := unix.Fstatat(unix.AT_FDCWD, cur, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+				return ErrInventoryParse
+			}
+		} else if !errors.Is(err, unix.ENOENT) {
+			return ErrInventoryParse
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return nil
 }
 
 // IsSupportedGlobPattern validates that pattern uses only the minimatch subset

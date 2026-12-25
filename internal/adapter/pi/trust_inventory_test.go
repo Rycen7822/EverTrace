@@ -180,9 +180,23 @@ func TestPlanInventoryUntrustedSubdirShortCircuitsBeforeMalformedSettings(t *tes
 	writeFile0600(t, filepath.Join(untrustedSub, ".pi", "APPEND_SYSTEM.md"), []byte("blocked\n"))
 	writeFile0600(t, filepath.Join(untrustedSub, "CLAUDE.md"), []byte("allowed context doc\n"))
 
-	// Valid settings in trustedSub and inheritedSub.
+	// Valid settings in trustedSub and inheritedSub + concrete regular assets.
 	writeFile0600(t, filepath.Join(trustedSub, ".pi", "settings.json"), []byte(`{"skills":["custom-skills"]}`))
 	writeFile0600(t, filepath.Join(inheritedSub, ".pi", "settings.json"), []byte(`{"skills":["inherited-skills"]}`))
+
+	skillDoc := []byte("---\nname: sample\ndescription: sample skill\n---\nInstructions.\n")
+	writeFile0600(t, filepath.Join(trustedSub, ".pi", "skills", "deploy", "SKILL.md"), skillDoc)
+	writeFile0600(t, filepath.Join(trustedSub, ".pi", "custom-skills", "extra", "SKILL.md"), skillDoc)
+	writeFile0600(t, filepath.Join(trustedSub, ".pi", "prompts", "review.md"), []byte("review prompt\n"))
+	writeFile0600(t, filepath.Join(trustedSub, ".pi", "extensions", "helper", "index.ts"), []byte("export default {}\n"))
+	writeFile0600(t, filepath.Join(trustedSub, ".pi", "APPEND_SYSTEM.md"), []byte("trusted append\n"))
+	writeFile0600(t, filepath.Join(repo, ".pi", "skills", "ancestor-ignored", "SKILL.md"), skillDoc)
+	writeFile0600(t, filepath.Join(repo, ".agents", "skills", "repo-skill", "SKILL.md"), skillDoc)
+	writeFile0600(t, filepath.Join(trustedSub, ".agents", "skills", "sub-skill", "SKILL.md"), skillDoc)
+	writeFile0600(t, filepath.Join(inheritedSub, ".pi", "inherited-skills", "inh", "SKILL.md"), skillDoc)
+	writeFile0600(t, filepath.Join(agent, "prompts", "draft.md"), []byte("excluded by global settings\n"))
+	writeFile0600(t, filepath.Join(agent, "prompts", "keep.md"), []byte("kept prompt\n"))
+	writeFile0600(t, filepath.Join(agent, "extensions", "evertrace", "index.ts"), []byte("managed evertrace extension\n"))
 
 	a := pi.New()
 	ctx := context.Background()
@@ -231,7 +245,8 @@ func TestPlanInventoryUntrustedSubdirShortCircuitsBeforeMalformedSettings(t *tes
 
 	// Case 2: Trusted subdir (`cwd = repo/sub`, `repo = true`):
 	//   - Reads ONLY `<cwd>/.pi/settings.json` (never ancestor malformed `<repo>/.pi/settings.json`!)
-	//   - Includes `<cwd>/.pi/{skills,prompts,extensions,custom-skills,APPEND_SYSTEM.md}`
+	//   - Enumerates concrete regular files under `<cwd>/.pi/{skills,prompts,extensions,custom-skills}` (NEVER `RelPath: "."`!)
+	//   - Applies selector exclusions (`-prompts/draft.md`) and excludes managed EverTrace extension
 	//   - NEVER includes `<repo>/.pi/*`
 	//   - DOES walk ancestors `<repo>/.agents/skills` and `<cwd>/.agents/skills`.
 	trustedPlan, err := a.PlanInventory(ctx, adapter.InventoryPlanReq{
@@ -244,27 +259,43 @@ func TestPlanInventoryUntrustedSubdirShortCircuitsBeforeMalformedSettings(t *tes
 	if err != nil {
 		t.Fatalf("PlanInventory on trusted subdir failed (must ignore ancestor malformed repo/.pi/settings.json): %v", err)
 	}
-	var hasCustomSkills, hasSubAppend, hasRepoAgents, hasSubAgents bool
+	var hasDeploySkill, hasCustomSkills, hasSubPrompt, hasSubExt, hasSubAppend, hasRepoAgents, hasSubAgents, hasUserPrompt bool
 	for _, asset := range trustedPlan.Assets {
+		if asset.RelPath == "." {
+			t.Fatalf("PlanInventory MUST NOT emit directory stub RelPath=\".\": %+v", asset)
+		}
 		if strings.HasPrefix(asset.RootDir, filepath.Join(repo, ".pi")) {
 			t.Fatalf("trusted subdir plan must NOT scan ancestor repo/.pi: %+v", asset)
 		}
-		if asset.RootDir == filepath.Join(trustedSub, ".pi", "custom-skills") {
+		full := filepath.Join(asset.RootDir, asset.RelPath)
+		if full == filepath.Join(agent, "prompts", "draft.md") {
+			t.Fatalf("excluded global prompt draft.md must NOT be planned: %+v", asset)
+		}
+		if strings.Contains(full, filepath.Join(agent, "extensions", "evertrace")) {
+			t.Fatalf("managed evertrace extension must NOT be planned: %+v", asset)
+		}
+		switch {
+		case asset.Kind == adapter.AssetKindSkill && asset.RootDir == filepath.Join(trustedSub, ".pi", "skills") && asset.RelPath == "deploy/SKILL.md" && asset.Scope == "cwd":
+			hasDeploySkill = true
+		case asset.Kind == adapter.AssetKindSkill && asset.RootDir == filepath.Join(trustedSub, ".pi", "custom-skills") && asset.RelPath == "extra/SKILL.md" && asset.Scope == "cwd":
 			hasCustomSkills = true
-		}
-		if asset.RootDir == filepath.Join(trustedSub, ".pi") && asset.RelPath == "APPEND_SYSTEM.md" {
+		case asset.Kind == adapter.AssetKindPrompt && asset.RootDir == filepath.Join(trustedSub, ".pi", "prompts") && asset.RelPath == "review.md" && asset.Scope == "cwd":
+			hasSubPrompt = true
+		case asset.Kind == adapter.AssetKindExtension && asset.RootDir == filepath.Join(trustedSub, ".pi", "extensions") && asset.RelPath == "helper/index.ts" && asset.Scope == "cwd":
+			hasSubExt = true
+		case asset.RootDir == filepath.Join(trustedSub, ".pi") && asset.RelPath == "APPEND_SYSTEM.md":
 			hasSubAppend = true
-		}
-		if asset.RootDir == filepath.Join(repo, ".agents", "skills") {
+		case asset.Kind == adapter.AssetKindSkill && asset.RootDir == filepath.Join(repo, ".agents", "skills") && asset.RelPath == "repo-skill/SKILL.md" && asset.Scope == "repository":
 			hasRepoAgents = true
-		}
-		if asset.RootDir == filepath.Join(trustedSub, ".agents", "skills") {
+		case asset.Kind == adapter.AssetKindSkill && asset.RootDir == filepath.Join(trustedSub, ".agents", "skills") && asset.RelPath == "sub-skill/SKILL.md" && asset.Scope == "repository":
 			hasSubAgents = true
+		case asset.Kind == adapter.AssetKindPrompt && asset.RootDir == filepath.Join(agent, "prompts") && asset.RelPath == "keep.md" && asset.Scope == "global":
+			hasUserPrompt = true
 		}
 	}
-	if !hasCustomSkills || !hasSubAppend || !hasRepoAgents || !hasSubAgents {
-		t.Fatalf("missing expected trusted subdir assets: custom=%v append=%v repoAgents=%v subAgents=%v",
-			hasCustomSkills, hasSubAppend, hasRepoAgents, hasSubAgents)
+	if !hasDeploySkill || !hasCustomSkills || !hasSubPrompt || !hasSubExt || !hasSubAppend || !hasRepoAgents || !hasSubAgents || !hasUserPrompt {
+		t.Fatalf("missing expected trusted subdir assets: deploy=%v custom=%v prompt=%v ext=%v append=%v repoAgents=%v subAgents=%v userPrompt=%v",
+			hasDeploySkill, hasCustomSkills, hasSubPrompt, hasSubExt, hasSubAppend, hasRepoAgents, hasSubAgents, hasUserPrompt)
 	}
 
 	// Case 3: `null` ancestor inheritance (`repo = true`, `inheritedSub = null`) trusts inheritedSub!
@@ -280,12 +311,15 @@ func TestPlanInventoryUntrustedSubdirShortCircuitsBeforeMalformedSettings(t *tes
 	}
 	foundInheritedExtra := false
 	for _, asset := range inheritedPlan.Assets {
-		if asset.RootDir == filepath.Join(inheritedSub, ".pi", "inherited-skills") {
+		if asset.RelPath == "." {
+			t.Fatalf("inherited plan MUST NOT emit directory stub RelPath=\".\": %+v", asset)
+		}
+		if asset.RootDir == filepath.Join(inheritedSub, ".pi", "inherited-skills") && asset.RelPath == "inh/SKILL.md" {
 			foundInheritedExtra = true
 		}
 	}
 	if !foundInheritedExtra {
-		t.Fatalf("expected null-inherited subdir to load .pi/inherited-skills: %+v", inheritedPlan.Assets)
+		t.Fatalf("expected null-inherited subdir to load .pi/inherited-skills/inh/SKILL.md: %+v", inheritedPlan.Assets)
 	}
 
 	// Case 4: DynamicCLIFlag fails closed (SelectionsObserved = false).
@@ -355,6 +389,42 @@ func TestPlanInventoryUntrustedSubdirShortCircuitsBeforeMalformedSettings(t *tes
 		Cwd:           soloNullRepo,
 	}, nil); err != nil || len(absentPlan.Warnings) == 0 {
 		t.Fatalf("absent trust.json must short-circuit before malformed settings.json: plan=%+v err=%v", absentPlan, err)
+	}
+
+	// Case 7: Confined no-follow walk fails closed on symlinks inside allowed roots and on >6 skill depth.
+	symRepo := filepath.Join(tmp, "sym-repo")
+	mkdirMode0700(t, symRepo)
+	symTrustJSON, _ := json.Marshal(map[string]any{symRepo: true})
+	writeFile0600(t, filepath.Join(agent, "trust.json"), symTrustJSON)
+	outside := filepath.Join(tmp, "outside-secret.md")
+	writeFile0600(t, outside, skillDoc)
+	mkdirMode0700(t, filepath.Join(symRepo, ".pi", "skills", "escaped"))
+	if err := os.Symlink(outside, filepath.Join(symRepo, ".pi", "skills", "escaped", "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.PlanInventory(ctx, adapter.InventoryPlanReq{
+		HostKind:      adapter.HostPi,
+		HomeDir:       home,
+		HostConfigDir: agent,
+		WorktreeRoot:  symRepo,
+		Cwd:           symRepo,
+	}, nil); !errors.Is(err, pi.ErrInventoryParse) {
+		t.Fatalf("expected ErrInventoryParse for symlinked SKILL.md, got %v", err)
+	}
+
+	deepRepo := filepath.Join(tmp, "deep-repo")
+	mkdirMode0700(t, deepRepo)
+	deepTrustJSON, _ := json.Marshal(map[string]any{deepRepo: true})
+	writeFile0600(t, filepath.Join(agent, "trust.json"), deepTrustJSON)
+	writeFile0600(t, filepath.Join(deepRepo, ".pi", "skills", "a", "b", "c", "d", "e", "f", "g", "SKILL.md"), skillDoc)
+	if _, err := a.PlanInventory(ctx, adapter.InventoryPlanReq{
+		HostKind:      adapter.HostPi,
+		HomeDir:       home,
+		HostConfigDir: agent,
+		WorktreeRoot:  deepRepo,
+		Cwd:           deepRepo,
+	}, nil); !errors.Is(err, pi.ErrInventoryBudget) {
+		t.Fatalf("expected ErrInventoryBudget for skill depth > 6, got %v", err)
 	}
 }
 

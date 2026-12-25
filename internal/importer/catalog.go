@@ -10,6 +10,7 @@ import (
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/adapter/agy"
+	"evertrace/internal/model"
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
 	"evertrace/internal/store"
@@ -413,9 +414,12 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 	}
 	if disc.Untrusted {
 		if disc.RevokeRepoID != nil {
-			_ = c.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-				return markRepoTrustRevokedTx(tx, *disc.RevokeRepoID, c.deps.nowUS())
-			})
+			nowUS := c.deps.nowUS()
+			if err := c.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+				return markRepoTrustRevokedTx(tx, *disc.RevokeRepoID, nowUS)
+			}); err == nil {
+				markRepoTrustRevokedInView(view, *disc.RevokeRepoID, nowUS)
+			}
 		}
 		if err := c.persistPassiveSession(ctx, cand, oldSess, loc.RootDir, BodyStateBlockedUntrusted, "untrusted", view, &disc); err != nil {
 			return ObserveSourceResult{}, err
@@ -1139,6 +1143,13 @@ func (c *CatalogService) applyCatalogUpdate(
 		return nil, false, false, err
 	}
 
+	if disc.Untrusted && disc.RevokeRepoID != nil {
+		markRepoTrustRevokedInView(view, *disc.RevokeRepoID, nowUS)
+	}
+	if disc.Resolution != nil {
+		applyResolutionToView(view, *disc.Resolution)
+	}
+
 	return &sess, queued, restored, nil
 }
 
@@ -1619,4 +1630,50 @@ func sessionSourceFingerprint(id security.FileIdentity) string {
 
 func sessionSourceRevision(id security.FileIdentity) string {
 	return agy.SessionSourceRevision(id)
+}
+
+func applyResolutionToView(view *repo.RepositoryCurrentView, res repo.RepositoryResolution) {
+	if view == nil {
+		return
+	}
+	if view.Repositories == nil {
+		view.Repositories = make(map[model.RepositoryID]repo.RepositoryInstance)
+	}
+	if view.Worktrees == nil {
+		view.Worktrees = make(map[model.WorktreeID]repo.WorktreeInstance)
+	}
+	if view.Snapshots == nil {
+		view.Snapshots = make(map[model.WorktreeSnapshotID]repo.WorktreeSnapshot)
+	}
+	for _, r := range res.Repositories {
+		view.Repositories[r.RepositoryID] = r
+	}
+	for _, w := range res.Worktrees {
+		view.Worktrees[w.WorktreeInstanceID] = w
+	}
+	for _, s := range res.Snapshots {
+		view.Snapshots[s.WorktreeSnapshotID] = s
+	}
+	view.Frontier++
+}
+
+func markRepoTrustRevokedInView(view *repo.RepositoryCurrentView, repoID string, recordedAtUS int64) {
+	if view == nil || repoID == "" {
+		return
+	}
+	id := model.RepositoryID(repoID)
+	inst, ok := view.Repositories[id]
+	if !ok {
+		return
+	}
+	var capState repo.RepositoryCapabilityState
+	if inst.CapabilityState != nil {
+		capState = *inst.CapabilityState
+	}
+	capState.TrustRevoked = true
+	inst.CapabilityState = &capState
+	if recordedAtUS > 0 {
+		inst.RecordedAtUs = recordedAtUS
+	}
+	view.Repositories[id] = inst
 }
