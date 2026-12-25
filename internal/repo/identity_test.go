@@ -401,6 +401,108 @@ func TestReinitSameInodeCreatesNewRepositoryWithDerivedFrom(t *testing.T) {
 	}
 }
 
+func TestUnbornRepositoryFirstCommitAdvancesSameRepositoryWithoutSplit(t *testing.T) {
+	base := makePrivateTempDir(t)
+	repoDir := filepath.Join(base, "unborn-repo")
+	if err := os.Mkdir(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "init", "-q", "--initial-branch=main")
+
+	ctx := context.Background()
+	lim := DefaultProbeLimits()
+	view := NewRepositoryCurrentView()
+
+	// Step 1: Probe unborn repo (0 commits) -> creates repo_1 with HeadOid == nil.
+	evUnborn, err := ProbeRepository(ctx, repoDir, HostTrustTrusted, []string{"probe:unborn"}, 100, lim, nil, nil)
+	if err != nil || evUnborn.UnavailableReason != nil || evUnborn.HeadOid != nil {
+		t.Fatalf("probe unborn failed: %+v, err=%v", evUnborn, err)
+	}
+	resUnborn, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evUnborn})
+	if err != nil || resUnborn.Kind != ResolutionCreate || len(resUnborn.Repositories) != 1 {
+		t.Fatalf("resolve unborn failed: kind=%s repos=%d err=%v", resUnborn.Kind, len(resUnborn.Repositories), err)
+	}
+	applyResolutionToView(view, resUnborn)
+	repoID := resUnborn.Repositories[0].RepositoryID
+	wtID := resUnborn.Worktrees[0].WorktreeInstanceID
+
+	// Step 2: Make the repository's very first commit.
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("first\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-q", "-m", "initial")
+	c1 := runGit(t, repoDir, "rev-parse", "HEAD")
+
+	evFirst, err := ProbeRepository(
+		ctx, repoDir, HostTrustTrusted, []string{"probe:first-commit"},
+		200, lim, view.KnownAdminPaths(), view.KnownHeadOids(),
+	)
+	if err != nil || evFirst.UnavailableReason != nil || evFirst.HeadOid == nil {
+		t.Fatalf("probe first commit failed: %+v, err=%v", evFirst, err)
+	}
+
+	// Incomplete history on an apparently unborn repo must still fail closed as Ambiguous.
+	resIncomplete, err := ResolveRepositoryWithIncompleteHistory(
+		RepositoryResolveInput{View: view, Evidence: &evFirst},
+		map[model.RepositoryID]struct{}{repoID: {}},
+	)
+	if err != nil || resIncomplete.Kind != ResolutionAmbiguous {
+		t.Fatalf("expected Ambiguous when unborn repo history is incomplete, got kind=%s err=%v", resIncomplete.Kind, err)
+	}
+
+	// Normal resolution MUST advance repo_1 via TransitionHeadAdvanced, NEVER minting a duplicate repo!
+	resFirst, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evFirst})
+	if err != nil {
+		t.Fatalf("resolve first commit failed: %v", err)
+	}
+	if resFirst.Kind != ResolutionSuccessor {
+		t.Fatalf("expected ResolutionSuccessor on first commit, got %s (repos=%+v)", resFirst.Kind, resFirst.Repositories)
+	}
+	if len(resFirst.Repositories) != 0 {
+		t.Fatalf("first commit on unborn repo must not create/split repository: %+v", resFirst.Repositories)
+	}
+	if len(resFirst.Worktrees) != 1 || resFirst.Worktrees[0].WorktreeInstanceID != wtID ||
+		resFirst.Worktrees[0].RepositoryInstanceID != repoID || resFirst.Worktrees[0].WorktreeRevision != 2 {
+		t.Fatalf("expected existing worktree to advance to rev 2 on %s, got %+v", repoID, resFirst.Worktrees)
+	}
+	if len(resFirst.Snapshots) != 1 || resFirst.Snapshots[0].HeadOid == nil || *resFirst.Snapshots[0].HeadOid != c1 {
+		t.Fatalf("expected snapshot with HeadOid=%s, got %+v", c1, resFirst.Snapshots)
+	}
+	var sawHeadAdvanced bool
+	for _, tr := range resFirst.Transitions {
+		if tr.Kind == TransitionHeadAdvanced && tr.FromWorktreeInstanceID == wtID && tr.ToWorktreeInstanceID == wtID {
+			sawHeadAdvanced = true
+		}
+	}
+	if !sawHeadAdvanced {
+		t.Fatalf("expected TransitionHeadAdvanced on first commit, got %+v", resFirst.Transitions)
+	}
+	applyResolutionToView(view, resFirst)
+	if len(view.Repositories) != 1 {
+		t.Fatalf("expected exactly 1 repository in view after first commit, got %d", len(view.Repositories))
+	}
+
+	// Step 3: Subsequent second commit continues advancing the same repository cleanly.
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("second\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-q", "-m", "second")
+	evSecond, err := ProbeRepository(
+		ctx, repoDir, HostTrustTrusted, []string{"probe:second-commit"},
+		300, lim, view.KnownAdminPaths(), view.KnownHeadOids(),
+	)
+	if err != nil || evSecond.UnavailableReason != nil {
+		t.Fatalf("probe second commit failed: %+v, err=%v", evSecond, err)
+	}
+	resSecond, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evSecond})
+	if err != nil || resSecond.Kind != ResolutionSuccessor || len(resSecond.Repositories) != 0 {
+		t.Fatalf("resolve second commit failed: kind=%s repos=%d err=%v",
+			resSecond.Kind, len(resSecond.Repositories), err)
+	}
+}
+
 func TestWorktreeMissingRepairAndPositiveEvidenceRemoval(t *testing.T) {
 	base := makePrivateTempDir(t)
 	mainDir := filepath.Join(base, "main")

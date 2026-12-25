@@ -383,6 +383,9 @@ func resolveEstablished(
 	if complete {
 		for _, r := range identityMatches {
 			_, isIncomplete := incompleteHistory[r.RepositoryID]
+			if isIncomplete && len(knownRepositoryHeads(view, r.RepositoryID)) == 0 {
+				continue
+			}
 			if (ev.HeadOid != nil || !isIncomplete) && candidateContinuityPositive(input, r) {
 				positive = append(positive, r)
 			}
@@ -456,17 +459,22 @@ func candidateContinuityPositive(input RepositoryResolveInput, repository Reposi
 				return true
 			}
 		}
-		return false
+		// Existing unborn repo (zero known heads) advances on its very first commit.
+		return len(knownHeads) == 0 && hasUnbornWorktreeSnapshot(input.View, repository.RepositoryID)
 	}
 	// Unborn repo matches ONLY an existing unborn repo with zero known heads.
 	if len(ev.RefTips) > 0 || len(knownHeads) > 0 {
 		return false
 	}
-	for _, wt := range input.View.Worktrees {
-		if wt.RepositoryInstanceID != repository.RepositoryID || wt.CurrentSnapshotID == nil {
+	return hasUnbornWorktreeSnapshot(input.View, repository.RepositoryID)
+}
+
+func hasUnbornWorktreeSnapshot(view *RepositoryCurrentView, repoID model.RepositoryID) bool {
+	for _, wt := range view.Worktrees {
+		if wt.RepositoryInstanceID != repoID || wt.CurrentSnapshotID == nil {
 			continue
 		}
-		if snap, ok := input.View.Snapshots[*wt.CurrentSnapshotID]; ok && snap.HeadOid == nil {
+		if snap, ok := view.Snapshots[*wt.CurrentSnapshotID]; ok && snap.HeadOid == nil {
 			return true
 		}
 	}
