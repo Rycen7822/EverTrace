@@ -331,6 +331,15 @@ func collectCodeEvolutionChain(
 	if queryLower == "" || limit <= 0 || rx == nil {
 		return nil, nil
 	}
+	if authorizer != nil && repoID != nil {
+		blocked, bErr := authorizer.BlockedRepositories(ctx, rx, []model.RepositoryID{*repoID})
+		if bErr != nil {
+			return nil, bErr
+		}
+		if _, isBlocked := blocked[*repoID]; isBlocked {
+			return nil, nil
+		}
+	}
 
 	type rawStep struct {
 		eventTimeUS int64
