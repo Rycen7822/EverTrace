@@ -20,6 +20,7 @@ import (
 
 	"evertrace/internal/buildinfo"
 	"evertrace/internal/hostwire"
+	"evertrace/internal/hostwire/agy"
 	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/pi"
 	"evertrace/internal/ipc"
@@ -1858,5 +1859,249 @@ func TestRecoveryBarrierLocatorTargetPathExtraction(t *testing.T) {
 		locs[3].TargetPaths[0] != repoA || locs[3].TargetPaths[1] != repoB {
 		t.Errorf("locs[3] multi = (TargetPath=%q, TargetPaths=%v), want (%q, [%q, %q])",
 			locs[3].TargetPath, locs[3].TargetPaths, repoA, repoA, repoB)
+	}
+}
+
+func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
+	activeDir := filepath.Join(shortTempDir(t), "active-data")
+	disabledDir := filepath.Join(shortTempDir(t), "disabled-data")
+	for _, d := range []string{activeDir, disabledDir} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	activeSnap := buildTestSnapshot(t, activeDir, 1, testManifestID, hostwire.RecoveryGateActive, hostwire.RecallCueGateDisabled, 500)
+	activeSnapPath := hostwire.SnapshotPath(activeDir)
+	if err := activeSnap.Publish(activeSnapPath); err != nil {
+		t.Fatal(err)
+	}
+	disabledSnap := buildTestSnapshot(t, disabledDir, 1, testManifestID, hostwire.RecoveryGateDisabled, hostwire.RecallCueGateDisabled, 500)
+	disabledSnapPath := hostwire.SnapshotPath(disabledDir)
+	if err := disabledSnap.Publish(disabledSnapPath); err != nil {
+		t.Fatal(err)
+	}
+
+	bigPad := strings.Repeat("A", codex.MaxCaptureHookInput+512*1024)
+
+	// 1. Oversized AGY PostToolUse with >1 MiB toolCall BEFORE hookEventName/result -> MUST emit {}.
+	postLateToolCall := fmt.Sprintf(
+		`{"toolCall":{"id":"call_post","name":"write_file","args":{"Path":"/work/a.go","Content":%q}},`+
+			`"hookEventName":"PostToolUse","result":"ok","conversationId":%q,"cwd":"/work"}`,
+		bigPad, testConvID,
+	)
+	for _, tc := range []struct {
+		name     string
+		snapPath string
+	}{
+		{"active", activeSnapPath},
+		{"disabled", disabledSnapPath},
+	} {
+		if o, e := invokeHookBinary(t, tc.snapPath, []byte(postLateToolCall)); e != "" || o != `{}` {
+			t.Fatalf("oversized AGY PostToolUse late keys (%s) got out=%q err=%q, want {}", tc.name, o, e)
+		}
+	}
+
+	// Also cover >1 MiB leading result and >1 MiB leading error before hookEventName on PostToolUse.
+	postLateResult := fmt.Sprintf(
+		`{"result":%q,"toolCall":{"id":"c2","name":"write_file","args":{}},"hookEventName":"PostToolUse","conversationId":%q,"cwd":"/work"}`,
+		bigPad, testConvID,
+	)
+	if o, e := invokeHookBinary(t, activeSnapPath, []byte(postLateResult)); e != "" || o != `{}` {
+		t.Fatalf("oversized AGY PostToolUse leading result got out=%q err=%q, want {}", o, e)
+	}
+	postLateError := fmt.Sprintf(
+		`{"error":%q,"toolCall":{"id":"c3","name":"write_file","args":{}},"hookEventName":"PostToolUse","conversationId":%q,"cwd":"/work"}`,
+		bigPad, testConvID,
+	)
+	if o, e := invokeHookBinary(t, activeSnapPath, []byte(postLateError)); e != "" || o != `{}` {
+		t.Fatalf("oversized AGY PostToolUse leading error got out=%q err=%q, want {}", o, e)
+	}
+
+	// 2. Oversized AGY Stop with >1 MiB lastUserInput BEFORE hookEventName -> MUST emit {"decision":""}.
+	stopLate := fmt.Sprintf(
+		`{"lastUserInput":%q,"hookEventName":"Stop","conversationId":%q,"cwd":"/work"}`,
+		bigPad, testConvID,
+	)
+	for _, tc := range []struct {
+		name     string
+		snapPath string
+	}{
+		{"active", activeSnapPath},
+		{"disabled", disabledSnapPath},
+	} {
+		if o, e := invokeHookBinary(t, tc.snapPath, []byte(stopLate)); e != "" || o != `{"decision":""}` {
+			t.Fatalf("oversized AGY Stop late keys (%s) got out=%q err=%q, want {\"decision\":\"\"}", tc.name, o, e)
+		}
+	}
+
+	// 3. Oversized AGY PreToolUse / Stop / PostToolUse with >1 MiB non-marker leading field (+ invalid cwd)
+	// before hookEventName/toolCall MUST follow exact AGY JSON contract (never fall through to empty stdout).
+	preLeadingCustom := fmt.Sprintf(
+		`{"padding":%q,"cwd":null,"hookEventName":"PreToolUse","conversationId":%q,`+
+			`"toolCall":{"id":"call_pre","name":"write_file","args":{"Path":"/work/a.go"}}}`,
+		bigPad, testConvID,
+	)
+	if o, e := invokeHookBinary(t, activeSnapPath, []byte(preLeadingCustom)); e != "" ||
+		!strings.Contains(o, `"decision":"deny"`) || !strings.Contains(o, agy.OversizedDenyReason) {
+		t.Fatalf("oversized AGY PreToolUse leading field (active) got out=%q err=%q, want deny", o, e)
+	}
+	if o, e := invokeHookBinary(t, disabledSnapPath, []byte(preLeadingCustom)); e != "" || o != `{"decision":"allow"}` {
+		t.Fatalf("oversized AGY PreToolUse leading field (disabled) got out=%q err=%q, want allow", o, e)
+	}
+
+	stopLeadingCustom := fmt.Sprintf(
+		`{"padding":%q,"cwd":null,"hookEventName":"Stop","conversationId":%q}`,
+		bigPad, testConvID,
+	)
+	if o, e := invokeHookBinary(t, activeSnapPath, []byte(stopLeadingCustom)); e != "" || o != `{"decision":""}` {
+		t.Fatalf("oversized AGY Stop leading field got out=%q err=%q, want {\"decision\":\"\"}", o, e)
+	}
+
+	postLeadingCustom := fmt.Sprintf(
+		`{"padding":%q,"hookEventName":"PostToolUse","conversationId":%q,"toolCall":{"id":"c4","name":"write_file","args":{}},"result":"ok"}`,
+		bigPad, testConvID,
+	)
+	if o, e := invokeHookBinary(t, activeSnapPath, []byte(postLeadingCustom)); e != "" || o != `{}` {
+		t.Fatalf("oversized AGY PostToolUse leading field got out=%q err=%q, want {}", o, e)
+	}
+
+	// 4. Oversized Codex payload with >1 MiB leading non-marker field BEFORE all native snake_case keys
+	// proves the single-pass stream never double-consumes stdin tail.
+	codexLeadingPad := fmt.Sprintf(
+		`{"padding":%q,"tool_input":{"action":"add","workspace":"@active","input":"x"},`+
+			`"tool_name":%q,"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":"sess-single-pass"}`,
+		bigPad, codex.EvertraceToolName,
+	)
+	if o, e := invokeHookBinary(t, disabledSnapPath, []byte(codexLeadingPad)); e != "" ||
+		!strings.Contains(o, `"permissionDecision":"deny"`) || !strings.Contains(o, denyReasonOversizedMCP) {
+		t.Fatalf("oversized Codex leading padding must deny without double-consuming tail, got out=%q err=%q", o, e)
+	}
+
+	// 5. 100 MiB AGY streaming payloads MUST cap reads at MaxOversizedScanBytes in O(1) memory.
+	for _, tc := range []struct {
+		name           string
+		snapPath       string
+		prefix         string
+		suffix         string
+		wantOut        string
+		wantExactMatch bool
+	}{
+		{
+			name:     "100MiB_agy_toolCall_active_deny",
+			snapPath: activeSnapPath,
+			prefix:   `{"toolCall":{"id":"c1","name":"write_file","args":{"Content":"`,
+			suffix:   `"}},"hookEventName":"PreToolUse"}`,
+			wantOut:  `"decision":"deny"`,
+		},
+		{
+			name:           "100MiB_agy_toolCall_disabled_allow",
+			snapPath:       disabledSnapPath,
+			prefix:         `{"toolCall":{"id":"c1","name":"write_file","args":{"Content":"`,
+			suffix:         `"}},"hookEventName":"PreToolUse"}`,
+			wantOut:        `{"decision":"allow"}`,
+			wantExactMatch: true,
+		},
+		{
+			name:           "100MiB_agy_stop_executionNum_prefix",
+			snapPath:       activeSnapPath,
+			prefix:         `{"executionNum":2,"lastUserInput":"`,
+			suffix:         `","hookEventName":"Stop"}`,
+			wantOut:        `{"decision":""}`,
+			wantExactMatch: true,
+		},
+		{
+			name:           "100MiB_agy_postToolUse_prefix",
+			snapPath:       activeSnapPath,
+			prefix:         `{"hookEventName":"PostToolUse","toolCall":{"id":"c1","name":"write_file","args":{"Content":"`,
+			suffix:         `"}},"result":"ok"}`,
+			wantOut:        `{}`,
+			wantExactMatch: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hugeBody := &zeroAllocRepeatReader{b: 'X', remaining: 100 << 20}
+			stdin := io.MultiReader(strings.NewReader(tc.prefix), hugeBody, strings.NewReader(tc.suffix))
+			var outBuf bytes.Buffer
+			if err := runHook([]string{"--runtime-snapshot", tc.snapPath}, stdin, passthroughWriter{&outBuf}); err != nil {
+				t.Fatalf("runHook(%s) returned error: %v", tc.name, err)
+			}
+			if tc.wantExactMatch {
+				if outBuf.String() != tc.wantOut {
+					t.Fatalf("runHook(%s) out=%q, want %q", tc.name, outBuf.String(), tc.wantOut)
+				}
+			} else if !strings.Contains(outBuf.String(), tc.wantOut) {
+				t.Fatalf("runHook(%s) out=%q, want substring %q", tc.name, outBuf.String(), tc.wantOut)
+			}
+			if hugeBody.readTotal > codex.MaxOversizedScanBytes {
+				t.Fatalf("runHook(%s) read %d bytes, exceeding cap %d", tc.name, hugeBody.readTotal, codex.MaxOversizedScanBytes)
+			}
+		})
+	}
+}
+
+func TestPiSessionStartForkSetsFreshCwd(t *testing.T) {
+	dataDir := filepath.Join(shortTempDir(t), "data")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		observed []ipc.ObserveSessionSourceCommand
+	)
+	startMockHookDaemon(t, dataDir, ipc.Handlers{
+		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+			if cmd.Kind != ipc.CommandObserveSessionSource || cmd.ObserveSessionSource == nil {
+				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
+			}
+			mu.Lock()
+			observed = append(observed, *cmd.ObserveSessionSource)
+			mu.Unlock()
+			return ipc.Response{
+				Kind:                  ipc.ResponseSessionSourceObserved,
+				SessionSourceObserved: &ipc.SessionSourceObservedResponse{Changed: true},
+			}, nil
+		},
+	})
+
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, hostwire.RecoveryGateDisabled, hostwire.RecallCueGateDisabled, 500)
+	snapPath := hostwire.SnapshotPath(dataDir)
+	if err := snap.Publish(snapPath); err != nil {
+		t.Fatal(err)
+	}
+
+	cwd := "/workspace/pi-fork-repo"
+	trFork := "/tmp/pi-sessions/fork-1.jsonl"
+	trResume := "/tmp/pi-sessions/resume-1.jsonl"
+
+	forkPayload := mustJSON(t, map[string]any{
+		"host_kind": "pi", "hook_event_name": "SessionStart", "source": "fork",
+		"session_id": "pi-fork-sess", "cwd": cwd, "model": "claude",
+		"permission_mode": "default", "transcript_path": trFork,
+	})
+	if o, e := invokeHookBinary(t, snapPath, forkPayload); o != "" || e != "" {
+		t.Fatalf("Pi SessionStart fork out=%q err=%q", o, e)
+	}
+
+	resumePayload := mustJSON(t, map[string]any{
+		"host_kind": "pi", "hook_event_name": "SessionStart", "source": "resume",
+		"session_id": "pi-resume-sess", "cwd": cwd, "model": "claude",
+		"permission_mode": "default", "transcript_path": trResume,
+	})
+	if o, e := invokeHookBinary(t, snapPath, resumePayload); o != "" || e != "" {
+		t.Fatalf("Pi SessionStart resume out=%q err=%q", o, e)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observed) != 2 {
+		t.Fatalf("expected 2 ObserveSessionSource calls, got %d: %+v", len(observed), observed)
+	}
+	if observed[0].SessionID != "pi-fork-sess" || observed[0].FreshSessionCwd == nil || *observed[0].FreshSessionCwd != cwd {
+		t.Fatalf("Pi SessionStart fork FreshSessionCwd = %v, want %q", observed[0].FreshSessionCwd, cwd)
+	}
+	if observed[1].SessionID != "pi-resume-sess" || observed[1].FreshSessionCwd != nil {
+		t.Fatalf("Pi SessionStart resume FreshSessionCwd = %v, want nil", observed[1].FreshSessionCwd)
 	}
 }

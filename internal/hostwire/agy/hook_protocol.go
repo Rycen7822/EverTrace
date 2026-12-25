@@ -500,98 +500,185 @@ func ParseHookInput(data []byte) (*HookEvent, error) {
 	}
 }
 
-// DetectEventName performs a zero-DOM top-level JSON scan to identify an AGY
-// camelCase event even on oversized/truncated or field-invalid payloads,
-// ignoring nested `"hookEventName"` keys inside Pi/Codex payloads.
-func DetectEventName(data []byte, oversized bool) (string, bool) {
-	scan := scanTopLevelAgyFields(data)
-	if scan.hasHookEventName {
-		return canonicalEventName(scan.hookEventName), true
-	}
-	if scan.hasToolCallObj &&
-		(scan.hasAgyMarker || scan.hasHookEventKey || (oversized && !scan.hasForeignSnake)) {
-		if scan.hasResult {
-			return "PostToolUse", true
-		}
-		return "PreToolUse", true
-	}
-	if scan.hasHookEventKey ||
-		(scan.hasConversationID && scan.hasArtifactDir) ||
-		(oversized && scan.hasAgyMarker) {
-		return "Unknown", true
-	}
-	return "", false
-}
+const maxHookEventNameRaw = 128
 
-type topLevelAgyScan struct {
+// TopLevelEventProbe incrementally accumulates top-level AGY camelCase markers
+// from a streaming JSON object scan (jsonscan.ScanTopLevelObjectStream).
+type TopLevelEventProbe struct {
 	hasForeignSnake   bool
 	hasHookEventKey   bool
 	hasHookEventName  bool
+	hookEventConflict bool
+	sawPreToolUse     bool
 	hookEventName     string
 	hasToolCallObj    bool
 	hasResult         bool
+	hasError          bool
+	hasStopMarker     bool
 	hasAgyMarker      bool
 	hasConversationID bool
 	hasArtifactDir    bool
 }
 
-func scanTopLevelAgyFields(data []byte) topLevelAgyScan {
-	var scan topLevelAgyScan
-	jsonscan.ScanTopLevelObject(data, func(keySpan jsonscan.RawStr, buf []byte, pos *int) jsonscan.FieldStep {
-		key, ok := jsonscan.DecodeString(buf, keySpan)
+// ScanField inspects one top-level JSON field from stream. If the key is an
+// AGY-specific field (or result/error), ScanField consumes/skips its value and
+// returns (step, true). For foreign snake_case keys it records the foreign
+// marker without consuming the value and returns (StepContinue, false) so a
+// combined scanner can still read native Codex/Pi fields in the same pass.
+func (p *TopLevelEventProbe) ScanField(
+	key string,
+	keyTooLong bool,
+	stream *jsonscan.TopLevelStream,
+) (jsonscan.FieldStep, bool) {
+	if keyTooLong {
+		return jsonscan.StepContinue, false
+	}
+	switch key {
+	case "hook_event_name", "event_kind", "tool_name", "tool_input", "session_id":
+		p.hasForeignSnake = true
+		return jsonscan.StepContinue, false
+	case "hookEventName":
+		p.hasHookEventKey = true
+		c, ok := stream.PeekByte()
 		if !ok {
-			if *pos >= len(buf) {
-				return jsonscan.StepStop
-			}
-			return jsonscan.StepAbort
+			return jsonscan.StepStop, true
 		}
-		switch key {
-		case "hook_event_name", "event_kind", "tool_name", "tool_input", "session_id":
-			scan.hasForeignSnake = true
-			return jsonscan.SkipFieldValue(buf, pos)
-		case "hookEventName":
-			scan.hasHookEventKey = true
-			if *pos < len(buf) && buf[*pos] == '"' {
-				span, ok := jsonscan.ScanJSONString(buf, pos)
-				if !ok {
-					if *pos >= len(buf) {
-						return jsonscan.StepStop
-					}
-					return jsonscan.StepAbort
-				}
-				decoded, ok := jsonscan.DecodeString(buf, span)
-				if !ok {
-					return jsonscan.StepAbort
-				}
-				scan.hookEventName = decoded
-				scan.hasHookEventName = true
-				return jsonscan.StepContinue
+		if c == '"' {
+			val, st := stream.ReadOptString(maxHookEventNameRaw)
+			switch st {
+			case jsonscan.StreamFieldTruncated:
+				return jsonscan.StepStop, true
+			case jsonscan.StreamFieldTooLong:
+				p.recordHookEventName("")
+				return jsonscan.StepContinue, true
+			case jsonscan.StreamFieldString:
+				p.recordHookEventName(val)
+				return jsonscan.StepContinue, true
+			default:
+				return jsonscan.StepAbort, true
 			}
-			return jsonscan.SkipFieldValue(buf, pos)
-		case "toolCall":
-			if *pos < len(buf) && buf[*pos] == '{' {
-				scan.hasToolCallObj = true
-			}
-			return jsonscan.SkipFieldValue(buf, pos)
-		case "result":
-			scan.hasResult = true
-			return jsonscan.SkipFieldValue(buf, pos)
-		case "conversationId":
-			scan.hasAgyMarker = true
-			scan.hasConversationID = true
-			return jsonscan.SkipFieldValue(buf, pos)
-		case "artifactDirectoryPath":
-			scan.hasAgyMarker = true
-			scan.hasArtifactDir = true
-			return jsonscan.SkipFieldValue(buf, pos)
-		case "workspacePaths", "transcriptPath", "lastUserInput", "stepIdx", "invocationNum", "executionNum":
-			scan.hasAgyMarker = true
-			return jsonscan.SkipFieldValue(buf, pos)
-		default:
-			return jsonscan.SkipFieldValue(buf, pos)
 		}
-	})
-	return scan
+		if p.hasHookEventName {
+			p.hookEventConflict = true
+		}
+		return stream.SkipFieldValue(), true
+	case "toolCall":
+		c, ok := stream.PeekByte()
+		if !ok {
+			return jsonscan.StepStop, true
+		}
+		if c == '{' {
+			p.hasToolCallObj = true
+		}
+		return stream.SkipFieldValue(), true
+	case "result":
+		p.hasResult = true
+		return stream.SkipFieldValue(), true
+	case "error":
+		p.hasError = true
+		return stream.SkipFieldValue(), true
+	case "conversationId":
+		p.hasAgyMarker = true
+		p.hasConversationID = true
+		return stream.SkipFieldValue(), true
+	case "artifactDirectoryPath":
+		p.hasAgyMarker = true
+		p.hasArtifactDir = true
+		return stream.SkipFieldValue(), true
+	case "executionNum", "terminationReason", "fullyIdle", "continuationActive":
+		p.hasAgyMarker = true
+		p.hasStopMarker = true
+		return stream.SkipFieldValue(), true
+	case "workspacePaths", "transcriptPath", "lastUserInput", "stepIdx",
+		"invocationNum", "initialNumSteps", "finalNumSteps",
+		"rootConversationId", "modelName":
+		p.hasAgyMarker = true
+		return stream.SkipFieldValue(), true
+	default:
+		return jsonscan.StepContinue, false
+	}
+}
+
+func (p *TopLevelEventProbe) recordHookEventName(val string) {
+	if val == string(EventPreToolUse) {
+		p.sawPreToolUse = true
+	}
+	if p.hasHookEventName && p.hookEventName != val {
+		p.hookEventConflict = true
+	}
+	p.hookEventName = val
+	p.hasHookEventName = true
+}
+
+// ConsumeField scans one top-level JSON field for standalone AGY streaming
+// scans, skipping any value not consumed by ScanField in O(1) memory.
+func (p *TopLevelEventProbe) ConsumeField(
+	key string,
+	keyTooLong bool,
+	stream *jsonscan.TopLevelStream,
+) jsonscan.FieldStep {
+	if step, consumed := p.ScanField(key, keyTooLong, stream); consumed {
+		return step
+	}
+	return stream.SkipFieldValue()
+}
+
+// EventName resolves the canonical AGY event name from accumulated top-level
+// markers, returning ("", false) when the payload is not an AGY envelope.
+func (p *TopLevelEventProbe) EventName(oversized bool) (string, bool) {
+	if p.hasHookEventName {
+		if p.hookEventConflict {
+			if p.sawPreToolUse {
+				return "PreToolUse", true
+			}
+			return "Unknown", true
+		}
+		return canonicalEventName(p.hookEventName), true
+	}
+	if p.hasForeignSnake {
+		return "", false
+	}
+	if p.hasToolCallObj && (p.hasAgyMarker || p.hasHookEventKey || oversized) {
+		if p.hasResult || p.hasError {
+			return "PostToolUse", true
+		}
+		return "PreToolUse", true
+	}
+	if p.hasStopMarker && (p.hasHookEventKey || p.hasConversationID || oversized) {
+		return "Stop", true
+	}
+	if p.hasHookEventKey ||
+		(p.hasConversationID && p.hasArtifactDir) ||
+		(oversized && p.hasAgyMarker) {
+		return "Unknown", true
+	}
+	return "", false
+}
+
+// RenderFallbackOutput renders the contract-valid AGY fallback stdout JSON for
+// the probed event, or (nil, false) when the probed payload is not AGY.
+func (p *TopLevelEventProbe) RenderFallbackOutput(recoveryActive bool, oversized bool) ([]byte, bool) {
+	eventName, ok := p.EventName(oversized)
+	if !ok {
+		return nil, false
+	}
+	return renderFallbackOutputForEvent(recoveryActive, eventName, oversized)
+}
+
+// DetectEventNameReader streams top-level JSON keys from r (bounded by
+// maxBytes when > 0) in O(1) memory to identify an AGY camelCase event even on
+// oversized (>1 MiB) payloads regardless of JSON key order.
+func DetectEventNameReader(r io.Reader, maxBytes int64, oversized bool) (string, bool) {
+	var probe TopLevelEventProbe
+	jsonscan.ScanTopLevelObjectStream(r, maxBytes, probe.ConsumeField)
+	return probe.EventName(oversized)
+}
+
+// DetectEventName performs a zero-DOM top-level JSON scan to identify an AGY
+// camelCase event even on oversized/truncated or field-invalid payloads,
+// ignoring nested `"hookEventName"` keys inside Pi/Codex payloads.
+func DetectEventName(data []byte, oversized bool) (string, bool) {
+	return DetectEventNameReader(bytes.NewReader(data), 0, oversized)
 }
 
 func canonicalEventName(name string) string {
@@ -713,14 +800,31 @@ func RenderPreInvocationOutput(systemMessage string) ([]byte, error) {
 	return out, nil
 }
 
+// RenderFallbackOutputReader streams top-level JSON keys from r (bounded by
+// maxBytes when > 0) in O(1) memory and computes the contract-valid AGY stdout
+// JSON for oversized or field-invalid AGY payloads. Returns (nil, false) for
+// non-AGY payloads.
+func RenderFallbackOutputReader(
+	recoveryActive bool,
+	r io.Reader,
+	maxBytes int64,
+	oversized bool,
+) ([]byte, bool) {
+	eventName, ok := DetectEventNameReader(r, maxBytes, oversized)
+	if !ok {
+		return nil, false
+	}
+	return renderFallbackOutputForEvent(recoveryActive, eventName, oversized)
+}
+
 // RenderFallbackOutput computes the contract-valid AGY stdout JSON for
 // oversized or field-invalid AGY payloads (matching evertrace-hook/src/agy.rs:55-86).
 // Returns (nil, false) for non-AGY payloads.
 func RenderFallbackOutput(recoveryActive bool, data []byte, oversized bool) ([]byte, bool) {
-	eventName, ok := DetectEventName(data, oversized)
-	if !ok {
-		return nil, false
-	}
+	return RenderFallbackOutputReader(recoveryActive, bytes.NewReader(data), 0, oversized)
+}
+
+func renderFallbackOutputForEvent(recoveryActive bool, eventName string, oversized bool) ([]byte, bool) {
 	switch eventName {
 	case "PreToolUse":
 		if !recoveryActive {

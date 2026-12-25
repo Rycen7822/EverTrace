@@ -128,18 +128,11 @@ func dispatchToWithTail(
 	out flushWriter,
 ) error {
 	if oversized {
-		agyPrefix := data
-		if len(agyPrefix) > codex.MaxCaptureHookInput {
-			agyPrefix = agyPrefix[:codex.MaxCaptureHookInput]
-		}
-		if err, handled := dispatchAgyFallback(snap, agyPrefix, true, out); handled {
-			return err
-		}
 		var stream io.Reader = bytes.NewReader(data)
 		if tail != nil {
 			stream = io.MultiReader(bytes.NewReader(data), tail)
 		}
-		return dispatchOversizedNativeReader(snap, stream, started, out)
+		return dispatchOversizedReader(snap, stream, started, out)
 	}
 
 	switch codex.ProbeHookPayloadRoute(data) {
@@ -226,16 +219,256 @@ func dispatchToWithTail(
 	}
 }
 
-func dispatchOversizedNativeReader(
+func dispatchOversizedReader(
 	snap *hostwire.RuntimeSnapshot,
 	r io.Reader,
 	started time.Time,
 	out flushWriter,
 ) error {
-	fields, ok := codex.ProbeOversizedNativeFieldsReader(r, codex.MaxOversizedScanBytes)
+	agyProbe, fields, ok := probeOversizedPayloadReader(r, codex.MaxOversizedScanBytes)
+	if rendered, handled := agyProbe.RenderFallbackOutput(
+		snap.RecoveryGate == hostwire.RecoveryGateActive,
+		true,
+	); handled {
+		return writeAndFlush(out, rendered)
+	}
 	if !ok || fields.HasInputVersion {
 		return errors.New("invalid oversized native payload")
 	}
+	return dispatchOversizedNativeFields(snap, fields, started, out)
+}
+
+func probeOversizedPayloadReader(
+	r io.Reader,
+	maxBytes int64,
+) (agy.TopLevelEventProbe, codex.OversizedNativeFields, bool) {
+	const (
+		maxSmallFieldRaw = 128
+		maxIDFieldRaw    = 4096
+		maxPathFieldRaw  = 32768
+		invalidSentinel  = "\x00"
+	)
+	var (
+		agyProbe      agy.TopLevelEventProbe
+		native        codex.OversizedNativeFields
+		nativeInvalid bool
+	)
+	outcome := jsonscan.ScanTopLevelObjectStream(
+		r,
+		maxBytes,
+		func(key string, keyTooLong bool, stream *jsonscan.TopLevelStream) jsonscan.FieldStep {
+			if keyTooLong {
+				return stream.SkipFieldValue()
+			}
+			if step, consumed := agyProbe.ScanField(key, false, stream); consumed {
+				return step
+			}
+			switch key {
+			case "input_version":
+				native.HasInputVersion = true
+				return stream.SkipFieldValue()
+			case "host_kind":
+				c, ok := stream.PeekByte()
+				if !ok {
+					return jsonscan.StepStop
+				}
+				if c != '"' {
+					nativeInvalid = true
+					return stream.SkipFieldValue()
+				}
+				val, st := stream.ReadOptString(maxSmallFieldRaw)
+				switch st {
+				case jsonscan.StreamFieldTruncated:
+					return jsonscan.StepStop
+				case jsonscan.StreamFieldTooLong:
+					nativeInvalid = true
+					return jsonscan.StepContinue
+				case jsonscan.StreamFieldString:
+					hk := codex.NativeHostKind(val)
+					if !hk.Valid() {
+						nativeInvalid = true
+						return jsonscan.StepContinue
+					}
+					native.HostKind = hk
+					native.HasHostKind = true
+					return jsonscan.StepContinue
+				default:
+					return jsonscan.StepAbort
+				}
+			case "hook_event_name":
+				c, ok := stream.PeekByte()
+				if !ok {
+					return jsonscan.StepStop
+				}
+				if c != '"' {
+					nativeInvalid = true
+					return stream.SkipFieldValue()
+				}
+				val, st := stream.ReadOptString(maxSmallFieldRaw)
+				switch st {
+				case jsonscan.StreamFieldTruncated:
+					return jsonscan.StepStop
+				case jsonscan.StreamFieldTooLong:
+					nativeInvalid = true
+					return jsonscan.StepContinue
+				case jsonscan.StreamFieldString:
+					if val == string(codex.EventPreToolUse) {
+						native.SawPreToolUse = true
+					}
+					if native.HasHookEventName {
+						native.HookEventConflict = true
+					}
+					native.HookEventName = val
+					native.HasHookEventName = true
+					return jsonscan.StepContinue
+				default:
+					return jsonscan.StepAbort
+				}
+			case "session_id":
+				return scanOversizedReqString(stream, maxIDFieldRaw, &native.SessionID, &nativeInvalid)
+			case "transcript_path":
+				c, ok := stream.PeekByte()
+				if !ok {
+					return jsonscan.StepStop
+				}
+				if c != '"' && c != 'n' {
+					nativeInvalid = true
+					return stream.SkipFieldValue()
+				}
+				val, st := stream.ReadOptString(maxPathFieldRaw)
+				switch st {
+				case jsonscan.StreamFieldTruncated:
+					return jsonscan.StepStop
+				case jsonscan.StreamFieldNull:
+					native.TranscriptPath = nil
+					return jsonscan.StepContinue
+				case jsonscan.StreamFieldTooLong:
+					bad := invalidSentinel
+					native.TranscriptPath = &bad
+					return jsonscan.StepContinue
+				case jsonscan.StreamFieldString:
+					v := val
+					native.TranscriptPath = &v
+					return jsonscan.StepContinue
+				default:
+					return jsonscan.StepAbort
+				}
+			case "agent_id":
+				c, ok := stream.PeekByte()
+				if !ok {
+					return jsonscan.StepStop
+				}
+				if c != '"' && c != 'n' {
+					return stream.SkipFieldValue()
+				}
+				val, st := stream.ReadOptString(maxIDFieldRaw)
+				switch st {
+				case jsonscan.StreamFieldTruncated:
+					return jsonscan.StepStop
+				case jsonscan.StreamFieldNull:
+					native.AgentID = nil
+					return jsonscan.StepContinue
+				case jsonscan.StreamFieldTooLong:
+					bad := invalidSentinel
+					native.AgentID = &bad
+					return jsonscan.StepContinue
+				case jsonscan.StreamFieldString:
+					v := val
+					native.AgentID = &v
+					return jsonscan.StepContinue
+				default:
+					return jsonscan.StepAbort
+				}
+			case "cwd":
+				return scanOversizedReqString(stream, maxPathFieldRaw, &native.Cwd, &nativeInvalid)
+			case "tool_name":
+				c, ok := stream.PeekByte()
+				if !ok {
+					return jsonscan.StepStop
+				}
+				if c != '"' {
+					nativeInvalid = true
+					return stream.SkipFieldValue()
+				}
+				val, st := stream.ReadOptString(maxIDFieldRaw)
+				switch st {
+				case jsonscan.StreamFieldTruncated:
+					return jsonscan.StepStop
+				case jsonscan.StreamFieldTooLong:
+					if native.HasToolName {
+						native.ToolNameConflict = true
+					}
+					native.HasToolName = true
+					native.ToolName = ""
+					return jsonscan.StepContinue
+				case jsonscan.StreamFieldString:
+					if val == codex.EvertraceToolName {
+						native.SawEvertraceTool = true
+					}
+					if native.HasToolName {
+						native.ToolNameConflict = true
+					}
+					native.HasToolName = true
+					native.ToolName = val
+					return jsonscan.StepContinue
+				default:
+					return jsonscan.StepAbort
+				}
+			case "source":
+				return scanOversizedReqString(stream, maxSmallFieldRaw, &native.Source, &nativeInvalid)
+			case "tool_input":
+				native.HasToolInput = true
+				return stream.SkipFieldValue()
+			case "tool_response":
+				native.HasToolResponse = true
+				return stream.SkipFieldValue()
+			default:
+				return stream.SkipFieldValue()
+			}
+		},
+	)
+	if outcome == jsonscan.ScanMalformed || nativeInvalid {
+		return agyProbe, codex.OversizedNativeFields{}, false
+	}
+	native.Truncated = outcome != jsonscan.ScanClosed
+	return agyProbe, native, true
+}
+
+func scanOversizedReqString(
+	stream *jsonscan.TopLevelStream,
+	maxRaw int,
+	dst *string,
+	nativeInvalid *bool,
+) jsonscan.FieldStep {
+	c, ok := stream.PeekByte()
+	if !ok {
+		return jsonscan.StepStop
+	}
+	if c != '"' {
+		*nativeInvalid = true
+		return stream.SkipFieldValue()
+	}
+	val, st := stream.ReadOptString(maxRaw)
+	switch st {
+	case jsonscan.StreamFieldTruncated:
+		return jsonscan.StepStop
+	case jsonscan.StreamFieldTooLong:
+		*dst = ""
+		return jsonscan.StepContinue
+	case jsonscan.StreamFieldString:
+		*dst = val
+		return jsonscan.StepContinue
+	default:
+		return jsonscan.StepAbort
+	}
+}
+
+func dispatchOversizedNativeFields(
+	snap *hostwire.RuntimeSnapshot,
+	fields codex.OversizedNativeFields,
+	started time.Time,
+	out flushWriter,
+) error {
 	hostKind := codex.HostCodex
 	if fields.HasHostKind {
 		hostKind = fields.HostKind
@@ -299,7 +532,7 @@ func dispatchOversizedNativeReader(
 		case "PostToolUse", "UserPromptSubmit":
 			requirePiCwd = hostKind == codex.HostPi
 		case "SessionStart":
-			requirePiCwd = hostKind == codex.HostPi && (fields.Source == "startup" || fields.Source == "new")
+			requirePiCwd = hostKind == codex.HostPi && isPiFreshSessionSource(fields.Source)
 		}
 		var freshCwd *string
 		if requirePiCwd {
@@ -380,9 +613,13 @@ func dispatchNativeSubmission(snap *hostwire.RuntimeSnapshot, started time.Time,
 	return notifySessionSource(snap, started, sub.SessionID, sub.TranscriptPath, sub.AgentID, freshCwd, nil)
 }
 
+func isPiFreshSessionSource(source string) bool {
+	return source == "startup" || source == "new" || source == "fork"
+}
+
 func dispatchNativeSessionStart(snap *hostwire.RuntimeSnapshot, started time.Time, ss *codex.NativeSessionStart) error {
 	var freshCwd *string
-	if ss.HostKind == codex.HostPi && (ss.Source == "startup" || ss.Source == "new") {
+	if ss.HostKind == codex.HostPi && isPiFreshSessionSource(ss.Source) {
 		c := ss.Cwd
 		freshCwd = &c
 	}

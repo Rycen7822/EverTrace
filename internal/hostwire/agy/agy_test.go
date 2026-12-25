@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -335,5 +337,176 @@ func TestAgyZeroDOMFallbackAndRecoveryRules(t *testing.T) {
 	}
 	if !agy.AllowAbsentTargets("write_file") || agy.AllowAbsentTargets("edit_file") {
 		t.Fatal("AllowAbsentTargets mismatch")
+	}
+}
+
+type repeatByteReader struct {
+	b         byte
+	remaining int64
+	readTotal int64
+}
+
+func (r *repeatByteReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > r.remaining {
+		n = int(r.remaining)
+	}
+	for i := 0; i < n; i++ {
+		p[i] = r.b
+	}
+	r.remaining -= int64(n)
+	r.readTotal += int64(n)
+	return n, nil
+}
+
+func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
+	bigPad := strings.Repeat("Z", codex.MaxCaptureHookInput+512*1024)
+
+	// 1. Oversized PostToolUse with >1 MiB toolCall before hookEventName/result -> PostToolUse -> {}.
+	postLate := fmt.Sprintf(
+		`{"toolCall":{"id":"c1","name":"write_file","args":{"Path":"/work/a.go","Content":%q}},`+
+			`"hookEventName":"PostToolUse","result":"ok","conversationId":%q,"cwd":"/work"}`,
+		bigPad, testConvID,
+	)
+	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLate), codex.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
+		t.Fatalf("DetectEventNameReader(postLate) = (%q, %v), want (PostToolUse, true)", ev, ok)
+	}
+	for _, active := range []bool{true, false} {
+		out, ok := agy.RenderFallbackOutputReader(active, strings.NewReader(postLate), codex.MaxOversizedScanBytes, true)
+		if !ok || string(out) != `{}` {
+			t.Fatalf("RenderFallbackOutputReader(postLate, active=%v) = (%q, %v), want {}", active, out, ok)
+		}
+	}
+
+	// 2. Oversized PostToolUse missing hookEventName but carrying late result or error -> PostToolUse -> {}.
+	postLateResultNoEvent := fmt.Sprintf(
+		`{"toolCall":{"id":"c1","name":"write_file","args":{"Content":%q}},"result":"ok"}`,
+		bigPad,
+	)
+	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLateResultNoEvent), codex.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
+		t.Fatalf("DetectEventNameReader(postLateResultNoEvent) = (%q, %v), want PostToolUse", ev, ok)
+	}
+	postLateErrorNoEvent := fmt.Sprintf(
+		`{"toolCall":{"id":"c1","name":"write_file","args":{"Content":%q}},"error":"boom"}`,
+		bigPad,
+	)
+	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLateErrorNoEvent), codex.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
+		t.Fatalf("DetectEventNameReader(postLateErrorNoEvent) = (%q, %v), want PostToolUse", ev, ok)
+	}
+
+	// 3. Oversized Stop with >1 MiB lastUserInput before hookEventName -> Stop -> {"decision":""}.
+	stopLate := fmt.Sprintf(
+		`{"lastUserInput":%q,"hookEventName":"Stop","conversationId":%q,"cwd":"/work"}`,
+		bigPad, testConvID,
+	)
+	for _, active := range []bool{true, false} {
+		out, ok := agy.RenderFallbackOutputReader(active, strings.NewReader(stopLate), codex.MaxOversizedScanBytes, true)
+		if !ok || string(out) != `{"decision":""}` {
+			t.Fatalf("RenderFallbackOutputReader(stopLate, active=%v) = (%q, %v), want stop json", active, out, ok)
+		}
+	}
+
+	// 4. Oversized PreToolUse with >1 MiB non-marker leading field before hookEventName/toolCall.
+	preLate := fmt.Sprintf(
+		`{"padding":%q,"hookEventName":"PreToolUse","conversationId":%q,"cwd":"/work",`+
+			`"toolCall":{"id":"c1","name":"write_file","args":{}}}`,
+		bigPad, testConvID,
+	)
+	if out, ok := agy.RenderFallbackOutputReader(true, strings.NewReader(preLate), codex.MaxOversizedScanBytes, true); !ok ||
+		!bytes.Contains(out, []byte(`"decision":"deny"`)) || !bytes.Contains(out, []byte(agy.OversizedDenyReason)) {
+		t.Fatalf("RenderFallbackOutputReader(preLate, active) = (%q, %v), want deny", out, ok)
+	}
+	if out, ok := agy.RenderFallbackOutputReader(false, strings.NewReader(preLate), codex.MaxOversizedScanBytes, true); !ok ||
+		string(out) != `{"decision":"allow"}` {
+		t.Fatalf("RenderFallbackOutputReader(preLate, disabled) = (%q, %v), want allow", out, ok)
+	}
+
+	// 5. Conflicting duplicate hookEventName with PreToolUse fails closed as PreToolUse.
+	dupPrePost := fmt.Sprintf(
+		`{"hookEventName":"PreToolUse","toolCall":{"id":"c1","name":"write_file","args":{"x":%q}},"hookEventName":"PostToolUse"}`,
+		bigPad,
+	)
+	if ev, ok := agy.DetectEventNameReader(strings.NewReader(dupPrePost), codex.MaxOversizedScanBytes, true); !ok || ev != "PreToolUse" {
+		t.Fatalf("DetectEventNameReader(dupPrePost) = (%q, %v), want PreToolUse", ev, ok)
+	}
+
+	// 6. Foreign Codex/Pi oversized payload with nested hookEventName must NOT be detected as AGY.
+	foreignOversized := fmt.Sprintf(
+		`{"cwd":"/work","hook_event_name":"PreToolUse","session_id":"s1",`+
+			`"tool_input":{"pad":%q,"hookEventName":"PostToolUse"},"tool_name":"mcp__evertrace__evertrace","error":"x"}`,
+		bigPad,
+	)
+	if ev, ok := agy.DetectEventNameReader(strings.NewReader(foreignOversized), codex.MaxOversizedScanBytes, true); ok {
+		t.Fatalf("foreign oversized payload falsely detected as AGY %q", ev)
+	}
+
+	// 7. 100 MiB streaming inputs MUST cap reads at MaxOversizedScanBytes and preserve AGY contracts.
+	for _, tc := range []struct {
+		name           string
+		prefix         string
+		suffix         string
+		active         bool
+		wantEvent      string
+		wantOutSubstr  string
+		wantExactMatch bool
+	}{
+		{
+			name:          "100MiB_toolCall_before_hookEventName",
+			prefix:        `{"toolCall":{"id":"c1","name":"write_file","args":{"Content":"`,
+			suffix:        `"}},"hookEventName":"PreToolUse"}`,
+			active:        true,
+			wantEvent:     "PreToolUse",
+			wantOutSubstr: `"decision":"deny"`,
+		},
+		{
+			name:           "100MiB_stop_with_leading_executionNum",
+			prefix:         `{"executionNum":1,"lastUserInput":"`,
+			suffix:         `","hookEventName":"Stop"}`,
+			active:         true,
+			wantEvent:      "Stop",
+			wantOutSubstr:  `{"decision":""}`,
+			wantExactMatch: true,
+		},
+		{
+			name:           "100MiB_postToolUse_leading_hookEventName",
+			prefix:         `{"hookEventName":"PostToolUse","toolCall":{"id":"c1","name":"write_file","args":{"Content":"`,
+			suffix:         `"}},"result":"ok"}`,
+			active:         true,
+			wantEvent:      "PostToolUse",
+			wantOutSubstr:  `{}`,
+			wantExactMatch: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			huge := &repeatByteReader{b: 'A', remaining: 100 << 20}
+			r := io.MultiReader(strings.NewReader(tc.prefix), huge, strings.NewReader(tc.suffix))
+			ev, ok := agy.DetectEventNameReader(r, codex.MaxOversizedScanBytes, true)
+			if !ok || ev != tc.wantEvent {
+				t.Fatalf("DetectEventNameReader(%s) = (%q, %v), want %q", tc.name, ev, ok, tc.wantEvent)
+			}
+			if huge.readTotal > codex.MaxOversizedScanBytes {
+				t.Fatalf("DetectEventNameReader(%s) read %d bytes, exceeding cap %d", tc.name, huge.readTotal, codex.MaxOversizedScanBytes)
+			}
+
+			huge2 := &repeatByteReader{b: 'A', remaining: 100 << 20}
+			r2 := io.MultiReader(strings.NewReader(tc.prefix), huge2, strings.NewReader(tc.suffix))
+			out, ok := agy.RenderFallbackOutputReader(tc.active, r2, codex.MaxOversizedScanBytes, true)
+			if !ok {
+				t.Fatalf("RenderFallbackOutputReader(%s) returned ok=false", tc.name)
+			}
+			if tc.wantExactMatch {
+				if string(out) != tc.wantOutSubstr {
+					t.Fatalf("RenderFallbackOutputReader(%s) = %q, want %q", tc.name, out, tc.wantOutSubstr)
+				}
+			} else if !strings.Contains(string(out), tc.wantOutSubstr) {
+				t.Fatalf("RenderFallbackOutputReader(%s) = %q, want substring %q", tc.name, out, tc.wantOutSubstr)
+			}
+			if huge2.readTotal > codex.MaxOversizedScanBytes {
+				t.Fatalf("RenderFallbackOutputReader(%s) read %d bytes, exceeding cap %d", tc.name, huge2.readTotal, codex.MaxOversizedScanBytes)
+			}
+		})
 	}
 }
