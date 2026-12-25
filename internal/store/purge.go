@@ -805,6 +805,7 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 	worktreeIDs = uniqueStrings(worktreeIDs)
+	worktreeSet := toStringSet(worktreeIDs)
 
 	capInvJobIDs, err := queryStringColumn(conn, `SELECT DISTINCT job_id FROM capability_inventories WHERE repository_id = ?`, repoID)
 	if err != nil {
@@ -935,18 +936,59 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 
-	// Additional candidate tasks referenced directly by R1-scoped atoms/proposals/digests/sources/bindings.
+	// Additional candidate tasks referenced directly by R1-scoped atoms/proposals/digests/sources.
 	directTaskIDs, err := queryStringColumn(conn, `
 		SELECT DISTINCT task_id FROM atoms WHERE repository_id = ? AND task_id IS NOT NULL
 		UNION SELECT DISTINCT task_id FROM proposals WHERE repository_id = ? AND task_id IS NOT NULL
 		UNION SELECT DISTINCT task_id FROM source_records WHERE repository_id = ? AND task_id IS NOT NULL
 		UNION SELECT DISTINCT task_id FROM semantic_digests WHERE repository_id = ? AND task_id IS NOT NULL
-		UNION SELECT DISTINCT primary_task_id FROM work_bindings WHERE repository_id = ? AND primary_task_id IS NOT NULL
-	`, repoID, repoID, repoID, repoID, repoID)
+	`, repoID, repoID, repoID, repoID)
 	if err != nil {
 		return nil, err
 	}
 	candidateTaskIDs = append(candidateTaskIDs, directTaskIDs...)
+	for _, f := range []struct {
+		table, col string
+		ids        []string
+	}{
+		{"atoms", "worktree_id", worktreeIDs},
+		{"proposals", "worktree_id", worktreeIDs},
+		{"semantic_digests", "worktree_id", worktreeIDs},
+		{"semantic_digests", "episode_id", episodeIDs},
+		{"semantic_digests", "source_instance_id", purgedSessionSourceInstanceIDs},
+	} {
+		if err := appendScopedColumnBy(conn, repoID, f.table, "task_id", f.col, f.ids, &candidateTaskIDs); err != nil {
+			return nil, err
+		}
+	}
+
+	// Collect Phase-A work_bindings (and their primary_task_id) BEFORE deleting work_bindings!
+	var wbRecordIDs, wbObjectIDs, wbRevIDs []string
+	if err := collectWorkBindings(conn, `repository_id = ?`, []any{repoID},
+		&wbRecordIDs, &wbObjectIDs, &wbRevIDs, &candidateTaskIDs); err != nil {
+		return nil, err
+	}
+	for _, f := range []struct {
+		col string
+		ids []string
+	}{
+		{"worktree_id", worktreeIDs},
+		{"primary_workstream_id", workstreamIDs},
+		{"episode_id", episodeIDs},
+	} {
+		if err := collectScopedWorkBindingsBy(conn, repoID, f.col, f.ids,
+			&wbRecordIDs, &wbObjectIDs, &wbRevIDs, &candidateTaskIDs); err != nil {
+			return nil, err
+		}
+	}
+	wbRecordIDs = uniqueStrings(wbRecordIDs)
+
+	// Scan tasks.payload_json.scope_memberships for repoID or R1 worktreeIDs.
+	scopeTaskIDs, err := collectTaskIDsByScopeMemberships(conn, repoID, worktreeSet)
+	if err != nil {
+		return nil, err
+	}
+	candidateTaskIDs = append(candidateTaskIDs, scopeTaskIDs...)
 
 	// Stage 3: physical_deleting
 	if err := execSQL(conn, `
@@ -1053,16 +1095,7 @@ func applyRepositoryPurgeInConn(
 	if err := deleteByIn(conn, "work_artifacts", "revision_id", uniqueStrings(artifactRevIDs)); err != nil {
 		return nil, err
 	}
-	if err := execSQL(conn, `DELETE FROM work_bindings WHERE repository_id = ?`, repoID); err != nil {
-		return nil, err
-	}
-	if err := deleteScopedByIn(conn, repoID, "work_bindings", "worktree_id", worktreeIDs); err != nil {
-		return nil, err
-	}
-	if err := deleteScopedByIn(conn, repoID, "work_bindings", "primary_workstream_id", workstreamIDs); err != nil {
-		return nil, err
-	}
-	if err := deleteScopedByIn(conn, repoID, "work_bindings", "episode_id", episodeIDs); err != nil {
+	if err := deleteByIn(conn, "work_bindings", "record_id", wbRecordIDs); err != nil {
 		return nil, err
 	}
 	if err := execSQL(conn, `DELETE FROM recovery_bundles WHERE repository_id = ?`, repoID); err != nil {
@@ -1072,19 +1105,41 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 
-	// Identify & delete R1-exclusive tasks (those with no surviving workstreams/episodes in other repositories).
+	// Identify & delete R1-exclusive tasks across ALL surviving non-R1 references
+	// (workstreams, work_episodes, work_attempts, work_bindings, and tasks.payload_json.scope_memberships).
+	purgedRepoIDs, err := queryStringColumn(conn, `SELECT DISTINCT repository_id FROM scope_purges`)
+	if err != nil {
+		return nil, err
+	}
+	purgedRepoSet := toStringSet(purgedRepoIDs)
+	purgedRepoSet[repoID] = struct{}{}
+
+	survivingWTIDs, err := queryStringColumn(conn, `
+		SELECT DISTINCT worktree_id FROM worktrees
+		WHERE NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = worktrees.repository_id)
+	`)
+	if err != nil {
+		return nil, err
+	}
+	survivingWorktreeSet := toStringSet(survivingWTIDs)
+
 	candidateTaskIDs = uniqueStrings(candidateTaskIDs)
 	var deletedTaskIDs, deletedTaskRevIDs []string
 	for _, tid := range candidateTaskIDs {
-		remWS, err := querySingleInt64(conn, `SELECT COUNT(*) FROM workstreams WHERE task_id = ?`, tid)
+		hasWorkRef, err := taskHasSurvivingWorkRefs(conn, tid)
 		if err != nil {
 			return nil, err
 		}
-		remEP, err := querySingleInt64(conn, `SELECT COUNT(*) FROM work_episodes WHERE task_id = ?`, tid)
+		if hasWorkRef {
+			continue
+		}
+		hasScopeRef, err := taskHasSurvivingScopeMembership(
+			conn, tid, purgedRepoSet, worktreeSet, survivingWorktreeSet,
+		)
 		if err != nil {
 			return nil, err
 		}
-		if remWS == 0 && remEP == 0 {
+		if !hasScopeRef {
 			deletedTaskIDs = append(deletedTaskIDs, tid)
 		}
 	}
@@ -1104,11 +1159,42 @@ func applyRepositoryPurgeInConn(
 			return nil, err
 		}
 
+		// Clean any remaining task-scoped episodes/checkpoints/derivation_runs for deleted tasks.
+		var extraEpIDs, extraEpRevs []string
+		if err := appendScopedPairsBy(
+			conn, repoID, "work_episodes", "episode_id", "revision_id", "task_id",
+			deletedTaskIDs, &extraEpIDs, &extraEpRevs,
+		); err != nil {
+			return nil, err
+		}
+		extraEpIDs = uniqueStrings(extraEpIDs)
+		extraEpRevs = uniqueStrings(extraEpRevs)
+		if len(extraEpIDs) > 0 {
+			episodeIDs = append(episodeIDs, extraEpIDs...)
+			episodeRevIDs = append(episodeRevIDs, extraEpRevs...)
+			for _, tbl := range []string{"work_episodes", "episode_sessions", "derivation_runs"} {
+				if err := deleteByIn(conn, tbl, "episode_id", extraEpIDs); err != nil {
+					return nil, err
+				}
+			}
+			for _, tbl := range []string{"work_checkpoints", "derivation_runs"} {
+				if err := deleteByIn(conn, tbl, "episode_revision_id", extraEpRevs); err != nil {
+					return nil, err
+				}
+			}
+		}
+
 		// Clean any remaining task-scoped attempts/result_evidence/artifacts/bindings/source_records for deleted tasks.
 		var extraAttIDs, extraAttRevs []string
 		if err := appendScopedPairsBy(
 			conn, repoID, "work_attempts", "attempt_id", "revision_id", "task_id",
 			deletedTaskIDs, &extraAttIDs, &extraAttRevs,
+		); err != nil {
+			return nil, err
+		}
+		if err := appendScopedPairsBy(
+			conn, repoID, "work_attempts", "attempt_id", "revision_id", "episode_id",
+			extraEpIDs, &extraAttIDs, &extraAttRevs,
 		); err != nil {
 			return nil, err
 		}
@@ -1143,20 +1229,44 @@ func applyRepositoryPurgeInConn(
 				return nil, err
 			}
 		}
-		if err := deleteScopedByIn(conn, repoID, "work_bindings", "primary_task_id", deletedTaskIDs); err != nil {
+		var extraWBRecs, extraWBObjs, extraWBRevs []string
+		if err := collectScopedWorkBindingsBy(conn, repoID, "primary_task_id", deletedTaskIDs,
+			&extraWBRecs, &extraWBObjs, &extraWBRevs, nil); err != nil {
 			return nil, err
+		}
+		if err := collectScopedWorkBindingsBy(conn, repoID, "episode_id", extraEpIDs,
+			&extraWBRecs, &extraWBObjs, &extraWBRevs, nil); err != nil {
+			return nil, err
+		}
+		extraWBRecs = uniqueStrings(extraWBRecs)
+		if len(extraWBRecs) > 0 {
+			wbRecordIDs = append(wbRecordIDs, extraWBRecs...)
+			wbObjectIDs = append(wbObjectIDs, extraWBObjs...)
+			wbRevIDs = append(wbRevIDs, extraWBRevs...)
+			if err := deleteByIn(conn, "work_bindings", "record_id", extraWBRecs); err != nil {
+				return nil, err
+			}
 		}
 		if err := collectScopedSources("task_id", deletedTaskIDs); err != nil {
 			return nil, err
 		}
 	}
 	deletedTaskRevIDs = uniqueStrings(deletedTaskRevIDs)
+	episodeIDs = uniqueStrings(episodeIDs)
+	episodeRevIDs = uniqueStrings(episodeRevIDs)
 	attemptIDs = uniqueStrings(attemptIDs)
 	attemptRevIDs = uniqueStrings(attemptRevIDs)
 	resultEvIDs = uniqueStrings(resultEvIDs)
 	resultEvRevIDs = uniqueStrings(resultEvRevIDs)
 	artifactIDs = uniqueStrings(artifactIDs)
 	artifactRevIDs = uniqueStrings(artifactRevIDs)
+	wbRecordIDs = uniqueStrings(wbRecordIDs)
+	wbObjectIDs = uniqueStrings(wbObjectIDs)
+	wbRevIDs = uniqueStrings(wbRevIDs)
+	fullyDeletedWBObjectIDs, err := filterAbsentIDs(conn, "work_bindings", "object_id", wbObjectIDs)
+	if err != nil {
+		return nil, err
+	}
 
 	// Delete collected source_records (Phase A + Phase B) and orphaned watermarks/capture_gaps.
 	sourceObsIDs = uniqueStrings(sourceObsIDs)
@@ -1466,6 +1576,7 @@ func applyRepositoryPurgeInConn(
 		worktreeIDs, capInvJobIDs, sourceObsIDs, sourceReceiptIDs,
 		workstreamIDs, workstreamRevIDs, episodeIDs, episodeRevIDs, digestIDs,
 		attemptIDs, attemptRevIDs, artifactIDs, artifactRevIDs, resultEvIDs, resultEvRevIDs,
+		wbRecordIDs, wbRevIDs, fullyDeletedWBObjectIDs,
 		deletedTaskIDs, deletedTaskRevIDs,
 		fullyDeletedAtomIDs, atomRevIDs, fullyDeletedProcIDs, procRevIDs,
 		fullyDeletedPropIDs, propRevIDs, fullyDeletedCoreMemIDs, coreMemRevIDs, ownedContractIDs,
@@ -1948,4 +2059,265 @@ func concatSlices(groups ...[]string) []string {
 		out = append(out, g...)
 	}
 	return out
+}
+
+func toStringSet(xs []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(xs))
+	for _, s := range xs {
+		if s != "" {
+			out[s] = struct{}{}
+		}
+	}
+	return out
+}
+
+type taskScopeMembershipPayload struct {
+	RepositoryInstanceID *string  `json:"repository_instance_id"`
+	RepositoryID         *string  `json:"repository_id"`
+	WorktreeInstanceID   *string  `json:"worktree_instance_id"`
+	WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
+	WorktreeID           *string  `json:"worktree_id"`
+}
+
+func (m taskScopeMembershipPayload) repoIDs() []string {
+	var out []string
+	if m.RepositoryInstanceID != nil && *m.RepositoryInstanceID != "" {
+		out = append(out, *m.RepositoryInstanceID)
+	}
+	if m.RepositoryID != nil && *m.RepositoryID != "" {
+		out = append(out, *m.RepositoryID)
+	}
+	return out
+}
+
+func (m taskScopeMembershipPayload) worktreeIDs() []string {
+	var out []string
+	if m.WorktreeInstanceID != nil && *m.WorktreeInstanceID != "" {
+		out = append(out, *m.WorktreeInstanceID)
+	}
+	if m.WorktreeID != nil && *m.WorktreeID != "" {
+		out = append(out, *m.WorktreeID)
+	}
+	for _, id := range m.WorktreeInstanceIDs {
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+type taskScopePayload struct {
+	ScopeMemberships []taskScopeMembershipPayload `json:"scope_memberships"`
+}
+
+func collectTaskIDsByScopeMemberships(
+	conn *sqlite3.Conn,
+	repoID string,
+	worktreeSet map[string]struct{},
+) ([]string, error) {
+	stmt, _, err := conn.Prepare(`SELECT task_id, payload_json FROM tasks`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	var matched []string
+	for stmt.Step() {
+		tid := stmt.ColumnText(0)
+		if tid == "" {
+			continue
+		}
+		var tp taskScopePayload
+		if json.Unmarshal([]byte(stmt.ColumnText(1)), &tp) != nil || len(tp.ScopeMemberships) == 0 {
+			continue
+		}
+		if scopeMembershipsMatchTarget(tp.ScopeMemberships, repoID, worktreeSet) {
+			matched = append(matched, tid)
+		}
+	}
+	return uniqueStrings(matched), stmt.Err()
+}
+
+func scopeMembershipsMatchTarget(
+	memberships []taskScopeMembershipPayload,
+	repoID string,
+	worktreeSet map[string]struct{},
+) bool {
+	for _, m := range memberships {
+		for _, rid := range m.repoIDs() {
+			if rid == repoID {
+				return true
+			}
+		}
+		for _, wid := range m.worktreeIDs() {
+			if _, ok := worktreeSet[wid]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func taskHasSurvivingScopeMembership(
+	conn *sqlite3.Conn,
+	taskID string,
+	purgedRepoSet map[string]struct{},
+	targetWorktreeSet map[string]struct{},
+	survivingWorktreeSet map[string]struct{},
+) (bool, error) {
+	stmt, _, err := conn.Prepare(`SELECT payload_json FROM tasks WHERE task_id = ?`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, taskID)
+	for stmt.Step() {
+		var tp taskScopePayload
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &tp) != nil || len(tp.ScopeMemberships) == 0 {
+			continue
+		}
+		if scopeMembershipsHaveSurvivor(tp.ScopeMemberships, purgedRepoSet, targetWorktreeSet, survivingWorktreeSet) {
+			return true, nil
+		}
+	}
+	return false, stmt.Err()
+}
+
+func scopeMembershipsHaveSurvivor(
+	memberships []taskScopeMembershipPayload,
+	purgedRepoSet map[string]struct{},
+	targetWorktreeSet map[string]struct{},
+	survivingWorktreeSet map[string]struct{},
+) bool {
+	for _, m := range memberships {
+		repos := m.repoIDs()
+		wts := m.worktreeIDs()
+		if len(repos) > 0 {
+			for _, rid := range repos {
+				if _, purged := purgedRepoSet[rid]; !purged {
+					return true
+				}
+			}
+			for _, wid := range wts {
+				if _, live := survivingWorktreeSet[wid]; live {
+					return true
+				}
+			}
+			continue
+		}
+		for _, wid := range wts {
+			if _, isTarget := targetWorktreeSet[wid]; !isTarget {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+const (
+	survivingWorkstreamCond = `(w.repository_id IS NULL OR NOT EXISTS (` +
+		`SELECT 1 FROM scope_purges sp WHERE sp.repository_id = w.repository_id))`
+	survivingEpisodeCond = `(` +
+		`(e.repository_id IS NOT NULL AND NOT EXISTS (` +
+		`SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))` +
+		` OR e.worktree_id IS NOT NULL` +
+		` OR EXISTS (SELECT 1 FROM workstreams w WHERE w.workstream_id = e.workstream_id AND ` +
+		survivingWorkstreamCond + `)` +
+		` OR EXISTS (SELECT 1 FROM episode_sessions es JOIN sessions s` +
+		` ON s.session_id = es.session_id WHERE es.episode_id = e.episode_id)` +
+		`)`
+)
+
+func taskHasSurvivingWorkRefs(conn *sqlite3.Conn, taskID string) (bool, error) {
+	remWS, err := querySingleInt64(conn, `
+		SELECT COUNT(*) FROM workstreams w
+		WHERE w.task_id = ? AND `+survivingWorkstreamCond, taskID)
+	if err != nil || remWS > 0 {
+		return remWS > 0, err
+	}
+	remEP, err := querySingleInt64(conn, `
+		SELECT COUNT(*) FROM work_episodes e
+		WHERE e.task_id = ? AND `+survivingEpisodeCond, taskID)
+	if err != nil || remEP > 0 {
+		return remEP > 0, err
+	}
+	remAtt, err := querySingleInt64(conn, `
+		SELECT COUNT(*) FROM work_attempts a
+		WHERE a.task_id = ?
+		  AND (
+			(a.repository_id IS NOT NULL AND NOT EXISTS (
+				SELECT 1 FROM scope_purges sp WHERE sp.repository_id = a.repository_id
+			))
+			OR a.worktree_id IS NOT NULL
+			OR EXISTS (
+				SELECT 1 FROM workstreams w
+				WHERE w.workstream_id = a.workstream_id AND `+survivingWorkstreamCond+`
+			)
+			OR (a.episode_id IS NOT NULL AND EXISTS (
+				SELECT 1 FROM work_episodes e
+				WHERE e.episode_id = a.episode_id AND `+survivingEpisodeCond+`
+			))
+		  )`, taskID)
+	if err != nil || remAtt > 0 {
+		return remAtt > 0, err
+	}
+	remWB, err := querySingleInt64(conn, `
+		SELECT COUNT(*) FROM work_bindings wb
+		WHERE wb.primary_task_id = ?
+		  AND (
+			(wb.repository_id IS NOT NULL AND NOT EXISTS (
+				SELECT 1 FROM scope_purges sp WHERE sp.repository_id = wb.repository_id
+			))
+			OR wb.worktree_id IS NOT NULL
+			OR (wb.primary_workstream_id IS NOT NULL AND EXISTS (
+				SELECT 1 FROM workstreams w
+				WHERE w.workstream_id = wb.primary_workstream_id AND `+survivingWorkstreamCond+`
+			))
+			OR (wb.episode_id IS NOT NULL AND EXISTS (
+				SELECT 1 FROM work_episodes e
+				WHERE e.episode_id = wb.episode_id AND `+survivingEpisodeCond+`
+			))
+		  )`, taskID)
+	return remWB > 0, err
+}
+
+func collectWorkBindings(
+	conn *sqlite3.Conn,
+	whereSQL string,
+	args []any,
+	recIDs, objIDs, revIDs, taskIDs *[]string,
+) error {
+	stmt, _, err := conn.Prepare(`
+		SELECT record_id, object_id, revision_id, primary_task_id
+		FROM work_bindings
+		WHERE ` + whereSQL)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	if err := bindAnyArgs(stmt, args); err != nil {
+		return err
+	}
+	for stmt.Step() {
+		*recIDs = append(*recIDs, stmt.ColumnText(0))
+		*objIDs = append(*objIDs, stmt.ColumnText(1))
+		*revIDs = append(*revIDs, stmt.ColumnText(2))
+		if taskIDs != nil && stmt.ColumnType(3) != sqlite3.NULL {
+			*taskIDs = append(*taskIDs, stmt.ColumnText(3))
+		}
+	}
+	return stmt.Err()
+}
+
+func collectScopedWorkBindingsBy(
+	conn *sqlite3.Conn,
+	repoID, filterCol string,
+	ids []string,
+	recIDs, objIDs, revIDs, taskIDs *[]string,
+) error {
+	return forEachChunk(ids, 256, func(chunk []string) error {
+		args := append([]any{repoID}, stringsToAny(chunk)...)
+		where := `(repository_id IS NULL OR repository_id = ?) AND ` +
+			filterCol + ` IN (` + placeholders(len(chunk)) + `)`
+		return collectWorkBindings(conn, where, args, recIDs, objIDs, revIDs, taskIDs)
+	})
 }
