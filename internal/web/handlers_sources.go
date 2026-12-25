@@ -283,6 +283,13 @@ func normalizeSourceQueryInput(v any) (normalizedSourceQuery, error) {
 	return out, nil
 }
 
+type sourceCatalogWireCursor struct {
+	Algorithm    string               `json:"algorithm"`
+	Frontier     uint64               `json:"frontier"`
+	DataIdentity ipc.ReadDataIdentity `json:"data_identity"`
+	Position     string               `json:"position"`
+}
+
 func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string]any) (any, error) {
 	if !hasOnlyKeys(payload, "kind", "query", "after", "expected_frontier", "limit") {
 		return nil, errInvalidInput()
@@ -313,25 +320,24 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 	if err != nil {
 		return nil, err
 	}
-	if expectedFrontier != nil && state.Frontier < *expectedFrontier {
-		return map[string]any{"conflict": true}, nil
-	}
 
 	afterPos := ""
 	if afterStr, ok := afterRaw.(string); ok {
-		var cur struct {
-			Algorithm    string               `json:"algorithm"`
-			Frontier     uint64               `json:"frontier"`
-			DataIdentity ipc.ReadDataIdentity `json:"data_identity"`
-			Position     string               `json:"position"`
-		}
-		if err := json.Unmarshal([]byte(afterStr), &cur); err != nil || cur.Algorithm != "scoped_source_metadata_v1" || cur.Position == "" {
+		var cur sourceCatalogWireCursor
+		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
+			cur.Algorithm != "scoped_source_metadata_v1" || cur.Position == "" {
 			return nil, errInvalidInput()
 		}
-		if cur.DataIdentity != state.DataIdentity {
+		if expectedFrontier != nil && cur.Frontier != *expectedFrontier {
+			return nil, errInvalidInput()
+		}
+		if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
 			return map[string]any{"conflict": true}, nil
 		}
 		afterPos = cur.Position
+	}
+	if expectedFrontier != nil && state.Frontier < *expectedFrontier {
+		return map[string]any{"conflict": true}, nil
 	}
 
 	var (
@@ -451,11 +457,11 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 		}
 
 		if page.HasMore && page.NextCursor != "" {
-			if b, mErr := json.Marshal(map[string]any{
-				"algorithm":     "scoped_source_metadata_v1",
-				"frontier":      frontier,
-				"data_identity": state.DataIdentity,
-				"position":      page.NextCursor,
+			if b, mErr := json.Marshal(sourceCatalogWireCursor{
+				Algorithm:    "scoped_source_metadata_v1",
+				Frontier:     frontier,
+				DataIdentity: state.DataIdentity,
+				Position:     page.NextCursor,
 			}); mErr == nil {
 				nextCursor = string(b)
 			}
@@ -815,7 +821,7 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 	var afterCursor *store.SessionEpisodeCursor
 	if afterStr, ok := afterRaw.(string); ok {
 		var cur sessionEpisodeWireCursor
-		if err := json.Unmarshal([]byte(afterStr), &cur); err != nil ||
+		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
 			cur.Algorithm != "session_episodes_v1" ||
 			cur.SessionID != sessionID ||
 			cur.Descending != descending ||
@@ -826,12 +832,12 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 		if expectedFrontier != nil && cur.Frontier != *expectedFrontier {
 			return nil, errInvalidInput()
 		}
-		if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
-			return map[string]any{"conflict": true}, nil
-		}
 		pos, ok := decodeSessionEpisodePosition(cur.Position)
 		if !ok {
 			return nil, errInvalidInput()
+		}
+		if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
+			return map[string]any{"conflict": true}, nil
 		}
 		afterCursor = pos
 	}
@@ -1082,22 +1088,25 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 	if err != nil {
 		return nil, err
 	}
-	if expectedFrontier != nil && state.Frontier < *expectedFrontier {
-		return map[string]any{"conflict": true}, nil
-	}
 
 	var revAfter *store.SourceArchiveRevisionCursor
 	var recAfter *store.SourceArchiveRecordCursor
 	if afterStr, ok := afterRaw.(string); ok {
 		var cur sourceArchiveWireCursor
-		if err := json.Unmarshal([]byte(afterStr), &cur); err != nil ||
+		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
 			cur.Algorithm != "source_archive_metadata_v1" ||
 			cur.QueryKind != qKind ||
 			cur.SourceInstanceID != srcInstID ||
 			len(cur.Position) == 0 {
 			return nil, errInvalidInput()
 		}
+		if expectedFrontier != nil && cur.Frontier != *expectedFrontier {
+			return nil, errInvalidInput()
+		}
 		if qKind == "revisions" {
+			if cur.SourceRevision != "" || cur.FromSequence != nil || cur.UntilSequence != nil {
+				return nil, errInvalidInput()
+			}
 			var pos sourceArchiveRevisionCursorPos
 			if err := codec.UnmarshalStrict(cur.Position, &pos); err != nil || pos.SourceRevision == "" {
 				return nil, errInvalidInput()
@@ -1129,6 +1138,9 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 				SourceReceiptID: pos.SourceReceiptID,
 			}
 		}
+	}
+	if expectedFrontier != nil && state.Frontier < *expectedFrontier {
+		return map[string]any{"conflict": true}, nil
 	}
 
 	var (
@@ -1392,15 +1404,13 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	if state.Frontier < *reqFrontier {
-		return map[string]any{"conflict": true}, nil
-	}
 
 	offset := 0
 	backwards := false
 	if afterStr, ok := payload["after"].(string); ok {
 		var c contentCursor
-		if err := json.Unmarshal([]byte(afterStr), &c); err != nil ||
+		if err := codec.UnmarshalStrict([]byte(afterStr), &c); err != nil ||
+			c.Algorithm != "exact_utf8_v1" ||
 			c.Reference != ref || c.Revision != rev || c.Representation != repr ||
 			c.Offset < 0 || (c.Backwards && c.Offset == 0) {
 			return nil, errInvalidInput()
@@ -1410,6 +1420,9 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 		}
 		offset = c.Offset
 		backwards = c.Backwards
+	}
+	if state.Frontier < *reqFrontier {
+		return map[string]any{"conflict": true}, nil
 	}
 
 	var (
@@ -1594,14 +1607,11 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	if state.Frontier < *reqFrontier {
-		return map[string]any{"conflict": true}, nil
-	}
 
 	afterKey := ""
 	if afterStr, ok := payload["after"].(string); ok {
 		var cur sourceLinksWireCursor
-		if err := json.Unmarshal([]byte(afterStr), &cur); err != nil ||
+		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
 			cur.Algorithm != "source_revision_reference_metadata_v23" ||
 			cur.Reference != ref ||
 			cur.Revision != rev ||
@@ -1612,6 +1622,9 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 			return map[string]any{"conflict": true}, nil
 		}
 		afterKey = cur.Position
+	}
+	if state.Frontier < *reqFrontier {
+		return map[string]any{"conflict": true}, nil
 	}
 
 	var (
@@ -1914,14 +1927,11 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 	if err != nil {
 		return nil, err
 	}
-	if state.Frontier < *reqFrontier {
-		return map[string]any{"conflict": true}, nil
-	}
 
 	var revAfter *store.RevisionCursor
 	if afterStr, ok := payload["after"].(string); ok {
 		var cur revisionWireCursor
-		if err := json.Unmarshal([]byte(afterStr), &cur); err != nil ||
+		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
 			cur.Algorithm != "revision_metadata_v1" ||
 			cur.Reference != ref ||
 			cur.Revision != rev ||
@@ -1935,6 +1945,9 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 			UpdatedSeq: cur.Position.UpdatedSeq,
 			RevisionID: cur.Position.RevisionID,
 		}
+	}
+	if state.Frontier < *reqFrontier {
+		return map[string]any{"conflict": true}, nil
 	}
 
 	lineageKind, objectID := resolveLineageTarget(ref)

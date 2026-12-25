@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"evertrace/internal/codec"
 	"evertrace/internal/config"
 	"evertrace/internal/governance"
 	"evertrace/internal/ipc"
@@ -612,6 +613,12 @@ func parseJobResultView(m map[string]any) *JobResultView {
 	}
 }
 
+type jobsWireCursor struct {
+	Frontier     uint64               `json:"frontier"`
+	DataIdentity ipc.ReadDataIdentity `json:"data_identity"`
+	After        string               `json:"after"`
+}
+
 func (s *Server) handleReadJobs(ctx context.Context, payload map[string]any) (any, error) {
 	if !hasOnlyKeys(payload, "kind", "after", "expected_frontier") {
 		return nil, errInvalidInput()
@@ -628,12 +635,8 @@ func (s *Server) handleReadJobs(ctx context.Context, payload map[string]any) (an
 	var state *ipc.ObjectReadState
 	afterJobID := ""
 	if afterStr, ok := afterRaw.(string); ok {
-		var cur struct {
-			Frontier     uint64               `json:"frontier"`
-			DataIdentity ipc.ReadDataIdentity `json:"data_identity"`
-			After        string               `json:"after"`
-		}
-		if err := json.Unmarshal([]byte(afterStr), &cur); err != nil || cur.After == "" {
+		var cur jobsWireCursor
+		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil || cur.After == "" {
 			return nil, errInvalidInput()
 		}
 		if expectedFrontier != nil && *expectedFrontier != cur.Frontier {
@@ -696,10 +699,10 @@ func (s *Server) handleReadJobs(ctx context.Context, payload map[string]any) (an
 			state, _ = s.readCurrentState(ctx)
 		}
 		if state != nil {
-			if b, mErr := json.Marshal(map[string]any{
-				"frontier":      page.Frontier,
-				"data_identity": state.DataIdentity,
-				"after":         *page.NextCursor,
+			if b, mErr := json.Marshal(jobsWireCursor{
+				Frontier:     page.Frontier,
+				DataIdentity: state.DataIdentity,
+				After:        *page.NextCursor,
 			}); mErr == nil {
 				nextCur = string(b)
 			}
