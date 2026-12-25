@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -842,5 +844,351 @@ func TestCommitExternalBatchFenceStraddlingRejectedAsInvalidRecord(t *testing.T)
 	}
 	if adv.SkippedExisting != 1 || adv.InsertedRecords != 0 {
 		t.Fatalf("unexpected pre-fence replay advance: %+v", adv)
+	}
+}
+
+func TestPurgeObjectAndRepositoryIdempotentReplayBeforeGenerationGuard(t *testing.T) {
+	st, key, _, _ := openTestIngestEnv(t)
+	ctx := context.Background()
+
+	// Advancing clock ensures retries with RecordedAtUS==0 replay cleanly.
+	var clockTick atomic.Int64
+	baseTime := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	svc := NewService(st, key, WithClock(func() time.Time {
+		tick := clockTick.Add(1)
+		return baseTime.Add(time.Duration(tick) * time.Second)
+	}))
+
+	repoID1 := model.NewRepositoryID().String()
+	repoID2 := model.NewRepositoryID().String()
+	atomID1 := model.NewAtomID()
+	atomID2 := model.NewAtomID()
+	revID1 := model.NewRevisionID().String()
+	revID2 := model.NewRevisionID().String()
+	nowUS := baseTime.UnixMicro()
+
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		for idx, repoID := range []string{repoID1, repoID2} {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID:       repoID,
+				RepositoryRevision: 1,
+				ObjectFormat:       "sha1",
+				CommonDirDev:       1,
+				CommonDirIno:       int64(10 + idx),
+				CurrentPath:        fmt.Sprintf("/tmp/repo-idem-%d", idx),
+				RecordedAtUS:       nowUS,
+				PayloadJSON:        "{}",
+			}); err != nil {
+				return err
+			}
+		}
+		for idx, pair := range []struct {
+			atomID model.AtomID
+			revID  string
+			repoID string
+			text   string
+		}{
+			{atomID1, revID1, repoID1, "idem_atom_one"},
+			{atomID2, revID2, repoID2, "idem_atom_two"},
+		} {
+			repo := pair.repoID
+			if err := tx.UpsertAtom(store.Atom{
+				RevisionID:      pair.revID,
+				AtomID:          pair.atomID.String(),
+				IsCurrent:       true,
+				Kind:            "fact",
+				ScopeKind:       "repository",
+				RepositoryID:    &repo,
+				LifecycleStatus: "active",
+				EpistemicStatus: "observed",
+				Authority:       "user_explicit",
+				Subject:         fmt.Sprintf("sub_%d", idx),
+				Predicate:       "uses",
+				Text:            pair.text,
+				CreatedAtUS:     nowUS,
+				OccurredAtUS:    nowUS,
+				IngestedAtUS:    nowUS,
+				PayloadJSON:     "{}",
+			}); err != nil {
+				return err
+			}
+			objKind := "atom_revision"
+			srcRef := pair.atomID.String()
+			if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+				DocID:                pair.revID,
+				RowVariant:           "object",
+				SourceRef:            &srcRef,
+				ObjectKind:           &objKind,
+				InstructionAuthority: "none",
+				RepositoryID:         &repo,
+				Text:                 pair.text,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed idempotency purge fixture: %v", err)
+	}
+
+	readState := func() (store.StoreMeta, int64) {
+		t.Helper()
+		var meta store.StoreMeta
+		var auditCount int64
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			m, err := rx.GetStoreMeta()
+			if err != nil {
+				return err
+			}
+			meta = *m
+			stmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM governance_audit_events`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			if stmt.Step() {
+				auditCount = stmt.ColumnInt64(0)
+			}
+			return stmt.Err()
+		}); err != nil {
+			t.Fatalf("read state: %v", err)
+		}
+		return meta, auditCount
+	}
+
+	guards1, err := model.DeriveObjectDeletionGuards(
+		model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: atomID1},
+		"fact",
+		[]string{"idem_atom_one"},
+		repoID1,
+		[]string{},
+	)
+	if err != nil {
+		t.Fatalf("DeriveObjectDeletionGuards(1): %v", err)
+	}
+	guards2, err := model.DeriveObjectDeletionGuards(
+		model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: atomID2},
+		"fact",
+		[]string{"idem_atom_two"},
+		repoID2,
+		[]string{},
+	)
+	if err != nil {
+		t.Fatalf("DeriveObjectDeletionGuards(2): %v", err)
+	}
+
+	zeroGen := int64(0)
+	oneGen := int64(1)
+
+	// 1. Identical PurgeObject retry with ExpectedDeletionGeneration: &0 replays
+	// cleanly with DeletionGeneration == 1 and zero seq_counter bump.
+	forgetReq1 := ObjectForgetReq{
+		ForgetObjectRequest: store.ForgetObjectRequest{
+			TargetKind: "atom",
+			TargetID:   atomID1.String(),
+			Guards:     guards1,
+		},
+		ExpectedDeletionGeneration: &zeroGen,
+		RequestID:                  "req-forget-idem",
+	}
+	res1, err := svc.PurgeObject(ctx, forgetReq1)
+	if err != nil {
+		t.Fatalf("PurgeObject call 1: %v", err)
+	}
+	if res1.DeletionGeneration != 1 || res1.DeletedSearchDocs != 1 || res1.PurgeJobID == "" {
+		t.Fatalf("unexpected PurgeObject call 1 result: %+v", res1)
+	}
+	metaAfterForget1, auditAfterForget1 := readState()
+
+	res1Replay, err := svc.PurgeObject(ctx, forgetReq1)
+	if err != nil {
+		t.Fatalf("PurgeObject identical retry failed: %v", err)
+	}
+	if !reflect.DeepEqual(res1Replay, res1) {
+		t.Fatalf("PurgeObject replay mismatch:\ngot:  %+v\nwant: %+v", res1Replay, res1)
+	}
+	metaAfterReplay, auditAfterReplay := readState()
+	if metaAfterReplay.SeqCounter != metaAfterForget1.SeqCounter ||
+		metaAfterReplay.ObjectDeletionGeneration != 1 ||
+		auditAfterReplay != auditAfterForget1 {
+		t.Fatalf("PurgeObject replay mutated state: before=(seq=%d gen=%d aud=%d) after=(seq=%d gen=%d aud=%d)",
+			metaAfterForget1.SeqCounter, metaAfterForget1.ObjectDeletionGeneration, auditAfterForget1,
+			metaAfterReplay.SeqCounter, metaAfterReplay.ObjectDeletionGeneration, auditAfterReplay)
+	}
+
+	// 2. Reusing req-forget-idem with mismatched generation, nil generation,
+	// different target, or cross-action PurgeRepository must fail closed with
+	// ErrConflict and zero SQLite / seq_counter mutation.
+	badGenReq := forgetReq1
+	badGenReq.ExpectedDeletionGeneration = &oneGen
+	if _, err := svc.PurgeObject(ctx, badGenReq); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on mismatched ExpectedDeletionGeneration, got %v", err)
+	}
+
+	nilGenReq := forgetReq1
+	nilGenReq.ExpectedDeletionGeneration = nil
+	if _, err := svc.PurgeObject(ctx, nilGenReq); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on nil vs &0 ExpectedDeletionGeneration, got %v", err)
+	}
+
+	otherTargetReq := forgetReq1
+	otherTargetReq.TargetID = atomID2.String()
+	otherTargetReq.Guards = guards2
+	if _, err := svc.PurgeObject(ctx, otherTargetReq); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on different TargetID, got %v", err)
+	}
+
+	crossRepoReq := RepoScopePurgeReq{
+		PurgeRepositoryRequest: store.PurgeRepositoryRequest{
+			RepositoryID:       repoID1,
+			RepositoryRevision: 1,
+		},
+		ExpectedPurgeGeneration: &zeroGen,
+		RequestID:               "req-forget-idem",
+	}
+	if _, err := svc.PurgeRepository(ctx, crossRepoReq); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on cross-action PurgeRepository reuse, got %v", err)
+	}
+
+	metaAfterForgetConflicts, auditAfterForgetConflicts := readState()
+	if metaAfterForgetConflicts.SeqCounter != metaAfterForget1.SeqCounter ||
+		metaAfterForgetConflicts.ObjectDeletionGeneration != 1 ||
+		metaAfterForgetConflicts.ScopePurgeGeneration != 0 ||
+		auditAfterForgetConflicts != auditAfterForget1 {
+		t.Fatalf("conflict paths mutated state: got seq=%d objGen=%d repoGen=%d aud=%d",
+			metaAfterForgetConflicts.SeqCounter, metaAfterForgetConflicts.ObjectDeletionGeneration,
+			metaAfterForgetConflicts.ScopePurgeGeneration, auditAfterForgetConflicts)
+	}
+
+	// 3. Identical PurgeRepository retry with ExpectedPurgeGeneration: &0 replays
+	// cleanly with DeletionGeneration == 1 and zero seq_counter bump.
+	repoPurgeReq1 := RepoScopePurgeReq{
+		PurgeRepositoryRequest: store.PurgeRepositoryRequest{
+			RepositoryID:       repoID1,
+			RepositoryRevision: 1,
+		},
+		ExpectedPurgeGeneration: &zeroGen,
+		RequestID:               "req-purge-repo-idem",
+	}
+	repoRes1, err := svc.PurgeRepository(ctx, repoPurgeReq1)
+	if err != nil {
+		t.Fatalf("PurgeRepository call 1: %v", err)
+	}
+	if repoRes1.Stage != "purged" || repoRes1.DeletionGeneration != 1 || repoRes1.PurgeJobID == "" {
+		t.Fatalf("unexpected PurgeRepository call 1 result: %+v", repoRes1)
+	}
+	metaAfterRepo1, auditAfterRepo1 := readState()
+
+	repoRes1Replay, err := svc.PurgeRepository(ctx, repoPurgeReq1)
+	if err != nil {
+		t.Fatalf("PurgeRepository identical retry failed: %v", err)
+	}
+	if !reflect.DeepEqual(repoRes1Replay, repoRes1) {
+		t.Fatalf("PurgeRepository replay mismatch:\ngot:  %+v\nwant: %+v", repoRes1Replay, repoRes1)
+	}
+	metaAfterRepoReplay, auditAfterRepoReplay := readState()
+	if metaAfterRepoReplay.SeqCounter != metaAfterRepo1.SeqCounter ||
+		metaAfterRepoReplay.ScopePurgeGeneration != 1 ||
+		auditAfterRepoReplay != auditAfterRepo1 {
+		t.Fatalf("PurgeRepository replay mutated state: before=(seq=%d gen=%d aud=%d) after=(seq=%d gen=%d aud=%d)",
+			metaAfterRepo1.SeqCounter, metaAfterRepo1.ScopePurgeGeneration, auditAfterRepo1,
+			metaAfterRepoReplay.SeqCounter, metaAfterRepoReplay.ScopePurgeGeneration, auditAfterRepoReplay)
+	}
+
+	// 4. Reusing req-purge-repo-idem with mismatched generation, nil generation,
+	// different repository, or cross-action PurgeObject must fail closed with
+	// ErrConflict and zero mutation.
+	badRepoGenReq := repoPurgeReq1
+	badRepoGenReq.ExpectedPurgeGeneration = &oneGen
+	if _, err := svc.PurgeRepository(ctx, badRepoGenReq); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on mismatched ExpectedPurgeGeneration, got %v", err)
+	}
+
+	nilRepoGenReq := repoPurgeReq1
+	nilRepoGenReq.ExpectedPurgeGeneration = nil
+	if _, err := svc.PurgeRepository(ctx, nilRepoGenReq); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on nil vs &0 ExpectedPurgeGeneration, got %v", err)
+	}
+
+	otherRepoReq := repoPurgeReq1
+	otherRepoReq.RepositoryID = repoID2
+	if _, err := svc.PurgeRepository(ctx, otherRepoReq); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on different RepositoryID, got %v", err)
+	}
+
+	crossForgetReq := ObjectForgetReq{
+		ForgetObjectRequest: store.ForgetObjectRequest{
+			TargetKind: "atom",
+			TargetID:   atomID2.String(),
+			Guards:     guards2,
+		},
+		ExpectedDeletionGeneration: &oneGen,
+		RequestID:                  "req-purge-repo-idem",
+	}
+	if _, err := svc.PurgeObject(ctx, crossForgetReq); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on cross-action PurgeObject reuse, got %v", err)
+	}
+
+	metaAfterRepoConflicts, auditAfterRepoConflicts := readState()
+	if metaAfterRepoConflicts.SeqCounter != metaAfterRepo1.SeqCounter ||
+		metaAfterRepoConflicts.ObjectDeletionGeneration != 1 ||
+		metaAfterRepoConflicts.ScopePurgeGeneration != 1 ||
+		auditAfterRepoConflicts != auditAfterRepo1 {
+		t.Fatalf("repo conflict paths mutated state: got seq=%d objGen=%d repoGen=%d aud=%d",
+			metaAfterRepoConflicts.SeqCounter, metaAfterRepoConflicts.ObjectDeletionGeneration,
+			metaAfterRepoConflicts.ScopePurgeGeneration, auditAfterRepoConflicts)
+	}
+	var repo2Purged bool
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var err error
+		repo2Purged, err = IsRepositoryPurged(rx, repoID2)
+		return err
+	}); err != nil {
+		t.Fatalf("IsRepositoryPurged(repoID2): %v", err)
+	}
+	if repo2Purged {
+		t.Fatalf("repoID2 was unexpectedly purged after conflicted request_id reuse")
+	}
+
+	// 5. Concurrent identical PurgeObject retries with ExpectedDeletionGeneration: &1
+	// serialize cleanly and return identical DeletionGeneration == 2 with a single seq bump.
+	seqBeforeConcurrent := metaAfterRepoConflicts.SeqCounter
+	concurrentReq := ObjectForgetReq{
+		ForgetObjectRequest: store.ForgetObjectRequest{
+			TargetKind: "atom",
+			TargetID:   atomID2.String(),
+			Guards:     guards2,
+		},
+		ExpectedDeletionGeneration: &oneGen,
+		RequestID:                  "req-forget-concurrent",
+	}
+	const workers = 4
+	results := make([]*store.ForgetObjectResult, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = svc.PurgeObject(ctx, concurrentReq)
+		}()
+	}
+	wg.Wait()
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("concurrent PurgeObject worker %d failed: %v", i, errs[i])
+		}
+		if results[i].DeletionGeneration != 2 || !reflect.DeepEqual(results[i], results[0]) {
+			t.Fatalf("concurrent PurgeObject worker %d mismatch: got=%+v want=%+v", i, results[i], results[0])
+		}
+	}
+	metaAfterConcurrent, auditAfterConcurrent := readState()
+	if metaAfterConcurrent.ObjectDeletionGeneration != 2 ||
+		metaAfterConcurrent.SeqCounter != seqBeforeConcurrent+1 ||
+		auditAfterConcurrent != auditAfterRepoConflicts+1 {
+		t.Fatalf("concurrent PurgeObject mutated state unexpectedly: seq=%d (want %d) objGen=%d aud=%d",
+			metaAfterConcurrent.SeqCounter, seqBeforeConcurrent+1,
+			metaAfterConcurrent.ObjectDeletionGeneration, auditAfterConcurrent)
 	}
 }
