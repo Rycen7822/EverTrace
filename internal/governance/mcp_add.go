@@ -416,18 +416,27 @@ func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActi
 
 		var proposalRef string
 		if draft := BuildAgentAddedAtomDraft(protectedText, repoName, atomScope, obsID.String(), nowUS); draft != nil {
-			sub, subErr := s.SubmitProposalTx(tx, SubmitProposalRequest{
-				TargetKind:             model.ProposalTargetAtom,
-				Operation:              model.ProposalOpCreate,
-				Payload:                model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: draft}},
-				EvidenceRefs:           []string{obsID.String()},
-				SourceCohortRefs:       []string{obsID.String()},
-				Eligibility:            model.EligibilityManualRequired,
-				CreatedBy:              model.ProposalCreatedByAgent,
-				CheckDeletionAdmission: true,
-			})
-			if subErr == nil && sub.Kind == SubmitOutcomeRevision && sub.Proposal != nil {
-				proposalRef = sub.Proposal.ProposalID.String()
+			revProtectAtomDraft(draft, s.deviceKey)
+			if draft.ValidateUnprivileged() == nil {
+				sub, subErr := s.SubmitProposalTx(tx, SubmitProposalRequest{
+					TargetKind: model.ProposalTargetAtom,
+					Operation:  model.ProposalOpCreate,
+					Payload: model.ProposalPayload{
+						Kind: model.ProposalTargetAtom,
+						Atom: &model.AtomProposalPayload{
+							Operation: model.ProposalOpCreate,
+							Draft:     draft,
+						},
+					},
+					EvidenceRefs:           []string{obsID.String()},
+					SourceCohortRefs:       []string{obsID.String()},
+					Eligibility:            model.EligibilityManualRequired,
+					CreatedBy:              model.ProposalCreatedByAgent,
+					CheckDeletionAdmission: true,
+				})
+				if subErr == nil && sub.Kind == SubmitOutcomeRevision && sub.Proposal != nil {
+					proposalRef = sub.Proposal.ProposalID.String()
+				}
 			}
 		}
 
@@ -1237,7 +1246,7 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 		baseRev = &rev
 	}
 
-	payload, ok := revBuildOrganizePayload(targetKind, op, parsed.Patch, parsed.Reason)
+	payload, ok := revBuildOrganizePayload(targetKind, op, parsed.Patch, parsed.Reason, s.deviceKey)
 	if !ok {
 		return invalidOrg("invalid_patch"), nil
 	}
@@ -1260,6 +1269,8 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 				return nil
 			}
 			refs = coreSources
+		} else {
+			refs = revProtectStrings(refs, s.deviceKey)
 		}
 
 		sub, subErr := s.SubmitProposalTx(tx, SubmitProposalRequest{
@@ -1540,7 +1551,256 @@ func revParseOrganizeTarget(target string, op model.ProposalOperation, patch any
 	return "", nil, false
 }
 
-func revDecodeOrganizePatch[T interface{ Validate() error }](op model.ProposalOperation, patch any) (T, bool) {
+func revProtectString(raw string, key *security.DeviceKey) string {
+	if raw == "" {
+		return ""
+	}
+	res := security.Protect([]byte(raw), key)
+	if len(res.Spans) == 0 {
+		return raw
+	}
+	return string(res.Protected)
+}
+
+func revProtectStringPtr(raw *string, key *security.DeviceKey) *string {
+	if raw == nil {
+		return nil
+	}
+	v := revProtectString(*raw, key)
+	return &v
+}
+
+func revProtectStrings(vals []string, key *security.DeviceKey) []string {
+	if vals == nil {
+		return nil
+	}
+	out := make([]string, len(vals))
+	for i, v := range vals {
+		out[i] = revProtectString(v, key)
+	}
+	return out
+}
+
+func revProtectStringsInPlace(vals []string, key *security.DeviceKey) bool {
+	changed := false
+	for i := range vals {
+		next := revProtectString(vals[i], key)
+		if next != vals[i] {
+			vals[i] = next
+			changed = true
+		}
+	}
+	return changed
+}
+
+func revProtectWebAtomEdit(edit model.WebAtomEdit, key *security.DeviceKey) model.WebAtomEdit {
+	return model.WebAtomEdit{
+		Text:      revProtectString(edit.Text, key),
+		Subject:   revProtectString(edit.Subject, key),
+		Predicate: revProtectString(edit.Predicate, key),
+		Object:    revProtectStringPtr(edit.Object, key),
+	}
+}
+
+func revProtectConstraintValue(v *model.ConstraintValue, key *security.DeviceKey) bool {
+	if v == nil || v.Kind != model.ConstraintValueText {
+		return false
+	}
+	next := revProtectString(v.Text, key)
+	if next == v.Text {
+		return false
+	}
+	v.Text = next
+	return true
+}
+
+func revConstraintValuesStrictlySorted(vals []model.ConstraintValue) bool {
+	for i := 1; i < len(vals); i++ {
+		if vals[i-1].Compare(vals[i]) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func revProtectConstraintExpr(expr *model.ConstraintExpr, key *security.DeviceKey) {
+	if expr == nil {
+		return
+	}
+	switch expr.Op {
+	case model.OpAll, model.OpAny:
+		for i := range expr.Terms {
+			revProtectConstraintExpr(&expr.Terms[i], key)
+		}
+	case model.OpNot:
+		revProtectConstraintExpr(expr.Term, key)
+	case model.OpEq:
+		revProtectConstraintValue(&expr.Value, key)
+	case model.OpIn:
+		wasSorted := revConstraintValuesStrictlySorted(expr.Values)
+		changed := false
+		for i := range expr.Values {
+			if revProtectConstraintValue(&expr.Values[i], key) {
+				changed = true
+			}
+		}
+		if changed && wasSorted {
+			slices.SortFunc(expr.Values, func(a, b model.ConstraintValue) int {
+				return a.Compare(b)
+			})
+			expr.Values = slices.Compact(expr.Values)
+		}
+	case model.OpTransitioned:
+		revProtectConstraintValue(&expr.From, key)
+		revProtectConstraintValue(&expr.To, key)
+	}
+}
+
+func revProtectQualifier(q *model.SemanticQualifier, key *security.DeviceKey) bool {
+	origName, origVal := q.Name, q.Value
+	q.Name = revProtectString(q.Name, key)
+	q.Value = revProtectString(q.Value, key)
+	if pairJSON, err := codec.MarshalCanonical(map[string]string{q.Name: q.Value}); err == nil {
+		res := security.Protect(pairJSON, key)
+		if len(res.Spans) > 0 {
+			var m map[string]string
+			if err := json.Unmarshal(res.Protected, &m); err == nil {
+				if v, ok := m[q.Name]; ok {
+					q.Value = v
+				}
+			}
+		}
+	}
+	return q.Name != origName || q.Value != origVal
+}
+
+func revQualifiersStrictlySorted(vals []model.SemanticQualifier) bool {
+	for i := 1; i < len(vals); i++ {
+		if vals[i-1].Compare(vals[i]) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func revProtectAtomValue(v *model.AtomValue, key *security.DeviceKey) {
+	if v == nil {
+		return
+	}
+	v.Text = revProtectString(v.Text, key)
+	v.Subject = revProtectString(v.Subject, key)
+	v.Predicate = revProtectString(v.Predicate, key)
+	v.Object = revProtectStringPtr(v.Object, key)
+	wasSorted := revQualifiersStrictlySorted(v.Qualifiers)
+	changed := false
+	for i := range v.Qualifiers {
+		if revProtectQualifier(&v.Qualifiers[i], key) {
+			changed = true
+		}
+	}
+	if changed && wasSorted {
+		slices.SortFunc(v.Qualifiers, func(a, b model.SemanticQualifier) int {
+			return a.Compare(b)
+		})
+		v.Qualifiers = slices.Compact(v.Qualifiers)
+	}
+}
+
+func revProtectAtomDraft(d *model.AtomDraft, key *security.DeviceKey) {
+	if d == nil {
+		return
+	}
+	revProtectAtomValue(&d.Value, key)
+	if d.ApplicabilityExpr.Kind == model.ApplicabilityKindConstraint {
+		revProtectConstraintExpr(d.ApplicabilityExpr.Constraint, key)
+	}
+	if d.FutureCueLifecycleExprs != nil {
+		revProtectConstraintExpr(&d.FutureCueLifecycleExprs.SuppressExpr, key)
+		revProtectConstraintExpr(&d.FutureCueLifecycleExprs.ResolveExpr, key)
+	}
+	wasSorted := revStrictlySorted(d.EvidenceRefs)
+	if revProtectStringsInPlace(d.EvidenceRefs, key) && wasSorted {
+		slices.Sort(d.EvidenceRefs)
+		d.EvidenceRefs = slices.Compact(d.EvidenceRefs)
+	}
+}
+
+func revProtectStepAlignment(st *model.ProcedureStepAlignment, key *security.DeviceKey) {
+	if st == nil {
+		return
+	}
+	revProtectConstraintExpr(&st.Entry, key)
+	revProtectConstraintExpr(&st.Progress, key)
+	revProtectConstraintExpr(&st.Completed, key)
+}
+
+func revProtectProcedureDraft(d *model.ProcedureDraft, key *security.DeviceKey) {
+	if d == nil {
+		return
+	}
+	d.Title = revProtectString(d.Title, key)
+	d.Summary = revProtectString(d.Summary, key)
+	revProtectStringsInPlace(d.When.Goals, key)
+	revProtectStringsInPlace(d.When.Targets, key)
+	revProtectStringsInPlace(d.When.Signals, key)
+	d.When.Stage = revProtectString(d.When.Stage, key)
+	revProtectStringsInPlace(d.When.Requires, key)
+	revProtectStringsInPlace(d.When.Excludes, key)
+	revProtectConstraintExpr(&d.ApplicabilityExpr, key)
+	revProtectConstraintExpr(&d.AvoidExpr, key)
+	revProtectConstraintExpr(&d.CompletionExpr, key)
+	if d.StageAlignment != nil {
+		for i := range d.StageAlignment.Main {
+			revProtectStepAlignment(&d.StageAlignment.Main[i], key)
+		}
+		for i := range d.StageAlignment.Branches {
+			for j := range d.StageAlignment.Branches[i].Steps {
+				revProtectStepAlignment(&d.StageAlignment.Branches[i].Steps[j], key)
+			}
+		}
+	}
+	revProtectStringsInPlace(d.Actions.Stages, key)
+	for i := range d.Actions.Branches {
+		d.Actions.Branches[i].Label = revProtectString(d.Actions.Branches[i].Label, key)
+		revProtectConstraintExpr(&d.Actions.Branches[i].Condition, key)
+		revProtectStringsInPlace(d.Actions.Branches[i].Stages, key)
+	}
+	revProtectStringsInPlace(d.Actions.Avoid, key)
+	revProtectStringsInPlace(d.Done.Success, key)
+	revProtectStringsInPlace(d.Done.Abort, key)
+	revProtectStringsInPlace(d.Done.Verify, key)
+	revProtectStringsInPlace(d.Pitfalls, key)
+	wasSorted := revStrictlySorted(d.EvidenceRefs)
+	if revProtectStringsInPlace(d.EvidenceRefs, key) && wasSorted {
+		slices.Sort(d.EvidenceRefs)
+		d.EvidenceRefs = slices.Compact(d.EvidenceRefs)
+	}
+}
+
+func revProtectAtomProposalPayload(pl *model.AtomProposalPayload, key *security.DeviceKey) {
+	if pl == nil {
+		return
+	}
+	revProtectAtomDraft(pl.Draft, key)
+	for i := range pl.Drafts {
+		revProtectAtomDraft(&pl.Drafts[i], key)
+	}
+	pl.Reason = revProtectString(pl.Reason, key)
+}
+
+func revProtectProcedureProposalPayload(pl *model.ProcedureProposalPayload, key *security.DeviceKey) {
+	if pl == nil {
+		return
+	}
+	revProtectProcedureDraft(pl.Draft, key)
+	pl.Reason = revProtectString(pl.Reason, key)
+}
+
+func revDecodeOrganizePatch[T interface{ Validate() error }](
+	op model.ProposalOperation,
+	patch any,
+	protect func(*T),
+) (T, bool) {
 	var out T
 	m, ok := patch.(map[string]any)
 	if !ok {
@@ -1558,13 +1818,26 @@ func revDecodeOrganizePatch[T interface{ Validate() error }](op model.ProposalOp
 	if err := codec.UnmarshalStrict(raw, &out); err != nil {
 		return out, false
 	}
+	if protect != nil {
+		protect(&out)
+	}
 	if err := out.Validate(); err != nil {
 		return out, false
 	}
 	return out, true
 }
 
-func revBuildOrganizePayload(kind model.ProposalTargetKind, op model.ProposalOperation, patch any, reason string) (model.ProposalPayload, bool) {
+func revBuildOrganizePayload(
+	kind model.ProposalTargetKind,
+	op model.ProposalOperation,
+	patch any,
+	reason string,
+	key *security.DeviceKey,
+) (model.ProposalPayload, bool) {
+	if reason == "" {
+		return model.ProposalPayload{}, false
+	}
+	reason = revProtectString(reason, key)
 	if reason == "" || len(reason) > 4096 || govHasControlRune(reason) {
 		return model.ProposalPayload{}, false
 	}
@@ -1593,6 +1866,7 @@ func revBuildOrganizePayload(kind model.ProposalTargetKind, op model.ProposalOpe
 		if err := codec.UnmarshalStrict(raw, &core); err != nil || core.Operation() != op {
 			return model.ProposalPayload{}, false
 		}
+		core.Reason = revProtectString(core.Reason, key)
 		if core.Action == model.CoreActionDeclareConflict || core.Action == model.CoreActionResolveConflict {
 			if core.LeftAtomRevisionID == core.RightAtomRevisionID {
 				return model.ProposalPayload{}, false
@@ -1614,7 +1888,9 @@ func revBuildOrganizePayload(kind model.ProposalTargetKind, op model.ProposalOpe
 			}
 			return model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &pl}, true
 		}
-		pl, ok := revDecodeOrganizePatch[model.AtomProposalPayload](op, patch)
+		pl, ok := revDecodeOrganizePatch[model.AtomProposalPayload](op, patch, func(p *model.AtomProposalPayload) {
+			revProtectAtomProposalPayload(p, key)
+		})
 		if !ok {
 			return model.ProposalPayload{}, false
 		}
@@ -1628,7 +1904,9 @@ func revBuildOrganizePayload(kind model.ProposalTargetKind, op model.ProposalOpe
 			}
 			return model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &pl}, true
 		}
-		pl, ok := revDecodeOrganizePatch[model.ProcedureProposalPayload](op, patch)
+		pl, ok := revDecodeOrganizePatch[model.ProcedureProposalPayload](op, patch, func(p *model.ProcedureProposalPayload) {
+			revProtectProcedureProposalPayload(p, key)
+		})
 		if !ok {
 			return model.ProposalPayload{}, false
 		}

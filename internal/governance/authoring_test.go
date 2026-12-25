@@ -2,9 +2,11 @@ package governance
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"evertrace/internal/model"
+	"evertrace/internal/security"
 	"evertrace/internal/store"
 )
 
@@ -277,4 +279,125 @@ func TestCreateProcedureSeedAuthoring(t *testing.T) {
 	if err != nil || acc.Status != ReviewStatusApplied {
 		t.Fatalf("accept seeded runbook failed: %+v err=%v", acc, err)
 	}
+}
+
+func TestAuthoringS04SecretRedaction(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	const (
+		cCreateText = "S04_AUTH_CREATE_TEXT_11111111"
+		cCreatePEM  = "MIIEvQIBADANBgkqhkiG9w0S04AUTHPEM"
+		cCreateSubj = "S04_AUTH_CREATE_SUBJ_22222222"
+		cCreatePred = "S04_AUTH_CREATE_PRED_33333333"
+		cCreateObj  = "S04_AUTH_CREATE_OBJ_44444444"
+		cCorrText   = "S04_AUTH_CORR_TEXT_55555555"
+		cCorrSubj   = "S04_AUTH_CORR_SUBJ_66666666"
+		cCorrPred   = "S04_AUTH_CORR_PRED_77777777"
+		cCorrObj    = "S04_AUTH_CORR_OBJ_88888888"
+		cProcTitle  = "S04_AUTH_PROC_TITLE_99999999"
+		cProcDesc   = "S04_AUTH_PROC_DESC_12121212"
+		cProcStage  = "S04_AUTH_PROC_STAGE_34343434"
+		cProcGoal   = "S04_AUTH_PROC_GOAL_56565656"
+		cProcExcl   = "S04_AUTH_PROC_EXCL_78787878"
+		cProcStep   = "S04_AUTH_PROC_STEP_90909090"
+	)
+	canaries := []string{
+		cCreateText, cCreatePEM, cCreateSubj, cCreatePred, cCreateObj,
+		cCorrText, cCorrSubj, cCorrPred, cCorrObj,
+		cProcTitle, cProcDesc, cProcStage, cProcGoal, cProcExcl, cProcStep,
+	}
+
+	pemText := "-----BEGIN PRIVATE KEY-----\n" + cCreatePEM + "\n-----END PRIVATE KEY-----"
+
+	// 1. CreateAtom redacts all WebAtomEdit fields across proposals, audit, atoms, and search_docs.
+	createObj := `password="` + cCreateObj + `"`
+	createReq := CreateAtomReq{
+		RequestID: model.NewRequestID(),
+		Scope:     env.repoScope(),
+		Kind:      HumanCreateConstraint,
+		Content: model.WebAtomEdit{
+			Text:      `Never hardcode api_key = "` + cCreateText + `" or ` + pemText,
+			Subject:   "Authorization: Bearer " + cCreateSubj,
+			Predicate: "token=" + cCreatePred,
+			Object:    &createObj,
+		},
+	}
+	createRes, err := env.svc.CreateAtom(ctx, createReq)
+	if err != nil || createRes.Status != ReviewStatusApplied {
+		t.Fatalf("CreateAtom failed: %+v err=%v", createRes, err)
+	}
+	createReplay, err := env.svc.CreateAtom(ctx, createReq)
+	if err != nil || createReplay.Status != ReviewStatusNoDelta {
+		t.Fatalf("CreateAtom idempotent replay failed: %+v err=%v", createReplay, err)
+	}
+	createPropID, _ := revAuthoredProposalID(createReq.RequestID)
+	acceptPendingProposal(t, env, createPropID.String())
+
+	// 2. CorrectAtom redacts all WebAtomEdit fields across proposals, audit, atoms, and search_docs.
+	obs := revTestObs(0xd2)
+	baseAtom, _ := env.submitAndAcceptAtom(
+		env.atomDraft(model.AtomKindFact, env.repoScope(), "auth", "records", "Original clean atom.", obs),
+	)
+	corrObj := "secret_key=" + cCorrObj
+	corrReq := CorrectAtomReq{
+		RequestID:      model.NewRequestID(),
+		AtomID:         baseAtom.AtomID,
+		BaseRevisionID: baseAtom.RevisionID,
+		Content: model.WebAtomEdit{
+			Text:      `Corrected api_key = "` + cCorrText + `"`,
+			Subject:   "Authorization: Bearer " + cCorrSubj,
+			Predicate: "credential=" + cCorrPred,
+			Object:    &corrObj,
+		},
+	}
+	corrRes, err := env.svc.CorrectAtom(ctx, corrReq)
+	if err != nil || corrRes.Status != ReviewStatusApplied {
+		t.Fatalf("CorrectAtom failed: %+v err=%v", corrRes, err)
+	}
+	corrReplay, err := env.svc.CorrectAtom(ctx, corrReq)
+	if err != nil || corrReplay.Status != ReviewStatusNoDelta {
+		t.Fatalf("CorrectAtom idempotent replay failed: %+v err=%v", corrReplay, err)
+	}
+	corrPropID, _ := revAuthoredProposalID(corrReq.RequestID)
+	acceptPendingProposal(t, env, corrPropID.String())
+
+	// 3. CreateProcedureSeed redacts Title, Description, Stage, Goals, Excludes, Stages across proposals,
+	//    audit, procedures, and search_docs.
+	seedReq := CreateProcedureSeedReq{
+		RequestID:    model.NewRequestID(),
+		RepositoryID: env.repoID,
+		Kind:         model.ProcedureKindWorkflow,
+		Title:        `Deploy api_key = "` + cProcTitle + `"`,
+		Description:  "Use Authorization: Bearer " + cProcDesc,
+		Stage:        "verify token=" + cProcStage,
+		Goals:        []string{"goal password=" + cProcGoal},
+		Excludes:     []string{"exclude secret_key=" + cProcExcl},
+		Stages:       []string{"step credential=" + cProcStep},
+	}
+	seedRes, err := env.svc.CreateProcedureSeed(ctx, seedReq)
+	if err != nil || seedRes.Status != ReviewStatusApplied {
+		t.Fatalf("CreateProcedureSeed failed: %+v err=%v", seedRes, err)
+	}
+	seedReplay, err := env.svc.CreateProcedureSeed(ctx, seedReq)
+	if err != nil || seedReplay.Status != ReviewStatusNoDelta {
+		t.Fatalf("CreateProcedureSeed idempotent replay failed: %+v err=%v", seedReplay, err)
+	}
+	seedPropID, _ := revAuthoredProposalID(seedReq.RequestID)
+	acceptPendingProposal(t, env, seedPropID.String())
+
+	// Verify [REDACTED] is present in authored audit events and ZERO raw secrets leaked anywhere in SQLite!
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		ev, err := revFindAuditByRequestID(rx, createReq.RequestID.String())
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(ev.PayloadJSON, security.RedactionToken) {
+			t.Fatalf("expected [REDACTED] in create_atom audit payload: %s", ev.PayloadJSON)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertNoSecretLeaksInStore(t, ctx, env.store, canaries)
 }

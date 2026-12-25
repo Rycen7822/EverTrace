@@ -1,13 +1,16 @@
 package governance
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
 	"evertrace/internal/model"
+	"evertrace/internal/security"
 	"evertrace/internal/store"
 )
 
@@ -542,4 +545,558 @@ func TestMCPOrganizeProtectedKeysCanonicalAndCoreFullAuto(t *testing.T) {
 	if jobCount != 1 {
 		t.Fatalf("expected 1 queued core_automatic_v1 job under PromotionFullAuto, got %d", jobCount)
 	}
+}
+
+func assertNoSecretLeaksInStore(t *testing.T, ctx context.Context, st *store.Store, canaries []string) {
+	t.Helper()
+	queries := []struct {
+		table string
+		sql   string
+	}{
+		{"proposals", `SELECT proposal_revision_id, payload_json FROM proposals`},
+		{"atoms", `SELECT revision_id, payload_json FROM atoms`},
+		{"procedures", `SELECT revision_id, payload_json FROM procedures`},
+		{"search_docs", `SELECT doc_id, text FROM search_docs`},
+		{"governance_audit_events", `SELECT audit_id, payload_json FROM governance_audit_events`},
+		{
+			"source_records",
+			`SELECT source_observation_id,
+			        COALESCE(surface_text, '') || ' ' || observation_json || ' ' || receipt_json || ' ' || COALESCE(surface_json, '')
+			 FROM source_records`,
+		},
+	}
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		for _, q := range queries {
+			stmt, _, err := rx.Conn().Prepare(q.sql)
+			if err != nil {
+				return err
+			}
+			for stmt.Step() {
+				id := stmt.ColumnText(0)
+				body := stmt.ColumnText(1)
+				for _, canary := range canaries {
+					if strings.Contains(body, canary) {
+						stmt.Close()
+						t.Fatalf("raw secret canary %q leaked into %s row %s: %s", canary, q.table, id, body)
+					}
+				}
+			}
+			err = stmt.Err()
+			stmt.Close()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("scan store for secret leaks: %v", err)
+	}
+}
+
+func decodeJSONMapWithNumbers(t *testing.T, v any) map[string]any {
+	t.Helper()
+	raw, err := codec.MarshalCanonical(v)
+	if err != nil {
+		t.Fatalf("MarshalCanonical: %v", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var out map[string]any
+	if err := dec.Decode(&out); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	return out
+}
+
+func acceptPendingProposal(t *testing.T, env *revTestEnv, propRef string) {
+	t.Helper()
+	ctx := context.Background()
+	propID, err := model.ParseRevisionProposalID(propRef)
+	if err != nil {
+		t.Fatalf("ParseRevisionProposalID(%q): %v", propRef, err)
+	}
+	var propRevID model.RevisionID
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		p, _, err := revGetCurrentProposal(rx, propID)
+		if err != nil {
+			return err
+		}
+		propRevID = p.ProposalRevisionID
+		return nil
+	}); err != nil {
+		t.Fatalf("read proposal %s: %v", propID, err)
+	}
+	view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         propID,
+		ExpectedRevisionID: propRevID,
+	})
+	if err != nil || !view.WebAcceptAvailable {
+		t.Fatalf("ReadProposalReview(%s): view=%+v err=%v", propID, view, err)
+	}
+	acc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   view.Frontier,
+		ProposalID:         propID,
+		ExpectedRevisionID: view.Proposal.ProposalRevisionID,
+		ExpectedDigest:     view.ConfirmationDigest,
+	})
+	if err != nil || acc.Status != ReviewStatusApplied {
+		t.Fatalf("AcceptProposal(%s): acc=%+v err=%v", propID, acc, err)
+	}
+}
+
+func TestMCPOrganizeS04SecretRedaction(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0xc1)
+
+	const (
+		cAtomText     = "S04_ORG_CANARY_TOKEN_55443322"
+		cAtomPEM      = "MIIEvQIBADANBgkqhkiG9w0S04PEMCANARY"
+		cAtomSubj     = "S04_ORG_BEARER_SUBJ_11223344"
+		cAtomPred     = "S04_ORG_TOKEN_PRED_22334455"
+		cAtomObj      = "S04_ORG_PASS_OBJ_33445566"
+		cQualVal      = "S04_ORG_QUAL_VAL_44556677"
+		cQualPair     = "S04_ORG_QUAL_PAIR_55667788"
+		cAppA         = "S04_ORG_APP_A_66778899"
+		cAppB         = "S04_ORG_APP_B_77889900"
+		cCue          = "S04_ORG_CUE_BEARER_88990011"
+		cSmuggle      = "S04_ORG_SMUGGLE_CRED_99001122"
+		cCreateReason = "S04_ORG_CREATE_REASON_10101010"
+		cRefCanary    = "S04_ORG_REF_CANARY_20202020"
+		cEvRefFail    = "S04_ORG_EVREF_FAIL_30303030"
+		cReplText     = "S04_ORG_REPLACE_ATOM_40404040"
+		cSplitA       = "S04_ORG_SPLIT_A_50505050"
+		cSplitB       = "S04_ORG_SPLIT_B_60606060"
+		cProcTitle    = "S04_ORG_PROC_TITLE_70707070"
+		cProcSummary  = "S04_ORG_PROC_SUMM_80808080"
+		cProcWhen     = "S04_ORG_PROC_WHEN_90909090"
+		cProcExpr     = "S04_ORG_PROC_EXPR_11112222"
+		cProcAlign    = "S04_ORG_PROC_ALIGN_22223333"
+		cProcStage    = "S04_ORG_PROC_STAGE_33334444"
+		cProcBranch   = "S04_ORG_PROC_BRANCH_44445555"
+		cProcAvoid    = "S04_ORG_PROC_AVOID_55556666"
+		cProcDone     = "S04_ORG_PROC_DONE_66667777"
+		cProcPitfall  = "S04_ORG_PROC_PITFALL_77778888"
+		cProcEvRef    = "S04_ORG_PROC_EVREF_88889999"
+		cDepAtom      = "S04_ORG_DEP_ATOM_99990000"
+		cDepProc      = "S04_ORG_DEP_PROC_12121212"
+		cDepCore      = "S04_ORG_DEP_CORE_34343434"
+	)
+	canaries := []string{
+		cAtomText, cAtomPEM, cAtomSubj, cAtomPred, cAtomObj,
+		cQualVal, cQualPair, cAppA, cAppB, cCue, cSmuggle,
+		cCreateReason, cRefCanary, cEvRefFail, cReplText,
+		cSplitA, cSplitB, cProcTitle, cProcSummary, cProcWhen,
+		cProcExpr, cProcAlign, cProcStage, cProcBranch, cProcAvoid,
+		cProcDone, cProcPitfall, cProcEvRef, cDepAtom, cDepProc, cDepCore,
+	}
+
+	pemBlock := func(body string) string {
+		return "-----BEGIN PRIVATE KEY-----\n" + body + "\n-----END PRIVATE KEY-----"
+	}
+
+	// 1. Create atom via MCPOrganize with secrets in every text field, qualifier,
+	//    applicability_expr, future_cue_lifecycle_exprs, smuggled patch.reason, reason, and refs.
+	objVal := `password="` + cAtomObj + `"`
+	createDraft := env.atomDraft(
+		model.AtomKindConstraint,
+		env.repoScope(),
+		"Authorization: Bearer "+cAtomSubj,
+		"token="+cAtomPred,
+		`api_key = "`+cAtomText+`" and `+pemBlock(cAtomPEM),
+		obs,
+	)
+	createDraft.Value.Object = &objVal
+	createDraft.Value.Qualifiers = codec.NonNilSlice[model.SemanticQualifier]{
+		{Name: "api_key", Value: cQualPair},
+		{Name: "note", Value: "secret_key=" + cQualVal},
+	}
+	createDraft.ApplicabilityExpr = model.ApplicabilityConstraint(model.ConstraintIn(
+		model.FieldFailureSignature,
+		model.TextValue("api_key="+cAppA),
+		model.TextValue("api_key="+cAppB),
+	))
+	createDraft.FutureCueLifecycleExprs = &model.FutureCueLifecycleExprs{
+		SuppressExpr: model.ConstraintEq(
+			model.FieldFailureSignature,
+			model.TextValue("Authorization: Bearer "+cCue),
+		),
+		ResolveExpr: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+	}
+	createInput, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:      1,
+		Op:     "create",
+		Target: "new",
+		Patch: map[string]any{
+			"draft":  decodeJSONMapWithNumbers(t, createDraft),
+			"reason": "credential=" + cSmuggle,
+		},
+		Reason: `api_key = "` + cCreateReason + `"`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgCreate, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs.String()},
+		Input:        string(createInput),
+	})
+	if err != nil || orgCreate.Status != "ok" || orgCreate.ProposalRef == "" {
+		t.Fatalf("MCPOrganize create atom failed: %+v err=%v", orgCreate, err)
+	}
+
+	// Verify redacted markers are actually persisted in proposals.payload_json, then accept it!
+	createPropID, _ := model.ParseRevisionProposalID(orgCreate.ProposalRef)
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		p, _, err := revGetCurrentProposal(rx, createPropID)
+		if err != nil {
+			return err
+		}
+		d := p.Payload.Atom.Draft
+		if !strings.Contains(d.Value.Text, security.RedactionToken) {
+			t.Fatalf("expected [REDACTED] in atom text, got %q", d.Value.Text)
+		}
+		if !strings.Contains(d.Value.Subject, security.RedactionToken) {
+			t.Fatalf("expected [REDACTED] in atom subject, got %q", d.Value.Subject)
+		}
+		if len(d.Value.Qualifiers) != 2 || d.Value.Qualifiers[0].Value != security.RedactionToken {
+			t.Fatalf("expected api_key qualifier value redacted, got %+v", d.Value.Qualifiers)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acceptPendingProposal(t, env, orgCreate.ProposalRef)
+
+	// 1b. Secret passed via req.Refs is also redacted before persisting in proposals.payload_json.
+	refDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "refs-check", "records", "clean draft text", obs)
+	refInput, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:      1,
+		Op:     "create",
+		Target: "new",
+		Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, refDraft)},
+		Reason: "check req.Refs redaction",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgRef, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs.String(), "api_key=" + cRefCanary},
+		Input:        string(refInput),
+	})
+	if err != nil || orgRef.Status != "ok" || orgRef.ProposalRef == "" {
+		t.Fatalf("MCPOrganize create with secret ref failed: %+v err=%v", orgRef, err)
+	}
+
+	// 2. Secret smuggled inside AtomDraft.EvidenceRefs fails closed (invalid_patch, 0 leaks).
+	badEvDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "cfg", "records", "clean text", obs)
+	badEvDraft.EvidenceRefs = codec.NonNilSlice[string]{"api_key:" + cEvRefFail}
+	badEvInput, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:      1,
+		Op:     "create",
+		Target: "new",
+		Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, badEvDraft)},
+		Reason: "attempt evidence_refs secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badEvOut, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs.String()},
+		Input:        string(badEvInput),
+	})
+	if err != nil || badEvOut.Status != "invalid_input" {
+		t.Fatalf("expected secret evidence_refs to fail closed, got %+v err=%v", badEvOut, err)
+	}
+
+	// 3. Replace atom and Split atom via MCPOrganize.
+	baseAtom, _ := env.submitAndAcceptAtom(
+		env.atomDraft(model.AtomKindFact, env.repoScope(), "svc", "records", "Original clean fact.", obs),
+	)
+	baseRev := baseAtom.RevisionID.String()
+
+	replDraft := env.atomDraft(
+		model.AtomKindFact,
+		env.repoScope(),
+		"svc",
+		"records",
+		`Updated with api_key = "`+cReplText+`"`,
+		obs,
+	)
+	replInput, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:                1,
+		Op:               "replace",
+		Target:           baseAtom.AtomID.String(),
+		ExpectedRevision: &baseRev,
+		Patch:            map[string]any{"draft": decodeJSONMapWithNumbers(t, replDraft)},
+		Reason:           "replace atom with secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgRepl, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs.String()},
+		Input:        string(replInput),
+	})
+	if err != nil || orgRepl.Status != "ok" || orgRepl.ProposalRef == "" {
+		t.Fatalf("MCPOrganize replace atom failed: %+v err=%v", orgRepl, err)
+	}
+
+	splitDraftA := env.atomDraft(model.AtomKindFact, env.repoScope(), "svc-a", "records", "Authorization: Bearer "+cSplitA, obs)
+	splitDraftB := env.atomDraft(model.AtomKindFact, env.repoScope(), "svc-b", "records", "api_key="+cSplitB, obs)
+	splitInput, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:                1,
+		Op:               "split",
+		Target:           baseAtom.AtomID.String(),
+		ExpectedRevision: &baseRev,
+		Patch: map[string]any{
+			"drafts": []any{
+				decodeJSONMapWithNumbers(t, splitDraftA),
+				decodeJSONMapWithNumbers(t, splitDraftB),
+			},
+		},
+		Reason: "split atom with secrets",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgSplit, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs.String()},
+		Input:        string(splitInput),
+	})
+	if err != nil || orgSplit.Status != "ok" || orgSplit.ProposalRef == "" {
+		t.Fatalf("MCPOrganize split atom failed: %+v err=%v", orgSplit, err)
+	}
+
+	// 4. Replace procedure via MCPOrganize with secrets across every ProcedureDraft field, then accept!
+	baseProc, _ := env.submitAndAcceptProcedure(
+		env.procDraft(env.repoScope(), "Base runbook", "Original summary", nil, obs.String()),
+	)
+	procRev := baseProc.Revision.RevisionID.String()
+	procDraft := env.procDraft(
+		env.repoScope(),
+		`Title api_key = "`+cProcTitle+`"`,
+		"Summary Authorization: Bearer "+cProcSummary,
+		nil,
+		"ref api_key="+cProcEvRef,
+	)
+	procDraft.When = model.ProcedureWhen{
+		Goals:    codec.NonNilSlice[string]{"goal api_key=" + cProcWhen},
+		Targets:  codec.NonNilSlice[string]{"target token=" + cProcWhen},
+		Signals:  codec.NonNilSlice[string]{"signal password=" + cProcWhen},
+		Stage:    "stage credential=" + cProcWhen,
+		Requires: codec.NonNilSlice[string]{"req secret_key=" + cProcWhen},
+		Excludes: codec.NonNilSlice[string]{"excl apikey=" + cProcWhen},
+	}
+	procDraft.ApplicabilityExpr = model.ConstraintEq(model.FieldFailureSignature, model.TextValue("api_key="+cProcExpr))
+	procDraft.AvoidExpr = model.ConstraintEq(model.FieldEnvironmentProfile, model.TextValue("token="+cProcExpr))
+	procDraft.CompletionExpr = model.ConstraintEq(model.FieldToolchain, model.TextValue("password="+cProcExpr))
+	procDraft.Actions = model.ProcedureActions{
+		Stages: codec.NonNilSlice[string]{"run api_key=" + cProcStage},
+		Branches: codec.NonNilSlice[model.ProcedureBranch]{
+			{
+				Label:     "branch Authorization: Bearer " + cProcBranch,
+				Condition: model.ConstraintEq(model.FieldFailureSignature, model.TextValue("token="+cProcBranch)),
+				Stages:    codec.NonNilSlice[string]{"branch step password=" + cProcBranch},
+			},
+		},
+		Avoid: codec.NonNilSlice[string]{"avoid secret_key=" + cProcAvoid},
+	}
+	procDraft.StageAlignment = &model.ProcedureStageAlignment{
+		Main: codec.NonNilSlice[model.ProcedureStepAlignment]{
+			{
+				Entry:     model.ConstraintEq(model.FieldFailureSignature, model.TextValue("api_key="+cProcAlign)),
+				Progress:  model.ConstraintEq(model.FieldToolchain, model.TextValue("token="+cProcAlign)),
+				Completed: model.ConstraintEq(model.FieldEnvironmentProfile, model.TextValue("password="+cProcAlign)),
+			},
+		},
+		Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{
+			{
+				AtMainStep: 0,
+				Steps: codec.NonNilSlice[model.ProcedureStepAlignment]{
+					{
+						Entry:     model.ConstraintEq(model.FieldFailureSignature, model.TextValue("credential="+cProcAlign)),
+						Progress:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+						Completed: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+					},
+				},
+			},
+		},
+	}
+	procDraft.Done = model.ProcedureDone{
+		Success: codec.NonNilSlice[string]{"ok api_key=" + cProcDone},
+		Abort:   codec.NonNilSlice[string]{"abort Authorization: Bearer " + cProcDone},
+		Verify:  codec.NonNilSlice[string]{"verify token=" + cProcDone},
+	}
+	procDraft.Pitfalls = codec.NonNilSlice[string]{"pitfall password=" + cProcPitfall}
+
+	procReplInput, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:                1,
+		Op:               "replace",
+		Target:           baseProc.Revision.ProcedureID.String(),
+		ExpectedRevision: &procRev,
+		Patch:            map[string]any{"draft": decodeJSONMapWithNumbers(t, procDraft)},
+		Reason:           "replace procedure with secrets",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgProcRepl, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs.String()},
+		Input:        string(procReplInput),
+	})
+	if err != nil || orgProcRepl.Status != "ok" || orgProcRepl.ProposalRef == "" {
+		t.Fatalf("MCPOrganize replace procedure failed: %+v err=%v", orgProcRepl, err)
+	}
+	acceptPendingProposal(t, env, orgProcRepl.ProposalRef)
+
+	// 5. Deprecate atom (PEM block in reason) and Deprecate procedure (api_key in reason).
+	depAtomInput, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:                1,
+		Op:               "deprecate",
+		Target:           baseAtom.AtomID.String(),
+		ExpectedRevision: &baseRev,
+		Patch:            map[string]any{},
+		Reason:           "Retire atom: " + pemBlock(cDepAtom),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgDepAtom, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs.String()},
+		Input:        string(depAtomInput),
+	})
+	if err != nil || orgDepAtom.Status != "ok" || orgDepAtom.ProposalRef == "" {
+		t.Fatalf("MCPOrganize deprecate atom failed: %+v err=%v", orgDepAtom, err)
+	}
+
+	var curProcRev string
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		cur, err := revGetCurrentProcedure(rx, baseProc.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		curProcRev = cur.Revision.RevisionID.String()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	depProcInput, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:                1,
+		Op:               "deprecate",
+		Target:           baseProc.Revision.ProcedureID.String(),
+		ExpectedRevision: &curProcRev,
+		Patch:            map[string]any{},
+		Reason:           `Retire procedure with api_key = "` + cDepProc + `"`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgDepProc, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs.String()},
+		Input:        string(depProcInput),
+	})
+	if err != nil || orgDepProc.Status != "ok" || orgDepProc.ProposalRef == "" {
+		t.Fatalf("MCPOrganize deprecate procedure failed: %+v err=%v", orgDepProc, err)
+	}
+
+	// 6. Core membership deprecate reason redaction.
+	coreDraft := env.atomDraft(model.AtomKindConstraint, env.repoScope(), "core-s04", "requires", "Clean core rule.", obs)
+	coreAtom, _ := env.submitAndAcceptAtom(coreDraft)
+	coreCreateIn, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:      1,
+		Op:     "create",
+		Target: "new",
+		Patch: map[string]any{
+			"action":           "create",
+			"atom_revision_id": coreAtom.RevisionID.String(),
+			"scope_identity":   map[string]any{"kind": "repository", "id": env.repoID.String()},
+		},
+		Reason: "Nominate clean repo core rule",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgCoreCreate, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{coreAtom.SourceObservationRefs[0].String()},
+		Input:        string(coreCreateIn),
+	})
+	if err != nil || orgCoreCreate.Status != "ok" || orgCoreCreate.ProposalRef == "" {
+		t.Fatalf("MCPOrganize core create failed: %+v err=%v", orgCoreCreate, err)
+	}
+	acceptPendingProposal(t, env, orgCoreCreate.ProposalRef)
+
+	var cmID, cmRev string
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		stmt, _, err := rx.Conn().Prepare(
+			`SELECT core_membership_id, membership_revision_id FROM core_memberships WHERE is_current = 1 AND active = 1 LIMIT 1`,
+		)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		if !stmt.Step() {
+			t.Fatal("expected active core membership")
+		}
+		cmID = stmt.ColumnText(0)
+		cmRev = stmt.ColumnText(1)
+		return stmt.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	depCoreInput, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:                1,
+		Op:               "deprecate",
+		Target:           cmID,
+		ExpectedRevision: &cmRev,
+		Patch: map[string]any{
+			"action":           "deprecate",
+			"atom_revision_id": coreAtom.RevisionID.String(),
+			"scope_identity":   map[string]any{"kind": "repository", "id": env.repoID.String()},
+		},
+		Reason: "Remove core member Authorization: Bearer " + cDepCore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgDepCore, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{coreAtom.SourceObservationRefs[0].String()},
+		Input:        string(depCoreInput),
+	})
+	if err != nil || orgDepCore.Status != "ok" || orgDepCore.ProposalRef == "" {
+		t.Fatalf("MCPOrganize deprecate core failed: %+v err=%v", orgDepCore, err)
+	}
+
+	// Verify ZERO raw secret leaks across proposals, atoms, procedures, search_docs, audit, and source_records!
+	assertNoSecretLeaksInStore(t, ctx, env.store, canaries)
 }

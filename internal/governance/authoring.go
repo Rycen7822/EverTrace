@@ -293,11 +293,12 @@ func (s *ReviewService) CreateAtom(ctx context.Context, req CreateAtomReq) (*Rev
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid human creation kind")
 	}
 
+	content := revProtectWebAtomEdit(req.Content, s.deviceKey)
 	val := model.AtomValue{
-		Text:                 req.Content.Text,
-		Subject:              req.Content.Subject,
-		Predicate:            req.Content.Predicate,
-		Object:               req.Content.Object,
+		Text:                 content.Text,
+		Subject:              content.Subject,
+		Predicate:            content.Predicate,
+		Object:               content.Object,
 		Qualifiers:           codec.NonNilSlice[model.SemanticQualifier]{},
 		CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
 	}
@@ -307,7 +308,7 @@ func (s *ReviewService) CreateAtom(ctx context.Context, req CreateAtomReq) (*Rev
 
 	return s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "create_atom", "atom",
 		func(saved revAuthoringAuditPayload) bool {
-			return saved.Scope == req.Scope && saved.AtomKind == req.Kind && saved.Text == req.Content.Text
+			return saved.Scope == req.Scope && saved.AtomKind == req.Kind && saved.Text == content.Text
 		},
 		func(tx *store.Tx, propID model.RevisionProposalID) (*revAuthoredProposalStep, *ReviewActionResult, int64, string, error) {
 			ok, _, err := s.revCheckCreationScopeTx(ctx, tx, req.Scope)
@@ -337,9 +338,15 @@ func (s *ReviewService) CreateAtom(ctx context.Context, req CreateAtomReq) (*Rev
 			}
 			return &revAuthoredProposalStep{
 				submitReq: SubmitProposalRequest{
-					TargetKind:             model.ProposalTargetAtom,
-					Operation:              model.ProposalOpCreate,
-					Payload:                model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft}},
+					TargetKind: model.ProposalTargetAtom,
+					Operation:  model.ProposalOpCreate,
+					Payload: model.ProposalPayload{
+						Kind: model.ProposalTargetAtom,
+						Atom: &model.AtomProposalPayload{
+							Operation: model.ProposalOpCreate,
+							Draft:     &draft,
+						},
+					},
 					EvidenceRefs:           []string{obsID.String()},
 					SourceCohortRefs:       []string{obsID.String()},
 					Eligibility:            model.EligibilityManualRequired,
@@ -347,7 +354,7 @@ func (s *ReviewService) CreateAtom(ctx context.Context, req CreateAtomReq) (*Rev
 					ProposalID:             &propID,
 					CheckDeletionAdmission: true,
 				},
-				audit: revAuthoringAuditPayload{Scope: req.Scope, AtomKind: req.Kind, Text: req.Content.Text},
+				audit: revAuthoringAuditPayload{Scope: req.Scope, AtomKind: req.Kind, Text: content.Text},
 			}, nil, nowUS, auditID, nil
 		},
 	)
@@ -366,9 +373,13 @@ func (s *ReviewService) CorrectAtom(ctx context.Context, req CorrectAtomReq) (*R
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid base_revision_id")
 	}
 
+	content := revProtectWebAtomEdit(req.Content, s.deviceKey)
+
 	return s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "correct_atom", "atom",
 		func(saved revAuthoringAuditPayload) bool {
-			return saved.AtomID == req.AtomID.String() && saved.BaseRevisionID == req.BaseRevisionID.String() && saved.Text == req.Content.Text
+			return saved.AtomID == req.AtomID.String() &&
+				saved.BaseRevisionID == req.BaseRevisionID.String() &&
+				saved.Text == content.Text
 		},
 		func(tx *store.Tx, propID model.RevisionProposalID) (*revAuthoredProposalStep, *ReviewActionResult, int64, string, error) {
 			base, _, err := revGetCurrentAtom(tx, req.AtomID)
@@ -387,11 +398,11 @@ func (s *ReviewService) CorrectAtom(ctx context.Context, req CorrectAtomReq) (*R
 			}
 
 			newVal := base.Value
-			newVal.Text = req.Content.Text
-			newVal.Subject = req.Content.Subject
-			newVal.Predicate = req.Content.Predicate
-			if req.Content.Object != nil {
-				v := *req.Content.Object
+			newVal.Text = content.Text
+			newVal.Subject = content.Subject
+			newVal.Predicate = content.Predicate
+			if content.Object != nil {
+				v := *content.Object
 				newVal.Object = &v
 			} else {
 				newVal.Object = nil
@@ -427,11 +438,17 @@ func (s *ReviewService) CorrectAtom(ctx context.Context, req CorrectAtomReq) (*R
 			baseRev := base.RevisionID
 			return &revAuthoredProposalStep{
 				submitReq: SubmitProposalRequest{
-					TargetKind:             model.ProposalTargetAtom,
-					TargetID:               &targetID,
-					BaseRevisionID:         &baseRev,
-					Operation:              model.ProposalOpReplace,
-					Payload:                model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpReplace, Draft: &draft}},
+					TargetKind:     model.ProposalTargetAtom,
+					TargetID:       &targetID,
+					BaseRevisionID: &baseRev,
+					Operation:      model.ProposalOpReplace,
+					Payload: model.ProposalPayload{
+						Kind: model.ProposalTargetAtom,
+						Atom: &model.AtomProposalPayload{
+							Operation: model.ProposalOpReplace,
+							Draft:     &draft,
+						},
+					},
 					EvidenceRefs:           draft.EvidenceRefs,
 					SourceCohortRefs:       []string{obsID.String()},
 					Eligibility:            model.EligibilityManualRequired,
@@ -443,7 +460,7 @@ func (s *ReviewService) CorrectAtom(ctx context.Context, req CorrectAtomReq) (*R
 					Scope:          base.Scope,
 					AtomID:         base.AtomID.String(),
 					BaseRevisionID: base.RevisionID.String(),
-					Text:           req.Content.Text,
+					Text:           content.Text,
 				},
 				// Contract (§4.2 row 15 / webui-api §2.2): CorrectAtom records strong use in memory_vitality!
 				afterSubmit: func(tx *store.Tx, atUS int64) error {
@@ -468,25 +485,26 @@ func (s *ReviewService) CreateProcedureSeed(ctx context.Context, req CreateProce
 		return nil, err
 	}
 
+	title := strings.TrimSpace(revProtectString(req.Title, s.deviceKey))
+	desc := strings.TrimSpace(revProtectString(req.Description, s.deviceKey))
+	stage := strings.TrimSpace(revProtectString(req.Stage, s.deviceKey))
+	if stage == "" {
+		stage = "implement"
+	}
+	stages := revProtectStrings(req.Stages, s.deviceKey)
+	if len(stages) == 0 {
+		stages = []string{"Review repository evidence and refine steps on next maintenance pass."}
+	}
+	goals := revProtectStrings(req.Goals, s.deviceKey)
+	if len(goals) == 0 && title != "" {
+		goals = []string{title}
+	}
+	excludes := revProtectStrings(req.Excludes, s.deviceKey)
+	if excludes == nil {
+		excludes = []string{}
+	}
+
 	buildDraft := func(sourceRef string) (model.ProcedureDraft, error) {
-		title := strings.TrimSpace(req.Title)
-		desc := strings.TrimSpace(req.Description)
-		stage := strings.TrimSpace(req.Stage)
-		if stage == "" {
-			stage = "implement"
-		}
-		stages := req.Stages
-		if len(stages) == 0 {
-			stages = []string{"Review repository evidence and refine steps on next maintenance pass."}
-		}
-		goals := req.Goals
-		if len(goals) == 0 && title != "" {
-			goals = []string{title}
-		}
-		excludes := req.Excludes
-		if excludes == nil {
-			excludes = []string{}
-		}
 		draft := model.ProcedureDraft{
 			Scope:   model.RepositoryScope(req.RepositoryID),
 			Title:   title,
@@ -530,10 +548,9 @@ func (s *ReviewService) CreateProcedureSeed(ctx context.Context, req CreateProce
 	}
 
 	repoScope := model.RepositoryScope(req.RepositoryID)
-	trimmedTitle := strings.TrimSpace(req.Title)
 	return s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "seed_procedure", "procedure",
 		func(saved revAuthoringAuditPayload) bool {
-			return saved.Scope == repoScope && saved.ProcKind == req.Kind && saved.Title == trimmedTitle
+			return saved.Scope == repoScope && saved.ProcKind == req.Kind && saved.Title == title
 		},
 		func(tx *store.Tx, propID model.RevisionProposalID) (*revAuthoredProposalStep, *ReviewActionResult, int64, string, error) {
 			ok, _, err := s.revCheckCreationScopeTx(ctx, tx, repoScope)
@@ -553,9 +570,15 @@ func (s *ReviewService) CreateProcedureSeed(ctx context.Context, req CreateProce
 			}
 			return &revAuthoredProposalStep{
 				submitReq: SubmitProposalRequest{
-					TargetKind:             model.ProposalTargetProcedure,
-					Operation:              model.ProposalOpCreate,
-					Payload:                model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft}},
+					TargetKind: model.ProposalTargetProcedure,
+					Operation:  model.ProposalOpCreate,
+					Payload: model.ProposalPayload{
+						Kind: model.ProposalTargetProcedure,
+						Procedure: &model.ProcedureProposalPayload{
+							Operation: model.ProposalOpCreate,
+							Draft:     &draft,
+						},
+					},
 					EvidenceRefs:           []string{obsID.String()},
 					SourceCohortRefs:       []string{obsID.String()},
 					Eligibility:            model.EligibilityManualRequired,
@@ -563,7 +586,7 @@ func (s *ReviewService) CreateProcedureSeed(ctx context.Context, req CreateProce
 					ProposalID:             &propID,
 					CheckDeletionAdmission: true,
 				},
-				audit: revAuthoringAuditPayload{Scope: repoScope, ProcKind: req.Kind, Title: trimmedTitle},
+				audit: revAuthoringAuditPayload{Scope: repoScope, ProcKind: req.Kind, Title: title},
 			}, nil, nowUS, auditID, nil
 		},
 	)
