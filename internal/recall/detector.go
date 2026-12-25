@@ -66,7 +66,8 @@ func DetectCurrentContext(
 	boundaryRef := cp.StableKey()
 	var existing []*model.RecallNeed
 	for i := range cur.Needs {
-		if cur.Needs[i].BoundaryEventRef == boundaryRef {
+		if cur.Needs[i].EpisodeRevisionID == cur.Episode.RevisionID &&
+			cur.Needs[i].BoundaryEventRef == boundaryRef {
 			existing = append(existing, &cur.Needs[i])
 		}
 	}
@@ -501,6 +502,7 @@ func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
 			}
 			for _, need := range cur.Needs {
 				if need.ObligationState != model.RecallObligationActive ||
+					need.EpisodeRevisionID != cur.Episode.RevisionID ||
 					need.PresentationExpiresAtUS <= nowUS ||
 					need.ActivePresentationAttemptID != nil ||
 					(need.DeliveryState != model.RecallDeliveryDetected &&
