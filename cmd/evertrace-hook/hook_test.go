@@ -2253,3 +2253,149 @@ func TestShellTargetHintComplexChainsAndUnknownCwd(t *testing.T) {
 		t.Errorf("locs[1].TargetPaths = %v, want [%s %s]", locs[1].TargetPaths, wantA, repoB)
 	}
 }
+
+func TestPiFileMutationTargetPathAndMalformedPathFailClosed(t *testing.T) {
+	// R3-BUG-011: Pi write_file/edit_file with target_path (<16 KiB and >16 KiB) from an
+	// unadmitted cwd MUST route TargetPath to the admitted repo (never falling back to cwd),
+	// and malformed explicit path keys MUST fail closed with permissionDecision:"deny".
+	root := shortTempDir(t)
+	dataDir := filepath.Join(root, "data")
+	outsideDir := filepath.Join(root, "outside")
+	admittedRepo := filepath.Join(root, "admitted-repo")
+	for _, d := range []string{dataDir, outsideDir, admittedRepo} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		mu   sync.Mutex
+		locs []ipc.RecoveryBarrierLocator
+	)
+	startMockHookDaemon(t, dataDir, ipc.Handlers{
+		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+			if cmd.Kind != ipc.CommandRecoveryBarrier || cmd.RecoveryBarrier == nil {
+				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
+			}
+			mu.Lock()
+			locs = append(locs, *cmd.RecoveryBarrier)
+			mu.Unlock()
+			bid := model.NewRecoveryBundleID()
+			return ipc.Response{
+				Kind: ipc.ResponseRecoveryTerminal,
+				RecoveryTerminal: &ipc.RecoveryTerminalResponse{
+					RecoveryCaptureRequestID: cmd.RecoveryBarrier.RecoveryCaptureRequestID,
+					PendingRevisionID:        cmd.RecoveryBarrier.PendingRevisionID,
+					TerminalRevisionID:       model.NewRevisionID(),
+					Status:                   ipc.RecoveryRequestComplete,
+					RecoveryBundleID:         &bid,
+					DurableTerminalProven:    true,
+				},
+			}, nil
+		},
+	})
+
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, hostwire.RecoveryGateActive, hostwire.RecallCueGateDisabled, 1_000)
+	snapPath := hostwire.SnapshotPath(dataDir)
+	if err := snap.Publish(snapPath); err != nil {
+		t.Fatal(err)
+	}
+
+	runPiTool := func(toolName string, toolInput any) string {
+		t.Helper()
+		payload := mustJSON(t, map[string]any{
+			"host_kind": "pi", "cwd": outsideDir, "hook_event_name": "PreToolUse",
+			"model": "claude", "permission_mode": "default", "session_id": "sess-r3-bug011",
+			"tool_input": toolInput, "tool_name": toolName,
+			"tool_use_id": "call_r3_bug011", "transcript_path": nil, "turn_id": "turn-1",
+		})
+		cmd := exec.Command(compiledHookBinary(t), "--runtime-snapshot", snapPath)
+		cmd.Dir = outsideDir
+		cmd.Stdin = bytes.NewReader(payload)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("hook exec %s failed: %v stderr=%q", toolName, err, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %q", stderr.String())
+		}
+		return stdout.String()
+	}
+
+	bigContent := strings.Repeat("Z", 20*1024)
+	tpSmall := filepath.Join(admittedRepo, "tp_small.txt")
+	tpBig := filepath.Join(admittedRepo, "tp_big.txt")
+	tpEditSmall := filepath.Join(admittedRepo, "tp_edit_small.txt")
+	tpEditBig := filepath.Join(admittedRepo, "tp_edit_big.txt")
+	tpProjected := filepath.Join(admittedRepo, "tp_projected.txt")
+	relTarget := filepath.Join("..", "admitted-repo", "tp_rel.txt")
+	wantRel := filepath.Join(admittedRepo, "tp_rel.txt")
+
+	for _, tc := range []struct {
+		name     string
+		toolName string
+		input    map[string]any
+		wantPath string
+	}{
+		{"write_file_small", "write_file", map[string]any{"target_path": tpSmall, "content": "small"}, tpSmall},
+		{"write_file_over_16k", "write_file", map[string]any{"target_path": tpBig, "content": bigContent}, tpBig},
+		{"edit_file_small", "edit_file", map[string]any{"target_path": tpEditSmall, "new_str": "x"}, tpEditSmall},
+		{"edit_file_over_16k", "edit_file", map[string]any{"target_path": tpEditBig, "new_str": bigContent}, tpEditBig},
+		{"write_file_projected", "write_file", map[string]any{"target_path": tpProjected}, tpProjected},
+		{"edit_file_rel_target_path", "edit_file", map[string]any{"target_path": relTarget, "new_str": "y"}, wantRel},
+	} {
+		out := runPiTool(tc.toolName, tc.input)
+		if !strings.Contains(out, `"permissionDecision":"allow"`) {
+			t.Fatalf("%s expected allow after barrier capture, got %q", tc.name, out)
+		}
+	}
+
+	// Decoy path + admitted target_path MUST carry BOTH targets in TargetPaths.
+	decoyPath := filepath.Join(outsideDir, "decoy.txt")
+	decoyOut := runPiTool("write_file", map[string]any{"path": decoyPath, "target_path": tpSmall})
+	if !strings.Contains(decoyOut, `"permissionDecision":"allow"`) {
+		t.Fatalf("decoy+target_path expected allow after mock barrier RPC, got %q", decoyOut)
+	}
+
+	// Malformed explicit path keys MUST fail closed with deny (0 extra barrier RPCs).
+	for _, tc := range []struct {
+		name     string
+		toolName string
+		input    any
+	}{
+		{"empty_target_path", "write_file", map[string]any{"target_path": "", "content": "x"}},
+		{"empty_path", "edit_file", map[string]any{"path": "", "new_str": "x"}},
+		{"non_string_target_path", "write_file", map[string]any{"target_path": 123, "content": "x"}},
+		{"null_path", "write", map[string]any{"path": nil, "content": "x"}},
+		{"array_file_path", "edit_file", map[string]any{"file_path": []string{"a.txt"}}},
+		{"nul_in_target_path", "write_file", map[string]any{"target_path": admittedRepo + "/bad\x00.txt"}},
+		{"escape_root_target_path", "edit_file", map[string]any{"target_path": "/../../escape.txt"}},
+		{"malformed_path_with_valid_target_path", "write_file", map[string]any{"path": 42, "target_path": tpSmall}},
+		{"non_object_tool_input", "write_file", "not-an-object"},
+	} {
+		out := runPiTool(tc.toolName, tc.input)
+		if !strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("%s expected fail-closed deny, got %q", tc.name, out)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(locs) != 7 {
+		t.Fatalf("expected 7 barrier RPCs (malformed cases must deny before RPC), got %d: %+v", len(locs), locs)
+	}
+	wantSingles := []string{tpSmall, tpBig, tpEditSmall, tpEditBig, tpProjected, wantRel}
+	for i, want := range wantSingles {
+		if locs[i].TargetPath != want || len(locs[i].TargetPaths) != 0 {
+			t.Errorf("locs[%d] = (TargetPath=%q, TargetPaths=%v), want (%q, nil)",
+				i, locs[i].TargetPath, locs[i].TargetPaths, want)
+		}
+	}
+	if locs[6].TargetPath != decoyPath || len(locs[6].TargetPaths) != 2 ||
+		locs[6].TargetPaths[0] != decoyPath || locs[6].TargetPaths[1] != tpSmall {
+		t.Errorf("locs[6] multi = (TargetPath=%q, TargetPaths=%v), want (%q, [%q %q])",
+			locs[6].TargetPath, locs[6].TargetPaths, decoyPath, decoyPath, tpSmall)
+	}
+}

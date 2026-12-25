@@ -834,10 +834,7 @@ func extractRecoveryTargetHint(
 		case pi.PretoolBash:
 			return shellTargetHint(parsed.Command, normCwd)
 		case pi.PretoolCustomTool:
-			if target, ok := extractPiFileToolTarget(payload, parsed.ToolName, normCwd); ok {
-				return recoveryTargetHint{targetPath: target}, true
-			}
-			return recoveryTargetHint{targetPath: normCwd}, true
+			return piCustomToolTargetHint(payload, parsed.ToolName, normCwd)
 		default:
 			return recoveryTargetHint{targetPath: normCwd}, true
 		}
@@ -903,44 +900,59 @@ func shellTargetHint(command, effectiveCwd string) (recoveryTargetHint, bool) {
 	}, true
 }
 
-func extractPiFileToolTarget(payload, toolName, normCwd string) (string, bool) {
+func piCustomToolTargetHint(payload, toolName, normCwd string) (recoveryTargetHint, bool) {
 	switch toolName {
 	case "edit", "write", "edit_file", "write_file":
 	default:
-		return "", false
+		return recoveryTargetHint{targetPath: normCwd}, true
 	}
 	obj, err := jsonscan.DecodeExactJSONObject([]byte(payload))
 	if err != nil {
-		return "", false
+		return recoveryTargetHint{}, false
 	}
 	rawInput, exists := obj["tool_input"]
 	if !exists {
-		return "", false
+		return recoveryTargetHint{targetPath: normCwd}, true
 	}
 	inputObj, err := jsonscan.DecodeExactJSONObject(rawInput)
 	if err != nil {
-		return "", false
+		return recoveryTargetHint{}, false
 	}
-	for _, key := range []string{"path", "Path", "file_path"} {
+	seen := make(map[string]struct{}, 4)
+	unique := make([]string, 0, 4)
+	for _, key := range []string{"path", "Path", "file_path", "target_path"} {
 		rawPath, ok := inputObj[key]
 		if !ok {
 			continue
 		}
 		p, ok := jsonscan.DecodeJSONStringExact(rawPath)
 		if !ok || p == "" {
-			continue
+			return recoveryTargetHint{}, false
 		}
 		resolved, ok := codex.ResolvePath(normCwd, p)
 		if !ok {
-			return "", false
+			return recoveryTargetHint{}, false
 		}
 		norm, ok := codex.NormalizeLexicalAbsolute(resolved)
 		if !ok {
-			return "", false
+			return recoveryTargetHint{}, false
 		}
-		return norm, true
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		unique = append(unique, norm)
 	}
-	return "", false
+	if len(unique) == 0 {
+		return recoveryTargetHint{targetPath: normCwd}, true
+	}
+	if len(unique) == 1 {
+		return recoveryTargetHint{targetPath: unique[0]}, true
+	}
+	return recoveryTargetHint{
+		targetPath:  unique[0],
+		targetPaths: unique,
+	}, true
 }
 
 func recoveryCandidateMatches(
