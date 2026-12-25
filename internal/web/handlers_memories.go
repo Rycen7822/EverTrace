@@ -1374,6 +1374,7 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 		nextCur         any
 		total           int64
 		parentAvailable = true
+		namesComplete   = true
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		meta, err := rx.GetStoreMeta()
@@ -1423,30 +1424,44 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 			}
 		}
 
-		// Optional parent-child link set for task -> worktrees/repos or worktree -> tasks via workstreams.
+		// Parent-child link set across all 6 task-closure tables, excluding purged/blocked links.
 		linkedIDs := map[string]bool{}
 		if parent != nil && parent.Kind == "task" {
-			if stmt, _, err := rx.Conn().Prepare(`SELECT repository_id, worktree_id FROM workstreams WHERE task_id = ? AND is_current = 1`); err == nil {
-				stmt.BindText(1, parent.TaskID)
-				for stmt.Step() {
-					if r := stmt.ColumnText(0); r != "" {
+			taskOK, tErr := rx.IsTaskReadable(parent.TaskID)
+			if tErr != nil {
+				return tErr
+			}
+			if taskOK {
+				repos, wts, lErr := rx.ResolveTaskScopeLinks(parent.TaskID)
+				if lErr != nil {
+					return lErr
+				}
+				for _, r := range repos {
+					if ok, rErr := isRepositoryReadableTx(rx, r); rErr == nil && ok {
 						linkedIDs[r] = true
 					}
-					if w := stmt.ColumnText(1); w != "" {
+				}
+				for _, w := range wts {
+					if ok, wErr := isScopeReadableTx(rx, "", w); wErr == nil && ok {
 						linkedIDs[w] = true
 					}
 				}
-				stmt.Close()
 			}
 		} else if parent != nil && parent.Kind == "worktree" {
-			if stmt, _, err := rx.Conn().Prepare(`SELECT task_id FROM workstreams WHERE worktree_id = ? AND is_current = 1`); err == nil {
-				stmt.BindText(1, parent.WorktreeID)
-				for stmt.Step() {
-					if t := stmt.ColumnText(0); t != "" {
-						linkedIDs[t] = true
+			wtOK, wErr := isScopeReadableTx(rx, "", parent.WorktreeID)
+			if wErr != nil {
+				return wErr
+			}
+			if wtOK {
+				taskIDs, lErr := rx.ListWorktreeLinkedTaskIDs(parent.WorktreeID)
+				if lErr != nil {
+					return lErr
+				}
+				for _, tid := range taskIDs {
+					if ok, tErr := rx.IsTaskReadable(tid); tErr == nil && ok {
+						linkedIDs[tid] = true
 					}
 				}
-				stmt.Close()
 			}
 		}
 
@@ -1482,10 +1497,23 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 				continue
 			}
 
-			view := buildScopeItemView(rx, it)
-			if lowerFilter != "" && !strings.Contains(strings.ToLower(view.Label), lowerFilter) &&
-				!strings.Contains(strings.ToLower(view.PathHint), lowerFilter) {
-				continue
+			view, nameOK := buildScopeItemView(rx, it)
+			if !nameOK {
+				namesComplete = false
+			}
+			if lowerFilter != "" {
+				var matched bool
+				if it.Kind == "task" && !nameOK {
+					// Never allow query.name to probe a redacted task's canonical_goal.
+					matched = strings.Contains(strings.ToLower(it.ID), lowerFilter)
+				} else {
+					matched = strings.Contains(strings.ToLower(view.Label), lowerFilter) ||
+						strings.Contains(strings.ToLower(view.PathHint), lowerFilter) ||
+						strings.Contains(strings.ToLower(it.ID), lowerFilter)
+				}
+				if !matched {
+					continue
+				}
 			}
 			all = append(all, scopeEntry{cursorKey: it.CursorKey, view: view})
 		}
@@ -1531,6 +1559,13 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 		parentOut = parent.toMap()
 	}
 	queryOut := map[string]any{"parent": parentOut, "name": nameFilter}
+	var matchingOut any
+	accuracy := "exact"
+	if nameFilter == "" || namesComplete {
+		matchingOut = strconv.FormatInt(total, 10)
+	} else {
+		accuracy = "unknown"
+	}
 	return map[string]any{
 		"html":             htmlStr,
 		"query":            queryOut,
@@ -1538,18 +1573,18 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 		"next_cursor":      nextCur,
 		"parent_available": parentAvailable,
 		"complete":         parentAvailable,
-		"names_complete":   true,
-		"matching_count":   strconv.FormatInt(total, 10),
+		"names_complete":   namesComplete,
+		"matching_count":   matchingOut,
 		"count_basis": map[string]any{
 			"unit":      "scope_identity",
 			"parent":    parentOut,
 			"time_kind": "current",
-			"accuracy":  "exact",
+			"accuracy":  accuracy,
 		},
 	}, nil
 }
 
-func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) ScopeItemView {
+func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) (ScopeItemView, bool) {
 	switch it.Kind {
 	case "repository":
 		sel := map[string]any{"kind": "repository", "repository_id": it.ID}
@@ -1577,7 +1612,7 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) ScopeItem
 			TitleState:        "metadata",
 			RestrictionLabels: restrictions,
 			HasChildren:       it.HasChildren,
-		}
+		}, true
 	case "worktree":
 		sel := map[string]any{"kind": "worktree", "worktree_id": it.ID}
 		label := "工作树 " + it.ID
@@ -1605,18 +1640,28 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) ScopeItem
 			TitleState:        "metadata",
 			RestrictionLabels: restrictions,
 			HasChildren:       it.HasChildren,
-		}
+		}, true
 	default: // task
 		sel := map[string]any{"kind": "task", "task_id": it.ID}
-		label := "任务 " + it.ID
+		label := "任务 " + ShortRef(it.ID)
 		lifecycle := "active"
 		titleState := "metadata"
-		if task, err := rx.GetCurrentTask(it.ID); err == nil && task != nil {
+		nameComplete := true
+		readable, rErr := rx.IsTaskReadable(it.ID)
+		task, tErr := rx.GetCurrentTask(it.ID)
+		if tErr == nil && task != nil {
 			lifecycle = task.Lifecycle
-			if strings.TrimSpace(task.CanonicalGoal) != "" {
-				label = strings.Join(strings.Fields(task.CanonicalGoal), " ")
-				titleState = "content_ready"
-			}
+		}
+		if rErr != nil || !readable {
+			titleState = "access_denied"
+			nameComplete = false
+		} else if tErr == nil && task != nil && strings.TrimSpace(task.CanonicalGoal) != "" {
+			label = strings.Join(strings.Fields(task.CanonicalGoal), " ")
+			titleState = "content_ready"
+		}
+		hasChildren := it.HasChildren
+		if !readable {
+			hasChildren = false
 		}
 		return ScopeItemView{
 			Selection:   sel,
@@ -1624,8 +1669,8 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) ScopeItem
 			KindLabel:   "任务",
 			Lifecycle:   lifecycle,
 			TitleState:  titleState,
-			HasChildren: it.HasChildren,
-		}
+			HasChildren: hasChildren,
+		}, nameComplete
 	}
 }
 
