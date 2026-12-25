@@ -616,11 +616,11 @@ func ExecuteJob(
 		}
 		priorContext = CollectPriorContext(rx, cas, ep)
 
-		persisted, _, err := llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, job.JobID)
+		persisted, _, err := rx.ReadDailyLLMUsage(ctx, nowUS, job.JobID)
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrStore, err)
 		}
-		dailyUsage = persisted
+		dailyUsage = llm.UsageFromDerivationQuota(persisted)
 		if fl, ok := ledger.(*llm.FileQuotaLedger); ok && fl != nil {
 			dailyUsage = llm.AddUsage(dailyUsage, fl.InteractiveUsage(nowUS))
 		}

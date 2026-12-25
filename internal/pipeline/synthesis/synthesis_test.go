@@ -349,10 +349,11 @@ func TestMicroEpisodeZeroLLMSkip(t *testing.T) {
 
 	// Verify 0 daily LLM calls & tokens charged in SQLite main ledger!
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		usage, _, err := llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, "")
+		raw, _, err := rx.ReadDailyLLMUsage(ctx, nowUS, "")
 		if err != nil {
 			return err
 		}
+		usage := llm.UsageFromDerivationQuota(raw)
 		if !usage.IsZero() {
 			t.Fatalf("micro-episode must consume 0 daily LLM usage, got %+v", usage)
 		}

@@ -2,7 +2,6 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,11 +12,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ncruces/go-sqlite3"
 	"golang.org/x/sys/unix"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
+	"evertrace/internal/model"
 )
 
 const interactiveLLMQuotaFilename = "interactive_llm_daily_usage.json"
@@ -223,154 +222,29 @@ func QuotaHasPreCallCapacity(cfg config.LlmConfig, current Usage, estimatedInput
 		current.OutputTokens < cfg.DailyOutputTokenBudget
 }
 
-// --- SQLite Main Ledger Reader ---
+// --- Daily Usage Source Adapters ---
 
-type sqliteDailyUsageSource struct {
-	conn *sqlite3.Conn
+// DailyUsageFunc adapts a function returning daily LLM usage into a DailyUsageSource.
+type DailyUsageFunc func(ctx context.Context, nowUS int64, excludeJobID string) (Usage, bool, error)
+
+// DailyLLMUsage invokes f.
+func (f DailyUsageFunc) DailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (Usage, bool, error) {
+	return f(ctx, nowUS, excludeJobID)
 }
 
-// NewSQLiteDailyUsageSource wraps a *sqlite3.Conn as a DailyUsageSource.
-func NewSQLiteDailyUsageSource(conn *sqlite3.Conn) DailyUsageSource {
-	return sqliteDailyUsageSource{conn: conn}
-}
-
-func (s sqliteDailyUsageSource) DailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (Usage, bool, error) {
-	return ReadSQLiteDailyLLMUsage(ctx, s.conn, nowUS, excludeJobID)
-}
-
-// ReadSQLiteDailyLLMUsage aggregates the SQLite main ledger for the UTC day of nowUS:
-//  1. Sums actual derivation_runs usage for [dayStartUS, dayEndUS).
-//  2. Adds ClaimReservation for all currently Leased LLM jobs (including cross-midnight
-//     carry-over where occurred_at_us < dayStartUS) and reports hasInFlightLeased=true
-//     if any LLM job (excluding excludeJobID) is currently Leased.
-//  3. Adds ClaimReservation for today's unsettled failed non-synthesis LLM jobs
-//     (jobs whose terminal reason does not release their claim).
-//  4. Releases claims for succeeded non-synthesis LLM jobs and failed(stale_generation|unsupported)
-//     jobs (Commit 800d3a56).
-func ReadSQLiteDailyLLMUsage(ctx context.Context, conn *sqlite3.Conn, nowUS int64, excludeJobID string) (Usage, bool, error) {
-	if conn == nil {
-		return Usage{}, false, errors.New("llm: nil sqlite connection")
+// NewDerivationDailyUsageSource adapts a storage reader returning Layer-0
+// model.DerivationQuotaUsage (such as (*store.Store).ReadDailyLLMUsage) into a
+// DailyUsageSource without coupling internal/llm to SQLite.
+func NewDerivationDailyUsageSource(
+	fn func(ctx context.Context, nowUS int64, excludeJobID string) (model.DerivationQuotaUsage, bool, error),
+) DailyUsageSource {
+	if fn == nil {
+		return nil
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return Usage{}, false, err
-		}
-		old := conn.SetInterrupt(ctx)
-		defer conn.SetInterrupt(old)
-	}
-
-	dayStart := UTCDayStartUS(nowUS)
-	dayEnd := NextUTCMidnightUS(nowUS)
-
-	var total Usage
-	runStmt, _, err := conn.Prepare(
-		`SELECT usage_json FROM derivation_runs WHERE created_at_us >= ? AND created_at_us < ?`,
-	)
-	if err != nil {
-		return Usage{}, false, fmt.Errorf("llm: prepare derivation_runs daily usage: %w", err)
-	}
-	defer runStmt.Close()
-	runStmt.BindInt64(1, dayStart)
-	runStmt.BindInt64(2, dayEnd)
-	for runStmt.Step() {
-		var u Usage
-		if err := json.Unmarshal([]byte(runStmt.ColumnText(0)), &u); err != nil {
-			return Usage{}, false, fmt.Errorf("llm: decode derivation_runs usage_json: %w", err)
-		}
-		total = AddUsage(total, u)
-	}
-	if err := runStmt.Err(); err != nil {
-		return Usage{}, false, fmt.Errorf("llm: step derivation_runs daily usage: %w", err)
-	}
-
-	jobStmt, _, err := conn.Prepare(
-		`SELECT job_id, kind, state, budget_json, terminal_json, occurred_at_us
-		 FROM jobs
-		 WHERE model_id IS NOT NULL
-		   AND kind IN (
-		     'semantic_synthesis_v1',
-		     'session_episode_segmentation_v1',
-		     'asset_extraction_v1',
-		     'procedure_distillation_v1',
-		     'deep_dream_v1'
-		   )
-		   AND (state = 'leased' OR (occurred_at_us >= ? AND occurred_at_us < ?))`,
-	)
-	if err != nil {
-		return Usage{}, false, fmt.Errorf("llm: prepare jobs daily usage: %w", err)
-	}
-	defer jobStmt.Close()
-	jobStmt.BindInt64(1, dayStart)
-	jobStmt.BindInt64(2, dayEnd)
-
-	hasInFlightLeased := false
-	for jobStmt.Step() {
-		jobID := jobStmt.ColumnText(0)
-		kind := jobStmt.ColumnText(1)
-		state := jobStmt.ColumnText(2)
-		budgetJSON := jobStmt.ColumnText(3)
-		var terminalJSON string
-		if jobStmt.ColumnType(4) != sqlite3.NULL {
-			terminalJSON = jobStmt.ColumnText(4)
-		}
-		occurredAt := jobStmt.ColumnInt64(5)
-
-		if state == "leased" {
-			if excludeJobID == "" || jobID != excludeJobID {
-				hasInFlightLeased = true
-			}
-			budget, err := decodeJobBudget(budgetJSON)
-			if err != nil {
-				return Usage{}, false, err
-			}
-			total = AddUsage(total, ClaimReservation(budget))
-			continue
-		}
-
-		// Non-leased jobs only affect the current UTC day if they occurred today.
-		if occurredAt < dayStart || occurredAt >= dayEnd {
-			continue
-		}
-		if state != "failed" || kind == JobKindSemanticSynthesis {
-			// Queued jobs have no active lease; succeeded non-synthesis jobs settle via
-			// RecordExtraUsage (800d3a56); synthesis runs settle via derivation_runs.
-			continue
-		}
-		reason := extractTerminalReason(terminalJSON)
-		if JobTerminalReleasesClaim(kind, state, reason) {
-			continue
-		}
-		budget, err := decodeJobBudget(budgetJSON)
-		if err != nil {
-			return Usage{}, false, err
-		}
-		total = AddUsage(total, ClaimReservation(budget))
-	}
-	if err := jobStmt.Err(); err != nil {
-		return Usage{}, false, fmt.Errorf("llm: step jobs daily usage: %w", err)
-	}
-	return total, hasInFlightLeased, nil
-}
-
-func decodeJobBudget(raw string) (JobBudget, error) {
-	var b JobBudget
-	if err := json.Unmarshal([]byte(raw), &b); err != nil {
-		return JobBudget{}, fmt.Errorf("llm: decode job budget_json: %w", err)
-	}
-	return b, nil
-}
-
-func extractTerminalReason(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	var term struct {
-		Reason string `json:"reason"`
-	}
-	if err := json.Unmarshal([]byte(raw), &term); err != nil {
-		return ""
-	}
-	return term.Reason
+	return DailyUsageFunc(func(ctx context.Context, nowUS int64, excludeJobID string) (Usage, bool, error) {
+		u, has, err := fn(ctx, nowUS, excludeJobID)
+		return UsageFromDerivationQuota(u), has, err
+	})
 }
 
 // --- Sidecar Interactive & Extra Daily Ledger ---

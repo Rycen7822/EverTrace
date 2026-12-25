@@ -1,159 +1,54 @@
 package store
 
 import (
+	"errors"
 	"fmt"
-	"strings"
 
+	"evertrace/internal/sqliteutil"
 	"github.com/ncruces/go-sqlite3"
 )
 
-func placeholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(n*2 - 1)
-	b.WriteByte('?')
-	for i := 1; i < n; i++ {
-		b.WriteString(",?")
-	}
-	return b.String()
-}
-
-func bindNullText(stmt *sqlite3.Stmt, idx int, v *string) {
-	if v == nil {
-		stmt.BindNull(idx)
-		return
-	}
-	stmt.BindText(idx, *v)
-}
-
-func bindNullInt64(stmt *sqlite3.Stmt, idx int, v *int64) {
-	if v == nil {
-		stmt.BindNull(idx)
-		return
-	}
-	stmt.BindInt64(idx, *v)
-}
-
-func bindNullBlob(stmt *sqlite3.Stmt, idx int, v []byte) {
-	if v == nil {
-		stmt.BindNull(idx)
-		return
-	}
-	stmt.BindBlob(idx, v)
-}
-
-func bindBool(stmt *sqlite3.Stmt, idx int, v bool) {
-	if v {
-		stmt.BindInt64(idx, 1)
-	} else {
-		stmt.BindInt64(idx, 0)
-	}
-}
-
-func bindNullBool(stmt *sqlite3.Stmt, idx int, v *bool) {
-	if v == nil {
-		stmt.BindNull(idx)
-		return
-	}
-	bindBool(stmt, idx, *v)
-}
-
-func scanNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	s := stmt.ColumnText(col)
-	return &s
-}
-
-func scanNullInt64(stmt *sqlite3.Stmt, col int) *int64 {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnInt64(col)
-	return &v
-}
-
-func scanNullBool(stmt *sqlite3.Stmt, col int) *bool {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	b := stmt.ColumnInt64(col) != 0
-	return &b
-}
-
-func scanNullBlob(stmt *sqlite3.Stmt, col int) []byte {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	return stmt.ColumnBlob(col, nil)
-}
-
-func scanBool(stmt *sqlite3.Stmt, col int) bool {
-	return stmt.ColumnInt64(col) != 0
-}
+func placeholders(n int) string                      { return sqliteutil.Placeholders(n) }
+func bindNullText(s *sqlite3.Stmt, i int, v *string) { sqliteutil.BindNullText(s, i, v) }
+func bindNullInt64(s *sqlite3.Stmt, i int, v *int64) { sqliteutil.BindNullInt64(s, i, v) }
+func bindNullBlob(s *sqlite3.Stmt, i int, v []byte)  { sqliteutil.BindNullBlob(s, i, v) }
+func bindBool(s *sqlite3.Stmt, i int, v bool)        { sqliteutil.BindBool(s, i, v) }
+func bindNullBool(s *sqlite3.Stmt, i int, v *bool)   { sqliteutil.BindNullBool(s, i, v) }
+func scanNullText(s *sqlite3.Stmt, c int) *string    { return sqliteutil.ScanNullText(s, c) }
+func scanNullInt64(s *sqlite3.Stmt, c int) *int64    { return sqliteutil.ScanNullInt64(s, c) }
+func scanNullBool(s *sqlite3.Stmt, c int) *bool      { return sqliteutil.ScanNullBool(s, c) }
+func scanNullBlob(s *sqlite3.Stmt, c int) []byte     { return sqliteutil.ScanNullBlob(s, c) }
+func scanBool(s *sqlite3.Stmt, c int) bool           { return sqliteutil.ScanBool(s, c) }
 
 func bindAnyArgs(stmt *sqlite3.Stmt, args []any) error {
-	for i, a := range args {
-		idx := i + 1
-		switch v := a.(type) {
-		case nil:
-			stmt.BindNull(idx)
-		case string:
-			stmt.BindText(idx, v)
-		case *string:
-			bindNullText(stmt, idx, v)
-		case int:
-			stmt.BindInt64(idx, int64(v))
-		case int64:
-			stmt.BindInt64(idx, v)
-		case *int64:
-			bindNullInt64(stmt, idx, v)
-		case float64:
-			stmt.BindFloat(idx, v)
-		case bool:
-			bindBool(stmt, idx, v)
-		case *bool:
-			bindNullBool(stmt, idx, v)
-		case []byte:
-			bindNullBlob(stmt, idx, v)
-		default:
-			return fmt.Errorf("%w: unsupported bind type %T at arg %d", ErrInvalidInput, a, idx)
+	if err := sqliteutil.BindArgs(stmt, args...); err != nil {
+		if errors.Is(err, sqliteutil.ErrUnsupportedArg) {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
+		return err
 	}
 	return nil
 }
 
 func querySingleInt64(conn *sqlite3.Conn, q string, args ...any) (int64, error) {
-	stmt, _, err := conn.Prepare(q)
+	v, err := sqliteutil.QuerySingleInt64(conn, q, args...)
 	if err != nil {
-		return 0, fmt.Errorf("store: prepare int64 query: %w", err)
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return 0, err
-	}
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, err
+		if errors.Is(err, sqliteutil.ErrNotFound) {
+			return 0, ErrNotFound
 		}
-		return 0, ErrNotFound
+		if errors.Is(err, sqliteutil.ErrUnsupportedArg) {
+			return 0, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		return 0, fmt.Errorf("store: query int64: %w", err)
 	}
-	return stmt.ColumnInt64(0), nil
+	return v, nil
 }
 
 func execSQL(conn *sqlite3.Conn, q string, args ...any) error {
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return fmt.Errorf("store: prepare exec: %w", err)
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return err
-	}
-	if err := stmt.Exec(); err != nil {
+	if err := sqliteutil.Exec(conn, q, args...); err != nil {
+		if errors.Is(err, sqliteutil.ErrUnsupportedArg) {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
 		return fmt.Errorf("store: exec: %w", err)
 	}
 	return nil

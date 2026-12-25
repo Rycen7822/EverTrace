@@ -10,6 +10,7 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -56,34 +57,28 @@ func LoadDeletionAdmission(r store.Reader, candidateRefs []string) (*DeletionAdm
 	}
 
 	// Load object_deletions.
-	delStmt, _, err := r.Conn().Prepare(`
+	if err := sqliteutil.ForEach(r.Conn(), `
 		SELECT target_kind, target_id, phase, deletion_generation, purge_job_id, purge_job_audit_ref,
 		       semantic_kind_hash, canonical_payload_hash, scope_identity_hash, source_derivation_guard_hash,
 		       exact_revision_ids_json, recorded_at_us, updated_seq, payload_json
 		FROM object_deletions
-	`)
-	if err != nil {
-		return nil, err
-	}
-	for delStmt.Step() {
-		var rec store.ObjectDeletion
-		rec.TargetKind = delStmt.ColumnText(0)
-		rec.TargetID = delStmt.ColumnText(1)
-		rec.Phase = delStmt.ColumnText(2)
-		rec.DeletionGeneration = delStmt.ColumnInt64(3)
-		rec.PurgeJobID = delStmt.ColumnText(4)
-		if delStmt.ColumnType(5) != sqlite3.NULL {
-			s := delStmt.ColumnText(5)
-			rec.PurgeJobAuditRef = &s
+	`, func(delStmt *sqlite3.Stmt) error {
+		rec := store.ObjectDeletion{
+			TargetKind:                delStmt.ColumnText(0),
+			TargetID:                  delStmt.ColumnText(1),
+			Phase:                     delStmt.ColumnText(2),
+			DeletionGeneration:        delStmt.ColumnInt64(3),
+			PurgeJobID:                delStmt.ColumnText(4),
+			PurgeJobAuditRef:          sqliteutil.ScanNullText(delStmt, 5),
+			SemanticKindHash:          delStmt.ColumnText(6),
+			CanonicalPayloadHash:      delStmt.ColumnText(7),
+			ScopeIdentityHash:         delStmt.ColumnText(8),
+			SourceDerivationGuardHash: delStmt.ColumnText(9),
+			ExactRevisionIDsJSON:      delStmt.ColumnText(10),
+			RecordedAtUS:              delStmt.ColumnInt64(11),
+			UpdatedSeq:                delStmt.ColumnInt64(12),
+			PayloadJSON:               delStmt.ColumnText(13),
 		}
-		rec.SemanticKindHash = delStmt.ColumnText(6)
-		rec.CanonicalPayloadHash = delStmt.ColumnText(7)
-		rec.ScopeIdentityHash = delStmt.ColumnText(8)
-		rec.SourceDerivationGuardHash = delStmt.ColumnText(9)
-		rec.ExactRevisionIDsJSON = delStmt.ColumnText(10)
-		rec.RecordedAtUS = delStmt.ColumnInt64(11)
-		rec.UpdatedSeq = delStmt.ColumnInt64(12)
-		rec.PayloadJSON = delStmt.ColumnText(13)
 
 		exactRevs := make(map[string]struct{})
 		var revList []string
@@ -123,35 +118,25 @@ func LoadDeletionAdmission(r store.Reader, candidateRefs []string) (*DeletionAdm
 			exactRevisions: exactRevs,
 			suppHashes:     suppHashes,
 		})
-	}
-	if err := delStmt.Err(); err != nil {
-		delStmt.Close()
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	delStmt.Close()
 
 	// Load suppression_hashes.
-	shStmt, _, err := r.Conn().Prepare(`SELECT ref_hash, target_kind, target_id FROM suppression_hashes`)
-	if err != nil {
-		return nil, err
-	}
 	suppByTarget := make(map[string]map[string]struct{})
-	for shStmt.Step() {
+	if err := sqliteutil.ForEach(r.Conn(), `SELECT ref_hash, target_kind, target_id FROM suppression_hashes`, func(shStmt *sqlite3.Stmt) error {
 		h := shStmt.ColumnText(0)
-		tk := shStmt.ColumnText(1)
-		tid := shStmt.ColumnText(2)
 		da.globalSuppHashes[h] = struct{}{}
-		key := tk + "\x00" + tid
+		key := shStmt.ColumnText(1) + "\x00" + shStmt.ColumnText(2)
 		if suppByTarget[key] == nil {
 			suppByTarget[key] = make(map[string]struct{})
 		}
 		suppByTarget[key][h] = struct{}{}
-	}
-	if err := shStmt.Err(); err != nil {
-		shStmt.Close()
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	shStmt.Close()
 
 	for i := range da.deletions {
 		key := da.deletions[i].row.TargetKind + "\x00" + da.deletions[i].row.TargetID
@@ -184,38 +169,23 @@ func LoadDeletionAdmission(r store.Reader, candidateRefs []string) (*DeletionAdm
 }
 
 func (da *DeletionAdmission) loadSourceRecordHashes(r store.Reader, col string, ids []string) error {
-	if len(ids) == 0 {
-		return nil
-	}
 	for start := 0; start < len(ids); start += 64 {
-		end := min(start+64, len(ids))
-		chunk := ids[start:end]
-		stmt, _, err := r.Conn().Prepare(
+		chunk := ids[start:min(start+64, len(ids))]
+		if err := sqliteutil.ForEach(r.Conn(),
 			`SELECT source_observation_id, source_receipt_id, suppression_ref_hash
-			 FROM source_records WHERE ` + col + ` IN (` + sqlPlaceholders(len(chunk)) + `)`,
-		)
-		if err != nil {
-			return err
-		}
-		for i, id := range chunk {
-			stmt.BindText(i+1, id)
-		}
-		for stmt.Step() {
-			obs := stmt.ColumnText(0)
-			rec := stmt.ColumnText(1)
-			da.receiptToObs[rec] = obs
-			if stmt.ColumnType(2) != sqlite3.NULL {
-				h := stmt.ColumnText(2)
-				if h != "" {
-					da.obsSuppHash[obs] = h
+			 FROM source_records WHERE `+col+` IN (`+sqliteutil.Placeholders(len(chunk))+`)`,
+			func(stmt *sqlite3.Stmt) error {
+				obs := stmt.ColumnText(0)
+				da.receiptToObs[stmt.ColumnText(1)] = obs
+				if h := sqliteutil.ScanNullText(stmt, 2); h != nil && *h != "" {
+					da.obsSuppHash[obs] = *h
 				}
-			}
-		}
-		if err := stmt.Err(); err != nil {
-			stmt.Close()
+				return nil
+			},
+			stringsToAny(chunk)...,
+		); err != nil {
 			return err
 		}
-		stmt.Close()
 	}
 	return nil
 }
@@ -859,6 +829,13 @@ func StoreProposalFromModel(p model.RevisionProposal, occurredAtUS int64) (store
 	return StoreProposalFromModelWithScope(p, nil, occurredAtUS)
 }
 
+func nonEmptyStrPtr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
 // StoreProposalFromModelWithScope converts a validated model.RevisionProposal into a store.Proposal row,
 // using fallbackScope for payload variants (such as Deprecate) that do not embed a Draft.
 func StoreProposalFromModelWithScope(p model.RevisionProposal, fallbackScope *model.Scope, occurredAtUS int64) (store.Proposal, error) {
@@ -866,20 +843,15 @@ func StoreProposalFromModelWithScope(p model.RevisionProposal, fallbackScope *mo
 	if err != nil {
 		return store.Proposal{}, err
 	}
-	var targetID *string
+	var targetID, baseRev, accAuth *string
 	if p.TargetID != nil {
-		s := p.TargetID.String()
-		targetID = &s
+		targetID = nonEmptyStrPtr(p.TargetID.String())
 	}
-	var baseRev *string
 	if p.BaseRevisionID != nil {
-		s := p.BaseRevisionID.String()
-		baseRev = &s
+		baseRev = nonEmptyStrPtr(p.BaseRevisionID.String())
 	}
-	var accAuth *string
 	if p.Acceptance != nil {
-		s := string(p.Acceptance.AuthorityBasis.Kind)
-		accAuth = &s
+		accAuth = nonEmptyStrPtr(string(p.Acceptance.AuthorityBasis.Kind))
 	}
 	scopeKind, repoID, wtID, taskID := extractProposalScopeCols(p, fallbackScope)
 
@@ -931,139 +903,62 @@ func extractProposalScopeCols(p model.RevisionProposal, fallback *model.Scope) (
 	if scope == nil {
 		return nil, nil, nil, nil
 	}
-	sk := string(scope.Kind)
-	scopeKind = &sk
-	if scope.RepositoryID != "" {
-		r := scope.RepositoryID.String()
-		repoID = &r
-	}
-	if scope.WorktreeID != "" {
-		w := scope.WorktreeID.String()
-		wtID = &w
-	}
-	if scope.TaskID != "" {
-		t := scope.TaskID.String()
-		taskID = &t
-	}
-	return scopeKind, repoID, wtID, taskID
+	return nonEmptyStrPtr(string(scope.Kind)),
+		nonEmptyStrPtr(scope.RepositoryID.String()),
+		nonEmptyStrPtr(scope.WorktreeID.String()),
+		nonEmptyStrPtr(scope.TaskID.String())
 }
 
 // LoadCurrentProposal fetches the current revision of proposalID from proposals.
 func LoadCurrentProposal(r store.Reader, proposalID model.RevisionProposalID) (*model.RevisionProposal, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT payload_json FROM proposals WHERE proposal_id = ? AND is_current = 1`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, proposalID.String())
-	if !stmt.Step() {
-		return nil, stmt.Err()
-	}
-	var p model.RevisionProposal
-	if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &p); err != nil {
-		return nil, err
-	}
-	return &p, nil
+	return loadJSONOne[model.RevisionProposal](r,
+		`SELECT payload_json FROM proposals WHERE proposal_id = ? AND is_current = 1`,
+		proposalID.String(),
+	)
 }
 
 func loadCurrentProposalsByKind(r store.Reader, kind model.ProposalTargetKind) ([]model.RevisionProposal, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT payload_json FROM proposals WHERE is_current = 1 AND target_kind = ?`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, string(kind))
-	out := make([]model.RevisionProposal, 0)
-	for stmt.Step() {
-		var p model.RevisionProposal
-		if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &p); err != nil {
-			continue
-		}
-		out = append(out, p)
-	}
-	return out, stmt.Err()
+	return loadJSONRows[model.RevisionProposal](r,
+		`SELECT payload_json FROM proposals WHERE is_current = 1 AND target_kind = ?`,
+		string(kind),
+	)
 }
 
 // LoadCurrentAtom fetches the current revision of atomID from atoms.
 func LoadCurrentAtom(r store.Reader, atomID model.AtomID) (*model.Atom, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT payload_json FROM atoms WHERE atom_id = ? AND is_current = 1`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, atomID.String())
-	if !stmt.Step() {
-		return nil, stmt.Err()
-	}
-	var a model.Atom
-	if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &a); err != nil {
-		return nil, err
-	}
-	return &a, nil
+	return loadJSONOne[model.Atom](r,
+		`SELECT payload_json FROM atoms WHERE atom_id = ? AND is_current = 1`,
+		atomID.String(),
+	)
 }
 
 // LoadAtomByRevision fetches a specific atom revision by revision_id.
 func LoadAtomByRevision(r store.Reader, revID model.RevisionID) (*model.Atom, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT payload_json FROM atoms WHERE revision_id = ?`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, revID.String())
-	if !stmt.Step() {
-		return nil, stmt.Err()
-	}
-	var a model.Atom
-	if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &a); err != nil {
-		return nil, err
-	}
-	return &a, nil
+	return loadJSONOne[model.Atom](r,
+		`SELECT payload_json FROM atoms WHERE revision_id = ?`,
+		revID.String(),
+	)
 }
 
 // LoadCurrentProcedure fetches the current revision of procedureID from procedures.
 func LoadCurrentProcedure(r store.Reader, procID model.ProcedureID) (*model.ProcedureRevision, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT payload_json FROM procedures WHERE procedure_id = ? AND is_current = 1`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, procID.String())
-	if !stmt.Step() {
-		return nil, stmt.Err()
-	}
-	var p model.ProcedureRevision
-	if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &p); err != nil {
-		return nil, err
-	}
-	return &p, nil
+	return loadJSONOne[model.ProcedureRevision](r,
+		`SELECT payload_json FROM procedures WHERE procedure_id = ? AND is_current = 1`,
+		procID.String(),
+	)
 }
 
 func cloneProposal(p model.RevisionProposal) model.RevisionProposal {
 	out := p
-	if p.ParentProposalRevisionID != nil {
-		v := *p.ParentProposalRevisionID
-		out.ParentProposalRevisionID = &v
-	}
-	if p.TargetID != nil {
-		v := *p.TargetID
-		out.TargetID = &v
-	}
-	if p.BaseRevisionID != nil {
-		v := *p.BaseRevisionID
-		out.BaseRevisionID = &v
-	}
+	out.ParentProposalRevisionID = clonePtr(p.ParentProposalRevisionID)
+	out.TargetID = clonePtr(p.TargetID)
+	out.BaseRevisionID = clonePtr(p.BaseRevisionID)
 	out.Payload = cloneProposalPayload(p.Payload)
 	out.EvidenceRefs = nonNilClone(p.EvidenceRefs)
 	out.SourceCohortRefs = nonNilClone(p.SourceCohortRefs)
 	out.WaitingOn = nonNilClone(p.WaitingOn)
-	if p.ReviewReason != nil {
-		v := *p.ReviewReason
-		out.ReviewReason = &v
-	}
-	if p.ReviewedAtUS != nil {
-		v := *p.ReviewedAtUS
-		out.ReviewedAtUS = &v
-	}
+	out.ReviewReason = clonePtr(p.ReviewReason)
+	out.ReviewedAtUS = clonePtr(p.ReviewedAtUS)
 	return out
 }
 
@@ -1143,12 +1038,4 @@ func CloneProcedureDraft(d model.ProcedureDraft) model.ProcedureDraft {
 	return out
 }
 
-func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
+func clampInt(v, lo, hi int) int { return min(max(v, lo), hi) }

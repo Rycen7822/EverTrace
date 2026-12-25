@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"math"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"evertrace/internal/textguard"
 	"github.com/ncruces/go-sqlite3"
@@ -244,12 +246,7 @@ func AtomScopeRepo(scope model.Scope) (model.RepositoryID, bool) {
 
 // ProcedureScopeRepo extracts the RepositoryID from Repository or Worktree Procedure scopes.
 func ProcedureScopeRepo(scope model.Scope) (model.RepositoryID, bool) {
-	if scope.Kind == model.ScopeRepository || scope.Kind == model.ScopeWorktree {
-		if scope.RepositoryID != "" {
-			return scope.RepositoryID, true
-		}
-	}
-	return "", false
+	return AtomScopeRepo(scope)
 }
 
 // SelectSupportingRefs resolves grounded obs:/src: supporting refs in priority order:
@@ -393,27 +390,24 @@ func LoadGroundedObsSnippets(
 			}
 			continue
 		}
-		if stmt.ColumnType(0) == sqlite3.NULL || stmt.ColumnText(0) != wantRepo {
+		if repoCol := sqliteutil.ScanNullText(stmt, 0); repoCol == nil || *repoCol != wantRepo {
 			continue
 		}
 		var rawText string
-		if stmt.ColumnType(3) != sqlite3.NULL && strings.TrimSpace(stmt.ColumnText(3)) != "" {
+		if surfCol := sqliteutil.ScanNullText(stmt, 3); surfCol != nil && strings.TrimSpace(*surfCol) != "" {
 			var surf model.EvidenceSurface
-			if err := json.Unmarshal([]byte(stmt.ColumnText(3)), &surf); err != nil {
+			if err := json.Unmarshal([]byte(*surfCol), &surf); err != nil {
 				continue
 			}
 			if surf.SourceObservationRef != obsID || surf.Validate() != nil {
 				continue
 			}
 			rawText = surf.ProtectedText
-		} else if stmt.ColumnType(1) != sqlite3.NULL {
-			rawText = stmt.ColumnText(1)
-			if rawText == "" {
-				continue
-			}
-			if stmt.ColumnType(2) != sqlite3.NULL && stmt.ColumnText(2) != "" {
+		} else if textCol := sqliteutil.ScanNullText(stmt, 1); textCol != nil && *textCol != "" {
+			rawText = *textCol
+			if spanCol := sqliteutil.ScanNullText(stmt, 2); spanCol != nil && *spanCol != "" {
 				sum, err := model.DeriveEvidenceSpanHash(obsID, 1, rawText)
-				if err != nil || hex.EncodeToString(sum[:]) != stmt.ColumnText(2) {
+				if err != nil || hex.EncodeToString(sum[:]) != *spanCol {
 					continue
 				}
 			}
@@ -435,16 +429,18 @@ func resolveDirectObsRef(r store.Reader, raw string) (string, bool, error) {
 	if _, err := model.ParseSourceReceiptID(raw); err != nil {
 		return "", false, nil
 	}
-	stmt, _, err := r.Conn().Prepare(`SELECT source_observation_id FROM source_records WHERE source_receipt_id = ?`)
+	obsID, err := sqliteutil.QueryOne(r.Conn(),
+		`SELECT source_observation_id FROM source_records WHERE source_receipt_id = ?`,
+		func(stmt *sqlite3.Stmt) (string, error) { return stmt.ColumnText(0), nil },
+		raw,
+	)
 	if err != nil {
+		if errors.Is(err, sqliteutil.ErrNotFound) {
+			return "", false, nil
+		}
 		return "", false, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, raw)
-	if !stmt.Step() {
-		return "", false, stmt.Err()
-	}
-	return stmt.ColumnText(0), true, nil
+	return obsID, true, nil
 }
 
 func loadSuppressedObsSet(r store.Reader, obsRefs []string) (map[string]struct{}, error) {
@@ -490,7 +486,7 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 	out := make([]CandidateEntry, 0)
 
 	// 1. Active repository atoms.
-	atomStmt, _, err := r.Conn().Prepare(`
+	atoms, err := loadJSONRows[model.Atom](r, `
 		SELECT a.payload_json
 		FROM atoms a
 		WHERE a.is_current = 1
@@ -499,33 +495,19 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = a.repository_id)
 		  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'atom' AND od.target_id = a.atom_id)
 		ORDER BY a.atom_id ASC
-	`)
+	`, repoID.String())
 	if err != nil {
 		return nil, err
 	}
-	atomStmt.BindText(1, repoID.String())
-	var atoms []model.Atom
-	for atomStmt.Step() {
-		var a model.Atom
-		if err := json.Unmarshal([]byte(atomStmt.ColumnText(0)), &a); err != nil {
-			continue
-		}
-		if a.LifecycleStatus != model.AtomLifecycleActive {
-			continue
-		}
-		if rID, ok := AtomScopeRepo(a.Scope); !ok || rID != repoID {
-			continue
-		}
-		atoms = append(atoms, a)
-	}
-	if err := atomStmt.Err(); err != nil {
-		atomStmt.Close()
-		return nil, err
-	}
-	atomStmt.Close()
 
 	for i := range atoms {
 		atom := atoms[i]
+		if atom.LifecycleStatus != model.AtomLifecycleActive {
+			continue
+		}
+		if rID, ok := AtomScopeRepo(atom.Scope); !ok || rID != repoID {
+			continue
+		}
 		refs := make([]string, 0, len(atom.SourceObservationRefs)+len(atom.EvidenceRefs))
 		for _, obs := range atom.SourceObservationRefs {
 			refs = append(refs, obs.String())
@@ -550,7 +532,7 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 	}
 
 	// 2. Open/deferred atom proposals (Create | Replace) in repoID.
-	propStmt, _, err := r.Conn().Prepare(`
+	props, err := loadJSONRows[model.RevisionProposal](r, `
 		SELECT p.payload_json
 		FROM proposals p
 		WHERE p.is_current = 1
@@ -558,24 +540,10 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 		  AND p.status IN ('pending', 'validating', 'deferred')
 		  AND (p.repository_id = ? OR p.repository_id IS NULL)
 		ORDER BY p.proposal_id ASC
-	`)
+	`, repoID.String())
 	if err != nil {
 		return nil, err
 	}
-	propStmt.BindText(1, repoID.String())
-	var props []model.RevisionProposal
-	for propStmt.Step() {
-		var p model.RevisionProposal
-		if err := json.Unmarshal([]byte(propStmt.ColumnText(0)), &p); err != nil {
-			continue
-		}
-		props = append(props, p)
-	}
-	if err := propStmt.Err(); err != nil {
-		propStmt.Close()
-		return nil, err
-	}
-	propStmt.Close()
 
 	for i := range props {
 		prop := props[i]
@@ -674,6 +642,15 @@ func RankCandidates(
 	return scored
 }
 
+func findCandidate(cands []RankedCandidate, tid string) *CandidateEntry {
+	for i := range cands {
+		if cands[i].CandidateID == tid {
+			return &cands[i].Entry
+		}
+	}
+	return nil
+}
+
 func resolveMutableTarget(
 	algorithmRevision string,
 	cands []RankedCandidate,
@@ -689,24 +666,21 @@ func resolveMutableTarget(
 	if _, used := usedTargets[tid]; used {
 		return "", nil, false
 	}
-	for i := range cands {
-		if cands[i].CandidateID != tid {
-			continue
-		}
-		cand := &cands[i].Entry
-		if episodeTimeUS < cand.CreatedAtUS {
-			slog.Warn("blocked asset reconcile mutation from older episode",
-				"job_kind", algorithmRevision,
-				"action", actionLabel,
-				"target", tid,
-				"episode_time_us", episodeTimeUS,
-				"target_created_at_us", cand.CreatedAtUS,
-			)
-			return "", nil, false
-		}
-		return tid, cand, true
+	cand := findCandidate(cands, tid)
+	if cand == nil {
+		return "", nil, false
 	}
-	return "", nil, false
+	if episodeTimeUS < cand.CreatedAtUS {
+		slog.Warn("blocked asset reconcile mutation from older episode",
+			"job_kind", algorithmRevision,
+			"action", actionLabel,
+			"target", tid,
+			"episode_time_us", episodeTimeUS,
+			"target_created_at_us", cand.CreatedAtUS,
+		)
+		return "", nil, false
+	}
+	return tid, cand, true
 }
 
 // ApplyReconcilePlan executes reconcile ops enforcing all 7 safety invariants:
@@ -788,13 +762,7 @@ func ApplyReconcilePlan(
 			if _, used := usedTargets[tid]; used {
 				continue
 			}
-			var matched *CandidateEntry
-			for i := range cands {
-				if cands[i].CandidateID == tid {
-					matched = &cands[i].Entry
-					break
-				}
-			}
+			matched := findCandidate(cands, tid)
 			if matched == nil {
 				continue
 			}
@@ -1058,18 +1026,9 @@ func applyCreate(emitter *ProposalEmitter, draft PreparedDraft) (bool, error) {
 // CloneAtomDraft returns a deep copy of AtomDraft so mutations never alias slices or pointers.
 func CloneAtomDraft(d model.AtomDraft) model.AtomDraft {
 	out := d
-	if d.Value.Object != nil {
-		s := *d.Value.Object
-		out.Value.Object = &s
-	}
-	out.Value.Qualifiers = codec.NonNilSlice[model.SemanticQualifier](slices.Clone(d.Value.Qualifiers))
-	if out.Value.Qualifiers == nil {
-		out.Value.Qualifiers = codec.NonNilSlice[model.SemanticQualifier]{}
-	}
-	out.Value.CriticalRevisionRefs = codec.NonNilSlice[model.RevisionID](slices.Clone(d.Value.CriticalRevisionRefs))
-	if out.Value.CriticalRevisionRefs == nil {
-		out.Value.CriticalRevisionRefs = codec.NonNilSlice[model.RevisionID]{}
-	}
+	out.Value.Object = clonePtr(d.Value.Object)
+	out.Value.Qualifiers = nonNilClone(d.Value.Qualifiers)
+	out.Value.CriticalRevisionRefs = nonNilClone(d.Value.CriticalRevisionRefs)
 	if d.ApplicabilityExpr.Constraint != nil {
 		c := cloneConstraintExpr(*d.ApplicabilityExpr.Constraint)
 		out.ApplicabilityExpr.Constraint = &c
@@ -1081,10 +1040,7 @@ func CloneAtomDraft(d model.AtomDraft) model.AtomDraft {
 		}
 		out.FutureCueLifecycleExprs = &fc
 	}
-	if d.ValidityInterval.ValidUntilUS != nil {
-		v := *d.ValidityInterval.ValidUntilUS
-		out.ValidityInterval.ValidUntilUS = &v
-	}
+	out.ValidityInterval.ValidUntilUS = clonePtr(d.ValidityInterval.ValidUntilUS)
 	out.Provenance = nonNilClone(d.Provenance)
 	out.SourceObservationRefs = nonNilClone(d.SourceObservationRefs)
 	out.EvidenceRefs = nonNilClone(d.EvidenceRefs)

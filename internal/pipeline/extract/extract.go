@@ -18,6 +18,7 @@ import (
 	"evertrace/internal/config"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"evertrace/internal/vector"
 	"github.com/ncruces/go-sqlite3"
@@ -49,6 +50,8 @@ var (
 
 	// ErrInvalidInput signals a non-retryable schema, validation, or configuration failure.
 	ErrInvalidInput = errors.New("extract: invalid input or schema failure")
+
+	errDecodeJSON = errors.New("extract: decode payload_json")
 )
 
 // RefsAdmissionFunc validates a bounded chunk (<= 64) of source refs prior to/after LLM calls.
@@ -119,6 +122,13 @@ func DigestHasDistillationSignal(digest model.SemanticDigest, episode model.Work
 		len(app.ResolvedItems) > 0
 }
 
+func isAtomCreateCandidate(cand model.SemanticCandidate) bool {
+	return cand.Kind == model.CandidateKindAtomProposal &&
+		cand.AtomPayload != nil &&
+		cand.AtomPayload.Operation == model.ProposalOpCreate &&
+		cand.AtomPayload.Draft != nil
+}
+
 // DigestEligibleForAtomReconcile gates asset_extraction_v1.
 // For single-hop v2+ digests, requires emitted AtomProposal::Create candidates
 // (skipping extraction LLM calls completely and feeding reconciliation directly).
@@ -128,15 +138,7 @@ func DigestEligibleForAtomReconcile(digest model.SemanticDigest, episode model.W
 		if !DigestBaseEligible(digest, episode) {
 			return false
 		}
-		for _, cand := range digest.Application.Candidates {
-			if cand.Kind == model.CandidateKindAtomProposal &&
-				cand.AtomPayload != nil &&
-				cand.AtomPayload.Operation == model.ProposalOpCreate &&
-				cand.AtomPayload.Draft != nil {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(digest.Application.Candidates, isAtomCreateCandidate)
 	}
 	return DigestHasDistillationSignal(digest, episode)
 }
@@ -421,10 +423,7 @@ func PrepareSingleHopDrafts(digest model.SemanticDigest) []PreparedDraft {
 		if len(prepared) >= MaxAtomsPerEpisode {
 			break
 		}
-		if cand.Kind != model.CandidateKindAtomProposal ||
-			cand.AtomPayload == nil ||
-			cand.AtomPayload.Operation != model.ProposalOpCreate ||
-			cand.AtomPayload.Draft == nil {
+		if !isAtomCreateCandidate(cand) {
 			continue
 		}
 		if err := cand.AtomPayload.Draft.ValidateUnprivileged(); err != nil {
@@ -447,16 +446,14 @@ func PrepareSingleHopDrafts(digest model.SemanticDigest) []PreparedDraft {
 // RepositoryDisplayName resolves a sanitized single-line display name (path basename)
 // for repoID from the repositories table.
 func RepositoryDisplayName(r store.Reader, repoID model.RepositoryID) *string {
-	stmt, _, err := r.Conn().Prepare(`SELECT current_path FROM repositories WHERE repository_id = ?`)
+	rawPath, err := sqliteutil.QueryOne(r.Conn(),
+		`SELECT current_path FROM repositories WHERE repository_id = ?`,
+		func(stmt *sqlite3.Stmt) (string, error) { return stmt.ColumnText(0), nil },
+		repoID.String(),
+	)
 	if err != nil {
 		return nil
 	}
-	defer stmt.Close()
-	stmt.BindText(1, repoID.String())
-	if !stmt.Step() {
-		return nil
-	}
-	rawPath := stmt.ColumnText(0)
 	trimmed := strings.TrimRight(rawPath, `/\`)
 	if trimmed == "" {
 		return nil
@@ -485,36 +482,23 @@ func EpisodeEventTimeUS(r store.Reader, digest model.SemanticDigest, occurredAtU
 	}
 	var maxTime int64
 	found := false
-	if len(obsIDs) > 0 {
-		for start := 0; start < len(obsIDs); start += 64 {
-			end := min(start+64, len(obsIDs))
-			chunk := obsIDs[start:end]
-			stmt, _, err := r.Conn().Prepare(
-				`SELECT MAX(event_time_us) FROM source_records WHERE source_observation_id IN (` + sqlPlaceholders(len(chunk)) + `)`,
-			)
-			if err != nil {
-				continue
-			}
-			for i, id := range chunk {
-				stmt.BindText(i+1, id)
-			}
-			if stmt.Step() && stmt.ColumnType(0) != sqlite3.NULL {
-				v := stmt.ColumnInt64(0)
-				if !found || v > maxTime {
-					maxTime = v
-					found = true
-				}
-			}
-			stmt.Close()
+	for start := 0; start < len(obsIDs); start += 64 {
+		chunk := obsIDs[start:min(start+64, len(obsIDs))]
+		args := stringsToAny(chunk)
+		val, err := sqliteutil.QueryOne(r.Conn(),
+			`SELECT MAX(event_time_us) FROM source_records WHERE source_observation_id IN (`+sqliteutil.Placeholders(len(chunk))+`)`,
+			func(stmt *sqlite3.Stmt) (*int64, error) { return sqliteutil.ScanNullInt64(stmt, 0), nil },
+			args...,
+		)
+		if err == nil && val != nil && (!found || *val > maxTime) {
+			maxTime = *val
+			found = true
 		}
 	}
 	if found {
 		return maxTime
 	}
-	if digest.CreatedAtUS < occurredAtUS {
-		return digest.CreatedAtUS
-	}
-	return occurredAtUS
+	return min(digest.CreatedAtUS, occurredAtUS)
 }
 
 // Service orchestrates Stage 3 asset extraction and reconciliation directly against internal/store.
@@ -733,7 +717,8 @@ func (s *Service) Execute(
 	}
 	maxOut := resolveJobMaxOutputTokens(job.BudgetJSON, MaxOutputTokens)
 
-	// Phase 2: Obtain prepared drafts (single-hop v2+ reuses digest candidates; legacy v1 calls LLM).
+	// Phase 2: Obtain prepared drafts (single-hop v2+ reuses digest candidates; legacy v1
+	// fallback is retained for migrated legacy ~/.evertrace v1 digests where schema_version=1).
 	var (
 		totalUsage     llm.Usage
 		preparedDrafts []PreparedDraft
@@ -986,31 +971,26 @@ func (s *Service) semanticCandidateRanks(
 }
 
 func loadRepoCandidateDocMap(r store.Reader, repoID model.RepositoryID) (map[string]string, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	out := make(map[string]string)
+	err := sqliteutil.ForEach(r.Conn(), `
 		SELECT doc_id, source_ref, candidate_id
 		FROM search_docs
 		WHERE repository_id = ?
 		  AND object_kind IN ('atom_revision', 'revision_proposal_revision')
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, repoID.String())
-	out := make(map[string]string)
-	for stmt.Step() {
+	`, func(stmt *sqlite3.Stmt) error {
 		docID := stmt.ColumnText(0)
 		var cid string
-		if stmt.ColumnType(1) != sqlite3.NULL {
-			cid = stmt.ColumnText(1)
-		} else if stmt.ColumnType(2) != sqlite3.NULL {
-			cid = stmt.ColumnText(2)
+		if s := sqliteutil.ScanNullText(stmt, 1); s != nil {
+			cid = *s
+		} else if c := sqliteutil.ScanNullText(stmt, 2); c != nil {
+			cid = *c
 		}
 		if cid != "" {
 			out[docID] = cid
 		}
-	}
-	return out, stmt.Err()
+		return nil
+	}, repoID.String())
+	return out, err
 }
 
 func resolveTargetTx(r store.Reader, job store.Job) (model.SemanticDigestID, model.WorkEpisode, model.SemanticDigest, bool, error) {
@@ -1022,49 +1002,40 @@ func resolveTargetTx(r store.Reader, job store.Job) (model.SemanticDigestID, mod
 		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
 	}
 
-	epStmt, _, err := r.Conn().Prepare(`
+	ep, err := loadJSONOne[model.WorkEpisode](r, `
 		SELECT e.payload_json
 		FROM work_episodes e
 		WHERE e.revision_id = ? AND e.is_current = 1
 		  AND (e.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))
-	`)
+	`, job.TargetRevision)
 	if err != nil {
+		if errors.Is(err, errDecodeJSON) {
+			return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
+		}
 		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, err
 	}
-	defer epStmt.Close()
-	epStmt.BindText(1, job.TargetRevision)
-	if !epStmt.Step() {
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, epStmt.Err()
-	}
-	var ep model.WorkEpisode
-	if err := json.Unmarshal([]byte(epStmt.ColumnText(0)), &ep); err != nil {
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
-	}
-	if int64(ep.RevisionGeneration) != job.TargetGeneration {
+	if ep == nil || int64(ep.RevisionGeneration) != job.TargetGeneration {
 		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
 	}
 
-	digStmt, _, err := r.Conn().Prepare(`SELECT payload_json FROM semantic_digests WHERE semantic_digest_id = ?`)
+	digest, err := loadJSONOne[model.SemanticDigest](r,
+		`SELECT payload_json FROM semantic_digests WHERE semantic_digest_id = ?`,
+		digestID.String(),
+	)
 	if err != nil {
+		if errors.Is(err, errDecodeJSON) {
+			return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
+		}
 		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, err
 	}
-	defer digStmt.Close()
-	digStmt.BindText(1, digestID.String())
-	if !digStmt.Step() {
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, digStmt.Err()
-	}
-	var digest model.SemanticDigest
-	if err := json.Unmarshal([]byte(digStmt.ColumnText(0)), &digest); err != nil {
+	if digest == nil || !DigestEligibleForAtomReconcile(*digest, *ep) {
 		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
 	}
-	if !DigestEligibleForAtomReconcile(digest, ep) {
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
-	}
-	return digestID, ep, digest, true, nil
+	return digestID, *ep, *digest, true, nil
 }
 
 func loadCurrentClosedEpisodes(r store.Reader) ([]model.WorkEpisode, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	return loadJSONRows[model.WorkEpisode](r, `
 		SELECT e.payload_json
 		FROM work_episodes e
 		WHERE e.is_current = 1
@@ -1073,23 +1044,10 @@ func loadCurrentClosedEpisodes(r store.Reader) ([]model.WorkEpisode, error) {
 		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id)
 		ORDER BY e.episode_id ASC
 	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	out := make([]model.WorkEpisode, 0)
-	for stmt.Step() {
-		var ep model.WorkEpisode
-		if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &ep); err != nil {
-			continue
-		}
-		out = append(out, ep)
-	}
-	return out, stmt.Err()
 }
 
 func loadSemanticDigestsMap(r store.Reader) (map[model.SemanticDigestID]model.SemanticDigest, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	rows, err := loadJSONRows[model.SemanticDigest](r, `
 		SELECT d.payload_json
 		FROM semantic_digests d
 		WHERE d.repository_id IS NULL
@@ -1098,33 +1056,53 @@ func loadSemanticDigestsMap(r store.Reader) (map[model.SemanticDigestID]model.Se
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	out := make(map[model.SemanticDigestID]model.SemanticDigest)
-	for stmt.Step() {
-		var d model.SemanticDigest
-		if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &d); err != nil {
-			continue
-		}
+	out := make(map[model.SemanticDigestID]model.SemanticDigest, len(rows))
+	for _, d := range rows {
 		out[d.SemanticDigestID] = d
 	}
-	return out, stmt.Err()
+	return out, nil
 }
 
 func loadCoveredJobKeys(r store.Reader, kind string, cfgHash [32]byte) (map[string]struct{}, error) {
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT idempotency_key FROM jobs WHERE kind = ? AND config_hash = ?
-	`)
+	out := make(map[string]struct{})
+	err := sqliteutil.ForEach(r.Conn(),
+		`SELECT idempotency_key FROM jobs WHERE kind = ? AND config_hash = ?`,
+		func(stmt *sqlite3.Stmt) error {
+			out[stmt.ColumnText(0)] = struct{}{}
+			return nil
+		},
+		kind, cfgHash[:],
+	)
+	return out, err
+}
+
+func loadJSONOne[T any](r store.Reader, query string, args ...any) (*T, error) {
+	raw, err := sqliteutil.QueryOne(r.Conn(), query, func(stmt *sqlite3.Stmt) (string, error) {
+		return stmt.ColumnText(0), nil
+	}, args...)
 	if err != nil {
+		if errors.Is(err, sqliteutil.ErrNotFound) {
+			return nil, nil
+		}
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, kind)
-	stmt.BindBlob(2, cfgHash[:])
-	out := make(map[string]struct{})
-	for stmt.Step() {
-		out[stmt.ColumnText(0)] = struct{}{}
+	var out T
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("%w: %v", errDecodeJSON, err)
 	}
-	return out, stmt.Err()
+	return &out, nil
+}
+
+func loadJSONRows[T any](r store.Reader, query string, args ...any) ([]T, error) {
+	out := make([]T, 0)
+	err := sqliteutil.ForEach(r.Conn(), query, func(stmt *sqlite3.Stmt) error {
+		var item T
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &item) == nil {
+			out = append(out, item)
+		}
+		return nil
+	}, args...)
+	return out, err
 }
 
 func resolveJobMaxOutputTokens(budgetJSON string, fallback uint64) uint64 {
@@ -1138,15 +1116,7 @@ func resolveJobMaxOutputTokens(budgetJSON string, fallback uint64) uint64 {
 	return fallback
 }
 
-func clampU64(v, lo, hi uint64) uint64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
+func clampU64(v, lo, hi uint64) uint64 { return min(max(v, lo), hi) }
 
 func satMulU64(a, b uint64) uint64 {
 	if a == 0 || b == 0 {
@@ -1176,15 +1146,18 @@ func sortedKeys(m map[string]struct{}) []string {
 	return out
 }
 
-func sqlPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
+func stringsToAny(in []string) []any {
+	out := make([]any, len(in))
+	for i, s := range in {
+		out[i] = s
 	}
-	var b strings.Builder
-	b.Grow(n*2 - 1)
-	b.WriteByte('?')
-	for i := 1; i < n; i++ {
-		b.WriteString(",?")
+	return out
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
 	}
-	return b.String()
+	v := *p
+	return &v
 }

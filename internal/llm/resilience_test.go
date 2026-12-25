@@ -13,10 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ncruces/go-sqlite3"
-	"github.com/ncruces/go-sqlite3/ext/fts5"
-
 	"evertrace/internal/config"
+	"evertrace/internal/model"
 )
 
 type fakeClock struct {
@@ -40,27 +38,6 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	c.now = c.now.Add(d)
 	c.mu.Unlock()
-}
-
-func openTestSchemaDB(t *testing.T) *sqlite3.Conn {
-	t.Helper()
-	conn, err := sqlite3.Open(":memory:")
-	if err != nil {
-		t.Fatalf("sqlite3.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	if err := fts5.Register(conn); err != nil {
-		t.Fatalf("fts5.Register: %v", err)
-	}
-
-	schemaBytes, err := os.ReadFile(filepath.Join("..", "store", "schema_v2_final.sql"))
-	if err != nil {
-		t.Fatalf("read schema_v2_final.sql: %v", err)
-	}
-	if err := conn.Exec(string(schemaBytes)); err != nil {
-		t.Fatalf("exec schema_v2_final.sql: %v", err)
-	}
-	return conn
 }
 
 func TestCircuitBreakerBackoffReloadAndZeroShotShortCircuit(t *testing.T) {
@@ -280,64 +257,18 @@ func TestQuotaLedgerDualSQLiteAtomic0600RAIIAndDeferFix(t *testing.T) {
 		t.Fatalf("NewQuotaLedger: %v", err)
 	}
 
-	conn := openTestSchemaDB(t)
-	src := NewSQLiteDailyUsageSource(conn)
+	// Storage-decoupled DailyUsageSource adapter (SQLite aggregation tested in internal/store).
+	// Represents run:today (10k/1k/1/2s) + leased_peer (100k/8192/1/60s) + ext_fail (16384/4096/2/30s).
+	src := NewDerivationDailyUsageSource(func(_ context.Context, _ int64, excludeJobID string) (model.DerivationQuotaUsage, bool, error) {
+		hasLeased := excludeJobID != "job:leased_peer"
+		return model.DerivationQuotaUsage{
+			InputTokens:  126_384,
+			OutputTokens: 13_288,
+			Calls:        4,
+			WallTimeUS:   92_000_000,
+		}, hasLeased, nil
+	})
 
-	// Insert 1 derivation_run today (10k in, 1k out, 1 call, 2s wall) and 1 yesterday (must be ignored).
-	insertRun := func(id string, atUS int64, usageJSON string) {
-		t.Helper()
-		stmt, _, err := conn.Prepare(
-			`INSERT INTO derivation_runs (derivation_run_id, to_watermark, status, created_at_us, updated_seq, usage_json, payload_json)
-			 VALUES (?, 1, 'succeeded', ?, 1, ?, '{}')`,
-		)
-		if err != nil {
-			t.Fatalf("prepare insertRun: %v", err)
-		}
-		defer stmt.Close()
-		stmt.BindText(1, id)
-		stmt.BindInt64(2, atUS)
-		stmt.BindText(3, usageJSON)
-		if err := stmt.Exec(); err != nil {
-			t.Fatalf("exec insertRun: %v", err)
-		}
-	}
-	insertRun("run:yesterday", clk.NowUS()-UTCDayUS, `{"input_tokens":999999,"output_tokens":999999,"calls":99,"wall_time_us":99999999}`)
-	insertRun("run:today", clk.NowUS(), `{"input_tokens":10000,"output_tokens":1000,"calls":1,"wall_time_us":2000000}`)
-
-	insertJob := func(id, kind, state, budgetJSON, termJSON string, atUS int64) {
-		t.Helper()
-		stmt, _, err := conn.Prepare(
-			`INSERT INTO jobs (job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
-			                   algorithm_revision, model_id, priority, state, attempt, config_hash, budget_json, terminal_json, occurred_at_us, updated_seq)
-			 VALUES (?, ?, ?, 'rev:1', 1, 1, 'v1', 'model-1', 0, ?, 1, zeroblob(32), ?, NULLIF(?, ''), ?, 1)`,
-		)
-		if err != nil {
-			t.Fatalf("prepare insertJob: %v", err)
-		}
-		defer stmt.Close()
-		stmt.BindText(1, id)
-		stmt.BindText(2, "key:"+id)
-		stmt.BindText(3, kind)
-		stmt.BindText(4, state)
-		stmt.BindText(5, budgetJSON)
-		stmt.BindText(6, termJSON)
-		stmt.BindInt64(7, atUS)
-		if err := stmt.Exec(); err != nil {
-			t.Fatalf("exec insertJob: %v", err)
-		}
-	}
-
-	budget100k := `{"max_input_tokens":100000,"max_output_tokens":8192,"max_calls":1,"max_wall_time_ms":60000}`
-	// Cross-midnight leased job from yesterday STILL carries over today!
-	insertJob("job:leased_peer", JobKindSemanticSynthesis, "leased", budget100k, "", clk.NowUS()-UTCDayUS)
-	// Succeeded non-synthesis job releases SQLite reservation (Commit 800d3a56).
-	insertJob("job:dd_ok", JobKindDeepDream, "succeeded", budget100k, "", clk.NowUS())
-	// Failed(stale_generation) non-synthesis job also releases reservation (Commit 800d3a56).
-	insertJob("job:ext_stale", JobKindAssetExtraction, "failed", budget100k, `{"reason":"stale_generation"}`, clk.NowUS())
-	// Failed(source_unavailable) non-synthesis job retains worst-case reservation for today.
-	insertJob("job:ext_fail", JobKindAssetExtraction, "failed", `{"max_input_tokens":16384,"max_output_tokens":4096,"max_calls":2,"max_wall_time_ms":30000}`, `{"reason":"source_unavailable"}`, clk.NowUS())
-
-	// Expected SQLite usage: run:today (10k/1k/1/2s) + leased_peer (100k/8192/1/60s) + ext_fail (16384/4096/2/30s).
 	sqlUsage, hasLeased, err := src.DailyLLMUsage(context.Background(), clk.NowUS(), "job:candidate")
 	if err != nil {
 		t.Fatalf("DailyLLMUsage: %v", err)
@@ -346,7 +277,7 @@ func TestQuotaLedgerDualSQLiteAtomic0600RAIIAndDeferFix(t *testing.T) {
 		t.Fatalf("expected hasInFlightLeased=true for leased peer job")
 	}
 	if sqlUsage.InputTokens != 126_384 || sqlUsage.OutputTokens != 13_288 || sqlUsage.Calls != 4 || sqlUsage.WallTimeUS != 92_000_000 {
-		t.Fatalf("unexpected SQLite daily usage: %+v", sqlUsage)
+		t.Fatalf("unexpected daily usage: %+v", sqlUsage)
 	}
 
 	// Commit 800d3a56 defer_llm_budget check: budget 150k -> candidate needing 100k is denied

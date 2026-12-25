@@ -432,8 +432,9 @@ func (s *Scheduler) deferLLMBudgetLocked(
 		// to avoid re-entering admissionMu.
 		var persisted llm.Usage
 		if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			var rErr error
-			persisted, hasInFlightLeased, rErr = llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, current.JobID)
+			raw, inFlight, rErr := rx.ReadDailyLLMUsage(ctx, nowUS, current.JobID)
+			persisted = llm.UsageFromDerivationQuota(raw)
+			hasInFlightLeased = inFlight
 			return rErr
 		}); err != nil {
 			return false, err
@@ -450,8 +451,9 @@ func (s *Scheduler) deferLLMBudgetLocked(
 	} else {
 		var persisted llm.Usage
 		if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			var rErr error
-			persisted, hasInFlightLeased, rErr = llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, current.JobID)
+			raw, inFlight, rErr := rx.ReadDailyLLMUsage(ctx, nowUS, current.JobID)
+			persisted = llm.UsageFromDerivationQuota(raw)
+			hasInFlightLeased = inFlight
 			return rErr
 		}); err != nil {
 			return false, err
@@ -722,16 +724,8 @@ type storeDailyUsageSource struct {
 }
 
 func (s storeDailyUsageSource) DailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (llm.Usage, bool, error) {
-	var (
-		u        llm.Usage
-		inFlight bool
-	)
-	err := s.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var rErr error
-		u, inFlight, rErr = llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, excludeJobID)
-		return rErr
-	})
-	return u, inFlight, err
+	raw, inFlight, err := s.st.ReadDailyLLMUsage(ctx, nowUS, excludeJobID)
+	return llm.UsageFromDerivationQuota(raw), inFlight, err
 }
 
 func loadJobsByStates(conn *sqlite3.Conn, states ...string) ([]store.Job, error) {

@@ -1503,16 +1503,8 @@ type storeDailyUsageAdapter struct {
 }
 
 func (a storeDailyUsageAdapter) DailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (llm.Usage, bool, error) {
-	var (
-		usage llm.Usage
-		has   bool
-	)
-	err := a.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var uErr error
-		usage, has, uErr = llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, excludeJobID)
-		return uErr
-	})
-	return usage, has, err
+	raw, has, err := a.store.ReadDailyLLMUsage(ctx, nowUS, excludeJobID)
+	return llm.UsageFromDerivationQuota(raw), has, err
 }
 
 func candidateToServiceItem(c SearchCandidate, scopeLabel string, key *security.DeviceKey) ServiceItem {
