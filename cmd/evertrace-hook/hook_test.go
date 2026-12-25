@@ -1282,3 +1282,257 @@ func TestCodexRecallCueEmitStatesAndLiveSession(t *testing.T) {
 		t.Fatalf("recall outcomes = %v, want [emitted]", outcomes)
 	}
 }
+
+type zeroAllocRepeatReader struct {
+	b         byte
+	remaining int64
+	readTotal int64
+}
+
+func (r *zeroAllocRepeatReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > r.remaining {
+		n = int(r.remaining)
+	}
+	for i := 0; i < n; i++ {
+		p[i] = r.b
+	}
+	r.remaining -= int64(n)
+	r.readTotal += int64(n)
+	return n, nil
+}
+
+func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
+	root := shortTempDir(t)
+	dataDir := filepath.Join(root, "data")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		observed []ipc.ObserveSessionSourceCommand
+	)
+	startMockHookDaemon(t, dataDir, ipc.Handlers{
+		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+			if cmd.Kind != ipc.CommandObserveSessionSource || cmd.ObserveSessionSource == nil {
+				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
+			}
+			mu.Lock()
+			observed = append(observed, *cmd.ObserveSessionSource)
+			mu.Unlock()
+			return ipc.Response{
+				Kind:                  ipc.ResponseSessionSourceObserved,
+				SessionSourceObserved: &ipc.SessionSourceObservedResponse{Changed: true},
+			}, nil
+		},
+	})
+
+	disabledSnap := buildTestSnapshot(t, dataDir, 1, testManifestID, hostwire.RecoveryGateDisabled, hostwire.RecallCueGateDisabled, 500)
+	disabledSnapPath := hostwire.SnapshotPath(dataDir)
+	if err := disabledSnap.Publish(disabledSnapPath); err != nil {
+		t.Fatal(err)
+	}
+
+	activeDir := filepath.Join(shortTempDir(t), "active-data")
+	if err := os.Mkdir(activeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	activeSnap := buildTestSnapshot(t, activeDir, 1, testManifestID, hostwire.RecoveryGateActive, hostwire.RecallCueGateDisabled, 500)
+	activeSnapPath := hostwire.SnapshotPath(activeDir)
+	if err := activeSnap.Publish(activeSnapPath); err != nil {
+		t.Fatal(err)
+	}
+
+	sid := "019d0000-0000-7000-8000-000000000199"
+	tr := fmt.Sprintf("/tmp/sessions/--workspace-project--/2026-12-04T08-00-00-000Z_%s.jsonl", sid)
+	bigPad := strings.Repeat("Z", codex.MaxCaptureHookInput+256)
+
+	// 1. Alphabetical JSON (tool_input BEFORE tool_name) targeting mcp__evertrace__evertrace -> MUST deny.
+	alphaMCP := mustJSON(t, map[string]any{
+		"cwd":             "/workspace/project",
+		"hook_event_name": "PreToolUse",
+		"model":           "gpt-5",
+		"permission_mode": "default",
+		"session_id":      sid,
+		"tool_input": map[string]any{
+			"action":    "add",
+			"workspace": "@active",
+			"input":     bigPad,
+			"tool_name": "read_file", // nested distractor must be ignored
+		},
+		"tool_name":       codex.EvertraceToolName,
+		"tool_use_id":     "call-alpha-mcp",
+		"transcript_path": tr,
+		"turn_id":         "turn-1",
+	})
+	if bytes.Index(alphaMCP, []byte(`"tool_input"`)) > bytes.Index(alphaMCP, []byte(`"tool_name":"mcp__evertrace__evertrace"`)) {
+		t.Fatal("test fixture must place tool_input before tool_name")
+	}
+	out, stderr := invokeHookBinary(t, disabledSnapPath, alphaMCP)
+	if stderr != "" || !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, denyReasonOversizedMCP) {
+		t.Fatalf("alphabetical oversized Codex MCP must deny, got out=%q err=%q", out, stderr)
+	}
+
+	// Also verify NativeToolUse struct marshaling directly (matches BUG-003 exact shape).
+	structMCP := mustJSON(t, codex.NativeToolUse{
+		Cwd:            "/workspace/project",
+		HookEventName:  codex.EventPreToolUse,
+		Model:          "gpt-5",
+		PermissionMode: codex.PermissionDefault,
+		SessionID:      sid,
+		ToolInput:      json.RawMessage(fmt.Sprintf(`{"action":"search","workspace":"@active","input":%q}`, bigPad)),
+		ToolName:       codex.EvertraceToolName,
+		ToolUseID:      "call-struct-mcp",
+		TranscriptPath: &tr,
+		TurnID:         "turn-1",
+	})
+	out, stderr = invokeHookBinary(t, disabledSnapPath, structMCP)
+	if stderr != "" || !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, denyReasonOversizedMCP) {
+		t.Fatalf("struct-marshaled oversized Codex MCP must deny, got out=%q err=%q", out, stderr)
+	}
+
+	// 2. Reverse order (tool_input FIRST, before cwd/hook_event_name/session_id/tool_name) -> MUST deny MCP and allow non-ET.
+	revMCP := fmt.Sprintf(
+		`{"tool_input":{"action":"add","workspace":"@active","input":%q},`+
+			`"tool_name":%q,"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":%q}`,
+		bigPad, codex.EvertraceToolName, sid,
+	)
+	if o, e := invokeHookBinary(t, disabledSnapPath, []byte(revMCP)); e != "" || !strings.Contains(o, `"permissionDecision":"deny"`) {
+		t.Fatalf("reverse-order oversized Codex MCP must deny, got out=%q err=%q", o, e)
+	}
+
+	// 3. Alphabetical oversized Codex non-EverTrace PreToolUse -> fast-exit allow (empty stdout).
+	alphaNonET := mustJSON(t, map[string]any{
+		"cwd":             "/workspace/project",
+		"hook_event_name": "PreToolUse",
+		"model":           "gpt-5",
+		"permission_mode": "default",
+		"session_id":      sid,
+		"tool_input":      map[string]any{"content": bigPad},
+		"tool_name":       "write_file",
+		"tool_use_id":     "call-alpha-write",
+		"transcript_path": tr,
+		"turn_id":         "turn-1",
+	})
+	if o, e := invokeHookBinary(t, disabledSnapPath, alphaNonET); o != "" || e != "" {
+		t.Fatalf("alphabetical oversized non-EverTrace Codex PreToolUse expected silent allow, got out=%q err=%q", o, e)
+	}
+
+	// 4. Alphabetical oversized Pi PreToolUse (Active and Disabled gates).
+	alphaPiMCP := mustJSON(t, map[string]any{
+		"cwd": "/workspace/project", "hook_event_name": "PreToolUse", "host_kind": "pi",
+		"session_id": sid, "tool_input": map[string]any{"input": bigPad}, "tool_name": codex.EvertraceToolName,
+	})
+	if o, e := invokeHookBinary(t, disabledSnapPath, alphaPiMCP); e != "" || !strings.Contains(o, `"permissionDecision":"deny"`) {
+		t.Fatalf("alphabetical oversized Pi Disabled MCP must deny, got out=%q err=%q", o, e)
+	}
+	if o, e := invokeHookBinary(t, activeSnapPath, alphaPiMCP); e != "" ||
+		!strings.Contains(o, `"permissionDecision":"deny"`) || !strings.Contains(o, denyReasonOversizedMCP) {
+		t.Fatalf("alphabetical oversized Pi Active MCP must deny, got out=%q err=%q", o, e)
+	}
+	alphaPiRead := mustJSON(t, map[string]any{
+		"cwd": "/workspace/project", "hook_event_name": "PreToolUse", "host_kind": "pi",
+		"session_id": sid, "tool_input": map[string]any{"extra": bigPad}, "tool_name": "read",
+	})
+	if o, e := invokeHookBinary(t, activeSnapPath, alphaPiRead); e != "" || !strings.Contains(o, `"permissionDecision":"allow"`) {
+		t.Fatalf("alphabetical oversized Pi Active read must allow, got out=%q err=%q", o, e)
+	}
+	alphaPiWrite := mustJSON(t, map[string]any{
+		"cwd": "/workspace/project", "hook_event_name": "PreToolUse", "host_kind": "pi",
+		"session_id": sid, "tool_input": map[string]any{"content": bigPad}, "tool_name": "write",
+	})
+	if o, e := invokeHookBinary(t, activeSnapPath, alphaPiWrite); e != "" ||
+		!strings.Contains(o, `"permissionDecision":"deny"`) || !strings.Contains(o, denyReasonOversizedPi) {
+		t.Fatalf("alphabetical oversized Pi Active write must deny, got out=%q err=%q", o, e)
+	}
+
+	// 5. Alphabetical oversized PostToolUse with >1 MiB tool_response BEFORE transcript_path salvages transcript_path.
+	alphaPost := mustJSON(t, map[string]any{
+		"cwd": "/workspace/project", "hook_event_name": "PostToolUse", "host_kind": "codex",
+		"model": "gpt-5", "permission_mode": "default", "session_id": sid,
+		"tool_input": map[string]any{"action": "search"}, "tool_name": codex.EvertraceToolName,
+		"tool_response": map[string]any{"output": bigPad}, "tool_use_id": "call-post-big",
+		"transcript_path": tr, "turn_id": "turn-1",
+	})
+	if o, e := invokeHookBinary(t, disabledSnapPath, alphaPost); o != "" || e != "" {
+		t.Fatalf("alphabetical oversized PostToolUse expected silent exit, got out=%q err=%q", o, e)
+	}
+	mu.Lock()
+	obsCount := len(observed)
+	var gotTx string
+	if obsCount > 0 {
+		gotTx = observed[0].TranscriptPath
+	}
+	mu.Unlock()
+	if obsCount != 1 || gotTx != tr {
+		t.Fatalf("alphabetical oversized PostToolUse expected ObserveSessionSource(transcript=%q), got count=%d tx=%q", tr, obsCount, gotTx)
+	}
+
+	// 6. Truncated oversized PreToolUse (cut off inside tool_input before tool_name) MUST fail closed (deny).
+	truncBeforeToolName := []byte(fmt.Sprintf(
+		`{"cwd":"/workspace/project","hook_event_name":"PreToolUse","session_id":%q,"tool_input":{"input":"%s`,
+		sid, strings.Repeat("A", 4096),
+	))
+	var truncOut bytes.Buffer
+	if err := dispatchTo(disabledSnap, truncBeforeToolName, true, time.Now(), passthroughWriter{&truncOut}); err != nil {
+		t.Fatalf("truncated oversized PreToolUse expected deny emit without error, got %v", err)
+	}
+	if !strings.Contains(truncOut.String(), `"permissionDecision":"deny"`) {
+		t.Fatalf("truncated oversized PreToolUse without tool_name must fail closed with deny, got %q", truncOut.String())
+	}
+
+	// 7. Duplicate tool_name smuggling (read_file before >1 MiB tool_input, EverTrace after) MUST deny.
+	dupSmuggle := fmt.Sprintf(
+		`{"cwd":"/workspace/project","hook_event_name":"PreToolUse","session_id":%q,"tool_name":"read_file","tool_input":{"x":%q},"tool_name":%q}`,
+		sid, bigPad, codex.EvertraceToolName,
+	)
+	if o, e := invokeHookBinary(t, disabledSnapPath, []byte(dupSmuggle)); e != "" || !strings.Contains(o, `"permissionDecision":"deny"`) {
+		t.Fatalf("duplicate tool_name smuggle must deny, got out=%q err=%q", o, e)
+	}
+
+	// 8. Malformed oversized payload (missing comma) must reject cleanly with empty stdout.
+	malformedOversized := fmt.Sprintf(
+		`{"cwd":"/workspace/project" "hook_event_name":"PreToolUse","session_id":%q,"tool_input":{"x":%q},"tool_name":%q}`,
+		sid, bigPad, codex.EvertraceToolName,
+	)
+	if o, e := invokeHookBinary(t, disabledSnapPath, []byte(malformedOversized)); o != "" || e != "" {
+		t.Fatalf("malformed oversized payload expected silent exit, got out=%q err=%q", o, e)
+	}
+
+	// 9. 100 MiB streaming payloads: MUST NOT OOM, MUST cap bytes read, and MUST fail closed (deny).
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		suffix string
+	}{
+		{
+			name:   "100MiB_alpha_tool_input_before_tool_name",
+			prefix: fmt.Sprintf(`{"cwd":"/workspace/project","hook_event_name":"PreToolUse","session_id":%q,"tool_input":{"input":"`, sid),
+			suffix: fmt.Sprintf(`"},"tool_name":%q}`, codex.EvertraceToolName),
+		},
+		{
+			name:   "100MiB_tool_input_first_before_event_name",
+			prefix: `{"tool_input":{"input":"`,
+			suffix: fmt.Sprintf(`"},"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":%q,"tool_name":%q}`, sid, codex.EvertraceToolName),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hugeBody := &zeroAllocRepeatReader{b: 'X', remaining: 100 << 20}
+			stdin := io.MultiReader(strings.NewReader(tc.prefix), hugeBody, strings.NewReader(tc.suffix))
+			var outBuf bytes.Buffer
+			if err := runHook([]string{"--runtime-snapshot", disabledSnapPath}, stdin, passthroughWriter{&outBuf}); err != nil {
+				t.Fatalf("runHook(%s) returned error: %v", tc.name, err)
+			}
+			if !strings.Contains(outBuf.String(), `"permissionDecision":"deny"`) {
+				t.Fatalf("runHook(%s) must fail closed with deny, got %q", tc.name, outBuf.String())
+			}
+			if hugeBody.readTotal > codex.MaxOversizedScanBytes {
+				t.Fatalf("runHook(%s) read %d bytes from 100 MiB body, exceeding cap %d", tc.name, hugeBody.readTotal, codex.MaxOversizedScanBytes)
+			}
+		})
+	}
+}

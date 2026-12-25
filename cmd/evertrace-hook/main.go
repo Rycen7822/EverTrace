@@ -92,7 +92,11 @@ func runHook(args []string, stdin io.Reader, out flushWriter) error {
 	if err != nil {
 		return err
 	}
-	return dispatchTo(snap, raw, oversized, started, out)
+	var tail io.Reader
+	if oversized {
+		tail = stdin
+	}
+	return dispatchToWithTail(snap, raw, tail, oversized, started, out)
 }
 
 func readHookInput(r io.Reader) ([]byte, bool, error) {
@@ -102,9 +106,6 @@ func readHookInput(r io.Reader) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	oversized := len(data) > codex.MaxCaptureHookInput
-	if oversized {
-		data = data[:codex.MaxCaptureHookInput]
-	}
 	return data, oversized, nil
 }
 
@@ -115,11 +116,30 @@ func dispatchTo(
 	started time.Time,
 	out flushWriter,
 ) error {
+	return dispatchToWithTail(snap, data, nil, oversized, started, out)
+}
+
+func dispatchToWithTail(
+	snap *hostwire.RuntimeSnapshot,
+	data []byte,
+	tail io.Reader,
+	oversized bool,
+	started time.Time,
+	out flushWriter,
+) error {
 	if oversized {
-		if err, handled := dispatchAgyFallback(snap, data, true, out); handled {
+		agyPrefix := data
+		if len(agyPrefix) > codex.MaxCaptureHookInput {
+			agyPrefix = agyPrefix[:codex.MaxCaptureHookInput]
+		}
+		if err, handled := dispatchAgyFallback(snap, agyPrefix, true, out); handled {
 			return err
 		}
-		return dispatchOversizedNative(snap, data, started, out)
+		var stream io.Reader = bytes.NewReader(data)
+		if tail != nil {
+			stream = io.MultiReader(bytes.NewReader(data), tail)
+		}
+		return dispatchOversizedNativeReader(snap, stream, started, out)
 	}
 
 	switch codex.ProbeHookPayloadRoute(data) {
@@ -206,13 +226,13 @@ func dispatchTo(
 	}
 }
 
-func dispatchOversizedNative(
+func dispatchOversizedNativeReader(
 	snap *hostwire.RuntimeSnapshot,
-	data []byte,
+	r io.Reader,
 	started time.Time,
 	out flushWriter,
 ) error {
-	fields, ok := codex.ProbeOversizedNativeFields(data)
+	fields, ok := codex.ProbeOversizedNativeFieldsReader(r, codex.MaxOversizedScanBytes)
 	if !ok || fields.HasInputVersion {
 		return errors.New("invalid oversized native payload")
 	}
@@ -222,20 +242,38 @@ func dispatchOversizedNative(
 	}
 	sessionOK := validOversizedText(fields.SessionID, 512)
 
-	switch fields.HookEventName {
+	eventName := fields.HookEventName
+	if fields.HookEventConflict {
+		if fields.SawPreToolUse {
+			eventName = "PreToolUse"
+		} else {
+			return errors.New("conflicting oversized hook_event_name")
+		}
+	}
+	if eventName == "" && fields.HasToolInput && !fields.HasToolResponse && fields.Truncated {
+		if hostKind == codex.HostPi && snap.RecoveryGate == hostwire.RecoveryGateActive {
+			return emitRecoveryBlock(codex.HostPi, out, denyReasonOversizedPi)
+		}
+		return emitRecoveryBlock(hostKind, out, denyReasonOversizedMCP)
+	}
+
+	switch eventName {
 	case "PreToolUse":
-		if fields.ToolName == codex.EvertraceToolName {
+		if fields.SawEvertraceTool || fields.ToolName == codex.EvertraceToolName {
 			return emitRecoveryBlock(hostKind, out, denyReasonOversizedMCP)
 		}
 		cwdOK := codex.ValidLexicalAbsolutePath(fields.Cwd)
 		if hostKind == codex.HostPi && snap.RecoveryGate == hostwire.RecoveryGateActive {
-			if fields.ToolName != "" && pi.IsReadOnlyTool(fields.ToolName) {
+			if fields.HasToolName && !fields.ToolNameConflict && fields.ToolName != "" && pi.IsReadOnlyTool(fields.ToolName) {
 				if sessionOK && cwdOK {
 					return emitRecoveryAllow(codex.HostPi, out)
 				}
 				return errors.New("invalid oversized pi read-only pretooluse")
 			}
 			return emitRecoveryBlock(codex.HostPi, out, denyReasonOversizedPi)
+		}
+		if !fields.HasToolName || fields.ToolName == "" || fields.ToolNameConflict {
+			return emitRecoveryBlock(hostKind, out, denyReasonOversizedMCP)
 		}
 		if sessionOK && cwdOK {
 			return nil
@@ -250,14 +288,14 @@ func dispatchOversizedNative(
 			return errors.New("invalid oversized transcript_path")
 		}
 		var agentID *string
-		if fields.HookEventName == "PostToolUse" || fields.HookEventName == "UserPromptSubmit" {
+		if eventName == "PostToolUse" || eventName == "UserPromptSubmit" {
 			if fields.AgentID != nil && !validOversizedText(*fields.AgentID, 512) {
 				return errors.New("invalid oversized agent_id")
 			}
 			agentID = fields.AgentID
 		}
 		requirePiCwd := false
-		switch fields.HookEventName {
+		switch eventName {
 		case "PostToolUse", "UserPromptSubmit":
 			requirePiCwd = hostKind == codex.HostPi
 		case "SessionStart":

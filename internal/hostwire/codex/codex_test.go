@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 
 	"evertrace/internal/hostwire/codex"
@@ -385,8 +386,50 @@ func TestCodexDestructiveClassifierAndRouteProbe(t *testing.T) {
 	fields, ok := codex.ProbeOversizedNativeFields(truncPost)
 	if !ok || fields.HostKind != codex.HostPi || fields.HookEventName != "PostToolUse" ||
 		fields.SessionID != "s1" || fields.Cwd != "/repo" || fields.ToolName != "bash" ||
-		fields.TranscriptPath == nil || *fields.TranscriptPath != "/tmp/t.jsonl" {
+		fields.TranscriptPath == nil || *fields.TranscriptPath != "/tmp/t.jsonl" || !fields.Truncated {
 		t.Fatalf("ProbeOversizedNativeFields = (%+v, %v)", fields, ok)
+	}
+
+	// Oversized NativeToolUse serialized in standard alphabetical order puts
+	// tool_input BEFORE tool_name and transcript_path: streaming probe must
+	// recover trailing tool_name and transcript_path despite >1 MiB tool_input.
+	trPath := "/tmp/sessions/s1.jsonl"
+	alphaMCP := codex.NativeToolUse{
+		Cwd:            "/workspace/project",
+		HookEventName:  codex.EventPreToolUse,
+		Model:          "gpt-5",
+		PermissionMode: codex.PermissionDefault,
+		SessionID:      "s1",
+		ToolInput: json.RawMessage(
+			`{"action":"add","workspace":"@active","tool_name":"read_file","input":"` +
+				strings.Repeat("Z", codex.MaxCaptureHookInput+256) + `"}`,
+		),
+		ToolName:       codex.EvertraceToolName,
+		ToolUseID:      "call-big",
+		TranscriptPath: &trPath,
+		TurnID:         "turn-1",
+	}
+	alphaRaw, err := json.Marshal(alphaMCP)
+	if err != nil {
+		t.Fatalf("marshal oversized NativeToolUse: %v", err)
+	}
+	if bytes.Index(alphaRaw, []byte(`"tool_input"`)) > bytes.Index(alphaRaw, []byte(`"tool_name"`)) {
+		t.Fatal("expected tool_input before tool_name in marshaled NativeToolUse")
+	}
+	alphaFields, ok := codex.ProbeOversizedNativeFieldsReader(bytes.NewReader(alphaRaw), codex.MaxOversizedScanBytes)
+	if !ok || alphaFields.Truncated || alphaFields.HookEventName != "PreToolUse" ||
+		!alphaFields.HasToolName || alphaFields.ToolName != codex.EvertraceToolName ||
+		!alphaFields.SawEvertraceTool || alphaFields.ToolNameConflict ||
+		alphaFields.TranscriptPath == nil || *alphaFields.TranscriptPath != trPath {
+		t.Fatalf("ProbeOversizedNativeFieldsReader(alphaMCP) = (%+v, %v)", alphaFields, ok)
+	}
+
+	// Duplicate tool_name smuggling must set ToolNameConflict and sticky SawEvertraceTool.
+	dupRaw := []byte(`{"cwd":"/repo","hook_event_name":"PreToolUse","session_id":"s1","tool_name":"read_file","tool_input":{"x":"` +
+		strings.Repeat("a", 64) + `"},"tool_name":"mcp__evertrace__evertrace"}`)
+	dupFields, ok := codex.ProbeOversizedNativeFields(dupRaw)
+	if !ok || !dupFields.ToolNameConflict || !dupFields.SawEvertraceTool {
+		t.Fatalf("duplicate tool_name probe = (%+v, %v)", dupFields, ok)
 	}
 
 	// NativeInputSubmission and NativeStop parsing.

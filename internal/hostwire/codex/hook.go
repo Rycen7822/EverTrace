@@ -3,6 +3,7 @@ package codex
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"path/filepath"
 
 	"evertrace/internal/hostwire/jsonscan"
@@ -14,6 +15,11 @@ const (
 
 	// MaxCaptureHookInput is the 1 MiB hook stdin cap.
 	MaxCaptureHookInput = 1_048_576
+
+	// MaxOversizedScanBytes caps bounded-memory streaming scan when stdin exceeds
+	// MaxCaptureHookInput so large payloads (e.g. >1 MiB tool_input preceding
+	// tool_name) are accurately classified without OOM or unbounded reads.
+	MaxOversizedScanBytes int64 = 32 << 20
 
 	// RecallCueMessage is the exact recall prompt injected on Codex PreToolUse / AGY PreInvocation.
 	RecallCueMessage = "EverTrace recall is due. Call evertrace with action=search and input=@due before continuing."
@@ -695,98 +701,195 @@ func ProbeHookPayloadRoute(data []byte) HookPayloadRoute {
 	return RouteFallback
 }
 
-// OversizedNativeFields holds top-level fields salvaged from a truncated (>1 MiB)
-// native hook payload without building a DOM.
+// OversizedNativeFields holds top-level fields salvaged from an oversized
+// (>1 MiB) or truncated native hook payload without building a DOM.
 type OversizedNativeFields struct {
-	HasInputVersion bool
-	HostKind        NativeHostKind
-	HasHostKind     bool
-	HookEventName   string
-	SessionID       string
-	TranscriptPath  *string
-	AgentID         *string
-	Cwd             string
-	ToolName        string
-	Source          string
+	HasInputVersion   bool
+	HostKind          NativeHostKind
+	HasHostKind       bool
+	HookEventName     string
+	HasHookEventName  bool
+	HookEventConflict bool
+	SawPreToolUse     bool
+	SessionID         string
+	TranscriptPath    *string
+	AgentID           *string
+	Cwd               string
+	ToolName          string
+	HasToolName       bool
+	ToolNameConflict  bool
+	SawEvertraceTool  bool
+	HasToolInput      bool
+	HasToolResponse   bool
+	Source            string
+	Truncated         bool
 }
 
 // ProbeOversizedNativeFields extracts key top-level routing fields from an
-// oversized/truncated native hook payload, matching evertrace-hook/src/main.rs:222-272.
+// oversized/truncated native hook payload buffer without building a DOM.
 func ProbeOversizedNativeFields(data []byte) (OversizedNativeFields, bool) {
+	return ProbeOversizedNativeFieldsReader(bytes.NewReader(data), 0)
+}
+
+// ProbeOversizedNativeFieldsReader streams key top-level routing fields from an
+// oversized native hook payload in O(1) memory, skipping large values such as
+// tool_input/tool_response up to maxBytes (unlimited if <= 0) so trailing keys
+// like tool_name and transcript_path are recovered regardless of JSON key order.
+func ProbeOversizedNativeFieldsReader(r io.Reader, maxBytes int64) (OversizedNativeFields, bool) {
+	const (
+		maxSmallFieldRaw = 128
+		maxIDFieldRaw    = 4096
+		maxPathFieldRaw  = 32768
+		invalidSentinel  = "\x00"
+	)
 	var f OversizedNativeFields
-	outcome := jsonscan.ScanTopLevelObject(data, func(keySpan jsonscan.RawStr, buf []byte, pos *int) jsonscan.FieldStep {
-		key, ok := jsonscan.DecodeString(buf, keySpan)
-		if !ok {
-			if *pos >= len(buf) {
-				return jsonscan.StepStop
-			}
-			return jsonscan.StepAbort
+	outcome := jsonscan.ScanTopLevelObjectStream(r, maxBytes, func(key string, keyTooLong bool, stream *jsonscan.TopLevelStream) jsonscan.FieldStep {
+		if keyTooLong {
+			return stream.SkipFieldValue()
 		}
 		switch key {
 		case "input_version":
 			f.HasInputVersion = true
 			return jsonscan.StepStop
 		case "host_kind":
-			val, isNull, ok := jsonscan.ScanOptStringField(buf, pos)
-			if !ok || isNull {
+			val, st := stream.ReadOptString(maxSmallFieldRaw)
+			switch st {
+			case jsonscan.StreamFieldTruncated:
+				return jsonscan.StepStop
+			case jsonscan.StreamFieldString:
+				hk := NativeHostKind(val)
+				if !hk.Valid() {
+					return jsonscan.StepAbort
+				}
+				f.HostKind = hk
+				f.HasHostKind = true
+				return jsonscan.StepContinue
+			default:
 				return jsonscan.StepAbort
 			}
-			hk := NativeHostKind(val)
-			if !hk.Valid() {
-				return jsonscan.StepAbort
-			}
-			f.HostKind = hk
-			f.HasHostKind = true
-			return jsonscan.StepContinue
 		case "hook_event_name":
-			return scanReqStringInto(buf, pos, &f.HookEventName)
-		case "session_id":
-			return scanReqStringInto(buf, pos, &f.SessionID)
-		case "transcript_path":
-			val, isNull, ok := jsonscan.ScanOptStringField(buf, pos)
-			if !ok {
+			val, st := stream.ReadOptString(maxSmallFieldRaw)
+			switch st {
+			case jsonscan.StreamFieldTruncated:
+				return jsonscan.StepStop
+			case jsonscan.StreamFieldString:
+				if val == string(EventPreToolUse) {
+					f.SawPreToolUse = true
+				}
+				if f.HasHookEventName {
+					f.HookEventConflict = true
+				}
+				f.HookEventName = val
+				f.HasHookEventName = true
+				return jsonscan.StepContinue
+			default:
 				return jsonscan.StepAbort
 			}
-			if isNull {
+		case "session_id":
+			return scanStreamReqStringInto(stream, maxIDFieldRaw, &f.SessionID)
+		case "transcript_path":
+			val, st := stream.ReadOptString(maxPathFieldRaw)
+			switch st {
+			case jsonscan.StreamFieldTruncated:
+				return jsonscan.StepStop
+			case jsonscan.StreamFieldNull:
 				f.TranscriptPath = nil
-			} else {
+				return jsonscan.StepContinue
+			case jsonscan.StreamFieldTooLong:
+				bad := invalidSentinel
+				f.TranscriptPath = &bad
+				return jsonscan.StepContinue
+			case jsonscan.StreamFieldString:
 				v := val
 				f.TranscriptPath = &v
+				return jsonscan.StepContinue
+			default:
+				return jsonscan.StepAbort
 			}
-			return jsonscan.StepContinue
 		case "agent_id":
-			val, isNull, ok := jsonscan.ScanOptStringField(buf, pos)
+			c, ok := stream.PeekByte()
 			if !ok {
-				return jsonscan.SkipFieldValue(buf, pos)
+				return jsonscan.StepStop
 			}
-			if isNull {
+			if c != '"' && c != 'n' {
+				return stream.SkipFieldValue()
+			}
+			val, st := stream.ReadOptString(maxIDFieldRaw)
+			switch st {
+			case jsonscan.StreamFieldTruncated:
+				return jsonscan.StepStop
+			case jsonscan.StreamFieldNull:
 				f.AgentID = nil
-			} else {
+				return jsonscan.StepContinue
+			case jsonscan.StreamFieldTooLong:
+				bad := invalidSentinel
+				f.AgentID = &bad
+				return jsonscan.StepContinue
+			case jsonscan.StreamFieldString:
 				v := val
 				f.AgentID = &v
+				return jsonscan.StepContinue
+			default:
+				return jsonscan.StepAbort
 			}
-			return jsonscan.StepContinue
 		case "cwd":
-			return scanReqStringInto(buf, pos, &f.Cwd)
+			return scanStreamReqStringInto(stream, maxPathFieldRaw, &f.Cwd)
 		case "tool_name":
-			return scanReqStringInto(buf, pos, &f.ToolName)
+			val, st := stream.ReadOptString(maxIDFieldRaw)
+			switch st {
+			case jsonscan.StreamFieldTruncated:
+				return jsonscan.StepStop
+			case jsonscan.StreamFieldTooLong:
+				if f.HasToolName {
+					f.ToolNameConflict = true
+				}
+				f.HasToolName = true
+				f.ToolName = ""
+				return jsonscan.StepContinue
+			case jsonscan.StreamFieldString:
+				if val == EvertraceToolName {
+					f.SawEvertraceTool = true
+				}
+				if f.HasToolName {
+					f.ToolNameConflict = true
+				}
+				f.HasToolName = true
+				f.ToolName = val
+				return jsonscan.StepContinue
+			default:
+				return jsonscan.StepAbort
+			}
 		case "source":
-			return scanReqStringInto(buf, pos, &f.Source)
+			return scanStreamReqStringInto(stream, maxSmallFieldRaw, &f.Source)
+		case "tool_input":
+			f.HasToolInput = true
+			return stream.SkipFieldValue()
+		case "tool_response":
+			f.HasToolResponse = true
+			return stream.SkipFieldValue()
 		default:
-			return jsonscan.SkipFieldValue(buf, pos)
+			return stream.SkipFieldValue()
 		}
 	})
 	if outcome == jsonscan.ScanMalformed {
 		return OversizedNativeFields{}, false
 	}
+	f.Truncated = outcome != jsonscan.ScanClosed
 	return f, true
 }
 
-func scanReqStringInto(buf []byte, pos *int, dst *string) jsonscan.FieldStep {
-	val, isNull, ok := jsonscan.ScanOptStringField(buf, pos)
-	if !ok || isNull {
+func scanStreamReqStringInto(stream *jsonscan.TopLevelStream, maxRaw int, dst *string) jsonscan.FieldStep {
+	val, st := stream.ReadOptString(maxRaw)
+	switch st {
+	case jsonscan.StreamFieldTruncated:
+		return jsonscan.StepStop
+	case jsonscan.StreamFieldTooLong:
+		*dst = ""
+		return jsonscan.StepContinue
+	case jsonscan.StreamFieldString:
+		*dst = val
+		return jsonscan.StepContinue
+	default:
 		return jsonscan.StepAbort
 	}
-	*dst = val
-	return jsonscan.StepContinue
 }
