@@ -3,6 +3,7 @@ package procedure_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -565,4 +566,88 @@ func TestNegativeHarmAndDismissSyncSearchDocsLifecycle(t *testing.T) {
 	if activeProcedureFTSHit(t, f.st, f.repoID, "cobaltconfirm", rev2.RevisionID.String()) {
 		t.Fatalf("ConfirmHarm-suspended procedure must not match active FTS")
 	}
+}
+
+func TestTransitionPublicationStateRejectsNonCurrentRevision(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	v1 := makeRev(model.RepositoryScope(f.repoID), "superseded-v1-guard", f.nowUS)
+	v1.Draft.Summary = "noncurrentv1 sentinel"
+	f.seedProcedureWithSearchDoc(v1, model.ProcedureSuperseded, false, "", "historical", "terminal")
+
+	v2 := v1
+	v2.RevisionID = model.NewRevisionID()
+	pV1 := v1.RevisionID
+	v2.ParentRevisionID = &pV1
+	v2.RevisionGeneration = 2
+	v2.Draft.Title = "live-v2-guard"
+	v2.Draft.Summary = "currentv2 sentinel"
+	f.seedProcedureWithSearchDoc(v2, model.ProcedureActiveProbationary, true, "", "current", "active")
+
+	// Attempting to revive non-current Superseded v1 via TransitionPublicationState MUST fail with ErrConflict.
+	_, err := f.svc.TransitionPublicationState(
+		ctx,
+		v1.RevisionID,
+		model.ProcedureActiveProbationary,
+		model.ProcReasonRollback,
+		[]string{"audit:illegal-revive"},
+		f.nowUS+100,
+	)
+	if !errors.Is(err, procedure.ErrConflict) {
+		t.Fatalf("TransitionPublicationState on non-current v1 err = %v, want ErrConflict", err)
+	}
+
+	// Verify v1 stayed non-current/superseded and v2 stayed current/active_probationary.
+	if err := f.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		cur, err := rx.GetCurrentProcedure(v1.ProcedureID.String())
+		if err != nil {
+			return err
+		}
+		if cur.RevisionID != v2.RevisionID.String() || cur.PublicationState != string(model.ProcedureActiveProbationary) {
+			t.Fatalf("unexpected current procedure: rev=%s state=%s", cur.RevisionID, cur.PublicationState)
+		}
+		stmt, _, err := rx.Conn().Prepare(`SELECT is_current, publication_state FROM procedures WHERE revision_id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		stmt.BindText(1, v1.RevisionID.String())
+		if !stmt.Step() {
+			t.Fatalf("missing v1 row")
+		}
+		if stmt.ColumnInt64(0) != 0 || stmt.ColumnText(1) != string(model.ProcedureSuperseded) {
+			t.Fatalf("v1 mutated: is_current=%d state=%q", stmt.ColumnInt64(0), stmt.ColumnText(1))
+		}
+		return stmt.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertSearchDocState(t, f.st, v1.RevisionID.String(), "historical", "terminal")
+	assertSearchDocState(t, f.st, v2.RevisionID.String(), "current", "active")
+
+	// Valid transitions on current v2 succeed and keep search_docs synced.
+	if _, err := f.svc.TransitionPublicationState(
+		ctx,
+		v2.RevisionID,
+		model.ProcedureSuspended,
+		model.ProcReasonManual,
+		[]string{"audit:manual-suspend"},
+		f.nowUS+200,
+	); err != nil {
+		t.Fatalf("TransitionPublicationState(v2 -> Suspended): %v", err)
+	}
+	assertSearchDocState(t, f.st, v2.RevisionID.String(), "current", "terminal")
+
+	if _, err := f.svc.TransitionPublicationState(
+		ctx,
+		v2.RevisionID,
+		model.ProcedureActiveProbationary,
+		model.ProcReasonManual,
+		[]string{"audit:manual-resume"},
+		f.nowUS+300,
+	); err != nil {
+		t.Fatalf("TransitionPublicationState(v2 -> ActiveProbationary): %v", err)
+	}
+	assertSearchDocState(t, f.st, v2.RevisionID.String(), "current", "active")
 }

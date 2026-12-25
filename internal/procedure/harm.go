@@ -758,6 +758,9 @@ func (s *Service) TransitionPublicationState(
 		if err != nil {
 			return err
 		}
+		if !procRow.IsCurrent {
+			return ErrConflict
+		}
 		from := model.ProcedurePublicationState(procRow.PublicationState)
 		var resume *model.ProcedurePublicationState
 		if toState == model.ProcedureReviewHold {
