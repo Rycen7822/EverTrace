@@ -739,4 +739,60 @@ func TestDaemonRecoveryBarrierFailsClosedOnAncestorTargets(t *testing.T) {
 			t.Errorf("benign live hook (%q) = %q, want allow", tc.cmd, out)
 		}
 	}
+
+	// R4-BUG-002 + #1111/#1116 live hook+daemon checks: plain SegmentCommand mutators
+	// and combined short -ft<dir> must deny across repoA+repoB and snapshot repoA from outsideDir.
+	bundleCount := func(wID model.WorktreeID) int {
+		t.Helper()
+		var cnt int
+		err := d.Store().WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(
+				`SELECT COUNT(*) FROM recovery_bundles WHERE worktree_id = ? AND status = 'complete'`,
+			)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			stmt.BindText(1, wID.String())
+			if stmt.Step() {
+				cnt = int(stmt.ColumnInt64(0))
+			}
+			return stmt.Err()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cnt
+	}
+
+	plainMutators := []string{
+		"find %s -delete",
+		"git -C %s rm -rf a.txt",
+		"cd %s && git rm a.txt",
+		"sed -i 's/a/b/' %s/a.txt",
+		"truncate -s 0 %s/a.txt",
+		"shred %s/a.txt",
+		"dd if=/dev/zero of=%s/a.txt",
+		"cp /dev/null %s/a.txt",
+		"tee %s/a.txt",
+		"mv -ft%s " + filepath.Join(outsideDir, "src"),
+		"env mv -ft%s " + filepath.Join(outsideDir, "src"),
+	}
+	for i, tmpl := range plainMutators {
+		crossCmd := "rm " + filepath.Join(repoA, "a.txt") + " && " + strings.ReplaceAll(tmpl, "%s", repoB)
+		out := runPiBash(repoA, repoA, crossCmd, "call_r4_002_cross_"+string(rune('a'+i)))
+		if !strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("R4-BUG-002 cross-repo live (%q) = %q, want deny", crossCmd, out)
+		}
+
+		beforeA := bundleCount(wtAID)
+		outCmd := "rm " + filepath.Join(outsideDir, "x") + " && " + strings.ReplaceAll(tmpl, "%s", repoA)
+		out = runPiBash(outsideDir, outsideDir, outCmd, "call_r4_002_out_"+string(rune('a'+i)))
+		if !strings.Contains(out, `"permissionDecision":"allow"`) {
+			t.Errorf("R4-BUG-002 outside->repoA live (%q) = %q, want allow after capture", outCmd, out)
+		}
+		if afterA := bundleCount(wtAID); afterA != beforeA+1 {
+			t.Errorf("R4-BUG-002 outside->repoA (%q) bundlesDelta=%d, want 1", outCmd, afterA-beforeA)
+		}
+	}
 }

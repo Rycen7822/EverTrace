@@ -340,10 +340,6 @@ func appendMatchedTargets(
 	}
 }
 
-func appendUnknownCommandTargets(seg Segment, out *ShellChainTargets) {
-	appendUnknownCommandTargetsDepth(seg, nil, 0, out)
-}
-
 func appendUnknownCommandTargetsDepth(
 	seg Segment,
 	knownWorktreeRoots []string,
@@ -394,11 +390,9 @@ func appendUnknownCommandTargetsDepth(
 		}
 	case "sh", "bash", "zsh", "dash", "ksh", "fish", "cmd", "powershell":
 		out.HasUnknownCwd = true
-		cArgs := make([]complexToken, len(seg.Args))
-		for i, a := range seg.Args {
-			cArgs[i] = complexToken{text: a}
-		}
-		appendShellInterpreterScriptTargets(cArgs, seg.EffectiveCwd, seg.CwdKnown, knownWorktreeRoots, depth, out)
+		appendShellInterpreterScriptTargets(
+			plainArgsToComplex(seg.Args), seg.EffectiveCwd, seg.CwdKnown, knownWorktreeRoots, depth, out,
+		)
 	default:
 		if seg.CwdKnown && seg.EffectiveCwd != "" {
 			out.Targets = append(out.Targets, seg.EffectiveCwd)
@@ -406,6 +400,14 @@ func appendUnknownCommandTargetsDepth(
 			out.HasUnknownCwd = true
 		}
 	}
+}
+
+func plainArgsToComplex(args []string) []complexToken {
+	out := make([]complexToken, len(args))
+	for i, a := range args {
+		out[i] = complexToken{text: a}
+	}
+	return out
 }
 
 func appendUnsupportedCandidateTargets(
@@ -427,128 +429,34 @@ func appendUnsupportedCandidateTargets(
 				)
 			}
 		}
-	case "mv":
-		rawTargets := extractMoveTargets(seg.Args)
-		if len(rawTargets) > 0 {
-			appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, knownWorktreeRoots, true, out)
-		}
+	case "mv", "cp":
+		appendComplexMoveOrCopyTargets(
+			plainArgsToComplex(seg.Args), progName == "mv", seg.EffectiveCwd, seg.CwdKnown, knownWorktreeRoots, out,
+		)
+	case "truncate", "shred":
+		appendComplexPositionalTargets(
+			plainArgsToComplex(seg.Args), seg.EffectiveCwd, seg.CwdKnown, knownWorktreeRoots, out,
+		)
+	case "dd":
+		appendComplexDDTargets(
+			plainArgsToComplex(seg.Args), seg.EffectiveCwd, seg.CwdKnown, knownWorktreeRoots, out,
+		)
+	case "tee":
+		appendComplexTeeTargets(
+			plainArgsToComplex(seg.Args), seg.EffectiveCwd, seg.CwdKnown, knownWorktreeRoots, out,
+		)
+	case "find":
+		appendComplexFindTargets(
+			plainArgsToComplex(seg.Args), seg.EffectiveCwd, seg.CwdKnown, knownWorktreeRoots, out,
+		)
+	case "sed":
+		appendComplexSedTargets(
+			plainArgsToComplex(seg.Args), seg.EffectiveCwd, seg.CwdKnown, knownWorktreeRoots, out,
+		)
 	case "git":
-		if res.ReasonCode == "git_global_options_unsupported" {
-			appendGitGlobalOptTargets(seg, normCwd, knownWorktreeRoots, out)
-		}
-	}
-}
-
-func appendGitGlobalOptTargets(
-	seg Segment,
-	normCwd string,
-	knownWorktreeRoots []string,
-	out *ShellChainTargets,
-) {
-	gitCwd := seg.EffectiveCwd
-	gitCwdKnown := seg.CwdKnown
-	var extraTargets []string
-	var dotDotParents []string
-
-	subIdx := -1
-	for i := 0; i < len(seg.Args); i++ {
-		arg := seg.Args[i]
-		if arg == "--" {
-			return
-		}
-		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			subIdx = i
-			break
-		}
-		var dirArg string
-		switch {
-		case arg == "-C":
-			if i+1 >= len(seg.Args) {
-				return
-			}
-			i++
-			dirArg = seg.Args[i]
-		case strings.HasPrefix(arg, "-C") && len(arg) > 2:
-			dirArg = arg[2:]
-		case arg == "--work-tree":
-			if i+1 >= len(seg.Args) {
-				return
-			}
-			i++
-			extraTargets = append(extraTargets, seg.Args[i])
-		case strings.HasPrefix(arg, "--work-tree="):
-			extraTargets = append(extraTargets, strings.TrimPrefix(arg, "--work-tree="))
-		case arg == "--git-dir":
-			if i+1 >= len(seg.Args) {
-				return
-			}
-			i++
-			gd := strings.TrimRight(seg.Args[i], "/")
-			if dir := filepath.Dir(gd); dir != "" && dir != "." {
-				extraTargets = append(extraTargets, dir)
-			}
-		case strings.HasPrefix(arg, "--git-dir="):
-			gd := strings.TrimRight(strings.TrimPrefix(arg, "--git-dir="), "/")
-			if dir := filepath.Dir(gd); dir != "" && dir != "." {
-				extraTargets = append(extraTargets, dir)
-			}
-		case arg == "-c", arg == "--config-env", arg == "--namespace",
-			arg == "--super-prefix", arg == "--exec-path":
-			if i+1 >= len(seg.Args) {
-				return
-			}
-			i++
-		}
-		if dirArg != "" {
-			if !gitCwdKnown && !strings.HasPrefix(dirArg, "/") {
-				gitCwdKnown = false
-				continue
-			}
-			if parent, ok := parentBeforeDotDot(gitCwd, dirArg); ok {
-				dotDotParents = append(dotDotParents, parent)
-			}
-			if next, ok := codex.ResolvePath(gitCwd, dirArg); ok && next != "/" {
-				gitCwd = next
-				gitCwdKnown = true
-			} else {
-				gitCwdKnown = false
-			}
-		}
-	}
-	if subIdx < 0 || subIdx >= len(seg.Args) {
-		return
-	}
-
-	subSeg := Segment{
-		Kind:         SegmentCommand,
-		Program:      seg.Program,
-		Args:         seg.Args[subIdx:],
-		EffectiveCwd: gitCwd,
-		CwdKnown:     gitCwdKnown,
-	}
-	var protectedPaths []codex.ProtectedPath
-	known := slices.Clone(knownWorktreeRoots)
-	collectSegmentPretoolTargets(subSeg, false, &protectedPaths, &known)
-	subInput := BashCommandInput{
-		Cwd:                normCwd,
-		WorktreeRoot:       "/",
-		KnownWorktreeRoots: known,
-		ProtectedPaths:     protectedPaths,
-	}
-	subRes := classifySegment(subSeg, subInput)
-	switch subRes.DetectionStatus {
-	case codex.DetectionMatched:
-		appendMatchedTargets(subSeg, subRes, knownWorktreeRoots, out)
-		if len(extraTargets) > 0 {
-			appendResolvedPathTargets(gitCwd, gitCwdKnown, extraTargets, knownWorktreeRoots, false, out)
-		}
-		out.Targets = append(out.Targets, dotDotParents...)
-	case codex.DetectionUnknown:
-		appendUnknownCommandTargetsDepth(subSeg, knownWorktreeRoots, 0, out)
-		if len(extraTargets) > 0 {
-			appendResolvedPathTargets(gitCwd, gitCwdKnown, extraTargets, knownWorktreeRoots, false, out)
-		}
-		out.Targets = append(out.Targets, dotDotParents...)
+		appendComplexGitTargets(
+			seg.Program, plainArgsToComplex(seg.Args), seg.EffectiveCwd, seg.CwdKnown, normCwd, knownWorktreeRoots, out,
+		)
 	}
 }
 
@@ -662,38 +570,6 @@ func parentBeforeDotDot(cwd, raw string) (string, bool) {
 		return "", false
 	}
 	return norm, true
-}
-
-func extractMoveTargets(args []string) []string {
-	endOfOpts := false
-	var targets []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if !endOfOpts && arg == "--" {
-			endOfOpts = true
-			continue
-		}
-		if !endOfOpts && strings.HasPrefix(arg, "-") && arg != "-" {
-			switch {
-			case arg == "-t" || arg == "--target-directory":
-				if i+1 < len(args) {
-					i++
-					targets = append(targets, args[i])
-				}
-			case strings.HasPrefix(arg, "--target-directory="):
-				if dir := strings.TrimPrefix(arg, "--target-directory="); dir != "" {
-					targets = append(targets, dir)
-				}
-			case strings.HasPrefix(arg, "-t") && len(arg) > 2:
-				targets = append(targets, arg[2:])
-			case arg == "-S" || arg == "--suffix":
-				i++
-			}
-			continue
-		}
-		targets = append(targets, arg)
-	}
-	return targets
 }
 
 // WorktreeOutcome models daemon recovery barrier scope resolution:

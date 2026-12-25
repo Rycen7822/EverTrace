@@ -1239,14 +1239,7 @@ func appendComplexInnerCommandTargets(
 		}
 		appendComplexPositionalTargets(args, cmdCwd, cmdCwdKnown, knownWorktreeRoots, out)
 	case "dd":
-		for _, tok := range args {
-			if strings.HasPrefix(tok.text, "of=") {
-				val := strings.TrimPrefix(tok.text, "of=")
-				if val != "" && val != "/dev/null" {
-					appendComplexPathTarget(cmdCwd, cmdCwdKnown, derivedOptArgToken(tok, val), knownWorktreeRoots, false, out)
-				}
-			}
-		}
+		appendComplexDDTargets(args, cmdCwd, cmdCwdKnown, knownWorktreeRoots, out)
 	case "tee":
 		appendComplexTeeTargets(args, cmdCwd, cmdCwdKnown, knownWorktreeRoots, out)
 	case "find":
@@ -1355,7 +1348,7 @@ func appendComplexMoveOrCopyTargets(
 				out.HasUnknownCwd = true
 			}
 			switch {
-			case a == "-t" || a == "--target-directory":
+			case a == "--target-directory":
 				if i+1 < len(args) {
 					i++
 					appendComplexPathTarget(cmdCwd, cmdCwdKnown, args[i], knownWorktreeRoots, allowAncestor, out)
@@ -1366,13 +1359,35 @@ func appendComplexMoveOrCopyTargets(
 						cmdCwd, cmdCwdKnown, derivedOptArgToken(tok, dir), knownWorktreeRoots, allowAncestor, out,
 					)
 				}
-			case strings.HasPrefix(a, "-t") && len(a) > 2:
-				appendComplexPathTarget(
-					cmdCwd, cmdCwdKnown, derivedOptArgToken(tok, a[2:]), knownWorktreeRoots, allowAncestor, out,
-				)
-			case a == "-S" || a == "--suffix":
+			case a == "--suffix":
 				i++
+			case !strings.HasPrefix(a, "--"):
+				for j := 1; j < len(a); j++ {
+					switch a[j] {
+					case 't':
+						if j+1 < len(a) {
+							appendComplexPathTarget(
+								cmdCwd, cmdCwdKnown, derivedOptArgToken(tok, a[j+1:]),
+								knownWorktreeRoots, allowAncestor, out,
+							)
+						} else if i+1 < len(args) {
+							i++
+							appendComplexPathTarget(
+								cmdCwd, cmdCwdKnown, args[i], knownWorktreeRoots, allowAncestor, out,
+							)
+						}
+						j = len(a)
+					case 'S':
+						if j+1 == len(a) && i+1 < len(args) {
+							i++
+						}
+						j = len(a)
+					}
+				}
 			}
+			continue
+		}
+		if !isMove && a == "/dev/null" {
 			continue
 		}
 		appendComplexPathTarget(cmdCwd, cmdCwdKnown, tok, knownWorktreeRoots, allowAncestor, out)
@@ -1380,20 +1395,56 @@ func appendComplexMoveOrCopyTargets(
 }
 
 func isRecursiveCopyTokens(args []complexToken) bool {
-	for _, tok := range args {
-		a := tok.text
+	for i := 0; i < len(args); i++ {
+		a := args[i].text
 		if a == "--" {
 			return false
 		}
 		if !strings.HasPrefix(a, "-") || a == "-" {
 			continue
 		}
-		if a == "--recursive" || a == "--archive" ||
-			(!strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "rRa")) {
+		if a == "--recursive" || a == "--archive" {
 			return true
+		}
+		if a == "--target-directory" || a == "--suffix" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			continue
+		}
+		for j := 1; j < len(a); j++ {
+			switch a[j] {
+			case 'r', 'R', 'a':
+				return true
+			case 't', 'S':
+				if j+1 == len(a) {
+					i++
+				}
+				j = len(a)
+			}
 		}
 	}
 	return false
+}
+
+func appendComplexDDTargets(
+	args []complexToken,
+	cmdCwd string,
+	cmdCwdKnown bool,
+	knownWorktreeRoots []string,
+	out *ShellChainTargets,
+) {
+	for _, tok := range args {
+		if strings.HasPrefix(tok.text, "of=") {
+			val := strings.TrimPrefix(tok.text, "of=")
+			if val != "" && val != "/dev/null" {
+				appendComplexPathTarget(
+					cmdCwd, cmdCwdKnown, derivedOptArgToken(tok, val), knownWorktreeRoots, false, out,
+				)
+			}
+		}
+	}
 }
 
 func appendComplexPositionalTargets(
@@ -1412,8 +1463,20 @@ func appendComplexPositionalTargets(
 			continue
 		}
 		if !endOfOpts && strings.HasPrefix(a, "-") && a != "-" {
-			if a == "-s" || a == "--size" || a == "-r" || a == "--reference" || a == "-n" || a == "--iterations" {
+			if a == "--size" || a == "--reference" || a == "--iterations" || a == "--random-source" {
 				i++
+				continue
+			}
+			if !strings.HasPrefix(a, "--") {
+				for j := 1; j < len(a); j++ {
+					switch a[j] {
+					case 's', 'r', 'n':
+						if j+1 == len(a) {
+							i++
+						}
+						j = len(a)
+					}
+				}
 			}
 			continue
 		}
@@ -1513,16 +1576,28 @@ func appendComplexSedTargets(
 			continue
 		}
 		if !endOfOpts && strings.HasPrefix(a, "-") && a != "-" {
-			if a == "--in-place" || strings.HasPrefix(a, "--in-place=") ||
-				(!strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'i')) {
-				inPlace = true
-			}
-			if a == "-e" || a == "-f" || a == "--expression" || a == "--file" {
+			switch {
+			case a == "-e" || a == "-f" || a == "--expression" || a == "--file":
 				hasExprOpt = true
 				i++
-			} else if strings.HasPrefix(a, "--expression=") || strings.HasPrefix(a, "--file=") ||
-				(len(a) > 2 && (a[1] == 'e' || a[1] == 'f')) {
+			case strings.HasPrefix(a, "--expression=") || strings.HasPrefix(a, "--file="):
 				hasExprOpt = true
+			case a == "--in-place" || strings.HasPrefix(a, "--in-place="):
+				inPlace = true
+			case !strings.HasPrefix(a, "--"):
+				for j := 1; j < len(a); j++ {
+					switch a[j] {
+					case 'i':
+						inPlace = true
+						j = len(a)
+					case 'e', 'f':
+						hasExprOpt = true
+						if j+1 == len(a) {
+							i++
+						}
+						j = len(a)
+					}
+				}
 			}
 			continue
 		}

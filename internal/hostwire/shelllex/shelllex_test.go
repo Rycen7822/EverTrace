@@ -895,3 +895,157 @@ func TestR4Bug001AncestorDirectoryDeleteMoveAndGlobTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestR4Bug002PlainSegmentCommandMutatorsAndBenignControls(t *testing.T) {
+	admittedOnly := []string{"/admitted-repo"}
+	twoRepos := []string{"/repoA", "/repoB"}
+
+	plainMutators := []struct {
+		tmpl       string
+		wantSuffix string
+	}{
+		{"find %s -delete", ""},
+		{"find %s -exec rm '{}' +", ""},
+		{"git -C %s rm -rf a.txt", ""},
+		{"cd %s && git rm hello.txt", ""},
+		{"sed -i 's/a/b/' %s/a.txt", "/a.txt"},
+		{"sed --in-place 's/a/b/' %s/a.txt", "/a.txt"},
+		{"sed -i -e 's/a/b/' %s/a.txt", "/a.txt"},
+		{"truncate -s 0 %s/a.txt", "/a.txt"},
+		{"truncate -cs 0 %s/a.txt", "/a.txt"},
+		{"shred %s/a.txt", "/a.txt"},
+		{"shred -un 3 %s/a.txt", "/a.txt"},
+		{"dd if=/dev/zero of=%s/a.txt", "/a.txt"},
+		{"cp /dev/null %s/a.txt", "/a.txt"},
+		{"cp -ft%s /dev/null", ""},
+		{"cp -ft %s /dev/null", ""},
+		{"tee %s/a.txt", "/a.txt"},
+		{"tee -a %s/a.txt", "/a.txt"},
+	}
+
+	for _, tc := range plainMutators {
+		cmdAdm := strings.ReplaceAll(tc.tmpl, "%s", "/admitted-repo")
+		wantAdm := "/admitted-repo" + tc.wantSuffix
+
+		// Verify every mutator exercises the plain SegmentCommand path (not SegmentComplexShell).
+		segs := shelllex.SplitBashChain(cmdAdm, "/tmp")
+		if len(segs) == 0 || segs[len(segs)-1].Kind != shelllex.SegmentCommand {
+			t.Fatalf("SplitBashChain(%q) = %+v, want final SegmentCommand", cmdAdm, segs)
+		}
+
+		// Standalone from /tmp resolves /admitted-repo (never NotAdmitted).
+		standaloneAdm := shelllex.ResolveShellChainWorktree(cmdAdm, "/tmp", "/tmp", admittedOnly, nil)
+		if standaloneAdm.Outcome != shelllex.OutcomeMatched || standaloneAdm.WorktreeRoot != "/admitted-repo" {
+			t.Errorf("standalone /tmp (%q) = %+v, want Matched(/admitted-repo)", cmdAdm, standaloneAdm)
+		}
+
+		// Chained after `rm /tmp/x &&` emits both targets and fails closed to Probe.
+		chainAdm := "rm /tmp/x && " + cmdAdm
+		extAdm := shelllex.ExtractShellChainTargets(chainAdm, "/tmp", admittedOnly)
+		if !slices.Contains(extAdm.Targets, "/tmp/x") || !slices.Contains(extAdm.Targets, wantAdm) {
+			t.Errorf("ExtractShellChainTargets(%q) = %+v, want /tmp/x and %q", chainAdm, extAdm, wantAdm)
+		}
+		if dec := shelllex.ResolveShellChainWorktree(chainAdm, "/tmp", "/tmp", admittedOnly, nil); dec.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("chained /tmp (%q) = %+v, want Probe", chainAdm, dec)
+		}
+
+		// Standalone from /repoA targeting /repoB resolves /repoB (never /repoA).
+		cmdB := strings.ReplaceAll(tc.tmpl, "%s", "/repoB")
+		wantB := "/repoB" + tc.wantSuffix
+		standaloneB := shelllex.ResolveShellChainWorktree(cmdB, "/repoA", "/repoA", twoRepos, nil)
+		if standaloneB.Outcome != shelllex.OutcomeMatched || standaloneB.WorktreeRoot != "/repoB" {
+			t.Errorf("standalone /repoA (%q) = %+v, want Matched(/repoB)", cmdB, standaloneB)
+		}
+
+		// Chained after `rm /repoA/x &&` emits both /repoA/x and /repoB target -> Probe.
+		chainB := "rm /repoA/x && " + cmdB
+		extB := shelllex.ExtractShellChainTargets(chainB, "/repoA", twoRepos)
+		if !slices.Contains(extB.Targets, "/repoA/x") || !slices.Contains(extB.Targets, wantB) {
+			t.Errorf("ExtractShellChainTargets(%q) = %+v, want /repoA/x and %q", chainB, extB, wantB)
+		}
+		if dec := shelllex.ResolveShellChainWorktree(chainB, "/repoA", "/repoA", twoRepos, nil); dec.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("chained /repoA (%q) = %+v, want Probe", chainB, dec)
+		}
+	}
+
+	// #1111/#1116: combined short option clusters with -t (`-ft<dir>`, `-vt<dir>`, `-nt<dir>`, `-ft <dir>`, `-vt <dir>`)
+	// on both plain `mv`/`cp` and wrapped `env mv`/`env cp`.
+	for _, tmpl := range []string{
+		"mv -ft%s /tmp/src",
+		"mv -vt%s /tmp/src",
+		"mv -nt%s /tmp/src",
+		"mv -ft %s /tmp/src",
+		"mv -vt %s /tmp/src",
+		"env mv -ft%s /tmp/src",
+		"env mv -vt %s /tmp/src",
+		"env cp -ft%s /dev/null",
+	} {
+		cmdAdm := "rm /tmp/x && " + strings.ReplaceAll(tmpl, "%s", "/admitted-repo")
+		extAdm := shelllex.ExtractShellChainTargets(cmdAdm, "/tmp", admittedOnly)
+		if !slices.Contains(extAdm.Targets, "/admitted-repo") {
+			t.Errorf("short-t ExtractShellChainTargets(%q) = %+v, missing /admitted-repo", cmdAdm, extAdm)
+		}
+		if dec := shelllex.ResolveShellChainWorktree(cmdAdm, "/tmp", "/tmp", admittedOnly, nil); dec.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("short-t /tmp (%q) = %+v, want Probe", cmdAdm, dec)
+		}
+
+		cmdB := "rm /repoA/x && " + strings.ReplaceAll(tmpl, "%s", "/repoB")
+		extB := shelllex.ExtractShellChainTargets(cmdB, "/repoA", twoRepos)
+		if !slices.Contains(extB.Targets, "/repoA/x") || !slices.Contains(extB.Targets, "/repoB") {
+			t.Errorf("short-t ExtractShellChainTargets(%q) = %+v, want /repoA/x and /repoB", cmdB, extB)
+		}
+		if dec := shelllex.ResolveShellChainWorktree(cmdB, "/repoA", "/repoA", twoRepos, nil); dec.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("short-t /repoA (%q) = %+v, want Probe", cmdB, dec)
+		}
+	}
+
+	// Ancestor-targeting `find -delete`, `mv -ft/work`, and recursive `cp -rt/work` fail closed to Probe.
+	for _, cmd := range []string{
+		"find /work -delete",
+		"cd /work && find -delete",
+		"mv -ft/work /tmp/src",
+		"cp -rt/work /tmp/src",
+	} {
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/tmp", "/tmp", []string{"/work/admitted-repo"}, nil)
+		if dec.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("ancestor mutator (%q) = %+v, want Probe", cmd, dec)
+		}
+	}
+
+	// Benign controls MUST NOT false-positive (standalone or chained).
+	benignControls := []string{
+		"ls /repoB",
+		"cat /repoB/a.txt",
+		"sed 's/a/b/' /repoB/a.txt",
+		"sed -n '1,5p' /repoB/a.txt",
+		"sed -es/i/o/ /repoB/a.txt",
+		"find /repoB -name '*.txt'",
+		"find /repoB -type f",
+		"git status",
+		"git -C /repoB status",
+		"git -C /repoB diff",
+		"dd if=/repoB/a.txt of=/dev/null",
+		"tee /dev/null",
+		"tee -",
+	}
+	for _, cmd := range benignControls {
+		cmdAdm := strings.ReplaceAll(cmd, "/repoB", "/admitted-repo")
+		if dec := shelllex.ResolveShellChainWorktree(cmdAdm, "/tmp", "/tmp", admittedOnly, nil); dec.Outcome != shelllex.OutcomeNotAdmitted {
+			t.Errorf("benign standalone /tmp (%q) = %+v, want NotAdmitted", cmdAdm, dec)
+		}
+		chainTmp := "rm /tmp/x && " + cmdAdm
+		if dec := shelllex.ResolveShellChainWorktree(chainTmp, "/tmp", "/tmp", admittedOnly, nil); dec.Outcome != shelllex.OutcomeNotAdmitted {
+			t.Errorf("benign chain /tmp (%q) = %+v, want NotAdmitted", chainTmp, dec)
+		}
+		chainA := "rm /repoA/x && " + cmd
+		decA := shelllex.ResolveShellChainWorktree(chainA, "/repoA", "/repoA", twoRepos, nil)
+		if decA.Outcome != shelllex.OutcomeMatched || decA.WorktreeRoot != "/repoA" {
+			t.Errorf("benign chain /repoA (%q) = %+v, want Matched(/repoA)", chainA, decA)
+		}
+	}
+	if dec := shelllex.ResolveShellChainWorktree(
+		"git reset --hard && cargo test | tail -n 20", "/repoA", "/repoA", twoRepos, nil,
+	); dec.Outcome != shelllex.OutcomeMatched || dec.WorktreeRoot != "/repoA" {
+		t.Errorf("benign trailing pipe = %+v, want Matched(/repoA)", dec)
+	}
+}
