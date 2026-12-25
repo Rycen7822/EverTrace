@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"evertrace/internal/adapter"
+	"evertrace/internal/config"
 	"evertrace/internal/hostwire"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
@@ -631,4 +632,124 @@ func TestCLIInstallUninstallLiveCanaryEndToEnd(t *testing.T) {
 	if code != 0 || !strings.Contains(out.String(), "uninstall: host=codex hook=unwired") || !strings.Contains(out.String(), "service_preserved=false") {
 		t.Fatalf("CLI --uninstall failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
+}
+
+func TestEnsureRuntimeSnapshotAndInstallClampUntrackedBudget(t *testing.T) {
+	const (
+		testVer    = "2.1.0-clamp"
+		mib        = uint64(1 << 20)
+		wantBundle = 32 * mib
+		wantFile   = 20 * mib
+		wantTotal  = 20 * mib
+	)
+
+	makeClampedConfig := func(t *testing.T, dataRoot string) (*config.EffectiveConfig, string) {
+		t.Helper()
+		cfg := config.DefaultConfig()
+		cfg.Runtime.DataDir = dataRoot
+		cfg.Llm.Enabled = false
+		cfg.Recovery.MaxBundleMiB = 32
+		cfg.Recovery.MaxUntrackedFileMiB = 24
+		cfg.Recovery.MaxUntrackedTotalMiB = 20
+		eff, err := config.NewEffectiveConfig(cfg)
+		if err != nil {
+			t.Fatalf("NewEffectiveConfig: %v", err)
+		}
+		raw, err := eff.ToTOML()
+		if err != nil {
+			t.Fatalf("ToTOML: %v", err)
+		}
+		return eff, raw
+	}
+
+	assertClampedSnapshot := func(t *testing.T, dataRoot string, wantHash [32]byte) {
+		t.Helper()
+		snap, err := hostwire.LoadRuntimeSnapshot(hostwire.SnapshotPath(dataRoot))
+		if err != nil {
+			t.Fatalf("LoadRuntimeSnapshot: %v", err)
+		}
+		if snap.RecoveryMaxBundleBytes != wantBundle ||
+			snap.RecoveryMaxUntrackedFileBytes != wantFile ||
+			snap.RecoveryMaxUntrackedTotalBytes != wantTotal {
+			t.Fatalf(
+				"snapshot recovery budget got=%d/%d/%d want=%d/%d/%d",
+				snap.RecoveryMaxBundleBytes,
+				snap.RecoveryMaxUntrackedFileBytes,
+				snap.RecoveryMaxUntrackedTotalBytes,
+				wantBundle,
+				wantFile,
+				wantTotal,
+			)
+		}
+		if snap.EffectiveConfigHash != wantHash {
+			t.Fatalf("snapshot effective_config_hash mismatch")
+		}
+	}
+
+	t.Run("ensure_runtime_snapshot", func(t *testing.T) {
+		dataRoot := filepath.Join(shortTempDir(t), "data")
+		eff, _ := makeClampedConfig(t, dataRoot)
+		if err := EnsureRuntimeSnapshot(dataRoot, eff); err != nil {
+			t.Fatalf("EnsureRuntimeSnapshot failed on valid clamped config: %v", err)
+		}
+		assertClampedSnapshot(t, dataRoot, eff.Hash())
+	})
+
+	t.Run("cli_install", func(t *testing.T) {
+		fx := makeInstallFixture(t)
+		homeDir := filepath.Join(fx.root, "home")
+		xdgDir := filepath.Join(fx.root, "xdg")
+		for _, dir := range []string{homeDir, xdgDir, filepath.Dir(fx.env.Config)} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		eff, raw := makeClampedConfig(t, fx.env.DataRoot)
+		if err := os.WriteFile(fx.env.Config, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		envMap := map[string]string{
+			"HOME":                homeDir,
+			"XDG_CONFIG_HOME":     xdgDir,
+			"CODEX_HOME":          fx.env.Homes.CodexHome,
+			"PI_CODING_AGENT_DIR": fx.env.Homes.PiAgentDir,
+			"EVERTRACE_AGY_HOME":  filepath.Dir(fx.env.Homes.GeminiConfigDir),
+		}
+		deps := func(out, errBuf *bytes.Buffer) Deps {
+			return Deps{
+				Stdout:         out,
+				Stderr:         errBuf,
+				BuildVersion:   testVer,
+				LookupEnv:      func(k string) (string, bool) { v, ok := envMap[k]; return v, ok },
+				ExecutablePath: func() (string, error) { return fx.env.CLI, nil },
+				SystemctlPath:  fx.env.Systemctl,
+			}
+		}
+
+		var out, errBuf bytes.Buffer
+		code := Run(
+			context.Background(),
+			[]string{"--config", fx.env.Config, "--config-check"},
+			deps(&out, &errBuf),
+		)
+		if code != 0 {
+			t.Fatalf("CLI --config-check failed: code=%d err=%q out=%q", code, errBuf.String(), out.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		code = Run(
+			context.Background(),
+			[]string{"--config", fx.env.Config, "--install", "--host", "codex", fx.codexExe},
+			deps(&out, &errBuf),
+		)
+		if code != 0 {
+			t.Fatalf("CLI --install failed: code=%d err=%q out=%q", code, errBuf.String(), out.String())
+		}
+		if !strings.Contains(out.String(), "install: host=codex") {
+			t.Fatalf("CLI --install output missing host=codex: %q", out.String())
+		}
+		assertClampedSnapshot(t, fx.env.DataRoot, eff.Hash())
+	})
 }

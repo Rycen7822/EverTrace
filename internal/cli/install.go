@@ -802,6 +802,18 @@ func EnsureRuntimeSnapshot(dataRoot string, eff *config.EffectiveConfig) error {
 	if timeoutMs > 120_000 {
 		timeoutMs = 120_000
 	}
+	maxBundle := uint64(cfg.Recovery.MaxBundleMiB) << 20
+	maxUntrackedTotal := uint64(cfg.Recovery.MaxUntrackedTotalMiB) << 20
+	maxUntrackedFile := uint64(cfg.Recovery.MaxUntrackedFileMiB) << 20
+	if maxUntrackedTotal > maxBundle {
+		maxUntrackedTotal = maxBundle
+	}
+	// config.Validate explicitly allows max_untracked_file_mib > max_untracked_total_mib,
+	// and a single file can never exceed the total untracked cap. Match
+	// daemon.captureBudgetFromConfig clamping so valid configs stay installable.
+	if maxUntrackedFile > maxUntrackedTotal {
+		maxUntrackedFile = maxUntrackedTotal
+	}
 	snap, err := hostwire.ForDataDir(
 		lock.DataDir(),
 		1,
@@ -812,14 +824,14 @@ func EnsureRuntimeSnapshot(dataRoot string, eff *config.EffectiveConfig) error {
 			EmergencySlots:     4,
 		},
 		hostwire.RecoverySnapshotSettings{
-			Gate:                       hostwire.RecoveryGateDisabled,
-			PreflightTimeoutMs:         uint32(timeoutMs),
-			EffectiveConfigHash:        eff.Hash(),
-			ClassifierRevision:         hwcodex.RecoveryClassifierRevision,
-			MaxBundleBytes:             uint64(cfg.Recovery.MaxBundleMiB) << 20,
-			MaxUntrackedFileBytes:      uint64(cfg.Recovery.MaxUntrackedFileMiB) << 20,
-			MaxUntrackedTotalBytes:     uint64(cfg.Recovery.MaxUntrackedTotalMiB) << 20,
-			RecallCueGate:              hostwire.RecallCueGateDisabled,
+			Gate:                   hostwire.RecoveryGateDisabled,
+			PreflightTimeoutMs:     uint32(timeoutMs),
+			EffectiveConfigHash:    eff.Hash(),
+			ClassifierRevision:     hwcodex.RecoveryClassifierRevision,
+			MaxBundleBytes:         maxBundle,
+			MaxUntrackedFileBytes:  maxUntrackedFile,
+			MaxUntrackedTotalBytes: maxUntrackedTotal,
+			RecallCueGate:          hostwire.RecallCueGateDisabled,
 		},
 	)
 	if err != nil {
