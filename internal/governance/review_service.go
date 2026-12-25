@@ -567,7 +567,7 @@ func revSyncAtomSearchDoc(tx *store.Tx, a model.Atom) error {
 	if a.Value.Object != nil && *a.Value.Object != "" {
 		text += " " + *a.Value.Object
 	}
-	_, err := tx.UpsertSearchDoc(store.SearchDoc{
+	return revUpsertRevisionSearchDoc(tx, store.SearchDoc{
 		DocID:                 a.RevisionID.String(),
 		RowVariant:            "object",
 		CandidateID:           revStrPtr(a.RevisionID.String()),
@@ -587,7 +587,6 @@ func revSyncAtomSearchDoc(tx *store.Tx, a model.Atom) error {
 		RetrievalCompleteness: "complete",
 		Text:                  text,
 	})
-	return err
 }
 
 func revGetCurrentAtom(r store.Reader, id model.AtomID) (*model.Atom, *string, error) {
@@ -684,7 +683,7 @@ func revSyncProcedureSearchDoc(tx *store.Tx, pr model.ProcedureRevision, pubStat
 	parts := []string{pr.Draft.Title, pr.Draft.Summary}
 	parts = append(parts, pr.Draft.Actions.Stages...)
 	parts = append(parts, pr.Draft.When.Goals...)
-	_, err := tx.UpsertSearchDoc(store.SearchDoc{
+	return revUpsertRevisionSearchDoc(tx, store.SearchDoc{
 		DocID:                 pr.RevisionID.String(),
 		RowVariant:            "object",
 		CandidateID:           revStrPtr(pr.RevisionID.String()),
@@ -701,7 +700,6 @@ func revSyncProcedureSearchDoc(tx *store.Tx, pr model.ProcedureRevision, pubStat
 		RetrievalCompleteness: "complete",
 		Text:                  strings.Join(parts, "\n"),
 	})
-	return err
 }
 
 func revGetCurrentProcedure(r store.Reader, id model.ProcedureID) (*revProcedureWithState, error) {

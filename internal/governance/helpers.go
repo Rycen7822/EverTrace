@@ -1,6 +1,7 @@
 package governance
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -452,19 +453,97 @@ func revRecordAudit(
 	return auditID, replayed, nil
 }
 
+func revFindSearchDocIDsByRevision(r store.Reader, revID string) ([]string, error) {
+	if revID == "" {
+		return nil, nil
+	}
+	return opsQueryStrings(r.Conn(), `
+		SELECT doc_id
+		FROM search_docs
+		WHERE doc_id = ? OR candidate_id = ?
+		ORDER BY doc_id ASC
+	`, revID, revID)
+}
+
 func revMarkParentSearchDocHistorical(tx *store.Tx, parentRevID *model.RevisionID) error {
 	if parentRevID == nil {
 		return nil
 	}
-	prevDoc, err := tx.GetSearchDoc(parentRevID.String())
-	if err != nil || prevDoc == nil {
-		return nil
+	docIDs, err := revFindSearchDocIDsByRevision(tx, parentRevID.String())
+	if err != nil {
+		return err
 	}
-	hist := "historical"
-	prevDoc.Currentness = &hist
-	prevDoc.UpdatedSeq = tx.Seq()
-	_, err = tx.UpsertSearchDoc(*prevDoc)
-	return err
+	for _, docID := range docIDs {
+		prevDoc, err := tx.GetSearchDoc(docID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		hist := "historical"
+		prevDoc.Currentness = &hist
+		prevDoc.UpdatedSeq = tx.Seq()
+		if _, err := tx.UpsertSearchDoc(*prevDoc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func revUpsertRevisionSearchDoc(tx *store.Tx, doc store.SearchDoc) error {
+	revID := doc.DocID
+	if revID == "" && doc.CandidateID != nil {
+		revID = *doc.CandidateID
+	}
+	docIDs, err := revFindSearchDocIDsByRevision(tx, revID)
+	if err != nil {
+		return err
+	}
+	if len(docIDs) == 0 {
+		if doc.UpdatedSeq == 0 {
+			doc.UpdatedSeq = tx.Seq()
+		}
+		_, err := tx.UpsertSearchDoc(doc)
+		return err
+	}
+	for _, existingID := range docIDs {
+		existing, err := tx.GetSearchDoc(existingID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		updated := doc
+		updated.DocID = existing.DocID
+		if updated.SourceKind == nil {
+			updated.SourceKind = existing.SourceKind
+		}
+		if updated.SuppressionRefHash == nil {
+			updated.SuppressionRefHash = existing.SuppressionRefHash
+		}
+		if updated.SourceRole == nil {
+			updated.SourceRole = existing.SourceRole
+		}
+		if updated.ContentTrust == nil {
+			updated.ContentTrust = existing.ContentTrust
+		}
+		if updated.CaptureCompleteness == nil {
+			updated.CaptureCompleteness = existing.CaptureCompleteness
+		}
+		if updated.SourceSequence == 0 {
+			updated.SourceSequence = existing.SourceSequence
+		}
+		if existing.Text != "" && strings.HasPrefix(existing.DocID, "search:object:") {
+			updated.Text = existing.Text
+		}
+		updated.UpdatedSeq = tx.Seq()
+		if _, err := tx.UpsertSearchDoc(updated); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func revTransitionProcedureTx(

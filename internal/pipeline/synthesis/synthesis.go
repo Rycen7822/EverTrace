@@ -1453,13 +1453,13 @@ func persistEpisodeSuccessorTx(
 		return err
 	}
 
-	// Mark predecessor search_docs row historical if present, and upsert enriched current work_episode search doc.
-	if prevDoc, err := tx.GetSearchDoc(prev.RevisionID.String()); err == nil && prevDoc != nil {
-		hist := "historical"
-		prevDoc.Currentness = &hist
-		if _, err := tx.UpsertSearchDoc(*prevDoc); err != nil {
-			return err
-		}
+	// Mark predecessor search_docs rows historical (matching bare doc_id, migrated
+	// candidate_id, or any prior current work_episode row for this episode_id) and
+	// upsert the enriched current work_episode search doc.
+	if err := markEpisodePredecessorSearchDocsHistorical(
+		tx, prev.RevisionID.String(), succ.EpisodeID.String(), succ.RevisionID.String(),
+	); err != nil {
+		return err
 	}
 	if succ.LifecycleStatus == model.EpisodeClosed {
 		epID := succ.EpisodeID.String()
@@ -1487,6 +1487,59 @@ func persistEpisodeSuccessorTx(
 			Text:                  buildEpisodeSearchText(succ, digest),
 		})
 		return err
+	}
+	return nil
+}
+
+func findPredecessorEpisodeSearchDocIDs(r store.Reader, prevRevID, episodeID, succRevID string) ([]string, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT doc_id
+		FROM search_docs
+		WHERE (doc_id = ?
+		       OR candidate_id = ?
+		       OR (object_kind = 'work_episode' AND source_ref = ? AND currentness = 'current'))
+		  AND doc_id <> ?
+		  AND (candidate_id IS NULL OR candidate_id <> ?)
+		ORDER BY doc_id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("%w: prepare episode search_docs lookup: %v", ErrStore, err)
+	}
+	defer stmt.Close()
+	stmt.BindText(1, prevRevID)
+	stmt.BindText(2, prevRevID)
+	stmt.BindText(3, episodeID)
+	stmt.BindText(4, succRevID)
+	stmt.BindText(5, succRevID)
+	var ids []string
+	for stmt.Step() {
+		ids = append(ids, stmt.ColumnText(0))
+	}
+	if err := stmt.Err(); err != nil {
+		return nil, fmt.Errorf("%w: scan episode search_docs lookup: %v", ErrStore, err)
+	}
+	return ids, nil
+}
+
+func markEpisodePredecessorSearchDocsHistorical(tx *store.Tx, prevRevID, episodeID, succRevID string) error {
+	docIDs, err := findPredecessorEpisodeSearchDocIDs(tx, prevRevID, episodeID, succRevID)
+	if err != nil {
+		return err
+	}
+	for _, docID := range docIDs {
+		prevDoc, err := tx.GetSearchDoc(docID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		hist := "historical"
+		prevDoc.Currentness = &hist
+		prevDoc.UpdatedSeq = tx.Seq()
+		if _, err := tx.UpsertSearchDoc(*prevDoc); err != nil {
+			return err
+		}
 	}
 	return nil
 }
