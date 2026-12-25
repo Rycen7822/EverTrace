@@ -12,7 +12,9 @@ const MAX_ACTIVE_BASH_BYTES = 256 * 1024;
 const MAX_TOOL_INPUT_BYTES = 16 * 1024;
 const MAX_HOOK_INPUT_BYTES = 1024 * 1024;
 const VALID_START_REASONS = new Set(["startup", "new", "resume", "fork", "reload"]);
+const FRESH_START_REASONS = new Set(["startup", "new", "fork"]);
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const FILE_MUTATION_TOOLS = new Set(["write", "edit", "write_file", "edit_file"]);
 
 interface PiContext {
   cwd?: string; model?: { provider?: string; id?: string };
@@ -30,9 +32,14 @@ function truncateUtf8(text: string, maxBytes: number): string {
   if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end -= 1;
   return text.slice(0, end);
 }
-function serializeBoundedToolInput(value: unknown, maxBytes: number): string {
-  const safe = value === undefined ? {} : value;
+function serializeBoundedToolInput(value: unknown, maxBytes: number, fileTool = false): string {
   try {
+    let safe = value === undefined ? {} : value;
+    if (fileTool && safe && typeof safe === "object" && !Array.isArray(safe)) {
+      const src = safe as Record<string, unknown>, out: Record<string, string> = {};
+      for (const k of ["path", "Path", "file_path", "target_path"]) if (typeof src[k] === "string" && src[k]) out[k] = src[k] as string;
+      if (Object.keys(out).length > 0) safe = out;
+    }
     const serialized = JSON.stringify(safe);
     if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") <= maxBytes) return serialized;
     return JSON.stringify({ _truncated: true, preview: truncateUtf8(serialized ?? "", Math.max(0, maxBytes - 128)) });
@@ -103,23 +110,23 @@ function baseEvent(info: SessionInfo, hookEventName: string): Record<string, unk
 }
 
 export default function evertracePiExtension(pi: PiExtensionApi): void {
-  let turnId = "", turnIdFromPrompt = false, pendingFresh = false;
+  let turnId = "", turnIdFromPrompt = false, pendingFresh = false, pendingFreshSource = "startup", pendingFreshSessionId = "";
   const nextTurnId = (index: number): string => `turn-${index}-${randomUUID().slice(0, 8)}`;
   const ensureTurnId = (): string => (turnId || (turnId = nextTurnId(0)));
   const confirmFresh = (ctx: PiContext): void => {
-    if (!pendingFresh) return;
-    const info = readContext(ctx);
-    if (info?.sessionFile && existsSync(info.sessionFile)) {
-      pendingFresh = false;
-      invokeHook({ ...baseEvent(info, "SessionStart"), source: "startup" }, 500);
+    const info = pendingFresh ? readContext(ctx) : null;
+    if (!info?.sessionFile || (pendingFreshSessionId && info.sessionId !== pendingFreshSessionId) || !existsSync(info.sessionFile)) return;
+    if (invokeHook({ ...baseEvent(info, "SessionStart"), source: pendingFreshSource }, 500).ok) {
+      pendingFresh = false; pendingFreshSessionId = "";
     }
   };
   pi.on("session_start", (event, ctx) => {
     turnId = ""; turnIdFromPrompt = false;
     const source = typeof event.reason === "string" && VALID_START_REASONS.has(event.reason) ? event.reason : "startup";
-    const info = readContext(ctx);
-    pendingFresh = Boolean(info?.sessionFile && (source === "startup" || source === "new") && !existsSync(info.sessionFile));
-    if (info?.sessionFile) invokeHook({ ...baseEvent(info, "SessionStart"), source }, 500);
+    const info = readContext(ctx), existed = Boolean(info?.sessionFile && existsSync(info.sessionFile));
+    const ok = info?.sessionFile ? invokeHook({ ...baseEvent(info, "SessionStart"), source }, 500).ok : false;
+    pendingFresh = Boolean(info?.sessionFile && FRESH_START_REASONS.has(source) && (!existed || !ok));
+    pendingFreshSource = pendingFresh ? source : "startup"; pendingFreshSessionId = pendingFresh && info ? info.sessionId : "";
   });
   // D4: Zero Recall Cue injection — lightweight session notification only; always returns undefined.
   pi.on("before_agent_start", (event, ctx) => {
@@ -180,7 +187,7 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
       }
       payload = serialized;
     } else {
-      const toolInputJson = serializeBoundedToolInput(event.input, MAX_TOOL_INPUT_BYTES);
+      const toolInputJson = serializeBoundedToolInput(event.input, MAX_TOOL_INPUT_BYTES, FILE_MUTATION_TOOLS.has(toolName));
       payload = `${JSON.stringify(envelope).slice(0, -1)},"tool_input":${toolInputJson}}`;
     }
     return recoveryDecision(invokeHook(payload, timeoutMs)) ?? undefined;
@@ -203,6 +210,7 @@ export default function evertracePiExtension(pi: PiExtensionApi): void {
   };
   pi.on("agent_end", (_event, ctx) => sendStop("agent_end", ctx));
   pi.on("session_shutdown", (event, ctx) => {
+    pendingFresh = false; pendingFreshSessionId = "";
     sendStop(typeof event.reason === "string" && event.reason ? event.reason.slice(0, 128) : "shutdown", ctx);
   });
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/sqliteutil"
+	"evertrace/internal/store"
 	"evertrace/internal/testkit"
 )
 
@@ -973,6 +975,370 @@ exit 0
 	}
 	if gotWS, _ := allowRes.MutatedInput["workspace"].(string); gotWS != "@bound:v1:01234567890123456789012345678901" {
 		t.Fatalf("expected allowed MCP call to rewrite workspace, got %q", gotWS)
+	}
+
+	hookBindAssertZeroSpoolAndCASFiles(t, env)
+}
+
+// Regression test for R2-BUG-037: Pi file-mutation tools (`write`, `edit`,
+// `write_file`, `edit_file`) with >16 KiB content/oldText/newText must preserve
+// their target path fields under Active recovery (capturing a recovery bundle
+// and allowing execution), while still failing closed as `_truncated: true`
+// when the target path is missing/empty or exceeds 16 KiB, or for non-file tools.
+func TestHookNativePiExtensionOversizedFileMutationPreflightPreservesPath(t *testing.T) {
+	bins := testkit.BuildBinaries(t)
+	env := testkit.NewEnv(t)
+	env.WriteConfig(t, "[llm]\nenabled = false\n")
+
+	admittedRepo := filepath.Join(env.Root, "admitted-repo")
+	unadmittedDir := filepath.Join(env.Root, "unadmitted-dir")
+	testkit.Mkdir700(t, unadmittedDir)
+
+	gitRepo := testkit.InitGitRepo(t, admittedRepo)
+	gitRepo.CommitFile(t, "main.go", []byte("package main\n"), "init")
+	testkit.WriteFile600(t, filepath.Join(admittedRepo, "main.go"), []byte("package main\n// dirty before write\n"))
+
+	var gitStat syscall.Stat_t
+	if err := syscall.Lstat(filepath.Join(admittedRepo, ".git"), &gitStat); err != nil {
+		t.Fatalf("lstat .git: %v", err)
+	}
+	repoID := model.NewRepositoryID()
+	wtID := model.NewWorktreeID()
+	nowUS := time.Now().UnixMicro()
+	st, err := store.OpenWriter(env.DataDir)
+	if err != nil {
+		t.Fatalf("store.OpenWriter: %v", err)
+	}
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		if err := tx.UpsertRepository(store.Repository{
+			RepositoryID:       repoID.String(),
+			RepositoryRevision: 1,
+			ObjectFormat:       "sha1",
+			CommonDirDev:       int64(gitStat.Dev),
+			CommonDirIno:       int64(gitStat.Ino),
+			CurrentPath:        admittedRepo,
+			RecordedAtUS:       nowUS,
+			PayloadJSON:        `{}`,
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertWorktree(store.Worktree{
+			WorktreeID:       wtID.String(),
+			WorktreeRevision: 1,
+			IsCurrent:        true,
+			RepositoryID:     repoID.String(),
+			Kind:             "main",
+			Lifecycle:        "active",
+			CurrentPath:      &admittedRepo,
+			RecordedAtUS:     nowUS,
+			PayloadJSON:      `{}`,
+		})
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("admit worktree: %v", err)
+	}
+	_ = st.Close()
+
+	// Seed Active recovery snapshot so real compiled `evertraced` boots with RecoveryGateActive.
+	env.PublishSnapshot(t, testkit.SnapshotOptions{
+		Generation:                 1,
+		RecoveryGate:               hostwire.RecoveryGateActive,
+		RecoveryAdapterManifestID:  "pi_local_v1",
+		RecoveryPreflightTimeoutMs: 5000,
+		RecallCueGate:              hostwire.RecallCueGateDisabled,
+	})
+
+	piRoot := testkit.NewPiFixtureRoot(t, env.HomeDir)
+	piRoot.WriteTrustJSON(t, map[string]*bool{admittedRepo: testkit.BoolPtr(true)})
+	daemonProc := testkit.StartDaemon(t, env, testkit.DaemonOptions{
+		Env: []string{"PI_CODING_AGENT_DIR=" + piRoot.AgentDir},
+	})
+	defer func() { _ = daemonProc.Stop(3 * time.Second) }()
+
+	snap, err := hostwire.LoadRuntimeSnapshot(env.SnapshotPath)
+	if err != nil || snap.RecoveryGate != hostwire.RecoveryGateActive {
+		t.Fatalf("expected daemon to keep RecoveryGateActive, got snap=%+v err=%v", snap, err)
+	}
+
+	countCompleteBundles := func() int {
+		t.Helper()
+		conn, err := sqliteutil.OpenReadOnlyNoFollow(filepath.Join(env.StoreDir, "evertrace.sqlite"), 500)
+		if err != nil {
+			t.Fatalf("open sqlite readonly: %v", err)
+		}
+		defer conn.Close()
+		stmt, _, err := conn.Prepare(`SELECT COUNT(*) FROM recovery_bundles WHERE worktree_id = ? AND status = 'complete'`)
+		if err != nil {
+			t.Fatalf("prepare bundle count: %v", err)
+		}
+		defer stmt.Close()
+		stmt.BindText(1, wtID.String())
+		if !stmt.Step() {
+			t.Fatalf("step bundle count: %v", stmt.Err())
+		}
+		return int(stmt.ColumnInt64(0))
+	}
+
+	if got := countCompleteBundles(); got != 0 {
+		t.Fatalf("expected 0 initial recovery bundles, got %d", got)
+	}
+
+	runner := testkit.NewPiExtensionRunner(t, bins.Require(t, "evertrace-hook"), env.SnapshotPath)
+	bigContent := strings.Repeat("W", 24*1024)
+	admittedBigFile := filepath.Join(admittedRepo, "big.txt")
+
+	// 1. >16 KiB `write` targeting admitted repo (even from unadmitted cwd!) MUST capture a
+	// recovery bundle for the admitted worktree and ALLOW without mutating `event.input`.
+	fromOutsideCtx := testkit.PiContextSpec{Cwd: unadmittedDir, SessionID: "sid-pi-big-write"}
+	writeRes := runner.RunToolCall(t, fromOutsideCtx, "write", "tc-write-24k", map[string]any{
+		"path":    admittedBigFile,
+		"content": bigContent,
+	})
+	if writeRes.Blocked {
+		t.Fatalf("24 KiB write to admitted repo unexpectedly blocked: %+v", writeRes)
+	}
+	if gotContent, _ := writeRes.MutatedInput["content"].(string); len(gotContent) != len(bigContent) {
+		t.Fatalf("24 KiB write input content altered: len=%d want=%d", len(gotContent), len(bigContent))
+	}
+	afterWriteBundles := countCompleteBundles()
+	if afterWriteBundles < 1 {
+		t.Fatalf("expected >= 1 complete recovery bundle captured for 24 KiB write, got %d", afterWriteBundles)
+	}
+
+	// 2. >16 KiB `write` targeting unadmitted dir from admitted cwd MUST allow and MUST NOT
+	// capture an unrelated bundle on the admitted worktree (proves projected path routed target).
+	fromAdmittedCtx := testkit.PiContextSpec{Cwd: admittedRepo, SessionID: "sid-pi-big-write"}
+	unadmittedRes := runner.RunToolCall(t, fromAdmittedCtx, "write", "tc-write-unadmitted-24k", map[string]any{
+		"path":    filepath.Join(unadmittedDir, "big.txt"),
+		"content": bigContent,
+	})
+	if unadmittedRes.Blocked {
+		t.Fatalf("24 KiB write to unadmitted dir unexpectedly blocked: %+v", unadmittedRes)
+	}
+	if got := countCompleteBundles(); got != afterWriteBundles {
+		t.Fatalf("write to unadmitted dir captured unexpected bundle on admitted repo: got=%d want=%d", got, afterWriteBundles)
+	}
+
+	// 3. >16 KiB `edit`, `write_file` (`Path`), `edit_file` (`file_path`), and `target_path` all ALLOW.
+	for _, tc := range []struct {
+		name     string
+		toolName string
+		input    map[string]any
+	}{
+		{
+			name:     "edit_old_new_over_16k",
+			toolName: "edit",
+			input: map[string]any{
+				"path":    filepath.Join(admittedRepo, "main.go"),
+				"oldText": strings.Repeat("O", 20*1024),
+				"newText": strings.Repeat("N", 20*1024),
+			},
+		},
+		{
+			name:     "write_file_Path_over_16k",
+			toolName: "write_file",
+			input: map[string]any{
+				"Path":    filepath.Join(admittedRepo, "big2.txt"),
+				"Content": bigContent,
+			},
+		},
+		{
+			name:     "edit_file_file_path_over_16k",
+			toolName: "edit_file",
+			input: map[string]any{
+				"file_path": filepath.Join(admittedRepo, "main.go"),
+				"new_str":   bigContent,
+			},
+		},
+		{
+			name:     "write_target_path_over_16k",
+			toolName: "write",
+			input: map[string]any{
+				"target_path": filepath.Join(admittedRepo, "big3.txt"),
+				"content":     bigContent,
+			},
+		},
+	} {
+		res := runner.RunToolCall(t, fromAdmittedCtx, tc.toolName, "tc-"+tc.name, tc.input)
+		if res.Blocked {
+			t.Fatalf("%s unexpectedly blocked: %+v", tc.name, res)
+		}
+	}
+
+	// 4. Fail-closed invariants preserved: missing/empty path >16 KiB, >16 KiB path itself,
+	// and >16 KiB non-file custom tool MUST still emit `_truncated: true` and block!
+	for _, tc := range []struct {
+		name     string
+		toolName string
+		input    map[string]any
+	}{
+		{
+			name:     "write_missing_path_over_16k",
+			toolName: "write",
+			input:    map[string]any{"content": bigContent},
+		},
+		{
+			name:     "write_empty_path_over_16k",
+			toolName: "write",
+			input:    map[string]any{"path": "", "content": bigContent},
+		},
+		{
+			name:     "write_path_itself_over_16k",
+			toolName: "write",
+			input:    map[string]any{"path": "/" + strings.Repeat("p", 20*1024), "content": "small"},
+		},
+		{
+			name:     "custom_tool_over_16k",
+			toolName: "deploy_patch",
+			input:    map[string]any{"path": admittedBigFile, "blob": bigContent},
+		},
+	} {
+		res := runner.RunToolCall(t, fromAdmittedCtx, tc.toolName, "tc-"+tc.name, tc.input)
+		if !res.Blocked || !strings.Contains(res.Reason, "missing or truncated tool input") {
+			t.Fatalf("%s: expected fail-closed truncated block, got %+v", tc.name, res)
+		}
+	}
+
+	hookBindAssertZeroSpoolAndCASFiles(t, env)
+}
+
+// Regression test for R2-BUG-038: Pi extension `pendingFresh` must track
+// `source === "fork"` (preserving pending source & sessionId) and must NOT
+// clear `pendingFresh` until `invokeHook(...).ok` is true so transient hook
+// failures retry on the next `message_start`/`tool_call`.
+func TestHookNativePiExtensionPendingFreshForkAndRetryOnHookFailure(t *testing.T) {
+	env := testkit.NewEnv(t)
+	env.PublishSnapshot(t, testkit.SnapshotOptions{
+		Generation:                 1,
+		RecoveryGate:               hostwire.RecoveryGateDisabled,
+		RecoveryPreflightTimeoutMs: 500,
+		RecallCueGate:              hostwire.RecallCueGateDisabled,
+	})
+
+	type loggedHookEvent struct {
+		HookEventName  string `json:"hook_event_name"`
+		Source         string `json:"source"`
+		SessionID      string `json:"session_id"`
+		TranscriptPath string `json:"transcript_path"`
+	}
+	readLoggedEvents := func(path string) []loggedHookEvent {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read log %s: %v", path, err)
+		}
+		var out []loggedHookEvent
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var ev loggedHookEvent
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				t.Fatalf("unmarshal logged hook line %q: %v", line, err)
+			}
+			out = append(out, ev)
+		}
+		return out
+	}
+
+	stubsDir := filepath.Join(env.Root, "stubs")
+
+	// 1. Lazy `"fork"` session file creation + transient failed first confirmation hook:
+	// - Call 1 (`session_start` before file exists): exits 0
+	// - Call 2 (`message_start` after `create_file`): exits 1 (transient failure -> MUST keep pendingFresh!)
+	// - Call 3 (`tool_call` retry): exits 0 (succeeds -> clears pendingFresh!)
+	// - Subsequent `message_start` / `tool_call`: 0 further SessionStart calls.
+	lazyLog := filepath.Join(env.Root, "fork-lazy.log")
+	lazyCount := filepath.Join(env.Root, "fork-lazy.count")
+	flakyConfirmHook := testkit.WriteStubHookScript(t, stubsDir, "hook-fork-flaky-confirm.sh", fmt.Sprintf(
+		"#!/bin/sh\n"+
+			"n=0\n"+
+			"if [ -f %q ]; then n=$(cat %q); fi\n"+
+			"n=$((n + 1))\n"+
+			"printf '%%s' \"$n\" > %q\n"+
+			"cat >> %q\n"+
+			"printf '\\n' >> %q\n"+
+			"if [ \"$n\" -eq 2 ]; then exit 1; fi\n"+
+			"exit 0\n",
+		lazyCount, lazyCount, lazyCount, lazyLog, lazyLog,
+	))
+
+	forkSessionID := "019d0000-0000-7000-8000-00000000f938"
+	lazyForkFile := filepath.Join(env.Root, fmt.Sprintf("2026-12-26T00-00-00-000Z_%s.jsonl", forkSessionID))
+	forkCtx := testkit.PiContextSpec{
+		Cwd:         env.Root,
+		SessionID:   forkSessionID,
+		SessionFile: lazyForkFile,
+	}
+
+	lazyRunner := testkit.NewPiExtensionRunner(t, flakyConfirmHook, env.SnapshotPath)
+	lazyRes := lazyRunner.Run(t, forkCtx, []testkit.PiEventStep{
+		{Event: "session_start", Payload: map[string]any{"reason": "fork"}},
+		{Event: "message_start", Payload: map[string]any{}},
+		{Event: "create_file", FilePath: lazyForkFile, FileContent: fmt.Sprintf(`{"type":"session","version":3,"id":%q}`+"\n", forkSessionID)},
+		{Event: "message_start", Payload: map[string]any{}},
+		{Event: "tool_call", Payload: map[string]any{"toolName": "read", "toolCallId": "tc-retry-1", "input": map[string]any{"path": "a.go"}}},
+		{Event: "message_start", Payload: map[string]any{}},
+		{Event: "tool_call", Payload: map[string]any{"toolName": "read", "toolCallId": "tc-after-ok", "input": map[string]any{"path": "b.go"}}},
+	})
+	if len(lazyRes.Steps) != 7 {
+		t.Fatalf("expected 7 steps, got %d", len(lazyRes.Steps))
+	}
+	if string(lazyRes.Steps[4].Result) != "null" || string(lazyRes.Steps[6].Result) != "null" {
+		t.Fatalf("read tool_calls must remain unblocked: step4=%s step6=%s", lazyRes.Steps[4].Result, lazyRes.Steps[6].Result)
+	}
+
+	events := readLoggedEvents(lazyLog)
+	if len(events) != 3 {
+		t.Fatalf("expected 3 SessionStart calls (initial + failed confirm + retry confirm), got %d: %+v", len(events), events)
+	}
+	for i, ev := range events {
+		if ev.HookEventName != "SessionStart" || ev.Source != "fork" || ev.SessionID != forkSessionID || ev.TranscriptPath != lazyForkFile {
+			t.Fatalf("event[%d] mismatch: got %+v", i, ev)
+		}
+	}
+
+	// 2. Existing `"fork"` session file where initial `session_start` hook fails transiently (`exit 1`)
+	// MUST retry on the subsequent `message_start` and stop once `invokeHook(...).ok` is true.
+	initFailLog := filepath.Join(env.Root, "fork-init-fail.log")
+	initFailCount := filepath.Join(env.Root, "fork-init-fail.count")
+	flakyInitHook := testkit.WriteStubHookScript(t, stubsDir, "hook-fork-flaky-init.sh", fmt.Sprintf(
+		"#!/bin/sh\n"+
+			"n=0\n"+
+			"if [ -f %q ]; then n=$(cat %q); fi\n"+
+			"n=$((n + 1))\n"+
+			"printf '%%s' \"$n\" > %q\n"+
+			"cat >> %q\n"+
+			"printf '\\n' >> %q\n"+
+			"if [ \"$n\" -eq 1 ]; then exit 1; fi\n"+
+			"exit 0\n",
+		initFailCount, initFailCount, initFailCount, initFailLog, initFailLog,
+	))
+
+	forkSessionID2 := "019d0000-0000-7000-8000-00000000f939"
+	existingForkFile := filepath.Join(env.Root, fmt.Sprintf("2026-12-26T00-01-00-000Z_%s.jsonl", forkSessionID2))
+	testkit.WriteFile600(t, existingForkFile, []byte(fmt.Sprintf(`{"type":"session","version":3,"id":%q}`+"\n", forkSessionID2)))
+
+	initFailRunner := testkit.NewPiExtensionRunner(t, flakyInitHook, env.SnapshotPath)
+	initFailRunner.Run(t, testkit.PiContextSpec{
+		Cwd:         env.Root,
+		SessionID:   forkSessionID2,
+		SessionFile: existingForkFile,
+	}, []testkit.PiEventStep{
+		{Event: "session_start", Payload: map[string]any{"reason": "fork"}},
+		{Event: "message_start", Payload: map[string]any{}},
+		{Event: "message_start", Payload: map[string]any{}},
+		{Event: "tool_call", Payload: map[string]any{"toolName": "read", "toolCallId": "tc-done", "input": map[string]any{"path": "c.go"}}},
+	})
+
+	events2 := readLoggedEvents(initFailLog)
+	if len(events2) != 2 {
+		t.Fatalf("expected 2 SessionStart calls (failed initial + 1 retry), got %d: %+v", len(events2), events2)
+	}
+	for i, ev := range events2 {
+		if ev.HookEventName != "SessionStart" || ev.Source != "fork" || ev.SessionID != forkSessionID2 {
+			t.Fatalf("init-fail event[%d] mismatch: got %+v", i, ev)
+		}
 	}
 
 	hookBindAssertZeroSpoolAndCASFiles(t, env)
