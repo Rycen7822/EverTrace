@@ -2231,3 +2231,544 @@ func TestMigrateProcedureRollbackAndTerminalSearchLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestMigratePurgedRepoTaskClosureNoResurrection verifies R3-BUG-015 (#1050):
+// migrating a v1 DB with a scope_purges tombstone for R1 must compute the full
+// purgedTasks closure (repo membership, worktree-only membership, and purged-only
+// workstream/binding tasks) so ZERO task-scoped atoms, proposals, work_artifacts,
+// semantic_digests, work/recall/source/relation rows, or search_docs/search_fts
+// entries resurrect, while a multi-repo task retaining live R2 still migrates cleanly.
+func TestMigratePurgedRepoTaskClosureNoResurrection(t *testing.T) {
+	for _, includeRaw := range []bool{false, true} {
+		name := "lean"
+		if includeRaw {
+			name = "include_raw_evidence"
+		}
+		t.Run(name, func(t *testing.T) {
+			runPurgedRepoTaskClosureCase(t, includeRaw)
+		})
+	}
+}
+
+func runPurgedRepoTaskClosureCase(t *testing.T, includeRaw bool) {
+	t.Helper()
+	b := newLegacyDBBuilder(t, 8)
+
+	repoR1 := model.NewRepositoryID()
+	repoR2 := model.NewRepositoryID()
+	wt1 := model.NewWorktreeID()
+	wt2 := model.NewWorktreeID()
+
+	// Scope purge tombstone for R1.
+	seqPurge := b.nextSeq()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "projection:scope_purge:repository:" + repoR1.String(), RowClass: "projection",
+		ObjectKind: "scope_purge_progress", ObjectID: strPtr(repoR1.String()),
+		PayloadJSON: wrapEnvelope("scope_purge_progress_recorded", map[string]any{
+			"schema_version": 1,
+			"target": map[string]any{
+				"kind": "repository", "repository_id": repoR1.String(), "repository_revision": 1,
+			},
+			"confirmation_frontier": seqPurge,
+			"deletion_generation":   1,
+			"stage":                 "purged",
+			"next_ordinal":          1,
+			"purge_job_id":          model.NewJobID().String(),
+			"recorded_at_us":        1000,
+		}),
+		Seq: seqPurge, CodecTag: TagZstdDictV1,
+	})
+
+	// Residual R1 + live R2 repositories and their worktrees.
+	for _, repoID := range []model.RepositoryID{repoR1, repoR2} {
+		seq := b.nextSeq()
+		b.addObjectRow(legacyObjInsert{
+			RowID: "object:work:repository:" + repoID.String(), RowClass: "object",
+			ObjectFamily: strPtr("work"), ObjectKind: "repository",
+			ObjectID: strPtr(repoID.String()), RepositoryID: strPtr(repoID.String()),
+			PayloadJSON: wrapEnvelope("repository_instance_recorded", map[string]any{
+				"repository_id": repoID.String(), "repository_revision": 1,
+				"current_path": "/tmp/" + repoID.String(), "recorded_at_us": 1000,
+			}),
+			Seq: seq, CodecTag: TagZstdDictV1,
+		})
+	}
+	for _, pair := range []struct {
+		wt   model.WorktreeID
+		repo model.RepositoryID
+	}{
+		{wt1, repoR1},
+		{wt2, repoR2},
+	} {
+		seq := b.nextSeq()
+		b.addObjectRow(legacyObjInsert{
+			RowID: "object:work:worktree:" + pair.wt.String(), RowClass: "object",
+			ObjectFamily: strPtr("work"), ObjectKind: "worktree",
+			ObjectID: strPtr(pair.wt.String()), RepositoryID: strPtr(pair.repo.String()),
+			WorktreeID: strPtr(pair.wt.String()),
+			PayloadJSON: wrapEnvelope("worktree_instance_recorded", map[string]any{
+				"worktree_instance_id": pair.wt.String(), "worktree_revision": 1,
+				"repository_instance_id": pair.repo.String(), "kind": "primary",
+				"lifecycle": "active", "recorded_at_us": 1000,
+			}),
+			Seq: seq, CodecTag: TagZstdDictV1,
+		})
+	}
+
+	// Task variants:
+	//  - t1Repo:   purged via scope_memberships:[{repository_instance_id: R1}]
+	//  - t1WT:     purged via worktree-only scope_memberships:[{worktree_instance_ids: [WT1]}]
+	//  - t1WSOnly: empty scope_memberships, whose only workstream belongs to purged R1
+	//  - tMulti:   multi-repo task retaining live R2 (plus historical purged-only rev in journal)
+	t1Repo := model.NewTaskID()
+	t1RepoRev := model.NewRevisionID()
+	t1WT := model.NewTaskID()
+	t1WTRev := model.NewRevisionID()
+	t1WSOnly := model.NewTaskID()
+	t1WSOnlyRev := model.NewRevisionID()
+	tMulti := model.NewTaskID()
+	tMultiOldRev := model.NewRevisionID()
+	tMultiLiveRev := model.NewRevisionID()
+
+	addTaskRow := func(tid model.TaskID, rev model.RevisionID, goal string, memberships []any) {
+		seq := b.nextSeq()
+		b.addObjectRow(legacyObjInsert{
+			RowID: "object:work:task:" + tid.String(), RowClass: "object",
+			ObjectFamily: strPtr("work"), ObjectKind: "task",
+			ObjectID: strPtr(tid.String()), CurrentRevID: strPtr(rev.String()),
+			PayloadJSON: wrapEnvelope("task_recorded", map[string]any{
+				"task_id": tid.String(), "revision_id": rev.String(),
+				"lifecycle": "active", "canonical_goal": goal,
+				"created_at_us": 1100, "scope_memberships": memberships,
+			}),
+			Seq: seq, CodecTag: TagZstdDictV1,
+		})
+	}
+	addTaskRow(t1Repo, t1RepoRev, "PURGED_T1_REPO_TASK_CANARY", []any{
+		map[string]any{"repository_instance_id": repoR1.String()},
+	})
+	addTaskRow(t1WT, t1WTRev, "PURGED_T1_WT_TASK_CANARY", []any{
+		map[string]any{"worktree_instance_ids": []string{wt1.String()}},
+	})
+	addTaskRow(t1WSOnly, t1WSOnlyRev, "PURGED_T1_WSONLY_TASK_CANARY", []any{})
+
+	// Historical journal revision of tMulti had only R1, but current revision retains live R2.
+	b.addJournalEvent(b.nextSeq(), "task_recorded_v1", 1050, 1051, wrapEnvelope("task_recorded", map[string]any{
+		"task_id": tMulti.String(), "revision_id": tMultiOldRev.String(),
+		"lifecycle": "active", "canonical_goal": "historical R1-only rev",
+		"created_at_us": 1050,
+		"scope_memberships": []any{
+			map[string]any{"repository_instance_id": repoR1.String()},
+		},
+	}), TagZstdDictV1)
+	addTaskRow(tMulti, tMultiLiveRev, "LIVE_MULTI_REPO_TASK_CANARY", []any{
+		map[string]any{"repository_instance_id": repoR1.String()},
+		map[string]any{"repository_instance_id": repoR2.String()},
+	})
+
+	// Workstreams:
+	//  - wsT1Repo has repository_instance_id=nil (only task_id=t1Repo links it to purged R1!)
+	//  - wsT1WSOnly has repository_instance_id=R1 (marks t1WSOnly as purged!)
+	wsT1Repo := model.NewWorkstreamID()
+	wsT1RepoRev := model.NewRevisionID()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:workstream:" + wsT1Repo.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "workstream",
+		ObjectID: strPtr(wsT1Repo.String()), CurrentRevID: strPtr(wsT1RepoRev.String()),
+		PayloadJSON: wrapEnvelope("workstream_recorded", map[string]any{
+			"workstream_id": wsT1Repo.String(), "revision_id": wsT1RepoRev.String(),
+			"task_id": t1Repo.String(), "status": "active",
+			"workstream_goal": "PURGED_T1_REPO_WS_CANARY",
+		}),
+		Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+	})
+	wsT1Only := model.NewWorkstreamID()
+	wsT1OnlyRev := model.NewRevisionID()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:workstream:" + wsT1Only.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "workstream",
+		ObjectID: strPtr(wsT1Only.String()), CurrentRevID: strPtr(wsT1OnlyRev.String()),
+		PayloadJSON: wrapEnvelope("workstream_recorded", map[string]any{
+			"workstream_id": wsT1Only.String(), "revision_id": wsT1OnlyRev.String(),
+			"task_id": t1WSOnly.String(), "repository_instance_id": repoR1.String(),
+			"status": "active", "workstream_goal": "PURGED_T1_WSONLY_WS_CANARY",
+		}),
+		Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+	})
+
+	// Helper to add task-scoped atom, proposal, work_artifact, and semantic_digest
+	// (ALL with repository_id=nil, worktree_id=nil!).
+	addTaskScopedChildren := func(tid model.TaskID, obs model.SourceObservationID, tag string) (model.AtomID, model.RevisionID) {
+		aid := model.NewAtomID()
+		arev := model.NewRevisionID()
+		b.addObjectRow(legacyObjInsert{
+			RowID: "object:atom:atom_revision:" + arev.String(), RowClass: "object",
+			ObjectFamily: strPtr("atom"), ObjectKind: "atom_revision",
+			ObjectID: strPtr(aid.String()), CurrentRevID: strPtr(arev.String()),
+			PayloadJSON: wrapEnvelope("atom_recorded", map[string]any{
+				"atom_id": aid.String(), "revision_id": arev.String(), "kind": "fact",
+				"epistemic_status": "verified", "lifecycle_status": "active",
+				"authority": "user_explicit",
+				"value": map[string]any{
+					"text": tag + "_ATOM_CANARY", "subject": "sub", "predicate": "pred",
+				},
+				"scope":                   map[string]any{"kind": "task", "task_id": tid.String()},
+				"source_observation_refs": []string{obs.String()},
+				"created_at_us":           1200,
+			}),
+			Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+		})
+
+		propID := model.NewRevisionProposalID()
+		propRev := model.NewRevisionID()
+		draft := model.AtomDraft{
+			Kind:            model.AtomKindFact,
+			EpistemicStatus: model.EpistemicUnverified,
+			Value: model.AtomValue{
+				Text:                 tag + "_PROP_CANARY",
+				Subject:              "prop_sub",
+				Predicate:            "prop_pred",
+				Qualifiers:           codec.NonNilSlice[model.SemanticQualifier]{},
+				CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+			},
+			Scope:                   model.TaskScope(tid),
+			ApplicabilityExpr:       model.ApplicabilityAlways(),
+			ValidityInterval:        model.ValidityInterval{ValidFromUS: 1250},
+			Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceLlmDerived},
+			SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{obs},
+			EvidenceRefs:            codec.NonNilSlice[string]{obs.String()},
+			SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
+			SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
+			ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+		}
+		prop := model.RevisionProposal{
+			ProposalID:         propID,
+			ProposalRevisionID: propRev,
+			TargetKind:         model.ProposalTargetAtom,
+			Operation:          model.ProposalOpCreate,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
+			},
+			EvidenceRefs:     codec.NonNilSlice[string]{obs.String()},
+			SourceCohortRefs: codec.NonNilSlice[string]{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			Status:           model.ProposalStatusPending,
+			WaitingOn:        codec.NonNilSlice[model.ProposalWaitingOn]{},
+			CreatedBy:        model.ProposalCreatedByAgent,
+			CreatedAtUS:      1250,
+		}
+		b.addObjectRow(legacyObjInsert{
+			RowID:    "object:revision_proposal:revision_proposal_revision:" + propRev.String(),
+			RowClass: "object", ObjectFamily: strPtr("revision_proposal"),
+			ObjectKind: "revision_proposal_revision",
+			ObjectID:   strPtr(propID.String()), CurrentRevID: strPtr(propRev.String()),
+			PayloadJSON: wrapEnvelope("revision_proposal_recorded", prop),
+			Seq:         b.nextSeq(), CodecTag: TagZstdDictV1,
+		})
+
+		artID := model.NewWorkArtifactID()
+		artRev := model.NewRevisionID()
+		b.addObjectRow(legacyObjInsert{
+			RowID: "object:work:work_artifact:" + artRev.String(), RowClass: "object",
+			ObjectFamily: strPtr("work"), ObjectKind: "work_artifact",
+			ObjectID: strPtr(artID.String()), CurrentRevID: strPtr(artRev.String()),
+			PayloadJSON: wrapEnvelope("work_artifact_recorded", map[string]any{
+				"work_artifact_id": artID.String(),
+				"revision": map[string]any{
+					"revision_id":    artRev.String(),
+					"logical_name":   tag + "_ARTIFACT_CANARY",
+					"media_type":     "text/plain",
+					"payload_status": "metadata_only",
+					"scope":          map[string]any{"kind": "task", "task_id": tid.String()},
+					"created_at_us":  1300,
+				},
+			}),
+			Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+		})
+
+		digID := model.NewSemanticDigestID()
+		b.addObjectRow(legacyObjInsert{
+			RowID: "object:work:semantic_digest:" + digID.String(), RowClass: "object",
+			ObjectFamily: strPtr("work"), ObjectKind: "semantic_digest",
+			ObjectID: strPtr(digID.String()),
+			PayloadJSON: wrapEnvelope("semantic_digest_recorded", map[string]any{
+				"semantic_digest_id": digID.String(),
+				"task_id":            tid.String(),
+				"from_watermark":     1, "to_watermark": 10,
+				"trigger": "episode_finalization", "status": "llm_enriched",
+				"created_at_us": 1350,
+				"application":   map[string]any{"key_insight": tag + "_DIGEST_CANARY"},
+			}),
+			Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+		})
+		return aid, arev
+	}
+
+	obsPurged1, _ := model.DeriveSourceObservationID("session-pi:p1", "rev1", "bytes:0..64")
+	recPurged1, _ := model.DeriveSourceReceiptID("session-pi:p1", "rev1", "bytes:0..64")
+	obsPurgedWT, _ := model.DeriveSourceObservationID("session-pi:pwt", "rev1", "bytes:0..64")
+	obsPurgedWS, _ := model.DeriveSourceObservationID("session-pi:pws", "rev1", "bytes:0..64")
+	obsLive, _ := model.DeriveSourceObservationID("session-pi:live", "rev1", "bytes:0..64")
+	recLive, _ := model.DeriveSourceReceiptID("session-pi:live", "rev1", "bytes:0..64")
+
+	_, atomPurgedRepoRev := addTaskScopedChildren(t1Repo, obsPurged1, "PURGED_T1_REPO")
+	_, atomPurgedWTRev := addTaskScopedChildren(t1WT, obsPurgedWT, "PURGED_T1_WT")
+	addTaskScopedChildren(t1WSOnly, obsPurgedWS, "PURGED_T1_WSONLY")
+	_, atomLiveRev := addTaskScopedChildren(tMulti, obsLive, "LIVE_MULTI_REPO_TASK")
+
+	// Additional purged-task-only work, recall, source, and relation rows (all repository_id=nil).
+	epPurged := model.NewWorkEpisodeID()
+	epPurgedRev := model.NewRevisionID()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:work_episode:" + epPurgedRev.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "work_episode",
+		ObjectID: strPtr(epPurged.String()), CurrentRevID: strPtr(epPurgedRev.String()),
+		PayloadJSON: wrapEnvelope("work_episode_recorded", map[string]any{
+			"episode_id": epPurged.String(), "revision_id": epPurgedRev.String(),
+			"task_id": t1Repo.String(), "workstream_id": wsT1Repo.String(),
+			"lifecycle_status": "closed", "boundary_status": "confirmed",
+			"source_watermark": 5, "semantic_watermark": 5,
+			"phase_contract": map[string]any{"local_goal": "PURGED_T1_REPO_EPISODE_CANARY"},
+		}),
+		Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+	})
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:work_checkpoint:" + epPurgedRev.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "work_checkpoint",
+		PayloadJSON: wrapEnvelope("work_checkpoint_recorded", map[string]any{
+			"episode_id": epPurged.String(), "episode_revision_id": epPurgedRev.String(),
+		}),
+		Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+	})
+	attPurged := model.NewAttemptID()
+	attPurgedRev := model.NewRevisionID()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:attempt:" + attPurgedRev.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "attempt",
+		ObjectID: strPtr(attPurged.String()), CurrentRevID: strPtr(attPurgedRev.String()),
+		PayloadJSON: wrapEnvelope("attempt_recorded", map[string]any{
+			"attempt_id": attPurged.String(), "revision_id": attPurgedRev.String(),
+			"task_id": t1Repo.String(), "workstream_id": wsT1Repo.String(),
+			"lifecycle_status": "active",
+		}),
+		Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+	})
+	resPurged := model.NewResultEvidenceID()
+	resPurgedRev := model.NewRevisionID()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:result_evidence:" + resPurgedRev.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "result_evidence",
+		ObjectID: strPtr(resPurged.String()), CurrentRevID: strPtr(resPurgedRev.String()),
+		PayloadJSON: wrapEnvelope("result_evidence_recorded", map[string]any{
+			"result_evidence_id": resPurged.String(), "revision_id": resPurgedRev.String(),
+			"attempt_id": attPurged.String(), "completeness": "complete", "created_at_us": 1400,
+		}),
+		Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+	})
+	wbPurgedRev := model.NewWorkBindingRevisionID()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:work_binding:" + wbPurgedRev.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "work_binding",
+		ObjectID: strPtr(wbPurgedRev.String()), CurrentRevID: strPtr(wbPurgedRev.String()),
+		PayloadJSON: wrapEnvelope("work_binding_recorded", map[string]any{
+			"work_binding_revision_id": wbPurgedRev.String(),
+			"revision_generation":      1, "assignment_status": "resolved",
+			"primary_binding": map[string]any{
+				"task_id": t1Repo.String(), "workstream_id": wsT1Repo.String(),
+			},
+		}),
+		Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+	})
+	b.addObjectRow(legacyObjInsert{
+		RowID: "projection:recall_trigger:rt-purged-task", RowClass: "projection",
+		ObjectKind: "recall_trigger_index",
+		PayloadJSON: wrapEnvelope("recall_trigger", map[string]any{
+			"contract_id": "rt-purged-task", "source_revision_id": atomPurgedRepoRev.String(),
+			"task_id": t1Repo.String(), "source_watermark": 5,
+		}),
+		Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+	})
+	needPurged := model.NewRecallNeedID()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "runtime:recall_need:" + needPurged.String(), RowClass: "runtime",
+		ObjectKind: "recall_need",
+		PayloadJSON: wrapEnvelope("recall_need", map[string]any{
+			"recall_need_id": needPurged.String(), "revision_id": model.NewRevisionID().String(),
+			"session_id": "sess-p1", "execution_lane_id": model.NewExecutionLaneID().String(),
+			"task_id": t1Repo.String(), "workstream_id": wsT1Repo.String(),
+			"episode_revision_id": epPurgedRev.String(),
+			"obligation_state":    "active", "delivery_state": "detected",
+			"agent_response": "not_retrieved",
+		}),
+		Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+	})
+
+	addTaskSource := func(
+		recID model.SourceReceiptID, obsID model.SourceObservationID,
+		srcInst, sessRef string, tid model.TaskID, text string,
+	) {
+		b.addObjectRow(legacyObjInsert{
+			RowID: "object:evidence:source_receipt:" + recID.String(), RowClass: "object",
+			ObjectFamily: strPtr("evidence"), ObjectKind: "source_receipt",
+			ObjectID: strPtr(recID.String()), SessionID: strPtr(sessRef),
+			PayloadJSON: wrapEnvelope("source_receipt_recorded", map[string]any{
+				"source_receipt_id": recID.String(), "source_observation_id": obsID.String(),
+				"source_instance_id": srcInst, "source_revision": "rev1",
+				"source_record_identity": "bytes:0..64", "source_session_ref": sessRef,
+				"source_kind": "pi_session_jsonl", "identity_domain": "pi-session-jsonl-v1",
+				"observation_role": "message", "archive_mode": "external_indexed",
+				"source_sequence": 1, "cas_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				"protected_length": len(text), "original_length": len(text),
+				"event_time_us": 1500, "recorded_at_us": 1500,
+				"task_id": tid.String(),
+			}),
+			Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+		})
+		b.addObjectRow(legacyObjInsert{
+			RowID: "object:evidence:source_observation:" + obsID.String(), RowClass: "object",
+			ObjectFamily: strPtr("evidence"), ObjectKind: "source_observation",
+			ObjectID: strPtr(obsID.String()),
+			PayloadJSON: wrapEnvelope("source_observation_recorded", map[string]any{
+				"source_observation_id": obsID.String(), "source_receipt_ref": recID.String(),
+			}),
+			Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+		})
+		spanHash, _ := model.DeriveEvidenceSpanHash(obsID, 1, text)
+		b.addObjectRow(legacyObjInsert{
+			RowID: "projection:evidence_surface:" + obsID.String(), RowClass: "projection",
+			ObjectKind: "evidence_surface",
+			PayloadJSON: wrapEnvelope("evidence_surface_recorded", map[string]any{
+				"source_observation_revision_ref": obsID.String(),
+				"protected_text":                  text,
+				"span_hash":                       fmt.Sprintf("%x", spanHash),
+				"canonicalization_version":        1,
+			}),
+			Seq: b.nextSeq(), CodecTag: TagZstdDictV1,
+		})
+	}
+	addTaskSource(recPurged1, obsPurged1, "session-pi:p1", "sess-p1", t1Repo, "PURGED_T1_REPO_SRC_CANARY")
+	addTaskSource(recLive, obsLive, "session-pi:live", "sess-live", tMulti, "LIVE_MULTI_REPO_SRC_CANARY")
+
+	b.addRelation("atom_from_source_observation", atomPurgedRepoRev.String(), obsPurged1.String(), b.nextSeq())
+	b.addRelation("atom_supports", atomPurgedWTRev.String(), atomLiveRev.String(), b.nextSeq())
+	b.addRelation("atom_from_source_observation", atomLiveRev.String(), obsLive.String(), b.nextSeq())
+
+	b.sealMeta(b.seq)
+	b.checkpointAndClose()
+
+	targetDir := filepath.Join(filepath.Dir(b.dataDir), "v2-r3-bug015")
+	rep, err := Migrate(context.Background(), MigrateOptions{
+		SourceDataDir:      b.dataDir,
+		TargetDataDir:      targetDir,
+		IncludeRawEvidence: includeRaw,
+	})
+	if err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if !rep.Counts.FTSParityOK || rep.Counts.SearchDocs == 0 || rep.Counts.SearchDocs != rep.Counts.SearchFTSDocsize {
+		t.Fatalf("FTS parity broken: %+v", rep.Counts)
+	}
+
+	st, err := store.OpenWriter(targetDir)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	defer st.Close()
+
+	purgedTaskIDs := []string{t1Repo.String(), t1WT.String(), t1WSOnly.String()}
+	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		countQ := func(q string, args ...any) int64 {
+			stmt, _, err := rx.Conn().Prepare(q)
+			if err != nil {
+				t.Fatalf("prepare %q: %v", q, err)
+			}
+			defer stmt.Close()
+			if err := bindArgs(stmt, args); err != nil {
+				t.Fatalf("bind %q: %v", q, err)
+			}
+			if !stmt.Step() {
+				if err := stmt.Err(); err != nil {
+					t.Fatalf("step %q: %v", q, err)
+				}
+				return 0
+			}
+			return stmt.ColumnInt64(0)
+		}
+
+		// Exact 1 survivor (tMulti) in each task-scoped primary table, and 0 for all purged tasks.
+		for _, tc := range []struct {
+			tbl    string
+			col    string
+			wantOk int64
+		}{
+			{"tasks", "task_id", 1},
+			{"atoms", "task_id", 1},
+			{"proposals", "task_id", 1},
+			{"work_artifacts", "task_id", 1},
+			{"semantic_digests", "task_id", 1},
+			{"source_records", "task_id", 1},
+		} {
+			total := countQ("SELECT COUNT(*) FROM " + tc.tbl)
+			liveCnt := countQ("SELECT COUNT(*) FROM "+tc.tbl+" WHERE "+tc.col+" = ?", tMulti.String())
+			if total != tc.wantOk || liveCnt != tc.wantOk {
+				t.Fatalf("table %s: total=%d live(tMulti)=%d, want %d", tc.tbl, total, liveCnt, tc.wantOk)
+			}
+			for _, ptid := range purgedTaskIDs {
+				if n := countQ("SELECT COUNT(*) FROM "+tc.tbl+" WHERE "+tc.col+" = ?", ptid); n != 0 {
+					t.Fatalf("table %s leaked %d rows for purged task %s", tc.tbl, n, ptid)
+				}
+			}
+		}
+
+		// All purged-only auxiliary tables must have 0 rows.
+		for _, tbl := range []string{
+			"workstreams", "work_episodes", "work_checkpoints", "work_attempts",
+			"result_evidence", "work_bindings", "recall_triggers", "recall_needs",
+		} {
+			if n := countQ("SELECT COUNT(*) FROM " + tbl); n != 0 {
+				t.Fatalf("table %s leaked %d purged-task rows", tbl, n)
+			}
+		}
+
+		// Only the single live relation edge (atomLiveRev -> obsLive) may survive.
+		if n := countQ(`SELECT COUNT(*) FROM relations`); n != 1 {
+			t.Fatalf("relations count = %d, want 1", n)
+		}
+
+		// ZERO search_docs or search_fts rows for any purged task or canary token.
+		for _, ptid := range purgedTaskIDs {
+			if n := countQ(`SELECT COUNT(*) FROM search_docs WHERE task_id = ?`, ptid); n != 0 {
+				t.Fatalf("search_docs leaked %d rows for purged task %s", n, ptid)
+			}
+		}
+		if n := countQ(`SELECT COUNT(*) FROM search_docs WHERE text LIKE '%PURGED_T1_%'`); n != 0 {
+			t.Fatalf("search_docs leaked %d rows matching PURGED_T1_*", n)
+		}
+		for _, tok := range []string{
+			"PURGED_T1_REPO_ATOM_CANARY",
+			"PURGED_T1_REPO_PROP_CANARY",
+			"PURGED_T1_REPO_ARTIFACT_CANARY",
+			"PURGED_T1_REPO_DIGEST_CANARY",
+			"PURGED_T1_REPO_SRC_CANARY",
+			"PURGED_T1_WT_ATOM_CANARY",
+			"PURGED_T1_WSONLY_ATOM_CANARY",
+		} {
+			if n := countQ(`SELECT COUNT(*) FROM search_fts WHERE search_fts MATCH ?`, tok); n != 0 {
+				t.Fatalf("search_fts leaked %d rows for purged canary %q", n, tok)
+			}
+		}
+		if n := countQ(
+			`SELECT COUNT(*) FROM search_fts WHERE search_fts MATCH ?`,
+			"LIVE_MULTI_REPO_TASK_ATOM_CANARY",
+		); n != 1 {
+			t.Fatalf("search_fts count for live multi-repo task atom = %d, want 1", n)
+		}
+		if docsCnt, ftsCnt, ok, err := rx.CheckFTSParity(); err != nil || !ok || docsCnt != ftsCnt {
+			t.Fatalf("CheckFTSParity = (%d, %d, %v, %v)", docsCnt, ftsCnt, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

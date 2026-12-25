@@ -176,6 +176,11 @@ func Migrate(ctx context.Context, opts MigrateOptions) (*MigrationReport, error)
 			deletedRevs:           make(map[string]bool),
 			purgedRepos:           make(map[string]bool),
 			purgedWorktrees:       make(map[string]bool),
+			purgedTasks:           make(map[string]bool),
+			purgedWorkstreams:     make(map[string]bool),
+			purgedEpisodes:        make(map[string]bool),
+			purgedObjects:         make(map[string]bool),
+			purgedObjectIDs:       make(map[string]bool),
 			purgedRevs:            make(map[string]bool),
 			suppressedHashes:      make(map[string]bool),
 			worktreeRepoMap:       make(map[string]string),
@@ -1397,17 +1402,23 @@ type migrator struct {
 	maxObjDeletionGen int64
 	maxScopePurgeGen  int64
 
-	// Anti-resurrection blacklists populated in Step 1.
-	deletedTargets   map[string]bool // "<kind>:<id>"
-	deletedObjectIDs map[string]bool // bare target_id
-	deletedRevs      map[string]bool // exact_revision_ids
-	purgedRepos      map[string]bool // purged repository_ids
-	purgedWorktrees  map[string]bool // worktree_ids belonging to purged repos
-	purgedRevs       map[string]bool // revision_ids of rows filtered out due to purge/deletion
-	suppressedHashes map[string]bool
+	// Anti-resurrection blacklists populated in Steps 1-5.
+	deletedTargets    map[string]bool // "<kind>:<id>"
+	deletedObjectIDs  map[string]bool // bare target_id
+	deletedRevs       map[string]bool // exact_revision_ids
+	purgedRepos       map[string]bool // purged repository_ids
+	purgedWorktrees   map[string]bool // worktree_ids belonging to purged repos
+	purgedTasks       map[string]bool // task_ids belonging exclusively to purged repos/worktrees
+	purgedWorkstreams map[string]bool // workstream_ids belonging to purged repos/worktrees/tasks
+	purgedEpisodes    map[string]bool // episode_ids belonging to purged repos/worktrees/tasks/workstreams
+	purgedObjects     map[string]bool // "<kind>:<id>" of objects whose revisions were all scope-purged
+	purgedObjectIDs   map[string]bool // bare object_ids whose revisions were all scope-purged
+	purgedRevs        map[string]bool // revision_ids of rows filtered out due to purge/deletion
+	suppressedHashes  map[string]bool
 
 	// Cross-step lookup tables.
 	worktreeRepoMap       map[string]string
+	cachedWBRows          []legacyObjectRow
 	liveAtoms             map[string]bool
 	liveProcedures        map[string]bool
 	liveProposals         map[string]bool
@@ -1652,6 +1663,105 @@ func (m *migrator) isWorktreePurged(wtID *string) bool {
 	return wtID != nil && *wtID != "" && m.purgedWorktrees[*wtID]
 }
 
+func (m *migrator) isTaskPurged(taskID *string) bool {
+	return taskID != nil && *taskID != "" && m.purgedTasks[*taskID]
+}
+
+func (m *migrator) isWorkstreamPurged(wsID *string) bool {
+	return wsID != nil && *wsID != "" && m.purgedWorkstreams[*wsID]
+}
+
+func (m *migrator) isEpisodePurged(epID *string) bool {
+	return epID != nil && *epID != "" && m.purgedEpisodes[*epID]
+}
+
+func (m *migrator) anyWorktreePurged(wtIDs []string) bool {
+	for _, wid := range wtIDs {
+		if wid != "" && m.purgedWorktrees[wid] {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *migrator) isModelScopePurged(s model.Scope) bool {
+	if s.RepositoryID != "" && m.purgedRepos[s.RepositoryID.String()] {
+		return true
+	}
+	if s.WorktreeID != "" && m.purgedWorktrees[s.WorktreeID.String()] {
+		return true
+	}
+	if s.TaskID != "" && m.purgedTasks[s.TaskID.String()] {
+		return true
+	}
+	return false
+}
+
+func (m *migrator) proposalPayloadHasPurgedScope(p *model.RevisionProposal) bool {
+	if p == nil {
+		return false
+	}
+	switch p.Payload.Kind {
+	case model.ProposalTargetAtom:
+		if p.Payload.Atom != nil {
+			if p.Payload.Atom.Draft != nil && m.isModelScopePurged(p.Payload.Atom.Draft.Scope) {
+				return true
+			}
+			for i := range p.Payload.Atom.Drafts {
+				if m.isModelScopePurged(p.Payload.Atom.Drafts[i].Scope) {
+					return true
+				}
+			}
+		}
+	case model.ProposalTargetProcedure:
+		if p.Payload.Procedure != nil && p.Payload.Procedure.Draft != nil &&
+			m.isModelScopePurged(p.Payload.Procedure.Draft.Scope) {
+			return true
+		}
+	case model.ProposalTargetCoreMembership:
+		if p.Payload.CoreMembership != nil {
+			if m.isModelScopePurged(p.Payload.CoreMembership.ScopeIdentity.AsScope()) {
+				return true
+			}
+			if p.Payload.CoreMembership.AtomRevisionID != "" &&
+				m.purgedRevs[p.Payload.CoreMembership.AtomRevisionID.String()] {
+				return true
+			}
+		}
+	}
+	if p.Acceptance != nil && p.Acceptance.AuthorityBasis.Intent != nil {
+		intent := p.Acceptance.AuthorityBasis.Intent
+		if intent.DeprecatedAtomScope != nil && m.isModelScopePurged(*intent.DeprecatedAtomScope) {
+			return true
+		}
+		if intent.DeprecatedProcedureScope != nil &&
+			m.isModelScopePurged(*intent.DeprecatedProcedureScope) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *migrator) isPurgedOrDeletedRelationEndpoint(id string) bool {
+	return m.deletedObjectIDs[id] || m.deletedRevs[id] ||
+		m.purgedRepos[id] || m.purgedWorktrees[id] ||
+		m.purgedTasks[id] || m.purgedWorkstreams[id] ||
+		m.purgedEpisodes[id] || m.purgedObjectIDs[id] || m.purgedRevs[id]
+}
+
+func firstNonEmptyPtr(ptrs ...*string) *string {
+	for _, p := range ptrs {
+		if p != nil && *p != "" {
+			return p
+		}
+	}
+	return nil
+}
+
+func hasNonEmptyPtr(p *string) bool {
+	return p != nil && *p != ""
+}
+
 // ============================================================================
 // Step 1: Tombstones FIRST (object_deletions, scope_purges, suppression_hashes)
 // ============================================================================
@@ -1893,7 +2003,7 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		if wt.WorktreeID == "" {
 			return nil
 		}
-		if m.purgedRepos[wt.RepositoryID] {
+		if m.purgedRepos[wt.RepositoryID] || m.isRepoPurged(r.RepositoryID) {
 			m.purgedWorktrees[wt.WorktreeID] = true
 			m.purgedRevs[fmt.Sprintf("%s@%d", wt.WorktreeID, wt.WorktreeRevision)] = true
 			m.report.Counts.FilteredPurgedRepoRows++
@@ -1976,7 +2086,10 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		if repoID == "" {
 			repoID = m.worktreeRepoMap[snap.WorktreeID]
 		}
-		if m.purgedRepos[repoID] || m.purgedWorktrees[snap.WorktreeID] {
+		if m.purgedRepos[repoID] || m.purgedWorktrees[snap.WorktreeID] || m.isWorktreePurged(r.WorktreeID) {
+			if m.purgedRepos[repoID] && snap.WorktreeID != "" {
+				m.purgedWorktrees[snap.WorktreeID] = true
+			}
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2120,7 +2233,11 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 				inv.Cwd = inv.Context.Cwd
 			}
 		}
-		if m.purgedRepos[inv.RepositoryID] || m.purgedWorktrees[inv.WorktreeID] {
+		if m.purgedRepos[inv.RepositoryID] || m.isRepoPurged(r.RepositoryID) ||
+			m.purgedWorktrees[inv.WorktreeID] || m.isWorktreePurged(r.WorktreeID) {
+			if (m.purgedRepos[inv.RepositoryID] || m.isRepoPurged(r.RepositoryID)) && inv.WorktreeID != "" {
+				m.purgedWorktrees[inv.WorktreeID] = true
+			}
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2140,23 +2257,60 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		m.report.Counts.CapabilityInventories++
 	}
 
-	// 2f. Tasks (object_rows + historical journal revisions)
+	// 2f. Tasks & 2g. Workstreams (object_rows + historical journal revisions)
+	// Resolve purgedTasks closure across tasks, workstreams, and work_bindings before upserting.
 	taskRows, err := m.queryPrefixRows("object:work:task:")
 	if err != nil {
 		return err
 	}
+	type taskScopeMembership struct {
+		RepositoryInstanceID *string  `json:"repository_instance_id"`
+		RepositoryID         *string  `json:"repository_id"`
+		WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
+		WorktreeID           *string  `json:"worktree_id"`
+		WorktreeInstanceID   *string  `json:"worktree_instance_id"`
+	}
+	isTaskScopeMembershipPurged := func(sm taskScopeMembership) bool {
+		repoID := firstNonEmptyPtr(sm.RepositoryInstanceID, sm.RepositoryID)
+		if m.isRepoPurged(repoID) {
+			return true
+		}
+		if hasNonEmptyPtr(repoID) {
+			return false
+		}
+		wtCount := 0
+		for _, wid := range sm.WorktreeInstanceIDs {
+			if wid == "" {
+				continue
+			}
+			wtCount++
+			if !m.purgedWorktrees[wid] {
+				return false
+			}
+		}
+		for _, wptr := range []*string{sm.WorktreeID, sm.WorktreeInstanceID} {
+			if !hasNonEmptyPtr(wptr) {
+				continue
+			}
+			wtCount++
+			if !m.purgedWorktrees[*wptr] {
+				return false
+			}
+		}
+		return wtCount > 0
+	}
 	taskByRev := make(map[string]store.Task)
+	purgedTaskCandidates := make(map[string]bool)
+	taskHasLiveScope := make(map[string]bool)
 	addTask := func(r legacyObjectRow) error {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var tk struct {
-			TaskID           string `json:"task_id"`
-			RevisionID       string `json:"revision_id"`
-			Lifecycle        string `json:"lifecycle"`
-			CanonicalGoal    string `json:"canonical_goal"`
-			CreatedAtUS      int64  `json:"created_at_us"`
-			ScopeMemberships []struct {
-				RepositoryInstanceID *string `json:"repository_instance_id"`
-			} `json:"scope_memberships"`
+			TaskID           string                `json:"task_id"`
+			RevisionID       string                `json:"revision_id"`
+			Lifecycle        string                `json:"lifecycle"`
+			CanonicalGoal    string                `json:"canonical_goal"`
+			CreatedAtUS      int64                 `json:"created_at_us"`
+			ScopeMemberships []taskScopeMembership `json:"scope_memberships"`
 		}
 		if err := json.Unmarshal(rawVal, &tk); err != nil {
 			return fmt.Errorf("migrate: parse task %q: %w", r.RowID, err)
@@ -2164,24 +2318,27 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		if tk.RevisionID == "" || tk.TaskID == "" {
 			return nil
 		}
-		if m.isRepoPurged(r.RepositoryID) {
-			m.purgedRevs[tk.RevisionID] = true
-			m.report.Counts.FilteredPurgedRepoRows++
-			return nil
-		}
-		if len(tk.ScopeMemberships) > 0 {
+		revPurged := m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID)
+		if !revPurged && len(tk.ScopeMemberships) > 0 {
 			allPurged := true
 			for _, sm := range tk.ScopeMemberships {
-				if !m.isRepoPurged(sm.RepositoryInstanceID) {
+				if !isTaskScopeMembershipPurged(sm) {
 					allPurged = false
 					break
 				}
 			}
-			if allPurged {
-				m.purgedRevs[tk.RevisionID] = true
+			revPurged = allPurged
+		}
+		if revPurged {
+			if !m.purgedRevs[tk.RevisionID] {
 				m.report.Counts.FilteredPurgedRepoRows++
-				return nil
 			}
+			m.purgedRevs[tk.RevisionID] = true
+			purgedTaskCandidates[tk.TaskID] = true
+			return nil
+		}
+		if len(tk.ScopeMemberships) > 0 || hasNonEmptyPtr(r.RepositoryID) || hasNonEmptyPtr(r.WorktreeID) {
+			taskHasLiveScope[tk.TaskID] = true
 		}
 		occ, ing := m.timesForSeq(r.Seq, tk.CreatedAtUS)
 		taskByRev[tk.RevisionID] = store.Task{
@@ -2207,6 +2364,165 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 			return err
 		}
 	}
+	liveTaskIDs := make(map[string]bool, len(taskByRev))
+	for _, tk := range taskByRev {
+		liveTaskIDs[tk.TaskID] = true
+	}
+	for tid := range purgedTaskCandidates {
+		if !liveTaskIDs[tid] {
+			m.purgedTasks[tid] = true
+		}
+	}
+
+	wsRows, err := m.queryPrefixRows("object:work:workstream:")
+	if err != nil {
+		return err
+	}
+	wsByRev := make(map[string]store.Workstream)
+	purgedWSCandidates := make(map[string]bool)
+	purgedRefTasks := make(map[string]bool)
+	liveRefTasks := make(map[string]bool)
+	addWS := func(r legacyObjectRow) error {
+		rawVal := unwrapValueOrRaw(r.PayloadJSON)
+		var ws struct {
+			WorkstreamID        string   `json:"workstream_id"`
+			RevisionID          string   `json:"revision_id"`
+			TaskID              string   `json:"task_id"`
+			RepositoryID        *string  `json:"repository_instance_id"`
+			ActiveWorktreeID    *string  `json:"active_worktree_instance_id"`
+			WorktreeInstanceIDs []string `json:"worktree_instance_ids"`
+			Status              string   `json:"status"`
+		}
+		if err := json.Unmarshal(rawVal, &ws); err != nil {
+			return fmt.Errorf("migrate: parse workstream %q: %w", r.RowID, err)
+		}
+		if ws.RevisionID == "" || ws.WorkstreamID == "" {
+			return nil
+		}
+		if ws.TaskID == "" && r.TaskID != nil {
+			ws.TaskID = *r.TaskID
+		}
+		if ws.RepositoryID == nil {
+			ws.RepositoryID = r.RepositoryID
+		}
+		if ws.ActiveWorktreeID == nil {
+			ws.ActiveWorktreeID = r.WorktreeID
+		}
+		if m.isRepoPurged(ws.RepositoryID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(ws.ActiveWorktreeID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.anyWorktreePurged(ws.WorktreeInstanceIDs) || m.purgedTasks[ws.TaskID] {
+			if !m.purgedRevs[ws.RevisionID] {
+				m.report.Counts.FilteredPurgedRepoRows++
+			}
+			m.purgedRevs[ws.RevisionID] = true
+			purgedWSCandidates[ws.WorkstreamID] = true
+			if ws.TaskID != "" {
+				purgedRefTasks[ws.TaskID] = true
+			}
+			return nil
+		}
+		if ws.TaskID != "" {
+			liveRefTasks[ws.TaskID] = true
+		}
+		wsByRev[ws.RevisionID] = store.Workstream{
+			RevisionID:   ws.RevisionID,
+			WorkstreamID: ws.WorkstreamID,
+			TaskID:       ws.TaskID,
+			RepositoryID: ws.RepositoryID,
+			WorktreeID:   ws.ActiveWorktreeID,
+			Status:       ws.Status,
+			UpdatedSeq:   r.Seq,
+			PayloadJSON:  string(rawVal),
+		}
+		return nil
+	}
+	for _, r := range m.jData.historicalStreams {
+		if err := addWS(r); err != nil {
+			return err
+		}
+	}
+	for _, r := range wsRows {
+		if err := addWS(r); err != nil {
+			return err
+		}
+	}
+	liveWSIDs := make(map[string]bool, len(wsByRev))
+	for _, ws := range wsByRev {
+		liveWSIDs[ws.WorkstreamID] = true
+	}
+	for wsID := range purgedWSCandidates {
+		if !liveWSIDs[wsID] {
+			m.purgedWorkstreams[wsID] = true
+		}
+	}
+
+	// Pre-scan work_bindings (reused in migrateWorkAuxTables) so tasks whose only
+	// references in workstreams/work_bindings belong solely to purged repos/worktrees
+	// are marked purged before upserting tasks or migrating Step 3+.
+	wbRows, err := m.queryPrefixRows("object:work:work_binding:")
+	if err != nil {
+		return err
+	}
+	m.cachedWBRows = wbRows
+	for _, r := range wbRows {
+		rawVal := unwrapValueOrRaw(r.PayloadJSON)
+		var wb struct {
+			PrimaryBinding *struct {
+				TaskID       *string `json:"task_id"`
+				WorkstreamID *string `json:"workstream_id"`
+			} `json:"primary_binding"`
+		}
+		if err := json.Unmarshal(rawVal, &wb); err != nil {
+			continue
+		}
+		var pbTask, pbWS *string
+		if wb.PrimaryBinding != nil {
+			pbTask = wb.PrimaryBinding.TaskID
+			pbWS = wb.PrimaryBinding.WorkstreamID
+		}
+		taskID := firstNonEmptyPtr(pbTask, r.TaskID)
+		wsID := firstNonEmptyPtr(pbWS, r.WorkstreamID)
+		if taskID == nil {
+			continue
+		}
+		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isWorkstreamPurged(wsID) {
+			purgedRefTasks[*taskID] = true
+		} else if hasNonEmptyPtr(r.RepositoryID) || hasNonEmptyPtr(r.WorktreeID) ||
+			(wsID != nil && liveWSIDs[*wsID]) {
+			liveRefTasks[*taskID] = true
+		}
+	}
+	for tid := range purgedRefTasks {
+		if !taskHasLiveScope[tid] && !liveRefTasks[tid] {
+			m.purgedTasks[tid] = true
+		}
+	}
+	for revID, tk := range taskByRev {
+		if m.purgedTasks[tk.TaskID] {
+			delete(taskByRev, revID)
+			m.purgedRevs[revID] = true
+			m.report.Counts.FilteredPurgedRepoRows++
+		}
+	}
+	for revID, ws := range wsByRev {
+		if m.purgedTasks[ws.TaskID] {
+			delete(wsByRev, revID)
+			m.purgedRevs[revID] = true
+			purgedWSCandidates[ws.WorkstreamID] = true
+			m.report.Counts.FilteredPurgedRepoRows++
+		}
+	}
+	clear(liveWSIDs)
+	for _, ws := range wsByRev {
+		liveWSIDs[ws.WorkstreamID] = true
+	}
+	for wsID := range purgedWSCandidates {
+		if !liveWSIDs[wsID] {
+			m.purgedWorkstreams[wsID] = true
+		}
+	}
+
 	taskList := make([]store.Task, 0, len(taskByRev))
 	for _, tk := range taskByRev {
 		taskList = append(taskList, tk)
@@ -2233,55 +2549,6 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		}
 	}
 
-	// 2g. Workstreams (object_rows + historical journal revisions)
-	wsRows, err := m.queryPrefixRows("object:work:workstream:")
-	if err != nil {
-		return err
-	}
-	wsByRev := make(map[string]store.Workstream)
-	addWS := func(r legacyObjectRow) error {
-		rawVal := unwrapValueOrRaw(r.PayloadJSON)
-		var ws struct {
-			WorkstreamID     string  `json:"workstream_id"`
-			RevisionID       string  `json:"revision_id"`
-			TaskID           string  `json:"task_id"`
-			RepositoryID     *string `json:"repository_instance_id"`
-			ActiveWorktreeID *string `json:"active_worktree_instance_id"`
-			Status           string  `json:"status"`
-		}
-		if err := json.Unmarshal(rawVal, &ws); err != nil {
-			return fmt.Errorf("migrate: parse workstream %q: %w", r.RowID, err)
-		}
-		if ws.RevisionID == "" || ws.WorkstreamID == "" {
-			return nil
-		}
-		if m.isRepoPurged(ws.RepositoryID) || m.isWorktreePurged(ws.ActiveWorktreeID) {
-			m.purgedRevs[ws.RevisionID] = true
-			m.report.Counts.FilteredPurgedRepoRows++
-			return nil
-		}
-		wsByRev[ws.RevisionID] = store.Workstream{
-			RevisionID:   ws.RevisionID,
-			WorkstreamID: ws.WorkstreamID,
-			TaskID:       ws.TaskID,
-			RepositoryID: ws.RepositoryID,
-			WorktreeID:   ws.ActiveWorktreeID,
-			Status:       ws.Status,
-			UpdatedSeq:   r.Seq,
-			PayloadJSON:  string(rawVal),
-		}
-		return nil
-	}
-	for _, r := range m.jData.historicalStreams {
-		if err := addWS(r); err != nil {
-			return err
-		}
-	}
-	for _, r := range wsRows {
-		if err := addWS(r); err != nil {
-			return err
-		}
-	}
 	wsList := make([]store.Workstream, 0, len(wsByRev))
 	for _, ws := range wsByRev {
 		wsList = append(wsList, ws)
@@ -2349,7 +2616,8 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		if err := json.Unmarshal(rawVal, &sc); err != nil {
 			return fmt.Errorf("migrate: parse session_import %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(sc.Metadata.ResolvedRepoID) || m.isWorktreePurged(sc.Metadata.ResolvedWTID) {
+		if m.isRepoPurged(sc.Metadata.ResolvedRepoID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(sc.Metadata.ResolvedWTID) || m.isWorktreePurged(r.WorktreeID) {
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2481,7 +2749,8 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		if err := json.Unmarshal(rawVal, &lane); err != nil {
 			return fmt.Errorf("migrate: parse execution_lane %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(r.RepositoryID) {
+		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(r.TaskID) || m.isWorkstreamPurged(r.WorkstreamID) {
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2562,6 +2831,7 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		row store.Atom
 	}
 	var parsedAtoms []atomParsed
+	purgedAtomCandidates := make(map[string]bool)
 	for _, r := range atomRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var a struct {
@@ -2594,8 +2864,13 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
-		if m.isRepoPurged(a.Scope.RepositoryID) || m.isWorktreePurged(a.Scope.WorktreeID) {
+		if m.isRepoPurged(a.Scope.RepositoryID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(a.Scope.WorktreeID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(a.Scope.TaskID) || m.isTaskPurged(r.TaskID) {
 			m.purgedRevs[a.RevisionID] = true
+			if a.AtomID != "" {
+				purgedAtomCandidates[a.AtomID] = true
+			}
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2661,6 +2936,12 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			m.nonCurrentAtomRevs[pa.row.RevisionID] = true
 		}
 	}
+	for aid := range purgedAtomCandidates {
+		if !m.liveAtoms[aid] {
+			m.purgedObjects["atom:"+aid] = true
+			m.purgedObjectIDs[aid] = true
+		}
+	}
 
 	// 3b. Procedures (`object:procedure:*`) & Procedure State Events (`object:procedure_state:*`)
 	// Parse procedure_state_events BEFORE finalizing procedures so each revision's
@@ -2678,6 +2959,7 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 	}
 	var parsedProcs []procParsed
 	liveProcRevs := make(map[string]bool)
+	purgedProcCandidates := make(map[string]bool)
 	for _, r := range procRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		normVal, err := normalizeLegacyProcedureJSON(rawVal)
@@ -2692,6 +2974,7 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 					Kind         string  `json:"kind"`
 					RepositoryID *string `json:"repository_instance_id"`
 					WorktreeID   *string `json:"worktree_instance_id"`
+					TaskID       *string `json:"task_id"`
 				} `json:"scope"`
 				Title   string `json:"title"`
 				Summary string `json:"summary"`
@@ -2706,8 +2989,13 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
-		if m.isRepoPurged(p.Draft.Scope.RepositoryID) || m.isWorktreePurged(p.Draft.Scope.WorktreeID) {
+		if m.isRepoPurged(p.Draft.Scope.RepositoryID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(p.Draft.Scope.WorktreeID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(p.Draft.Scope.TaskID) || m.isTaskPurged(r.TaskID) {
 			m.purgedRevs[p.RevisionID] = true
+			if p.ProcedureID != "" {
+				purgedProcCandidates[p.ProcedureID] = true
+			}
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2852,6 +3140,12 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			m.report.Counts.ProceduresCurrent++
 		}
 	}
+	for pid := range purgedProcCandidates {
+		if !m.liveProcedures[pid] {
+			m.purgedObjects["procedure:"+pid] = true
+			m.purgedObjectIDs[pid] = true
+		}
+	}
 	for _, ev := range parsedPS {
 		if err := m.tx.UpsertProcedureStateEvent(ev); err != nil {
 			return fmt.Errorf("migrate: upsert procedure_state_event %s: %w", ev.StateEventID, err)
@@ -2882,10 +3176,17 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		if err := json.Unmarshal(rawVal, &u); err != nil {
 			return fmt.Errorf("migrate: parse procedure_usage %q: %w", r.RowID, err)
 		}
-		if m.deletedRevs[u.ProcedureRevisionID] || !liveProcRevs[u.ProcedureRevisionID] ||
-			m.isRepoPurged(u.LocalContext.RepositoryID) || m.isWorktreePurged(u.LocalContext.WorktreeID) {
+		if m.deletedRevs[u.ProcedureRevisionID] || !liveProcRevs[u.ProcedureRevisionID] {
 			m.purgedRevs[u.UsageRevisionID] = true
 			m.report.Counts.FilteredDeletedObjects++
+			continue
+		}
+		if m.isRepoPurged(u.LocalContext.RepositoryID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(u.LocalContext.WorktreeID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.purgedTasks[u.TaskID] || m.isTaskPurged(r.TaskID) ||
+			m.purgedWorkstreams[u.WorkstreamID] || m.isWorkstreamPurged(r.WorkstreamID) {
+			m.purgedRevs[u.UsageRevisionID] = true
+			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
 		parsedPU = append(parsedPU, store.ProcedureUsage{
@@ -2979,9 +3280,14 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			repoID = neg.LocalContext.RepositoryID
 			wtID = neg.LocalContext.WorktreeID
 		}
-		if m.deletedRevs[neg.ProcedureRevisionID] || !liveProcRevs[neg.ProcedureRevisionID] ||
-			m.isRepoPurged(repoID) || m.isWorktreePurged(wtID) {
+		if m.deletedRevs[neg.ProcedureRevisionID] || !liveProcRevs[neg.ProcedureRevisionID] {
 			m.report.Counts.FilteredDeletedObjects++
+			continue
+		}
+		if m.isRepoPurged(repoID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(wtID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.purgedTasks[neg.TaskID] || m.isTaskPurged(r.TaskID) {
+			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
 		reviewStatus := "pending"
@@ -3020,6 +3326,8 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		return err
 	}
 	var parsedCM []store.CoreMembership
+	purgedCMCandidates := make(map[string]bool)
+	liveCMs := make(map[string]bool)
 	for _, r := range cmRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var cm struct {
@@ -3043,11 +3351,18 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
-		if m.isRepoPurged(cm.ScopeIdentity.ID) || m.purgedRevs[cm.AtomRevisionID] {
+		if m.isRepoPurged(cm.ScopeIdentity.ID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(cm.ScopeIdentity.ID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(cm.ScopeIdentity.ID) || m.isTaskPurged(r.TaskID) ||
+			m.purgedRevs[cm.AtomRevisionID] {
 			m.purgedRevs[cm.MembershipRevisionID] = true
+			if cm.CoreMembershipID != "" {
+				purgedCMCandidates[cm.CoreMembershipID] = true
+			}
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
+		liveCMs[cm.CoreMembershipID] = true
 		occ, ing := m.timesForSeq(r.Seq, 0)
 		parsedCM = append(parsedCM, store.CoreMembership{
 			MembershipRevisionID: cm.MembershipRevisionID,
@@ -3081,6 +3396,12 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		m.liveEntityIDs[cm.MembershipRevisionID] = true
 		m.liveEntityIDs[cm.CoreMembershipID] = true
 		m.report.Counts.CoreMemberships++
+	}
+	for cmid := range purgedCMCandidates {
+		if !liveCMs[cmid] {
+			m.purgedObjects["core_membership:"+cmid] = true
+			m.purgedObjectIDs[cmid] = true
+		}
 	}
 
 	// 3g. Support Contracts & Latest Validations
@@ -3132,7 +3453,8 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		if err := json.Unmarshal(rawVal, &sc); err != nil {
 			return fmt.Errorf("migrate: parse global_support_contract %q: %w", r.RowID, err)
 		}
-		if m.deletedRevs[sc.SuccessorRef] || m.deletedObjectIDs[sc.SuccessorRef] || m.purgedRevs[sc.SuccessorRef] {
+		if m.deletedRevs[sc.SuccessorRef] || m.deletedObjectIDs[sc.SuccessorRef] ||
+			m.purgedRevs[sc.SuccessorRef] || m.purgedObjectIDs[sc.SuccessorRef] {
 			m.purgedRevs[sc.SupportContractRevisionID] = true
 			m.report.Counts.FilteredDeletedObjects++
 			continue
@@ -3167,7 +3489,11 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		m.report.Counts.SupportContracts++
 	}
 
-	// 3h. Work Checkpoints (`object:work:work_checkpoint:*`)
+	return nil
+}
+
+func (m *migrator) migrateWorkCheckpoints() error {
+	// Work Checkpoints (`object:work:work_checkpoint:*`)
 	cpRows, err := m.queryPrefixRows("object:work:work_checkpoint:")
 	if err != nil {
 		return err
@@ -3175,12 +3501,18 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 	for _, r := range cpRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var cp struct {
-			EpisodeRevisionID string `json:"episode_revision_id"`
+			EpisodeID         *string `json:"episode_id"`
+			EpisodeRevisionID string  `json:"episode_revision_id"`
+			TaskID            *string `json:"task_id"`
+			WorkstreamID      *string `json:"workstream_id"`
 		}
 		if err := json.Unmarshal(rawVal, &cp); err != nil {
 			return fmt.Errorf("migrate: parse work_checkpoint %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(r.RepositoryID) {
+		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(cp.TaskID) || m.isTaskPurged(r.TaskID) ||
+			m.isWorkstreamPurged(cp.WorkstreamID) || m.isWorkstreamPurged(r.WorkstreamID) ||
+			m.isEpisodePurged(cp.EpisodeID) || m.purgedRevs[cp.EpisodeRevisionID] {
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -3198,12 +3530,6 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		}
 		m.report.Counts.WorkCheckpoints++
 	}
-
-	// 3i. Work Attempts, Artifacts, Result Evidence, Work Bindings
-	if err := m.migrateWorkAuxTables(); err != nil {
-		return err
-	}
-
 	return nil
 }
 
@@ -3218,20 +3544,26 @@ func (m *migrator) migrateWorkAuxTables() error {
 	for _, r := range attRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var a struct {
-			AttemptID            string  `json:"attempt_id"`
-			RevisionID           string  `json:"revision_id"`
-			TaskID               string  `json:"task_id"`
-			WorkstreamID         string  `json:"workstream_id"`
-			EpisodeID            *string `json:"episode_id"`
-			RepositoryID         *string `json:"repository_instance_id"`
-			WorktreeID           *string `json:"worktree_instance_id"`
-			ResumesFromAttemptID *string `json:"resumes_from_attempt_id"`
-			LifecycleStatus      string  `json:"lifecycle_status"`
+			AttemptID            string   `json:"attempt_id"`
+			RevisionID           string   `json:"revision_id"`
+			TaskID               string   `json:"task_id"`
+			WorkstreamID         string   `json:"workstream_id"`
+			EpisodeID            *string  `json:"episode_id"`
+			RepositoryID         *string  `json:"repository_instance_id"`
+			WorktreeID           *string  `json:"worktree_instance_id"`
+			WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
+			ResumesFromAttemptID *string  `json:"resumes_from_attempt_id"`
+			LifecycleStatus      string   `json:"lifecycle_status"`
 		}
 		if err := json.Unmarshal(rawVal, &a); err != nil {
 			return fmt.Errorf("migrate: parse attempt %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(a.RepositoryID) || m.isWorktreePurged(a.WorktreeID) {
+		if m.isRepoPurged(a.RepositoryID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(a.WorktreeID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.anyWorktreePurged(a.WorktreeInstanceIDs) ||
+			m.purgedTasks[a.TaskID] || m.isTaskPurged(r.TaskID) ||
+			m.purgedWorkstreams[a.WorkstreamID] || m.isWorkstreamPurged(r.WorkstreamID) ||
+			m.isEpisodePurged(a.EpisodeID) {
 			m.purgedRevs[a.RevisionID] = true
 			purgedAttemptIDs[a.AttemptID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
@@ -3287,12 +3619,31 @@ func (m *migrator) migrateWorkAuxTables() error {
 				PayloadStatus  string  `json:"payload_status"`
 				ContentBlobRef *string `json:"content_blob_ref"`
 				CreatedAtUS    int64   `json:"created_at_us"`
+				Scope          *struct {
+					Kind                 string  `json:"kind"`
+					RepositoryInstanceID *string `json:"repository_instance_id"`
+					RepositoryID         *string `json:"repository_id"`
+					WorktreeInstanceID   *string `json:"worktree_instance_id"`
+					WorktreeID           *string `json:"worktree_id"`
+					TaskID               *string `json:"task_id"`
+				} `json:"scope"`
 			} `json:"revision"`
 		}
 		if err := json.Unmarshal(rawVal, &art); err != nil {
 			return fmt.Errorf("migrate: parse work_artifact %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) {
+		var scopeRepo, scopeWT, scopeTask *string
+		if art.Revision.Scope != nil {
+			scopeRepo = firstNonEmptyPtr(art.Revision.Scope.RepositoryInstanceID, art.Revision.Scope.RepositoryID)
+			scopeWT = firstNonEmptyPtr(art.Revision.Scope.WorktreeInstanceID, art.Revision.Scope.WorktreeID)
+			scopeTask = art.Revision.Scope.TaskID
+		}
+		repoID := firstNonEmptyPtr(r.RepositoryID, scopeRepo)
+		wtID := firstNonEmptyPtr(r.WorktreeID, scopeWT)
+		taskID := firstNonEmptyPtr(r.TaskID, scopeTask)
+		if m.isRepoPurged(r.RepositoryID) || m.isRepoPurged(scopeRepo) ||
+			m.isWorktreePurged(r.WorktreeID) || m.isWorktreePurged(scopeWT) ||
+			m.isTaskPurged(r.TaskID) || m.isTaskPurged(scopeTask) {
 			m.purgedRevs[art.Revision.RevisionID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
@@ -3302,9 +3653,9 @@ func (m *migrator) migrateWorkAuxTables() error {
 			WorkArtifactID: art.WorkArtifactID,
 			PayloadStatus:  art.Revision.PayloadStatus,
 			ContentBlobRef: art.Revision.ContentBlobRef,
-			RepositoryID:   r.RepositoryID,
-			WorktreeID:     r.WorktreeID,
-			TaskID:         r.TaskID,
+			RepositoryID:   repoID,
+			WorktreeID:     wtID,
+			TaskID:         taskID,
 			CreatedAtUS:    art.Revision.CreatedAtUS,
 			UpdatedSeq:     r.Seq,
 			PayloadJSON:    string(rawVal),
@@ -3348,7 +3699,9 @@ func (m *migrator) migrateWorkAuxTables() error {
 		if err := json.Unmarshal(rawVal, &res); err != nil {
 			return fmt.Errorf("migrate: parse result_evidence %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(r.RepositoryID) || (purgedAttemptIDs[res.AttemptID] && !m.liveEntityIDs[res.AttemptID]) {
+		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(r.TaskID) || m.isWorkstreamPurged(r.WorkstreamID) ||
+			(purgedAttemptIDs[res.AttemptID] && !m.liveEntityIDs[res.AttemptID]) {
 			m.purgedRevs[res.RevisionID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
@@ -3384,9 +3737,12 @@ func (m *migrator) migrateWorkAuxTables() error {
 	}
 
 	// Work Bindings (`object:work:work_binding:*`)
-	wbRows, err := m.queryPrefixRows("object:work:work_binding:")
-	if err != nil {
-		return err
+	wbRows := m.cachedWBRows
+	if wbRows == nil {
+		wbRows, err = m.queryPrefixRows("object:work:work_binding:")
+		if err != nil {
+			return err
+		}
 	}
 	var parsedWB []store.WorkBinding
 	for _, r := range wbRows {
@@ -3398,11 +3754,30 @@ func (m *migrator) migrateWorkAuxTables() error {
 			Generation            int64   `json:"revision_generation"`
 			AssignmentStatus      string  `json:"assignment_status"`
 			RecordedAtUS          int64   `json:"recorded_at_us"`
+			PrimaryBinding        *struct {
+				TaskID       *string `json:"task_id"`
+				WorkstreamID *string `json:"workstream_id"`
+				EpisodeID    *string `json:"episode_id"`
+				AttemptID    *string `json:"attempt_id"`
+			} `json:"primary_binding"`
 		}
 		if err := json.Unmarshal(rawVal, &wb); err != nil {
 			return fmt.Errorf("migrate: parse work_binding %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) {
+		var pbTask, pbWS, pbEp, pbAtt *string
+		if wb.PrimaryBinding != nil {
+			pbTask = wb.PrimaryBinding.TaskID
+			pbWS = wb.PrimaryBinding.WorkstreamID
+			pbEp = wb.PrimaryBinding.EpisodeID
+			pbAtt = wb.PrimaryBinding.AttemptID
+		}
+		primaryTaskID := firstNonEmptyPtr(r.TaskID, pbTask)
+		primaryWSID := firstNonEmptyPtr(r.WorkstreamID, pbWS)
+		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(r.TaskID) || m.isTaskPurged(pbTask) ||
+			m.isWorkstreamPurged(r.WorkstreamID) || m.isWorkstreamPurged(pbWS) ||
+			m.isEpisodePurged(pbEp) ||
+			(pbAtt != nil && purgedAttemptIDs[*pbAtt] && !m.liveEntityIDs[*pbAtt]) {
 			if wb.WorkBindingRevisionID != "" {
 				m.purgedRevs[wb.WorkBindingRevisionID] = true
 			}
@@ -3431,8 +3806,8 @@ func (m *migrator) migrateWorkAuxTables() error {
 			RevisionID:          wb.WorkBindingRevisionID,
 			Generation:          gen,
 			PredecessorRecordID: wb.PredecessorID,
-			PrimaryTaskID:       r.TaskID,
-			PrimaryWorkstreamID: r.WorkstreamID,
+			PrimaryTaskID:       primaryTaskID,
+			PrimaryWorkstreamID: primaryWSID,
 			RepositoryID:        r.RepositoryID,
 			WorktreeID:          r.WorktreeID,
 			ResolutionState:     resState,
@@ -3480,6 +3855,7 @@ func (m *migrator) migrateProposals() error {
 	}
 
 	var parsed []convertedProposalRow
+	purgedPropCandidates := make(map[string]bool)
 	for _, r := range propRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		conv, err := convertLegacyProposal(rawVal)
@@ -3488,7 +3864,7 @@ func (m *migrator) migrateProposals() error {
 		}
 		p := conv.Proposal
 
-		// Anti-resurrection check against tombstones and purged repositories.
+		// Anti-resurrection check against tombstones and purged repositories/tasks.
 		var targetIDPtr *string
 		if p.TargetID != nil {
 			s := p.TargetID.String()
@@ -3498,27 +3874,38 @@ func (m *migrator) migrateProposals() error {
 				m.report.Counts.FilteredDeletedObjects++
 				continue
 			}
+			if m.purgedObjects[string(p.TargetKind)+":"+s] {
+				m.purgedRevs[p.ProposalRevisionID.String()] = true
+				purgedPropCandidates[p.ProposalID.String()] = true
+				m.report.Counts.FilteredPurgedRepoRows++
+				continue
+			}
 		}
 		var baseRevPtr *string
 		if p.BaseRevisionID != nil {
 			s := p.BaseRevisionID.String()
 			baseRevPtr = &s
-			if m.deletedRevs[s] || m.purgedRevs[s] {
+			if m.deletedRevs[s] {
 				m.purgedRevs[p.ProposalRevisionID.String()] = true
 				m.report.Counts.FilteredDeletedObjects++
 				continue
 			}
+			if m.purgedRevs[s] {
+				m.purgedRevs[p.ProposalRevisionID.String()] = true
+				purgedPropCandidates[p.ProposalID.String()] = true
+				m.report.Counts.FilteredPurgedRepoRows++
+				continue
+			}
 		}
-		repoID := conv.RepositoryID
-		if repoID == nil {
-			repoID = r.RepositoryID
-		}
-		wtID := conv.WorktreeID
-		if wtID == nil {
-			wtID = r.WorktreeID
-		}
-		if m.isRepoPurged(repoID) || m.isWorktreePurged(wtID) {
+		repoID := firstNonEmptyPtr(conv.RepositoryID, r.RepositoryID)
+		wtID := firstNonEmptyPtr(conv.WorktreeID, r.WorktreeID)
+		taskID := firstNonEmptyPtr(conv.TaskID, r.TaskID)
+		if m.isRepoPurged(conv.RepositoryID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(conv.WorktreeID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(conv.TaskID) || m.isTaskPurged(r.TaskID) ||
+			m.proposalPayloadHasPurgedScope(&p) {
 			m.purgedRevs[p.ProposalRevisionID.String()] = true
+			purgedPropCandidates[p.ProposalID.String()] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -3545,7 +3932,7 @@ func (m *migrator) migrateProposals() error {
 			ScopeKind:           conv.ScopeKind,
 			RepositoryID:        repoID,
 			WorktreeID:          wtID,
-			TaskID:              conv.TaskID,
+			TaskID:              taskID,
 			CreatedAtUS:         p.CreatedAtUS,
 			OccurredAtUS:        occ,
 			IngestedAtUS:        ing,
@@ -3602,6 +3989,11 @@ func (m *migrator) migrateProposals() error {
 			}
 		}
 	}
+	for pid := range purgedPropCandidates {
+		if !m.liveProposals[pid] {
+			m.purgedObjectIDs[pid] = true
+		}
+	}
 	return nil
 }
 
@@ -3620,6 +4012,7 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 		sessionIDs []string
 	}
 	var parsedEps []epEntry
+	purgedEpCandidates := make(map[string]bool)
 	for _, r := range epRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var ep struct {
@@ -3629,6 +4022,7 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			WorkstreamID      string   `json:"workstream_id"`
 			RepositoryID      *string  `json:"repository_instance_id"`
 			WorktreeID        *string  `json:"worktree_instance_id"`
+			WorktreeIDs       []string `json:"worktree_instance_ids"`
 			LifecycleStatus   string   `json:"lifecycle_status"`
 			BoundaryStatus    string   `json:"boundary_status"`
 			SourceWatermark   int64    `json:"source_watermark"`
@@ -3652,8 +4046,15 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 		if err := json.Unmarshal(rawVal, &ep); err != nil {
 			return fmt.Errorf("migrate: parse work_episode %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(ep.RepositoryID) || m.isWorktreePurged(ep.WorktreeID) {
+		if m.isRepoPurged(ep.RepositoryID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(ep.WorktreeID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.anyWorktreePurged(ep.WorktreeIDs) ||
+			m.purgedTasks[ep.TaskID] || m.isTaskPurged(r.TaskID) ||
+			m.purgedWorkstreams[ep.WorkstreamID] || m.isWorkstreamPurged(r.WorkstreamID) {
 			m.purgedRevs[ep.RevisionID] = true
+			if ep.EpisodeID != "" {
+				purgedEpCandidates[ep.EpisodeID] = true
+			}
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -3730,6 +4131,19 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			}
 		}
 	}
+	for epID := range purgedEpCandidates {
+		if !m.liveEntityIDs[epID] {
+			m.purgedEpisodes[epID] = true
+		}
+	}
+
+	// 5a-bis. Work Checkpoints & Work Aux Tables (after work_episodes so purgedEpisodes is ready)
+	if err := m.migrateWorkCheckpoints(); err != nil {
+		return err
+	}
+	if err := m.migrateWorkAuxTables(); err != nil {
+		return err
+	}
 
 	// 5b. Semantic Digests (`object:work:semantic_digest:*`)
 	digRows, err := m.queryPrefixRows("object:work:semantic_digest:")
@@ -3743,7 +4157,9 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			EpisodeID        *string  `json:"episode_id"`
 			TaskID           *string  `json:"task_id"`
 			RepositoryID     *string  `json:"repository_id"`
+			RepositoryInstID *string  `json:"repository_instance_id"`
 			WorktreeID       *string  `json:"worktree_id"`
+			WorktreeInstID   *string  `json:"worktree_instance_id"`
 			FromWatermark    int64    `json:"from_watermark"`
 			ToWatermark      int64    `json:"to_watermark"`
 			Trigger          string   `json:"trigger"`
@@ -3751,7 +4167,8 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			CreatedAtUS      int64    `json:"created_at_us"`
 			SelectedRefs     []string `json:"selected_direct_refs"`
 			SourceTarget     *struct {
-				SourceInstanceID string `json:"source_instance_id"`
+				SourceInstanceID string  `json:"source_instance_id"`
+				RepositoryID     *string `json:"repository_id"`
 			} `json:"source_target"`
 			Application struct {
 				KeyInsight    *string          `json:"key_insight"`
@@ -3767,7 +4184,21 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 		if err := json.Unmarshal(rawVal, &d); err != nil {
 			return fmt.Errorf("migrate: parse semantic_digest %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(d.RepositoryID) || m.isWorktreePurged(d.WorktreeID) {
+		var srcRepoID *string
+		if d.SourceTarget != nil {
+			srcRepoID = d.SourceTarget.RepositoryID
+		}
+		repoID := firstNonEmptyPtr(d.RepositoryID, d.RepositoryInstID, srcRepoID, r.RepositoryID)
+		wtID := firstNonEmptyPtr(d.WorktreeID, d.WorktreeInstID, r.WorktreeID)
+		taskID := firstNonEmptyPtr(d.TaskID, r.TaskID)
+		if m.isRepoPurged(d.RepositoryID) || m.isRepoPurged(d.RepositoryInstID) ||
+			m.isRepoPurged(srcRepoID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(d.WorktreeID) || m.isWorktreePurged(d.WorktreeInstID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(d.TaskID) || m.isTaskPurged(r.TaskID) ||
+			m.isEpisodePurged(d.EpisodeID) {
+			if d.SemanticDigestID != "" {
+				m.purgedRevs[d.SemanticDigestID] = true
+			}
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -3784,9 +4215,9 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			TriggerKind:      d.Trigger,
 			FromWatermark:    d.FromWatermark,
 			ToWatermark:      d.ToWatermark,
-			RepositoryID:     d.RepositoryID,
-			WorktreeID:       d.WorktreeID,
-			TaskID:           d.TaskID,
+			RepositoryID:     repoID,
+			WorktreeID:       wtID,
+			TaskID:           taskID,
 			CreatedAtUS:      d.CreatedAtUS,
 			OccurredAtUS:     occ,
 			IngestedAtUS:     ing,
@@ -3835,6 +4266,9 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			CreatedAtUS       int64           `json:"created_at_us"`
 			QuotaUsage        json.RawMessage `json:"quota_usage"`
 			Usage             json.RawMessage `json:"usage"`
+			SourceTarget      *struct {
+				RepositoryID *string `json:"repository_id"`
+			} `json:"source_target"`
 		}
 		if err := json.Unmarshal(rawVal, &run); err != nil {
 			return fmt.Errorf("migrate: parse semantic_derivation_run %q: %w", r.RowID, err)
@@ -3843,7 +4277,11 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			m.report.Counts.SkippedFailedDerivationRuns++
 			continue
 		}
-		if m.isRepoPurged(r.RepositoryID) || (run.EpisodeRevisionID != nil && m.purgedRevs[*run.EpisodeRevisionID]) {
+		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(r.TaskID) || m.isWorkstreamPurged(r.WorkstreamID) ||
+			m.isEpisodePurged(run.EpisodeID) ||
+			(run.SourceTarget != nil && m.isRepoPurged(run.SourceTarget.RepositoryID)) ||
+			(run.EpisodeRevisionID != nil && m.purgedRevs[*run.EpisodeRevisionID]) {
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -3922,7 +4360,9 @@ func (m *migrator) migrateRecallAndJobsAndConfig() error {
 		}
 		if tr.SourceRevisionID == "" || m.deletedRevs[tr.SourceRevisionID] || m.purgedRevs[tr.SourceRevisionID] ||
 			(m.useJournalFallback && m.nonCurrentAtomRevs[tr.SourceRevisionID]) ||
-			m.isRepoPurged(tr.RepositoryID) || m.isWorktreePurged(tr.WorktreeID) {
+			m.isRepoPurged(tr.RepositoryID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(tr.WorktreeID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(tr.TaskID) || m.isTaskPurged(r.TaskID) {
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
@@ -3975,7 +4415,11 @@ func (m *migrator) migrateRecallAndJobsAndConfig() error {
 			return fmt.Errorf("migrate: parse recall_need %q: %w", r.RowID, err)
 		}
 		if n.RecallNeedID == "" || m.deletedRevs[n.RevisionID] || m.purgedRevs[n.RevisionID] ||
-			m.purgedRevs[n.EpisodeRevisionID] || m.isRepoPurged(n.RepositoryID) || m.isWorktreePurged(n.WorktreeID) {
+			m.purgedRevs[n.EpisodeRevisionID] ||
+			m.isRepoPurged(n.RepositoryID) || m.isRepoPurged(r.RepositoryID) ||
+			m.isWorktreePurged(n.WorktreeID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.purgedTasks[n.TaskID] || m.isTaskPurged(r.TaskID) ||
+			m.purgedWorkstreams[n.WorkstreamID] || m.isWorkstreamPurged(r.WorkstreamID) {
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
@@ -4083,7 +4527,9 @@ func (m *migrator) migrateRecallAndJobsAndConfig() error {
 		if j.Kind == "phase_refinement_v1" || j.Kind == "procedure_review_v1" || j.Kind == "objects_projection" {
 			continue
 		}
-		if m.isRepoPurged(r.RepositoryID) {
+		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) ||
+			m.isTaskPurged(r.TaskID) || m.isWorkstreamPurged(r.WorkstreamID) ||
+			m.isPurgedOrDeletedRelationEndpoint(j.TargetRevision) {
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -4171,9 +4617,8 @@ func (m *migrator) migrateRelations() error {
 		if err != nil {
 			return fmt.Errorf("migrate: decode relation_rows seq: %w", err)
 		}
-		// Skip edges touching deleted objects/revisions or purged repos/worktrees/revisions.
-		if m.deletedObjectIDs[srcID] || m.deletedRevs[srcID] || m.purgedRepos[srcID] || m.purgedWorktrees[srcID] || m.purgedRevs[srcID] ||
-			m.deletedObjectIDs[tgtID] || m.deletedRevs[tgtID] || m.purgedRepos[tgtID] || m.purgedWorktrees[tgtID] || m.purgedRevs[tgtID] {
+		// Skip edges touching deleted objects/revisions or purged repos/worktrees/tasks/workstreams/episodes/revisions.
+		if m.isPurgedOrDeletedRelationEndpoint(srcID) || m.isPurgedOrDeletedRelationEndpoint(tgtID) {
 			continue
 		}
 		// Skip edges whose source/target is a skipped entity (e.g., purged repo episode/task/workstream).
@@ -4488,7 +4933,11 @@ func (m *migrator) insertMigratedSourceRecord(recRow, obsRow, surfRow *legacyObj
 	if err := json.Unmarshal(recVal, &rec); err != nil {
 		return fmt.Errorf("migrate: parse source_receipt %q: %w", recRow.RowID, err)
 	}
-	if m.isRepoPurged(rec.RepositoryID) || m.isWorktreePurged(rec.WorktreeID) {
+	if m.isRepoPurged(rec.RepositoryID) || m.isRepoPurged(recRow.RepositoryID) || m.isRepoPurged(obsRow.RepositoryID) ||
+		m.isWorktreePurged(rec.WorktreeID) || m.isWorktreePurged(recRow.WorktreeID) || m.isWorktreePurged(obsRow.WorktreeID) ||
+		m.isTaskPurged(rec.TaskID) || m.isTaskPurged(recRow.TaskID) || m.isTaskPurged(obsRow.TaskID) ||
+		(surfRow != nil && (m.isRepoPurged(surfRow.RepositoryID) ||
+			m.isWorktreePurged(surfRow.WorktreeID) || m.isTaskPurged(surfRow.TaskID))) {
 		m.report.Counts.FilteredPurgedRepoRows++
 		return nil
 	}
