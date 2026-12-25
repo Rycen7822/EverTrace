@@ -483,38 +483,77 @@ func (p *procedureRouterAdapter) BridgeFromDigests(
 	if p == nil || rx == nil || limit <= 0 || len(digestRefs) == 0 {
 		return nil, nil
 	}
-	q := `SELECT revision_id, repository_id, publication_state, payload_json FROM procedures WHERE is_current = 1 AND publication_state = 'active_stable'`
-	if p.includeProbationary {
-		q = `SELECT revision_id, repository_id, publication_state, payload_json FROM procedures WHERE is_current = 1 AND publication_state IN ('active_stable', 'active_probationary')`
+	// Fail closed when caller supplies an explicit empty authorization set.
+	if authRevs != nil && len(authRevs) == 0 {
+		return nil, nil
 	}
+	pubClause := `p.publication_state = 'active_stable'`
+	if p.includeProbationary {
+		pubClause = `p.publication_state IN ('active_stable', 'active_probationary')`
+	}
+	q := `SELECT p.revision_id, p.procedure_id, p.repository_id, p.worktree_id, ` +
+		`p.publication_state, p.payload_json
+		FROM procedures p
+		WHERE p.is_current = 1
+		  AND ` + pubClause + `
+		  AND NOT EXISTS (
+			SELECT 1 FROM memory_vitality mv
+			WHERE mv.object_kind = 'procedure' AND mv.object_id = p.procedure_id AND mv.state = 'dormant'
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM object_deletions od
+			WHERE od.target_kind = 'procedure' AND od.target_id = p.procedure_id
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM suppression_hashes sh
+			WHERE (sh.target_kind = 'procedure' AND sh.target_id = p.procedure_id)
+			   OR sh.ref_hash = p.procedure_id
+			   OR sh.ref_hash = p.revision_id
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM search_docs sd
+			WHERE (sd.candidate_id = p.revision_id OR sd.source_ref = p.procedure_id)
+			  AND sd.suppression_ref_hash IS NOT NULL
+			  AND EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = sd.suppression_ref_hash)
+		  )`
 	stmt, _, err := rx.Conn().Prepare(q)
 	if err != nil {
 		return nil, err
 	}
 	type rawProc struct {
 		revID  string
+		procID string
 		repoID *string
+		wtID   *string
 		pub    model.ProcedurePublicationState
 		rev    model.ProcedureRevision
 	}
 	var rows []rawProc
-	var repoIDs []model.RepositoryID
 	for stmt.Step() {
 		revID := stmt.ColumnText(0)
-		var repoPtr *string
-		if stmt.ColumnType(1) != sqlite3.NULL {
-			s := stmt.ColumnText(1)
-			repoPtr = &s
-			if rid, pErr := model.ParseRepositoryID(s); pErr == nil {
-				repoIDs = append(repoIDs, rid)
+		if authRevs != nil {
+			if _, ok := authRevs[revID]; !ok {
+				continue
 			}
 		}
-		pub := model.ProcedurePublicationState(stmt.ColumnText(2))
+		procID := stmt.ColumnText(1)
+		var repoPtr, wtPtr *string
+		if stmt.ColumnType(2) != sqlite3.NULL {
+			s := stmt.ColumnText(2)
+			repoPtr = &s
+		}
+		if stmt.ColumnType(3) != sqlite3.NULL {
+			s := stmt.ColumnText(3)
+			wtPtr = &s
+		}
+		pub := model.ProcedurePublicationState(stmt.ColumnText(4))
 		var rev model.ProcedureRevision
-		if jErr := json.Unmarshal([]byte(stmt.ColumnText(3)), &rev); jErr != nil {
+		if jErr := json.Unmarshal([]byte(stmt.ColumnText(5)), &rev); jErr != nil {
 			continue
 		}
-		rows = append(rows, rawProc{revID: revID, repoID: repoPtr, pub: pub, rev: rev})
+		rows = append(rows, rawProc{
+			revID: revID, procID: procID, repoID: repoPtr, wtID: wtPtr, pub: pub, rev: rev,
+		})
 	}
 	stepErr := stmt.Err()
 	stmt.Close()
@@ -525,30 +564,41 @@ func (p *procedureRouterAdapter) BridgeFromDigests(
 		return nil, nil
 	}
 
-	var blockedRepos map[model.RepositoryID]struct{}
-	if p.auth != nil && len(repoIDs) > 0 {
-		blockedRepos, err = p.auth.BlockedRepositories(ctx, rx, repoIDs)
-		if err != nil {
-			return nil, err
+	var fallbackRepo *model.RepositoryID
+	if p.fallbackWorktreeID != nil {
+		if wt, wErr := rx.GetCurrentWorktree(p.fallbackWorktreeID.String()); wErr == nil {
+			if rid, pErr := model.ParseRepositoryID(wt.RepositoryID); pErr == nil {
+				fallbackRepo = &rid
+			}
 		}
 	}
 
-	effectiveAuth := authRevs
-	if len(effectiveAuth) == 0 {
-		effectiveAuth = make(map[string]struct{}, len(rows))
-	}
+	effectiveAuth := make(map[string]struct{}, len(rows))
 	cands := make([]procedure.BridgeCandidate, 0, len(rows))
 	for _, r := range rows {
-		if r.repoID != nil {
-			if rid, pErr := model.ParseRepositoryID(*r.repoID); pErr == nil {
-				if _, blk := blockedRepos[rid]; blk {
-					continue
-				}
+		effectiveRepo := r.repoID
+		if effectiveRepo == nil && r.wtID != nil && *r.wtID != "" {
+			wt, wErr := rx.GetCurrentWorktree(*r.wtID)
+			if wErr != nil {
+				continue
+			}
+			if wt.RepositoryID != "" {
+				ridStr := wt.RepositoryID
+				effectiveRepo = &ridStr
 			}
 		}
-		if len(authRevs) == 0 {
-			effectiveAuth[r.revID] = struct{}{}
+		if p.auth != nil {
+			ok, aErr := p.auth.AuthorizeObject(
+				ctx, rx, fallbackRepo, "procedure_revision", r.procID, r.revID, effectiveRepo,
+			)
+			if aErr != nil {
+				return nil, aErr
+			}
+			if !ok {
+				continue
+			}
 		}
+		effectiveAuth[r.revID] = struct{}{}
 		cands = append(cands, procedure.BridgeCandidate{
 			Revision:    r.rev,
 			Publication: r.pub,

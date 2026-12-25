@@ -2,10 +2,12 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 
+	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
 )
@@ -348,5 +350,101 @@ func TestServiceSearchFilterScopeContainmentAndBlockedRepoGate(t *testing.T) {
 			!slices.Contains(res.Warnings, "scope_unresolved") {
 			t.Fatalf("expected StatusScopeUnresolved for %s, got %+v", ws, res)
 		}
+	}
+}
+
+// TestServiceSearchDigestBridgeSkipsDormantAndSkipsWeakHits verifies that even when
+// a custom ProcedureRouter ignores authRevs, Service.Search filters dormant procedures
+// out of digest bridging and NEVER calls RecordWeakHits on them (R2-BUG-049 / #960).
+func TestServiceSearchDigestBridgeSkipsDormantAndSkipsWeakHits(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+	repoID := model.NewRepositoryID()
+	seedRepo(t, st, repoID, false, false)
+
+	rStr := repoID.String()
+	sdigID := "sdig:" + model.NewRevisionID().String()[4:]
+	procDormant := model.NewProcedureID()
+	revDormant := model.NewRevisionID()
+
+	draft := model.ProcedureDraft{
+		Scope:              model.RepositoryScope(repoID),
+		Title:              "Dormant Bridged Proc",
+		Summary:            "Should never leak or get weak hits",
+		Kind:               model.ProcedureKindWorkflow,
+		When:               model.ProcedureWhen{Stage: "implement"},
+		ConditionIRVersion: 1,
+		ApplicabilityExpr:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+		AvoidExpr:          model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+		CompletionExpr:     model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+		Actions:            model.ProcedureActions{Stages: codec.NonNilSlice[string]{"step 1"}},
+		Done: model.ProcedureDone{
+			Success: codec.NonNilSlice[string]{"ok"},
+			Abort:   codec.NonNilSlice[string]{"abort"},
+			Verify:  codec.NonNilSlice[string]{"verify"},
+		},
+		EvidenceRefs: codec.NonNilSlice[string]{sdigID},
+	}
+	revObj := model.ProcedureRevision{
+		ProcedureID: procDormant, RevisionID: revDormant, RevisionGeneration: 1,
+		Draft: draft, SourceWatermark: 1, CreatedAtUS: 1_000,
+	}
+	procJSON, _ := json.Marshal(revObj)
+
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertSemanticDigest(store.SemanticDigest{
+			SemanticDigestID: sdigID, Status: "current", TriggerKind: "episode_closed",
+			FromWatermark: 1, ToWatermark: 2, RepositoryID: &rStr,
+			CreatedAtUS: 1_000, OccurredAtUS: 1_000, IngestedAtUS: 1_000, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		sdDoc := makeSearchDoc(sdigID, "semantic_digest", "dormant_bridge_canary digest", &rStr, nil)
+		sdDoc.SourceRef = strPtr(sdigID)
+		if _, err := tx.UpsertSearchDoc(sdDoc); err != nil {
+			return err
+		}
+		return tx.UpsertProcedure(store.Procedure{
+			RevisionID: revDormant.String(), ProcedureID: procDormant.String(), IsCurrent: true,
+			ScopeKind: "repository", RepositoryID: &rStr, PublicationState: "active_stable",
+			Title: draft.Title, Summary: draft.Summary,
+			CreatedAtUS: 1_000, OccurredAtUS: 1_000, IngestedAtUS: 1_000, PayloadJSON: string(procJSON),
+		})
+	}); err != nil {
+		t.Fatalf("seed dormant bridge fixture: %v", err)
+	}
+
+	vit := &staticVitality{
+		snap: VitalityOverlaySnapshot{
+			DormantIDs: map[string]struct{}{procDormant.String(): {}},
+		},
+	}
+	// Stub router aggressively returns revDormant ignoring authRevs!
+	router := &stubProcedureRouter{
+		bridged:   []string{revDormant.String()},
+		untracked: []model.ProcedureRevision{revObj},
+	}
+	svc := &Service{
+		Store:            st,
+		Vitality:         vit,
+		VitalityRecorder: vit,
+		ProcedureRouter:  router,
+	}
+
+	res, err := svc.Search(ctx, SearchRequest{
+		RequestID: model.NewRequestID().String(),
+		Workspace: repoID.String(),
+		Input:     "dormant_bridge_canary",
+	})
+	if err != nil {
+		t.Fatalf("Search err: %v", err)
+	}
+	for _, it := range res.Items {
+		if it.Kind == "procedure_revision" || it.ObjectRef == procDormant.String() {
+			t.Fatalf("dormant bridged procedure leaked into search items: %+v", res.Items)
+		}
+	}
+	if len(vit.weakHits) != 0 {
+		t.Fatalf("RecordWeakHits must NOT be called for filtered dormant procedure: %v", vit.weakHits)
 	}
 }

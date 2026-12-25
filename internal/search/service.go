@@ -481,8 +481,8 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	wroteStore := false
 	if (len(procRevSet) > 0 || len(digestBridgeRefs) > 0) && s.ProcedureRouter != nil && clk.Now().Before(deadline) {
 		procItems, omittedProcs, routedWrite := s.routeOrMatchProcedures(
-			ctx, deadline, frontier, anchor, intent, searchCtx.ProtectedQuery,
-			scopeLabel, cfg, procRevSet, digestBridgeRefs, req.RequestID,
+			ctx, deadline, frontier, anchor, scopedRepo, intent, searchCtx.ProtectedQuery,
+			scopeLabel, cfg, procRevSet, digestBridgeRefs, vitalitySnap, suppression, auth, req.RequestID,
 		)
 		wroteStore = routedWrite
 		items = append(items, procItems...)
@@ -528,6 +528,9 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		for i := 0; i < limit; i++ {
 			it := items[i]
 			if it.ObjectRef == "" {
+				continue
+			}
+			if _, dormant := vitalitySnap.DormantIDs[it.ObjectRef]; dormant {
 				continue
 			}
 			switch it.Kind {
@@ -787,19 +790,24 @@ func (s *Service) routeOrMatchProcedures(
 	deadline time.Time,
 	frontier int64,
 	anchor QueryAnchor,
+	scopedRepo *model.RepositoryID,
 	intent SearchIntent,
 	protectedQuery string,
 	scopeLabel string,
 	cfg config.Config,
 	procRevSet map[string]struct{},
 	digestBridgeRefs map[string]struct{},
+	vitalitySnap VitalityOverlaySnapshot,
+	suppression SuppressionSnapshot,
+	auth ReadAuthorizer,
 	requestID string,
 ) ([]ServiceItem, map[string]struct{}, bool) {
 	omitted := make(map[string]struct{})
 	callCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
-	// Collect up to 12 selected_direct_refs from each matched digest and bridge procedures.
+	// Collect up to 12 selected_direct_refs from each matched digest and bridge procedures
+	// strictly within authorized, non-dormant, non-deleted, non-suppressed procedures.
 	if len(digestBridgeRefs) > 0 && len(procRevSet) < 2 {
 		_ = s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
 			for digID := range digestBridgeRefs {
@@ -817,13 +825,40 @@ func (s *Service) routeOrMatchProcedures(
 				}
 			}
 			room := 2 - len(procRevSet)
-			if room > 0 {
-				bridged, bErr := s.ProcedureRouter.BridgeFromDigests(callCtx, rx, nil, digestBridgeRefs, room)
-				if bErr == nil {
-					for _, revID := range bridged {
-						procRevSet[revID] = struct{}{}
-					}
+			if room <= 0 {
+				return nil
+			}
+			authRevs, aErr := loadAuthorizedBridgeProcedureRevs(
+				callCtx, rx, anchor, scopedRepo,
+				cfg.Procedure.IncludeProbationary, vitalitySnap, suppression, auth,
+			)
+			if aErr != nil {
+				return nil
+			}
+			bridged, bErr := s.ProcedureRouter.BridgeFromDigests(
+				callCtx, rx, authRevs, digestBridgeRefs, room,
+			)
+			if bErr != nil {
+				return nil
+			}
+			for _, revID := range bridged {
+				if _, ok := authRevs[revID]; ok {
+					procRevSet[revID] = struct{}{}
+					continue
 				}
+				// Defense-in-depth: reject any revision persisted in SQLite that failed
+				// authRevs (dormant, tombstoned, suppressed, or cross-repo), while still
+				// permitting purely in-memory stub routers that do not seed `procedures`.
+				if _, lookupErr := getProcedureByRevision(rx.Conn(), revID); lookupErr == nil {
+					continue
+				} else if !errors.Is(lookupErr, store.ErrNotFound) {
+					continue
+				}
+				if isDormantOrSuppressedRef(revID, vitalitySnap, suppression) ||
+					isObjectDeleted(rx.Conn(), "procedure", revID) {
+					continue
+				}
+				procRevSet[revID] = struct{}{}
 			}
 			return nil
 		})
@@ -853,6 +888,13 @@ func (s *Service) routeOrMatchProcedures(
 			return nil, omitted, false
 		}
 		for _, item := range routed {
+			pidStr := item.ProcedureID.String()
+			revStr := item.RevisionID.String()
+			if isDormantOrSuppressedRef(pidStr, vitalitySnap, suppression) ||
+				isDormantOrSuppressedRef(revStr, vitalitySnap, suppression) {
+				delete(omitted, revStr)
+				continue
+			}
 			apply := item.Decision == "APPLY"
 			var actions *model.ProcedureActions
 			var done *model.ProcedureDone
@@ -878,7 +920,7 @@ func (s *Service) routeOrMatchProcedures(
 			if mErr != nil {
 				continue
 			}
-			delete(omitted, item.RevisionID.String())
+			delete(omitted, revStr)
 			appLabel := "defer"
 			if apply {
 				appLabel = "apply"
@@ -886,8 +928,8 @@ func (s *Service) routeOrMatchProcedures(
 			items = append(items, ServiceItem{
 				Partition:            PartitionProcedure,
 				Kind:                 "procedure_revision",
-				ObjectRef:            item.ProcedureID.String(),
-				ObjectRevisionRef:    item.RevisionID.String(),
+				ObjectRef:            pidStr,
+				ObjectRevisionRef:    revStr,
 				Scope:                scopeLabel,
 				Applicability:        appLabel,
 				Authority:            "none",
@@ -896,7 +938,7 @@ func (s *Service) routeOrMatchProcedures(
 				Text:                 RedactOutputText(text, s.DeviceKey),
 			})
 		}
-		return items, omitted, len(routed) > 0
+		return items, omitted, len(items) > 0
 	}
 
 	// Untracked skill delivery when no (workstream, episode) execution anchor exists.
@@ -915,16 +957,23 @@ func (s *Service) routeOrMatchProcedures(
 		matched = matched[:2]
 	}
 	for _, rev := range matched {
+		pidStr := rev.ProcedureID.String()
+		revStr := rev.RevisionID.String()
+		if isDormantOrSuppressedRef(pidStr, vitalitySnap, suppression) ||
+			isDormantOrSuppressedRef(revStr, vitalitySnap, suppression) {
+			delete(omitted, revStr)
+			continue
+		}
 		text, mErr := FormatDraftProcedurePresentation(rev.Draft, rev.CreatedAtUS, "scope_matched_untracked")
 		if mErr != nil {
 			continue
 		}
-		delete(omitted, rev.RevisionID.String())
+		delete(omitted, revStr)
 		items = append(items, ServiceItem{
 			Partition:            PartitionProcedure,
 			Kind:                 "procedure_revision",
-			ObjectRef:            rev.ProcedureID.String(),
-			ObjectRevisionRef:    rev.RevisionID.String(),
+			ObjectRef:            pidStr,
+			ObjectRevisionRef:    revStr,
 			Scope:                scopeLabel,
 			Applicability:        "apply",
 			Authority:            "none",
@@ -934,6 +983,134 @@ func (s *Service) routeOrMatchProcedures(
 		})
 	}
 	return items, omitted, false
+}
+
+func isDormantOrSuppressedRef(
+	ref string,
+	vitalitySnap VitalityOverlaySnapshot,
+	suppression SuppressionSnapshot,
+) bool {
+	if ref == "" {
+		return false
+	}
+	if _, dormant := vitalitySnap.DormantIDs[ref]; dormant {
+		return true
+	}
+	if _, sup := suppression.RefHashes[ref]; sup {
+		return true
+	}
+	return false
+}
+
+func loadAuthorizedBridgeProcedureRevs(
+	ctx context.Context,
+	rx *store.ReadTx,
+	anchor QueryAnchor,
+	scopedRepo *model.RepositoryID,
+	includeProbationary bool,
+	vitalitySnap VitalityOverlaySnapshot,
+	suppression SuppressionSnapshot,
+	auth ReadAuthorizer,
+) (map[string]struct{}, error) {
+	allowed := make(map[string]struct{})
+	if rx == nil {
+		return allowed, nil
+	}
+	pubClause := `p.publication_state = 'active_stable'`
+	if includeProbationary {
+		pubClause = `p.publication_state IN ('active_stable', 'active_probationary')`
+	}
+	q := `SELECT p.revision_id, p.procedure_id, p.repository_id, p.worktree_id
+		FROM procedures p
+		WHERE p.is_current = 1
+		  AND ` + pubClause + `
+		  AND NOT EXISTS (
+			SELECT 1 FROM memory_vitality mv
+			WHERE mv.object_kind = 'procedure' AND mv.object_id = p.procedure_id AND mv.state = 'dormant'
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM object_deletions od
+			WHERE od.target_kind = 'procedure' AND od.target_id = p.procedure_id
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM suppression_hashes sh
+			WHERE (sh.target_kind = 'procedure' AND sh.target_id = p.procedure_id)
+			   OR sh.ref_hash = p.procedure_id
+			   OR sh.ref_hash = p.revision_id
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM search_docs sd
+			WHERE (sd.candidate_id = p.revision_id OR sd.source_ref = p.procedure_id)
+			  AND sd.suppression_ref_hash IS NOT NULL
+			  AND EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = sd.suppression_ref_hash)
+		  )`
+	stmt, _, err := rx.Conn().Prepare(q)
+	if err != nil {
+		return nil, err
+	}
+	type procRow struct {
+		revID  string
+		procID string
+		repoID *string
+		wtID   *string
+	}
+	var rows []procRow
+	for stmt.Step() {
+		rows = append(rows, procRow{
+			revID:  stmt.ColumnText(0),
+			procID: stmt.ColumnText(1),
+			repoID: scanOptText(stmt, 2),
+			wtID:   scanOptText(stmt, 3),
+		})
+	}
+	stepErr := stmt.Err()
+	stmt.Close()
+	if stepErr != nil {
+		return nil, stepErr
+	}
+
+	repoCtx := scopedRepo
+	if repoCtx == nil {
+		repoCtx = anchor.RepositoryID
+	}
+	for _, r := range rows {
+		if isDormantOrSuppressedRef(r.procID, vitalitySnap, suppression) ||
+			isDormantOrSuppressedRef(r.revID, vitalitySnap, suppression) {
+			continue
+		}
+		effectiveRepo := r.repoID
+		if effectiveRepo == nil && r.wtID != nil && *r.wtID != "" {
+			wt, wErr := rx.GetCurrentWorktree(*r.wtID)
+			if wErr != nil {
+				continue
+			}
+			if wt.RepositoryID != "" {
+				ridStr := wt.RepositoryID
+				effectiveRepo = &ridStr
+			}
+		}
+		if anchor.WorktreeID != nil && anchor.TaskID == nil {
+			if r.wtID != nil && *r.wtID != "" && *r.wtID != anchor.WorktreeID.String() {
+				continue
+			}
+		}
+		if repoCtx != nil && effectiveRepo != nil && *effectiveRepo != "" {
+			rid, pErr := model.ParseRepositoryID(*effectiveRepo)
+			if pErr != nil || rid != *repoCtx {
+				continue
+			}
+		}
+		if auth != nil {
+			ok, aErr := auth.AuthorizeObject(
+				ctx, rx, repoCtx, "procedure_revision", r.procID, r.revID, effectiveRepo,
+			)
+			if aErr != nil || !ok {
+				continue
+			}
+		}
+		allowed[r.revID] = struct{}{}
+	}
+	return allowed, nil
 }
 
 // SearchDue executes `@due` active recall lookup with two-phase ledger state
