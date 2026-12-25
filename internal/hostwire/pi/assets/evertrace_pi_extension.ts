@@ -34,14 +34,16 @@ function truncateUtf8(text: string, maxBytes: number): string {
 }
 function serializeBoundedToolInput(value: unknown, maxBytes: number, fileTool = false): string {
   try {
-    let safe = value === undefined ? {} : value;
+    let safe = value === undefined ? {} : value, inv: Record<string, string | null> | null = null;
     if (fileTool && safe && typeof safe === "object" && !Array.isArray(safe)) {
-      const src = safe as Record<string, unknown>, out: Record<string, string> = {};
-      for (const k of ["path", "Path", "file_path", "target_path"]) if (typeof src[k] === "string" && src[k]) out[k] = src[k] as string;
-      if (Object.keys(out).length > 0) safe = out;
+      const src = safe as Record<string, unknown>, out: Record<string, string | null> = {}; let valid = false;
+      for (const k of ["path", "Path", "file_path", "target_path"]) if (Object.prototype.hasOwnProperty.call(src, k)) {
+        const v = src[k]; out[k] = typeof v === "string" && v ? (valid = true, v) : null;
+      }
+      if (valid) safe = out; else if (Object.keys(out).length > 0) inv = out;
     }
     const serialized = JSON.stringify(safe);
-    if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") <= maxBytes) return serialized;
+    if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") <= maxBytes) return inv ? JSON.stringify(inv) : serialized;
     return JSON.stringify({ _truncated: true, preview: truncateUtf8(serialized ?? "", Math.max(0, maxBytes - 128)) });
   } catch { return '{"_truncated":true}'; }
 }

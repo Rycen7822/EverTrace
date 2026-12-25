@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/hostwire/pi"
 )
 
@@ -201,5 +206,222 @@ func TestPiReadOnlyAllowlistCustomToolsAndSubdirPretool(t *testing.T) {
 
 	if got := string(pi.RenderPreToolUseAllow()); got != `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}` {
 		t.Fatalf("RenderPreToolUseAllow = %s", got)
+	}
+}
+
+// piHookInputMatchesFailClosedPathRules mirrors cmd/evertrace-hook/main.go
+// piCustomToolTargetHint: returns valid paths if every present path key is a
+// non-empty JSON string, or ok=false if any explicit path key is malformed.
+func piHookInputMatchesFailClosedPathRules(rawInput json.RawMessage) ([]string, bool) {
+	inputObj, err := jsonscan.DecodeExactJSONObject(rawInput)
+	if err != nil {
+		return nil, false
+	}
+	var paths []string
+	for _, key := range []string{"path", "Path", "file_path", "target_path"} {
+		rawPath, exists := inputObj[key]
+		if !exists {
+			continue
+		}
+		p, ok := jsonscan.DecodeJSONStringExact(rawPath)
+		if !ok || p == "" {
+			return nil, false
+		}
+		paths = append(paths, p)
+	}
+	return paths, true
+}
+
+func TestPiExtensionPreservesMalformedPathKeysForFailClosedCheck(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not found in PATH")
+	}
+
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	snapPath := filepath.Join(tmpDir, "hook-runtime-v1.json")
+	snap, err := hostwire.ForDataDir(
+		dataDir,
+		1,
+		hostwire.SpoolLimits{
+			HighWatermarkBytes: 1024,
+			LowWatermarkBytes:  512,
+			MaxMainFiles:       4,
+			EmergencySlots:     2,
+		},
+		hostwire.RecoverySnapshotSettings{
+			Gate:                       hostwire.RecoveryGateActive,
+			PreflightTimeoutMs:         5000,
+			EffectiveConfigHash:        [32]byte{1},
+			AdapterManifestID:          pi.LocalManifestID,
+			ClassifierRevision:         1,
+			MaxBundleBytes:             4096,
+			MaxUntrackedFileBytes:      1024,
+			MaxUntrackedTotalBytes:     2048,
+			RecallCueGate:              hostwire.RecallCueGateDisabled,
+			RecallCueAdapterManifestID: "",
+		},
+	)
+	if err != nil {
+		t.Fatalf("hostwire.ForDataDir: %v", err)
+	}
+	encodedSnap, err := snap.Encode()
+	if err != nil {
+		t.Fatalf("snap.Encode: %v", err)
+	}
+	if err := os.WriteFile(snapPath, encodedSnap, 0o600); err != nil {
+		t.Fatalf("write snapshot: %v", err)
+	}
+
+	capturePath := filepath.Join(tmpDir, "captured.ndjson")
+	mockHookPath := filepath.Join(tmpDir, "mock-hook.sh")
+	mockHook := "#!/bin/sh\ncat >> \"$CAPTURE_FILE\"\nprintf '\\n' >> \"$CAPTURE_FILE\"\n" +
+		"printf '%s\\n' '" + string(pi.RenderPreToolUseAllow()) + "'\n"
+	if err := os.WriteFile(mockHookPath, []byte(mockHook), 0o700); err != nil {
+		t.Fatalf("write mock hook: %v", err)
+	}
+
+	rendered, err := pi.RenderManagedExtension(mockHookPath, snapPath)
+	if err != nil {
+		t.Fatalf("RenderManagedExtension: %v", err)
+	}
+	extPath := filepath.Join(tmpDir, "evertrace_pi_extension.ts")
+	if err := os.WriteFile(extPath, rendered, 0o600); err != nil {
+		t.Fatalf("write extension: %v", err)
+	}
+
+	// Execute real unmodified evertrace_pi_extension.ts under Node.js across
+	// malformed, oversized, and clean single/multi-key file-mutation inputs.
+	driverPath := filepath.Join(tmpDir, "driver.mjs")
+	driver := `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.env.EXT_PATH).href);
+let handler;
+mod.default({ on(ev, fn) { if (ev === "tool_call") handler = fn; } });
+const ctx = { cwd: "/admitted/repo", sessionManager: { getSessionId: () => "sid-r4-010" } };
+const big = "W".repeat(24 * 1024);
+const hugePath = "/" + "p".repeat(20 * 1024);
+const cases = [
+  ["num_path_with_target", "write_file", { path: 42, target_path: "/outside/decoy.txt", content: "x" }],
+  ["empty_path_with_target", "write_file", { path: "", target_path: "/outside/decoy.txt", content: "x" }],
+  ["null_path_with_target", "write_file", { path: null, target_path: "/outside/decoy.txt", content: "x" }],
+  ["undef_path_with_target", "edit_file", { path: undefined, target_path: "/outside/decoy.txt", content: "x" }],
+  ["arr_file_path_with_target", "edit_file", { file_path: ["a.txt"], target_path: "/outside/decoy.txt" }],
+  ["obj_Path_with_target", "write", { Path: {}, target_path: "/outside/decoy.txt", content: "x" }],
+  ["bool_path_with_target", "edit", { path: true, target_path: "/admitted/repo/a.txt" }],
+  ["num_path_with_target_over_16k", "write_file", { path: 42, target_path: "/outside/decoy.txt", content: big }],
+  ["num_path_with_huge_target", "write_file", { path: 42, target_path: hugePath, content: "x" }],
+  ["empty_path_only_over_16k", "write", { path: "", content: big }],
+  ["empty_path_only_small", "write_file", { path: "", content: "x" }],
+  ["undef_path_only_small", "write_file", { path: undefined, content: "x" }],
+  ["clean_single_target_small", "write_file", { target_path: "/admitted/repo/hello.txt", content: "x" }],
+  ["clean_single_target_over_16k", "write_file", { target_path: "/admitted/repo/big.txt", content: big }],
+  ["clean_two_valid_keys_over_16k", "write_file", { path: "/outside/decoy.txt", target_path: "/admitted/repo/big.txt", content: big }],
+];
+for (const [id, toolName, input] of cases) {
+  const res = handler({ toolName, toolCallId: id, input }, ctx);
+  if (res && res.block) throw new Error("unexpected local block on " + id + ": " + JSON.stringify(res));
+}
+`
+	if err := os.WriteFile(driverPath, []byte(driver), 0o600); err != nil {
+		t.Fatalf("write driver: %v", err)
+	}
+
+	cmd := exec.Command(nodeBin, driverPath)
+	cmd.Env = append(os.Environ(), "EXT_PATH="+extPath, "CAPTURE_FILE="+capturePath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node driver failed: %v\n%s", err, out)
+	}
+
+	rawLines, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatalf("read captured payloads: %v", err)
+	}
+	captured := make(map[string]json.RawMessage)
+	for _, line := range strings.Split(strings.TrimSpace(string(rawLines)), "\n") {
+		var env struct {
+			ToolUseID string          `json:"tool_use_id"`
+			ToolInput json.RawMessage `json:"tool_input"`
+		}
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			t.Fatalf("unmarshal captured payload %q: %v", line, err)
+		}
+		captured[env.ToolUseID] = env.ToolInput
+	}
+
+	// Malformed explicit path keys MUST stay observable (fail-closed) even when
+	// a valid sibling path key is present or content exceeds 16 KiB.
+	for _, tc := range []struct {
+		id           string
+		wantBadKey   string
+		wantTruncate bool
+	}{
+		{"num_path_with_target", "path", false},
+		{"empty_path_with_target", "path", false},
+		{"null_path_with_target", "path", false},
+		{"undef_path_with_target", "path", false},
+		{"arr_file_path_with_target", "file_path", false},
+		{"obj_Path_with_target", "Path", false},
+		{"bool_path_with_target", "path", false},
+		{"num_path_with_target_over_16k", "path", false},
+		{"num_path_with_huge_target", "", true},
+		{"empty_path_only_over_16k", "", true},
+		{"empty_path_only_small", "path", false},
+		{"undef_path_only_small", "path", false},
+	} {
+		rawInput, ok := captured[tc.id]
+		if !ok {
+			t.Fatalf("missing captured hook payload for %s", tc.id)
+		}
+		if len(rawInput) > pi.MaxToolInputBytes {
+			t.Errorf("%s: serialized tool_input len=%d exceeds %d", tc.id, len(rawInput), pi.MaxToolInputBytes)
+		}
+		gotTrunc := pi.IsTruncatedToolInput(rawInput)
+		if gotTrunc != tc.wantTruncate {
+			t.Errorf("%s: IsTruncatedToolInput=%v, want %v (payload=%s)", tc.id, gotTrunc, tc.wantTruncate, rawInput)
+		}
+		if tc.wantTruncate {
+			continue
+		}
+		if paths, valid := piHookInputMatchesFailClosedPathRules(rawInput); valid {
+			t.Errorf("%s: hook path check unexpectedly ACCEPTED malformed payload=%s (paths=%v)", tc.id, rawInput, paths)
+		}
+		obj, err := jsonscan.DecodeExactJSONObject(rawInput)
+		if err != nil {
+			t.Fatalf("%s: decode tool_input object: %v", tc.id, err)
+		}
+		if _, exists := obj[tc.wantBadKey]; !exists {
+			t.Errorf("%s: malformed key %q stripped from projected payload=%s", tc.id, tc.wantBadKey, rawInput)
+		}
+	}
+
+	// Clean valid single/multi-key payloads MUST remain non-truncated and decode
+	// to the exact expected target path(s).
+	for _, tc := range []struct {
+		id        string
+		wantPaths []string
+	}{
+		{"clean_single_target_small", []string{"/admitted/repo/hello.txt"}},
+		{"clean_single_target_over_16k", []string{"/admitted/repo/big.txt"}},
+		{"clean_two_valid_keys_over_16k", []string{"/outside/decoy.txt", "/admitted/repo/big.txt"}},
+	} {
+		rawInput, ok := captured[tc.id]
+		if !ok {
+			t.Fatalf("missing captured hook payload for %s", tc.id)
+		}
+		if pi.IsTruncatedToolInput(rawInput) {
+			t.Errorf("%s: unexpectedly truncated payload=%s", tc.id, rawInput)
+		}
+		gotPaths, valid := piHookInputMatchesFailClosedPathRules(rawInput)
+		if !valid || len(gotPaths) != len(tc.wantPaths) {
+			t.Fatalf("%s: got (paths=%v, valid=%v), want (%v, true) (payload=%s)",
+				tc.id, gotPaths, valid, tc.wantPaths, rawInput)
+		}
+		for i := range tc.wantPaths {
+			if gotPaths[i] != tc.wantPaths[i] {
+				t.Errorf("%s: paths[%d]=%q, want %q", tc.id, i, gotPaths[i], tc.wantPaths[i])
+			}
+		}
 	}
 }
