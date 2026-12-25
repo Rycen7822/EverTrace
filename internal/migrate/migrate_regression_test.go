@@ -1957,3 +1957,277 @@ func TestMigrateJournalFallbackFullReplayAllEventKinds(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestMigrateProcedureRollbackAndTerminalSearchLifecycle covers R2-BUG-051:
+//  1. Rolled-back procedures where rev1 (seq=10) is restored after rev2 (seq=20)
+//     was rolled back (rev2 -> rolled_back at seq=30, rev1 -> active_probationary
+//     at seq=31) must mark rev1 is_current=1 (search_docs: current/active) and
+//     rev2 is_current=0 with publication_state=rolled_back (historical/terminal).
+//  2. State events reconcile stale/empty object_rows.publication_state, and all-
+//     terminal procedures fall back to the highest state-event/creation seq.
+//  3. Both rolled_back and suspended procedures index search_docs.lifecycle=terminal
+//     while keeping search_docs == search_fts_docsize parity.
+func TestMigrateProcedureRollbackAndTerminalSearchLifecycle(t *testing.T) {
+	b := newLegacyDBBuilder(t, 8)
+	repoID := model.NewRepositoryID()
+	b.addObjectRow(legacyObjInsert{
+		RowID: "object:work:repository:" + repoID.String(), RowClass: "object",
+		ObjectFamily: strPtr("work"), ObjectKind: "repository",
+		ObjectID: strPtr(repoID.String()),
+		PayloadJSON: wrapEnvelope("repository_instance_recorded", map[string]any{
+			"repository_id": repoID.String(),
+			"identity": map[string]any{
+				"kind": "git_root", "canonical_root_path": "/repo/proc-rb",
+			},
+			"revision": 1, "created_at_us": 500, "updated_at_us": 500,
+		}),
+		Seq: 1, CodecTag: TagZstdDictV1,
+	})
+
+	addProc := func(
+		procID model.ProcedureID,
+		revID model.RevisionID,
+		title string,
+		stalePub *string,
+		seq uint64,
+		createdAt int64,
+	) {
+		b.addObjectRow(legacyObjInsert{
+			RowID:            "object:procedure:" + procID.String() + ":" + revID.String(),
+			RowClass:         "object",
+			ObjectFamily:     strPtr("procedure"),
+			ObjectKind:       "procedure_revision",
+			ObjectID:         strPtr(procID.String()),
+			CurrentRevID:     strPtr(revID.String()),
+			PublicationState: stalePub,
+			RepositoryID:     strPtr(repoID.String()),
+			PayloadJSON: wrapEnvelope("procedure_revision_recorded", map[string]any{
+				"procedure_id": procID.String(),
+				"revision_id":  revID.String(),
+				"draft": map[string]any{
+					"scope": map[string]any{
+						"kind": "repository", "repository_id": repoID.String(),
+					},
+					"title": title, "summary": title + " summary",
+				},
+				"created_at_us": createdAt,
+			}),
+			Seq: seq, CodecTag: TagZstdDictV1,
+		})
+	}
+	addState := func(
+		revID model.RevisionID,
+		fromState *string,
+		toState string,
+		reason string,
+		seq uint64,
+		createdAt int64,
+	) string {
+		evID := model.NewRevisionID().String()
+		payload := map[string]any{
+			"state_event_id":        evID,
+			"procedure_revision_id": revID.String(),
+			"to_state":              toState,
+			"reason":                reason,
+			"created_at_us":         createdAt,
+		}
+		if fromState != nil {
+			payload["from_state"] = *fromState
+		}
+		b.addObjectRow(legacyObjInsert{
+			RowID:            "object:procedure_state:" + evID,
+			RowClass:         "object",
+			ObjectFamily:     strPtr("procedure"),
+			ObjectKind:       "procedure_state_event",
+			PublicationState: strPtr(toState),
+			RepositoryID:     strPtr(repoID.String()),
+			PayloadJSON:      wrapEnvelope("procedure_state_recorded", payload),
+			Seq:              seq,
+			CodecTag:         TagZstdDictV1,
+		})
+		return evID
+	}
+
+	// 1. Rolled-back procedure with restored rev1 (stale object_rows.publication_state).
+	procRB := model.NewProcedureID()
+	rbRev1 := model.NewRevisionID()
+	rbRev2 := model.NewRevisionID()
+	addProc(procRB, rbRev1, "Rollback Restored Rev1", strPtr("superseded"), 10, 1000)
+	evRB1Init := addState(rbRev1, nil, "active_probationary", "accepted", 11, 1001)
+	addProc(procRB, rbRev2, "Rollback Broken Rev2", strPtr("active_probationary"), 20, 2000)
+	evRB1Sup := addState(rbRev1, strPtr("active_probationary"), "superseded", "replaced", 21, 2001)
+	evRB2Init := addState(rbRev2, nil, "active_probationary", "accepted", 22, 2002)
+	evRB2Roll := addState(rbRev2, strPtr("active_probationary"), "rolled_back", "rollback", 30, 3000)
+	evRB1Rest := addState(rbRev1, strPtr("superseded"), "active_probationary", "rollback", 31, 3001)
+
+	// 2. All-terminal procedure (rolled_back without restoration -> latest seq revB wins).
+	procAllTerm := model.NewProcedureID()
+	termRevA := model.NewRevisionID()
+	termRevB := model.NewRevisionID()
+	addProc(procAllTerm, termRevA, "Terminal RevA", strPtr("superseded"), 40, 4000)
+	addState(termRevA, nil, "active_probationary", "accepted", 41, 4001)
+	addProc(procAllTerm, termRevB, "Terminal RevB", nil, 50, 5000)
+	addState(termRevA, strPtr("active_probationary"), "superseded", "replaced", 51, 5001)
+	addState(termRevB, nil, "active_probationary", "accepted", 52, 5002)
+	addState(termRevB, strPtr("active_probationary"), "rolled_back", "rollback", 60, 6000)
+
+	// 3. Suspended procedure -> must index search_docs.lifecycle="terminal".
+	procSusp := model.NewProcedureID()
+	suspRev := model.NewRevisionID()
+	addProc(procSusp, suspRev, "Suspended Procedure", strPtr("suspended"), 70, 7000)
+	addState(suspRev, nil, "active_probationary", "accepted", 71, 7001)
+	addState(suspRev, strPtr("active_probationary"), "suspended", "confirmed_harm", 72, 7002)
+
+	// 4. Live review_hold rev1 must beat rolled_back rev2 despite lower creation/state seq.
+	procHold := model.NewProcedureID()
+	holdRev1 := model.NewRevisionID()
+	holdRev2 := model.NewRevisionID()
+	addProc(procHold, holdRev1, "ReviewHold Rev1", strPtr("review_hold"), 80, 8000)
+	addState(holdRev1, nil, "active_probationary", "accepted", 81, 8001)
+	addState(holdRev1, strPtr("active_probationary"), "review_hold", "suspected_harm", 82, 8002)
+	addProc(procHold, holdRev2, "RolledBack Rev2", strPtr("rolled_back"), 83, 8003)
+	addState(holdRev2, nil, "active_probationary", "accepted", 84, 8004)
+	addState(holdRev2, strPtr("active_probationary"), "rolled_back", "rollback", 85, 8005)
+
+	b.sealMeta(85)
+	b.checkpointAndClose()
+
+	targetDir := filepath.Join(filepath.Dir(b.dataDir), "v2-r2-bug051")
+	rep, err := Migrate(context.Background(), MigrateOptions{
+		SourceDataDir: b.dataDir,
+		TargetDataDir: targetDir,
+	})
+	if err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+	if rep.Counts.ProceduresTotal != 7 || rep.Counts.ProceduresCurrent != 4 {
+		t.Fatalf("unexpected procedure counts: %+v", rep.Counts)
+	}
+
+	st, err := store.OpenWriter(targetDir)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	defer st.Close()
+
+	type procExpect struct {
+		revID       string
+		isCurrent   int
+		pubState    string
+		currentness string
+		lifecycle   string
+	}
+	wants := []procExpect{
+		{rbRev1.String(), 1, "active_probationary", "current", "active"},
+		{rbRev2.String(), 0, "rolled_back", "historical", "terminal"},
+		{termRevA.String(), 0, "superseded", "historical", "terminal"},
+		{termRevB.String(), 1, "rolled_back", "current", "terminal"},
+		{suspRev.String(), 1, "suspended", "current", "terminal"},
+		{holdRev1.String(), 1, "review_hold", "current", "active"},
+		{holdRev2.String(), 0, "rolled_back", "historical", "terminal"},
+	}
+
+	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		curRB, err := rx.GetCurrentProcedure(procRB.String())
+		if err != nil {
+			t.Fatalf("GetCurrentProcedure(procRB): %v", err)
+		}
+		if curRB.RevisionID != rbRev1.String() || curRB.PublicationState != "active_probationary" {
+			t.Fatalf("GetCurrentProcedure(procRB) = %+v, want rev1 active_probationary", curRB)
+		}
+
+		for _, w := range wants {
+			pStmt, _, err := rx.Conn().Prepare(
+				`SELECT is_current, publication_state FROM procedures WHERE revision_id = ?`,
+			)
+			if err != nil {
+				return err
+			}
+			pStmt.BindText(1, w.revID)
+			if !pStmt.Step() {
+				pStmt.Close()
+				t.Fatalf("missing procedures row for %s", w.revID)
+			}
+			gotCur := int(pStmt.ColumnInt64(0))
+			gotPub := pStmt.ColumnText(1)
+			pStmt.Close()
+			if gotCur != w.isCurrent || gotPub != w.pubState {
+				t.Fatalf(
+					"procedure %s: got (is_current=%d, pub=%q), want (%d, %q)",
+					w.revID, gotCur, gotPub, w.isCurrent, w.pubState,
+				)
+			}
+
+			sStmt, _, err := rx.Conn().Prepare(
+				`SELECT currentness, lifecycle FROM search_docs
+				 WHERE object_kind = 'procedure_revision' AND candidate_id = ?`,
+			)
+			if err != nil {
+				return err
+			}
+			sStmt.BindText(1, w.revID)
+			if !sStmt.Step() {
+				sStmt.Close()
+				t.Fatalf("missing search_docs row for procedure %s", w.revID)
+			}
+			gotCurr := sStmt.ColumnText(0)
+			gotLife := sStmt.ColumnText(1)
+			sStmt.Close()
+			if gotCurr != w.currentness || gotLife != w.lifecycle {
+				t.Fatalf(
+					"search_docs %s: got (%q, %q), want (%q, %q)",
+					w.revID, gotCurr, gotLife, w.currentness, w.lifecycle,
+				)
+			}
+		}
+
+		// Verify procedure_state_events is_current flags on the rolled-back procedure.
+		evWants := map[string]int{
+			evRB1Init: 0, evRB1Sup: 0, evRB1Rest: 1,
+			evRB2Init: 0, evRB2Roll: 1,
+		}
+		for evID, wantCur := range evWants {
+			eStmt, _, err := rx.Conn().Prepare(
+				`SELECT is_current FROM procedure_state_events WHERE state_event_id = ?`,
+			)
+			if err != nil {
+				return err
+			}
+			eStmt.BindText(1, evID)
+			if !eStmt.Step() {
+				eStmt.Close()
+				t.Fatalf("missing procedure_state_event %s", evID)
+			}
+			got := int(eStmt.ColumnInt64(0))
+			eStmt.Close()
+			if got != wantCur {
+				t.Fatalf("state_event %s is_current=%d, want %d", evID, got, wantCur)
+			}
+		}
+
+		// Verify search_docs == search_fts_docsize parity.
+		var docsCnt, ftsCnt int64
+		for _, pair := range []struct {
+			q   string
+			dst *int64
+		}{
+			{`SELECT COUNT(*) FROM search_docs`, &docsCnt},
+			{`SELECT COUNT(*) FROM search_fts_docsize`, &ftsCnt},
+		} {
+			cStmt, _, err := rx.Conn().Prepare(pair.q)
+			if err != nil {
+				return err
+			}
+			if cStmt.Step() {
+				*pair.dst = cStmt.ColumnInt64(0)
+			}
+			cStmt.Close()
+		}
+		if docsCnt == 0 || docsCnt != ftsCnt {
+			t.Fatalf("search parity broken: search_docs=%d search_fts_docsize=%d", docsCnt, ftsCnt)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

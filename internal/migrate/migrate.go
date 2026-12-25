@@ -2662,12 +2662,21 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		}
 	}
 
-	// 3b. Procedures (`object:procedure:*`)
+	// 3b. Procedures (`object:procedure:*`) & Procedure State Events (`object:procedure_state:*`)
+	// Parse procedure_state_events BEFORE finalizing procedures so each revision's
+	// publication_state and per-procedure is_current selection reconcile rolled-back,
+	// superseded, suspended, and restored revisions accurately.
 	procRows, err := m.queryPrefixRows("object:procedure:")
 	if err != nil {
 		return err
 	}
-	var parsedProcs []store.Procedure
+	type procParsed struct {
+		row         store.Procedure
+		creationSeq int64
+		stateSeq    int64
+		stateAtUS   int64
+	}
+	var parsedProcs []procParsed
 	liveProcRevs := make(map[string]bool)
 	for _, r := range procRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
@@ -2708,9 +2717,6 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 				pubState = st
 			}
 		}
-		if pubState == "" {
-			pubState = "active_probationary"
-		}
 		occ, ing := m.timesForSeq(r.Seq, p.CreatedAtUS)
 		rec := store.Procedure{
 			RevisionID:       p.RevisionID,
@@ -2728,34 +2734,11 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			UpdatedSeq:       r.Seq,
 			PayloadJSON:      string(normVal),
 		}
-		parsedProcs = append(parsedProcs, rec)
+		parsedProcs = append(parsedProcs, procParsed{row: rec, creationSeq: r.Seq})
 		liveProcRevs[p.RevisionID] = true
 	}
-	sort.Slice(parsedProcs, func(i, j int) bool {
-		if parsedProcs[i].ProcedureID != parsedProcs[j].ProcedureID {
-			return parsedProcs[i].ProcedureID < parsedProcs[j].ProcedureID
-		}
-		if parsedProcs[i].UpdatedSeq != parsedProcs[j].UpdatedSeq {
-			return parsedProcs[i].UpdatedSeq < parsedProcs[j].UpdatedSeq
-		}
-		return parsedProcs[i].RevisionID < parsedProcs[j].RevisionID
-	})
-	for i, p := range parsedProcs {
-		p.IsCurrent = i == len(parsedProcs)-1 || parsedProcs[i+1].ProcedureID != p.ProcedureID
-		if err := m.tx.UpsertProcedure(p); err != nil {
-			return fmt.Errorf("migrate: upsert procedure %s: %w", p.RevisionID, err)
-		}
-		m.searchInputs.procedures = append(m.searchInputs.procedures, p)
-		m.liveEntityIDs[p.RevisionID] = true
-		m.report.Counts.ProceduresTotal++
-		if p.IsCurrent {
-			m.liveProcedures[p.ProcedureID] = true
-			m.liveEntityIDs[p.ProcedureID] = true
-			m.report.Counts.ProceduresCurrent++
-		}
-	}
 
-	// 3c. Procedure State Events (`object:procedure_state:*`)
+	// 3c. Procedure State Events (`object:procedure_state:*`) parsed prior to finalizing procedures.
 	psRows, err := m.queryPrefixRows("object:procedure_state:")
 	if err != nil {
 		return err
@@ -2798,10 +2781,78 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		if parsedPS[i].UpdatedSeq != parsedPS[j].UpdatedSeq {
 			return parsedPS[i].UpdatedSeq < parsedPS[j].UpdatedSeq
 		}
+		if parsedPS[i].CreatedAtUS != parsedPS[j].CreatedAtUS {
+			return parsedPS[i].CreatedAtUS < parsedPS[j].CreatedAtUS
+		}
 		return parsedPS[i].StateEventID < parsedPS[j].StateEventID
 	})
-	for i, ev := range parsedPS {
-		ev.IsCurrent = i == len(parsedPS)-1 || parsedPS[i+1].ProcedureRevisionID != ev.ProcedureRevisionID
+	latestProcState := make(map[string]store.ProcedureStateEvent, len(liveProcRevs))
+	for i := range parsedPS {
+		isLatest := i == len(parsedPS)-1 || parsedPS[i+1].ProcedureRevisionID != parsedPS[i].ProcedureRevisionID
+		parsedPS[i].IsCurrent = isLatest
+		if isLatest {
+			latestProcState[parsedPS[i].ProcedureRevisionID] = parsedPS[i]
+		}
+	}
+
+	// Reconcile each procedure revision's publication_state & latest activity seq from state events.
+	for i := range parsedProcs {
+		pp := &parsedProcs[i]
+		if st, ok := latestProcState[pp.row.RevisionID]; ok {
+			if st.ToState != "" {
+				pp.row.PublicationState = st.ToState
+			}
+			pp.stateSeq = st.UpdatedSeq
+			pp.stateAtUS = st.CreatedAtUS
+			if st.UpdatedSeq > pp.row.UpdatedSeq {
+				pp.row.UpdatedSeq = st.UpdatedSeq
+			}
+		}
+		if pp.row.PublicationState == "" {
+			pp.row.PublicationState = "active_probationary"
+		}
+	}
+	sort.Slice(parsedProcs, func(i, j int) bool {
+		a, b := parsedProcs[i], parsedProcs[j]
+		if a.row.ProcedureID != b.row.ProcedureID {
+			return a.row.ProcedureID < b.row.ProcedureID
+		}
+		aTerm := isProcedureTerminalState(a.row.PublicationState)
+		bTerm := isProcedureTerminalState(b.row.PublicationState)
+		if aTerm != bTerm {
+			// Terminal revisions sort before live (non-terminal) revisions so live wins IsCurrent.
+			return aTerm
+		}
+		if a.row.UpdatedSeq != b.row.UpdatedSeq {
+			return a.row.UpdatedSeq < b.row.UpdatedSeq
+		}
+		if a.stateSeq != b.stateSeq {
+			return a.stateSeq < b.stateSeq
+		}
+		if a.creationSeq != b.creationSeq {
+			return a.creationSeq < b.creationSeq
+		}
+		if a.stateAtUS != b.stateAtUS {
+			return a.stateAtUS < b.stateAtUS
+		}
+		return a.row.RevisionID < b.row.RevisionID
+	})
+	for i := range parsedProcs {
+		p := parsedProcs[i].row
+		p.IsCurrent = i == len(parsedProcs)-1 || parsedProcs[i+1].row.ProcedureID != p.ProcedureID
+		if err := m.tx.UpsertProcedure(p); err != nil {
+			return fmt.Errorf("migrate: upsert procedure %s: %w", p.RevisionID, err)
+		}
+		m.searchInputs.procedures = append(m.searchInputs.procedures, p)
+		m.liveEntityIDs[p.RevisionID] = true
+		m.report.Counts.ProceduresTotal++
+		if p.IsCurrent {
+			m.liveProcedures[p.ProcedureID] = true
+			m.liveEntityIDs[p.ProcedureID] = true
+			m.report.Counts.ProceduresCurrent++
+		}
+	}
+	for _, ev := range parsedPS {
 		if err := m.tx.UpsertProcedureStateEvent(ev); err != nil {
 			return fmt.Errorf("migrate: upsert procedure_state_event %s: %w", ev.StateEventID, err)
 		}
@@ -4870,6 +4921,15 @@ func nonEmptyStrPtr(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+func isProcedureTerminalState(state string) bool {
+	switch state {
+	case "superseded", "rolled_back", "suspended":
+		return true
+	default:
+		return false
+	}
 }
 
 func cloneBytes(b []byte) []byte {

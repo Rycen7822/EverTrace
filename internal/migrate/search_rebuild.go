@@ -56,7 +56,8 @@ func shouldIndexSurfaceForSearch(sourceKind, observationRole string) bool {
 func normalizedSearchLifecycle(value string) string {
 	switch value {
 	case "closed", "completed", "failed", "abandoned", "interrupted", "superseded",
-		"deprecated", "removed", "accepted", "rejected", "expired":
+		"deprecated", "removed", "accepted", "rejected", "expired",
+		"rolled_back", "suspended":
 		return "terminal"
 	case "":
 		return "unknown"
