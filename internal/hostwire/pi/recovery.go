@@ -266,6 +266,14 @@ func ClassifyPretoolCandidate(payload, observedCwd string) codex.DestructiveClas
 	}
 }
 
+// ShellChainTargets aliases shelllex.ShellChainTargets for Pi and hook callers.
+type ShellChainTargets = shelllex.ShellChainTargets
+
+// ExtractShellChainTargets delegates shell chain target and unknown-CWD extraction to shelllex.
+func ExtractShellChainTargets(command, startCwd string, knownWorktreeRoots []string) ShellChainTargets {
+	return shelllex.ExtractShellChainTargets(command, startCwd, knownWorktreeRoots)
+}
+
 // ExtractMatchedSegmentTargets delegates matched shell target extraction to shelllex.
 func ExtractMatchedSegmentTargets(command, startCwd string, knownWorktreeRoots []string) []string {
 	return shelllex.ExtractMatchedSegmentTargets(command, startCwd, knownWorktreeRoots)

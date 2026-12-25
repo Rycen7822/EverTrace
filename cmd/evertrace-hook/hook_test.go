@@ -2105,3 +2105,151 @@ func TestPiSessionStartForkSetsFreshCwd(t *testing.T) {
 		t.Fatalf("Pi SessionStart resume FreshSessionCwd = %v, want nil", observed[1].FreshSessionCwd)
 	}
 }
+
+func TestShellTargetHintComplexChainsAndUnknownCwd(t *testing.T) {
+	// Repro 1: unadmitted /tmp cwd targeting /admitted-repo via complex shell or non-strict rm.
+	for _, cmd := range []string{
+		"cd /admitted-repo && env git reset --hard",
+		"cd /admitted-repo && rm -rf *.go",
+		"cd /admitted-repo && git reset --hard | cat",
+		"cd /admitted-repo && (git reset --hard)",
+		"git -C /admitted-repo reset --hard",
+	} {
+		hint, ok := shellTargetHint(cmd, "/tmp")
+		if !ok || hint.targetPath != "/admitted-repo" || len(hint.targetPaths) != 0 {
+			t.Errorf("shellTargetHint(%q, /tmp) = (%+v, %v), want (/admitted-repo, true)", cmd, hint, ok)
+		}
+	}
+	if hint, ok := shellTargetHint("rm /admitted-repo/sub/../a.txt", "/tmp"); !ok ||
+		hint.targetPath != "/admitted-repo/a.txt" {
+		t.Errorf("shellTargetHint(rm dotdot, /tmp) = (%+v, %v), want targetPath=/admitted-repo/a.txt", hint, ok)
+	} else {
+		for _, p := range hint.targetPaths {
+			if !codex.PathHasPrefix(p, "/admitted-repo") {
+				t.Errorf("shellTargetHint(rm dotdot, /tmp) path %q outside /admitted-repo", p)
+			}
+		}
+	}
+
+	// Repro 2: admitted /repoA cwd targeting /repoB must hint /repoB (NEVER /repoA).
+	for _, cmd := range []string{
+		"cd /repoB && env git reset --hard",
+		"cd /repoB && rm -rf *.go",
+		"cd /repoB && git reset --hard | cat",
+		"cd /repoB && (git reset --hard)",
+		"git -C /repoB reset --hard",
+	} {
+		hint, ok := shellTargetHint(cmd, "/repoA")
+		if !ok || hint.targetPath != "/repoB" || len(hint.targetPaths) != 0 {
+			t.Errorf("shellTargetHint(%q, /repoA) = (%+v, %v), want (/repoB, true)", cmd, hint, ok)
+		}
+	}
+	if hint, ok := shellTargetHint("rm /repoB/sub/../a.txt", "/repoA"); !ok ||
+		hint.targetPath != "/repoB/a.txt" {
+		t.Errorf("shellTargetHint(rm dotdot, /repoA) = (%+v, %v), want targetPath=/repoB/a.txt", hint, ok)
+	}
+
+	// Multi-worktree chain carries BOTH targets so daemon rejects cross-worktree scope.
+	multi, ok := shellTargetHint("rm /repoA/x && cd /repoB && env git reset --hard", "/repoA")
+	if !ok || len(multi.targetPaths) != 2 ||
+		multi.targetPaths[0] != "/repoA/x" || multi.targetPaths[1] != "/repoB" {
+		t.Fatalf("shellTargetHint(multi) = (%+v, %v), want [/repoA/x, /repoB]", multi, ok)
+	}
+
+	// Unknown-CWD chains (pushd/command cd/cd -) must fail closed (ok=false).
+	for _, tc := range []struct{ cmd, cwd string }{
+		{"pushd /admitted-repo && rm a.txt", "/tmp"},
+		{"rm /tmp/x && pushd /admitted-repo && rm a.txt", "/tmp"},
+		{"pushd /repoB && git reset --hard", "/repoA"},
+		{"command cd /repoB && git reset --hard", "/repoA"},
+		{"cd - && git reset --hard", "/repoA"},
+	} {
+		if hint, ok := shellTargetHint(tc.cmd, tc.cwd); ok {
+			t.Errorf("shellTargetHint(%q, %s) = (%+v, true), want fail-closed ok=false", tc.cmd, tc.cwd, hint)
+		}
+	}
+
+	// End-to-end hook binary check: matched chain + trailing complex cd / pushd sends target or denies.
+	root := shortTempDir(t)
+	dataDir := filepath.Join(root, "data")
+	parentDir := filepath.Join(root, "parent")
+	repoA := filepath.Join(parentDir, "repo-a")
+	repoB := filepath.Join(parentDir, "repo-b")
+	for _, d := range []string{dataDir, repoA, repoB} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var (
+		mu   sync.Mutex
+		locs []ipc.RecoveryBarrierLocator
+	)
+	startMockHookDaemon(t, dataDir, ipc.Handlers{
+		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+			if cmd.Kind != ipc.CommandRecoveryBarrier || cmd.RecoveryBarrier == nil {
+				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
+			}
+			mu.Lock()
+			locs = append(locs, *cmd.RecoveryBarrier)
+			mu.Unlock()
+			bid := model.NewRecoveryBundleID()
+			return ipc.Response{
+				Kind: ipc.ResponseRecoveryTerminal,
+				RecoveryTerminal: &ipc.RecoveryTerminalResponse{
+					RecoveryCaptureRequestID: cmd.RecoveryBarrier.RecoveryCaptureRequestID,
+					PendingRevisionID:        cmd.RecoveryBarrier.PendingRevisionID,
+					TerminalRevisionID:       model.NewRevisionID(),
+					Status:                   ipc.RecoveryRequestComplete,
+					RecoveryBundleID:         &bid,
+					DurableTerminalProven:    true,
+				},
+			}, nil
+		},
+	})
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, hostwire.RecoveryGateActive, hostwire.RecallCueGateDisabled, 1_000)
+	snapPath := hostwire.SnapshotPath(dataDir)
+	if err := snap.Publish(snapPath); err != nil {
+		t.Fatal(err)
+	}
+
+	piBash := func(cwd, command string) string {
+		t.Helper()
+		payload := mustJSON(t, map[string]any{
+			"host_kind": "pi", "cwd": cwd, "hook_event_name": "PreToolUse",
+			"model": "claude", "permission_mode": "default", "session_id": "sess-r3",
+			"tool_input": map[string]any{"command": command}, "tool_name": "bash",
+			"tool_use_id": "call_r3", "transcript_path": nil, "turn_id": "turn-1",
+		})
+		o, e := invokeHookBinary(t, snapPath, payload)
+		if e != "" {
+			t.Fatalf("unexpected stderr: %q", e)
+		}
+		return o
+	}
+
+	out := piBash(parentDir, "rm /tmp/scratch && cd "+repoA+" && env git reset --hard")
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("trailing complex cd expected allow after barrier RPC, got %q", out)
+	}
+	out = piBash(repoA, "rm a.txt && cd "+repoB+" && rm -rf *.go")
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("cross-repo trailing glob expected allow after mock barrier RPC, got %q", out)
+	}
+	out = piBash(parentDir, "rm /tmp/scratch && pushd "+repoA+" && rm a.txt")
+	if !strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Fatalf("trailing pushd unknown-CWD chain must fail closed (deny), got %q", out)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(locs) != 2 {
+		t.Fatalf("expected 2 barrier RPCs (pushd must deny before RPC), got %d: %+v", len(locs), locs)
+	}
+	if len(locs[0].TargetPaths) != 2 || locs[0].TargetPaths[0] != "/tmp/scratch" || locs[0].TargetPaths[1] != repoA {
+		t.Errorf("locs[0].TargetPaths = %v, want [/tmp/scratch %s]", locs[0].TargetPaths, repoA)
+	}
+	wantA := filepath.Join(repoA, "a.txt")
+	if len(locs[1].TargetPaths) != 2 || locs[1].TargetPaths[0] != wantA || locs[1].TargetPaths[1] != repoB {
+		t.Errorf("locs[1].TargetPaths = %v, want [%s %s]", locs[1].TargetPaths, wantA, repoB)
+	}
+}

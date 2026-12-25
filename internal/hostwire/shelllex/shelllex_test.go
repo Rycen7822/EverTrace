@@ -447,3 +447,147 @@ func TestBuiltinAndAbsoluteExecWrapperComplexShellAndCWDInvalidation(t *testing.
 		}
 	}
 }
+
+func TestComplexShellAndUnknownRMTargetExtractionAndWorktreeResolution(t *testing.T) {
+	// R3-BUG-001: SplitBashChain preserves pre-segment EffectiveCwd & CwdKnown on
+	// SegmentComplexShell after static cd, while invalidating CWD for later segments.
+	segs := shelllex.SplitBashChain("cd /admitted-repo && env git reset --hard && rm a.txt", "/tmp")
+	if len(segs) != 2 ||
+		segs[0].Kind != shelllex.SegmentComplexShell ||
+		!segs[0].CwdKnown || segs[0].EffectiveCwd != "/admitted-repo" ||
+		segs[1].Kind != shelllex.SegmentCommand || segs[1].CwdKnown {
+		t.Fatalf("SplitBashChain complex+trailing = %+v", segs)
+	}
+
+	// Repro 1: Unadmitted /tmp cwd targeting /admitted-repo via complex shell or non-strict rm.
+	admittedOnly := []string{"/admitted-repo"}
+	for _, cmd := range []string{
+		"cd /admitted-repo && env git reset --hard",
+		"cd /admitted-repo && rm -rf *.go",
+		"cd /admitted-repo && git reset --hard | cat",
+		"cd /admitted-repo && (git reset --hard)",
+		"cd /admitted-repo && FOO=1 git reset --hard",
+		"rm /admitted-repo/sub/../a.txt",
+		"unlink /admitted-repo/sub/../a.txt",
+		"rmdir /admitted-repo/sub/../dir",
+		"rm -rf /admitted-repo/sub/../dir",
+		"mv /admitted-repo/a.txt /admitted-repo/b.txt",
+		"git -C /admitted-repo reset --hard",
+	} {
+		targets := shelllex.ExtractMatchedSegmentTargets(cmd, "/tmp", admittedOnly)
+		if len(targets) == 0 {
+			t.Errorf("ExtractMatchedSegmentTargets(%q, /tmp) = empty, want /admitted-repo target", cmd)
+		}
+		for _, target := range targets {
+			if !codex.PathHasPrefix(target, "/admitted-repo") {
+				t.Errorf("ExtractMatchedSegmentTargets(%q, /tmp) emitted %q outside /admitted-repo", cmd, target)
+			}
+		}
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/tmp", "/tmp", admittedOnly, nil)
+		if dec.Outcome != shelllex.OutcomeMatched || dec.WorktreeRoot != "/admitted-repo" || !dec.MatchedTargets {
+			t.Errorf("Repro1 ResolveShellChainWorktree(%q) = %+v, want Matched(/admitted-repo)", cmd, dec)
+		}
+	}
+
+	// Repro 2: Admitted /repoA cwd targeting /repoB must resolve /repoB (NEVER /repoA).
+	twoRepos := []string{"/repoA", "/repoB"}
+	for _, cmd := range []string{
+		"cd /repoB && env git reset --hard",
+		"cd /repoB && rm -rf *.go",
+		"cd /repoB && git reset --hard | cat",
+		"cd /repoB && (git reset --hard)",
+		"cd /repoB && FOO=1 git reset --hard",
+		"rm /repoB/sub/../a.txt",
+		"unlink /repoB/sub/../a.txt",
+		"rmdir /repoB/sub/../dir",
+		"rm -rf /repoB/sub/../dir",
+		"mv /repoB/a.txt /repoB/b.txt",
+		"git -C /repoB reset --hard",
+	} {
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/repoA", "/repoA", twoRepos, nil)
+		if dec.Outcome != shelllex.OutcomeMatched || dec.WorktreeRoot != "/repoB" || !dec.MatchedTargets {
+			t.Errorf("Repro2 ResolveShellChainWorktree(%q) = %+v, want Matched(/repoB)", cmd, dec)
+		}
+	}
+
+	// Multi-worktree and mixed tracked/untracked chains must fail closed to OutcomeProbe.
+	for _, tc := range []struct {
+		cmd   string
+		cwd   string
+		roots []string
+	}{
+		{"rm /repoA/x && cd /repoB && rm y", "/repoA", twoRepos},
+		{"rm /repoA/x && cd /repoB && env git reset --hard", "/repoA", twoRepos},
+		{"rm /repoA/x && rm /repoB/sub/../y", "/repoA", twoRepos},
+		{"rm /tmp/x && cd /admitted-repo && env git reset --hard", "/tmp", admittedOnly},
+		{"mv /admitted-repo/a.txt /tmp/b.txt", "/tmp", admittedOnly},
+	} {
+		dec := shelllex.ResolveShellChainWorktree(tc.cmd, tc.cwd, tc.cwd, tc.roots, nil)
+		if dec.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("multi/mixed ResolveShellChainWorktree(%q, %s) = %+v, want Probe", tc.cmd, tc.cwd, dec)
+		}
+	}
+
+	// Symlink parent immediately before `..` must fail closed to OutcomeProbe via canonicalize.
+	symDec := shelllex.ResolveShellChainWorktree(
+		"rm /tmp/link_to_sub/../a.txt",
+		"/tmp",
+		"/tmp",
+		admittedOnly,
+		func(p string) (string, bool) {
+			if p == "/tmp/link_to_sub" {
+				return "/admitted-repo/sub", true
+			}
+			return p, true
+		},
+	)
+	if symDec.Outcome != shelllex.OutcomeProbe {
+		t.Fatalf("symlink parent before .. = %+v, want Probe", symDec)
+	}
+
+	// Unknown-CWD segments (pushd/popd/command cd/builtin cd/cd -/env -C/multiline) fail closed to Probe.
+	for _, tc := range []struct {
+		cmd   string
+		cwd   string
+		roots []string
+	}{
+		{"pushd /admitted-repo && rm a.txt", "/tmp", admittedOnly},
+		{"command cd /admitted-repo && git reset --hard", "/tmp", admittedOnly},
+		{"builtin cd /admitted-repo && rm a.txt", "/tmp", admittedOnly},
+		{"popd && git reset --hard", "/tmp", admittedOnly},
+		{"cd - && git reset --hard", "/tmp", admittedOnly},
+		{"env -C /admitted-repo git reset --hard", "/tmp", admittedOnly},
+		{"echo hi\ncd /admitted-repo\ngit reset --hard", "/tmp", admittedOnly},
+		{"pushd /repoB && rm a.txt", "/repoA", twoRepos},
+		{"pushd /repoB && git reset --hard", "/repoA", twoRepos},
+		{"cd /repoA && git reset --hard && pushd /repoB && rm a.txt", "/repoA", twoRepos},
+	} {
+		dec := shelllex.ResolveShellChainWorktree(tc.cmd, tc.cwd, tc.cwd, tc.roots, nil)
+		if dec.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("unknown-CWD ResolveShellChainWorktree(%q, %s) = %+v, want Probe", tc.cmd, tc.cwd, dec)
+		}
+	}
+
+	// Benign controls retain existing NotAdmitted (untracked) / Matched-fallback (tracked) behavior.
+	for _, cmd := range []string{
+		"ls",
+		"echo hello",
+		"cd /admitted-repo && ls",
+		"cd /admitted-repo && echo hello",
+		"git -C /admitted-repo status",
+		"rm /tmp/sub/../scratch.txt",
+		"mv /tmp/a.txt /tmp/b.txt",
+		"ls -la | grep foo",
+	} {
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/tmp", "/tmp", admittedOnly, nil)
+		if dec.Outcome != shelllex.OutcomeNotAdmitted {
+			t.Errorf("benign /tmp ResolveShellChainWorktree(%q) = %+v, want NotAdmitted", cmd, dec)
+		}
+	}
+	for _, cmd := range []string{"ls", "echo hello", "git status"} {
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/repoA", "/repoA", twoRepos, nil)
+		if dec.Outcome != shelllex.OutcomeMatched || dec.WorktreeRoot != "/repoA" || dec.MatchedTargets {
+			t.Errorf("benign /repoA ResolveShellChainWorktree(%q) = %+v, want Matched(/repoA, MatchedTargets=false)", cmd, dec)
+		}
+	}
+}

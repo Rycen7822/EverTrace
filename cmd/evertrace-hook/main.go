@@ -867,7 +867,11 @@ func extractRecoveryTargetHint(
 }
 
 func shellTargetHint(command, effectiveCwd string) (recoveryTargetHint, bool) {
-	rawTargets := pi.ExtractMatchedSegmentTargets(command, effectiveCwd, nil)
+	extracted := pi.ExtractShellChainTargets(command, effectiveCwd, nil)
+	if extracted.HasUnknownCwd {
+		return recoveryTargetHint{}, false
+	}
+	rawTargets := extracted.Targets
 	if len(rawTargets) == 0 {
 		return recoveryTargetHint{targetPath: effectiveCwd}, true
 	}

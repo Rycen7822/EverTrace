@@ -81,13 +81,22 @@ func SplitBashChain(command, observedCwd string) []Segment {
 	cwdKnown := true
 	out := make([]Segment, 0, len(rawSegments))
 
+	makeComplex := func(reason string, preserveCwd bool) Segment {
+		seg := Segment{
+			Kind:   SegmentComplexShell,
+			Reason: reason,
+		}
+		if preserveCwd && cwdKnown {
+			seg.EffectiveCwd = effectiveCwd
+			seg.CwdKnown = true
+		}
+		cwdKnown = false
+		return seg
+	}
+
 	for _, raw := range rawSegments {
 		if raw.complexReason != "" {
-			cwdKnown = false
-			out = append(out, Segment{
-				Kind:   SegmentComplexShell,
-				Reason: raw.complexReason,
-			})
+			out = append(out, makeComplex(raw.complexReason, !raw.truncated))
 			continue
 		}
 		if len(raw.tokens) == 0 {
@@ -98,11 +107,7 @@ func SplitBashChain(command, observedCwd string) []Segment {
 			isEnvAssignment(first.text, first.unquotedEq) ||
 			isShellKeywordOrWrapper(first.text) ||
 			isExecWrapperBasename(baseName(first.text)) {
-			cwdKnown = false
-			out = append(out, Segment{
-				Kind:   SegmentComplexShell,
-				Reason: "complex_shell",
-			})
+			out = append(out, makeComplex("complex_shell", !isCwdMutatingCommand(raw.tokens)))
 			continue
 		}
 		if first.text == "cd" {
@@ -121,11 +126,7 @@ func SplitBashChain(command, observedCwd string) []Segment {
 			}
 		}
 		if hasArgTilde {
-			cwdKnown = false
-			out = append(out, Segment{
-				Kind:   SegmentComplexShell,
-				Reason: "complex_shell",
-			})
+			out = append(out, makeComplex("complex_shell", true))
 			continue
 		}
 		args := make([]string, len(raw.tokens)-1)
@@ -229,17 +230,33 @@ func ClassifyBashPretoolCommand(
 	return ClassifySegments(chainFP, segments, input)
 }
 
-// ExtractMatchedSegmentTargets extracts target worktree directories or file
-// paths for every shell-chain segment that matches a destructive command class,
-// independent of any single worktree root.
-func ExtractMatchedSegmentTargets(command, startCwd string, knownWorktreeRoots []string) []string {
+// ShellChainTargets holds candidate target worktree directories or file paths
+// extracted from a bash command chain, plus whether any segment could execute
+// with an unknown working directory (requiring fail-closed Probe resolution).
+type ShellChainTargets struct {
+	Targets       []string
+	HasUnknownCwd bool
+}
+
+// ExtractShellChainTargets extracts candidate target paths and unknown-CWD
+// signals across matched destructive segments, complex shell segments, and
+// unknown/global-option destructive commands, independent of any single root.
+func ExtractShellChainTargets(command, startCwd string, knownWorktreeRoots []string) ShellChainTargets {
 	normCwd, ok := codex.NormalizeAbsolutePath(startCwd)
 	if !ok {
-		return nil
+		return ShellChainTargets{HasUnknownCwd: true}
 	}
 	segments := SplitBashChain(command, normCwd)
-	var targets []string
+	var out ShellChainTargets
 	for _, seg := range segments {
+		if seg.Kind == SegmentComplexShell {
+			if seg.CwdKnown && seg.EffectiveCwd != "" {
+				out.Targets = append(out.Targets, seg.EffectiveCwd)
+			} else {
+				out.HasUnknownCwd = true
+			}
+			continue
+		}
 		if seg.Kind != SegmentCommand {
 			continue
 		}
@@ -254,20 +271,325 @@ func ExtractMatchedSegmentTargets(command, startCwd string, knownWorktreeRoots [
 			ProtectedPaths:     protectedPaths,
 		}
 		res := classifySegment(seg, input)
-		if res.DetectionStatus == codex.DetectionMatched {
-			switch {
-			case res.DestructiveClass == codex.ClassGitWorktreeRemove:
-				if res.TargetWorktree != "" {
-					targets = append(targets, res.TargetWorktree)
-				} else {
-					targets = append(targets, seg.EffectiveCwd)
+		switch res.DetectionStatus {
+		case codex.DetectionMatched:
+			appendMatchedTargets(seg, res, &out)
+		case codex.DetectionUnknown:
+			appendUnknownCommandTargets(seg, &out)
+		case codex.DetectionUnsupported:
+			appendUnsupportedCandidateTargets(seg, res, normCwd, knownWorktreeRoots, &out)
+		}
+	}
+	return out
+}
+
+// ExtractMatchedSegmentTargets extracts target worktree directories or file
+// paths for every shell-chain segment that matches or conservatively triggers
+// a destructive/complex command class, independent of any single worktree root.
+func ExtractMatchedSegmentTargets(command, startCwd string, knownWorktreeRoots []string) []string {
+	return ExtractShellChainTargets(command, startCwd, knownWorktreeRoots).Targets
+}
+
+func appendMatchedTargets(seg Segment, res codex.DestructiveClassification, out *ShellChainTargets) {
+	switch {
+	case res.DestructiveClass == codex.ClassGitWorktreeRemove:
+		if res.TargetWorktree != "" {
+			out.Targets = append(out.Targets, res.TargetWorktree)
+		} else if seg.CwdKnown && seg.EffectiveCwd != "" {
+			out.Targets = append(out.Targets, seg.EffectiveCwd)
+		} else {
+			out.HasUnknownCwd = true
+		}
+	case len(res.TargetPaths) > 0:
+		out.Targets = append(out.Targets, res.TargetPaths...)
+	default:
+		if seg.CwdKnown && seg.EffectiveCwd != "" {
+			out.Targets = append(out.Targets, seg.EffectiveCwd)
+		} else {
+			out.HasUnknownCwd = true
+		}
+	}
+}
+
+func appendUnknownCommandTargets(seg Segment, out *ShellChainTargets) {
+	progName := baseName(seg.Program)
+	switch progName {
+	case "rm", "unlink", "rmdir":
+		rawTargets := extractRemoveTargets(seg.Args)
+		if len(rawTargets) == 0 {
+			if seg.CwdKnown && seg.EffectiveCwd != "" {
+				out.Targets = append(out.Targets, seg.EffectiveCwd)
+			} else {
+				out.HasUnknownCwd = true
+			}
+			return
+		}
+		extractedAny := appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, out)
+		if !extractedAny && seg.CwdKnown && seg.EffectiveCwd != "" {
+			out.Targets = append(out.Targets, seg.EffectiveCwd)
+		}
+	case "git":
+		if !seg.CwdKnown {
+			out.HasUnknownCwd = true
+			if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
+				for _, raw := range extractRemoveTargets(seg.Args[2:]) {
+					if strings.HasPrefix(raw, "/") {
+						appendResolvedPathTargets("", false, []string{raw}, out)
+					}
 				}
-			case len(res.TargetPaths) > 0:
-				targets = append(targets, res.TargetPaths...)
-			default:
-				targets = append(targets, seg.EffectiveCwd)
+			}
+			return
+		}
+		if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
+			rawTargets := extractRemoveTargets(seg.Args[2:])
+			if appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, out) {
+				return
 			}
 		}
+		if seg.EffectiveCwd != "" {
+			out.Targets = append(out.Targets, seg.EffectiveCwd)
+		} else {
+			out.HasUnknownCwd = true
+		}
+	default:
+		if seg.CwdKnown && seg.EffectiveCwd != "" {
+			out.Targets = append(out.Targets, seg.EffectiveCwd)
+		} else {
+			out.HasUnknownCwd = true
+		}
+	}
+}
+
+func appendUnsupportedCandidateTargets(
+	seg Segment,
+	res codex.DestructiveClassification,
+	normCwd string,
+	knownWorktreeRoots []string,
+	out *ShellChainTargets,
+) {
+	progName := baseName(seg.Program)
+	switch progName {
+	case "rm", "unlink", "rmdir":
+		if res.ReasonCode == "unsupported_remove_options" {
+			rawTargets := extractRemoveTargets(seg.Args)
+			if len(rawTargets) > 0 {
+				appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, out)
+			}
+		}
+	case "mv":
+		rawTargets := extractMoveTargets(seg.Args)
+		if len(rawTargets) > 0 {
+			appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, out)
+		}
+	case "git":
+		if res.ReasonCode == "git_global_options_unsupported" {
+			appendGitGlobalOptTargets(seg, normCwd, knownWorktreeRoots, out)
+		}
+	}
+}
+
+func appendGitGlobalOptTargets(
+	seg Segment,
+	normCwd string,
+	knownWorktreeRoots []string,
+	out *ShellChainTargets,
+) {
+	gitCwd := seg.EffectiveCwd
+	gitCwdKnown := seg.CwdKnown
+	var extraTargets []string
+	var dotDotParents []string
+
+	subIdx := -1
+	for i := 0; i < len(seg.Args); i++ {
+		arg := seg.Args[i]
+		if arg == "--" {
+			return
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			subIdx = i
+			break
+		}
+		var dirArg string
+		switch {
+		case arg == "-C":
+			if i+1 >= len(seg.Args) {
+				return
+			}
+			i++
+			dirArg = seg.Args[i]
+		case strings.HasPrefix(arg, "-C") && len(arg) > 2:
+			dirArg = arg[2:]
+		case arg == "--work-tree":
+			if i+1 >= len(seg.Args) {
+				return
+			}
+			i++
+			extraTargets = append(extraTargets, seg.Args[i])
+		case strings.HasPrefix(arg, "--work-tree="):
+			extraTargets = append(extraTargets, strings.TrimPrefix(arg, "--work-tree="))
+		case arg == "--git-dir":
+			if i+1 >= len(seg.Args) {
+				return
+			}
+			i++
+			gd := strings.TrimRight(seg.Args[i], "/")
+			if dir := filepath.Dir(gd); dir != "" && dir != "." {
+				extraTargets = append(extraTargets, dir)
+			}
+		case strings.HasPrefix(arg, "--git-dir="):
+			gd := strings.TrimRight(strings.TrimPrefix(arg, "--git-dir="), "/")
+			if dir := filepath.Dir(gd); dir != "" && dir != "." {
+				extraTargets = append(extraTargets, dir)
+			}
+		case arg == "-c", arg == "--config-env", arg == "--namespace",
+			arg == "--super-prefix", arg == "--exec-path":
+			if i+1 >= len(seg.Args) {
+				return
+			}
+			i++
+		}
+		if dirArg != "" {
+			if !gitCwdKnown && !strings.HasPrefix(dirArg, "/") {
+				gitCwdKnown = false
+				continue
+			}
+			if parent, ok := parentBeforeDotDot(gitCwd, dirArg); ok {
+				dotDotParents = append(dotDotParents, parent)
+			}
+			if next, ok := codex.ResolvePath(gitCwd, dirArg); ok {
+				gitCwd = next
+				gitCwdKnown = true
+			} else {
+				gitCwdKnown = false
+			}
+		}
+	}
+	if subIdx < 0 || subIdx >= len(seg.Args) {
+		return
+	}
+
+	subSeg := Segment{
+		Kind:         SegmentCommand,
+		Program:      seg.Program,
+		Args:         seg.Args[subIdx:],
+		EffectiveCwd: gitCwd,
+		CwdKnown:     gitCwdKnown,
+	}
+	var protectedPaths []codex.ProtectedPath
+	known := slices.Clone(knownWorktreeRoots)
+	collectSegmentPretoolTargets(subSeg, false, &protectedPaths, &known)
+	subInput := BashCommandInput{
+		Cwd:                normCwd,
+		WorktreeRoot:       "/",
+		KnownWorktreeRoots: known,
+		ProtectedPaths:     protectedPaths,
+	}
+	subRes := classifySegment(subSeg, subInput)
+	switch subRes.DetectionStatus {
+	case codex.DetectionMatched:
+		appendMatchedTargets(subSeg, subRes, out)
+		if len(extraTargets) > 0 {
+			appendResolvedPathTargets(gitCwd, gitCwdKnown, extraTargets, out)
+		}
+		out.Targets = append(out.Targets, dotDotParents...)
+	case codex.DetectionUnknown:
+		appendUnknownCommandTargets(subSeg, out)
+		if len(extraTargets) > 0 {
+			appendResolvedPathTargets(gitCwd, gitCwdKnown, extraTargets, out)
+		}
+		out.Targets = append(out.Targets, dotDotParents...)
+	}
+}
+
+func appendResolvedPathTargets(
+	cwd string,
+	cwdKnown bool,
+	rawTargets []string,
+	out *ShellChainTargets,
+) bool {
+	extractedAny := false
+	for _, raw := range rawTargets {
+		if raw == "" {
+			continue
+		}
+		if !cwdKnown && !strings.HasPrefix(raw, "/") {
+			out.HasUnknownCwd = true
+			continue
+		}
+		resolved, ok := codex.ResolvePath(cwd, raw)
+		if !ok {
+			out.HasUnknownCwd = true
+			continue
+		}
+		out.Targets = append(out.Targets, resolved)
+		extractedAny = true
+		if parent, ok := parentBeforeDotDot(cwd, raw); ok && parent != resolved {
+			out.Targets = append(out.Targets, parent)
+		}
+	}
+	return extractedAny
+}
+
+func parentBeforeDotDot(cwd, raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	var full string
+	if raw[0] == '/' {
+		full = raw
+	} else {
+		if cwd == "" || cwd[0] != '/' {
+			return "", false
+		}
+		full = cwd + "/" + raw
+	}
+	parts := strings.Split(full, "/")
+	dotDotIdx := -1
+	for i, part := range parts {
+		if part == ".." {
+			dotDotIdx = i
+			break
+		}
+	}
+	if dotDotIdx < 0 {
+		return "", false
+	}
+	prefix := "/" + strings.Join(parts[:dotDotIdx], "/")
+	norm, ok := codex.NormalizeAbsolutePath(prefix)
+	if !ok || norm == "/" {
+		return "", false
+	}
+	return norm, true
+}
+
+func extractMoveTargets(args []string) []string {
+	endOfOpts := false
+	var targets []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !endOfOpts && arg == "--" {
+			endOfOpts = true
+			continue
+		}
+		if !endOfOpts && strings.HasPrefix(arg, "-") && arg != "-" {
+			switch {
+			case arg == "-t" || arg == "--target-directory":
+				if i+1 < len(args) {
+					i++
+					targets = append(targets, args[i])
+				}
+			case strings.HasPrefix(arg, "--target-directory="):
+				if dir := strings.TrimPrefix(arg, "--target-directory="); dir != "" {
+					targets = append(targets, dir)
+				}
+			case strings.HasPrefix(arg, "-t") && len(arg) > 2:
+				targets = append(targets, arg[2:])
+			case arg == "-S" || arg == "--suffix":
+				i++
+			}
+			continue
+		}
+		targets = append(targets, arg)
 	}
 	return targets
 }
@@ -343,7 +665,11 @@ func ResolveShellChainWorktree(
 		}
 		return p
 	}
-	matchedTargets := ExtractMatchedSegmentTargets(command, effectiveCwd, activeWorktreeRoots)
+	extracted := ExtractShellChainTargets(command, effectiveCwd, activeWorktreeRoots)
+	if extracted.HasUnknownCwd {
+		return WorktreeDecision{Outcome: OutcomeProbe}
+	}
+	matchedTargets := extracted.Targets
 	if len(matchedTargets) == 0 {
 		startPath := canon(effectiveCwd)
 		wt, ok := ResolveActiveWorktreeForPath(startPath, activeWorktreeRoots)
@@ -725,6 +1051,7 @@ type lexToken struct {
 type rawSegment struct {
 	tokens        []lexToken
 	complexReason string
+	truncated     bool
 }
 
 type chainLexer struct {
@@ -766,9 +1093,12 @@ func (lx *chainLexer) finishSegment(requireNonEmpty bool) {
 	}
 }
 
-func (lx *chainLexer) abortComplex(reason string) []rawSegment {
+func (lx *chainLexer) abortComplex(reason string, truncated bool) []rawSegment {
 	lx.segmentComplex = reason
 	lx.finishSegment(false)
+	if truncated && len(lx.segments) > 0 {
+		lx.segments[len(lx.segments)-1].truncated = true
+	}
 	return lx.segments
 }
 
@@ -782,17 +1112,19 @@ func lexRawSegments(command string) []rawSegment {
 			lx.flushToken()
 			i += size
 		case '\n', '\r':
-			return lx.abortComplex("complex_shell")
+			hasTrailing := strings.TrimSpace(command[i+size:]) != ""
+			return lx.abortComplex("complex_shell", hasTrailing)
 		case ';':
 			if i+1 < len(command) && command[i+1] == ';' {
-				return []rawSegment{{complexReason: "complex_shell"}}
+				return []rawSegment{{complexReason: "complex_shell", truncated: true}}
 			}
 			lx.finishSegment(true)
 			lx.expectSegment = false
 			i++
 		case '&':
 			if i+1 >= len(command) || command[i+1] != '&' || (i+2 < len(command) && command[i+2] == '&') {
-				return lx.abortComplex("complex_shell")
+				hasTrailing := strings.TrimSpace(command[i+1:]) != ""
+				return lx.abortComplex("complex_shell", hasTrailing)
 			}
 			lx.finishSegment(true)
 			lx.expectSegment = true
@@ -802,18 +1134,19 @@ func lexRawSegments(command string) []rawSegment {
 			i += size
 		case '#':
 			if !lx.inToken {
-				return lx.abortComplex("complex_shell")
+				hasNewline := strings.ContainsAny(command[i+size:], "\n\r")
+				return lx.abortComplex("complex_shell", hasNewline)
 			}
 			lx.current.WriteRune(ch)
 			i += size
 		case '\\':
 			i++
 			if i >= len(command) {
-				return []rawSegment{{complexReason: "complex_shell"}}
+				return []rawSegment{{complexReason: "complex_shell", truncated: true}}
 			}
 			next, nSize := utf8.DecodeRuneInString(command[i:])
 			if next == '\n' || next == '\r' {
-				return []rawSegment{{complexReason: "complex_shell"}}
+				return []rawSegment{{complexReason: "complex_shell", truncated: true}}
 			}
 			lx.inToken = true
 			lx.current.WriteRune(next)
@@ -830,12 +1163,12 @@ func lexRawSegments(command string) []rawSegment {
 					break
 				}
 				if qch == '\n' || qch == '\r' {
-					return []rawSegment{{complexReason: "complex_shell"}}
+					return []rawSegment{{complexReason: "complex_shell", truncated: true}}
 				}
 				lx.current.WriteRune(qch)
 			}
 			if !closed {
-				return []rawSegment{{complexReason: "unclosed_quote"}}
+				return []rawSegment{{complexReason: "unclosed_quote", truncated: true}}
 			}
 		case '"':
 			lx.inToken = true
@@ -851,7 +1184,7 @@ func lexRawSegments(command string) []rawSegment {
 					lx.segmentComplex = "complex_shell"
 				case '\\':
 					if i >= len(command) {
-						return []rawSegment{{complexReason: "unclosed_quote"}}
+						return []rawSegment{{complexReason: "unclosed_quote", truncated: true}}
 					}
 					esc, eSize := utf8.DecodeRuneInString(command[i:])
 					i += eSize
@@ -872,7 +1205,7 @@ func lexRawSegments(command string) []rawSegment {
 				}
 			}
 			if !closed {
-				return []rawSegment{{complexReason: "unclosed_quote"}}
+				return []rawSegment{{complexReason: "unclosed_quote", truncated: true}}
 			}
 		default:
 			if !lx.inToken && ch == '~' {
@@ -939,6 +1272,119 @@ func isExecWrapperBasename(name string) bool {
 	default:
 		return false
 	}
+}
+
+func isCwdMutatingCommand(tokens []lexToken) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	word := tokens[0].text
+	switch word {
+	case "pushd", "popd":
+		return true
+	case "command", "builtin":
+		for i := 1; i < len(tokens); i++ {
+			t := tokens[i].text
+			if t == "--" {
+				if i+1 < len(tokens) {
+					return isCwdBuiltinName(tokens[i+1].text)
+				}
+				return false
+			}
+			if strings.HasPrefix(t, "-") && len(t) > 1 {
+				continue
+			}
+			return isCwdBuiltinName(t)
+		}
+		return false
+	}
+	switch baseName(word) {
+	case "env":
+		return hasEnvChdirOption(tokens[1:])
+	case "sudo":
+		return hasSudoChdirOption(tokens[1:])
+	}
+	return false
+}
+
+func isCwdBuiltinName(name string) bool {
+	return name == "cd" || name == "pushd" || name == "popd"
+}
+
+func hasEnvChdirOption(args []lexToken) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i].text
+		if a == "--" {
+			return false
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			if isEnvAssignment(a, args[i].unquotedEq) {
+				continue
+			}
+			return false
+		}
+		if a == "--chdir" || strings.HasPrefix(a, "--chdir=") ||
+			a == "--split-string" || strings.HasPrefix(a, "--split-string=") {
+			return true
+		}
+		if a == "--unset" || a == "--argv0" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			continue
+		}
+		for j := 1; j < len(a); j++ {
+			switch a[j] {
+			case 'C', 'S':
+				return true
+			case 'u', 'a':
+				if j == len(a)-1 {
+					i++
+				}
+				j = len(a)
+			}
+		}
+	}
+	return false
+}
+
+func hasSudoChdirOption(args []lexToken) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i].text
+		if a == "--" {
+			return false
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			if isEnvAssignment(a, args[i].unquotedEq) {
+				continue
+			}
+			return false
+		}
+		if a == "--chdir" || strings.HasPrefix(a, "--chdir=") ||
+			a == "--chroot" || strings.HasPrefix(a, "--chroot=") {
+			return true
+		}
+		if a == "--user" || a == "--group" || a == "--host" || a == "--prompt" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			continue
+		}
+		for j := 1; j < len(a); j++ {
+			switch a[j] {
+			case 'D', 'R':
+				return true
+			case 'u', 'g', 'C', 'h', 'p', 'r', 't', 'T', 'U':
+				if j == len(a)-1 {
+					i++
+				}
+				j = len(a)
+			}
+		}
+	}
+	return false
 }
 
 func extractRemoveTargets(args []string) []string {
