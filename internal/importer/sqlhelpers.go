@@ -432,11 +432,258 @@ func loadRepositoryCurrentView(conn *sqlite3.Conn) (*repo.RepositoryCurrentView,
 	return view, nil
 }
 
+// persistDiscoveryResolutionTx reconciles a pre-tx workspaceDiscoveryResult against
+// the live SQLite repository/worktree state inside an active write transaction,
+// preventing concurrent writers from inserting duplicate `repositories` or
+// `worktrees` rows for the same physical Git repository. It updates *disc in
+// place with the canonical deduplicated RepositoryID, WorktreeID, SnapshotID,
+// and Resolution, and returns the up-to-date live RepositoryCurrentView.
+func persistDiscoveryResolutionTx(tx *store.Tx, disc *workspaceDiscoveryResult) (*repo.RepositoryCurrentView, error) {
+	if disc == nil {
+		return nil, nil
+	}
+	if disc.RepositoryID != nil && *disc.RepositoryID != "" {
+		purged, err := tx.IsRepositoryPurged(*disc.RepositoryID)
+		if err != nil {
+			return nil, err
+		}
+		if purged {
+			return nil, ErrUnavailable
+		}
+	}
+	if disc.Resolution == nil {
+		return nil, nil
+	}
+
+	liveView, err := loadRepositoryCurrentView(tx.Conn())
+	if err != nil {
+		return nil, err
+	}
+
+	if disc.ProbeEvidence != nil {
+		liveRes, err := repo.ResolveRepository(repo.RepositoryResolveInput{
+			View:     liveView,
+			Evidence: disc.ProbeEvidence,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		var hasLiveFSRepo, gainedNewRepo, gainedNewHead bool
+		if disc.ProbeEvidence.CommonDirFilesystem != nil {
+			hasLiveFSRepo, gainedNewRepo, gainedNewHead = liveViewGainedFSState(
+				liveView,
+				*disc.ProbeEvidence.CommonDirFilesystem,
+				disc.probedKnownRepos,
+				disc.probedKnownHeads,
+			)
+		}
+
+		if liveRes.Kind == repo.ResolutionUnavailable || liveRes.Kind == repo.ResolutionAmbiguous {
+			if gainedNewRepo || gainedNewHead {
+				return nil, errRepoViewStale
+			}
+			if liveRes.Kind == repo.ResolutionAmbiguous {
+				disc.Kind = WorkspaceResolutionAmbiguous
+			} else {
+				disc.Kind = WorkspaceResolutionUnavailable
+			}
+			disc.RepositoryID = nil
+			disc.WorktreeID = nil
+			disc.SnapshotID = nil
+			disc.Resolution = nil
+			return liveView, nil
+		}
+
+		isCreatingNewRepo := len(liveRes.Repositories) > 0 && liveRes.Repositories[0].RepositoryRevision == 1
+		if isCreatingNewRepo && hasLiveFSRepo && (gainedNewRepo || gainedNewHead) {
+			return nil, errRepoViewStale
+		}
+
+		repoID, wtID, snapID := extractDiscoveryIDs(liveRes, liveView, disc.GitLocation, disc.ProbeEvidence)
+		if repoID == "" {
+			disc.Kind = WorkspaceResolutionUnavailable
+			disc.RepositoryID = nil
+			disc.WorktreeID = nil
+			disc.SnapshotID = nil
+			disc.Resolution = nil
+			return liveView, nil
+		}
+
+		if purged, err := tx.IsRepositoryPurged(repoID); err != nil {
+			return nil, err
+		} else if purged {
+			return nil, ErrUnavailable
+		}
+
+		if existing, ok := liveView.Repositories[model.RepositoryID(repoID)]; ok {
+			if !repo.RepositoryReadGate(existing, false) {
+				disc.Kind = WorkspaceResolutionRepository
+				disc.RepositoryID = strPtr(repoID)
+				disc.WorktreeID = strPtr(wtID)
+				disc.SnapshotID = strPtr(snapID)
+				disc.Untrusted = true
+				disc.Resolution = nil
+				return liveView, nil
+			}
+		}
+
+		repoMap, wtMap, err := persistRepositoryResolutionMapped(tx, liveRes)
+		if err != nil {
+			return nil, err
+		}
+		if mapped, ok := repoMap[model.RepositoryID(repoID)]; ok {
+			repoID = mapped.String()
+		}
+		if mapped, ok := wtMap[model.WorktreeID(wtID)]; ok {
+			wtID = mapped.String()
+			if existingWT, ok := liveView.Worktrees[mapped]; ok && existingWT.CurrentSnapshotID != nil {
+				snapID = existingWT.CurrentSnapshotID.String()
+			}
+		}
+		if len(repoMap) > 0 || len(wtMap) > 0 {
+			if refreshed, rerr := loadRepositoryCurrentView(tx.Conn()); rerr == nil {
+				liveView = refreshed
+			}
+		} else {
+			applyResolutionToView(liveView, liveRes)
+		}
+
+		resCopy := liveRes
+		disc.Kind = WorkspaceResolutionRepository
+		disc.RepositoryID = strPtr(repoID)
+		disc.WorktreeID = strPtr(wtID)
+		disc.SnapshotID = strPtr(snapID)
+		disc.Resolution = &resCopy
+		return liveView, nil
+	}
+
+	// Fallback when ProbeEvidence is absent: deduplicate directly against live tx rows.
+	repoMap, wtMap, err := persistRepositoryResolutionMapped(tx, *disc.Resolution)
+	if err != nil {
+		return nil, err
+	}
+	if disc.RepositoryID != nil {
+		if mapped, ok := repoMap[model.RepositoryID(*disc.RepositoryID)]; ok {
+			disc.RepositoryID = strPtr(mapped.String())
+		}
+	}
+	if disc.WorktreeID != nil {
+		if mapped, ok := wtMap[model.WorktreeID(*disc.WorktreeID)]; ok {
+			disc.WorktreeID = strPtr(mapped.String())
+			if existingWT, ok := liveView.Worktrees[mapped]; ok && existingWT.CurrentSnapshotID != nil {
+				disc.SnapshotID = strPtr(existingWT.CurrentSnapshotID.String())
+			}
+		}
+	}
+	if refreshed, rerr := loadRepositoryCurrentView(tx.Conn()); rerr == nil {
+		liveView = refreshed
+	}
+	return liveView, nil
+}
+
 func persistRepositoryResolution(tx *store.Tx, res repo.RepositoryResolution) error {
+	_, _, err := persistRepositoryResolutionMapped(tx, res)
+	return err
+}
+
+func lookupLiveRepositoryByFS(conn *sqlite3.Conn, dev, ino int64, objFmt string) (string, error) {
+	stmt, _, err := conn.Prepare(`
+		SELECT r.repository_id
+		FROM repositories r
+		WHERE r.common_dir_dev = ? AND r.common_dir_ino = ? AND r.object_format = ?
+		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = r.repository_id)
+		ORDER BY r.repository_id ASC
+		LIMIT 1
+	`)
+	if err != nil {
+		return "", err
+	}
+	defer stmt.Close()
+	stmt.BindInt64(1, dev)
+	stmt.BindInt64(2, ino)
+	stmt.BindText(3, objFmt)
+	if !stmt.Step() {
+		return "", stmt.Err()
+	}
+	return stmt.ColumnText(0), stmt.Err()
+}
+
+func lookupLiveActiveWorktree(conn *sqlite3.Conn, repoID string, wt repo.WorktreeInstance) (string, error) {
+	wantAdmin := ""
+	if len(wt.GitAdminPathHistory) > 0 {
+		wantAdmin = wt.GitAdminPathHistory[len(wt.GitAdminPathHistory)-1].Path
+	}
+	wantPath := derefStr(wt.CurrentPath)
+
+	stmt, _, err := conn.Prepare(`
+		SELECT worktree_id, lifecycle, current_path, payload_json
+		FROM worktrees
+		WHERE repository_id = ? AND is_current = 1
+		ORDER BY worktree_id ASC
+	`)
+	if err != nil {
+		return "", err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, repoID)
+	var pathFallback string
+	for stmt.Step() {
+		id := stmt.ColumnText(0)
+		lifecycle := repo.WorktreeLifecycle(stmt.ColumnText(1))
+		if lifecycle.IsTerminal() {
+			continue
+		}
+		curPath := derefStr(colNullText(stmt, 2))
+		payload := stmt.ColumnText(3)
+		if wantAdmin != "" && payload != "" {
+			var existing repo.WorktreeInstance
+			if json.Unmarshal([]byte(payload), &existing) == nil && len(existing.GitAdminPathHistory) > 0 {
+				if existing.GitAdminPathHistory[len(existing.GitAdminPathHistory)-1].Path == wantAdmin {
+					return id, stmt.Err()
+				}
+			}
+		}
+		if pathFallback == "" && wantPath != "" && curPath == wantPath {
+			pathFallback = id
+		}
+	}
+	if err := stmt.Err(); err != nil {
+		return "", err
+	}
+	return pathFallback, nil
+}
+
+func persistRepositoryResolutionMapped(
+	tx *store.Tx,
+	res repo.RepositoryResolution,
+) (map[model.RepositoryID]model.RepositoryID, map[model.WorktreeID]model.WorktreeID, error) {
+	if len(res.Repositories) == 0 && len(res.Worktrees) == 0 && len(res.Snapshots) == 0 && len(res.Transitions) == 0 {
+		return nil, nil, nil
+	}
+
+	repoRemap := make(map[model.RepositoryID]model.RepositoryID)
+	wtRemap := make(map[model.WorktreeID]model.WorktreeID)
+
 	for _, r := range res.Repositories {
+		if r.RepositoryRevision == 1 && r.DerivedFrom == nil && r.CommonDirFilesystem != nil {
+			existingID, err := lookupLiveRepositoryByFS(
+				tx.Conn(),
+				int64(r.CommonDirFilesystem.Device),
+				int64(r.CommonDirFilesystem.Inode),
+				string(r.ObjectFormat),
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+			if existingID != "" && existingID != r.RepositoryID.String() {
+				repoRemap[r.RepositoryID] = model.RepositoryID(existingID)
+				continue
+			}
+		}
 		payloadBytes, err := json.Marshal(r)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		var pred *int64
 		if r.PredecessorRevision != nil {
@@ -469,13 +716,33 @@ func persistRepositoryResolution(tx *store.Tx, res repo.RepositoryResolution) er
 			UpdatedSeq:          tx.Seq(),
 			PayloadJSON:         string(payloadBytes),
 		}); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
+
+	wtRepoByID := make(map[model.WorktreeID]model.RepositoryID, len(res.Worktrees))
 	for _, wt := range res.Worktrees {
+		origWTID := wt.WorktreeInstanceID
+		if mappedRepo, ok := repoRemap[wt.RepositoryInstanceID]; ok {
+			wt.RepositoryInstanceID = mappedRepo
+		}
+		wtRepoByID[origWTID] = wt.RepositoryInstanceID
+
+		if wt.WorktreeRevision == 1 && wt.RecreatedFromWorktreeInstanceID == nil {
+			existingWTID, err := lookupLiveActiveWorktree(tx.Conn(), wt.RepositoryInstanceID.String(), wt)
+			if err != nil {
+				return nil, nil, err
+			}
+			if existingWTID != "" && existingWTID != wt.WorktreeInstanceID.String() {
+				wtRemap[origWTID] = model.WorktreeID(existingWTID)
+				wtRepoByID[model.WorktreeID(existingWTID)] = wt.RepositoryInstanceID
+				continue
+			}
+		}
+
 		payloadBytes, err := json.Marshal(wt)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		var snapID *string
 		if wt.CurrentSnapshotID != nil {
@@ -501,20 +768,20 @@ func persistRepositoryResolution(tx *store.Tx, res repo.RepositoryResolution) er
 			UpdatedSeq:              tx.Seq(),
 			PayloadJSON:             string(payloadBytes),
 		}); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	for _, snap := range res.Snapshots {
+		if _, deduped := wtRemap[snap.WorktreeInstanceID]; deduped {
+			continue
+		}
 		payloadBytes, err := json.Marshal(snap)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		repoID := ""
-		for _, wt := range res.Worktrees {
-			if wt.WorktreeInstanceID == snap.WorktreeInstanceID {
-				repoID = wt.RepositoryInstanceID.String()
-				break
-			}
+		if rid, ok := wtRepoByID[snap.WorktreeInstanceID]; ok {
+			repoID = rid.String()
 		}
 		if repoID == "" {
 			if wt, err := tx.GetCurrentWorktree(snap.WorktreeInstanceID.String()); err == nil {
@@ -532,13 +799,19 @@ func persistRepositoryResolution(tx *store.Tx, res repo.RepositoryResolution) er
 			UpdatedSeq:         tx.Seq(),
 			PayloadJSON:        string(payloadBytes),
 		}); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	for _, tr := range res.Transitions {
+		if _, deduped := wtRemap[tr.ToWorktreeInstanceID]; deduped {
+			continue
+		}
+		if mappedFrom, ok := wtRemap[tr.FromWorktreeInstanceID]; ok {
+			tr.FromWorktreeInstanceID = mappedFrom
+		}
 		payloadBytes, err := json.Marshal(tr)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		var fromSnap, toSnap *string
 		if tr.FromSnapshotID != nil {
@@ -564,10 +837,10 @@ func persistRepositoryResolution(tx *store.Tx, res repo.RepositoryResolution) er
 			UpdatedSeq:           tx.Seq(),
 			PayloadJSON:          string(payloadBytes),
 		}); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
-	return nil
+	return repoRemap, wtRemap, nil
 }
 
 // loadCapabilityInventoryByJobID loads one capability_inventories row by job_id.

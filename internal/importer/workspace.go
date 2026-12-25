@@ -338,18 +338,25 @@ func CheckSessionReadAllowed(
 	return len(blocked) == 0, nil
 }
 
+const maxRepoViewRetries = 4
+
+var errRepoViewStale = errors.New("importer: repository view changed concurrently; retry probe")
+
 // workspaceDiscoveryResult holds the resolved workspace classification and any
 // newly discovered repository/worktree/snapshot IDs to bind to a session.
 type workspaceDiscoveryResult struct {
-	Kind           string
-	RepositoryID   *string
-	WorktreeID     *string
-	SnapshotID     *string
-	Untrusted      bool
-	RevokeRepoID   *string
-	GitLocation    *repo.WorkspaceGitLocation
-	Resolution     *repo.RepositoryResolution
-	RestrictedRepo []string
+	Kind             string
+	RepositoryID     *string
+	WorktreeID       *string
+	SnapshotID       *string
+	Untrusted        bool
+	RevokeRepoID     *string
+	GitLocation      *repo.WorkspaceGitLocation
+	ProbeEvidence    *repo.GitProbeEvidence
+	Resolution       *repo.RepositoryResolution
+	RestrictedRepo   []string
+	probedKnownRepos map[model.RepositoryID]struct{}
+	probedKnownHeads map[string]struct{}
 }
 
 func discoverWorkspace(
@@ -405,22 +412,19 @@ func discoverWorkspace(
 	if deps.Authority != nil {
 		trust = deps.Authority.EvaluateTrust(ctx, loc.WorktreePath)
 	}
-	// Check if an existing repository matches this common_dir filesystem identity.
+	// Check if existing repositories match this common_dir filesystem identity
+	// (sorted deterministically by RepositoryID).
+	fsMatches := matchingFSRepos(view, loc.CommonDirFilesystem)
 	var existingRepo *repo.RepositoryInstance
-	if view != nil {
-		for _, r := range view.Repositories {
-			if r.CommonDirFilesystem != nil && *r.CommonDirFilesystem == loc.CommonDirFilesystem {
-				cp := r
-				existingRepo = &cp
-				break
-			}
-		}
+	if len(fsMatches) == 1 {
+		cp := fsMatches[0]
+		existingRepo = &cp
 	}
 
 	if trust == model.TrustUntrusted {
 		var revokeID *string
-		if existingRepo != nil {
-			s := existingRepo.RepositoryID.String()
+		if len(fsMatches) > 0 {
+			s := fsMatches[len(fsMatches)-1].RepositoryID.String()
 			revokeID = &s
 		}
 		return workspaceDiscoveryResult{
@@ -438,7 +442,8 @@ func discoverWorkspace(
 		}, nil
 	}
 
-	// Check sticky durable RepositoryReadGate if repository is already known.
+	// Check sticky durable RepositoryReadGate if repository is already uniquely known
+	// (or all known claimants on this inode are blocked).
 	if existingRepo != nil {
 		if !repo.RepositoryReadGate(*existingRepo, false) {
 			s := existingRepo.RepositoryID.String()
@@ -449,7 +454,31 @@ func discoverWorkspace(
 				GitLocation:  loc,
 			}, nil
 		}
+	} else if len(fsMatches) > 1 {
+		allBlocked := true
+		for _, r := range fsMatches {
+			if repo.RepositoryReadGate(r, false) {
+				allBlocked = false
+				break
+			}
+		}
+		if allBlocked {
+			s := fsMatches[len(fsMatches)-1].RepositoryID.String()
+			return workspaceDiscoveryResult{
+				Kind:         WorkspaceResolutionRepository,
+				RepositoryID: &s,
+				Untrusted:    true,
+				GitLocation:  loc,
+			}, nil
+		}
 	}
+
+	if view == nil {
+		view = repo.NewRepositoryCurrentView()
+	}
+	knownAdminPaths := view.KnownAdminPaths()
+	knownHeadOids := view.KnownHeadOids()
+	probedRepos, probedHeads := snapshotKnownFSState(view, loc.CommonDirFilesystem, knownHeadOids)
 
 	// Probe worktree and resolve physical repository/worktree identity.
 	ev, err := repo.ProbeRepository(
@@ -459,14 +488,11 @@ func discoverWorkspace(
 		[]string{sourceInstanceID},
 		deps.nowUS(),
 		repo.DefaultProbeLimits(),
-		view.KnownAdminPaths(),
-		view.KnownHeadOids(),
+		knownAdminPaths,
+		knownHeadOids,
 	)
 	if err != nil {
 		return workspaceDiscoveryResult{Kind: WorkspaceResolutionUnavailable, GitLocation: loc}, nil
-	}
-	if view == nil {
-		view = repo.NewRepositoryCurrentView()
 	}
 	res, err := repo.ResolveRepository(repo.RepositoryResolveInput{
 		View:     view,
@@ -476,51 +502,255 @@ func discoverWorkspace(
 		return workspaceDiscoveryResult{Kind: WorkspaceResolutionAmbiguous, GitLocation: loc}, nil
 	}
 
-	// Locate resolved repository ID, worktree ID, and snapshot ID.
-	var repoID, wtID, snapID string
-	if len(res.Repositories) > 0 {
-		repoID = res.Repositories[0].RepositoryID.String()
-	} else if existingRepo != nil {
-		repoID = existingRepo.RepositoryID.String()
-	}
-	for _, wt := range res.Worktrees {
-		if wt.CurrentPath != nil && *wt.CurrentPath == loc.WorktreePath {
-			wtID = wt.WorktreeInstanceID.String()
-			if repoID == "" {
-				repoID = wt.RepositoryInstanceID.String()
-			}
-			if wt.CurrentSnapshotID != nil {
-				snapID = wt.CurrentSnapshotID.String()
-			}
-			break
-		}
-	}
-	if wtID == "" {
-		for _, wt := range view.Worktrees {
-			if wt.RepositoryInstanceID.String() == repoID && wt.CurrentPath != nil && *wt.CurrentPath == loc.WorktreePath {
-				wtID = wt.WorktreeInstanceID.String()
-				if wt.CurrentSnapshotID != nil {
-					snapID = wt.CurrentSnapshotID.String()
-				}
-				break
-			}
-		}
-	}
-	if snapID == "" && len(res.Snapshots) > 0 {
-		snapID = res.Snapshots[0].WorktreeSnapshotID.String()
-	}
+	// Locate resolved repository ID, worktree ID, and snapshot ID deterministically.
+	repoID, wtID, snapID := extractDiscoveryIDs(res, view, loc, &ev)
 	if repoID == "" {
 		return workspaceDiscoveryResult{Kind: WorkspaceResolutionUnavailable, GitLocation: loc}, nil
 	}
+	if resolvedInst, ok := view.Repositories[model.RepositoryID(repoID)]; ok {
+		if !repo.RepositoryReadGate(resolvedInst, false) {
+			return workspaceDiscoveryResult{
+				Kind:         WorkspaceResolutionRepository,
+				RepositoryID: strPtr(repoID),
+				WorktreeID:   strPtr(wtID),
+				SnapshotID:   strPtr(snapID),
+				Untrusted:    true,
+				GitLocation:  loc,
+			}, nil
+		}
+	}
 
+	evCopy := ev
+	resCopy := res
 	return workspaceDiscoveryResult{
-		Kind:         WorkspaceResolutionRepository,
-		RepositoryID: strPtr(repoID),
-		WorktreeID:   strPtr(wtID),
-		SnapshotID:   strPtr(snapID),
-		GitLocation:  loc,
-		Resolution:   &res,
+		Kind:             WorkspaceResolutionRepository,
+		RepositoryID:     strPtr(repoID),
+		WorktreeID:       strPtr(wtID),
+		SnapshotID:       strPtr(snapID),
+		GitLocation:      loc,
+		ProbeEvidence:    &evCopy,
+		Resolution:       &resCopy,
+		probedKnownRepos: probedRepos,
+		probedKnownHeads: probedHeads,
 	}, nil
+}
+
+func matchingFSRepos(view *repo.RepositoryCurrentView, fs repo.FilesystemIdentity) []repo.RepositoryInstance {
+	if view == nil {
+		return nil
+	}
+	var matches []repo.RepositoryInstance
+	for _, r := range view.Repositories {
+		if r.CommonDirFilesystem != nil && *r.CommonDirFilesystem == fs {
+			matches = append(matches, r)
+		}
+	}
+	slices.SortFunc(matches, func(a, b repo.RepositoryInstance) int {
+		return strings.Compare(a.RepositoryID.String(), b.RepositoryID.String())
+	})
+	return matches
+}
+
+func snapshotKnownFSState(
+	view *repo.RepositoryCurrentView,
+	fs repo.FilesystemIdentity,
+	knownHeadOids []repo.GitOid,
+) (map[model.RepositoryID]struct{}, map[string]struct{}) {
+	repos := make(map[model.RepositoryID]struct{})
+	if view != nil {
+		for id, r := range view.Repositories {
+			if r.CommonDirFilesystem != nil && *r.CommonDirFilesystem == fs {
+				repos[id] = struct{}{}
+			}
+		}
+	}
+	heads := make(map[string]struct{}, len(knownHeadOids))
+	for _, oid := range knownHeadOids {
+		if !oid.IsZero() {
+			heads[oid.String()] = struct{}{}
+		}
+	}
+	return repos, heads
+}
+
+func liveViewGainedFSState(
+	liveView *repo.RepositoryCurrentView,
+	fs repo.FilesystemIdentity,
+	probedRepos map[model.RepositoryID]struct{},
+	probedHeads map[string]struct{},
+) (hasLiveFSRepo bool, gainedNewRepo bool, gainedNewHead bool) {
+	if liveView == nil {
+		return false, false, false
+	}
+	liveRepoIDs := make(map[model.RepositoryID]struct{})
+	for id, r := range liveView.Repositories {
+		if r.CommonDirFilesystem != nil && *r.CommonDirFilesystem == fs {
+			hasLiveFSRepo = true
+			liveRepoIDs[id] = struct{}{}
+			if _, existed := probedRepos[id]; !existed {
+				gainedNewRepo = true
+			}
+		}
+	}
+	if !hasLiveFSRepo {
+		return false, false, false
+	}
+	for _, snap := range liveView.Snapshots {
+		if snap.HeadOid == nil || *snap.HeadOid == "" {
+			continue
+		}
+		wt, ok := liveView.Worktrees[snap.WorktreeInstanceID]
+		if !ok {
+			continue
+		}
+		if _, match := liveRepoIDs[wt.RepositoryInstanceID]; !match {
+			continue
+		}
+		if _, known := probedHeads[*snap.HeadOid]; !known {
+			gainedNewHead = true
+			break
+		}
+	}
+	return hasLiveFSRepo, gainedNewRepo, gainedNewHead
+}
+
+func repoMatchesEvidenceContinuity(view *repo.RepositoryCurrentView, repoID model.RepositoryID, ev *repo.GitProbeEvidence) bool {
+	if view == nil || ev == nil {
+		return false
+	}
+	knownHeads := make(map[string]struct{})
+	for _, snap := range view.Snapshots {
+		if snap.HeadOid == nil {
+			continue
+		}
+		if wt, ok := view.Worktrees[snap.WorktreeInstanceID]; ok && wt.RepositoryInstanceID == repoID {
+			knownHeads[*snap.HeadOid] = struct{}{}
+		}
+	}
+	if ev.HeadOid != nil {
+		if _, ok := knownHeads[ev.HeadOid.String()]; ok {
+			return true
+		}
+		for _, oid := range ev.HeadAncestors {
+			if _, ok := knownHeads[oid.String()]; ok {
+				return true
+			}
+		}
+		for _, oid := range ev.HeadDescendants {
+			if _, ok := knownHeads[oid.String()]; ok {
+				return true
+			}
+		}
+		for _, tip := range ev.RefTips {
+			if _, ok := knownHeads[tip.Oid.String()]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	if len(ev.RefTips) > 0 || len(knownHeads) > 0 {
+		return false
+	}
+	for _, wt := range view.Worktrees {
+		if wt.RepositoryInstanceID != repoID || wt.CurrentSnapshotID == nil {
+			continue
+		}
+		if snap, ok := view.Snapshots[*wt.CurrentSnapshotID]; ok && snap.HeadOid == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func extractDiscoveryIDs(
+	res repo.RepositoryResolution,
+	view *repo.RepositoryCurrentView,
+	loc *repo.WorkspaceGitLocation,
+	ev *repo.GitProbeEvidence,
+) (repoID, wtID, snapID string) {
+	if len(res.Repositories) > 0 {
+		repoID = res.Repositories[0].RepositoryID.String()
+	}
+	if repoID == "" && len(res.Worktrees) > 0 {
+		for _, wt := range res.Worktrees {
+			if loc != nil && wt.CurrentPath != nil && *wt.CurrentPath == loc.WorktreePath {
+				repoID = wt.RepositoryInstanceID.String()
+				break
+			}
+		}
+		if repoID == "" {
+			repoID = res.Worktrees[0].RepositoryInstanceID.String()
+		}
+	}
+	if repoID == "" && view != nil && loc != nil {
+		matches := matchingFSRepos(view, loc.CommonDirFilesystem)
+		switch len(matches) {
+		case 1:
+			repoID = matches[0].RepositoryID.String()
+		default:
+			if len(matches) > 1 {
+				for _, r := range matches {
+					if repoMatchesEvidenceContinuity(view, r.RepositoryID, ev) {
+						repoID = r.RepositoryID.String()
+						break
+					}
+				}
+			}
+		}
+	}
+
+	pickWorktree := func(candidates []repo.WorktreeInstance) (string, string) {
+		var fallbackWT, fallbackSnap string
+		for _, wt := range candidates {
+			if wt.Lifecycle.IsTerminal() {
+				continue
+			}
+			if repoID != "" && wt.RepositoryInstanceID.String() != repoID {
+				continue
+			}
+			if loc != nil && (wt.CurrentPath == nil || *wt.CurrentPath != loc.WorktreePath) {
+				continue
+			}
+			id := wt.WorktreeInstanceID.String()
+			sid := ""
+			if wt.CurrentSnapshotID != nil {
+				sid = wt.CurrentSnapshotID.String()
+			}
+			if loc != nil && loc.GitDir != "" && len(wt.GitAdminPathHistory) > 0 &&
+				wt.GitAdminPathHistory[len(wt.GitAdminPathHistory)-1].Path == loc.GitDir {
+				return id, sid
+			}
+			if fallbackWT == "" {
+				fallbackWT = id
+				fallbackSnap = sid
+			}
+		}
+		return fallbackWT, fallbackSnap
+	}
+
+	wtID, snapID = pickWorktree(res.Worktrees)
+	if wtID == "" && view != nil {
+		viewWTs := make([]repo.WorktreeInstance, 0, len(view.Worktrees))
+		for _, wt := range view.Worktrees {
+			viewWTs = append(viewWTs, wt)
+		}
+		slices.SortFunc(viewWTs, func(a, b repo.WorktreeInstance) int {
+			return strings.Compare(a.WorktreeInstanceID.String(), b.WorktreeInstanceID.String())
+		})
+		wtID, snapID = pickWorktree(viewWTs)
+	}
+	if snapID == "" && len(res.Snapshots) > 0 {
+		for _, snap := range res.Snapshots {
+			if wtID != "" && snap.WorktreeInstanceID.String() == wtID {
+				snapID = snap.WorktreeSnapshotID.String()
+				break
+			}
+		}
+		if snapID == "" {
+			snapID = res.Snapshots[0].WorktreeSnapshotID.String()
+		}
+	}
+	return repoID, wtID, snapID
 }
 
 // safePendingSessionAncestor validates that an absent transcript's existing

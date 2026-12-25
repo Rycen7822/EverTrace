@@ -162,6 +162,20 @@ func (a *Admin) runBatch(ctx context.Context, action, requestID string, rawKeys 
 }
 
 func (a *Admin) queueOne(ctx context.Context, sourceKey string) (bool, error) {
+	for attempt := 0; attempt < maxRepoViewRetries; attempt++ {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		didChange, err := a.queueOneOnce(ctx, sourceKey)
+		if errors.Is(err, errRepoViewStale) {
+			continue
+		}
+		return didChange, err
+	}
+	return false, ErrUnavailable
+}
+
+func (a *Admin) queueOneOnce(ctx context.Context, sourceKey string) (bool, error) {
 	var (
 		sess *store.Session
 		wm   *store.SourceWatermark
@@ -222,9 +236,15 @@ func (a *Admin) queueOne(ctx context.Context, sourceKey string) (bool, error) {
 	}
 
 	// Enforce host trust and repository read gate (not purged, not disabled, not revoked).
+	preCheckSess := *sess
+	preCheckMeta := meta
 	var disc *workspaceDiscoveryResult
 	if wsHint != "" {
-		d, err := discoverWorkspace(ctx, a.deps, view, wsHint, derefStr(sess.SourceInstanceID), nil, 0)
+		evRef := derefStr(sess.SourceInstanceID)
+		if evRef == "" {
+			evRef = sess.SourceKey
+		}
+		d, err := discoverWorkspace(ctx, a.deps, view, wsHint, evRef, nil, 0)
 		if err != nil {
 			return false, err
 		}
@@ -240,19 +260,34 @@ func (a *Admin) queueOne(ctx context.Context, sourceKey string) (bool, error) {
 		if d.Kind == WorkspaceResolutionUnavailable || d.Kind == WorkspaceResolutionAmbiguous {
 			return false, ErrUnavailable
 		}
-		if err := RetainReadRestrictions(&meta, &meta, wsHint, d.RepositoryID, view, d.GitLocation); err != nil {
+		// Only pass already-persisted repository IDs into the pre-tx Store read gate check;
+		// newly-created repository IDs have already passed live ReadAuthority trust in
+		// discoverWorkspace and are reconciled & gate-checked inside WithWriteTx.
+		var persistedRepoID *string
+		if d.RepositoryID != nil && *d.RepositoryID != "" && view != nil {
+			if _, exists := view.Repositories[model.RepositoryID(*d.RepositoryID)]; exists {
+				persistedRepoID = d.RepositoryID
+			}
+		}
+		if err := RetainReadRestrictions(&preCheckMeta, &preCheckMeta, wsHint, persistedRepoID, view, d.GitLocation); err != nil {
 			return false, ErrUnavailable
 		}
 		if sess.WorkspaceResolutionKind != WorkspaceResolutionNonRepository && d.RepositoryID != nil {
 			sess.WorkspaceResolutionKind = d.Kind
 			sess.ResolvedRepositoryID = d.RepositoryID
 			sess.ResolvedWorktreeID = d.WorktreeID
+			if persistedRepoID != nil {
+				preCheckSess.WorkspaceResolutionKind = d.Kind
+				preCheckSess.ResolvedRepositoryID = persistedRepoID
+				preCheckSess.ResolvedWorktreeID = d.WorktreeID
+			}
 		}
 	}
 
-	// Verify all controlling repositories are not purged and pass ReadAuthority.
-	if sess.ResolvedRepositoryID != nil && *sess.ResolvedRepositoryID != "" {
-		allowed, err := CheckSessionReadAllowed(ctx, a.deps.Store, *sess, meta, a.deps.Authority, a.deps.gitProbe())
+	// Verify all already-persisted controlling repositories are not purged and pass ReadAuthority.
+	if (preCheckSess.ResolvedRepositoryID != nil && *preCheckSess.ResolvedRepositoryID != "") ||
+		len(preCheckMeta.RepositoryReadRestrictions) > 0 {
+		allowed, err := CheckSessionReadAllowed(ctx, a.deps.Store, preCheckSess, preCheckMeta, a.deps.Authority, a.deps.gitProbe())
 		if err != nil || !allowed {
 			return false, ErrUnavailable
 		}
@@ -274,12 +309,6 @@ func (a *Admin) queueOne(ctx context.Context, sourceKey string) (bool, error) {
 	nowUS := a.deps.nowUS()
 	didChange := false
 	err := a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if disc != nil && disc.Resolution != nil {
-			if err := persistRepositoryResolution(tx, *disc.Resolution); err != nil {
-				return err
-			}
-		}
-
 		// Re-read the live session row inside WithWriteTx to avoid clobbering
 		// concurrent metadata/file/revocation/purge transitions.
 		live, err := getLiveSessionTx(tx, sourceKey)
@@ -302,19 +331,42 @@ func (a *Admin) queueOne(ctx context.Context, sourceKey string) (bool, error) {
 		}
 
 		liveMeta := decodeSessionMetadata(live.MetadataJSON)
-		liveMeta.RepositoryReadRestrictions = mergeRepositoryReadRestrictions(liveMeta.RepositoryReadRestrictions, meta.RepositoryReadRestrictions)
-		if live.WorkspaceResolutionKind != WorkspaceResolutionNonRepository && disc != nil && disc.RepositoryID != nil {
-			live.WorkspaceResolutionKind = disc.Kind
-			live.ResolvedRepositoryID = disc.RepositoryID
-			live.ResolvedWorktreeID = disc.WorktreeID
-		}
-
 		liveWM, err := loadWatermarkForSession(tx.Conn(), *live)
 		if err != nil {
 			return err
 		}
 		if live.BodyState == BodyStateImported && isDurablyImportedThrough(liveMeta, liveWM, live.FileSize) {
 			return nil
+		}
+
+		var (
+			localDisc *workspaceDiscoveryResult
+			liveView  *repo.RepositoryCurrentView
+		)
+		if disc != nil {
+			cp := *disc
+			localDisc = &cp
+			liveView, err = persistDiscoveryResolutionTx(tx, localDisc)
+			if err != nil {
+				return err
+			}
+			if localDisc.Untrusted ||
+				localDisc.Kind == WorkspaceResolutionUnavailable ||
+				localDisc.Kind == WorkspaceResolutionAmbiguous {
+				return ErrUnavailable
+			}
+			restrView := liveView
+			if restrView == nil {
+				restrView = view
+			}
+			if err := RetainReadRestrictions(&liveMeta, &liveMeta, wsHint, localDisc.RepositoryID, restrView, localDisc.GitLocation); err != nil {
+				return ErrUnavailable
+			}
+			if live.WorkspaceResolutionKind != WorkspaceResolutionNonRepository && localDisc.RepositoryID != nil {
+				live.WorkspaceResolutionKind = localDisc.Kind
+				live.ResolvedRepositoryID = localDisc.RepositoryID
+				live.ResolvedWorktreeID = localDisc.WorktreeID
+			}
 		}
 
 		if live.ResolvedRepositoryID != nil && *live.ResolvedRepositoryID != "" && isSessionRevoked(*live) {
