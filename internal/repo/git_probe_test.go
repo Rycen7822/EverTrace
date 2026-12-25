@@ -690,3 +690,290 @@ func TestGitOperationsPatchEquivalenceAndHermeticReadOnlyIsolation(t *testing.T)
 		t.Fatalf("read-only git probe must never create .git/index.lock")
 	}
 }
+
+func TestReadCoreConfigOnDiskHandlesQuotesCommentsAndSections(t *testing.T) {
+	dir := makePrivateTempDir(t)
+	cfgPath := filepath.Join(dir, "config")
+	content := strings.Join([]string{
+		"[other]",
+		"\tbare = true",
+		"\tworktree = /wrong/section",
+		"[core \"subsection\"]",
+		"\tworktree = /wrong/subsection",
+		"[CORE] # comment after header",
+		"\tbare = false ; inline comment",
+		"\tworktree = \"/tmp/dir #1; semi/sub\" # trailing comment",
+		"[remote \"origin\"]",
+		"\tworktree = /wrong/after",
+	}, "\n") + "\n"
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := readCoreConfigOnDisk(dir, DefaultProbeLimits())
+	if cfg.bare {
+		t.Fatalf("expected bare=false, got true")
+	}
+	if cfg.worktree != "/tmp/dir #1; semi/sub" {
+		t.Fatalf("unexpected core.worktree: got %q", cfg.worktree)
+	}
+}
+
+func TestReadWorktreesResolvesCoreWorktreeForSubmoduleAndSeparateGitDir(t *testing.T) {
+	ctx := context.Background()
+	lim := DefaultProbeLimits()
+
+	openPinned := func(t *testing.T, dir string) *PinnedDir {
+		t.Helper()
+		id, perr := filesystemIdentity(dir)
+		if perr != nil {
+			t.Fatalf("filesystemIdentity(%s): %v", dir, perr)
+		}
+		p, err := OpenPinnedDir(dir, id)
+		if err != nil {
+			t.Fatalf("OpenPinnedDir(%s): %v", dir, err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		return p
+	}
+
+	t.Run("submodule_relative_core_worktree", func(t *testing.T) {
+		base := makePrivateTempDir(t)
+		srcSub := filepath.Join(base, "src-sub")
+		superDir := filepath.Join(base, "super")
+		subWT := filepath.Join(base, "sub-wt")
+		for _, d := range []string{srcSub, superDir} {
+			if err := os.Mkdir(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		runGit(t, srcSub, "init", "-q", "--initial-branch=main")
+		if err := os.WriteFile(filepath.Join(srcSub, "s.txt"), []byte("sub\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, srcSub, "add", ".")
+		runGit(t, srcSub, "commit", "-q", "-m", "sub-init")
+
+		runGit(t, superDir, "init", "-q", "--initial-branch=main")
+		runGit(t, superDir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", srcSub, "sub")
+		runGit(t, superDir, "commit", "-q", "-m", "add-sub")
+
+		subMain := filepath.Join(superDir, "sub")
+		runGit(t, subMain, "worktree", "add", "-q", "-b", "sub-feat", subWT)
+
+		canonSubMain, err := filepath.EvalSymlinks(subMain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonSubWT, err := filepath.EvalSymlinks(subWT)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonModulesDir, err := filepath.EvalSymlinks(filepath.Join(superDir, ".git", "modules"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonCommonDir, err := filepath.EvalSymlinks(filepath.Join(superDir, ".git", "modules", "sub"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Probe linked worktree under ProbeRepository: must include real submodule main root.
+		evUnpinned, err := ProbeRepository(ctx, subWT, HostTrustTrusted, []string{"probe:sub-wt"}, 100, lim, nil, nil)
+		if err != nil || evUnpinned.UnavailableReason != nil {
+			t.Fatalf("ProbeRepository(subWT) failed: %+v, err=%v", evUnpinned, err)
+		}
+		var sawMain, sawLinked bool
+		for _, entry := range evUnpinned.WorktreeEntries {
+			if entry.Path == canonModulesDir {
+				t.Fatalf("ProbeRepository emitted bogus .git/modules worktree entry: %+v", evUnpinned.WorktreeEntries)
+			}
+			if entry.Path == canonSubMain && entry.GitDir != nil && *entry.GitDir == canonCommonDir {
+				sawMain = true
+			}
+			if entry.Path == canonSubWT && entry.GitDir != nil {
+				sawLinked = true
+			}
+		}
+		if !sawMain || !sawLinked {
+			t.Fatalf("ProbeRepository(subWT) missing main=%v or linked=%v: %+v", sawMain, sawLinked, evUnpinned.WorktreeEntries)
+		}
+
+		// createRepository must record submodule main checkout as CurrentPath and avoid spurious moves.
+		view := NewRepositoryCurrentView()
+		resCreate, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evUnpinned})
+		if err != nil || resCreate.Kind != ResolutionCreate || len(resCreate.Repositories) != 1 {
+			t.Fatalf("ResolveRepository(subWT) failed: kind=%s repos=%d err=%v",
+				resCreate.Kind, len(resCreate.Repositories), err)
+		}
+		if resCreate.Repositories[0].CurrentPath != canonSubMain {
+			t.Fatalf("expected CurrentPath=%q, got %q", canonSubMain, resCreate.Repositories[0].CurrentPath)
+		}
+		applyResolutionToView(view, resCreate)
+
+		evMain, err := ProbeRepository(ctx, subMain, HostTrustTrusted, []string{"probe:sub-main"}, 200, lim,
+			view.KnownAdminPaths(), view.KnownHeadOids())
+		if err != nil || evMain.UnavailableReason != nil {
+			t.Fatalf("ProbeRepository(subMain) failed: %+v, err=%v", evMain, err)
+		}
+		resMain, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evMain})
+		if err != nil {
+			t.Fatalf("ResolveRepository(subMain) failed: %v", err)
+		}
+		for _, tr := range resMain.Transitions {
+			if tr.Kind == TransitionRepositoryMoved {
+				t.Fatalf("probing submodule main checkout falsely emitted TransitionRepositoryMoved")
+			}
+		}
+
+		// Probe linked worktree under ProbeRepositoryPinned: real main included, zero bogus .git/modules.
+		pinned := openPinned(t, canonSubWT)
+		evPinned, err := ProbeRepositoryPinned(ctx, pinned, canonSubWT, HostTrustTrusted, []string{"probe:sub-pinned"}, 300, lim, nil, nil)
+		if err != nil || evPinned.UnavailableReason != nil {
+			t.Fatalf("ProbeRepositoryPinned(subWT) failed: %+v, err=%v", evPinned, err)
+		}
+		sawMain, sawLinked = false, false
+		for _, entry := range evPinned.WorktreeEntries {
+			if entry.Path == canonModulesDir {
+				t.Fatalf("ProbeRepositoryPinned emitted bogus .git/modules worktree entry: %+v", evPinned.WorktreeEntries)
+			}
+			if entry.Path == canonSubMain {
+				sawMain = true
+			}
+			if entry.Path == canonSubWT {
+				sawLinked = true
+			}
+		}
+		if !sawMain || !sawLinked {
+			t.Fatalf("ProbeRepositoryPinned(subWT) missing main=%v or linked=%v: %+v", sawMain, sawLinked, evPinned.WorktreeEntries)
+		}
+
+		// When core.worktree is removed from non-.git commonDir, NEVER fabricate .git/modules!
+		runGit(t, subMain, "config", "--unset", "core.worktree")
+		evPinnedNoWT, err := ProbeRepositoryPinned(
+			ctx, pinned, canonSubWT, HostTrustTrusted, []string{"probe:sub-pinned-nowt"}, 400, lim, nil, nil,
+		)
+		if err != nil || evPinnedNoWT.UnavailableReason != nil {
+			t.Fatalf("ProbeRepositoryPinned(subWT without core.worktree) failed: %+v, err=%v", evPinnedNoWT, err)
+		}
+		for _, entry := range evPinnedNoWT.WorktreeEntries {
+			if entry.Path == canonModulesDir {
+				t.Fatalf("fabricated bogus .git/modules entry when core.worktree absent: %+v", evPinnedNoWT.WorktreeEntries)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		relative bool
+	}{
+		{name: "separate_git_dir_abs_core_worktree", relative: false},
+		{name: "separate_git_dir_rel_core_worktree", relative: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := makePrivateTempDir(t)
+			extGitDir := filepath.Join(base, "ext-gitdir")
+			workMain := filepath.Join(base, "work-main")
+			sepWT := filepath.Join(base, "sep-wt")
+
+			runGit(t, base, "init", "-q", "--initial-branch=main", "--separate-git-dir="+extGitDir, workMain)
+			wtCfgVal := workMain
+			if tc.relative {
+				wtCfgVal = "../work-main"
+			}
+			runGit(t, workMain, "config", "core.worktree", wtCfgVal)
+			if err := os.WriteFile(filepath.Join(workMain, "a.txt"), []byte("sep\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, workMain, "add", ".")
+			runGit(t, workMain, "commit", "-q", "-m", "sep-init")
+			runGit(t, workMain, "worktree", "add", "-q", "-b", "sep-feat", sepWT)
+
+			canonBase, err := filepath.EvalSymlinks(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			canonWorkMain, err := filepath.EvalSymlinks(workMain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			canonSepWT, err := filepath.EvalSymlinks(sepWT)
+			if err != nil {
+				t.Fatal(err)
+			}
+			canonExtGitDir, err := filepath.EvalSymlinks(extGitDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			evUnpinned, err := ProbeRepository(ctx, sepWT, HostTrustTrusted, []string{"probe:sep-wt"}, 100, lim, nil, nil)
+			if err != nil || evUnpinned.UnavailableReason != nil {
+				t.Fatalf("ProbeRepository(sepWT) failed: %+v, err=%v", evUnpinned, err)
+			}
+			var sawMain, sawLinked bool
+			for _, entry := range evUnpinned.WorktreeEntries {
+				if entry.Path == canonBase {
+					t.Fatalf("ProbeRepository emitted bogus parent dir of external gitdir: %+v", evUnpinned.WorktreeEntries)
+				}
+				if entry.Path == canonWorkMain && entry.GitDir != nil && *entry.GitDir == canonExtGitDir {
+					sawMain = true
+				}
+				if entry.Path == canonSepWT && entry.GitDir != nil {
+					sawLinked = true
+				}
+			}
+			if !sawMain || !sawLinked {
+				t.Fatalf("ProbeRepository(sepWT) missing main=%v or linked=%v: %+v", sawMain, sawLinked, evUnpinned.WorktreeEntries)
+			}
+
+			// createRepository must record work-main as CurrentPath (not sep-wt).
+			view := NewRepositoryCurrentView()
+			resCreate, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evUnpinned})
+			if err != nil || resCreate.Kind != ResolutionCreate || len(resCreate.Repositories) != 1 {
+				t.Fatalf("ResolveRepository(sepWT) failed: kind=%s repos=%d err=%v",
+					resCreate.Kind, len(resCreate.Repositories), err)
+			}
+			if resCreate.Repositories[0].CurrentPath != canonWorkMain {
+				t.Fatalf("expected CurrentPath=%q, got %q", canonWorkMain, resCreate.Repositories[0].CurrentPath)
+			}
+			applyResolutionToView(view, resCreate)
+
+			evMain, err := ProbeRepository(ctx, workMain, HostTrustTrusted, []string{"probe:sep-main"}, 200, lim,
+				view.KnownAdminPaths(), view.KnownHeadOids())
+			if err != nil || evMain.UnavailableReason != nil {
+				t.Fatalf("ProbeRepository(workMain) failed: %+v, err=%v", evMain, err)
+			}
+			resMain, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evMain})
+			if err != nil {
+				t.Fatalf("ResolveRepository(workMain) failed: %v", err)
+			}
+			for _, tr := range resMain.Transitions {
+				if tr.Kind == TransitionRepositoryMoved {
+					t.Fatalf("probing work-main after sep-wt falsely emitted TransitionRepositoryMoved")
+				}
+			}
+
+			// ProbeRepositoryPinned must also emit real work-main and zero bogus parent entry.
+			pinned := openPinned(t, canonSepWT)
+			evPinned, err := ProbeRepositoryPinned(ctx, pinned, canonSepWT, HostTrustTrusted, []string{"probe:sep-pinned"}, 300, lim, nil, nil)
+			if err != nil || evPinned.UnavailableReason != nil {
+				t.Fatalf("ProbeRepositoryPinned(sepWT) failed: %+v, err=%v", evPinned, err)
+			}
+			sawMain, sawLinked = false, false
+			for _, entry := range evPinned.WorktreeEntries {
+				if entry.Path == canonBase {
+					t.Fatalf("ProbeRepositoryPinned emitted bogus parent dir of external gitdir: %+v", evPinned.WorktreeEntries)
+				}
+				if entry.Path == canonWorkMain {
+					sawMain = true
+				}
+				if entry.Path == canonSepWT {
+					sawLinked = true
+				}
+			}
+			if !sawMain || !sawLinked {
+				t.Fatalf("ProbeRepositoryPinned(sepWT) missing main=%v or linked=%v: %+v", sawMain, sawLinked, evPinned.WorktreeEntries)
+			}
+		})
+	}
+}

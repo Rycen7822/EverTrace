@@ -538,47 +538,231 @@ func readRemotesFromDisk(commonDir string, limits ProbeLimits, evidence *GitProb
 	}
 }
 
+type coreConfigOnDisk struct {
+	bare     bool
+	worktree string
+}
+
 func isBareRepositoryOnDisk(commonDir string, limits ProbeLimits) bool {
+	return readCoreConfigOnDisk(commonDir, limits).bare
+}
+
+func readCoreConfigOnDisk(commonDir string, limits ProbeLimits) coreConfigOnDisk {
 	configPath := filepath.Join(commonDir, "config")
 	raw, perr := readRegularNoFollowBounded(configPath, int64(limits.MaxStdoutBytes))
 	if perr != nil || !utf8.Valid(raw) {
-		return false
+		return coreConfigOnDisk{}
 	}
+	var cfg coreConfigOnDisk
 	inCore := false
-	bare := false
 	for _, rawLine := range strings.Split(string(raw), "\n") {
-		line := strings.TrimSpace(rawLine)
+		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
 		if line == "" || line[0] == '#' || line[0] == ';' {
 			continue
 		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			header := strings.TrimSpace(line[1 : len(line)-1])
+		if line[0] == '[' {
+			header, rest, ok := parseConfigSectionHeader(line)
+			if !ok {
+				inCore = false
+				continue
+			}
 			inCore = strings.EqualFold(header, "core")
-			continue
+			if rest == "" || !inCore {
+				continue
+			}
+			line = rest
 		}
 		if !inCore {
 			continue
 		}
 		key, val, ok := strings.Cut(line, "=")
 		if !ok {
-			if strings.EqualFold(strings.TrimSpace(line), "bare") {
-				bare = true
+			bareKey := line
+			if idx := strings.IndexAny(bareKey, "#;"); idx >= 0 {
+				bareKey = bareKey[:idx]
+			}
+			if strings.EqualFold(strings.TrimSpace(bareKey), "bare") {
+				cfg.bare = true
 			}
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(key), "bare") {
+		key = strings.TrimSpace(key)
+		switch {
+		case strings.EqualFold(key, "bare"):
+			v, valid := parseGitConfigValue(val)
+			if !valid {
+				continue
+			}
+			v = strings.TrimSpace(v)
+			cfg.bare = strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on") || v == "1"
+		case strings.EqualFold(key, "worktree"):
+			v, valid := parseGitConfigValue(val)
+			if !valid {
+				continue
+			}
+			if strings.ContainsAny(v, "\x00\n\r") {
+				cfg.worktree = ""
+				continue
+			}
+			cfg.worktree = v
+		}
+	}
+	return cfg
+}
+
+func parseConfigSectionHeader(line string) (header string, rest string, ok bool) {
+	if !strings.HasPrefix(line, "[") {
+		return "", "", false
+	}
+	inQuote := false
+	end := -1
+	for i := 1; i < len(line); i++ {
+		ch := line[i]
+		if inQuote {
+			if ch == '\\' {
+				i++
+				continue
+			}
+			if ch == '"' {
+				inQuote = false
+			}
 			continue
 		}
-		v := strings.TrimSpace(val)
-		if idx := strings.IndexAny(v, "#;"); idx >= 0 {
-			v = strings.TrimSpace(v[:idx])
+		if ch == '"' {
+			inQuote = true
+			continue
 		}
-		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
-			v = strings.TrimSpace(v[1 : len(v)-1])
+		if ch == ']' {
+			end = i
+			break
 		}
-		bare = strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on") || v == "1"
 	}
-	return bare
+	if end < 0 || inQuote {
+		return "", "", false
+	}
+	header = strings.TrimSpace(line[1:end])
+	rest = strings.TrimSpace(line[end+1:])
+	if rest != "" && (rest[0] == '#' || rest[0] == ';') {
+		rest = ""
+	}
+	return header, rest, true
+}
+
+func parseGitConfigValue(raw string) (string, bool) {
+	var out strings.Builder
+	var pendingWS []byte
+	inQuote := false
+	started := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if !inQuote {
+			if ch == '#' || ch == ';' {
+				break
+			}
+			if ch == ' ' || ch == '\t' {
+				if started {
+					pendingWS = append(pendingWS, ch)
+				}
+				continue
+			}
+			if ch == '\r' {
+				continue
+			}
+			if len(pendingWS) > 0 {
+				out.Write(pendingWS)
+				pendingWS = pendingWS[:0]
+			}
+			if ch == '"' {
+				inQuote = true
+				started = true
+				continue
+			}
+			started = true
+			if ch == '\\' {
+				if i+1 >= len(raw) {
+					return "", false
+				}
+				i++
+				esc, ok := unescapeGitConfigByte(raw[i])
+				if !ok {
+					return "", false
+				}
+				out.WriteByte(esc)
+				continue
+			}
+			out.WriteByte(ch)
+		} else {
+			if ch == '"' {
+				inQuote = false
+				continue
+			}
+			if ch == '\\' {
+				if i+1 >= len(raw) {
+					return "", false
+				}
+				i++
+				esc, ok := unescapeGitConfigByte(raw[i])
+				if !ok {
+					return "", false
+				}
+				out.WriteByte(esc)
+				continue
+			}
+			out.WriteByte(ch)
+		}
+	}
+	if inQuote {
+		return "", false
+	}
+	return out.String(), true
+}
+
+func unescapeGitConfigByte(b byte) (byte, bool) {
+	switch b {
+	case '\\':
+		return '\\', true
+	case '"':
+		return '"', true
+	case 'n':
+		return '\n', true
+	case 't':
+		return '\t', true
+	case 'b':
+		return '\b', true
+	default:
+		return 0, false
+	}
+}
+
+func resolveMainRootFromCoreConfig(commonDir string, coreCfg coreConfigOnDisk) (string, bool) {
+	if coreCfg.worktree != "" {
+		mainRoot := coreCfg.worktree
+		if !filepath.IsAbs(mainRoot) {
+			mainRoot = filepath.Join(commonDir, mainRoot)
+		}
+		return filepath.Clean(mainRoot), true
+	}
+	if filepath.Base(commonDir) == ".git" {
+		return filepath.Dir(commonDir), false
+	}
+	return "", false
+}
+
+func verifyMainWorktreeOnDisk(mainPath, commonDir string, fromCoreWorktree bool) bool {
+	if gd, ok := readWorktreeGitDirOnDisk(mainPath); ok {
+		return gd == commonDir
+	}
+	if !fromCoreWorktree {
+		return false
+	}
+	// Explicitly configured core.worktree (e.g. `git --git-dir=... --work-tree=... init`)
+	// may omit `<worktree>/.git`; accept only an existing directory with no `.git` entry.
+	fi, err := os.Stat(mainPath)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	var dotGitSt unix.Stat_t
+	return errors.Is(lstatNoEINTR(filepath.Join(mainPath, ".git"), &dotGitSt), unix.ENOENT)
 }
 
 func readWorktreesFromDisk(
@@ -591,11 +775,16 @@ func readWorktreesFromDisk(
 ) {
 	var entries []WorktreeAdminEntry
 	if commonDir == activeGitDir {
-		mainPath := filepath.Dir(commonDir)
+		var mainPath string
 		if evidence.WorktreeRoot != nil && *evidence.WorktreeRoot != "" {
 			mainPath = *evidence.WorktreeRoot
-		} else if canon, err := filepath.EvalSymlinks(mainPath); err == nil {
-			mainPath = canon
+		} else if coreCfg := readCoreConfigOnDisk(commonDir, limits); !coreCfg.bare {
+			if root, _ := resolveMainRootFromCoreConfig(commonDir, coreCfg); root != "" {
+				mainPath = root
+				if canon, err := filepath.EvalSymlinks(root); err == nil {
+					mainPath = canon
+				}
+			}
 		}
 		if mainPath != "" && mainPath != commonDir {
 			mainHead, mainHeadErr := readHeadFromDisk(commonDir, refMap)
@@ -611,23 +800,18 @@ func readWorktreesFromDisk(
 			}
 			entries = append(entries, entry)
 		}
-	} else if !isBareRepositoryOnDisk(commonDir, limits) {
-		mainRoot := filepath.Dir(commonDir)
-		if mainRoot != "" && mainRoot != commonDir {
+	} else if coreCfg := readCoreConfigOnDisk(commonDir, limits); !coreCfg.bare {
+		if mainRoot, fromCoreWorktree := resolveMainRootFromCoreConfig(commonDir, coreCfg); mainRoot != "" && mainRoot != commonDir {
 			mainPath := mainRoot
 			if canon, err := filepath.EvalSymlinks(mainRoot); err == nil {
 				mainPath = canon
 			}
-			var mainGitDir *string
-			emitMain := !includeEntryGitDirs
-			if includeEntryGitDirs {
-				if gd, ok := readWorktreeGitDirOnDisk(mainPath); ok && gd == commonDir {
+			if mainPath != "" && mainPath != commonDir && verifyMainWorktreeOnDisk(mainPath, commonDir, fromCoreWorktree) {
+				var mainGitDir *string
+				if includeEntryGitDirs {
 					c := commonDir
 					mainGitDir = &c
-					emitMain = true
 				}
-			}
-			if emitMain {
 				mainHead, mainHeadErr := readHeadFromDisk(commonDir, refMap)
 				entry := WorktreeAdminEntry{
 					Path:   mainPath,
