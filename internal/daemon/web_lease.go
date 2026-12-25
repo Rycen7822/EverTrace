@@ -39,24 +39,31 @@ func (f WebLeaseStarterFunc) StartLease(ctx context.Context, port uint16) (strin
 	return f(ctx, port)
 }
 
+type webLeaseState uint8
+
+const (
+	webLeaseStarting webLeaseState = iota
+	webLeaseActive
+	webLeaseClosing
+	webLeaseClosed
+)
+
 type activeWebLease struct {
-	boundAddr string
-	shutdown  func(context.Context) error
-	once      sync.Once
-	done      chan struct{}
+	state           webLeaseState
+	boundAddr       string
+	shutdown        func(context.Context) error
+	cancelStart     context.CancelFunc
+	closeDeadline   time.Time
+	closeErr        error
+	teardownStarted bool
+	doneOnce        sync.Once
+	done            chan struct{}
 }
 
-func (l *activeWebLease) teardown(timeout time.Duration) error {
-	var err error
-	l.once.Do(func() {
-		defer close(l.done)
-		if l.shutdown != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-			err = l.shutdown(ctx)
-		}
+func (l *activeWebLease) markDone() {
+	l.doneOnce.Do(func() {
+		close(l.done)
 	})
-	return err
 }
 
 // WebLeaseController enforces single-active loopback WebLease ownership and
@@ -97,6 +104,10 @@ func (c *WebLeaseController) Acquire(
 	port uint16,
 	release <-chan struct{},
 ) (ipc.WebLeaseReadyResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -111,58 +122,117 @@ func (c *WebLeaseController) Acquire(
 		c.mu.Unlock()
 		return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorInternal, ErrWebNotConfigured.Error())
 	}
+	if channelClosed(release) {
+		c.mu.Unlock()
+		return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorInternal, "web lease released before start")
+	}
 	// Reserve the single-active lease slot while starting the TCP listener so
 	// concurrent WebLease requests fail closed with Conflict immediately.
-	lease := &activeWebLease{done: make(chan struct{})}
+	startCtx, cancelStart := context.WithCancel(ctx)
+	lease := &activeWebLease{
+		state:       webLeaseStarting,
+		cancelStart: cancelStart,
+		done:        make(chan struct{}),
+	}
 	c.active = lease
 	c.mu.Unlock()
 
-	clearSlot := func() {
+	finished := false
+	defer func() {
+		if !finished {
+			cancelStart()
+			c.mu.Lock()
+			lease.shutdown = nil
+			lease.state = webLeaseClosed
+			if c.active == lease {
+				c.active = nil
+			}
+			c.mu.Unlock()
+			lease.markDone()
+		}
+	}()
+
+	var stopReleaseWatch func()
+	if release != nil {
+		startDone := make(chan struct{})
+		watchDone := make(chan struct{})
+		var stopOnce sync.Once
+		stopReleaseWatch = func() {
+			stopOnce.Do(func() {
+				close(startDone)
+				<-watchDone
+			})
+		}
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-release:
+				cancelStart()
+			case <-startDone:
+			}
+		}()
+		defer stopReleaseWatch()
+	}
+
+	boundAddr, shutdownFn, err := starter.StartLease(startCtx, port)
+	if stopReleaseWatch != nil {
+		stopReleaseWatch()
+	}
+	if err != nil {
+		cancelStart()
 		c.mu.Lock()
+		closing := c.closed || lease.state == webLeaseClosing
+		lease.shutdown = nil
+		lease.state = webLeaseClosed
 		if c.active == lease {
 			c.active = nil
 		}
 		c.mu.Unlock()
-	}
-
-	boundAddr, shutdownFn, err := starter.StartLease(ctx, port)
-	if err != nil {
-		clearSlot()
-		close(lease.done)
+		finished = true
+		lease.markDone()
+		if closing && errors.Is(err, context.Canceled) {
+			return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorMaintenanceMode, "daemon is stopping")
+		}
 		return ipc.WebLeaseReadyResponse{}, mapWebLeaseStartErr(err)
 	}
 
-	ready, err := parseLoopbackReadyResponse(boundAddr)
-	if err != nil {
-		if shutdownFn != nil {
-			shutCtx, cancel := context.WithTimeout(context.Background(), webLeaseShutdownTimeout)
-			_ = shutdownFn(shutCtx)
-			cancel()
-		}
-		clearSlot()
-		close(lease.done)
-		return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorInternal, err.Error())
-	}
+	ready, parseErr := parseLoopbackReadyResponse(boundAddr)
 
 	c.mu.Lock()
-	lease.boundAddr = boundAddr
-	lease.shutdown = shutdownFn
-	alreadyClosed := c.closed
-	c.mu.Unlock()
+	closing := c.closed || lease.state == webLeaseClosing
+	released := channelClosed(release)
+	if closing || released || parseErr != nil {
+		lease.teardownStarted = true
+		lease.state = webLeaseClosing
+		deadline := lease.closeDeadline
+		c.mu.Unlock()
 
-	if alreadyClosed {
-		_ = lease.teardown(webLeaseShutdownTimeout)
-		clearSlot()
-		return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorMaintenanceMode, "daemon is stopping")
+		_ = c.runShutdownAndFinish(lease, shutdownFn, webLeaseShutdownTimeout, deadline)
+		finished = true
+		if closing {
+			return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorMaintenanceMode, "daemon is stopping")
+		}
+		if parseErr != nil {
+			return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorInternal, parseErr.Error())
+		}
+		return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorInternal, "web lease released during start")
 	}
 
-	go func() {
-		if release != nil {
-			<-release
-		}
-		_ = lease.teardown(webLeaseShutdownTimeout)
-		clearSlot()
-	}()
+	lease.boundAddr = boundAddr
+	lease.shutdown = shutdownFn
+	lease.state = webLeaseActive
+	finished = true
+	c.mu.Unlock()
+
+	if release != nil {
+		go func() {
+			select {
+			case <-release:
+				_ = c.teardownLease(lease, webLeaseShutdownTimeout, time.Time{})
+			case <-lease.done:
+			}
+		}()
+	}
 
 	return ready, nil
 }
@@ -172,22 +242,138 @@ func (c *WebLeaseController) Close(timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = webLeaseShutdownTimeout
 	}
+	deadline := time.Now().Add(timeout)
+
 	c.mu.Lock()
 	c.closed = true
 	lease := c.active
-	c.mu.Unlock()
-
 	if lease == nil {
+		c.mu.Unlock()
 		return nil
 	}
-	err := lease.teardown(timeout)
-	<-lease.done
+	return c.teardownLeaseLocked(lease, timeout, deadline)
+}
+
+func (c *WebLeaseController) teardownLease(lease *activeWebLease, timeout time.Duration, deadline time.Time) error {
 	c.mu.Lock()
-	if c.active == lease {
-		c.active = nil
+	return c.teardownLeaseLocked(lease, timeout, deadline)
+}
+
+// teardownLeaseLocked tears down lease or waits for an in-flight start/teardown.
+// Caller MUST hold c.mu; teardownLeaseLocked always releases c.mu before returning.
+func (c *WebLeaseController) teardownLeaseLocked(
+	lease *activeWebLease,
+	timeout time.Duration,
+	deadline time.Time,
+) error {
+	if lease.state == webLeaseClosed {
+		err := lease.closeErr
+		c.mu.Unlock()
+		return err
+	}
+	if lease.state == webLeaseActive && !lease.teardownStarted {
+		lease.teardownStarted = true
+		lease.state = webLeaseClosing
+		shutdownFn := lease.shutdown
+		lease.shutdown = nil
+		c.mu.Unlock()
+		return c.runShutdownAndFinish(lease, shutdownFn, timeout, deadline)
+	}
+	// Either StartLease is still in flight (Acquire owns calling shutdownFn once
+	// StartLease returns) or another caller already started teardown.
+	if lease.state == webLeaseStarting {
+		lease.state = webLeaseClosing
+	}
+	if lease.state == webLeaseClosing && !lease.teardownStarted && !deadline.IsZero() {
+		if lease.closeDeadline.IsZero() || !time.Now().Before(lease.closeDeadline) {
+			lease.closeDeadline = deadline
+		}
 	}
 	c.mu.Unlock()
+
+	lease.cancelStart()
+	return c.waitLeaseDone(lease, deadline)
+}
+
+func (c *WebLeaseController) runShutdownAndFinish(
+	lease *activeWebLease,
+	shutdownFn func(context.Context) error,
+	timeout time.Duration,
+	deadline time.Time,
+) (err error) {
+	lease.cancelStart()
+
+	defer func() {
+		c.mu.Lock()
+		lease.closeErr = err
+		lease.shutdown = nil
+		lease.state = webLeaseClosed
+		if c.active == lease {
+			c.active = nil
+		}
+		c.mu.Unlock()
+		lease.markDone()
+	}()
+
+	if shutdownFn != nil {
+		shutCtx, cancel := newShutdownContext(timeout, deadline)
+		defer cancel()
+		err = shutdownFn(shutCtx)
+	}
 	return err
+}
+
+func (c *WebLeaseController) waitLeaseDone(lease *activeWebLease, deadline time.Time) error {
+	if !deadline.IsZero() {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			select {
+			case <-lease.done:
+			default:
+				return context.DeadlineExceeded
+			}
+		} else {
+			timer := time.NewTimer(rem)
+			defer timer.Stop()
+			select {
+			case <-lease.done:
+			case <-timer.C:
+				return context.DeadlineExceeded
+			}
+		}
+	} else {
+		<-lease.done
+	}
+
+	c.mu.Lock()
+	err := lease.closeErr
+	c.mu.Unlock()
+	return err
+}
+
+func newShutdownContext(timeout time.Duration, deadline time.Time) (context.Context, context.CancelFunc) {
+	if !deadline.IsZero() {
+		if time.Until(deadline) > 0 {
+			return context.WithDeadline(context.Background(), deadline)
+		}
+		return context.WithTimeout(context.Background(), webLeaseShutdownTimeout)
+	}
+	if timeout <= 0 {
+		timeout = webLeaseShutdownTimeout
+	}
+	return context.WithTimeout(context.Background(), timeout)
+}
+
+func channelClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 func mapWebLeaseStartErr(err error) error {
