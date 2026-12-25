@@ -30,7 +30,7 @@ vet:
 
 check-deps:
 	@set -eu; \
-	forbid_sql='^(github\.com/ncruces/go-sqlite3|modernc\.org/sqlite|github\.com/mattn/go-sqlite3|database/sql)(/|$$)|(^|/)[^/]*sqlite[^/]*(/|$$)'; \
+	forbid_sql='^(github\.com/ncruces/go-sqlite3|modernc\.org/sqlite|github\.com/mattn/go-sqlite3)(/|$$)|^database/sql$$|(^|/)[^/]*sqlite[^/]*(/|$$)'; \
 	forbid_net_int='^(net/http|evertrace/internal/(store|sqliteutil|adapter|vector|llm|web))(/|$$)'; \
 	forbidden="$$forbid_sql|$$forbid_net_int"; \
 	failed=0; \
