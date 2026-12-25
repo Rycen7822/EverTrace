@@ -134,6 +134,9 @@ type SQ8Index struct {
 	txMutationEpoch  uint64
 	outerTxEpoch     uint64
 	outerTxDoneEpoch uint64
+	lastWriteSeq     int64
+	hasUnbumpedWrite bool
+	unbumpedWriteSeq int64
 	connSync         map[weak.Pointer[sqlite3.Conn]]connWatermark
 
 	// Deterministic test hooks (nil in production).
@@ -244,6 +247,7 @@ func (idx *SQ8Index) UpsertTx(
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	idx.recordWriteSeqLocked(metaAfter.seqCounter)
 
 	if !wasAutocommit {
 		// Caller owns an uncommitted outer transaction: never expose uncommitted
@@ -314,6 +318,12 @@ func (idx *SQ8Index) UpsertTx(
 		idx.slab.upsertInPlace(e.docID, e.objectKind, e.repoID, e.wtID, e.taskID, e.scale, e.vecSQ8)
 	}
 	idx.slab.mutEpoch = idx.txMutationEpoch
+	idx.slab.seqCounter = metaAfter.seqCounter
+	idx.slab.mutatedInPlace = true
+	// Advance arenaEpoch and clear other connections' watermarks so no pinned
+	// TXN_READ snapshot from before this in-place write can hit the mutated slab.
+	idx.arenaEpoch++
+	idx.clearConnSyncLocked()
 	if tracked {
 		idx.connSync[wp] = connWatermark{
 			dataVersion:  postDV,
@@ -348,7 +358,7 @@ func (idx *SQ8Index) DeleteTx(ctx context.Context, conn *sqlite3.Conn, docIDs []
 	preOuterTxEpoch := idx.outerTxEpoch
 	idx.mu.RUnlock()
 
-	wasAutocommit, err := deleteSQLite(ctx, conn, docIDs)
+	wasAutocommit, delSeq, err := deleteSQLite(ctx, conn, docIDs)
 	if err != nil {
 		return err
 	}
@@ -366,6 +376,7 @@ func (idx *SQ8Index) DeleteTx(ctx context.Context, conn *sqlite3.Conn, docIDs []
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	idx.recordWriteSeqLocked(delSeq)
 
 	if !wasAutocommit {
 		idx.txMutationEpoch++
@@ -416,6 +427,10 @@ func (idx *SQ8Index) DeleteTx(ctx context.Context, conn *sqlite3.Conn, docIDs []
 		return nil
 	}
 	idx.slab.mutEpoch = idx.txMutationEpoch
+	idx.slab.seqCounter = delSeq
+	idx.slab.mutatedInPlace = true
+	idx.arenaEpoch++
+	idx.clearConnSyncLocked()
 	if tracked {
 		idx.connSync[wp] = connWatermark{
 			dataVersion:  postDV,
@@ -487,14 +502,24 @@ func (idx *SQ8Index) Search(
 	}
 	queryDim := uint32(len(query))
 
-	// If caller searches inside an uncommitted write transaction, execute against
-	// a transaction-local snapshot so uncommitted writes never leak into the shared arena.
-	if !conn.GetAutocommit() {
+	// If caller searches inside an active write transaction (e.g. Store.WithWriteTx
+	// or explicit BEGIN IMMEDIATE / BEGIN + DML), execute against a tx-local
+	// snapshot so uncommitted writes stay isolated and never leak into idx.slab.
+	// Pinned read-only transactions (TXN_READ / TXN_NONE under BEGIN DEFERRED)
+	// participate in arena caching and live-tip-verified hydration.
+	inTx := !conn.GetAutocommit()
+	if inTx && conn.TxnState("") == sqlite3.TXN_WRITE {
 		return idx.searchInTx(ctx, conn, model, queryDim, qQuery, qScale, filter, topK)
 	}
+	inReadTx := inTx
 
 	// Fast path: check O(1) connection watermarks before acquiring loadMu.
+	restore, err := withInterrupt(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
 	curDV, err := readDataVersion(conn)
+	restore()
 	if err != nil {
 		return nil, err
 	}
@@ -522,7 +547,9 @@ func (idx *SQ8Index) Search(
 
 	// Slow path: synchronize arena with SQLite under loadMu (prevents cold-start thundering herd).
 	for attempt := range 2 {
-		localSlab, matched, err := idx.syncAndEnsureLoaded(ctx, conn, model, queryDim, curDV, curChanges, wp)
+		localSlab, matched, verifiedEpoch, err := idx.syncAndEnsureLoaded(
+			ctx, conn, model, queryDim, curDV, curChanges, wp, inReadTx,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -530,16 +557,13 @@ func (idx *SQ8Index) Search(
 			return []Hit{}, nil
 		}
 		if localSlab != nil {
-			hits, err := localSlab.search(ctx, qQuery, qScale, filter, topK, idx.maxWorkers)
-			if err != nil {
-				return nil, err
-			}
-			idx.touchLastAccess()
-			return hits, nil
+			return localSlab.search(ctx, qQuery, qScale, filter, topK, idx.maxWorkers)
 		}
 
 		idx.mu.RLock()
-		if idx.slab != nil && idx.slab.model == model && uint32(idx.slab.dim) == queryDim {
+		if idx.slab != nil &&
+			(!inReadTx || idx.arenaEpoch == verifiedEpoch) &&
+			idx.slab.model == model && uint32(idx.slab.dim) == queryDim {
 			hits, err := idx.slab.search(ctx, qQuery, qScale, filter, topK, idx.maxWorkers)
 			idx.mu.RUnlock()
 			if err != nil {
@@ -551,16 +575,21 @@ func (idx *SQ8Index) Search(
 		idx.mu.RUnlock()
 
 		if attempt == 0 {
-			// EvictIdle or concurrent replacement dropped idx.slab before RLock;
+			// EvictIdle or concurrent replacement changed idx.slab before RLock;
 			// refresh watermarks and retry once.
+			restore, err := withInterrupt(ctx, conn)
+			if err != nil {
+				return nil, err
+			}
 			curDV, err = readDataVersion(conn)
+			restore()
 			if err != nil {
 				return nil, err
 			}
 			curChanges = conn.TotalChanges()
 		}
 	}
-	return []Hit{}, nil
+	return idx.searchInTx(ctx, conn, model, queryDim, qQuery, qScale, filter, topK)
 }
 
 func (idx *SQ8Index) searchInTx(
@@ -587,7 +616,8 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 	queryDim uint32,
 	curDV, curChanges int64,
 	wp weak.Pointer[sqlite3.Conn],
-) (localSlab *arena, matched bool, err error) {
+	inReadTx bool,
+) (localSlab *arena, matched bool, verifiedEpoch uint64, err error) {
 	idx.loadMu.Lock()
 	defer idx.loadMu.Unlock()
 
@@ -596,22 +626,26 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 	idx.mu.RLock()
 	curSlab := idx.slab
 	var (
-		hasSlab          bool
-		curModel         string
-		curDim           uint32
-		curObjDelGen     int64
-		curScopePurgeGen int64
-		curMutEpoch      uint64
-		curTxConfirmed   uint64
+		hasSlab           bool
+		curModel          string
+		curDim            uint32
+		curSeqCounter     int64
+		curObjDelGen      int64
+		curScopePurgeGen  int64
+		curMutEpoch       uint64
+		curTxConfirmed    uint64
+		curMutatedInPlace bool
 	)
 	if curSlab != nil {
 		hasSlab = true
 		curModel = curSlab.model
 		curDim = uint32(curSlab.dim)
+		curSeqCounter = curSlab.seqCounter
 		curObjDelGen = curSlab.objDelGen
 		curScopePurgeGen = curSlab.scopePurgeGen
 		curMutEpoch = curSlab.mutEpoch
 		curTxConfirmed = curSlab.txConfirmed
+		curMutatedInPlace = curSlab.mutatedInPlace
 	}
 	dirty := idx.slabDirty
 	startMutEpoch := idx.txMutationEpoch
@@ -627,33 +661,36 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 		curMutEpoch == startMutEpoch &&
 		curModel == model && curDim == queryDim &&
 		tracked && wm.dataVersion == curDV && wm.totalChanges == curChanges && wm.arenaEpoch == curEpoch {
-		return nil, true, nil
+		return nil, true, curEpoch, nil
 	}
 
 	// Determine whether an existing loaded slab can potentially be reused without
 	// a full reload (only when clean, up to date with all mutations, and confirmed
-	// against all prior outer transactions).
+	// against all prior outer transactions). For pinned TXN_READ connections, also
+	// require a non-in-place-mutated slab with a matching positive store seq_counter
+	// so an older pinned snapshot can never reuse a newer slab.
 	canReuse := hasSlab &&
 		!dirty &&
 		curMutEpoch == startMutEpoch &&
 		curModel == model &&
 		curDim == queryDim &&
-		curTxConfirmed >= startOuterTxEpoch
+		curTxConfirmed >= startOuterTxEpoch &&
+		(!inReadTx || (!curMutatedInPlace && curSeqCounter > 0))
 
 	if canReuse {
 		restore, err := withInterrupt(ctx, conn)
 		if err != nil {
-			return nil, false, err
+			return nil, false, 0, err
 		}
 		meta, err := readStoreMeta(conn)
 		restore()
 		if err != nil {
-			return nil, false, err
+			return nil, false, 0, err
 		}
 
 		// Query model/dimension mismatch: return empty without hydrating or mixing spaces.
 		if meta.model != model || meta.dim == 0 || meta.dim != queryDim {
-			if curModel != meta.model || curDim != meta.dim {
+			if !inReadTx && (curModel != meta.model || curDim != meta.dim) {
 				idx.mu.Lock()
 				if idx.slab != nil && (idx.slab.model != meta.model || uint32(idx.slab.dim) != meta.dim) {
 					idx.slab = nil
@@ -664,18 +701,19 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 				}
 				idx.mu.Unlock()
 			}
-			return nil, false, nil
+			return nil, false, 0, nil
 		}
 
-		if curObjDelGen == meta.objDelGen && curScopePurgeGen == meta.scopePurgeGen {
+		seqOK := !inReadTx || curSeqCounter == meta.seqCounter
+		if seqOK && curObjDelGen == meta.objDelGen && curScopePurgeGen == meta.scopePurgeGen {
 			restore, err := withInterrupt(ctx, conn)
 			if err != nil {
-				return nil, false, err
+				return nil, false, 0, err
 			}
 			dbCount, countErr := countVectors(conn, model, queryDim)
 			restore()
 			if countErr != nil {
-				return nil, false, countErr
+				return nil, false, 0, countErr
 			}
 
 			idx.mu.Lock()
@@ -688,8 +726,9 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 				idx.slab.txConfirmed >= idx.outerTxEpoch &&
 				int64(idx.slab.count()) == dbCount {
 				idx.recordConnSyncLocked(wp, curDV, curChanges, idx.arenaEpoch)
+				epoch := idx.arenaEpoch
 				idx.mu.Unlock()
-				return nil, true, nil
+				return nil, true, epoch, nil
 			}
 			idx.mu.Unlock()
 		}
@@ -707,19 +746,38 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 	// loadArena captures snap.dataVersion + snap.totalChanges INSIDE its active read snapshot tx.
 	snap, err := loadArena(ctx, conn, model, queryDim, afterLoadRead)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 
-	// Verify data_version + TotalChanges AFTER loadArena's read transaction closed
-	// so any concurrent commit that landed during loadArena is detected immediately.
+	// Verify data_version + TotalChanges AFTER loadArena completes.
+	// For autocommit connections, loadArena's read tx already closed so postDV
+	// detects any concurrent commit. For pinned TXN_READ connections, conn's
+	// own data_version stays pinned until the caller ends its tx, so we also
+	// verify live WAL tip freshness via probeLiveSnapshot before installing.
+	var probeRes probeResult
+	probeFresh := true
+	if inReadTx {
+		if dbPath := connDBPath(conn); dbPath != "" {
+			idx.mu.RLock()
+			needContentCheck := idx.needProbeContentCheckLocked(snap.meta.seqCounter)
+			idx.mu.RUnlock()
+
+			probeRes, err = probeLiveSnapshot(ctx, dbPath, model, queryDim, snap, needContentCheck)
+			if err != nil {
+				return nil, false, 0, err
+			}
+			probeFresh = probeRes.fresh
+		}
+	}
+
 	restore, err := withInterrupt(ctx, conn)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 	postDV, err := readDataVersion(conn)
 	restore()
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 	postChanges := conn.TotalChanges()
 
@@ -730,11 +788,11 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	stale := postDV != snap.dataVersion ||
+	mutChanged := postDV != snap.dataVersion ||
 		postChanges != snap.totalChanges ||
 		idx.txMutationEpoch != startMutEpoch
 
-	if stale {
+	if mutChanged {
 		// A concurrent write or Invalidate raced with loadArena. Keep slabDirty=true,
 		// do not install the stale snapshot into idx.slab, and never stamp connSync
 		// with a newer data_version. Return snap.slab for this caller to scan locally.
@@ -742,9 +800,32 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 		idx.arenaEpoch++
 		idx.clearConnSyncLocked()
 		if !snap.metaMatched || snap.slab == nil {
-			return nil, false, nil
+			return nil, false, 0, nil
 		}
-		return snap.slab, true, nil
+		return snap.slab, true, 0, nil
+	}
+
+	if inReadTx && !probeFresh {
+		// This pinned ReadTx holds an older WAL snapshot than the live committed tip.
+		// Never install its stale rows into idx.slab; preserve an already-fresh
+		// idx.slab if it matches probeRes, otherwise mark idx.slabDirty.
+		if probeRes.hasMeta && idx.slab != nil && !idx.slabDirty {
+			slabMatchesProbe := idx.slab.seqCounter == probeRes.meta.seqCounter &&
+				idx.slab.model == probeRes.meta.model &&
+				uint32(idx.slab.dim) == probeRes.meta.dim &&
+				idx.slab.objDelGen == probeRes.meta.objDelGen &&
+				idx.slab.scopePurgeGen == probeRes.meta.scopePurgeGen &&
+				(!probeRes.hasCount || int64(idx.slab.count()) == probeRes.count)
+			if !slabMatchesProbe {
+				idx.slabDirty = true
+				idx.arenaEpoch++
+				idx.clearConnSyncLocked()
+			}
+		}
+		if !snap.metaMatched || snap.slab == nil {
+			return nil, false, 0, nil
+		}
+		return snap.slab, true, 0, nil
 	}
 
 	if !snap.metaMatched {
@@ -755,7 +836,7 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 			idx.arenaEpoch++
 			idx.clearConnSyncLocked()
 		}
-		return nil, false, nil
+		return nil, false, 0, nil
 	}
 
 	if snap.slab == nil {
@@ -764,12 +845,24 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 		idx.lastAccessNS.Store(0)
 		idx.arenaEpoch++
 		idx.clearConnSyncLocked()
-		return nil, false, nil
+		return nil, false, 0, nil
+	}
+
+	// If another reader already installed the exact same clean snapshot, retain
+	// idx.slab and idx.arenaEpoch so existing readers remain warm in connSync.
+	if idx.slab != nil && !idx.slabDirty &&
+		idx.slab.mutEpoch == startMutEpoch &&
+		idx.slab.matchesSnapshot(snap) {
+		idx.lastAccessNS.Store(idx.clock().UnixNano())
+		idx.recordConnSyncLocked(wp, snap.dataVersion, snap.totalChanges, idx.arenaEpoch)
+		return nil, true, idx.arenaEpoch, nil
 	}
 
 	snap.slab.mutEpoch = startMutEpoch
 	snap.slab.txEpoch = startOuterTxEpoch
 	snap.slab.txConfirmed = startOuterTxDoneEpoch
+	snap.slab.seqCounter = snap.meta.seqCounter
+	snap.slab.digest = snap.digest
 
 	idx.slab = snap.slab
 	idx.lastAccessNS.Store(idx.clock().UnixNano())
@@ -778,7 +871,23 @@ func (idx *SQ8Index) syncAndEnsureLoaded(
 	idx.clearConnSyncLocked()
 	// Record the IN-TX snapshot watermark (never a post-tx data_version).
 	idx.recordConnSyncLocked(wp, snap.dataVersion, snap.totalChanges, idx.arenaEpoch)
-	return nil, true, nil
+	return nil, true, idx.arenaEpoch, nil
+}
+
+func (idx *SQ8Index) recordWriteSeqLocked(seq int64) {
+	if seq <= 0 || seq <= idx.lastWriteSeq {
+		idx.hasUnbumpedWrite = true
+		idx.unbumpedWriteSeq = seq
+		return
+	}
+	idx.lastWriteSeq = seq
+}
+
+func (idx *SQ8Index) needProbeContentCheckLocked(seq int64) bool {
+	if seq <= 0 {
+		return true
+	}
+	return idx.hasUnbumpedWrite && idx.unbumpedWriteSeq == seq
 }
 
 func (idx *SQ8Index) touchLastAccess() {

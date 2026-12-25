@@ -808,6 +808,9 @@ func (s *Store) Compact(ctx context.Context) error {
 		}
 		return fmt.Errorf("store: compact vacuum: %w", execErr)
 	}
+	if s.vectorIndex != nil {
+		s.vectorIndex.Invalidate()
+	}
 	// After VACUUM, refresh our baseline data_version on the writer connection.
 	dv, err := queryPragmaInt64(s.writer, `PRAGMA data_version`)
 	if err != nil {

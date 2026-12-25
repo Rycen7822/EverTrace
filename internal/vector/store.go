@@ -14,8 +14,53 @@ const sqlBatchChunkSize = 256
 type storeMetaVector struct {
 	model         string
 	dim           uint32
+	seqCounter    int64
 	objDelGen     int64
 	scopePurgeGen int64
+}
+
+type vectorDigest struct {
+	sum1 uint64
+	sum2 uint64
+}
+
+func rowDigest(docID, objectKind, repoID, wtID, taskID string, scale float32, rawVec []byte) (uint64, uint64) {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	mixStr := func(s string) {
+		h ^= uint64(len(s))
+		h *= prime64
+		for i := range len(s) {
+			h ^= uint64(s[i])
+			h *= prime64
+		}
+	}
+	mixStr(docID)
+	mixStr(objectKind)
+	mixStr(repoID)
+	mixStr(wtID)
+	mixStr(taskID)
+	h ^= uint64(math.Float32bits(scale))
+	h *= prime64
+	h ^= uint64(len(rawVec))
+	h *= prime64
+	for _, b := range rawVec {
+		h ^= uint64(b)
+		h *= prime64
+	}
+	z1 := h + 0x9e3779b97f4a7c15
+	z1 = (z1 ^ (z1 >> 30)) * 0xbf58476d1ce4e5b9
+	z1 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111eb
+	z1 ^= z1 >> 31
+
+	z2 := (h ^ 0x517cc1b727220a95) + 0x9e3779b97f4a7c15
+	z2 = (z2 ^ (z2 >> 30)) * 0xbf58476d1ce4e5b9
+	z2 = (z2 ^ (z2 >> 27)) * 0x94d049bb133111eb
+	z2 ^= z2 >> 31
+	return z1, z2
 }
 
 type preparedEntry struct {
@@ -47,7 +92,7 @@ func withInterrupt(ctx context.Context, conn *sqlite3.Conn) (restore func(), err
 
 func readStoreMeta(conn *sqlite3.Conn) (storeMetaVector, error) {
 	stmt, _, err := conn.Prepare(
-		`SELECT vector_model, vector_dimension, object_deletion_generation, scope_purge_generation
+		`SELECT vector_model, vector_dimension, seq_counter, object_deletion_generation, scope_purge_generation
 		 FROM store_meta WHERE id = 1`,
 	)
 	if err != nil {
@@ -68,8 +113,9 @@ func readStoreMeta(conn *sqlite3.Conn) (storeMetaVector, error) {
 	return storeMetaVector{
 		model:         stmt.ColumnText(0),
 		dim:           uint32(dim64),
-		objDelGen:     stmt.ColumnInt64(2),
-		scopePurgeGen: stmt.ColumnInt64(3),
+		seqCounter:    stmt.ColumnInt64(2),
+		objDelGen:     stmt.ColumnInt64(3),
+		scopePurgeGen: stmt.ColumnInt64(4),
 	}, nil
 }
 
@@ -113,6 +159,169 @@ type arenaSnapshot struct {
 	metaMatched  bool
 	dataVersion  int64
 	totalChanges int64
+	digest       vectorDigest
+}
+
+type probeResult struct {
+	fresh    bool
+	hasMeta  bool
+	meta     storeMetaVector
+	hasCount bool
+	count    int64
+}
+
+func connDBPath(conn *sqlite3.Conn) string {
+	if conn == nil {
+		return ""
+	}
+	fn := conn.Filename("main")
+	if fn == nil {
+		return ""
+	}
+	return fn.String()
+}
+
+func scanVectorDigest(conn *sqlite3.Conn, model string, dim uint32) (vectorDigest, int64, error) {
+	stmt, _, err := conn.Prepare(
+		`SELECT doc_id, object_kind, repository_id, worktree_id, task_id, scale_f32, vec_sq8
+		 FROM search_vectors
+		 WHERE model = ? AND dimension = ?`,
+	)
+	if err != nil {
+		return vectorDigest{}, 0, fmt.Errorf("vector: prepare digest search_vectors: %w", err)
+	}
+	defer stmt.Close()
+	stmt.BindText(1, model)
+	stmt.BindInt64(2, int64(dim))
+
+	var d vectorDigest
+	var n int64
+	dimInt := int(dim)
+	for stmt.Step() {
+		docID := stmt.ColumnText(0)
+		objectKind := stmt.ColumnText(1)
+		repoID := stmt.ColumnText(2)
+		wtID := stmt.ColumnText(3)
+		taskID := stmt.ColumnText(4)
+		scale64 := stmt.ColumnFloat(5)
+		rawVec := stmt.ColumnRawBlob(6)
+		if len(rawVec) != dimInt {
+			return vectorDigest{}, 0, fmt.Errorf("%w: doc_id=%q vec_sq8 len=%d want=%d", ErrCorruptVector, docID, len(rawVec), dimInt)
+		}
+		z1, z2 := rowDigest(docID, objectKind, repoID, wtID, taskID, float32(scale64), rawVec)
+		d.sum1 += z1
+		d.sum2 += z2
+		n++
+	}
+	if err := stmt.Err(); err != nil {
+		return vectorDigest{}, 0, fmt.Errorf("vector: step digest search_vectors: %w", err)
+	}
+	return d, n, nil
+}
+
+// probeLiveSnapshot verifies whether a pinned TXN_READ snapshot still matches
+// the current committed database tip using a short-lived OPEN_READONLY conn
+// that is unconditionally closed before returning.
+func probeLiveSnapshot(
+	ctx context.Context,
+	dbPath string,
+	model string,
+	dim uint32,
+	snap arenaSnapshot,
+	needContentCheck bool,
+) (probeResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return probeResult{}, err
+		}
+	}
+	probe, openErr := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READONLY|sqlite3.OPEN_NOFOLLOW)
+	if openErr != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return probeResult{}, ctx.Err()
+		}
+		// Fail safe: treat snapshot as unverified so caller still gets local
+		// results without risking clobbering the shared arena.
+		return probeResult{}, nil
+	}
+	defer func() {
+		probe.SetInterrupt(context.Background())
+		_ = probe.Close()
+	}()
+
+	if err := probe.Exec(`PRAGMA query_only = ON; PRAGMA busy_timeout = 2000;`); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return probeResult{}, ctx.Err()
+		}
+		return probeResult{}, nil
+	}
+
+	restore, err := withInterrupt(ctx, probe)
+	if err != nil {
+		return probeResult{}, err
+	}
+
+	tx := probe.Begin()
+	var txErr error
+	defer func() {
+		restore()
+		tx.End(&txErr)
+	}()
+
+	meta, err := readStoreMeta(probe)
+	if err != nil {
+		txErr = err
+		if ctx != nil && ctx.Err() != nil {
+			return probeResult{}, ctx.Err()
+		}
+		return probeResult{}, nil
+	}
+	res := probeResult{hasMeta: true, meta: meta}
+	if meta != snap.meta {
+		return res, nil
+	}
+	if !snap.metaMatched {
+		res.fresh = true
+		return res, nil
+	}
+
+	liveCount, err := countVectors(probe, model, dim)
+	if err != nil {
+		txErr = err
+		if ctx != nil && ctx.Err() != nil {
+			return probeResult{}, ctx.Err()
+		}
+		return res, nil
+	}
+	res.hasCount = true
+	res.count = liveCount
+
+	snapCount := int64(0)
+	if snap.slab != nil {
+		snapCount = int64(snap.slab.count())
+	}
+	if liveCount != snapCount {
+		return res, nil
+	}
+	if liveCount == 0 {
+		res.fresh = true
+		return res, nil
+	}
+	if needContentCheck {
+		digest, scanN, err := scanVectorDigest(probe, model, dim)
+		if err != nil {
+			txErr = err
+			if ctx != nil && ctx.Err() != nil {
+				return probeResult{}, ctx.Err()
+			}
+			return res, nil
+		}
+		if scanN != snapCount || digest != snap.digest {
+			return res, nil
+		}
+	}
+	res.fresh = true
+	return res, nil
 }
 
 // loadArena hydrates a contiguous SQ8 arena from search_vectors for (model, dim).
@@ -209,6 +418,7 @@ func loadArena(
 	stmt.BindText(1, model)
 	stmt.BindInt64(2, int64(dim))
 
+	var digest vectorDigest
 	for stmt.Step() {
 		docID := stmt.ColumnText(0)
 		objectKind := stmt.ColumnText(1)
@@ -225,7 +435,11 @@ func loadArena(
 			retErr = fmt.Errorf("%w: doc_id=%q vec_sq8 len=%d want=%d", ErrCorruptVector, docID, len(rawVec), dimInt)
 			return arenaSnapshot{}, retErr
 		}
-		a.appendRaw(docID, objectKind, repoID, wtID, taskID, float32(scale64), rawVec)
+		scale32 := float32(scale64)
+		z1, z2 := rowDigest(docID, objectKind, repoID, wtID, taskID, scale32, rawVec)
+		digest.sum1 += z1
+		digest.sum2 += z2
+		a.appendRaw(docID, objectKind, repoID, wtID, taskID, scale32, rawVec)
 	}
 	if err := stmt.Err(); err != nil {
 		retErr = fmt.Errorf("vector: step load search_vectors: %w", err)
@@ -248,6 +462,7 @@ func loadArena(
 		metaMatched:  true,
 		dataVersion:  snapDV,
 		totalChanges: snapChanges,
+		digest:       digest,
 	}, nil
 }
 
@@ -368,14 +583,14 @@ func upsertSQLite(
 	return wasAutocommit, drifted, metaAfter, err
 }
 
-func deleteSQLite(ctx context.Context, conn *sqlite3.Conn, docIDs []string) (wasAutocommit bool, err error) {
+func deleteSQLite(ctx context.Context, conn *sqlite3.Conn, docIDs []string) (wasAutocommit bool, seqCounter int64, err error) {
 	restore, err := withInterrupt(ctx, conn)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	defer restore()
 
-	return runAtomic(conn, func() error {
+	wasAutocommit, err = runAtomic(conn, func() error {
 		for start := 0; start < len(docIDs); start += sqlBatchChunkSize {
 			end := start + sqlBatchChunkSize
 			if end > len(docIDs) {
@@ -396,8 +611,12 @@ func deleteSQLite(ctx context.Context, conn *sqlite3.Conn, docIDs []string) (was
 				return fmt.Errorf("vector: delete search_vectors: %w", execErr)
 			}
 		}
+		if meta, mErr := readStoreMeta(conn); mErr == nil {
+			seqCounter = meta.seqCounter
+		}
 		return nil
 	})
+	return wasAutocommit, seqCounter, err
 }
 
 func existingHashesSQLite(

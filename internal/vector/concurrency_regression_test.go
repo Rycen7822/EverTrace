@@ -737,3 +737,294 @@ func TestSQ8IndexConcurrentStressExactParityRace(t *testing.T) {
 		}
 	}
 }
+
+func beginPinnedROTx(t *testing.T, conn *sqlite3.Conn) {
+	t.Helper()
+	if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
+		t.Fatalf("BEGIN DEFERRED: %v", err)
+	}
+	if _, err := readDataVersion(conn); err != nil {
+		_ = conn.Exec(`ROLLBACK`)
+		t.Fatalf("PRAGMA data_version: %v", err)
+	}
+}
+
+func endPinnedROTx(t *testing.T, conn *sqlite3.Conn) {
+	t.Helper()
+	if !conn.GetAutocommit() {
+		if err := conn.Exec(`ROLLBACK`); err != nil {
+			t.Fatalf("ROLLBACK read tx: %v", err)
+		}
+	}
+}
+
+// TestSQ8IndexReadTxHydratesAndCachesFastPath verifies SQLite TxnState
+// classification, arena hydration under BEGIN DEFERRED (TXN_READ), O(1)
+// connSync fast-path reuse across repeated read transactions, and zero
+// ping-pong reloads across multiple readers sharing the same snapshot.
+func TestSQ8IndexReadTxHydratesAndCachesFastPath(t *testing.T) {
+	writer, reader1, dbPath := openWALPair(t)
+	reader2 := openExtraReader(t, dbPath)
+	ctx := context.Background()
+	idx := NewIndex()
+	defer idx.Close()
+
+	// Verify SQLite TxnState semantics relied upon by Search.
+	beginPinnedROTx(t, reader1)
+	if reader1.GetAutocommit() || reader1.TxnState("") != sqlite3.TXN_READ {
+		endPinnedROTx(t, reader1)
+		t.Fatalf("expected TXN_READ on pinned RO conn, autocommit=%v state=%v", reader1.GetAutocommit(), reader1.TxnState(""))
+	}
+	endPinnedROTx(t, reader1)
+
+	txImm, err := writer.BeginImmediate()
+	if err != nil {
+		t.Fatalf("begin immediate: %v", err)
+	}
+	if writer.GetAutocommit() || writer.TxnState("") != sqlite3.TXN_WRITE {
+		_ = txImm.Rollback()
+		t.Fatalf("expected TXN_WRITE on BEGIN IMMEDIATE, autocommit=%v state=%v", writer.GetAutocommit(), writer.TxnState(""))
+	}
+	_ = txImm.Rollback()
+
+	insertSearchDocs(t, writer, "doc:a", "doc:b")
+	tx, err := writer.BeginImmediate()
+	if err != nil {
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	if err := idx.UpsertTx(ctx, writer, "embed-v1", 4, []UpsertEntry{
+		{DocID: "doc:a", ContentHash: "ha", ObjectKind: "atom_revision", Embedding: []float32{1, 0, 0, 0}},
+		{DocID: "doc:b", ContentHash: "hb", ObjectKind: "atom_revision", Embedding: []float32{0, 1, 0, 0}},
+	}, 10); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("seed upsert: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit seed: %v", err)
+	}
+
+	idx.EvictIdle(0)
+	if st := idx.Stats(); st.Loaded {
+		t.Fatalf("expected unloaded arena after EvictIdle(0), got %+v", st)
+	}
+
+	var loads int
+	idx.mu.Lock()
+	idx.testAfterLoadRead = func() { loads++ }
+	idx.mu.Unlock()
+	defer func() {
+		idx.mu.Lock()
+		idx.testAfterLoadRead = nil
+		idx.mu.Unlock()
+	}()
+
+	// 5 sequential BEGIN DEFERRED read transactions on reader1 must hydrate once
+	// and hit the O(1) connSync fast path on calls 2..5.
+	for i := range 5 {
+		beginPinnedROTx(t, reader1)
+		hits, err := idx.Search(ctx, reader1, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
+		endPinnedROTx(t, reader1)
+		if err != nil || len(hits) != 2 || hits[0].DocID != "doc:a" {
+			t.Fatalf("reader1 iter %d: hits=%+v err=%v", i, hits, err)
+		}
+	}
+	if loads != 1 {
+		t.Fatalf("expected 1 loadArena across 5 TXN_READ searches on reader1, got %d", loads)
+	}
+	if st := idx.Stats(); !st.Loaded || st.DocCount != 2 || st.ArenaBytes <= 0 {
+		t.Fatalf("expected hydrated arena after TXN_READ search, got %+v", st)
+	}
+
+	// Interleaving reader2 with reader1 must validate reader2 once without
+	// evicting reader1 from connSync (zero ping-pong reloads).
+	for i := range 5 {
+		beginPinnedROTx(t, reader2)
+		hits2, err2 := idx.Search(ctx, reader2, "embed-v1", []float32{0, 1, 0, 0}, ScopeFilter{}, 4)
+		endPinnedROTx(t, reader2)
+		if err2 != nil || len(hits2) != 2 || hits2[0].DocID != "doc:b" {
+			t.Fatalf("reader2 iter %d: hits=%+v err=%v", i, hits2, err2)
+		}
+
+		beginPinnedROTx(t, reader1)
+		hits1, err1 := idx.Search(ctx, reader1, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
+		endPinnedROTx(t, reader1)
+		if err1 != nil || len(hits1) != 2 || hits1[0].DocID != "doc:a" {
+			t.Fatalf("reader1 interleaved iter %d: hits=%+v err=%v", i, hits1, err1)
+		}
+	}
+	if loads != 2 {
+		t.Fatalf("expected exactly 2 loadArena calls across 10 interleaved two-reader TXN_READ searches, got %d", loads)
+	}
+}
+
+// TestSQ8IndexPinnedReadTxIsolationAndNoStaleClobber verifies that an old
+// pinned TXN_READ snapshot racing with concurrent writes (including same-count,
+// same-timestamp, zero-seq_counter in-place updates and deletes) preserves WAL
+// snapshot isolation and never clobbers idx.slab with stale/deleted vectors.
+func TestSQ8IndexPinnedReadTxIsolationAndNoStaleClobber(t *testing.T) {
+	writer, readerOld, dbPath := openWALPair(t)
+	readerNew := openExtraReader(t, dbPath)
+	ctx := context.Background()
+	idx := NewIndex()
+	defer idx.Close()
+
+	insertSearchDocs(t, writer, "v0", "v1")
+	if err := idx.UpsertTx(ctx, writer, "embed-v1", 4, []UpsertEntry{
+		{DocID: "v0", ContentHash: "h0-old", ObjectKind: "atom_revision", Embedding: []float32{0, 1, 0, 0}},
+		{DocID: "v1", ContentHash: "h1", ObjectKind: "atom_revision", Embedding: []float32{0, 0, 1, 0}},
+	}, 10); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// Subtest A: idx.slab == nil, readerOld pins S0, writer updates v0 in-place
+	// (same count, same timestamp, seq_counter == 0). readerOld must see old v0
+	// and MUST NOT install stale S0 into idx.slab.
+	idx.EvictIdle(0)
+	beginPinnedROTx(t, readerOld)
+	if err := idx.UpsertTx(ctx, writer, "embed-v1", 4, []UpsertEntry{
+		{DocID: "v0", ContentHash: "h0-new", ObjectKind: "atom_revision", Embedding: []float32{1, 0, 0, 0}},
+	}, 10); err != nil {
+		endPinnedROTx(t, readerOld)
+		t.Fatalf("in-place update: %v", err)
+	}
+
+	oldHits, err := idx.Search(ctx, readerOld, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
+	endPinnedROTx(t, readerOld)
+	if err != nil || len(oldHits) != 2 {
+		t.Fatalf("subtest A readerOld search: hits=%+v err=%v", oldHits, err)
+	}
+	for _, h := range oldHits {
+		if h.DocID == "v0" && h.Score > 0.1 {
+			t.Fatalf("subtest A readerOld broke WAL snapshot isolation: %+v", oldHits)
+		}
+	}
+	if st := idx.Stats(); st.Loaded {
+		t.Fatalf("subtest A stale TXN_READ must not install pre-commit slab: %+v", st)
+	}
+
+	// readerNew hydrates fresh post-update S1.
+	beginPinnedROTx(t, readerNew)
+	newHits, err := idx.Search(ctx, readerNew, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
+	endPinnedROTx(t, readerNew)
+	if err != nil || len(newHits) != 2 || newHits[0].DocID != "v0" || newHits[0].Score < 0.99 {
+		t.Fatalf("subtest A readerNew expected updated v0 score>0.99, got %+v err=%v", newHits, err)
+	}
+	if st := idx.Stats(); !st.Loaded || st.DocCount != 2 {
+		t.Fatalf("subtest A readerNew failed to hydrate arena: %+v", st)
+	}
+
+	// Subtest B: readerOld is already warm in connSync and pinned in BEGIN DEFERRED
+	// when writer mutates idx.slab in-place via autocommit UpsertTx. Invariant 1
+	// (arenaEpoch bump + connSync clear) prevents readerOld from hitting mutated slab.
+	beginPinnedROTx(t, readerOld)
+	warmHits, err := idx.Search(ctx, readerOld, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
+	endPinnedROTx(t, readerOld)
+	if err != nil || len(warmHits) != 2 || warmHits[0].DocID != "v0" || warmHits[0].Score < 0.99 {
+		t.Fatalf("subtest B warmup readerOld: hits=%+v err=%v", warmHits, err)
+	}
+
+	beginPinnedROTx(t, readerOld)
+	if err := idx.UpsertTx(ctx, writer, "embed-v1", 4, []UpsertEntry{
+		{DocID: "v0", ContentHash: "h0-v2", ObjectKind: "atom_revision", Embedding: []float32{0, 0, 0, 1}},
+	}, 20); err != nil {
+		endPinnedROTx(t, readerOld)
+		t.Fatalf("subtest B in-place update: %v", err)
+	}
+	isoHits, err := idx.Search(ctx, readerOld, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
+	endPinnedROTx(t, readerOld)
+	if err != nil || len(isoHits) != 2 || isoHits[0].DocID != "v0" || isoHits[0].Score < 0.99 {
+		t.Fatalf("subtest B pinned readerOld broke WAL isolation after in-place UpsertTx: got %+v err=%v", isoHits, err)
+	}
+
+	// Subtest C: fresh arena holds post-delete S2 ([v0]); stale readerOld resumes
+	// holding pre-delete [v0, v1] and must NOT clobber idx.slab.
+	beginPinnedROTx(t, readerOld)
+	if err := idx.DeleteTx(ctx, writer, []string{"v1"}); err != nil {
+		endPinnedROTx(t, readerOld)
+		t.Fatalf("subtest C delete v1: %v", err)
+	}
+	beginPinnedROTx(t, readerNew)
+	afterDel, err := idx.Search(ctx, readerNew, "embed-v1", []float32{0, 0, 0, 1}, ScopeFilter{}, 4)
+	endPinnedROTx(t, readerNew)
+	if err != nil || len(afterDel) != 1 || afterDel[0].DocID != "v0" {
+		endPinnedROTx(t, readerOld)
+		t.Fatalf("subtest C readerNew expected [v0], got %+v err=%v", afterDel, err)
+	}
+
+	staleHits, err := idx.Search(ctx, readerOld, "embed-v1", []float32{0, 0, 1, 0}, ScopeFilter{}, 4)
+	endPinnedROTx(t, readerOld)
+	if err != nil || len(staleHits) != 2 || staleHits[0].DocID != "v1" {
+		t.Fatalf("subtest C stale readerOld expected pre-delete [v1, v0], got %+v err=%v", staleHits, err)
+	}
+	if st := idx.Stats(); !st.Loaded || st.DocCount != 1 {
+		t.Fatalf("subtest C stale readerOld clobbered fresh 1-doc arena: %+v", st)
+	}
+}
+
+// TestSQ8IndexWriteTxIsolatedFromReadTxAndSlab verifies both BEGIN IMMEDIATE
+// and BEGIN DEFERRED + DML (TXN_WRITE) stay isolated from idx.slab and
+// concurrent TXN_READ readers, and rolled-back writes never leak.
+func TestSQ8IndexWriteTxIsolatedFromReadTxAndSlab(t *testing.T) {
+	writer, reader, _ := openWALPair(t)
+	ctx := context.Background()
+	idx := NewIndex()
+	defer idx.Close()
+
+	insertSearchDocs(t, writer, "doc:base", "doc:deferred-rb")
+	if err := idx.UpsertTx(ctx, writer, "embed-v1", 4, []UpsertEntry{
+		{DocID: "doc:base", ContentHash: "hb", ObjectKind: "atom_revision", Embedding: []float32{0, 1, 0, 0}},
+	}, 10); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// Hydrate via TXN_READ.
+	beginPinnedROTx(t, reader)
+	if hits, err := idx.Search(ctx, reader, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4); err != nil || len(hits) != 1 {
+		endPinnedROTx(t, reader)
+		t.Fatalf("warmup: hits=%+v err=%v", hits, err)
+	}
+	endPinnedROTx(t, reader)
+
+	// Start BEGIN DEFERRED on writer, perform DML -> promotes to TXN_WRITE.
+	if err := writer.Exec(`BEGIN DEFERRED`); err != nil {
+		t.Fatalf("BEGIN DEFERRED on writer: %v", err)
+	}
+	if err := idx.UpsertTx(ctx, writer, "embed-v1", 4, []UpsertEntry{
+		{DocID: "doc:deferred-rb", ContentHash: "hrb", ObjectKind: "atom_revision", Embedding: []float32{1, 0, 0, 0}},
+	}, 20); err != nil {
+		_ = writer.Exec(`ROLLBACK`)
+		t.Fatalf("UpsertTx in deferred write tx: %v", err)
+	}
+	if writer.TxnState("") != sqlite3.TXN_WRITE {
+		_ = writer.Exec(`ROLLBACK`)
+		t.Fatalf("expected TXN_WRITE after UpsertTx in BEGIN DEFERRED, got %v", writer.TxnState(""))
+	}
+
+	// Writer sees its own uncommitted vector; concurrent TXN_READ does not.
+	wHits, err := idx.Search(ctx, writer, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
+	if err != nil || len(wHits) != 2 || wHits[0].DocID != "doc:deferred-rb" {
+		_ = writer.Exec(`ROLLBACK`)
+		t.Fatalf("writer TXN_WRITE search expected doc:deferred-rb first, got %+v err=%v", wHits, err)
+	}
+	beginPinnedROTx(t, reader)
+	rHits, err := idx.Search(ctx, reader, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
+	endPinnedROTx(t, reader)
+	if err != nil || len(rHits) != 1 || rHits[0].DocID != "doc:base" {
+		_ = writer.Exec(`ROLLBACK`)
+		t.Fatalf("concurrent TXN_READ leaked uncommitted vector: %+v err=%v", rHits, err)
+	}
+
+	if err := writer.Exec(`ROLLBACK`); err != nil {
+		t.Fatalf("ROLLBACK deferred write tx: %v", err)
+	}
+
+	beginPinnedROTx(t, reader)
+	postHits, err := idx.Search(ctx, reader, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
+	endPinnedROTx(t, reader)
+	if err != nil || len(postHits) != 1 || postHits[0].DocID != "doc:base" {
+		t.Fatalf("post-rollback TXN_READ saw ghost vector: %+v err=%v", postHits, err)
+	}
+	if st := idx.Stats(); !st.Loaded || st.DocCount != 1 {
+		t.Fatalf("expected post-rollback hydrated arena with 1 doc, got %+v", st)
+	}
+}

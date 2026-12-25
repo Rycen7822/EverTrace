@@ -211,13 +211,16 @@ func (cf *compiledFilter) matches(kind, repo, wt, task uint32) bool {
 // All large slices (data, scales, kindIDs, repoIDs, wtIDs, taskIDs) are
 // pointer-free ("noscan") spans, yielding 0ms Go GC scan overhead.
 type arena struct {
-	model         string
-	dim           int
-	objDelGen     int64
-	scopePurgeGen int64
-	mutEpoch      uint64
-	txEpoch       uint64
-	txConfirmed   uint64
+	model          string
+	dim            int
+	seqCounter     int64
+	objDelGen      int64
+	scopePurgeGen  int64
+	mutEpoch       uint64
+	txEpoch        uint64
+	txConfirmed    uint64
+	mutatedInPlace bool
+	digest         vectorDigest
 
 	data    []int8    // len = N * dim (noscan)
 	scales  []float32 // len = N       (noscan)
@@ -261,6 +264,18 @@ func newArena(model string, dim int, capacity int, objDelGen, scopePurgeGen int6
 
 func (a *arena) count() int {
 	return len(a.docIDs)
+}
+
+func (a *arena) matchesSnapshot(snap arenaSnapshot) bool {
+	return !a.mutatedInPlace &&
+		snap.slab != nil &&
+		a.model == snap.meta.model &&
+		uint32(a.dim) == snap.meta.dim &&
+		a.seqCounter == snap.meta.seqCounter &&
+		a.objDelGen == snap.meta.objDelGen &&
+		a.scopePurgeGen == snap.meta.scopePurgeGen &&
+		a.count() == snap.slab.count() &&
+		a.digest == snap.digest
 }
 
 // appendRaw appends a new row during bulk hydration (assumes docID is unique).

@@ -773,7 +773,10 @@ func (r *ReadTx) SearchVectors(ctx context.Context, model string, query []float3
 	if ctx == nil {
 		ctx = r.ctx
 	}
-	idx := r.store.vectorIndex
+	var idx *vector.SQ8Index
+	if r.store != nil {
+		idx = r.store.vectorIndex
+	}
 	if idx == nil {
 		idx = vector.NewIndex()
 	}
