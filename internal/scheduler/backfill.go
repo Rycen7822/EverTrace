@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,8 @@ import (
 
 	"evertrace/internal/config"
 	"evertrace/internal/llm"
+	"evertrace/internal/model"
+	"evertrace/internal/search"
 	"evertrace/internal/store"
 	"evertrace/internal/vector"
 )
@@ -24,12 +27,13 @@ import (
 type BackfillAuthorizer func(ctx context.Context, rx *store.ReadTx, docs []store.SearchDoc) (blockedDocIDs map[string]struct{}, err error)
 
 type cachedBackfillAuth struct {
-	frontier         int64
-	suppressedHashes map[string]struct{}
-	deletedObjects   map[string]struct{}
-	deletedRevisions map[string]struct{}
-	purgedRepos      map[string]struct{}
-	blockedRepos     map[string]struct{}
+	frontier          int64
+	suppressedHashes  map[string]struct{}
+	suppressedTargets map[string]struct{}
+	deletedObjects    map[string]struct{}
+	deletedRevisions  map[string]struct{}
+	purgedRepos       map[string]struct{}
+	blockedRepos      map[string]struct{}
 }
 
 type embeddingSweepKey struct {
@@ -343,8 +347,9 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 	if err != nil {
 		return Progress{}, err
 	}
-	authFrontier := authView.frontier
-	candidates, err := c.authorizeDocs(ctx, st, staleDocs, staleHashes, authView, extraAuth)
+	candidates, authFrontier, err := c.authorizeDocs(
+		ctx, st, staleDocs, staleHashes, authView, extraAuth,
+	)
 	if err != nil {
 		return Progress{}, err
 	}
@@ -435,7 +440,8 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 		upsertEntries  []vector.UpsertEntry
 	)
 
-	if freshFrontier == authFrontier && reportAfter == reportBefore {
+	if freshFrontier == currentFrontier && authFrontier == currentFrontier &&
+		reportAfter == reportBefore {
 		commitFrontier = freshFrontier
 		upsertEntries = make([]vector.UpsertEntry, len(batch))
 		for i, cand := range batch {
@@ -450,35 +456,20 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 			}
 		}
 	} else {
-		// Frontier or report changed while HTTP was in flight: re-fetch exact doc IDs,
-		// re-authorize against fresh tombstones/purges/blocks, and require exact content_hash match!
-		freshAuth, err := c.cachedAuth(ctx, st, freshFrontier)
-		if err != nil {
-			return Progress{}, err
-		}
-		commitFrontier = freshAuth.frontier
+		// Frontier or report changed while HTTP was in flight: atomically re-load
+		// exact doc IDs + fresh auth + 6-table closure in ONE ReadTx and require
+		// exact content_hash match before UpsertVectors.
 		selectedIDs := make([]string, len(batch))
 		for i := range batch {
 			selectedIDs[i] = batch[i].docID
 		}
-		var freshDocs []store.SearchDoc
-		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			var rErr error
-			freshDocs, rErr = loadSearchDocsByIDs(rx.Conn(), selectedIDs)
-			return rErr
-		}); err != nil {
-			return Progress{}, err
-		}
-		freshHashes := make(map[string]string, len(freshDocs))
-		for _, doc := range freshDocs {
-			if IsEligibleEmbeddingRow(doc) {
-				freshHashes[doc.DocID] = EmbeddingContentHash(modelName, dimensions, doc.Text)
-			}
-		}
-		stillAuth, err := c.authorizeDocs(ctx, st, freshDocs, freshHashes, freshAuth, extraAuth)
+		stillAuth, effFrontier, err := c.reauthorizeBatchPostHTTP(
+			ctx, st, selectedIDs, modelName, dimensions, extraAuth,
+		)
 		if err != nil {
 			return Progress{}, err
 		}
+		commitFrontier = effFrontier
 		stillByID := make(map[string]backfillCandidate, len(stillAuth))
 		for _, cand := range stillAuth {
 			stillByID[cand.docID] = cand
@@ -560,83 +551,11 @@ func (c *EmbeddingBackfillCoordinator) cachedAuth(
 	c.mu.Unlock()
 
 	c.authLoadCount.Add(1)
-	auth := &cachedBackfillAuth{
-		suppressedHashes: make(map[string]struct{}),
-		deletedObjects:   make(map[string]struct{}),
-		deletedRevisions: make(map[string]struct{}),
-		purgedRepos:      make(map[string]struct{}),
-		blockedRepos:     make(map[string]struct{}),
-	}
+	var auth *cachedBackfillAuth
 	err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		meta, err := rx.GetStoreMeta()
-		if err != nil {
-			return err
-		}
-		auth.frontier = meta.SeqCounter
-		conn := rx.Conn()
-
-		// suppression_hashes
-		if stmt, _, err := conn.Prepare(`SELECT ref_hash FROM suppression_hashes`); err != nil {
-			return err
-		} else {
-			for stmt.Step() {
-				auth.suppressedHashes[stmt.ColumnText(0)] = struct{}{}
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return stepErr
-			}
-		}
-
-		// object_deletions
-		if stmt, _, err := conn.Prepare(`SELECT target_id, exact_revision_ids_json FROM object_deletions`); err != nil {
-			return err
-		} else {
-			for stmt.Step() {
-				auth.deletedObjects[stmt.ColumnText(0)] = struct{}{}
-				var revs []string
-				if json.Unmarshal([]byte(stmt.ColumnText(1)), &revs) == nil {
-					for _, r := range revs {
-						auth.deletedRevisions[r] = struct{}{}
-					}
-				}
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return stepErr
-			}
-		}
-
-		// scope_purges
-		if stmt, _, err := conn.Prepare(`SELECT repository_id FROM scope_purges`); err != nil {
-			return err
-		} else {
-			for stmt.Step() {
-				auth.purgedRepos[stmt.ColumnText(0)] = struct{}{}
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return stepErr
-			}
-		}
-
-		// repositories user_disabled / trust_revoked
-		if stmt, _, err := conn.Prepare(`SELECT repository_id FROM repositories WHERE user_disabled = 1 OR trust_revoked = 1`); err != nil {
-			return err
-		} else {
-			for stmt.Step() {
-				auth.blockedRepos[stmt.ColumnText(0)] = struct{}{}
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return stepErr
-			}
-		}
-		return nil
+		var lErr error
+		auth, lErr = loadBackfillAuthTx(rx)
+		return lErr
 	})
 	if err != nil {
 		return nil, err
@@ -648,9 +567,204 @@ func (c *EmbeddingBackfillCoordinator) cachedAuth(
 	return auth, nil
 }
 
+func loadBackfillAuthTx(rx *store.ReadTx) (*cachedBackfillAuth, error) {
+	meta, err := rx.GetStoreMeta()
+	if err != nil {
+		return nil, err
+	}
+	auth := &cachedBackfillAuth{
+		frontier:          meta.SeqCounter,
+		suppressedHashes:  make(map[string]struct{}),
+		suppressedTargets: make(map[string]struct{}),
+		deletedObjects:    make(map[string]struct{}),
+		deletedRevisions:  make(map[string]struct{}),
+		purgedRepos:       make(map[string]struct{}),
+		blockedRepos:      make(map[string]struct{}),
+	}
+	conn := rx.Conn()
+
+	// suppression_hashes
+	if stmt, _, err := conn.Prepare(
+		`SELECT ref_hash, target_kind, target_id FROM suppression_hashes`,
+	); err != nil {
+		return nil, err
+	} else {
+		for stmt.Step() {
+			auth.suppressedHashes[stmt.ColumnText(0)] = struct{}{}
+			tKind := stmt.ColumnText(1)
+			tID := stmt.ColumnText(2)
+			if tKind != "" && tID != "" {
+				auth.suppressedTargets[tKind+":"+tID] = struct{}{}
+			}
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return nil, stepErr
+		}
+	}
+
+	// object_deletions
+	if stmt, _, err := conn.Prepare(
+		`SELECT target_id, exact_revision_ids_json FROM object_deletions`,
+	); err != nil {
+		return nil, err
+	} else {
+		for stmt.Step() {
+			auth.deletedObjects[stmt.ColumnText(0)] = struct{}{}
+			var revs []string
+			if json.Unmarshal([]byte(stmt.ColumnText(1)), &revs) == nil {
+				for _, r := range revs {
+					auth.deletedRevisions[r] = struct{}{}
+				}
+			}
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return nil, stepErr
+		}
+	}
+
+	// scope_purges
+	if stmt, _, err := conn.Prepare(`SELECT repository_id FROM scope_purges`); err != nil {
+		return nil, err
+	} else {
+		for stmt.Step() {
+			auth.purgedRepos[stmt.ColumnText(0)] = struct{}{}
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return nil, stepErr
+		}
+	}
+
+	// repositories user_disabled / trust_revoked
+	if stmt, _, err := conn.Prepare(
+		`SELECT repository_id FROM repositories WHERE user_disabled = 1 OR trust_revoked = 1`,
+	); err != nil {
+		return nil, err
+	} else {
+		for stmt.Step() {
+			auth.blockedRepos[stmt.ColumnText(0)] = struct{}{}
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return nil, stepErr
+		}
+	}
+	return auth, nil
+}
+
+func (a *cachedBackfillAuth) blockedRepoIDSet() map[model.RepositoryID]struct{} {
+	blocked := make(map[model.RepositoryID]struct{}, len(a.purgedRepos)+len(a.blockedRepos))
+	for r := range a.purgedRepos {
+		if rid, err := model.ParseRepositoryID(r); err == nil {
+			blocked[rid] = struct{}{}
+		}
+	}
+	for r := range a.blockedRepos {
+		if rid, err := model.ParseRepositoryID(r); err == nil {
+			blocked[rid] = struct{}{}
+		}
+	}
+	return blocked
+}
+
+func (c *EmbeddingBackfillCoordinator) reauthorizeBatchPostHTTP(
+	ctx context.Context,
+	st *store.Store,
+	docIDs []string,
+	modelName string,
+	dimensions uint32,
+	extraAuth BackfillAuthorizer,
+) ([]backfillCandidate, int64, error) {
+	var (
+		stillAuth   []backfillCandidate
+		effFrontier int64
+	)
+	err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		meta, err := rx.GetStoreMeta()
+		if err != nil {
+			return err
+		}
+		c.mu.Lock()
+		auth := c.authCache
+		c.mu.Unlock()
+		if auth == nil || auth.frontier != meta.SeqCounter {
+			c.authLoadCount.Add(1)
+			auth, err = loadBackfillAuthTx(rx)
+			if err != nil {
+				return err
+			}
+			c.mu.Lock()
+			c.authCache = auth
+			c.mu.Unlock()
+		}
+		effFrontier = auth.frontier
+
+		freshDocs, err := loadSearchDocsByIDs(rx.Conn(), docIDs)
+		if err != nil {
+			return err
+		}
+		freshHashes := make(map[string]string, len(freshDocs))
+		for _, doc := range freshDocs {
+			if IsEligibleEmbeddingRow(doc) {
+				freshHashes[doc.DocID] = EmbeddingContentHash(modelName, dimensions, doc.Text)
+			}
+		}
+		stillAuth, err = authorizeDocsTx(ctx, rx, freshDocs, freshHashes, auth, extraAuth)
+		return err
+	})
+	return stillAuth, effFrontier, err
+}
+
 func (c *EmbeddingBackfillCoordinator) authorizeDocs(
 	ctx context.Context,
 	st *store.Store,
+	docs []store.SearchDoc,
+	hashes map[string]string,
+	auth *cachedBackfillAuth,
+	extraAuth BackfillAuthorizer,
+) ([]backfillCandidate, int64, error) {
+	if len(docs) == 0 {
+		if auth != nil {
+			return nil, auth.frontier, nil
+		}
+		return nil, 0, nil
+	}
+	var (
+		out         []backfillCandidate
+		effFrontier int64
+	)
+	err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		meta, err := rx.GetStoreMeta()
+		if err != nil {
+			return err
+		}
+		activeAuth := auth
+		if activeAuth == nil || meta.SeqCounter != activeAuth.frontier {
+			c.authLoadCount.Add(1)
+			activeAuth, err = loadBackfillAuthTx(rx)
+			if err != nil {
+				return err
+			}
+			c.mu.Lock()
+			c.authCache = activeAuth
+			c.mu.Unlock()
+		}
+		effFrontier = activeAuth.frontier
+		out, err = authorizeDocsTx(ctx, rx, docs, hashes, activeAuth, extraAuth)
+		return err
+	})
+	return out, effFrontier, err
+}
+
+func authorizeDocsTx(
+	ctx context.Context,
+	rx *store.ReadTx,
 	docs []store.SearchDoc,
 	hashes map[string]string,
 	auth *cachedBackfillAuth,
@@ -665,36 +779,7 @@ func (c *EmbeddingBackfillCoordinator) authorizeDocs(
 		if !IsEligibleEmbeddingRow(doc) {
 			continue
 		}
-		if doc.SuppressionRefHash != nil {
-			if _, sup := auth.suppressedHashes[*doc.SuppressionRefHash]; sup {
-				continue
-			}
-		}
-		if doc.RepositoryID != nil {
-			if _, purged := auth.purgedRepos[*doc.RepositoryID]; purged {
-				continue
-			}
-			if _, blocked := auth.blockedRepos[*doc.RepositoryID]; blocked {
-				continue
-			}
-		}
-		if doc.SourceRef != nil {
-			if _, del := auth.deletedObjects[*doc.SourceRef]; del {
-				continue
-			}
-		}
-		if doc.CandidateID != nil {
-			if _, del := auth.deletedObjects[*doc.CandidateID]; del {
-				continue
-			}
-			if _, del := auth.deletedRevisions[*doc.CandidateID]; del {
-				continue
-			}
-		}
-		if _, del := auth.deletedRevisions[doc.DocID]; del {
-			continue
-		}
-		if _, del := auth.deletedObjects[doc.DocID]; del {
+		if isBackfillDocDirectlyBlocked(doc, auth) {
 			continue
 		}
 		prelim = append(prelim, doc)
@@ -703,19 +788,86 @@ func (c *EmbeddingBackfillCoordinator) authorizeDocs(
 		return nil, nil
 	}
 
+	// Inspect authoritative object tables, relations, source_records, and sessions
+	// to catch hidden tombstones, suppressed observations, revoked sessions, and
+	// provenance-level repository/worktree/task scopes.
+	provDocs := make([]store.SearchDoc, 0, len(prelim))
+	provExtra := make([]backfillDocProvenance, 0, len(prelim))
+	for _, doc := range prelim {
+		prov, err := inspectBackfillDocProvenance(rx.Conn(), doc, auth)
+		if err != nil {
+			return nil, err
+		}
+		if prov.blocked {
+			continue
+		}
+		provDocs = append(provDocs, doc)
+		provExtra = append(provExtra, prov)
+	}
+	if len(provDocs) == 0 {
+		return nil, nil
+	}
+
+	// Resolve full 6-table controlling repository closure (worktrees, workstreams,
+	// work_episodes, work_attempts, work_bindings, tasks.payload_json.scope_memberships)
+	// via internal/search/closure.go.
+	searchCands := make([]search.SearchCandidate, len(provDocs))
+	for i, doc := range provDocs {
+		candID := derefString(doc.CandidateID)
+		if candID == "" {
+			candID = doc.DocID
+		}
+		searchCands[i] = search.SearchCandidate{
+			CandidateID:        candID,
+			DocID:              doc.DocID,
+			SourceRef:          derefString(doc.SourceRef),
+			RowVariant:         search.SearchCandidateVariant(doc.RowVariant),
+			ObjectKind:         derefString(doc.ObjectKind),
+			RepositoryID:       derefString(doc.RepositoryID),
+			WorktreeID:         derefString(doc.WorktreeID),
+			TaskID:             derefString(doc.TaskID),
+			SuppressionRefHash: derefString(doc.SuppressionRefHash),
+			Text:               doc.Text,
+		}
+	}
+	closures, err := search.ResolveCandidateClosures(ctx, rx, searchCands)
+	if err != nil {
+		return nil, err
+	}
+
+	blockedRepoIDs := auth.blockedRepoIDSet()
+	closureSurviving := make([]store.SearchDoc, 0, len(provDocs))
+	for i, doc := range provDocs {
+		cl := closures[i]
+		extra := provExtra[i]
+		if len(extra.extraRepos) > 0 || len(extra.extraWts) > 0 || len(extra.extraTasks) > 0 {
+			extraCl, cErr := search.ResolveScopeClosure(
+				ctx, rx, extra.extraRepos, extra.extraWts, extra.extraTasks,
+			)
+			if cErr != nil {
+				return nil, cErr
+			}
+			cl = mergeScopeClosures(cl, extraCl)
+		}
+		if !search.ClosureAllowed(cl, nil, blockedRepoIDs) {
+			continue
+		}
+		closureSurviving = append(closureSurviving, doc)
+	}
+	if len(closureSurviving) == 0 {
+		return nil, nil
+	}
+
 	var extraBlocked map[string]struct{}
 	if extraAuth != nil {
-		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			var err error
-			extraBlocked, err = extraAuth(ctx, rx, prelim)
-			return err
-		}); err != nil {
+		extraBlocked, err = extraAuth(ctx, rx, closureSurviving)
+		if err != nil {
 			return nil, err
 		}
 	}
 
-	out := make([]backfillCandidate, 0, len(prelim))
-	for _, doc := range prelim {
+	out := make([]backfillCandidate, 0, len(closureSurviving))
+	for _, doc := range closureSurviving {
 		if _, blocked := extraBlocked[doc.DocID]; blocked {
 			continue
 		}
@@ -730,6 +882,631 @@ func (c *EmbeddingBackfillCoordinator) authorizeDocs(
 		})
 	}
 	return out, nil
+}
+
+func mergeScopeClosures(a, b search.ScopeClosure) search.ScopeClosure {
+	out := a
+	if b.InvalidRepo {
+		out.InvalidRepo = true
+	}
+	if b.HasUnresolvedWorktree {
+		out.HasUnresolvedWorktree = true
+	}
+	if len(b.DirectRepos) > 0 {
+		if out.DirectRepos == nil {
+			out.DirectRepos = make(map[model.RepositoryID]struct{}, len(b.DirectRepos))
+		}
+		for rid := range b.DirectRepos {
+			out.DirectRepos[rid] = struct{}{}
+		}
+	}
+	if len(b.AllRepos) > 0 {
+		if out.AllRepos == nil {
+			out.AllRepos = make(map[model.RepositoryID]struct{}, len(b.AllRepos))
+		}
+		for rid := range b.AllRepos {
+			out.AllRepos[rid] = struct{}{}
+		}
+	}
+	return out
+}
+
+func suppressionTargetKind(objectKind string) string {
+	switch objectKind {
+	case "atom_revision", "atom":
+		return "atom"
+	case "procedure_revision", "procedure":
+		return "procedure"
+	case "core_membership":
+		return "core_membership"
+	default:
+		return objectKind
+	}
+}
+
+func isRefDeletedOrSuppressed(targetKind, objID, revID string, auth *cachedBackfillAuth) bool {
+	if objID != "" {
+		if _, del := auth.deletedObjects[objID]; del {
+			return true
+		}
+		if _, del := auth.deletedRevisions[objID]; del {
+			return true
+		}
+		if _, sup := auth.suppressedHashes[objID]; sup {
+			return true
+		}
+		if targetKind != "" {
+			if _, sup := auth.suppressedTargets[targetKind+":"+objID]; sup {
+				return true
+			}
+		}
+	}
+	if revID != "" {
+		if _, del := auth.deletedRevisions[revID]; del {
+			return true
+		}
+		if _, del := auth.deletedObjects[revID]; del {
+			return true
+		}
+		if _, sup := auth.suppressedHashes[revID]; sup {
+			return true
+		}
+	}
+	return false
+}
+
+func isBackfillDocDirectlyBlocked(doc store.SearchDoc, auth *cachedBackfillAuth) bool {
+	if doc.SuppressionRefHash != nil {
+		if _, sup := auth.suppressedHashes[*doc.SuppressionRefHash]; sup {
+			return true
+		}
+	}
+	if doc.RepositoryID != nil && *doc.RepositoryID != "" {
+		if _, purged := auth.purgedRepos[*doc.RepositoryID]; purged {
+			return true
+		}
+		if _, blocked := auth.blockedRepos[*doc.RepositoryID]; blocked {
+			return true
+		}
+	}
+	tKind := suppressionTargetKind(derefString(doc.ObjectKind))
+	if isRefDeletedOrSuppressed(tKind, derefString(doc.SourceRef), derefString(doc.CandidateID), auth) {
+		return true
+	}
+	if isRefDeletedOrSuppressed(tKind, doc.DocID, doc.DocID, auth) {
+		return true
+	}
+	return false
+}
+
+type backfillDocProvenance struct {
+	blocked    bool
+	extraRepos []string
+	extraWts   []string
+	extraTasks []string
+}
+
+func inspectBackfillDocProvenance(
+	conn *sqlite3.Conn,
+	doc store.SearchDoc,
+	auth *cachedBackfillAuth,
+) (backfillDocProvenance, error) {
+	var out backfillDocProvenance
+	objKind := derefString(doc.ObjectKind)
+	tKind := suppressionTargetKind(objKind)
+	candID := derefString(doc.CandidateID)
+	srcRef := derefString(doc.SourceRef)
+
+	repoSet := make(map[string]struct{})
+	wtSet := make(map[string]struct{})
+	taskSet := make(map[string]struct{})
+	obsSet := make(map[string]struct{})
+	srcInstSet := make(map[string]struct{})
+	relSourceSet := make(map[string]struct{}, 4)
+
+	addStr := func(dst map[string]struct{}, v string) {
+		if v != "" {
+			dst[v] = struct{}{}
+		}
+	}
+	addPtr := func(dst map[string]struct{}, p *string) {
+		if p != nil && *p != "" {
+			dst[*p] = struct{}{}
+		}
+	}
+	addObsRef := func(ref string) {
+		if ref == "" {
+			return
+		}
+		obsSet[ref] = struct{}{}
+		if ev, err := model.ParseEvidenceCandidateRef(ref); err == nil {
+			obsSet[ev.ObservationID.String()] = struct{}{}
+		}
+	}
+
+	addStr(relSourceSet, doc.DocID)
+	addStr(relSourceSet, candID)
+	addStr(relSourceSet, srcRef)
+	if strings.HasPrefix(srcRef, "obs:") || strings.HasPrefix(srcRef, "src:") {
+		addObsRef(srcRef)
+	}
+
+	var episodeIDs []string
+	var workstreamIDs []string
+
+	switch objKind {
+	case "atom_revision":
+		row, err := lookupBackfillAtomRow(conn, candID, doc.DocID, srcRef)
+		if err != nil {
+			return out, err
+		}
+		if row != nil {
+			if isRefDeletedOrSuppressed(tKind, row.objID, row.revID, auth) {
+				out.blocked = true
+				return out, nil
+			}
+			addStr(relSourceSet, row.objID)
+			addStr(relSourceSet, row.revID)
+			addPtr(repoSet, row.repoID)
+			addPtr(wtSet, row.wtID)
+			addPtr(taskSet, row.taskID)
+			var ap struct {
+				SourceObservationRefs []string `json:"source_observation_refs"`
+				EvidenceRefs          []string `json:"evidence_refs"`
+			}
+			if json.Unmarshal([]byte(row.payloadJSON), &ap) == nil {
+				for _, ref := range ap.SourceObservationRefs {
+					addObsRef(ref)
+				}
+				for _, ref := range ap.EvidenceRefs {
+					addObsRef(ref)
+				}
+			}
+		}
+
+	case "procedure_revision":
+		row, err := lookupBackfillProcedureRow(conn, candID, doc.DocID, srcRef)
+		if err != nil {
+			return out, err
+		}
+		if row != nil {
+			if isRefDeletedOrSuppressed(tKind, row.objID, row.revID, auth) {
+				out.blocked = true
+				return out, nil
+			}
+			addStr(relSourceSet, row.objID)
+			addStr(relSourceSet, row.revID)
+			addPtr(repoSet, row.repoID)
+			addPtr(wtSet, row.wtID)
+			var pp struct {
+				Draft struct {
+					EvidenceRefs []string `json:"evidence_refs"`
+				} `json:"draft"`
+				EvidenceRefs []string `json:"evidence_refs"`
+			}
+			if json.Unmarshal([]byte(row.payloadJSON), &pp) == nil {
+				for _, ref := range pp.Draft.EvidenceRefs {
+					addObsRef(ref)
+				}
+				for _, ref := range pp.EvidenceRefs {
+					addObsRef(ref)
+				}
+			}
+		}
+
+	case "work_episode":
+		row, err := lookupBackfillEpisodeRow(conn, candID, doc.DocID, srcRef)
+		if err != nil {
+			return out, err
+		}
+		if row != nil {
+			if isRefDeletedOrSuppressed(tKind, row.objID, row.revID, auth) {
+				out.blocked = true
+				return out, nil
+			}
+			addStr(relSourceSet, row.objID)
+			addStr(relSourceSet, row.revID)
+			addPtr(repoSet, row.repoID)
+			addPtr(wtSet, row.wtID)
+			addPtr(taskSet, row.taskID)
+			if row.workstreamID != "" {
+				workstreamIDs = append(workstreamIDs, row.workstreamID)
+			}
+			var ep struct {
+				SourceObservationRefs []string `json:"source_observation_refs"`
+			}
+			if json.Unmarshal([]byte(row.payloadJSON), &ep) == nil {
+				for _, ref := range ep.SourceObservationRefs {
+					addObsRef(ref)
+				}
+			}
+		}
+
+	case "semantic_digest":
+		row, err := lookupBackfillDigestRow(conn, srcRef, candID, doc.DocID)
+		if err != nil {
+			return out, err
+		}
+		if row != nil {
+			if isRefDeletedOrSuppressed(tKind, row.objID, row.objID, auth) {
+				out.blocked = true
+				return out, nil
+			}
+			addStr(relSourceSet, row.objID)
+			addPtr(repoSet, row.repoID)
+			addPtr(wtSet, row.wtID)
+			addPtr(taskSet, row.taskID)
+			addPtr(srcInstSet, row.sourceInstID)
+			if row.episodeID != nil && *row.episodeID != "" {
+				episodeIDs = append(episodeIDs, *row.episodeID)
+			}
+			var dp struct {
+				EpisodeID          *string  `json:"episode_id"`
+				SelectedDirectRefs []string `json:"selected_direct_refs"`
+				SourceTarget       *struct {
+					SourceInstanceID string `json:"source_instance_id"`
+					RepositoryID     string `json:"repository_id"`
+					WorktreeID       string `json:"worktree_id"`
+				} `json:"source_target"`
+			}
+			if json.Unmarshal([]byte(row.payloadJSON), &dp) == nil {
+				if dp.EpisodeID != nil && *dp.EpisodeID != "" {
+					episodeIDs = append(episodeIDs, *dp.EpisodeID)
+				}
+				for _, ref := range dp.SelectedDirectRefs {
+					addObsRef(ref)
+				}
+				if dp.SourceTarget != nil {
+					addStr(srcInstSet, dp.SourceTarget.SourceInstanceID)
+					addStr(repoSet, dp.SourceTarget.RepositoryID)
+					addStr(wtSet, dp.SourceTarget.WorktreeID)
+				}
+			}
+		}
+	}
+
+	// Follow semantic_digest -> work_episode provenance when linked.
+	for _, epID := range dedupStrings(episodeIDs) {
+		epRow, err := lookupBackfillEpisodeRow(conn, "", "", epID)
+		if err != nil {
+			return out, err
+		}
+		if epRow == nil {
+			continue
+		}
+		if isRefDeletedOrSuppressed("work_episode", epRow.objID, epRow.revID, auth) {
+			out.blocked = true
+			return out, nil
+		}
+		addPtr(repoSet, epRow.repoID)
+		addPtr(wtSet, epRow.wtID)
+		addPtr(taskSet, epRow.taskID)
+		if epRow.workstreamID != "" {
+			workstreamIDs = append(workstreamIDs, epRow.workstreamID)
+		}
+		var ep struct {
+			SourceObservationRefs []string `json:"source_observation_refs"`
+		}
+		if json.Unmarshal([]byte(epRow.payloadJSON), &ep) == nil {
+			for _, ref := range ep.SourceObservationRefs {
+				addObsRef(ref)
+			}
+		}
+	}
+
+	// Follow work_episode -> workstream controlling scope hints.
+	for _, wsID := range dedupStrings(workstreamIDs) {
+		stmt, _, err := conn.Prepare(
+			`SELECT repository_id, worktree_id, task_id FROM workstreams WHERE workstream_id = ?`,
+		)
+		if err != nil {
+			return out, err
+		}
+		stmt.BindText(1, wsID)
+		for stmt.Step() {
+			addPtr(repoSet, scanNullText(stmt, 0))
+			addPtr(wtSet, scanNullText(stmt, 1))
+			addPtr(taskSet, scanNullText(stmt, 2))
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return out, stepErr
+		}
+	}
+
+	// Check atom_from_source_observation relations for linked source observations.
+	if len(relSourceSet) > 0 {
+		relSources := sortedStringKeys(relSourceSet)
+		ph := sqlPlaceholders(len(relSources))
+		stmt, _, err := conn.Prepare(
+			`SELECT DISTINCT target_id FROM relations ` +
+				`WHERE relation_kind = 'atom_from_source_observation' AND source_id IN (` + ph + `)`,
+		)
+		if err != nil {
+			return out, err
+		}
+		for i, id := range relSources {
+			stmt.BindText(i+1, id)
+		}
+		for stmt.Step() {
+			addObsRef(stmt.ColumnText(0))
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return out, stepErr
+		}
+	}
+
+	// Inspect linked source_records for suppression_hashes and controlling scopes.
+	if len(obsSet) > 0 {
+		obsIDs := sortedStringKeys(obsSet)
+		for _, id := range obsIDs {
+			if _, sup := auth.suppressedHashes[id]; sup {
+				out.blocked = true
+				return out, nil
+			}
+		}
+		const batchSize = 64
+		for start := 0; start < len(obsIDs); start += batchSize {
+			chunk := obsIDs[start:min(start+batchSize, len(obsIDs))]
+			ph := sqlPlaceholders(len(chunk))
+			q := `SELECT source_instance_id, repository_id, worktree_id, task_id, suppression_ref_hash ` +
+				`FROM source_records WHERE source_observation_id IN (` + ph + `) OR source_receipt_id IN (` + ph + `)`
+			stmt, _, err := conn.Prepare(q)
+			if err != nil {
+				return out, err
+			}
+			for i, id := range chunk {
+				stmt.BindText(i+1, id)
+				stmt.BindText(len(chunk)+i+1, id)
+			}
+			for stmt.Step() {
+				addStr(srcInstSet, stmt.ColumnText(0))
+				addPtr(repoSet, scanNullText(stmt, 1))
+				addPtr(wtSet, scanNullText(stmt, 2))
+				addPtr(taskSet, scanNullText(stmt, 3))
+				if supHash := scanNullText(stmt, 4); supHash != nil {
+					if _, sup := auth.suppressedHashes[*supHash]; sup {
+						stmt.Close()
+						out.blocked = true
+						return out, nil
+					}
+				}
+			}
+			stepErr := stmt.Err()
+			stmt.Close()
+			if stepErr != nil {
+				return out, stepErr
+			}
+		}
+	}
+
+	// Inspect linked sessions for revoked/blocked import status and controlling scopes.
+	if len(srcInstSet) > 0 {
+		instIDs := sortedStringKeys(srcInstSet)
+		const batchSize = 64
+		for start := 0; start < len(instIDs); start += batchSize {
+			chunk := instIDs[start:min(start+batchSize, len(instIDs))]
+			ph := sqlPlaceholders(len(chunk))
+			q := `SELECT body_state, access_decision, resolved_repository_id, resolved_worktree_id, ` +
+				`prospective_repository_id, prospective_worktree_id FROM sessions ` +
+				`WHERE source_key IN (` + ph + `) OR source_instance_id IN (` + ph + `)`
+			stmt, _, err := conn.Prepare(q)
+			if err != nil {
+				return out, err
+			}
+			for i, id := range chunk {
+				stmt.BindText(i+1, id)
+				stmt.BindText(len(chunk)+i+1, id)
+			}
+			for stmt.Step() {
+				bodyState := stmt.ColumnText(0)
+				accDec := derefString(scanNullText(stmt, 1))
+				if isBackfillSessionBlocked(bodyState, accDec) {
+					stmt.Close()
+					out.blocked = true
+					return out, nil
+				}
+				addPtr(repoSet, scanNullText(stmt, 2))
+				addPtr(wtSet, scanNullText(stmt, 3))
+				addPtr(repoSet, scanNullText(stmt, 4))
+				addPtr(wtSet, scanNullText(stmt, 5))
+			}
+			stepErr := stmt.Err()
+			stmt.Close()
+			if stepErr != nil {
+				return out, stepErr
+			}
+		}
+	}
+
+	// Fast-reject if any provenance repo is directly in purgedRepos or blockedRepos.
+	for r := range repoSet {
+		if _, purged := auth.purgedRepos[r]; purged {
+			out.blocked = true
+			return out, nil
+		}
+		if _, blocked := auth.blockedRepos[r]; blocked {
+			out.blocked = true
+			return out, nil
+		}
+	}
+
+	out.extraRepos = sortedStringKeys(repoSet)
+	out.extraWts = sortedStringKeys(wtSet)
+	out.extraTasks = sortedStringKeys(taskSet)
+	return out, nil
+}
+
+func isBackfillSessionBlocked(bodyState, accessDecision string) bool {
+	switch bodyState {
+	case "blocked_untrusted", "blocked_unapproved", "blocked_scope_unresolved":
+		return true
+	}
+	return accessDecision == "revoked"
+}
+
+type backfillObjectRow struct {
+	objID        string
+	revID        string
+	repoID       *string
+	wtID         *string
+	taskID       *string
+	workstreamID string
+	episodeID    *string
+	sourceInstID *string
+	payloadJSON  string
+}
+
+func lookupBackfillAtomRow(conn *sqlite3.Conn, candID, docID, srcRef string) (*backfillObjectRow, error) {
+	for _, rev := range dedupStrings([]string{candID, docID}) {
+		row, err := queryBackfillObjectOne(
+			conn,
+			`SELECT atom_id, revision_id, repository_id, worktree_id, task_id, '', NULL, NULL, payload_json `+
+				`FROM atoms WHERE revision_id = ? LIMIT 1`,
+			rev,
+		)
+		if err != nil || row != nil {
+			return row, err
+		}
+	}
+	if srcRef != "" {
+		return queryBackfillObjectOne(
+			conn,
+			`SELECT atom_id, revision_id, repository_id, worktree_id, task_id, '', NULL, NULL, payload_json `+
+				`FROM atoms WHERE atom_id = ? AND is_current = 1 LIMIT 1`,
+			srcRef,
+		)
+	}
+	return nil, nil
+}
+
+func lookupBackfillProcedureRow(conn *sqlite3.Conn, candID, docID, srcRef string) (*backfillObjectRow, error) {
+	for _, rev := range dedupStrings([]string{candID, docID}) {
+		row, err := queryBackfillObjectOne(
+			conn,
+			`SELECT procedure_id, revision_id, repository_id, worktree_id, NULL, '', NULL, NULL, payload_json `+
+				`FROM procedures WHERE revision_id = ? LIMIT 1`,
+			rev,
+		)
+		if err != nil || row != nil {
+			return row, err
+		}
+	}
+	if srcRef != "" {
+		return queryBackfillObjectOne(
+			conn,
+			`SELECT procedure_id, revision_id, repository_id, worktree_id, NULL, '', NULL, NULL, payload_json `+
+				`FROM procedures WHERE procedure_id = ? AND is_current = 1 LIMIT 1`,
+			srcRef,
+		)
+	}
+	return nil, nil
+}
+
+func lookupBackfillEpisodeRow(conn *sqlite3.Conn, candID, docID, srcRef string) (*backfillObjectRow, error) {
+	for _, rev := range dedupStrings([]string{candID, docID}) {
+		row, err := queryBackfillObjectOne(
+			conn,
+			`SELECT episode_id, revision_id, repository_id, worktree_id, task_id, workstream_id, NULL, NULL, payload_json `+
+				`FROM work_episodes WHERE revision_id = ? LIMIT 1`,
+			rev,
+		)
+		if err != nil || row != nil {
+			return row, err
+		}
+	}
+	for _, epID := range dedupStrings([]string{srcRef, candID}) {
+		row, err := queryBackfillObjectOne(
+			conn,
+			`SELECT episode_id, revision_id, repository_id, worktree_id, task_id, workstream_id, NULL, NULL, payload_json `+
+				`FROM work_episodes WHERE episode_id = ? AND is_current = 1 LIMIT 1`,
+			epID,
+		)
+		if err != nil || row != nil {
+			return row, err
+		}
+	}
+	return nil, nil
+}
+
+func lookupBackfillDigestRow(conn *sqlite3.Conn, srcRef, candID, docID string) (*backfillObjectRow, error) {
+	for _, digID := range dedupStrings([]string{srcRef, candID, docID}) {
+		row, err := queryBackfillObjectOne(
+			conn,
+			`SELECT semantic_digest_id, semantic_digest_id, repository_id, worktree_id, task_id, '', `+
+				`episode_id, source_instance_id, payload_json `+
+				`FROM semantic_digests WHERE semantic_digest_id = ? LIMIT 1`,
+			digID,
+		)
+		if err != nil || row != nil {
+			return row, err
+		}
+	}
+	return nil, nil
+}
+
+func queryBackfillObjectOne(conn *sqlite3.Conn, q, arg string) (*backfillObjectRow, error) {
+	stmt, _, err := conn.Prepare(q)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, arg)
+	if !stmt.Step() {
+		return nil, stmt.Err()
+	}
+	return &backfillObjectRow{
+		objID:        stmt.ColumnText(0),
+		revID:        stmt.ColumnText(1),
+		repoID:       scanNullText(stmt, 2),
+		wtID:         scanNullText(stmt, 3),
+		taskID:       scanNullText(stmt, 4),
+		workstreamID: stmt.ColumnText(5),
+		episodeID:    scanNullText(stmt, 6),
+		sourceInstID: scanNullText(stmt, 7),
+		payloadJSON:  stmt.ColumnText(8),
+	}, stmt.Err()
+}
+
+func sqlPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
+
+func dedupStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func sortedStringKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func listEmbeddingCandidatePage(conn *sqlite3.Conn, afterDocID string, limit int) ([]store.SearchDoc, error) {
