@@ -1,0 +1,423 @@
+package governance
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"evertrace/internal/config"
+	"evertrace/internal/ipc"
+	"evertrace/internal/model"
+	"evertrace/internal/store"
+	"github.com/google/uuid"
+)
+
+type opsTestEnv struct {
+	t       *testing.T
+	dataDir string
+	store   *store.Store
+	svc     *OpsService
+	now     time.Time
+	mu      sync.Mutex
+}
+
+func newOpsTestEnv(t *testing.T, opts ...func(*OpsServiceOptions)) *opsTestEnv {
+	t.Helper()
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatalf("mkdir dataDir: %v", err)
+	}
+	if err := os.Chmod(dataDir, 0o700); err != nil {
+		t.Fatalf("chmod dataDir: %v", err)
+	}
+
+	fixedNow := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	env := &opsTestEnv{
+		t:       t,
+		dataDir: dataDir,
+		now:     fixedNow,
+	}
+	clock := func() time.Time {
+		env.mu.Lock()
+		defer env.mu.Unlock()
+		return env.now
+	}
+
+	st, err := store.OpenWriter(dataDir, store.WithClock(clock))
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := config.DefaultConfig()
+	cfg.Runtime.DataDir = dataDir
+	eff, err := config.NewEffectiveConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewEffectiveConfig: %v", err)
+	}
+
+	svcOpts := OpsServiceOptions{
+		Config: eff,
+		Clock:  clock,
+	}
+	for _, fn := range opts {
+		fn(&svcOpts)
+	}
+
+	svc, err := NewOpsService(st, svcOpts)
+	if err != nil {
+		t.Fatalf("NewOpsService: %v", err)
+	}
+
+	env.store = st
+	env.svc = svc
+	return env
+}
+
+func (e *opsTestEnv) setNow(tm time.Time) {
+	e.mu.Lock()
+	e.now = tm
+	e.mu.Unlock()
+}
+
+func (e *opsTestEnv) nowUS() int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.now.UnixMicro()
+}
+
+func (e *opsTestEnv) frontier() uint64 {
+	e.t.Helper()
+	rs, err := e.svc.ReadState(context.Background())
+	if err != nil {
+		e.t.Fatalf("ReadState: %v", err)
+	}
+	return rs.Frontier
+}
+
+func opsMustUUIDv7(t *testing.T) string {
+	t.Helper()
+	u, err := uuid.NewV7()
+	if err != nil {
+		t.Fatalf("uuid.NewV7: %v", err)
+	}
+	return u.String()
+}
+
+func opsMustRepoID(t *testing.T) model.RepositoryID {
+	t.Helper()
+	return model.NewRepositoryID()
+}
+
+func opsMustWorktreeID(t *testing.T) model.WorktreeID {
+	t.Helper()
+	return model.NewWorktreeID()
+}
+
+func opsMustAtomID(t *testing.T) model.AtomID {
+	t.Helper()
+	return model.NewAtomID()
+}
+
+func opsMustProcID(t *testing.T) model.ProcedureID {
+	t.Helper()
+	return model.NewProcedureID()
+}
+
+func opsMustCoreID(t *testing.T) model.CoreMembershipID {
+	t.Helper()
+	return model.NewCoreMembershipID()
+}
+
+func opsMustJobID(t *testing.T) model.JobID {
+	t.Helper()
+	return model.NewJobID()
+}
+
+func opsMustRequestID(t *testing.T) model.RequestID {
+	t.Helper()
+	return model.NewRequestID()
+}
+
+func opsMustRevisionID(t *testing.T) model.RevisionID {
+	t.Helper()
+	return model.NewRevisionID()
+}
+
+func opsSeedRepo(t *testing.T, st *store.Store, repoID model.RepositoryID, path string, rev int64, userDisabled, trustRevoked bool, recordedUS int64) store.Repository {
+	t.Helper()
+	r := store.Repository{
+		RepositoryID:       repoID.String(),
+		RepositoryRevision: rev,
+		ObjectFormat:       "sha1",
+		CommonDirDev:       1,
+		CommonDirIno:       rev + 100,
+		CurrentPath:        path,
+		UserDisabled:       userDisabled,
+		TrustRevoked:       trustRevoked,
+		RecordedAtUS:       recordedUS,
+		PayloadJSON:        fmt.Sprintf(`{"repository_id":%q,"current_path":%q}`, repoID.String(), path),
+	}
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertRepository(r)
+	}); err != nil {
+		t.Fatalf("UpsertRepository(%s): %v", repoID, err)
+	}
+	return r
+}
+
+func opsSeedWorktree(t *testing.T, st *store.Store, wtID model.WorktreeID, repoID model.RepositoryID, lifecycle, path string, rev int64, recordedUS int64) store.Worktree {
+	t.Helper()
+	wt := store.Worktree{
+		WorktreeID:       wtID.String(),
+		WorktreeRevision: rev,
+		IsCurrent:        true,
+		RepositoryID:     repoID.String(),
+		Kind:             "main",
+		Lifecycle:        lifecycle,
+		CurrentPath:      opsPtr(path),
+		RecordedAtUS:     recordedUS,
+		PayloadJSON:      fmt.Sprintf(`{"worktree_id":%q,"repository_id":%q}`, wtID.String(), repoID.String()),
+	}
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertWorktree(wt)
+	}); err != nil {
+		t.Fatalf("UpsertWorktree(%s): %v", wtID, err)
+	}
+	return wt
+}
+
+func opsSeedAtom(
+	t *testing.T,
+	st *store.Store,
+	atomID model.AtomID,
+	revID model.RevisionID,
+	scopeKind string,
+	repoID *model.RepositoryID,
+	authority, subject, text string,
+	payloadJSON string,
+	nowUS int64,
+) store.Atom {
+	t.Helper()
+	if payloadJSON == "" {
+		payloadJSON = fmt.Sprintf(`{"atom_id":%q,"revision_id":%q,"subject":%q,"text":%q}`, atomID.String(), revID.String(), subject, text)
+	}
+	var repoStr *string
+	if repoID != nil {
+		s := repoID.String()
+		repoStr = &s
+	}
+	a := store.Atom{
+		RevisionID:      revID.String(),
+		AtomID:          atomID.String(),
+		IsCurrent:       true,
+		Kind:            "fact",
+		ScopeKind:       scopeKind,
+		RepositoryID:    repoStr,
+		LifecycleStatus: "active",
+		EpistemicStatus: "confirmed",
+		Authority:       authority,
+		Subject:         subject,
+		Predicate:       "states",
+		Text:            text,
+		CreatedAtUS:     nowUS,
+		OccurredAtUS:    nowUS,
+		IngestedAtUS:    nowUS,
+		PayloadJSON:     payloadJSON,
+	}
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertAtom(a)
+	}); err != nil {
+		t.Fatalf("UpsertAtom(%s): %v", atomID, err)
+	}
+	return a
+}
+
+func opsSeedProcedure(
+	t *testing.T,
+	st *store.Store,
+	procID model.ProcedureID,
+	revID model.RevisionID,
+	scopeKind string,
+	repoID *model.RepositoryID,
+	pubState, title, summary, payloadJSON string,
+	nowUS int64,
+) store.Procedure {
+	t.Helper()
+	if payloadJSON == "" {
+		payloadJSON = fmt.Sprintf(`{"procedure_id":%q,"revision_id":%q,"title":%q,"summary":%q}`, procID.String(), revID.String(), title, summary)
+	}
+	var repoStr *string
+	if repoID != nil {
+		s := repoID.String()
+		repoStr = &s
+	}
+	p := store.Procedure{
+		RevisionID:       revID.String(),
+		ProcedureID:      procID.String(),
+		IsCurrent:        true,
+		ScopeKind:        scopeKind,
+		RepositoryID:     repoStr,
+		PublicationState: pubState,
+		Title:            title,
+		Summary:          summary,
+		CreatedAtUS:      nowUS,
+		OccurredAtUS:     nowUS,
+		IngestedAtUS:     nowUS,
+		PayloadJSON:      payloadJSON,
+	}
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertProcedure(p)
+	}); err != nil {
+		t.Fatalf("UpsertProcedure(%s): %v", procID, err)
+	}
+	return p
+}
+
+func opsSeedSearchDocForAtom(t *testing.T, st *store.Store, a store.Atom) {
+	t.Helper()
+	doc := store.SearchDoc{
+		DocID:                 a.RevisionID,
+		RowVariant:            "object",
+		CandidateID:           opsPtr(a.RevisionID),
+		SourceRef:             opsPtr(a.AtomID),
+		ObjectKind:            opsPtr("atom"),
+		Currentness:           opsPtr("current"),
+		Lifecycle:             opsPtr("active"),
+		Epistemic:             opsPtr(a.EpistemicStatus),
+		Authority:             opsPtr(a.Authority),
+		InstructionAuthority:  a.Authority,
+		RepositoryID:          a.RepositoryID,
+		WorktreeID:            a.WorktreeID,
+		TaskID:                a.TaskID,
+		EventTimeUS:           a.OccurredAtUS,
+		RecordedAtUS:          a.IngestedAtUS,
+		TimeDomain:            "event_time",
+		RetrievalCompleteness: "complete",
+		Text:                  a.Subject + " " + a.Text,
+	}
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		_, err := tx.UpsertSearchDoc(doc)
+		return err
+	}); err != nil {
+		t.Fatalf("UpsertSearchDoc(%s): %v", a.RevisionID, err)
+	}
+}
+
+func opsAssertDomainErr(t *testing.T, err error, want model.ErrorCode) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected error code %q, got nil", want)
+	}
+	var de *model.DomainError
+	if !errors.As(err, &de) || de.Code != want {
+		t.Fatalf("expected DomainError(%q), got %T: %v", want, err, err)
+	}
+}
+
+func TestOpsServiceReadStateAndConcurrency(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+
+	repoID := opsMustRepoID(t)
+	opsSeedRepo(t, env.store, repoID, "/workspace/concurrent", 1, false, false, env.nowUS())
+	atomID := opsMustAtomID(t)
+	atomRev := opsMustRevisionID(t)
+	atom := opsSeedAtom(t, env.store, atomID, atomRev, "repository", &repoID, "user_explicit", "concurrent-topic", "concurrent search target", "", env.nowUS())
+	opsSeedSearchDocForAtom(t, env.store, atom)
+
+	// Export one object so we can concurrently download it lock-free.
+	expRes, err := env.svc.ExportForWeb(ctx, []ipc.HumanExportSelection{{ObjectRef: atomID.String()}})
+	if err != nil {
+		t.Fatalf("ExportForWeb: %v", err)
+	}
+	if expRes.Result.Status != ipc.HumanExportPublished {
+		t.Fatalf("expected published export, got %+v", expRes.Result)
+	}
+	if expRes.Result.Path != nil {
+		t.Fatalf("expected Web export Path == nil, got %q", *expRes.Result.Path)
+	}
+	exportID := *expRes.Result.ExportID
+
+	rs, err := env.svc.ReadState(ctx)
+	if err != nil {
+		t.Fatalf("ReadState: %v", err)
+	}
+	if rs.Frontier == 0 || rs.DataIdentity.DatabaseInode == 0 || rs.EffectiveConfigHash == "" {
+		t.Fatalf("unexpected ReadState: %+v", rs)
+	}
+
+	// Run concurrent Diagnostics, Search, ReadExportDownload, and RepositoryAccessOverview under -race.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 40)
+
+	for i := 0; i < 4; i++ {
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			rep, err := env.svc.Diagnostics(ctx)
+			if err != nil {
+				errCh <- fmt.Errorf("Diagnostics: %w", err)
+				return
+			}
+			if !rep.Diagnostics.Validate() {
+				errCh <- fmt.Errorf("Diagnostics.Validate() returned false")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			page, err := env.svc.Search(ctx, HumanSearchRequest{
+				Text:      "concurrent",
+				Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+				Limit:     10,
+			})
+			if err != nil {
+				errCh <- fmt.Errorf("Search: %w", err)
+				return
+			}
+			if len(page.Result.Candidates) != 1 {
+				errCh <- fmt.Errorf("expected 1 search candidate, got %d", len(page.Result.Candidates))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			fname := "01-object.md"
+			dl, err := env.svc.ReadExportDownload(ctx, exportID, &fname, 0, ExportStreamChunkBytes)
+			if err != nil {
+				errCh <- fmt.Errorf("ReadExportDownload: %w", err)
+				return
+			}
+			if len(dl.Data) == 0 {
+				errCh <- fmt.Errorf("empty export download")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			ov, err := env.svc.RepositoryAccessOverview(ctx, nil, 10)
+			if err != nil {
+				errCh <- fmt.Errorf("RepositoryAccessOverview: %w", err)
+				return
+			}
+			if len(ov.Items) != 1 {
+				errCh <- fmt.Errorf("expected 1 repo in overview, got %d", len(ov.Items))
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+}
+
+func TestOpsServiceRequiresNonNilStore(t *testing.T) {
+	_, err := NewOpsService(nil, OpsServiceOptions{})
+	opsAssertDomainErr(t, err, model.ErrorInvalidInput)
+}
