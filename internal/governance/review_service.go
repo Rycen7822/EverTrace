@@ -48,6 +48,19 @@ type ReviewAccessChecker interface {
 	CanAccessScope(ctx context.Context, scope model.Scope) (bool, error)
 }
 
+// TxReviewAccessChecker is an optional transaction-aware extension of
+// ReviewAccessChecker. Implementations backed by *store.Store MUST implement
+// this interface so revCanAccessScope reuses the caller's already-open
+// store.Reader (*store.ReadTx or *store.Tx) instead of opening a nested
+// WithReadTx — preventing both readerSem pool exhaustion / fence RWMutex
+// recursion deadlocks and WithWriteTx->WithReadTx (writerMu->fence) lock-order
+// inversions against Store.QuiesceForBackup / Store.Close.
+type TxReviewAccessChecker interface {
+	ReviewAccessChecker
+	CanAccessRepositoryInTx(ctx context.Context, r store.Reader, repoID model.RepositoryID) (bool, error)
+	CanAccessScopeInTx(ctx context.Context, r store.Reader, scope model.Scope) (bool, error)
+}
+
 // ReviewCoreMembership represents an immutable revision of an L3 Core membership.
 type ReviewCoreMembership struct {
 	CoreMembershipID               model.CoreMembershipID              `json:"core_membership_id"`
@@ -250,6 +263,15 @@ func (s *ReviewService) revCanAccessScope(ctx context.Context, r store.Reader, s
 		}
 	}
 	if s.access != nil {
+		if txChecker, ok := s.access.(TxReviewAccessChecker); ok && r != nil {
+			if scope.RepositoryID != "" {
+				ok, err := txChecker.CanAccessRepositoryInTx(ctx, r, scope.RepositoryID)
+				if err != nil || !ok {
+					return ok, err
+				}
+			}
+			return txChecker.CanAccessScopeInTx(ctx, r, scope)
+		}
 		if scope.RepositoryID != "" {
 			ok, err := s.access.CanAccessRepository(ctx, scope.RepositoryID)
 			if err != nil || !ok {

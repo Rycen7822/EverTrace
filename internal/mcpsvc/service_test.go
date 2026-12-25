@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2116,4 +2118,668 @@ func (w *failAfterNWriter) Write(p []byte) (int, error) {
 		return 0, errors.New("broken pipe")
 	}
 	return len(p), nil
+}
+
+// hookedLiveAccessChecker wraps *liveReadAuthorizer while implementing
+// governance.TxReviewAccessChecker so tests can deterministically synchronize
+// an active WithWriteTx (holding writerMu) against a concurrent fence.Lock()
+// caller (QuiesceForBackup / Store.Close) right before executing the in-tx check.
+type hookedLiveAccessChecker struct {
+	inner     *liveReadAuthorizer
+	beforeTx  func()
+	inTxCalls atomic.Int64
+}
+
+var _ governance.TxReviewAccessChecker = (*hookedLiveAccessChecker)(nil)
+
+func (h *hookedLiveAccessChecker) CanAccessRepository(ctx context.Context, repoID model.RepositoryID) (bool, error) {
+	return h.inner.CanAccessRepository(ctx, repoID)
+}
+
+func (h *hookedLiveAccessChecker) CanAccessScope(ctx context.Context, scope model.Scope) (bool, error) {
+	return h.inner.CanAccessScope(ctx, scope)
+}
+
+func (h *hookedLiveAccessChecker) CanAccessRepositoryInTx(ctx context.Context, r store.Reader, repoID model.RepositoryID) (bool, error) {
+	h.inTxCalls.Add(1)
+	if h.beforeTx != nil {
+		h.beforeTx()
+	}
+	return h.inner.CanAccessRepositoryInTx(ctx, r, repoID)
+}
+
+func (h *hookedLiveAccessChecker) CanAccessScopeInTx(ctx context.Context, r store.Reader, scope model.Scope) (bool, error) {
+	if scope.RepositoryID != "" {
+		return h.CanAccessRepositoryInTx(ctx, r, scope.RepositoryID)
+	}
+	return h.inner.CanAccessScopeInTx(ctx, r, scope)
+}
+
+func TestLiveReadAuthorizerNoNestedReadTxDeadlock(t *testing.T) {
+	env := newSvcTestEnv(t)
+	ctx := context.Background()
+
+	cfg, cfgHash := env.svc.configSnapshot()
+	liveAuth := env.svc.buildLiveAuthorizer(ResolvedScope{}, cfg)
+	reviewSvc := env.svc.buildReviewService(cfg, cfgHash, liveAuth)
+
+	// Seed a pending repository-scoped proposal via CreateAtom so ReadProposalReview
+	// exercises revCanAccessScope -> liveReadAuthorizer inside WithReadTx.
+	reqID := model.NewRequestID()
+	created, err := reviewSvc.CreateAtom(ctx, governance.CreateAtomReq{
+		RequestID: reqID,
+		Scope:     model.RepositoryScope(env.repoA),
+		Kind:      governance.HumanCreateConstraint,
+		Content: model.WebAtomEdit{
+			Text:      "Never open a nested WithReadTx inside revCanAccessScope.",
+			Subject:   "governance",
+			Predicate: "requires",
+		},
+	})
+	if err != nil || created.Status != governance.ReviewStatusApplied {
+		t.Fatalf("CreateAtom failed: res=%+v err=%v", created, err)
+	}
+	propRevID, err := model.ParseRevisionID(created.CurrentRevisionRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var propID model.RevisionProposalID
+	if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		stmt, _, err := rx.Conn().Prepare(`SELECT proposal_id FROM proposals WHERE proposal_revision_id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		stmt.BindText(1, propRevID.String())
+		if !stmt.Step() {
+			return errors.New("created proposal not found")
+		}
+		pid, err := model.ParseRevisionProposalID(stmt.ColumnText(0))
+		if err != nil {
+			return err
+		}
+		propID = pid
+		return stmt.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Deterministic 3-held / 1-free reader pool permit check (default cap=4):
+	//    If ReadProposalReview or ReadCreationScope opened a nested WithReadTx via
+	//    liveReadAuthorizer, it would need a 2nd permit and deadlock immediately!
+	heldReady := make(chan struct{}, 3)
+	releaseHeld := make(chan struct{})
+	var heldWG sync.WaitGroup
+	for range 3 {
+		heldWG.Add(1)
+		go func() {
+			defer heldWG.Done()
+			_ = env.st.WithReadTx(ctx, func(_ *store.ReadTx) error {
+				heldReady <- struct{}{}
+				<-releaseHeld
+				return nil
+			})
+		}()
+	}
+	for range 3 {
+		<-heldReady
+	}
+
+	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelRead()
+
+	view, err := reviewSvc.ReadProposalReview(readCtx, governance.ProposalReviewQuery{
+		ProposalID:         propID,
+		ExpectedRevisionID: propRevID,
+	})
+	if err != nil || view.AccessDenied || view.Proposal == nil {
+		close(releaseHeld)
+		heldWG.Wait()
+		t.Fatalf("ReadProposalReview with 3/4 reader permits held failed: view=%+v err=%v", view, err)
+	}
+	chk, err := reviewSvc.ReadCreationScope(readCtx, model.RepositoryScope(env.repoA))
+	if err != nil || !chk.Available {
+		close(releaseHeld)
+		heldWG.Wait()
+		t.Fatalf("ReadCreationScope with 3/4 reader permits held failed: chk=%+v err=%v", chk, err)
+	}
+	close(releaseHeld)
+	heldWG.Wait()
+
+	// 2. Concurrent burst (>=12 goroutines > 4-reader pool cap) across ReadProposalReview
+	//    and ReadCreationScope using liveReadAuthorizer.
+	burstCtx, cancelBurst := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelBurst()
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for i := range 12 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			for range 10 {
+				if idx%2 == 0 {
+					v, err := reviewSvc.ReadProposalReview(burstCtx, governance.ProposalReviewQuery{
+						ProposalID:         propID,
+						ExpectedRevisionID: propRevID,
+					})
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if v.AccessDenied || v.Proposal == nil {
+						errCh <- errors.New("unexpected ReadProposalReview access denial or missing proposal")
+						return
+					}
+				} else {
+					c, err := reviewSvc.ReadCreationScope(burstCtx, model.RepositoryScope(env.repoA))
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if !c.Available {
+						errCh <- errors.New("unexpected ReadCreationScope unavailable")
+						return
+					}
+				}
+			}
+		}(i)
+	}
+	close(start)
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("deadlock detected in concurrent ReadProposalReview / ReadCreationScope burst")
+	}
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("burst worker failed: %v", err)
+	}
+}
+
+func TestLiveReadAuthorizerWriteTxConcurrentWithQuiesceAndClose(t *testing.T) {
+	ctx := context.Background()
+
+	// Helper to seed an active local atom + active local procedure for CorrectAtom / SuspendProcedure.
+	seedTargets := func(t *testing.T, env *svcTestEnv, reviewSvc *governance.ReviewService) (model.AtomID, model.RevisionID, model.RevisionID) {
+		t.Helper()
+		atomReqID := model.NewRequestID()
+		aRes, err := reviewSvc.CreateAtom(ctx, governance.CreateAtomReq{
+			RequestID: atomReqID,
+			Scope:     model.RepositoryScope(env.repoA),
+			Kind:      governance.HumanCreateClaim,
+			Content:   model.WebAtomEdit{Text: "Initial atom for fence contention test.", Subject: "lock", Predicate: "avoids"},
+		})
+		if err != nil || aRes.Status != governance.ReviewStatusApplied {
+			t.Fatalf("seed CreateAtom: res=%+v err=%v", aRes, err)
+		}
+		aPropRev, _ := model.ParseRevisionID(aRes.CurrentRevisionRef)
+		var aPropID model.RevisionProposalID
+		if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(`SELECT proposal_id FROM proposals WHERE proposal_revision_id = ?`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			stmt.BindText(1, aPropRev.String())
+			if !stmt.Step() {
+				return errors.New("atom proposal missing")
+			}
+			aPropID, err = model.ParseRevisionProposalID(stmt.ColumnText(0))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		aView, err := reviewSvc.ReadProposalReview(ctx, governance.ProposalReviewQuery{
+			ProposalID:         aPropID,
+			ExpectedRevisionID: aPropRev,
+		})
+		if err != nil || !aView.WebAcceptAvailable {
+			t.Fatalf("read atom proposal: view=%+v err=%v", aView, err)
+		}
+		if acc, err := reviewSvc.AcceptProposal(ctx, governance.AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   aView.Frontier,
+			ProposalID:         aPropID,
+			ExpectedRevisionID: aPropRev,
+			ExpectedDigest:     aView.ConfirmationDigest,
+		}); err != nil || acc.Status != governance.ReviewStatusApplied {
+			t.Fatalf("accept atom: acc=%+v err=%v", acc, err)
+		}
+		var atomID model.AtomID
+		var atomRev model.RevisionID
+		if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(`SELECT atom_id, revision_id FROM atoms WHERE is_current = 1 LIMIT 1`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			if !stmt.Step() {
+				return errors.New("accepted atom missing")
+			}
+			atomID, err = model.ParseAtomID(stmt.ColumnText(0))
+			if err != nil {
+				return err
+			}
+			atomRev, err = model.ParseRevisionID(stmt.ColumnText(1))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		procReqID := model.NewRequestID()
+		pRes, err := reviewSvc.CreateProcedureSeed(ctx, governance.CreateProcedureSeedReq{
+			RequestID:    procReqID,
+			RepositoryID: env.repoA,
+			Kind:         model.ProcedureKindWorkflow,
+			Title:        "Fence Contention Runbook",
+			Description:  "Verify SuspendProcedure does not invert writerMu->fence.",
+			Stage:        "verify",
+			Goals:        []string{"Verify lock order"},
+			Stages:       []string{"Check store lock order"},
+		})
+		if err != nil || pRes.Status != governance.ReviewStatusApplied {
+			t.Fatalf("seed CreateProcedureSeed: res=%+v err=%v", pRes, err)
+		}
+		pPropRev, _ := model.ParseRevisionID(pRes.CurrentRevisionRef)
+		var pPropID model.RevisionProposalID
+		if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(`SELECT proposal_id FROM proposals WHERE proposal_revision_id = ?`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			stmt.BindText(1, pPropRev.String())
+			if !stmt.Step() {
+				return errors.New("proc proposal missing")
+			}
+			pPropID, err = model.ParseRevisionProposalID(stmt.ColumnText(0))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pView, err := reviewSvc.ReadProposalReview(ctx, governance.ProposalReviewQuery{
+			ProposalID:         pPropID,
+			ExpectedRevisionID: pPropRev,
+		})
+		if err != nil || !pView.WebAcceptAvailable {
+			t.Fatalf("read proc proposal: view=%+v err=%v", pView, err)
+		}
+		if acc, err := reviewSvc.AcceptProposal(ctx, governance.AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   pView.Frontier,
+			ProposalID:         pPropID,
+			ExpectedRevisionID: pPropRev,
+			ExpectedDigest:     pView.ConfirmationDigest,
+		}); err != nil || acc.Status != governance.ReviewStatusApplied {
+			t.Fatalf("accept proc: acc=%+v err=%v", acc, err)
+		}
+		var procRev model.RevisionID
+		if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(`SELECT revision_id FROM procedures WHERE is_current = 1 LIMIT 1`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			if !stmt.Step() {
+				return errors.New("accepted procedure missing")
+			}
+			procRev, err = model.ParseRevisionID(stmt.ColumnText(0))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return atomID, atomRev, procRev
+	}
+
+	// Part 1: Deterministic AB-BA lock-order inversion test!
+	// Inside WithWriteTx (writerMu held), start QuiesceForBackup (acquires fence.Lock()
+	// and blocks on writerMu.Lock()), then run liveReadAuthorizer.CanAccessRepositoryInTx.
+	// Before BUG-039 fix, this deterministically deadlocked forever on fence.RLock()!
+	t.Run("deterministic_writerMu_vs_quiesce_fence_lock", func(t *testing.T) {
+		env := newSvcTestEnv(t)
+		cfg, cfgHash := env.svc.configSnapshot()
+		liveAuth := env.svc.buildLiveAuthorizer(ResolvedScope{}, cfg)
+
+		var once sync.Once
+		inWriteTx := make(chan struct{})
+		quiesceLaunched := make(chan struct{})
+		hooked := &hookedLiveAccessChecker{
+			inner: liveAuth,
+			beforeTx: func() {
+				once.Do(func() {
+					close(inWriteTx)
+					<-quiesceLaunched
+					// Allow QuiesceForBackup to acquire fence.Lock() and park on writerMu.Lock().
+					time.Sleep(20 * time.Millisecond)
+				})
+			},
+		}
+		reviewSvc := governance.NewReviewService(
+			env.st,
+			governance.WithReviewClock(env.clk.Now),
+			governance.WithReviewDeviceKey(env.key),
+			governance.WithReviewConfigHash(cfgHash),
+			governance.WithReviewGlobalPromotion(cfg.GlobalPromotion),
+			governance.WithReviewAccessChecker(hooked),
+		)
+
+		quiesceErrCh := make(chan error, 1)
+		go func() {
+			<-inWriteTx
+			close(quiesceLaunched)
+			_, err := env.st.QuiesceForBackup(ctx, store.BackupOptions{
+				JobID:             "det-fence-inversion",
+				SpaceReserveBytes: 1,
+			})
+			quiesceErrCh <- err
+		}()
+
+		addErrCh := make(chan error, 1)
+		go func() {
+			out, err := reviewSvc.MCPAdd(ctx, governance.MCPAddRequest{
+				RequestID:    model.NewRequestID(),
+				RepositoryID: &env.repoA,
+				Input:        "Decision: deterministic fence lock inversion check.",
+			})
+			if err != nil {
+				addErrCh <- err
+				return
+			}
+			if out == nil || out.Status != "ok" {
+				addErrCh <- errors.New("expected ok MCPAdd outcome")
+				return
+			}
+			addErrCh <- nil
+		}()
+
+		select {
+		case err := <-addErrCh:
+			if err != nil {
+				t.Fatalf("MCPAdd failed under QuiesceForBackup fence.Lock(): %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("AB-BA DEADLOCK: MCPAdd (WithWriteTx) blocked on fence.RLock() while QuiesceForBackup held fence.Lock()")
+		}
+		select {
+		case err := <-quiesceErrCh:
+			if err != nil && !errors.Is(err, store.ErrBackupWALBusy) {
+				t.Fatalf("QuiesceForBackup failed: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("QuiesceForBackup hung waiting for writerMu")
+		}
+		if hooked.inTxCalls.Load() == 0 {
+			t.Fatal("expected CanAccessRepositoryInTx to be invoked")
+		}
+	})
+
+	// Part 2: Concurrent MCPAdd + CorrectAtom + SuspendProcedure + ReadCreationScope
+	//         racing against repeated Store.QuiesceForBackup() under -race!
+	t.Run("concurrent_write_ops_with_quiesce_for_backup", func(t *testing.T) {
+		env := newSvcTestEnv(t)
+		cfg, cfgHash := env.svc.configSnapshot()
+		liveAuth := env.svc.buildLiveAuthorizer(ResolvedScope{}, cfg)
+		reviewSvc := env.svc.buildReviewService(cfg, cfgHash, liveAuth)
+
+		atomID, atomRev, procRev := seedTargets(t, env, reviewSvc)
+
+		runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 32)
+
+		// 2 MCPAdd writers
+		for w := range 2 {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				<-start
+				for i := range 12 {
+					out, err := reviewSvc.MCPAdd(runCtx, governance.MCPAddRequest{
+						RequestID:    model.NewRequestID(),
+						RepositoryID: &env.repoA,
+						Input:        "Decision: concurrent mcp_add w=" + strconv.Itoa(worker) + " i=" + strconv.Itoa(i),
+					})
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if out == nil || out.Status != "ok" {
+						errCh <- errors.New("unexpected MCPAdd non-ok status")
+						return
+					}
+				}
+			}(w)
+		}
+
+		// 2 CorrectAtom writers (each enters WithWriteTx -> revCanAccessScope)
+		for w := range 2 {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				<-start
+				for i := range 12 {
+					res, err := reviewSvc.CorrectAtom(runCtx, governance.CorrectAtomReq{
+						RequestID:      model.NewRequestID(),
+						AtomID:         atomID,
+						BaseRevisionID: atomRev,
+						Content: model.WebAtomEdit{
+							Text:      "Corrected atom w=" + strconv.Itoa(worker) + " i=" + strconv.Itoa(i),
+							Subject:   "lock",
+							Predicate: "avoids",
+						},
+					})
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if res == nil || (res.Status != governance.ReviewStatusApplied && res.Status != governance.ReviewStatusConflict) {
+						errCh <- errors.New("unexpected CorrectAtom result")
+						return
+					}
+				}
+			}(w)
+		}
+
+		// 2 SuspendProcedure writers (1st applies, subsequent calls still enter WithWriteTx -> revCanAccessScope -> NoDelta)
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 12 {
+					res, err := reviewSvc.SuspendProcedure(runCtx, governance.SuspendProcedureReq{
+						RequestID:           model.NewRequestID(),
+						ProcedureRevisionID: procRev,
+					})
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if res == nil || (res.Status != governance.ReviewStatusApplied && res.Status != governance.ReviewStatusNoDelta) {
+						errCh <- errors.New("unexpected SuspendProcedure result")
+						return
+					}
+				}
+			}()
+		}
+
+		// 4 concurrent ReadCreationScope readers
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 15 {
+					chk, err := reviewSvc.ReadCreationScope(runCtx, model.RepositoryScope(env.repoA))
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if !chk.Available {
+						errCh <- errors.New("unexpected ReadCreationScope unavailable")
+						return
+					}
+				}
+			}()
+		}
+
+		// Concurrent QuiesceForBackup acquiring fence.Lock() -> writerMu.Lock()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := range 6 {
+				_, err := env.st.QuiesceForBackup(runCtx, store.BackupOptions{
+					JobID:             "stress-quiesce-" + strconv.Itoa(i),
+					SpaceReserveBytes: 1,
+				})
+				if err != nil && !errors.Is(err, store.ErrBackupWALBusy) {
+					errCh <- err
+					return
+				}
+			}
+		}()
+
+		close(start)
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("DEADLOCK detected between MCPAdd/CorrectAtom/SuspendProcedure and Store.QuiesceForBackup")
+		}
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent quiesce worker error: %v", err)
+		}
+	})
+
+	// Part 3: Concurrent MCPAdd + CorrectAtom + SuspendProcedure + ReadCreationScope
+	//         racing against Store.Close() (fence.Lock() -> writerMu.Lock())!
+	t.Run("concurrent_write_ops_with_store_close", func(t *testing.T) {
+		env := newSvcTestEnv(t)
+		cfg, cfgHash := env.svc.configSnapshot()
+		liveAuth := env.svc.buildLiveAuthorizer(ResolvedScope{}, cfg)
+		reviewSvc := env.svc.buildReviewService(cfg, cfgHash, liveAuth)
+
+		atomID, atomRev, procRev := seedTargets(t, env, reviewSvc)
+
+		// First deterministic check: start st.Close() while WithWriteTx holds writerMu.
+		var once sync.Once
+		inWriteTx := make(chan struct{})
+		closeLaunched := make(chan struct{})
+		hooked := &hookedLiveAccessChecker{
+			inner: liveAuth,
+			beforeTx: func() {
+				once.Do(func() {
+					close(inWriteTx)
+					<-closeLaunched
+					time.Sleep(20 * time.Millisecond)
+				})
+			},
+		}
+		hookedSvc := governance.NewReviewService(
+			env.st,
+			governance.WithReviewClock(env.clk.Now),
+			governance.WithReviewDeviceKey(env.key),
+			governance.WithReviewConfigHash(cfgHash),
+			governance.WithReviewGlobalPromotion(cfg.GlobalPromotion),
+			governance.WithReviewAccessChecker(hooked),
+		)
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = hookedSvc.SuspendProcedure(ctx, governance.SuspendProcedureReq{
+				RequestID:           model.NewRequestID(),
+				ProcedureRevisionID: procRev,
+			})
+		}()
+
+		// Also run concurrent MCPAdd, CorrectAtom, and ReadCreationScope alongside Close().
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range 20 {
+					_, err := reviewSvc.MCPAdd(ctx, governance.MCPAddRequest{
+						RequestID:    model.NewRequestID(),
+						RepositoryID: &env.repoA,
+						Input:        "Decision: close race " + strconv.Itoa(i),
+					})
+					if errors.Is(err, store.ErrStoreClosed) {
+						return
+					}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 20 {
+				_, err := reviewSvc.CorrectAtom(ctx, governance.CorrectAtomReq{
+					RequestID:      model.NewRequestID(),
+					AtomID:         atomID,
+					BaseRevisionID: atomRev,
+					Content:        model.WebAtomEdit{Text: "Close race correct " + strconv.Itoa(i), Subject: "lock", Predicate: "avoids"},
+				})
+				if errors.Is(err, store.ErrStoreClosed) {
+					return
+				}
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, err := reviewSvc.ReadCreationScope(ctx, model.RepositoryScope(env.repoA))
+				if errors.Is(err, store.ErrStoreClosed) {
+					return
+				}
+			}
+		}()
+
+		closeDone := make(chan error, 1)
+		go func() {
+			<-inWriteTx
+			close(closeLaunched)
+			closeDone <- env.st.Close()
+		}()
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Store.Close failed: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("AB-BA DEADLOCK: Store.Close() hung against concurrent WithWriteTx->revCanAccessScope")
+		}
+
+		workersDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(workersDone)
+		}()
+		select {
+		case <-workersDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("workers hung after Store.Close()")
+		}
+	})
 }

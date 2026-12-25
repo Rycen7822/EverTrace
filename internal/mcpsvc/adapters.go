@@ -55,9 +55,10 @@ type liveReadAuthorizer struct {
 }
 
 var (
-	_ search.ReadAuthorizer          = (*liveReadAuthorizer)(nil)
-	_ recall.BlockedRepoChecker      = (*liveReadAuthorizer)(nil)
-	_ governance.ReviewAccessChecker = (*liveReadAuthorizer)(nil)
+	_ search.ReadAuthorizer            = (*liveReadAuthorizer)(nil)
+	_ recall.BlockedRepoChecker        = (*liveReadAuthorizer)(nil)
+	_ governance.ReviewAccessChecker   = (*liveReadAuthorizer)(nil)
+	_ governance.TxReviewAccessChecker = (*liveReadAuthorizer)(nil)
 )
 
 func newLiveReadAuthorizer(st *store.Store, authority *repo.ReadAuthority, clock func() time.Time) *liveReadAuthorizer {
@@ -341,7 +342,10 @@ func (a *liveReadAuthorizer) AuthorizeObject(
 	return true, nil
 }
 
-// CanAccessRepository implements governance.ReviewAccessChecker (read-only; safe inside WriteTx).
+// CanAccessRepository implements governance.ReviewAccessChecker for callers
+// outside an active store transaction. Callers holding *store.ReadTx or
+// *store.Tx MUST use CanAccessRepositoryInTx to avoid nested WithReadTx /
+// fence-writerMu lock-order deadlocks.
 func (a *liveReadAuthorizer) CanAccessRepository(ctx context.Context, repoID model.RepositoryID) (bool, error) {
 	if a == nil || a.store == nil {
 		return false, nil
@@ -359,12 +363,53 @@ func (a *liveReadAuthorizer) CanAccessRepository(ctx context.Context, repoID mod
 	return !isBlocked, nil
 }
 
-// CanAccessScope implements governance.ReviewAccessChecker.
+// CanAccessScope implements governance.ReviewAccessChecker for callers outside
+// an active store transaction.
 func (a *liveReadAuthorizer) CanAccessScope(ctx context.Context, scope model.Scope) (bool, error) {
 	if scope.RepositoryID != "" {
 		return a.CanAccessRepository(ctx, scope.RepositoryID)
 	}
 	return true, nil
+}
+
+// CanAccessRepositoryInTx implements governance.TxReviewAccessChecker by
+// querying the caller's already-open *store.ReadTx or *store.Tx directly with
+// ZERO nested WithReadTx (no fence.RLock, no readerSem permit acquisition).
+func (a *liveReadAuthorizer) CanAccessRepositoryInTx(ctx context.Context, r store.Reader, repoID model.RepositoryID) (bool, error) {
+	if a == nil {
+		return false, nil
+	}
+	rx := storeReadTxFromReader(r)
+	if rx == nil {
+		return a.CanAccessRepository(ctx, repoID)
+	}
+	blocked, err := a.BlockedRepositories(ctx, rx, []model.RepositoryID{repoID})
+	if err != nil {
+		return false, err
+	}
+	_, isBlocked := blocked[repoID]
+	return !isBlocked, nil
+}
+
+// CanAccessScopeInTx implements governance.TxReviewAccessChecker without
+// opening a nested read transaction.
+func (a *liveReadAuthorizer) CanAccessScopeInTx(ctx context.Context, r store.Reader, scope model.Scope) (bool, error) {
+	if scope.RepositoryID != "" {
+		return a.CanAccessRepositoryInTx(ctx, r, scope.RepositoryID)
+	}
+	return true, nil
+}
+
+func storeReadTxFromReader(r store.Reader) *store.ReadTx {
+	switch v := r.(type) {
+	case *store.ReadTx:
+		return v
+	case *store.Tx:
+		if v != nil {
+			return v.ReadTx
+		}
+	}
+	return nil
 }
 
 func derefRepoID(p *model.RepositoryID) model.RepositoryID {

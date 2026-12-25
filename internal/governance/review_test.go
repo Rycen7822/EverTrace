@@ -3,10 +3,12 @@ package governance
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
@@ -2650,4 +2652,173 @@ func TestAcceptProposalConflictRollsBackCleanlyAndChecksGlobalProcedureSupport(t
 		}
 		assertUnchanged(t, "revWithActionTx_structural_rollback", beforeGuard, snapshot(t, env.store))
 	})
+}
+
+type revTestStrictTxAccessChecker struct {
+	inTxCalls  atomic.Int64
+	nonTxCalls atomic.Int64
+	onInTx     func(r store.Reader)
+}
+
+func (c *revTestStrictTxAccessChecker) CanAccessRepository(_ context.Context, _ model.RepositoryID) (bool, error) {
+	c.nonTxCalls.Add(1)
+	return false, errors.New("unexpected non-tx CanAccessRepository call inside active transaction")
+}
+
+func (c *revTestStrictTxAccessChecker) CanAccessScope(_ context.Context, _ model.Scope) (bool, error) {
+	c.nonTxCalls.Add(1)
+	return false, errors.New("unexpected non-tx CanAccessScope call inside active transaction")
+}
+
+func (c *revTestStrictTxAccessChecker) CanAccessRepositoryInTx(_ context.Context, r store.Reader, repoID model.RepositoryID) (bool, error) {
+	if r == nil || r.Conn() == nil {
+		return false, errors.New("CanAccessRepositoryInTx called without active store.Reader")
+	}
+	c.inTxCalls.Add(1)
+	if c.onInTx != nil {
+		c.onInTx(r)
+	}
+	// Query directly on the caller's already-open transaction connection (ZERO nested WithReadTx).
+	purged, err := revIsRepoPurged(r, repoID)
+	if err != nil {
+		return false, err
+	}
+	return !purged, nil
+}
+
+func (c *revTestStrictTxAccessChecker) CanAccessScopeInTx(ctx context.Context, r store.Reader, scope model.Scope) (bool, error) {
+	if r == nil || r.Conn() == nil {
+		return false, errors.New("CanAccessScopeInTx called without active store.Reader")
+	}
+	c.inTxCalls.Add(1)
+	if scope.RepositoryID != "" {
+		return c.CanAccessRepositoryInTx(ctx, r, scope.RepositoryID)
+	}
+	return true, nil
+}
+
+func TestTxReviewAccessCheckerReusesActiveTxNoNestedReadTx(t *testing.T) {
+	checker := &revTestStrictTxAccessChecker{}
+	env := newRevTestEnv(t, WithReviewAccessChecker(checker))
+	ctx := context.Background()
+	obs := revTestObs(0xc1)
+
+	// Seed an active local atom, an active local procedure, and a pending proposal.
+	atom, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindFact, env.repoScope(), "tx", "reuses", "Reuse active tx.", obs))
+	proc, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Tx Reuse Proc", "Verify tx reuse", nil, obs.String()))
+
+	pendDraft := env.atomDraft(model.AtomKindConstraint, env.repoScope(), "tx", "requires", "No nested WithReadTx.", obs)
+	pendSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetAtom,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{
+				Operation: model.ProposalOpCreate,
+				Draft:     &pendDraft,
+			},
+		},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Exercise ReadTx paths (ReadProposalReview, ReadCreationScope) AND WriteTx paths
+	//    (MCPAdd, CorrectAtom, SuspendProcedure) — EVERY ONE MUST use InTx methods only.
+	if view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         pendSub.Proposal.ProposalID,
+		ExpectedRevisionID: pendSub.Proposal.ProposalRevisionID,
+	}); err != nil || view.AccessDenied || view.Proposal == nil {
+		t.Fatalf("ReadProposalReview failed: view=%+v err=%v", view, err)
+	}
+	if chk, err := env.svc.ReadCreationScope(ctx, env.repoScope()); err != nil || !chk.Available {
+		t.Fatalf("ReadCreationScope failed: chk=%+v err=%v", chk, err)
+	}
+	if out, err := env.svc.MCPAdd(ctx, MCPAddRequest{
+		RequestID:    model.NewRequestID(),
+		RepositoryID: &env.repoID,
+		Input:        "Decision: always reuse active tx in revCanAccessScope.",
+	}); err != nil || out.Status != "ok" {
+		t.Fatalf("MCPAdd failed: out=%+v err=%v", out, err)
+	}
+	if res, err := env.svc.CorrectAtom(ctx, CorrectAtomReq{
+		RequestID:      model.NewRequestID(),
+		AtomID:         atom.AtomID,
+		BaseRevisionID: atom.RevisionID,
+		Content:        model.WebAtomEdit{Text: "Reuse active tx in CorrectAtom.", Subject: "tx", Predicate: "reuses"},
+	}); err != nil || res.Status != ReviewStatusApplied {
+		t.Fatalf("CorrectAtom failed: res=%+v err=%v", res, err)
+	}
+	if res, err := env.svc.SuspendProcedure(ctx, SuspendProcedureReq{
+		RequestID:           model.NewRequestID(),
+		ProcedureRevisionID: proc.Revision.RevisionID,
+	}); err != nil || res.Status != ReviewStatusApplied {
+		t.Fatalf("SuspendProcedure failed: res=%+v err=%v", res, err)
+	}
+
+	if got := checker.nonTxCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 non-tx access checker calls, got %d", got)
+	}
+	if got := checker.inTxCalls.Load(); got == 0 {
+		t.Fatalf("expected >0 in-tx access checker calls, got 0")
+	}
+
+	// 2. Concurrent burst (>4-reader pool cap): 12 goroutines calling ReadProposalReview &
+	//    ReadCreationScope while WriteTx paths + QuiesceForBackup contend on fence.Lock().
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for i := range 12 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			for range 8 {
+				if idx%2 == 0 {
+					v, err := env.svc.ReadProposalReview(runCtx, ProposalReviewQuery{
+						ProposalID:         pendSub.Proposal.ProposalID,
+						ExpectedRevisionID: pendSub.Proposal.ProposalRevisionID,
+					})
+					if err != nil || v.AccessDenied || v.Proposal == nil {
+						errCh <- errors.New("ReadProposalReview failed under burst")
+						return
+					}
+				} else {
+					chk, err := env.svc.ReadCreationScope(runCtx, env.repoScope())
+					if err != nil || !chk.Available {
+						errCh <- errors.New("ReadCreationScope failed under burst")
+						return
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 4 {
+			_, err := env.store.QuiesceForBackup(runCtx, store.BackupOptions{SpaceReserveBytes: 1})
+			if err != nil && !errors.Is(err, store.ErrBackupWALBusy) {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent burst error: %v", err)
+	}
+	if got := checker.nonTxCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 non-tx calls after concurrent burst, got %d", got)
+	}
 }
