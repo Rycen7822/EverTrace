@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"evertrace/internal/codec"
@@ -1602,7 +1603,111 @@ func persistProcedureStateEventTx(tx *store.Tx, procRow *store.Procedure, ev mod
 	updated := *procRow
 	updated.PublicationState = string(ev.ToState)
 	updated.UpdatedSeq = 0 // let UpsertProcedure assign tx.Seq()
-	return tx.UpsertProcedure(updated)
+	if err := tx.UpsertProcedure(updated); err != nil {
+		return err
+	}
+	return syncProcedureSearchDocTx(tx, updated)
+}
+
+func procedureSearchCurrentness(isCurrent bool) string {
+	if isCurrent {
+		return "current"
+	}
+	return "historical"
+}
+
+func procedureSearchLifecycle(pubState model.ProcedurePublicationState) string {
+	switch pubState {
+	case model.ProcedureSuperseded, model.ProcedureRolledBack, model.ProcedureSuspended:
+		return "terminal"
+	default:
+		return "active"
+	}
+}
+
+func findProcedureSearchDocIDs(r *store.ReadTx, revID string) ([]string, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT doc_id
+		FROM search_docs
+		WHERE doc_id = ?
+		   OR (object_kind = 'procedure_revision' AND candidate_id = ?)
+		ORDER BY doc_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, revID)
+	stmt.BindText(2, revID)
+	var ids []string
+	for stmt.Step() {
+		ids = append(ids, stmt.ColumnText(0))
+	}
+	return ids, stmt.Err()
+}
+
+func buildProcedureSearchDoc(proc store.Procedure, cur, lifecycle string, seq int64) store.SearchDoc {
+	revID := proc.RevisionID
+	procID := proc.ProcedureID
+	objKind := "procedure_revision"
+	parts := []string{proc.Title, proc.Summary}
+	var pr model.ProcedureRevision
+	if err := json.Unmarshal([]byte(proc.PayloadJSON), &pr); err == nil {
+		if pr.Draft.Title != "" || pr.Draft.Summary != "" {
+			parts = []string{pr.Draft.Title, pr.Draft.Summary}
+		}
+		parts = append(parts, pr.Draft.Actions.Stages...)
+		parts = append(parts, pr.Draft.When.Goals...)
+	}
+	return store.SearchDoc{
+		DocID:                 revID,
+		RowVariant:            "object",
+		CandidateID:           &revID,
+		SourceRef:             &procID,
+		ObjectKind:            &objKind,
+		Currentness:           &cur,
+		Lifecycle:             &lifecycle,
+		InstructionAuthority:  string(model.InstructionAuthorityNone),
+		RepositoryID:          proc.RepositoryID,
+		WorktreeID:            proc.WorktreeID,
+		EventTimeUS:           proc.CreatedAtUS,
+		RecordedAtUS:          proc.CreatedAtUS,
+		TimeDomain:            "recorded",
+		RetrievalCompleteness: "complete",
+		Text:                  strings.Join(parts, "\n"),
+		UpdatedSeq:            seq,
+	}
+}
+
+func syncProcedureSearchDocTx(tx *store.Tx, proc store.Procedure) error {
+	cur := procedureSearchCurrentness(proc.IsCurrent)
+	lifecycle := procedureSearchLifecycle(model.ProcedurePublicationState(proc.PublicationState))
+	docIDs, err := findProcedureSearchDocIDs(tx.ReadTx, proc.RevisionID)
+	if err != nil {
+		return err
+	}
+	if len(docIDs) == 0 {
+		_, err := tx.UpsertSearchDoc(buildProcedureSearchDoc(proc, cur, lifecycle, tx.Seq()))
+		return err
+	}
+	for _, docID := range docIDs {
+		doc, err := tx.GetSearchDoc(docID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		c := cur
+		l := lifecycle
+		doc.Currentness = &c
+		doc.Lifecycle = &l
+		doc.UpdatedSeq = tx.Seq()
+		if _, err := tx.UpsertSearchDoc(*doc); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func loadEpisodeByRevision(r *store.ReadTx, revID string) (model.WorkEpisode, bool, error) {

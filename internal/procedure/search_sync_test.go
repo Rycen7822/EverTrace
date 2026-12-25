@@ -1,0 +1,568 @@
+package procedure_test
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"evertrace/internal/codec"
+	"evertrace/internal/model"
+	"evertrace/internal/procedure"
+	"evertrace/internal/search"
+	"evertrace/internal/store"
+)
+
+func (f *testFixture) seedProcedureWithSearchDoc(
+	rev model.ProcedureRevision,
+	pub model.ProcedurePublicationState,
+	isCurrent bool,
+	docID string,
+	currentness string,
+	lifecycle string,
+) {
+	f.t.Helper()
+	raw, err := json.Marshal(rev)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	rStr := f.repoID.String()
+	ev := model.ProcedureStateEvent{
+		StateEventID:        model.NewRevisionID(),
+		ProcedureRevisionID: rev.RevisionID,
+		FromState:           nil,
+		ToState:             model.ProcedureActiveProbationary,
+		Reason:              model.ProcReasonAccepted,
+		EvidenceRefs:        codec.NonNilSlice[string]{"obs:seed"},
+		CreatedAtUS:         f.nowUS,
+	}
+	if pub != model.ProcedureActiveProbationary {
+		from := model.ProcedureActiveProbationary
+		ev.FromState = &from
+		ev.ToState = pub
+		ev.Reason = model.ProcReasonManual
+		if pub == model.ProcedureReviewHold {
+			ev.ResumeState = &from
+			ev.Reason = model.ProcReasonSuspectedHarm
+		}
+	}
+	evJSON, err := json.Marshal(ev)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if docID == "" {
+		docID = rev.RevisionID.String()
+	}
+	revIDStr := rev.RevisionID.String()
+	procIDStr := rev.ProcedureID.String()
+	objKind := "procedure_revision"
+	parts := []string{rev.Draft.Title, rev.Draft.Summary}
+	parts = append(parts, rev.Draft.Actions.Stages...)
+	parts = append(parts, rev.Draft.When.Goals...)
+
+	if err := f.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		if err := tx.UpsertProcedure(store.Procedure{
+			RevisionID:       revIDStr,
+			ProcedureID:      procIDStr,
+			IsCurrent:        isCurrent,
+			ScopeKind:        string(rev.Draft.Scope.Kind),
+			RepositoryID:     &rStr,
+			PublicationState: string(pub),
+			Title:            rev.Draft.Title,
+			Summary:          rev.Draft.Summary,
+			CreatedAtUS:      rev.CreatedAtUS,
+			OccurredAtUS:     rev.CreatedAtUS,
+			IngestedAtUS:     rev.CreatedAtUS,
+			PayloadJSON:      string(raw),
+		}); err != nil {
+			return err
+		}
+		var fromStr, resumeStr *string
+		if ev.FromState != nil {
+			v := string(*ev.FromState)
+			fromStr = &v
+		}
+		if ev.ResumeState != nil {
+			v := string(*ev.ResumeState)
+			resumeStr = &v
+		}
+		if err := tx.UpsertProcedureStateEvent(store.ProcedureStateEvent{
+			StateEventID:        ev.StateEventID.String(),
+			ProcedureRevisionID: revIDStr,
+			FromState:           fromStr,
+			ToState:             string(ev.ToState),
+			Reason:              string(ev.Reason),
+			ResumeState:         resumeStr,
+			IsCurrent:           true,
+			CreatedAtUS:         ev.CreatedAtUS,
+			PayloadJSON:         string(evJSON),
+		}); err != nil {
+			return err
+		}
+		cur := currentness
+		life := lifecycle
+		_, err := tx.UpsertSearchDoc(store.SearchDoc{
+			DocID:                 docID,
+			RowVariant:            "object",
+			CandidateID:           &revIDStr,
+			SourceRef:             &procIDStr,
+			ObjectKind:            &objKind,
+			Currentness:           &cur,
+			Lifecycle:             &life,
+			InstructionAuthority:  string(model.InstructionAuthorityNone),
+			RepositoryID:          &rStr,
+			EventTimeUS:           rev.CreatedAtUS,
+			RecordedAtUS:          rev.CreatedAtUS,
+			TimeDomain:            "recorded",
+			RetrievalCompleteness: "complete",
+			Text:                  strings.Join(parts, "\n"),
+		})
+		return err
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func assertSearchDocState(t *testing.T, st *store.Store, docID, wantCur, wantLife string) {
+	t.Helper()
+	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		doc, err := rx.GetSearchDoc(docID)
+		if err != nil {
+			return err
+		}
+		gotCur, gotLife := "", ""
+		if doc.Currentness != nil {
+			gotCur = *doc.Currentness
+		}
+		if doc.Lifecycle != nil {
+			gotLife = *doc.Lifecycle
+		}
+		if gotCur != wantCur || gotLife != wantLife {
+			t.Fatalf(
+				"search_docs[%s] = (currentness=%q, lifecycle=%q), want (%q, %q)",
+				docID, gotCur, gotLife, wantCur, wantLife,
+			)
+		}
+		docsCount, ftsCount, ok, err := rx.CheckFTSParity()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			t.Fatalf("FTS parity broken: search_docs=%d search_fts_docsize=%d", docsCount, ftsCount)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("assertSearchDocState(%s): %v", docID, err)
+	}
+}
+
+func activeProcedureFTSHit(t *testing.T, st *store.Store, repoID model.RepositoryID, query, revID string) bool {
+	t.Helper()
+	var found bool
+	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		hits, err := rx.SearchFTS(store.FTSSearchRequest{
+			Query:        query,
+			Limit:        10,
+			ObjectKinds:  []string{"procedure_revision"},
+			CurrentOnly:  true,
+			Lifecycle:    "active",
+			RepositoryID: repoID.String(),
+		})
+		if err != nil {
+			return err
+		}
+		for _, h := range hits {
+			if h.Doc.CandidateID != nil && *h.Doc.CandidateID == revID {
+				found = true
+				break
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("SearchFTS(%q): %v", query, err)
+	}
+	return found
+}
+
+func TestRollbackProcedureSyncsSearchDocsAndFTS(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	// Seed v1 (superseded, historical/terminal) and v2 (active_probationary, current/active).
+	v1 := makeRev(model.RepositoryScope(f.repoID), "quasar-v1-runbook", f.nowUS)
+	v1.Draft.Summary = "restore quasaralpha checklist before deploy"
+	f.seedProcedureWithSearchDoc(v1, model.ProcedureSuperseded, false, "", "historical", "terminal")
+
+	v2 := v1
+	v2.RevisionID = model.NewRevisionID()
+	pV1 := v1.RevisionID
+	v2.ParentRevisionID = &pV1
+	v2.RevisionGeneration = 2
+	v2.Draft.Title = "quasar-v2-broken"
+	v2.Draft.Summary = "broken quasarbeta steps"
+	f.seedProcedureWithSearchDoc(v2, model.ProcedureActiveProbationary, true, "", "current", "active")
+
+	// Before rollback: v2 is searchable, v1 is not.
+	if activeProcedureFTSHit(t, f.st, f.repoID, "quasaralpha", v1.RevisionID.String()) {
+		t.Fatalf("superseded v1 should not be active/current before rollback")
+	}
+	if !activeProcedureFTSHit(t, f.st, f.repoID, "quasarbeta", v2.RevisionID.String()) {
+		t.Fatalf("active v2 should be searchable before rollback")
+	}
+
+	// Rollback v2 -> restore v1.
+	rb, err := f.svc.RollbackProcedure(
+		ctx,
+		v2.RevisionID,
+		&v1.RevisionID,
+		[]string{"audit:rb-sync-1"},
+		f.nowUS+100,
+	)
+	if err != nil {
+		t.Fatalf("RollbackProcedure(v2 -> v1): %v", err)
+	}
+	if rb.RolledBackEvent.ToState != model.ProcedureRolledBack ||
+		rb.RestoredEvent == nil ||
+		rb.RestoredEvent.ToState != model.ProcedureActiveProbationary {
+		t.Fatalf("unexpected rollback result: %+v", rb)
+	}
+
+	assertSearchDocState(t, f.st, v1.RevisionID.String(), "current", "active")
+	assertSearchDocState(t, f.st, v2.RevisionID.String(), "historical", "terminal")
+
+	if !activeProcedureFTSHit(t, f.st, f.repoID, "quasaralpha", v1.RevisionID.String()) {
+		t.Fatalf("restored v1 must be searchable in FTS after rollback")
+	}
+	if activeProcedureFTSHit(t, f.st, f.repoID, "quasarbeta", v2.RevisionID.String()) {
+		t.Fatalf("rolled-back v2 must not be returned as active/current after rollback")
+	}
+
+	// Verify search.Service.Search returns restored v1 and excludes rolled-back v2.
+	searchSvc := &search.Service{Store: f.st}
+	resV1, err := searchSvc.Search(ctx, search.SearchRequest{
+		RequestID: model.NewRequestID().String(),
+		Workspace: "@active",
+		Input:     "quasaralpha",
+		Anchor:    search.QueryAnchor{RepositoryID: &f.repoID},
+	})
+	if err != nil {
+		t.Fatalf("search.Service.Search(v1): %v", err)
+	}
+	foundV1 := false
+	for _, it := range resV1.Items {
+		if it.ObjectRevisionRef == v1.RevisionID.String() {
+			foundV1 = true
+		}
+	}
+	if !foundV1 {
+		t.Fatalf("search.Service.Search did not return restored v1 (%s); got items=%+v", v1.RevisionID, resV1.Items)
+	}
+
+	resV2, err := searchSvc.Search(ctx, search.SearchRequest{
+		RequestID: model.NewRequestID().String(),
+		Workspace: "@active",
+		Input:     "quasarbeta",
+		Anchor:    search.QueryAnchor{RepositoryID: &f.repoID},
+	})
+	if err != nil {
+		t.Fatalf("search.Service.Search(v2): %v", err)
+	}
+	for _, it := range resV2.Items {
+		if it.ObjectRevisionRef == v2.RevisionID.String() {
+			t.Fatalf("search.Service.Search unexpectedly returned rolled-back v2 (%s)", v2.RevisionID)
+		}
+	}
+
+	// Rollback v1 without a restore parent: remains current, lifecycle becomes terminal.
+	if _, err := f.svc.RollbackProcedure(
+		ctx,
+		v1.RevisionID,
+		nil,
+		[]string{"audit:rb-sync-2"},
+		f.nowUS+200,
+	); err != nil {
+		t.Fatalf("RollbackProcedure(v1, nil): %v", err)
+	}
+	assertSearchDocState(t, f.st, v1.RevisionID.String(), "current", "terminal")
+	if activeProcedureFTSHit(t, f.st, f.repoID, "quasaralpha", v1.RevisionID.String()) {
+		t.Fatalf("rolled-back v1 must not match active FTS search")
+	}
+
+	// Migrated-style doc_id ("search:object:object:procedure:<procID>:<revID>") syncs in-place without duplicates.
+	m1 := makeRev(model.RepositoryScope(f.repoID), "migrated-v1", f.nowUS+300)
+	m1.Draft.Summary = "migratedomega restore target"
+	m1DocID := "search:object:object:procedure:" + m1.ProcedureID.String() + ":" + m1.RevisionID.String()
+	f.seedProcedureWithSearchDoc(m1, model.ProcedureSuperseded, false, m1DocID, "historical", "terminal")
+
+	m2 := m1
+	m2.RevisionID = model.NewRevisionID()
+	pM1 := m1.RevisionID
+	m2.ParentRevisionID = &pM1
+	m2.RevisionGeneration = 2
+	m2.Draft.Title = "migrated-v2"
+	m2DocID := "search:object:object:procedure:" + m2.ProcedureID.String() + ":" + m2.RevisionID.String()
+	f.seedProcedureWithSearchDoc(m2, model.ProcedureActiveProbationary, true, m2DocID, "current", "active")
+
+	if _, err := f.svc.RollbackProcedure(
+		ctx,
+		m2.RevisionID,
+		&m1.RevisionID,
+		[]string{"audit:rb-migrated"},
+		f.nowUS+400,
+	); err != nil {
+		t.Fatalf("RollbackProcedure(migrated): %v", err)
+	}
+	assertSearchDocState(t, f.st, m1DocID, "current", "active")
+	assertSearchDocState(t, f.st, m2DocID, "historical", "terminal")
+	if !activeProcedureFTSHit(t, f.st, f.repoID, "migratedomega", m1.RevisionID.String()) {
+		t.Fatalf("migrated restored m1 must be searchable after rollback")
+	}
+	if err := f.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		docsCount, ftsCount, ok, err := rx.CheckFTSParity()
+		if err != nil {
+			return err
+		}
+		if !ok || docsCount != 4 {
+			t.Fatalf("expected 4 total search_docs with parity (no duplicate doc_id), got docs=%d fts=%d ok=%v",
+				docsCount, ftsCount, ok)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNegativeHarmAndDismissSyncSearchDocsLifecycle(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	rStr := f.repoID.String()
+	wStr := f.wtID.String()
+
+	// Helper to update a usage's AttemptIDs and OutcomeSupported for negative recording.
+	attachAttempt := func(base model.ProcedureUsageRevision, attID model.AttemptID, failSig *string) model.ProcedureUsageRevision {
+		u := base
+		u.AttemptIDs = codec.NonNilSlice[model.AttemptID]{attID}
+		u.OutcomeSupported = model.ProcTruthFalse
+		u.LocalContext.FailureSignature = failSig
+		u.UsageRevisionID = model.NewRevisionID()
+		prev := base.UsageRevisionID
+		u.PredecessorRevisionID = &prev
+		u.RevisionGeneration++
+		raw, err := json.Marshal(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			return tx.UpsertProcedureUsage(store.ProcedureUsage{
+				UsageRevisionID:     u.UsageRevisionID.String(),
+				ProcedureUsageID:    u.ProcedureUsageID.String(),
+				ProcedureRevisionID: u.ProcedureRevisionID.String(),
+				IsCurrent:           true,
+				TaskID:              u.TaskID.String(),
+				WorkstreamID:        u.WorkstreamID.String(),
+				RepositoryID:        &rStr,
+				WorktreeID:          &wStr,
+				OutcomeSupported:    "false",
+				PayloadJSON:         string(raw),
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+
+	// --- Case 1: Unbounded SuspectedHarm -> ReviewHold, then DismissAttribution -> ActiveProbationary ---
+	unbRev := makeRev(model.RepositoryScope(f.repoID), "dismiss-sync-skill", f.nowUS)
+	unbRev.Draft.Summary = "zephyrdismiss checklist"
+	unbRev.Draft.StageAlignment = &model.ProcedureStageAlignment{
+		Main: codec.NonNilSlice[model.ProcedureStepAlignment]{
+			alignStep("one", "two"),
+			alignStep("two", "done"),
+		},
+		Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
+	}
+	f.seedProcedureWithSearchDoc(unbRev, model.ProcedureActiveProbationary, true, "", "current", "active")
+
+	failSig := "err_sync_unb"
+	t1, ws1, ep1, _ := f.seedTaskWorkstreamEpisode(nil, nil, []string{"root:sync-unb"})
+	adv1, _, _ := f.routeConfirmAndCompleteUsage(unbRev, t1, ws1, ep1, false)
+	att1, res1, _ := f.seedAttemptAndResult(
+		t1, ws1, ep1, unbRev.RevisionID,
+		model.VerifierFailed, procedure.ExecFailed, &failSig,
+		procedure.VerifierStatusFailed, nil,
+	)
+	u1 := attachAttempt(adv1.Usage, att1.AttemptID, nil)
+
+	negUnb, err := f.svc.RecordNegative(ctx, procedure.RecordNegativeRequest{
+		ProcedureUsageID:  u1.ProcedureUsageID,
+		SessionID:         "sess-sync-unb",
+		ResultRevisionIDs: []model.RevisionID{res1.RevisionID},
+		NowUS:             f.nowUS + 100,
+	})
+	if err != nil {
+		t.Fatalf("RecordNegative unbounded: %v", err)
+	}
+	if negUnb.StateEvent == nil || negUnb.StateEvent.ToState != model.ProcedureReviewHold {
+		t.Fatalf("expected ReviewHold, got %+v", negUnb)
+	}
+	assertSearchDocState(t, f.st, unbRev.RevisionID.String(), "current", "active")
+
+	// Simulate stale terminal lifecycle before DismissAttribution to prove DismissAttribution restores "active".
+	if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		doc, err := tx.GetSearchDoc(unbRev.RevisionID.String())
+		if err != nil {
+			return err
+		}
+		term := "terminal"
+		doc.Lifecycle = &term
+		doc.UpdatedSeq = tx.Seq()
+		_, err = tx.UpsertSearchDoc(*doc)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertSearchDocState(t, f.st, unbRev.RevisionID.String(), "current", "terminal")
+
+	addReplayResult := func(
+		attID model.AttemptID,
+		st procedure.VerifierStatus,
+		fail *model.ResultFailure,
+		atUS int64,
+	) model.RevisionID {
+		resID := model.NewResultEvidenceID()
+		revID := model.NewRevisionID()
+		rec := procedure.ResultEvidenceRecord{
+			ResultEvidenceID: resID,
+			RevisionID:       revID,
+			AttemptID:        attID,
+			Completeness:     model.CaptureCompletenessComplete,
+			ResultScope:      procedure.ResultScopeComplete,
+			VerifierReceipt:  &procedure.VerifierReceipt{Status: st},
+			Failure:          fail,
+			CreatedAtUS:      atUS,
+		}
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			return tx.UpsertResultEvidence(store.ResultEvidence{
+				RevisionID:       revID.String(),
+				ResultEvidenceID: resID.String(),
+				IsCurrent:        true,
+				AttemptID:        attID.String(),
+				Completeness:     "complete",
+				CreatedAtUS:      atUS,
+				PayloadJSON:      string(raw),
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return revID
+	}
+
+	replayPassRev := addReplayResult(att1.AttemptID, procedure.VerifierStatusPassed, nil, f.nowUS+150)
+
+	dismissOut, err := f.svc.ReviewNegative(ctx, procedure.ReviewNegativeRequest{
+		NegativeEvidenceID: negUnb.Negative.NegativeEvidenceID,
+		Decision:           procedure.ReviewDecisionDismissAttribution,
+		ResultRevisionIDs:  []model.RevisionID{replayPassRev},
+		NowUS:              f.nowUS + 200,
+	})
+	if err != nil {
+		t.Fatalf("ReviewNegative DismissAttribution: %v", err)
+	}
+	if dismissOut.StateEvent == nil || dismissOut.StateEvent.ToState != model.ProcedureActiveProbationary {
+		t.Fatalf("expected ActiveProbationary after DismissAttribution, got %+v", dismissOut)
+	}
+	assertSearchDocState(t, f.st, unbRev.RevisionID.String(), "current", "active")
+	if !activeProcedureFTSHit(t, f.st, f.repoID, "zephyrdismiss", unbRev.RevisionID.String()) {
+		t.Fatalf("restored procedure must match active FTS after DismissAttribution")
+	}
+
+	// --- Case 2: RecordNegative ConfirmedHarm -> auto-Suspended sets lifecycle="terminal" ---
+	attHarm, resHarm, _ := f.seedAttemptAndResult(
+		t1, ws1, ep1, unbRev.RevisionID,
+		model.VerifierFailed, procedure.ExecFailed, nil,
+		procedure.VerifierStatusFailed,
+		&model.ResultFailure{
+			Kind: model.ResultFailureVerifier,
+			Code: string(model.VerifierFailureDeterministicReparseMismatch),
+		},
+	)
+	uHarm := attachAttempt(u1, attHarm.AttemptID, nil)
+
+	negHarm, err := f.svc.RecordNegative(ctx, procedure.RecordNegativeRequest{
+		ProcedureUsageID:  uHarm.ProcedureUsageID,
+		SessionID:         "sess-sync-harm",
+		ResultRevisionIDs: []model.RevisionID{resHarm.RevisionID},
+		NowUS:             f.nowUS + 300,
+	})
+	if err != nil {
+		t.Fatalf("RecordNegative ConfirmedHarm: %v", err)
+	}
+	if negHarm.StateEvent == nil || negHarm.StateEvent.ToState != model.ProcedureSuspended {
+		t.Fatalf("expected Suspended on ConfirmedHarm, got %+v", negHarm)
+	}
+	assertSearchDocState(t, f.st, unbRev.RevisionID.String(), "current", "terminal")
+	if activeProcedureFTSHit(t, f.st, f.repoID, "zephyrdismiss", unbRev.RevisionID.String()) {
+		t.Fatalf("auto-suspended procedure must not match active FTS")
+	}
+
+	// --- Case 3: ReviewNegative ConfirmHarm -> Suspended sets lifecycle="terminal" ---
+	rev2 := makeRev(model.RepositoryScope(f.repoID), "confirm-harm-sync-skill", f.nowUS+400)
+	rev2.Draft.Summary = "cobaltconfirm checklist"
+	rev2.Draft.ApplicabilityExpr = unbRev.Draft.ApplicabilityExpr
+	rev2.Draft.StageAlignment = unbRev.Draft.StageAlignment
+	f.seedProcedureWithSearchDoc(rev2, model.ProcedureActiveProbationary, true, "", "current", "active")
+
+	failSig2 := "err_sync_confirm"
+	t2, ws2, ep2, _ := f.seedTaskWorkstreamEpisode(nil, nil, []string{"root:sync-confirm"})
+	adv2, _, _ := f.routeConfirmAndCompleteUsage(rev2, t2, ws2, ep2, false)
+	att2, res2, _ := f.seedAttemptAndResult(
+		t2, ws2, ep2, rev2.RevisionID,
+		model.VerifierFailed, procedure.ExecFailed, &failSig2,
+		procedure.VerifierStatusFailed, nil,
+	)
+	u2 := attachAttempt(adv2.Usage, att2.AttemptID, nil)
+
+	neg2, err := f.svc.RecordNegative(ctx, procedure.RecordNegativeRequest{
+		ProcedureUsageID:  u2.ProcedureUsageID,
+		SessionID:         "sess-sync-confirm",
+		ResultRevisionIDs: []model.RevisionID{res2.RevisionID},
+		NowUS:             f.nowUS + 500,
+	})
+	if err != nil {
+		t.Fatalf("RecordNegative for ConfirmHarm: %v", err)
+	}
+	if neg2.StateEvent == nil || neg2.StateEvent.ToState != model.ProcedureReviewHold {
+		t.Fatalf("expected ReviewHold before ConfirmHarm, got %+v", neg2)
+	}
+
+	mismatchRev := addReplayResult(
+		att2.AttemptID,
+		procedure.VerifierStatusFailed,
+		&model.ResultFailure{
+			Kind: model.ResultFailureVerifier,
+			Code: string(model.VerifierFailureDeterministicReparseMismatch),
+		},
+		f.nowUS+550,
+	)
+
+	confirmOut, err := f.svc.ReviewNegative(ctx, procedure.ReviewNegativeRequest{
+		NegativeEvidenceID: neg2.Negative.NegativeEvidenceID,
+		Decision:           procedure.ReviewDecisionConfirmHarm,
+		ResultRevisionIDs:  []model.RevisionID{mismatchRev},
+		NowUS:              f.nowUS + 600,
+	})
+	if err != nil {
+		t.Fatalf("ReviewNegative ConfirmHarm: %v", err)
+	}
+	if confirmOut.StateEvent == nil || confirmOut.StateEvent.ToState != model.ProcedureSuspended {
+		t.Fatalf("expected Suspended on ConfirmHarm, got %+v", confirmOut)
+	}
+	assertSearchDocState(t, f.st, rev2.RevisionID.String(), "current", "terminal")
+	if activeProcedureFTSHit(t, f.st, f.repoID, "cobaltconfirm", rev2.RevisionID.String()) {
+		t.Fatalf("ConfirmHarm-suspended procedure must not match active FTS")
+	}
+}

@@ -833,11 +833,9 @@ func (s *Service) RollbackProcedure(
 		if err := rbEv.Validate(); err != nil {
 			return err
 		}
-		if err := persistProcedureStateEventTx(tx, curRow, rbEv); err != nil {
-			return err
-		}
-		out.RolledBackEvent = rbEv
 
+		var restoredProc *store.Procedure
+		var restoreEv model.ProcedureStateEvent
 		if restoreParentRevID != nil {
 			if *restoreParentRevID == currentRevID {
 				return ErrInvalidInput
@@ -851,7 +849,7 @@ func (s *Service) RollbackProcedure(
 				return ErrConflict
 			}
 			pFrom := model.ProcedureSuperseded
-			restoreEv := model.ProcedureStateEvent{
+			restoreEv = model.ProcedureStateEvent{
 				StateEventID:        model.NewRevisionID(),
 				ProcedureRevisionID: *restoreParentRevID,
 				FromState:           &pFrom,
@@ -864,10 +862,24 @@ func (s *Service) RollbackProcedure(
 			if err := restoreEv.Validate(); err != nil {
 				return err
 			}
-			// Mark restored parent as current (UpsertProcedure clears is_current on currentRevID).
-			restoredProc := *parentRow
-			restoredProc.IsCurrent = true
-			if err := persistProcedureStateEventTx(tx, &restoredProc, restoreEv); err != nil {
+			rp := *parentRow
+			rp.IsCurrent = true
+			restoredProc = &rp
+		}
+
+		// When restoring a prior revision, mark currentRevID non-current so its
+		// search_docs row transitions atomically to (historical, terminal).
+		rolledBackProc := *curRow
+		if restoredProc != nil {
+			rolledBackProc.IsCurrent = false
+		}
+		if err := persistProcedureStateEventTx(tx, &rolledBackProc, rbEv); err != nil {
+			return err
+		}
+		out.RolledBackEvent = rbEv
+
+		if restoredProc != nil {
+			if err := persistProcedureStateEventTx(tx, restoredProc, restoreEv); err != nil {
 				return err
 			}
 			out.RestoredEvent = &restoreEv
