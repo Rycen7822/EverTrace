@@ -587,3 +587,81 @@ func TestEmbeddingBackfill_PostHTTPReAuthBlocksMidFlightNullRepoMutations(t *tes
 		t.Fatalf("surviving active doc doc-mid-keep missing vector in search_vectors")
 	}
 }
+
+func TestEmbeddingBackfill_MonotonicUTCDayRejectsStalePreMidnightRollback(t *testing.T) {
+	dayD := time.Date(2026, 12, 25, 23, 59, 0, 0, time.UTC)
+	dayDPlus1 := time.Date(2026, 12, 26, 0, 5, 0, 0, time.UTC)
+	dayDPlus2 := time.Date(2026, 12, 27, 0, 5, 0, 0, time.UTC)
+
+	clk := newFakeClock(dayDPlus1)
+	vecIdx := vector.NewIndex(vector.WithClock(clk.Now))
+	st, err := store.Open(newPrivateDataDir(t), store.WithClock(clk.Now), store.WithVectorIndex(vecIdx))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		seedNullRepoSearchDoc(t, tx, "doc-day-1", "atom_revision", nil, nil, nil, nil, "day budget doc 1", dayDPlus1.UnixMicro())
+		seedNullRepoSearchDoc(t, tx, "doc-day-2", "atom_revision", nil, nil, nil, nil, "day budget doc 2", dayDPlus1.UnixMicro())
+		seedNullRepoSearchDoc(t, tx, "doc-day-3", "atom_revision", nil, nil, nil, nil, "day budget doc 3", dayDPlus1.UnixMicro())
+		return nil
+	}); err != nil {
+		t.Fatalf("seed docs: %v", err)
+	}
+
+	coord := NewEmbeddingBackfillCoordinator()
+	embCfg := config.DefaultConfig().Embedding
+	embCfg.Enabled = true
+	embCfg.Model = "embed-day"
+	embCfg.Dimensions = 32
+	embCfg.BatchSize = 1
+	embCfg.DailyCallBudget = 1
+	client := &recordingEmbeddingClient{model: "embed-day", dim: 32, batchSize: 1}
+
+	// 1. Day D+1 consumes 1/1 daily call budget.
+	if _, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, dayDPlus1.UnixMicro()); err != nil {
+		t.Fatalf("Day D+1 RunOnce: %v", err)
+	}
+	if calls, _ := client.snapshot(); calls != 1 {
+		t.Fatalf("expected 1 call on Day D+1, got %d", calls)
+	}
+
+	// 2. Stale pre-midnight Day D timestamp MUST be rejected without rolling dailyDay back!
+	if _, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, dayD.UnixMicro()); err != nil {
+		t.Fatalf("stale Day D RunOnce: %v", err)
+	}
+	if calls, _ := client.snapshot(); calls != 1 {
+		t.Fatalf("stale Day D rolled dailyDay backwards and made extra call: calls=%d", calls)
+	}
+
+	// 3. Subsequent Day D+1 RunOnce MUST remain capped at DailyCallBudget=1 (0 extra calls)!
+	if _, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, dayDPlus1.UnixMicro()+1_000_000); err != nil {
+		t.Fatalf("second Day D+1 RunOnce: %v", err)
+	}
+	if calls, _ := client.snapshot(); calls != 1 {
+		t.Fatalf("Day D+1 budget was reset after stale Day D: expected 1 total call, got %d", calls)
+	}
+
+	// Direct check: stale day never mutates even when budget > dailyCalls.
+	staleDay := dayD.UnixMicro() / 86_400_000_000
+	curDay := dayDPlus1.UnixMicro() / 86_400_000_000
+	if !coord.isDailyBudgetExhausted(staleDay, 5) {
+		t.Fatalf("expected isDailyBudgetExhausted(staleDay) == true")
+	}
+	if rem, ok := coord.consumeDailyCall(staleDay, 5); ok || rem != 0 {
+		t.Fatalf("expected consumeDailyCall(staleDay) == (0, false), got (%d, %v)", rem, ok)
+	}
+	if coord.isDailyBudgetExhausted(curDay, 2) {
+		t.Fatalf("expected curDay still valid with budget=2 after 1 call")
+	}
+
+	// 4. Advancing forward to Day D+2 resets dailyCalls cleanly and embeds the next doc.
+	if _, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, dayDPlus2.UnixMicro()); err != nil {
+		t.Fatalf("Day D+2 RunOnce: %v", err)
+	}
+	if calls, _ := client.snapshot(); calls != 2 {
+		t.Fatalf("expected forward advance to Day D+2 to make 2nd call, got %d", calls)
+	}
+}

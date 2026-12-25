@@ -64,13 +64,14 @@ type backfillCandidate struct {
 //   - Post-HTTP re-authorization against deletions/purges/text mutations before
 //     atomic SQLite vector upsert (prevents resurrecting deleted/purged rows!).
 type EmbeddingBackfillCoordinator struct {
-	mu             sync.Mutex
-	dailyDay       int64
-	dailyCalls     uint32
-	cursor         string
-	activeSweep    *embeddingSweepKey
-	completedSweep *embeddingSweepKey
-	authCache      *cachedBackfillAuth
+	mu               sync.Mutex
+	dailyInitialized bool
+	dailyDay         int64
+	dailyCalls       uint32
+	cursor           string
+	activeSweep      *embeddingSweepKey
+	completedSweep   *embeddingSweepKey
+	authCache        *cachedBackfillAuth
 
 	// Diagnostic counters (useful for clean-page fast-path & model-switch verification).
 	authLoadCount atomic.Int64
@@ -133,13 +134,35 @@ func EmbeddingContentHash(model string, dimensions uint32, text string) string {
 func (c *EmbeddingBackfillCoordinator) isDailyBudgetExhausted(utcDay int64, budget uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.dailyDay == utcDay && c.dailyCalls >= budget
+	if budget == 0 {
+		return true
+	}
+	if !c.dailyInitialized {
+		return false
+	}
+	if utcDay < c.dailyDay {
+		return true
+	}
+	if utcDay > c.dailyDay {
+		return false
+	}
+	return c.dailyCalls >= budget
 }
 
 func (c *EmbeddingBackfillCoordinator) consumeDailyCall(utcDay int64, budget uint32) (uint32, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.dailyDay != utcDay {
+	if budget == 0 {
+		c.authCache = nil
+		return 0, false
+	}
+	if !c.dailyInitialized {
+		c.dailyInitialized = true
+		c.dailyDay = utcDay
+		c.dailyCalls = 0
+	} else if utcDay < c.dailyDay {
+		return 0, false
+	} else if utcDay > c.dailyDay {
 		c.dailyDay = utcDay
 		c.dailyCalls = 0
 	}
