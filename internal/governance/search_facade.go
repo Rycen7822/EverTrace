@@ -748,8 +748,16 @@ func sfInspectCandidateInStore(
 
 	out.found = true
 	addRepo(obj.RepositoryID)
-	if obj.WorktreeID != nil && (cand.RowVariant != SearchVariantEvidenceSurface || obj.RepositoryID == nil) {
-		wtRepos, err := opsQueryStrings(conn, `SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`, *obj.WorktreeID)
+	wtSeen := make(map[string]struct{}, 2)
+	for _, wt := range []*string{obj.WorktreeID, cand.WorktreeID} {
+		if wt == nil || *wt == "" {
+			continue
+		}
+		if _, dup := wtSeen[*wt]; dup {
+			continue
+		}
+		wtSeen[*wt] = struct{}{}
+		wtRepos, err := opsQueryStrings(conn, `SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`, *wt)
 		if err != nil {
 			return out, err
 		}
@@ -757,17 +765,45 @@ func sfInspectCandidateInStore(
 			repoStrSet[wr] = struct{}{}
 		}
 	}
-	if cand.RowVariant != SearchVariantEvidenceSurface && obj.TaskID != nil {
+	taskSeen := make(map[string]struct{}, 2)
+	for _, tid := range []*string{obj.TaskID, cand.TaskID} {
+		if tid == nil || *tid == "" {
+			continue
+		}
+		if _, dup := taskSeen[*tid]; dup {
+			continue
+		}
+		taskSeen[*tid] = struct{}{}
 		tRepos, err := opsQueryStrings(conn, `
 			SELECT DISTINCT repository_id FROM workstreams WHERE task_id = ? AND repository_id IS NOT NULL
 			UNION
 			SELECT DISTINCT repository_id FROM work_episodes WHERE task_id = ? AND repository_id IS NOT NULL
-		`, *obj.TaskID, *obj.TaskID)
+			UNION
+			SELECT DISTINCT repository_id FROM work_attempts WHERE task_id = ? AND repository_id IS NOT NULL
+			UNION
+			SELECT DISTINCT repository_id FROM work_bindings WHERE primary_task_id = ? AND repository_id IS NOT NULL
+		`, *tid, *tid, *tid, *tid)
 		if err != nil {
 			return out, err
 		}
 		for _, tr := range tRepos {
 			repoStrSet[tr] = struct{}{}
+		}
+		taskPayloads, err := opsQueryStrings(conn, `SELECT payload_json FROM tasks WHERE task_id = ?`, *tid)
+		if err != nil {
+			return out, err
+		}
+		for _, raw := range taskPayloads {
+			var tp struct {
+				ScopeMemberships []struct {
+					RepositoryInstanceID *string `json:"repository_instance_id"`
+				} `json:"scope_memberships"`
+			}
+			if json.Unmarshal([]byte(raw), &tp) == nil {
+				for _, sm := range tp.ScopeMemberships {
+					addRepo(sm.RepositoryInstanceID)
+				}
+			}
 		}
 	}
 

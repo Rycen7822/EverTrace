@@ -428,3 +428,159 @@ func TestSearchFacadeTemporalValidationAndPostBackendEnforcement(t *testing.T) {
 			page.Result.Completeness, page.Result.DegradedReasons)
 	}
 }
+
+func TestSearchFacadeBlocksEvidenceSurfaceTaskAndWorktreeBlockedRepos(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+	nowUS := env.nowUS()
+
+	repoOK := opsMustRepoID(t)
+	repoDisabled := opsMustRepoID(t)
+	repoRevoked := opsMustRepoID(t)
+	repoPurged := opsMustRepoID(t)
+	repoOKStr := repoOK.String()
+	repoDisStr := repoDisabled.String()
+	repoRevStr := repoRevoked.String()
+	repoPurStr := repoPurged.String()
+
+	opsSeedRepo(t, env.store, repoOK, "/workspace/ev-ok", 1, false, false, nowUS)
+	opsSeedRepo(t, env.store, repoDisabled, "/workspace/ev-disabled", 1, true, false, nowUS)
+	opsSeedRepo(t, env.store, repoRevoked, "/workspace/ev-revoked", 1, false, true, nowUS)
+	opsSeedRepo(t, env.store, repoPurged, "/workspace/ev-purged", 1, false, false, nowUS)
+
+	pPrev, err := env.svc.PurgePreview(ctx, repoPurged, 1)
+	if err != nil {
+		t.Fatalf("PurgePreview: %v", err)
+	}
+	if _, err := env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
+		RepositoryID:               repoPurged,
+		RepositoryConfirmation:     repoPurStr,
+		ExpectedRepositoryRevision: 1,
+		ExpectedDeletionGeneration: pPrev.Preview.DeletionGeneration,
+		ExpectedFrontier:           pPrev.Frontier,
+		RequestID:                  opsMustRequestID(t),
+	}); err != nil {
+		t.Fatalf("PurgeRepository: %v", err)
+	}
+
+	taskOK := "task:" + opsMustUUIDv7(t)
+	taskDis := "task:" + opsMustUUIDv7(t)
+	taskRev := "task:" + opsMustUUIDv7(t)
+	taskPur := "task:" + opsMustUUIDv7(t)
+	wtDis := "wt:" + opsMustUUIDv7(t)
+
+	obsOK := "obs:" + strings.Repeat("a", 64)
+	obsDisWS := "obs:" + strings.Repeat("b", 64)
+	obsRevEp := "obs:" + strings.Repeat("c", 64)
+	obsPurWS := "obs:" + strings.Repeat("d", 64)
+	obsDisWT := "obs:" + strings.Repeat("e", 64)
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		// Workstream bindings: taskOK -> repoOK, taskDis -> repoDisabled, taskPur -> repoPurged.
+		for _, ws := range []struct {
+			taskID string
+			repoID string
+		}{
+			{taskOK, repoOKStr},
+			{taskDis, repoDisStr},
+			{taskPur, repoPurStr},
+		} {
+			r := ws.repoID
+			if err := tx.UpsertWorkstream(store.Workstream{
+				RevisionID: opsMustUUIDv7(t), WorkstreamID: "ws:" + opsMustUUIDv7(t),
+				IsCurrent: true, TaskID: ws.taskID, RepositoryID: &r,
+				Status: "active", PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+		}
+		// WorkEpisode binding: taskRev -> repoRevoked.
+		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID: opsMustUUIDv7(t), EpisodeID: "ep:" + opsMustUUIDv7(t),
+			IsCurrent: true, TaskID: taskRev, WorkstreamID: "ws:" + opsMustUUIDv7(t),
+			RepositoryID: &repoRevStr, LifecycleStatus: "closed", BoundaryStatus: "confirmed",
+			SourceWatermark: 1, SemanticWatermark: 1, OccurredAtUS: nowUS, PayloadJSON: `{}`,
+		}, "sess-rev"); err != nil {
+			return err
+		}
+		// Worktree belonging to repoDisabled (even when evidence_surface also carries repoOK).
+		if err := tx.UpsertWorktree(store.Worktree{
+			WorktreeID: wtDis, WorktreeRevision: 1, IsCurrent: true,
+			RepositoryID: repoDisStr, Kind: "linked", Lifecycle: "active",
+			RecordedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+
+		seedSurf := func(obs string, seq int64, repoID, wtID, taskID *string, text string) error {
+			txt := text
+			if err := tx.UpsertSourceRecord(store.SourceRecord{
+				SourceObservationID: obs, SourceReceiptID: "src:" + strings.TrimPrefix(obs, "obs:"),
+				SourceInstanceID: "si:ev", SourceRevision: "r1", SourceRecordIdentity: obs,
+				SourceSessionRef: "sess-ev", SourceKind: "codex_session", ObservationRole: "user",
+				ArchiveMode: "exact", SourceSequence: seq, CasRef: "blake3:" + strings.Repeat("1", 64),
+				EventTimeUS: nowUS + seq, RecordedAtUS: nowUS + seq, SurfaceText: &txt,
+				RepositoryID: repoID, WorktreeID: wtID, TaskID: taskID,
+				ReceiptJSON: `{}`, ObservationJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			cand := obs
+			srcKind := "evidence_surface"
+			role := "user"
+			_, err := tx.UpsertSearchDoc(store.SearchDoc{
+				DocID: "surf:" + obs, RowVariant: "evidence_surface",
+				CandidateID: &cand, SourceRef: &cand, SourceKind: &srcKind,
+				SourceRole: &role, InstructionAuthority: string(model.InstructionAuthorityNone),
+				RepositoryID: repoID, WorktreeID: wtID, TaskID: taskID,
+				EventTimeUS: nowUS + seq, RecordedAtUS: nowUS + seq, SourceSequence: seq,
+				TimeDomain: "event_time", RetrievalCompleteness: "complete", Text: text,
+			})
+			return err
+		}
+
+		if err := seedSurf(obsOK, 1, nil, nil, &taskOK, "surface_closure_token allowed_task_surface"); err != nil {
+			return err
+		}
+		if err := seedSurf(obsDisWS, 2, nil, nil, &taskDis, "surface_closure_token disabled_task_surface"); err != nil {
+			return err
+		}
+		if err := seedSurf(obsRevEp, 3, nil, nil, &taskRev, "surface_closure_token revoked_task_surface"); err != nil {
+			return err
+		}
+		if err := seedSurf(obsPurWS, 4, nil, nil, &taskPur, "surface_closure_token purged_task_surface"); err != nil {
+			return err
+		}
+		return seedSurf(obsDisWT, 5, &repoOKStr, &wtDis, nil, "surface_closure_token disabled_wt_surface")
+	}); err != nil {
+		t.Fatalf("seed evidence_surface closure fixtures: %v", err)
+	}
+
+	var rerankSaw []string
+	env.svc.SetRerankFunc(func(_ context.Context, _ string, cands []HumanSearchCandidate) ([]HumanSearchCandidate, error) {
+		for _, c := range cands {
+			rerankSaw = append(rerankSaw, c.CandidateID)
+		}
+		return cands, nil
+	})
+
+	page, err := env.svc.Search(ctx, HumanSearchRequest{
+		Text:      "surface_closure_token",
+		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+		Limit:     10,
+	})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(page.Result.Candidates) != 1 || page.Result.Candidates[0].CandidateID != obsOK {
+		t.Fatalf("expected ONLY obsOK (%s), got %+v", obsOK, page.Result.Candidates)
+	}
+	if len(rerankSaw) != 1 || rerankSaw[0] != obsOK {
+		t.Fatalf("RerankFunc MUST only see authorized obsOK, got %v", rerankSaw)
+	}
+	if page.Result.Completeness != RetrievalPartial ||
+		!strings.Contains(strings.Join(page.Result.DegradedReasons, ","), "source_read_restricted") {
+		t.Fatalf("expected partial + source_read_restricted, got comp=%s reasons=%v",
+			page.Result.Completeness, page.Result.DegradedReasons)
+	}
+}
