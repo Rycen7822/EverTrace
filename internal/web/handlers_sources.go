@@ -283,11 +283,85 @@ func normalizeSourceQueryInput(v any) (normalizedSourceQuery, error) {
 	return out, nil
 }
 
+type sourceCatalogCursorQuery struct {
+	Selection        normalizedScope `json:"selection"`
+	SessionID        *string         `json:"session_id"`
+	SourceInstanceID *string         `json:"source_instance_id"`
+	UnassignedOnly   bool            `json:"unassigned_only"`
+	IncludeSubagents bool            `json:"include_subagents"`
+	ImportedOnly     bool            `json:"imported_only"`
+}
+
+func (q normalizedSourceQuery) toCursorQuery() *sourceCatalogCursorQuery {
+	return &sourceCatalogCursorQuery{
+		Selection:        q.Selection,
+		SessionID:        q.SessionID,
+		SourceInstanceID: q.SourceInstanceID,
+		UnassignedOnly:   q.UnassignedOnly,
+		IncludeSubagents: q.IncludeSubagents,
+		ImportedOnly:     q.ImportedOnly,
+	}
+}
+
+func optStringEqual(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func (q normalizedSourceQuery) equal(other normalizedSourceQuery) bool {
+	return q.Selection == other.Selection &&
+		optStringEqual(q.SessionID, other.SessionID) &&
+		optStringEqual(q.SourceInstanceID, other.SourceInstanceID) &&
+		q.UnassignedOnly == other.UnassignedOnly &&
+		q.IncludeSubagents == other.IncludeSubagents &&
+		q.ImportedOnly == other.ImportedOnly
+}
+
 type sourceCatalogWireCursor struct {
-	Algorithm    string               `json:"algorithm"`
-	Frontier     uint64               `json:"frontier"`
-	DataIdentity ipc.ReadDataIdentity `json:"data_identity"`
-	Position     string               `json:"position"`
+	Algorithm    string                    `json:"algorithm"`
+	Query        *sourceCatalogCursorQuery `json:"query"`
+	Frontier     uint64                    `json:"frontier"`
+	DataIdentity ipc.ReadDataIdentity      `json:"data_identity"`
+	Position     string                    `json:"position"`
+}
+
+func parseSourceCatalogCursor(raw string, expectedQuery normalizedSourceQuery) (sourceCatalogWireCursor, error) {
+	var cur sourceCatalogWireCursor
+	if err := codec.UnmarshalStrict([]byte(raw), &cur); err != nil ||
+		cur.Algorithm != "scoped_source_metadata_v1" || cur.Query == nil || cur.Position == "" {
+		return sourceCatalogWireCursor{}, errInvalidInput()
+	}
+	var top map[string]any
+	if err := json.Unmarshal([]byte(raw), &top); err != nil ||
+		!hasExactKeys(top, "algorithm", "query", "frontier", "data_identity", "position") {
+		return sourceCatalogWireCursor{}, errInvalidInput()
+	}
+	qm, ok := top["query"].(map[string]any)
+	if !ok || !hasExactKeys(qm,
+		"selection", "session_id", "source_instance_id",
+		"unassigned_only", "include_subagents", "imported_only",
+	) {
+		return sourceCatalogWireCursor{}, errInvalidInput()
+	}
+	if _, ok := qm["selection"].(map[string]any); !ok {
+		return sourceCatalogWireCursor{}, errInvalidInput()
+	}
+	if _, ok := qm["unassigned_only"].(bool); !ok {
+		return sourceCatalogWireCursor{}, errInvalidInput()
+	}
+	if _, ok := qm["include_subagents"].(bool); !ok {
+		return sourceCatalogWireCursor{}, errInvalidInput()
+	}
+	if _, ok := qm["imported_only"].(bool); !ok {
+		return sourceCatalogWireCursor{}, errInvalidInput()
+	}
+	curQuery, err := normalizeSourceQueryInput(qm)
+	if err != nil || !curQuery.equal(expectedQuery) {
+		return sourceCatalogWireCursor{}, errInvalidInput()
+	}
+	return cur, nil
 }
 
 func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string]any) (any, error) {
@@ -323,10 +397,9 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 
 	afterPos := ""
 	if afterStr, ok := afterRaw.(string); ok {
-		var cur sourceCatalogWireCursor
-		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
-			cur.Algorithm != "scoped_source_metadata_v1" || cur.Position == "" {
-			return nil, errInvalidInput()
+		cur, cErr := parseSourceCatalogCursor(afterStr, q)
+		if cErr != nil {
+			return nil, cErr
 		}
 		if expectedFrontier != nil && cur.Frontier != *expectedFrontier {
 			return nil, errInvalidInput()
@@ -459,6 +532,7 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 		if page.HasMore && page.NextCursor != "" {
 			if b, mErr := json.Marshal(sourceCatalogWireCursor{
 				Algorithm:    "scoped_source_metadata_v1",
+				Query:        q.toCursorQuery(),
 				Frontier:     frontier,
 				DataIdentity: state.DataIdentity,
 				Position:     page.NextCursor,

@@ -337,3 +337,137 @@ func TestStrictPaginationCursorValidationAcross7Endpoints(t *testing.T) {
 		t.Fatalf("jobs page 2 mismatch: count=%v next=%v", jobs2["count"], jobs2["next_cursor"])
 	}
 }
+
+func TestSourceCatalogCursorRejectsQuerySwapAndMissingQuery(t *testing.T) {
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+	seedRepoAndWorktree(t, env.store, filepath.Join(env.dir, "CatQueryRepo"))
+
+	repoStr := testRepoID
+	wtStr := testWorktreeID
+	srcRev := strings.Repeat("d", 64)
+	nowUS := int64(1_700_000_000_000_000)
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		for i, sid := range []string{"sess-qswap-1", "sess-qswap-2"} {
+			inst := "session-rollout:" + sid + ":live"
+			if err := tx.UpsertSession(store.Session{
+				SourceKey: inst, SessionID: sid, SourceInstanceID: &inst,
+				Revision: 1, SourcePath: filepath.Join(env.dir, sid+".jsonl"),
+				SourceFormat: "codex_session_jsonl", SourceRevision: srcRev,
+				SourceFingerprint: srcRev, MetadataState: "indexed", BodyState: "imported",
+				WorkspaceResolutionKind: "repository", ResolvedRepositoryID: &repoStr,
+				ResolvedWorktreeID: &wtStr, UpdatedAtUS: nowUS + int64(200-i*50), MetadataJSON: "{}",
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed catalog sessions: %v", err)
+	}
+
+	cookie, csrf := env.login()
+	p1 := mustPostOK(t, env, cookie, csrf, "/api/read", map[string]any{
+		"kind": "source_catalog", "query": map[string]any{"selection": map[string]any{"kind": "all"}}, "limit": 1,
+	})
+	cur, ok := p1["next_cursor"].(string)
+	if !ok || cur == "" {
+		t.Fatalf("source_catalog page 1 missing next_cursor: %+v", p1)
+	}
+
+	// Emitted cursor MUST contain canonical normalized query with all 6 keys.
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(cur), &decoded); err != nil {
+		t.Fatalf("unmarshal next_cursor: %v", err)
+	}
+	qm, ok := decoded["query"].(map[string]any)
+	if !ok {
+		t.Fatalf("source_catalog next_cursor missing query object: %+v", decoded)
+	}
+	for _, k := range []string{
+		"selection", "session_id", "source_instance_id",
+		"unassigned_only", "include_subagents", "imported_only",
+	} {
+		if _, exists := qm[k]; !exists {
+			t.Fatalf("source_catalog cursor query missing key %q: %+v", k, qm)
+		}
+	}
+
+	// Cross-selection & changed filter/boolean flag replays MUST fail with HTTP 400 invalid_input.
+	swappedQueries := []struct {
+		name  string
+		query map[string]any
+	}{
+		{"selection_repository", map[string]any{
+			"selection": map[string]any{"kind": "repository", "repository_id": repoStr},
+		}},
+		{"selection_unassigned", map[string]any{
+			"selection": map[string]any{"kind": "unassigned"},
+		}},
+		{"imported_only_true", map[string]any{
+			"selection": map[string]any{"kind": "all"}, "imported_only": true,
+		}},
+		{"include_subagents_true", map[string]any{
+			"selection": map[string]any{"kind": "all"}, "include_subagents": true,
+		}},
+		{"unassigned_only_true", map[string]any{
+			"selection": map[string]any{"kind": "all"}, "unassigned_only": true,
+		}},
+		{"session_id_filter", map[string]any{
+			"selection": map[string]any{"kind": "all"}, "session_id": "sess-qswap",
+		}},
+	}
+	for _, tc := range swappedQueries {
+		code, resp, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+			"kind": "source_catalog", "query": tc.query,
+			"after": cur, "expected_frontier": p1["frontier"], "limit": 1,
+		})
+		if code != 400 || resp["error"] != "invalid_input" {
+			t.Fatalf("source_catalog query swap %s expected 400 invalid_input, got %d %v", tc.name, code, resp)
+		}
+	}
+
+	// Missing/null/partial query inside cursor MUST fail with HTTP 400 invalid_input.
+	badCursors := []struct {
+		name string
+		raw  string
+	}{
+		{"missing_query", mutateCursorJSON(t, cur, func(m map[string]any) { delete(m, "query") })},
+		{"null_query", mutateCursorJSON(t, cur, func(m map[string]any) { m["query"] = nil })},
+		{"missing_bool_key", mutateCursorJSON(t, cur, func(m map[string]any) {
+			delete(m["query"].(map[string]any), "imported_only")
+		})},
+		{"null_selection", mutateCursorJSON(t, cur, func(m map[string]any) {
+			m["query"].(map[string]any)["selection"] = nil
+		})},
+	}
+	for _, bc := range badCursors {
+		code, resp, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{
+			"kind": "source_catalog", "query": map[string]any{"selection": map[string]any{"kind": "all"}},
+			"after": bc.raw, "expected_frontier": p1["frontier"], "limit": 1,
+		})
+		if code != 400 || resp["error"] != "invalid_input" {
+			t.Fatalf("source_catalog bad cursor %s expected 400 invalid_input, got %d %v", bc.name, code, resp)
+		}
+	}
+
+	// Identical normalized query (with explicit defaults) advances cleanly to page 2 and terminates.
+	p2 := mustPostOK(t, env, cookie, csrf, "/api/read", map[string]any{
+		"kind": "source_catalog",
+		"query": map[string]any{
+			"selection":          map[string]any{"kind": "all"},
+			"session_id":         nil,
+			"source_instance_id": nil,
+			"unassigned_only":    false,
+			"include_subagents":  false,
+			"imported_only":      false,
+		},
+		"after": cur, "expected_frontier": p1["frontier"], "limit": 1,
+	})
+	if p2["count"] != float64(1) || p2["next_cursor"] != nil ||
+		!strings.Contains(p2["html"].(string), "sess-qswap-2") {
+		t.Fatalf("source_catalog valid page 2 mismatch: count=%v next=%v html=%s",
+			p2["count"], p2["next_cursor"], p2["html"])
+	}
+}
