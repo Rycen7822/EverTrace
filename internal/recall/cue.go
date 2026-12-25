@@ -141,7 +141,7 @@ func (s *Service) Authorize(ctx context.Context, req CueAuthorizeRequest) (CueAu
 	}
 
 	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		contexts, err := LoadCurrentContexts(tx.ReadTx, MaxPublishedCues)
+		contexts, err := LoadContextsForSessionNeeds(tx.ReadTx, claim.SessionID, claim.ExecutionLaneID)
 		if err != nil {
 			return err
 		}
@@ -209,7 +209,7 @@ func (s *Service) RecordOutcome(ctx context.Context, req CueOutcomeRequest) (Cue
 			return ErrStore
 		}
 
-		contexts, err := LoadCurrentContexts(tx.ReadTx, MaxPublishedCues)
+		contexts, err := LoadContextsForSessionNeeds(tx.ReadTx, claim.SessionID, claim.ExecutionLaneID)
 		if err != nil {
 			return err
 		}

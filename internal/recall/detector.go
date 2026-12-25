@@ -343,7 +343,7 @@ func (w *Worker) ProcessBatch(ctx context.Context, abandonClaims bool) error {
 		var actions []LedgerAction
 
 		err := w.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			contexts, err := LoadCurrentContexts(rx, MaxPublishedCues)
+			contexts, err := loadCurrentContexts(rx, 0)
 			if err != nil {
 				return err
 			}
@@ -497,7 +497,7 @@ func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
 		if manifest == "" {
 			return ErrStoreCorrupt
 		}
-		contexts, err := LoadCurrentContexts(rx, MaxPublishedCues)
+		contexts, err := loadCurrentContexts(rx, 0)
 		if err != nil {
 			return err
 		}
@@ -513,7 +513,15 @@ func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
 			return err
 		}
 
+		var reusableCues []hostwire.RecallCueSnapshot
+		var freshCues []hostwire.RecallCueSnapshot
+		priorCount := len(w.runtime.RecallCues)
+
 		for _, cur := range contexts {
+			if len(reusableCues) >= MaxPublishedCues ||
+				(priorCount == 0 && len(freshCues) >= MaxPublishedCues) {
+				break
+			}
 			if cur.Episode.RepositoryInstanceID != nil {
 				if _, isBlocked := blocked[*cur.Episode.RepositoryInstanceID]; isBlocked {
 					continue
@@ -551,7 +559,12 @@ func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
 					}
 				}
 				if reusable != nil {
-					cues = append(cues, *reusable)
+					if len(reusableCues) < MaxPublishedCues {
+						reusableCues = append(reusableCues, *reusable)
+					}
+					continue
+				}
+				if len(freshCues) >= MaxPublishedCues {
 					continue
 				}
 
@@ -573,8 +586,15 @@ func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
 				if !cue.Validate() {
 					return ErrStoreCorrupt
 				}
-				cues = append(cues, cue)
+				freshCues = append(freshCues, cue)
 			}
+		}
+		cues = append(cues, reusableCues...)
+		if rem := MaxPublishedCues - len(cues); rem > 0 {
+			if len(freshCues) > rem {
+				freshCues = freshCues[:rem]
+			}
+			cues = append(cues, freshCues...)
 		}
 		return nil
 	})

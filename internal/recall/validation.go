@@ -11,6 +11,7 @@ import (
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 // DetectionAnchor uniquely identifies an active host execution boundary.
@@ -352,25 +353,211 @@ func RevalidateNeedForDelivery(
 	if err != nil {
 		return NeedValidity{}, err
 	}
-	contexts, err := LoadCurrentContexts(r, 64)
+	cur, ok, err := LoadContextForNeed(r, need)
 	if err != nil {
 		return NeedValidity{}, err
 	}
-	for _, cur := range contexts {
-		if cur.Lane.HostSessionID == need.SessionID &&
-			cur.Lane.ExecutionLaneID == need.ExecutionLaneID &&
-			cur.Episode.RevisionID == need.EpisodeRevisionID {
-			val, err := CurrentNeedValidity(cur, need, index, nowUS)
+	if !ok {
+		return NeedValidity{Kind: ValidityTerminal, TerminalState: model.RecallObligationSuperseded}, nil
+	}
+	val, err := CurrentNeedValidity(cur, need, index, nowUS)
+	if err != nil {
+		return NeedValidity{}, err
+	}
+	if val.Kind == ValidityValid && !index.SourcesCurrentlyReadable(ctx, r, need, checker, nowUS) {
+		return NeedValidity{Kind: ValidityUnavailable}, nil
+	}
+	return val, nil
+}
+
+// LoadContextForNeed loads the exact current open execution context for a
+// RecallNeed by indexed (session_id, execution_lane_id, episode_revision_id)
+// lookup with no global top-N truncation.
+func LoadContextForNeed(r *store.ReadTx, need model.RecallNeed) (CurrentContext, bool, error) {
+	return LoadContextForSession(r, need.SessionID, need.ExecutionLaneID, need.EpisodeRevisionID)
+}
+
+// LoadContextForSession loads the exact current open execution context for
+// (sessionID, laneID, episodeRevID) directly from SQLite by indexed keys
+// without scanning or truncating global top-N episodes.
+func LoadContextForSession(
+	r *store.ReadTx,
+	sessionID string,
+	laneID model.ExecutionLaneID,
+	episodeRevID model.RevisionID,
+) (CurrentContext, bool, error) {
+	if r == nil {
+		return CurrentContext{}, false, ErrInvalidInput
+	}
+	if sessionID == "" || laneID == "" || episodeRevID == "" {
+		return CurrentContext{}, false, nil
+	}
+	frontier, err := readStoreFrontier(r)
+	if err != nil {
+		return CurrentContext{}, false, err
+	}
+	lane, ok, err := loadActiveLaneByID(r, laneID)
+	if err != nil || !ok || lane.HostSessionID != sessionID {
+		return CurrentContext{}, false, err
+	}
+	ep, ok, err := loadOpenCurrentEpisodeByRevision(r, episodeRevID)
+	if err != nil || !ok {
+		return CurrentContext{}, false, err
+	}
+	cur, ok, err := buildContextForEpisodeAndLane(r, frontier, ep, lane)
+	if err != nil || !ok {
+		return CurrentContext{}, false, err
+	}
+	sessionNeeds, err := loadActiveNeedsForSessionLane(r, sessionID, laneID)
+	if err != nil {
+		return CurrentContext{}, false, err
+	}
+	for _, sn := range sessionNeeds {
+		if sn.episodeID != "" && sn.episodeID == ep.EpisodeID {
+			cur.Needs = append(cur.Needs, sn.need)
+			continue
+		}
+		if sn.need.TaskID != ep.TaskID || sn.need.WorkstreamID != ep.WorkstreamID {
+			continue
+		}
+		if sn.episodeID != "" {
+			_, otherOpen, err := loadOpenCurrentEpisodeByID(r, sn.episodeID)
 			if err != nil {
-				return NeedValidity{}, err
+				return CurrentContext{}, false, err
 			}
-			if val.Kind == ValidityValid && !index.SourcesCurrentlyReadable(ctx, r, need, checker, nowUS) {
-				return NeedValidity{Kind: ValidityUnavailable}, nil
+			if otherOpen {
+				continue
 			}
-			return val, nil
+		}
+		cur.Needs = append(cur.Needs, sn.need)
+	}
+	lastAttempts, err := loadLastPresentationAttemptsForNeeds(r, cur.Needs)
+	if err != nil {
+		return CurrentContext{}, false, err
+	}
+	cur.LastPresentationAttempts = lastAttempts
+	return cur, true, nil
+}
+
+// LoadContextsForSessionNeeds loads all current open execution contexts for a
+// specific (session_id, execution_lane_id) that own active recall_needs, using
+// targeted SQLite lookups with no global top-N episode truncation.
+func LoadContextsForSessionNeeds(
+	r *store.ReadTx,
+	sessionID string,
+	laneID model.ExecutionLaneID,
+) ([]CurrentContext, error) {
+	if r == nil {
+		return nil, ErrInvalidInput
+	}
+	if sessionID == "" || laneID == "" {
+		return nil, nil
+	}
+	frontier, err := readStoreFrontier(r)
+	if err != nil {
+		return nil, err
+	}
+	lane, ok, err := loadActiveLaneByID(r, laneID)
+	if err != nil || !ok || lane.HostSessionID != sessionID {
+		return nil, err
+	}
+	sessionNeeds, err := loadActiveNeedsForSessionLane(r, sessionID, laneID)
+	if err != nil || len(sessionNeeds) == 0 {
+		return nil, err
+	}
+
+	byEpID := make(map[model.WorkEpisodeID]openEpisodeRow)
+	needsByEpID := make(map[model.WorkEpisodeID][]model.RecallNeed)
+	fallbackByAnchor := make(map[activeNeedAnchorKey][]model.RecallNeed)
+	var fallbackKeys []activeNeedAnchorKey
+	seenFallbackKey := make(map[activeNeedAnchorKey]struct{})
+
+	for _, sn := range sessionNeeds {
+		if sn.episodeID != "" {
+			if _, exists := byEpID[sn.episodeID]; exists {
+				needsByEpID[sn.episodeID] = append(needsByEpID[sn.episodeID], sn.need)
+				continue
+			}
+			epRow, open, err := loadOpenCurrentEpisodeByID(r, sn.episodeID)
+			if err != nil {
+				return nil, err
+			}
+			if open {
+				byEpID[epRow.ep.EpisodeID] = epRow
+				needsByEpID[epRow.ep.EpisodeID] = append(needsByEpID[epRow.ep.EpisodeID], sn.need)
+				continue
+			}
+		}
+		key := activeNeedAnchorKey{
+			TaskID:          sn.need.TaskID,
+			WorkstreamID:    sn.need.WorkstreamID,
+			SessionID:       sn.need.SessionID,
+			ExecutionLaneID: sn.need.ExecutionLaneID,
+		}
+		fallbackByAnchor[key] = append(fallbackByAnchor[key], sn.need)
+		if _, seen := seenFallbackKey[key]; !seen {
+			seenFallbackKey[key] = struct{}{}
+			fallbackKeys = append(fallbackKeys, key)
 		}
 	}
-	return NeedValidity{Kind: ValidityTerminal, TerminalState: model.RecallObligationSuperseded}, nil
+
+	for _, key := range fallbackKeys {
+		eps, err := loadOpenCurrentEpisodesByWorkstream(r, key.TaskID, key.WorkstreamID)
+		if err != nil {
+			return nil, err
+		}
+		for _, epRow := range eps {
+			if _, exists := byEpID[epRow.ep.EpisodeID]; !exists {
+				byEpID[epRow.ep.EpisodeID] = epRow
+			}
+		}
+	}
+
+	epEntries := make([]openEpisodeRow, 0, len(byEpID))
+	for _, row := range byEpID {
+		epEntries = append(epEntries, row)
+	}
+	slices.SortFunc(epEntries, func(a, b openEpisodeRow) int {
+		if c := cmp.Compare(b.updatedSeq, a.updatedSeq); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ep.RevisionID, b.ep.RevisionID)
+	})
+
+	allNeeds := make([]model.RecallNeed, 0, len(sessionNeeds))
+	for _, sn := range sessionNeeds {
+		allNeeds = append(allNeeds, sn.need)
+	}
+	lastAttempts, err := loadLastPresentationAttemptsForNeeds(r, allNeeds)
+	if err != nil {
+		return nil, err
+	}
+
+	contexts := make([]CurrentContext, 0, len(epEntries))
+	for _, entry := range epEntries {
+		cur, ok, err := buildContextForEpisodeAndLane(r, frontier, entry.ep, lane)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		epNeeds := slices.Clone(needsByEpID[entry.ep.EpisodeID])
+		anchorKey := activeNeedAnchorKey{
+			TaskID:          entry.ep.TaskID,
+			WorkstreamID:    entry.ep.WorkstreamID,
+			SessionID:       lane.HostSessionID,
+			ExecutionLaneID: lane.ExecutionLaneID,
+		}
+		if fb := fallbackByAnchor[anchorKey]; len(fb) > 0 {
+			epNeeds = append(epNeeds, fb...)
+			delete(fallbackByAnchor, anchorKey)
+		}
+		cur.Needs = epNeeds
+		cur.LastPresentationAttempts = lastAttempts
+		contexts = append(contexts, cur)
+	}
+	return contexts, nil
 }
 
 // LoadCurrentContexts loads active execution contexts directly from SQLite tables
@@ -382,6 +569,13 @@ func LoadCurrentContexts(r *store.ReadTx, limit int) ([]CurrentContext, error) {
 	}
 	if limit <= 0 {
 		limit = 32
+	}
+	return loadCurrentContexts(r, limit)
+}
+
+func loadCurrentContexts(r *store.ReadTx, limit int) ([]CurrentContext, error) {
+	if r == nil {
+		return nil, ErrInvalidInput
 	}
 	frontier, err := readStoreFrontier(r)
 	if err != nil {
@@ -508,11 +702,324 @@ func LoadCurrentContexts(r *store.ReadTx, limit int) ([]CurrentContext, error) {
 			Needs:                    epNeeds,
 			LastPresentationAttempts: lastAttempts,
 		})
-		if len(contexts) >= limit {
+		if limit > 0 && len(contexts) >= limit {
 			break
 		}
 	}
 	return contexts, nil
+}
+
+func buildContextForEpisodeAndLane(
+	r *store.ReadTx,
+	frontier int64,
+	ep model.WorkEpisode,
+	lane LaneRecord,
+) (CurrentContext, bool, error) {
+	if !slices.Contains(ep.ExecutionLaneIDs, lane.ExecutionLaneID) ||
+		!slices.Contains(ep.SessionIDs, lane.HostSessionID) {
+		return CurrentContext{}, false, nil
+	}
+	taskActive, err := isTaskActive(r, ep.TaskID)
+	if err != nil || !taskActive {
+		return CurrentContext{}, false, err
+	}
+	ws, wsOK, err := loadActiveWorkstreamByID(r, ep.WorkstreamID)
+	if err != nil || !wsOK || ws.TaskID != ep.TaskID {
+		return CurrentContext{}, false, err
+	}
+	if len(ws.ExecutionLaneIDs) > 0 && !slices.Contains(ws.ExecutionLaneIDs, lane.ExecutionLaneID) {
+		return CurrentContext{}, false, nil
+	}
+	latestCP, prevCP, cpOK, err := loadLatestCheckpointsForEpisode(r, ep)
+	if err != nil || !cpOK {
+		return CurrentContext{}, false, err
+	}
+	binding, bindOK, err := loadLatestResolvedBinding(r, ep, lane)
+	if err != nil || !bindOK {
+		return CurrentContext{}, false, err
+	}
+	return CurrentContext{
+		Frontier:                 frontier,
+		Lane:                     lane,
+		TaskID:                   ep.TaskID,
+		Workstream:               ws,
+		Episode:                  ep,
+		Checkpoint:               latestCP,
+		PreviousCheckpoint:       prevCP,
+		Binding:                  binding,
+		LastPresentationAttempts: make(map[model.RecallNeedID]model.PresentationAttemptID),
+	}, true, nil
+}
+
+func loadActiveLaneByID(r *store.ReadTx, laneID model.ExecutionLaneID) (LaneRecord, bool, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT lane_json FROM capture_lanes
+		WHERE execution_lane_id = ? AND status = 'active'
+	`)
+	if err != nil {
+		return LaneRecord{}, false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, laneID.String())
+	if !stmt.Step() {
+		return LaneRecord{}, false, stmt.Err()
+	}
+	var l LaneRecord
+	if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &l); err != nil {
+		return LaneRecord{}, false, ErrStoreCorrupt
+	}
+	if l.ExecutionLaneID != laneID {
+		return LaneRecord{}, false, nil
+	}
+	return l, true, nil
+}
+
+func isTaskActive(r *store.ReadTx, taskID model.TaskID) (bool, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT 1 FROM tasks
+		WHERE task_id = ? AND is_current = 1 AND lifecycle = 'active'
+		LIMIT 1
+	`)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, taskID.String())
+	if stmt.Step() {
+		return true, nil
+	}
+	return false, stmt.Err()
+}
+
+func decodeWorkstreamRow(stmt *sqlite3.Stmt) (WorkstreamRecord, error) {
+	wsID := model.WorkstreamID(stmt.ColumnText(0))
+	taskID := model.TaskID(stmt.ColumnText(1))
+	repoStr := scanNullText(stmt, 2)
+	wtStr := scanNullText(stmt, 3)
+	status := stmt.ColumnText(4)
+	raw := stmt.ColumnText(5)
+	var ws WorkstreamRecord
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &ws); err != nil {
+			return WorkstreamRecord{}, ErrStoreCorrupt
+		}
+	}
+	if ws.WorkstreamID == "" {
+		ws.WorkstreamID = wsID
+	}
+	if ws.TaskID == "" {
+		ws.TaskID = taskID
+	}
+	if ws.Status == "" {
+		ws.Status = status
+	}
+	if ws.RepositoryID == nil && repoStr != nil {
+		id := model.RepositoryID(*repoStr)
+		ws.RepositoryID = &id
+	}
+	if ws.WorktreeID == nil && wtStr != nil {
+		id := model.WorktreeID(*wtStr)
+		ws.WorktreeID = &id
+	}
+	return ws, nil
+}
+
+func loadActiveWorkstreamByID(r *store.ReadTx, wsID model.WorkstreamID) (WorkstreamRecord, bool, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT workstream_id, task_id, repository_id, worktree_id, status, payload_json
+		FROM workstreams
+		WHERE workstream_id = ? AND is_current = 1 AND status = 'active'
+	`)
+	if err != nil {
+		return WorkstreamRecord{}, false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, wsID.String())
+	if !stmt.Step() {
+		return WorkstreamRecord{}, false, stmt.Err()
+	}
+	ws, err := decodeWorkstreamRow(stmt)
+	if err != nil {
+		return WorkstreamRecord{}, false, err
+	}
+	if ws.WorkstreamID != wsID {
+		return WorkstreamRecord{}, false, nil
+	}
+	return ws, true, nil
+}
+
+type openEpisodeRow struct {
+	ep         model.WorkEpisode
+	updatedSeq int64
+}
+
+func loadOpenCurrentEpisodeByRevision(
+	r *store.ReadTx,
+	epRevID model.RevisionID,
+) (model.WorkEpisode, bool, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT payload_json FROM work_episodes
+		WHERE revision_id = ? AND is_current = 1 AND lifecycle_status = 'open'
+	`)
+	if err != nil {
+		return model.WorkEpisode{}, false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, epRevID.String())
+	if !stmt.Step() {
+		return model.WorkEpisode{}, false, stmt.Err()
+	}
+	var ep model.WorkEpisode
+	if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &ep); err != nil {
+		return model.WorkEpisode{}, false, ErrStoreCorrupt
+	}
+	if ep.RevisionID != epRevID {
+		return model.WorkEpisode{}, false, nil
+	}
+	return ep, true, nil
+}
+
+func loadOpenCurrentEpisodeByID(
+	r *store.ReadTx,
+	epID model.WorkEpisodeID,
+) (openEpisodeRow, bool, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT updated_seq, payload_json FROM work_episodes
+		WHERE episode_id = ? AND is_current = 1 AND lifecycle_status = 'open'
+	`)
+	if err != nil {
+		return openEpisodeRow{}, false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, epID.String())
+	if !stmt.Step() {
+		return openEpisodeRow{}, false, stmt.Err()
+	}
+	seq := stmt.ColumnInt64(0)
+	var ep model.WorkEpisode
+	if err := json.Unmarshal([]byte(stmt.ColumnText(1)), &ep); err != nil {
+		return openEpisodeRow{}, false, ErrStoreCorrupt
+	}
+	if ep.EpisodeID != epID {
+		return openEpisodeRow{}, false, nil
+	}
+	return openEpisodeRow{ep: ep, updatedSeq: seq}, true, nil
+}
+
+func loadOpenCurrentEpisodesByWorkstream(
+	r *store.ReadTx,
+	taskID model.TaskID,
+	wsID model.WorkstreamID,
+) ([]openEpisodeRow, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT updated_seq, payload_json FROM work_episodes
+		WHERE is_current = 1 AND lifecycle_status = 'open'
+		  AND task_id = ? AND workstream_id = ?
+		ORDER BY updated_seq DESC, revision_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, taskID.String())
+	stmt.BindText(2, wsID.String())
+	var out []openEpisodeRow
+	for stmt.Step() {
+		seq := stmt.ColumnInt64(0)
+		var ep model.WorkEpisode
+		if err := json.Unmarshal([]byte(stmt.ColumnText(1)), &ep); err != nil {
+			return nil, ErrStoreCorrupt
+		}
+		out = append(out, openEpisodeRow{ep: ep, updatedSeq: seq})
+	}
+	return out, stmt.Err()
+}
+
+type activeSessionNeed struct {
+	episodeID model.WorkEpisodeID
+	need      model.RecallNeed
+}
+
+func loadActiveNeedsForSessionLane(
+	r *store.ReadTx,
+	sessionID string,
+	laneID model.ExecutionLaneID,
+) ([]activeSessionNeed, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT we.episode_id, rn.payload_json
+		FROM recall_needs rn
+		LEFT JOIN work_episodes we ON we.revision_id = rn.episode_revision_id
+		WHERE rn.obligation_state = 'active'
+		  AND rn.session_id = ?
+		  AND rn.execution_lane_id = ?
+		ORDER BY rn.updated_seq ASC, rn.recall_need_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, sessionID)
+	stmt.BindText(2, laneID.String())
+	var out []activeSessionNeed
+	for stmt.Step() {
+		epIDStr := scanNullText(stmt, 0)
+		var n model.RecallNeed
+		if err := json.Unmarshal([]byte(stmt.ColumnText(1)), &n); err != nil {
+			return nil, ErrStoreCorrupt
+		}
+		if n.SessionID != sessionID || n.ExecutionLaneID != laneID {
+			continue
+		}
+		var epID model.WorkEpisodeID
+		if epIDStr != nil {
+			epID = model.WorkEpisodeID(*epIDStr)
+		}
+		out = append(out, activeSessionNeed{episodeID: epID, need: n})
+	}
+	return out, stmt.Err()
+}
+
+func loadLastPresentationAttemptsForNeeds(
+	r *store.ReadTx,
+	needs []model.RecallNeed,
+) (map[model.RecallNeedID]model.PresentationAttemptID, error) {
+	out := make(map[model.RecallNeedID]model.PresentationAttemptID)
+	if len(needs) == 0 {
+		return out, nil
+	}
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT payload_json
+		FROM recall_ledger_events
+		WHERE recall_need_id = ? AND event_kind = 'presentation_attempt'
+		ORDER BY event_seq DESC
+		LIMIT 1
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+
+	seen := make(map[model.RecallNeedID]struct{}, len(needs))
+	for _, n := range needs {
+		if _, ok := seen[n.RecallNeedID]; ok {
+			continue
+		}
+		seen[n.RecallNeedID] = struct{}{}
+		stmt.Reset()
+		stmt.BindText(1, n.RecallNeedID.String())
+		if !stmt.Step() {
+			if err := stmt.Err(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		var ev PresentationAttemptEvent
+		if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &ev); err != nil {
+			return nil, ErrStoreCorrupt
+		}
+		out[ev.RecallNeedID] = ev.PresentationAttemptID
+	}
+	return out, nil
 }
 
 func loadActiveLanes(r *store.ReadTx) (map[model.ExecutionLaneID]LaneRecord, error) {
@@ -556,34 +1063,9 @@ func loadActiveWorkstreams(r *store.ReadTx) (map[model.WorkstreamID]WorkstreamRe
 	defer stmt.Close()
 	out := make(map[model.WorkstreamID]WorkstreamRecord)
 	for stmt.Step() {
-		wsID := model.WorkstreamID(stmt.ColumnText(0))
-		taskID := model.TaskID(stmt.ColumnText(1))
-		repoStr := scanNullText(stmt, 2)
-		wtStr := scanNullText(stmt, 3)
-		status := stmt.ColumnText(4)
-		raw := stmt.ColumnText(5)
-		var ws WorkstreamRecord
-		if raw != "" {
-			if err := json.Unmarshal([]byte(raw), &ws); err != nil {
-				return nil, ErrStoreCorrupt
-			}
-		}
-		if ws.WorkstreamID == "" {
-			ws.WorkstreamID = wsID
-		}
-		if ws.TaskID == "" {
-			ws.TaskID = taskID
-		}
-		if ws.Status == "" {
-			ws.Status = status
-		}
-		if ws.RepositoryID == nil && repoStr != nil {
-			id := model.RepositoryID(*repoStr)
-			ws.RepositoryID = &id
-		}
-		if ws.WorktreeID == nil && wtStr != nil {
-			id := model.WorktreeID(*wtStr)
-			ws.WorktreeID = &id
+		ws, err := decodeWorkstreamRow(stmt)
+		if err != nil {
+			return nil, err
 		}
 		out[ws.WorkstreamID] = ws
 	}
