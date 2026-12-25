@@ -2,6 +2,7 @@ package governance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -1323,25 +1324,10 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		return nil, err
 	}
 
-	repoGlobalDepCnt := countQ(`
-		SELECT COUNT(DISTINCT rev_id) FROM (
-			SELECT a.revision_id AS rev_id
-			FROM atoms a
-			JOIN relations rel ON rel.source_id = a.revision_id AND rel.relation_kind = 'atom_from_source_observation'
-			JOIN source_records sr ON sr.source_observation_id = rel.target_id
-			WHERE a.scope_kind = 'global'
-			  AND a.is_current = 1
-			  AND sr.repository_id = ?
-			UNION
-			SELECT a.revision_id AS rev_id
-			FROM atoms a
-			JOIN relations rel ON rel.source_id = a.revision_id AND rel.relation_kind = 'atom_derived_from'
-			JOIN atoms ra ON (ra.revision_id = rel.target_id OR ra.atom_id = rel.target_id)
-			WHERE a.scope_kind = 'global'
-			  AND a.is_current = 1
-			  AND ra.repository_id = ?
-		)
-	`, repoStr, repoStr)
+	repoGlobalDepCnt, err := maintCountRepoDerivedGlobalDeps(conn, repoStr)
+	if err != nil {
+		return nil, err
+	}
 	crossScopeCnt := countQ(`
 		SELECT COUNT(DISTINCT w1.task_id)
 		FROM workstreams w1
@@ -1392,6 +1378,731 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		PermitsPending:     len(blockers) == 0,
 		CurrentRevisionRef: &actualRevRef,
 	}, nil
+}
+
+type maintClosureEntityKind uint8
+
+const (
+	maintEntityAtom maintClosureEntityKind = iota + 1
+	maintEntityProcedure
+	maintEntityCoreMembership
+	maintEntitySupportContract
+)
+
+type maintClosureEntity struct {
+	kind maintClosureEntityKind
+	id   string
+}
+
+type maintScopeInfo struct {
+	kind   string
+	repoID string
+	wtID   string
+	taskID string
+}
+
+func (s maintScopeInfo) isLocalToRepo(repoStr string, repoWorktrees, repoTasks map[string]struct{}) bool {
+	switch s.kind {
+	case "repository":
+		return s.repoID == repoStr
+	case "worktree":
+		if s.repoID == repoStr {
+			return true
+		}
+		_, ok := repoWorktrees[s.wtID]
+		return s.wtID != "" && ok
+	case "task":
+		_, ok := repoTasks[s.taskID]
+		return s.taskID != "" && ok
+	default:
+		return false
+	}
+}
+
+type maintScopeJSON struct {
+	Kind         string `json:"kind"`
+	RepositoryID string `json:"repository_instance_id"`
+	WorktreeID   string `json:"worktree_instance_id"`
+	TaskID       string `json:"task_id"`
+}
+
+func (s maintScopeJSON) toScopeInfo() maintScopeInfo {
+	return maintScopeInfo{
+		kind:   s.Kind,
+		repoID: s.RepositoryID,
+		wtID:   s.WorktreeID,
+		taskID: s.TaskID,
+	}
+}
+
+type maintCoreScopeJSON struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+}
+
+func (s maintCoreScopeJSON) toScopeInfo() maintScopeInfo {
+	return maintScopeInfo{
+		kind:   s.Kind,
+		repoID: s.ID,
+	}
+}
+
+type maintAtomPayloadRefs struct {
+	ParentRevisionID *string `json:"parent_revision_id"`
+	Value            struct {
+		CriticalRevisionRefs []string `json:"critical_revision_refs"`
+	} `json:"value"`
+	SourceObservationRefs   []string `json:"source_observation_refs"`
+	EvidenceRefs            []string `json:"evidence_refs"`
+	SupersedesRevisionRefs  []string `json:"supersedes_revision_refs"`
+	SupportsRevisionRefs    []string `json:"supports_revision_refs"`
+	ContradictsRevisionRefs []string `json:"contradicts_revision_refs"`
+}
+
+type maintProcPayloadRefs struct {
+	ParentRevisionID *string `json:"parent_revision_id"`
+	Draft            struct {
+		EvidenceRefs        []string `json:"evidence_refs"`
+		SupportRevisionRefs []string `json:"support_revision_refs"`
+	} `json:"draft"`
+	EvidenceRefs        []string `json:"evidence_refs"`
+	SupportRevisionRefs []string `json:"support_revision_refs"`
+}
+
+type maintCorePayloadRefs struct {
+	AtomRevisionID                 string   `json:"atom_revision_id"`
+	SupportContractRef             string   `json:"support_contract_ref"`
+	AuthorizationRevisionRefs      []string `json:"authorization_revision_refs"`
+	SupersedesMembershipRevisionID *string  `json:"supersedes_membership_revision_id"`
+	CreatedByAcceptanceRef         string   `json:"created_by_acceptance_ref"`
+}
+
+type maintSupportContractPayloadRefs struct {
+	SuccessorRef              string   `json:"successor_revision_or_membership_ref"`
+	SupportRevisionRefs       []string `json:"support_revision_refs"`
+	AuthorizationRevisionRefs []string `json:"authorization_revision_refs"`
+	DependencyRefs            []string `json:"dependency_refs"`
+}
+
+type maintProposalJSON struct {
+	TargetID *struct {
+		Kind string `json:"kind"`
+		ID   string `json:"id"`
+	} `json:"target_id"`
+	BaseRevisionID   *string  `json:"base_revision_id"`
+	EvidenceRefs     []string `json:"evidence_refs"`
+	SourceCohortRefs []string `json:"source_cohort_refs"`
+	Payload          struct {
+		Kind  string          `json:"kind"`
+		Value json.RawMessage `json:"value"`
+	} `json:"payload"`
+}
+
+type maintAtomDraftJSON struct {
+	Scope maintScopeJSON `json:"scope"`
+	Value struct {
+		CriticalRevisionRefs []string `json:"critical_revision_refs"`
+	} `json:"value"`
+	SourceObservationRefs   []string `json:"source_observation_refs"`
+	EvidenceRefs            []string `json:"evidence_refs"`
+	SupersedesRevisionRefs  []string `json:"supersedes_revision_refs"`
+	SupportsRevisionRefs    []string `json:"supports_revision_refs"`
+	ContradictsRevisionRefs []string `json:"contradicts_revision_refs"`
+}
+
+type maintAtomProposalValueJSON struct {
+	Operation          string               `json:"operation"`
+	Draft              *maintAtomDraftJSON  `json:"draft"`
+	MergedRevisionRefs []string             `json:"merged_revision_refs"`
+	Drafts             []maintAtomDraftJSON `json:"drafts"`
+}
+
+type maintProcDraftJSON struct {
+	Scope               maintScopeJSON `json:"scope"`
+	EvidenceRefs        []string       `json:"evidence_refs"`
+	SupportRevisionRefs []string       `json:"support_revision_refs"`
+}
+
+type maintProcProposalValueJSON struct {
+	Operation          string              `json:"operation"`
+	Draft              *maintProcDraftJSON `json:"draft"`
+	MergedRevisionRefs []string            `json:"merged_revision_refs"`
+}
+
+type maintCoreProposalValueJSON struct {
+	Action                    string             `json:"action"`
+	AtomRevisionID            string             `json:"atom_revision_id"`
+	CurrentAtomRevisionID     string             `json:"current_atom_revision_id"`
+	ReplacementAtomRevisionID string             `json:"replacement_atom_revision_id"`
+	LeftAtomRevisionID        string             `json:"left_atom_revision_id"`
+	RightAtomRevisionID       string             `json:"right_atom_revision_id"`
+	ScopeIdentity             maintCoreScopeJSON `json:"scope_identity"`
+}
+
+// maintCountRepoDerivedGlobalDeps computes the count of Global (non-repo-local)
+// atoms, procedures, core memberships, support contracts, and open/deferred
+// proposals that depend on target repository repoStr's closure (matching Rust
+// projections.rs extend_repository_semantic_closure + proposal_references_repository_closure
+// + proposal_targets_outside_repository).
+func maintCountRepoDerivedGlobalDeps(conn *sqlite3.Conn, repoStr string) (uint32, error) {
+	// 1. Collect direct repository scope identities and artifact references.
+	repoWorktrees := make(map[string]struct{})
+	if err := govForEachRow(conn, `SELECT DISTINCT worktree_id FROM worktrees WHERE repository_id = ?`, func(stmt *sqlite3.Stmt) error {
+		if id := stmt.ColumnText(0); id != "" {
+			repoWorktrees[id] = struct{}{}
+		}
+		return nil
+	}, repoStr); err != nil {
+		return 0, err
+	}
+
+	repoTasks := make(map[string]struct{})
+	if err := govForEachRow(conn, `
+		SELECT DISTINCT task_id FROM workstreams WHERE repository_id = ?
+		UNION SELECT DISTINCT task_id FROM work_episodes WHERE repository_id = ?
+		UNION SELECT DISTINCT task_id FROM work_attempts WHERE repository_id = ?
+		UNION SELECT DISTINCT task_id FROM atoms WHERE repository_id = ? AND task_id IS NOT NULL
+	`, func(stmt *sqlite3.Stmt) error {
+		if id := stmt.ColumnText(0); id != "" {
+			repoTasks[id] = struct{}{}
+		}
+		return nil
+	}, repoStr, repoStr, repoStr, repoStr); err != nil {
+		return 0, err
+	}
+
+	repoRefSet := make(map[string]struct{})
+	addRepoRef := func(ref string) {
+		if ref != "" {
+			repoRefSet[ref] = struct{}{}
+		}
+	}
+
+	if err := govForEachRow(conn, `
+		SELECT source_observation_id, source_receipt_id
+		FROM source_records
+		WHERE repository_id = ?
+		   OR (worktree_id IS NOT NULL AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
+		   OR source_instance_id IN (
+		       SELECT source_instance_id FROM sessions
+		       WHERE source_instance_id IS NOT NULL
+		         AND (resolved_repository_id = ? OR prospective_repository_id = ?)
+		   )
+	`, func(stmt *sqlite3.Stmt) error {
+		addRepoRef(stmt.ColumnText(0))
+		addRepoRef(stmt.ColumnText(1))
+		return nil
+	}, repoStr, repoStr, repoStr, repoStr); err != nil {
+		return 0, err
+	}
+
+	if err := govForEachRow(conn, `
+		SELECT episode_id, revision_id
+		FROM work_episodes
+		WHERE repository_id = ?
+		   OR workstream_id IN (SELECT workstream_id FROM workstreams WHERE repository_id = ?)
+	`, func(stmt *sqlite3.Stmt) error {
+		addRepoRef(stmt.ColumnText(0))
+		addRepoRef(stmt.ColumnText(1))
+		return nil
+	}, repoStr, repoStr); err != nil {
+		return 0, err
+	}
+
+	if err := govForEachRow(conn, `
+		SELECT semantic_digest_id
+		FROM semantic_digests
+		WHERE repository_id = ?
+		   OR (episode_id IS NOT NULL AND episode_id IN (
+		       SELECT episode_id FROM work_episodes
+		       WHERE repository_id = ?
+		          OR workstream_id IN (SELECT workstream_id FROM workstreams WHERE repository_id = ?)
+		   ))
+	`, func(stmt *sqlite3.Stmt) error {
+		addRepoRef(stmt.ColumnText(0))
+		return nil
+	}, repoStr, repoStr, repoStr); err != nil {
+		return 0, err
+	}
+
+	if err := govForEachRow(conn, `SELECT job_id FROM capability_inventories WHERE repository_id = ?`, func(stmt *sqlite3.Stmt) error {
+		addRepoRef(stmt.ColumnText(0))
+		return nil
+	}, repoStr); err != nil {
+		return 0, err
+	}
+
+	// 2. Build reverse dependency graph across atoms, procedures, core_memberships,
+	// support_contracts, and typed relations.
+	entityIDs := make(map[maintClosureEntity][]string)
+	revToEntity := make(map[string]maintClosureEntity)
+	scTargetEntity := make(map[string]maintClosureEntity)
+	directEntities := make(map[maintClosureEntity]struct{})
+	reverseDeps := make(map[string][]maintClosureEntity)
+	atomScopeByRev := make(map[string]maintScopeInfo)
+	procScopeByRev := make(map[string]maintScopeInfo)
+	coreScopeByRev := make(map[string]maintScopeInfo)
+	extraRelTargets := make(map[string][]string)
+
+	var seeds []maintClosureEntity
+	seedSet := make(map[maintClosureEntity]struct{})
+	addSeed := func(ent maintClosureEntity) {
+		if _, ok := seedSet[ent]; !ok {
+			seedSet[ent] = struct{}{}
+			seeds = append(seeds, ent)
+		}
+	}
+	addDep := func(ent maintClosureEntity, dep string) {
+		if dep == "" {
+			return
+		}
+		if _, ok := repoRefSet[dep]; ok {
+			addSeed(ent)
+			return
+		}
+		reverseDeps[dep] = append(reverseDeps[dep], ent)
+	}
+	addDeps := func(ent maintClosureEntity, deps []string) {
+		for _, dep := range deps {
+			addDep(ent, dep)
+		}
+	}
+
+	// 2a. Atoms.
+	if err := govForEachRow(conn, `
+		SELECT revision_id, atom_id, COALESCE(parent_revision_id, ''), scope_kind,
+		       COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, ''),
+		       payload_json
+		FROM atoms
+	`, func(stmt *sqlite3.Stmt) error {
+		revID := stmt.ColumnText(0)
+		atomID := stmt.ColumnText(1)
+		parentRev := stmt.ColumnText(2)
+		scope := maintScopeInfo{
+			kind:   stmt.ColumnText(3),
+			repoID: stmt.ColumnText(4),
+			wtID:   stmt.ColumnText(5),
+			taskID: stmt.ColumnText(6),
+		}
+		raw := stmt.ColumnText(7)
+
+		ent := maintClosureEntity{kind: maintEntityAtom, id: atomID}
+		entityIDs[ent] = append(entityIDs[ent], revID, atomID)
+		revToEntity[revID] = ent
+		revToEntity[atomID] = ent
+		atomScopeByRev[revID] = scope
+		if scope.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
+			directEntities[ent] = struct{}{}
+			addSeed(ent)
+		}
+		addDep(ent, parentRev)
+
+		var parsed maintAtomPayloadRefs
+		if raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil {
+			if parsed.ParentRevisionID != nil {
+				addDep(ent, *parsed.ParentRevisionID)
+			}
+			addDeps(ent, parsed.Value.CriticalRevisionRefs)
+			addDeps(ent, parsed.SourceObservationRefs)
+			addDeps(ent, parsed.EvidenceRefs)
+			addDeps(ent, parsed.SupersedesRevisionRefs)
+			addDeps(ent, parsed.SupportsRevisionRefs)
+			addDeps(ent, parsed.ContradictsRevisionRefs)
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+
+	// 2b. Procedures.
+	if err := govForEachRow(conn, `
+		SELECT revision_id, procedure_id, scope_kind,
+		       COALESCE(repository_id, ''), COALESCE(worktree_id, ''), payload_json
+		FROM procedures
+	`, func(stmt *sqlite3.Stmt) error {
+		revID := stmt.ColumnText(0)
+		procID := stmt.ColumnText(1)
+		scope := maintScopeInfo{
+			kind:   stmt.ColumnText(2),
+			repoID: stmt.ColumnText(3),
+			wtID:   stmt.ColumnText(4),
+		}
+		raw := stmt.ColumnText(5)
+
+		ent := maintClosureEntity{kind: maintEntityProcedure, id: procID}
+		entityIDs[ent] = append(entityIDs[ent], revID, procID)
+		revToEntity[revID] = ent
+		revToEntity[procID] = ent
+		procScopeByRev[revID] = scope
+		if scope.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
+			directEntities[ent] = struct{}{}
+			addSeed(ent)
+		}
+
+		var parsed maintProcPayloadRefs
+		if raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil {
+			if parsed.ParentRevisionID != nil {
+				addDep(ent, *parsed.ParentRevisionID)
+			}
+			addDeps(ent, parsed.Draft.EvidenceRefs)
+			addDeps(ent, parsed.Draft.SupportRevisionRefs)
+			addDeps(ent, parsed.EvidenceRefs)
+			addDeps(ent, parsed.SupportRevisionRefs)
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+
+	// 2c. Core memberships.
+	if err := govForEachRow(conn, `
+		SELECT membership_revision_id, core_membership_id, scope_kind,
+		       COALESCE(repository_id, ''), atom_revision_id, support_contract_ref, payload_json
+		FROM core_memberships
+	`, func(stmt *sqlite3.Stmt) error {
+		revID := stmt.ColumnText(0)
+		coreID := stmt.ColumnText(1)
+		scope := maintScopeInfo{
+			kind:   stmt.ColumnText(2),
+			repoID: stmt.ColumnText(3),
+		}
+		atomRevID := stmt.ColumnText(4)
+		scRef := stmt.ColumnText(5)
+		raw := stmt.ColumnText(6)
+
+		ent := maintClosureEntity{kind: maintEntityCoreMembership, id: coreID}
+		entityIDs[ent] = append(entityIDs[ent], revID, coreID)
+		revToEntity[revID] = ent
+		revToEntity[coreID] = ent
+		coreScopeByRev[revID] = scope
+		if scope.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
+			directEntities[ent] = struct{}{}
+			addSeed(ent)
+		}
+		addDep(ent, atomRevID)
+		addDep(ent, scRef)
+
+		var parsed maintCorePayloadRefs
+		if raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil {
+			addDep(ent, parsed.AtomRevisionID)
+			addDep(ent, parsed.SupportContractRef)
+			addDeps(ent, parsed.AuthorizationRevisionRefs)
+			if parsed.SupersedesMembershipRevisionID != nil {
+				addDep(ent, *parsed.SupersedesMembershipRevisionID)
+			}
+			addDep(ent, parsed.CreatedByAcceptanceRef)
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+
+	// 2d. Support contracts: attach to owning Global atom/procedure/core_membership
+	// when resolved (avoiding double counting), or track standalone external contracts.
+	if err := govForEachRow(conn, `
+		SELECT support_contract_revision_id, successor_ref, contract_json
+		FROM support_contracts
+	`, func(stmt *sqlite3.Stmt) error {
+		scID := stmt.ColumnText(0)
+		succRef := stmt.ColumnText(1)
+		raw := stmt.ColumnText(2)
+
+		var parsed maintSupportContractPayloadRefs
+		if raw != "" {
+			_ = json.Unmarshal([]byte(raw), &parsed)
+		}
+		if succRef == "" {
+			succRef = parsed.SuccessorRef
+		}
+
+		var targetEnt maintClosureEntity
+		if owner, ok := revToEntity[succRef]; ok {
+			targetEnt = owner
+		} else {
+			targetEnt = maintClosureEntity{kind: maintEntitySupportContract, id: scID}
+		}
+		scTargetEntity[scID] = targetEnt
+		entityIDs[targetEnt] = append(entityIDs[targetEnt], scID)
+
+		addDeps(targetEnt, parsed.SupportRevisionRefs)
+		addDeps(targetEnt, parsed.AuthorizationRevisionRefs)
+		addDeps(targetEnt, parsed.DependencyRefs)
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+
+	// 2e. Typed relations graph (covers atom_from_source_observation, atom_derived_from,
+	// support_contract_supports_revision, support_contract_depends_on, etc.).
+	if err := govForEachRow(conn, `
+		SELECT relation_kind, source_id, target_id
+		FROM relations
+		WHERE relation_kind IN (
+			'atom_from_source_observation',
+			'atom_derived_from',
+			'atom_supersedes',
+			'atom_supports',
+			'atom_contradicts',
+			'procedure_from_source_observation',
+			'procedure_derived_from',
+			'support_contract_supports_revision',
+			'support_contract_depends_on'
+		)
+	`, func(stmt *sqlite3.Stmt) error {
+		srcID := stmt.ColumnText(1)
+		dstID := stmt.ColumnText(2)
+		if srcID == "" || dstID == "" {
+			return nil
+		}
+		if ent, ok := revToEntity[srcID]; ok {
+			addDep(ent, dstID)
+		} else if ent, ok := scTargetEntity[srcID]; ok {
+			addDep(ent, dstID)
+		} else {
+			extraRelTargets[srcID] = append(extraRelTargets[srcID], dstID)
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+
+	// 3. BFS transitive semantic closure from repo seeds.
+	closureIDs := make(map[string]struct{}, len(repoRefSet)+len(seeds)*2)
+	for ref := range repoRefSet {
+		closureIDs[ref] = struct{}{}
+	}
+	visited := make(map[maintClosureEntity]struct{}, len(seeds))
+	queue := append([]maintClosureEntity(nil), seeds...)
+	for len(queue) > 0 {
+		ent := queue[0]
+		queue = queue[1:]
+		if _, seen := visited[ent]; seen {
+			continue
+		}
+		visited[ent] = struct{}{}
+		for _, id := range entityIDs[ent] {
+			if id == "" {
+				continue
+			}
+			if _, exists := closureIDs[id]; !exists {
+				closureIDs[id] = struct{}{}
+				for _, dependent := range reverseDeps[id] {
+					if _, depSeen := visited[dependent]; !depSeen {
+						queue = append(queue, dependent)
+					}
+				}
+			}
+		}
+	}
+
+	var depCount uint32
+	for ent := range visited {
+		if _, isDirect := directEntities[ent]; !isDirect {
+			depCount++
+		}
+	}
+
+	// 4. Scan current open/deferred proposals (pending, validating, deferred) and
+	// count distinct proposals targeting Global / outside R1 that reference R1's closure.
+	hasClosureRef := func(ref string) bool {
+		if ref == "" {
+			return false
+		}
+		_, ok := closureIDs[ref]
+		return ok
+	}
+	hasAnyClosureRef := func(refs []string) bool {
+		for _, r := range refs {
+			if hasClosureRef(r) {
+				return true
+			}
+		}
+		return false
+	}
+
+	blockingProposals := make(map[string]struct{})
+	if err := govForEachRow(conn, `
+		SELECT proposal_id, proposal_revision_id, target_kind,
+		       COALESCE(target_id, ''), COALESCE(base_revision_id, ''),
+		       operation, COALESCE(scope_kind, ''), COALESCE(repository_id, ''),
+		       COALESCE(worktree_id, ''), COALESCE(task_id, ''), payload_json
+		FROM proposals
+		WHERE is_current = 1
+		  AND status IN ('pending', 'validating', 'deferred')
+	`, func(stmt *sqlite3.Stmt) error {
+		propID := stmt.ColumnText(0)
+		propRevID := stmt.ColumnText(1)
+		targetKind := stmt.ColumnText(2)
+		targetID := stmt.ColumnText(3)
+		baseRevID := stmt.ColumnText(4)
+		sqlScope := maintScopeInfo{
+			kind:   stmt.ColumnText(6),
+			repoID: stmt.ColumnText(7),
+			wtID:   stmt.ColumnText(8),
+			taskID: stmt.ColumnText(9),
+		}
+		raw := stmt.ColumnText(10)
+
+		var parsed maintProposalJSON
+		hasParsed := raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil
+		if hasParsed {
+			if targetID == "" && parsed.TargetID != nil {
+				targetID = parsed.TargetID.ID
+			}
+			if baseRevID == "" && parsed.BaseRevisionID != nil {
+				baseRevID = *parsed.BaseRevisionID
+			}
+		}
+
+		refsClosure := hasClosureRef(targetID) ||
+			hasClosureRef(baseRevID) ||
+			hasAnyClosureRef(extraRelTargets[propRevID]) ||
+			hasAnyClosureRef(extraRelTargets[propID])
+		if hasParsed && !refsClosure {
+			refsClosure = hasAnyClosureRef(parsed.EvidenceRefs) || hasAnyClosureRef(parsed.SourceCohortRefs)
+		}
+
+		targetsOutside := false
+		resolvedScope := false
+
+		if hasParsed && len(parsed.Payload.Value) > 0 {
+			pKind := parsed.Payload.Kind
+			if pKind == "" {
+				pKind = targetKind
+			}
+			switch pKind {
+			case "atom":
+				var val maintAtomProposalValueJSON
+				if json.Unmarshal(parsed.Payload.Value, &val) == nil {
+					if !refsClosure && hasAnyClosureRef(val.MergedRevisionRefs) {
+						refsClosure = true
+					}
+					checkAtomDraft := func(d *maintAtomDraftJSON) {
+						if d == nil {
+							return
+						}
+						sc := d.Scope.toScopeInfo()
+						if sc.kind != "" {
+							resolvedScope = true
+							if sc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
+								refsClosure = true
+							} else {
+								targetsOutside = true
+							}
+						}
+						if !refsClosure && (hasAnyClosureRef(d.SourceObservationRefs) ||
+							hasAnyClosureRef(d.EvidenceRefs) ||
+							hasAnyClosureRef(d.SupersedesRevisionRefs) ||
+							hasAnyClosureRef(d.SupportsRevisionRefs) ||
+							hasAnyClosureRef(d.ContradictsRevisionRefs) ||
+							hasAnyClosureRef(d.Value.CriticalRevisionRefs)) {
+							refsClosure = true
+						}
+					}
+					checkAtomDraft(val.Draft)
+					for i := range val.Drafts {
+						checkAtomDraft(&val.Drafts[i])
+					}
+					if !targetsOutside {
+						for _, mref := range val.MergedRevisionRefs {
+							if msc, ok := atomScopeByRev[mref]; ok && !msc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
+								targetsOutside = true
+								resolvedScope = true
+								break
+							}
+						}
+					}
+					if !resolvedScope && baseRevID != "" {
+						if bsc, ok := atomScopeByRev[baseRevID]; ok {
+							resolvedScope = true
+							targetsOutside = !bsc.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
+						}
+					}
+				}
+
+			case "procedure":
+				var val maintProcProposalValueJSON
+				if json.Unmarshal(parsed.Payload.Value, &val) == nil {
+					if !refsClosure && hasAnyClosureRef(val.MergedRevisionRefs) {
+						refsClosure = true
+					}
+					if val.Draft != nil {
+						sc := val.Draft.Scope.toScopeInfo()
+						if sc.kind != "" {
+							resolvedScope = true
+							if sc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
+								refsClosure = true
+							} else {
+								targetsOutside = true
+							}
+						}
+						if !refsClosure && (hasAnyClosureRef(val.Draft.EvidenceRefs) ||
+							hasAnyClosureRef(val.Draft.SupportRevisionRefs)) {
+							refsClosure = true
+						}
+					} else if baseRevID != "" {
+						if bsc, ok := procScopeByRev[baseRevID]; ok {
+							resolvedScope = true
+							targetsOutside = !bsc.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
+						}
+					}
+					if !targetsOutside {
+						for _, mref := range val.MergedRevisionRefs {
+							if msc, ok := procScopeByRev[mref]; ok && !msc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
+								targetsOutside = true
+								resolvedScope = true
+								break
+							}
+						}
+					}
+				}
+
+			case "core_membership":
+				var val maintCoreProposalValueJSON
+				if json.Unmarshal(parsed.Payload.Value, &val) == nil {
+					sc := val.ScopeIdentity.toScopeInfo()
+					if sc.kind != "" {
+						resolvedScope = true
+						if sc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
+							refsClosure = true
+						} else {
+							targetsOutside = true
+						}
+					}
+					if !refsClosure && (hasClosureRef(val.AtomRevisionID) ||
+						hasClosureRef(val.CurrentAtomRevisionID) ||
+						hasClosureRef(val.ReplacementAtomRevisionID) ||
+						hasClosureRef(val.LeftAtomRevisionID) ||
+						hasClosureRef(val.RightAtomRevisionID)) {
+						refsClosure = true
+					}
+				}
+			}
+		}
+
+		if !resolvedScope {
+			if sqlScope.kind != "" {
+				targetsOutside = !sqlScope.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
+			} else if baseRevID != "" {
+				if bsc, ok := atomScopeByRev[baseRevID]; ok {
+					targetsOutside = !bsc.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
+				} else if bsc, ok := procScopeByRev[baseRevID]; ok {
+					targetsOutside = !bsc.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
+				} else if bsc, ok := coreScopeByRev[baseRevID]; ok {
+					targetsOutside = !bsc.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
+				}
+			}
+		}
+
+		if refsClosure && targetsOutside {
+			blockingProposals[propID] = struct{}{}
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+
+	return depCount + uint32(len(blockingProposals)), nil
 }
 
 func maintCASBlobSize(dataDir, casRef string) (uint64, bool) {
