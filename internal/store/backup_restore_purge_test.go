@@ -3,12 +3,18 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/vector"
 	"github.com/ncruces/go-sqlite3"
@@ -674,5 +680,200 @@ func TestOfflineRestoreImportsLiveTombstonesNoResurrection(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("post-restore assertions failed: %v", err)
+	}
+}
+
+func TestBackupExcludesAtomicDotTempFilesAndVerifyRejectsManifestEntry(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	dataDir := filepath.Join(parent, "data")
+
+	s, err := Open(dataDir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+		_, err := tx.UpsertSearchDoc(SearchDoc{
+			DocID:                "doc:dot-tmp-1",
+			RowVariant:           "object",
+			InstructionAuthority: "none",
+			Text:                 "dot-temp exclusion test",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed doc: %v", err)
+	}
+
+	runtimeDir := filepath.Join(dataDir, "runtime")
+	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
+		t.Fatalf("mkdir runtime: %v", err)
+	}
+
+	liveSnap := []byte(`{"recall_cues":[{"session_id":"live-cue"}]}`)
+	sanitizedSnap := []byte(`{"recall_cues":[]}`)
+	if err := os.WriteFile(filepath.Join(dataDir, RuntimeSnapshotRelPath), liveSnap, 0o600); err != nil {
+		t.Fatalf("write live snapshot: %v", err)
+	}
+	quotaRel := "runtime/interactive_llm_daily_usage.json"
+	quotaBody := []byte(`{"date":"2026-12-26","used":3}`)
+	if err := os.WriteFile(filepath.Join(dataDir, filepath.FromSlash(quotaRel)), quotaBody, 0o600); err != nil {
+		t.Fatalf("write live quota file: %v", err)
+	}
+
+	orphanSnapTmpRel := "runtime/.runtime-snapshot-99999-0.tmp"
+	orphanQuotaTmpRel := "runtime/.interactive_llm_daily_usage.json.01968abe-0000-7000-8000-000000000001.tmp"
+	orphanCfgTmpRel := ".config-restore-01968abe-0000-7000-8000-000000000002.tmp"
+	orphanFiles := map[string][]byte{
+		orphanSnapTmpRel:  []byte(`{"recall_cues":[{"session_id":"unsanitized-orphan-leak"}]}`),
+		orphanQuotaTmpRel: []byte(`{"date":"2026-12-26","used":7}`),
+		orphanCfgTmpRel:   []byte("config_version = 1\n# orphan staging\n"),
+	}
+	for rel, content := range orphanFiles {
+		p := filepath.Join(dataDir, filepath.FromSlash(rel))
+		if err := os.WriteFile(p, content, 0o600); err != nil {
+			t.Fatalf("write orphan %s: %v", rel, err)
+		}
+	}
+
+	// Exercise concurrent creation and unlinking of atomic dot-temp files in
+	// runtime/ while QuiesceForBackup scans and copies dataDir.
+	var stopChurn atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stopChurn.Load(); i++ {
+			p := filepath.Join(runtimeDir, fmt.Sprintf(".runtime-snapshot-churn-%d.tmp", i%4))
+			_ = os.WriteFile(p, []byte(`{"recall_cues":[{"session_id":"churn"}]}`), 0o600)
+			_ = os.Remove(p)
+		}
+	}()
+
+	res, err := s.QuiesceForBackup(ctx, BackupOptions{
+		JobID: "bk-dot-tmp-1",
+		SanitizeRuntimeSnapshot: func([]byte) ([]byte, error) {
+			return sanitizedSnap, nil
+		},
+		ValidateRuntimeSnapshot: func(raw []byte) error {
+			if !bytes.Equal(raw, sanitizedSnap) {
+				return errors.New("expected sanitized snapshot bytes")
+			}
+			return nil
+		},
+	})
+	stopChurn.Store(true)
+	wg.Wait()
+	if err != nil {
+		t.Fatalf("QuiesceForBackup with orphan & churning dot-temp files: %v", err)
+	}
+
+	// Manifest must NOT contain any .*.tmp path, and none may exist in backup dir.
+	sawRuntimeSnap := false
+	sawQuotaFile := false
+	for _, entry := range res.Manifest.Files {
+		if entry.RelPath == RuntimeSnapshotRelPath {
+			sawRuntimeSnap = true
+		}
+		if entry.RelPath == quotaRel {
+			sawQuotaFile = true
+		}
+		if strings.HasSuffix(entry.RelPath, ".tmp") {
+			t.Fatalf("backup manifest unexpectedly archived temp file %q", entry.RelPath)
+		}
+	}
+	if !sawRuntimeSnap {
+		t.Fatalf("backup manifest missing %s", RuntimeSnapshotRelPath)
+	}
+	if !sawQuotaFile {
+		t.Fatalf("backup manifest missing %s", quotaRel)
+	}
+	for rel := range orphanFiles {
+		if _, err := os.Lstat(filepath.Join(res.BackupDir, filepath.FromSlash(rel))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("orphan temp file %q unexpectedly copied into backup dir (err=%v)", rel, err)
+		}
+	}
+
+	// RestoreOffline must not materialize any orphan dot-temp files in dataDir/runtime/.
+	extBackup := filepath.Join(parent, "ext-bk-dot-tmp-1")
+	if err := copyOptionalPrivateSubtree(res.BackupDir, extBackup); err != nil {
+		t.Fatalf("copy backup outside dataDir: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close src store: %v", err)
+	}
+
+	targetDir := filepath.Join(parent, "restored")
+	targetStore, err := Open(targetDir)
+	if err != nil {
+		t.Fatalf("Open target: %v", err)
+	}
+	if err := targetStore.Close(); err != nil {
+		t.Fatalf("close target: %v", err)
+	}
+	if _, err := RestoreOffline(ctx, RestoreOfflineOptions{
+		DataDir:   targetDir,
+		BackupDir: extBackup,
+		JobID:     "restore-dot-tmp-1",
+	}); err != nil {
+		t.Fatalf("RestoreOffline: %v", err)
+	}
+	for rel := range orphanFiles {
+		if _, err := os.Lstat(filepath.Join(targetDir, filepath.FromSlash(rel))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("restored dataDir unexpectedly contains orphan temp file %q (err=%v)", rel, err)
+		}
+	}
+	restoredSnap, err := os.ReadFile(filepath.Join(targetDir, RuntimeSnapshotRelPath))
+	if err != nil || !bytes.Equal(restoredSnap, sanitizedSnap) {
+		t.Fatalf("restored runtime snapshot = %q (err=%v), want sanitized %q", restoredSnap, err, sanitizedSnap)
+	}
+
+	// VerifyBackup must reject a tampered manifest containing runtime/.runtime-snapshot-1-0.tmp
+	// even when the file exists on disk with matching size and SHA-256.
+	tamperedDir := filepath.Join(parent, "tampered-manifest-dot-tmp")
+	if err := copyOptionalPrivateSubtree(extBackup, tamperedDir); err != nil {
+		t.Fatalf("copy backup for tamper test: %v", err)
+	}
+	tamperedRel := "runtime/.runtime-snapshot-1-0.tmp"
+	tamperedBody := []byte(`{"recall_cues":[{"session_id":"tampered-leak"}]}`)
+	if err := os.WriteFile(filepath.Join(tamperedDir, filepath.FromSlash(tamperedRel)), tamperedBody, 0o600); err != nil {
+		t.Fatalf("write tampered dot-tmp file: %v", err)
+	}
+	manifestPath := filepath.Join(tamperedDir, BackupManifestFileName)
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var tamperedManifest BackupManifest
+	if err := codec.UnmarshalStrict(rawManifest, &tamperedManifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	sum := sha256.Sum256(tamperedBody)
+	tamperedManifest.Files = append(tamperedManifest.Files, BackupFileEntry{
+		RelPath: tamperedRel,
+		Size:    int64(len(tamperedBody)),
+		SHA256:  hex.EncodeToString(sum[:]),
+	})
+	rewritten, err := codec.MarshalCanonical(tamperedManifest)
+	if err != nil {
+		t.Fatalf("marshal tampered manifest: %v", err)
+	}
+	if err := os.WriteFile(manifestPath, rewritten, 0o600); err != nil {
+		t.Fatalf("write tampered manifest: %v", err)
+	}
+	if _, err := VerifyBackup(tamperedDir, VerifyBackupOptions{}); !errors.Is(err, ErrBackupCorrupt) {
+		t.Fatalf("VerifyBackup(tampered manifest with %s) = %v, want ErrBackupCorrupt", tamperedRel, err)
+	}
+
+	// VerifyBackup must also reject an unlisted stray dot-temp file dropped in backup dir.
+	strayDir := filepath.Join(parent, "stray-dot-tmp")
+	if err := copyOptionalPrivateSubtree(extBackup, strayDir); err != nil {
+		t.Fatalf("copy backup for stray test: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(strayDir, filepath.FromSlash(tamperedRel)), tamperedBody, 0o600); err != nil {
+		t.Fatalf("write stray dot-tmp file: %v", err)
+	}
+	if _, err := VerifyBackup(strayDir, VerifyBackupOptions{}); !errors.Is(err, ErrBackupCorrupt) {
+		t.Fatalf("VerifyBackup(stray %s) = %v, want ErrBackupCorrupt", tamperedRel, err)
 	}
 }

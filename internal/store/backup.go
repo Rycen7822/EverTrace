@@ -90,8 +90,8 @@ func (s *Store) CreateBackup(ctx context.Context, opts BackupOptions) (*BackupRe
 //     ErrBackupWALBusy while keeping writer healthy and leaving zero staging dirs.
 //  4. Closes writer connection, verifies zero -wal/-shm sidecars, checks free
 //     space >= totalBytes + 65 MiB, stages files into backups/.staging-<job_id>/
-//     (excluding backups/, keys/, *.sock, -wal/-shm; sanitizing runtime snapshot;
-//     enforcing pre/post TOCTOU FileIdentity checks).
+//     (excluding backups/, keys/, .staging-*, .*.tmp, *.sock, -wal/-shm;
+//     sanitizing runtime snapshot; enforcing pre/post TOCTOU FileIdentity checks).
 //  5. Verifies the staged backup via VerifyBackup (`?immutable=1` + zero sidecars
 //     + FTS parity + SHA-256 tree), then atomically renames to backups/backup-<job_id>/
 //     and fsyncs backups/.
@@ -322,7 +322,8 @@ type VerifyBackupOptions struct {
 
 // VerifyBackup performs full immutable verification of a backup directory:
 //   - Rejects symlinks, `..`, duplicate paths, excluded paths (keys/, backups/,
-//     *.sock, -wal/-shm), missing files, and extra files/dirs not in manifest.json.
+//     .staging-*, .*.tmp, *.sock, -wal/-shm), missing files, and extra files/dirs
+//     not in manifest.json.
 //   - Re-hashes every regular file SHA-256 and verifies size matches manifest.json.
 //   - Opens store/evertrace.sqlite via `file:<url>?immutable=1`
 //     (OPEN_READONLY|OPEN_URI|OPEN_NOFOLLOW) and asserts ZERO -wal/-shm sidecars
@@ -551,6 +552,9 @@ func scanBackupSources(dataDir string) ([]backupSourceFile, int64, error) {
 		}
 		entries, err := os.ReadDir(abs)
 		if err != nil {
+			if rel != "" && (errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOENT)) {
+				return nil
+			}
 			return err
 		}
 		for _, de := range entries {
@@ -565,6 +569,9 @@ func scanBackupSources(dataDir string) ([]backupSourceFile, int64, error) {
 			childAbs := filepath.Join(abs, name)
 			var st unix.Stat_t
 			if err := unix.Lstat(childAbs, &st); err != nil {
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOENT) {
+					continue
+				}
 				return err
 			}
 			switch st.Mode & unix.S_IFMT {
@@ -689,9 +696,14 @@ func isExcludedBackupPath(rel string) bool {
 	if rel == "keys" || strings.HasPrefix(rel, "keys/") {
 		return true
 	}
+	for _, seg := range strings.Split(rel, "/") {
+		if strings.HasPrefix(seg, ".staging-") ||
+			(strings.HasPrefix(seg, ".") && strings.HasSuffix(seg, ".tmp")) {
+			return true
+		}
+	}
 	base := path.Base(rel)
-	if strings.HasPrefix(base, ".staging-") ||
-		strings.HasSuffix(base, ".sock") ||
+	if strings.HasSuffix(base, ".sock") ||
 		strings.HasSuffix(base, "-wal") ||
 		strings.HasSuffix(base, "-shm") {
 		return true
