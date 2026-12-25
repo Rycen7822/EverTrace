@@ -1,12 +1,12 @@
 package agy
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 
 	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/hostwire/pi"
 	"evertrace/internal/hostwire/shelllex"
 )
@@ -60,8 +60,8 @@ type PretoolPayload struct {
 // a snake_case NativeToolUse envelope (`tool_name`/`tool_input`), or a raw
 // `{"CommandLine": "..."}` object in a single JSON pass.
 func ParsePretoolPayload(payload string) (PretoolPayload, bool) {
-	obj, ok := parseJSONObjectExact([]byte(payload))
-	if !ok {
+	obj, err := jsonscan.DecodeExactJSONObject([]byte(payload))
+	if err != nil {
 		return PretoolPayload{}, false
 	}
 	var (
@@ -69,22 +69,22 @@ func ParsePretoolPayload(payload string) (PretoolPayload, bool) {
 		hasCwd bool
 	)
 	if rawCwd, exists := obj["cwd"]; exists {
-		if s, ok := decodeJSONStringExact(rawCwd); ok {
+		if s, ok := jsonscan.DecodeJSONStringExact(rawCwd); ok {
 			cwd = s
 			hasCwd = true
 		}
 	}
 
 	if rawToolCall, exists := obj["toolCall"]; exists {
-		tcObj, ok := parseJSONObjectExact(rawToolCall)
-		if !ok {
+		tcObj, err := jsonscan.DecodeExactJSONObject(rawToolCall)
+		if err != nil {
 			return PretoolPayload{}, false
 		}
 		rawName, exists := tcObj["name"]
 		if !exists {
 			return PretoolPayload{}, false
 		}
-		name, ok := decodeJSONStringExact(rawName)
+		name, ok := jsonscan.DecodeJSONStringExact(rawName)
 		if !ok {
 			return PretoolPayload{}, false
 		}
@@ -92,7 +92,7 @@ func ParsePretoolPayload(payload string) (PretoolPayload, bool) {
 	}
 
 	if rawName, exists := obj["tool_name"]; exists {
-		name, ok := decodeJSONStringExact(rawName)
+		name, ok := jsonscan.DecodeJSONStringExact(rawName)
 		if !ok {
 			return PretoolPayload{}, false
 		}
@@ -103,7 +103,7 @@ func ParsePretoolPayload(payload string) (PretoolPayload, bool) {
 	if !exists {
 		return PretoolPayload{}, false
 	}
-	cmd, ok := decodeJSONStringExact(rawCmd)
+	cmd, ok := jsonscan.DecodeJSONStringExact(rawCmd)
 	if !ok {
 		return PretoolPayload{}, false
 	}
@@ -128,15 +128,15 @@ func classifyParsedTool(toolName string, toolArgs json.RawMessage, cwd string, h
 		return PretoolPayload{Kind: PretoolReadOnly}, true
 	}
 	if toolName == "run_command" {
-		argsObj, ok := parseJSONObjectExact(toolArgs)
-		if !ok {
+		argsObj, err := jsonscan.DecodeExactJSONObject(toolArgs)
+		if err != nil {
 			return PretoolPayload{}, false
 		}
 		rawCmd, exists := argsObj["CommandLine"]
 		if !exists {
 			return PretoolPayload{}, false
 		}
-		cmd, ok := decodeJSONStringExact(rawCmd)
+		cmd, ok := jsonscan.DecodeJSONStringExact(rawCmd)
 		if !ok {
 			return PretoolPayload{}, false
 		}
@@ -154,15 +154,15 @@ func classifyParsedTool(toolName string, toolArgs json.RawMessage, cwd string, h
 	}
 	var targetPath string
 	if isFileTargetMutationTool(toolName) {
-		argsObj, ok := parseJSONObjectExact(toolArgs)
-		if !ok {
+		argsObj, err := jsonscan.DecodeExactJSONObject(toolArgs)
+		if err != nil {
 			return PretoolPayload{}, false
 		}
 		rawPath, exists := argsObj["Path"]
 		if !exists {
 			return PretoolPayload{}, false
 		}
-		p, ok := decodeJSONStringExact(rawPath)
+		p, ok := jsonscan.DecodeJSONStringExact(rawPath)
 		if !ok {
 			return PretoolPayload{}, false
 		}
@@ -186,18 +186,14 @@ func parseOptionalCommandCwd(obj map[string]json.RawMessage) (string, bool) {
 	if !exists {
 		return "", true
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if bytes.Equal(trimmed, []byte("null")) {
-		return "", true
-	}
-	s, ok := decodeJSONStringExact(trimmed)
+	opt, ok := jsonscan.DecodeJSONOptStringExact(raw)
 	if !ok {
 		return "", false
 	}
-	if s == "" {
+	if opt == nil || *opt == "" {
 		return "", true
 	}
-	norm, ok := codex.NormalizeLexicalAbsolute(s)
+	norm, ok := codex.NormalizeLexicalAbsolute(*opt)
 	if !ok {
 		return "", false
 	}

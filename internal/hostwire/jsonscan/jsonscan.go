@@ -5,10 +5,12 @@ package jsonscan
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -125,19 +127,64 @@ func DecodeStringBounded(data []byte, span RawStr, maxBytes int) (string, bool) 
 		}
 		return string(raw), true
 	}
-	return unescapeJSONString(raw, maxBytes)
+	s, _, ok := unescapeJSONString(raw, maxBytes, false)
+	return s, ok
+}
+
+// DecodeStringPrefix decodes up to maxDecoded bytes of a quoted JSON string
+// literal without copying multi-MB inputs. Returns (prefix, truncated, ok).
+func DecodeStringPrefix(raw []byte, maxDecoded int) (string, bool, bool) {
+	if maxDecoded < 0 || len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", false, false
+	}
+	inner := raw[1 : len(raw)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		if len(inner) <= maxDecoded {
+			return string(inner), false, true
+		}
+		end := maxDecoded
+		for end > 0 && end < len(inner) && !utf8.RuneStart(inner[end]) {
+			end--
+		}
+		return string(inner[:end]), true, true
+	}
+	if maxDecoded == 0 {
+		return "", len(inner) > 0, true
+	}
+	return unescapeJSONString(inner, maxDecoded, true)
 }
 
 func validUnescapedJSONString(raw []byte) bool {
-	for i := 0; i < len(raw); i++ {
-		if raw[i] < 0x20 {
-			return false
-		}
-	}
-	return utf8.Valid(raw)
+	valid, _ := scanUnescapedJSONString(raw)
+	return valid
 }
 
-func unescapeJSONString(raw []byte, maxBytes int) (string, bool) {
+func scanUnescapedJSONString(raw []byte) (valid, hasNonSpace bool) {
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if c < 0x20 {
+			return false, false
+		}
+		if c < utf8.RuneSelf {
+			if c != ' ' {
+				hasNonSpace = true
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(raw[i:])
+		if r == utf8.RuneError && size == 1 {
+			return false, false
+		}
+		if !unicode.IsSpace(r) {
+			hasNonSpace = true
+		}
+		i += size
+	}
+	return true, hasNonSpace
+}
+
+func unescapeJSONString(raw []byte, maxBytes int, truncate bool) (string, bool, bool) {
 	var b strings.Builder
 	if maxBytes > 0 && len(raw) > maxBytes {
 		b.Grow(maxBytes)
@@ -148,12 +195,15 @@ func unescapeJSONString(raw []byte, maxBytes int) (string, bool) {
 	for i < len(raw) {
 		c := raw[i]
 		if c < 0x20 {
-			return "", false
+			return "", false, false
 		}
 		if c != '\\' {
 			if c < utf8.RuneSelf {
 				if maxBytes > 0 && b.Len()+1 > maxBytes {
-					return "", false
+					if truncate {
+						return b.String(), true, true
+					}
+					return "", false, false
 				}
 				b.WriteByte(c)
 				i++
@@ -161,10 +211,13 @@ func unescapeJSONString(raw []byte, maxBytes int) (string, bool) {
 			}
 			r, size := utf8.DecodeRune(raw[i:])
 			if r == utf8.RuneError && size == 1 {
-				return "", false
+				return "", false, false
 			}
 			if maxBytes > 0 && b.Len()+size > maxBytes {
-				return "", false
+				if truncate {
+					return b.String(), true, true
+				}
+				return "", false, false
 			}
 			b.Write(raw[i : i+size])
 			i += size
@@ -172,7 +225,7 @@ func unescapeJSONString(raw []byte, maxBytes int) (string, bool) {
 		}
 		i++
 		if i >= len(raw) {
-			return "", false
+			return "", false, false
 		}
 		var outByte byte
 		switch raw[i] {
@@ -194,24 +247,24 @@ func unescapeJSONString(raw []byte, maxBytes int) (string, bool) {
 			outByte = '\t'
 		case 'u':
 			if i+5 > len(raw) {
-				return "", false
+				return "", false, false
 			}
 			u1, ok := parseHex4(raw[i+1 : i+5])
 			if !ok {
-				return "", false
+				return "", false, false
 			}
 			i += 5
 			var r rune
 			if utf16.IsSurrogate(rune(u1)) {
 				if u1 >= 0xDC00 {
-					return "", false
+					return "", false, false
 				}
 				if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
-					return "", false
+					return "", false, false
 				}
 				u2, ok := parseHex4(raw[i+2 : i+6])
 				if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
-					return "", false
+					return "", false, false
 				}
 				i += 6
 				r = utf16.DecodeRune(rune(u1), rune(u2))
@@ -219,21 +272,30 @@ func unescapeJSONString(raw []byte, maxBytes int) (string, bool) {
 				r = rune(u1)
 			}
 			n := utf8.RuneLen(r)
-			if n < 0 || (maxBytes > 0 && b.Len()+n > maxBytes) {
-				return "", false
+			if n < 0 {
+				return "", false, false
+			}
+			if maxBytes > 0 && b.Len()+n > maxBytes {
+				if truncate {
+					return b.String(), true, true
+				}
+				return "", false, false
 			}
 			b.WriteRune(r)
 			continue
 		default:
-			return "", false
+			return "", false, false
 		}
 		if maxBytes > 0 && b.Len()+1 > maxBytes {
-			return "", false
+			if truncate {
+				return b.String(), true, true
+			}
+			return "", false, false
 		}
 		b.WriteByte(outByte)
 		i++
 	}
-	return b.String(), true
+	return b.String(), false, true
 }
 
 func parseHex4(b []byte) (uint16, bool) {
@@ -414,80 +476,25 @@ func ScanTopLevelObject(data []byte, onField func(key RawStr, data []byte, pos *
 // duplicate keys (last-value-wins, including non-string overriding an earlier
 // string), and rejects malformed JSON or trailing garbage.
 func ExtractRootStringField(data []byte, field string) (string, bool) {
-	return extractRootStringFieldStrict(data, field)
-}
-
-func extractRootStringFieldStrict(data []byte, field string) (string, bool) {
-	pos := 0
-	SkipWS(data, &pos)
-	if pos >= len(data) || data[pos] != '{' {
-		return "", false
-	}
-	pos++
 	var (
-		foundSpan RawStr
-		found     bool
+		foundVal []byte
+		found    bool
 	)
-	expectComma := false
-	for {
-		SkipWS(data, &pos)
-		if pos >= len(data) {
-			return "", false
-		}
-		if data[pos] == '}' {
-			pos++
-			SkipWS(data, &pos)
-			if pos != len(data) {
-				return "", false
-			}
-			if !found {
-				return "", false
-			}
-			return DecodeString(data, foundSpan)
-		}
-		if expectComma {
-			if data[pos] != ',' {
-				return "", false
-			}
-			pos++
-			SkipWS(data, &pos)
-			if pos >= len(data) || data[pos] == '}' {
-				return "", false
-			}
-		}
-		keySpan, ok := ScanJSONString(data, &pos)
-		if !ok || !validateScannedString(data, keySpan) {
-			return "", false
-		}
-		SkipWS(data, &pos)
-		if pos >= len(data) || data[pos] != ':' {
-			return "", false
-		}
-		pos++
-		SkipWS(data, &pos)
-		if pos >= len(data) {
-			return "", false
-		}
-		valStart := pos
-		if !validateJSONValue(data, &pos, 0) {
-			return "", false
-		}
-		if matchRawKey(data, keySpan, field) {
-			if data[valStart] == '"' {
-				vPos := valStart
-				span, ok := ScanJSONString(data, &vPos)
-				if ok && vPos == pos {
-					foundSpan = span
-					found = true
-				} else {
-					found = false
-				}
+	err := ScanRootFieldsStrict(data, func(key RawStr, val []byte) error {
+		if matchRawKey(data, key, field) {
+			if len(val) >= 2 && val[0] == '"' {
+				foundVal = val
+				found = true
 			} else {
 				found = false
 			}
 		}
-		expectComma = true
+		return nil
+	})
+	if err != nil || !found {
+		return "", false
 	}
+	return ParseLenientString(foundVal)
 }
 
 // ScanRootFieldsStrict strictly validates a complete JSON object (including
@@ -565,58 +572,79 @@ func validateScannedString(data []byte, span RawStr) bool {
 }
 
 func validateEscapedJSONString(raw []byte) bool {
+	valid, _ := scanEscapedJSONString(raw)
+	return valid
+}
+
+func scanEscapedJSONString(raw []byte) (valid, hasNonSpace bool) {
 	i := 0
 	for i < len(raw) {
 		c := raw[i]
 		if c < 0x20 {
-			return false
+			return false, false
 		}
 		if c != '\\' {
 			if c < utf8.RuneSelf {
+				if c != ' ' {
+					hasNonSpace = true
+				}
 				i++
 				continue
 			}
 			r, size := utf8.DecodeRune(raw[i:])
 			if r == utf8.RuneError && size == 1 {
-				return false
+				return false, false
+			}
+			if !unicode.IsSpace(r) {
+				hasNonSpace = true
 			}
 			i += size
 			continue
 		}
 		i++
 		if i >= len(raw) {
-			return false
+			return false, false
 		}
 		switch raw[i] {
-		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		case '"', '\\', '/', 'b':
+			hasNonSpace = true
+			i++
+		case 'f', 'n', 'r', 't':
 			i++
 		case 'u':
 			if i+5 > len(raw) {
-				return false
+				return false, false
 			}
 			u1, ok := parseHex4(raw[i+1 : i+5])
 			if !ok {
-				return false
+				return false, false
 			}
 			i += 5
+			var r rune
 			if utf16.IsSurrogate(rune(u1)) {
 				if u1 >= 0xDC00 {
-					return false
+					return false, false
 				}
 				if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
-					return false
+					return false, false
 				}
 				u2, ok := parseHex4(raw[i+2 : i+6])
 				if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
-					return false
+					return false, false
 				}
 				i += 6
+				r = utf16.DecodeRune(rune(u1), rune(u2))
+			} else {
+				r = rune(u1)
+			}
+			if !unicode.IsSpace(r) {
+				hasNonSpace = true
 			}
 		default:
-			return false
+			return false, false
 		}
 	}
-	return true
+	return true, hasNonSpace
 }
 
 func validateJSONValue(data []byte, pos *int, depth int) bool {
@@ -781,13 +809,29 @@ func ParseLenientString(val []byte) (string, bool) {
 }
 
 // HasNonEmptyString reports whether val is a JSON string containing at least
-// one non-whitespace rune.
+// one non-whitespace rune, without allocating.
 func HasNonEmptyString(val []byte) bool {
-	s, ok := ParseLenientString(val)
+	pos := 0
+	SkipWS(val, &pos)
+	if pos >= len(val) || val[pos] != '"' {
+		return false
+	}
+	span, ok := ScanJSONString(val, &pos)
 	if !ok {
 		return false
 	}
-	return strings.TrimSpace(s) != ""
+	SkipWS(val, &pos)
+	if pos != len(val) {
+		return false
+	}
+	raw := val[span.Start:span.End]
+	var valid, hasNonSpace bool
+	if !span.Escaped {
+		valid, hasNonSpace = scanUnescapedJSONString(raw)
+	} else {
+		valid, hasNonSpace = scanEscapedJSONString(raw)
+	}
+	return valid && hasNonSpace
 }
 
 // IsNonEmptyArray reports whether val is a valid JSON array with at least one
@@ -886,4 +930,125 @@ func ScanJSONL(r io.Reader, maxLineBytes int, fn func(line []byte) error) error 
 			lineBuf = lineBuf[:0]
 		}
 	}
+}
+
+// DecodeExactJSONObject decodes a single top-level JSON object with no trailing
+// tokens (duplicate keys follow last-value-wins).
+func DecodeExactJSONObject(data []byte) (map[string]json.RawMessage, error) {
+	return decodeJSONObject(data, false)
+}
+
+// DecodeUniqueJSONObject decodes a single valid-UTF-8 top-level JSON object
+// with no trailing tokens, rejecting duplicate keys.
+func DecodeUniqueJSONObject(data []byte) (map[string]json.RawMessage, error) {
+	if !utf8.Valid(data) {
+		return nil, ErrMalformedJSON
+	}
+	return decodeJSONObject(data, true)
+}
+
+func decodeJSONObject(data []byte, rejectDups bool) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, ErrMalformedJSON
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, ErrMalformedJSON
+		}
+		if rejectDups {
+			if _, dup := fields[key]; dup {
+				return nil, ErrMalformedJSON
+			}
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, err
+		}
+		fields[key] = raw
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return nil, ErrMalformedJSON
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, ErrMalformedJSON
+	}
+	return fields, nil
+}
+
+// DecodeJSONStringExact strictly decodes a JSON string literal (rejecting null and non-strings).
+func DecodeJSONStringExact(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// DecodeJSONOptStringExact decodes an optional JSON string or null literal.
+func DecodeJSONOptStringExact(raw json.RawMessage) (*string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, true
+	}
+	s, ok := DecodeJSONStringExact(trimmed)
+	if !ok {
+		return nil, false
+	}
+	return &s, true
+}
+
+// DecodeJSONStringSliceExact strictly decodes a JSON array of strings.
+func DecodeJSONStringSliceExact(raw json.RawMessage) ([]string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
+		return nil, false
+	}
+	out := make([]string, len(rawItems))
+	for i, item := range rawItems {
+		s, ok := DecodeJSONStringExact(item)
+		if !ok {
+			return nil, false
+		}
+		out[i] = s
+	}
+	return out, true
+}
+
+// MarshalCompactNoEscape encodes v as compact JSON without HTML escaping or trailing newline.
+func MarshalCompactNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	out := buf.Bytes()
+	if len(out) > 0 && out[len(out)-1] == '\n' {
+		out = out[:len(out)-1]
+	}
+	return out, nil
 }

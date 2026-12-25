@@ -168,7 +168,7 @@ func (e *HookEvent) ToNativeToolUse() (*codex.NativeToolUse, bool) {
 		if e.Error != "" {
 			errVal = e.Error
 		}
-		respBytes, err := marshalCompactNoEscape(map[string]any{"error": errVal})
+		respBytes, err := jsonscan.MarshalCompactNoEscape(map[string]any{"error": errVal})
 		if err != nil {
 			return nil, false
 		}
@@ -227,15 +227,15 @@ func EagerEvertraceServerName(toolName string) (string, bool) {
 }
 
 func evertraceLazyServerName(args json.RawMessage) (string, bool) {
-	obj, ok := parseJSONObjectExact(args)
-	if !ok {
+	obj, err := jsonscan.DecodeExactJSONObject(args)
+	if err != nil {
 		return "", false
 	}
 	rawServer, exists := obj["ServerName"]
 	if !exists {
 		return "", false
 	}
-	server, ok := decodeJSONStringExact(rawServer)
+	server, ok := jsonscan.DecodeJSONStringExact(rawServer)
 	if !ok || !IsEvertraceServerName(server) {
 		return "", false
 	}
@@ -243,7 +243,7 @@ func evertraceLazyServerName(args json.RawMessage) (string, bool) {
 	if !exists {
 		return "", false
 	}
-	toolName, ok := decodeJSONStringExact(rawTool)
+	toolName, ok := jsonscan.DecodeJSONStringExact(rawTool)
 	if !ok || toolName != "evertrace" {
 		return "", false
 	}
@@ -276,8 +276,8 @@ func (tc ToolCall) ExtractEvertraceCall() (*EvertraceCall, error) {
 		if !ok {
 			return nil, nil
 		}
-		obj, ok := parseJSONObjectExact(tc.Args)
-		if !ok {
+		obj, err := jsonscan.DecodeExactJSONObject(tc.Args)
+		if err != nil {
 			return nil, ErrInvalidMCPArguments
 		}
 		rawArguments, exists := obj["Arguments"]
@@ -309,22 +309,19 @@ func (tc ToolCall) ExtractEvertraceCall() (*EvertraceCall, error) {
 }
 
 func parseCanonicalBindingCall(raw json.RawMessage, stripToolSummary bool) (codex.CanonicalBindingCall, error) {
-	obj, ok := parseJSONObjectExact(raw)
-	if !ok {
+	obj, err := jsonscan.DecodeExactJSONObject(raw)
+	if err != nil {
 		return codex.CanonicalBindingCall{}, ErrInvalidMCPArguments
 	}
 	if stripToolSummary {
 		if rawSummary, exists := obj["toolSummary"]; exists {
-			trimmed := bytes.TrimSpace(rawSummary)
-			if !bytes.Equal(trimmed, []byte("null")) {
-				if _, ok := decodeJSONStringExact(trimmed); !ok {
-					return codex.CanonicalBindingCall{}, ErrInvalidMCPArguments
-				}
+			if _, ok := jsonscan.DecodeJSONOptStringExact(rawSummary); !ok {
+				return codex.CanonicalBindingCall{}, ErrInvalidMCPArguments
 			}
 			delete(obj, "toolSummary")
 		}
 	}
-	cleanedBytes, err := marshalRawMap(obj)
+	cleanedBytes, err := jsonscan.MarshalCompactNoEscape(obj)
 	if err != nil {
 		return codex.CanonicalBindingCall{}, ErrInvalidMCPArguments
 	}
@@ -364,14 +361,14 @@ func ParseHookInput(data []byte) (*HookEvent, error) {
 	if trimmed[0] != '{' {
 		return nil, ErrNotAgyEvent
 	}
-	fields, ok := parseJSONObjectExact(trimmed)
-	if !ok {
+	fields, err := jsonscan.DecodeExactJSONObject(trimmed)
+	if err != nil {
 		return nil, ErrInvalidJSON
 	}
 
 	hasExplicitAgyEvent := false
 	if rawEv, exists := fields["hookEventName"]; exists {
-		if _, ok := decodeJSONStringExact(rawEv); ok {
+		if _, ok := jsonscan.DecodeJSONStringExact(rawEv); ok {
 			hasExplicitAgyEvent = true
 		}
 	}
@@ -677,7 +674,7 @@ func AllowWithBoundWorkspace(call *EvertraceCall, issuedWorkspace string) (PreTo
 
 // ToJSON encodes PreToolUseOutput as compact JSON without HTML escaping.
 func (o PreToolUseOutput) ToJSON() ([]byte, error) {
-	out, err := marshalCompactNoEscape(o)
+	out, err := jsonscan.MarshalCompactNoEscape(o)
 	if err != nil {
 		return nil, ErrInvalidJSON
 	}
@@ -709,7 +706,7 @@ func RenderPreInvocationOutput(systemMessage string) ([]byte, error) {
 			},
 		},
 	}
-	out, err := marshalCompactNoEscape(payload)
+	out, err := jsonscan.MarshalCompactNoEscape(payload)
 	if err != nil {
 		return nil, ErrInvalidJSON
 	}
@@ -818,8 +815,8 @@ func takeToolCall(fields map[string]json.RawMessage) (*ToolCall, error) {
 		return nil, ErrInvalidField
 	}
 	delete(fields, "toolCall")
-	tcFields, ok := parseJSONObjectExact(raw)
-	if !ok {
+	tcFields, err := jsonscan.DecodeExactJSONObject(raw)
+	if err != nil {
 		return nil, ErrInvalidField
 	}
 	id, err := takeRequiredStr(tcFields, "id")
@@ -847,7 +844,7 @@ func takeRequiredStr(fields map[string]json.RawMessage, key string) (string, err
 		return "", ErrInvalidField
 	}
 	delete(fields, key)
-	s, ok := decodeJSONStringExact(raw)
+	s, ok := jsonscan.DecodeJSONStringExact(raw)
 	if !ok {
 		return "", ErrInvalidField
 	}
@@ -860,15 +857,14 @@ func takeOptionalStr(fields map[string]json.RawMessage, key string) (string, err
 		return "", nil
 	}
 	delete(fields, key)
-	trimmed := bytes.TrimSpace(raw)
-	if bytes.Equal(trimmed, []byte("null")) {
-		return "", nil
-	}
-	s, ok := decodeJSONStringExact(trimmed)
+	opt, ok := jsonscan.DecodeJSONOptStringExact(raw)
 	if !ok {
 		return "", ErrInvalidField
 	}
-	return s, nil
+	if opt == nil {
+		return "", nil
+	}
+	return *opt, nil
 }
 
 func takeOptionalBoundedStr(fields map[string]json.RawMessage, key string, maxBytes int) (string, error) {
@@ -927,21 +923,9 @@ func takeDefaultStrSlice(fields map[string]json.RawMessage, key string) ([]strin
 		return nil, nil
 	}
 	delete(fields, key)
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
+	out, ok := jsonscan.DecodeJSONStringSliceExact(raw)
+	if !ok {
 		return nil, ErrInvalidField
-	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(trimmed, &items); err != nil {
-		return nil, ErrInvalidField
-	}
-	out := make([]string, len(items))
-	for i, item := range items {
-		s, ok := decodeJSONStringExact(item)
-		if !ok {
-			return nil, ErrInvalidField
-		}
-		out[i] = s
 	}
 	return out, nil
 }
@@ -956,74 +940,4 @@ func validBoundedText(value string, maxBytes int) bool {
 		}
 	}
 	return true
-}
-
-func parseJSONObjectExact(data []byte) (map[string]json.RawMessage, bool) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, false
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return nil, false
-	}
-	fields := make(map[string]json.RawMessage)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, false
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, false
-		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return nil, false
-		}
-		fields[key] = raw
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, false
-	}
-	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return nil, false
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, false
-	}
-	return fields, true
-}
-
-func decodeJSONStringExact(raw json.RawMessage) (string, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '"' {
-		return "", false
-	}
-	var s string
-	if err := json.Unmarshal(trimmed, &s); err != nil {
-		return "", false
-	}
-	return s, true
-}
-
-func marshalCompactNoEscape(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	out := buf.Bytes()
-	if len(out) > 0 && out[len(out)-1] == '\n' {
-		out = out[:len(out)-1]
-	}
-	return out, nil
-}
-
-func marshalRawMap(m map[string]json.RawMessage) ([]byte, error) {
-	return marshalCompactNoEscape(m)
 }
