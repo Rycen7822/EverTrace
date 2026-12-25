@@ -1558,9 +1558,9 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) ScopeItem
 	}
 }
 
-// resolveScopeDisplay resolves human-readable scope display labels ("仓库：EverTrace",
-// "工作树：...", "任务 ...", "全局") directly from SQLite.
-func (s *Server) resolveScopeDisplay(ctx context.Context, scope model.Scope) string {
+// resolveScopeDisplayTx resolves human-readable scope display labels ("仓库：EverTrace",
+// "工作树：...", "任务 ...", "全局") using an already-open ReadTx without opening a nested tx.
+func resolveScopeDisplayTx(rx *store.ReadTx, scope model.Scope) string {
 	switch scope.Kind {
 	case model.ScopeGlobal:
 		return "全局"
@@ -1578,21 +1578,34 @@ func (s *Server) resolveScopeDisplay(ctx context.Context, scope model.Scope) str
 		if repoID == "" {
 			return TranslateEnum(string(scope.Kind))
 		}
-		var label string
-		_ = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		if rx != nil {
 			if r, err := rx.GetRepository(repoID); err == nil && r != nil && r.CurrentPath != "" {
 				base := path.Base(strings.TrimRight(r.CurrentPath, "/"))
 				if base != "" && base != "." && base != "/" {
-					label = base
+					return prefix + "：" + base
 				}
 			}
-			return nil
-		})
-		if label != "" {
-			return prefix + "：" + label
 		}
 		return prefix + "：" + ShortRef(repoID)
 	default:
 		return TranslateEnum(string(scope.Kind))
 	}
+}
+
+// resolveScopeDisplay resolves human-readable scope display labels ("仓库：EverTrace",
+// "工作树：...", "任务 ...", "全局") directly from SQLite. Callers already holding a
+// *store.ReadTx MUST call resolveScopeDisplayTx(rx, scope) instead to avoid nested WithReadTx.
+func (s *Server) resolveScopeDisplay(ctx context.Context, scope model.Scope) string {
+	if scope.Kind != model.ScopeRepository && scope.Kind != model.ScopeWorktree {
+		return resolveScopeDisplayTx(nil, scope)
+	}
+	if scope.RepositoryID.String() == "" {
+		return TranslateEnum(string(scope.Kind))
+	}
+	out := resolveScopeDisplayTx(nil, scope)
+	_ = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		out = resolveScopeDisplayTx(rx, scope)
+		return nil
+	})
+	return out
 }

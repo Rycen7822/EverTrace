@@ -864,7 +864,9 @@ func buildProposalHistoryData(p model.RevisionProposal, scopeDisplay string, sou
 	}
 }
 
-func (s *Server) enrichSourceDigests(ctx context.Context, evidenceRefs []string) []SourceDigestPillView {
+// enrichSourceDigestsTx resolves up to 4 source digest pills using an already-open
+// ReadTx without opening a nested WithReadTx.
+func enrichSourceDigestsTx(rx *store.ReadTx, evidenceRefs []string) []SourceDigestPillView {
 	var digestRefs []string
 	for _, r := range evidenceRefs {
 		if strings.HasPrefix(r, "sdig:") {
@@ -874,29 +876,48 @@ func (s *Server) enrichSourceDigests(ctx context.Context, evidenceRefs []string)
 			}
 		}
 	}
-	if len(digestRefs) == 0 {
+	if len(digestRefs) == 0 || rx == nil {
+		return nil
+	}
+	var out []SourceDigestPillView
+	for _, ref := range digestRefs {
+		d, err := lookupDigestByID(rx, ref)
+		if err != nil || d == nil {
+			continue
+		}
+		epLabel := ""
+		if d.EpisodeRevisionID != nil {
+			if ep, err := lookupWorkEpisodeByRevision(rx, d.EpisodeRevisionID.String()); err == nil && ep != nil {
+				epLabel = ep.PhaseContract.PhaseLabel
+			}
+		}
+		ts := d.CreatedAtUS
+		out = append(out, SourceDigestPillView{
+			DigestID:     ref,
+			EpisodeLabel: epLabel,
+			CreatedAtUS:  &ts,
+		})
+	}
+	return out
+}
+
+// enrichSourceDigests resolves up to 4 source digest pills in a standalone ReadTx.
+// Callers already holding a *store.ReadTx MUST call enrichSourceDigestsTx(rx, evidenceRefs)
+// instead to avoid nested WithReadTx deadlocks.
+func (s *Server) enrichSourceDigests(ctx context.Context, evidenceRefs []string) []SourceDigestPillView {
+	hasDigest := false
+	for _, r := range evidenceRefs {
+		if strings.HasPrefix(r, "sdig:") {
+			hasDigest = true
+			break
+		}
+	}
+	if !hasDigest {
 		return nil
 	}
 	var out []SourceDigestPillView
 	_ = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		for _, ref := range digestRefs {
-			d, err := lookupDigestByID(rx, ref)
-			if err != nil || d == nil {
-				continue
-			}
-			epLabel := ""
-			if d.EpisodeRevisionID != nil {
-				if ep, err := lookupWorkEpisodeByRevision(rx, d.EpisodeRevisionID.String()); err == nil && ep != nil {
-					epLabel = ep.PhaseContract.PhaseLabel
-				}
-			}
-			ts := d.CreatedAtUS
-			out = append(out, SourceDigestPillView{
-				DigestID:     ref,
-				EpisodeLabel: epLabel,
-				CreatedAtUS:  &ts,
-			})
-		}
+		out = enrichSourceDigestsTx(rx, evidenceRefs)
 		return nil
 	})
 	return out
@@ -1299,8 +1320,8 @@ func (s *Server) handleReadObjectDetail(
 			if vitReason == "" {
 				vitReason = "idle_expired"
 			}
-			scopeDisp := s.resolveScopeDisplay(ctx, a.Scope)
-			srcDigests := s.enrichSourceDigests(ctx, a.EvidenceRefs)
+			scopeDisp := resolveScopeDisplayTx(rx, a.Scope)
+			srcDigests := enrichSourceDigestsTx(rx, a.EvidenceRefs)
 
 			badges := []LabeledBadge{
 				{Label: "性质", Value: string(a.Kind)},
@@ -1377,8 +1398,8 @@ func (s *Server) handleReadObjectDetail(
 			if vitReason == "" {
 				vitReason = "idle_expired"
 			}
-			scopeDisp := s.resolveScopeDisplay(ctx, pr.Draft.Scope)
-			srcDigests := s.enrichSourceDigests(ctx, pr.Draft.EvidenceRefs)
+			scopeDisp := resolveScopeDisplayTx(rx, pr.Draft.Scope)
+			srcDigests := enrichSourceDigestsTx(rx, pr.Draft.EvidenceRefs)
 
 			var badges []LabeledBadge
 			if pubState != "" {
@@ -1551,11 +1572,11 @@ func (s *Server) handleReadObjectDetail(
 			}
 			scopeDisp := ""
 			if p.Payload.Kind == model.ProposalTargetAtom && p.Payload.Atom != nil && p.Payload.Atom.Draft != nil {
-				scopeDisp = s.resolveScopeDisplay(ctx, p.Payload.Atom.Draft.Scope)
+				scopeDisp = resolveScopeDisplayTx(rx, p.Payload.Atom.Draft.Scope)
 			} else if p.Payload.Kind == model.ProposalTargetProcedure && p.Payload.Procedure != nil && p.Payload.Procedure.Draft != nil {
-				scopeDisp = s.resolveScopeDisplay(ctx, p.Payload.Procedure.Draft.Scope)
+				scopeDisp = resolveScopeDisplayTx(rx, p.Payload.Procedure.Draft.Scope)
 			}
-			srcDigests := s.enrichSourceDigests(ctx, p.EvidenceRefs)
+			srcDigests := enrichSourceDigestsTx(rx, p.EvidenceRefs)
 			vm = DetailData{
 				Item: &DetailItemView{
 					StableKey:   "proposal:" + p.ProposalRevisionID.String(),
