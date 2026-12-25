@@ -1112,3 +1112,521 @@ func TestForgetObjectAndDeletionAdmissionEndToEnd(t *testing.T) {
 		t.Fatalf("expected FixedSuppression on direct forgotten procedure, got %+v err=%v", supDirectProc, err)
 	}
 }
+
+func TestUpdatePendingProposalEnforcesSubmissionInvariants(t *testing.T) {
+	ctx := context.Background()
+
+	assertConflict := func(t *testing.T, err error, desc string) {
+		t.Helper()
+		var domErr *model.DomainError
+		if !errors.As(err, &domErr) || domErr.Code != model.ErrorConflict {
+			t.Fatalf("%s: expected ErrorConflict, got %v", desc, err)
+		}
+	}
+
+	readCurrentProp := func(t *testing.T, env *revTestEnv, id model.RevisionProposalID) model.RevisionProposal {
+		t.Helper()
+		var got model.RevisionProposal
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			p, _, err := revGetCurrentProposal(rx, id)
+			if err != nil {
+				return err
+			}
+			got = *p
+			return nil
+		}); err != nil {
+			t.Fatalf("read proposal %s: %v", id, err)
+		}
+		return got
+	}
+
+	t.Run("blocks_rejected_suppression_key_bypass", func(t *testing.T) {
+		env := newRevTestEnv(t)
+		obs1 := revTestObs(0x81)
+		obs2 := revTestObs(0x82)
+		obs3 := revTestObs(0x83)
+
+		draftA := env.atomDraft(model.AtomKindFact, env.repoScope(), "auth", "uses", "Uses session cookies.", obs1)
+		payloadA := model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draftA},
+		}
+		draftB := env.atomDraft(model.AtomKindFact, env.repoScope(), "auth", "uses", "Uses bearer tokens.", obs1)
+		payloadB := model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draftB},
+		}
+
+		subA, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:       model.ProposalTargetAtom,
+			Operation:        model.ProposalOpCreate,
+			Payload:          payloadA,
+			EvidenceRefs:     []string{obs1.String()},
+			SourceCohortRefs: []string{obs1.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || subA.Kind != SubmitOutcomeRevision || subA.Proposal == nil {
+			t.Fatalf("submit A failed: out=%+v err=%v", subA, err)
+		}
+		subB, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:       model.ProposalTargetAtom,
+			Operation:        model.ProposalOpCreate,
+			Payload:          payloadB,
+			EvidenceRefs:     []string{obs1.String()},
+			SourceCohortRefs: []string{obs1.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || subB.Kind != SubmitOutcomeRevision || subB.Proposal == nil {
+			t.Fatalf("submit B failed: out=%+v err=%v", subB, err)
+		}
+
+		// Reject A to activate permanent suppression_key for (payloadA, cohort={obs1}).
+		if _, err := env.svc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
+			ProposalID:   subA.Proposal.ProposalID,
+			NextStatus:   model.ProposalStatusRejected,
+			ReviewReason: revStrPtr("web_rejected"),
+		}); err != nil {
+			t.Fatalf("reject A failed: %v", err)
+		}
+
+		// Rewriting open proposal B to A's exact payload (same cohort) must be rejected.
+		_, err = env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:         subB.Proposal.ProposalID,
+			ExpectedRevisionID: &subB.Proposal.ProposalRevisionID,
+			Payload:            payloadA,
+			ReviewReason:       "asset_extraction_v1",
+		})
+		assertConflict(t, err, "update B to rejected suppression_key")
+
+		gotB := readCurrentProp(t, env, subB.Proposal.ProposalID)
+		if gotB.ProposalRevisionID != subB.Proposal.ProposalRevisionID || gotB.Fingerprint != subB.Proposal.Fingerprint {
+			t.Fatalf("proposal B must remain unchanged after rejected suppression block: got=%+v wantRev=%s", gotB, subB.Proposal.ProposalRevisionID)
+		}
+
+		// Cohort expansion that reconstructs a rejected multi-ref suppression_key must also be rejected.
+		draftMulti := env.atomDraft(model.AtomKindFact, env.repoScope(), "auth", "uses", "Uses mTLS client certs.", obs1)
+		payloadMulti := model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draftMulti},
+		}
+		subMulti, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:       model.ProposalTargetAtom,
+			Operation:        model.ProposalOpCreate,
+			Payload:          payloadMulti,
+			EvidenceRefs:     []string{obs1.String(), obs2.String()},
+			SourceCohortRefs: []string{obs1.String(), obs2.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || subMulti.Kind != SubmitOutcomeRevision {
+			t.Fatalf("submit multi-cohort proposal failed: out=%+v err=%v", subMulti, err)
+		}
+		if _, err := env.svc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
+			ProposalID:   subMulti.Proposal.ProposalID,
+			NextStatus:   model.ProposalStatusRejected,
+			ReviewReason: revStrPtr("web_rejected"),
+		}); err != nil {
+			t.Fatalf("reject multi-cohort proposal failed: %v", err)
+		}
+		_, err = env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:          subB.Proposal.ProposalID,
+			ExpectedRevisionID:  &subB.Proposal.ProposalRevisionID,
+			Payload:             payloadMulti,
+			AddEvidenceRefs:     []string{obs2.String()},
+			AddSourceCohortRefs: []string{obs2.String()},
+			ReviewReason:        "deep_dream_v1",
+		})
+		assertConflict(t, err, "update B with expanded cohort matching rejected suppression_key")
+
+		// Positive control: updating B to payloadA with a genuinely fresh cohort succeeds.
+		updated, err := env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:          subB.Proposal.ProposalID,
+			ExpectedRevisionID:  &subB.Proposal.ProposalRevisionID,
+			Payload:             payloadA,
+			AddEvidenceRefs:     []string{obs3.String()},
+			AddSourceCohortRefs: []string{obs3.String()},
+			ReviewReason:        "asset_extraction_v1",
+		})
+		if err != nil || updated == nil {
+			t.Fatalf("fresh cohort update should succeed: got=%+v err=%v", updated, err)
+		}
+		if ComputeSuppressionKey(*updated).Equal(ComputeSuppressionKey(*subA.Proposal)) {
+			t.Fatalf("updated proposal with fresh cohort must have distinct suppression_key")
+		}
+	})
+
+	t.Run("blocks_duplicate_open_and_accepted_fingerprints", func(t *testing.T) {
+		env := newRevTestEnv(t)
+		obs1 := revTestObs(0x84)
+		obs2 := revTestObs(0x85)
+
+		draftA := env.atomDraft(model.AtomKindFact, env.repoScope(), "queue", "uses", "Uses bounded channel.", obs1)
+		payloadA := model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draftA},
+		}
+		draftB := env.atomDraft(model.AtomKindFact, env.repoScope(), "queue", "uses", "Uses ring buffer.", obs1)
+		payloadB := model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draftB},
+		}
+		draftC := env.atomDraft(model.AtomKindFact, env.repoScope(), "queue", "uses", "Uses disk spool.", obs1)
+		payloadC := model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draftC},
+		}
+
+		subA, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:       model.ProposalTargetAtom,
+			Operation:        model.ProposalOpCreate,
+			Payload:          payloadA,
+			EvidenceRefs:     []string{obs1.String()},
+			SourceCohortRefs: []string{obs1.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || subA.Kind != SubmitOutcomeRevision {
+			t.Fatalf("submit A failed: out=%+v err=%v", subA, err)
+		}
+		subB, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:       model.ProposalTargetAtom,
+			Operation:        model.ProposalOpCreate,
+			Payload:          payloadB,
+			EvidenceRefs:     []string{obs1.String()},
+			SourceCohortRefs: []string{obs1.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || subB.Kind != SubmitOutcomeRevision {
+			t.Fatalf("submit B failed: out=%+v err=%v", subB, err)
+		}
+		subC, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:       model.ProposalTargetAtom,
+			Operation:        model.ProposalOpCreate,
+			Payload:          payloadC,
+			EvidenceRefs:     []string{obs1.String()},
+			SourceCohortRefs: []string{obs1.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || subC.Kind != SubmitOutcomeRevision {
+			t.Fatalf("submit C failed: out=%+v err=%v", subC, err)
+		}
+
+		// 1. Duplicate against another Pending proposal A must fail.
+		_, err = env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:         subB.Proposal.ProposalID,
+			ExpectedRevisionID: &subB.Proposal.ProposalRevisionID,
+			Payload:            payloadA,
+			ReviewReason:       "asset_extraction_v1",
+		})
+		assertConflict(t, err, "update B to duplicate Pending proposal A")
+
+		// Subsequent SubmitProposal for A must remain healthy (NoDelta, not duplicate-open conflict).
+		resubA, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:       model.ProposalTargetAtom,
+			Operation:        model.ProposalOpCreate,
+			Payload:          payloadA,
+			EvidenceRefs:     []string{obs1.String()},
+			SourceCohortRefs: []string{obs1.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || resubA.Kind != SubmitOutcomeNoDelta {
+			t.Fatalf("resubmit A should be NoDelta without duplicate-open conflict: out=%+v err=%v", resubA, err)
+		}
+
+		// 2. Duplicate against a Validating proposal must fail.
+		if _, err := env.svc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
+			ProposalID: subA.Proposal.ProposalID,
+			NextStatus: model.ProposalStatusValidating,
+		}); err != nil {
+			t.Fatalf("move A to Validating failed: %v", err)
+		}
+		_, err = env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:         subB.Proposal.ProposalID,
+			ExpectedRevisionID: &subB.Proposal.ProposalRevisionID,
+			Payload:            payloadA,
+			ReviewReason:       "asset_extraction_v1",
+		})
+		assertConflict(t, err, "update B to duplicate Validating proposal A")
+
+		// 3. Duplicate against a Deferred proposal C must fail.
+		if _, err := env.svc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
+			ProposalID:   subC.Proposal.ProposalID,
+			NextStatus:   model.ProposalStatusDeferred,
+			WaitingOn:    []model.ProposalWaitingOn{model.WaitingOnNewEvidence},
+			ReviewReason: revStrPtr("web_deferred"),
+		}); err != nil {
+			t.Fatalf("defer C failed: %v", err)
+		}
+		_, err = env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:         subB.Proposal.ProposalID,
+			ExpectedRevisionID: &subB.Proposal.ProposalRevisionID,
+			Payload:            payloadC,
+			ReviewReason:       "asset_extraction_v1",
+		})
+		assertConflict(t, err, "update B to duplicate Deferred proposal C")
+
+		// 4. Duplicate against an Accepted proposal must fail.
+		curA := readCurrentProp(t, env, subA.Proposal.ProposalID)
+		viewA, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID:         curA.ProposalID,
+			ExpectedRevisionID: curA.ProposalRevisionID,
+		})
+		if err != nil || !viewA.WebAcceptAvailable {
+			t.Fatalf("ReadProposalReview A failed: view=%+v err=%v", viewA, err)
+		}
+		if acc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   viewA.Frontier,
+			ProposalID:         curA.ProposalID,
+			ExpectedRevisionID: curA.ProposalRevisionID,
+			ExpectedDigest:     viewA.ConfirmationDigest,
+		}); err != nil || acc.Status != ReviewStatusApplied {
+			t.Fatalf("accept A failed: acc=%+v err=%v", acc, err)
+		}
+		_, err = env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:         subB.Proposal.ProposalID,
+			ExpectedRevisionID: &subB.Proposal.ProposalRevisionID,
+			Payload:            payloadA,
+			ReviewReason:       "asset_extraction_v1",
+		})
+		assertConflict(t, err, "update B to duplicate Accepted proposal A")
+
+		// 5. Evidence-only self-update (same fingerprint as self, no collision with others) must succeed.
+		selfUpdated, err := env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:         subB.Proposal.ProposalID,
+			ExpectedRevisionID: &subB.Proposal.ProposalRevisionID,
+			Payload:            payloadB,
+			AddEvidenceRefs:    []string{obs2.String()},
+			ReviewReason:       "asset_extraction_v1",
+		})
+		if err != nil || selfUpdated == nil {
+			t.Fatalf("self evidence-only update should succeed: got=%+v err=%v", selfUpdated, err)
+		}
+		if selfUpdated.Fingerprint != subB.Proposal.Fingerprint || len(selfUpdated.EvidenceRefs) != 2 {
+			t.Fatalf("expected unchanged fingerprint with merged evidence refs, got %+v", selfUpdated)
+		}
+	})
+
+	t.Run("enforces_deletion_admission_tombstones", func(t *testing.T) {
+		env := newRevTestEnv(t)
+		obsOrig := revTestObs(0x86)
+		obsFresh := revTestObs(0x87)
+		obsFresh2 := revTestObs(0x88)
+		obsProcOrig := revTestObs(0x89)
+
+		// Accept an atom and a procedure that will later be hard-forgotten.
+		forgottenDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "vault", "stores", "Legacy vault key path /etc/old.key.", obsOrig)
+		forgottenAtom, _ := env.submitAndAcceptAtom(forgottenDraft)
+
+		forgottenProcDraft := env.procDraft(env.repoScope(), "Legacy Deploy Steps", "Old manual deploy checklist", nil, obsProcOrig.String())
+		forgottenProc, _ := env.submitAndAcceptProcedure(forgottenProcDraft)
+
+		// Seed open proposals BEFORE hard-forgetting both objects:
+		// - propExact: fresh Fact proposal we will try to rewrite to forgottenAtom's exact payload.
+		benignDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "vault", "stores", "Temporary placeholder note.", obsFresh)
+		propExact, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind: model.ProposalTargetAtom,
+			Operation:  model.ProposalOpCreate,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &benignDraft},
+			},
+			EvidenceRefs:     []string{obsFresh.String()},
+			SourceCohortRefs: []string{obsFresh.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || propExact.Kind != SubmitOutcomeRevision {
+			t.Fatalf("submit propExact failed: out=%+v err=%v", propExact, err)
+		}
+
+		// - propCohort: Claim proposal carrying obsOrig; we will try to rewrite its kind to Fact.
+		claimDraft := env.atomDraft(model.AtomKindClaim, env.repoScope(), "vault", "stores", "Initial claim from orig obs.", obsOrig)
+		propCohort, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind: model.ProposalTargetAtom,
+			Operation:  model.ProposalOpCreate,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &claimDraft},
+			},
+			EvidenceRefs:     []string{obsOrig.String()},
+			SourceCohortRefs: []string{obsOrig.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || propCohort.Kind != SubmitOutcomeRevision {
+			t.Fatalf("submit propCohort failed: out=%+v err=%v", propCohort, err)
+		}
+
+		// - propProc: fresh Procedure proposal we will try to rewrite to forgottenProc's exact payload.
+		benignProcDraft := env.procDraft(env.repoScope(), "Temp Checklist", "Temporary placeholder workflow", nil, obsFresh.String())
+		propProc, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind: model.ProposalTargetProcedure,
+			Operation:  model.ProposalOpCreate,
+			Payload: model.ProposalPayload{
+				Kind:      model.ProposalTargetProcedure,
+				Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &benignProcDraft},
+			},
+			EvidenceRefs:     []string{obsFresh.String()},
+			SourceCohortRefs: []string{obsFresh.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || propProc.Kind != SubmitOutcomeRevision {
+			t.Fatalf("submit propProc failed: out=%+v err=%v", propProc, err)
+		}
+
+		// - propHC: AutoEligible Fact proposal from fresh source that will hit HistoricalConflict on update.
+		hcInitDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "kms", "uses", "Uses local mock KMS.", obsFresh)
+		propHC, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind: model.ProposalTargetAtom,
+			Operation:  model.ProposalOpCreate,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &hcInitDraft},
+			},
+			EvidenceRefs:     []string{obsFresh.String()},
+			SourceCohortRefs: []string{obsFresh.String()},
+			Eligibility:      model.EligibilityAutoEligible,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil || propHC.Kind != SubmitOutcomeRevision {
+			t.Fatalf("submit propHC failed: out=%+v err=%v", propHC, err)
+		}
+
+		// Hard-forget forgottenAtom and forgottenProc with canonical guards.
+		forgottenGuards, err := ComputeAtomDeletionGuards(
+			forgottenAtom.AtomID,
+			forgottenAtom.Kind,
+			forgottenAtom.Value,
+			forgottenAtom.Scope,
+			[]string{obsOrig.String()},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.store.ForgetObject(ctx, store.ForgetObjectRequest{
+			TargetKind:   "atom",
+			TargetID:     forgottenAtom.AtomID.String(),
+			Guards:       forgottenGuards,
+			RecordedAtUS: env.clock.Add(1000),
+		}); err != nil {
+			t.Fatalf("ForgetObject forgottenAtom: %v", err)
+		}
+		procGuards, err := ComputeProcedureDeletionGuards(forgottenProc.Revision.ProcedureID, forgottenProc.Revision.Draft, []string{obsProcOrig.String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.store.ForgetObject(ctx, store.ForgetObjectRequest{
+			TargetKind:   "procedure",
+			TargetID:     forgottenProc.Revision.ProcedureID.String(),
+			Guards:       procGuards,
+			RecordedAtUS: env.clock.Add(1000),
+		}); err != nil {
+			t.Fatalf("ForgetObject forgottenProc: %v", err)
+		}
+
+		// 1. FixedSuppression: rewriting propExact to forgottenAtom's exact content must fail.
+		samePayloadDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "vault", "stores", "Legacy vault key path /etc/old.key.", obsFresh)
+		_, err = env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:         propExact.Proposal.ProposalID,
+			ExpectedRevisionID: &propExact.Proposal.ProposalRevisionID,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &samePayloadDraft},
+			},
+			ReviewReason: "asset_extraction_v1",
+		})
+		assertConflict(t, err, "update propExact to forgotten exact payload")
+		if got := readCurrentProp(t, env, propExact.Proposal.ProposalID); got.ProposalRevisionID != propExact.Proposal.ProposalRevisionID {
+			t.Fatalf("propExact must remain unchanged after FixedSuppression: got %+v", got)
+		}
+
+		// 2. FixedSuppression: changing propCohort kind to Fact with forgotten source cohort must fail.
+		rewordedFact := env.atomDraft(model.AtomKindFact, env.repoScope(), "vault", "stores", "Reworded note derived from forgotten source.", obsOrig)
+		_, err = env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:         propCohort.Proposal.ProposalID,
+			ExpectedRevisionID: &propCohort.Proposal.ProposalRevisionID,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &rewordedFact},
+			},
+			ReviewReason: "asset_extraction_v1",
+		})
+		assertConflict(t, err, "update propCohort to forgotten source cohort guard")
+		if got := readCurrentProp(t, env, propCohort.Proposal.ProposalID); got.ProposalRevisionID != propCohort.Proposal.ProposalRevisionID {
+			t.Fatalf("propCohort must remain unchanged after FixedSuppression: got %+v", got)
+		}
+
+		// 3. FixedSuppression: rewriting propProc to forgottenProc's exact content must fail.
+		sameProcDraft := env.procDraft(env.repoScope(), "Legacy Deploy Steps", "Old manual deploy checklist", nil, obsFresh2.String())
+		_, err = env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:         propProc.Proposal.ProposalID,
+			ExpectedRevisionID: &propProc.Proposal.ProposalRevisionID,
+			Payload: model.ProposalPayload{
+				Kind:      model.ProposalTargetProcedure,
+				Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &sameProcDraft},
+			},
+			AddEvidenceRefs:     []string{obsFresh2.String()},
+			AddSourceCohortRefs: []string{obsFresh2.String()},
+			ReviewReason:        "procedure_distillation_v1",
+		})
+		assertConflict(t, err, "update propProc to forgotten procedure exact payload")
+		if got := readCurrentProp(t, env, propProc.Proposal.ProposalID); got.ProposalRevisionID != propProc.Proposal.ProposalRevisionID {
+			t.Fatalf("propProc must remain unchanged after FixedSuppression: got %+v", got)
+		}
+
+		// 4. HistoricalConflict: updating AutoEligible propHC with distinct fresh content in forgotten (Fact, repoScope)
+		// downgrades Eligibility to ManualRequired and enforces Reauthorization on Web Review/Accept.
+		hcUpdatedDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "kms", "uses", "Uses Cloud KMS with workload identity.", obsFresh2)
+		updatedHC, err := env.svc.UpdatePendingProposal(ctx, UpdatePendingProposalRequest{
+			ProposalID:         propHC.Proposal.ProposalID,
+			ExpectedRevisionID: &propHC.Proposal.ProposalRevisionID,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &hcUpdatedDraft},
+			},
+			AddEvidenceRefs:     []string{obsFresh2.String()},
+			AddSourceCohortRefs: []string{obsFresh2.String()},
+			ReviewReason:        "asset_extraction_v1",
+		})
+		if err != nil || updatedHC == nil {
+			t.Fatalf("HistoricalConflict update should succeed with ManualRequired: got=%+v err=%v", updatedHC, err)
+		}
+		if updatedHC.Eligibility != model.EligibilityManualRequired {
+			t.Fatalf("HistoricalConflict update must enforce EligibilityManualRequired, got %s", updatedHC.Eligibility)
+		}
+		viewHC, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID:         updatedHC.ProposalID,
+			ExpectedRevisionID: updatedHC.ProposalRevisionID,
+		})
+		if err != nil || viewHC.Reauthorization == nil || viewHC.Reauthorization.Target.AtomID != forgottenAtom.AtomID {
+			t.Fatalf("expected Reauthorization pointing to forgottenAtom %s, got view=%+v err=%v", forgottenAtom.AtomID, viewHC, err)
+		}
+		if noReauth, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   viewHC.Frontier,
+			ProposalID:         updatedHC.ProposalID,
+			ExpectedRevisionID: updatedHC.ProposalRevisionID,
+			ExpectedDigest:     viewHC.ConfirmationDigest,
+			Reauthorize:        false,
+		}); err != nil || noReauth.Status != ReviewStatusUnavailable {
+			t.Fatalf("accept without Reauthorize must be unavailable, got %+v err=%v", noReauth, err)
+		}
+		if withReauth, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   viewHC.Frontier,
+			ProposalID:         updatedHC.ProposalID,
+			ExpectedRevisionID: updatedHC.ProposalRevisionID,
+			ExpectedDigest:     viewHC.ConfirmationDigest,
+			Reauthorize:        true,
+		}); err != nil || withReauth.Status != ReviewStatusApplied {
+			t.Fatalf("accept with Reauthorize must succeed, got %+v err=%v", withReauth, err)
+		}
+	})
+}

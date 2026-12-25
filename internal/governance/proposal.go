@@ -349,7 +349,9 @@ func (s *ReviewService) ReviseProposalStatusTx(tx *store.Tx, req ReviseProposalS
 
 // UpdatePendingProposal updates an Agent-created open or deferred proposal in-place
 // (e.g. from asset_extraction_v1, procedure_distillation_v1, or deep_dream_v1),
-// strictly enforcing User proposal immunity and normative preservation.
+// strictly enforcing User proposal immunity, normative preservation, deletion
+// admission (fixed suppression & historical conflict ManualRequired enforcement),
+// permanent rejection suppression_key, and accepted/open fingerprint deduplication.
 func (s *ReviewService) UpdatePendingProposal(ctx context.Context, req UpdatePendingProposalRequest) (*model.RevisionProposal, error) {
 	if !model.IsAssetReconcileReason(&req.ReviewReason) {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid asset reconcile review_reason")
@@ -380,6 +382,7 @@ func (s *ReviewService) UpdatePendingProposal(ctx context.Context, req UpdatePen
 		next.Payload = req.Payload
 		next.EvidenceRefs = revNormalizeStrings(append(slices.Clone(cur.EvidenceRefs), req.AddEvidenceRefs...))
 		next.SourceCohortRefs = revNormalizeStrings(append(slices.Clone(cur.SourceCohortRefs), req.AddSourceCohortRefs...))
+		next.Eligibility = model.EligibilityManualRequired
 		reason := req.ReviewReason
 		next.ReviewReason = &reason
 		next.CreatedAtUS = nowUS
@@ -394,6 +397,55 @@ func (s *ReviewService) UpdatePendingProposal(ctx context.Context, req UpdatePen
 		if err := cur.ValidateSuccessor(next); err != nil {
 			return err
 		}
+
+		// Enforce deletion admission against object_deletions tombstones.
+		adm, _, err := revClassifyDeletionAdmission(tx, next)
+		if err != nil {
+			return err
+		}
+		switch adm {
+		case DeletionFixedSuppression:
+			return model.NewError(model.ErrorConflict, "updated proposal suppressed by forgotten object deletion guard")
+		case DeletionHistoricalConflict:
+			next.Eligibility = model.EligibilityManualRequired
+		}
+
+		// Enforce permanent rejection suppression_key and accepted/open fingerprint dedup.
+		existing, err := revListCurrentProposals(tx)
+		if err != nil {
+			return err
+		}
+		nextSuppKey := ComputeSuppressionKey(next)
+		var rejectedMatch, acceptedMatch, openMatch bool
+		for _, p := range existing {
+			if p.ProposalID == next.ProposalID {
+				continue
+			}
+			switch p.Status {
+			case model.ProposalStatusRejected:
+				if ComputeSuppressionKey(p).Equal(nextSuppKey) {
+					rejectedMatch = true
+				}
+			case model.ProposalStatusAccepted:
+				if p.Fingerprint == next.Fingerprint {
+					acceptedMatch = true
+				}
+			case model.ProposalStatusPending, model.ProposalStatusValidating, model.ProposalStatusDeferred:
+				if p.Fingerprint == next.Fingerprint {
+					openMatch = true
+				}
+			}
+		}
+		if rejectedMatch {
+			return model.NewError(model.ErrorConflict, "updated proposal matches rejected suppression_key")
+		}
+		if acceptedMatch {
+			return model.NewError(model.ErrorConflict, "updated proposal matches accepted proposal fingerprint")
+		}
+		if openMatch {
+			return model.NewError(model.ErrorConflict, "updated proposal duplicates existing open proposal fingerprint")
+		}
+
 		if err := revUpsertProposalModel(tx, next, true, nowUS); err != nil {
 			return err
 		}
@@ -701,8 +753,8 @@ func ComputeProcedureDeletionGuards(
 // tombstones (4 content-free ETC1 SHA-256 guards) and suppression_hashes:
 //   - Direct reference to a forgotten target -> FixedSuppression
 //   - Root Create proposal with same (target_kind, semantic_kind_hash, scope_identity_hash):
-//     - exact payload match OR exact source cohort guard match OR all cohort refs suppressed -> FixedSuppression
-//     - otherwise (new content from fresh evidence in same kind+scope) -> HistoricalConflict
+//   - exact payload match OR exact source cohort guard match OR all cohort refs suppressed -> FixedSuppression
+//   - otherwise (new content from fresh evidence in same kind+scope) -> HistoricalConflict
 func revClassifyDeletionAdmission(r store.Reader, prop model.RevisionProposal) (DeletionAdmissionKind, *model.ObjectReauthorizationRef, error) {
 	if prop.TargetID != nil {
 		deleted, err := revIsObjectDeleted(r, string(prop.TargetID.Kind), prop.TargetID.String())
