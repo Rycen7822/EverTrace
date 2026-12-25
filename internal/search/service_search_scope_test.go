@@ -989,3 +989,50 @@ func TestServiceSearchExpiredInternalDeadlineReturnsPartial(t *testing.T) {
 		}
 	})
 }
+
+// TestLoadAuthorizedBridgeProcedureRevsUnknownScopeFailsClosed verifies that
+// loadAuthorizedBridgeProcedureRevs fails closed for unknown ScopeBoundaryKind values.
+func TestLoadAuthorizedBridgeProcedureRevsUnknownScopeFailsClosed(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+	repoID := model.NewRepositoryID()
+	seedRepo(t, st, repoID, false, false)
+
+	rStr := repoID.String()
+	globRev := model.NewRevisionID().String()
+	repoRev := model.NewRevisionID().String()
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertProcedure(store.Procedure{
+			RevisionID: globRev, ProcedureID: model.NewProcedureID().String(), IsCurrent: true,
+			ScopeKind: "global", PublicationState: "active_stable", Title: "g", Summary: "g",
+			CreatedAtUS: 1_000, OccurredAtUS: 1_000, IngestedAtUS: 1_000, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertProcedure(store.Procedure{
+			RevisionID: repoRev, ProcedureID: model.NewProcedureID().String(), IsCurrent: true,
+			ScopeKind: "repository", RepositoryID: &rStr, PublicationState: "active_stable",
+			Title: "r", Summary: "r",
+			CreatedAtUS: 1_000, OccurredAtUS: 1_000, IngestedAtUS: 1_000, PayloadJSON: `{}`,
+		})
+	}); err != nil {
+		t.Fatalf("seed procedures: %v", err)
+	}
+
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		unknown := ScopeBoundary{Kind: ScopeBoundaryKind("bogus")}
+		allowed, err := loadAuthorizedBridgeProcedureRevs(
+			ctx, rx, QueryAnchor{}, &repoID, &unknown, true,
+			VitalityOverlaySnapshot{}, SuppressionSnapshot{}, &DefaultReadAuthorizer{},
+		)
+		if err != nil {
+			return err
+		}
+		if len(allowed) != 0 {
+			t.Fatalf("unknown ScopeBoundaryKind must fail closed, got %v", allowed)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithReadTx: %v", err)
+	}
+}

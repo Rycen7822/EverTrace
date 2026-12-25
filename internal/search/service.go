@@ -565,7 +565,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	wroteStore := false
 	if (len(procRevSet) > 0 || len(digestBridgeRefs) > 0) && s.ProcedureRouter != nil && clk.Now().Before(deadline) {
 		procItems, omittedProcs, routedWrite := s.routeOrMatchProcedures(
-			ctx, deadline, frontier, anchor, scopedRepo, intent, searchCtx.ProtectedQuery,
+			ctx, deadline, frontier, anchor, scopedRepo, scopeBoundary, intent, searchCtx.ProtectedQuery,
 			scopeLabel, cfg, procRevSet, digestBridgeRefs, vitalitySnap, suppression, auth, req.RequestID,
 		)
 		wroteStore = routedWrite
@@ -866,6 +866,7 @@ func (s *Service) routeOrMatchProcedures(
 	frontier int64,
 	anchor QueryAnchor,
 	scopedRepo *model.RepositoryID,
+	scopeBoundary *ScopeBoundary,
 	intent SearchIntent,
 	protectedQuery string,
 	scopeLabel string,
@@ -881,10 +882,31 @@ func (s *Service) routeOrMatchProcedures(
 	callCtx, cancel := contextWithClockDeadline(ctx, deadline, s.clock())
 	defer cancel()
 
-	// Collect up to 12 selected_direct_refs from each matched digest and bridge procedures
-	// strictly within authorized, non-dormant, non-deleted, non-suppressed procedures.
-	if len(digestBridgeRefs) > 0 && len(procRevSet) < 2 {
-		_ = s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
+	var procScope procScopeContext
+	rxErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
+		sc, scErr := resolveProcScopeContext(callCtx, rx, anchor, scopedRepo, scopeBoundary)
+		if scErr != nil {
+			return scErr
+		}
+		procScope = sc
+
+		// Enforce scopeBoundary strictly on any Phase 3 procedure_revision candidates
+		// before bridging or routing (never pass out-of-scope revisions to RouteTracked).
+		for revID := range procRevSet {
+			pRow, lookupErr := getProcedureByRevision(rx.Conn(), revID)
+			if lookupErr == nil {
+				effRepo, okRepo := resolveProcedureRowEffectiveRepo(rx, pRow.RepositoryID, pRow.WorktreeID)
+				if !okRepo || !procRowMatchesScope(pRow.ScopeKind, effRepo, pRow.WorktreeID, procScope) {
+					delete(procRevSet, revID)
+				}
+			} else if !errors.Is(lookupErr, store.ErrNotFound) {
+				delete(procRevSet, revID)
+			}
+		}
+
+		// Collect up to 12 selected_direct_refs from each matched digest and bridge procedures
+		// strictly within authorized, in-scope, non-dormant, non-deleted, non-suppressed procedures.
+		if len(digestBridgeRefs) > 0 && len(procRevSet) < 2 {
 			for digID := range digestBridgeRefs {
 				if !strings.HasPrefix(digID, "sdig:") {
 					continue
@@ -904,7 +926,7 @@ func (s *Service) routeOrMatchProcedures(
 				return nil
 			}
 			authRevs, aErr := loadAuthorizedBridgeProcedureRevs(
-				callCtx, rx, anchor, scopedRepo,
+				callCtx, rx, anchor, scopedRepo, scopeBoundary,
 				cfg.Procedure.IncludeProbationary, vitalitySnap, suppression, auth,
 			)
 			if aErr != nil {
@@ -922,7 +944,7 @@ func (s *Service) routeOrMatchProcedures(
 					continue
 				}
 				// Defense-in-depth: reject any revision persisted in SQLite that failed
-				// authRevs (dormant, tombstoned, suppressed, or cross-repo), while still
+				// authRevs (dormant, tombstoned, suppressed, or out-of-scope), while still
 				// permitting purely in-memory stub routers that do not seed `procedures`.
 				if _, lookupErr := getProcedureByRevision(rx.Conn(), revID); lookupErr == nil {
 					continue
@@ -935,8 +957,11 @@ func (s *Service) routeOrMatchProcedures(
 				}
 				procRevSet[revID] = struct{}{}
 			}
-			return nil
-		})
+		}
+		return nil
+	})
+	if rxErr != nil {
+		return nil, omitted, false
 	}
 
 	if len(procRevSet) == 0 {
@@ -949,9 +974,12 @@ func (s *Service) routeOrMatchProcedures(
 
 	var items []ServiceItem
 	if anchor.WorkstreamID != nil && anchor.EpisodeRevisionID != nil {
+		routeAnchor := anchor
+		routeAnchor.RepositoryID = procScope.effRepo
+		routeAnchor.WorktreeID = procScope.effWt
 		routed, err := s.ProcedureRouter.RouteTracked(callCtx, TrackedRouteRequest{
 			Frontier:            frontier,
-			Anchor:              anchor,
+			Anchor:              routeAnchor,
 			Intent:              intent,
 			ProtectedQuery:      protectedQuery,
 			CandidateRevisions:  revList,
@@ -965,8 +993,10 @@ func (s *Service) routeOrMatchProcedures(
 		for _, item := range routed {
 			pidStr := item.ProcedureID.String()
 			revStr := item.RevisionID.String()
-			if isDormantOrSuppressedRef(pidStr, vitalitySnap, suppression) ||
-				isDormantOrSuppressedRef(revStr, vitalitySnap, suppression) {
+			if _, ok := procRevSet[revStr]; !ok ||
+				isDormantOrSuppressedRef(pidStr, vitalitySnap, suppression) ||
+				isDormantOrSuppressedRef(revStr, vitalitySnap, suppression) ||
+				!procedureDraftMatchesScope(item.Draft, procScope) {
 				delete(omitted, revStr)
 				continue
 			}
@@ -1019,8 +1049,8 @@ func (s *Service) routeOrMatchProcedures(
 	// Untracked skill delivery when no (workstream, episode) execution anchor exists.
 	matched, err := s.ProcedureRouter.MatchUntracked(callCtx, UntrackedMatchRequest{
 		Frontier:            frontier,
-		RepositoryID:        anchor.RepositoryID,
-		WorktreeID:          anchor.WorktreeID,
+		RepositoryID:        procScope.effRepo,
+		WorktreeID:          procScope.effWt,
 		Intent:              intent,
 		CandidateRevisions:  revList,
 		IncludeProbationary: cfg.Procedure.IncludeProbationary,
@@ -1034,8 +1064,10 @@ func (s *Service) routeOrMatchProcedures(
 	for _, rev := range matched {
 		pidStr := rev.ProcedureID.String()
 		revStr := rev.RevisionID.String()
-		if isDormantOrSuppressedRef(pidStr, vitalitySnap, suppression) ||
-			isDormantOrSuppressedRef(revStr, vitalitySnap, suppression) {
+		if _, ok := procRevSet[revStr]; !ok ||
+			isDormantOrSuppressedRef(pidStr, vitalitySnap, suppression) ||
+			isDormantOrSuppressedRef(revStr, vitalitySnap, suppression) ||
+			!procedureDraftMatchesScope(&rev.Draft, procScope) {
 			delete(omitted, revStr)
 			continue
 		}
@@ -1060,6 +1092,246 @@ func (s *Service) routeOrMatchProcedures(
 	return items, omitted, false
 }
 
+type procScopeContext struct {
+	scopeBoundary *ScopeBoundary
+	effRepo       *model.RepositoryID
+	effWt         *model.WorktreeID
+	anchor        QueryAnchor
+	taskRepos     map[model.RepositoryID]struct{}
+	taskWts       map[model.WorktreeID]struct{}
+	taskInvalid   bool
+}
+
+func resolveProcScopeContext(
+	ctx context.Context,
+	rx *store.ReadTx,
+	anchor QueryAnchor,
+	scopedRepo *model.RepositoryID,
+	scopeBoundary *ScopeBoundary,
+) (procScopeContext, error) {
+	effRepo := scopedRepo
+	if effRepo == nil {
+		effRepo = anchor.RepositoryID
+	}
+	sc := procScopeContext{
+		scopeBoundary: scopeBoundary,
+		effRepo:       effRepo,
+		anchor:        anchor,
+	}
+	if scopeBoundary == nil {
+		sc.effWt = anchor.WorktreeID
+		return sc, nil
+	}
+	switch scopeBoundary.Kind {
+	case ScopeBoundaryRepository:
+		r := scopeBoundary.RepositoryID
+		sc.effRepo = &r
+		sc.effWt = nil
+	case ScopeBoundaryWorktree:
+		w := scopeBoundary.WorktreeID
+		sc.effWt = &w
+		if sc.effRepo == nil && rx != nil {
+			if wt, err := rx.GetCurrentWorktree(w.String()); err == nil {
+				if rid, pErr := model.ParseRepositoryID(wt.RepositoryID); pErr == nil {
+					sc.effRepo = &rid
+				}
+			}
+		}
+	case ScopeBoundaryTask:
+		if rx != nil {
+			tRepos, tWts, tInv, err := resolveTaskScopeOwnership(ctx, rx, scopeBoundary.TaskID)
+			if err != nil {
+				return procScopeContext{}, err
+			}
+			sc.taskRepos = tRepos
+			sc.taskWts = tWts
+			sc.taskInvalid = tInv
+			if sc.effRepo == nil && len(tRepos) == 1 {
+				for r := range tRepos {
+					rc := r
+					sc.effRepo = &rc
+				}
+			}
+		}
+		if anchor.WorktreeID != nil {
+			if len(sc.taskWts) == 0 {
+				sc.effWt = anchor.WorktreeID
+			} else if _, ok := sc.taskWts[*anchor.WorktreeID]; ok {
+				sc.effWt = anchor.WorktreeID
+			}
+		}
+		if sc.effWt == nil && len(sc.taskWts) == 1 {
+			for w := range sc.taskWts {
+				wc := w
+				sc.effWt = &wc
+			}
+		}
+	default:
+		sc.effRepo = nil
+		sc.effWt = nil
+	}
+	return sc, nil
+}
+
+func resolveProcedureRowEffectiveRepo(rx *store.ReadTx, repoID, wtID *string) (*string, bool) {
+	if repoID != nil && *repoID != "" {
+		return repoID, true
+	}
+	if wtID != nil && *wtID != "" {
+		if rx == nil {
+			return nil, false
+		}
+		wt, err := rx.GetCurrentWorktree(*wtID)
+		if err != nil {
+			return nil, false
+		}
+		if wt.RepositoryID != "" {
+			ridStr := wt.RepositoryID
+			return &ridStr, true
+		}
+	}
+	return nil, true
+}
+
+func procRowMatchesScope(
+	scopeKind string,
+	effectiveRepo *string,
+	wtID *string,
+	sc procScopeContext,
+) bool {
+	var (
+		rowRepo model.RepositoryID
+		hasRepo bool
+		rowWt   model.WorktreeID
+		hasWt   bool
+	)
+	if effectiveRepo != nil && *effectiveRepo != "" {
+		rid, err := model.ParseRepositoryID(*effectiveRepo)
+		if err != nil {
+			return false
+		}
+		rowRepo = rid
+		hasRepo = true
+	}
+	if wtID != nil && *wtID != "" {
+		wid, err := model.ParseWorktreeID(*wtID)
+		if err != nil {
+			return false
+		}
+		rowWt = wid
+		hasWt = true
+	}
+	if scopeKind == string(model.ScopeRepository) && !hasRepo {
+		return false
+	}
+	if scopeKind == string(model.ScopeWorktree) && (!hasWt || !hasRepo) {
+		return false
+	}
+	isGlobal := (scopeKind == string(model.ScopeGlobal) || scopeKind == "") && !hasRepo && !hasWt
+	if scopeKind == string(model.ScopeGlobal) && (hasRepo || hasWt) {
+		return false
+	}
+
+	if sc.scopeBoundary != nil {
+		switch sc.scopeBoundary.Kind {
+		case ScopeBoundaryRepository:
+			if isGlobal {
+				return true
+			}
+			return hasRepo && rowRepo == sc.scopeBoundary.RepositoryID
+		case ScopeBoundaryWorktree:
+			if isGlobal {
+				return true
+			}
+			if hasWt && rowWt != sc.scopeBoundary.WorktreeID {
+				return false
+			}
+			if scopeKind == string(model.ScopeWorktree) &&
+				(!hasWt || rowWt != sc.scopeBoundary.WorktreeID) {
+				return false
+			}
+			if hasRepo {
+				return sc.effRepo != nil && rowRepo == *sc.effRepo
+			}
+			return hasWt && rowWt == sc.scopeBoundary.WorktreeID
+		case ScopeBoundaryTask:
+			if sc.taskInvalid {
+				return false
+			}
+			if isGlobal {
+				return true
+			}
+			if !hasRepo && !hasWt {
+				return false
+			}
+			if hasRepo {
+				if sc.effRepo != nil && rowRepo != *sc.effRepo {
+					return false
+				}
+				if len(sc.taskRepos) > 0 {
+					if _, ok := sc.taskRepos[rowRepo]; !ok {
+						return false
+					}
+				} else if sc.effRepo == nil {
+					return false
+				}
+			}
+			if hasWt {
+				if sc.anchor.WorktreeID != nil && sc.anchor.TaskID == nil &&
+					rowWt != *sc.anchor.WorktreeID {
+					return false
+				}
+				if len(sc.taskWts) > 0 {
+					if _, ok := sc.taskWts[rowWt]; !ok {
+						return false
+					}
+				} else if sc.anchor.WorktreeID == nil || rowWt != *sc.anchor.WorktreeID {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+
+	if isGlobal {
+		return true
+	}
+	if sc.anchor.WorktreeID != nil && sc.anchor.TaskID == nil {
+		if hasWt && rowWt != *sc.anchor.WorktreeID {
+			return false
+		}
+	}
+	if sc.effRepo != nil {
+		return hasRepo && rowRepo == *sc.effRepo
+	}
+	if sc.anchor.WorkstreamID == nil && sc.anchor.EpisodeRevisionID == nil &&
+		sc.anchor.TaskID == nil && sc.anchor.WorktreeID == nil {
+		return false
+	}
+	return true
+}
+
+func procedureDraftMatchesScope(draft *model.ProcedureDraft, sc procScopeContext) bool {
+	if draft == nil || draft.Scope.Kind == "" {
+		return true
+	}
+	switch draft.Scope.Kind {
+	case model.ScopeGlobal:
+		return procRowMatchesScope(string(model.ScopeGlobal), nil, nil, sc)
+	case model.ScopeRepository:
+		r := draft.Scope.RepositoryID.String()
+		return procRowMatchesScope(string(model.ScopeRepository), &r, nil, sc)
+	case model.ScopeWorktree:
+		r := draft.Scope.RepositoryID.String()
+		w := draft.Scope.WorktreeID.String()
+		return procRowMatchesScope(string(model.ScopeWorktree), &r, &w, sc)
+	default:
+		return false
+	}
+}
+
 func isDormantOrSuppressedRef(
 	ref string,
 	vitalitySnap VitalityOverlaySnapshot,
@@ -1082,6 +1354,7 @@ func loadAuthorizedBridgeProcedureRevs(
 	rx *store.ReadTx,
 	anchor QueryAnchor,
 	scopedRepo *model.RepositoryID,
+	scopeBoundary *ScopeBoundary,
 	includeProbationary bool,
 	vitalitySnap VitalityOverlaySnapshot,
 	suppression SuppressionSnapshot,
@@ -1091,11 +1364,15 @@ func loadAuthorizedBridgeProcedureRevs(
 	if rx == nil {
 		return allowed, nil
 	}
+	procScope, scErr := resolveProcScopeContext(ctx, rx, anchor, scopedRepo, scopeBoundary)
+	if scErr != nil {
+		return nil, scErr
+	}
 	pubClause := `p.publication_state = 'active_stable'`
 	if includeProbationary {
 		pubClause = `p.publication_state IN ('active_stable', 'active_probationary')`
 	}
-	q := `SELECT p.revision_id, p.procedure_id, p.repository_id, p.worktree_id
+	q := `SELECT p.revision_id, p.procedure_id, p.scope_kind, p.repository_id, p.worktree_id
 		FROM procedures p
 		WHERE p.is_current = 1
 		  AND ` + pubClause + `
@@ -1124,18 +1401,20 @@ func loadAuthorizedBridgeProcedureRevs(
 		return nil, err
 	}
 	type procRow struct {
-		revID  string
-		procID string
-		repoID *string
-		wtID   *string
+		revID     string
+		procID    string
+		scopeKind string
+		repoID    *string
+		wtID      *string
 	}
 	var rows []procRow
 	for stmt.Step() {
 		rows = append(rows, procRow{
-			revID:  stmt.ColumnText(0),
-			procID: stmt.ColumnText(1),
-			repoID: scanOptText(stmt, 2),
-			wtID:   scanOptText(stmt, 3),
+			revID:     stmt.ColumnText(0),
+			procID:    stmt.ColumnText(1),
+			scopeKind: stmt.ColumnText(2),
+			repoID:    scanOptText(stmt, 3),
+			wtID:      scanOptText(stmt, 4),
 		})
 	}
 	stepErr := stmt.Err()
@@ -1144,40 +1423,21 @@ func loadAuthorizedBridgeProcedureRevs(
 		return nil, stepErr
 	}
 
-	repoCtx := scopedRepo
-	if repoCtx == nil {
-		repoCtx = anchor.RepositoryID
-	}
 	for _, r := range rows {
 		if isDormantOrSuppressedRef(r.procID, vitalitySnap, suppression) ||
 			isDormantOrSuppressedRef(r.revID, vitalitySnap, suppression) {
 			continue
 		}
-		effectiveRepo := r.repoID
-		if effectiveRepo == nil && r.wtID != nil && *r.wtID != "" {
-			wt, wErr := rx.GetCurrentWorktree(*r.wtID)
-			if wErr != nil {
-				continue
-			}
-			if wt.RepositoryID != "" {
-				ridStr := wt.RepositoryID
-				effectiveRepo = &ridStr
-			}
+		effectiveRepo, okRepo := resolveProcedureRowEffectiveRepo(rx, r.repoID, r.wtID)
+		if !okRepo {
+			continue
 		}
-		if anchor.WorktreeID != nil && anchor.TaskID == nil {
-			if r.wtID != nil && *r.wtID != "" && *r.wtID != anchor.WorktreeID.String() {
-				continue
-			}
-		}
-		if repoCtx != nil && effectiveRepo != nil && *effectiveRepo != "" {
-			rid, pErr := model.ParseRepositoryID(*effectiveRepo)
-			if pErr != nil || rid != *repoCtx {
-				continue
-			}
+		if !procRowMatchesScope(r.scopeKind, effectiveRepo, r.wtID, procScope) {
+			continue
 		}
 		if auth != nil {
 			ok, aErr := auth.AuthorizeObject(
-				ctx, rx, repoCtx, "procedure_revision", r.procID, r.revID, effectiveRepo,
+				ctx, rx, procScope.effRepo, "procedure_revision", r.procID, r.revID, effectiveRepo,
 			)
 			if aErr != nil || !ok {
 				continue
