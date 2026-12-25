@@ -978,3 +978,70 @@ func TestPlanManual_MultiRepoPurgedAndBlocked(t *testing.T) {
 		t.Fatalf("expected 3 skipped repos (disabled+purged+hook-blocked), got %d", out.SkippedRepositories)
 	}
 }
+
+// TestExecute_ConcurrentLeasedPeerNotDoubleSubtracted verifies that after ReadDailyLLMUsage
+// excludes excludeJobID's own leased reservation, dream/runner.go does NOT double-subtract
+// selfReserved against a concurrent leased peer job's reservation.
+func TestExecute_ConcurrentLeasedPeerNotDoubleSubtracted(t *testing.T) {
+	h := newDreamHarness(t)
+	t0 := h.clk.NowUS() - int64(time.Hour/time.Microsecond)
+	repoScope := model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID}
+
+	obs1 := h.seedObservation(h.repoID, "s-peer", "Concurrent peer quota obs", t0, model.SourceRoleTool, model.ContentTrustObserved, "")
+	_ = h.seedAtomProposal(
+		makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified, repoScope,
+			"quota_mod", "peer_rule", "Peer reservation check in runner.go.",
+			[]model.SourceObservationID{obs1.ObsID}, []string{obs1.ObsID.String()},
+		),
+		model.ProposalCreatedByAgent, model.ProposalStatusPending, []string{obs1.ObsID.String()}, []string{obs1.ObsID.String()}, t0+1000,
+	)
+
+	cfgTight := h.cfg
+	cfgTight.Llm.DailyCallBudget = 1
+	cfgTight.Llm.DailyInputTokenBudget = 100_000
+
+	manOut, err := h.svc.TriggerManual(context.Background(), &h.repoID, model.NewRequestID(), cfgTight, h.cfgHash)
+	if err != nil || manOut.Status != TriggerQueued || len(manOut.Jobs) != 1 {
+		t.Fatalf("TriggerManual failed: status=%s err=%v", manOut.Status, err)
+	}
+	job := h.leaseJob(manOut.Jobs[0])
+
+	// Seed a SECOND concurrent leased LLM job holding the 1-call / 100k-token daily budget,
+	// with ZERO prior completed usage in sidecar ledger or derivation_runs!
+	peerModel := cfgTight.Llm.Model
+	peerLease := h.clk.NowUS() + int64(5*time.Minute/time.Microsecond)
+	peerJob := store.Job{
+		JobID:             model.NewJobID().String(),
+		IdempotencyKey:    "semantic_synthesis_v1:concurrent-peer",
+		Kind:              llm.JobKindSemanticSynthesis,
+		TargetRevision:    "rev:peer",
+		TargetWatermark:   1,
+		TargetGeneration:  1,
+		AlgorithmRevision: llm.JobKindSemanticSynthesis,
+		ModelID:           &peerModel,
+		Priority:          1,
+		State:             "leased",
+		Attempt:           1,
+		ConfigHash:        h.cfgHash,
+		BudgetJSON:        `{"max_input_tokens":100000,"max_output_tokens":8192,"max_calls":1,"max_wall_time_ms":60000}`,
+		LeaseUntilUS:      &peerLease,
+		OccurredAtUS:      h.clk.NowUS(),
+	}
+	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertJob(peerJob)
+	}); err != nil {
+		t.Fatalf("insert concurrent leased peer: %v", err)
+	}
+
+	out, err := h.svc.Execute(context.Background(), job, cfgTight)
+	if !errors.Is(err, ErrBudgetExhausted) {
+		t.Fatalf("expected ErrBudgetExhausted when concurrent leased peer holds daily budget, got err=%v out=%+v", err, out)
+	}
+	if out.BackoffUntilUS != nil {
+		t.Fatalf("expected nil backoff when another LLM job is leased (800d3a56), got %d", *out.BackoffUntilUS)
+	}
+	if h.client.CleanupCount() != 0 {
+		t.Fatalf("expected 0 LLM calls when concurrent peer holds budget, got %d", h.client.CleanupCount())
+	}
+}

@@ -22,6 +22,9 @@ const (
 // ReadDailyLLMUsage aggregates the SQLite main ledger for the UTC day of nowUS:
 // derivation_runs actual usage + leased LLM job reservations (including cross-midnight
 // carry-over) + unsettled failed non-synthesis LLM jobs (Commit 800d3a56).
+// When excludeJobID is non-empty, a leased row matching excludeJobID is excluded
+// from both total and hasInFlightLeased so an already-leased job checking its own
+// remaining daily budget does not double-count its own worst-case claim reservation.
 func ReadDailyLLMUsage(
 	ctx context.Context,
 	conn *sqlite3.Conn,
@@ -79,9 +82,10 @@ func ReadDailyLLMUsage(
 			jobID, kind, state, budgetJSON := stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2), stmt.ColumnText(3)
 			terminalJSON, occurredAt := sqliteutil.ScanNullText(stmt, 4), stmt.ColumnInt64(5)
 			if state == "leased" {
-				if excludeJobID == "" || jobID != excludeJobID {
-					hasInFlightLeased = true
+				if excludeJobID != "" && jobID == excludeJobID {
+					return nil
 				}
+				hasInFlightLeased = true
 			} else if occurredAt < dayStart || occurredAt >= dayEnd || state != "failed" ||
 				kind == dailyUsageKindSynthesis || (terminalJSON != nil && jobTerminalReasonReleasesClaim(*terminalJSON)) {
 				return nil

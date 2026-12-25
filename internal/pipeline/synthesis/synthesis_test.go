@@ -1382,3 +1382,165 @@ func TestSemanticDigestSearchDocLifecycleAndDefaultSearchHit(t *testing.T) {
 	assertDigestHit("source:agent_inferred 显存爆了", llmDigestID)
 	assertDigestHit("micro_digest_canary_token", microDigestID)
 }
+
+// TestExecuteJobNoSelfBudgetStarvation is a regression test for BUG-032:
+// an already-leased semantic_synthesis_v1 job must NOT count its own worst-case
+// SQLite claim reservation when checking daily quota (avoiding self-starvation at
+// daily_call_budget=1, daily_input_token_budget=100_000, daily_output_token_budget=8_192,
+// daily_wall_time_budget=60s), while a SECOND concurrent leased job IS counted properly.
+func TestExecuteJobNoSelfBudgetStarvation(t *testing.T) {
+	ctx := context.Background()
+	nowUS := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC).UnixMicro()
+	var cfgHash [32]byte
+	cfgHash[0] = 0x32
+
+	seedRichEpisode := func(t *testing.T, st *store.Store, sess string) model.WorkEpisode {
+		t.Helper()
+		repoID := model.NewRepositoryID()
+		wtID := model.NewWorktreeID()
+		taskID := model.NewTaskID()
+		wsID := model.NewWorkstreamID()
+		var ep model.WorkEpisode
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			o1 := seedRecord(t, tx, sess, "inst-quota", 1, nowUS-30_000_000, repoID, wtID, model.ObservationRoleMessage,
+				codexUserJSON("Investigate and fix the daily LLM quota self-starvation regression in synthesis execution"), "", nil)
+			o2 := seedRecord(t, tx, sess, "inst-quota", 2, nowUS-20_000_000, repoID, wtID, model.ObservationRoleOther,
+				codexToolCallJSON("run_command", `{"command":"go test ./internal/store/... ./internal/pipeline/synthesis/..."}`),
+				`{"source_role":"tool","content_trust":"observed"}`, nil)
+			o3 := seedRecord(t, tx, sess, "inst-quota", 3, nowUS-10_000_000, repoID, wtID, model.ObservationRoleOther,
+				codexToolOutJSON("exit_code=0 ok evertrace/internal/store"), `{"source_role":"tool","content_trust":"observed"}`, nil)
+			ep = seedClosedEpisode(
+				t, tx, sess, taskID, wsID, repoID, wtID, 10,
+				"Fix quota exclusion", "Exclude leased job own reservation",
+				[]string{"internal/store/jobs_quota.go"}, []model.SourceObservationID{o1, o2, o3}, nowUS-10_000_000,
+			)
+			return nil
+		}); err != nil {
+			t.Fatalf("seed rich episode: %v", err)
+		}
+		return ep
+	}
+
+	t.Run("SingleLeasedJobExecutesWithExactBudget", func(t *testing.T) {
+		st := openTestStore(t)
+		_ = seedRichEpisode(t, st, "sess-no-starve")
+
+		var httpCalls atomic.Int32
+		client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+			httpCalls.Add(1)
+			writeChatJSON(w, `{
+				"approach": "1. Excluded self leased job from ReadDailyLLMUsage.",
+				"key_insight": "Leased jobs must not double-count their own worst-case reservation.",
+				"outcome_score": 95,
+				"has_exploration": false,
+				"has_user_correction": false,
+				"decision_delta": [{"label":"Quota","value":"Exclude excludeJobID leased row","evidence_indices":[0,2]}],
+				"failed_routes": [],
+				"outcome_delta": [{"label":"Tests","value":"ok evertrace/internal/store","evidence_indices":[2]}],
+				"open_loops": [],
+				"resolved_items": [],
+				"progress_delta": [{"label":"Fix","value":"Synthesis completes under daily_call_budget=1","evidence_indices":[0]}],
+				"omissions": [],
+				"completeness": "complete",
+				"atoms": []
+			}`, 250, 120)
+		})
+		cfg.Llm.UnlimitedTokenBudget = false
+		cfg.Llm.DailyCallBudget = 1
+		cfg.Llm.DailyInputTokenBudget = 100_000
+		cfg.Llm.DailyOutputTokenBudget = 8_192
+		if d, ok := config.DurationFromSeconds(60); ok {
+			cfg.Llm.DailyWallTimeBudget = d
+		}
+
+		jobs, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, time.Minute, nowUS, 8)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("PlanJobs failed: jobs=%d err=%v", len(jobs), err)
+		}
+
+		// Persist the job in SQLite as 'leased' (matching Scheduler.ClaimJob!).
+		leased := jobs[0]
+		leased.State = "leased"
+		leaseUntil := nowUS + int64(time.Minute/time.Microsecond)
+		leased.LeaseUntilUS = &leaseUntil
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			return tx.UpsertJob(leased)
+		}); err != nil {
+			t.Fatalf("persist leased job: %v", err)
+		}
+
+		out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, time.Minute, nowUS, nil)
+		if err != nil {
+			t.Fatalf("ExecuteJob failed unexpectedly: %v", err)
+		}
+		if out.TerminalReason != "completed" || out.Job.State != "succeeded" || out.Digest == nil {
+			t.Fatalf("expected clean synthesis completion without self-budget-starvation, got reason=%q state=%q digest=%v",
+				out.TerminalReason, out.Job.State, out.Digest != nil)
+		}
+		if got := httpCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 LLM HTTP call, got %d", got)
+		}
+	})
+
+	t.Run("SecondConcurrentLeasedJobIsCounted", func(t *testing.T) {
+		st := openTestStore(t)
+		_ = seedRichEpisode(t, st, "sess-peer-counted")
+
+		var httpCalls atomic.Int32
+		client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+			httpCalls.Add(1)
+			http.Error(w, "must not call LLM when concurrent peer already holds the daily budget", http.StatusInternalServerError)
+		})
+		cfg.Llm.UnlimitedTokenBudget = false
+		cfg.Llm.DailyCallBudget = 1
+		cfg.Llm.DailyInputTokenBudget = 100_000
+		cfg.Llm.DailyOutputTokenBudget = 8_192
+
+		jobs, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, time.Minute, nowUS, 8)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("PlanJobs failed: jobs=%d err=%v", len(jobs), err)
+		}
+
+		leased := jobs[0]
+		leased.State = "leased"
+		leaseUntil := nowUS + int64(time.Minute/time.Microsecond)
+		leased.LeaseUntilUS = &leaseUntil
+
+		peerModel := cfg.Llm.Model
+		peerJob := store.Job{
+			JobID:             model.NewJobID().String(),
+			IdempotencyKey:    "syn:concurrent-peer",
+			Kind:              synthesis.JobKind,
+			TargetRevision:    "rev:concurrent-peer",
+			TargetWatermark:   1,
+			TargetGeneration:  1,
+			AlgorithmRevision: synthesis.JobKind,
+			ModelID:           &peerModel,
+			State:             "leased",
+			Attempt:           1,
+			LeaseUntilUS:      &leaseUntil,
+			BudgetJSON:        `{"max_input_tokens":100000,"max_output_tokens":8192,"max_calls":1,"max_wall_time_ms":60000}`,
+			OccurredAtUS:      nowUS,
+		}
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			if err := tx.UpsertJob(leased); err != nil {
+				return err
+			}
+			return tx.UpsertJob(peerJob)
+		}); err != nil {
+			t.Fatalf("persist leased job and concurrent peer: %v", err)
+		}
+
+		out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, time.Minute, nowUS, nil)
+		if err != nil {
+			t.Fatalf("ExecuteJob returned unexpected error: %v", err)
+		}
+		if out.TerminalReason != "budget_exhausted" || out.Job.State != "failed" {
+			t.Fatalf("expected budget_exhausted when concurrent leased peer holds daily budget, got reason=%q state=%q",
+				out.TerminalReason, out.Job.State)
+		}
+		if got := httpCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 LLM HTTP calls when concurrent peer holds budget, got %d", got)
+		}
+	})
+}

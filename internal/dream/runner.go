@@ -83,7 +83,7 @@ func (s *Service) ExecuteWithOptions(
 		}
 
 		// Check daily LLM quota (enforced for BOTH scheduled AND manual jobs!).
-		allowed, remCalls, otherInFlight, err := s.checkDailyQuotaInReadTx(ctx, rx, job, selfReserved, cfg.Llm, nowUS)
+		allowed, remCalls, otherInFlight, err := s.checkDailyQuotaInReadTx(ctx, rx, job, cfg.Llm, nowUS)
 		if err != nil {
 			return err
 		}
@@ -410,7 +410,6 @@ func (s *Service) checkDailyQuotaInReadTx(
 	ctx context.Context,
 	rx *store.ReadTx,
 	job store.Job,
-	selfReserved llm.Usage,
 	llmCfg config.LlmConfig,
 	nowUS int64,
 ) (allowed bool, remainingCalls uint32, hasOtherInFlight bool, err error) {
@@ -418,21 +417,7 @@ func (s *Service) checkDailyQuotaInReadTx(
 	if err != nil {
 		return false, 0, false, err
 	}
-	sqliteUsage := llm.UsageFromDerivationQuota(rawUsage)
-
-	// If this job is already leased in SQLite, ReadSQLiteDailyLLMUsage included its
-	// own ClaimReservation; subtract it so we check budget cleanly against all OTHER usage.
-	otherSQLiteUsage := sqliteUsage
-	if existing, getErr := rx.GetJob(job.JobID); getErr == nil && existing.State == "leased" {
-		reserved := selfReserved
-		if existing.BudgetJSON != "" {
-			var dbBudget llm.JobBudget
-			if json.Unmarshal([]byte(existing.BudgetJSON), &dbBudget) == nil {
-				reserved = llm.ClaimReservation(dbBudget)
-			}
-		}
-		otherSQLiteUsage = llm.SubUsage(sqliteUsage, reserved)
-	}
+	otherSQLiteUsage := llm.UsageFromDerivationQuota(rawUsage)
 
 	needOne := llm.Usage{Calls: 1}
 	var currentOther llm.Usage

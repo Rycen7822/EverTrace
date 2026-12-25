@@ -93,12 +93,62 @@ func TestReadDailyLLMUsageLedgerAndDeferFix(t *testing.T) {
 		t.Fatalf("unexpected SQLite daily usage: %+v", usage)
 	}
 
-	// Excluding the only leased job flips hasInFlightLeased to false while keeping its reservation in total.
-	_, selfExcluded, err := st.ReadDailyLLMUsage(context.Background(), nowUS, "job:leased_peer")
+	// Excluding the only leased job omits its reservation from total AND flips hasInFlightLeased to false.
+	// Expected: run:today (10k/1k/1/2s) + ext_fail (16384/4096/2/30s) = 26384/5096/3/32s.
+	selfUsage, selfExcluded, err := st.ReadDailyLLMUsage(context.Background(), nowUS, "job:leased_peer")
 	if err != nil {
 		t.Fatalf("Store.ReadDailyLLMUsage(exclude self): %v", err)
 	}
 	if selfExcluded {
 		t.Fatalf("expected hasInFlightLeased=false when the only leased job is excluded")
+	}
+	if selfUsage.InputTokens != 26_384 || selfUsage.OutputTokens != 5_096 || selfUsage.Calls != 3 || selfUsage.WallTimeUS != 32_000_000 {
+		t.Fatalf("expected excludeJobID own leased reservation excluded, got: %+v", selfUsage)
+	}
+
+	// Add a SECOND concurrent leased job: excluding job:leased_peer must still count
+	// job:leased_peer_2's reservation and keep hasInFlightLeased=true!
+	if err := st.WithWriteTx(context.Background(), func(tx *Tx) error {
+		return tx.UpsertJob(Job{
+			JobID:             "job:leased_peer_2",
+			IdempotencyKey:    "key:job:leased_peer_2",
+			Kind:              "semantic_synthesis_v1",
+			TargetRevision:    "rev:2",
+			TargetWatermark:   1,
+			TargetGeneration:  1,
+			AlgorithmRevision: "v1",
+			ModelID:           &modelID,
+			State:             "leased",
+			Attempt:           1,
+			BudgetJSON:        `{"max_input_tokens":50000,"max_output_tokens":4096,"max_calls":1,"max_wall_time_ms":20000}`,
+			OccurredAtUS:      nowUS,
+		})
+	}); err != nil {
+		t.Fatalf("seed second leased peer: %v", err)
+	}
+
+	// Expected when excluding job:leased_peer: run:today (10k/1k/1/2s) + ext_fail (16384/4096/2/30s)
+	// + job:leased_peer_2 (50k/4096/1/20s) = 76384/9192/4/52s, hasInFlightLeased=true.
+	peerUsage, peerInFlight, err := st.ReadDailyLLMUsage(context.Background(), nowUS, "job:leased_peer")
+	if err != nil {
+		t.Fatalf("Store.ReadDailyLLMUsage(exclude peer 1 with peer 2 leased): %v", err)
+	}
+	if !peerInFlight {
+		t.Fatalf("expected hasInFlightLeased=true when a second leased job is present")
+	}
+	if peerUsage.InputTokens != 76_384 || peerUsage.OutputTokens != 9_192 || peerUsage.Calls != 4 || peerUsage.WallTimeUS != 52_000_000 {
+		t.Fatalf("expected second concurrent leased peer counted while excluding self, got: %+v", peerUsage)
+	}
+
+	// With empty excludeJobID, both leased jobs are counted.
+	allUsage, allInFlight, err := st.ReadDailyLLMUsage(context.Background(), nowUS, "")
+	if err != nil {
+		t.Fatalf("Store.ReadDailyLLMUsage(empty exclude): %v", err)
+	}
+	if !allInFlight {
+		t.Fatalf("expected hasInFlightLeased=true with empty excludeJobID")
+	}
+	if allUsage.InputTokens != 176_384 || allUsage.OutputTokens != 17_384 || allUsage.Calls != 5 || allUsage.WallTimeUS != 112_000_000 {
+		t.Fatalf("expected both leased jobs counted with empty excludeJobID, got: %+v", allUsage)
 	}
 }

@@ -1040,3 +1040,73 @@ func TestDeferLLMBudget_800d3a56_SameTickConcurrentSettle(t *testing.T) {
 		t.Fatalf("expected both jobs to complete in the same tick without midnight parking, got %d", got)
 	}
 }
+
+func TestRemainingDailyWallTime_ExcludesSelfCountsPeer(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC))
+	st := openTestStore(t, clk)
+
+	cfg := config.DefaultConfig()
+	cfg.Llm.Enabled = true
+	cfg.Llm.Model = "test-model"
+	if d, ok := config.DurationFromSeconds(90); ok {
+		cfg.Llm.DailyWallTimeBudget = d
+	}
+	effCfg, err := config.NewEffectiveConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewEffectiveConfig: %v", err)
+	}
+	cfgHash := effCfg.Hash()
+
+	sched, err := New(Options{
+		Store:  st,
+		Config: effCfg,
+		Clock:  clk,
+	})
+	if err != nil {
+		t.Fatalf("New scheduler: %v", err)
+	}
+
+	m := cfg.Llm.Model
+	leaseUntil := clk.NowUS() + int64(time.Minute/time.Microsecond)
+	selfJob := store.Job{
+		JobID:             "job:self-wall",
+		IdempotencyKey:    "syn:self-wall",
+		Kind:              JobKindSemanticSynthesis,
+		TargetRevision:    "rev:self-wall",
+		TargetWatermark:   1,
+		TargetGeneration:  1,
+		AlgorithmRevision: JobKindSemanticSynthesis,
+		ModelID:           &m,
+		State:             "leased",
+		Attempt:           1,
+		ConfigHash:        cfgHash,
+		LeaseUntilUS:      &leaseUntil,
+		BudgetJSON:        `{"max_input_tokens":100000,"max_output_tokens":8192,"max_calls":1,"max_wall_time_ms":60000}`,
+		OccurredAtUS:      clk.NowUS(),
+	}
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertJob(selfJob)
+	}); err != nil {
+		t.Fatalf("seed self leased job: %v", err)
+	}
+
+	// Self leased job (60s) must NOT reduce its own remaining daily wall time (full 90s remains).
+	if rem := sched.remainingDailyWallTime(context.Background(), cfg.Llm, clk.NowUS(), selfJob.JobID); rem != 90*time.Second {
+		t.Fatalf("remainingDailyWallTime(self only) = %v, want 90s", rem)
+	}
+
+	// A second concurrent leased peer (40s) MUST be counted, leaving 50s for self.
+	peerJob := selfJob
+	peerJob.JobID = "job:peer-wall"
+	peerJob.IdempotencyKey = "syn:peer-wall"
+	peerJob.TargetRevision = "rev:peer-wall"
+	peerJob.BudgetJSON = `{"max_input_tokens":50000,"max_output_tokens":4096,"max_calls":1,"max_wall_time_ms":40000}`
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertJob(peerJob)
+	}); err != nil {
+		t.Fatalf("seed peer leased job: %v", err)
+	}
+	if rem := sched.remainingDailyWallTime(context.Background(), cfg.Llm, clk.NowUS(), selfJob.JobID); rem != 50*time.Second {
+		t.Fatalf("remainingDailyWallTime(with 40s peer) = %v, want 50s", rem)
+	}
+}
