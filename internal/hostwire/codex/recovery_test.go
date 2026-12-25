@@ -104,3 +104,370 @@ func TestClassifyRemoveEndOfOptionsAndCombinedFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyRemoveMixedProtectedAndUntrackedTargets(t *testing.T) {
+	base := codex.DestructiveCommandInput{
+		Program:      "rm",
+		Cwd:          "/repo",
+		WorktreeRoot: "/repo",
+		ProtectedPaths: []codex.ProtectedPath{
+			{Path: "/repo/a.txt", Kind: codex.ProtectedTracked},
+			{Path: "/repo/b.txt", Kind: codex.ProtectedTracked},
+			{Path: "/repo/-f", Kind: codex.ProtectedTracked},
+			{Path: "/repo/anchor.txt", Kind: codex.ProtectedAttemptAnchor},
+		},
+	}
+
+	matchedCases := []struct {
+		name        string
+		program     string
+		args        []string
+		wantTargets []string
+	}{
+		{
+			name:        "tracked then untracked",
+			program:     "rm",
+			args:        []string{"a.txt", "untracked.tmp"},
+			wantTargets: []string{"/repo/a.txt"},
+		},
+		{
+			name:        "untracked then tracked",
+			program:     "rm",
+			args:        []string{"untracked.tmp", "a.txt"},
+			wantTargets: []string{"/repo/a.txt"},
+		},
+		{
+			name:        "force with nonexistent between tracked",
+			program:     "rm",
+			args:        []string{"-f", "a.txt", "nonexistent.tmp", "b.txt"},
+			wantTargets: []string{"/repo/a.txt", "/repo/b.txt"},
+		},
+		{
+			name:        "end-of-opts dash target with untracked",
+			program:     "rm",
+			args:        []string{"--", "-f", "untracked.tmp"},
+			wantTargets: []string{"/repo/-f"},
+		},
+		{
+			name:        "unlink mixed tracked and untracked",
+			program:     "unlink",
+			args:        []string{"a.txt", "untracked.tmp"},
+			wantTargets: []string{"/repo/a.txt"},
+		},
+	}
+	for _, tc := range matchedCases {
+		in := base
+		in.Program = tc.program
+		in.Args = tc.args
+		res := codex.ClassifyDestructiveCommand(in)
+		if res.DetectionStatus != codex.DetectionMatched ||
+			res.DestructiveClass != codex.ClassTrackedFileRemove ||
+			!slices.Equal(res.TargetPaths, tc.wantTargets) {
+			t.Errorf("%s: got %+v, want Matched(%v)", tc.name, res, tc.wantTargets)
+		}
+	}
+
+	// Only untracked/nonexistent targets inside worktree remain Unsupported.
+	for _, args := range [][]string{
+		{"untracked_only.tmp"},
+		{"-f", "untracked1.tmp", "nonexistent.tmp"},
+	} {
+		in := base
+		in.Args = args
+		res := codex.ClassifyDestructiveCommand(in)
+		if res.DetectionStatus != codex.DetectionUnsupported ||
+			res.ReasonCode != "file_not_in_supported_recovery_set" {
+			t.Errorf("args=%v: got %+v, want Unsupported(file_not_in_supported_recovery_set)", args, res)
+		}
+	}
+
+	// Fail-closed Unknown checks still apply to every argument even when protected files match.
+	unknownCases := []struct {
+		name       string
+		args       []string
+		wantReason string
+	}{
+		{name: "parent segment", args: []string{"a.txt", "../escape.txt"}, wantReason: "non_strict_file_target"},
+		{name: "dot segment", args: []string{"a.txt", "./b.txt"}, wantReason: "non_strict_file_target"},
+		{name: "dynamic glob", args: []string{"a.txt", "*.tmp"}, wantReason: "dynamic_file_target"},
+		{name: "outside worktree with tracked", args: []string{"a.txt", "/outside/file"}, wantReason: "target_outside_worktree"},
+		{name: "outside worktree with untracked", args: []string{"untracked.tmp", "/outside/file"}, wantReason: "target_outside_worktree"},
+		{name: "mixed classes with untracked", args: []string{"a.txt", "untracked.tmp", "anchor.txt"}, wantReason: "mixed_destructive_classes"},
+	}
+	for _, tc := range unknownCases {
+		in := base
+		in.Args = tc.args
+		res := codex.ClassifyDestructiveCommand(in)
+		if res.DetectionStatus != codex.DetectionUnknown || res.ReasonCode != tc.wantReason {
+			t.Errorf("%s: got %+v, want Unknown(%s)", tc.name, res, tc.wantReason)
+		}
+	}
+}
+
+func TestClassifyGitFlagAliasesWorktreeOptionsAndCleanPathspecs(t *testing.T) {
+	base := codex.DestructiveCommandInput{
+		Program:            "git",
+		Cwd:                "/repo",
+		WorktreeRoot:       "/repo",
+		KnownWorktreeRoots: []string{"/repo", "/wt-b", "/repo/-wt"},
+	}
+
+	// Destructive git switch / checkout flag aliases and combined short flags before --.
+	matchedGit := []struct {
+		name      string
+		args      []string
+		wantClass codex.DestructiveClass
+		wantWT    string
+		wantScope codex.UntrackedCaptureScope
+	}{
+		{
+			name:      "switch -f",
+			args:      []string{"switch", "-f", "main"},
+			wantClass: codex.ClassGitSwitchDiscardChanges,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "switch --force",
+			args:      []string{"switch", "--force", "main"},
+			wantClass: codex.ClassGitSwitchDiscardChanges,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "switch --discard-changes",
+			args:      []string{"switch", "--discard-changes", "main"},
+			wantClass: codex.ClassGitSwitchDiscardChanges,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "switch combined -qf",
+			args:      []string{"switch", "-qf", "main"},
+			wantClass: codex.ClassGitSwitchDiscardChanges,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "switch -fc create branch",
+			args:      []string{"switch", "-fc", "feat"},
+			wantClass: codex.ClassGitSwitchDiscardChanges,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "switch trailing -f before --",
+			args:      []string{"switch", "main", "-f"},
+			wantClass: codex.ClassGitSwitchDiscardChanges,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "checkout combined -qf",
+			args:      []string{"checkout", "-qf", "main"},
+			wantClass: codex.ClassGitCheckoutForce,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "checkout combined -qdf",
+			args:      []string{"checkout", "-qdf", "main"},
+			wantClass: codex.ClassGitCheckoutForce,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "checkout -fb create branch",
+			args:      []string{"checkout", "-fb", "feat"},
+			wantClass: codex.ClassGitCheckoutForce,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "checkout -qf before --",
+			args:      []string{"checkout", "-qf", "--", "a.txt"},
+			wantClass: codex.ClassGitCheckoutForce,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "worktree remove -ff",
+			args:      []string{"worktree", "remove", "-ff", "/wt-b"},
+			wantClass: codex.ClassGitWorktreeRemove,
+			wantWT:    "/wt-b",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "worktree remove --",
+			args:      []string{"worktree", "remove", "--", "/wt-b"},
+			wantClass: codex.ClassGitWorktreeRemove,
+			wantWT:    "/wt-b",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "worktree remove -ff --",
+			args:      []string{"worktree", "remove", "-ff", "--", "/wt-b"},
+			wantClass: codex.ClassGitWorktreeRemove,
+			wantWT:    "/wt-b",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "worktree remove -- dash-prefixed dir",
+			args:      []string{"worktree", "remove", "--", "-wt"},
+			wantClass: codex.ClassGitWorktreeRemove,
+			wantWT:    "/repo/-wt",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "clean -fd .",
+			args:      []string{"clean", "-fd", "."},
+			wantClass: codex.ClassGitClean,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "clean -fd src/",
+			args:      []string{"clean", "-fd", "src/"},
+			wantClass: codex.ClassGitClean,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "clean -fd -- .",
+			args:      []string{"clean", "-fd", "--", "."},
+			wantClass: codex.ClassGitClean,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "clean -fd -- -n deletes literal file -n",
+			args:      []string{"clean", "-fd", "--", "-n"},
+			wantClass: codex.ClassGitClean,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "clean -fdx src/",
+			args:      []string{"clean", "-fdx", "src/"},
+			wantClass: codex.ClassGitClean,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandardAndIgnored,
+		},
+		{
+			name:      "clean -fdX -- dist/",
+			args:      []string{"clean", "-fdX", "--", "dist/"},
+			wantClass: codex.ClassGitClean,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeIgnoredOnly,
+		},
+		{
+			name:      "clean pathspec before -fd",
+			args:      []string{"clean", ".", "-fd"},
+			wantClass: codex.ClassGitClean,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+		{
+			name:      "clean -fd src/ -x captures ignored",
+			args:      []string{"clean", "-fd", "src/", "-x"},
+			wantClass: codex.ClassGitClean,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandardAndIgnored,
+		},
+		{
+			name:      "clean -qfd .",
+			args:      []string{"clean", "-qfd", "."},
+			wantClass: codex.ClassGitClean,
+			wantWT:    "/repo",
+			wantScope: codex.ScopeStandard,
+		},
+	}
+	for _, tc := range matchedGit {
+		in := base
+		in.Args = tc.args
+		res := codex.ClassifyDestructiveCommand(in)
+		if res.DetectionStatus != codex.DetectionMatched ||
+			res.DestructiveClass != tc.wantClass ||
+			res.TargetWorktree != tc.wantWT ||
+			res.UntrackedCaptureScope != tc.wantScope {
+			t.Errorf(
+				"%s: got %+v, want Matched(class=%s wt=%s scope=%s)",
+				tc.name, res, tc.wantClass, tc.wantWT, tc.wantScope,
+			)
+		}
+	}
+
+	// Safe non-destructive git controls remain Unsupported.
+	unsupportedGit := []struct {
+		name       string
+		args       []string
+		wantReason string
+	}{
+		{name: "switch main", args: []string{"switch", "main"}, wantReason: "outside_supported_mutation_domain"},
+		{name: "switch -c feat", args: []string{"switch", "-c", "feat"}, wantReason: "outside_supported_mutation_domain"},
+		{name: "switch -cfeat", args: []string{"switch", "-cfeat"}, wantReason: "outside_supported_mutation_domain"},
+		{name: "switch -- -f", args: []string{"switch", "--", "-f"}, wantReason: "outside_supported_mutation_domain"},
+		{name: "checkout main", args: []string{"checkout", "main"}, wantReason: "outside_supported_mutation_domain"},
+		{name: "checkout -q main", args: []string{"checkout", "-q", "main"}, wantReason: "outside_supported_mutation_domain"},
+		{name: "checkout -bfix", args: []string{"checkout", "-bfix"}, wantReason: "outside_supported_mutation_domain"},
+		{name: "checkout -- -f", args: []string{"checkout", "--", "-f"}, wantReason: "outside_supported_mutation_domain"},
+		{name: "worktree remove -x", args: []string{"worktree", "remove", "-x", "/wt-b"}, wantReason: "unsupported_worktree_remove_options"},
+		{name: "worktree remove -fx", args: []string{"worktree", "remove", "-fx", "/wt-b"}, wantReason: "unsupported_worktree_remove_options"},
+		{name: "clean dry-run -n -fd .", args: []string{"clean", "-n", "-fd", "."}, wantReason: "unsupported_git_clean_options"},
+		{name: "clean dry-run -fd -n .", args: []string{"clean", "-fd", "-n", "."}, wantReason: "unsupported_git_clean_options"},
+		{name: "clean dry-run -fd . -n", args: []string{"clean", "-fd", ".", "-n"}, wantReason: "unsupported_git_clean_options"},
+		{name: "clean dry-run -fdn .", args: []string{"clean", "-fdn", "."}, wantReason: "unsupported_git_clean_options"},
+		{name: "clean --dry-run -fd .", args: []string{"clean", "--dry-run", "-fd", "."}, wantReason: "unsupported_git_clean_options"},
+		{name: "clean without -f", args: []string{"clean", "-d", "."}, wantReason: "unsupported_git_clean_options"},
+		{name: "clean -- -fd", args: []string{"clean", "--", "-fd"}, wantReason: "unsupported_git_clean_options"},
+		{name: "clean conflicting -x -X", args: []string{"clean", "-fd", "-x", "-X", "."}, wantReason: "unsupported_git_clean_options"},
+		{name: "clean interactive", args: []string{"clean", "-fd", "-i", "."}, wantReason: "unsupported_git_clean_options"},
+	}
+	for _, tc := range unsupportedGit {
+		in := base
+		in.Args = tc.args
+		res := codex.ClassifyDestructiveCommand(in)
+		if res.DetectionStatus != codex.DetectionUnsupported || res.ReasonCode != tc.wantReason {
+			t.Errorf("%s: got %+v, want Unsupported(%s)", tc.name, res, tc.wantReason)
+		}
+	}
+
+	// Ambiguous or unknown worktree remove targets still fail closed as Unknown.
+	for _, tc := range []struct {
+		args       []string
+		wantReason string
+	}{
+		{args: []string{"worktree", "remove", "--"}, wantReason: "ambiguous_worktree_target"},
+		{args: []string{"worktree", "remove", "-ff"}, wantReason: "ambiguous_worktree_target"},
+		{args: []string{"worktree", "remove", "-ff", "--", "/wt-b", "/repo/-wt"}, wantReason: "ambiguous_worktree_target"},
+		{args: []string{"worktree", "remove", "--", "/unknown-wt"}, wantReason: "unknown_worktree_target"},
+	} {
+		in := base
+		in.Args = tc.args
+		res := codex.ClassifyDestructiveCommand(in)
+		if res.DetectionStatus != codex.DetectionUnknown || res.ReasonCode != tc.wantReason {
+			t.Errorf("args=%v: got %+v, want Unknown(%s)", tc.args, res, tc.wantReason)
+		}
+	}
+
+	// Pretool candidate classification matches all destructive git variants.
+	pretoolCases := []struct {
+		payload   string
+		wantClass codex.DestructiveClass
+	}{
+		{`{"program":"git","args":["switch","-f","main"],"cwd":"/repo"}`, codex.ClassGitSwitchDiscardChanges},
+		{`{"program":"git","args":["switch","--force","main"],"cwd":"/repo"}`, codex.ClassGitSwitchDiscardChanges},
+		{`{"program":"git","args":["checkout","-qf","main"],"cwd":"/repo"}`, codex.ClassGitCheckoutForce},
+		{`{"program":"git","args":["worktree","remove","-ff","/wt-b"],"cwd":"/repo"}`, codex.ClassGitWorktreeRemove},
+		{`{"program":"git","args":["worktree","remove","--","/wt-b"],"cwd":"/repo"}`, codex.ClassGitWorktreeRemove},
+		{`{"program":"git","args":["worktree","remove","-ff","--","-wt"],"cwd":"/repo"}`, codex.ClassGitWorktreeRemove},
+		{`{"program":"git","args":["clean","-fd","."],"cwd":"/repo"}`, codex.ClassGitClean},
+		{`{"program":"git","args":["clean","-fd","--","."],"cwd":"/repo"}`, codex.ClassGitClean},
+	}
+	for _, tc := range pretoolCases {
+		res := codex.ClassifyCodexPretoolCandidate(tc.payload, "/repo")
+		if res.DetectionStatus != codex.DetectionMatched || res.DestructiveClass != tc.wantClass {
+			t.Errorf("ClassifyCodexPretoolCandidate(%s) = %+v, want Matched(%s)", tc.payload, res, tc.wantClass)
+		}
+	}
+}

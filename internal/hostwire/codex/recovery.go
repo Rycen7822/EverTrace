@@ -187,15 +187,7 @@ func ClassifyCodexPretoolCandidate(payload, observedCwd string) DestructiveClass
 	prog, _ := programBasename(cmd.Program)
 	var protectedPaths []ProtectedPath
 	if prog == "rm" || prog == "unlink" || prog == "rmdir" {
-		endOfOpts := false
-		for _, arg := range cmd.Args {
-			if !endOfOpts && arg == "--" {
-				endOfOpts = true
-				continue
-			}
-			if !endOfOpts && strings.HasPrefix(arg, "-") {
-				continue
-			}
+		for _, arg := range extractPositionalArgs(cmd.Args) {
 			if resolved, ok := ResolvePath(cmd.Cwd, arg); ok {
 				protectedPaths = append(protectedPaths, ProtectedPath{
 					Path: resolved,
@@ -206,14 +198,9 @@ func ClassifyCodexPretoolCandidate(payload, observedCwd string) DestructiveClass
 	}
 	knownRoots := []string{cmd.Cwd}
 	if prog == "git" && len(cmd.Args) >= 2 && cmd.Args[0] == "worktree" && cmd.Args[1] == "remove" {
-		var targets []string
-		for _, v := range cmd.Args[2:] {
-			if !strings.HasPrefix(v, "-") {
-				targets = append(targets, v)
-			}
-		}
+		targets := extractPositionalArgs(cmd.Args[2:])
 		if len(targets) == 1 {
-			if resolved, ok := ResolvePath(cmd.Cwd, targets[0]); ok {
+			if resolved, ok := ResolvePath(cmd.Cwd, targets[0]); ok && !containsStr(knownRoots, resolved) {
 				knownRoots = append(knownRoots, resolved)
 			}
 		}
@@ -254,12 +241,12 @@ func classifyGit(input DestructiveCommandInput, fp string) DestructiveClassifica
 		}
 		return MatchedClassification(fp, ClassGitClean, input.WorktreeRoot, nil, scope)
 	case "checkout":
-		if !containsStr(tail, "-f") && !containsStr(tail, "--force") {
+		if !hasGitForceFlag(tail, "bB", false) {
 			return UnsupportedClassification(fp, "outside_supported_mutation_domain")
 		}
 		class = ClassGitCheckoutForce
 	case "switch":
-		if !containsStr(tail, "--discard-changes") {
+		if !hasGitForceFlag(tail, "cC", true) {
 			return UnsupportedClassification(fp, "outside_supported_mutation_domain")
 		}
 		class = ClassGitSwitchDiscardChanges
@@ -273,16 +260,20 @@ func classifyGit(input DestructiveCommandInput, fp string) DestructiveClassifica
 			return UnsupportedClassification(fp, "outside_supported_mutation_domain")
 		}
 		rest := tail[1:]
-		for _, arg := range rest {
-			if strings.HasPrefix(arg, "-") && arg != "-f" && arg != "--force" {
-				return UnsupportedClassification(fp, "unsupported_worktree_remove_options")
-			}
-		}
+		endOfOpts := false
 		var targets []string
 		for _, arg := range rest {
-			if !strings.HasPrefix(arg, "-") {
-				targets = append(targets, arg)
+			if !endOfOpts && arg == "--" {
+				endOfOpts = true
+				continue
 			}
+			if !endOfOpts && strings.HasPrefix(arg, "-") {
+				if !isSupportedWorktreeRemoveOption(arg) {
+					return UnsupportedClassification(fp, "unsupported_worktree_remove_options")
+				}
+				continue
+			}
+			targets = append(targets, arg)
 		}
 		if len(targets) != 1 {
 			return UnknownClassification(fp, "ambiguous_worktree_target")
@@ -355,7 +346,7 @@ func classifyRemove(input DestructiveCommandInput, fp string) DestructiveClassif
 			}
 		}
 		if matchedProtected == nil {
-			return UnsupportedClassification(fp, "file_not_in_supported_recovery_set")
+			continue
 		}
 		candidate := protectedKindToClass(matchedProtected.Kind)
 		if class != "" && class != candidate {
@@ -363,6 +354,9 @@ func classifyRemove(input DestructiveCommandInput, fp string) DestructiveClassif
 		}
 		class = candidate
 		targets = append(targets, target)
+	}
+	if class == "" || len(targets) == 0 {
+		return UnsupportedClassification(fp, "file_not_in_supported_recovery_set")
 	}
 	return MatchedClassification(fp, class, input.WorktreeRoot, targets, ScopeStandard)
 }
@@ -385,23 +379,91 @@ func isSupportedNonRecursiveRemoveOption(arg string) bool {
 	return true
 }
 
+func extractPositionalArgs(args []string) []string {
+	endOfOpts := false
+	var targets []string
+	for _, arg := range args {
+		if !endOfOpts && arg == "--" {
+			endOfOpts = true
+			continue
+		}
+		if !endOfOpts && strings.HasPrefix(arg, "-") {
+			continue
+		}
+		targets = append(targets, arg)
+	}
+	return targets
+}
+
+func hasGitForceFlag(args []string, valueShortFlags string, allowDiscardChanges bool) bool {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "--force" || (allowDiscardChanges && arg == "--discard-changes") {
+			return true
+		}
+		if strings.HasPrefix(arg, "--") || len(arg) < 2 || arg[0] != '-' {
+			continue
+		}
+		for j := 1; j < len(arg); j++ {
+			ch := arg[j]
+			if ch == 'f' {
+				return true
+			}
+			if strings.IndexByte(valueShortFlags, ch) >= 0 {
+				if j == len(arg)-1 {
+					i++
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
+func isSupportedWorktreeRemoveOption(arg string) bool {
+	if arg == "--force" {
+		return true
+	}
+	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(arg); i++ {
+		if arg[i] != 'f' {
+			return false
+		}
+	}
+	return true
+}
+
 func classifyCleanScope(args []string) (UntrackedCaptureScope, bool) {
 	force := false
 	includeIgnored := false
 	ignoredOnly := false
 	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			continue
+		}
 		if arg == "--force" {
 			force = true
 			continue
 		}
-		if !strings.HasPrefix(arg, "-") || len(arg) < 2 || strings.HasPrefix(arg, "--") {
+		if arg == "--quiet" {
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
 			return "", false
 		}
 		for _, ch := range arg[1:] {
 			switch ch {
 			case 'f':
 				force = true
-			case 'd':
+			case 'd', 'q':
 			case 'x':
 				if ignoredOnly {
 					return "", false

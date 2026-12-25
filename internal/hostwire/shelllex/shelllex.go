@@ -424,10 +424,16 @@ func collectSegmentPretoolTargets(
 	case "git":
 		if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
 			var targets []string
+			endOfOpts := false
 			for _, v := range seg.Args[2:] {
-				if !strings.HasPrefix(v, "-") {
-					targets = append(targets, v)
+				if !endOfOpts && v == "--" {
+					endOfOpts = true
+					continue
 				}
+				if !endOfOpts && strings.HasPrefix(v, "-") {
+					continue
+				}
+				targets = append(targets, v)
 			}
 			if len(targets) == 1 {
 				if resolved, ok := codex.ResolvePath(seg.EffectiveCwd, targets[0]); ok {

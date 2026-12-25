@@ -285,3 +285,102 @@ func TestRemoveEndOfOptionsCombinedFlagsAndEmptySemicolonSegments(t *testing.T) 
 		t.Fatalf("rm a.rs ; = %+v, want Matched", res)
 	}
 }
+
+func TestMixedRemoveTargetsAndDestructiveGitAliasesAndPathspecs(t *testing.T) {
+	// R2-BUG-004: non-recursive rm mixing tracked and untracked/nonexistent targets
+	// must match protected files just like rm -rf.
+	rmPlain := classify("rm a.txt untracked.tmp", tracked("/repo/a.txt"))
+	rmRF := classify("rm -rf a.txt untracked.tmp", tracked("/repo/a.txt"))
+	if rmPlain.DetectionStatus != codex.DetectionMatched ||
+		rmPlain.DestructiveClass != codex.ClassTrackedFileRemove ||
+		!slices.Equal(rmPlain.TargetPaths, []string{"/repo/a.txt"}) {
+		t.Fatalf("rm mixed = %+v, want Matched([/repo/a.txt])", rmPlain)
+	}
+	if rmRF.DetectionStatus != codex.DetectionMatched || !slices.Equal(rmRF.TargetPaths, rmPlain.TargetPaths) {
+		t.Fatalf("rm -rf mixed = %+v, want parity with rm mixed (%+v)", rmRF, rmPlain)
+	}
+	rmForce := classify("rm -f a.txt nonexistent.tmp", tracked("/repo/a.txt"))
+	if rmForce.DetectionStatus != codex.DetectionMatched || !slices.Equal(rmForce.TargetPaths, []string{"/repo/a.txt"}) {
+		t.Fatalf("rm -f mixed = %+v, want Matched([/repo/a.txt])", rmForce)
+	}
+	rmOnlyUntracked := classify("rm untracked_only.tmp", tracked("/repo/a.txt"))
+	if rmOnlyUntracked.DetectionStatus != codex.DetectionUnsupported ||
+		rmOnlyUntracked.ReasonCode != "file_not_in_supported_recovery_set" {
+		t.Fatalf("rm untracked_only.tmp = %+v, want Unsupported(file_not_in_supported_recovery_set)", rmOnlyUntracked)
+	}
+	rmMixedOutside := classify("rm a.txt /outside/file", tracked("/repo/a.txt"))
+	if rmMixedOutside.DetectionStatus != codex.DetectionUnknown ||
+		rmMixedOutside.ReasonCode != "target_outside_worktree" {
+		t.Fatalf("rm mixed outside = %+v, want Unknown(target_outside_worktree)", rmMixedOutside)
+	}
+
+	// R2-BUG-005: destructive git flag aliases, worktree remove -ff/--, and clean pathspecs.
+	for _, tc := range []struct {
+		cmd       string
+		wantClass codex.DestructiveClass
+		wantWT    string
+	}{
+		{"git switch -f main", codex.ClassGitSwitchDiscardChanges, "/repo"},
+		{"git switch --force main", codex.ClassGitSwitchDiscardChanges, "/repo"},
+		{"git checkout -qf main", codex.ClassGitCheckoutForce, "/repo"},
+		{"git worktree remove -ff /wt-other", codex.ClassGitWorktreeRemove, "/wt-other"},
+		{"git worktree remove -- /wt-other", codex.ClassGitWorktreeRemove, "/wt-other"},
+		{"git worktree remove -ff -- /wt-other", codex.ClassGitWorktreeRemove, "/wt-other"},
+		{"git clean -fd .", codex.ClassGitClean, "/repo"},
+		{"git clean -fd src/", codex.ClassGitClean, "/repo"},
+		{"git clean -fd -- .", codex.ClassGitClean, "/repo"},
+	} {
+		res := classify(tc.cmd)
+		if res.DetectionStatus != codex.DetectionMatched ||
+			res.DestructiveClass != tc.wantClass ||
+			res.TargetWorktree != tc.wantWT {
+			t.Errorf("ClassifyBashCommand(%q) = %+v, want Matched(%s, %s)", tc.cmd, res, tc.wantClass, tc.wantWT)
+		}
+		pre := shelllex.ClassifyBashPretoolCommand("fp", tc.cmd, "/repo", true, "/repo")
+		if pre.DetectionStatus != codex.DetectionMatched || pre.DestructiveClass != tc.wantClass {
+			t.Errorf("ClassifyBashPretoolCommand(%q) = %+v, want Matched(%s)", tc.cmd, pre, tc.wantClass)
+		}
+	}
+
+	// Pretool & worktree resolution handle dash-prefixed worktree after -- and -ff.
+	dashPre := shelllex.ClassifyBashPretoolCommand("fp", "git worktree remove -ff -- -wt", "/repo", true, "/repo")
+	if dashPre.DetectionStatus != codex.DetectionMatched ||
+		dashPre.DestructiveClass != codex.ClassGitWorktreeRemove ||
+		dashPre.TargetWorktree != "/repo/-wt" {
+		t.Fatalf("worktree remove -ff -- -wt pretool = %+v, want Matched(/repo/-wt)", dashPre)
+	}
+	for _, cmd := range []string{
+		"git worktree remove -ff /repoB",
+		"git worktree remove -- /repoB",
+		"git worktree remove -ff -- /repoB",
+	} {
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/repoA", "/repoA", []string{"/repoA", "/repoB"}, nil)
+		if dec.Outcome != shelllex.OutcomeMatched || dec.WorktreeRoot != "/repoB" || !dec.MatchedTargets {
+			t.Errorf("ResolveShellChainWorktree(%q) = %+v, want Matched(/repoB)", cmd, dec)
+		}
+	}
+	dashDec := shelllex.ResolveShellChainWorktree(
+		"git worktree remove -- -wt",
+		"/repoA",
+		"/repoA",
+		[]string{"/repoA", "/repoA/-wt"},
+		nil,
+	)
+	if dashDec.Outcome != shelllex.OutcomeMatched || dashDec.WorktreeRoot != "/repoA/-wt" || !dashDec.MatchedTargets {
+		t.Fatalf("ResolveShellChainWorktree(dash worktree) = %+v, want Matched(/repoA/-wt)", dashDec)
+	}
+
+	// Safe non-destructive git controls remain Unsupported.
+	for _, cmd := range []string{
+		"git switch main",
+		"git checkout main",
+		"git clean -n -fd .",
+		"git clean -fd . -n",
+		"git clean --dry-run -fd .",
+	} {
+		res := classify(cmd)
+		if res.DetectionStatus != codex.DetectionUnsupported {
+			t.Errorf("ClassifyBashCommand(%q) = %+v, want Unsupported", cmd, res)
+		}
+	}
+}
