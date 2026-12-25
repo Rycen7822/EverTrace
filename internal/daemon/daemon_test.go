@@ -2823,3 +2823,233 @@ func TestDaemonConfigIdempotencyValidationAndConflict(t *testing.T) {
 		t.Fatalf("active config hash mutated after rejected/conflicting requests")
 	}
 }
+
+func TestDaemonHotReloadRecoveryBudgetAndRecallPreservation(t *testing.T) {
+	ctx := context.Background()
+	const (
+		recManifest  = "manifest-rec-reload-v1"
+		cueManifest  = "manifest-cue-reload-v1"
+		mib          = uint64(1 << 20)
+		mibInt64     = int64(1 << 20)
+	)
+	env := newTestDaemonEnv(t, "")
+	d, _, _ := startTestDaemon(t, env, Options{
+		RecoveryAdapterManifestID:  recManifest,
+		RecallCueAdapterManifestID: cueManifest,
+		ConfigPollInterval:         time.Hour,
+	})
+
+	// Capture startup-cloned snapshot (mirrors recall.Worker's cached w.runtime).
+	startupSnap := d.RuntimeSnapshot()
+	if startupSnap == nil {
+		t.Fatalf("expected non-nil startup RuntimeSnapshot")
+	}
+	if startupSnap.RecoveryPreflightTimeoutMs != 10_000 || startupSnap.RecoveryMaxBundleBytes != 256*mib {
+		t.Fatalf(
+			"unexpected startup recovery limits: timeoutMs=%d bundle=%d",
+			startupSnap.RecoveryPreflightTimeoutMs,
+			startupSnap.RecoveryMaxBundleBytes,
+		)
+	}
+
+	cli, err := ipc.Connect(ctx, d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer cli.Close()
+
+	assertSnapAndBudget := func(
+		label string,
+		wantTimeoutMs uint32,
+		wantBundleMiB, wantFileMiB, wantTotalMiB uint64,
+		wantHash [32]byte,
+		wantCueCount int,
+	) {
+		t.Helper()
+		diskSnap, err := hostwire.LoadRuntimeSnapshot(hostwire.SnapshotPath(env.dataDir))
+		if err != nil {
+			t.Fatalf("%s: LoadRuntimeSnapshot: %v", label, err)
+		}
+		for name, s := range map[string]*hostwire.RuntimeSnapshot{
+			"disk":   diskSnap,
+			"memory": d.RuntimeSnapshot(),
+		} {
+			if s == nil {
+				t.Fatalf("%s (%s): nil RuntimeSnapshot", label, name)
+			}
+			if s.RecoveryGate != hostwire.RecoveryGateActive || s.RecoveryAdapterManifestID != recManifest {
+				t.Fatalf(
+					"%s (%s): gate=%v manifest=%q, want active/%q",
+					label, name, s.RecoveryGate, s.RecoveryAdapterManifestID, recManifest,
+				)
+			}
+			if s.RecoveryPreflightTimeoutMs != wantTimeoutMs ||
+				s.RecoveryMaxBundleBytes != wantBundleMiB*mib ||
+				s.RecoveryMaxUntrackedFileBytes != wantFileMiB*mib ||
+				s.RecoveryMaxUntrackedTotalBytes != wantTotalMiB*mib {
+				t.Fatalf(
+					"%s (%s): recovery limits = (%dms, %d/%d/%d), want (%dms, %d/%d/%d)",
+					label, name,
+					s.RecoveryPreflightTimeoutMs,
+					s.RecoveryMaxBundleBytes, s.RecoveryMaxUntrackedFileBytes, s.RecoveryMaxUntrackedTotalBytes,
+					wantTimeoutMs, wantBundleMiB*mib, wantFileMiB*mib, wantTotalMiB*mib,
+				)
+			}
+			if s.EffectiveConfigHash != wantHash {
+				t.Fatalf("%s (%s): EffectiveConfigHash mismatch", label, name)
+			}
+			if len(s.RecallCues) != wantCueCount {
+				t.Fatalf("%s (%s): len(RecallCues) = %d, want %d", label, name, len(s.RecallCues), wantCueCount)
+			}
+		}
+
+		gotBudget := d.recoverySvc.Budget()
+		wantBudget := recovery.CaptureBudget{
+			MaxBundleBytes:         int64(wantBundleMiB) * mibInt64,
+			MaxUntrackedFileBytes:  int64(wantFileMiB) * mibInt64,
+			MaxUntrackedTotalBytes: int64(wantTotalMiB) * mibInt64,
+			MaxUntrackedFiles:      recovery.MaxUntrackedFiles,
+			Timeout:                time.Duration(wantTimeoutMs) * time.Millisecond,
+		}
+		if gotBudget != wantBudget {
+			t.Fatalf("%s: recoverySvc.Budget() = %+v, want %+v", label, gotBudget, wantBudget)
+		}
+	}
+
+	// 1. Hot-reload valid TOML with max_untracked_file_mib (32) > max_untracked_total_mib (16).
+	// Must clamp file cap to 16 MiB and preserve capture_timeout=3s & max_bundle_mib=64
+	// in both hook-runtime-v1.json and live d.recoverySvc (never resetting to 15s / 8 MiB).
+	cfgFileGtTotal := fmt.Sprintf(
+		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
+			"[recovery]\ncapture_timeout = \"3s\"\nmax_bundle_mib = 64\n"+
+			"max_untracked_file_mib = 32\nmax_untracked_total_mib = 16\n",
+		env.dataDir,
+	)
+	if err := os.WriteFile(env.configPath, []byte(cfgFileGtTotal), 0o600); err != nil {
+		t.Fatalf("write file>total config: %v", err)
+	}
+	reloadResp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
+	if err != nil || reloadResp.ConfigReload == nil || reloadResp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+		t.Fatalf("ConfigReload (file>total): resp=%+v err=%v", reloadResp, err)
+	}
+	hotHash := d.ConfigManager().Admit().Hash()
+	assertSnapAndBudget("after file>total hot-reload", 3_000, 64, 16, 16, hotHash, 0)
+
+	// Invalid SetBudget must fail and leave live budget unchanged.
+	if err := d.recoverySvc.SetBudget(recovery.CaptureBudget{}); !errors.Is(err, recovery.ErrInvalidInput) {
+		t.Fatalf("SetBudget(zero) err = %v, want ErrInvalidInput", err)
+	}
+	assertSnapAndBudget("after rejected SetBudget", 3_000, 64, 16, 16, hotHash, 0)
+
+	// 2. publishRuntimeSnapshotFromRecall with a stale startup-cloned snapshot must publish
+	// the new cue while preserving hot-reloaded recovery limits and active RecoveryGate.
+	cue := hostwire.RecallCueSnapshot{
+		SessionID:             "sess-rec-reload",
+		ExecutionLaneID:       model.NewExecutionLaneID().String(),
+		HostLaneKey:           "codex:main",
+		AdapterManifestID:     cueManifest,
+		RuntimeGeneration:     startupSnap.Generation,
+		RecallNeedHash:        hostwire.Digest32(sha256.Sum256([]byte("need-reload"))),
+		PresentationAttemptID: model.NewPresentationAttemptID().String(),
+		ExpiresAtUs:           time.Now().Add(time.Minute).UnixMicro(),
+	}
+	cue.Seal()
+
+	staleNext := *startupSnap
+	staleNext.RecoveryGate = hostwire.RecoveryGateDisabled
+	staleNext.RecoveryAdapterManifestID = ""
+	staleNext.RecallCues = []hostwire.RecallCueSnapshot{cue}
+	if err := d.publishRuntimeSnapshotFromRecall(&staleNext); err != nil {
+		t.Fatalf("publishRuntimeSnapshotFromRecall(with cue): %v", err)
+	}
+	assertSnapAndBudget("after recall cue publish", 3_000, 64, 16, 16, hotHash, 1)
+
+	// Clearing cues from recall worker must also keep hot-reloaded recovery limits intact.
+	staleClear := *startupSnap
+	staleClear.RecallCues = nil
+	if err := d.publishRuntimeSnapshotFromRecall(&staleClear); err != nil {
+		t.Fatalf("publishRuntimeSnapshotFromRecall(clear cues): %v", err)
+	}
+	assertSnapAndBudget("after recall cue clear", 3_000, 64, 16, 16, hotHash, 0)
+
+	// 3. Hot-reload normal limits (file <= total) and verify both snapshot and recoverySvc update.
+	cfgNormal := fmt.Sprintf(
+		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
+			"[recovery]\ncapture_timeout = \"5s\"\nmax_bundle_mib = 128\n"+
+			"max_untracked_file_mib = 8\nmax_untracked_total_mib = 64\n",
+		env.dataDir,
+	)
+	if err := os.WriteFile(env.configPath, []byte(cfgNormal), 0o600); err != nil {
+		t.Fatalf("write normal config: %v", err)
+	}
+	reloadResp2, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
+	if err != nil || reloadResp2.ConfigReload == nil || reloadResp2.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+		t.Fatalf("ConfigReload (normal): resp=%+v err=%v", reloadResp2, err)
+	}
+	hotHash2 := d.ConfigManager().Admit().Hash()
+	assertSnapAndBudget("after normal hot-reload", 5_000, 128, 8, 64, hotHash2, 0)
+
+	// 4. Concurrent hot-reload + recall snapshot publish + Budget reads must remain race-free
+	// and never fall back to 15s / 8 MiB defaults.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 3)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			src := cfgFileGtTotal
+			if i%2 == 1 {
+				src = cfgNormal
+			}
+			tmp := fmt.Sprintf("%s.rec.%d.tmp", env.configPath, i)
+			if err := os.WriteFile(tmp, []byte(src), 0o600); err != nil {
+				errCh <- err
+				return
+			}
+			if err := os.Rename(tmp, env.configPath); err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := d.ConfigReload(ctx, model.NewRequestID().String(), config.ReloadSourceCli); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 12; i++ {
+			cp := *startupSnap
+			if i%2 == 0 {
+				cp.RecallCues = []hostwire.RecallCueSnapshot{cue}
+			}
+			if err := d.publishRuntimeSnapshotFromRecall(&cp); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			b := d.recoverySvc.Budget()
+			if b.Timeout != 3*time.Second && b.Timeout != 5*time.Second {
+				errCh <- fmt.Errorf("unexpected fallback budget timeout: %+v", b)
+				return
+			}
+			if s := d.RuntimeSnapshot(); s != nil {
+				if s.RecoveryPreflightTimeoutMs != 3_000 && s.RecoveryPreflightTimeoutMs != 5_000 {
+					errCh <- fmt.Errorf("unexpected snapshot timeoutMs=%d", s.RecoveryPreflightTimeoutMs)
+					return
+				}
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -84,10 +84,11 @@ type RecoveryBarrierResp struct {
 // RecoveryBarrierService coordinates pre-mutation capture, zstd redacted bundle
 // storage, startup timeout reconciliation, and supervised single-file patching.
 type RecoveryBarrierService struct {
-	store  BundleStore
-	key    *security.DeviceKey
-	fence  *RecoveryMutationFence
-	budget CaptureBudget
+	store    BundleStore
+	key      *security.DeviceKey
+	fence    *RecoveryMutationFence
+	budgetMu sync.RWMutex
+	budget   CaptureBudget
 	// testBeforeVerifyHook is invoked between capture and post-verification in tests.
 	testBeforeVerifyHook func()
 }
@@ -106,6 +107,25 @@ func NewRecoveryBarrierService(store BundleStore, key *security.DeviceKey, budge
 		fence:  NewRecoveryMutationFence(),
 		budget: budget,
 	}, nil
+}
+
+// Budget returns a copy of the service's current capture budget.
+func (s *RecoveryBarrierService) Budget() CaptureBudget {
+	s.budgetMu.RLock()
+	defer s.budgetMu.RUnlock()
+	return s.budget
+}
+
+// SetBudget validates and atomically updates the live capture budget for
+// subsequent recovery captures and supervised patch operations.
+func (s *RecoveryBarrierService) SetBudget(budget CaptureBudget) error {
+	if err := budget.Validate(); err != nil {
+		return err
+	}
+	s.budgetMu.Lock()
+	s.budget = budget
+	s.budgetMu.Unlock()
+	return nil
 }
 
 // Fence returns the service's per-worktree RecoveryMutationFence.
@@ -162,7 +182,8 @@ func (s *RecoveryBarrierService) EvaluateAndCapture(
 	}
 	defer release()
 
-	runCtx, cancel := context.WithTimeout(ctx, s.budget.Timeout)
+	budget := s.Budget()
+	runCtx, cancel := context.WithTimeout(ctx, budget.Timeout)
 	defer cancel()
 
 	bundleID := model.NewRecoveryBundleID()
@@ -253,9 +274,9 @@ func (s *RecoveryBarrierService) EvaluateAndCapture(
 	}
 
 	limits := repo.DefaultProbeLimits()
-	limits.MaxDiffBytes = int(s.budget.MaxBundleBytes)
-	limits.MaxStdoutBytes = int(s.budget.MaxBundleBytes)
-	limits.MaxDuration = s.budget.Timeout
+	limits.MaxDiffBytes = int(budget.MaxBundleBytes)
+	limits.MaxStdoutBytes = int(budget.MaxBundleBytes)
+	limits.MaxDuration = budget.Timeout
 
 	gitBefore, err := repo.ProbeRecoveryCapturePinned(runCtx, pinnedDir, limits, req.UntrackedScope)
 	if err != nil {
@@ -293,7 +314,7 @@ func (s *RecoveryBarrierService) EvaluateAndCapture(
 
 	omissions := mapGitCaptureOmissions(gitBefore.Omissions)
 	untrackedItems, untrackedOms, capturedUntracked := captureUntrackedItems(
-		runCtx, pinnedRoot, gitBefore.UntrackedPaths, s.key, s.budget, trackedBytes,
+		runCtx, pinnedRoot, gitBefore.UntrackedPaths, s.key, budget, trackedBytes,
 	)
 	rawItems = append(rawItems, untrackedItems...)
 	omissions = append(omissions, untrackedOms...)
@@ -315,7 +336,7 @@ func (s *RecoveryBarrierService) EvaluateAndCapture(
 	)
 	if runCtx.Err() == nil && pinnedRoot.RevalidateStable() == nil {
 		gitAfter, gErr := repo.ProbeRecoveryCapturePinned(runCtx, pinnedDir, limits, req.UntrackedScope)
-		afterUntracked, uErr := verifyUntrackedItems(runCtx, pinnedRoot, capturedUntracked, s.key, s.budget)
+		afterUntracked, uErr := verifyUntrackedItems(runCtx, pinnedRoot, capturedUntracked, s.key, budget)
 		afterTargets, tErr := verifyProtectedTargets(runCtx, pinnedRoot, capturedTargets)
 		if gErr == nil && uErr == nil && tErr == nil && pinnedRoot.RevalidateStable() == nil {
 			afterFP, _ = computeFenceFingerprint(gitAfter.Fingerprint, afterUntracked, afterTargets)
@@ -353,9 +374,9 @@ func (s *RecoveryBarrierService) EvaluateAndCapture(
 			ordering = OrderingBestEffort
 			break
 		}
-		itemLimit := s.budget.MaxBundleBytes
+		itemLimit := budget.MaxBundleBytes
 		if raw.kind == ItemUntrackedFile {
-			itemLimit = s.budget.MaxUntrackedFileBytes
+			itemLimit = budget.MaxUntrackedFileBytes
 		}
 		if int64(len(raw.bytes)) > itemLimit {
 			omissions = append(omissions, BundleOmission{ItemRef: raw.itemRef, Reason: OmitFileTooLarge})
@@ -367,7 +388,7 @@ func (s *RecoveryBarrierService) EvaluateAndCapture(
 			return RecoveryBarrierResp{}, err
 		}
 		totalLen := item.ProtectedLength + int64(len(item.ProtectedRelPath))
-		if capturedBytes+totalLen > s.budget.MaxBundleBytes {
+		if capturedBytes+totalLen > budget.MaxBundleBytes {
 			omissions = append(omissions, BundleOmission{ItemRef: raw.itemRef, Reason: OmitBundleBudgetExceeded})
 			continue
 		}

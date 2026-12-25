@@ -401,7 +401,8 @@ func (s *RecoveryBarrierService) ApplySupervisedPatch(
 		return ApplyPatchResult{Status: PatchRejected, Reason: "incomplete_or_raced_bundle"}, ErrPatchRejected
 	}
 
-	maxDecomp := max(s.budget.MaxBundleBytes*maxDecompressFactor, minDecompressCap)
+	budget := s.Budget()
+	maxDecomp := max(budget.MaxBundleBytes*maxDecompressFactor, minDecompressCap)
 	payload, err := DecodePayloadZstd(rec.PayloadZstd, maxDecomp)
 	if err != nil {
 		return ApplyPatchResult{Status: PatchRejected, Reason: "corrupt_payload"}, err
@@ -439,7 +440,7 @@ func (s *RecoveryBarrierService) ApplySupervisedPatch(
 	}
 	defer release()
 
-	runCtx, cancel := context.WithTimeout(ctx, s.budget.Timeout)
+	runCtx, cancel := context.WithTimeout(ctx, budget.Timeout)
 	defer cancel()
 
 	pinnedRoot, err := security.OpenOwnedPrivate(req.WorktreeRoot)
@@ -456,16 +457,16 @@ func (s *RecoveryBarrierService) ApplySupervisedPatch(
 	defer pinnedDir.Close()
 
 	readLim := security.ReadLimits{
-		SingleFileRemaining:     s.budget.MaxBundleBytes,
-		UntrackedTotalRemaining: s.budget.MaxBundleBytes,
-		BundleRemaining:         s.budget.MaxBundleBytes,
+		SingleFileRemaining:     budget.MaxBundleBytes,
+		UntrackedTotalRemaining: budget.MaxBundleBytes,
+		BundleRemaining:         budget.MaxBundleBytes,
 	}
 	beforeBytes, _, err := pinnedRoot.ReadFile(runCtx, targetRel, readLim)
 	if err != nil {
 		return ApplyPatchResult{Status: PatchRejected, Reason: "target_unreadable", TargetPath: targetRel}, ErrProbeFailed
 	}
 	probeLim := repo.DefaultProbeLimits()
-	probeLim.MaxDuration = s.budget.Timeout
+	probeLim.MaxDuration = budget.Timeout
 	gitBefore, err := repo.ProbeAffectedPathGitProofPinned(runCtx, pinnedDir, targetRel, probeLim)
 	if err != nil || gitBefore == nil {
 		return ApplyPatchResult{Status: PatchRejected, Reason: "git_proof_unavailable", TargetPath: targetRel}, ErrProbeFailed

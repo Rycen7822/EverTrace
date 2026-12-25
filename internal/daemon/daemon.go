@@ -876,9 +876,18 @@ func (d *Daemon) publishRuntimeSnapshotFromRecall(next *hostwire.RuntimeSnapshot
 		d.snapMu.Lock()
 		defer d.snapMu.Unlock()
 
-		cp := *next
+		var cp hostwire.RuntimeSnapshot
+		if d.currentSnap != nil {
+			// Preserve live hot-reloaded recovery limits, gates, and metadata from
+			// d.currentSnap; recallWorker only owns RecallCues updates.
+			cp = *d.currentSnap
+		} else {
+			cp = *next
+		}
 		if len(next.RecallCues) > 0 {
 			cp.RecallCues = append([]hostwire.RecallCueSnapshot(nil), next.RecallCues...)
+		} else {
+			cp.RecallCues = nil
 		}
 		if hasEffHash {
 			cp.EffectiveConfigHash = effHash
@@ -925,6 +934,9 @@ func (d *Daemon) applyLiveConfig(eff *config.EffectiveConfig) {
 	}
 	if d.rerankClient != nil {
 		d.rerankClient.Reconfigure(cfg.Rerank, d.lookupEnv)
+	}
+	if d.recoverySvc != nil {
+		_ = d.recoverySvc.SetBudget(captureBudgetFromConfig(cfg.Recovery))
 	}
 	if d.opsSvc != nil {
 		d.opsSvc.SetConfig(eff)
@@ -1524,6 +1536,15 @@ func captureBudgetFromConfig(rc config.RecoveryConfig) recovery.CaptureBudget {
 	}
 	if rc.MaxUntrackedTotalMiB > 0 {
 		b.MaxUntrackedTotalBytes = int64(rc.MaxUntrackedTotalMiB) << 20
+	}
+	if b.MaxUntrackedTotalBytes > b.MaxBundleBytes {
+		b.MaxUntrackedTotalBytes = b.MaxBundleBytes
+	}
+	// config.Validate explicitly allows max_untracked_file_mib > max_untracked_total_mib,
+	// and a single file can never exceed the total untracked cap. Clamp instead of
+	// discarding all user [recovery] settings back to defaults.
+	if b.MaxUntrackedFileBytes > b.MaxUntrackedTotalBytes {
+		b.MaxUntrackedFileBytes = b.MaxUntrackedTotalBytes
 	}
 	if err := b.Validate(); err != nil {
 		return recovery.DefaultCaptureBudget()
