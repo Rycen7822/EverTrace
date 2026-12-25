@@ -26,7 +26,9 @@ import (
 
 // RecoverExpiredLeases deterministically scans SQLite for leased jobs whose
 // lease_until_us <= nowUS and atomically re-queues them with attempt+1, clearing
-// lease_until_us, backoff_until_us, and terminal_json.
+// lease_until_us, backoff_until_us, and terminal_json. When a strictly newer
+// target_generation already exists for (kind, idempotency_key), the expired
+// row is transitioned directly to failed/stale_generation instead of re-queued.
 func RecoverExpiredLeases(ctx context.Context, st *store.Store, nowUS int64) (int, error) {
 	if st == nil {
 		return 0, nil
@@ -58,6 +60,25 @@ func RecoverExpiredLeases(ctx context.Context, st *store.Store, nowUS int64) (in
 		}
 
 		for _, j := range expired {
+			superseded, err := hasNewerJobGeneration(tx.Conn(), j)
+			if err != nil {
+				return err
+			}
+			if superseded {
+				ref := j.TargetRevision
+				termJSON := EncodeTerminalAudit("failed", "stale_generation", &ref)
+				j.State = "failed"
+				j.LeaseUntilUS = nil
+				j.BackoffUntilUS = nil
+				j.TerminalJSON = &termJSON
+				j.OccurredAtUS = nowUS
+				j.UpdatedSeq = tx.Seq()
+				if err := tx.UpsertJob(j); err != nil {
+					return err
+				}
+				recovered++
+				continue
+			}
 			j.State = "queued"
 			j.Attempt++
 			j.LeaseUntilUS = nil

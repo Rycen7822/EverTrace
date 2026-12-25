@@ -291,26 +291,34 @@ func TestClaimJob_FailedHigherGenBlocksOlderGenButAllowsRetryAndNewerGen(t *test
 		t.Fatalf("FinishJob(j2 failed): %v", err)
 	}
 
-	// 2. Advance past j1's lease expiry and recover expired leases -> j1 re-enters queued.
+	// 2. Advance past j1's lease expiry and recover expired leases -> superseded j1 MUST
+	// transition directly to failed/stale_generation instead of re-entering queued!
 	clk.Advance(10 * time.Second)
 	recovered, err := RecoverExpiredLeases(context.Background(), st, clk.NowUS())
 	if err != nil || recovered != 1 {
 		t.Fatalf("RecoverExpiredLeases: recovered=%d err=%v", recovered, err)
 	}
 	recoveredJ1 := mustGetJob(t, st, j1.JobID)
-	if recoveredJ1.State != "queued" {
-		t.Fatalf("expected recovered j1 queued, got %q", recoveredJ1.State)
+	assertFailedStaleGeneration(t, recoveredJ1, "expired j1 after failed j2")
+	if recoveredJ1.Attempt != claimed1.Attempt {
+		t.Fatalf("superseded expired j1 attempt changed: got %d want %d", recoveredJ1.Attempt, claimed1.Attempt)
 	}
 
-	// 3. Claiming recovered j1 (gen=1) MUST be rejected as stale_generation even though j2 (gen=2) failed!
-	reclaimed1, err := sched.ClaimJob(context.Background(), *recoveredJ1, cfg, cfgHash, nil, clk.NowUS())
+	// 3. A queued older gen=1 behind failed j2 (gen=2) MUST still be rejected by ClaimJob!
+	queuedOlderJ1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:fail-then-recover", "obs:1b", 5, 1, 1, cfgHash, nil, "")
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertJob(queuedOlderJ1)
+	}); err != nil {
+		t.Fatalf("seed queuedOlderJ1: %v", err)
+	}
+	reclaimed1, err := sched.ClaimJob(context.Background(), queuedOlderJ1, cfg, cfgHash, nil, clk.NowUS())
 	if err != nil {
-		t.Fatalf("ClaimJob(recovered j1): %v", err)
+		t.Fatalf("ClaimJob(queuedOlderJ1): %v", err)
 	}
 	if reclaimed1 != nil {
-		t.Fatalf("stale gen=1 was re-claimed after gen=2 was already claimed and failed: %+v", reclaimed1)
+		t.Fatalf("stale gen=1 was claimed after gen=2 was already claimed and failed: %+v", reclaimed1)
 	}
-	assertFailedStaleGeneration(t, mustGetJob(t, st, j1.JobID), "recovered j1 after failed j2")
+	assertFailedStaleGeneration(t, mustGetJob(t, st, queuedOlderJ1.JobID), "queuedOlderJ1 after failed j2")
 
 	// 4. Retrying gen=2 (same generation == max) MUST be allowed.
 	retryJ2 := *mustGetJob(t, st, j2.JobID)
@@ -472,5 +480,138 @@ func TestSelectJobs_FiltersOlderGenerationAgainstNonQueuedAndBackedOffRows(t *te
 	selected, err = SelectJobs([]store.Job{failed2b, newer3}, CaptureNormal, false, nowUS)
 	if err != nil || len(selected) != 1 || selected[0].Job.JobID != newer3.JobID {
 		t.Fatalf("expected newer gen=3 selected alongside failed gen=2, got (%+v, %v)", selected, err)
+	}
+}
+
+func TestRecoverExpiredLeases_MarksSupersededGenerationFailedStale(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC))
+	st := openTestStore(t, clk)
+	effCfg := config.DefaultEffectiveConfig()
+	cfgHash := effCfg.Hash()
+
+	expiredAt := clk.NowUS() - 1_000_000
+
+	// Case 1 (R2-BUG-027 exact repro): BOTH gen=1 and gen=2 are leased and expired.
+	// RecoverExpiredLeases MUST mark gen=1 failed/stale_generation (preserving attempt
+	// and advancing updated_seq) while re-queuing gen=2 (attempt+1, advancing updated_seq).
+	j1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:r2-027", "obs:1", 5, 1, 1, cfgHash, nil, "")
+	j1.State = "leased"
+	j1.Attempt = 1
+	j1.LeaseUntilUS = &expiredAt
+
+	j2 := makeQueuedJob(JobKindCaptureReconciliation, "cap:r2-027", "obs:2", 5, 2, 2, cfgHash, nil, "")
+	j2.State = "leased"
+	j2.Attempt = 2
+	j2.LeaseUntilUS = &expiredAt
+
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		j1.UpdatedSeq = tx.Seq()
+		if err := tx.UpsertJob(j1); err != nil {
+			return err
+		}
+		j2.UpdatedSeq = tx.Seq()
+		return tx.UpsertJob(j2)
+	}); err != nil {
+		t.Fatalf("seed expired j1/j2: %v", err)
+	}
+	prevSeq1 := mustGetJob(t, st, j1.JobID).UpdatedSeq
+	prevSeq2 := mustGetJob(t, st, j2.JobID).UpdatedSeq
+
+	recovered, err := RecoverExpiredLeases(context.Background(), st, clk.NowUS())
+	if err != nil || recovered != 2 {
+		t.Fatalf("RecoverExpiredLeases(j1+j2): recovered=%d err=%v", recovered, err)
+	}
+
+	got1 := mustGetJob(t, st, j1.JobID)
+	assertFailedStaleGeneration(t, got1, "expired superseded gen=1")
+	if got1.Attempt != 1 {
+		t.Fatalf("expected superseded gen=1 attempt preserved at 1, got %d", got1.Attempt)
+	}
+	if got1.UpdatedSeq <= prevSeq1 {
+		t.Fatalf("expected superseded gen=1 updated_seq to advance: prev=%d got=%d", prevSeq1, got1.UpdatedSeq)
+	}
+
+	got2 := mustGetJob(t, st, j2.JobID)
+	if got2.State != "queued" || got2.Attempt != 3 || got2.LeaseUntilUS != nil || got2.TerminalJSON != nil {
+		t.Fatalf("expected latest gen=2 re-queued at attempt=3, got %+v", got2)
+	}
+	if got2.UpdatedSeq <= prevSeq2 {
+		t.Fatalf("expected re-queued gen=2 updated_seq to advance: prev=%d got=%d", prevSeq2, got2.UpdatedSeq)
+	}
+
+	// Case 2: Expired gen=1 is marked failed/stale_generation when gen=2 exists in ANY state.
+	activeLease := clk.NowUS() + 30_000_000
+	for _, newerState := range []string{"queued", "leased", "succeeded", "failed"} {
+		t.Run("newer_"+newerState, func(t *testing.T) {
+			idem := "cap:r2-027-" + newerState
+			oldExpired := makeQueuedJob(JobKindCaptureReconciliation, idem, "obs:old", 5, 1, 1, cfgHash, nil, "")
+			oldExpired.State = "leased"
+			oldExpired.Attempt = 2
+			oldExpired.LeaseUntilUS = &expiredAt
+
+			newer := makeQueuedJob(JobKindCaptureReconciliation, idem, "obs:new", 5, 2, 2, cfgHash, nil, "")
+			newer.State = newerState
+			if newerState == "leased" {
+				newer.LeaseUntilUS = &activeLease
+			}
+			if newerState == "succeeded" {
+				term := EncodeTerminalAudit("succeeded", "completed", nil)
+				newer.TerminalJSON = &term
+			}
+			if newerState == "failed" {
+				term := EncodeTerminalAudit("failed", "source_unavailable", nil)
+				newer.TerminalJSON = &term
+			}
+
+			if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+				oldExpired.UpdatedSeq = tx.Seq()
+				if err := tx.UpsertJob(oldExpired); err != nil {
+					return err
+				}
+				newer.UpdatedSeq = tx.Seq()
+				return tx.UpsertJob(newer)
+			}); err != nil {
+				t.Fatalf("seed %s: %v", newerState, err)
+			}
+			prevSeq := mustGetJob(t, st, oldExpired.JobID).UpdatedSeq
+
+			rec, err := RecoverExpiredLeases(context.Background(), st, clk.NowUS())
+			if err != nil || rec != 1 {
+				t.Fatalf("RecoverExpiredLeases(%s): rec=%d err=%v", newerState, rec, err)
+			}
+			got := mustGetJob(t, st, oldExpired.JobID)
+			assertFailedStaleGeneration(t, got, "expired gen=1 behind "+newerState+" gen=2")
+			if got.Attempt != 2 {
+				t.Fatalf("expected attempt preserved at 2, got %d", got.Attempt)
+			}
+			if got.UpdatedSeq <= prevSeq {
+				t.Fatalf("expected updated_seq to advance: prev=%d got=%d", prevSeq, got.UpdatedSeq)
+			}
+		})
+	}
+
+	// Case 3: Cross-kind isolation — higher generation on another kind MUST NOT supersede this kind.
+	crossIdem := "shared:r2-027-cross-kind"
+	otherKindGen2 := makeQueuedJob(JobKindSupportClosure, crossIdem, "sc:2", 1, 2, 2, cfgHash, nil, "")
+	thisKindGen1 := makeQueuedJob(JobKindCaptureReconciliation, crossIdem, "obs:1", 5, 1, 1, cfgHash, nil, "")
+	thisKindGen1.State = "leased"
+	thisKindGen1.Attempt = 2
+	thisKindGen1.LeaseUntilUS = &expiredAt
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		if err := tx.UpsertJob(otherKindGen2); err != nil {
+			return err
+		}
+		return tx.UpsertJob(thisKindGen1)
+	}); err != nil {
+		t.Fatalf("seed cross-kind: %v", err)
+	}
+
+	rec, err := RecoverExpiredLeases(context.Background(), st, clk.NowUS())
+	if err != nil || rec != 1 {
+		t.Fatalf("RecoverExpiredLeases(cross-kind): rec=%d err=%v", rec, err)
+	}
+	gotCross := mustGetJob(t, st, thisKindGen1.JobID)
+	if gotCross.State != "queued" || gotCross.Attempt != 3 || gotCross.LeaseUntilUS != nil {
+		t.Fatalf("different kind must not supersede this kind; got %+v", gotCross)
 	}
 }
