@@ -876,11 +876,7 @@ func LoadEffectiveConfig(explicit string, lookupEnv func(string) (string, bool))
 	if err != nil {
 		return nil, "", err
 	}
-	raw, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return nil, cfgPath, err
-	}
-	eff, err := config.ParseTOML(string(raw))
+	eff, err := config.LoadFile(cfgPath)
 	if err != nil {
 		return nil, cfgPath, err
 	}

@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	toml "github.com/pelletier/go-toml/v2"
+	"golang.org/x/sys/unix"
 )
 
 // ConfigVersionV1 is the only supported configuration schema version.
@@ -872,19 +873,67 @@ func DiscoverPathWithEnv(explicit string, lookupEnv func(string) (string, bool))
 	return filepath.Join(home, ".evertrace", "config.toml"), nil
 }
 
-// LoadFile reads (bounded to 1 MiB) and strictly validates a configuration TOML file from disk.
-func LoadFile(path string) (*EffectiveConfig, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(io.LimitReader(f, MaxConfinedConfigBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > MaxConfinedConfigBytes || !utf8.Valid(data) {
+// ReadConfinedFile opens path without following symlinks and without blocking
+// on FIFOs/devices, verifies via fstat that the opened fd is a regular file
+// within maxBytes, reads at most maxBytes bytes, and validates UTF-8.
+func ReadConfinedFile(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 || maxBytes == math.MaxInt64 {
 		return nil, ErrInvalidToml
+	}
+	var fd int
+	var err error
+	for {
+		fd, err = unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+
+	var st unix.Stat_t
+	for {
+		err = unix.Fstat(fd, &st)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidToml, path)
+	}
+	if st.Size < 0 || st.Size > maxBytes {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("%w: %s exceeds %d byte limit", ErrInvalidToml, path, maxBytes)
+	}
+
+	f := os.NewFile(uintptr(fd), path)
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: %s exceeds %d byte limit", ErrInvalidToml, path, maxBytes)
+	}
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("%w: %s is not valid UTF-8", ErrInvalidToml, path)
+	}
+	return data, nil
+}
+
+// LoadFile reads (bounded to 1 MiB, O_NOFOLLOW, regular-file only, valid UTF-8)
+// and strictly validates a configuration TOML file from disk.
+func LoadFile(path string) (*EffectiveConfig, error) {
+	data, err := ReadConfinedFile(path, MaxConfinedConfigBytes)
+	if err != nil {
+		return nil, err
 	}
 	return ParseTOML(string(data))
 }

@@ -21,8 +21,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const maxDoctorConfigBytes int64 = 1 << 20 // 1 MiB
-
 func explainHostCheck(stderr io.Writer, simulatedLocalSmoke bool) {
 	if simulatedLocalSmoke {
 		fmt.Fprintln(stderr,
@@ -101,12 +99,12 @@ func runDoctor(ctx context.Context, cfgPath string, refresh *RefreshHostSpec, d 
 	if err := unix.Lstat(selectedConfig, &cfgSt); err != nil ||
 		cfgSt.Mode&unix.S_IFMT != unix.S_IFREG ||
 		cfgSt.Size < 0 ||
-		cfgSt.Size > maxDoctorConfigBytes {
+		cfgSt.Size > config.MaxConfinedConfigBytes {
 		fmt.Fprintln(d.stdout, "config=invalid_or_unreadable; daemon_location=unavailable; no repair attempted")
 		return errors.New("configuration is not a bounded regular file")
 	}
 
-	rawCfg, err := readBoundedRegularNoFollow(selectedConfig, maxDoctorConfigBytes)
+	rawCfg, err := config.ReadConfinedFile(selectedConfig, config.MaxConfinedConfigBytes)
 	if err != nil {
 		fmt.Fprintln(d.stdout, "config=invalid_or_unreadable; daemon_location=unavailable; no repair attempted")
 		return errors.New("configuration invalid or unreadable")
@@ -341,31 +339,6 @@ func targetMatchesInstalledExecutable(target HostTarget, executable, dataDir, co
 		return agy.IsManagedLanguageServerMatch(installedExe, executable, uint32(os.Geteuid()))
 	}
 	return false
-}
-
-func readBoundedRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return nil, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size < 0 || st.Size > maxBytes {
-		return nil, errors.New("invalid file type or size")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, errors.New("file exceeds limit")
-	}
-	return data, nil
 }
 
 func daemonHealth(ctx context.Context, socketPath, buildVersion string) (ipc.HealthResponse, error) {

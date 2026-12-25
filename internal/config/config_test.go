@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 type etc1VectorsFile struct {
@@ -997,5 +999,111 @@ x-client = "evertrace"
 	}
 	if _, err := LoadFile(hugePath); !errors.Is(err, ErrInvalidToml) {
 		t.Fatalf("LoadFile huge got %v, want ErrInvalidToml", err)
+	}
+}
+
+func TestReadConfinedFileAndLoadFileAdversarial(t *testing.T) {
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "valid.toml")
+	if err := os.WriteFile(validPath, []byte("config_version = 1\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile valid: %v", err)
+	}
+
+	// 1. Symlink to valid config must be rejected without following (ELOOP).
+	symPath := filepath.Join(dir, "symlink.toml")
+	if err := os.Symlink(validPath, symPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if _, err := ReadConfinedFile(symPath, MaxConfinedConfigBytes); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("ReadConfinedFile(symlink) got %v, want ELOOP", err)
+	}
+	if _, err := LoadFile(symPath); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("LoadFile(symlink) got %v, want ELOOP", err)
+	}
+
+	// 2. Dangling symlink must also be rejected with ELOOP (not ENOENT).
+	danglingPath := filepath.Join(dir, "dangling.toml")
+	if err := os.Symlink(filepath.Join(dir, "missing-target.toml"), danglingPath); err != nil {
+		t.Fatalf("Symlink dangling: %v", err)
+	}
+	if _, err := LoadFile(danglingPath); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("LoadFile(dangling) got %v, want ELOOP", err)
+	}
+
+	// 3. Oversized (>1 MiB) regular file must be rejected with ErrInvalidToml.
+	oversizedPath := filepath.Join(dir, "oversized.toml")
+	prefix := []byte("config_version = 1\n# ")
+	oversized := make([]byte, MaxConfinedConfigBytes+1)
+	copy(oversized, prefix)
+	for i := len(prefix); i < len(oversized); i++ {
+		oversized[i] = 'a'
+	}
+	if err := os.WriteFile(oversizedPath, oversized, 0o600); err != nil {
+		t.Fatalf("WriteFile oversized: %v", err)
+	}
+	if _, err := ReadConfinedFile(oversizedPath, MaxConfinedConfigBytes); !errors.Is(err, ErrInvalidToml) {
+		t.Fatalf("ReadConfinedFile(oversized) got %v, want ErrInvalidToml", err)
+	}
+	if _, err := LoadFile(oversizedPath); !errors.Is(err, ErrInvalidToml) {
+		t.Fatalf("LoadFile(oversized) got %v, want ErrInvalidToml", err)
+	}
+
+	// 4. Exact 1 MiB valid UTF-8 regular file is accepted.
+	exactPath := filepath.Join(dir, "exact.toml")
+	if err := os.WriteFile(exactPath, oversized[:MaxConfinedConfigBytes], 0o600); err != nil {
+		t.Fatalf("WriteFile exact: %v", err)
+	}
+	if _, err := LoadFile(exactPath); err != nil {
+		t.Fatalf("LoadFile(exact 1 MiB) failed: %v", err)
+	}
+
+	// 5. Invalid UTF-8 regular file must be rejected with ErrInvalidToml.
+	badUTF8Path := filepath.Join(dir, "bad-utf8.toml")
+	if err := os.WriteFile(badUTF8Path, []byte("config_version = 1\n# \xff\xfe\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile bad UTF-8: %v", err)
+	}
+	if _, err := ReadConfinedFile(badUTF8Path, MaxConfinedConfigBytes); !errors.Is(err, ErrInvalidToml) {
+		t.Fatalf("ReadConfinedFile(bad-utf8) got %v, want ErrInvalidToml", err)
+	}
+
+	// 6. Directory must be rejected without hanging.
+	subDir := filepath.Join(dir, "config-dir")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if _, err := LoadFile(subDir); !errors.Is(err, ErrInvalidToml) {
+		t.Fatalf("LoadFile(dir) got %v, want ErrInvalidToml", err)
+	}
+
+	// 7. FIFO must fail immediately (<50ms) without blocking for a writer.
+	fifoPath := filepath.Join(dir, "config.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	type fifoResult struct {
+		err     error
+		elapsed time.Duration
+	}
+	done := make(chan fifoResult, 1)
+	go func() {
+		start := time.Now()
+		_, err := LoadFile(fifoPath)
+		done <- fifoResult{err: err, elapsed: time.Since(start)}
+	}()
+	select {
+	case res := <-done:
+		if !errors.Is(res.err, ErrInvalidToml) {
+			t.Fatalf("LoadFile(fifo) got %v, want ErrInvalidToml", res.err)
+		}
+		if res.elapsed >= 50*time.Millisecond {
+			t.Fatalf("LoadFile(fifo) took %v, want <50ms", res.elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("LoadFile(fifo) hung waiting for writer")
+	}
+
+	// 8. Missing file preserves os.ErrNotExist.
+	if _, err := LoadFile(filepath.Join(dir, "does-not-exist.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadFile(missing) got %v, want os.ErrNotExist", err)
 	}
 }

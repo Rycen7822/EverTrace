@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"evertrace/internal/config"
 	"evertrace/internal/ipc"
@@ -727,5 +729,94 @@ func TestMigrateV2AndExportDepsInjection(t *testing.T) {
 	}
 	if len(exportReq.Refs) != 2 || exportReq.Refs[0] != "atom:1" || exportReq.DataDir != filepath.Join(root, "data") {
 		t.Fatalf("unexpected exportReq: %+v", exportReq)
+	}
+}
+
+func TestLoadEffectiveConfigRejectsSymlinkOversizedAndFIFO(t *testing.T) {
+	root := t.TempDir()
+	validPath := writeTestConfig(t, root, filepath.Join(root, "data"))
+
+	// 1. Symlink config.toml must be rejected across LoadEffectiveConfig and CLI modes.
+	symPath := filepath.Join(root, "sym.toml")
+	if err := os.Symlink(validPath, symPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if _, _, err := LoadEffectiveConfig(symPath, nil); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("LoadEffectiveConfig(symlink) got %v, want ELOOP", err)
+	}
+
+	// 2. Oversized (>1 MiB) config.toml must be rejected cleanly.
+	oversizedPath := filepath.Join(root, "oversized.toml")
+	prefix := []byte("config_version = 1\n# ")
+	oversized := make([]byte, config.MaxConfinedConfigBytes+1)
+	copy(oversized, prefix)
+	for i := len(prefix); i < len(oversized); i++ {
+		oversized[i] = 'x'
+	}
+	if err := os.WriteFile(oversizedPath, oversized, 0o600); err != nil {
+		t.Fatalf("WriteFile oversized: %v", err)
+	}
+	if _, _, err := LoadEffectiveConfig(oversizedPath, nil); !errors.Is(err, config.ErrInvalidToml) {
+		t.Fatalf("LoadEffectiveConfig(oversized) got %v, want ErrInvalidToml", err)
+	}
+
+	// 3. Invalid UTF-8 config.toml must be rejected cleanly.
+	badUTF8Path := filepath.Join(root, "bad-utf8.toml")
+	if err := os.WriteFile(badUTF8Path, []byte("config_version = 1\n# \xff\xfe\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile bad UTF-8: %v", err)
+	}
+	if _, _, err := LoadEffectiveConfig(badUTF8Path, nil); !errors.Is(err, config.ErrInvalidToml) {
+		t.Fatalf("LoadEffectiveConfig(bad-utf8) got %v, want ErrInvalidToml", err)
+	}
+
+	// 4. FIFO config.toml must fail in <50ms without hanging across CLI modes.
+	fifoPath := filepath.Join(root, "config.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		argv []string
+	}{
+		{"symlink_config_check", []string{"--config", symPath, "--config-check"}},
+		{"symlink_config_show", []string{"--config", symPath, "--config-show-effective"}},
+		{"oversized_config_check", []string{"--config", oversizedPath, "--config-check"}},
+		{"oversized_config_show", []string{"--config", oversizedPath, "--config-show-effective"}},
+		{"bad_utf8_config_check", []string{"--config", badUTF8Path, "--config-check"}},
+		{"fifo_config_check", []string{"--config", fifoPath, "--config-check"}},
+		{"fifo_config_show", []string{"--config", fifoPath, "--config-show-effective"}},
+		{"fifo_doctor", []string{"--config", fifoPath, "--doctor"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type runResult struct {
+				code    int
+				stdout  string
+				stderr  string
+				elapsed time.Duration
+			}
+			done := make(chan runResult, 1)
+			go func() {
+				var out, errBuf bytes.Buffer
+				start := time.Now()
+				code := Run(context.Background(), tc.argv, Deps{Stdout: &out, Stderr: &errBuf})
+				done <- runResult{
+					code:    code,
+					stdout:  out.String(),
+					stderr:  errBuf.String(),
+					elapsed: time.Since(start),
+				}
+			}()
+			select {
+			case res := <-done:
+				if res.code != 2 {
+					t.Fatalf("Run(%v) code=%d want 2 (stdout=%q stderr=%q)", tc.argv, res.code, res.stdout, res.stderr)
+				}
+				if strings.HasPrefix(tc.name, "fifo_") && res.elapsed >= 50*time.Millisecond {
+					t.Fatalf("Run(%v) took %v on FIFO, want <50ms", tc.argv, res.elapsed)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("Run(%v) hung on adversarial config path", tc.argv)
+			}
+		})
 	}
 }

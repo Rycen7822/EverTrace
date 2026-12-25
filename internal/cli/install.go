@@ -741,7 +741,7 @@ func prepareOfflineConfig(configPath string) (*config.EffectiveConfig, []byte, e
 		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size < 0 || st.Size > adapter.MaxInstallFileBytes {
 			return nil, nil, fail()
 		}
-		raw, rErr := readBoundedRegularNoFollow(configPath, adapter.MaxInstallFileBytes)
+		raw, rErr := config.ReadConfinedFile(configPath, adapter.MaxInstallFileBytes)
 		if rErr != nil {
 			return nil, nil, fail()
 		}
