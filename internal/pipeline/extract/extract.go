@@ -204,10 +204,16 @@ func ParseDigestID(job store.Job) (model.SemanticDigestID, bool) {
 
 // CheckRefsChunked runs admit over refs in chunks of AdmissionChunkSize (64).
 func CheckRefsChunked(ctx context.Context, refs []string, admit RefsAdmissionFunc) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if admit == nil || len(refs) == 0 {
 		return nil
 	}
 	for start := 0; start < len(refs); start += AdmissionChunkSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		end := min(start+AdmissionChunkSize, len(refs))
 		chunk := slices.Clone(refs[start:end])
 		if err := admit(ctx, chunk); err != nil {
@@ -745,11 +751,17 @@ func (s *Service) Execute(
 		}
 		out, usage, err := s.client.ExtractAssets(ctx, input, maxOut, checkAll)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return Outcome{Usage: totalUsage}, err
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return Outcome{Usage: totalUsage}, ctxErr
+			}
 			slog.Warn("asset extraction provider call failed", "digest", digestID, "error", err)
 			if errors.Is(err, llm.ErrSchema) {
-				return Outcome{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+				return Outcome{Usage: totalUsage}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 			}
-			return Outcome{}, fmt.Errorf("%w: %v", ErrBaseConflict, err)
+			return Outcome{Usage: totalUsage}, fmt.Errorf("%w: %w", ErrBaseConflict, err)
 		}
 		totalUsage = llm.AddUsage(totalUsage, usage)
 		preparedDrafts = PrepareExtractedDrafts(out, episode, digest, occurredAtUS)
@@ -776,6 +788,9 @@ func (s *Service) Execute(
 
 		// 3b: Optional semantic vector recall (HTTP embed outside any DB tx, then short ReadTx vector search).
 		semanticRankMaps := s.semanticCandidateRanks(ctx, cfg.Embedding, repoID, preparedDrafts, pool)
+		if err := ctx.Err(); err != nil {
+			return Outcome{Usage: totalUsage}, err
+		}
 
 		groups := make([]llm.AssetReconcileDraftGroup, 0, len(preparedDrafts))
 		offered = make([][]RankedCandidate, len(preparedDrafts))
@@ -802,10 +817,16 @@ func (s *Service) Execute(
 				Groups:         groups,
 			}, recMaxOut, checkAll)
 			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return Outcome{Usage: totalUsage}, err
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return Outcome{Usage: totalUsage}, ctxErr
+				}
 				if !errors.Is(err, llm.ErrSchema) {
 					slog.Warn("asset reconcile failed with retryable error; aborting write to prevent duplicates",
 						"digest", digestID, "error", err)
-					return Outcome{}, fmt.Errorf("%w: %v", ErrBaseConflict, err)
+					return Outcome{Usage: totalUsage}, fmt.Errorf("%w: %w", ErrBaseConflict, err)
 				}
 				reconcileFailed = true
 				slog.Warn("asset reconcile returned invalid schema; using conservative fallback",
@@ -818,8 +839,14 @@ func (s *Service) Execute(
 	}
 
 	// Phase 4: Post-HTTP admission check before committing.
+	if err := ctx.Err(); err != nil {
+		return Outcome{Usage: totalUsage}, err
+	}
 	if err := CheckRefsChunked(ctx, allSourceRefs, admit); err != nil {
-		return Outcome{}, fmt.Errorf("%w: %v", ErrBaseConflict, err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Outcome{Usage: totalUsage}, err
+		}
+		return Outcome{Usage: totalUsage}, fmt.Errorf("%w: %v", ErrBaseConflict, err)
 	}
 
 	// Phase 5: Single atomic write transaction for all proposals + terminal job state.
@@ -830,6 +857,13 @@ func (s *Service) Execute(
 		resultRef             string
 	)
 	if err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		leaseOK, err := liveJobLeaseMatches(tx, job)
+		if err != nil {
+			return err
+		}
+		if !leaseOK {
+			return ErrBaseConflict
+		}
 		// Re-check target currency under the write lock.
 		stillCurrent, err := IsCurrentTx(tx, job)
 		if err != nil {
@@ -1152,6 +1186,26 @@ func stringsToAny(in []string) []any {
 		out[i] = s
 	}
 	return out
+}
+
+func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
+	live, err := tx.GetJob(job.JobID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	if live.State != "leased" {
+		return false, nil
+	}
+	if job.Attempt > 0 && live.Attempt != job.Attempt {
+		return false, nil
+	}
+	if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
+		return false, nil
+	}
+	return true, nil
 }
 
 func clonePtr[T any](p *T) *T {

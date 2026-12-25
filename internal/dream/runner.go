@@ -140,13 +140,16 @@ func (s *Service) ExecuteWithOptions(
 		return nil
 	})
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ExecOutcome{}, ctxErr
+		}
 		return ExecOutcome{}, err
 	}
 
 	if budgetExhausted {
 		outcome := ExecOutcome{DeferredBudget: true}
 		if !opts.SkipBudgetDeferral {
-			backoff, err := s.deferJobForBudget(ctx, job.JobID, hasOtherInFlight, nowUS)
+			backoff, err := s.deferJobForBudget(ctx, job, hasOtherInFlight, nowUS)
 			if err != nil {
 				return outcome, err
 			}
@@ -175,12 +178,18 @@ func (s *Service) ExecuteWithOptions(
 	}
 	var stage1Results []stage1Result
 	for _, call := range stage1Prompts {
+		if err := ctx.Err(); err != nil {
+			return ExecOutcome{Usage: spent}, err
+		}
 		obsRefs := call.ObsRefs
 		admit := func(callCtx context.Context) error {
 			return s.checkRefsAdmissionChunked(callCtx, repoID, obsRefs)
 		}
 		out, u, callErr := s.client.CleanupDeepDream(ctx, call.Input, admit)
 		if callErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ExecOutcome{Usage: spent}, ctxErr
+			}
 			if mapped := classifyProviderCallErr(repoID, "cleanup", callErr); mapped != nil {
 				return ExecOutcome{Usage: spent}, mapped
 			}
@@ -199,12 +208,18 @@ func (s *Service) ExecuteWithOptions(
 	}
 	var stage2Results []stage2Result
 	for _, call := range stage2Prompts {
+		if err := ctx.Err(); err != nil {
+			return ExecOutcome{Usage: spent}, err
+		}
 		obsRefs := call.ObsRefs
 		admit := func(callCtx context.Context) error {
 			return s.checkRefsAdmissionChunked(callCtx, repoID, obsRefs)
 		}
 		out, u, callErr := s.client.InspectDeepDreamActive(ctx, call.Input, admit)
 		if callErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ExecOutcome{Usage: spent}, ctxErr
+			}
 			if mapped := classifyProviderCallErr(repoID, "active_inspect", callErr); mapped != nil {
 				return ExecOutcome{Usage: spent}, mapped
 			}
@@ -218,8 +233,17 @@ func (s *Service) ExecuteWithOptions(
 	}
 
 	// Post-HTTP admission check across all grounded obs refs.
+	if err := ctx.Err(); err != nil {
+		return ExecOutcome{Usage: spent}, err
+	}
 	if len(allPromptObsRefs) > 0 {
 		if err := s.checkRefsAdmissionChunked(ctx, repoID, allPromptObsRefs); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ExecOutcome{Usage: spent}, ctxErr
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return ExecOutcome{Usage: spent}, err
+			}
 			return ExecOutcome{Usage: spent}, ErrBaseConflict
 		}
 	}
@@ -235,6 +259,13 @@ func (s *Service) ExecuteWithOptions(
 	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		commitAtUS = s.clock.NowUS()
 		if job.LeaseUntilUS == nil || commitAtUS >= *job.LeaseUntilUS {
+			return ErrLeaseExpired
+		}
+		leaseOK, err := liveJobLeaseMatches(tx, job)
+		if err != nil {
+			return err
+		}
+		if !leaseOK {
 			return ErrLeaseExpired
 		}
 		cur, err := isCurrentInConn(tx.Conn(), job)
@@ -380,6 +411,9 @@ func (s *Service) ExecuteWithOptions(
 		return nil
 	})
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ExecOutcome{Usage: spent}, ctxErr
+		}
 		return ExecOutcome{Usage: spent}, err
 	}
 
@@ -458,9 +492,29 @@ func (s *Service) checkDailyQuotaInReadTx(
 	return true, llmCfg.DailyCallBudget - currentOther.Calls, otherInFlight, nil
 }
 
+func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
+	live, err := tx.GetJob(job.JobID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	if live.State != "leased" {
+		return false, nil
+	}
+	if job.Attempt > 0 && live.Attempt != job.Attempt {
+		return false, nil
+	}
+	if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
+		return false, nil
+	}
+	return true, nil
+}
+
 func (s *Service) deferJobForBudget(
 	ctx context.Context,
-	jobID string,
+	job store.Job,
 	hasOtherInFlight bool,
 	nowUS int64,
 ) (*int64, error) {
@@ -471,7 +525,7 @@ func (s *Service) deferJobForBudget(
 		backoffPtr = &midnight
 	}
 	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		cur, err := tx.GetJob(jobID)
+		cur, err := tx.GetJob(job.JobID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return nil
@@ -480,6 +534,17 @@ func (s *Service) deferJobForBudget(
 		}
 		if cur.State != "queued" && cur.State != "leased" {
 			return nil
+		}
+		if job.State == "leased" {
+			if cur.State != "leased" {
+				return nil
+			}
+			if job.Attempt > 0 && cur.Attempt != job.Attempt {
+				return nil
+			}
+			if job.LeaseUntilUS != nil && (cur.LeaseUntilUS == nil || *cur.LeaseUntilUS != *job.LeaseUntilUS) {
+				return nil
+			}
 		}
 		cur.State = "queued"
 		cur.LeaseUntilUS = nil
@@ -492,6 +557,9 @@ func (s *Service) deferJobForBudget(
 }
 
 func (s *Service) checkRefsAdmissionChunked(ctx context.Context, repoID model.RepositoryID, obsRefs []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Always verify the repository wasn't purged/revoked and none of the prompt obsRefs were suppressed.
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		purged, err := repoIsPurged(rx.Conn(), repoID.String())
@@ -546,6 +614,9 @@ func (s *Service) checkRefsAdmissionChunked(ctx context.Context, repoID model.Re
 		return nil
 	}
 	for start := 0; start < len(obsRefs); start += MaxDomainRefs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		end := min(start+MaxDomainRefs, len(obsRefs))
 		if err := s.admission(ctx, obsRefs[start:end]); err != nil {
 			return err
@@ -555,6 +626,9 @@ func (s *Service) checkRefsAdmissionChunked(ctx context.Context, repoID model.Re
 }
 
 func classifyProviderCallErr(repoID model.RepositoryID, stage string, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	if errors.Is(err, llm.ErrDisabled) {
 		return ErrBaseConflict
 	}
@@ -564,10 +638,7 @@ func classifyProviderCallErr(repoID model.RepositoryID, stage string, err error)
 		"stage", stage,
 		"err", err,
 	)
-	if errors.Is(err, context.Canceled) {
-		return err
-	}
-	if errors.Is(err, llm.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, llm.ErrTimeout) {
 		return ErrTimeout
 	}
 	if errors.Is(err, llm.ErrTransport) {

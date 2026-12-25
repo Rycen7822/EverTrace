@@ -3,6 +3,7 @@ package segment_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -890,4 +891,166 @@ func TestImportGateQuotaSettlementAndSchemaFallback(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestExecuteJob_ContextCancelAndStaleAttemptFencing(t *testing.T) {
+	ctx := context.Background()
+	nowUS := int64(5_000_000)
+	var cfgHash [32]byte
+	cfgHash[0] = 0x88
+
+	seedClosedSession := func(t *testing.T, st *store.Store, sess string) {
+		t.Helper()
+		repoID := model.NewRepositoryID()
+		wtID := model.NewWorktreeID()
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			if err := tx.UpsertSession(store.Session{
+				SourceKey: "src-" + sess, SessionID: sess, Revision: 1,
+				SourcePath: "/p/" + sess, SourceFormat: "codex", SourceRevision: "r1", SourceFingerprint: "fp-" + sess,
+				MetadataState: "ready", BodyState: "partial", ProspectiveOriginClosed: boolPtr(true),
+				WorkspaceResolutionKind: "resolved", MetadataJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			insertCodexRecord(
+				t, tx, sess, "inst-"+sess, "r1", 1, 1_000_000, 1_000_000,
+				&repoID, &wtID, model.ObservationRoleMessage, codexEventUserJSON("Build module cleanly"), nil,
+			)
+			insertCodexRecord(
+				t, tx, sess, "inst-"+sess, "r1", 2, 2_000_000, 2_000_000,
+				&repoID, &wtID, model.ObservationRoleMessage, codexEventAgentJSON("Built and verified"), nil,
+			)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("MidHTTPCancelReturnsContextCanceledWithoutMutatingJob", func(t *testing.T) {
+		st := openTestStore(t)
+		seedClosedSession(t, st, "sess-seg-cancel")
+
+		started := make(chan struct{})
+		unblock := make(chan struct{})
+		client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		})
+		defer close(unblock)
+		jobs, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, nowUS, 4, true, nil)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+		}
+		leased := jobs[0]
+		leased.State = "leased"
+		leased.Attempt = 2
+		leaseUntil := nowUS + int64(time.Minute/time.Microsecond)
+		leased.LeaseUntilUS = &leaseUntil
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(leased) }); err != nil {
+			t.Fatal(err)
+		}
+
+		callCtx, cancel := context.WithCancel(ctx)
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		_, err = segment.ExecuteJob(callCtx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(leased.JobID)
+			if err != nil {
+				return err
+			}
+			if got.State != "leased" || got.TerminalJSON != nil {
+				t.Fatalf("segment.ExecuteJob must not mark canceled job failed: state=%q term=%v", got.State, got.TerminalJSON)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("StaleAttemptCannotOverwriteReclaimedLiveJobOnSuccessOrFailure", func(t *testing.T) {
+		for _, failHTTP := range []bool{false, true} {
+			name := "SuccessCommit"
+			if failHTTP {
+				name = "FailureCommit"
+			}
+			t.Run(name, func(t *testing.T) {
+				st := openTestStore(t)
+				sess := "sess-seg-stale-" + name
+				seedClosedSession(t, st, sess)
+
+				var liveWorkerB store.Job
+				client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+					if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+						return tx.UpsertJob(liveWorkerB)
+					}); err != nil {
+						t.Errorf("seed liveWorkerB: %v", err)
+					}
+					if failHTTP {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					respBody := `{"segments":[{"end_msg_idx":2,"phase_kind":"implement",` +
+						`"phase_label":"ok","local_goal":"ok"}],"tail_start_msg_idx":2}`
+					writeChatJSONResponse(w, respBody, 50, 20)
+				})
+				jobs, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, nowUS, 4, true, nil)
+				if err != nil || len(jobs) != 1 {
+					t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+				}
+				workerA := jobs[0]
+				workerA.State = "leased"
+				workerA.Attempt = 2
+				leaseA := nowUS + int64(time.Minute/time.Microsecond)
+				workerA.LeaseUntilUS = &leaseA
+
+				liveWorkerB = workerA
+				liveWorkerB.Attempt = 4
+				leaseB := nowUS + int64(2*time.Minute/time.Microsecond)
+				liveWorkerB.LeaseUntilUS = &leaseB
+
+				if err := st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(workerA) }); err != nil {
+					t.Fatal(err)
+				}
+
+				_, err = segment.ExecuteJob(ctx, st, client, nil, nil, cfg, workerA, cfgHash, nowUS, nil)
+				if !errors.Is(err, segment.ErrStaleTarget) {
+					t.Fatalf("expected ErrStaleTarget for stale worker A, got %v", err)
+				}
+				if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+					got, err := rx.GetJob(workerA.JobID)
+					if err != nil {
+						return err
+					}
+					if got.State != "leased" || got.Attempt != 4 || got.LeaseUntilUS == nil || *got.LeaseUntilUS != leaseB {
+						t.Fatalf("stale worker A clobbered live Worker B: state=%q attempt=%d lease=%v", got.State, got.Attempt, got.LeaseUntilUS)
+					}
+					var epCount int
+					stmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM work_episodes`)
+					if err != nil {
+						return err
+					}
+					defer stmt.Close()
+					if stmt.Step() {
+						epCount = int(stmt.ColumnInt64(0))
+					}
+					if epCount != 0 {
+						t.Fatalf("stale worker A must commit 0 episodes, got %d", epCount)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	})
 }

@@ -1575,3 +1575,164 @@ func TestStage2_AcceptedAndDeferredFingerprint_Suppressed(t *testing.T) {
 		t.Fatalf("Superseded proposal MUST NOT suppress re-emission: applied=%d props=%d", supOut2.Applied, len(hSup.allCurrentProposals()))
 	}
 }
+
+func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
+	t.Run("MidHTTPCancelAndDeadlineExceededNeverWrapIntoBaseConflict", func(t *testing.T) {
+		for _, wantErr := range []error{context.Canceled, context.DeadlineExceeded} {
+			h := newDreamHarness(t)
+			t0 := h.clk.NowUS() - int64(time.Hour/time.Microsecond)
+			obs := h.seedObservation(
+				h.repoID, "s-ctx", "Context cancel/timeout observation",
+				t0, model.SourceRoleTool, model.ContentTrustObserved, "",
+			)
+			draft := makeAtomDraft(
+				model.AtomKindClaim, model.EpistemicUnverified,
+				model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID},
+				"ctx_mod", "rule", "Preserve context errors.",
+				[]model.SourceObservationID{obs.ObsID}, []string{obs.ObsID.String()},
+			)
+			prop := h.seedAtomProposal(
+				draft, model.ProposalCreatedByAgent, model.ProposalStatusPending,
+				[]string{obs.ObsID.String()}, []string{obs.ObsID.String()}, t0+1000,
+			)
+
+			callCtx, cancel := context.WithCancel(context.Background())
+			if errors.Is(wantErr, context.DeadlineExceeded) {
+				cancel()
+				var dCancel context.CancelFunc
+				callCtx, dCancel = context.WithDeadline(context.Background(), time.Now().Add(250*time.Millisecond))
+				defer dCancel()
+			} else {
+				defer cancel()
+			}
+
+			h.client.onCleanup = func(ctx context.Context, _ llm.DeepDreamCleanupInput, _ llm.AdmissionFunc) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
+				if errors.Is(wantErr, context.Canceled) {
+					cancel()
+					return llm.DeepDreamCleanupOutput{}, llm.Usage{}, context.Canceled
+				}
+				<-ctx.Done()
+				return llm.DeepDreamCleanupOutput{}, llm.Usage{}, llm.ErrTimeout
+			}
+
+			job := h.makeManualLeasedJob(h.repoID)
+			_, err := h.svc.Execute(callCtx, job, h.cfg)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("expected %v, got %v", wantErr, err)
+			}
+			if errors.Is(err, ErrBaseConflict) {
+				t.Fatalf("%v must NOT be swallowed into ErrBaseConflict: %v", wantErr, err)
+			}
+			if got := h.currentProposal(prop.ProposalID); got.Status != model.ProposalStatusPending {
+				t.Fatalf("aborted run must leave proposal pending, got %s", got.Status)
+			}
+		}
+	})
+
+	t.Run("PostHTTPAdmissionCancelReturnsContextCanceled", func(t *testing.T) {
+		h := newDreamHarness(t)
+		t0 := h.clk.NowUS() - int64(time.Hour/time.Microsecond)
+		obs := h.seedObservation(
+			h.repoID, "s-post-cancel", "Post HTTP cancel observation",
+			t0, model.SourceRoleTool, model.ContentTrustObserved, "",
+		)
+		draft := makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified,
+			model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID},
+			"post_ctx", "rule", "Check ctx before post-HTTP admission.",
+			[]model.SourceObservationID{obs.ObsID}, []string{obs.ObsID.String()},
+		)
+		prop := h.seedAtomProposal(
+			draft, model.ProposalCreatedByAgent, model.ProposalStatusPending,
+			[]string{obs.ObsID.String()}, []string{obs.ObsID.String()}, t0+1000,
+		)
+
+		callCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		h.client.onCleanup = func(_ context.Context, _ llm.DeepDreamCleanupInput, _ llm.AdmissionFunc) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
+			cancel()
+			return llm.DeepDreamCleanupOutput{
+				Decisions: []llm.DeepDreamCleanupDecision{{
+					ProposalID: prop.ProposalID.String(),
+					Action:     llm.DreamCleanupReject,
+					Reason:     strRef("rejected"),
+				}},
+			}, llm.Usage{InputTokens: 50, OutputTokens: 20, Calls: 1}, nil
+		}
+
+		job := h.makeManualLeasedJob(h.repoID)
+		_, err := h.svc.Execute(callCtx, job, h.cfg)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrBaseConflict) {
+			t.Fatalf("expected raw context.Canceled on post-HTTP admission, got %v", err)
+		}
+	})
+
+	t.Run("StaleAttemptCannotOverwriteReclaimedLiveJob", func(t *testing.T) {
+		h := newDreamHarness(t)
+		t0 := h.clk.NowUS() - int64(time.Hour/time.Microsecond)
+		obs := h.seedObservation(
+			h.repoID, "s-stale", "Stale attempt fencing observation",
+			t0, model.SourceRoleTool, model.ContentTrustObserved, "",
+		)
+		draft := makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified,
+			model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID},
+			"stale_fence", "rule", "Stale worker must not commit.",
+			[]model.SourceObservationID{obs.ObsID}, []string{obs.ObsID.String()},
+		)
+		prop := h.seedAtomProposal(
+			draft, model.ProposalCreatedByAgent, model.ProposalStatusPending,
+			[]string{obs.ObsID.String()}, []string{obs.ObsID.String()}, t0+1000,
+		)
+
+		workerA := h.makeManualLeasedJob(h.repoID)
+		workerA.Attempt = 2
+		if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			return tx.UpsertJob(workerA)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		liveWorkerB := workerA
+		liveWorkerB.Attempt = 4
+		leaseB := *workerA.LeaseUntilUS + int64(5*time.Minute/time.Microsecond)
+		liveWorkerB.LeaseUntilUS = &leaseB
+
+		h.client.onCleanup = func(_ context.Context, _ llm.DeepDreamCleanupInput, _ llm.AdmissionFunc) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
+			// Worker B reclaims and leases attempt=4 while Worker A's LeaseUntilUS is still in the future.
+			if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+				return tx.UpsertJob(liveWorkerB)
+			}); err != nil {
+				t.Errorf("seed liveWorkerB: %v", err)
+			}
+			return llm.DeepDreamCleanupOutput{
+				Decisions: []llm.DeepDreamCleanupDecision{{
+					ProposalID: prop.ProposalID.String(),
+					Action:     llm.DreamCleanupReject,
+					Reason:     strRef("rejected"),
+				}},
+			}, llm.Usage{InputTokens: 100, OutputTokens: 30, Calls: 1}, nil
+		}
+
+		_, err := h.svc.Execute(context.Background(), workerA, h.cfg)
+		if !errors.Is(err, ErrLeaseExpired) {
+			t.Fatalf("expected ErrLeaseExpired for stale worker A, got %v", err)
+		}
+		if got := h.currentProposal(prop.ProposalID); got.Status != model.ProposalStatusPending {
+			t.Fatalf("stale worker A must leave proposal untouched, got %s", got.Status)
+		}
+		if err := h.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(workerA.JobID)
+			if err != nil {
+				return err
+			}
+			if got.State != "leased" || got.Attempt != 4 || got.LeaseUntilUS == nil || *got.LeaseUntilUS != leaseB {
+				t.Fatalf("stale worker A clobbered live Worker B: state=%q attempt=%d lease=%v", got.State, got.Attempt, got.LeaseUntilUS)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

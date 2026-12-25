@@ -1288,3 +1288,163 @@ func TestDistillHybridEmbeddingClusterSkipPendingAndUpdateActive(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
+	setupFixture := func(t *testing.T) (*store.Store, config.Config, store.Job, []model.SemanticDigestID) {
+		t.Helper()
+		st := openTestStore(t)
+		repo := model.NewRepositoryID()
+		cfgHash := [32]byte{0xD7}
+		cfg := config.DefaultConfig()
+		cfg.Llm.Enabled = true
+		cfg.Llm.Model = "test-model"
+		cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
+
+		_, d1 := seedSignalDigest(
+			t, st, repo, 85, "Release build staging",
+			"Build release artifact in staging_dir with checksum", "1. Build in staging_dir",
+			[]string{makeObsID(1).String()}, 10_000,
+		)
+		_, d2 := seedSignalDigest(
+			t, st, repo, 88, "Release verify staging",
+			"Verify staging_dir checksum before atomic swap", "1. Verify checksum in staging_dir",
+			[]string{makeObsID(2).String()}, 11_000,
+		)
+		_, d3 := seedSignalDigest(
+			t, st, repo, 90, "Release swap staging",
+			"Swap verified staging_dir binary into place", "1. Swap staging_dir binary",
+			[]string{makeObsID(3).String()}, 12_000,
+		)
+
+		svc := distill.NewService(st, &fakeSemanticClient{}, nil, fixedClock(20_000))
+		jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+		}
+		return st, cfg, jobs[0], []model.SemanticDigestID{d1.SemanticDigestID, d2.SemanticDigestID, d3.SemanticDigestID}
+	}
+
+	t.Run("MidHTTPCancelAndDeadlineExceededNeverWrapIntoBaseConflict", func(t *testing.T) {
+		for _, wantErr := range []error{context.Canceled, context.DeadlineExceeded} {
+			st, cfg, job, _ := setupFixture(t)
+			callCtx, cancel := context.WithCancel(context.Background())
+			if errors.Is(wantErr, context.DeadlineExceeded) {
+				cancel()
+				var dCancel context.CancelFunc
+				callCtx, dCancel = context.WithDeadline(context.Background(), time.Now().Add(250*time.Millisecond))
+				defer dCancel()
+			} else {
+				defer cancel()
+			}
+
+			client := &fakeSemanticClient{
+				distillFn: func(ctx context.Context, _ llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
+					if errors.Is(wantErr, context.Canceled) {
+						cancel()
+						return llm.ProcedureDistillOutput{}, llm.Usage{}, context.Canceled
+					}
+					<-ctx.Done()
+					return llm.ProcedureDistillOutput{}, llm.Usage{}, llm.ErrTimeout
+				},
+			}
+			svc := distill.NewService(st, client, nil, fixedClock(20_000))
+			_, err := svc.Execute(callCtx, job, cfg, 21_000, nil)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("expected %v, got %v", wantErr, err)
+			}
+			if errors.Is(err, distill.ErrBaseConflict) {
+				t.Fatalf("%v must NOT be wrapped into ErrBaseConflict: %v", wantErr, err)
+			}
+		}
+	})
+
+	t.Run("PostHTTPAdmissionCancelReturnsContextCanceled", func(t *testing.T) {
+		st, cfg, job, digs := setupFixture(t)
+		callCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		client := &fakeSemanticClient{
+			distillFn: func(_ context.Context, _ llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
+				cancel()
+				proc := sampleProcedureContent("Safe Staging Release")
+				return llm.ProcedureDistillOutput{
+					Ops: []llm.ProcedureDistillationOp{{
+						Action:            llm.DistillActionAdd,
+						SupportingDigests: []string{digs[0].String(), digs[1].String()},
+						SupportingRefs:    []string{makeObsID(1).String(), makeObsID(2).String()},
+						Procedure:         &proc,
+					}},
+				}, llm.Usage{Calls: 1}, nil
+			},
+		}
+		svc := distill.NewService(st, client, nil, fixedClock(20_000))
+		_, err := svc.Execute(callCtx, job, cfg, 21_000, func(ctx context.Context, _ []string) error { return ctx.Err() })
+		if !errors.Is(err, context.Canceled) || errors.Is(err, distill.ErrBaseConflict) {
+			t.Fatalf("expected raw context.Canceled on post-HTTP admission, got %v", err)
+		}
+	})
+
+	t.Run("StaleAttemptCannotOverwriteReclaimedLiveJob", func(t *testing.T) {
+		st, cfg, baseJob, digs := setupFixture(t)
+		workerA := baseJob
+		workerA.State = "leased"
+		workerA.Attempt = 2
+		leaseA := int64(60_000_000)
+		workerA.LeaseUntilUS = &leaseA
+
+		liveWorkerB := workerA
+		liveWorkerB.Attempt = 4
+		leaseB := int64(120_000_000)
+		liveWorkerB.LeaseUntilUS = &leaseB
+
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			return tx.UpsertJob(workerA)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		client := &fakeSemanticClient{
+			distillFn: func(_ context.Context, _ llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
+				if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+					return tx.UpsertJob(liveWorkerB)
+				}); err != nil {
+					t.Errorf("seed liveWorkerB: %v", err)
+				}
+				proc := sampleProcedureContent("Safe Staging Release")
+				return llm.ProcedureDistillOutput{
+					Ops: []llm.ProcedureDistillationOp{{
+						Action:            llm.DistillActionAdd,
+						SupportingDigests: []string{digs[0].String(), digs[1].String()},
+						SupportingRefs:    []string{makeObsID(1).String(), makeObsID(2).String()},
+						Procedure:         &proc,
+					}},
+				}, llm.Usage{InputTokens: 200, OutputTokens: 80, Calls: 1}, nil
+			},
+		}
+		svc := distill.NewService(st, client, nil, fixedClock(20_000))
+		_, err := svc.Execute(context.Background(), workerA, cfg, 21_000, nil)
+		if !errors.Is(err, distill.ErrBaseConflict) {
+			t.Fatalf("expected ErrBaseConflict for stale worker A, got %v", err)
+		}
+
+		if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(workerA.JobID)
+			if err != nil {
+				return err
+			}
+			if got.State != "leased" || got.Attempt != 4 || got.LeaseUntilUS == nil || *got.LeaseUntilUS != leaseB {
+				t.Fatalf("stale worker A clobbered live Worker B: state=%q attempt=%d lease=%v", got.State, got.Attempt, got.LeaseUntilUS)
+			}
+			items, _, err := rx.ListMemories(store.MemoryBrowseQuery{Filter: store.MemoryFilterReferences})
+			if err != nil {
+				return err
+			}
+			if len(items) != 0 {
+				t.Fatalf("stale worker A must commit 0 proposals, got %d", len(items))
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

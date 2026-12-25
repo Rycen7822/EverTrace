@@ -3,6 +3,7 @@ package synthesis_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1092,8 +1093,14 @@ func TestFailureAuditRetryPolicyAndConcurrentExecutionRace(t *testing.T) {
 	}
 
 	// Run retried jobA and jobB CONCURRENTLY under -race!
+	// Persist retries[0] as leased just like Scheduler.planLLMJobs + ClaimJob do.
 	retries[0].State = "leased"
 	jobB.State = "leased"
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertJob(retries[0])
+	}); err != nil {
+		t.Fatalf("persist leased retry jobA: %v", err)
+	}
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	outs := make([]synthesis.ExecuteOutcome, 2)
@@ -1541,6 +1548,202 @@ func TestExecuteJobNoSelfBudgetStarvation(t *testing.T) {
 		}
 		if got := httpCalls.Load(); got != 0 {
 			t.Fatalf("expected 0 LLM HTTP calls when concurrent peer holds budget, got %d", got)
+		}
+	})
+}
+
+func TestExecuteJob_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
+	ctx := context.Background()
+	nowUS := int64(250_000_000)
+	var cfgHash [32]byte
+	cfgHash[0] = 0x55
+
+	seedRich := func(t *testing.T, st *store.Store, sess string) model.WorkEpisode {
+		t.Helper()
+		repoID := model.NewRepositoryID()
+		wtID := model.NewWorktreeID()
+		taskID := model.NewTaskID()
+		wsID := model.NewWorkstreamID()
+		var ep model.WorkEpisode
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			o1 := seedRecord(t, tx, sess, "inst-b55", 1, nowUS-30_000_000, repoID, wtID, model.ObservationRoleMessage,
+				codexUserJSON("Investigate synthesis cancel, timeout, and stale attempt fencing invariants"), "", nil)
+			o2 := seedRecord(t, tx, sess, "inst-b55", 2, nowUS-20_000_000, repoID, wtID, model.ObservationRoleOther,
+				codexToolCallJSON("run_command", `{"command":"go test -race ./internal/pipeline/synthesis/..."}`),
+				`{"source_role":"tool","content_trust":"observed"}`, nil)
+			o3 := seedRecord(t, tx, sess, "inst-b55", 3, nowUS-10_000_000, repoID, wtID, model.ObservationRoleOther,
+				codexToolOutJSON("ok evertrace/internal/pipeline/synthesis"), `{"source_role":"tool","content_trust":"observed"}`, nil)
+			ep = seedClosedEpisode(
+				t, tx, sess, taskID, wsID, repoID, wtID, 10,
+				"Verify cancel/timeout/fencing", "Preserve context errors and fence stale attempts",
+				[]string{"internal/pipeline/synthesis/synthesis.go"}, []model.SourceObservationID{o1, o2, o3}, nowUS-10_000_000,
+			)
+			return nil
+		}); err != nil {
+			t.Fatalf("seed rich episode: %v", err)
+		}
+		return ep
+	}
+
+	t.Run("MidHTTPCancelReturnsContextCanceledNotBaseConflict", func(t *testing.T) {
+		st := openTestStore(t)
+		_ = seedRich(t, st, "sess-cancel")
+
+		reqStarted := make(chan struct{})
+		unblock := make(chan struct{})
+		client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+			close(reqStarted)
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		})
+		defer close(unblock)
+		jobs, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, time.Minute, nowUS, 4)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+		}
+		leased := jobs[0]
+		leased.State = "leased"
+		leased.Attempt = 2
+		leaseUntil := nowUS + int64(time.Minute/time.Microsecond)
+		leased.LeaseUntilUS = &leaseUntil
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(leased) }); err != nil {
+			t.Fatal(err)
+		}
+
+		callCtx, cancel := context.WithCancel(ctx)
+		go func() {
+			<-reqStarted
+			cancel()
+		}()
+
+		_, err = synthesis.ExecuteJob(callCtx, st, client, nil, nil, cfg, leased, cfgHash, time.Minute, nowUS, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if errors.Is(err, synthesis.ErrBaseConflict) {
+			t.Fatalf("context.Canceled must NOT be swallowed into ErrBaseConflict: %v", err)
+		}
+	})
+
+	t.Run("MidHTTPDeadlineExceededReturnsDeadlineExceededNotBaseConflict", func(t *testing.T) {
+		st := openTestStore(t)
+		_ = seedRich(t, st, "sess-timeout")
+
+		unblock := make(chan struct{})
+		client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		})
+		defer close(unblock)
+		jobs, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, time.Minute, nowUS, 4)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+		}
+		leased := jobs[0]
+		leased.State = "leased"
+		leased.Attempt = 2
+		leaseUntil := nowUS + int64(time.Minute/time.Microsecond)
+		leased.LeaseUntilUS = &leaseUntil
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(leased) }); err != nil {
+			t.Fatal(err)
+		}
+
+		callCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+
+		_, err = synthesis.ExecuteJob(callCtx, st, client, nil, nil, cfg, leased, cfgHash, time.Minute, nowUS, nil)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if errors.Is(err, synthesis.ErrBaseConflict) {
+			t.Fatalf("context.DeadlineExceeded must NOT be swallowed into ErrBaseConflict: %v", err)
+		}
+	})
+
+	t.Run("StaleAttemptCannotOverwriteReclaimedLiveJob", func(t *testing.T) {
+		st := openTestStore(t)
+		ep := seedRich(t, st, "sess-stale-fence")
+
+		var liveWorkerB store.Job
+		client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+			// Simulate lease expiry + recovery + Worker B claiming attempt=4 mid-HTTP!
+			if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+				return tx.UpsertJob(liveWorkerB)
+			}); err != nil {
+				t.Errorf("seed liveWorkerB: %v", err)
+			}
+			writeChatJSON(w, `{
+				"approach": "1. Stale worker finished slowly.",
+				"key_insight": "Must not clobber Worker B.",
+				"outcome_score": 90,
+				"has_exploration": false,
+				"has_user_correction": false,
+				"decision_delta": [],
+				"failed_routes": [],
+				"outcome_delta": [{"label":"Result","value":"ok","evidence_indices":[2]}],
+				"open_loops": [],
+				"resolved_items": [],
+				"progress_delta": [{"label":"Work","value":"done","evidence_indices":[0]}],
+				"omissions": [],
+				"completeness": "complete",
+				"atoms": []
+			}`, 200, 80)
+		})
+
+		jobs, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, time.Minute, nowUS, 4)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+		}
+		workerA := jobs[0]
+		workerA.State = "leased"
+		workerA.Attempt = 2
+		leaseA := nowUS + int64(time.Minute/time.Microsecond)
+		workerA.LeaseUntilUS = &leaseA
+
+		liveWorkerB = workerA
+		liveWorkerB.Attempt = 4
+		leaseB := nowUS + int64(2*time.Minute/time.Microsecond)
+		liveWorkerB.LeaseUntilUS = &leaseB
+
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			return tx.UpsertJob(workerA)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, workerA, cfgHash, time.Minute, nowUS, nil)
+		if !errors.Is(err, synthesis.ErrBaseConflict) {
+			t.Fatalf("expected ErrBaseConflict for stale worker A, got %v", err)
+		}
+
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(workerA.JobID)
+			if err != nil {
+				return err
+			}
+			if got.State != "leased" || got.Attempt != 4 || got.LeaseUntilUS == nil || *got.LeaseUntilUS != leaseB {
+				t.Fatalf("stale worker A clobbered live Worker B: got state=%q attempt=%d lease=%v", got.State, got.Attempt, got.LeaseUntilUS)
+			}
+			var digestCount int
+			stmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM semantic_digests WHERE episode_id = ?`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			stmt.BindText(1, ep.EpisodeID.String())
+			if stmt.Step() {
+				digestCount = int(stmt.ColumnInt64(0))
+			}
+			if digestCount != 0 {
+				t.Fatalf("stale worker A must commit 0 digests, got %d", digestCount)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

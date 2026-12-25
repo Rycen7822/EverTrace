@@ -1416,3 +1416,151 @@ func TestExecuteLegacyV1AndPendingSkipCorroboration(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
+	setupFixture := func(t *testing.T) (*store.Store, config.Config, [32]byte, store.Job) {
+		t.Helper()
+		st := openTestStore(t)
+		repo := model.NewRepositoryID()
+		obs2 := makeObsID(0xE2).String()
+		cfgHash := [32]byte{0xE9}
+		cfg := config.DefaultConfig()
+		cfg.Llm.Enabled = true
+		cfg.Llm.Model = "test-model"
+
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			seedActiveAtomWithPredicate(t, tx, repo, model.AtomKindFact, "retry policy", "requires",
+				"Use bounded exponential retry backoff on transient errors", 10_000, makeObsID(0xE1))
+
+			ep := makeClosedEpisode(&repo)
+			draft := makeAtomDraft(repo, model.AtomKindFact, "retry policy",
+				"Use bounded exponential retry backoff on transient errors in workers", obs2)
+			cands := []model.SemanticCandidate{{
+				Kind:        model.CandidateKindAtomProposal,
+				AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
+			}}
+			dig := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(88), boolPtr(true), boolPtr(false), []string{obs2}, cands)
+			seedEpisodeAndDigest(t, tx, ep, dig)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		svc := extract.NewService(st, &fakeSemanticClient{}, nil, nil, fixedClock(20_000))
+		jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+		}
+		return st, cfg, cfgHash, jobs[0]
+	}
+
+	t.Run("MidHTTPCancelAndDeadlineExceededNeverWrapIntoBaseConflict", func(t *testing.T) {
+		for _, wantErr := range []error{context.Canceled, context.DeadlineExceeded} {
+			st, cfg, _, job := setupFixture(t)
+			callCtx, cancel := context.WithCancel(context.Background())
+			if errors.Is(wantErr, context.DeadlineExceeded) {
+				cancel()
+				var dCancel context.CancelFunc
+				callCtx, dCancel = context.WithDeadline(context.Background(), time.Now().Add(250*time.Millisecond))
+				defer dCancel()
+			} else {
+				defer cancel()
+			}
+
+			client := &fakeSemanticClient{
+				reconcileFn: func(ctx context.Context, _ llm.AssetReconcileInput, _ uint64, _ llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
+					if errors.Is(wantErr, context.Canceled) {
+						cancel()
+						return llm.AssetReconcileOutput{}, llm.Usage{}, context.Canceled
+					}
+					<-ctx.Done()
+					return llm.AssetReconcileOutput{}, llm.Usage{}, llm.ErrTimeout
+				},
+			}
+			svc := extract.NewService(st, client, nil, nil, fixedClock(20_000))
+			_, err := svc.Execute(callCtx, job, cfg, 21_000, nil)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("expected %v, got %v", wantErr, err)
+			}
+			if errors.Is(err, extract.ErrBaseConflict) {
+				t.Fatalf("%v must NOT be wrapped into ErrBaseConflict: %v", wantErr, err)
+			}
+		}
+	})
+
+	t.Run("PostHTTPAdmissionCancelReturnsContextCanceled", func(t *testing.T) {
+		st, cfg, _, job := setupFixture(t)
+		callCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		client := &fakeSemanticClient{
+			reconcileFn: func(_ context.Context, _ llm.AssetReconcileInput, _ uint64, _ llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
+				cancel()
+				return llm.AssetReconcileOutput{Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}}}, llm.Usage{Calls: 1}, nil
+			},
+		}
+		svc := extract.NewService(st, client, nil, nil, fixedClock(20_000))
+		_, err := svc.Execute(callCtx, job, cfg, 21_000, func(ctx context.Context, _ []string) error { return ctx.Err() })
+		if !errors.Is(err, context.Canceled) || errors.Is(err, extract.ErrBaseConflict) {
+			t.Fatalf("expected raw context.Canceled on post-HTTP admission, got %v", err)
+		}
+	})
+
+	t.Run("StaleAttemptCannotOverwriteReclaimedLiveJob", func(t *testing.T) {
+		st, cfg, _, baseJob := setupFixture(t)
+		workerA := baseJob
+		workerA.State = "leased"
+		workerA.Attempt = 2
+		leaseA := int64(60_000_000)
+		workerA.LeaseUntilUS = &leaseA
+
+		liveWorkerB := workerA
+		liveWorkerB.Attempt = 4
+		leaseB := int64(120_000_000)
+		liveWorkerB.LeaseUntilUS = &leaseB
+
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			return tx.UpsertJob(workerA)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		client := &fakeSemanticClient{
+			reconcileFn: func(_ context.Context, _ llm.AssetReconcileInput, _ uint64, _ llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
+				if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+					return tx.UpsertJob(liveWorkerB)
+				}); err != nil {
+					t.Errorf("seed liveWorkerB: %v", err)
+				}
+				return llm.AssetReconcileOutput{
+					Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}},
+				}, llm.Usage{InputTokens: 80, OutputTokens: 20, Calls: 1}, nil
+			},
+		}
+		svc := extract.NewService(st, client, nil, nil, fixedClock(20_000))
+		_, err := svc.Execute(context.Background(), workerA, cfg, 21_000, nil)
+		if !errors.Is(err, extract.ErrBaseConflict) {
+			t.Fatalf("expected ErrBaseConflict for stale worker A, got %v", err)
+		}
+
+		if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(workerA.JobID)
+			if err != nil {
+				return err
+			}
+			if got.State != "leased" || got.Attempt != 4 || got.LeaseUntilUS == nil || *got.LeaseUntilUS != leaseB {
+				t.Fatalf("stale worker A clobbered live Worker B: state=%q attempt=%d lease=%v", got.State, got.Attempt, got.LeaseUntilUS)
+			}
+			items, _, err := rx.ListMemories(store.MemoryBrowseQuery{Filter: store.MemoryFilterReferences})
+			if err != nil {
+				return err
+			}
+			if len(items) != 0 {
+				t.Fatalf("stale worker A must commit 0 proposals, got %d", len(items))
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

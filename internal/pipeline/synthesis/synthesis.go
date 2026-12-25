@@ -628,6 +628,9 @@ func ExecuteJob(
 		return err
 	})
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ExecuteOutcome{}, ctxErr
+		}
 		return ExecuteOutcome{}, err
 	}
 	if staleEpisode {
@@ -638,10 +641,22 @@ func ExecuteJob(
 	if prepared == nil || len(prepared.Entries) == 0 || len(prepared.SelectedDirectRefs) == 0 {
 		ref := job.TargetRevision
 		term := makeTerminalJob(job, "failed", "failed", "unsupported", &ref, nil)
+		var leaseLost bool
 		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			ok, err := liveJobLeaseMatches(tx, job)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				leaseLost = true
+				return nil
+			}
 			return tx.UpsertJob(term)
 		}); err != nil {
 			return ExecuteOutcome{}, err
+		}
+		if leaseLost {
+			return ExecuteOutcome{}, ErrBaseConflict
 		}
 		return ExecuteOutcome{Job: term, TerminalReason: "unsupported"}, nil
 	}
@@ -650,10 +665,22 @@ func ExecuteJob(
 	if alreadySucceeded {
 		ref := job.TargetRevision
 		term := makeTerminalJob(job, "succeeded", "succeeded", "completed", &ref, nil)
+		var leaseLost bool
 		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			ok, err := liveJobLeaseMatches(tx, job)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				leaseLost = true
+				return nil
+			}
 			return tx.UpsertJob(term)
 		}); err != nil {
 			return ExecuteOutcome{}, err
+		}
+		if leaseLost {
+			return ExecuteOutcome{}, ErrBaseConflict
 		}
 		return ExecuteOutcome{Job: term, NoDelta: true, TerminalReason: "completed"}, nil
 	}
@@ -689,6 +716,9 @@ func ExecuteJob(
 	truncatedRefs := ApplyRoleAwareTrim(prepared.Entries, 1.0)
 
 	checkAdmission := func(admitCtx context.Context) error {
+		if err := admitCtx.Err(); err != nil {
+			return err
+		}
 		var denied bool
 		err := st.WithReadTx(admitCtx, func(rx *store.ReadTx) error {
 			if episode.RepositoryInstanceID != nil {
@@ -713,8 +743,14 @@ func ExecuteJob(
 		}
 		if admitCheck != nil {
 			for i := 0; i < len(allEpisodeRefs); i += AdmissionChunkSize {
+				if err := admitCtx.Err(); err != nil {
+					return err
+				}
 				end := min(i+AdmissionChunkSize, len(allEpisodeRefs))
 				if err := admitCheck(admitCtx, allEpisodeRefs[i:end]); err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						return err
+					}
 					return ErrNotAdmitted
 				}
 			}
@@ -723,7 +759,16 @@ func ExecuteJob(
 	}
 
 	started := time.Now()
+	if err := ctx.Err(); err != nil {
+		return ExecuteOutcome{}, err
+	}
 	if err := checkAdmission(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ExecuteOutcome{}, ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return ExecuteOutcome{}, err
+		}
 		return ExecuteOutcome{}, ErrBaseConflict
 	}
 
@@ -734,6 +779,9 @@ func ExecuteJob(
 		maxPreCalls = int(min(uint64(rem), uint64(PreCompressMaxParallel)))
 	}
 	preUsage, preCompressed := SelectivePreCompressTools(ctx, prepared.Entries, client, maxPreCalls, checkAdmission)
+	if err := ctx.Err(); err != nil {
+		return ExecuteOutcome{}, err
+	}
 
 	// Step 5: <= 360 KiB proportional safety scaling (respecting per-role floors)!
 	trajectory, serializedLen, scaleTrimmed := BuildAndScaleTrajectory(
@@ -757,7 +805,20 @@ func ExecuteJob(
 	summaryOut, mainUsage, llmErr := client.DeriveEpisodeSummary(ctx, trajectory, checkAdmission)
 	elapsedUS := uint64(max(time.Since(started)/time.Microsecond, 1))
 
+	if err := ctx.Err(); err != nil {
+		return ExecuteOutcome{}, err
+	}
+	if errors.Is(llmErr, context.Canceled) || errors.Is(llmErr, context.DeadlineExceeded) {
+		return ExecuteOutcome{}, llmErr
+	}
+
 	if err := checkAdmission(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ExecuteOutcome{}, ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return ExecuteOutcome{}, err
+		}
 		return ExecuteOutcome{}, ErrBaseConflict
 	}
 
@@ -826,6 +887,14 @@ func ExecuteJob(
 	)
 
 	err = st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		leaseOK, err := liveJobLeaseMatches(tx, job)
+		if err != nil {
+			return err
+		}
+		if !leaseOK {
+			conflictOnCommit = true
+			return nil
+		}
 		liveEp, found, isCurrent, err := loadEpisodeByRevision(tx.Conn(), episode.RevisionID.String())
 		if err != nil {
 			return err
@@ -896,6 +965,9 @@ func ExecuteJob(
 		return nil
 	})
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ExecuteOutcome{}, ctxErr
+		}
 		return ExecuteOutcome{}, err
 	}
 	if conflictOnCommit {
@@ -963,6 +1035,9 @@ func commitTrivialMicroEpisode(
 	}
 	successor, err := BuildEpisodeSuccessor(prepared.Episode, digest.SemanticDigestID, digest.Application)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ExecuteOutcome{}, ctxErr
+		}
 		return ExecuteOutcome{}, err
 	}
 
@@ -978,6 +1053,14 @@ func commitTrivialMicroEpisode(
 	// the DeterministicOnly digest & fingerprint idempotently.
 	var conflictOnCommit bool
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		leaseOK, err := liveJobLeaseMatches(tx, job)
+		if err != nil {
+			return err
+		}
+		if !leaseOK {
+			conflictOnCommit = true
+			return nil
+		}
 		_, found, isCurrent, err := loadEpisodeByRevision(tx.Conn(), prepared.Episode.RevisionID.String())
 		if err != nil {
 			return err
@@ -1036,6 +1119,9 @@ func auditProviderErrorDirect(
 	run, err := buildDerivationRun(ep, selectedDirectRefs, status, usage,
 		cfg.Llm.Model, promptHash, job.AlgorithmRevision, job.ConfigHash, fingerprint, nowUS)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ExecuteOutcome{}, ctxErr
+		}
 		return ExecuteOutcome{}, err
 	}
 	var reason string
@@ -1053,13 +1139,25 @@ func auditProviderErrorDirect(
 	runRef := run.DerivationRunID.String()
 	termJob := makeTerminalJob(job, "failed", "failed", reason, &runRef, backoff)
 
+	var leaseLost bool
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		leaseOK, err := liveJobLeaseMatches(tx, job)
+		if err != nil {
+			return err
+		}
+		if !leaseOK {
+			leaseLost = true
+			return nil
+		}
 		if err := persistDerivationRunTx(tx, run); err != nil {
 			return err
 		}
 		return tx.UpsertJob(termJob)
 	}); err != nil {
 		return ExecuteOutcome{}, err
+	}
+	if leaseLost {
+		return ExecuteOutcome{}, ErrBaseConflict
 	}
 
 	return ExecuteOutcome{
@@ -1615,6 +1713,26 @@ func isHighSignalEpisode(ep model.WorkEpisode) bool {
 	default:
 		return false
 	}
+}
+
+func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
+	live, err := tx.GetJob(job.JobID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	if live.State != "leased" {
+		return false, nil
+	}
+	if job.Attempt > 0 && live.Attempt != job.Attempt {
+		return false, nil
+	}
+	if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
+		return false, nil
+	}
+	return true, nil
 }
 
 func makeTerminalJob(job store.Job, state, outcome, reason string, resultRef *string, backoffUntilUS *int64) store.Job {

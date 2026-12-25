@@ -1662,6 +1662,9 @@ func (s *Service) Execute(
 
 	// Phase 2: Optional embedding (HTTP outside DB tx) + pre-LLM hybrid topic clustering.
 	digestVecs, existingVecs := s.embedDistillationTexts(ctx, cfg.Embedding, rawNewBatch, history, allExisting)
+	if err := ctx.Err(); err != nil {
+		return Outcome{}, err
+	}
 	cluster := SelectFocusedCluster(rawNewBatch, history, allExisting, mode, digestVecs, existingVecs)
 	if cluster == nil {
 		// Isolated unrelated digests (or Off/SeededOnly with no match): advance watermark with 0 LLM cost!
@@ -1736,16 +1739,28 @@ func (s *Service) Execute(
 	// Phase 4: LLM DistillProcedures call (outside DB tx).
 	distillOut, usage, err := s.client.DistillProcedures(ctx, input, maxOut, checkAll)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Outcome{Usage: usage}, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Outcome{Usage: usage}, ctxErr
+		}
 		slog.Warn("procedure distillation provider call failed", "repo", repoID, "error", err)
 		if errors.Is(err, llm.ErrSchema) {
-			return Outcome{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+			return Outcome{Usage: usage}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 		}
-		return Outcome{}, fmt.Errorf("%w: %v", ErrBaseConflict, err)
+		return Outcome{Usage: usage}, fmt.Errorf("%w: %w", ErrBaseConflict, err)
 	}
 
 	// Phase 5: Post-HTTP admission check.
+	if err := ctx.Err(); err != nil {
+		return Outcome{Usage: usage}, err
+	}
 	if err := extract.CheckRefsChunked(ctx, allSourceRefs, admit); err != nil {
-		return Outcome{}, fmt.Errorf("%w: %v", ErrBaseConflict, err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Outcome{Usage: usage}, err
+		}
+		return Outcome{Usage: usage}, fmt.Errorf("%w: %v", ErrBaseConflict, err)
 	}
 
 	ops := distillOut.Ops
@@ -1760,6 +1775,13 @@ func (s *Service) Execute(
 		resultRef    string
 	)
 	if err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		leaseOK, err := liveJobLeaseMatches(tx, job)
+		if err != nil {
+			return err
+		}
+		if !leaseOK {
+			return ErrBaseConflict
+		}
 		stillCurrent, err := IsCurrentTx(tx, job)
 		if err != nil {
 			return err
@@ -1862,6 +1884,13 @@ func (s *Service) Execute(
 
 func (s *Service) commitTerminalJob(ctx context.Context, job store.Job, occurredAtUS int64, resultRef string) error {
 	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		leaseOK, err := liveJobLeaseMatches(tx, job)
+		if err != nil {
+			return err
+		}
+		if !leaseOK {
+			return ErrBaseConflict
+		}
 		stillCurrent, err := IsCurrentTx(tx, job)
 		if err != nil {
 			return err
@@ -1871,6 +1900,26 @@ func (s *Service) commitTerminalJob(ctx context.Context, job store.Job, occurred
 		}
 		return upsertSucceededJob(tx, job, occurredAtUS, resultRef)
 	})
+}
+
+func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
+	live, err := tx.GetJob(job.JobID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	if live.State != "leased" {
+		return false, nil
+	}
+	if job.Attempt > 0 && live.Attempt != job.Attempt {
+		return false, nil
+	}
+	if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
+		return false, nil
+	}
+	return true, nil
 }
 
 func upsertSucceededJob(tx *store.Tx, job store.Job, occurredAtUS int64, resultRef string) error {

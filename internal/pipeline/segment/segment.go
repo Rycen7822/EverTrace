@@ -788,6 +788,9 @@ func ExecuteJob(
 	}
 
 	admit := func(admitCtx context.Context) error {
+		if err := admitCtx.Err(); err != nil {
+			return err
+		}
 		var blocked bool
 		err := st.WithReadTx(admitCtx, func(rx *store.ReadTx) error {
 			b, err := IsRepositoryBlockedInDB(rx.Conn(), buf.RepositoryID.String())
@@ -842,6 +845,12 @@ func ExecuteJob(
 		boundaryIn := BoundaryInputForBuffer(buf)
 		dec, u, llmErr := client.DetectSessionBoundaries(ctx, boundaryIn, BoundaryMaxOutputTokens, admit)
 		usage = u
+		if err := ctx.Err(); err != nil {
+			return ExecuteOutcome{Usage: usage}, err
+		}
+		if errors.Is(llmErr, context.Canceled) || errors.Is(llmErr, context.DeadlineExceeded) {
+			return ExecuteOutcome{Usage: usage}, llmErr
+		}
 		if llmErr != nil {
 			if errors.Is(llmErr, ErrBlocked) {
 				return finishFailedJob(ctx, st, ledger, job, "stale_generation", nil, usage, nowUS)
@@ -879,8 +888,17 @@ func ExecuteJob(
 	var committedEpisodes []model.WorkEpisode
 	var terminalJob store.Job
 	var writeStale bool
+	var leaseLost bool
 
 	err = st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		leaseOK, err := liveJobLeaseMatches(tx, job)
+		if err != nil {
+			return err
+		}
+		if !leaseOK {
+			leaseLost = true
+			return nil
+		}
 		// Re-verify target currency & suppression inside the write transaction.
 		cur, err := JobTargetIsCurrent(tx, cas, job, cfg.Segmentation, effectiveConfigHash)
 		if err != nil {
@@ -923,6 +941,9 @@ func ExecuteJob(
 	})
 	if err != nil {
 		return ExecuteOutcome{}, err
+	}
+	if leaseLost {
+		return ExecuteOutcome{}, ErrStaleTarget
 	}
 	if writeStale {
 		return finishFailedJob(ctx, st, ledger, job, "stale_generation", nil, usage, nowUS)
@@ -1310,6 +1331,26 @@ func upsertClosedEpisodeSearchDoc(tx *store.Tx, ep model.WorkEpisode, occurredAt
 	return err
 }
 
+func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
+	live, err := tx.GetJob(job.JobID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return true, nil
+		}
+		return false, err
+	}
+	if live.State != "leased" {
+		return false, nil
+	}
+	if job.Attempt > 0 && live.Attempt != job.Attempt {
+		return false, nil
+	}
+	if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
+		return false, nil
+	}
+	return true, nil
+}
+
 func finishFailedJob(
 	ctx context.Context,
 	st *store.Store,
@@ -1322,10 +1363,22 @@ func finishFailedJob(
 ) (ExecuteOutcome, error) {
 	ref := job.TargetRevision
 	terminal := makeTerminalJob(job, "failed", "failed", reason, &ref, backoffUntilUS)
+	var leaseLost bool
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		leaseOK, err := liveJobLeaseMatches(tx, job)
+		if err != nil {
+			return err
+		}
+		if !leaseOK {
+			leaseLost = true
+			return nil
+		}
 		return tx.UpsertJob(terminal)
 	}); err != nil {
 		return ExecuteOutcome{}, err
+	}
+	if leaseLost {
+		return ExecuteOutcome{}, ErrStaleTarget
 	}
 	if !usage.IsZero() && ledger != nil {
 		var budget llm.JobBudget
