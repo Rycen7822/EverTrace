@@ -266,6 +266,32 @@ func (o *VitalityOverlay) upsertEntries(vs []store.MemoryVitality) {
 	o.rebuildVitalityIndexesLocked()
 }
 
+func (o *VitalityOverlay) deleteEntry(kind, id string) {
+	if id == "" {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.deleteEntriesLocked(kind, []string{id})
+}
+
+func (o *VitalityOverlay) deleteEntriesLocked(kind string, ids []string) {
+	removed := false
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		key := Key{ObjectKind: kind, ObjectID: id}
+		if _, exists := o.entries[key]; exists {
+			delete(o.entries, key)
+			removed = true
+		}
+	}
+	if removed {
+		o.rebuildVitalityIndexesLocked()
+	}
+}
+
 func (o *VitalityOverlay) upsertProposalAudit(a store.ProposalAudit) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

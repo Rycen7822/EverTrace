@@ -1544,3 +1544,215 @@ func TestProbationaryPositiveFadeClockSkewAndValidationEdges(t *testing.T) {
 		t.Fatalf("MarkForgotten did not clear dormant status")
 	}
 }
+
+func readSeqCounter(t *testing.T, st *store.Store) int64 {
+	t.Helper()
+	var seq int64
+	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		meta, err := rx.GetStoreMeta()
+		if err != nil {
+			return err
+		}
+		seq = meta.SeqCounter
+		return nil
+	}); err != nil {
+		t.Fatalf("readSeqCounter: %v", err)
+	}
+	return seq
+}
+
+func assertNoVitality(t *testing.T, st *store.Store, eng *forgetting.Engine, kind, id string) {
+	t.Helper()
+	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		if v, err := rx.GetMemoryVitality(kind, id); !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("unexpected memory_vitality row for %s/%s: %+v err=%v", kind, id, v, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ent, ok := eng.Overlay().Entry(kind, id); ok {
+		t.Fatalf("unexpected VitalityOverlay entry for %s/%s: %+v", kind, id, ent)
+	}
+	if eng.Overlay().IsDormant(id) || eng.Overlay().FadeBps(id) != forgetting.FullFadeBps {
+		t.Fatalf("unexpected overlay state for %s/%s: dormant=%v bps=%d",
+			kind, id, eng.Overlay().IsDormant(id), eng.Overlay().FadeBps(id))
+	}
+}
+
+func TestPurgedRepoObjectsNeverResurrectVitality(t *testing.T) {
+	ctx := context.Background()
+	t0 := 800 * dayUS
+	clk := newFakeClock(t0)
+	st, eng, _ := openTestStoreAndEngine(t, clk)
+
+	dreaming := config.DefaultConfig().Dreaming
+	repo1 := model.NewRepositoryID()
+	repo2 := model.NewRepositoryID()
+	atomR1 := makeAtomRow(model.AtomKindClaim, model.AuthorityAgentInferred, model.RepositoryScope(repo1), t0)
+	procR1, procR1State := makeProcedureRow(repo1, model.ProcedureActiveProbationary, t0)
+	atomR2 := makeAtomRow(model.AtomKindClaim, model.AuthorityAgentInferred, model.RepositoryScope(repo2), t0)
+	procR2, procR2State := makeProcedureRow(repo2, model.ProcedureActiveProbationary, t0)
+
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		for i, r := range []model.RepositoryID{repo1, repo2} {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID:       r.String(),
+				RepositoryRevision: 1,
+				ObjectFormat:       "sha1",
+				CommonDirDev:       1,
+				CommonDirIno:       int64(10 + i),
+				CurrentPath:        fmt.Sprintf("/workspace/repo-%d", i+1),
+				RecordedAtUS:       t0,
+				PayloadJSON:        `{}`,
+			}); err != nil {
+				return err
+			}
+		}
+		for _, a := range []store.Atom{atomR1, atomR2} {
+			if err := tx.UpsertAtom(a); err != nil {
+				return err
+			}
+		}
+		for _, pair := range []struct {
+			p store.Procedure
+			e store.ProcedureStateEvent
+		}{{procR1, procR1State}, {procR2, procR2State}} {
+			if err := tx.UpsertProcedure(pair.p); err != nil {
+				return err
+			}
+			if err := tx.UpsertProcedureStateEvent(pair.e); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed R1/R2: %v", err)
+	}
+
+	// Populate memory_vitality and VitalityOverlay before purge so stale-overlay eviction is exercised too.
+	clk.SetUS(t0 + 20*dayUS)
+	if _, err := eng.Sweep(ctx, dreaming); err != nil {
+		t.Fatalf("pre-purge sweep: %v", err)
+	}
+	if _, ok := eng.Overlay().Entry(forgetting.ObjectKindAtom, atomR1.AtomID); !ok {
+		t.Fatalf("expected atomR1 vitality entry before purge")
+	}
+	if _, ok := eng.Overlay().Entry(forgetting.ObjectKindProcedure, procR1.ProcedureID); !ok {
+		t.Fatalf("expected procR1 vitality entry before purge")
+	}
+
+	// Purge R1 without calling eng.Sync() (reproduces R2-BUG-033 async boundary).
+	if _, err := st.PurgeRepository(ctx, store.PurgeRepositoryRequest{
+		RepositoryID:       repo1.String(),
+		RepositoryRevision: 1,
+		RecordedAtUS:       t0 + 21*dayUS,
+	}); err != nil {
+		t.Fatalf("PurgeRepository(R1): %v", err)
+	}
+
+	seqAfterPurge := readSeqCounter(t, st)
+	atUS := t0 + 22*dayUS
+
+	// 1. All vitality write paths on purged R1 atom and procedure MUST insert zero rows,
+	//    keep seq_counter unchanged, and leave zero entries in VitalityOverlay.
+	for _, tc := range []struct {
+		name string
+		kind string
+		id   string
+	}{
+		{"atomR1", forgetting.ObjectKindAtom, atomR1.AtomID},
+		{"procR1", forgetting.ObjectKindProcedure, procR1.ProcedureID},
+	} {
+		if err := eng.RecordWeakHits(ctx, tc.kind, []string{tc.id}, atUS); err != nil {
+			t.Fatalf("%s RecordWeakHits: %v", tc.name, err)
+		}
+		assertNoVitality(t, st, eng, tc.kind, tc.id)
+
+		if err := eng.RecordStrongUse(ctx, tc.kind, tc.id, true, atUS); !errors.Is(err, forgetting.ErrMemoryNotFound) {
+			t.Fatalf("%s RecordStrongUse(wake=true) = %v, want ErrMemoryNotFound", tc.name, err)
+		}
+		assertNoVitality(t, st, eng, tc.kind, tc.id)
+
+		if err := eng.RecordStrongUse(ctx, tc.kind, tc.id, false, atUS); !errors.Is(err, forgetting.ErrMemoryNotFound) {
+			t.Fatalf("%s RecordStrongUse(wake=false) = %v, want ErrMemoryNotFound", tc.name, err)
+		}
+		assertNoVitality(t, st, eng, tc.kind, tc.id)
+
+		if err := eng.RecordCorroboration(ctx, tc.kind, tc.id, atUS); !errors.Is(err, forgetting.ErrMemoryNotFound) {
+			t.Fatalf("%s RecordCorroboration = %v, want ErrMemoryNotFound", tc.name, err)
+		}
+		assertNoVitality(t, st, eng, tc.kind, tc.id)
+
+		if err := eng.WakeManual(ctx, tc.kind, tc.id, atUS); !errors.Is(err, forgetting.ErrMemoryNotFound) {
+			t.Fatalf("%s WakeManual = %v, want ErrMemoryNotFound", tc.name, err)
+		}
+		assertNoVitality(t, st, eng, tc.kind, tc.id)
+	}
+	if got := readSeqCounter(t, st); got != seqAfterPurge {
+		t.Fatalf("purged-only vitality calls bumped seq_counter: before=%d after=%d", seqAfterPurge, got)
+	}
+
+	// 2. Mixed RecordWeakHits batch updates live R2 atom while skipping purged R1 atom cleanly.
+	if err := eng.RecordWeakHits(ctx, forgetting.ObjectKindAtom, []string{atomR1.AtomID, atomR2.AtomID}, atUS); err != nil {
+		t.Fatalf("mixed RecordWeakHits: %v", err)
+	}
+	assertNoVitality(t, st, eng, forgetting.ObjectKindAtom, atomR1.AtomID)
+	entR2, ok := eng.Overlay().Entry(forgetting.ObjectKindAtom, atomR2.AtomID)
+	if !ok || entR2.WeakStreak != 1 {
+		t.Fatalf("live atomR2 weak hit not recorded: ent=%+v ok=%v", entR2, ok)
+	}
+
+	// 3. Live R2 objects still accept RecordStrongUse and RecordCorroboration normally.
+	if err := eng.RecordStrongUse(ctx, forgetting.ObjectKindProcedure, procR2.ProcedureID, true, atUS); err != nil {
+		t.Fatalf("live procR2 RecordStrongUse: %v", err)
+	}
+	if err := eng.RecordCorroboration(ctx, forgetting.ObjectKindAtom, atomR2.AtomID, atUS); err != nil {
+		t.Fatalf("live atomR2 RecordCorroboration: %v", err)
+	}
+
+	// 4. Defense-in-depth: if a row still exists for a scope_purges repository, IsRepositoryPurged
+	//    rejects strong/corroboration/wake with ErrMemoryForgotten and skips weak hits cleanly.
+	staleR1Atom := makeAtomRow(model.AtomKindClaim, model.AuthorityAgentInferred, model.RepositoryScope(repo1), t0)
+	staleR1Proc, staleR1ProcState := makeProcedureRow(repo1, model.ProcedureActiveProbationary, t0)
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertAtom(staleR1Atom); err != nil {
+			return err
+		}
+		if err := tx.UpsertProcedure(staleR1Proc); err != nil {
+			return err
+		}
+		return tx.UpsertProcedureStateEvent(staleR1ProcState)
+	}); err != nil {
+		t.Fatalf("seed stale R1 rows: %v", err)
+	}
+	seqBeforeStale := readSeqCounter(t, st)
+	for _, tc := range []struct {
+		name string
+		kind string
+		id   string
+	}{
+		{"staleAtomR1", forgetting.ObjectKindAtom, staleR1Atom.AtomID},
+		{"staleProcR1", forgetting.ObjectKindProcedure, staleR1Proc.ProcedureID},
+	} {
+		if err := eng.RecordWeakHits(ctx, tc.kind, []string{tc.id}, atUS); err != nil {
+			t.Fatalf("%s RecordWeakHits: %v", tc.name, err)
+		}
+		if err := eng.RecordStrongUse(ctx, tc.kind, tc.id, true, atUS); !errors.Is(err, forgetting.ErrMemoryForgotten) {
+			t.Fatalf("%s RecordStrongUse = %v, want ErrMemoryForgotten", tc.name, err)
+		}
+		if err := eng.RecordCorroboration(ctx, tc.kind, tc.id, atUS); !errors.Is(err, forgetting.ErrMemoryForgotten) {
+			t.Fatalf("%s RecordCorroboration = %v, want ErrMemoryForgotten", tc.name, err)
+		}
+		if err := eng.WakeManual(ctx, tc.kind, tc.id, atUS); !errors.Is(err, forgetting.ErrMemoryForgotten) {
+			t.Fatalf("%s WakeManual = %v, want ErrMemoryForgotten", tc.name, err)
+		}
+		assertNoVitality(t, st, eng, tc.kind, tc.id)
+		if !eng.Overlay().IsSuppressed(tc.id) {
+			t.Fatalf("%s expected IsSuppressed == true", tc.name)
+		}
+	}
+	if got := readSeqCounter(t, st); got != seqBeforeStale {
+		t.Fatalf("scope_purges vitality calls bumped seq_counter: before=%d after=%d", seqBeforeStale, got)
+	}
+}

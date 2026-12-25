@@ -94,11 +94,33 @@ func TestSearchPaginationStaysValidWithRealForgettingRecordWeakHits(t *testing.T
 		}); err != nil {
 			return err
 		}
-		// Seed 5 active atom_revision rows + 1 active procedure_revision row so Top-3
-		// exercises real RecordWeakHits writes for both atoms and procedures (+2 seq bump).
+		// Seed 5 active atom_revision rows + 1 active procedure_revision row (plus backing
+		// live atoms/procedures rows) so Top-3 exercises real RecordWeakHits writes (+2 seq bump).
 		for i := range 5 {
 			revID := model.NewRevisionID().String()
 			atomID := model.NewAtomID().String()
+			text := fmt.Sprintf("cursor pagination canary atom item %d", i+1)
+			ts := int64(10_000 + i)
+			if err := tx.UpsertAtom(store.Atom{
+				RevisionID:      revID,
+				AtomID:          atomID,
+				IsCurrent:       true,
+				Kind:            string(model.AtomKindClaim),
+				ScopeKind:       string(model.ScopeRepository),
+				RepositoryID:    &repoStr,
+				LifecycleStatus: string(model.AtomLifecycleActive),
+				EpistemicStatus: string(model.EpistemicUnverified),
+				Authority:       authority,
+				Subject:         fmt.Sprintf("canary-%d", i+1),
+				Predicate:       "notes",
+				Text:            text,
+				CreatedAtUS:     ts,
+				OccurredAtUS:    ts,
+				IngestedAtUS:    ts,
+				PayloadJSON:     `{}`,
+			}); err != nil {
+				return err
+			}
 			kind := "atom_revision"
 			if _, err := tx.UpsertSearchDoc(store.SearchDoc{
 				DocID:                revID,
@@ -113,15 +135,32 @@ func TestSearchPaginationStaysValidWithRealForgettingRecordWeakHits(t *testing.T
 				Authority:            &authority,
 				Lifecycle:            &lifecycle,
 				InstructionAuthority: string(model.InstructionAuthorityNone),
-				Text:                 fmt.Sprintf("cursor pagination canary atom item %d", i+1),
-				EventTimeUS:          int64(10_000 + i),
-				RecordedAtUS:         int64(10_000 + i),
+				Text:                 text,
+				EventTimeUS:          ts,
+				RecordedAtUS:         ts,
 			}); err != nil {
 				return err
 			}
 		}
 		procRevID := model.NewRevisionID().String()
 		procID := model.NewProcedureID().String()
+		procText := "cursor pagination canary procedure workflow step"
+		if err := tx.UpsertProcedure(store.Procedure{
+			RevisionID:       procRevID,
+			ProcedureID:      procID,
+			IsCurrent:        true,
+			ScopeKind:        string(model.ScopeRepository),
+			RepositoryID:     &repoStr,
+			PublicationState: string(model.ProcedureActiveProbationary),
+			Title:            "canary procedure",
+			Summary:          procText,
+			CreatedAtUS:      20_000,
+			OccurredAtUS:     20_000,
+			IngestedAtUS:     20_000,
+			PayloadJSON:      `{}`,
+		}); err != nil {
+			return err
+		}
 		procKind := "procedure_revision"
 		procAuth := "none"
 		if _, err := tx.UpsertSearchDoc(store.SearchDoc{
@@ -137,7 +176,7 @@ func TestSearchPaginationStaysValidWithRealForgettingRecordWeakHits(t *testing.T
 			Authority:            &procAuth,
 			Lifecycle:            &lifecycle,
 			InstructionAuthority: string(model.InstructionAuthorityNone),
-			Text:                 "cursor pagination canary procedure workflow step",
+			Text:                 procText,
 			EventTimeUS:          20_000,
 			RecordedAtUS:         20_000,
 		}); err != nil {

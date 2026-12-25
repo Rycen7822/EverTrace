@@ -295,11 +295,55 @@ func (e *Engine) EvaluateAndApply(ctx context.Context, cfg config.DreamingConfig
 	return report, nil
 }
 
+// errNoVitalityMutation aborts a write tx cleanly (rolling back seq_counter)
+// when no memory_vitality rows actually changed.
+var errNoVitalityMutation = errors.New("forgetting: no vitality mutation")
+
+// verifyLiveObject checks that (kind, id) currently exists in atoms/procedures
+// and that its repository (if any) is not permanently tombstoned in scope_purges.
+func verifyLiveObject(rx *store.ReadTx, kind, id string) error {
+	var (
+		repoID *string
+		err    error
+	)
+	switch kind {
+	case ObjectKindAtom:
+		if atom, e := rx.GetCurrentAtom(id); e != nil {
+			err = e
+		} else {
+			repoID = atom.RepositoryID
+		}
+	case ObjectKindProcedure:
+		if proc, e := rx.GetCurrentProcedure(id); e != nil {
+			err = e
+		} else {
+			repoID = proc.RepositoryID
+		}
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return ErrMemoryNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if repoID != nil {
+		purged, err := rx.IsRepositoryPurged(*repoID)
+		if err != nil {
+			return err
+		}
+		if purged {
+			return ErrMemoryForgotten
+		}
+	}
+	return nil
+}
+
 // RecordWeakHits records MCP top-3 search weak hits for active/fading memories.
 // Enforces:
 //   - weak_streak capped at maxWeakStreak;
 //   - weak hits NEVER wake dormant memories or mutate dormant state;
-//   - forgotten objects (object_deletions) are permanently suppressed and skipped.
+//   - forgotten (object_deletions), purged-repo (scope_purges), and non-live
+//     objects are skipped without inserting orphan memory_vitality rows.
 func (e *Engine) RecordWeakHits(ctx context.Context, kind string, ids []string, nowUS int64) error {
 	e.writeMu.Lock()
 	capStreak := e.maxWeakStreak
@@ -323,6 +367,7 @@ func (e *Engine) RecordWeakHitsWithCap(ctx context.Context, kind string, ids []s
 	var (
 		updated   []store.MemoryVitality
 		forgotten []string
+		missing   []string
 	)
 	err := e.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		seen := make(map[string]struct{}, len(ids))
@@ -344,6 +389,19 @@ func (e *Engine) RecordWeakHitsWithCap(ctx context.Context, kind string, ids []s
 				continue
 			}
 
+			if err := verifyLiveObject(tx.ReadTx, kind, id); err != nil {
+				switch {
+				case errors.Is(err, ErrMemoryForgotten):
+					forgotten = append(forgotten, id)
+					continue
+				case errors.Is(err, ErrMemoryNotFound):
+					missing = append(missing, id)
+					continue
+				default:
+					return err
+				}
+			}
+
 			cur, err := loadOrFreshVitality(tx, kind, id, atUS)
 			if err != nil {
 				return err
@@ -362,17 +420,24 @@ func (e *Engine) RecordWeakHitsWithCap(ctx context.Context, kind string, ids []s
 			}
 			updated = append(updated, cloneVitality(*cur))
 		}
+		if len(updated) == 0 {
+			return errNoVitalityMutation
+		}
 		return nil
 	})
+	if errors.Is(err, errNoVitalityMutation) {
+		err = nil
+	}
 	if err != nil {
 		return err
 	}
 
-	if len(forgotten) > 0 {
+	if len(forgotten) > 0 || len(missing) > 0 {
 		e.overlay.mu.Lock()
 		for _, id := range forgotten {
 			e.overlay.markForgottenLocked(kind, id, nil, nil)
 		}
+		e.overlay.deleteEntriesLocked(kind, missing)
 		e.overlay.mu.Unlock()
 	}
 	e.overlay.upsertEntries(updated)
@@ -405,7 +470,6 @@ func (e *Engine) mutateVitality(
 	ctx context.Context,
 	kind, id string,
 	nowUS int64,
-	precheck func(tx *store.Tx) error,
 	apply func(cur *store.MemoryVitality, atUS int64) bool,
 ) error {
 	if !validObjectKind(kind) {
@@ -428,17 +492,15 @@ func (e *Engine) mutateVitality(
 		if del {
 			return ErrMemoryForgotten
 		}
-		if precheck != nil {
-			if err := precheck(tx); err != nil {
-				return err
-			}
+		if err := verifyLiveObject(tx.ReadTx, kind, id); err != nil {
+			return err
 		}
 		cur, err := loadOrFreshVitality(tx, kind, id, atUS)
 		if err != nil {
 			return err
 		}
 		if !apply(cur, atUS) {
-			return nil
+			return errNoVitalityMutation
 		}
 		if err := tx.UpsertMemoryVitality(*cur); err != nil {
 			return err
@@ -447,9 +509,16 @@ func (e *Engine) mutateVitality(
 		updated = &c
 		return nil
 	})
+	if errors.Is(err, errNoVitalityMutation) {
+		return nil
+	}
 	if errors.Is(err, ErrMemoryForgotten) {
 		e.overlay.MarkForgotten(kind, id, nil, nil)
 		return ErrMemoryForgotten
+	}
+	if errors.Is(err, ErrMemoryNotFound) {
+		e.overlay.deleteEntry(kind, id)
+		return ErrMemoryNotFound
 	}
 	if err != nil {
 		return err
@@ -461,10 +530,11 @@ func (e *Engine) mutateVitality(
 }
 
 // RecordStrongUse records strong retrieval usage (MCP get / WebUI detail).
-// Enforces Forget > Wake: returns ErrMemoryForgotten if (kind, id) has a tombstone in object_deletions.
+// Enforces Forget > Wake and live-object / non-purged-repo guards: returns
+// ErrMemoryForgotten if forgotten or repo-purged, ErrMemoryNotFound if absent.
 // When wakeDormant is false and the memory is currently dormant, leaves dormant state unchanged.
 func (e *Engine) RecordStrongUse(ctx context.Context, kind, id string, wakeDormant bool, nowUS int64) error {
-	return e.mutateVitality(ctx, kind, id, nowUS, nil, func(cur *store.MemoryVitality, atUS int64) bool {
+	return e.mutateVitality(ctx, kind, id, nowUS, func(cur *store.MemoryVitality, atUS int64) bool {
 		if cur.State == StateDormant && !wakeDormant {
 			return false
 		}
@@ -475,9 +545,10 @@ func (e *Engine) RecordStrongUse(ctx context.Context, kind, id string, wakeDorma
 }
 
 // RecordCorroboration records extraction reconcile / Deep Dream corroboration and wakes dormant memories.
-// Enforces Forget > Wake: returns ErrMemoryForgotten if (kind, id) has a tombstone in object_deletions.
+// Enforces Forget > Wake and live-object / non-purged-repo guards: returns
+// ErrMemoryForgotten if forgotten or repo-purged, ErrMemoryNotFound if absent.
 func (e *Engine) RecordCorroboration(ctx context.Context, kind, id string, nowUS int64) error {
-	return e.mutateVitality(ctx, kind, id, nowUS, nil, func(cur *store.MemoryVitality, atUS int64) bool {
+	return e.mutateVitality(ctx, kind, id, nowUS, func(cur *store.MemoryVitality, atUS int64) bool {
 		activateVitality(cur, atUS)
 		cur.LastCorroboratedAtUS = max(cur.LastCorroboratedAtUS, atUS)
 		return true
@@ -492,43 +563,7 @@ func (e *Engine) RecordCorroboration(ctx context.Context, kind, id string, nowUS
 //  3. Transitions memory_vitality to active (fade_multiplier_bps=10000, manual_wake_at_us=nowUS,
 //     last_strong_use_at_us=max(..., nowUS), strong_use_count++, weak_streak=0).
 func (e *Engine) WakeManual(ctx context.Context, kind, id string, nowUS int64) error {
-	verifyLive := func(tx *store.Tx) error {
-		var (
-			repoID *string
-			err    error
-		)
-		switch kind {
-		case ObjectKindAtom:
-			if atom, e := tx.GetCurrentAtom(id); e != nil {
-				err = e
-			} else {
-				repoID = atom.RepositoryID
-			}
-		case ObjectKindProcedure:
-			if proc, e := tx.GetCurrentProcedure(id); e != nil {
-				err = e
-			} else {
-				repoID = proc.RepositoryID
-			}
-		}
-		if errors.Is(err, store.ErrNotFound) {
-			return ErrMemoryNotFound
-		}
-		if err != nil {
-			return err
-		}
-		if repoID != nil {
-			purged, err := tx.IsRepositoryPurged(*repoID)
-			if err != nil {
-				return err
-			}
-			if purged {
-				return ErrMemoryForgotten
-			}
-		}
-		return nil
-	}
-	return e.mutateVitality(ctx, kind, id, nowUS, verifyLive, func(cur *store.MemoryVitality, atUS int64) bool {
+	return e.mutateVitality(ctx, kind, id, nowUS, func(cur *store.MemoryVitality, atUS int64) bool {
 		activateVitality(cur, atUS)
 		cur.ManualWakeAtUS = max(cur.ManualWakeAtUS, atUS)
 		cur.LastStrongUseAtUS = max(cur.LastStrongUseAtUS, atUS)
