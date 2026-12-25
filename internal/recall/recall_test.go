@@ -981,3 +981,439 @@ func TestValidationSharedValidityTerminalStates(t *testing.T) {
 		t.Fatalf("expired global atom must not publish cues, got %d", len(wGlob.RuntimeSnapshot().RecallCues))
 	}
 }
+
+func (f *recallFixture) advanceEpisodeRevision(gen uint64, checkpoints ...recall.CheckpointRecord) model.RevisionID {
+	f.t.Helper()
+	prevRev := f.epRev
+	nextRev := model.NewRevisionID()
+	f.epRev = nextRev
+
+	cpRefs := make(codec.NonNilSlice[string], len(checkpoints))
+	for i, cp := range checkpoints {
+		cpRefs[i] = cp.StableKey()
+	}
+	latest := checkpoints[len(checkpoints)-1]
+	ep := model.WorkEpisode{
+		EpisodeID:             f.epID,
+		RevisionID:            nextRev,
+		PredecessorRevisionID: &prevRev,
+		RevisionGeneration:    gen,
+		TaskID:                f.taskID,
+		WorkstreamID:          f.wsID,
+		RepositoryInstanceID:  &f.repoID,
+		WorktreeInstanceID:    &f.wtID,
+		PhaseContract:         latest.PhaseContract,
+		LifecycleStatus:       model.EpisodeOpen,
+		BoundaryStatus:        model.BoundaryProvisional,
+		SourceWatermark:       latest.SourceWatermark,
+		SemanticWatermark:     latest.SourceWatermark,
+		SessionIDs:            codec.NonNilSlice[string]{f.session},
+		ExecutionLaneIDs:      codec.NonNilSlice[model.ExecutionLaneID]{f.laneID},
+		CheckpointRefs:        cpRefs,
+		CaptureSummary:        model.DefaultCaptureSummary(),
+	}
+	epJSON, err := json.Marshal(ep)
+	if err != nil {
+		f.t.Fatalf("marshal episode: %v", err)
+	}
+	rStr := f.repoID.String()
+	wStr := f.wtID.String()
+
+	if err := f.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID:        nextRev.String(),
+			EpisodeID:         f.epID.String(),
+			IsCurrent:         true,
+			TaskID:            f.taskID.String(),
+			WorkstreamID:      f.wsID.String(),
+			RepositoryID:      &rStr,
+			WorktreeID:        &wStr,
+			LifecycleStatus:   "open",
+			BoundaryStatus:    "provisional",
+			SourceWatermark:   int64(latest.SourceWatermark),
+			SemanticWatermark: int64(latest.SourceWatermark),
+			OccurredAtUS:      f.nowUS,
+			IngestedAtUS:      f.nowUS,
+			PayloadJSON:       string(epJSON),
+		}); err != nil {
+			return err
+		}
+		cpJSON, err := json.Marshal(latest)
+		if err != nil {
+			return err
+		}
+		return tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
+			CheckpointKey:     latest.StableKey(),
+			EpisodeRevisionID: latest.EpisodeRevisionID.String(),
+			PayloadJSON:       string(cpJSON),
+		})
+	}); err != nil {
+		f.t.Fatalf("advanceEpisodeRevision: %v", err)
+	}
+	return nextRev
+}
+
+func TestWorkerEpisodeRevisionAdvancementRetiresStaleNeedAsSuperseded(t *testing.T) {
+	t.Run("emitted_need_retired_on_manual_checkpoint", func(t *testing.T) {
+		f := newRecallFixture(t)
+		epRev1 := f.epRev
+		cp1 := f.makeCheckpoint(1, model.VerifierPassed, model.CheckpointCompact, []string{"finish s22 proof"})
+		f.seedExecutionContext(cp1)
+
+		rt := makeRuntimeSnapshot(t, f.dataDir, 21, f.manifest, hostwire.RecallCueGateActive)
+		w, err := recall.NewWorker(recall.WorkerConfig{
+			Store:   f.st,
+			DataDir: f.dataDir,
+			Runtime: rt,
+			Clock:   func() int64 { return f.nowUS },
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		if err := w.ProcessBatch(context.Background(), true); err != nil {
+			t.Fatalf("ProcessBatch epRev1: %v", err)
+		}
+
+		var need1 model.RecallNeed
+		if err := f.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			ctxs, err := recall.LoadCurrentContexts(rx, 8)
+			if err != nil {
+				return err
+			}
+			if len(ctxs) != 1 || len(ctxs[0].Needs) != 1 {
+				t.Fatalf("expected 1 active need on epRev1, got %+v", ctxs)
+			}
+			need1 = ctxs[0].Needs[0]
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if need1.EpisodeRevisionID != epRev1 {
+			t.Fatalf("need1.EpisodeRevisionID = %s, want %s", need1.EpisodeRevisionID, epRev1)
+		}
+
+		// Authorize and emit cue1 -> DeliveryState transitions atomically to PresentationUnknown
+		// while ObligationState remains Active.
+		publishedSnap, err := hostwire.LoadRuntimeSnapshot(hostwire.SnapshotPath(f.dataDir))
+		if err != nil || len(publishedSnap.RecallCues) != 1 {
+			t.Fatalf("expected 1 published cue on epRev1, err=%v cues=%d", err, len(publishedSnap.RecallCues))
+		}
+		cue1, err := recall.FromHostwireCue(publishedSnap.RecallCues[0])
+		if err != nil {
+			t.Fatalf("FromHostwireCue: %v", err)
+		}
+		cueSvc := recall.NewCueService(recall.CueServiceConfig{
+			Store:             f.st,
+			Gate:              hostwire.RecallCueGateActive,
+			AdapterManifestID: f.manifest,
+			RuntimeGeneration: 21,
+			DataDir:           f.dataDir,
+			Clock:             func() int64 { return f.nowUS },
+		})
+		if _, err := cueSvc.Authorize(context.Background(), recall.CueAuthorizeRequest{Snapshot: cue1}); err != nil {
+			t.Fatalf("Authorize cue1: %v", err)
+		}
+		if _, err := cueSvc.RecordOutcome(context.Background(), recall.CueOutcomeRequest{
+			Snapshot: cue1,
+			Outcome:  ipc.PresentationEmitted,
+		}); err != nil {
+			t.Fatalf("RecordOutcome(Emitted): %v", err)
+		}
+
+		// Advance episode epRev1 -> epRev2 with a manual checkpoint (no new recall trigger).
+		cp2 := f.makeCheckpoint(2, model.VerifierPassed, model.CheckpointManual, []string{"finish s22 proof"})
+		epRev2 := f.advanceEpisodeRevision(2, cp1, cp2)
+
+		// Before Worker.ProcessBatch runs, LoadCurrentContexts for epRev2 MUST include the stale epRev1 need
+		// so ValidateNeedAgainstCurrent can observe need.EpisodeRevisionID != anchor.EpisodeRevisionID.
+		if err := f.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			ctxs, err := recall.LoadCurrentContexts(rx, 8)
+			if err != nil {
+				return err
+			}
+			if len(ctxs) != 1 || ctxs[0].Episode.RevisionID != epRev2 {
+				t.Fatalf("expected current context for epRev2=%s, got %+v", epRev2, ctxs)
+			}
+			if len(ctxs[0].Needs) != 1 || ctxs[0].Needs[0].RecallNeedID != need1.RecallNeedID {
+				t.Fatalf("expected stale epRev1 need %s in epRev2 CurrentContext.Needs, got %+v", need1.RecallNeedID, ctxs[0].Needs)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Worker.ProcessBatch must retire stale need1 as Superseded and clear published cues.
+		if err := w.ProcessBatch(context.Background(), false); err != nil {
+			t.Fatalf("ProcessBatch epRev2: %v", err)
+		}
+
+		if err := f.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			row, err := rx.GetRecallNeed(need1.RecallNeedID.String())
+			if err != nil {
+				return err
+			}
+			if row.ObligationState != string(model.RecallObligationSuperseded) {
+				t.Fatalf("need1 obligation_state = %q, want %q", row.ObligationState, model.RecallObligationSuperseded)
+			}
+			var retired model.RecallNeed
+			if err := json.Unmarshal([]byte(row.PayloadJSON), &retired); err != nil {
+				return err
+			}
+			if err := retired.Validate(); err != nil {
+				t.Fatalf("retired need invalid: %v", err)
+			}
+			if retired.ParentRevisionID == nil || *retired.ParentRevisionID != need1.RevisionID {
+				t.Fatalf("retired parent_revision_id = %v, want %s", retired.ParentRevisionID, need1.RevisionID)
+			}
+			if retired.DeliveryState != model.RecallDeliveryPresentationUnknown {
+				t.Fatalf("retired delivery_state = %s, want presentation_unknown", retired.DeliveryState)
+			}
+
+			stmt, _, err := rx.Conn().Prepare(`
+				SELECT retirement_reason FROM recall_ledger_events
+				WHERE recall_need_id = ? AND event_kind = 'need_recorded'
+				ORDER BY event_seq DESC LIMIT 1
+			`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			stmt.BindText(1, need1.RecallNeedID.String())
+			if !stmt.Step() || stmt.ColumnText(0) != string(model.RecallObligationSuperseded) {
+				t.Fatalf("expected latest need_recorded ledger event retirement_reason=superseded")
+			}
+
+			ctxs, err := recall.LoadCurrentContexts(rx, 8)
+			if err != nil {
+				return err
+			}
+			if len(ctxs) != 1 || ctxs[0].Episode.RevisionID != epRev2 || len(ctxs[0].Needs) != 0 {
+				t.Fatalf("expected empty active needs for epRev2 after retirement, got %+v", ctxs)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if len(w.RuntimeSnapshot().RecallCues) != 0 {
+			t.Fatalf("expected 0 published cues after epRev2 retirement, got %d", len(w.RuntimeSnapshot().RecallCues))
+		}
+	})
+
+	t.Run("retires_stale_need_and_detects_new_need_in_one_batch", func(t *testing.T) {
+		f := newRecallFixture(t)
+		cp1 := f.makeCheckpoint(1, model.VerifierPassed, model.CheckpointCompact, []string{"finish proof"})
+		f.seedExecutionContext(cp1)
+
+		rt := makeRuntimeSnapshot(t, f.dataDir, 22, f.manifest, hostwire.RecallCueGateActive)
+		w, err := recall.NewWorker(recall.WorkerConfig{
+			Store:   f.st,
+			DataDir: f.dataDir,
+			Runtime: rt,
+			Clock:   func() int64 { return f.nowUS },
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		if err := w.ProcessBatch(context.Background(), true); err != nil {
+			t.Fatalf("ProcessBatch epRev1: %v", err)
+		}
+
+		var need1 model.RecallNeed
+		if err := f.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			ctxs, err := recall.LoadCurrentContexts(rx, 8)
+			if err != nil || len(ctxs) != 1 || len(ctxs[0].Needs) != 1 {
+				t.Fatalf("expected 1 active need on epRev1, err=%v ctxs=%+v", err, ctxs)
+			}
+			need1 = ctxs[0].Needs[0]
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Advance epRev1 -> epRev2 with Passed -> Failed transition (RuntimeAnomaly).
+		cp2 := f.makeCheckpoint(2, model.VerifierFailed, model.CheckpointManual, []string{"finish proof"})
+		epRev2 := f.advanceEpisodeRevision(2, cp1, cp2)
+
+		// Single ProcessBatch: advance 1 retires need1 (Superseded), advance 2 detects need2 (RuntimeAnomaly).
+		if err := w.ProcessBatch(context.Background(), false); err != nil {
+			t.Fatalf("ProcessBatch epRev2: %v", err)
+		}
+
+		var need2 model.RecallNeed
+		if err := f.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			row1, err := rx.GetRecallNeed(need1.RecallNeedID.String())
+			if err != nil {
+				return err
+			}
+			if row1.ObligationState != string(model.RecallObligationSuperseded) {
+				t.Fatalf("need1 obligation_state = %q, want superseded", row1.ObligationState)
+			}
+			ctxs, err := recall.LoadCurrentContexts(rx, 8)
+			if err != nil || len(ctxs) != 1 || len(ctxs[0].Needs) != 1 {
+				t.Fatalf("expected 1 active need on epRev2, err=%v ctxs=%+v", err, ctxs)
+			}
+			need2 = ctxs[0].Needs[0]
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if need2.RecallNeedID == need1.RecallNeedID || need2.EpisodeRevisionID != epRev2 || need2.TriggerFamily != model.TriggerRuntimeAnomaly {
+			t.Fatalf("unexpected replacement need2: id=%s epRev=%s family=%s", need2.RecallNeedID, need2.EpisodeRevisionID, need2.TriggerFamily)
+		}
+		cues := w.RuntimeSnapshot().RecallCues
+		if len(cues) != 1 || cues[0].RecallNeedHash != hostwire.Digest32(need2.RecallNeedHash) {
+			t.Fatalf("expected published cue strictly for need2, got %+v", cues)
+		}
+	})
+
+	t.Run("closed_episode_need_retired_when_replacement_episode_opens", func(t *testing.T) {
+		f := newRecallFixture(t)
+		cp1 := f.makeCheckpoint(1, model.VerifierPassed, model.CheckpointCompact, []string{"carry loop"})
+		f.seedExecutionContext(cp1)
+
+		rt := makeRuntimeSnapshot(t, f.dataDir, 23, f.manifest, hostwire.RecallCueGateActive)
+		w, err := recall.NewWorker(recall.WorkerConfig{
+			Store:   f.st,
+			DataDir: f.dataDir,
+			Runtime: rt,
+			Clock:   func() int64 { return f.nowUS },
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		if err := w.ProcessBatch(context.Background(), true); err != nil {
+			t.Fatalf("ProcessBatch ep1: %v", err)
+		}
+		var need1 model.RecallNeed
+		if err := f.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			ctxs, err := recall.LoadCurrentContexts(rx, 8)
+			if err != nil || len(ctxs) != 1 || len(ctxs[0].Needs) != 1 {
+				t.Fatalf("expected 1 need on ep1, err=%v ctxs=%+v", err, ctxs)
+			}
+			need1 = ctxs[0].Needs[0]
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Close ep1 and open a brand-new episode ep2 on the same (task, workstream, session, lane).
+		ep2ID := model.NewWorkEpisodeID()
+		ep2Rev := model.NewRevisionID()
+		cp2 := recall.CheckpointRecord{
+			EpisodeID:             ep2ID,
+			EpisodeRevisionID:     ep2Rev,
+			SourceWatermark:       2,
+			PhaseContract:         cp1.PhaseContract,
+			VerifierState:         model.VerifierPassed,
+			VerifierRefs:          []string{"verifier:go-test"},
+			CreatedReason:         model.CheckpointManual,
+			ContinuationCandidate: false,
+			AlgorithmRevision:     1,
+		}
+		ep2 := model.WorkEpisode{
+			EpisodeID:            ep2ID,
+			RevisionID:           ep2Rev,
+			RevisionGeneration:   1,
+			TaskID:               f.taskID,
+			WorkstreamID:         f.wsID,
+			RepositoryInstanceID: &f.repoID,
+			WorktreeInstanceID:   &f.wtID,
+			PhaseContract:        cp2.PhaseContract,
+			LifecycleStatus:      model.EpisodeOpen,
+			BoundaryStatus:       model.BoundaryProvisional,
+			SourceWatermark:      2,
+			SemanticWatermark:    2,
+			SessionIDs:           codec.NonNilSlice[string]{f.session},
+			ExecutionLaneIDs:     codec.NonNilSlice[model.ExecutionLaneID]{f.laneID},
+			CheckpointRefs:       codec.NonNilSlice[string]{cp2.StableKey()},
+			CaptureSummary:       model.DefaultCaptureSummary(),
+		}
+		ep2JSON, _ := json.Marshal(ep2)
+		cp2JSON, _ := json.Marshal(cp2)
+		bind2ID := model.NewWorkBindingRevisionID()
+		bind2 := recall.BindingRecord{
+			WorkBindingRevisionID: bind2ID,
+			OperationID:           f.opID,
+			AssignmentStatus:      "resolved",
+			PrimaryTaskID:         &f.taskID,
+			PrimaryWorkstreamID:   &f.wsID,
+			EpisodeID:             &ep2ID,
+		}
+		bind2JSON, _ := json.Marshal(bind2)
+		rStr, wStr := f.repoID.String(), f.wtID.String()
+		tStr, wsStr, ep2Str := f.taskID.String(), f.wsID.String(), ep2ID.String()
+
+		if err := f.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			stmt, _, err := tx.Conn().Prepare(`UPDATE work_episodes SET lifecycle_status = 'closed' WHERE episode_id = ?`)
+			if err != nil {
+				return err
+			}
+			stmt.BindText(1, f.epID.String())
+			if err := stmt.Exec(); err != nil {
+				stmt.Close()
+				return err
+			}
+			stmt.Close()
+			if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+				RevisionID:        ep2Rev.String(),
+				EpisodeID:         ep2ID.String(),
+				IsCurrent:         true,
+				TaskID:            f.taskID.String(),
+				WorkstreamID:      f.wsID.String(),
+				RepositoryID:      &rStr,
+				WorktreeID:        &wStr,
+				LifecycleStatus:   "open",
+				BoundaryStatus:    "provisional",
+				SourceWatermark:   2,
+				SemanticWatermark: 2,
+				OccurredAtUS:      f.nowUS,
+				IngestedAtUS:      f.nowUS,
+				PayloadJSON:       string(ep2JSON),
+			}); err != nil {
+				return err
+			}
+			if err := tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
+				CheckpointKey:     cp2.StableKey(),
+				EpisodeRevisionID: ep2Rev.String(),
+				PayloadJSON:       string(cp2JSON),
+			}); err != nil {
+				return err
+			}
+			return tx.UpsertWorkBinding(store.WorkBinding{
+				RecordID:            bind2ID.String(),
+				RecordKind:          "work_binding",
+				ObjectID:            f.opID.String(),
+				RevisionID:          bind2ID.String(),
+				Generation:          2,
+				IsCurrent:           true,
+				PrimaryTaskID:       &tStr,
+				PrimaryWorkstreamID: &wsStr,
+				EpisodeID:           &ep2Str,
+				RepositoryID:        &rStr,
+				WorktreeID:          &wStr,
+				ResolutionState:     "resolved",
+				RecordedAtUS:        f.nowUS,
+				PayloadJSON:         string(bind2JSON),
+			})
+		}); err != nil {
+			t.Fatalf("switch episode: %v", err)
+		}
+
+		if err := w.ProcessBatch(context.Background(), false); err != nil {
+			t.Fatalf("ProcessBatch ep2: %v", err)
+		}
+		if err := f.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			row, err := rx.GetRecallNeed(need1.RecallNeedID.String())
+			if err != nil {
+				return err
+			}
+			if row.ObligationState != string(model.RecallObligationSuperseded) {
+				t.Fatalf("closed episode need1 obligation_state = %q, want superseded", row.ObligationState)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

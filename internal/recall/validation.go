@@ -415,8 +415,15 @@ func LoadCurrentContexts(r *store.ReadTx, limit int) ([]CurrentContext, error) {
 		return nil, err
 	}
 
-	// 5. Load all active recall_needs indexed by episode_revision_id.
-	needsByEp, err := loadActiveNeedsByEpisode(r)
+	openEpisodeIDs := make(map[model.WorkEpisodeID]struct{}, len(episodes))
+	for _, ep := range episodes {
+		openEpisodeIDs[ep.EpisodeID] = struct{}{}
+	}
+
+	// 5. Load all active recall_needs indexed by episode_id (joining work_episodes so
+	//    stale-revision needs remain associated after epRev1 -> epRev2 advancement),
+	//    with task+workstream+session+lane fallback when the prior episode is closed or absent.
+	needsIdx, err := loadActiveNeedsByEpisode(r, openEpisodeIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -473,10 +480,20 @@ func LoadCurrentContexts(r *store.ReadTx, limit int) ([]CurrentContext, error) {
 		}
 
 		var epNeeds []model.RecallNeed
-		for _, n := range needsByEp[ep.RevisionID.String()] {
+		for _, n := range needsIdx.byEpisodeID[ep.EpisodeID] {
 			if n.SessionID == matchedLane.HostSessionID && n.ExecutionLaneID == matchedLane.ExecutionLaneID {
 				epNeeds = append(epNeeds, n)
 			}
+		}
+		anchorKey := activeNeedAnchorKey{
+			TaskID:          ep.TaskID,
+			WorkstreamID:    ep.WorkstreamID,
+			SessionID:       matchedLane.HostSessionID,
+			ExecutionLaneID: matchedLane.ExecutionLaneID,
+		}
+		if fallback := needsIdx.fallbackByAnchor[anchorKey]; len(fallback) > 0 {
+			epNeeds = append(epNeeds, fallback...)
+			delete(needsIdx.fallbackByAnchor, anchorKey)
 		}
 
 		contexts = append(contexts, CurrentContext{
@@ -734,27 +751,56 @@ func loadLatestResolvedBinding(r *store.ReadTx, ep model.WorkEpisode, lane LaneR
 	return *chosen, true, nil
 }
 
-func loadActiveNeedsByEpisode(r *store.ReadTx) (map[string][]model.RecallNeed, error) {
+type activeNeedAnchorKey struct {
+	TaskID          model.TaskID
+	WorkstreamID    model.WorkstreamID
+	SessionID       string
+	ExecutionLaneID model.ExecutionLaneID
+}
+
+type activeNeedsIndex struct {
+	byEpisodeID      map[model.WorkEpisodeID][]model.RecallNeed
+	fallbackByAnchor map[activeNeedAnchorKey][]model.RecallNeed
+}
+
+func loadActiveNeedsByEpisode(r *store.ReadTx, openEpisodeIDs map[model.WorkEpisodeID]struct{}) (*activeNeedsIndex, error) {
 	stmt, _, err := r.Conn().Prepare(`
-		SELECT episode_revision_id, payload_json
-		FROM recall_needs
-		WHERE obligation_state = 'active'
-		ORDER BY updated_seq ASC, recall_need_id ASC
+		SELECT we.episode_id, rn.payload_json
+		FROM recall_needs rn
+		LEFT JOIN work_episodes we ON we.revision_id = rn.episode_revision_id
+		WHERE rn.obligation_state = 'active'
+		ORDER BY rn.updated_seq ASC, rn.recall_need_id ASC
 	`)
 	if err != nil {
 		return nil, err
 	}
 	defer stmt.Close()
-	out := make(map[string][]model.RecallNeed)
+	idx := &activeNeedsIndex{
+		byEpisodeID:      make(map[model.WorkEpisodeID][]model.RecallNeed),
+		fallbackByAnchor: make(map[activeNeedAnchorKey][]model.RecallNeed),
+	}
 	for stmt.Step() {
-		epRev := stmt.ColumnText(0)
+		epIDStr := scanNullText(stmt, 0)
 		var n model.RecallNeed
 		if err := json.Unmarshal([]byte(stmt.ColumnText(1)), &n); err != nil {
 			return nil, ErrStoreCorrupt
 		}
-		out[epRev] = append(out[epRev], n)
+		if epIDStr != nil && *epIDStr != "" {
+			epID := model.WorkEpisodeID(*epIDStr)
+			if _, isOpen := openEpisodeIDs[epID]; isOpen {
+				idx.byEpisodeID[epID] = append(idx.byEpisodeID[epID], n)
+				continue
+			}
+		}
+		key := activeNeedAnchorKey{
+			TaskID:          n.TaskID,
+			WorkstreamID:    n.WorkstreamID,
+			SessionID:       n.SessionID,
+			ExecutionLaneID: n.ExecutionLaneID,
+		}
+		idx.fallbackByAnchor[key] = append(idx.fallbackByAnchor[key], n)
 	}
-	return out, stmt.Err()
+	return idx, stmt.Err()
 }
 
 func loadLastPresentationAttempts(r *store.ReadTx) (map[model.RecallNeedID]model.PresentationAttemptID, error) {
