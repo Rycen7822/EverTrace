@@ -394,12 +394,12 @@ func prepareCandidateDB(
 		return 0, 0, 0, 0, err
 	}
 
-	// Ensure candidate deletion/purge generations are >= live ledger generations.
+	// Ensure candidate deletion/purge generations are >= live ledger and existing candidate tombstones.
 	if ledger != nil {
 		if err := execSQL(conn, `
 			UPDATE store_meta
 			SET object_deletion_generation = MAX(object_deletion_generation, ?),
-			    scope_purge_generation     = MAX(scope_purge_generation, ?)
+			    scope_purge_generation     = MAX(scope_purge_generation, ?, COALESCE((SELECT MAX(deletion_generation) FROM scope_purges), 0))
 			WHERE id = 1
 		`, ledger.ObjectDeletionGeneration, ledger.ScopePurgeGeneration); err != nil {
 			return 0, 0, 0, 0, err
@@ -511,6 +511,28 @@ func prepareCandidateDB(
 				RecordedAtUS:     od.RecordedAtUS,
 				PayloadJSON:      od.PayloadJSON,
 			}); err != nil {
+				return 0, 0, 0, 0, err
+			}
+		}
+	}
+
+	pendingSPs, err := listScopePurgesConn(conn)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	for _, sp := range pendingSPs {
+		if sp.Stage != "purged" {
+			if _, err := applyRepositoryPurgeInConn(
+				conn, seq, sp.DeletionGeneration, sp.RepositoryRevision,
+				sp.PurgeJobID, sp.RecordedAtUS, sp.PayloadJSON, sp.RepositoryID,
+			); err != nil {
+				return 0, 0, 0, 0, err
+			}
+			if err := execSQL(conn, `
+				UPDATE store_meta
+				SET scope_purge_generation = MAX(scope_purge_generation, ?)
+				WHERE id = 1
+			`, sp.DeletionGeneration); err != nil {
 				return 0, 0, 0, 0, err
 			}
 		}
