@@ -45,6 +45,59 @@ func isSlowRoute(path string) bool {
 	return path == "/api/export" || path == "/api/export-download" || path == "/api/host-check"
 }
 
+// requestTargetPath returns the percent-encoded request path so RFC 3986
+// reserved delimiters (such as %2F) are never decoded into route separators,
+// while rejecting encoded slashes, backslashes, or NUL bytes in the path and
+// preserving legitimate percent-encoded query strings.
+func requestTargetPath(r *http.Request) (string, bool) {
+	if r.URL == nil {
+		return "", false
+	}
+	if hasForbiddenEncodedPathBytes(r.URL.RawPath) ||
+		hasForbiddenEncodedPathBytes(rawRequestURIPath(r.RequestURI)) {
+		return "", false
+	}
+	urlPath := r.URL.EscapedPath()
+	if hasForbiddenEncodedPathBytes(urlPath) {
+		return "", false
+	}
+	return urlPath, true
+}
+
+func rawRequestURIPath(requestURI string) string {
+	if requestURI == "" {
+		return ""
+	}
+	if i := strings.IndexAny(requestURI, "?#"); i >= 0 {
+		requestURI = requestURI[:i]
+	}
+	if !strings.HasPrefix(requestURI, "/") {
+		if idx := strings.Index(requestURI, "://"); idx >= 0 {
+			rest := requestURI[idx+3:]
+			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+				return rest[slash:]
+			}
+			return ""
+		}
+	}
+	return requestURI
+}
+
+func hasForbiddenEncodedPathBytes(p string) bool {
+	for i := 0; i+2 < len(p); i++ {
+		if p[i] != '%' {
+			continue
+		}
+		hi, lo := p[i+1], p[i+2]
+		if (hi == '2' && (lo == 'f' || lo == 'F')) ||
+			(hi == '5' && (lo == 'c' || lo == 'C')) ||
+			(hi == '0' && lo == '0') {
+			return true
+		}
+	}
+	return false
+}
+
 // ServeHTTP enforces all security invariants, timeouts, session/CSRF checks,
 // and dispatches all 29 HTTP routes.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -73,7 +126,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	urlPath := r.URL.Path
+	urlPath, ok := requestTargetPath(r)
+	if !ok {
+		writeStatusOnly(w, http.StatusNotFound)
+		return
+	}
 
 	// 4. Route-scoped timeout context (9s ordinary, 36s slow routes).
 	timeout := ordinaryTimeout

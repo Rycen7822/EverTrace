@@ -1101,3 +1101,183 @@ func TestAll29RoutesMatrix(t *testing.T) {
 		t.Fatalf("/api/logout failed: %d", c)
 	}
 }
+
+func TestSecurityRoutesRejectPercentEncodedSlashesAndDelimiters(t *testing.T) {
+	env := newTestEnv(t, nil)
+	cookie, csrf := env.login()
+
+	// Reject percent-encoded slashes, backslashes, NUL bytes, and encoded route chars with 404.
+	getRejectPaths := []string{
+		"/api%2fstatus",
+		"/api%2Fstatus",
+		"/api%2fsession",
+		"/api%5cstatus",
+		"/api%5Cstatus",
+		"/api/status%00",
+		"/styles.css%00.html",
+		"/%61pi/status",
+		"/api/%73tatus",
+		"/%73tyles.css",
+		"/%2f",
+		"/%2e%2e/styles.css",
+		"//api/status",
+		"/./styles.css",
+	}
+	for _, p := range getRejectPaths {
+		t.Run("GET "+p, func(t *testing.T) {
+			code, _, rec := env.getAPI(cookie, p)
+			if code != http.StatusNotFound {
+				t.Fatalf("GET %s status=%d, want 404 (body=%s)", p, code, rec.Body.String())
+			}
+			assertSecurityHeaders(t, rec.Header())
+		})
+	}
+
+	postRejectCases := []struct {
+		path string
+		body map[string]any
+	}{
+		{path: "/api%2Fread", body: map[string]any{"kind": "list"}},
+		{path: "/api%2fread", body: map[string]any{"kind": "list"}},
+		{path: "/api%2fsearch", body: map[string]any{
+			"text": "test", "selection": map[string]any{"kind": "all"}, "filters": map[string]any{}, "after": nil,
+		}},
+		{path: "/api%2Fsearch", body: map[string]any{
+			"text": "test", "selection": map[string]any{"kind": "all"}, "filters": map[string]any{}, "after": nil,
+		}},
+		{path: "/api%5cread", body: map[string]any{"kind": "list"}},
+		{path: "/api/read%00", body: map[string]any{"kind": "list"}},
+		{path: "/api%2flogout", body: map[string]any{}},
+	}
+	for _, tc := range postRejectCases {
+		t.Run("POST "+tc.path, func(t *testing.T) {
+			code, _, rec := env.postJSON(cookie, csrf, tc.path, tc.body)
+			if code != http.StatusNotFound {
+				t.Fatalf("POST %s status=%d, want 404 (body=%s)", tc.path, code, rec.Body.String())
+			}
+			assertSecurityHeaders(t, rec.Header())
+		})
+	}
+
+	// Raw HTTP/1.1 wire parsing must also reject /api%2fstatus and /api%2Fread with 404.
+	rawGet := "GET /api%2fstatus HTTP/1.1\r\n" +
+		"Host: 127.0.0.1:8765\r\n" +
+		"X-EverTrace-Web: 1\r\n" +
+		"Cookie: " + cookie.Name + "=" + cookie.Value + "\r\n\r\n"
+	wireReq, err := http.ReadRequest(bufio.NewReader(strings.NewReader(rawGet)))
+	if err != nil {
+		t.Fatalf("http.ReadRequest GET: %v", err)
+	}
+	wireRec := httptest.NewRecorder()
+	env.srv.ServeHTTP(wireRec, wireReq)
+	if wireRec.Code != http.StatusNotFound {
+		t.Fatalf("wire GET /api%%2fstatus status=%d, want 404 (body=%s)", wireRec.Code, wireRec.Body.String())
+	}
+	assertSecurityHeaders(t, wireRec.Header())
+
+	rawPostBody := `{"kind":"list"}`
+	rawPost := "POST /api%2Fread HTTP/1.1\r\n" +
+		"Host: 127.0.0.1:8765\r\n" +
+		"Origin: http://127.0.0.1:8765\r\n" +
+		"Content-Type: application/json\r\n" +
+		"X-EverTrace-Web: 1\r\n" +
+		"X-EverTrace-CSRF: " + csrf + "\r\n" +
+		"Cookie: " + cookie.Name + "=" + cookie.Value + "\r\n" +
+		"Content-Length: " + strconv.Itoa(len(rawPostBody)) + "\r\n\r\n" +
+		rawPostBody
+	wirePostReq, err := http.ReadRequest(bufio.NewReader(strings.NewReader(rawPost)))
+	if err != nil {
+		t.Fatalf("http.ReadRequest POST: %v", err)
+	}
+	wirePostRec := httptest.NewRecorder()
+	env.srv.ServeHTTP(wirePostRec, wirePostReq)
+	if wirePostRec.Code != http.StatusNotFound {
+		t.Fatalf("wire POST /api%%2Fread status=%d, want 404 (body=%s)", wirePostRec.Code, wirePostRec.Body.String())
+	}
+	assertSecurityHeaders(t, wirePostRec.Header())
+
+	// Legitimate API, static, and HTML routes (including percent-encoded query strings) still return 200.
+	code, st, rec := env.getAPI(cookie, "/api/status")
+	if code != http.StatusOK || st["mode"] != "normal" || st["config_hash"] == "" {
+		t.Fatalf("GET /api/status failed: %d %v", code, st)
+	}
+	assertSecurityHeaders(t, rec.Header())
+
+	codeQ, stQ, _ := env.getAPI(cookie, "/api/status?q=a%2fb&bs=%5c&nul=%00")
+	if codeQ != http.StatusOK || stQ["mode"] != "normal" {
+		t.Fatalf("GET /api/status with encoded query failed: %d %v", codeQ, stQ)
+	}
+
+	for _, p := range []string{
+		"/?tab=review&q=a%2fb%5cc%00",
+		"/styles.css?v=1%2F2",
+		"/app.js?v=1%2f2",
+		"/favicon.svg?v=1%2f2",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765"+p, nil)
+		req.Host = "127.0.0.1:8765"
+		rRec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rRec, req)
+		if rRec.Code != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d", p, rRec.Code)
+		}
+		assertSecurityHeaders(t, rRec.Header())
+	}
+
+	// Real TCP loopback check: raw wire GET /api%2fstatus returns 404 while GET /api/status returns 200.
+	if _, err := env.srv.Start(0); err != nil {
+		t.Fatalf("Start(0): %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = env.srv.Shutdown(shutCtx)
+	})
+	addr := env.srv.Addr()
+	// Re-login after Start(0) updates the bound port & cookie name.
+	sessReq, err := http.NewRequest(http.MethodGet, "http://"+addr+"/api/session", nil)
+	if err != nil {
+		t.Fatalf("new session req: %v", err)
+	}
+	sessReq.Header.Set("X-EverTrace-Web", "1")
+	sessResp, err := http.DefaultClient.Do(sessReq)
+	if err != nil {
+		t.Fatalf("GET /api/session over TCP: %v", err)
+	}
+	_, _ = io.ReadAll(sessResp.Body)
+	_ = sessResp.Body.Close()
+	if sessResp.StatusCode != http.StatusOK || len(sessResp.Cookies()) != 1 {
+		t.Fatalf("TCP login failed: status=%d cookies=%d", sessResp.StatusCode, len(sessResp.Cookies()))
+	}
+	tcpCookie := sessResp.Cookies()[0]
+
+	sendRaw := func(target string) int {
+		conn, err := net.DialTimeout("tcp4", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		raw := "GET " + target + " HTTP/1.1\r\n" +
+			"Host: " + addr + "\r\n" +
+			"X-EverTrace-Web: 1\r\n" +
+			"Cookie: " + tcpCookie.Name + "=" + tcpCookie.Value + "\r\n" +
+			"Connection: close\r\n\r\n"
+		if _, err := conn.Write([]byte(raw)); err != nil {
+			t.Fatalf("write raw %s: %v", target, err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("read raw response %s: %v", target, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := sendRaw("/api%2fstatus"); got != http.StatusNotFound {
+		t.Fatalf("TCP raw GET /api%%2fstatus status=%d, want 404", got)
+	}
+	if got := sendRaw("/api/status"); got != http.StatusOK {
+		t.Fatalf("TCP raw GET /api/status status=%d, want 200", got)
+	}
+}
