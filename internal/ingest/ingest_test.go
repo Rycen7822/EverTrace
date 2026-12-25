@@ -595,3 +595,252 @@ func TestReadExternalIndexedProtectedBytesGracefulDegrade(t *testing.T) {
 		t.Fatalf("expected ErrExternalSourceUnavailable after file removal, got %v", err)
 	}
 }
+
+func TestConfirmedPrefixStateCovers(t *testing.T) {
+	var nilState *ConfirmedPrefixState
+	if nilState.Covers(0, 10) {
+		t.Fatalf("nil ConfirmedPrefixState must not cover any range")
+	}
+
+	inst := "session-codex:covers-test"
+	rev := strings.Repeat("a", 64)
+	cas := CasDigestForProtectedBytes([]byte(`{"msg":"sample"}`))
+
+	t.Run("fenced stream rejects fence-straddling and invalid ranges", func(t *testing.T) {
+		fence := int64(100)
+		st, err := NewConfirmedPrefixState(nil, inst, rev, nil, "append", &fence, 1)
+		if err != nil {
+			t.Fatalf("NewConfirmedPrefixState: %v", err)
+		}
+		if _, err := st.Advance(100, 200, cas); err != nil {
+			t.Fatalf("Advance [100,200): %v", err)
+		}
+
+		// originFence=100, prefixEnd=0, localEnd=200
+		cases := []struct {
+			name  string
+			start int64
+			end   int64
+			want  bool
+		}{
+			{"fence-straddling [50,150)", 50, 150, false},
+			{"fence-straddling [0,101)", 0, 101, false},
+			{"fence-straddling [99,101)", 99, 101, false},
+			{"unimported pre-fence [0,50)", 0, 50, false},
+			{"unimported pre-fence [0,100)", 0, 100, false},
+			{"covered post-fence [100,150)", 100, 150, true},
+			{"covered post-fence [100,200)", 100, 200, true},
+			{"covered post-fence [150,200)", 150, 200, true},
+			{"beyond localEnd [150,201)", 150, 201, false},
+			{"next contiguous [200,250)", 200, 250, false},
+			{"negative start [-10,50)", -10, 50, false},
+			{"zero-length [0,0)", 0, 0, false},
+			{"zero-length [50,50)", 50, 50, false},
+			{"zero-length [100,100)", 100, 100, false},
+			{"zero-length [150,150)", 150, 150, false},
+			{"inverted [150,50)", 150, 50, false},
+		}
+		for _, tc := range cases {
+			if got := st.Covers(tc.start, tc.end); got != tc.want {
+				t.Errorf("%s: Covers(%d,%d) = %v, want %v", tc.name, tc.start, tc.end, got, tc.want)
+			}
+		}
+
+		// Partial pre-fence backfill: prefixEnd=60, localEnd=200
+		if _, err := st.Advance(0, 60, cas); err != nil {
+			t.Fatalf("Advance [0,60): %v", err)
+		}
+		partialCases := []struct {
+			start, end int64
+			want       bool
+		}{
+			{0, 60, true},
+			{20, 60, true},
+			{60, 100, false},
+			{50, 70, false},
+			{50, 150, false},
+			{100, 200, true},
+		}
+		for _, tc := range partialCases {
+			if got := st.Covers(tc.start, tc.end); got != tc.want {
+				t.Errorf("partial prefix Covers(%d,%d) = %v, want %v", tc.start, tc.end, got, tc.want)
+			}
+		}
+
+		// Complete pre-fence backfill: prefixEnd=100, localEnd=200.
+		// Fence-straddling ranges MUST STILL not be covered because valid records never cross the fence.
+		if _, err := st.Advance(60, 100, cas); err != nil {
+			t.Fatalf("Advance [60,100): %v", err)
+		}
+		fullCases := []struct {
+			start, end int64
+			want       bool
+		}{
+			{0, 100, true},
+			{100, 200, true},
+			{50, 150, false},
+			{99, 101, false},
+		}
+		for _, tc := range fullCases {
+			if got := st.Covers(tc.start, tc.end); got != tc.want {
+				t.Errorf("full prefix Covers(%d,%d) = %v, want %v", tc.start, tc.end, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("zero origin fence", func(t *testing.T) {
+		fence := int64(0)
+		st, err := NewConfirmedPrefixState(nil, inst, rev, nil, "append", &fence, 1)
+		if err != nil {
+			t.Fatalf("NewConfirmedPrefixState: %v", err)
+		}
+		if _, err := st.Advance(0, 50, cas); err != nil {
+			t.Fatalf("Advance [0,50): %v", err)
+		}
+		if !st.Covers(0, 50) {
+			t.Errorf("expected Covers(0,50) == true")
+		}
+		if st.Covers(0, 51) || st.Covers(0, 0) || st.Covers(-1, 10) {
+			t.Errorf("unexpected Covers == true on out-of-range/invalid bounds")
+		}
+	})
+
+	t.Run("unfenced stream", func(t *testing.T) {
+		st, err := NewConfirmedPrefixState(nil, inst, rev, nil, "append", nil, 1)
+		if err != nil {
+			t.Fatalf("NewConfirmedPrefixState: %v", err)
+		}
+		if st.Covers(0, 0) || st.Covers(0, 1) {
+			t.Errorf("fresh unfenced state must not cover any range")
+		}
+		if _, err := st.Advance(0, 100, cas); err != nil {
+			t.Fatalf("Advance [0,100): %v", err)
+		}
+		unfencedCases := []struct {
+			start, end int64
+			want       bool
+		}{
+			{0, 100, true},
+			{25, 75, true},
+			{50, 101, false},
+			{100, 120, false},
+			{-1, 10, false},
+			{0, 0, false},
+			{50, 50, false},
+			{80, 20, false},
+		}
+		for _, tc := range unfencedCases {
+			if got := st.Covers(tc.start, tc.end); got != tc.want {
+				t.Errorf("unfenced Covers(%d,%d) = %v, want %v", tc.start, tc.end, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestCommitExternalBatchFenceStraddlingRejectedAsInvalidRecord(t *testing.T) {
+	st, _, svc, _ := openTestIngestEnv(t)
+	ctx := context.Background()
+
+	inst := "session-codex:fence-straddle-test"
+	rev := strings.Repeat("b", 64)
+	fence := int64(100)
+
+	postFenceRec := ExternalRecord{
+		SourceSessionRef: "sess-fence",
+		SourceKind:       model.EvidenceSourceCodexSessionJSONL,
+		ObservationRole:  model.ObservationRoleMessage,
+		SourceRole:       model.SourceRoleUser,
+		RawBytes:         []byte(`{"type":"user_message","text":"post-fence record"}`),
+		ByteStart:        100,
+		ByteEnd:          200,
+		SurfaceEligible:  true,
+	}
+	preFenceRec := ExternalRecord{
+		SourceSessionRef: "sess-fence",
+		SourceKind:       model.EvidenceSourceCodexSessionJSONL,
+		ObservationRole:  model.ObservationRoleMessage,
+		SourceRole:       model.SourceRoleUser,
+		RawBytes:         []byte(`{"type":"user_message","text":"pre-fence record"}`),
+		ByteStart:        0,
+		ByteEnd:          100,
+		SurfaceEligible:  true,
+	}
+	straddleRec := ExternalRecord{
+		SourceSessionRef: "sess-fence",
+		SourceKind:       model.EvidenceSourceCodexSessionJSONL,
+		ObservationRole:  model.ObservationRoleMessage,
+		SourceRole:       model.SourceRoleUser,
+		RawBytes:         []byte(`{"type":"user_message","text":"straddling record"}`),
+		ByteStart:        50,
+		ByteEnd:          150,
+		SurfaceEligible:  true,
+	}
+
+	commit := func(recs ...ExternalRecord) (WatermarkAdvance, error) {
+		var adv WatermarkAdvance
+		err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			var err error
+			adv, err = svc.CommitExternalBatch(ctx, tx, ExternalBatch{
+				SourceInstanceID: inst,
+				SourceRevision:   rev,
+				RevisionMode:     "append",
+				OriginFence:      &fence,
+				Records:          recs,
+			})
+			return err
+		})
+		return adv, err
+	}
+
+	// 1. Seed post-fence range [100, 200) -> originFence=100, prefixEnd=0, localEnd=200.
+	adv, err := commit(postFenceRec)
+	if err != nil {
+		t.Fatalf("commit post-fence [100,200): %v", err)
+	}
+	if adv.InsertedRecords != 1 || adv.LastSequence != 200 {
+		t.Fatalf("unexpected post-fence advance: %+v", adv)
+	}
+	if adv.Watermark.EarlierFenceByte == nil || *adv.Watermark.EarlierFenceByte != 100 ||
+		adv.Watermark.EarlierThroughByte == nil || *adv.Watermark.EarlierThroughByte != 0 {
+		t.Fatalf("unexpected fenced watermark: %+v", adv.Watermark)
+	}
+
+	// 2. Fence-straddling [50, 150) must be rejected with ErrInvalidRecord (NOT ErrStoreCorrupt).
+	_, err = commit(straddleRec)
+	if !errors.Is(err, ErrInvalidRecord) || errors.Is(err, ErrStoreCorrupt) {
+		t.Fatalf("straddling [50,150) with prefixEnd=0: got err=%v, want ErrInvalidRecord (not ErrStoreCorrupt)", err)
+	}
+
+	// 3. Valid idempotent replay of post-fence [100, 200) still skips cleanly.
+	adv, err = commit(postFenceRec)
+	if err != nil {
+		t.Fatalf("replay post-fence [100,200): %v", err)
+	}
+	if adv.SkippedExisting != 1 || adv.InsertedRecords != 0 {
+		t.Fatalf("unexpected post-fence replay advance: %+v", adv)
+	}
+
+	// 4. Valid pre-fence backfill [0, 100) advances earlier_through_byte to 100.
+	adv, err = commit(preFenceRec)
+	if err != nil {
+		t.Fatalf("commit pre-fence [0,100): %v", err)
+	}
+	if adv.InsertedRecords != 1 || adv.Watermark.EarlierThroughByte == nil || *adv.Watermark.EarlierThroughByte != 100 {
+		t.Fatalf("unexpected pre-fence advance: %+v", adv)
+	}
+
+	// 5. Fence-straddling [50, 150) MUST STILL return ErrInvalidRecord even when both legs are covered.
+	_, err = commit(straddleRec)
+	if !errors.Is(err, ErrInvalidRecord) || errors.Is(err, ErrStoreCorrupt) {
+		t.Fatalf("straddling [50,150) with prefixEnd=100: got err=%v, want ErrInvalidRecord (not ErrStoreCorrupt)", err)
+	}
+
+	// 6. Valid idempotent replay of pre-fence [0, 100) still skips cleanly.
+	adv, err = commit(preFenceRec)
+	if err != nil {
+		t.Fatalf("replay pre-fence [0,100): %v", err)
+	}
+	if adv.SkippedExisting != 1 || adv.InsertedRecords != 0 {
+		t.Fatalf("unexpected pre-fence replay advance: %+v", adv)
+	}
+}

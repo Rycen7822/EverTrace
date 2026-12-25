@@ -186,10 +186,19 @@ func NewConfirmedPrefixState(
 	}, nil
 }
 
-// Covers reports whether [start, end) is already durably covered by this state.
+// Covers reports whether the non-empty byte range [start, end) is already
+// durably covered by this state. Invalid, empty, or fence-straddling ranges
+// are never covered.
 func (s *ConfirmedPrefixState) Covers(start, end int64) bool {
-	if s.originFence != nil && end <= *s.originFence {
-		return end <= s.prefixEnd
+	if s == nil || start < 0 || end <= start {
+		return false
+	}
+	if s.originFence != nil {
+		fence := *s.originFence
+		if end <= fence {
+			return end <= s.prefixEnd
+		}
+		return start >= fence && end <= s.localEnd
 	}
 	return end <= s.localEnd
 }
