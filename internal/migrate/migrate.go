@@ -171,6 +171,7 @@ func Migrate(ctx context.Context, opts MigrateOptions) (*MigrationReport, error)
 			deletedRevs:        make(map[string]bool),
 			purgedRepos:        make(map[string]bool),
 			purgedWorktrees:    make(map[string]bool),
+			purgedRevs:         make(map[string]bool),
 			suppressedHashes:   make(map[string]bool),
 			worktreeRepoMap:    make(map[string]string),
 			liveAtoms:          make(map[string]bool),
@@ -880,6 +881,7 @@ type migrator struct {
 	deletedRevs      map[string]bool // exact_revision_ids
 	purgedRepos      map[string]bool // purged repository_ids
 	purgedWorktrees  map[string]bool // worktree_ids belonging to purged repos
+	purgedRevs       map[string]bool // revision_ids of rows filtered out due to purge/deletion
 	suppressedHashes map[string]bool
 
 	// Cross-step lookup tables.
@@ -1278,7 +1280,6 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		seq int64
 	}
 	wtByIDRev := make(map[string]wtRec)
-	wtMaxRev := make(map[string]int64)
 	addWT := func(r legacyObjectRow) error {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var wt struct {
@@ -1300,6 +1301,7 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		}
 		if m.purgedRepos[wt.RepositoryID] {
 			m.purgedWorktrees[wt.WorktreeID] = true
+			m.purgedRevs[fmt.Sprintf("%s@%d", wt.WorktreeID, wt.WorktreeRevision)] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			return nil
 		}
@@ -1320,9 +1322,6 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 				PayloadJSON:             string(rawVal),
 			},
 			seq: r.Seq,
-		}
-		if wt.WorktreeRevision > wtMaxRev[wt.WorktreeID] {
-			wtMaxRev[wt.WorktreeID] = wt.WorktreeRevision
 		}
 		return nil
 	}
@@ -1346,11 +1345,12 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		}
 		return wtList[i].wt.WorktreeRevision < wtList[j].wt.WorktreeRevision
 	})
-	for _, rec := range wtList {
-		rec.wt.IsCurrent = rec.wt.WorktreeRevision == wtMaxRev[rec.wt.WorktreeID]
+	for i, rec := range wtList {
+		rec.wt.IsCurrent = i == len(wtList)-1 || wtList[i+1].wt.WorktreeID != rec.wt.WorktreeID
 		if err := m.tx.UpsertWorktree(rec.wt); err != nil {
 			return fmt.Errorf("migrate: upsert worktree %s: %w", rec.wt.WorktreeID, err)
 		}
+		m.liveEntityIDs[fmt.Sprintf("%s@%d", rec.wt.WorktreeID, rec.wt.WorktreeRevision)] = true
 		if rec.wt.IsCurrent {
 			m.liveEntityIDs[rec.wt.WorktreeID] = true
 			m.report.Counts.Worktrees++
@@ -1412,7 +1412,6 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		tr store.WorktreeTransition
 	}
 	trByKey := make(map[string]trRec)
-	trMaxRev := make(map[string]int64)
 	addTR := func(r legacyObjectRow) error {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var tr struct {
@@ -1433,12 +1432,13 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		if tr.ID == "" {
 			return nil
 		}
-		if m.isRepoPurged(r.RepositoryID) || m.purgedWorktrees[tr.FromWorktreeID] || m.purgedWorktrees[tr.ToWorktreeID] {
-			m.report.Counts.FilteredPurgedRepoRows++
-			return nil
-		}
 		if tr.Revision == 0 {
 			tr.Revision = 1
+		}
+		if m.isRepoPurged(r.RepositoryID) || m.purgedWorktrees[tr.FromWorktreeID] || m.purgedWorktrees[tr.ToWorktreeID] {
+			m.purgedRevs[fmt.Sprintf("%s@%d", tr.ID, tr.Revision)] = true
+			m.report.Counts.FilteredPurgedRepoRows++
+			return nil
 		}
 		key := fmt.Sprintf("%s@%d", tr.ID, tr.Revision)
 		trByKey[key] = trRec{
@@ -1457,9 +1457,6 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 				PayloadJSON:          string(rawVal),
 			},
 		}
-		if tr.Revision > trMaxRev[tr.ID] {
-			trMaxRev[tr.ID] = tr.Revision
-		}
 		return nil
 	}
 	for _, r := range m.jData.historicalWTTrans {
@@ -1472,11 +1469,22 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 			return err
 		}
 	}
+	trList := make([]trRec, 0, len(trByKey))
 	for _, rec := range trByKey {
-		rec.tr.IsCurrent = rec.tr.TransitionRevision == trMaxRev[rec.tr.WorktreeTransitionID]
+		trList = append(trList, rec)
+	}
+	sort.Slice(trList, func(i, j int) bool {
+		if trList[i].tr.WorktreeTransitionID != trList[j].tr.WorktreeTransitionID {
+			return trList[i].tr.WorktreeTransitionID < trList[j].tr.WorktreeTransitionID
+		}
+		return trList[i].tr.TransitionRevision < trList[j].tr.TransitionRevision
+	})
+	for i, rec := range trList {
+		rec.tr.IsCurrent = i == len(trList)-1 || trList[i+1].tr.WorktreeTransitionID != rec.tr.WorktreeTransitionID
 		if err := m.tx.UpsertWorktreeTransition(rec.tr); err != nil {
 			return fmt.Errorf("migrate: upsert worktree_transition %s: %w", rec.tr.WorktreeTransitionID, err)
 		}
+		m.liveEntityIDs[fmt.Sprintf("%s@%d", rec.tr.WorktreeTransitionID, rec.tr.TransitionRevision)] = true
 		if rec.tr.IsCurrent {
 			m.liveEntityIDs[rec.tr.WorktreeTransitionID] = true
 			m.report.Counts.WorktreeTransitions++
@@ -1528,7 +1536,6 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		return err
 	}
 	taskByRev := make(map[string]store.Task)
-	taskMaxSeq := make(map[string]int64)
 	addTask := func(r legacyObjectRow) error {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var tk struct {
@@ -1548,6 +1555,7 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 			return nil
 		}
 		if m.isRepoPurged(r.RepositoryID) {
+			m.purgedRevs[tk.RevisionID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			return nil
 		}
@@ -1560,6 +1568,7 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 				}
 			}
 			if allPurged {
+				m.purgedRevs[tk.RevisionID] = true
 				m.report.Counts.FilteredPurgedRepoRows++
 				return nil
 			}
@@ -1575,9 +1584,6 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 			IngestedAtUS:  ing,
 			UpdatedSeq:    r.Seq,
 			PayloadJSON:   string(rawVal),
-		}
-		if r.Seq >= taskMaxSeq[tk.TaskID] {
-			taskMaxSeq[tk.TaskID] = r.Seq
 		}
 		return nil
 	}
@@ -1599,10 +1605,13 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		if taskList[i].TaskID != taskList[j].TaskID {
 			return taskList[i].TaskID < taskList[j].TaskID
 		}
-		return taskList[i].UpdatedSeq < taskList[j].UpdatedSeq
+		if taskList[i].UpdatedSeq != taskList[j].UpdatedSeq {
+			return taskList[i].UpdatedSeq < taskList[j].UpdatedSeq
+		}
+		return taskList[i].RevisionID < taskList[j].RevisionID
 	})
-	for _, tk := range taskList {
-		tk.IsCurrent = tk.UpdatedSeq == taskMaxSeq[tk.TaskID]
+	for i, tk := range taskList {
+		tk.IsCurrent = i == len(taskList)-1 || taskList[i+1].TaskID != tk.TaskID
 		if err := m.tx.UpsertTask(tk); err != nil {
 			return fmt.Errorf("migrate: upsert task %s: %w", tk.RevisionID, err)
 		}
@@ -1620,7 +1629,6 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		return err
 	}
 	wsByRev := make(map[string]store.Workstream)
-	wsMaxSeq := make(map[string]int64)
 	addWS := func(r legacyObjectRow) error {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var ws struct {
@@ -1638,6 +1646,7 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 			return nil
 		}
 		if m.isRepoPurged(ws.RepositoryID) || m.isWorktreePurged(ws.ActiveWorktreeID) {
+			m.purgedRevs[ws.RevisionID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			return nil
 		}
@@ -1650,9 +1659,6 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 			Status:       ws.Status,
 			UpdatedSeq:   r.Seq,
 			PayloadJSON:  string(rawVal),
-		}
-		if r.Seq >= wsMaxSeq[ws.WorkstreamID] {
-			wsMaxSeq[ws.WorkstreamID] = r.Seq
 		}
 		return nil
 	}
@@ -1674,10 +1680,13 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		if wsList[i].WorkstreamID != wsList[j].WorkstreamID {
 			return wsList[i].WorkstreamID < wsList[j].WorkstreamID
 		}
-		return wsList[i].UpdatedSeq < wsList[j].UpdatedSeq
+		if wsList[i].UpdatedSeq != wsList[j].UpdatedSeq {
+			return wsList[i].UpdatedSeq < wsList[j].UpdatedSeq
+		}
+		return wsList[i].RevisionID < wsList[j].RevisionID
 	})
-	for _, ws := range wsList {
-		ws.IsCurrent = ws.UpdatedSeq == wsMaxSeq[ws.WorkstreamID]
+	for i, ws := range wsList {
+		ws.IsCurrent = i == len(wsList)-1 || wsList[i+1].WorkstreamID != ws.WorkstreamID
 		if err := m.tx.UpsertWorkstream(ws); err != nil {
 			return fmt.Errorf("migrate: upsert workstream %s: %w", ws.RevisionID, err)
 		}
@@ -1846,7 +1855,7 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 			ExecutionLaneID string `json:"execution_lane_id"`
 		}
 		if json.Unmarshal(rawVal, &cr) == nil && cr.ExecutionLaneID != "" {
-			if prev, exists := receiptByLane[cr.ExecutionLaneID]; !exists || r.Seq >= prev.Seq {
+			if prev, exists := receiptByLane[cr.ExecutionLaneID]; !exists || r.Seq > prev.Seq || (r.Seq == prev.Seq && r.RowID > prev.RowID) {
 				receiptByLane[cr.ExecutionLaneID] = r
 			}
 		}
@@ -1943,7 +1952,6 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		row store.Atom
 	}
 	var parsedAtoms []atomParsed
-	atomMaxSeq := make(map[string]int64)
 	for _, r := range atomRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var a struct {
@@ -1972,10 +1980,12 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			return fmt.Errorf("migrate: parse atom_revision %q: %w", r.RowID, err)
 		}
 		if m.deletedTargets["atom:"+a.AtomID] || m.deletedRevs[a.RevisionID] {
+			m.purgedRevs[a.RevisionID] = true
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
 		if m.isRepoPurged(a.Scope.RepositoryID) || m.isWorktreePurged(a.Scope.WorktreeID) {
+			m.purgedRevs[a.RevisionID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2006,18 +2016,18 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			PayloadJSON:      string(rawVal),
 		}
 		parsedAtoms = append(parsedAtoms, atomParsed{row: rec})
-		if r.Seq >= atomMaxSeq[a.AtomID] {
-			atomMaxSeq[a.AtomID] = r.Seq
-		}
 	}
 	sort.Slice(parsedAtoms, func(i, j int) bool {
 		if parsedAtoms[i].row.AtomID != parsedAtoms[j].row.AtomID {
 			return parsedAtoms[i].row.AtomID < parsedAtoms[j].row.AtomID
 		}
-		return parsedAtoms[i].row.UpdatedSeq < parsedAtoms[j].row.UpdatedSeq
+		if parsedAtoms[i].row.UpdatedSeq != parsedAtoms[j].row.UpdatedSeq {
+			return parsedAtoms[i].row.UpdatedSeq < parsedAtoms[j].row.UpdatedSeq
+		}
+		return parsedAtoms[i].row.RevisionID < parsedAtoms[j].row.RevisionID
 	})
-	for _, pa := range parsedAtoms {
-		pa.row.IsCurrent = pa.row.UpdatedSeq == atomMaxSeq[pa.row.AtomID]
+	for i, pa := range parsedAtoms {
+		pa.row.IsCurrent = i == len(parsedAtoms)-1 || parsedAtoms[i+1].row.AtomID != pa.row.AtomID
 		if err := m.tx.UpsertAtom(pa.row); err != nil {
 			return fmt.Errorf("migrate: upsert atom %s: %w", pa.row.RevisionID, err)
 		}
@@ -2041,7 +2051,6 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		return err
 	}
 	var parsedProcs []store.Procedure
-	procMaxSeq := make(map[string]int64)
 	liveProcRevs := make(map[string]bool)
 	for _, r := range procRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
@@ -2067,10 +2076,12 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			return fmt.Errorf("migrate: parse procedure_revision %q: %w", r.RowID, err)
 		}
 		if m.deletedTargets["procedure:"+p.ProcedureID] || m.deletedRevs[p.RevisionID] {
+			m.purgedRevs[p.RevisionID] = true
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
 		if m.isRepoPurged(p.Draft.Scope.RepositoryID) || m.isWorktreePurged(p.Draft.Scope.WorktreeID) {
+			m.purgedRevs[p.RevisionID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2097,18 +2108,18 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		}
 		parsedProcs = append(parsedProcs, rec)
 		liveProcRevs[p.RevisionID] = true
-		if r.Seq >= procMaxSeq[p.ProcedureID] {
-			procMaxSeq[p.ProcedureID] = r.Seq
-		}
 	}
 	sort.Slice(parsedProcs, func(i, j int) bool {
 		if parsedProcs[i].ProcedureID != parsedProcs[j].ProcedureID {
 			return parsedProcs[i].ProcedureID < parsedProcs[j].ProcedureID
 		}
-		return parsedProcs[i].UpdatedSeq < parsedProcs[j].UpdatedSeq
+		if parsedProcs[i].UpdatedSeq != parsedProcs[j].UpdatedSeq {
+			return parsedProcs[i].UpdatedSeq < parsedProcs[j].UpdatedSeq
+		}
+		return parsedProcs[i].RevisionID < parsedProcs[j].RevisionID
 	})
-	for _, p := range parsedProcs {
-		p.IsCurrent = p.UpdatedSeq == procMaxSeq[p.ProcedureID]
+	for i, p := range parsedProcs {
+		p.IsCurrent = i == len(parsedProcs)-1 || parsedProcs[i+1].ProcedureID != p.ProcedureID
 		if err := m.tx.UpsertProcedure(p); err != nil {
 			return fmt.Errorf("migrate: upsert procedure %s: %w", p.RevisionID, err)
 		}
@@ -2128,7 +2139,6 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		return err
 	}
 	var parsedPS []store.ProcedureStateEvent
-	psMaxSeq := make(map[string]int64)
 	for _, r := range psRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var ev struct {
@@ -2143,7 +2153,7 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		if err := json.Unmarshal(rawVal, &ev); err != nil {
 			return fmt.Errorf("migrate: parse procedure_state %q: %w", r.RowID, err)
 		}
-		if m.deletedRevs[ev.ProcedureRevisionID] || (len(liveProcRevs) > 0 && !liveProcRevs[ev.ProcedureRevisionID]) {
+		if m.deletedRevs[ev.ProcedureRevisionID] || !liveProcRevs[ev.ProcedureRevisionID] {
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
@@ -2158,13 +2168,18 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			UpdatedSeq:          r.Seq,
 			PayloadJSON:         string(rawVal),
 		})
-		if r.Seq >= psMaxSeq[ev.ProcedureRevisionID] {
-			psMaxSeq[ev.ProcedureRevisionID] = r.Seq
-		}
 	}
-	sort.Slice(parsedPS, func(i, j int) bool { return parsedPS[i].UpdatedSeq < parsedPS[j].UpdatedSeq })
-	for _, ev := range parsedPS {
-		ev.IsCurrent = ev.UpdatedSeq == psMaxSeq[ev.ProcedureRevisionID]
+	sort.Slice(parsedPS, func(i, j int) bool {
+		if parsedPS[i].ProcedureRevisionID != parsedPS[j].ProcedureRevisionID {
+			return parsedPS[i].ProcedureRevisionID < parsedPS[j].ProcedureRevisionID
+		}
+		if parsedPS[i].UpdatedSeq != parsedPS[j].UpdatedSeq {
+			return parsedPS[i].UpdatedSeq < parsedPS[j].UpdatedSeq
+		}
+		return parsedPS[i].StateEventID < parsedPS[j].StateEventID
+	})
+	for i, ev := range parsedPS {
+		ev.IsCurrent = i == len(parsedPS)-1 || parsedPS[i+1].ProcedureRevisionID != ev.ProcedureRevisionID
 		if err := m.tx.UpsertProcedureStateEvent(ev); err != nil {
 			return fmt.Errorf("migrate: upsert procedure_state_event %s: %w", ev.StateEventID, err)
 		}
@@ -2177,7 +2192,6 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		return err
 	}
 	var parsedPU []store.ProcedureUsage
-	puMaxSeq := make(map[string]int64)
 	for _, r := range puRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var u struct {
@@ -2195,7 +2209,9 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		if err := json.Unmarshal(rawVal, &u); err != nil {
 			return fmt.Errorf("migrate: parse procedure_usage %q: %w", r.RowID, err)
 		}
-		if m.deletedRevs[u.ProcedureRevisionID] || m.isRepoPurged(u.LocalContext.RepositoryID) {
+		if m.deletedRevs[u.ProcedureRevisionID] || !liveProcRevs[u.ProcedureRevisionID] ||
+			m.isRepoPurged(u.LocalContext.RepositoryID) || m.isWorktreePurged(u.LocalContext.WorktreeID) {
+			m.purgedRevs[u.UsageRevisionID] = true
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
@@ -2211,17 +2227,23 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			UpdatedSeq:          r.Seq,
 			PayloadJSON:         string(rawVal),
 		})
-		if r.Seq >= puMaxSeq[u.ProcedureUsageID] {
-			puMaxSeq[u.ProcedureUsageID] = r.Seq
-		}
 	}
-	sort.Slice(parsedPU, func(i, j int) bool { return parsedPU[i].UpdatedSeq < parsedPU[j].UpdatedSeq })
-	for _, u := range parsedPU {
-		u.IsCurrent = u.UpdatedSeq == puMaxSeq[u.ProcedureUsageID]
+	sort.Slice(parsedPU, func(i, j int) bool {
+		if parsedPU[i].ProcedureUsageID != parsedPU[j].ProcedureUsageID {
+			return parsedPU[i].ProcedureUsageID < parsedPU[j].ProcedureUsageID
+		}
+		if parsedPU[i].UpdatedSeq != parsedPU[j].UpdatedSeq {
+			return parsedPU[i].UpdatedSeq < parsedPU[j].UpdatedSeq
+		}
+		return parsedPU[i].UsageRevisionID < parsedPU[j].UsageRevisionID
+	})
+	for i, u := range parsedPU {
+		u.IsCurrent = i == len(parsedPU)-1 || parsedPU[i+1].ProcedureUsageID != u.ProcedureUsageID
 		if err := m.tx.UpsertProcedureUsage(u); err != nil {
 			return fmt.Errorf("migrate: upsert procedure_usage %s: %w", u.UsageRevisionID, err)
 		}
 		m.liveEntityIDs[u.UsageRevisionID] = true
+		m.liveEntityIDs[u.ProcedureUsageID] = true
 		m.report.Counts.ProcedureUsages++
 	}
 
@@ -2247,7 +2269,7 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		if err := json.Unmarshal(rawVal, &rev); err != nil {
 			return fmt.Errorf("migrate: parse procedure_negative_review %q: %w", r.RowID, err)
 		}
-		if prev, exists := latestReview[rev.NegativeEvidenceID]; !exists || r.Seq >= prev.seq {
+		if prev, exists := latestReview[rev.NegativeEvidenceID]; !exists || r.Seq > prev.seq || (r.Seq == prev.seq && rev.ReviewID > prev.reviewID) {
 			latestReview[rev.NegativeEvidenceID] = negReviewInfo{
 				reviewID: rev.ReviewID,
 				status:   rev.Status,
@@ -2280,7 +2302,8 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			repoID = neg.LocalContext.RepositoryID
 			wtID = neg.LocalContext.WorktreeID
 		}
-		if m.deletedRevs[neg.ProcedureRevisionID] || m.isRepoPurged(repoID) {
+		if m.deletedRevs[neg.ProcedureRevisionID] || !liveProcRevs[neg.ProcedureRevisionID] ||
+			m.isRepoPurged(repoID) || m.isWorktreePurged(wtID) {
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
@@ -2310,6 +2333,7 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		}); err != nil {
 			return fmt.Errorf("migrate: upsert procedure_negative %s: %w", neg.NegativeEvidenceID, err)
 		}
+		m.liveEntityIDs[neg.NegativeEvidenceID] = true
 		m.report.Counts.ProcedureNegativeEvidence++
 	}
 
@@ -2319,7 +2343,6 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		return err
 	}
 	var parsedCM []store.CoreMembership
-	cmMaxSeq := make(map[string]int64)
 	for _, r := range cmRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var cm struct {
@@ -2339,10 +2362,12 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		if m.deletedTargets["core_membership:"+cm.CoreMembershipID] ||
 			m.deletedRevs[cm.MembershipRevisionID] ||
 			m.deletedRevs[cm.AtomRevisionID] {
+			m.purgedRevs[cm.MembershipRevisionID] = true
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
-		if m.isRepoPurged(cm.ScopeIdentity.ID) {
+		if m.isRepoPurged(cm.ScopeIdentity.ID) || m.purgedRevs[cm.AtomRevisionID] {
+			m.purgedRevs[cm.MembershipRevisionID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2360,13 +2385,18 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			UpdatedSeq:           r.Seq,
 			PayloadJSON:          string(rawVal),
 		})
-		if r.Seq >= cmMaxSeq[cm.CoreMembershipID] {
-			cmMaxSeq[cm.CoreMembershipID] = r.Seq
-		}
 	}
-	sort.Slice(parsedCM, func(i, j int) bool { return parsedCM[i].UpdatedSeq < parsedCM[j].UpdatedSeq })
-	for _, cm := range parsedCM {
-		cm.IsCurrent = cm.UpdatedSeq == cmMaxSeq[cm.CoreMembershipID]
+	sort.Slice(parsedCM, func(i, j int) bool {
+		if parsedCM[i].CoreMembershipID != parsedCM[j].CoreMembershipID {
+			return parsedCM[i].CoreMembershipID < parsedCM[j].CoreMembershipID
+		}
+		if parsedCM[i].UpdatedSeq != parsedCM[j].UpdatedSeq {
+			return parsedCM[i].UpdatedSeq < parsedCM[j].UpdatedSeq
+		}
+		return parsedCM[i].MembershipRevisionID < parsedCM[j].MembershipRevisionID
+	})
+	for i, cm := range parsedCM {
+		cm.IsCurrent = i == len(parsedCM)-1 || parsedCM[i+1].CoreMembershipID != cm.CoreMembershipID
 		if err := m.tx.UpsertCoreMembership(cm); err != nil {
 			return fmt.Errorf("migrate: upsert core_membership %s: %w", cm.MembershipRevisionID, err)
 		}
@@ -2401,7 +2431,8 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			return fmt.Errorf("migrate: parse global_support_validation %q: %w", r.RowID, err)
 		}
 		prev, exists := latestVal[v.SupportContractRef]
-		if !exists || v.DependencyGeneration > prev.depGen || (v.DependencyGeneration == prev.depGen && r.Seq >= prev.seq) {
+		if !exists || v.DependencyGeneration > prev.depGen ||
+			(v.DependencyGeneration == prev.depGen && (r.Seq > prev.seq || (r.Seq == prev.seq && v.ValidationRevisionID > prev.valID))) {
 			latestVal[v.SupportContractRef] = valInfo{
 				valID:   v.ValidationRevisionID,
 				depGen:  v.DependencyGeneration,
@@ -2424,7 +2455,8 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 		if err := json.Unmarshal(rawVal, &sc); err != nil {
 			return fmt.Errorf("migrate: parse global_support_contract %q: %w", r.RowID, err)
 		}
-		if m.deletedRevs[sc.SuccessorRef] || m.deletedObjectIDs[sc.SuccessorRef] {
+		if m.deletedRevs[sc.SuccessorRef] || m.deletedObjectIDs[sc.SuccessorRef] || m.purgedRevs[sc.SuccessorRef] {
+			m.purgedRevs[sc.SupportContractRevisionID] = true
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
@@ -2498,7 +2530,7 @@ func (m *migrator) migrateWorkAuxTables() error {
 		return err
 	}
 	var parsedAtt []store.WorkAttempt
-	attMaxSeq := make(map[string]int64)
+	purgedAttemptIDs := make(map[string]bool)
 	for _, r := range attRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var a struct {
@@ -2516,6 +2548,8 @@ func (m *migrator) migrateWorkAuxTables() error {
 			return fmt.Errorf("migrate: parse attempt %q: %w", r.RowID, err)
 		}
 		if m.isRepoPurged(a.RepositoryID) || m.isWorktreePurged(a.WorktreeID) {
+			m.purgedRevs[a.RevisionID] = true
+			purgedAttemptIDs[a.AttemptID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2533,13 +2567,18 @@ func (m *migrator) migrateWorkAuxTables() error {
 			UpdatedSeq:           r.Seq,
 			PayloadJSON:          string(rawVal),
 		})
-		if r.Seq >= attMaxSeq[a.AttemptID] {
-			attMaxSeq[a.AttemptID] = r.Seq
-		}
 	}
-	sort.Slice(parsedAtt, func(i, j int) bool { return parsedAtt[i].UpdatedSeq < parsedAtt[j].UpdatedSeq })
-	for _, a := range parsedAtt {
-		a.IsCurrent = a.UpdatedSeq == attMaxSeq[a.AttemptID]
+	sort.Slice(parsedAtt, func(i, j int) bool {
+		if parsedAtt[i].AttemptID != parsedAtt[j].AttemptID {
+			return parsedAtt[i].AttemptID < parsedAtt[j].AttemptID
+		}
+		if parsedAtt[i].UpdatedSeq != parsedAtt[j].UpdatedSeq {
+			return parsedAtt[i].UpdatedSeq < parsedAtt[j].UpdatedSeq
+		}
+		return parsedAtt[i].RevisionID < parsedAtt[j].RevisionID
+	})
+	for i, a := range parsedAtt {
+		a.IsCurrent = i == len(parsedAtt)-1 || parsedAtt[i+1].AttemptID != a.AttemptID
 		if err := m.tx.UpsertWorkAttempt(a); err != nil {
 			return fmt.Errorf("migrate: upsert work_attempt %s: %w", a.RevisionID, err)
 		}
@@ -2555,7 +2594,6 @@ func (m *migrator) migrateWorkAuxTables() error {
 		return err
 	}
 	var parsedArt []store.WorkArtifact
-	artMaxSeq := make(map[string]int64)
 	for _, r := range artRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var art struct {
@@ -2571,6 +2609,7 @@ func (m *migrator) migrateWorkAuxTables() error {
 			return fmt.Errorf("migrate: parse work_artifact %q: %w", r.RowID, err)
 		}
 		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) {
+			m.purgedRevs[art.Revision.RevisionID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2586,13 +2625,18 @@ func (m *migrator) migrateWorkAuxTables() error {
 			UpdatedSeq:     r.Seq,
 			PayloadJSON:    string(rawVal),
 		})
-		if r.Seq >= artMaxSeq[art.WorkArtifactID] {
-			artMaxSeq[art.WorkArtifactID] = r.Seq
-		}
 	}
-	sort.Slice(parsedArt, func(i, j int) bool { return parsedArt[i].UpdatedSeq < parsedArt[j].UpdatedSeq })
-	for _, art := range parsedArt {
-		art.IsCurrent = art.UpdatedSeq == artMaxSeq[art.WorkArtifactID]
+	sort.Slice(parsedArt, func(i, j int) bool {
+		if parsedArt[i].WorkArtifactID != parsedArt[j].WorkArtifactID {
+			return parsedArt[i].WorkArtifactID < parsedArt[j].WorkArtifactID
+		}
+		if parsedArt[i].UpdatedSeq != parsedArt[j].UpdatedSeq {
+			return parsedArt[i].UpdatedSeq < parsedArt[j].UpdatedSeq
+		}
+		return parsedArt[i].RevisionID < parsedArt[j].RevisionID
+	})
+	for i, art := range parsedArt {
+		art.IsCurrent = i == len(parsedArt)-1 || parsedArt[i+1].WorkArtifactID != art.WorkArtifactID
 		if err := m.tx.UpsertWorkArtifact(art); err != nil {
 			return fmt.Errorf("migrate: upsert work_artifact %s: %w", art.RevisionID, err)
 		}
@@ -2608,7 +2652,6 @@ func (m *migrator) migrateWorkAuxTables() error {
 		return err
 	}
 	var parsedRes []store.ResultEvidence
-	resMaxSeq := make(map[string]int64)
 	for _, r := range resRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var res struct {
@@ -2621,7 +2664,8 @@ func (m *migrator) migrateWorkAuxTables() error {
 		if err := json.Unmarshal(rawVal, &res); err != nil {
 			return fmt.Errorf("migrate: parse result_evidence %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(r.RepositoryID) {
+		if m.isRepoPurged(r.RepositoryID) || (purgedAttemptIDs[res.AttemptID] && !m.liveEntityIDs[res.AttemptID]) {
+			m.purgedRevs[res.RevisionID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2634,13 +2678,18 @@ func (m *migrator) migrateWorkAuxTables() error {
 			UpdatedSeq:       r.Seq,
 			PayloadJSON:      string(rawVal),
 		})
-		if r.Seq >= resMaxSeq[res.ResultEvidenceID] {
-			resMaxSeq[res.ResultEvidenceID] = r.Seq
-		}
 	}
-	sort.Slice(parsedRes, func(i, j int) bool { return parsedRes[i].UpdatedSeq < parsedRes[j].UpdatedSeq })
-	for _, res := range parsedRes {
-		res.IsCurrent = res.UpdatedSeq == resMaxSeq[res.ResultEvidenceID]
+	sort.Slice(parsedRes, func(i, j int) bool {
+		if parsedRes[i].ResultEvidenceID != parsedRes[j].ResultEvidenceID {
+			return parsedRes[i].ResultEvidenceID < parsedRes[j].ResultEvidenceID
+		}
+		if parsedRes[i].UpdatedSeq != parsedRes[j].UpdatedSeq {
+			return parsedRes[i].UpdatedSeq < parsedRes[j].UpdatedSeq
+		}
+		return parsedRes[i].RevisionID < parsedRes[j].RevisionID
+	})
+	for i, res := range parsedRes {
+		res.IsCurrent = i == len(parsedRes)-1 || parsedRes[i+1].ResultEvidenceID != res.ResultEvidenceID
 		if err := m.tx.UpsertResultEvidence(res); err != nil {
 			return fmt.Errorf("migrate: upsert result_evidence %s: %w", res.RevisionID, err)
 		}
@@ -2655,6 +2704,7 @@ func (m *migrator) migrateWorkAuxTables() error {
 	if err != nil {
 		return err
 	}
+	var parsedWB []store.WorkBinding
 	for _, r := range wbRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var wb struct {
@@ -2668,7 +2718,10 @@ func (m *migrator) migrateWorkAuxTables() error {
 		if err := json.Unmarshal(rawVal, &wb); err != nil {
 			return fmt.Errorf("migrate: parse work_binding %q: %w", r.RowID, err)
 		}
-		if m.isRepoPurged(r.RepositoryID) {
+		if m.isRepoPurged(r.RepositoryID) || m.isWorktreePurged(r.WorktreeID) {
+			if wb.WorkBindingRevisionID != "" {
+				m.purgedRevs[wb.WorkBindingRevisionID] = true
+			}
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2687,14 +2740,13 @@ func (m *migrator) migrateWorkAuxTables() error {
 		if resState == "" {
 			resState = "resolved"
 		}
-		if err := m.tx.UpsertWorkBinding(store.WorkBinding{
+		parsedWB = append(parsedWB, store.WorkBinding{
 			RecordID:            wb.WorkBindingRevisionID,
 			RecordKind:          "work_binding",
 			ObjectID:            objID,
 			RevisionID:          wb.WorkBindingRevisionID,
 			Generation:          gen,
 			PredecessorRecordID: wb.PredecessorID,
-			IsCurrent:           true,
 			PrimaryTaskID:       r.TaskID,
 			PrimaryWorkstreamID: r.WorkstreamID,
 			RepositoryID:        r.RepositoryID,
@@ -2703,9 +2755,30 @@ func (m *migrator) migrateWorkAuxTables() error {
 			RecordedAtUS:        wb.RecordedAtUS,
 			UpdatedSeq:          r.Seq,
 			PayloadJSON:         string(rawVal),
-		}); err != nil {
-			return fmt.Errorf("migrate: upsert work_binding %s: %w", wb.WorkBindingRevisionID, err)
+		})
+	}
+	sort.Slice(parsedWB, func(i, j int) bool {
+		if parsedWB[i].RecordKind != parsedWB[j].RecordKind {
+			return parsedWB[i].RecordKind < parsedWB[j].RecordKind
 		}
+		if parsedWB[i].ObjectID != parsedWB[j].ObjectID {
+			return parsedWB[i].ObjectID < parsedWB[j].ObjectID
+		}
+		if parsedWB[i].Generation != parsedWB[j].Generation {
+			return parsedWB[i].Generation < parsedWB[j].Generation
+		}
+		if parsedWB[i].UpdatedSeq != parsedWB[j].UpdatedSeq {
+			return parsedWB[i].UpdatedSeq < parsedWB[j].UpdatedSeq
+		}
+		return parsedWB[i].RecordID < parsedWB[j].RecordID
+	})
+	for i, wb := range parsedWB {
+		wb.IsCurrent = i == len(parsedWB)-1 || parsedWB[i+1].RecordKind != wb.RecordKind || parsedWB[i+1].ObjectID != wb.ObjectID
+		if err := m.tx.UpsertWorkBinding(wb); err != nil {
+			return fmt.Errorf("migrate: upsert work_binding %s: %w", wb.RecordID, err)
+		}
+		m.liveEntityIDs[wb.RecordID] = true
+		m.liveEntityIDs[wb.ObjectID] = true
 		m.report.Counts.WorkBindings++
 	}
 	return nil
@@ -2723,7 +2796,6 @@ func (m *migrator) migrateProposals() error {
 	}
 
 	var parsed []convertedProposalRow
-	propMaxSeq := make(map[string]int64)
 	for _, r := range propRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		conv, err := convertLegacyProposal(rawVal)
@@ -2738,6 +2810,7 @@ func (m *migrator) migrateProposals() error {
 			s := p.TargetID.String()
 			targetIDPtr = &s
 			if m.deletedTargets[string(p.TargetKind)+":"+s] || m.deletedObjectIDs[s] {
+				m.purgedRevs[p.ProposalRevisionID.String()] = true
 				m.report.Counts.FilteredDeletedObjects++
 				continue
 			}
@@ -2746,7 +2819,8 @@ func (m *migrator) migrateProposals() error {
 		if p.BaseRevisionID != nil {
 			s := p.BaseRevisionID.String()
 			baseRevPtr = &s
-			if m.deletedRevs[s] {
+			if m.deletedRevs[s] || m.purgedRevs[s] {
+				m.purgedRevs[p.ProposalRevisionID.String()] = true
 				m.report.Counts.FilteredDeletedObjects++
 				continue
 			}
@@ -2760,6 +2834,7 @@ func (m *migrator) migrateProposals() error {
 			wtID = r.WorktreeID
 		}
 		if m.isRepoPurged(repoID) || m.isWorktreePurged(wtID) {
+			m.purgedRevs[p.ProposalRevisionID.String()] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2794,21 +2869,21 @@ func (m *migrator) migrateProposals() error {
 			PayloadJSON:         conv.CanonicalJSON,
 		}
 		parsed = append(parsed, convertedProposalRow{Row: row, Converted: conv})
-		if r.Seq >= propMaxSeq[row.ProposalID] {
-			propMaxSeq[row.ProposalID] = r.Seq
-		}
 	}
 
 	sort.Slice(parsed, func(i, j int) bool {
 		if parsed[i].Row.ProposalID != parsed[j].Row.ProposalID {
 			return parsed[i].Row.ProposalID < parsed[j].Row.ProposalID
 		}
-		return parsed[i].Row.UpdatedSeq < parsed[j].Row.UpdatedSeq
+		if parsed[i].Row.UpdatedSeq != parsed[j].Row.UpdatedSeq {
+			return parsed[i].Row.UpdatedSeq < parsed[j].Row.UpdatedSeq
+		}
+		return parsed[i].Row.ProposalRevisionID < parsed[j].Row.ProposalRevisionID
 	})
 
 	for i := range parsed {
 		pr := &parsed[i]
-		pr.Row.IsCurrent = pr.Row.UpdatedSeq == propMaxSeq[pr.Row.ProposalID]
+		pr.Row.IsCurrent = i == len(parsed)-1 || parsed[i+1].Row.ProposalID != pr.Row.ProposalID
 		if err := m.tx.UpsertProposal(pr.Row); err != nil {
 			return fmt.Errorf("migrate: upsert proposal %s: %w", pr.Row.ProposalRevisionID, err)
 		}
@@ -2861,7 +2936,6 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 		sessionIDs []string
 	}
 	var parsedEps []epEntry
-	epMaxSeq := make(map[string]int64)
 	for _, r := range epRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var ep struct {
@@ -2895,6 +2969,7 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			return fmt.Errorf("migrate: parse work_episode %q: %w", r.RowID, err)
 		}
 		if m.isRepoPurged(ep.RepositoryID) || m.isWorktreePurged(ep.WorktreeID) {
+			m.purgedRevs[ep.RevisionID] = true
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
@@ -2936,18 +3011,18 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			},
 			sessionIDs: ep.SessionIDs,
 		})
-		if r.Seq >= epMaxSeq[ep.EpisodeID] {
-			epMaxSeq[ep.EpisodeID] = r.Seq
-		}
 	}
 	sort.Slice(parsedEps, func(i, j int) bool {
 		if parsedEps[i].info.Row.EpisodeID != parsedEps[j].info.Row.EpisodeID {
 			return parsedEps[i].info.Row.EpisodeID < parsedEps[j].info.Row.EpisodeID
 		}
-		return parsedEps[i].info.Row.UpdatedSeq < parsedEps[j].info.Row.UpdatedSeq
+		if parsedEps[i].info.Row.UpdatedSeq != parsedEps[j].info.Row.UpdatedSeq {
+			return parsedEps[i].info.Row.UpdatedSeq < parsedEps[j].info.Row.UpdatedSeq
+		}
+		return parsedEps[i].info.Row.RevisionID < parsedEps[j].info.Row.RevisionID
 	})
-	for _, entry := range parsedEps {
-		entry.info.Row.IsCurrent = entry.info.Row.UpdatedSeq == epMaxSeq[entry.info.Row.EpisodeID]
+	for i, entry := range parsedEps {
+		entry.info.Row.IsCurrent = i == len(parsedEps)-1 || parsedEps[i+1].info.Row.EpisodeID != entry.info.Row.EpisodeID
 		var sessArgs []string
 		if entry.info.Row.IsCurrent {
 			sessArgs = entry.sessionIDs
@@ -3074,6 +3149,7 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			Status            string          `json:"status"`
 			JobFingerprint    []byte          `json:"job_fingerprint"`
 			CreatedAtUS       int64           `json:"created_at_us"`
+			QuotaUsage        json.RawMessage `json:"quota_usage"`
 			Usage             json.RawMessage `json:"usage"`
 		}
 		if err := json.Unmarshal(rawVal, &run); err != nil {
@@ -3083,13 +3159,15 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			m.report.Counts.SkippedFailedDerivationRuns++
 			continue
 		}
-		if m.isRepoPurged(r.RepositoryID) {
+		if m.isRepoPurged(r.RepositoryID) || (run.EpisodeRevisionID != nil && m.purgedRevs[*run.EpisodeRevisionID]) {
 			m.report.Counts.FilteredPurgedRepoRows++
 			continue
 		}
 		usageJSON := "{}"
-		if len(run.Usage) > 0 {
-			usageJSON = string(run.Usage)
+		if q := bytes.TrimSpace(run.QuotaUsage); len(q) > 0 && !bytes.Equal(q, []byte("null")) {
+			usageJSON = string(q)
+		} else if u := bytes.TrimSpace(run.Usage); len(u) > 0 && !bytes.Equal(u, []byte("null")) {
+			usageJSON = string(u)
 		}
 		if err := m.tx.UpsertDerivationRun(store.DerivationRun{
 			DerivationRunID:   run.DerivationRunID,
@@ -3145,7 +3223,8 @@ func (m *migrator) migrateRecallAndJobsAndConfig() error {
 		if tr.ContractID == "" {
 			tr.ContractID = strings.TrimPrefix(r.RowID, "projection:recall_trigger:")
 		}
-		if tr.SourceRevisionID == "" || m.deletedRevs[tr.SourceRevisionID] || m.isRepoPurged(tr.RepositoryID) {
+		if tr.SourceRevisionID == "" || m.deletedRevs[tr.SourceRevisionID] || m.purgedRevs[tr.SourceRevisionID] ||
+			m.isRepoPurged(tr.RepositoryID) || m.isWorktreePurged(tr.WorktreeID) {
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
@@ -3191,15 +3270,46 @@ func (m *migrator) migrateRecallAndJobsAndConfig() error {
 		if err := json.Unmarshal(rawVal, &n); err != nil {
 			return fmt.Errorf("migrate: parse recall_need %q: %w", r.RowID, err)
 		}
-		if n.RecallNeedID == "" || m.deletedRevs[n.RevisionID] || m.isRepoPurged(n.RepositoryID) {
+		if n.RecallNeedID == "" || m.deletedRevs[n.RevisionID] || m.purgedRevs[n.RevisionID] ||
+			m.purgedRevs[n.EpisodeRevisionID] || m.isRepoPurged(n.RepositoryID) || m.isWorktreePurged(n.WorktreeID) {
 			m.report.Counts.FilteredDeletedObjects++
 			continue
 		}
-		if n.DeliveryState == "claimed_for_boundary" {
-			n.DeliveryState = "presentation_unknown"
-		}
-		if n.AgentResponse == "retrieval_claimed" {
-			n.AgentResponse = "retrieval_unknown"
+		downgradeDelivery := n.DeliveryState == string(model.RecallDeliveryClaimedForBoundary)
+		downgradeResponse := n.AgentResponse == string(model.RecallResponseRetrievalClaimed)
+		payloadJSON := string(rawVal)
+		if downgradeDelivery || downgradeResponse {
+			var payloadObj map[string]json.RawMessage
+			if err := json.Unmarshal(rawVal, &payloadObj); err != nil || payloadObj == nil {
+				return fmt.Errorf("migrate: parse recall_need payload object %q: %w", r.RowID, err)
+			}
+			if downgradeDelivery {
+				n.DeliveryState = string(model.RecallDeliveryPresentationUnknown)
+				payloadObj["delivery_state"] = json.RawMessage(`"presentation_unknown"`)
+				if n.ActivePresentationAttemptID != nil && *n.ActivePresentationAttemptID != "" {
+					rawAtt, err := json.Marshal(*n.ActivePresentationAttemptID)
+					if err != nil {
+						return fmt.Errorf("migrate: marshal active_presentation_attempt_id %q: %w", n.RecallNeedID, err)
+					}
+					payloadObj["active_presentation_attempt_id"] = rawAtt
+				}
+			}
+			if downgradeResponse {
+				n.AgentResponse = string(model.RecallResponseRetrievalUnknown)
+				payloadObj["agent_response"] = json.RawMessage(`"retrieval_unknown"`)
+				if n.ActiveRetrievalRequestID != nil && *n.ActiveRetrievalRequestID != "" {
+					rawReq, err := json.Marshal(*n.ActiveRetrievalRequestID)
+					if err != nil {
+						return fmt.Errorf("migrate: marshal active_retrieval_request_id %q: %w", n.RecallNeedID, err)
+					}
+					payloadObj["active_retrieval_request_id"] = rawReq
+				}
+			}
+			updatedPayload, err := json.Marshal(payloadObj)
+			if err != nil {
+				return fmt.Errorf("migrate: marshal downgraded recall_need %q: %w", n.RecallNeedID, err)
+			}
+			payloadJSON = string(updatedPayload)
 		}
 		if err := m.tx.UpsertRecallNeed(store.RecallNeed{
 			RecallNeedID:                n.RecallNeedID,
@@ -3217,17 +3327,18 @@ func (m *migrator) migrateRecallAndJobsAndConfig() error {
 			ActivePresentationAttemptID: n.ActivePresentationAttemptID,
 			ActiveRetrievalRequestID:    n.ActiveRetrievalRequestID,
 			UpdatedSeq:                  r.Seq,
-			PayloadJSON:                 string(rawVal),
+			PayloadJSON:                 payloadJSON,
 		}); err != nil {
 			return fmt.Errorf("migrate: upsert recall_need %s: %w", n.RecallNeedID, err)
 		}
 		liveNeedIDs[n.RecallNeedID] = true
+		m.liveEntityIDs[n.RecallNeedID] = true
 		m.report.Counts.RecallNeeds++
 	}
 
 	// Recall Ledger Events from journal_events
 	for _, ev := range m.jData.recallLedgerEvents {
-		if len(liveNeedIDs) > 0 && !liveNeedIDs[ev.RecallNeedID] {
+		if !liveNeedIDs[ev.RecallNeedID] {
 			continue
 		}
 		if _, err := m.tx.AppendRecallLedgerEvent(ev); err != nil {
@@ -3356,9 +3467,9 @@ func (m *migrator) migrateRelations() error {
 		if err != nil {
 			return fmt.Errorf("migrate: decode relation_rows seq: %w", err)
 		}
-		// Skip edges touching deleted objects/revisions or purged repos/worktrees.
-		if m.deletedObjectIDs[srcID] || m.deletedRevs[srcID] || m.purgedRepos[srcID] || m.purgedWorktrees[srcID] ||
-			m.deletedObjectIDs[tgtID] || m.deletedRevs[tgtID] || m.purgedRepos[tgtID] || m.purgedWorktrees[tgtID] {
+		// Skip edges touching deleted objects/revisions or purged repos/worktrees/revisions.
+		if m.deletedObjectIDs[srcID] || m.deletedRevs[srcID] || m.purgedRepos[srcID] || m.purgedWorktrees[srcID] || m.purgedRevs[srcID] ||
+			m.deletedObjectIDs[tgtID] || m.deletedRevs[tgtID] || m.purgedRepos[tgtID] || m.purgedWorktrees[tgtID] || m.purgedRevs[tgtID] {
 			continue
 		}
 		// Skip edges whose source/target is a skipped entity (e.g., purged repo episode/task/workstream).
@@ -3390,9 +3501,17 @@ func (m *migrator) migrateRelations() error {
 }
 
 func (m *migrator) isOrphanedRelationEndpoint(id string) bool {
-	// Any episode/task/workstream/atom/procedure/core_membership/repo/worktree ID that was filtered out
-	// (e.g. belonging to a purged repo or skipped scenario/wiki) won't be in liveEntityIDs.
-	for _, prefix := range []string{"ep:", "task:", "ws:", "atom:", "proc:", "cm:", "repo:", "wt:", "scn:", "wiki:"} {
+	// Any migrated entity ID (episode/task/workstream/atom/procedure/core_membership/
+	// repo/worktree/snapshot/transition/attempt/artifact/result/proposal/digest/run/
+	// procedure_usage/procedure_negative/work_binding/recall_need) that was filtered out
+	// (e.g. belonging to a purged repo or deleted object), as well as skipped dormant
+	// projections (scenario/wiki/core), won't be in liveEntityIDs.
+	for _, prefix := range []string{
+		"ep:", "task:", "ws:", "atom:", "proc:", "coremem:", "repo:", "wt:",
+		"wts:", "wtt:", "att:", "art:", "result:", "proposal:", "sdig:", "srun:",
+		"puse:", "pneg:", "wb:", "need:",
+		"scenario:", "wiki:", "core:",
+	} {
 		if strings.HasPrefix(id, prefix) {
 			return !m.liveEntityIDs[id]
 		}
