@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -555,34 +556,50 @@ type McpToolInput struct {
 }
 
 func (m *McpToolInput) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return NewError(ErrorInvalidInput, "mcp tool input must be a json object")
+	}
 	type rawInput struct {
-		Action    McpAction `json:"action"`
-		Workspace *string   `json:"workspace"`
-		Input     *string   `json:"input"`
-		Refs      []string  `json:"refs"`
+		Action    codec.Opt[McpAction]           `json:"action"`
+		Workspace codec.Opt[string]              `json:"workspace"`
+		Input     codec.Opt[string]              `json:"input"`
+		Refs      codec.Opt[[]codec.Opt[string]] `json:"refs"`
 	}
 	var raw rawInput
 	if err := codec.UnmarshalStrict(data, &raw); err != nil {
 		return err
 	}
-	if !raw.Action.Valid() {
+	if !raw.Action.Set || !raw.Action.Valid || !raw.Action.Value.Valid() {
 		return NewError(ErrorInvalidInput, "missing or invalid mcp action")
 	}
-	if raw.Input == nil {
-		return NewError(ErrorInvalidInput, "missing mcp input")
+	if !raw.Input.Set || !raw.Input.Valid {
+		return NewError(ErrorInvalidInput, "missing or invalid mcp input")
 	}
 	ws := "@active"
-	if raw.Workspace != nil {
-		ws = *raw.Workspace
+	if raw.Workspace.Set {
+		if !raw.Workspace.Valid {
+			return NewError(ErrorInvalidInput, "mcp workspace must be a string")
+		}
+		ws = raw.Workspace.Value
 	}
-	refs := codec.NonNilSlice[string](raw.Refs)
-	if refs == nil {
-		refs = make(codec.NonNilSlice[string], 0)
+	refs := make(codec.NonNilSlice[string], 0)
+	if raw.Refs.Set {
+		if !raw.Refs.Valid {
+			return NewError(ErrorInvalidInput, "mcp refs must be an array")
+		}
+		refs = make(codec.NonNilSlice[string], len(raw.Refs.Value))
+		for i, item := range raw.Refs.Value {
+			if !item.Valid {
+				return NewError(ErrorInvalidInput, "mcp refs entries must be strings")
+			}
+			refs[i] = item.Value
+		}
 	}
 	*m = McpToolInput{
-		Action:    raw.Action,
+		Action:    raw.Action.Value,
 		Workspace: ws,
-		Input:     *raw.Input,
+		Input:     raw.Input.Value,
 		Refs:      refs,
 	}
 	return nil

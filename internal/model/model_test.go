@@ -230,19 +230,38 @@ func TestErrorCodesScopeTrustMcpAndTimestamps(t *testing.T) {
 		t.Fatal("expected invalid trust state rejected")
 	}
 
-	// McpToolInput defaults workspace to @active and rejects unknown fields / actions
+	// McpToolInput defaults workspace to @active and refs to [], and rejects
+	// unknown fields, invalid actions, and explicit JSON nulls.
 	var mcp McpToolInput
 	if err := codec.UnmarshalStrict([]byte(`{"action":"search","input":"q"}`), &mcp); err != nil {
 		t.Fatalf("McpToolInput unmarshal: %v", err)
 	}
-	if mcp.Workspace != "@active" || mcp.Validate() != nil {
+	if mcp.Workspace != "@active" || mcp.Refs == nil || len(mcp.Refs) != 0 || mcp.Validate() != nil {
 		t.Fatalf("unexpected mcp=%+v", mcp)
 	}
-	if err := codec.UnmarshalStrict([]byte(`{"action":"forget","input":"q"}`), &mcp); err == nil {
-		t.Fatal("expected unknown mcp action rejected")
+	for _, bad := range []string{
+		`null`,
+		`{"action":"forget","input":"q"}`,
+		`{"action":null,"input":"q"}`,
+		`{"action":"search","input":null}`,
+		`{"action":"search","workspace":null,"input":"q"}`,
+		`{"action":"search","refs":null,"input":"q"}`,
+		`{"action":"search","refs":["atom:1",null],"input":"q"}`,
+		`{"action":"search","workspace":123,"input":"q"}`,
+		`{"action":"search","refs":"atom:1","input":"q"}`,
+		`{"action":"search","input":"q","admin":true}`,
+	} {
+		var rejected McpToolInput
+		if err := codec.UnmarshalStrict([]byte(bad), &rejected); err == nil {
+			t.Fatalf("expected McpToolInput unmarshal rejection for %s, got %+v", bad, rejected)
+		}
 	}
-	if err := codec.UnmarshalStrict([]byte(`{"action":"search","input":"q","admin":true}`), &mcp); err == nil {
-		t.Fatal("expected unknown mcp field rejected")
+	var emptyWS McpToolInput
+	if err := codec.UnmarshalStrict([]byte(`{"action":"search","workspace":"","input":"q"}`), &emptyWS); err != nil {
+		t.Fatalf("unmarshal empty workspace: %v", err)
+	}
+	if emptyWS.Workspace != "" || emptyWS.Validate() == nil {
+		t.Fatalf("empty workspace must not default to @active and must fail Validate(), got %+v", emptyWS)
 	}
 
 	// Timestamp precision and clock skew

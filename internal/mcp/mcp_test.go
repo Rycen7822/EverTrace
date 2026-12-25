@@ -1229,3 +1229,106 @@ func TestStdioMCPRejectsInvalidIDTypesAndPreservesStdoutPurity(t *testing.T) {
 		t.Fatalf("batch[3] = %#v, want id=99 result", last)
 	}
 }
+
+func TestStdioMCPRejectsExplicitNullToolArguments(t *testing.T) {
+	h := newMCPHarness(t)
+	var (
+		mu          sync.Mutex
+		daemonCalls int
+		lastWS      string
+		lastRefs    []string
+	)
+	h.startUDS(t, "null-args", ipc.Handlers{
+		Handle: func(_ context.Context, _ *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+			mu.Lock()
+			daemonCalls++
+			lastWS = cmd.McpCall.Input.Workspace
+			lastRefs = append([]string(nil), cmd.McpCall.Input.Refs...)
+			mu.Unlock()
+			return ipc.Response{
+				Kind:      ipc.ResponseMcpResult,
+				McpResult: mcpOKEnvelope(reqID, cmd.McpCall.Input.Workspace, nil, nil),
+			}, nil
+		},
+	})
+
+	payload := formatLines(
+		jsonrpcInit("2025-11-25", "codex"),
+		jsonrpcInitialized(),
+		map[string]any{
+			"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+			"params": map[string]any{
+				"name":      "evertrace",
+				"arguments": map[string]any{"action": "search", "workspace": nil, "input": "hello"},
+			},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+			"params": map[string]any{
+				"name":      "evertrace",
+				"arguments": map[string]any{"action": "search", "refs": nil, "input": "hello"},
+			},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 12, "method": "tools/call",
+			"params": map[string]any{
+				"name":      "evertrace",
+				"arguments": map[string]any{"action": "search", "refs": []any{"atom:1", nil}, "input": "hello"},
+			},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 13, "method": "tools/call",
+			"params": map[string]any{
+				"name":      "evertrace",
+				"arguments": map[string]any{"action": nil, "input": "hello"},
+			},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 14, "method": "tools/call",
+			"params": map[string]any{
+				"name":      "evertrace",
+				"arguments": map[string]any{"action": "search", "input": nil},
+			},
+		},
+		map[string]any{
+			"jsonrpc": "2.0", "id": 15, "method": "tools/call",
+			"params": map[string]any{
+				"name":      "evertrace",
+				"arguments": nil,
+			},
+		},
+		// Control: omitted workspace and refs still default properly and reach daemon.
+		map[string]any{
+			"jsonrpc": "2.0", "id": 16, "method": "tools/call",
+			"params": map[string]any{
+				"name":      "evertrace",
+				"arguments": map[string]any{"action": "search", "input": "hello"},
+			},
+		},
+	)
+
+	msgs := h.runInProcStdio(t, payload)
+	if len(msgs) != 8 {
+		t.Fatalf("got %d msgs, want 8: %#v", len(msgs), msgs)
+	}
+	for i := 1; i <= 6; i++ {
+		m := asMap(t, msgs[i])
+		if _, hasResult := m["result"]; hasResult {
+			t.Fatalf("msg[%d] unexpectedly succeeded: %#v", i, m)
+		}
+		errObj := asMap(t, m["error"])
+		if errObj["code"].(float64) != -32602 || errObj["message"] != "invalid arguments" {
+			t.Fatalf("msg[%d] error = %#v, want -32602 invalid arguments", i, errObj)
+		}
+	}
+	okMsg := asMap(t, msgs[7])
+	if okMsg["id"].(float64) != 16 || asMap(t, okMsg["result"])["isError"] != false {
+		t.Fatalf("control omitted-fields call failed: %#v", okMsg)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if daemonCalls != 1 || lastWS != "@active" || len(lastRefs) != 0 {
+		t.Fatalf("daemonCalls=%d lastWS=%q lastRefs=%v, want 1 / @active / []", daemonCalls, lastWS, lastRefs)
+	}
+}
