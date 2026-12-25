@@ -893,3 +893,233 @@ func TestDeviceKeyStoreLifecycleAndPermissions(t *testing.T) {
 		t.Fatalf("expected ErrKeyInvalidType for symlink key, got %v", err)
 	}
 }
+
+func TestProtectRedactedIdempotenceAndAntiBypass(t *testing.T) {
+	var rawKey [DeviceKeyLength]byte
+	for i := range rawKey {
+		rawKey[i] = byte(i + 1)
+	}
+	key, err := DeviceKeyFromBytes(1, rawKey)
+	if err != nil {
+		t.Fatalf("DeviceKeyFromBytes: %v", err)
+	}
+
+	// 1. Protect(Protect(x, key).Protected, key) MUST be byte-identical with 0 spans,
+	// ArchiveExact, and nil SecretDigest across all secret detector categories.
+	idempotentInputs := []struct {
+		name  string
+		input []byte
+	}{
+		{name: "api_key_unquoted", input: []byte(`api_key=SK_CANARY_LIVE_9876543210`)},
+		{name: "api_key_quoted", input: []byte(`api_key = "SK_CANARY_LIVE_9876543210"`)},
+		{name: "apikey_colon", input: []byte(`APIKEY: "GH_CANARY_PAT_1122334455"`)},
+		{name: "access_token_single_quote", input: []byte(`access_token='JWT_CANARY_EYJHBGC_998877'`)},
+		{name: "token_exact_8", input: []byte(`token=12345678`)},
+		{name: "password_semicolon", input: []byte(`password=DB_CANARY_PASS_XYZ12345; next=ok`)},
+		{name: "credential_comma", input: []byte(`credential: GCP_CANARY_CRED_AABBCCDD, ok=1`)},
+		{name: "secret_key_escaped", input: []byte(`secret_key="abc\"defg1234" tail`)},
+		{name: "bearer_unquoted", input: []byte(`Authorization: Bearer BEARER_CANARY_EYJ0EXA_12345`)},
+		{name: "bearer_quoted", input: []byte(`authorization: "bearer BEARER_CANARY_EYJ0EXA_12345"`)},
+		{name: "pem_rsa", input: []byte("-----BEGIN RSA PRIVATE KEY-----\nMIIE_CANARY_PEM_BODY_12345678\n-----END RSA PRIVATE KEY-----")},
+		{name: "json_api_key", input: []byte(`{"api_key":"SK_CANARY_LIVE_9876543210","ok":"hello"}`)},
+		{name: "json_bearer", input: []byte(`{"Authorization":"Bearer BEARER_CANARY_EYJ0EXA_12345"}`)},
+		{name: "json_numeric_token", input: []byte(`{"token":1234567890}`)},
+		{name: "json_escaped_key", input: []byte(`{"\u0061pi_key":"SK_CANARY_LIVE_9876543210","msg":"token=AWS_CANARY_AKIAIOSFODNN7"}`)},
+		{name: "json_nested_object", input: []byte(`{"secret_key":{"inner":"SEC_CANARY_KEY_55667788"}}`)},
+		{name: "non_utf8_secret", input: []byte("prefix\xff api_key=SK_CANARY_LIVE_9876543210 suffix")},
+	}
+
+	for _, tc := range idempotentInputs {
+		t.Run("idempotent/"+tc.name, func(t *testing.T) {
+			r1 := Protect(tc.input, key)
+			if r1.ArchiveMode != ArchiveRedacted || len(r1.Spans) == 0 || len(r1.SecretDigest) != 32 {
+				t.Fatalf("pass 1 expected redaction, got %+v", r1)
+			}
+			r2 := Protect(r1.Protected, key)
+			if !bytes.Equal(r2.Protected, r1.Protected) {
+				t.Fatalf("pass 2 mutated protected output:\npass1=%q\npass2=%q", r1.Protected, r2.Protected)
+			}
+			if len(r2.Spans) != 0 || r2.ArchiveMode != ArchiveExact || r2.SecretDigest != nil {
+				t.Fatalf("pass 2 re-matched [REDACTED] as a fresh secret: mode=%q spans=%+v digest=%x", r2.ArchiveMode, r2.Spans, r2.SecretDigest)
+			}
+		})
+	}
+
+	// 2. Pre-existing exact placeholders (and ellipsis-truncated placeholders) MUST NOT match.
+	alreadyRedacted := []struct {
+		name  string
+		input string
+	}{
+		{name: "assign_exact", input: `api_key=[REDACTED]`},
+		{name: "assign_quoted", input: `api_key="[REDACTED]"`},
+		{name: "assign_ellipsis_utf8", input: `prefix api_key=[REDACTED]…`},
+		{name: "assign_unclosed_quote_ellipsis", input: `prefix api_key="[REDACTED]…`},
+		{name: "assign_ellipsis_ascii", input: `prefix api_key=[REDACTED]...`},
+		{name: "bearer_exact", input: `Authorization: Bearer [REDACTED]`},
+		{name: "bearer_ellipsis", input: `Authorization: Bearer [REDACTED]…`},
+		{name: "bearer_unclosed_quote_ellipsis", input: `Authorization: "Bearer [REDACTED]…`},
+		{name: "json_api_key_exact", input: `{"api_key":"[REDACTED]"}`},
+		{name: "json_api_key_ellipsis", input: `{"api_key":"[REDACTED]…"}`},
+		{name: "json_bearer_exact", input: `{"Authorization":"Bearer [REDACTED]"}`},
+		{name: "json_bearer_ellipsis", input: `{"Authorization":"Bearer [REDACTED]…"}`},
+		{name: "json_embedded_ellipsis", input: `{"content":"prefix api_key=[REDACTED]..."}`},
+	}
+
+	for _, tc := range alreadyRedacted {
+		t.Run("already_redacted/"+tc.name, func(t *testing.T) {
+			res := Protect([]byte(tc.input), key)
+			if len(res.Spans) != 0 || res.ArchiveMode != ArchiveExact || res.SecretDigest != nil {
+				t.Fatalf("expected 0 spans for already-redacted %q, got mode=%q spans=%+v", tc.input, res.ArchiveMode, res.Spans)
+			}
+			if string(res.Protected) != tc.input {
+				t.Fatalf("unexpected mutation: got %q want %q", res.Protected, tc.input)
+			}
+		})
+	}
+
+	// 3. Adversarial bypass check: real secrets prefixed/suffixed/case-varied with [REDACTED]
+	// MUST STILL be redacted, and pass 2 on the redacted output MUST be idempotent.
+	adversarial := []struct {
+		name   string
+		input  string
+		canary string
+	}{
+		{name: "assign_prefix_redacted", input: `api_key=[REDACTED]real_secret_value_12345`, canary: `real_secret_value_12345`},
+		{name: "assign_suffix_redacted", input: `api_key=real_secret_value_12345[REDACTED]`, canary: `real_secret_value_12345`},
+		{name: "assign_quoted_prefix_redacted", input: `api_key="[REDACTED]real_secret_value_12345"`, canary: `real_secret_value_12345`},
+		{name: "assign_single_char_after_redacted", input: `api_key=[REDACTED]x`, canary: `[REDACTED]x`},
+		{name: "assign_single_char_before_redacted", input: `api_key=x[REDACTED]`, canary: `x[REDACTED]`},
+		{name: "assign_lowercase_redacted", input: `api_key=[redacted]`, canary: `[redacted]`},
+		{name: "assign_ellipsis_then_secret", input: `api_key=[REDACTED]…real_secret_12345`, canary: `real_secret_12345`},
+		{name: "bearer_prefix_redacted", input: `Authorization: Bearer [REDACTED]real_secret_value_12345`, canary: `real_secret_value_12345`},
+		{name: "bearer_suffix_redacted", input: `Authorization: Bearer real_secret_value_12345[REDACTED]`, canary: `real_secret_value_12345`},
+		{name: "json_api_key_prefix_redacted", input: `{"api_key":"[REDACTED]real_secret_value_12345"}`, canary: `real_secret_value_12345`},
+		{name: "json_api_key_suffix_redacted", input: `{"api_key":"real_secret_value_12345[REDACTED]"}`, canary: `real_secret_value_12345`},
+		{name: "json_bearer_prefix_redacted", input: `{"Authorization":"Bearer [REDACTED]real_secret_value_12345"}`, canary: `real_secret_value_12345`},
+		{name: "json_embedded_prefix_redacted", input: `{"msg":"api_key=[REDACTED]real_secret_value_12345"}`, canary: `real_secret_value_12345`},
+	}
+
+	for _, tc := range adversarial {
+		t.Run("adversarial/"+tc.name, func(t *testing.T) {
+			r1 := Protect([]byte(tc.input), key)
+			if r1.ArchiveMode != ArchiveRedacted || len(r1.Spans) == 0 {
+				t.Fatalf("adversarial secret slipped past Protect: input=%q res=%+v", tc.input, r1)
+			}
+			if bytes.Contains(r1.Protected, []byte(tc.canary)) {
+				t.Fatalf("adversarial canary %q leaked in %q", tc.canary, r1.Protected)
+			}
+			r2 := Protect(r1.Protected, key)
+			if !bytes.Equal(r2.Protected, r1.Protected) || len(r2.Spans) != 0 || r2.ArchiveMode != ArchiveExact {
+				t.Fatalf("pass 2 after adversarial redaction not idempotent: r1=%q r2=%+v (%q)", r1.Protected, r2, r2.Protected)
+			}
+		})
+	}
+}
+
+func TestSanitizeMetadataTitleIdempotenceAndRedactedBoundary(t *testing.T) {
+	var rawKey [DeviceKeyLength]byte
+	key, err := DeviceKeyFromBytes(1, rawKey)
+	if err != nil {
+		t.Fatalf("DeviceKeyFromBytes: %v", err)
+	}
+
+	assertTitleInvariants := func(t *testing.T, label, raw, canary string) string {
+		t.Helper()
+		t1 := SanitizeMetadataTitle(raw)
+		if !utf8.ValidString(t1) {
+			t.Fatalf("%s: invalid UTF-8: %q", label, t1)
+		}
+		if len(t1) > MaxMetadataTitleBytes {
+			t.Fatalf("%s: byte len %d > %d: %q", label, len(t1), MaxMetadataTitleBytes, t1)
+		}
+		if utf8.RuneCountInString(t1) > MaxMetadataTitleChars {
+			t.Fatalf("%s: rune len %d > %d: %q", label, utf8.RuneCountInString(t1), MaxMetadataTitleChars, t1)
+		}
+		if canary != "" && strings.Contains(t1, canary) {
+			t.Fatalf("%s: canary %q leaked in %q", label, canary, t1)
+		}
+		// Never bisect [REDACTED] into "[RED…", "[REDA…", "[REDACTED…" without ']'.
+		for i := 0; i < len(t1); i++ {
+			if t1[i] == '[' && strings.HasPrefix(RedactionToken, strings.TrimSuffix(t1[i:], "…")) && !strings.HasPrefix(t1[i:], RedactionToken) {
+				if strings.HasSuffix(t1[i:], "…") && len(t1[i:]) > len("[")+len("…") {
+					t.Fatalf("%s: bisected [REDACTED] at tail: %q", label, t1)
+				}
+			}
+		}
+		t2 := SanitizeMetadataTitle(t1)
+		if t2 != t1 {
+			t.Fatalf("%s: non-idempotent:\npass1=%q\npass2=%q", label, t1, t2)
+		}
+		prot := Protect([]byte(t1), key)
+		if string(prot.Protected) != t1 || len(prot.Spans) != 0 {
+			t.Fatalf("%s: Protect re-matched sanitized title %q: spans=%+v out=%q", label, t1, prot.Spans, prot.Protected)
+		}
+		return t1
+	}
+
+	// 1. Direct BUG-026 repro: truncated right after [REDACTED] with U+2026 ellipsis must preserve '…'.
+	for _, preserved := range []string{
+		strings.Repeat("a", 90) + " api_key=[REDACTED]…",
+		strings.Repeat("a", 90) + ` api_key="[REDACTED]…`,
+		strings.Repeat("a", 80) + " Authorization: Bearer [REDACTED]…",
+	} {
+		got := assertTitleInvariants(t, "preserve_ellipsis", preserved, "")
+		if got != preserved {
+			t.Fatalf("expected %q unchanged, got %q", preserved, got)
+		}
+	}
+
+	// 2. Sweep secret positions across both 120-rune ASCII and 256-byte CJK/emoji truncation boundaries
+	// (reproducing #674 where truncation lands before, inside, right after [REDACTED], and on quotes).
+	payloads := []struct {
+		name   string
+		raw    string
+		canary string
+	}{
+		{name: "api_key_eq", raw: `api_key=SK_CANARY_LIVE_9876543210`, canary: `SK_CANARY_LIVE_9876543210`},
+		{name: "apikey_quoted", raw: `APIKEY: "GH_CANARY_PAT_1122334455"`, canary: `GH_CANARY_PAT_1122334455`},
+		{name: "access_token_sq", raw: `access_token='JWT_CANARY_EYJHBGC_998877'`, canary: `JWT_CANARY_EYJHBGC_998877`},
+		{name: "bearer", raw: `Authorization: Bearer BEARER_CANARY_EYJ0EXA_12345`, canary: `BEARER_CANARY_EYJ0EXA_12345`},
+		{name: "json_secret", raw: `{"api_key":"SK_CANARY_LIVE_9876543210","k":"v"}`, canary: `SK_CANARY_LIVE_9876543210`},
+	}
+
+	sawEllipsisAfterRedacted := false
+	for _, p := range payloads {
+		// ASCII rune-limit sweep (120 chars).
+		for pad := 70; pad <= 125; pad++ {
+			raw := strings.Repeat("x", pad) + " " + p.raw + " tail_suffix_for_truncation"
+			out := assertTitleInvariants(t, fmt.Sprintf("ascii/%s/pad=%d", p.name, pad), raw, p.canary)
+			if strings.HasSuffix(out, "[REDACTED]…") {
+				sawEllipsisAfterRedacted = true
+			}
+		}
+		// CJK+emoji byte-limit sweep (256 bytes, matching #674 fuzz shape).
+		cjkBase := strings.Repeat("中文🔥", 10)
+		for pad := 0; pad <= 120; pad++ {
+			raw := cjkBase + " " + strings.Repeat("a", pad) + " " + p.raw + " " + strings.Repeat("e\u0301", 20)
+			out := assertTitleInvariants(t, fmt.Sprintf("cjk/%s/pad=%d", p.name, pad), raw, p.canary)
+			if strings.HasSuffix(out, "[REDACTED]…") {
+				sawEllipsisAfterRedacted = true
+			}
+		}
+	}
+	if !sawEllipsisAfterRedacted {
+		t.Fatalf("sweep never exercised exact [REDACTED]… truncation boundary")
+	}
+
+	// 3. Whitespace/control-split secrets, short non-secrets at truncation boundary, and truncated JSON.
+	edgeCases := []struct {
+		name   string
+		raw    string
+		canary string
+	}{
+		{name: "newline_after_equals", raw: "api_key=\nCANARY_SPLIT_SECRET_1234", canary: "CANARY_SPLIT_SECRET_1234"},
+		{name: "newline_before_bearer_token", raw: "Authorization:\nBearer CANARY_SPLIT_SECRET_1234", canary: "CANARY_SPLIT_SECRET_1234"},
+		{name: "short_non_secret_at_ellipsis", raw: strings.Repeat("a", 105) + " api_key=12345 xyz", canary: ""},
+		{name: "truncated_json_escaped_short_val", raw: `{"api_key":"abc\"def","msg":"` + strings.Repeat("a", 120) + `"}`, canary: ""},
+		{name: "adversarial_redacted_prefix_in_title", raw: "title api_key=[REDACTED]real_secret_value_12345 end", canary: "real_secret_value_12345"},
+	}
+	for _, tc := range edgeCases {
+		assertTitleInvariants(t, "edge/"+tc.name, tc.raw, tc.canary)
+	}
+}

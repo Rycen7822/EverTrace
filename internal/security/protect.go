@@ -26,6 +26,8 @@ const (
 
 var (
 	redactionTokenBytes = []byte(RedactionToken)
+	ellipsisUTF8Bytes   = []byte("…")
+	asciiEllipsisBytes  = []byte("...")
 
 	ErrRedactionIntegrity = errors.New("security: redaction post-condition check failed")
 )
@@ -191,15 +193,55 @@ func VerifyRedactionIntegrity(protected []byte, spans []RedactionSpan) error {
 
 // SanitizeMetadataTitle redacts secrets, collapses whitespace and control chars to a
 // single ASCII space, trims, and truncates with '…' (U+2026) enforcing both
-// <= 120 Unicode runes and <= 256 UTF-8 bytes. Returns "" if empty after cleaning.
+// <= 120 Unicode runes and <= 256 UTF-8 bytes without bisecting [REDACTED].
+// Returns "" if empty after cleaning.
 func SanitizeMetadataTitle(raw string) string {
-	input := []byte(raw)
-	candidates := resolveOverlaps(detectCandidates(input))
-	text := raw
-	if len(candidates) > 0 {
-		text = string(applyRedactions(input, candidates))
+	norm := normalizeTitleWhitespace(redactTitleText(raw))
+	if norm == "" {
+		return ""
 	}
+	// Converge so whitespace/control collapse, overlap unshadowing, or truncation
+	// cannot expose a new match on a second pass.
+	for range 8 {
+		if redacted := redactTitleText(norm); redacted != norm {
+			norm = normalizeTitleWhitespace(redacted)
+			if norm == "" {
+				return ""
+			}
+			continue
+		}
+		if utf8.RuneCountInString(norm) <= MaxMetadataTitleChars && len(norm) <= MaxMetadataTitleBytes {
+			return norm
+		}
+		truncated := truncateMetadataTitle(norm)
+		if truncated == "" {
+			return ""
+		}
+		if redacted := redactTitleText(truncated); redacted != truncated {
+			norm = normalizeTitleWhitespace(redacted)
+			if norm == "" {
+				return ""
+			}
+			continue
+		}
+		return truncated
+	}
+	if utf8.RuneCountInString(norm) <= MaxMetadataTitleChars && len(norm) <= MaxMetadataTitleBytes {
+		return norm
+	}
+	return truncateMetadataTitle(norm)
+}
 
+func redactTitleText(text string) string {
+	input := []byte(text)
+	candidates := resolveOverlaps(detectCandidates(input))
+	if len(candidates) == 0 {
+		return text
+	}
+	return string(applyRedactions(input, candidates))
+}
+
+func normalizeTitleWhitespace(text string) string {
 	var normalized strings.Builder
 	normalized.Grow(len(text))
 	pendingSpace := false
@@ -216,30 +258,26 @@ func SanitizeMetadataTitle(raw string) string {
 		}
 		normalized.WriteRune(r)
 	}
-	norm := normalized.String()
-	if norm == "" {
-		return ""
-	}
-	if utf8.RuneCountInString(norm) <= MaxMetadataTitleChars && len(norm) <= MaxMetadataTitleBytes {
-		return norm
-	}
+	return normalized.String()
+}
 
+func truncateMetadataTitle(norm string) string {
 	const ellipsis = '…'
 	maxBytes := MaxMetadataTitleBytes - utf8.RuneLen(ellipsis)
 	maxChars := MaxMetadataTitleChars - 1
 
-	var out strings.Builder
-	out.Grow(maxBytes + utf8.RuneLen(ellipsis))
+	cut := 0
 	runeCount := 0
-	for _, r := range norm {
+	for i, r := range norm {
 		rLen := utf8.RuneLen(r)
-		if runeCount >= maxChars || out.Len()+rLen > maxBytes {
+		if runeCount >= maxChars || i+rLen > maxBytes {
 			break
 		}
-		out.WriteRune(r)
+		cut = i + rLen
 		runeCount++
 	}
-	trimmed := strings.TrimRightFunc(out.String(), unicode.IsSpace)
+	cut = avoidSplitRedaction(norm, cut)
+	trimmed := strings.TrimRightFunc(norm[:cut], unicode.IsSpace)
 	if trimmed == "" {
 		return ""
 	}
@@ -481,11 +519,8 @@ func jsonSecretValue(kind SecretKind, rawValue []byte) bool {
 		}
 		decoded = string(rawValue)
 	}
-	if len(decoded) < minSecretValueBytes {
-		return false
-	}
 	if kind != SecretAuthorizationBearer {
-		return true
+		return shouldRedactValue([]byte(decoded))
 	}
 	header := trimASCIIStart(decoded)
 	if len(header) < 7 {
@@ -494,7 +529,38 @@ func jsonSecretValue(kind SecretKind, rawValue []byte) bool {
 	if !equalFoldASCIIString(header[:6], "bearer") || !isASCIIWhitespace(header[6]) {
 		return false
 	}
-	return len(trimASCII(header[6:])) >= minSecretValueBytes
+	return shouldRedactValue([]byte(trimASCII(header[6:])))
+}
+
+// isRedactedPlaceholder reports whether v consists solely of one or more
+// [REDACTED] tokens, optionally followed by a truncation ellipsis ("…" or "...").
+// Any real secret prefixed or suffixed with [REDACTED] returns false.
+func isRedactedPlaceholder(v []byte) bool {
+	if !bytes.HasPrefix(v, redactionTokenBytes) {
+		return false
+	}
+	rest := v
+	for bytes.HasPrefix(rest, redactionTokenBytes) {
+		rest = rest[len(redactionTokenBytes):]
+	}
+	return len(rest) == 0 ||
+		bytes.Equal(rest, ellipsisUTF8Bytes) ||
+		bytes.Equal(rest, asciiEllipsisBytes)
+}
+
+// shouldRedactValue reports whether a candidate secret value meets the minimum
+// length requirement and is not an already-redacted [REDACTED] placeholder.
+func shouldRedactValue(v []byte) bool {
+	if isRedactedPlaceholder(v) {
+		return false
+	}
+	// A single trailing U+2026 truncation ellipsis must not push a short (<8B)
+	// non-secret value over minSecretValueBytes on re-sanitization.
+	eff := v
+	if bytes.HasSuffix(eff, ellipsisUTF8Bytes) {
+		eff = eff[:len(eff)-len(ellipsisUTF8Bytes)]
+	}
+	return len(eff) >= minSecretValueBytes
 }
 
 func jsonStringEnd(input []byte, start int) (int, bool) {
@@ -625,7 +691,7 @@ func detectAssignment(input []byte, name []byte, kind SecretKind, out *[]candida
 			}
 			end++
 		}
-		if end-val >= minSecretValueBytes {
+		if shouldRedactValue(input[val:end]) {
 			*out = append(*out, candidate{
 				start: val,
 				end:   end,
@@ -682,7 +748,7 @@ func detectBearer(input []byte, out *[]candidate) {
 		for end < len(input) && !isASCIIWhitespace(input[end]) && (quote == 0 || input[end] != quote) {
 			end++
 		}
-		if end-pos >= minSecretValueBytes {
+		if shouldRedactValue(input[pos:end]) {
 			*out = append(*out, candidate{
 				start: pos,
 				end:   end,
