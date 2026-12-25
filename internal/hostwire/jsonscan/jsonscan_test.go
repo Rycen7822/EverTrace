@@ -354,3 +354,149 @@ func TestScanTopLevelObjectStreamLargeSkipBoundariesAndCap(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeStringPrefixStrictValidation(t *testing.T) {
+	// Valid zero-cap cases: empty string is not truncated; non-empty (escaped or not) is truncated.
+	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`""`), 0); !ok || trunc || s != "" {
+		t.Fatalf(`DecodeStringPrefix("", 0) = (%q, %v, %v), want ("", false, true)`, s, trunc, ok)
+	}
+	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`"abc"`), 0); !ok || !trunc || s != "" {
+		t.Fatalf(`DecodeStringPrefix("abc", 0) = (%q, %v, %v), want ("", true, true)`, s, trunc, ok)
+	}
+	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`"\n\uD83D\uDE00"`), 0); !ok || !trunc || s != "" {
+		t.Fatalf(`DecodeStringPrefix escaped zero-cap = (%q, %v, %v), want ("", true, true)`, s, trunc, ok)
+	}
+
+	// Reject invalid UTF-8, unescaped control bytes, interior quotes, and malformed escapes
+	// regardless of whether maxDecoded is 0, smaller than the bad byte offset, or larger.
+	invalidInputs := [][]byte{
+		[]byte("\"hello\xffworld\""),
+		[]byte("\"a\x00b\""),
+		[]byte("\"a\x1fb\""),
+		[]byte("\"a\nb\""),
+		[]byte(`"foo"bar"`),
+		[]byte(`"foo\n"bar"`),
+		[]byte(`"foo\"bar""`),
+		[]byte(`"foo\"`),
+		[]byte(`"\qinvalid"`),
+		[]byte(`"abc\qdef"`),
+		[]byte(`"\uD800"`),
+		[]byte(`"\uDC00"`),
+		[]byte(`"\uD800\u0041"`),
+		[]byte(`"ok" `),
+	}
+	for _, raw := range invalidInputs {
+		for _, capBytes := range []int{0, 2, 16} {
+			if s, trunc, ok := jsonscan.DecodeStringPrefix(raw, capBytes); ok {
+				t.Errorf("DecodeStringPrefix(%q, %d) = (%q, %v, true), want ok=false", raw, capBytes, s, trunc)
+			}
+		}
+	}
+	if _, _, ok := jsonscan.DecodeStringPrefix([]byte(`"ok"`), -1); ok {
+		t.Fatal("DecodeStringPrefix with negative maxDecoded must fail")
+	}
+}
+
+func TestDecodeExactRejectsInvalidUTF8(t *testing.T) {
+	for _, rawObj := range [][]byte{
+		[]byte("{\"k\":\"bad\xffbyte\"}"),
+		[]byte("{\"bad\xffkey\":\"v\"}"),
+		[]byte("{\"k\":\"ok\"}\xff"),
+	} {
+		if _, err := jsonscan.DecodeExactJSONObject(rawObj); err == nil {
+			t.Errorf("DecodeExactJSONObject(%q) succeeded, want error", rawObj)
+		}
+		if _, err := jsonscan.DecodeUniqueJSONObject(rawObj); err == nil {
+			t.Errorf("DecodeUniqueJSONObject(%q) succeeded, want error", rawObj)
+		}
+	}
+
+	badStr := []byte("\"bad\xffbyte\"")
+	if s, ok := jsonscan.DecodeJSONStringExact(badStr); ok {
+		t.Fatalf("DecodeJSONStringExact(%q) = (%q, true), want false", badStr, s)
+	}
+	if opt, ok := jsonscan.DecodeJSONOptStringExact(badStr); ok {
+		t.Fatalf("DecodeJSONOptStringExact(%q) = (%v, true), want false", badStr, opt)
+	}
+	badSlice := []byte("[\"ok\",\"bad\xffbyte\"]")
+	if xs, ok := jsonscan.DecodeJSONStringSliceExact(badSlice); ok {
+		t.Fatalf("DecodeJSONStringSliceExact(%q) = (%#v, true), want false", badSlice, xs)
+	}
+
+	// Valid multi-byte UTF-8 still decodes cleanly.
+	validObj := []byte(`{"k":"ok中😀"}`)
+	fields, err := jsonscan.DecodeExactJSONObject(validObj)
+	if err != nil {
+		t.Fatalf("DecodeExactJSONObject(valid) failed: %v", err)
+	}
+	if s, ok := jsonscan.DecodeJSONStringExact(fields["k"]); !ok || s != "ok中😀" {
+		t.Fatalf("DecodeJSONStringExact(valid) = (%q, %v), want ok中😀", s, ok)
+	}
+}
+
+func TestSkipJSONValueBracketMatchingAndDepthBound(t *testing.T) {
+	// Mismatched brackets must fail and leave pos < len(data) so ScanTopLevelObject reports ScanMalformed.
+	for _, bad := range [][]byte{
+		[]byte(`[1,2}`),
+		[]byte(`{"a":1]`),
+		[]byte(`{[}]`),
+		[]byte(`[{"a":[1,2}}]`),
+	} {
+		pos := 0
+		if jsonscan.SkipJSONValue(bad, &pos) {
+			t.Errorf("SkipJSONValue(%q) succeeded, want false", bad)
+		}
+		if pos >= len(bad) {
+			t.Errorf("SkipJSONValue(%q) advanced pos=%d to EOF; want pos < %d for malformed mismatch", bad, pos, len(bad))
+		}
+	}
+
+	for _, malformedObj := range [][]byte{
+		[]byte(`{"x":[1,2},"hook_event_name":"PreToolUse"}`),
+		[]byte(`{"x":[1,2}`),
+		[]byte(`{"x":{[}]}`),
+	} {
+		outcome := jsonscan.ScanTopLevelObject(malformedObj, func(_ jsonscan.RawStr, b []byte, p *int) jsonscan.FieldStep {
+			return jsonscan.SkipFieldValue(b, p)
+		})
+		if outcome != jsonscan.ScanMalformed {
+			t.Errorf("ScanTopLevelObject(%q) = %v, want ScanMalformed", malformedObj, outcome)
+		}
+	}
+
+	// Brackets inside strings do not confuse the delimiter stack.
+	quotedBrackets := []byte(`{"a":"[not}mismatched]","b":[1,{"c":"{["}]}`)
+	pos := 0
+	if !jsonscan.SkipJSONValue(quotedBrackets, &pos) || pos != len(quotedBrackets) {
+		t.Fatalf("SkipJSONValue(quotedBrackets) = pos %d/%d, want full match", pos, len(quotedBrackets))
+	}
+
+	// Bounded max nesting depth: MaxNestingDepth succeeds, MaxNestingDepth+1 fails closed.
+	atLimit := []byte(strings.Repeat("[", jsonscan.MaxNestingDepth) + "1" + strings.Repeat("]", jsonscan.MaxNestingDepth))
+	pos = 0
+	if !jsonscan.SkipJSONValue(atLimit, &pos) || pos != len(atLimit) {
+		t.Fatalf("SkipJSONValue at MaxNestingDepth failed: pos=%d/%d", pos, len(atLimit))
+	}
+	overLimit := []byte(strings.Repeat("[", jsonscan.MaxNestingDepth+1) + "1" + strings.Repeat("]", jsonscan.MaxNestingDepth+1))
+	pos = 0
+	if jsonscan.SkipJSONValue(overLimit, &pos) {
+		t.Fatal("SkipJSONValue over MaxNestingDepth must fail")
+	}
+	if pos >= len(overLimit) {
+		t.Fatalf("SkipJSONValue over MaxNestingDepth advanced to EOF (%d/%d)", pos, len(overLimit))
+	}
+	overObj := append(append([]byte(`{"x":`), overLimit...), '}')
+	if outcome := jsonscan.ScanTopLevelObject(overObj, func(_ jsonscan.RawStr, b []byte, p *int) jsonscan.FieldStep {
+		return jsonscan.SkipFieldValue(b, p)
+	}); outcome != jsonscan.ScanMalformed {
+		t.Fatalf("ScanTopLevelObject over MaxNestingDepth = %v, want ScanMalformed", outcome)
+	}
+
+	// Truncated containers still advance to EOF so ScanTopLevelObject returns ScanStopped.
+	truncObj := []byte(`{"x":[1,2`)
+	if outcome := jsonscan.ScanTopLevelObject(truncObj, func(_ jsonscan.RawStr, b []byte, p *int) jsonscan.FieldStep {
+		return jsonscan.SkipFieldValue(b, p)
+	}); outcome != jsonscan.ScanStopped {
+		t.Fatalf("ScanTopLevelObject(truncated) = %v, want ScanStopped", outcome)
+	}
+}
