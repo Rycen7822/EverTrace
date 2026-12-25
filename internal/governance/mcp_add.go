@@ -1253,6 +1253,61 @@ type MCPOrganizeInput struct {
 	Reason           string  `json:"reason"`
 }
 
+type revMCPOrganizeAuditPayload struct {
+	ProposalID         string `json:"proposal_id"`
+	ProposalRevisionID string `json:"proposal_revision_id"`
+	Operation          string `json:"operation"`
+	Target             string `json:"target"`
+	ProposalStatus     string `json:"proposal_status,omitempty"`
+	Completeness       string `json:"completeness,omitempty"`
+	ItemScope          string `json:"item_scope,omitempty"`
+	ScopeLabel         string `json:"scope_label,omitempty"`
+	RequestDigest      string `json:"request_digest,omitempty"`
+}
+
+func revBuildMCPOrganizeOutcome(
+	scopeLabel, itemScope, proposalID, proposalRevID, target, operation, propStatus, auditID, completeness string,
+) (*MCPActionOutcome, error) {
+	if propStatus == "" {
+		propStatus = string(model.ProposalStatusPending)
+	}
+	if completeness == "" {
+		completeness = "proposal_only"
+	}
+	detailsBytes, err := codec.MarshalCanonical(struct {
+		Target    string `json:"target"`
+		Operation string `json:"operation"`
+		Status    string `json:"status"`
+	}{
+		Target:    target,
+		Operation: operation,
+		Status:    propStatus,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &MCPActionOutcome{
+		Status:       "ok",
+		Scope:        scopeLabel,
+		Freshness:    "current",
+		Completeness: completeness,
+		ProposalRef:  proposalID,
+		AuditRef:     auditID,
+		Warnings:     []string{"manual_review_required"},
+		Items: []MCPActionOutcomeItem{
+			{
+				Kind:              "revision_proposal",
+				ObjectRef:         proposalID,
+				ObjectRevisionRef: proposalRevID,
+				Scope:             itemScope,
+				Authority:         "agent_inferred",
+				ContentTrust:      model.ContentTrustAgentClaim,
+				Text:              string(detailsBytes),
+			},
+		},
+	}, nil
+}
+
 // MCPOrganize validates canonical v1 JSON input, rejects any of the 9 protected
 // governance keys anywhere in the patch tree (status="conflict"), and queues a
 // ManualRequired proposal (or enqueues core_automatic_v1 if FullAuto on Global Core).
@@ -1347,15 +1402,81 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 		return invalidOrg("invalid_patch"), nil
 	}
 
-	var out *MCPActionOutcome
-	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+	protectedReason := revProtectString(parsed.Reason, s.deviceKey)
+	var deprecatePatch string
+	if op == model.ProposalOpDeprecate && targetKind != model.ProposalTargetCoreMembership {
+		rawPatch, err := codec.MarshalCanonical(parsed.Patch)
+		if err != nil {
+			return nil, err
+		}
+		deprecatePatch = string(security.Protect(rawPatch, s.deviceKey).Protected)
+	}
+	reqDigest, err := revAuthoringRequestDigest(struct {
+		Action           string                    `json:"action"`
+		TaskID           *string                   `json:"task_id"`
+		RepositoryID     *string                   `json:"repository_id"`
+		WorktreeID       *string                   `json:"worktree_id"`
+		CwdOnly          bool                      `json:"cwd_only"`
+		Operation        string                    `json:"operation"`
+		Target           string                    `json:"target"`
+		TargetKind       string                    `json:"target_kind"`
+		TargetID         *model.ProposalTargetID   `json:"target_id"`
+		ExpectedRevision *string                   `json:"expected_revision"`
+		Reason           string                    `json:"reason"`
+		Payload          model.ProposalPayload     `json:"payload"`
+		DeprecatePatch   string                    `json:"deprecate_patch,omitempty"`
+		Refs             codec.NonNilSlice[string] `json:"refs"`
+	}{
+		Action:           "mcp_organize",
+		TaskID:           revOptIDStr(req.TaskID),
+		RepositoryID:     revOptIDStr(req.RepositoryID),
+		WorktreeID:       revOptIDStr(req.WorktreeID),
+		CwdOnly:          req.CwdOnly,
+		Operation:        string(op),
+		Target:           parsed.Target,
+		TargetKind:       string(targetKind),
+		TargetID:         targetID,
+		ExpectedRevision: revOptIDStr(baseRev),
+		Reason:           protectedReason,
+		Payload:          payload,
+		DeprecatePatch:   deprecatePatch,
+		Refs:             revNormalizeStrings(revProtectStrings(req.Refs, s.deviceKey)),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return s.revWithMCPActionTx(ctx, func(tx *store.Tx) (*MCPActionOutcome, error) {
 		denyOut, scopeErr := s.revValidateOrganizeAccessTx(ctx, tx, req, targetKind, targetID, payload, scopeLabel)
 		if scopeErr != nil {
-			return scopeErr
+			return nil, scopeErr
 		}
 		if denyOut != nil {
-			out = denyOut
-			return nil
+			return denyOut, nil
+		}
+
+		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		} else if ev != nil {
+			var saved revMCPOrganizeAuditPayload
+			if ev.Action == "mcp_organize" &&
+				codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved) == nil &&
+				saved.RequestDigest != "" && saved.RequestDigest == reqDigest {
+				replayScope := saved.ScopeLabel
+				if replayScope == "" {
+					replayScope = scopeLabel
+				}
+				replayed, rErr := revBuildMCPOrganizeOutcome(
+					replayScope, saved.ItemScope, saved.ProposalID,
+					saved.ProposalRevisionID, saved.Target, saved.Operation,
+					saved.ProposalStatus, ev.AuditID, saved.Completeness,
+				)
+				if rErr != nil {
+					return nil, rErr
+				}
+				return nil, &revMCPNoopRollback{out: replayed}
+			}
+			return revMCPErrorOutcome("conflict", scopeLabel, "idempotency_conflict"), nil
 		}
 
 		refs := req.Refs
@@ -1367,11 +1488,10 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 			}
 			coreSources, reason, cErr := s.revValidateCoreOrganizeTx(ctx, tx, req, *payload.CoreMembership, membershipPair)
 			if cErr != nil {
-				return cErr
+				return nil, cErr
 			}
 			if reason != "" {
-				out = invalidOrg(reason)
-				return nil
+				return invalidOrg(reason), nil
 			}
 			refs = coreSources
 		} else {
@@ -1393,21 +1513,20 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 		if subErr != nil {
 			var domErr *model.DomainError
 			if errors.As(subErr, &domErr) && domErr.Code == model.ErrorConflict {
-				out = revMCPErrorOutcome("conflict", scopeLabel, "proposal_conflict")
-				return nil
+				return revMCPErrorOutcome("conflict", scopeLabel, "proposal_conflict"), nil
 			}
-			out = invalidOrg("invalid_proposal")
-			return nil
+			return invalidOrg("invalid_proposal"), nil
 		}
 		if sub.Kind != SubmitOutcomeRevision || sub.Proposal == nil {
-			out = &MCPActionOutcome{
-				Status:       "ok",
-				Scope:        scopeLabel,
-				Freshness:    "current",
-				Completeness: "no_delta",
-				Warnings:     []string{"proposal_no_delta"},
+			return nil, &revMCPNoopRollback{
+				out: &MCPActionOutcome{
+					Status:       "ok",
+					Scope:        scopeLabel,
+					Freshness:    "current",
+					Completeness: "no_delta",
+					Warnings:     []string{"proposal_no_delta"},
+				},
 			}
-			return nil
 		}
 
 		nowUS := s.revNowUS()
@@ -1436,60 +1555,42 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 				BudgetJSON:        string(budgetBytes),
 				OccurredAtUS:      nowUS,
 			}); err != nil {
-				return err
+				return nil, err
 			}
-		}
-
-		auditID, _, err := revRecordAudit(tx, req.RequestID.String(), "mcp_client", "mcp_organize", string(targetKind), sub.Proposal.ProposalID.String(), nil, nowUS, map[string]any{
-			"proposal_id":          sub.Proposal.ProposalID.String(),
-			"proposal_revision_id": sub.Proposal.ProposalRevisionID.String(),
-			"operation":            string(op),
-			"target":               parsed.Target,
-		})
-		if err != nil {
-			return err
-		}
-
-		detailsBytes, err := codec.MarshalCanonical(struct {
-			Target    string `json:"target"`
-			Operation string `json:"operation"`
-			Status    string `json:"status"`
-		}{
-			Target:    parsed.Target,
-			Operation: string(op),
-			Status:    string(sub.Proposal.Status),
-		})
-		if err != nil {
-			return err
 		}
 
 		itemScope := ""
 		if req.TaskID != nil {
 			itemScope = req.TaskID.String()
 		}
-		out = &MCPActionOutcome{
-			Status:       "ok",
-			Scope:        scopeLabel,
-			Freshness:    "current",
-			Completeness: "proposal_only",
-			ProposalRef:  sub.Proposal.ProposalID.String(),
-			AuditRef:     auditID,
-			Warnings:     []string{"manual_review_required"},
-			Items: []MCPActionOutcomeItem{
-				{
-					Kind:              "revision_proposal",
-					ObjectRef:         sub.Proposal.ProposalID.String(),
-					ObjectRevisionRef: sub.Proposal.ProposalRevisionID.String(),
-					Scope:             itemScope,
-					Authority:         "agent_inferred",
-					ContentTrust:      model.ContentTrustAgentClaim,
-					Text:              string(detailsBytes),
-				},
-			},
+		completeness := "proposal_only"
+		propID := sub.Proposal.ProposalID.String()
+		propRevID := sub.Proposal.ProposalRevisionID.String()
+		propStatus := string(sub.Proposal.Status)
+		auditPayload := revMCPOrganizeAuditPayload{
+			ProposalID:         propID,
+			ProposalRevisionID: propRevID,
+			Operation:          string(op),
+			Target:             parsed.Target,
+			ProposalStatus:     propStatus,
+			Completeness:       completeness,
+			ItemScope:          itemScope,
+			ScopeLabel:         scopeLabel,
+			RequestDigest:      reqDigest,
 		}
-		return nil
+		auditID, _, err := revRecordAudit(
+			tx, req.RequestID.String(), "mcp_client", "mcp_organize",
+			string(targetKind), propID, nil, nowUS, auditPayload,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		return revBuildMCPOrganizeOutcome(
+			scopeLabel, itemScope, propID, propRevID,
+			parsed.Target, string(op), propStatus, auditID, completeness,
+		)
 	})
-	return out, err
 }
 
 func (s *ReviewService) revValidateCoreOrganizeTx(

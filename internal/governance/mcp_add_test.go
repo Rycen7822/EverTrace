@@ -1777,3 +1777,651 @@ func TestMCPOrganizeScopeIsolationAndProcedureBaseValidation(t *testing.T) {
 		t.Fatalf("expected 0 new proposals after rejected organize calls, delta=%d", afterProps-beforeProps)
 	}
 }
+
+func rejectPendingProposal(t *testing.T, env *revTestEnv, propRef string) {
+	t.Helper()
+	ctx := context.Background()
+	propID, err := model.ParseRevisionProposalID(propRef)
+	if err != nil {
+		t.Fatalf("ParseRevisionProposalID(%q): %v", propRef, err)
+	}
+	var propRevID model.RevisionID
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		p, _, err := revGetCurrentProposal(rx, propID)
+		if err != nil {
+			return err
+		}
+		propRevID = p.ProposalRevisionID
+		return nil
+	}); err != nil {
+		t.Fatalf("read proposal %s: %v", propID, err)
+	}
+	view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         propID,
+		ExpectedRevisionID: propRevID,
+	})
+	if err != nil || !view.WebDispositionAvailable {
+		t.Fatalf("ReadProposalReview(%s): view=%+v err=%v", propID, view, err)
+	}
+	disp, err := env.svc.DisposeProposal(ctx, DisposeProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   view.Frontier,
+		ProposalID:         propID,
+		ExpectedRevisionID: view.Proposal.ProposalRevisionID,
+		ExpectedDigest:     view.ConfirmationDigest,
+	})
+	if err != nil || disp.Status != ReviewStatusApplied {
+		t.Fatalf("DisposeProposal(%s): disp=%+v err=%v", propID, disp, err)
+	}
+}
+
+func assertSameMCPOutcome(t *testing.T, label string, got, want *MCPActionOutcome) {
+	t.Helper()
+	if got == nil || want == nil {
+		t.Fatalf("%s: nil outcome got=%v want=%v", label, got, want)
+	}
+	sameStrings := func(a, b []string) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+	sameItems := len(got.Items) == len(want.Items)
+	for i := 0; sameItems && i < len(got.Items); i++ {
+		if got.Items[i] != want.Items[i] {
+			sameItems = false
+		}
+	}
+	if got.Status != want.Status ||
+		got.Scope != want.Scope ||
+		got.Freshness != want.Freshness ||
+		got.Completeness != want.Completeness ||
+		got.ObservationRef != want.ObservationRef ||
+		got.ProposalRef != want.ProposalRef ||
+		got.AuditRef != want.AuditRef ||
+		!sameStrings(got.Warnings, want.Warnings) ||
+		!sameStrings(got.NextRefs, want.NextRefs) ||
+		!sameItems {
+		t.Fatalf("%s outcome mismatch:\n got=%+v\nwant=%+v", label, got, want)
+	}
+}
+
+func TestMCPOrganizeIdempotencyReplayAndMismatchConflict(t *testing.T) {
+	env := newRevTestEnv(t, WithReviewGlobalPromotion(config.GlobalPromotionConfig{
+		CoreMembership: config.PromotionFullAuto,
+	}))
+	ctx := context.Background()
+	obs1 := revTestObs(0xd1)
+	obs2 := revTestObs(0xd2)
+
+	type dbSnap struct {
+		proposals, jobs, audits int64
+		frontier                uint64
+	}
+	snapshot := func() dbSnap {
+		var s dbSnap
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			if s.proposals, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM proposals`); err != nil {
+				return err
+			}
+			if s.jobs, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM jobs`); err != nil {
+				return err
+			}
+			if s.audits, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM governance_audit_events`); err != nil {
+				return err
+			}
+			s.frontier, err = revGetFrontier(rx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	mustMarshal := func(in MCPOrganizeInput) string {
+		t.Helper()
+		raw, err := codec.MarshalCanonical(in)
+		if err != nil {
+			t.Fatalf("MarshalCanonical: %v", err)
+		}
+		return string(raw)
+	}
+
+	// 1. Exact identical MCPOrganize retry replays full outcome while open AND after accepted!
+	draft1 := env.atomDraft(model.AtomKindFact, env.repoScope(), "org-idem", "records", "Idempotent organize fact.", obs1)
+	orgInput1 := mustMarshal(MCPOrganizeInput{
+		V:      1,
+		Op:     "create",
+		Target: "new",
+		Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, draft1)},
+		Reason: "create idempotent fact",
+	})
+	req1 := MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		WorktreeID:   &env.wtID,
+		Refs:         []string{obs1.String()},
+		Input:        orgInput1,
+	}
+	first, err := env.svc.MCPOrganize(ctx, req1)
+	if err != nil || first.Status != "ok" || first.Completeness != "proposal_only" ||
+		first.ProposalRef == "" || first.AuditRef == "" || len(first.Items) != 1 {
+		t.Fatalf("first MCPOrganize failed: %+v err=%v", first, err)
+	}
+	afterFirst := snapshot()
+
+	replayOpen, err := env.svc.MCPOrganize(ctx, req1)
+	if err != nil {
+		t.Fatalf("identical open MCPOrganize retry returned error: %v", err)
+	}
+	assertSameMCPOutcome(t, "open retry", replayOpen, first)
+	if afterReplay := snapshot(); afterReplay != afterFirst {
+		t.Fatalf("open MCPOrganize retry mutated DB or seq_counter: before=%+v after=%+v", afterFirst, afterReplay)
+	}
+
+	// Accept the proposal, then verify exact identical retry STILL replays without error or seq_counter bump!
+	acceptPendingProposal(t, env, first.ProposalRef)
+	afterAccept := snapshot()
+	replayAccepted, err := env.svc.MCPOrganize(ctx, req1)
+	if err != nil {
+		t.Fatalf("identical post-accept MCPOrganize retry returned error: %v", err)
+	}
+	assertSameMCPOutcome(t, "post-accept retry", replayAccepted, first)
+	if afterReplay := snapshot(); afterReplay != afterAccept {
+		t.Fatalf("post-accept MCPOrganize retry mutated DB or seq_counter: before=%+v after=%+v", afterAccept, afterReplay)
+	}
+
+	// 2. Exact identical retry AFTER proposal is rejected ALSO replays cleanly without error or seq_counter bump!
+	draftRej := env.atomDraft(model.AtomKindFact, env.repoScope(), "org-rej", "records", "Rejected organize fact.", obs1)
+	reqRej := MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs1.String()},
+		Input: mustMarshal(MCPOrganizeInput{
+			V:      1,
+			Op:     "create",
+			Target: "new",
+			Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, draftRej)},
+			Reason: "create rejected fact",
+		}),
+	}
+	firstRej, err := env.svc.MCPOrganize(ctx, reqRej)
+	if err != nil || firstRej.Status != "ok" || firstRej.ProposalRef == "" {
+		t.Fatalf("rejected-case seed MCPOrganize failed: %+v err=%v", firstRej, err)
+	}
+	rejectPendingProposal(t, env, firstRej.ProposalRef)
+	afterReject := snapshot()
+	replayRejected, err := env.svc.MCPOrganize(ctx, reqRej)
+	if err != nil {
+		t.Fatalf("identical post-reject MCPOrganize retry returned error: %v", err)
+	}
+	assertSameMCPOutcome(t, "post-reject retry", replayRejected, firstRej)
+	if afterReplay := snapshot(); afterReplay != afterReject {
+		t.Fatalf("post-reject MCPOrganize retry mutated DB or seq_counter: before=%+v after=%+v", afterReject, afterReplay)
+	}
+
+	// 3. Reused request_id with mismatched payload/reason/refs/anchor returns structured conflict (NO raw ErrConflict)!
+	mismatchDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "org-idem", "records", "Different fact text.", obs1)
+	mismatches := []struct {
+		name string
+		req  MCPOrganizeRequest
+	}{
+		{
+			name: "different_draft_text",
+			req: MCPOrganizeRequest{
+				RequestID:    req1.RequestID,
+				TaskID:       &env.taskID,
+				RepositoryID: &env.repoID,
+				WorktreeID:   &env.wtID,
+				Refs:         []string{obs1.String()},
+				Input: mustMarshal(MCPOrganizeInput{
+					V:      1,
+					Op:     "create",
+					Target: "new",
+					Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, mismatchDraft)},
+					Reason: "create idempotent fact",
+				}),
+			},
+		},
+		{
+			name: "different_reason",
+			req: MCPOrganizeRequest{
+				RequestID:    req1.RequestID,
+				TaskID:       &env.taskID,
+				RepositoryID: &env.repoID,
+				WorktreeID:   &env.wtID,
+				Refs:         []string{obs1.String()},
+				Input: mustMarshal(MCPOrganizeInput{
+					V:      1,
+					Op:     "create",
+					Target: "new",
+					Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, draft1)},
+					Reason: "altered reason reusing same request_id",
+				}),
+			},
+		},
+		{
+			name: "different_refs",
+			req: MCPOrganizeRequest{
+				RequestID:    req1.RequestID,
+				TaskID:       &env.taskID,
+				RepositoryID: &env.repoID,
+				WorktreeID:   &env.wtID,
+				Refs:         []string{obs1.String(), obs2.String()},
+				Input:        orgInput1,
+			},
+		},
+		{
+			name: "different_task_id",
+			req: MCPOrganizeRequest{
+				RequestID:    req1.RequestID,
+				TaskID:       nil,
+				RepositoryID: &env.repoID,
+				WorktreeID:   &env.wtID,
+				Refs:         []string{obs1.String()},
+				Input:        orgInput1,
+			},
+		},
+		{
+			name: "different_cwd_only",
+			req: MCPOrganizeRequest{
+				RequestID:    req1.RequestID,
+				TaskID:       &env.taskID,
+				RepositoryID: &env.repoID,
+				WorktreeID:   &env.wtID,
+				CwdOnly:      true,
+				Refs:         []string{obs1.String()},
+				Input:        orgInput1,
+			},
+		},
+	}
+	beforeMismatch := snapshot()
+	for _, tc := range mismatches {
+		got, err := env.svc.MCPOrganize(ctx, tc.req)
+		if err != nil {
+			t.Fatalf("mismatch %s returned raw error: %v", tc.name, err)
+		}
+		if got.Status != "conflict" || len(got.Warnings) == 0 || got.Warnings[0] != "idempotency_conflict" {
+			t.Fatalf("mismatch %s expected conflict(idempotency_conflict), got %+v", tc.name, got)
+		}
+		if after := snapshot(); after != beforeMismatch {
+			t.Fatalf("mismatch %s mutated DB or seq_counter: before=%+v after=%+v", tc.name, beforeMismatch, after)
+		}
+	}
+
+	// 4. Cross-action reuse (MCPAdd -> MCPOrganize) returns structured conflict(idempotency_conflict), zero seq_counter bump!
+	addReqID := model.NewRequestID()
+	addOut, err := env.svc.MCPAdd(ctx, MCPAddRequest{
+		RequestID:    addReqID,
+		RepositoryID: &env.repoID,
+		Input:        "Decision: occupy addReqID for cross-action organize check.",
+	})
+	if err != nil || addOut.Status != "ok" {
+		t.Fatalf("seed MCPAdd failed: %+v err=%v", addOut, err)
+	}
+	afterAdd := snapshot()
+	crossOut, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    addReqID,
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		WorktreeID:   &env.wtID,
+		Refs:         []string{obs1.String()},
+		Input:        orgInput1,
+	})
+	if err != nil {
+		t.Fatalf("cross-action MCPAdd->MCPOrganize returned raw error: %v", err)
+	}
+	if crossOut.Status != "conflict" || len(crossOut.Warnings) == 0 || crossOut.Warnings[0] != "idempotency_conflict" {
+		t.Fatalf("cross-action expected conflict(idempotency_conflict), got %+v", crossOut)
+	}
+	if after := snapshot(); after != afterAdd {
+		t.Fatalf("cross-action conflict mutated DB or seq_counter: before=%+v after=%+v", afterAdd, after)
+	}
+
+	// 5. Deprecate retry after acceptance replays cleanly; mismatched deprecate patch returns conflict!
+	depTarget, _ := env.submitAndAcceptAtom(
+		env.atomDraft(model.AtomKindFact, env.repoScope(), "dep-idem", "records", "Deprecatable fact.", obs1),
+	)
+	depRev := depTarget.RevisionID.String()
+	depReq := MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs1.String()},
+		Input: mustMarshal(MCPOrganizeInput{
+			V:                1,
+			Op:               "deprecate",
+			Target:           depTarget.AtomID.String(),
+			ExpectedRevision: &depRev,
+			Patch:            map[string]any{},
+			Reason:           "retire obsolete fact",
+		}),
+	}
+	firstDep, err := env.svc.MCPOrganize(ctx, depReq)
+	if err != nil || firstDep.Status != "ok" || firstDep.ProposalRef == "" {
+		t.Fatalf("deprecate MCPOrganize failed: %+v err=%v", firstDep, err)
+	}
+	acceptPendingProposal(t, env, firstDep.ProposalRef)
+	afterDepAcc := snapshot()
+	replayDep, err := env.svc.MCPOrganize(ctx, depReq)
+	if err != nil {
+		t.Fatalf("post-accept deprecate retry returned error: %v", err)
+	}
+	assertSameMCPOutcome(t, "post-accept deprecate retry", replayDep, firstDep)
+	if after := snapshot(); after != afterDepAcc {
+		t.Fatalf("post-accept deprecate retry mutated DB or seq_counter: before=%+v after=%+v", afterDepAcc, after)
+	}
+	depMismatch := depReq
+	depMismatch.Input = mustMarshal(MCPOrganizeInput{
+		V:                1,
+		Op:               "deprecate",
+		Target:           depTarget.AtomID.String(),
+		ExpectedRevision: &depRev,
+		Patch:            map[string]any{"extra": "changed"},
+		Reason:           "retire obsolete fact",
+	})
+	depConf, err := env.svc.MCPOrganize(ctx, depMismatch)
+	if err != nil || depConf.Status != "conflict" || len(depConf.Warnings) == 0 || depConf.Warnings[0] != "idempotency_conflict" {
+		t.Fatalf("expected conflict on mismatched deprecate patch, got %+v err=%v", depConf, err)
+	}
+	if after := snapshot(); after != afterDepAcc {
+		t.Fatalf("deprecate mismatch mutated DB or seq_counter: before=%+v after=%+v", afterDepAcc, after)
+	}
+
+	// 6. Global Core nomination (PromotionFullAuto) replays cleanly while open AND after accepted (zero duplicate jobs)!
+	supportAtom, _ := env.submitAndAcceptAtom(
+		env.atomDraft(model.AtomKindFact, env.repoScope(), "core-support", "records", "Active support fact.", obs1),
+	)
+	globalDraft := env.atomDraft(model.AtomKindConstraint, model.GlobalScope(), "core-idem", "forbids", "Never commit tokens.", obs1)
+	globalDraft.SupportsRevisionRefs = []model.RevisionID{supportAtom.RevisionID}
+	globalAtom, _ := env.submitAndAcceptAtom(globalDraft)
+	coreReq := MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{globalAtom.SourceObservationRefs[0].String()},
+		Input: mustMarshal(MCPOrganizeInput{
+			V:      1,
+			Op:     "create",
+			Target: "new",
+			Patch: map[string]any{
+				"action":           "create",
+				"atom_revision_id": globalAtom.RevisionID.String(),
+				"scope_identity":   map[string]any{"kind": "global"},
+			},
+			Reason: "nominate global core constraint",
+		}),
+	}
+	firstCore, err := env.svc.MCPOrganize(ctx, coreReq)
+	if err != nil || firstCore.Status != "ok" || firstCore.ProposalRef == "" {
+		t.Fatalf("core MCPOrganize failed: %+v err=%v", firstCore, err)
+	}
+	afterCore := snapshot()
+	replayCoreOpen, err := env.svc.MCPOrganize(ctx, coreReq)
+	if err != nil {
+		t.Fatalf("open core retry returned error: %v", err)
+	}
+	assertSameMCPOutcome(t, "open core retry", replayCoreOpen, firstCore)
+	if after := snapshot(); after != afterCore {
+		t.Fatalf("open core retry mutated DB or seq_counter: before=%+v after=%+v", afterCore, after)
+	}
+	acceptPendingProposal(t, env, firstCore.ProposalRef)
+	afterCoreAcc := snapshot()
+	replayCoreAcc, err := env.svc.MCPOrganize(ctx, coreReq)
+	if err != nil {
+		t.Fatalf("post-accept core retry returned error: %v", err)
+	}
+	assertSameMCPOutcome(t, "post-accept core retry", replayCoreAcc, firstCore)
+	if after := snapshot(); after != afterCoreAcc {
+		t.Fatalf("post-accept core retry mutated DB or seq_counter: before=%+v after=%+v", afterCoreAcc, after)
+	}
+}
+
+func TestMCPOrganizeDeniedInvalidAndNoDeltaDoNotBumpSeqCounter(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0xd9)
+
+	repoOther := model.NewRepositoryID()
+	repoDisabled := model.NewRepositoryID()
+	repoRevoked := model.NewRepositoryID()
+	repoPurged := model.NewRepositoryID()
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		nowUS := env.clock.Add(100)
+		for i, r := range []struct {
+			id       model.RepositoryID
+			disabled bool
+			revoked  bool
+			path     string
+		}{
+			{repoOther, false, false, "/tmp/evertrace-org-other"},
+			{repoDisabled, true, false, "/tmp/evertrace-org-disabled"},
+			{repoRevoked, false, true, "/tmp/evertrace-org-revoked"},
+			{repoPurged, false, false, "/tmp/evertrace-org-purged"},
+		} {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID:       r.id.String(),
+				RepositoryRevision: 1,
+				ObjectFormat:       "sha1",
+				CommonDirDev:       1,
+				CommonDirIno:       int64(200 + i),
+				CurrentPath:        r.path,
+				UserDisabled:       r.disabled,
+				TrustRevoked:       r.revoked,
+				RecordedAtUS:       nowUS,
+				PayloadJSON:        `{}`,
+			}); err != nil {
+				return err
+			}
+		}
+		return opsExecSQL(tx.Conn(), `
+			INSERT INTO scope_purges (
+				repository_id, repository_revision, stage, confirmation_frontier,
+				deletion_generation, next_ordinal, purge_job_id, terminal_audit_ref,
+				recorded_at_us, updated_seq, payload_json
+			) VALUES (?, 1, 'purged', ?, 1, 0, ?, NULL, ?, ?, '{}')
+		`, repoPurged.String(), tx.Seq(), model.NewJobID().String(), nowUS, tx.Seq())
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed one open proposal to test duplicate no_delta rollback with a fresh request_id.
+	openDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "open-dup", "records", "Open duplicate target.", obs)
+	openInputBytes, err := codec.MarshalCanonical(MCPOrganizeInput{
+		V:      1,
+		Op:     "create",
+		Target: "new",
+		Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, openDraft)},
+		Reason: "seed open proposal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOut, err := env.svc.MCPOrganize(ctx, MCPOrganizeRequest{
+		RequestID:    model.NewRequestID(),
+		TaskID:       &env.taskID,
+		RepositoryID: &env.repoID,
+		Refs:         []string{obs.String()},
+		Input:        string(openInputBytes),
+	})
+	if err != nil || seedOut.Status != "ok" || seedOut.ProposalRef == "" {
+		t.Fatalf("seed open proposal failed: %+v err=%v", seedOut, err)
+	}
+
+	readFrontier := func() uint64 {
+		var f uint64
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			f, err = revGetFrontier(rx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	mustMarshal := func(in MCPOrganizeInput) string {
+		t.Helper()
+		raw, err := codec.MarshalCanonical(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	baseline := readFrontier()
+
+	otherDraft := env.atomDraft(model.AtomKindFact, model.RepositoryScope(repoOther), "x", "records", "Cross-repo fact.", obs)
+	disabledDraft := env.atomDraft(model.AtomKindFact, model.RepositoryScope(repoDisabled), "x", "records", "Disabled repo fact.", obs)
+	revokedDraft := env.atomDraft(model.AtomKindFact, model.RepositoryScope(repoRevoked), "x", "records", "Revoked repo fact.", obs)
+	purgedDraft := env.atomDraft(model.AtomKindFact, model.RepositoryScope(repoPurged), "x", "records", "Purged repo fact.", obs)
+	fakeAtomID := model.NewAtomID().String()
+	fakeRev := model.NewRevisionID().String()
+
+	cases := []struct {
+		name             string
+		req              MCPOrganizeRequest
+		wantStatus       string
+		wantCompleteness string
+	}{
+		{
+			name: "denied_disabled_repo",
+			req: MCPOrganizeRequest{
+				RequestID:    model.NewRequestID(),
+				RepositoryID: &repoDisabled,
+				Refs:         []string{obs.String()},
+				Input: mustMarshal(MCPOrganizeInput{
+					V: 1, Op: "create", Target: "new",
+					Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, disabledDraft)},
+					Reason: "disabled repo call",
+				}),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "denied_revoked_repo",
+			req: MCPOrganizeRequest{
+				RequestID:    model.NewRequestID(),
+				RepositoryID: &repoRevoked,
+				Refs:         []string{obs.String()},
+				Input: mustMarshal(MCPOrganizeInput{
+					V: 1, Op: "create", Target: "new",
+					Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, revokedDraft)},
+					Reason: "revoked repo call",
+				}),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "denied_purged_repo",
+			req: MCPOrganizeRequest{
+				RequestID:    model.NewRequestID(),
+				RepositoryID: &repoPurged,
+				Refs:         []string{obs.String()},
+				Input: mustMarshal(MCPOrganizeInput{
+					V: 1, Op: "create", Target: "new",
+					Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, purgedDraft)},
+					Reason: "purged repo call",
+				}),
+			},
+			wantStatus: "untrusted",
+		},
+		{
+			name: "denied_cross_repo",
+			req: MCPOrganizeRequest{
+				RequestID:    model.NewRequestID(),
+				TaskID:       &env.taskID,
+				RepositoryID: &env.repoID,
+				Refs:         []string{obs.String()},
+				Input: mustMarshal(MCPOrganizeInput{
+					V: 1, Op: "create", Target: "new",
+					Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, otherDraft)},
+					Reason: "cross-repo call",
+				}),
+			},
+			wantStatus: "scope_unresolved",
+		},
+		{
+			name: "invalid_pre_tx_noncanonical",
+			req: MCPOrganizeRequest{
+				RequestID:    model.NewRequestID(),
+				TaskID:       &env.taskID,
+				RepositoryID: &env.repoID,
+				Refs:         []string{obs.String()},
+				Input:        `{ "v": 1, "op": "create", "target": "new", "expected_revision": null, "patch": {}, "reason": "spaces" }`,
+			},
+			wantStatus: "invalid_input",
+		},
+		{
+			name: "invalid_in_tx_core_unavailable",
+			req: MCPOrganizeRequest{
+				RequestID:    model.NewRequestID(),
+				TaskID:       &env.taskID,
+				RepositoryID: &env.repoID,
+				CwdOnly:      true,
+				Refs:         []string{obs.String()},
+				Input: mustMarshal(MCPOrganizeInput{
+					V: 1, Op: "create", Target: "new",
+					Patch: map[string]any{
+						"action":           "create",
+						"atom_revision_id": fakeRev,
+						"scope_identity":   map[string]any{"kind": "global"},
+					},
+					Reason: "cwd_only core nomination rejected in tx",
+				}),
+			},
+			wantStatus: "invalid_input",
+		},
+		{
+			name: "conflict_in_tx_missing_target",
+			req: MCPOrganizeRequest{
+				RequestID:    model.NewRequestID(),
+				TaskID:       &env.taskID,
+				RepositoryID: &env.repoID,
+				Refs:         []string{obs.String()},
+				Input: mustMarshal(MCPOrganizeInput{
+					V: 1, Op: "deprecate", Target: fakeAtomID, ExpectedRevision: &fakeRev,
+					Patch:  map[string]any{},
+					Reason: "deprecate missing atom",
+				}),
+			},
+			wantStatus: "conflict",
+		},
+		{
+			name: "no_delta_duplicate_new_request_id",
+			req: MCPOrganizeRequest{
+				RequestID:    model.NewRequestID(),
+				TaskID:       &env.taskID,
+				RepositoryID: &env.repoID,
+				Refs:         []string{obs.String()},
+				Input:        string(openInputBytes),
+			},
+			wantStatus:       "ok",
+			wantCompleteness: "no_delta",
+		},
+	}
+
+	for _, tc := range cases {
+		out, err := env.svc.MCPOrganize(ctx, tc.req)
+		if err != nil {
+			t.Fatalf("%s returned unexpected error: %v", tc.name, err)
+		}
+		if out.Status != tc.wantStatus {
+			t.Fatalf("%s: status=%q, want %q (out=%+v)", tc.name, out.Status, tc.wantStatus, out)
+		}
+		if tc.wantCompleteness != "" && out.Completeness != tc.wantCompleteness {
+			t.Fatalf("%s: completeness=%q, want %q (out=%+v)", tc.name, out.Completeness, tc.wantCompleteness, out)
+		}
+		if after := readFrontier(); after != baseline {
+			t.Fatalf("%s bumped store_meta.seq_counter: before=%d after=%d", tc.name, baseline, after)
+		}
+	}
+}
