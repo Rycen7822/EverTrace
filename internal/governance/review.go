@@ -467,6 +467,13 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 					}
 				}
 			}
+			if mergeOK && pl.Draft != nil && pl.Draft.Scope.Kind == model.ScopeGlobal {
+				supOK, err := revGlobalAtomSupportsCurrent(r, pl.Draft.SupportsRevisionRefs, s.revNowUS())
+				if err != nil {
+					return nil, err
+				}
+				mergeOK = supOK
+			}
 			out.MergeAndAcceptEligible = mergeOK
 			canAccept = mergeOK
 		}
@@ -476,11 +483,18 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 		switch pl.Operation {
 		case model.ProposalOpCreate, model.ProposalOpReplace:
 			out.PlainAcceptEligible = open
-			canAccept = open && baseCurrent
-			if pl.Operation == model.ProposalOpReplace && out.BaseProcedure != nil && pl.Draft != nil &&
-				pl.Draft.Scope.Kind == model.ScopeGlobal &&
-				!slices.Equal(out.BaseProcedure.Draft.SupportRevisionRefs, pl.Draft.SupportRevisionRefs) {
-				out.WebSupportRepair = canAccept
+			if pl.Draft != nil && pl.Draft.Scope.Kind == model.ScopeGlobal {
+				supOK, err := revGlobalAtomSupportsCurrent(r, pl.Draft.SupportRevisionRefs, s.revNowUS())
+				if err != nil {
+					return nil, err
+				}
+				canAccept = open && baseCurrent && supOK
+				if pl.Operation == model.ProposalOpReplace && out.BaseProcedure != nil &&
+					!slices.Equal(out.BaseProcedure.Draft.SupportRevisionRefs, pl.Draft.SupportRevisionRefs) {
+					out.WebSupportRepair = canAccept
+				}
+			} else {
+				canAccept = open && baseCurrent
 			}
 		case model.ProposalOpDeprecate:
 			out.IsProcedureDeprecateNoDraft = true
@@ -509,6 +523,13 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 						break
 					}
 				}
+			}
+			if mergeOK && pl.Draft != nil && pl.Draft.Scope.Kind == model.ScopeGlobal {
+				supOK, err := revGlobalAtomSupportsCurrent(r, pl.Draft.SupportRevisionRefs, s.revNowUS())
+				if err != nil {
+					return nil, err
+				}
+				mergeOK = supOK
 			}
 			out.MergeAndAcceptEligible = mergeOK
 			canAccept = mergeOK
@@ -936,38 +957,30 @@ func (s *ReviewService) revRunProposalReviewTx(
 			s.revBeforeCommitHook(attempt)
 		}
 
-		var result *ReviewActionResult
-		txErr := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		result, txErr := s.revWithActionTx(ctx, func(tx *store.Tx) (*ReviewActionResult, error) {
 			if existing, err := revFindAuditByRequestID(tx, reqID.String()); err == nil && existing != nil {
 				if res, ok := matchReplay(*existing); ok {
-					result = res
-				} else {
-					result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
+					return nil, &revNoopRollback{res: res}
 				}
-				return nil
+				return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}}
 			}
 
 			preTxFrontier := uint64(tx.Seq() - 1)
 			curProp, curSeq, err := revGetCurrentProposal(tx, query.ProposalID)
 			if err != nil || curProp.ProposalRevisionID != query.ExpectedRevisionID || !curProp.Status.IsOpen() {
-				result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-				return nil
+				return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}
 			}
 			if preTxFrontier != readFrontier {
 				if query.ExpectedFrontier > 0 && (query.ExpectedFrontier < uint64(curSeq) || query.ExpectedFrontier > preTxFrontier) {
-					result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-					return nil
+					return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}
 				}
 				if attempt+1 < MaxFrontierRetries {
-					return errRevRetryFrontier
+					return nil, errRevRetryFrontier
 				}
-				result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-				return nil
+				return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}
 			}
 
-			var errExec error
-			result, errExec = commitFn(tx, *curProp)
-			return errExec
+			return commitFn(tx, *curProp)
 		})
 		if errors.Is(txErr, errRevRetryFrontier) {
 			continue
@@ -1149,14 +1162,14 @@ func (s *ReviewService) revExecuteAcceptTx(
 		actionName = "core_accept"
 	}
 
-	// Edit-and-Accept: atomically supersede original -> create user-authored edited proposal -> accept edited proposal!
+	// Edit-and-Accept: prepare original supersede + user-authored edited proposal in memory first
+	// and defer persisting them until all target preconditions succeed.
+	var editedOrigSup *model.RevisionProposal
+	var editedNewProp *model.RevisionProposal
 	if editedAtom != nil || editedProc != nil {
 		actionName = "edit_accept"
 		sup, err := revStatusSuccessor(original, model.ProposalStatusSuperseded, nil, revStrPtr("human_edit_superseded"), nowUS)
 		if err != nil {
-			return nil, err
-		}
-		if err := revUpsertProposalModel(tx, sup, true, nowUS); err != nil {
 			return nil, err
 		}
 
@@ -1201,11 +1214,24 @@ func (s *ReviewService) revExecuteAcceptTx(
 		if err := editedProp.Validate(); err != nil {
 			return nil, err
 		}
-		if err := revUpsertProposalModel(tx, editedProp, true, nowUS); err != nil {
-			return nil, err
-		}
+		editedOrigSup = &sup
+		editedNewProp = &editedProp
 		targetProposal = editedProp
 		handledProposals[editedProp.ProposalID] = struct{}{}
+	}
+
+	writeEditProposals := func() error {
+		if editedOrigSup != nil {
+			if err := revUpsertProposalModel(tx, *editedOrigSup, true, nowUS); err != nil {
+				return err
+			}
+		}
+		if editedNewProp != nil {
+			if err := revUpsertProposalModel(tx, *editedNewProp, true, nowUS); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	changedTargets := make(map[model.RevisionID]model.ProposalTargetID)
@@ -1240,6 +1266,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 		}
 
 		var atom model.Atom
+		var supMergedAtoms []model.Atom
 		if pl.Operation == model.ProposalOpDeprecate {
 			if baseAtom == nil || baseAtom.LifecycleStatus != model.AtomLifecycleActive {
 				return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
@@ -1260,7 +1287,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 				if err != nil {
 					return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
 				}
-				// Supersede non-base merged atoms so they are no longer active duplicates.
+				// Prepare superseded successors for non-base merged atoms in memory before writing.
 				for _, ma := range mergedAtoms {
 					if ma.AtomID == baseAtom.AtomID {
 						continue
@@ -1280,9 +1307,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 					if err := ma.ValidateSuccessor(supAtom); err != nil {
 						return nil, err
 					}
-					if err := revUpsertAtomModel(tx, supAtom, nil); err != nil {
-						return nil, err
-					}
+					supMergedAtoms = append(supMergedAtoms, supAtom)
 					changedTargets[ma.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: ma.AtomID}
 					supportSeeds[ma.RevisionID] = struct{}{}
 				}
@@ -1374,6 +1399,14 @@ func (s *ReviewService) revExecuteAcceptTx(
 			valid := string(SupportStateValid)
 			atomSupState = &valid
 		}
+		if err := writeEditProposals(); err != nil {
+			return nil, err
+		}
+		for _, supAtom := range supMergedAtoms {
+			if err := revUpsertAtomModel(tx, supAtom, nil); err != nil {
+				return nil, err
+			}
+		}
 		if err := revUpsertAtomModel(tx, atom, atomSupState); err != nil {
 			return nil, err
 		}
@@ -1431,6 +1464,9 @@ func (s *ReviewService) revExecuteAcceptTx(
 			depScope := ceilingScope
 			intent.DeprecatedProcedureScope = &depScope
 
+			if err := writeEditProposals(); err != nil {
+				return nil, err
+			}
 			fromS := baseProc.PublicationState
 			evRefs := append(slices.Clone(targetProposal.EvidenceRefs), acceptedRevID.String(), obsID.String())
 			if _, err := revTransitionProcedureTx(tx, baseProc.Revision, &fromS, model.ProcedureSuperseded, model.ProcReasonManual, nil, baseProc.SupportState, evRefs, nowUS); err != nil {
@@ -1454,14 +1490,6 @@ func (s *ReviewService) revExecuteAcceptTx(
 				toSupersede = mergedProcs
 			} else if baseProc != nil {
 				toSupersede = []revProcedureWithState{*baseProc}
-			}
-			replaceRefs := []string{acceptedRevID.String(), obsID.String()}
-			for _, sp := range toSupersede {
-				fromS := sp.PublicationState
-				if _, err := revTransitionProcedureTx(tx, sp.Revision, &fromS, model.ProcedureSuperseded, model.ProcReasonReplaced, nil, sp.SupportState, replaceRefs, nowUS); err != nil {
-					return nil, err
-				}
-				supersededProcs[sp.Revision.RevisionID] = struct{}{}
 			}
 
 			draft := *pl.Draft
@@ -1510,6 +1538,21 @@ func (s *ReviewService) revExecuteAcceptTx(
 				}
 				v := string(SupportStateValid)
 				supState = &v
+			}
+
+			if err := writeEditProposals(); err != nil {
+				return nil, err
+			}
+			replaceRefs := []string{acceptedRevID.String(), obsID.String()}
+			for _, sp := range toSupersede {
+				fromS := sp.PublicationState
+				if _, err := revTransitionProcedureTx(
+					tx, sp.Revision, &fromS, model.ProcedureSuperseded,
+					model.ProcReasonReplaced, nil, sp.SupportState, replaceRefs, nowUS,
+				); err != nil {
+					return nil, err
+				}
+				supersededProcs[sp.Revision.RevisionID] = struct{}{}
 			}
 			if _, err := revTransitionProcedureTx(tx, newRev, nil, model.ProcedureActiveProbationary, model.ProcReasonAccepted, nil, supState, replaceRefs, createdAt); err != nil {
 				return nil, err
@@ -2012,7 +2055,8 @@ func (e *revNoopRollback) Error() string { return "governance: review noop rollb
 
 // revWithActionTx executes fn inside a serialized write transaction and rolls back
 // without advancing store_meta.seq_counter whenever fn returns a *revNoopRollback
-// (idempotent replay, optimistic conflict, unavailable, or no_delta).
+// OR any non-applied ReviewActionResult (idempotent replay, optimistic conflict,
+// unavailable, or no_delta), making partial commits structurally impossible.
 func (s *ReviewService) revWithActionTx(
 	ctx context.Context,
 	fn func(tx *store.Tx) (*ReviewActionResult, error),
@@ -2022,6 +2066,9 @@ func (s *ReviewService) revWithActionTx(
 		out, err := fn(tx)
 		if err != nil {
 			return err
+		}
+		if out == nil || out.Status != ReviewStatusApplied {
+			return &revNoopRollback{res: out}
 		}
 		res = out
 		return nil

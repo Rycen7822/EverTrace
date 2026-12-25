@@ -11,6 +11,7 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 func TestReadInboxOrderingAndFailedJob(t *testing.T) {
@@ -2125,4 +2126,528 @@ func TestNegativeReviewRevisionAndSuspendOptimisticConcurrency(t *testing.T) {
 	if err != nil || badReplayReview.Status != ReviewStatusConflict || badReplayReview.Reason != "idempotency_conflict" {
 		t.Fatalf("expected idempotency_conflict on mismatched review decision replay, got %+v err=%v", badReplayReview, err)
 	}
+}
+
+func TestAcceptProposalConflictRollsBackCleanlyAndChecksGlobalProcedureSupport(t *testing.T) {
+	ctx := context.Background()
+
+	type rowSnapshot struct {
+		frontier  uint64
+		atoms     int64
+		procs     int64
+		procEvs   int64
+		proposals int64
+		audits    int64
+	}
+	snapshot := func(t *testing.T, st *store.Store) rowSnapshot {
+		t.Helper()
+		var s rowSnapshot
+		count := func(rx *store.ReadTx, table string) int64 {
+			n, err := govQueryRow(rx.Conn(), `SELECT COUNT(*) FROM `+table, func(stmt *sqlite3.Stmt) (int64, error) {
+				return stmt.ColumnInt64(0), nil
+			})
+			if err != nil {
+				t.Fatalf("count %s: %v", table, err)
+			}
+			return n
+		}
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			f, err := revGetFrontier(rx)
+			if err != nil {
+				return err
+			}
+			s.frontier = f
+			s.atoms = count(rx, "atoms")
+			s.procs = count(rx, "procedures")
+			s.procEvs = count(rx, "procedure_state_events")
+			s.proposals = count(rx, "proposals")
+			s.audits = count(rx, "governance_audit_events")
+			return nil
+		}); err != nil {
+			t.Fatalf("snapshot: %v", err)
+		}
+		return s
+	}
+
+	assertUnchanged := func(t *testing.T, label string, before, after rowSnapshot) {
+		t.Helper()
+		if before != after {
+			t.Fatalf("%s: expected 100%% rollback (no row or frontier drift), before=%+v after=%+v", label, before, after)
+		}
+	}
+
+	t.Run("global_procedure_replace_support_check_and_conflict_rollback", func(t *testing.T) {
+		env := newRevTestEnv(t)
+		obs := revTestObs(0xb1)
+
+		// Support atom with bounded validity so revBeforeCommitHook can expire it
+		// between revInspectProposalTx and revExecuteAcceptTx without bumping frontier.
+		supDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "deploy", "verified", "Support atom for global proc replace.", obs)
+		validUntil := env.clock.Load() + 5_000_000
+		supDraft.ValidityInterval.ValidUntilUS = &validUntil
+		supAtom, _ := env.submitAndAcceptAtom(supDraft)
+
+		baseProc, _ := env.submitAndAcceptProcedure(env.procDraft(
+			model.GlobalScope(), "Global Proc Base", "Original global runbook",
+			[]model.RevisionID{supAtom.RevisionID}, obs.String(),
+		))
+
+		repDraft := env.procDraft(
+			model.GlobalScope(), "Global Proc Replaced", "Updated global runbook",
+			[]model.RevisionID{supAtom.RevisionID}, obs.String(),
+		)
+		target := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: baseProc.Revision.ProcedureID}
+		baseRev := baseProc.Revision.RevisionID
+		repSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:     model.ProposalTargetProcedure,
+			TargetID:       &target,
+			BaseRevisionID: &baseRev,
+			Operation:      model.ProposalOpReplace,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetProcedure,
+				Procedure: &model.ProcedureProposalPayload{
+					Operation: model.ProposalOpReplace,
+					Draft:     &repDraft,
+				},
+			},
+			EvidenceRefs:     []string{obs.String()},
+			SourceCohortRefs: []string{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID:         repSub.Proposal.ProposalID,
+			ExpectedRevisionID: repSub.Proposal.ProposalRevisionID,
+		})
+		if err != nil || !view.WebAcceptAvailable {
+			t.Fatalf("expected WebAcceptAvailable while support is valid: view=%+v err=%v", view, err)
+		}
+
+		// Expire support right before entering WithWriteTx -> revExecuteAcceptTx returns Conflict("global_support_unavailable").
+		before := snapshot(t, env.store)
+		env.svc.revBeforeCommitHook = func(int) {
+			env.clock.Store(validUntil + 10_000)
+		}
+		res, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   view.Frontier,
+			ProposalID:         repSub.Proposal.ProposalID,
+			ExpectedRevisionID: repSub.Proposal.ProposalRevisionID,
+			ExpectedDigest:     view.ConfirmationDigest,
+		})
+		env.svc.revBeforeCommitHook = nil
+		if err != nil || res == nil || res.Status != ReviewStatusConflict || res.Reason != "global_support_unavailable" {
+			t.Fatalf("expected Conflict(global_support_unavailable), got res=%+v err=%v", res, err)
+		}
+		assertUnchanged(t, "global_proc_replace_conflict", before, snapshot(t, env.store))
+
+		// Base procedure must STILL be active_probationary (NOT superseded!) and proposal still pending.
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			curP, err := revGetCurrentProcedure(rx, baseProc.Revision.ProcedureID)
+			if err != nil {
+				return err
+			}
+			if curP.Revision.RevisionID != baseProc.Revision.RevisionID || curP.PublicationState != model.ProcedureActiveProbationary {
+				t.Fatalf("live base procedure corrupted on Conflict: %+v", curP)
+			}
+			curProp, _, err := revGetCurrentProposal(rx, repSub.Proposal.ProposalID)
+			if err != nil {
+				return err
+			}
+			if curProp.Status != model.ProposalStatusPending || curProp.ProposalRevisionID != repSub.Proposal.ProposalRevisionID {
+				t.Fatalf("proposal mutated on Conflict: %+v", curProp)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Now that support is expired, revInspectProposalTx MUST also report WebAcceptAvailable=false!
+		staleView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID:         repSub.Proposal.ProposalID,
+			ExpectedRevisionID: repSub.Proposal.ProposalRevisionID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if staleView.WebAcceptAvailable {
+			t.Fatalf("expected ReadProposalReview to mark Global procedure with expired support unavailable: %+v", staleView)
+		}
+		unavailRes, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   staleView.Frontier,
+			ProposalID:         repSub.Proposal.ProposalID,
+			ExpectedRevisionID: repSub.Proposal.ProposalRevisionID,
+			ExpectedDigest:     staleView.ConfirmationDigest,
+		})
+		if err != nil || unavailRes == nil || unavailRes.Status != ReviewStatusUnavailable {
+			t.Fatalf("expected ReviewStatusUnavailable when support already expired at inspection, got %+v err=%v", unavailRes, err)
+		}
+		assertUnchanged(t, "global_proc_replace_unavailable", before, snapshot(t, env.store))
+	})
+
+	t.Run("global_procedure_merge_conflict_rollback", func(t *testing.T) {
+		env := newRevTestEnv(t)
+		obs := revTestObs(0xb2)
+
+		supDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "merge", "verified", "Support atom for global proc merge.", obs)
+		validUntil := env.clock.Load() + 5_000_000
+		supDraft.ValidityInterval.ValidUntilUS = &validUntil
+		supAtom, _ := env.submitAndAcceptAtom(supDraft)
+
+		p1, _ := env.submitAndAcceptProcedure(env.procDraft(
+			model.GlobalScope(), "Global Proc One", "First global runbook",
+			[]model.RevisionID{supAtom.RevisionID}, obs.String(),
+		))
+		p2, _ := env.submitAndAcceptProcedure(env.procDraft(
+			model.GlobalScope(), "Global Proc Two", "Second global runbook",
+			[]model.RevisionID{supAtom.RevisionID}, obs.String(),
+		))
+
+		mergedRefs := revNormalizeRevisions([]model.RevisionID{p1.Revision.RevisionID, p2.Revision.RevisionID})
+		mergedDraft := env.procDraft(
+			model.GlobalScope(), "Global Proc Merged", "Combined global runbook",
+			[]model.RevisionID{supAtom.RevisionID}, obs.String(),
+		)
+		target := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: p1.Revision.ProcedureID}
+		baseRev := p1.Revision.RevisionID
+		mergeSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:     model.ProposalTargetProcedure,
+			TargetID:       &target,
+			BaseRevisionID: &baseRev,
+			Operation:      model.ProposalOpMerge,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetProcedure,
+				Procedure: &model.ProcedureProposalPayload{
+					Operation:          model.ProposalOpMerge,
+					Draft:              &mergedDraft,
+					MergedRevisionRefs: mergedRefs,
+				},
+			},
+			EvidenceRefs:     []string{obs.String()},
+			SourceCohortRefs: []string{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID:         mergeSub.Proposal.ProposalID,
+			ExpectedRevisionID: mergeSub.Proposal.ProposalRevisionID,
+		})
+		if err != nil || !view.MergeAndAcceptEligible || !view.WebAcceptAvailable {
+			t.Fatalf("expected Global procedure merge eligible while support valid: %+v err=%v", view, err)
+		}
+
+		before := snapshot(t, env.store)
+		env.svc.revBeforeCommitHook = func(int) {
+			env.clock.Store(validUntil + 10_000)
+		}
+		res, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   view.Frontier,
+			ProposalID:         mergeSub.Proposal.ProposalID,
+			ExpectedRevisionID: mergeSub.Proposal.ProposalRevisionID,
+			ExpectedDigest:     view.ConfirmationDigest,
+		})
+		env.svc.revBeforeCommitHook = nil
+		if err != nil || res == nil || res.Status != ReviewStatusConflict || res.Reason != "global_support_unavailable" {
+			t.Fatalf("expected Conflict(global_support_unavailable), got %+v err=%v", res, err)
+		}
+		assertUnchanged(t, "global_proc_merge_conflict", before, snapshot(t, env.store))
+
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			for _, pid := range []model.ProcedureID{p1.Revision.ProcedureID, p2.Revision.ProcedureID} {
+				curP, err := revGetCurrentProcedure(rx, pid)
+				if err != nil {
+					return err
+				}
+				if curP.PublicationState != model.ProcedureActiveProbationary {
+					t.Fatalf("merged procedure %s corrupted on Conflict: %+v", pid, curP)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		staleView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID:         mergeSub.Proposal.ProposalID,
+			ExpectedRevisionID: mergeSub.Proposal.ProposalRevisionID,
+		})
+		if err != nil || staleView.MergeAndAcceptEligible || staleView.WebAcceptAvailable {
+			t.Fatalf("expected expired Global procedure merge ineligible in ReadProposalReview: %+v err=%v", staleView, err)
+		}
+	})
+
+	t.Run("global_atom_merge_conflict_rollback", func(t *testing.T) {
+		env := newRevTestEnv(t)
+		obs := revTestObs(0xb3)
+
+		supDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "atom_merge", "verified", "Support atom for global atom merge.", obs)
+		validUntil := env.clock.Load() + 5_000_000
+		supDraft.ValidityInterval.ValidUntilUS = &validUntil
+		supAtom, _ := env.submitAndAcceptAtom(supDraft)
+
+		g1Draft := env.atomDraft(model.AtomKindConstraint, model.GlobalScope(), "style", "requires", "Global rule one.", obs)
+		g1Draft.SupportsRevisionRefs = []model.RevisionID{supAtom.RevisionID}
+		g1, _ := env.submitAndAcceptAtom(g1Draft)
+
+		g2Draft := env.atomDraft(model.AtomKindConstraint, model.GlobalScope(), "style", "requires", "Global rule two.", obs)
+		g2Draft.SupportsRevisionRefs = []model.RevisionID{supAtom.RevisionID}
+		g2, _ := env.submitAndAcceptAtom(g2Draft)
+
+		mergedRefs := revNormalizeRevisions([]model.RevisionID{g1.RevisionID, g2.RevisionID})
+		mergedDraft := env.atomDraft(model.AtomKindConstraint, model.GlobalScope(), "style", "requires", "Combined global rule one and two.", obs)
+		mergedDraft.SupportsRevisionRefs = []model.RevisionID{supAtom.RevisionID}
+		mergedDraft.SupersedesRevisionRefs = mergedRefs
+		target := model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: g1.AtomID}
+		baseRev := g1.RevisionID
+		mergeSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:     model.ProposalTargetAtom,
+			TargetID:       &target,
+			BaseRevisionID: &baseRev,
+			Operation:      model.ProposalOpMerge,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{
+					Operation:          model.ProposalOpMerge,
+					Draft:              &mergedDraft,
+					MergedRevisionRefs: mergedRefs,
+				},
+			},
+			EvidenceRefs:     []string{obs.String()},
+			SourceCohortRefs: []string{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID:         mergeSub.Proposal.ProposalID,
+			ExpectedRevisionID: mergeSub.Proposal.ProposalRevisionID,
+		})
+		if err != nil || !view.MergeAndAcceptEligible || !view.WebAcceptAvailable {
+			t.Fatalf("expected Global atom merge eligible while support valid: %+v err=%v", view, err)
+		}
+
+		before := snapshot(t, env.store)
+		env.svc.revBeforeCommitHook = func(int) {
+			env.clock.Store(validUntil + 10_000)
+		}
+		res, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   view.Frontier,
+			ProposalID:         mergeSub.Proposal.ProposalID,
+			ExpectedRevisionID: mergeSub.Proposal.ProposalRevisionID,
+			ExpectedDigest:     view.ConfirmationDigest,
+		})
+		env.svc.revBeforeCommitHook = nil
+		if err != nil || res == nil || res.Status != ReviewStatusConflict || res.Reason != "global_support_unavailable" {
+			t.Fatalf("expected Conflict(global_support_unavailable), got %+v err=%v", res, err)
+		}
+		assertUnchanged(t, "global_atom_merge_conflict", before, snapshot(t, env.store))
+
+		// Both g1 (base) AND g2 (non-base merged atom) MUST remain Active!
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			for _, orig := range []model.Atom{g1, g2} {
+				cur, _, err := revGetCurrentAtom(rx, orig.AtomID)
+				if err != nil {
+					return err
+				}
+				if cur.RevisionID != orig.RevisionID || cur.LifecycleStatus != model.AtomLifecycleActive {
+					t.Fatalf("merged atom %s corrupted on Conflict: %+v", orig.AtomID, cur)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		staleView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID:         mergeSub.Proposal.ProposalID,
+			ExpectedRevisionID: mergeSub.Proposal.ProposalRevisionID,
+		})
+		if err != nil || staleView.MergeAndAcceptEligible || staleView.WebAcceptAvailable {
+			t.Fatalf("expected expired Global atom merge ineligible in ReadProposalReview: %+v err=%v", staleView, err)
+		}
+	})
+
+	t.Run("edit_and_accept_conflict_rollback_zero_orphan_proposals", func(t *testing.T) {
+		env := newRevTestEnv(t)
+		obs := revTestObs(0xb4)
+
+		// Part A: Global Procedure Edit-and-Accept returning Conflict("global_support_unavailable").
+		supDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "edit_accept", "verified", "Support atom for edit-and-accept.", obs)
+		validUntil := env.clock.Load() + 5_000_000
+		supDraft.ValidityInterval.ValidUntilUS = &validUntil
+		supAtom, _ := env.submitAndAcceptAtom(supDraft)
+
+		baseProc, _ := env.submitAndAcceptProcedure(env.procDraft(
+			model.GlobalScope(), "Global Edit Base", "Base summary",
+			[]model.RevisionID{supAtom.RevisionID}, obs.String(),
+		))
+		repDraft := env.procDraft(
+			model.GlobalScope(), "Global Edit Candidate", "Candidate summary",
+			[]model.RevisionID{supAtom.RevisionID}, obs.String(),
+		)
+		target := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: baseProc.Revision.ProcedureID}
+		baseRev := baseProc.Revision.RevisionID
+		repSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:     model.ProposalTargetProcedure,
+			TargetID:       &target,
+			BaseRevisionID: &baseRev,
+			Operation:      model.ProposalOpReplace,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetProcedure,
+				Procedure: &model.ProcedureProposalPayload{
+					Operation: model.ProposalOpReplace,
+					Draft:     &repDraft,
+				},
+			},
+			EvidenceRefs:     []string{obs.String()},
+			SourceCohortRefs: []string{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		procEdit := model.WebProcedureEdit{
+			Title:   "Global Edit Human Tweaked",
+			Summary: "Human edited summary",
+			Stages:  []string{"Step 1: verify", "Step 2: deploy"},
+			Done:    repDraft.Done,
+		}
+		preview, err := env.svc.PreviewProcedureEdit(ctx, ProcedureEditPreviewReq{
+			ProposalID:         repSub.Proposal.ProposalID,
+			ExpectedRevisionID: repSub.Proposal.ProposalRevisionID,
+			Edit:               procEdit,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		beforeProcEdit := snapshot(t, env.store)
+		env.svc.revBeforeCommitHook = func(int) {
+			env.clock.Store(validUntil + 10_000)
+		}
+		res, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   preview.Frontier,
+			ProposalID:         repSub.Proposal.ProposalID,
+			ExpectedRevisionID: repSub.Proposal.ProposalRevisionID,
+			ExpectedDigest:     preview.ConfirmationDigest,
+			ProcedureEdit:      &procEdit,
+		})
+		env.svc.revBeforeCommitHook = nil
+		if err != nil || res == nil || res.Status != ReviewStatusConflict || res.Reason != "global_support_unavailable" {
+			t.Fatalf("expected Edit-and-Accept Conflict(global_support_unavailable), got %+v err=%v", res, err)
+		}
+		assertUnchanged(t, "edit_and_accept_global_proc_conflict", beforeProcEdit, snapshot(t, env.store))
+
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			curProp, _, err := revGetCurrentProposal(rx, repSub.Proposal.ProposalID)
+			if err != nil {
+				return err
+			}
+			if curProp.Status != model.ProposalStatusPending || curProp.ProposalRevisionID != repSub.Proposal.ProposalRevisionID {
+				t.Fatalf("original proposal superseded on Edit-and-Accept Conflict: %+v", curProp)
+			}
+			curP, err := revGetCurrentProcedure(rx, baseProc.Revision.ProcedureID)
+			if err != nil {
+				return err
+			}
+			if curP.PublicationState != model.ProcedureActiveProbationary {
+				t.Fatalf("base procedure mutated on Edit-and-Accept Conflict: %+v", curP)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Part B: Local Atom Edit-and-Accept returning Conflict("optimistic_conflict") inside revExecuteAcceptTx.
+		atom1, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindConstraint, env.repoScope(), "edit", "requires", "Original local atom.", obs))
+		atomRepDraft := env.atomDraft(model.AtomKindConstraint, env.repoScope(), "edit", "requires", "Proposed replacement.", obs)
+		atomTarget := model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: atom1.AtomID}
+		atomBaseRev := atom1.RevisionID
+		atomRepSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind:     model.ProposalTargetAtom,
+			TargetID:       &atomTarget,
+			BaseRevisionID: &atomBaseRev,
+			Operation:      model.ProposalOpReplace,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{
+					Operation: model.ProposalOpReplace,
+					Draft:     &atomRepDraft,
+				},
+			},
+			EvidenceRefs:     []string{obs.String()},
+			SourceCohortRefs: []string{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Advance base atom to a newer revision directly so atomRepSub's real, validly sealed
+		// BaseRevisionID becomes stale, causing revExecuteAcceptTx to return optimistic_conflict.
+		if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+			newer, err := revAtomDeprecationSuccessor(atom1, model.NewRevisionID(), model.NewRevisionProposalID(), model.NewRevisionID(), env.clock.Add(10))
+			if err != nil {
+				return err
+			}
+			return revUpsertAtomModel(tx, newer, nil)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		staleProp := *atomRepSub.Proposal
+		atomEdit := model.WebAtomEdit{Text: "Human edited local atom.", Subject: "edit", Predicate: "requires"}
+		editedDraft, err := revApplyAtomEdit(staleProp, atomEdit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeAtomEdit := snapshot(t, env.store)
+		optRes, err := env.svc.revWithActionTx(ctx, func(tx *store.Tx) (*ReviewActionResult, error) {
+			return env.svc.revExecuteAcceptTx(ctx, tx, staleProp, AcceptProposalReq{
+				RequestID:          model.NewRequestID(),
+				ReviewedFrontier:   beforeAtomEdit.frontier,
+				ProposalID:         staleProp.ProposalID,
+				ExpectedRevisionID: staleProp.ProposalRevisionID,
+				AtomEdit:           &atomEdit,
+			}, beforeAtomEdit.frontier, "deadbeef", [32]byte{}, editedDraft, nil, nil)
+		})
+		if err != nil || optRes == nil || optRes.Status != ReviewStatusConflict || optRes.Reason != "optimistic_conflict" {
+			t.Fatalf("expected Edit-and-Accept optimistic_conflict, got %+v err=%v", optRes, err)
+		}
+		assertUnchanged(t, "edit_and_accept_atom_optimistic_conflict", beforeAtomEdit, snapshot(t, env.store))
+
+		// Part C: Structural revWithActionTx guard — even if a write occurs before returning non-applied status, it MUST roll back.
+		beforeGuard := snapshot(t, env.store)
+		guardRes, err := env.svc.revWithActionTx(ctx, func(tx *store.Tx) (*ReviewActionResult, error) {
+			if _, err := govInsertAuditEvent(
+				tx, "audit:should-rollback", model.NewRequestID().String(), "web_user",
+				"test", "atom", atom1.AtomID.String(), nil, env.clock.Add(10), map[string]any{"x": 1},
+			); err != nil {
+				return nil, err
+			}
+			return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "forced_conflict"}, nil
+		})
+		if err != nil || guardRes == nil || guardRes.Status != ReviewStatusConflict {
+			t.Fatalf("expected forced conflict result, got %+v err=%v", guardRes, err)
+		}
+		assertUnchanged(t, "revWithActionTx_structural_rollback", beforeGuard, snapshot(t, env.store))
+	})
 }

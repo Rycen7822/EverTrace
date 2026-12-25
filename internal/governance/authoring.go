@@ -210,42 +210,39 @@ func (s *ReviewService) revRunAuthoredProposalTx(
 		return nil, err
 	}
 
-	var res *ReviewActionResult
-	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+	return s.revWithActionTx(ctx, func(tx *store.Tx) (*ReviewActionResult, error) {
 		if ev, err := revFindAuditByRequestID(tx, reqID.String()); err == nil && ev != nil {
 			var saved revAuthoringAuditPayload
 			if ev.Action == action && codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved) == nil && matchReplay(saved) {
-				res = &ReviewActionResult{
+				return &ReviewActionResult{
 					Status:             ReviewStatusNoDelta,
 					CurrentRevisionRef: saved.ProposalRevisionID,
 					AuditEventRef:      ev.AuditID,
-				}
-				return nil
+				}, nil
 			}
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
-			return nil
+			return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}, nil
 		}
 		if expectedFrontier > 0 && uint64(tx.Seq()-1) < expectedFrontier {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-			return nil
+			return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
 		}
 
 		step, early, nowUS, auditID, err := build(tx, propID)
-		if err != nil || early != nil {
-			res = early
-			return err
+		if err != nil {
+			return nil, err
+		}
+		if early != nil {
+			return early, nil
 		}
 		sub, err := s.SubmitProposalTx(tx, step.submitReq)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if sub.Kind != SubmitOutcomeRevision || sub.Proposal == nil {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "proposal_suppressed_or_duplicate"}
-			return nil
+			return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "proposal_suppressed_or_duplicate"}, nil
 		}
 		if step.afterSubmit != nil {
 			if err := step.afterSubmit(tx, nowUS); err != nil {
-				return err
+				return nil, err
 			}
 		}
 
@@ -253,16 +250,14 @@ func (s *ReviewService) revRunAuthoredProposalTx(
 		step.audit.ProposalID = sub.Proposal.ProposalID.String()
 		step.audit.ProposalRevisionID = sub.Proposal.ProposalRevisionID.String()
 		if _, err := govInsertAuditEvent(tx, auditID, reqID.String(), "web_user", action, targetKind, sub.Proposal.ProposalID.String(), nil, nowUS, step.audit); err != nil {
-			return err
+			return nil, err
 		}
-		res = &ReviewActionResult{
+		return &ReviewActionResult{
 			Status:             ReviewStatusApplied,
 			CurrentRevisionRef: sub.Proposal.ProposalRevisionID.String(),
 			AuditEventRef:      auditID,
-		}
-		return nil
+		}, nil
 	})
-	return res, err
 }
 
 func (s *ReviewService) revNewAuthoredObservation(schemaTag string, reqID model.RequestID, extra string) (nowUS int64, auditID string, obsID model.SourceObservationID, err error) {
