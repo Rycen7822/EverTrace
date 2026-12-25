@@ -588,6 +588,216 @@ func TestPiAndAGYSurfaceSanitizers(t *testing.T) {
 	}
 }
 
+func TestTruncatePreviewSafeBoundaryRegression(t *testing.T) {
+	// Exact fuzz reproducers from #533.
+	if got := TruncatePreviewSafe("a", 1); got != "a" {
+		t.Fatalf("TruncatePreviewSafe(\"a\", 1) = %q, want %q", got, "a")
+	}
+	if got := BuildProtectedPresentation([]byte("abc"), 0, 10); got.Kind != PresentationPreview || got.Text != "abc" {
+		t.Fatalf("BuildProtectedPresentation(\"abc\", 0, 10) = %+v, want Preview(\"abc\")", got)
+	}
+
+	cases := []struct {
+		name     string
+		text     string
+		maxBytes int
+		want     string
+	}{
+		{name: "empty_neg", text: "", maxBytes: -1, want: ""},
+		{name: "empty_zero", text: "", maxBytes: 0, want: ""},
+		{name: "empty_one", text: "", maxBytes: 1, want: ""},
+		{name: "single_ascii_zero", text: "a", maxBytes: 0, want: ""},
+		{name: "single_ascii_len", text: "a", maxBytes: 1, want: "a"},
+		{name: "single_ascii_len_plus_1", text: "a", maxBytes: 2, want: "a"},
+		{name: "ascii_zero", text: "abc", maxBytes: 0, want: ""},
+		{name: "ascii_one", text: "abc", maxBytes: 1, want: "a"},
+		{name: "ascii_len_minus_1", text: "abc", maxBytes: 2, want: "ab"},
+		{name: "ascii_len", text: "abc", maxBytes: 3, want: "abc"},
+		{name: "ascii_len_plus_1", text: "abc", maxBytes: 4, want: "abc"},
+		{name: "utf8_2byte_zero", text: "é", maxBytes: 0, want: ""},
+		{name: "utf8_2byte_one", text: "é", maxBytes: 1, want: ""},
+		{name: "utf8_2byte_len", text: "é", maxBytes: 2, want: "é"},
+		{name: "utf8_2byte_len_plus_1", text: "é", maxBytes: 3, want: "é"},
+		{name: "utf8_3byte_one", text: "界", maxBytes: 1, want: ""},
+		{name: "utf8_3byte_len_minus_1", text: "界", maxBytes: 2, want: ""},
+		{name: "utf8_3byte_len", text: "界", maxBytes: 3, want: "界"},
+		{name: "utf8_3byte_len_plus_1", text: "界", maxBytes: 4, want: "界"},
+		{name: "utf8_4byte_len_minus_1", text: "😀", maxBytes: 3, want: ""},
+		{name: "utf8_4byte_len", text: "😀", maxBytes: 4, want: "😀"},
+		{name: "utf8_4byte_len_plus_1", text: "😀", maxBytes: 5, want: "😀"},
+		{name: "utf8_mixed_mid_rune", text: "a界b", maxBytes: 3, want: "a"},
+		{name: "utf8_mixed_len_minus_1", text: "a界b", maxBytes: 4, want: "a界"},
+		{name: "utf8_mixed_len", text: "a界b", maxBytes: 5, want: "a界b"},
+		{name: "utf8_mixed_len_plus_1", text: "a界b", maxBytes: 6, want: "a界b"},
+		{name: "redacted_bisect_mid", text: "界[REDACTED]😀", maxBytes: 8, want: "界"},
+		{name: "redacted_exact_end", text: "界[REDACTED]😀", maxBytes: 13, want: "界[REDACTED]"},
+		{name: "redacted_trailing_emoji_split", text: "界[REDACTED]😀", maxBytes: 16, want: "界[REDACTED]"},
+		{name: "redacted_full_len", text: "界[REDACTED]😀", maxBytes: 17, want: "界[REDACTED]😀"},
+		{name: "redacted_len_plus_1", text: "界[REDACTED]😀", maxBytes: 18, want: "界[REDACTED]😀"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := TruncatePreviewSafe(tc.text, tc.maxBytes)
+			if got != tc.want {
+				t.Fatalf("TruncatePreviewSafe(%q, %d) = %q, want %q", tc.text, tc.maxBytes, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("TruncatePreviewSafe(%q, %d) returned invalid UTF-8: %q", tc.text, tc.maxBytes, got)
+			}
+			if tc.maxBytes >= 0 && len(got) > tc.maxBytes {
+				t.Fatalf("TruncatePreviewSafe(%q, %d) exceeded budget: len=%d", tc.text, tc.maxBytes, len(got))
+			}
+		})
+	}
+
+	// Exhaustive sweep across every byte boundary for mixed multibyte + [REDACTED] text.
+	sweep := "a界[REDACTED]😀z"
+	for maxBytes := -1; maxBytes <= len(sweep)+2; maxBytes++ {
+		got := TruncatePreviewSafe(sweep, maxBytes)
+		if !utf8.ValidString(got) || !strings.HasPrefix(sweep, got) {
+			t.Fatalf("sweep maxBytes=%d produced invalid prefix %q", maxBytes, got)
+		}
+		if maxBytes <= 0 && got != "" {
+			t.Fatalf("sweep maxBytes=%d = %q, want empty", maxBytes, got)
+		}
+		if maxBytes > 0 && len(got) > maxBytes {
+			t.Fatalf("sweep maxBytes=%d exceeded limit: len=%d", maxBytes, len(got))
+		}
+		if maxBytes >= len(sweep) && got != sweep {
+			t.Fatalf("sweep maxBytes=%d = %q, want full %q", maxBytes, got, sweep)
+		}
+		// Never bisect [REDACTED] (starts at byte 4, ends at byte 14).
+		if len(got) > 4 && len(got) < 14 {
+			t.Fatalf("sweep maxBytes=%d bisected [REDACTED]: %q", maxBytes, got)
+		}
+		pres := BuildProtectedPresentation([]byte(sweep), 0, maxBytes)
+		if pres.Kind != PresentationPreview || pres.Text != got {
+			t.Fatalf("BuildProtectedPresentation sweep maxBytes=%d = %+v, want Preview(%q)", maxBytes, pres, got)
+		}
+	}
+}
+
+func TestSafePrefixEndAndAGYBoundedToolCallsRegression(t *testing.T) {
+	// Exact fuzz reproducer from #533.
+	repro := []byte(`{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file"}],"content":"` + strings.Repeat("x", 200) + `"}`)
+	got, changed := SanitizeAGYSurfaceBounded(repro, 128)
+	if !changed || got == nil {
+		t.Fatalf("SanitizeAGYSurfaceBounded reproducer failed: changed=%v got=%q", changed, got)
+	}
+	if len(got) > 128 {
+		t.Fatalf("SanitizeAGYSurfaceBounded reproducer exceeded maxBytes=128: len=%d (%s)", len(got), got)
+	}
+	if !json.Valid(got) || !utf8.Valid(got) {
+		t.Fatalf("SanitizeAGYSurfaceBounded reproducer produced invalid JSON/UTF-8: %q", got)
+	}
+	var parsed struct {
+		Type      string `json:"type"`
+		ToolCalls []struct {
+			Name string `json:"name"`
+		} `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(got, &parsed); err != nil {
+		t.Fatalf("unmarshal compacted reproducer: %v", err)
+	}
+	if parsed.Type != "PLANNER_RESPONSE" || len(parsed.ToolCalls) != 1 || parsed.ToolCalls[0].Name != "read_file" {
+		t.Fatalf("unexpected compacted reproducer payload: %+v (%s)", parsed, got)
+	}
+
+	// Boundary checks on safePrefixEnd for 0, 1, len-1, len, len+1, negative, multibyte UTF-8, and [REDACTED].
+	inputs := []string{
+		"",
+		"a",
+		"read_file",
+		"é",
+		"界",
+		"😀",
+		"a界b",
+		"界[REDACTED]😀",
+	}
+	for _, text := range inputs {
+		bounds := []int{-1, 0, 1, len(text) - 1, len(text), len(text) + 1}
+		for _, maxRaw := range bounds {
+			end := safePrefixEnd(text, maxRaw)
+			if end < 0 || end > len(text) {
+				t.Fatalf("safePrefixEnd(%q, %d) out of range: %d", text, maxRaw, end)
+			}
+			if maxRaw <= 0 && end != 0 {
+				t.Fatalf("safePrefixEnd(%q, %d) = %d, want 0", text, maxRaw, end)
+			}
+			if maxRaw > 0 && end > maxRaw {
+				t.Fatalf("safePrefixEnd(%q, %d) = %d > maxRaw", text, maxRaw, end)
+			}
+			if maxRaw >= len(text) && end != len(text) {
+				t.Fatalf("safePrefixEnd(%q, %d) = %d, want len=%d", text, maxRaw, end, len(text))
+			}
+			prefix := text[:end]
+			if !utf8.ValidString(prefix) {
+				t.Fatalf("safePrefixEnd(%q, %d) split UTF-8 rune: %q", text, maxRaw, prefix)
+			}
+			if strings.Contains(text, RedactionToken) {
+				idx := strings.Index(text, RedactionToken)
+				if end > idx && end < idx+len(RedactionToken) {
+					t.Fatalf("safePrefixEnd(%q, %d) bisected [REDACTED]: %q", text, maxRaw, prefix)
+				}
+			}
+		}
+	}
+
+	// Compacted AGY tool_calls with boundary name lengths: 1, 127, 128, 129, multibyte UTF-8 at 128, and [REDACTED] at 128.
+	toolNameCases := []struct {
+		name     string
+		toolName string
+		wantName string
+	}{
+		{name: "len_1", toolName: "x", wantName: "x"},
+		{name: "len_127", toolName: strings.Repeat("a", 127), wantName: strings.Repeat("a", 127)},
+		{name: "len_128", toolName: strings.Repeat("a", 128), wantName: strings.Repeat("a", 128)},
+		{name: "len_129", toolName: strings.Repeat("a", 129), wantName: strings.Repeat("a", 128)},
+		{name: "utf8_cjk_straddle_128", toolName: strings.Repeat("a", 127) + "界z", wantName: strings.Repeat("a", 127)},
+		{name: "utf8_emoji_straddle_128", toolName: strings.Repeat("a", 126) + "😀z", wantName: strings.Repeat("a", 126)},
+		{name: "redacted_straddle_128", toolName: strings.Repeat("a", 124) + "[REDACTED]z", wantName: strings.Repeat("a", 124)},
+	}
+	for _, tc := range toolNameCases {
+		t.Run("agy_tool_name/"+tc.name, func(t *testing.T) {
+			raw, err := marshalJSONNoEscape(map[string]any{
+				"type":       "PLANNER_RESPONSE",
+				"tool_calls": []map[string]any{{"name": tc.toolName}},
+				"content":    strings.Repeat("c", 600),
+			})
+			if err != nil {
+				t.Fatalf("marshal test input: %v", err)
+			}
+			compacted, compChanged := SanitizeAGYSurfaceBounded(raw, 384)
+			if !compChanged || compacted == nil || len(compacted) > 384 {
+				t.Fatalf("compaction failed: changed=%v len=%d", compChanged, len(compacted))
+			}
+			if !json.Valid(compacted) || !utf8.Valid(compacted) {
+				t.Fatalf("invalid compacted output: %q", compacted)
+			}
+			var out struct {
+				ToolCalls []struct {
+					Name string `json:"name"`
+				} `json:"tool_calls"`
+			}
+			if err := json.Unmarshal(compacted, &out); err != nil {
+				t.Fatalf("unmarshal compacted output: %v", err)
+			}
+			if len(out.ToolCalls) != 1 {
+				t.Fatalf("got %d tool_calls (%s), want 1", len(out.ToolCalls), compacted)
+			}
+			if out.ToolCalls[0].Name != tc.wantName {
+				t.Fatalf("got tool name %q (len %d), want %q (len %d)", out.ToolCalls[0].Name, len(out.ToolCalls[0].Name), tc.wantName, len(tc.wantName))
+			}
+		})
+	}
+
+	// Regression check: fitJSONString must never panic on invalid UTF-8 bytes near truncation boundary.
+	if fitted, _, ok := fitJSONString("x\xff\x00", 9); ok && !strings.HasSuffix(fitted, "...") {
+		t.Fatalf("unexpected fitJSONString result for invalid UTF-8 input: %q", fitted)
+	}
+}
+
 func TestDeviceKeyStoreLifecycleAndPermissions(t *testing.T) {
 	base := t.TempDir()
 	keysDir := filepath.Join(base, "keys")
