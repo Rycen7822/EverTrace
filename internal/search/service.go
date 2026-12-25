@@ -1,0 +1,1789 @@
+package search
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sort"
+	"strings"
+	"time"
+
+	"evertrace/internal/config"
+	"evertrace/internal/llm"
+	"evertrace/internal/model"
+	"evertrace/internal/security"
+	"evertrace/internal/store"
+)
+
+// Service orchestrates EverTrace's hybrid Search, @due Recall, Get, and
+// history:<file> code evolution operations using narrow decoupled interfaces
+// for vitality, procedure routing, recall validation, and external LLM/Embed/Rerank.
+type Service struct {
+	Store            *store.Store
+	Config           *config.Config
+	DeviceKey        *security.DeviceKey
+	SemanticClient   llm.SemanticClient
+	EmbeddingClient  llm.EmbeddingClient
+	RerankClient     llm.RerankClient
+	QuotaLedger      llm.QuotaLedger
+	Vitality         VitalityOverlay
+	VitalityRecorder VitalityRecorder
+	ProcedureRouter  ProcedureRouter
+	RecallValidator  RecallNeedValidator
+	Authorizer       ReadAuthorizer
+	Clock            Clock
+}
+
+func (s *Service) effectiveConfig(reqCfg *config.Config) config.Config {
+	if reqCfg != nil {
+		return *reqCfg
+	}
+	if s.Config != nil {
+		return *s.Config
+	}
+	return config.DefaultConfig()
+}
+
+func (s *Service) clock() Clock {
+	return resolveClock(s.Clock)
+}
+
+func (s *Service) authorizer() ReadAuthorizer {
+	if s.Authorizer != nil {
+		return s.Authorizer
+	}
+	return &DefaultReadAuthorizer{}
+}
+
+// NormalSearchDeadlineBudget computes the deadline budget for Fast (750ms) vs
+// Deep (`clamp(llm+embed+rerank, 750ms, 10s)`), matching Rust read.rs:21-60.
+func NormalSearchDeadlineBudget(cfg config.Config, declaredMode *config.SearchMode) time.Duration {
+	mode := cfg.Search.DefaultMode
+	if declaredMode != nil {
+		mode = *declaredMode
+	}
+	if mode != config.SearchModeDeep {
+		return FastSearchDeadline
+	}
+	var totalSecs uint64
+	if cfg.Llm.Enabled {
+		totalSecs += cfg.Llm.Timeout.Seconds()
+	}
+	if cfg.Embedding.Enabled {
+		totalSecs += cfg.Embedding.Timeout.Seconds()
+	}
+	if cfg.Rerank.Enabled {
+		totalSecs += cfg.Rerank.Timeout.Seconds()
+	}
+	d := time.Duration(totalSecs) * time.Second
+	if d < FastSearchDeadline {
+		return FastSearchDeadline
+	}
+	if d > DeepSearchMaxDeadline {
+		return DeepSearchMaxDeadline
+	}
+	return d
+}
+
+// Search executes hybrid Exact + FTS5 + SQ8 Vector retrieval with query
+// protection, normative rule resolution, strictly post-authorization Deep
+// Round-2 & Rerank, procedure routing/bridging, and zero-hit dormant fallback.
+func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult, error) {
+	if s.Store == nil {
+		return nil, ErrStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if IsDueQuery(req.Input) {
+		return s.SearchDue(ctx, DueRequest{
+			RequestID: req.RequestID,
+			Workspace: req.Workspace,
+			Anchor:    req.Anchor,
+		})
+	}
+
+	wsSpec, err := ParseWorkspaceSpec(req.Workspace)
+	if err != nil {
+		return emptySearchResult(req.RequestID, StatusInvalidInput, req.Workspace, CompletenessUnknown, "invalid_workspace"), nil
+	}
+	anchor := applyWorkspaceToAnchor(req.Anchor, wsSpec)
+	scopeLabel := formatScopeLabel(wsSpec, anchor)
+
+	// Reject unresolved passive non-@active scopes fail-closed.
+	if wsSpec.Kind != WorkspaceActive && anchor.RepositoryID == nil && anchor.WorktreeID == nil {
+		return emptySearchResult(req.RequestID, StatusScopeUnresolved, scopeLabel, CompletenessUnknown, "scope_unresolved"), nil
+	}
+
+	parsed, err := ParseQueryDSL(req.Input, req.Refs)
+	if err != nil {
+		return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_filter"), nil
+	}
+	if parsed.IsHistory {
+		return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "use_get_for_history"), nil
+	}
+
+	cfg := s.effectiveConfig(req.Config)
+	clk := s.clock()
+	now := clk.Now()
+	nowUS := clk.NowUS()
+
+	var declaredMode *config.SearchMode
+	if parsed.Filters != nil {
+		declaredMode = parsed.Filters.Mode
+	}
+	budgetDur := NormalSearchDeadlineBudget(cfg, declaredMode)
+	if req.DeadlineOverride > 0 {
+		budgetDur = req.DeadlineOverride
+	}
+	deadline := now.Add(budgetDur)
+	if !clk.Now().Before(deadline) {
+		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+	}
+
+	filters := ExplicitSearchFilters{}
+	if parsed.Filters != nil {
+		filters = *parsed.Filters
+	}
+	effectiveMode := cfg.Search.DefaultMode
+	if filters.Mode != nil {
+		effectiveMode = *filters.Mode
+	}
+
+	finalLimit := clampInt(int(cfg.Search.FastCandidateLimit), 1, 10)
+	baseTokenBudget := uint32(1_200)
+	if effectiveMode == config.SearchModeDeep {
+		finalLimit = clampInt(int(cfg.Search.DeepCandidateLimit), 1, 16)
+		baseTokenBudget = 2_400
+	}
+	retrievalPoolLimit := finalLimit
+	if cfg.Rerank.Enabled {
+		topN := int(cfg.Rerank.TopN)
+		if topN > retrievalPoolLimit {
+			retrievalPoolLimit = topN
+		}
+		if retrievalPoolLimit > 32 {
+			retrievalPoolLimit = 32
+		}
+	}
+	retrievalTokenBudget := uint32((uint64(baseTokenBudget)*uint64(retrievalPoolLimit) + uint64(finalLimit) - 1) / uint64(finalLimit))
+	if retrievalTokenBudget > 8_192 {
+		retrievalTokenBudget = 8_192
+	}
+
+	scopeBoundary := filters.Scope
+	if scopeBoundary == nil {
+		if anchor.TaskID == nil {
+			if anchor.WorktreeID != nil {
+				sb := ScopeBoundary{Kind: ScopeBoundaryWorktree, WorktreeID: *anchor.WorktreeID}
+				scopeBoundary = &sb
+			} else if anchor.RepositoryID != nil {
+				sb := ScopeBoundary{Kind: ScopeBoundaryRepository, RepositoryID: *anchor.RepositoryID}
+				scopeBoundary = &sb
+			}
+		}
+	}
+
+	scopedRepo := anchor.RepositoryID
+	if scopeBoundary != nil && scopeBoundary.Kind == ScopeBoundaryRepository {
+		r := scopeBoundary.RepositoryID
+		scopedRepo = &r
+	}
+
+	// Build relation requirements and exact identifiers from DSL.
+	var relReqs []string
+	if parsed.AtomRelKind != "" {
+		relReqs = append(relReqs, parsed.AtomRelKind)
+	} else if parsed.WorkRelation != nil {
+		relReqs = append(relReqs, parsed.WorkRelation.Kinds()...)
+	}
+	exactIDs := make([]string, 0, len(req.Refs)+len(parsed.ExactSlots))
+	seenExact := make(map[string]struct{})
+	for _, list := range [][]string{req.Refs, parsed.ExactSlots} {
+		for _, id := range list {
+			if id == "" {
+				continue
+			}
+			if _, dup := seenExact[id]; !dup {
+				seenExact[id] = struct{}{}
+				exactIDs = append(exactIDs, id)
+			}
+		}
+	}
+
+	facets := DefaultQueryFacetSet()
+	facets.CaptureCompleteness = filters.CaptureCompleteness
+	if filters.Statement != nil {
+		facets.StatementRole = *filters.Statement
+	}
+	facets.TargetAnchors = append([]string(nil), req.Refs...)
+	facets.ExactIdentifiers = exactIDs
+	facets.RelationRequirements = relReqs
+	facets.ScopeBoundary = scopeBoundary
+	facets.SourceBoundary = filters.Source
+	if filters.Lifecycle != nil {
+		facets.LifecycleBoundary = *filters.Lifecycle
+	}
+	if parsed.Temporal != nil {
+		facets.TemporalMode = parsed.Temporal.Mode
+		facets.TemporalQualifiers = []TemporalQualifier{parsed.Temporal.Qualifier}
+		sh := parsed.Temporal.Shape
+		facets.AnswerShape = &sh
+	}
+	facets.QuantityConstraints = []QuantityConstraint{
+		{Kind: QuantityResultLimit, Limit: uint32(retrievalPoolLimit)},
+	}
+	if parsed.CountUnit != nil {
+		facets.QuantityConstraints = append(facets.QuantityConstraints, QuantityConstraint{
+			Kind: QuantityDistinctCount,
+			Unit: *parsed.CountUnit,
+		})
+	}
+
+	intent := req.Intent
+	if intent == "" {
+		intent = IntentStageAssistance
+	}
+	hops := uint8(1)
+	if parsed.WorkRelation != nil {
+		hops = 2
+	}
+
+	// Verify protected filters integrity BEFORE touching external APIs or DB channels.
+	if !VerifyProtectedFilters(req.Input, parsed.Filters, s.DeviceKey) {
+		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessUnknown, "protected_facet_unverifiable"), nil
+	}
+	prepared, err := PrepareProtectedQuery(parsed.QueryText, facets, s.DeviceKey)
+	if err != nil {
+		return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_query"), nil
+	}
+
+	auth := s.authorizer()
+
+	// Phase 1 DB read: repository gate check, suppression snapshot, vitality overlay, normative rules.
+	var (
+		frontier        int64
+		suppression     SuppressionSnapshot
+		vitalitySnap    VitalityOverlaySnapshot
+		activeRules     map[string]struct{}
+		inheritedGlobal map[string]struct{}
+		repoBlocked     bool
+		authTimedOut    bool
+	)
+	readCtx, cancelRead := context.WithDeadline(ctx, deadline)
+	err = s.Store.WithReadTx(readCtx, func(rx *store.ReadTx) error {
+		meta, mErr := rx.GetStoreMeta()
+		if mErr != nil {
+			return mErr
+		}
+		frontier = meta.SeqCounter
+
+		if scopedRepo == nil && anchor.WorktreeID != nil {
+			if wt, wErr := rx.GetCurrentWorktree(anchor.WorktreeID.String()); wErr == nil {
+				if rid, pErr := model.ParseRepositoryID(wt.RepositoryID); pErr == nil {
+					scopedRepo = &rid
+					anchor.RepositoryID = &rid
+				}
+			}
+		}
+
+		if scopedRepo != nil {
+			blocked, bErr := auth.BlockedRepositories(readCtx, rx, []model.RepositoryID{*scopedRepo})
+			if bErr != nil {
+				if errors.Is(bErr, ErrDeadlineExhausted) {
+					authTimedOut = true
+					return nil
+				}
+				return bErr
+			}
+			if _, isBlocked := blocked[*scopedRepo]; isBlocked {
+				repoBlocked = true
+				return nil
+			}
+		}
+
+		supp, sErr := LoadCurrentSuppression(rx)
+		if sErr != nil {
+			return sErr
+		}
+		suppression = supp
+
+		if s.Vitality != nil {
+			vitalitySnap = s.Vitality.OverlaySnapshot()
+		} else if dbSnap, vErr := LoadVitalityOverlayFromDB(rx); vErr == nil {
+			vitalitySnap = dbSnap
+		}
+
+		// Active normative rule resolution runs when no narrowing filter, no target anchors,
+		// and query is not a bare target reference. Mode filter does NOT suppress this!
+		if !filters.HasNarrowingFilters() && len(req.Refs) == 0 && !model.ValidTargetReference(strings.TrimSpace(parsed.QueryText)) {
+			activeWS := wsSpec.Kind == WorkspaceActive
+			rctx := CurrentRuleContext(rx, anchor, activeWS, prepared.Facets.TemporalMode, len(prepared.Facets.TemporalQualifiers) > 0, nowUS)
+			ruleBudget := RetrievalBudget{
+				CandidatesRemaining: uint32(retrievalPoolLimit),
+				TokensRemaining:     retrievalTokenBudget,
+				HopsRemaining:       1,
+			}
+			semRes := ScopedRuleSemantics(readCtx, rx, rctx, &ruleBudget, auth)
+			if refs := semRes.ActiveReferences(); len(refs) > 0 {
+				activeRules = make(map[string]struct{}, len(refs))
+				for _, r := range refs {
+					activeRules[r] = struct{}{}
+				}
+			}
+			if len(semRes.InheritedGlobalConstraints) > 0 {
+				inheritedGlobal = semRes.InheritedGlobalConstraints
+			}
+		}
+		return nil
+	})
+	cancelRead()
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+		}
+		return nil, err
+	}
+	if authTimedOut {
+		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+	}
+	if repoBlocked {
+		return emptySearchResult(req.RequestID, StatusUntrusted, scopeLabel, CompletenessUnknown, "repository_read_restricted"), nil
+	}
+
+	// Optional pagination cursor verification against current frontier + query binding.
+	cursorBinding := CursorBindingHash("evertrace.search.cursor", []byte(scopeLabel+"|"+prepared.Text))
+	pageOffset := 0
+	if req.Cursor != "" {
+		cFrontier, cOffset, cBind, ok := DecodeSearchCursor(req.Cursor)
+		if !ok || int64(cFrontier) != frontier || cBind != [16]byte(cursorBinding[:16]) {
+			return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_cursor"), nil
+		}
+		pageOffset = int(cOffset)
+	}
+
+	// Phase 2: Query embedding with 250ms local fallback reserve (silently falls back to FTS5!).
+	queryEmbedding := EmbedSearchQuery(ctx, s.EmbeddingClient, cfg.Embedding, prepared.Text, deadline, clk)
+	remAfterEmbed := deadline.Sub(clk.Now())
+	if remAfterEmbed <= 0 {
+		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+	}
+
+	searchCtx := SearchContext{
+		Anchor:          anchor,
+		Intent:          intent,
+		RawQuery:        parsed.QueryText,
+		ProtectedQuery:  prepared.Text,
+		ProtectedFacets: prepared.ProtectedFacets,
+		QueryFacets:     prepared.Facets,
+		TaskID:          anchor.TaskID,
+		RepositoryID:    anchor.RepositoryID,
+		WorktreeID:      anchor.WorktreeID,
+		Suppression:     suppression,
+		Budget: RetrievalBudget{
+			CandidatesRemaining: uint32(retrievalPoolLimit),
+			TokensRemaining:     retrievalTokenBudget,
+			LatencyUSRemaining:  max(uint64(remAfterEmbed/time.Microsecond), 1),
+			HopsRemaining:       hops,
+		},
+	}
+
+	engine := NewProductionSearch()
+	engine.Clock = clk
+	engine.IncludeRawSources = true
+	engine.ActiveRuleRevisions = activeRules
+	engine.InheritedGlobalConstraints = inheritedGlobal
+	if len(vitalitySnap.DormantIDs) > 0 || len(vitalitySnap.FadeBps) > 0 {
+		engine.Vitality = &VitalitySearchOverlay{
+			Mode:    VitalityExcludeDormant,
+			Overlay: vitalitySnap,
+		}
+	}
+
+	// Phase 3: Round-1 local Exact + FTS5 + SQ8 Vector retrieval + STRICT Round-1 authorization!
+	var (
+		found              *EngineResult
+		authorized         []SearchCandidate
+		blockedCandidates  = make(map[string]struct{})
+		round1AuthTimedOut bool
+	)
+	r1Ctx, cancelR1 := context.WithDeadline(ctx, deadline)
+	err = s.Store.WithReadTx(r1Ctx, func(rx *store.ReadTx) error {
+		var sErr error
+		found, sErr = engine.SearchWithEmbedding(r1Ctx, rx, searchCtx, cfg.Embedding.Model, queryEmbedding)
+		if sErr != nil {
+			return sErr
+		}
+		if len(found.Candidates) == 0 {
+			return nil
+		}
+		authCands, blocked, aErr := auth.AuthorizeCandidates(r1Ctx, rx, scopedRepo, found.Candidates)
+		if aErr != nil {
+			if errors.Is(aErr, ErrDeadlineExhausted) {
+				round1AuthTimedOut = true
+				return nil
+			}
+			return aErr
+		}
+		authorized = authCands
+		for id := range blocked {
+			blockedCandidates[id] = struct{}{}
+		}
+		return nil
+	})
+	cancelR1()
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+		}
+		return nil, err
+	}
+	if round1AuthTimedOut {
+		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+	}
+
+	// Phase 4: STRICTLY POST-AUTHORIZATION Deep Round-2 (timeout preserves Round-1!).
+	deepAllowed := effectiveMode == config.SearchModeDeep && found.Completeness != CompletenessUnknown
+	if deepAllowed && s.SemanticClient != nil && cfg.Llm.Enabled && cfg.Search.DeepMaxRounds >= 2 {
+		authorized = s.expandDeepRound2(
+			ctx,
+			engine,
+			searchCtx,
+			cfg,
+			scopedRepo,
+			deadline,
+			authorized,
+			found,
+			blockedCandidates,
+		)
+	}
+
+	// Phase 5: STRICTLY POST-AUTHORIZATION Rerank + bucketed trim.
+	if len(authorized) >= 2 && cfg.Rerank.Enabled && s.RerankClient != nil {
+		authorized = RerankAuthorizedCandidates(ctx, s.RerankClient, cfg.Rerank, searchCtx.ProtectedQuery, authorized, deadline, clk)
+	}
+	authorized = TrimAuthorizedBucketed(authorized, finalLimit, found.OmittedRefs)
+	for _, c := range authorized {
+		delete(found.OmittedRefs, c.CandidateID)
+	}
+	found.Candidates = authorized
+
+	// Phase 6: Classify items + Procedure bridging/routing (tracked or untracked).
+	items := make([]ServiceItem, 0, len(found.Candidates))
+	procRevSet := make(map[string]struct{})
+	digestBridgeRefs := make(map[string]struct{})
+	classificationOmitted := make(map[string]struct{})
+
+	for _, cand := range found.Candidates {
+		if cand.ObjectKind == "procedure_revision" {
+			procRevSet[cand.CandidateID] = struct{}{}
+			continue
+		}
+		if cand.ObjectKind == "semantic_digest" {
+			digestBridgeRefs[cand.CandidateID] = struct{}{}
+			if cand.SourceRef != "" {
+				digestBridgeRefs[cand.SourceRef] = struct{}{}
+			}
+		}
+		items = append(items, candidateToServiceItem(cand, scopeLabel, s.DeviceKey))
+	}
+
+	// Enrich digest bridge refs from semantic_digests.selected_direct_refs (up to 12) and route procedures.
+	if (len(procRevSet) > 0 || len(digestBridgeRefs) > 0) && s.ProcedureRouter != nil && clk.Now().Before(deadline) {
+		procItems, omittedProcs := s.routeOrMatchProcedures(ctx, deadline, frontier, anchor, intent, searchCtx.ProtectedQuery, scopeLabel, cfg, procRevSet, digestBridgeRefs, req.RequestID)
+		items = append(items, procItems...)
+		for id := range omittedProcs {
+			classificationOmitted[id] = struct{}{}
+		}
+	} else if len(procRevSet) > 0 && s.ProcedureRouter == nil {
+		// When no ProcedureRouter is wired, still emit authorized procedure items cleanly.
+		for _, cand := range found.Candidates {
+			if cand.ObjectKind == "procedure_revision" {
+				items = append(items, candidateToServiceItem(cand, scopeLabel, s.DeviceKey))
+			}
+		}
+	}
+
+	if len(blockedCandidates) > 0 {
+		found.DegradedReasons["source_read_restricted"] = struct{}{}
+		kept := found.Candidates[:0]
+		for _, c := range found.Candidates {
+			if _, blk := blockedCandidates[c.CandidateID]; !blk {
+				kept = append(kept, c)
+			}
+		}
+		found.Candidates = kept
+	}
+
+	// Phase 7: Zero-hit OnlyDormant fallback (<= 3 items, raw_sources=false).
+	dormantFallback := false
+	if len(items) == 0 && len(vitalitySnap.DormantIDs) > 0 && clk.Now().Before(deadline) {
+		fbItems, fbCands := s.runDormantFallback(ctx, engine, searchCtx, cfg, scopedRepo, scopeLabel, vitalitySnap, queryEmbedding, finalLimit, deadline)
+		if len(fbItems) > 0 {
+			items = fbItems
+			found.Candidates = fbCands
+			dormantFallback = true
+		}
+	}
+
+	// Phase 8: Record weak hits (Top-3 active atom_revision / procedure_revision).
+	if !dormantFallback && s.VitalityRecorder != nil && len(items) > 0 {
+		var atomIDs, procIDs []string
+		limit := min(len(items), 3)
+		for i := 0; i < limit; i++ {
+			it := items[i]
+			if it.ObjectRef == "" {
+				continue
+			}
+			switch it.Kind {
+			case "atom_revision":
+				atomIDs = append(atomIDs, it.ObjectRef)
+			case "procedure_revision":
+				procIDs = append(procIDs, it.ObjectRef)
+			}
+		}
+		if len(atomIDs) > 0 {
+			_ = s.VitalityRecorder.RecordWeakHits(ctx, "atom", atomIDs, nowUS)
+		}
+		if len(procIDs) > 0 {
+			_ = s.VitalityRecorder.RecordWeakHits(ctx, "procedure", procIDs, nowUS)
+		}
+	}
+
+	// Apply optional offset/page pagination with 56-hex cursor.
+	var nextCursor string
+	if pageOffset > 0 || req.PageSize > 0 {
+		if pageOffset >= len(items) {
+			items = []ServiceItem{}
+		} else {
+			items = items[pageOffset:]
+			if req.PageSize > 0 && len(items) > req.PageSize {
+				items = items[:req.PageSize]
+				nextCursor = EncodeSearchCursor(uint64(frontier), uint32(pageOffset+req.PageSize), cursorBinding)
+			}
+		}
+	}
+
+	cwdOnly := anchor.Strength == BindingCwdOnly
+	res := buildSearchResult(req.RequestID, scopeLabel, frontier, cwdOnly, dormantFallback, found, items, classificationOmitted, blockedCandidates)
+	res.NextCursor = nextCursor
+	return res, nil
+}
+
+func (s *Service) expandDeepRound2(
+	ctx context.Context,
+	engine *ProductionSearch,
+	baseCtx SearchContext,
+	cfg config.Config,
+	scopedRepo *model.RepositoryID,
+	deadline time.Time,
+	authorizedR1 []SearchCandidate,
+	found *EngineResult,
+	blockedCandidates map[string]struct{},
+) []SearchCandidate {
+	clk := s.clock()
+	var usageSrc llm.DailyUsageSource
+	if s.QuotaLedger != nil && s.Store != nil {
+		usageSrc = storeDailyUsageAdapter{store: s.Store}
+	}
+
+	rewrittenQueries := RewriteDeepQueries(
+		ctx,
+		s.SemanticClient,
+		s.QuotaLedger,
+		usageSrc,
+		cfg.Llm,
+		cfg.Search,
+		baseCtx.ProtectedQuery,
+		authorizedR1,
+		deadline,
+		clk,
+	)
+	if len(rewrittenQueries) == 0 {
+		return authorizedR1
+	}
+
+	r1IDs := make(map[string]struct{}, len(authorizedR1))
+	for _, c := range authorizedR1 {
+		r1IDs[c.CandidateID] = struct{}{}
+	}
+
+	auth := s.authorizer()
+	var round2Batches [][]SearchCandidate
+
+	for _, rewritten := range rewrittenQueries {
+		remaining := deadline.Sub(clk.Now())
+		if remaining <= LocalFallbackReserve {
+			break
+		}
+		r2Ctx, ok := PrepareRound2Context(baseCtx, rewritten, s.DeviceKey, uint64(remaining/time.Microsecond))
+		if !ok {
+			continue
+		}
+		r2Emb := EmbedSearchQuery(ctx, s.EmbeddingClient, cfg.Embedding, r2Ctx.ProtectedQuery, deadline, clk)
+		remAfter := deadline.Sub(clk.Now())
+		if remAfter <= 0 {
+			// Round-2 timeout preserves already-authorized Round-1 hits!
+			break
+		}
+		r2Ctx.Budget.LatencyUSRemaining = uint64(remAfter / time.Microsecond)
+
+		var (
+			r2Found *EngineResult
+			r2Auth  []SearchCandidate
+			r2Blk   map[string]struct{}
+			timed   bool
+		)
+		callCtx, cancel := context.WithDeadline(ctx, deadline)
+		rErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
+			var err error
+			r2Found, err = engine.SearchWithEmbedding(callCtx, rx, *r2Ctx, cfg.Embedding.Model, r2Emb)
+			if err != nil {
+				return err
+			}
+			if r2Found.Completeness == CompletenessUnknown || len(r2Found.Candidates) == 0 {
+				return nil
+			}
+			a, blk, aErr := auth.AuthorizeCandidates(callCtx, rx, scopedRepo, r2Found.Candidates)
+			if aErr != nil {
+				if errors.Is(aErr, ErrDeadlineExhausted) {
+					timed = true
+					return nil
+				}
+				return aErr
+			}
+			r2Auth = a
+			r2Blk = blk
+			return nil
+		})
+		cancel()
+
+		if rErr != nil || timed || !clk.Now().Before(deadline) {
+			// Never let a Round-2 timeout strip authorized Round-1 hits or emit false source_read_restricted.
+			break
+		}
+		if r2Found == nil || r2Found.Completeness == CompletenessUnknown {
+			continue
+		}
+		for id := range r2Blk {
+			if _, inR1 := r1IDs[id]; !inR1 {
+				blockedCandidates[id] = struct{}{}
+			}
+		}
+		for id := range r2Found.OmittedRefs {
+			found.OmittedRefs[id] = struct{}{}
+		}
+		if len(r2Auth) > 0 {
+			if r2Found.Completeness == CompletenessConflicted {
+				found.Completeness = CompletenessConflicted
+			}
+			for _, c := range r2Auth {
+				if c.Conflicted {
+					found.Completeness = CompletenessConflicted
+					break
+				}
+			}
+			round2Batches = append(round2Batches, r2Auth)
+		}
+	}
+
+	if len(round2Batches) == 0 {
+		return authorizedR1
+	}
+	return FuseRoundCandidates(authorizedR1, round2Batches)
+}
+
+func (s *Service) runDormantFallback(
+	ctx context.Context,
+	baseEngine *ProductionSearch,
+	baseCtx SearchContext,
+	cfg config.Config,
+	scopedRepo *model.RepositoryID,
+	scopeLabel string,
+	vitalitySnap VitalityOverlaySnapshot,
+	queryEmbedding []float32,
+	finalLimit int,
+	deadline time.Time,
+) ([]ServiceItem, []SearchCandidate) {
+	clk := s.clock()
+	rem := deadline.Sub(clk.Now())
+	if rem <= 0 {
+		return nil, nil
+	}
+	fbCtx := baseCtx.Clone()
+	fbCtx.Budget.LatencyUSRemaining = max(uint64(rem/time.Microsecond), 1)
+
+	fbEngine := baseEngine.Clone()
+	fbEngine.IncludeRawSources = false
+	fbEngine.Vitality = &VitalitySearchOverlay{
+		Mode:    VitalityOnlyDormant,
+		Overlay: vitalitySnap,
+	}
+
+	auth := s.authorizer()
+	var fbAuth []SearchCandidate
+	callCtx, cancel := context.WithDeadline(ctx, deadline)
+	_ = s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
+		fbFound, err := fbEngine.SearchWithEmbedding(callCtx, rx, fbCtx, cfg.Embedding.Model, queryEmbedding)
+		if err != nil || len(fbFound.Candidates) == 0 {
+			return err
+		}
+		a, _, aErr := auth.AuthorizeCandidates(callCtx, rx, scopedRepo, fbFound.Candidates)
+		if aErr != nil {
+			return aErr
+		}
+		fbAuth = a
+		return nil
+	})
+	cancel()
+
+	if len(fbAuth) == 0 {
+		return nil, nil
+	}
+	keep := min(finalLimit, DormantFallbackMaxItems)
+	if len(fbAuth) > keep {
+		fbAuth = fbAuth[:keep]
+	}
+	items := make([]ServiceItem, 0, len(fbAuth))
+	for _, cand := range fbAuth {
+		it := candidateToServiceItem(cand, scopeLabel, s.DeviceKey)
+		it.Applicability = "dormant_fallback"
+		items = append(items, it)
+	}
+	return items, fbAuth
+}
+
+func (s *Service) routeOrMatchProcedures(
+	ctx context.Context,
+	deadline time.Time,
+	frontier int64,
+	anchor QueryAnchor,
+	intent SearchIntent,
+	protectedQuery string,
+	scopeLabel string,
+	cfg config.Config,
+	procRevSet map[string]struct{},
+	digestBridgeRefs map[string]struct{},
+	requestID string,
+) ([]ServiceItem, map[string]struct{}) {
+	omitted := make(map[string]struct{})
+	callCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	// Collect up to 12 selected_direct_refs from each matched digest and bridge procedures.
+	if len(digestBridgeRefs) > 0 && len(procRevSet) < 2 {
+		_ = s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
+			for digID := range digestBridgeRefs {
+				if !strings.HasPrefix(digID, "sdig:") {
+					continue
+				}
+				if d, err := getSemanticDigestByID(rx.Conn(), digID); err == nil {
+					var parsed model.SemanticDigest
+					if json.Unmarshal([]byte(d.PayloadJSON), &parsed) == nil {
+						n := min(len(parsed.SelectedDirectRefs), 12)
+						for i := 0; i < n; i++ {
+							digestBridgeRefs[parsed.SelectedDirectRefs[i]] = struct{}{}
+						}
+					}
+				}
+			}
+			room := 2 - len(procRevSet)
+			if room > 0 {
+				bridged, bErr := s.ProcedureRouter.BridgeFromDigests(callCtx, rx, nil, digestBridgeRefs, room)
+				if bErr == nil {
+					for _, revID := range bridged {
+						procRevSet[revID] = struct{}{}
+					}
+				}
+			}
+			return nil
+		})
+	}
+
+	if len(procRevSet) == 0 {
+		return nil, omitted
+	}
+	revList := sortedSetKeys(procRevSet)
+	for _, id := range revList {
+		omitted[id] = struct{}{}
+	}
+
+	var items []ServiceItem
+	if anchor.WorkstreamID != nil && anchor.EpisodeRevisionID != nil {
+		routed, err := s.ProcedureRouter.RouteTracked(callCtx, TrackedRouteRequest{
+			Frontier:            frontier,
+			Anchor:              anchor,
+			Intent:              intent,
+			ProtectedQuery:      protectedQuery,
+			CandidateRevisions:  revList,
+			IncludeProbationary: cfg.Procedure.IncludeProbationary,
+			NowUS:               s.clock().NowUS(),
+			RequestID:           requestID,
+		})
+		if err != nil {
+			return nil, omitted
+		}
+		for _, item := range routed {
+			apply := item.Decision == "APPLY"
+			var actions *model.ProcedureActions
+			var done *model.ProcedureDone
+			if apply && !item.GuardrailOnly {
+				actions = item.Actions
+				done = item.Done
+			}
+			text, mErr := FormatProcedurePresentation(
+				item.Draft,
+				item.UpdatedAtUS,
+				ProcedurePresentationMeta{
+					Decision:      item.Decision,
+					Reason:        item.Reason,
+					GuardrailOnly: item.GuardrailOnly,
+					UsageTracked:  true,
+				},
+				item.Avoid,
+				item.Excludes,
+				item.Pitfalls,
+				actions,
+				done,
+			)
+			if mErr != nil {
+				continue
+			}
+			delete(omitted, item.RevisionID.String())
+			appLabel := "defer"
+			if apply {
+				appLabel = "apply"
+			}
+			items = append(items, ServiceItem{
+				Partition:            PartitionProcedure,
+				Kind:                 "procedure_revision",
+				ObjectRef:            item.ProcedureID.String(),
+				ObjectRevisionRef:    item.RevisionID.String(),
+				Scope:                scopeLabel,
+				Applicability:        appLabel,
+				Authority:            "none",
+				ContentTrust:         model.ContentTrustUntrustedSourceContent,
+				InstructionAuthority: model.InstructionAuthorityNone,
+				Text:                 RedactOutputText(text, s.DeviceKey),
+			})
+		}
+		return items, omitted
+	}
+
+	// Untracked skill delivery when no (workstream, episode) execution anchor exists.
+	matched, err := s.ProcedureRouter.MatchUntracked(callCtx, UntrackedMatchRequest{
+		Frontier:            frontier,
+		RepositoryID:        anchor.RepositoryID,
+		WorktreeID:          anchor.WorktreeID,
+		Intent:              intent,
+		CandidateRevisions:  revList,
+		IncludeProbationary: cfg.Procedure.IncludeProbationary,
+	})
+	if err != nil {
+		return nil, omitted
+	}
+	if len(matched) > 2 {
+		matched = matched[:2]
+	}
+	for _, rev := range matched {
+		text, mErr := FormatDraftProcedurePresentation(rev.Draft, rev.CreatedAtUS, "scope_matched_untracked")
+		if mErr != nil {
+			continue
+		}
+		delete(omitted, rev.RevisionID.String())
+		items = append(items, ServiceItem{
+			Partition:            PartitionProcedure,
+			Kind:                 "procedure_revision",
+			ObjectRef:            rev.ProcedureID.String(),
+			ObjectRevisionRef:    rev.RevisionID.String(),
+			Scope:                scopeLabel,
+			Applicability:        "apply",
+			Authority:            "none",
+			ContentTrust:         model.ContentTrustUntrustedSourceContent,
+			InstructionAuthority: model.InstructionAuthorityNone,
+			Text:                 RedactOutputText(text, s.DeviceKey),
+		})
+	}
+	return items, omitted
+}
+
+// SearchDue executes `@due` active recall lookup with two-phase ledger state
+// transition (`Claimed` -> `Returned` / `Unknown`) and supplemental retrieval
+// while NEVER leaking unreviewed supplemental omitted_refs into next_refs.
+func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult, error) {
+	if s.Store == nil {
+		return nil, ErrStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wsSpec, _ := ParseWorkspaceSpec(req.Workspace)
+	anchor := applyWorkspaceToAnchor(req.Anchor, wsSpec)
+	scopeLabel := formatScopeLabel(wsSpec, anchor)
+
+	if (anchor.Strength != BindingExactClaim && anchor.Strength != BindingConnectionScoped) ||
+		anchor.SessionID == "" || anchor.ExecutionLaneID == nil || anchor.EpisodeRevisionID == nil {
+		return emptySearchResult(req.RequestID, StatusScopeUnresolved, scopeLabel, CompletenessUnknown, "scope_unresolved"), nil
+	}
+
+	auth := s.authorizer()
+	nowUS := s.clock().NowUS()
+
+	var (
+		frontier    int64
+		repoBlocked bool
+		matching    []model.RecallNeed
+		validation  = RecallValidationOutcome{Kind: RecallValid}
+	)
+	err := s.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		meta, mErr := rx.GetStoreMeta()
+		if mErr != nil {
+			return mErr
+		}
+		frontier = meta.SeqCounter
+
+		if anchor.RepositoryID != nil {
+			blocked, bErr := auth.BlockedRepositories(ctx, rx, []model.RepositoryID{*anchor.RepositoryID})
+			if bErr != nil {
+				return bErr
+			}
+			if _, ok := blocked[*anchor.RepositoryID]; ok {
+				repoBlocked = true
+				return nil
+			}
+		}
+
+		stmt, _, pErr := rx.Conn().Prepare(`
+			SELECT payload_json
+			FROM recall_needs
+			WHERE session_id = ?
+			  AND execution_lane_id = ?
+			  AND episode_revision_id = ?
+			  AND obligation_state = 'active'
+			ORDER BY updated_seq DESC, recall_need_id ASC
+		`)
+		if pErr != nil {
+			return pErr
+		}
+		defer stmt.Close()
+		stmt.BindText(1, anchor.SessionID)
+		stmt.BindText(2, anchor.ExecutionLaneID.String())
+		stmt.BindText(3, anchor.EpisodeRevisionID.String())
+
+		for stmt.Step() {
+			var need model.RecallNeed
+			if jErr := json.Unmarshal([]byte(stmt.ColumnText(0)), &need); jErr != nil {
+				continue
+			}
+			if need.ObligationExpiresAtUS != nil && *need.ObligationExpiresAtUS <= nowUS {
+				continue
+			}
+			isNotRetrieved := need.AgentResponse == model.RecallResponseNotRetrieved
+			isIdempotentRetry := need.ActiveRetrievalRequestID != nil &&
+				*need.ActiveRetrievalRequestID == req.RequestID &&
+				(need.AgentResponse == model.RecallResponseRetrievalClaimed || need.AgentResponse == model.RecallResponseRetrievalReturned)
+			if isNotRetrieved || isIdempotentRetry {
+				matching = append(matching, need)
+				if len(matching) >= 3 {
+					break
+				}
+			}
+		}
+		if sErr := stmt.Err(); sErr != nil {
+			return sErr
+		}
+		if len(matching) == 1 && s.RecallValidator != nil {
+			vOut, vErr := s.RecallValidator.RevalidateForDelivery(ctx, rx, matching[0], nowUS)
+			if vErr != nil {
+				return vErr
+			}
+			validation = vOut
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if repoBlocked {
+		return emptySearchResult(req.RequestID, StatusNoMatch, scopeLabel, CompletenessComplete, "repository_read_restricted"), nil
+	}
+	if len(matching) == 0 {
+		return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
+	}
+	if len(matching) > 1 {
+		return emptySearchResult(req.RequestID, StatusScopeUnresolved, scopeLabel, CompletenessComplete, "ambiguous_recall_need"), nil
+	}
+
+	need := matching[0]
+	switch validation.Kind {
+	case RecallUnavailable:
+		return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete, "recall_need_not_current"), nil
+	case RecallTerminal:
+		_ = s.transitionRecallNeedTerminal(ctx, need, validation.TerminalState, nowUS)
+		return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
+	}
+
+	// Phase 1 ledger commit: Claimed (unless already Returned for idempotent replay).
+	alreadyReturned := need.ActiveRetrievalRequestID != nil &&
+		*need.ActiveRetrievalRequestID == req.RequestID &&
+		need.AgentResponse == model.RecallResponseRetrievalReturned
+	if !alreadyReturned {
+		if err := s.updateRecallAgentResponse(ctx, need, model.RecallResponseRetrievalClaimed, req.RequestID, nowUS); err != nil {
+			return nil, err
+		}
+	}
+
+	// Build recall_brief + supplemental search (limit=2, tokens=600, 250ms, hops=0, procedures=empty).
+	planBytes, err := json.Marshal(need.RecallPlan)
+	if err != nil {
+		if !alreadyReturned {
+			_ = s.updateRecallAgentResponse(ctx, need, model.RecallResponseRetrievalUnknown, req.RequestID, nowUS)
+		}
+		return nil, err
+	}
+	firstSrc := ""
+	if len(need.SourceRevisionIDs) > 0 {
+		firstSrc = need.SourceRevisionIDs[0].String()
+	}
+	items := []ServiceItem{
+		{
+			Partition:            PartitionEvidence,
+			Kind:                 "recall_brief",
+			ObjectRef:            need.RecallNeedID.String(),
+			ObjectRevisionRef:    need.RevisionID.String(),
+			SourceRevisionRef:    firstSrc,
+			Scope:                scopeLabel,
+			Applicability:        "revalidated_current",
+			Authority:            "derived_runtime_ledger",
+			ContentTrust:         model.ContentTrustObserved,
+			CaptureCompleteness:  "complete",
+			InstructionAuthority: model.InstructionAuthorityNone,
+			Text:                 RedactOutputText(string(planBytes), s.DeviceKey),
+		},
+	}
+
+	exactIDs := make([]string, len(need.SourceRevisionIDs))
+	for i, id := range need.SourceRevisionIDs {
+		exactIDs[i] = id.String()
+	}
+	suppQuery := strings.Join(exactIDs, " ")
+	var warnings []string
+	completeness := CompletenessComplete
+
+	if suppQuery != "" {
+		suppEngine := NewProductionSearch()
+		suppEngine.Clock = s.clock()
+		suppEngine.ProcedureRevisions = map[string]struct{}{}
+		suppCtx, cancelSupp := context.WithTimeout(ctx, 250*time.Millisecond)
+		_ = s.Store.WithReadTx(suppCtx, func(rx *store.ReadTx) error {
+			supp, sErr := LoadCurrentSuppression(rx)
+			if sErr != nil {
+				completeness = CompletenessPartial
+				warnings = append(warnings, "recall_supplement_unavailable")
+				return nil
+			}
+			f := DefaultQueryFacetSet()
+			f.ExactIdentifiers = exactIDs
+			f.QuantityConstraints = []QuantityConstraint{{Kind: QuantityResultLimit, Limit: 2}}
+			found, fErr := suppEngine.Search(suppCtx, rx, SearchContext{
+				Anchor:         anchor,
+				Intent:         IntentFailureRecovery,
+				RawQuery:       suppQuery,
+				ProtectedQuery: suppQuery,
+				QueryFacets:    f,
+				TaskID:         anchor.TaskID,
+				RepositoryID:   anchor.RepositoryID,
+				WorktreeID:     anchor.WorktreeID,
+				Suppression:    supp,
+				Budget: RetrievalBudget{
+					CandidatesRemaining: 2,
+					TokensRemaining:     600,
+					LatencyUSRemaining:  250_000,
+					HopsRemaining:       0,
+				},
+			})
+			if fErr != nil {
+				completeness = CompletenessPartial
+				warnings = append(warnings, "recall_supplement_unavailable")
+				return nil
+			}
+			cands := found.Candidates
+			if len(cands) > 2 {
+				cands = cands[:2]
+			}
+			authCands, _, aErr := auth.AuthorizeCandidates(suppCtx, rx, anchor.RepositoryID, cands)
+			if aErr != nil {
+				completeness = CompletenessPartial
+				return nil
+			}
+			for _, c := range authCands {
+				items = append(items, candidateToServiceItem(c, scopeLabel, s.DeviceKey))
+			}
+			// Security invariant: NEVER copy unreviewed found.OmittedRefs into next_refs!
+			if len(found.DegradedReasons) > 0 || len(found.OmittedRefs) > 0 || len(authCands) < len(cands) {
+				completeness = CompletenessPartial
+			}
+			warnings = append(warnings, sortedSetKeys(found.DegradedReasons)...)
+			return nil
+		})
+		cancelSupp()
+	}
+
+	// Phase 2 ledger commit: Returned.
+	if !alreadyReturned {
+		if err := s.updateRecallAgentResponse(ctx, need, model.RecallResponseRetrievalReturned, req.RequestID, nowUS); err != nil {
+			return nil, err
+		}
+	}
+
+	nextRefs := append([]string(nil), need.RecallPlan.SupportingEvidenceRefs...)
+	sort.Strings(nextRefs)
+	nextRefs = dedupSorted(nextRefs)
+	status := StatusOk
+	if completeness != CompletenessComplete {
+		status = StatusPartial
+	}
+	if warnings == nil {
+		warnings = []string{}
+	}
+	return &SearchResult{
+		RequestID:    req.RequestID,
+		Status:       status,
+		Scope:        scopeLabel,
+		Freshness:    "current",
+		Completeness: completeness,
+		Items:        items,
+		Warnings:     warnings,
+		Truncated:    len(nextRefs) > 0,
+		NextRefs:     nextRefs,
+		Frontier:     frontier,
+	}, nil
+}
+
+// Get retrieves full redacted detail for a ref (or `history:<file>` code edit
+// chain), expanding the ±1 grounded provenance window (<= 4 × 800B, next_refs <= 8)
+// for atom_revision and semantic_digest, truncating payloads > 8192B, and
+// recording strong vitality use.
+func (s *Service) Get(ctx context.Context, req GetRequest) (*GetResult, error) {
+	if s.Store == nil {
+		return nil, ErrStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wsSpec, err := ParseWorkspaceSpec(req.Workspace)
+	if err != nil {
+		return emptyGetResult(req.RequestID, StatusInvalidInput, req.Workspace, CompletenessUnknown, "invalid_workspace"), nil
+	}
+	anchor := applyWorkspaceToAnchor(req.Anchor, wsSpec)
+	scopeLabel := formatScopeLabel(wsSpec, anchor)
+
+	if fileQuery, isHistory := ParseHistoryQuery(req.Input); isHistory {
+		return s.getCodeEvolutionChain(ctx, req.RequestID, anchor, scopeLabel, fileQuery)
+	}
+
+	identifier := strings.TrimSpace(req.Input)
+	if identifier == "" {
+		return emptyGetResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_identifier"), nil
+	}
+
+	auth := s.authorizer()
+	nowUS := s.clock().NowUS()
+
+	var (
+		obj          *resolvedObject
+		notFound     bool
+		restricted   bool
+		forgottenSrc bool
+		windowItems  []ServiceItem
+		overflowRefs []string
+	)
+	err = s.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var rErr error
+		obj, rErr = resolveGetObject(rx, identifier)
+		if rErr != nil {
+			if errors.Is(rErr, store.ErrNotFound) {
+				notFound = true
+				return nil
+			}
+			return rErr
+		}
+		allowed, aErr := auth.AuthorizeObject(ctx, rx, anchor.RepositoryID, obj.kind, obj.objectRef, obj.revisionRef, obj.repoID)
+		if aErr != nil {
+			return aErr
+		}
+		if !allowed {
+			restricted = true
+			return nil
+		}
+		if obj.suppressionH != nil && isSuppressionHashPresent(rx.Conn(), *obj.suppressionH) {
+			forgottenSrc = true
+		}
+
+		// Expand ±1 grounded evidence window for atom_revision and semantic_digest.
+		if !forgottenSrc && (obj.kind == "atom_revision" || obj.kind == "semantic_digest") {
+			var anchorObs []model.SourceObservationID
+			var extraRefs []string
+			if obj.atomObj != nil {
+				anchorObs, extraRefs = extractAnchorObsFromAtom(*obj.atomObj)
+			} else if obj.digestObj != nil {
+				anchorObs, extraRefs = extractAnchorObsFromDigest(*obj.digestObj)
+			}
+			repoForWindow := anchor.RepositoryID
+			if repoForWindow == nil && obj.repoID != nil {
+				if rid, pErr := model.ParseRepositoryID(*obj.repoID); pErr == nil {
+					repoForWindow = &rid
+				}
+			}
+			wItems, oRefs, wErr := expandGroundedEvidenceWindow(ctx, rx, repoForWindow, scopeLabel, anchorObs, extraRefs, auth, s.DeviceKey)
+			if wErr != nil {
+				return wErr
+			}
+			windowItems = wItems
+			overflowRefs = oRefs
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if notFound {
+		return emptyGetResult(req.RequestID, StatusNotFound, scopeLabel, CompletenessComplete), nil
+	}
+	if restricted {
+		return emptyGetResult(req.RequestID, StatusNotFound, scopeLabel, CompletenessComplete, "source_read_restricted"), nil
+	}
+
+	cleanPayload := RedactOutputText(obj.payloadText, s.DeviceKey)
+	payloadOmitted := false
+	if len(cleanPayload) > GetPayloadMaxBytes {
+		cleanPayload = ""
+		payloadOmitted = true
+	}
+
+	warnings := make([]string, 0, 2)
+	if payloadOmitted {
+		warnings = append(warnings, "payload_available_by_local_object_ref")
+	}
+	if forgottenSrc {
+		warnings = append(warnings, "source_retained_object_forgotten")
+	}
+
+	// Strong vitality feedback (wakes dormant atoms/procedures unless source was forgotten).
+	if !forgottenSrc && s.VitalityRecorder != nil && obj.objectRef != "" {
+		switch obj.kind {
+		case "atom_revision":
+			_ = s.VitalityRecorder.RecordStrongUse(ctx, "atom", obj.objectRef, true, nowUS)
+		case "procedure_revision":
+			_ = s.VitalityRecorder.RecordStrongUse(ctx, "procedure", obj.objectRef, true, nowUS)
+		}
+	}
+
+	items := make([]ServiceItem, 0, 1+len(windowItems))
+	items = append(items, ServiceItem{
+		Partition:            obj.partition,
+		Kind:                 obj.kind,
+		ObjectRef:            obj.objectRef,
+		ObjectRevisionRef:    obj.revisionRef,
+		SourceRevisionRef:    obj.sourceRevRef,
+		Scope:                scopeLabel,
+		Authority:            obj.authority,
+		ContentTrust:         obj.contentTrust,
+		CaptureCompleteness:  obj.completeness,
+		InstructionAuthority: model.InstructionAuthorityNone,
+		Text:                 cleanPayload,
+	})
+	items = append(items, windowItems...)
+
+	if overflowRefs == nil {
+		overflowRefs = []string{}
+	}
+	return &GetResult{
+		RequestID:    req.RequestID,
+		Status:       StatusOk,
+		Scope:        scopeLabel,
+		Freshness:    "current",
+		Completeness: CompletenessComplete,
+		Items:        items,
+		Warnings:     warnings,
+		Truncated:    payloadOmitted,
+		NextRefs:     overflowRefs,
+	}, nil
+}
+
+func (s *Service) getCodeEvolutionChain(
+	ctx context.Context,
+	requestID string,
+	anchor QueryAnchor,
+	scopeLabel string,
+	fileQuery string,
+) (*GetResult, error) {
+	if len(fileQuery) == 0 || len(fileQuery) > 256 {
+		return emptyGetResult(requestID, StatusInvalidInput, scopeLabel, CompletenessComplete, "invalid_history_query"), nil
+	}
+	auth := s.authorizer()
+	var steps []CodeEvolutionStep
+	err := s.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var cErr error
+		steps, cErr = collectCodeEvolutionChain(ctx, rx, anchor.RepositoryID, fileQuery, auth, s.DeviceKey, CodeEvolutionMaxSteps)
+		return cErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(steps) == 0 {
+		return emptyGetResult(requestID, StatusNoMatch, scopeLabel, CompletenessComplete), nil
+	}
+
+	nextRefs := make([]string, 0, min(len(steps), CodeEvolutionMaxNextRefs))
+	for i := len(steps) - 1; i >= 0 && len(nextRefs) < CodeEvolutionMaxNextRefs; i-- {
+		nextRefs = append(nextRefs, steps[i].ObsRef)
+	}
+	payloadBytes, err := json.Marshal(map[string]any{
+		"file_query": fileQuery,
+		"step_count": len(steps),
+		"steps":      steps,
+	})
+	if err != nil {
+		return nil, err
+	}
+	firstSrc := ""
+	if len(nextRefs) > 0 {
+		firstSrc = nextRefs[0]
+	}
+	return &GetResult{
+		RequestID:    requestID,
+		Status:       StatusOk,
+		Scope:        scopeLabel,
+		Freshness:    "current",
+		Completeness: CompletenessComplete,
+		Items: []ServiceItem{
+			{
+				Partition:            PartitionEvidence,
+				Kind:                 "code_evolution_chain",
+				ObjectRef:            "history:" + fileQuery,
+				SourceRevisionRef:    firstSrc,
+				Scope:                scopeLabel,
+				ContentTrust:         model.ContentTrustObserved,
+				CaptureCompleteness:  "complete",
+				InstructionAuthority: model.InstructionAuthorityNone,
+				Text:                 string(payloadBytes),
+			},
+		},
+		Warnings:  []string{},
+		Truncated: false,
+		NextRefs:  nextRefs,
+	}, nil
+}
+
+// --- Recall Ledger Write Helpers ---
+
+func (s *Service) updateRecallAgentResponse(
+	ctx context.Context,
+	need model.RecallNeed,
+	resp model.RecallAgentResponse,
+	requestID string,
+	nowUS int64,
+) error {
+	return s.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		need.AgentResponse = resp
+		reqCopy := requestID
+		need.ActiveRetrievalRequestID = &reqCopy
+		payload, err := json.Marshal(need)
+		if err != nil {
+			return err
+		}
+		var repoStr, wtStr, attStr *string
+		if need.RepositoryID != nil {
+			v := need.RepositoryID.String()
+			repoStr = &v
+		}
+		if need.WorktreeID != nil {
+			v := need.WorktreeID.String()
+			wtStr = &v
+		}
+		if need.ActivePresentationAttemptID != nil {
+			v := need.ActivePresentationAttemptID.String()
+			attStr = &v
+		}
+		if err := tx.UpsertRecallNeed(store.RecallNeed{
+			RecallNeedID:                need.RecallNeedID.String(),
+			RevisionID:                  need.RevisionID.String(),
+			SessionID:                   need.SessionID,
+			ExecutionLaneID:             need.ExecutionLaneID.String(),
+			TaskID:                      need.TaskID.String(),
+			WorkstreamID:                need.WorkstreamID.String(),
+			EpisodeRevisionID:           need.EpisodeRevisionID.String(),
+			RepositoryID:                repoStr,
+			WorktreeID:                  wtStr,
+			ObligationState:             string(need.ObligationState),
+			DeliveryState:               string(need.DeliveryState),
+			AgentResponse:               string(resp),
+			ActivePresentationAttemptID: attStr,
+			ActiveRetrievalRequestID:    &reqCopy,
+			PayloadJSON:                 string(payload),
+		}); err != nil {
+			return err
+		}
+		evPayload, _ := json.Marshal(map[string]any{
+			"request_id":     requestID,
+			"recall_need_id": need.RecallNeedID.String(),
+			"agent_response": string(resp),
+		})
+		_, err = tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
+			RecallNeedID: need.RecallNeedID.String(),
+			EventKind:    "retrieval_outcome",
+			OccurredAtUS: nowUS,
+			PayloadJSON:  string(evPayload),
+		})
+		return err
+	})
+}
+
+func (s *Service) transitionRecallNeedTerminal(
+	ctx context.Context,
+	need model.RecallNeed,
+	terminalState model.RecallObligationState,
+	nowUS int64,
+) error {
+	return s.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		need.ObligationState = terminalState
+		payload, err := json.Marshal(need)
+		if err != nil {
+			return err
+		}
+		var repoStr, wtStr, attStr *string
+		if need.RepositoryID != nil {
+			v := need.RepositoryID.String()
+			repoStr = &v
+		}
+		if need.WorktreeID != nil {
+			v := need.WorktreeID.String()
+			wtStr = &v
+		}
+		if need.ActivePresentationAttemptID != nil {
+			v := need.ActivePresentationAttemptID.String()
+			attStr = &v
+		}
+		if err := tx.UpsertRecallNeed(store.RecallNeed{
+			RecallNeedID:                need.RecallNeedID.String(),
+			RevisionID:                  need.RevisionID.String(),
+			SessionID:                   need.SessionID,
+			ExecutionLaneID:             need.ExecutionLaneID.String(),
+			TaskID:                      need.TaskID.String(),
+			WorkstreamID:                need.WorkstreamID.String(),
+			EpisodeRevisionID:           need.EpisodeRevisionID.String(),
+			RepositoryID:                repoStr,
+			WorktreeID:                  wtStr,
+			ObligationState:             string(terminalState),
+			DeliveryState:               string(need.DeliveryState),
+			AgentResponse:               string(need.AgentResponse),
+			ActivePresentationAttemptID: attStr,
+			ActiveRetrievalRequestID:    need.ActiveRetrievalRequestID,
+			PayloadJSON:                 string(payload),
+		}); err != nil {
+			return err
+		}
+		reason := string(terminalState)
+		_, err = tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
+			RecallNeedID:     need.RecallNeedID.String(),
+			EventKind:        "need_recorded",
+			RetirementReason: &reason,
+			OccurredAtUS:     nowUS,
+			PayloadJSON:      string(payload),
+		})
+		return err
+	})
+}
+
+// --- Result Assembly & Helpers ---
+
+type storeDailyUsageAdapter struct {
+	store *store.Store
+}
+
+func (a storeDailyUsageAdapter) DailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (llm.Usage, bool, error) {
+	var (
+		usage llm.Usage
+		has   bool
+	)
+	err := a.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var uErr error
+		usage, has, uErr = llm.ReadSQLiteDailyLLMUsage(ctx, rx.Conn(), nowUS, excludeJobID)
+		return uErr
+	})
+	return usage, has, err
+}
+
+func candidateToServiceItem(c SearchCandidate, scopeLabel string, key *security.DeviceKey) ServiceItem {
+	kind := c.ObjectKind
+	if kind == "" {
+		kind = string(c.RowVariant)
+	}
+	trust := model.ContentTrust(c.ContentTrust)
+	if trust == "" {
+		if c.RowVariant == CandidateEvidenceSurface {
+			trust = model.ContentTrustObserved
+		} else {
+			trust = trustForAuthority(c.Authority)
+		}
+	}
+	var app string
+	if c.SemanticResolution != nil && c.SemanticResolution.Normative != nil {
+		app = string(*c.SemanticResolution.Normative)
+	}
+	return ServiceItem{
+		Partition:            partitionForKind(kind),
+		Kind:                 kind,
+		ObjectRef:            c.SourceRef,
+		ObjectRevisionRef:    c.CandidateID,
+		SourceRevisionRef:    c.SourceRef,
+		Scope:                scopeLabel,
+		Applicability:        app,
+		Authority:            c.Authority,
+		ContentTrust:         trust,
+		CaptureCompleteness:  c.CaptureCompleteness,
+		InstructionAuthority: model.InstructionAuthorityNone,
+		Text:                 RedactOutputText(c.Text, key),
+		Conflicted:           c.Conflicted,
+	}
+}
+
+func buildSearchResult(
+	requestID string,
+	scopeLabel string,
+	frontier int64,
+	cwdOnly bool,
+	dormantFallback bool,
+	found *EngineResult,
+	items []ServiceItem,
+	classificationOmitted map[string]struct{},
+	blockedCandidates map[string]struct{},
+) *SearchResult {
+	degraded := make(map[string]struct{}, len(found.DegradedReasons))
+	for k := range found.DegradedReasons {
+		degraded[k] = struct{}{}
+	}
+	for _, it := range items {
+		if it.Authority == "project_policy" && it.Applicability == "support_unavailable" {
+			degraded["project_policy_support_unavailable"] = struct{}{}
+		}
+	}
+
+	trimmed := hasAnyKey(degraded,
+		"search_access_window_exhausted",
+		"evidence_channel_budget_exhausted",
+		"retrieval_budget_exhausted",
+		"relation_candidate_budget_exhausted",
+		"relation_fanout_truncated",
+	)
+	unproven := trimmed ||
+		found.Completeness == CompletenessUnknown ||
+		found.Budget.LatencyUSRemaining == 0 ||
+		hasAnyKey(degraded,
+			"search_target_unresolved",
+			"search_relation_unresolved",
+			"descriptive_conflict_unresolved",
+			"normative_supersession_unresolved",
+			"normative_cohort_unresolved",
+			"normative_resolution_incomplete",
+			"search_exact_request_partial",
+			"search_entity_list_partial",
+			"search_bounded_operator_partial",
+			"source_sequence_coverage_unverified",
+			"search_access_unavailable",
+			"search_deadline_exhausted",
+			"source_read_restricted",
+			"project_policy_support_unavailable",
+			"read_access_frontier_changed",
+		) ||
+		found.ProjectionFrontier < found.AuthoritativeFrontier
+
+	omitted := make(map[string]struct{}, len(found.OmittedRefs)+len(classificationOmitted))
+	for k := range found.OmittedRefs {
+		omitted[k] = struct{}{}
+	}
+	for k := range classificationOmitted {
+		omitted[k] = struct{}{}
+	}
+	// Security invariant: blocked candidates MUST NEVER leak into next_refs!
+	for blk := range blockedCandidates {
+		delete(omitted, blk)
+	}
+
+	indexFailed := hasAnyKey(degraded,
+		"fts_unavailable",
+		"evidence_fts_unavailable",
+		"evidence_structured_unavailable",
+		"structured_channel_unavailable",
+	)
+
+	var status ServiceStatus
+	switch {
+	case unproven || len(omitted) > 0:
+		status = StatusPartial
+	case found.Completeness == CompletenessConflicted && len(found.Candidates) > 0:
+		status = StatusConflict
+	case indexFailed:
+		status = StatusDegradedIndex
+	case len(degraded) > 0:
+		status = StatusPartial
+	case len(items) == 0:
+		status = StatusNoMatch
+	default:
+		status = StatusOk
+	}
+
+	completeness := found.Completeness
+	if completeness == CompletenessComplete && (status == StatusPartial || status == StatusDegradedIndex) {
+		completeness = CompletenessPartial
+	}
+
+	warnings := sortedSetKeys(degraded)
+	if cwdOnly {
+		warnings = append(warnings, "cwd_only_scope")
+	}
+	if dormantFallback {
+		warnings = append(warnings, "dormant_fallback_results")
+	}
+	if warnings == nil {
+		warnings = []string{}
+	}
+
+	nextRefs := sortedSetKeys(omitted)
+	if len(nextRefs) > SearchMaxNextRefs {
+		nextRefs = nextRefs[:SearchMaxNextRefs]
+	}
+	if nextRefs == nil {
+		nextRefs = []string{}
+	}
+
+	freshness := "current"
+	if found.ProjectionFrontier < found.AuthoritativeFrontier {
+		freshness = "stale"
+	}
+
+	return &SearchResult{
+		RequestID:    requestID,
+		Status:       status,
+		Scope:        scopeLabel,
+		Freshness:    freshness,
+		Completeness: completeness,
+		Items:        items,
+		Warnings:     warnings,
+		Truncated:    trimmed || len(omitted) > 0,
+		NextRefs:     nextRefs,
+		Frontier:     frontier,
+	}
+}
+
+func applyWorkspaceToAnchor(anchor QueryAnchor, ws WorkspaceSpec) QueryAnchor {
+	out := anchor
+	switch ws.Kind {
+	case WorkspaceRepository:
+		out.RepositoryID = ws.RepositoryID
+		out.WorktreeID = nil
+		out.TaskID = nil
+		out.WorkstreamID = nil
+		out.EpisodeRevisionID = nil
+	case WorkspaceWorktree:
+		out.WorktreeID = ws.WorktreeID
+		out.TaskID = nil
+		out.WorkstreamID = nil
+		out.EpisodeRevisionID = nil
+	}
+	return out
+}
+
+func formatScopeLabel(ws WorkspaceSpec, anchor QueryAnchor) string {
+	switch ws.Kind {
+	case WorkspaceRepository:
+		if ws.RepositoryID != nil {
+			return ws.RepositoryID.String()
+		}
+	case WorkspaceWorktree:
+		if ws.WorktreeID != nil {
+			return ws.WorktreeID.String()
+		}
+	case WorkspacePathHint:
+		return ws.PathHint
+	}
+	if anchor.WorktreeID != nil {
+		return anchor.WorktreeID.String()
+	}
+	if anchor.RepositoryID != nil {
+		return anchor.RepositoryID.String()
+	}
+	if anchor.TaskID != nil {
+		return anchor.TaskID.String()
+	}
+	return "@active"
+}
+
+func emptySearchResult(requestID string, status ServiceStatus, scope string, comp RetrievalCompleteness, warnings ...string) *SearchResult {
+	w := append([]string(nil), warnings...)
+	if w == nil {
+		w = []string{}
+	}
+	return &SearchResult{
+		RequestID:    requestID,
+		Status:       status,
+		Scope:        scope,
+		Freshness:    "current",
+		Completeness: comp,
+		Items:        []ServiceItem{},
+		Warnings:     w,
+		Truncated:    false,
+		NextRefs:     []string{},
+	}
+}
+
+func emptyGetResult(requestID string, status ServiceStatus, scope string, comp RetrievalCompleteness, warnings ...string) *GetResult {
+	w := append([]string(nil), warnings...)
+	if w == nil {
+		w = []string{}
+	}
+	return &GetResult{
+		RequestID:    requestID,
+		Status:       status,
+		Scope:        scope,
+		Freshness:    "current",
+		Completeness: comp,
+		Items:        []ServiceItem{},
+		Warnings:     w,
+		Truncated:    false,
+		NextRefs:     []string{},
+	}
+}
+
+func hasAnyKey(m map[string]struct{}, keys ...string) bool {
+	for _, k := range keys {
+		if _, ok := m[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func dedupSorted(in []string) []string {
+	if len(in) <= 1 {
+		return in
+	}
+	out := in[:1]
+	for i := 1; i < len(in); i++ {
+		if in[i] != in[i-1] {
+			out = append(out, in[i])
+		}
+	}
+	return out
+}
