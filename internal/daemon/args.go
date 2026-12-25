@@ -9,6 +9,7 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -116,6 +117,9 @@ type Options struct {
 	ShutdownGrace time.Duration
 	// Logger overrides the daemon stderr logger (defaults to dynamic-level stderr slog).
 	Logger *slog.Logger
+	// LogWriter overrides the default stderr destination for the dynamic-level slog
+	// handler when Logger is nil (defaults to os.Stderr).
+	LogWriter io.Writer
 	// WebLeaseStarter injects a static WebLeaseStarter (commonly used in unit tests).
 	WebLeaseStarter WebLeaseStarter
 	// WebLeaseFactory constructs a WebLeaseStarter once the Daemon subsystems are wired

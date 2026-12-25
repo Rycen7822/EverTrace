@@ -128,9 +128,17 @@ func (d *Daemon) ConfigWriteOptimistic(
 	if err != nil {
 		return nil, mapConfigErr(err)
 	}
-	if res.Outcome == config.ReloadOutcomeApplied && d.scheduler != nil {
-		d.scheduler.WakeNow()
+	switch res.Outcome {
+	case config.ReloadOutcomeApplied:
+		d.clearWatchRejection()
+		d.syncLogLevel()
+		if d.scheduler != nil {
+			d.scheduler.WakeNow()
+		}
+	case config.ReloadOutcomeRestartRequired:
+		d.clearWatchRejection()
 	}
+	d.logger.Info("configuration result", "outcome", res.Outcome)
 	return mapReloadResult(res), nil
 }
 
@@ -144,9 +152,17 @@ func (d *Daemon) ConfigReload(
 	if err != nil {
 		return nil, mapConfigErr(err)
 	}
-	if res.Outcome == config.ReloadOutcomeApplied && d.scheduler != nil {
-		d.scheduler.WakeNow()
+	switch res.Outcome {
+	case config.ReloadOutcomeApplied:
+		d.clearWatchRejection()
+		d.syncLogLevel()
+		if d.scheduler != nil {
+			d.scheduler.WakeNow()
+		}
+	case config.ReloadOutcomeRestartRequired:
+		d.clearWatchRejection()
 	}
+	d.logger.Info("configuration result", "outcome", res.Outcome)
 	return mapReloadResult(res), nil
 }
 
@@ -547,9 +563,14 @@ func (d *Daemon) handleObserveSessionSource(ctx context.Context, cmd ipc.Observe
 		hasParent = *cmd.HasParentSession
 	}
 
+	sessionID := cmd.SessionID
+	if matchedKind == adapter.HostCodex && cmd.AgentID != nil && *cmd.AgentID != "" {
+		sessionID = *cmd.AgentID
+	}
+
 	res, err := d.catalogSvc.ObserveSource(ctx, importer.ObserveSourceReq{
 		HostKind:         matchedKind,
-		SessionID:        cmd.SessionID,
+		SessionID:        sessionID,
 		TranscriptPath:   cmd.TranscriptPath,
 		Cwd:              cwd,
 		HasParentSession: hasParent,
