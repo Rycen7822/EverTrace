@@ -240,13 +240,30 @@ func applyObjectForgetInConn(
 	}
 
 	// 4. Delete entity revisions and all dependent rows in one atomic transaction.
+	var delCoreIDs, delCoreRevIDs, delCoreSCRefs []string
 	switch req.TargetKind {
 	case "atom":
 		if err := execSQL(conn, `DELETE FROM atoms WHERE atom_id = ?`, req.TargetID); err != nil {
 			return nil, err
 		}
 		if len(revs) > 0 {
-			if err := execSQL(conn, `DELETE FROM core_memberships WHERE atom_revision_id IN (`+placeholders(len(revs))+`)`, stringsToAny(revs)...); err != nil {
+			if err := forEachChunk(revs, 256, func(chunk []string) error {
+				ids, mRevs, scs, err := queryStringTriples(conn, `
+					SELECT core_membership_id, membership_revision_id, support_contract_ref
+					FROM core_memberships
+					WHERE atom_revision_id IN (`+placeholders(len(chunk))+`)
+				`, stringsToAny(chunk)...)
+				if err != nil {
+					return err
+				}
+				delCoreIDs = append(delCoreIDs, ids...)
+				delCoreRevIDs = append(delCoreRevIDs, mRevs...)
+				delCoreSCRefs = append(delCoreSCRefs, scs...)
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+			if err := deleteByIn(conn, "core_memberships", "atom_revision_id", revs); err != nil {
 				return nil, err
 			}
 		}
@@ -254,54 +271,105 @@ func applyObjectForgetInConn(
 		if err := execSQL(conn, `DELETE FROM procedures WHERE procedure_id = ?`, req.TargetID); err != nil {
 			return nil, err
 		}
-		if len(revs) > 0 {
-			ph := placeholders(len(revs))
-			revArgs := stringsToAny(revs)
-			if err := execSQL(conn, `DELETE FROM procedure_state_events WHERE procedure_revision_id IN (`+ph+`)`, revArgs...); err != nil {
-				return nil, err
-			}
-			if err := execSQL(conn, `DELETE FROM procedure_usages WHERE procedure_revision_id IN (`+ph+`)`, revArgs...); err != nil {
-				return nil, err
-			}
-			if err := execSQL(conn, `DELETE FROM procedure_negative_evidence WHERE procedure_revision_id IN (`+ph+`)`, revArgs...); err != nil {
+		for _, tbl := range []string{
+			"procedure_state_events",
+			"procedure_usages",
+			"procedure_negative_evidence",
+		} {
+			if err := deleteByIn(conn, tbl, "procedure_revision_id", revs); err != nil {
 				return nil, err
 			}
 		}
 	case "core_membership":
+		scs, err := queryStringColumn(conn, `
+			SELECT support_contract_ref FROM core_memberships WHERE core_membership_id = ?
+		`, req.TargetID)
+		if err != nil {
+			return nil, err
+		}
+		delCoreSCRefs = append(delCoreSCRefs, scs...)
 		if err := execSQL(conn, `DELETE FROM core_memberships WHERE core_membership_id = ?`, req.TargetID); err != nil {
 			return nil, err
 		}
 	}
+	delCoreIDs = uniqueStrings(delCoreIDs)
+	delCoreRevIDs = uniqueStrings(delCoreRevIDs)
+	delCoreSCRefs = uniqueStrings(delCoreSCRefs)
 
-	// Delete proposals targeting this object + their audits.
+	// Delete proposals targeting this object (or cascaded core_memberships) + their audits.
 	propConds := []string{`(target_kind = ? AND target_id = ?)`}
 	propArgs := []any{req.TargetKind, req.TargetID}
 	if len(revs) > 0 {
 		propConds = append(propConds, `base_revision_id IN (`+placeholders(len(revs))+`)`)
 		propArgs = append(propArgs, stringsToAny(revs)...)
 	}
+	if len(delCoreIDs) > 0 {
+		ph := placeholders(len(delCoreIDs))
+		propConds = append(propConds, `(target_kind = 'core_membership' AND target_id IN (`+ph+`))`)
+		propArgs = append(propArgs, stringsToAny(delCoreIDs)...)
+	}
+	if len(delCoreRevIDs) > 0 {
+		propConds = append(propConds, `base_revision_id IN (`+placeholders(len(delCoreRevIDs))+`)`)
+		propArgs = append(propArgs, stringsToAny(delCoreRevIDs)...)
+	}
 	propWhere := strings.Join(propConds, ` OR `)
-	delPropIDs, err := queryStringColumn(conn, `SELECT DISTINCT proposal_id FROM proposals WHERE `+propWhere, propArgs...)
+	delPropIDs, delPropRevIDs, err := queryStringPairs(
+		conn, `SELECT proposal_id, proposal_revision_id FROM proposals WHERE `+propWhere, propArgs...,
+	)
 	if err != nil {
 		return nil, err
 	}
+	delPropIDs = uniqueStrings(delPropIDs)
+	delPropRevIDs = uniqueStrings(delPropRevIDs)
 	if err := execSQL(conn, `DELETE FROM proposals WHERE `+propWhere, propArgs...); err != nil {
 		return nil, err
 	}
-	if len(delPropIDs) > 0 {
-		if err := execSQL(conn, `DELETE FROM proposal_audits WHERE proposal_id IN (`+placeholders(len(delPropIDs))+`)`, stringsToAny(delPropIDs)...); err != nil {
-			return nil, err
-		}
+	fullyDeletedForgetPropIDs, err := filterAbsentIDs(conn, "proposals", "proposal_id", delPropIDs)
+	if err != nil {
+		return nil, err
+	}
+	if err := deleteByIn(conn, "proposal_audits", "proposal_id", fullyDeletedForgetPropIDs); err != nil {
+		return nil, err
 	}
 
-	// Delete owned support_contracts whose successor_ref IS this target or its revisions.
-	if err := execSQL(conn, `DELETE FROM support_contracts WHERE successor_ref IN (`+placeholders(len(allTargetIDs))+`)`, stringsToAny(allTargetIDs)...); err != nil {
+	// Collect & delete owned support_contracts whose successor_ref IS this target,
+	// its revisions, or any cascaded core_membership.
+	ownedSuccessors := uniqueStrings(concatSlices(allTargetIDs, delCoreIDs, delCoreRevIDs))
+	var delOwnedContractIDs []string
+	if err := forEachChunk(ownedSuccessors, 256, func(chunk []string) error {
+		rows, err := queryStringColumn(conn, `
+			SELECT support_contract_revision_id FROM support_contracts
+			WHERE successor_ref IN (`+placeholders(len(chunk))+`)
+		`, stringsToAny(chunk)...)
+		if err != nil {
+			return err
+		}
+		delOwnedContractIDs = append(delOwnedContractIDs, rows...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := forEachChunk(delCoreSCRefs, 256, func(chunk []string) error {
+		rows, err := queryStringColumn(conn, `
+			SELECT support_contract_revision_id FROM support_contracts
+			WHERE support_contract_revision_id IN (`+placeholders(len(chunk))+`)
+		`, stringsToAny(chunk)...)
+		if err != nil {
+			return err
+		}
+		delOwnedContractIDs = append(delOwnedContractIDs, rows...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	delOwnedContractIDs = uniqueStrings(delOwnedContractIDs)
+	if err := deleteByIn(conn, "support_contracts", "support_contract_revision_id", delOwnedContractIDs); err != nil {
 		return nil, err
 	}
 
 	// Delete recall_triggers and recall_needs referencing target revisions.
 	if len(allTargetIDs) > 0 {
-		if err := execSQL(conn, `DELETE FROM recall_triggers WHERE source_revision_id IN (`+placeholders(len(allTargetIDs))+`)`, stringsToAny(allTargetIDs)...); err != nil {
+		if err := deleteByIn(conn, "recall_triggers", "source_revision_id", allTargetIDs); err != nil {
 			return nil, err
 		}
 		var needConds []string
@@ -315,13 +383,9 @@ func applyObjectForgetInConn(
 		if err != nil {
 			return nil, err
 		}
-		if len(delNeedIDs) > 0 {
-			ph := placeholders(len(delNeedIDs))
-			nArgs := stringsToAny(delNeedIDs)
-			if err := execSQL(conn, `DELETE FROM recall_ledger_events WHERE recall_need_id IN (`+ph+`)`, nArgs...); err != nil {
-				return nil, err
-			}
-			if err := execSQL(conn, `DELETE FROM recall_needs WHERE recall_need_id IN (`+ph+`)`, nArgs...); err != nil {
+		delNeedIDs = uniqueStrings(delNeedIDs)
+		for _, tbl := range []string{"recall_ledger_events", "recall_needs"} {
+			if err := deleteByIn(conn, tbl, "recall_need_id", delNeedIDs); err != nil {
 				return nil, err
 			}
 		}
@@ -329,31 +393,53 @@ func applyObjectForgetInConn(
 
 	// Delete vitality & negative pairs for target.
 	if req.TargetKind == "atom" || req.TargetKind == "procedure" {
-		if err := execSQL(conn, `DELETE FROM memory_vitality WHERE object_kind = ? AND object_id = ?`, req.TargetKind, req.TargetID); err != nil {
+		if err := execSQL(conn, `
+			DELETE FROM memory_vitality WHERE object_kind = ? AND object_id = ?
+		`, req.TargetKind, req.TargetID); err != nil {
 			return nil, err
 		}
 	}
-	if err := execSQL(conn, `DELETE FROM deep_dream_negative_pairs WHERE left_id = ? OR right_id = ?`, req.TargetID, req.TargetID); err != nil {
+	if err := execSQL(conn, `
+		DELETE FROM deep_dream_negative_pairs WHERE left_id = ? OR right_id = ?
+	`, req.TargetID, req.TargetID); err != nil {
 		return nil, err
 	}
 
-	// Delete relations touching target or any of its revisions.
-	if len(allTargetIDs) > 0 {
-		ph := placeholders(len(allTargetIDs))
-		rArgs := append(stringsToAny(allTargetIDs), stringsToAny(allTargetIDs)...)
-		if err := execSQL(conn, `DELETE FROM relations WHERE source_id IN (`+ph+`) OR target_id IN (`+ph+`)`, rArgs...); err != nil {
-			return nil, err
-		}
+	allDeletedForgetIDs := uniqueStrings(concatSlices(
+		allTargetIDs,
+		delCoreIDs,
+		delCoreRevIDs,
+		fullyDeletedForgetPropIDs,
+		delPropRevIDs,
+		delOwnedContractIDs,
+	))
+
+	// Delete relations touching target, its revisions, or cascaded core_memberships/proposals/contracts.
+	if err := forEachChunk(allDeletedForgetIDs, 256, func(chunk []string) error {
+		ph := placeholders(len(chunk))
+		rArgs := append(stringsToAny(chunk), stringsToAny(chunk)...)
+		return execSQL(conn, `DELETE FROM relations WHERE source_id IN (`+ph+`) OR target_id IN (`+ph+`)`, rArgs...)
+	}); err != nil {
+		return nil, err
 	}
 
-	// Delete search_fts & search_docs -> ON DELETE CASCADE automatically erases search_vectors!
-	ph := placeholders(len(allTargetIDs))
-	sdArgs := append(append([]any{req.TargetID}, stringsToAny(allTargetIDs)...), stringsToAny(allTargetIDs)...)
-	deletedDocs, err := deleteSearchDocsConnWhere(conn,
-		`source_ref = ? OR doc_id IN (`+ph+`) OR candidate_id IN (`+ph+`)`,
-		sdArgs,
-	)
-	if err != nil {
+	// Delete search_fts & search_docs for target AND all cascaded core_memberships/proposals/contracts
+	// -> ON DELETE CASCADE automatically erases search_vectors!
+	deletedDocs := 0
+	if err := forEachChunk(allDeletedForgetIDs, 100, func(chunk []string) error {
+		ph := placeholders(len(chunk))
+		cArgs := stringsToAny(chunk)
+		sdArgs := make([]any, 0, len(cArgs)*3)
+		sdArgs = append(sdArgs, cArgs...)
+		sdArgs = append(sdArgs, cArgs...)
+		sdArgs = append(sdArgs, cArgs...)
+		n, err := deleteSearchDocsConnWhere(conn,
+			`source_ref IN (`+ph+`) OR doc_id IN (`+ph+`) OR candidate_id IN (`+ph+`)`,
+			sdArgs,
+		)
+		deletedDocs += n
+		return err
+	}); err != nil {
 		return nil, err
 	}
 

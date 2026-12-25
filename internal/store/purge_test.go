@@ -982,3 +982,271 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 		t.Fatalf("verify Case B: %v", err)
 	}
 }
+
+// TestForgetObjectCascadedCoreMembershipAndProposalSearchDocs covers BUG-059:
+// ForgetObject(atom) MUST purge search_docs/search_fts/search_vectors for
+// cascaded core_memberships, owned support_contracts, and targeting proposals,
+// and ForgetObject(procedure) MUST purge search_docs/search_fts/search_vectors
+// for cascaded proposals (while keeping unrelated entities intact).
+func TestForgetObjectCascadedCoreMembershipAndProposalSearchDocs(t *testing.T) {
+	vecIdx := vector.NewIndex()
+	defer vecIdx.Close()
+	s := openTestStore(t, WithVectorIndex(vecIdx))
+
+	ctx := context.Background()
+	repoID := "repo:01950000-0000-7000-8000-000000000301"
+
+	cmFgDoc := "search:object:object:atom:core_membership:cmrev:fg-1"
+	cmKeepDoc := "search:object:object:atom:core_membership:cmrev:keep-1"
+	scFgDoc := "search:object:object:atom:global_support_contract:sc:cm-fg-1"
+	propAtomDoc := "search:object:object:revision_proposal:revision_proposal_revision:proprev:atom-fg"
+	propCoreDoc := "search:object:object:revision_proposal:revision_proposal_revision:proprev:core-fg"
+	propProcTDoc := "search:object:object:revision_proposal:revision_proposal_revision:proprev:proc-fg-t"
+	propKeepDoc := "search:object:object:revision_proposal:revision_proposal_revision:proprev:proc-keep"
+
+	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+		// Target atom + surviving atom.
+		for _, a := range []Atom{
+			purgeTestAtom("arev:fg-1", "atom:fg-1", "repository", &repoID, nil, "FORGET_ATOM_CANARY"),
+			purgeTestAtom("arev:keep-1", "atom:keep-1", "repository", &repoID, nil, "KEEP_ATOM_SURVIVOR"),
+		} {
+			if err := tx.UpsertAtom(a); err != nil {
+				return err
+			}
+		}
+
+		// Cascaded core_membership + owned support_contract vs surviving counterpart.
+		for _, cm := range []CoreMembership{
+			{
+				MembershipRevisionID: "cmrev:fg-1", CoreMembershipID: "core:fg-1", IsCurrent: true,
+				ScopeKind: "repository", RepositoryID: &repoID, AtomRevisionID: "arev:fg-1",
+				SupportContractRef: "sc:cm-fg-1", Active: true,
+				OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{}`,
+			},
+			{
+				MembershipRevisionID: "cmrev:keep-1", CoreMembershipID: "core:keep-1", IsCurrent: true,
+				ScopeKind: "repository", RepositoryID: &repoID, AtomRevisionID: "arev:keep-1",
+				SupportContractRef: "sc:cm-keep-1", Active: true,
+				OccurredAtUS: 101, IngestedAtUS: 101, PayloadJSON: `{}`,
+			},
+		} {
+			if err := tx.UpsertCoreMembership(cm); err != nil {
+				return err
+			}
+		}
+		for _, sc := range []SupportContract{
+			{
+				SupportContractRevisionID: "sc:cm-fg-1", SuccessorRef: "cmrev:fg-1",
+				ValidationState: strPtr("valid"), ContractJSON: `{}`,
+			},
+			{
+				SupportContractRevisionID: "sc:cm-keep-1", SuccessorRef: "cmrev:keep-1",
+				ValidationState: strPtr("valid"), ContractJSON: `{}`,
+			},
+		} {
+			if err := tx.UpsertSupportContract(sc); err != nil {
+				return err
+			}
+		}
+
+		// Target procedure + surviving procedure.
+		for _, p := range []Procedure{
+			{
+				RevisionID: "prev:fg-1", ProcedureID: "proc:fg-1", IsCurrent: true,
+				ScopeKind: "repository", RepositoryID: &repoID, PublicationState: "active_stable",
+				Title: "Forget Proc", Summary: "FORGET_PROC_CANARY",
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{}`,
+			},
+			{
+				RevisionID: "prev:keep-1", ProcedureID: "proc:keep-1", IsCurrent: true,
+				ScopeKind: "repository", RepositoryID: &repoID, PublicationState: "active_stable",
+				Title: "Keep Proc", Summary: "KEEP_PROC_SURVIVOR",
+				CreatedAtUS: 101, OccurredAtUS: 101, IngestedAtUS: 101, PayloadJSON: `{}`,
+			},
+		} {
+			if err := tx.UpsertProcedure(p); err != nil {
+				return err
+			}
+		}
+
+		// Proposals targeting atom:fg-1, cascaded core:fg-1, proc:fg-1 (target_id and base_revision_id),
+		// plus surviving proposal for proc:keep-1.
+		for _, pr := range []Proposal{
+			{
+				ProposalRevisionID: "proprev:atom-fg", ProposalID: "prop:atom-fg", IsCurrent: true,
+				TargetKind: "atom", TargetID: strPtr("atom:fg-1"), BaseRevisionID: strPtr("arev:fg-1"),
+				Operation: "replace", Status: "pending", CreatedBy: "agent",
+				ScopeKind: strPtr("repository"), RepositoryID: &repoID,
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{}`,
+			},
+			{
+				ProposalRevisionID: "proprev:core-fg", ProposalID: "prop:core-fg", IsCurrent: true,
+				TargetKind: "core_membership", TargetID: strPtr("core:fg-1"),
+				BaseRevisionID: strPtr("cmrev:fg-1"),
+				Operation:      "deprecate", Status: "pending", CreatedBy: "agent",
+				ScopeKind: strPtr("repository"), RepositoryID: &repoID,
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{}`,
+			},
+			{
+				ProposalRevisionID: "proprev:proc-fg-t", ProposalID: "prop:proc-fg-t", IsCurrent: true,
+				TargetKind: "procedure", TargetID: strPtr("proc:fg-1"),
+				Operation: "replace", Status: "pending", CreatedBy: "agent",
+				ScopeKind: strPtr("repository"), RepositoryID: &repoID,
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{}`,
+			},
+			{
+				ProposalRevisionID: "proprev:proc-fg-b", ProposalID: "prop:proc-fg-b", IsCurrent: true,
+				TargetKind: "procedure", BaseRevisionID: strPtr("prev:fg-1"),
+				Operation: "merge", Status: "pending", CreatedBy: "agent",
+				ScopeKind: strPtr("repository"), RepositoryID: &repoID,
+				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{}`,
+			},
+			{
+				ProposalRevisionID: "proprev:proc-keep", ProposalID: "prop:proc-keep", IsCurrent: true,
+				TargetKind: "procedure", TargetID: strPtr("proc:keep-1"),
+				Operation: "replace", Status: "pending", CreatedBy: "agent",
+				ScopeKind: strPtr("repository"), RepositoryID: &repoID,
+				CreatedAtUS: 101, OccurredAtUS: 101, IngestedAtUS: 101, PayloadJSON: `{}`,
+			},
+		} {
+			if err := tx.UpsertProposal(pr); err != nil {
+				return err
+			}
+			if _, err := tx.RecordProposalAudit(pr.ProposalID, pr.ProposalRevisionID, 1, 1, 100); err != nil {
+				return err
+			}
+		}
+
+		// Search docs + vectors for target entities, cascaded core_membership/contracts/proposals, and survivors.
+		for _, sd := range []SearchDoc{
+			purgeTestObjDoc("arev:fg-1", "arev:fg-1", "atom:fg-1", "atom_revision", &repoID, nil, nil, "FORGET_ATOM_CANARY"),
+			purgeTestObjDoc(cmFgDoc, "cmrev:fg-1", "core:fg-1", "core_membership", &repoID, nil, nil, "FORGET_COREMEM_CANARY"),
+			purgeTestObjDoc(scFgDoc, "sc:cm-fg-1", "sc:cm-fg-1", "global_support_contract", nil, nil, nil, "FORGET_COREMEM_SC_CANARY"),
+			purgeTestObjDoc(propAtomDoc, "proprev:atom-fg", "prop:atom-fg", "revision_proposal_revision", &repoID, nil, nil, "FORGET_ATOM_PROP_CANARY"),
+			purgeTestObjDoc(propCoreDoc, "proprev:core-fg", "prop:core-fg", "revision_proposal_revision", &repoID, nil, nil, "FORGET_CORE_PROP_CANARY"),
+			purgeTestObjDoc("prev:fg-1", "prev:fg-1", "proc:fg-1", "procedure_revision", &repoID, nil, nil, "FORGET_PROC_CANARY"),
+			purgeTestObjDoc(
+				propProcTDoc, "proprev:proc-fg-t", "prop:proc-fg-t",
+				"revision_proposal_revision", &repoID, nil, nil, "FORGET_PROC_PROP_TARGET_CANARY",
+			),
+			purgeTestObjDoc(
+				"proprev:proc-fg-b", "proprev:proc-fg-b", "prop:proc-fg-b",
+				"revision_proposal_revision", &repoID, nil, nil, "FORGET_PROC_PROP_BASE_CANARY",
+			),
+			// Survivors:
+			purgeTestObjDoc("arev:keep-1", "arev:keep-1", "atom:keep-1", "atom_revision", &repoID, nil, nil, "KEEP_ATOM_SURVIVOR"),
+			purgeTestObjDoc(cmKeepDoc, "cmrev:keep-1", "core:keep-1", "core_membership", &repoID, nil, nil, "KEEP_COREMEM_SURVIVOR"),
+			purgeTestObjDoc("prev:keep-1", "prev:keep-1", "proc:keep-1", "procedure_revision", &repoID, nil, nil, "KEEP_PROC_SURVIVOR"),
+			purgeTestObjDoc(propKeepDoc, "proprev:proc-keep", "prop:proc-keep", "revision_proposal_revision", &repoID, nil, nil, "KEEP_PROC_PROP_SURVIVOR"),
+		} {
+			if _, err := tx.UpsertSearchDoc(sd); err != nil {
+				return err
+			}
+		}
+		return tx.UpsertVectors("m1", 4, []vector.UpsertEntry{
+			{DocID: cmFgDoc, ContentHash: "c1", ObjectKind: "core_membership", Embedding: []float32{1, 0, 0, 0}},
+			{DocID: propAtomDoc, ContentHash: "c2", ObjectKind: "revision_proposal_revision", Embedding: []float32{1, 0, 0, 0}},
+			{DocID: propProcTDoc, ContentHash: "c3", ObjectKind: "revision_proposal_revision", Embedding: []float32{1, 0, 0, 0}},
+			{DocID: "proprev:proc-fg-b", ContentHash: "c4", ObjectKind: "revision_proposal_revision", Embedding: []float32{1, 0, 0, 0}},
+			{DocID: cmKeepDoc, ContentHash: "c5", ObjectKind: "core_membership", Embedding: []float32{0, 1, 0, 0}},
+			{DocID: propKeepDoc, ContentHash: "c6", ObjectKind: "revision_proposal_revision", Embedding: []float32{0, 0, 1, 0}},
+		}, 1000)
+	}); err != nil {
+		t.Fatalf("seed BUG-059: %v", err)
+	}
+
+	// 1. Forget atom:fg-1 -> MUST erase cascaded core_membership, support_contract, and proposals.
+	atomRes, err := s.ForgetObject(ctx, ForgetObjectRequest{
+		TargetKind:   "atom",
+		TargetID:     "atom:fg-1",
+		Guards:       testGuards(5),
+		RecordedAtUS: 5000,
+	})
+	if err != nil {
+		t.Fatalf("ForgetObject(atom:fg-1): %v", err)
+	}
+	if atomRes.DeletedSearchDocs != 5 {
+		t.Fatalf("expected 5 search_docs deleted on ForgetObject(atom:fg-1), got %+v", atomRes)
+	}
+
+	// 2. Forget proc:fg-1 -> MUST erase cascaded proposal search_docs/FTS/vectors.
+	procRes, err := s.ForgetObject(ctx, ForgetObjectRequest{
+		TargetKind:   "procedure",
+		TargetID:     "proc:fg-1",
+		Guards:       testGuards(6),
+		RecordedAtUS: 5001,
+	})
+	if err != nil {
+		t.Fatalf("ForgetObject(proc:fg-1): %v", err)
+	}
+	if procRes.DeletedSearchDocs != 3 {
+		t.Fatalf("expected 3 search_docs deleted on ForgetObject(proc:fg-1), got %+v", procRes)
+	}
+
+	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+		assertForeignKeyCheckClean(t, rx)
+		docsCnt, ftsCnt, ok, err := rx.CheckFTSParity()
+		if err != nil || !ok || docsCnt != 4 || ftsCnt != 4 {
+			t.Fatalf("FTS parity mismatch: docs=%d fts=%d ok=%v err=%v", docsCnt, ftsCnt, ok, err)
+		}
+
+		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM core_memberships WHERE core_membership_id = 'core:fg-1'`)
+		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM support_contracts WHERE support_contract_revision_id = 'sc:cm-fg-1'`)
+		assertSQLCount(t, rx, 0, `
+			SELECT COUNT(*) FROM proposals
+			WHERE proposal_id IN ('prop:atom-fg', 'prop:core-fg', 'prop:proc-fg-t', 'prop:proc-fg-b')
+		`)
+		assertSQLCount(t, rx, 0, `
+			SELECT COUNT(*) FROM proposal_audits
+			WHERE proposal_id IN ('prop:atom-fg', 'prop:core-fg', 'prop:proc-fg-t', 'prop:proc-fg-b')
+		`)
+		assertSQLCount(t, rx, 0, `
+			SELECT COUNT(*) FROM search_vectors
+			WHERE doc_id IN (?, ?, ?, 'proprev:proc-fg-b')
+		`, cmFgDoc, propAtomDoc, propProcTDoc)
+
+		for _, canary := range []string{
+			"FORGET_ATOM_CANARY",
+			"FORGET_COREMEM_CANARY",
+			"FORGET_COREMEM_SC_CANARY",
+			"FORGET_ATOM_PROP_CANARY",
+			"FORGET_CORE_PROP_CANARY",
+			"FORGET_PROC_CANARY",
+			"FORGET_PROC_PROP_TARGET_CANARY",
+			"FORGET_PROC_PROP_BASE_CANARY",
+		} {
+			hits, err := rx.SearchFTS(FTSSearchRequest{Query: canary, Limit: 10})
+			if err != nil {
+				t.Fatalf("SearchFTS(%q): %v", canary, err)
+			}
+			if len(hits) != 0 {
+				t.Fatalf("forgotten cascaded canary %q leaked in SearchFTS: %+v", canary, hits)
+			}
+		}
+
+		// Survivors MUST remain intact!
+		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM core_memberships WHERE core_membership_id = 'core:keep-1'`)
+		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM support_contracts WHERE support_contract_revision_id = 'sc:cm-keep-1'`)
+		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM proposals WHERE proposal_id = 'prop:proc-keep'`)
+		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM proposal_audits WHERE proposal_id = 'prop:proc-keep'`)
+		assertSQLCount(t, rx, 2, `
+			SELECT COUNT(*) FROM search_vectors
+			WHERE doc_id IN (?, ?)
+		`, cmKeepDoc, propKeepDoc)
+
+		for _, survivor := range []string{
+			"KEEP_ATOM_SURVIVOR",
+			"KEEP_COREMEM_SURVIVOR",
+			"KEEP_PROC_SURVIVOR",
+			"KEEP_PROC_PROP_SURVIVOR",
+		} {
+			hits, err := rx.SearchFTS(FTSSearchRequest{Query: survivor, Limit: 10})
+			if err != nil || len(hits) != 1 {
+				t.Fatalf("expected survivor %q in SearchFTS, got len=%d err=%v", survivor, len(hits), err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify BUG-059: %v", err)
+	}
+}
