@@ -1922,3 +1922,263 @@ func TestMaintenanceWakeMemoryRejectsPurgedWorktreeAndTaskClosure(t *testing.T) 
 		}
 	}
 }
+
+func TestMaintenancePurgePreviewAndExecuteEnforceSixTableTaskClosureBlockers(t *testing.T) {
+	ctx := context.Background()
+
+	// Subtest 1: work_bindings-linked task-scoped atom supporting a live Global atom MUST block
+	// PurgePreview & PurgeRepository with BlockerRepoDerivedGlobalDep (no physical deletion!).
+	t.Run("work_bindings_task_atom_global_dep_blocker", func(t *testing.T) {
+		env := newOpsTestEnv(t)
+		nowUS := env.nowUS()
+		repo1 := model.RepositoryID("repo:01985000-0000-7000-8000-000000000001")
+		task1 := model.TaskID("task:01985000-0000-7000-8000-000000000101")
+		tAtomID, tAtomRev := opsMustAtomID(t), opsMustRevisionID(t)
+		gAtomID, gAtomRev := opsMustAtomID(t), opsMustRevisionID(t)
+
+		if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID: repo1.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
+				CommonDirDev: 1, CommonDirIno: 81, CurrentPath: "/p6/r1",
+				RecordedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			r1Str, t1Str := repo1.String(), task1.String()
+			if err := tx.UpsertTask(store.Task{
+				RevisionID: model.NewRevisionID().String(), TaskID: t1Str, IsCurrent: true,
+				Lifecycle: "active", CanonicalGoal: "wb-task", CreatedAtUS: nowUS,
+				OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			if err := tx.UpsertWorkBinding(store.WorkBinding{
+				RecordID: "wb:p6-1", RecordKind: "work_binding", ObjectID: "wbobj:p6-1",
+				RevisionID: model.NewRevisionID().String(), Generation: 1, IsCurrent: true,
+				PrimaryTaskID: &t1Str, RepositoryID: &r1Str, ResolutionState: "resolved",
+				RecordedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			if err := tx.UpsertAtom(store.Atom{
+				RevisionID: tAtomRev.String(), AtomID: tAtomID.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "task", TaskID: &t1Str,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "sub", Predicate: "is", Text: "task-scoped support atom",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			gPayload := fmt.Sprintf(`{"supports_revision_refs":[%q]}`, tAtomRev.String())
+			if err := tx.UpsertAtom(store.Atom{
+				RevisionID: gAtomRev.String(), AtomID: gAtomID.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "global",
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "glob", Predicate: "is", Text: "global atom backed by wb task atom",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: gPayload,
+			}); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed work_bindings global dep: %v", err)
+		}
+
+		prev, err := env.svc.PurgePreview(ctx, repo1, 1)
+		if err != nil {
+			t.Fatalf("PurgePreview: %v", err)
+		}
+		if prev.PermitsPending || prev.Preview == nil ||
+			prev.Preview.AffectedAtomCount < 1 ||
+			prev.Preview.RepositoryDerivedGlobalDependencyCount < 1 ||
+			!slices.Contains(prev.Preview.Blockers, BlockerRepoDerivedGlobalDep) {
+			t.Fatalf("expected BlockerRepoDerivedGlobalDep on wb task atom, got %+v (preview=%+v)", prev, prev.Preview)
+		}
+		res, err := env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
+			RepositoryID:               repo1,
+			RepositoryConfirmation:     repo1.String(),
+			ExpectedRepositoryRevision: 1,
+			ExpectedDeletionGeneration: prev.Preview.DeletionGeneration,
+			ExpectedFrontier:           prev.Frontier,
+			RequestID:                  opsMustRequestID(t),
+		})
+		if err != nil || res.Status != ipc.HumanActionUnavailable {
+			t.Fatalf("PurgeRepository must refuse blocked wb task global dep, got (%+v, %v)", res, err)
+		}
+		// Verify task-scoped support atom was NOT physically deleted!
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			if _, err := rx.GetCurrentAtom(tAtomID.String()); err != nil {
+				t.Fatalf("task-scoped support atom was deleted despite blocker: %v", err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("check task atom survival: %v", err)
+		}
+	})
+
+	// Subtest 2: scope_memberships-linked task-scoped atom supporting a live Global atom MUST block.
+	t.Run("scope_memberships_task_atom_global_dep_blocker", func(t *testing.T) {
+		env := newOpsTestEnv(t)
+		nowUS := env.nowUS()
+		repo1 := model.RepositoryID("repo:01985000-0000-7000-8000-000000000002")
+		wt1 := model.WorktreeID("wt:01985000-0000-7000-8000-000000000002")
+		task1 := model.TaskID("task:01985000-0000-7000-8000-000000000102")
+		tAtomID, tAtomRev := opsMustAtomID(t), opsMustRevisionID(t)
+		gAtomID, gAtomRev := opsMustAtomID(t), opsMustRevisionID(t)
+
+		if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID: repo1.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
+				CommonDirDev: 1, CommonDirIno: 82, CurrentPath: "/p6/r2",
+				RecordedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			p := "/p6/r2"
+			if err := tx.UpsertWorktree(store.Worktree{
+				WorktreeID: wt1.String(), WorktreeRevision: 1, IsCurrent: true,
+				RepositoryID: repo1.String(), Kind: "main", Lifecycle: "active",
+				CurrentPath: &p, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			t1Str := task1.String()
+			smPayload := fmt.Sprintf(`{"scope_memberships":[{"worktree_instance_ids":[%q]}]}`, wt1.String())
+			if err := tx.UpsertTask(store.Task{
+				RevisionID: model.NewRevisionID().String(), TaskID: t1Str, IsCurrent: true,
+				Lifecycle: "active", CanonicalGoal: "sm-task", CreatedAtUS: nowUS,
+				OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: smPayload,
+			}); err != nil {
+				return err
+			}
+			if err := tx.UpsertAtom(store.Atom{
+				RevisionID: tAtomRev.String(), AtomID: tAtomID.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "task", TaskID: &t1Str,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "sub", Predicate: "is", Text: "scope-membership task support atom",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+			gPayload := fmt.Sprintf(`{"supports_revision_refs":[%q]}`, tAtomRev.String())
+			return tx.UpsertAtom(store.Atom{
+				RevisionID: gAtomRev.String(), AtomID: gAtomID.String(), IsCurrent: true,
+				Kind: "fact", ScopeKind: "global",
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "glob", Predicate: "is", Text: "global atom backed by sm task atom",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: gPayload,
+			})
+		}); err != nil {
+			t.Fatalf("seed scope_memberships global dep: %v", err)
+		}
+
+		prev, err := env.svc.PurgePreview(ctx, repo1, 1)
+		if err != nil {
+			t.Fatalf("PurgePreview: %v", err)
+		}
+		if prev.PermitsPending || prev.Preview == nil ||
+			prev.Preview.RepositoryDerivedGlobalDependencyCount < 1 ||
+			!slices.Contains(prev.Preview.Blockers, BlockerRepoDerivedGlobalDep) {
+			t.Fatalf("expected BlockerRepoDerivedGlobalDep on sm task atom, got %+v (preview=%+v)", prev, prev.Preview)
+		}
+	})
+
+	// Subtest 3: cross-repo tasks linked via work_bindings, scope_memberships, and work_artifacts
+	// MUST trigger BlockerCrossScopeDependency, while already-purged other repos MUST NOT block!
+	for _, mode := range []string{"work_bindings", "scope_memberships", "work_artifacts", "other_already_purged"} {
+		t.Run("cross_scope_"+mode, func(t *testing.T) {
+			env := newOpsTestEnv(t)
+			nowUS := env.nowUS()
+			repo1 := model.RepositoryID("repo:01985000-0000-7000-8000-000000000011")
+			repo2 := model.RepositoryID("repo:01985000-0000-7000-8000-000000000012")
+			taskShared := model.TaskID("task:01985000-0000-7000-8000-000000000201")
+
+			if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+				for i, rid := range []model.RepositoryID{repo1, repo2} {
+					if err := tx.UpsertRepository(store.Repository{
+						RepositoryID: rid.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
+						CommonDirDev: 1, CommonDirIno: int64(90 + i), CurrentPath: fmt.Sprintf("/cross/%d", i),
+						RecordedAtUS: nowUS, PayloadJSON: `{}`,
+					}); err != nil {
+						return err
+					}
+				}
+				r1Str, r2Str, tStr := repo1.String(), repo2.String(), taskShared.String()
+				payload := `{}`
+				if mode == "scope_memberships" {
+					payload = fmt.Sprintf(
+						`{"scope_memberships":[{"repository_instance_id":%q},{"repository_instance_id":%q}]}`,
+						r1Str, r2Str,
+					)
+				}
+				if err := tx.UpsertTask(store.Task{
+					RevisionID: model.NewRevisionID().String(), TaskID: tStr, IsCurrent: true,
+					Lifecycle: "active", CanonicalGoal: "cross-" + mode, CreatedAtUS: nowUS,
+					OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: payload,
+				}); err != nil {
+					return err
+				}
+				switch mode {
+				case "work_bindings", "other_already_purged":
+					if err := tx.UpsertWorkBinding(store.WorkBinding{
+						RecordID: "wb:cross-1", RecordKind: "work_binding", ObjectID: "wbobj:cross-1",
+						RevisionID: model.NewRevisionID().String(), Generation: 1, IsCurrent: true,
+						PrimaryTaskID: &tStr, RepositoryID: &r1Str, ResolutionState: "resolved",
+						RecordedAtUS: nowUS, PayloadJSON: `{}`,
+					}); err != nil {
+						return err
+					}
+					if err := tx.UpsertWorkBinding(store.WorkBinding{
+						RecordID: "wb:cross-2", RecordKind: "work_binding", ObjectID: "wbobj:cross-2",
+						RevisionID: model.NewRevisionID().String(), Generation: 1, IsCurrent: true,
+						PrimaryTaskID: &tStr, RepositoryID: &r2Str, ResolutionState: "resolved",
+						RecordedAtUS: nowUS, PayloadJSON: `{}`,
+					}); err != nil {
+						return err
+					}
+					if mode == "other_already_purged" {
+						if err := opsExecSQL(tx.Conn(), `
+							INSERT INTO scope_purges (
+								repository_id, repository_revision, stage, confirmation_frontier,
+								deletion_generation, next_ordinal, purge_job_id, recorded_at_us, updated_seq, payload_json
+							) VALUES (?, 1, 'purged', 1, 1, 0, 'job:cross-purge-r2', ?, 10, '{}')
+						`, r2Str, nowUS); err != nil {
+							return err
+						}
+					}
+				case "work_artifacts":
+					if err := tx.UpsertWorkArtifact(store.WorkArtifact{
+						RevisionID: model.NewRevisionID().String(), WorkArtifactID: "wart:cross-1",
+						IsCurrent: true, PayloadStatus: "inline", RepositoryID: &r1Str, TaskID: &tStr,
+						CreatedAtUS: nowUS, PayloadJSON: `{}`,
+					}); err != nil {
+						return err
+					}
+					if err := tx.UpsertWorkArtifact(store.WorkArtifact{
+						RevisionID: model.NewRevisionID().String(), WorkArtifactID: "wart:cross-2",
+						IsCurrent: true, PayloadStatus: "inline", RepositoryID: &r2Str, TaskID: &tStr,
+						CreatedAtUS: nowUS, PayloadJSON: `{}`,
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("seed cross_scope_%s: %v", mode, err)
+			}
+
+			prev, err := env.svc.PurgePreview(ctx, repo1, 1)
+			if err != nil {
+				t.Fatalf("PurgePreview(%s): %v", mode, err)
+			}
+			wantBlocked := mode != "other_already_purged"
+			hasCross := prev.Preview != nil && slices.Contains(prev.Preview.Blockers, BlockerCrossScopeDependency)
+			if wantBlocked && (prev.PermitsPending || !hasCross) {
+				t.Fatalf("%s expected BlockerCrossScopeDependency, got %+v (preview=%+v)", mode, prev, prev.Preview)
+			}
+			if !wantBlocked && (!prev.PermitsPending || hasCross) {
+				t.Fatalf("%s expected clean preview (other repo purged), got %+v (preview=%+v)", mode, prev, prev.Preview)
+			}
+		})
+	}
+}
